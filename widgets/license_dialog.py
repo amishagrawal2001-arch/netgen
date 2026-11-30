@@ -170,6 +170,14 @@ class LicenseDialog(QDialog):
         # need to issue a device-bound offline code.
         self._fp_val.setText(machine_fingerprint())
 
+        # Signed in online (like NexTerm)? Deactivate becomes Sign out.
+        from utils import license_online as _online
+        self._online = _online.has_session()
+        self._deactivate_btn.setText("Sign out" if self._online else "Deactivate")
+        self._deactivate_btn.setEnabled(self._online or bool(lic.jwt_token))
+        if self._online and lic.email:
+            self._email_val.setText(f"{lic.email} (signed in)")
+
         if lic.is_valid:
             self._features_label.setText(
                 "Unlocked features: DPDK Blast, RDMA Blast, "
@@ -232,6 +240,22 @@ class LicenseDialog(QDialog):
         QDesktopServices.openUrl(QUrl(_BUY_URL))
 
     def _on_deactivate(self) -> None:
+        from utils import license_online as _online
+        if _online.has_session():
+            confirm = QMessageBox.question(
+                self, "Sign out",
+                "Sign out of NetGen on this computer? Its seat is freed "
+                "for another computer, and you'll sign in again next launch.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if confirm != QMessageBox.Yes:
+                return
+            note = _online.sign_out()
+            if note:
+                QMessageBox.information(self, "Signed out", note)
+            self._license = load_license()
+            self._refresh()
+            return
         if not self._license.jwt_token:
             return
         confirm = QMessageBox.question(

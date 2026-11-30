@@ -18,8 +18,8 @@ from PyQt5.QtGui import QFont, QDesktopServices
 from PyQt5.QtCore import QUrl
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QMessageBox, QPushButton, QSizePolicy, QTextEdit, QVBoxLayout,
-    QWidget,
+    QLineEdit, QMessageBox, QPushButton, QSizePolicy, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 from utils.license import (
@@ -84,11 +84,51 @@ class LicenseActivationDialog(QDialog):
 
         # Subtitle
         subtitle = QLabel(
-            "Enter your license key to continue, or start a free trial.",
+            "Sign in with your Tyllink account, or paste a license key.",
             alignment=Qt.AlignCenter,
         )
         subtitle.setStyleSheet("color: #475569;")
         outer.addWidget(subtitle)
+
+        # ── Sign in (like NexTerm): takes a seat for this computer ──
+        signin_label = QLabel("SIGN IN")
+        signin_label.setStyleSheet(
+            "color: #475569; font-size: 11px; font-weight: 600; "
+            "letter-spacing: 0.5px;")
+        outer.addWidget(signin_label)
+        self._email_edit = QLineEdit()
+        self._email_edit.setPlaceholderText("Email")
+        self._password_edit = QLineEdit()
+        self._password_edit.setPlaceholderText("Password")
+        self._password_edit.setEchoMode(QLineEdit.Password)
+        self._password_edit.returnPressed.connect(self._on_sign_in)
+        for w in (self._email_edit, self._password_edit):
+            w.setStyleSheet(
+                "QLineEdit { background: #f1f5f9; border: 1px solid #cbd5e1;"
+                " border-radius: 4px; padding: 7px 8px; }")
+            outer.addWidget(w)
+        self._signin_btn = QPushButton("Sign in")
+        self._signin_btn.setStyleSheet(
+            "QPushButton {"
+            "  background: #1e3a8a; color: white; border: none;"
+            "  border-radius: 4px; padding: 10px; font-weight: 600;"
+            "}"
+            "QPushButton:hover { background: #1e40af; }"
+            "QPushButton:disabled { background: #94a3b8; }"
+        )
+        self._signin_btn.clicked.connect(self._on_sign_in)
+        outer.addWidget(self._signin_btn)
+        self._signin_error = QLabel("")
+        self._signin_error.setStyleSheet("color: #b91c1c; font-size: 12px;")
+        self._signin_error.setWordWrap(True)
+        self._signin_error.hide()
+        outer.addWidget(self._signin_error)
+
+        or_label = QLabel(
+            "— or, on a computer without internet, paste a license key —",
+            alignment=Qt.AlignCenter)
+        or_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        outer.addWidget(or_label)
 
         # License key label
         key_label = QLabel("LICENSE KEY")
@@ -186,6 +226,20 @@ class LicenseActivationDialog(QDialog):
         buy_btn.setCursor(Qt.PointingHandCursor)
         buy_btn.clicked.connect(self._on_buy)
         outer.addWidget(buy_btn, alignment=Qt.AlignCenter)
+
+        # License server (API root). Defaults to NETGEN_LICENSE_SERVER or
+        # the saved one; editable for on-prem / local testing.
+        from utils import license_online as _online
+        srv_row = QHBoxLayout()
+        srv_label = QLabel("License server:")
+        srv_label.setStyleSheet("color: #64748b; font-size: 11px;")
+        self._server_edit = QLineEdit(_online.server_url())
+        self._server_edit.setStyleSheet(
+            "QLineEdit { font-size: 11px; padding: 3px 6px;"
+            " border: 1px solid #e2e8f0; border-radius: 3px; }")
+        srv_row.addWidget(srv_label)
+        srv_row.addWidget(self._server_edit, 1)
+        outer.addLayout(srv_row)
 
         # Show the local device fingerprint so the operator can
         # copy it and send to the license issuer, who needs it to
@@ -319,6 +373,41 @@ class LicenseActivationDialog(QDialog):
         )
         self.accept()
 
+    def _on_sign_in(self) -> None:
+        """Sign in with the Tyllink account: takes a seat on the user's
+        NetGen license for this computer (like NexTerm)."""
+        from utils import license_online as _online
+        email = self._email_edit.text().strip()
+        password = self._password_edit.text()
+        server = self._server_edit.text().strip()
+        self._signin_error.hide()
+        self._signin_btn.setEnabled(False)
+        self._signin_btn.setText("Signing in…")
+        QApplication.processEvents()
+        try:
+            if server and server.rstrip("/") != _online.server_url():
+                _online.save_server_url(server)
+            lic, err = _online.sign_in(email, password, server=server or None)
+        finally:
+            self._signin_btn.setEnabled(True)
+            self._signin_btn.setText("Sign in")
+        if lic is None or not lic.is_valid:
+            self._signin_error.setText(err or "Sign-in failed.")
+            self._signin_error.show()
+            return
+        self._password_edit.clear()
+        end = lic.end_date.isoformat() if lic.end_date else "no end date"
+        QMessageBox.information(
+            self, "Signed in",
+            f"Signed in as {lic.email}.\n\n"
+            f"Type: {lic.license_type}  ·  Billing: {lic.billing_type}\n"
+            f"License ends: {end}\n\n"
+            "This computer now uses one of your seats. Signing in on "
+            "another computer moves the seat there.\n\n"
+            "Netgen will now start."
+        )
+        self.accept()
+
     def _on_start_trial(self) -> None:
         """Kick off a locally-tracked trial. No server interaction —
         writes `~/.netgen/trial.json` + `trial-used.marker`."""
@@ -392,6 +481,11 @@ class LicenseActivationDialog(QDialog):
                 f"QR render failed: {exc}</i>")
             self._qr_label.setVisible(True)
 
+    def show_signed_out(self, reason: str) -> None:
+        """Explain why NetGen asks to sign in again."""
+        self._signin_error.setText(f"You were signed out: {reason}")
+        self._signin_error.show()
+
     def _show_error(self, msg: str) -> None:
         self._inline_error.setText(msg)
         self._inline_error.show()
@@ -409,7 +503,18 @@ def run_activation_gate(parent: Optional[QWidget] = None) -> bool:
     Used by `run_tgen_client.main()` between `QApplication(sys.argv)`
     and the main window construction."""
     from utils import license as _lic
+    from utils import license_online as _online
+    signed_out_reason = ""
+    if _online.has_session():
+        # Check in before starting, so a seat removed or moved elsewhere
+        # while NetGen was closed is noticed now. Unreachable server: the
+        # offline grace period applies (load() decides).
+        state, reason = _online.heartbeat()
+        if state == "revoked":
+            signed_out_reason = reason
     if _lic.is_activated():
         return True
     dlg = LicenseActivationDialog(parent)
+    if signed_out_reason:
+        dlg.show_signed_out(signed_out_reason)
     return dlg.exec_() == QDialog.Accepted

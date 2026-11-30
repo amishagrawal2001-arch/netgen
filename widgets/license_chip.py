@@ -52,6 +52,7 @@ class LicenseChip(QLabel):
     """Compact status pill wired into the main-window statusBar."""
 
     clicked = pyqtSignal()
+    signed_out = pyqtSignal(str)   # emitted from the check-in thread
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -60,7 +61,40 @@ class LicenseChip(QLabel):
         self._timer.setInterval(60_000)   # every 60 s
         self._timer.timeout.connect(self.refresh)
         self._timer.start()
+        # Signed in online: check in with the license server every few
+        # hours (in the background — a slow server mustn't freeze the UI).
+        from utils import license_online as _online
+        self.signed_out.connect(self._on_signed_out)
+        self._hb_timer = QTimer(self)
+        self._hb_timer.setInterval(_online.HEARTBEAT_INTERVAL_SEC * 1000)
+        self._hb_timer.timeout.connect(self._check_in)
+        self._hb_timer.start()
         self.refresh()
+
+    def _check_in(self) -> None:
+        import threading
+        from utils import license_online as _online
+        if not _online.has_session():
+            return
+
+        def _run():
+            try:
+                state, reason = _online.heartbeat()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[license-chip] check-in failed: %s", exc)
+                return
+            if state == "revoked":
+                self.signed_out.emit(reason)   # Qt queues it to the UI thread
+
+        threading.Thread(target=_run, name="netgen-license-checkin", daemon=True).start()
+
+    def _on_signed_out(self, reason: str) -> None:
+        from PyQt5.QtWidgets import QMessageBox
+        self.refresh()
+        QMessageBox.warning(
+            self.window(), "Signed out of NetGen",
+            f"{reason}\n\nLicensed features are locked until you sign in "
+            "again from Help → License Status… (or restart NetGen).")
 
     def refresh(self) -> None:
         """Recompute label + style from `~/.netgen/license.jwt`

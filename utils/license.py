@@ -650,6 +650,10 @@ def load(path: Optional[Path] = None) -> License:
     # the trial when the JWT can't authorise the session on its
     # own, and only surface the JWT's reason if the trial can't
     # either.
+    # Signed in online (like NexTerm): the live session comes first.
+    online = _online_license()
+    if online is not None and online.is_valid:
+        return online
     token = _discover_license_source()
     jwt_lic = _maybe_grace(verify_jwt(token)) if token else None
     if jwt_lic and jwt_lic.is_valid:
@@ -657,6 +661,10 @@ def load(path: Optional[Path] = None) -> License:
     trial = _load_trial()
     if trial is not None and trial.is_valid:
         return trial
+    # Signed in but out of date (license ended, or out of touch too long):
+    # its reason is the one to act on.
+    if online is not None:
+        return online
     # Neither can authorise. Prefer the JWT's error message (it's
     # more actionable — "expired 12 Jul" beats "no trial") when a
     # JWT was present; else the expired-trial License; else the
@@ -666,6 +674,16 @@ def load(path: Optional[Path] = None) -> License:
     if trial is not None:
         return trial
     return License(reason="no license")
+
+
+def _online_license() -> Optional[License]:
+    """The signed-in (online) license, if any. Never raises."""
+    try:
+        from utils import license_online
+        return license_online.load_session_license()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[license] online session unreadable: %s", exc)
+        return None
 
 
 def _maybe_grace(lic: License) -> License:

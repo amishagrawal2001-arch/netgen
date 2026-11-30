@@ -1,0 +1,330 @@
+"""Netgen online license — sign in with your Tyllink account, like NexTerm.
+
+The Tyllink license server (tyllink-be) is the same one NexTerm uses:
+
+    POST {server}/licenses/validate     sign in (email + password) or refresh
+                                         (refresh_token instead of password)
+    POST {server}/licenses/heartbeat    check in; returns a fresh token pair
+    POST {server}/licenses/deactivate   sign out (frees the seat)
+
+`server` is the API root, e.g. http://127.0.0.1:8000/api/v1. Signing in takes
+a seat on the user's NetGen license for this computer (its device
+fingerprint); signing in on another computer moves the seat there and this one
+is signed out at its next check-in. Several licenses = that many computers.
+
+The session (tokens + license summary) lives in ~/.netgen/online-session.json
+(mode 0600). Between check-ins the app keeps working offline for
+OFFLINE_GRACE_HOURS after the last successful contact. Offline activation
+codes (utils.license, "License key") remain the fallback for computers that
+never reach the server.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import logging
+import os
+import platform
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from utils import license as _license
+from utils.license import PRODUCT_CODE, License, _audit, machine_fingerprint
+
+logger = logging.getLogger(__name__)
+
+def _dir() -> Path:
+    # Resolved at call time so tests that point utils.license.LICENSE_DIR
+    # elsewhere get their own session too.
+    return Path(_license.LICENSE_DIR)
+
+
+def _session_file() -> Path:
+    return _dir() / "online-session.json"
+
+
+def _server_file() -> Path:
+    return _dir() / "license-server.txt"
+
+SERVER_ENV = "NETGEN_LICENSE_SERVER"
+# Same default as NexTerm's dev build. Set NETGEN_LICENSE_SERVER (or the
+# Server field in the activation window) to the production API root.
+DEFAULT_SERVER = "http://127.0.0.1:8000/api/v1"
+
+OFFLINE_GRACE_HOURS = 48
+HEARTBEAT_INTERVAL_SEC = 4 * 60 * 60
+_TIMEOUT_SIGNIN = 30
+_TIMEOUT_CHECK = 10
+
+# Answers that mean "this computer no longer has the license": sign out.
+REVOCATION_CODES = {
+    "LICENSE_EXPIRED", "SEAT_REVOKED", "DEVICE_LIMIT_REACHED",
+    "DEVICE_MISMATCH", "PRODUCT_NOT_ENTITLED", "INVALID_CREDENTIALS",
+    "SESSION_EXPIRED",
+}
+
+_REASONS = {
+    "INVALID_CREDENTIALS": "Wrong email or password.",
+    "PRODUCT_NOT_ENTITLED": "This account has no NetGen license. Buy one or ask your organisation admin for a seat.",
+    "LICENSE_EXPIRED": "Your NetGen license has expired. Renew it on the website.",
+    "SEAT_REVOKED": "Your seat on this license was removed.",
+    "DEVICE_LIMIT_REACHED": "Every seat on this license is in use on other computers.",
+    "DEVICE_MISMATCH": "Your seat moved to another computer, so this one was signed out.",
+    "SESSION_EXPIRED": "Your session ended. Sign in again.",
+}
+
+
+def explain(code: Optional[str]) -> str:
+    return _REASONS.get(code or "", f"The license server refused this ({code or 'unknown reason'}).")
+
+
+# ── server address ───────────────────────────────────────────────
+
+def server_url() -> str:
+    """The API root to talk to: env var, else the saved one, else default."""
+    env = (os.environ.get(SERVER_ENV) or "").strip()
+    if env:
+        return env.rstrip("/")
+    try:
+        saved = _server_file().read_text(encoding="utf-8").strip()
+        if saved:
+            return saved.rstrip("/")
+    except OSError:
+        pass
+    return DEFAULT_SERVER
+
+
+def save_server_url(url: str) -> None:
+    url = (url or "").strip().rstrip("/")
+    _dir().mkdir(parents=True, exist_ok=True)
+    if url:
+        _server_file().write_text(url + "\n", encoding="utf-8")
+    elif _server_file().exists():
+        _server_file().unlink()
+
+
+def _api_root(url: str) -> str:
+    """Accept a bare host (http://host:8000) as well as the API root."""
+    url = url.rstrip("/")
+    if url.endswith("/licenses"):
+        url = url[: -len("/licenses")]
+    if "/api/" not in url + "/":
+        url += "/api/v1"
+    return url
+
+
+# ── session file ─────────────────────────────────────────────────
+
+def _read_session() -> Optional[Dict[str, Any]]:
+    try:
+        return json.loads(_session_file().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _write_session(data: Dict[str, Any]) -> None:
+    _dir().mkdir(parents=True, exist_ok=True)
+    tmp = _session_file().with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        tmp.chmod(0o600)
+    except OSError:
+        pass
+    tmp.replace(_session_file())
+
+
+def clear_session() -> None:
+    try:
+        _session_file().unlink()
+    except FileNotFoundError:
+        pass
+
+
+def has_session() -> bool:
+    return _session_file().exists()
+
+
+def _now() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+def _date(v: Any) -> Optional[_dt.date]:
+    try:
+        return _dt.date.fromisoformat(str(v)[:10]) if v else None
+    except ValueError:
+        return None
+
+
+# ── HTTP ─────────────────────────────────────────────────────────
+
+def _post(path: str, body: Dict[str, Any], *, timeout: int,
+          token: Optional[str] = None, server: Optional[str] = None) -> Tuple[Optional[int], Dict[str, Any], str]:
+    """(http status or None if unreachable, json body, error text)."""
+    import requests  # local: keep `import utils.license_online` cheap
+    url = f"{_api_root(server or server_url())}{path}"
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        resp = requests.post(url, json=body, headers=headers, timeout=timeout)
+    except requests.RequestException as exc:
+        return None, {}, f"Can't reach the license server at {_api_root(server or server_url())} ({exc.__class__.__name__})."
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    return resp.status_code, data if isinstance(data, dict) else {}, ""
+
+
+def _client_info() -> Dict[str, Any]:
+    try:
+        from importlib.metadata import version as _v
+        app_version = _v("ostg-trafficgen")
+    except Exception:  # noqa: BLE001
+        app_version = None
+    return {
+        "product_code": PRODUCT_CODE,
+        "device_fingerprint_hash": machine_fingerprint(),
+        "platform": {"darwin": "macos", "win32": "windows"}.get(sys.platform, "linux"),
+        "os_version": platform.platform(),
+        "app_version": app_version,
+    }
+
+
+def _store(email: str, server: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    session = {
+        "server": server,
+        "email": email,
+        "license_id": data.get("license_id"),
+        "device_id": data.get("device_id"),
+        "license_type": data.get("license_type"),
+        "start_date": data.get("start_date"),
+        "end_date": data.get("end_date"),
+        "access_token": data.get("access_token"),
+        "refresh_token": data.get("refresh_token"),
+        "last_ok_at": _now().isoformat(),
+    }
+    _write_session(session)
+    return session
+
+
+# ── sign in / refresh / check in / sign out ─────────────────────
+
+def sign_in(email: str, password: str, server: Optional[str] = None) -> Tuple[Optional[License], str]:
+    """Sign in and take a seat for this computer. (License, "") on success,
+    (None, reason) otherwise."""
+    email = (email or "").strip()
+    if not email or not password:
+        return None, "Enter your email and password."
+    server = (server or server_url()).rstrip("/")
+    status, data, err = _post("/licenses/validate",
+                              {"email": email, "password": password, **_client_info()},
+                              timeout=_TIMEOUT_SIGNIN, server=server)
+    if status is None:
+        return None, err
+    if data.get("license_status") != "VALID" or not data.get("access_token"):
+        reason = explain(data.get("reason_code")) if data.get("reason_code") else (
+            data.get("message") or data.get("detail") or f"Sign-in failed (HTTP {status}).")
+        return None, reason if isinstance(reason, str) else str(reason)
+    _store(email, server, data)
+    _audit("online-signin", f"email={email} license={data.get('license_id')}")
+    return load_session_license(), ""
+
+
+def refresh() -> Tuple[str, str]:
+    """Trade the refresh token for a new pair. ("ok"|"revoked"|"offline", reason)."""
+    s = _read_session()
+    if not s:
+        return "revoked", "Not signed in."
+    status, data, err = _post("/licenses/validate", {
+        "email": s.get("email"), "refresh_token": s.get("refresh_token"),
+        "license_id": s.get("license_id"), "device_id": s.get("device_id"), **_client_info(),
+    }, timeout=_TIMEOUT_CHECK, server=s.get("server"))
+    if status is None:
+        return "offline", err
+    if data.get("license_status") == "VALID" and data.get("access_token"):
+        _store(s.get("email", ""), s.get("server") or server_url(), {**s, **data})
+        return "ok", ""
+    code = data.get("reason_code") or "SESSION_EXPIRED"
+    clear_session()
+    _audit("online-signed-out", f"reason={code}")
+    return "revoked", explain(code)
+
+
+def heartbeat() -> Tuple[str, str]:
+    """Check in with the server. ("ok"|"revoked"|"offline", reason). On
+    "revoked" the session is cleared (this computer no longer has a seat)."""
+    s = _read_session()
+    if not s:
+        return "revoked", "Not signed in."
+    status, data, err = _post("/licenses/heartbeat", {
+        "device_id": s.get("device_id"), "license_id": s.get("license_id"),
+        "access_token": s.get("access_token"), "refresh_token": s.get("refresh_token"),
+    }, timeout=_TIMEOUT_CHECK, server=s.get("server"))
+    if status is None:
+        return "offline", err
+    if data.get("status") == "VALID" and data.get("access_token"):
+        s.update(access_token=data["access_token"], refresh_token=data.get("refresh_token") or s.get("refresh_token"),
+                 last_ok_at=_now().isoformat())
+        _write_session(s)
+        return "ok", ""
+    code = data.get("reason_code")
+    if code in REVOCATION_CODES:
+        if code == "SESSION_EXPIRED":
+            return refresh()          # both tokens stale: try the refresh path once
+        clear_session()
+        _audit("online-signed-out", f"reason={code}")
+        return "revoked", explain(code)
+    return "offline", f"Unexpected answer from the license server (HTTP {status})."
+
+
+def sign_out() -> str:
+    """Free this computer's seat and forget the session. Returns a note
+    (empty when the server confirmed)."""
+    s = _read_session()
+    note = ""
+    if s and s.get("access_token"):
+        status, _data, err = _post("/licenses/deactivate",
+                                   {"device_fingerprint_hash": machine_fingerprint()},
+                                   timeout=_TIMEOUT_CHECK, token=s["access_token"], server=s.get("server"))
+        if status is None:
+            note = ("Signed out on this computer, but the license server couldn't be reached, "
+                    "so its seat is freed at the next sign-in elsewhere.")
+    clear_session()
+    _audit("online-signout", f"email={(s or {}).get('email', '')}")
+    return note
+
+
+# ── as a License ─────────────────────────────────────────────────
+
+def load_session_license() -> Optional[License]:
+    """The signed-in license as a `License`, or None when not signed in.
+    Valid while its end date hasn't passed and the server was reached within
+    OFFLINE_GRACE_HOURS."""
+    s = _read_session()
+    if not s:
+        return None
+    end = _date(s.get("end_date"))
+    lt = (s.get("license_type") or "").upper()
+    try:
+        last_ok = _dt.datetime.fromisoformat(s.get("last_ok_at"))
+    except (TypeError, ValueError):
+        last_ok = None
+    if end is not None and end < _dt.date.today():
+        valid, reason = False, f"entitlement expired on {end.isoformat()}"
+    elif last_ok is None or _now() - last_ok > _dt.timedelta(hours=OFFLINE_GRACE_HOURS):
+        valid, reason = False, (
+            f"couldn't reach the license server for over {OFFLINE_GRACE_HOURS} hours — "
+            "connect to the network so NetGen can check in")
+    else:
+        valid, reason = True, "ok"
+    return License(
+        email=s.get("email", ""), license_id=s.get("license_id") or "",
+        product_code=PRODUCT_CODE,
+        license_type="TEAM" if lt == "ORGANISATION" else (lt or "INDIVIDUAL"),
+        billing_type="TRIAL" if lt == "TRIAL" else "PAID",
+        start_date=_date(s.get("start_date")), end_date=end,
+        is_valid=valid, reason=reason,
+        notes=[f"Signed in as {s.get('email', '')}."] if valid else [],
+    )
