@@ -34,7 +34,7 @@ from utils.license import (
 import os as _os
 _BUY_URL = _os.environ.get(
     "NETGEN_LICENSE_BUY_URL",
-    "https://tlink.io/netgen",
+    "https://www.tyllink.net/products/tyllink-netgen",
 )
 
 
