@@ -177,12 +177,27 @@ def _post(path: str, body: Dict[str, Any], *, timeout: int,
     return resp.status_code, data if isinstance(data, dict) else {}, ""
 
 
-def _client_info() -> Dict[str, Any]:
+def _app_version() -> Optional[str]:
+    """The NetGen version actually running: the source tree's pyproject.toml
+    when run from a checkout (an older wheel may also be installed in the
+    venv), else the installed package's metadata."""
+    import re
+    try:
+        text = (_license._repo_root() / "pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
     try:
         from importlib.metadata import version as _v
-        app_version = _v("ostg-trafficgen")
+        return _v("ostg-trafficgen")
     except Exception:  # noqa: BLE001
-        app_version = None
+        return None
+
+
+def _client_info() -> Dict[str, Any]:
+    app_version = _app_version()
     return {
         "product_code": PRODUCT_CODE,
         "device_fingerprint_hash": machine_fingerprint(),
