@@ -112,3 +112,12 @@ def test_sign_out_frees_the_seat():
     assert post.call_args.args[0].endswith("/licenses/deactivate")
     assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer acc"
     assert not online.has_session()
+
+
+def test_check_in_picks_up_a_renewal():
+    _signed_in()
+    renewed = (dt.date.today() + dt.timedelta(days=565)).isoformat()
+    with patch("requests.post", return_value=_resp(200, {"status": "VALID", "access_token": "a2", "refresh_token": "r2",
+                                                         "end_date": renewed})):
+        assert online.heartbeat() == ("ok", "")
+    assert lic_mod.load().end_date.isoformat() == renewed

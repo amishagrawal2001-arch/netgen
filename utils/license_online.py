@@ -282,6 +282,11 @@ def heartbeat() -> Tuple[str, str]:
     if data.get("status") == "VALID" and data.get("access_token"):
         s.update(access_token=data["access_token"], refresh_token=data.get("refresh_token") or s.get("refresh_token"),
                  last_ok_at=_now().isoformat())
+        # Renewed (or extended) since sign-in: take the new dates.
+        if data.get("end_date"):
+            s["end_date"] = data["end_date"]
+        if data.get("start_date"):
+            s["start_date"] = data["start_date"]
         _write_session(s)
         return "ok", ""
     code = data.get("reason_code")
