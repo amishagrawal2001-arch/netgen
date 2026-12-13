@@ -40,7 +40,7 @@ def test_sign_in_takes_a_seat_and_load_uses_it():
         lic, err = online.sign_in("pat@example.com", "pw")
     assert err == "" and lic.is_valid and lic.license_id == "LIC-NETGEN-1"
     url, body = post.call_args.args[0], post.call_args.kwargs["json"]
-    assert url == "http://127.0.0.1:8000/api/v1/licenses/validate"
+    assert url == online.DEFAULT_SERVER + "/licenses/validate"
     assert body["product_code"] == "netgen" and body["device_fingerprint_hash"] == "ab" * 32
     loaded = lic_mod.load()
     assert loaded.is_valid and loaded.email == "pat@example.com"
@@ -121,3 +121,9 @@ def test_check_in_picks_up_a_renewal():
                                                          "end_date": renewed})):
         assert online.heartbeat() == ("ok", "")
     assert lic_mod.load().end_date.isoformat() == renewed
+
+
+def test_default_server_is_production_api():
+    assert online.DEFAULT_SERVER.startswith("https://")
+    assert online.DEFAULT_SERVER.endswith("/api/v1")
+    assert "127.0.0.1" not in online.DEFAULT_SERVER and "localhost" not in online.DEFAULT_SERVER

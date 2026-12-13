@@ -48,9 +48,10 @@ def _server_file() -> Path:
     return _dir() / "license-server.txt"
 
 SERVER_ENV = "NETGEN_LICENSE_SERVER"
-# Same default as NexTerm's dev build. Set NETGEN_LICENSE_SERVER (or the
-# Server field in the activation window) to the production API root.
-DEFAULT_SERVER = "http://127.0.0.1:8000/api/v1"
+# Production Tyllink API root (same as NexTerm release builds). For a local
+# tyllink-be, set NETGEN_LICENSE_SERVER=http://127.0.0.1:8000/api/v1 (or use
+# the Server field in the activation window).
+DEFAULT_SERVER = "https://b8yf8qingg.execute-api.us-west-1.amazonaws.com/dev/api/v1"
 
 OFFLINE_GRACE_HOURS = 48
 HEARTBEAT_INTERVAL_SEC = 4 * 60 * 60
