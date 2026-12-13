@@ -2,6 +2,23 @@
 
 All notable changes to OSTG / Netgen Traffic Generator will be documented in this file.
 
+## [0.5.427] - 2026-12-13
+
+### Added — Sign in with your Tyllink account
+
+- NetGen now signs in with your Tyllink account, the same way NexTerm
+  does, and reports the running NetGen version on sign-in.
+- A renewal is picked up at the next license check-in, without
+  re-activating.
+- Buy / Renew opens the NetGen page on tyllink.net.
+
+### Changed — Production license server
+
+- The default license server is now the production Tyllink API.
+- Offline activation codes are verified with the production signing
+  key (fingerprint 6dee5f4e). Codes signed with the old key no longer
+  verify.
+
 ## [0.5.426] - 2026-10-11
 
 ### Fixed — UI no longer freezes when the server is unreachable (NN1 + NN2 + NN3 + NN4 + NN5)
