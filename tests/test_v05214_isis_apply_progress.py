@@ -160,7 +160,9 @@ def test_on_isis_apply_finished_closes_progress_and_refreshes():
     assert idx >= 0, "_on_isis_apply_finished missing"
     body = src[idx:idx + 4000]
     assert "progress.close()" in body
-    assert "self.update_isis_table()" in body, (
+    # v0.5.428: the refresh renders from a fetch made after the apply.
+    assert ("self.update_isis_table()" in body
+            or 'refresh_after_write("isis", self.update_isis_table)' in body), (
         "finished handler doesn't refresh the ISIS table"
     )
     assert "MultiDeviceResultsDialog" in body, (

@@ -1618,6 +1618,10 @@ class DevicesTab(QWidget):
         # Migrate existing interface keys to include TG ID prefix (if needed)
         self._migrate_interface_keys()
         
+        # Protocol tables read device status from this (fetched off the UI thread).
+        from utils.device_db_snapshot import DeviceDbSnapshot
+        self.device_db_snapshot = DeviceDbSnapshot(self)
+
         # Initialize protocol handlers
         self.bgp_handler = BGPHandler(self)
         self.ospf_handler = OSPFHandler(self)
@@ -3060,7 +3064,8 @@ class DevicesTab(QWidget):
                     + ", ".join(failed_devices)
                 )
         
-        # Refresh VXLAN table and device table
+        # Refresh VXLAN table and device table (re-fetching the rows just written)
+        self.device_db_snapshot.invalidate()
         if hasattr(self, "vxlan_handler") and self.vxlan_handler:
             self.vxlan_handler.refresh_vxlan_table()
         self.update_device_table(self.main_window.all_devices)
@@ -3432,6 +3437,8 @@ class DevicesTab(QWidget):
             logging.error(f"[DEVICE STATUS UPDATE ERROR] Row {row}: {e}")
     def _on_device_operation_finished(self, results, successful_count, failed_count, selected_rows):
         """Handle completion of device operation worker."""
+        # The server rows just changed: the next protocol render must re-fetch.
+        self.device_db_snapshot.invalidate()
         # Print results to console
         if results:
             logger.debug(f"\n{'='*60}")
@@ -4016,12 +4023,16 @@ class DevicesTab(QWidget):
             if not protocols_to_refresh:
                 return
                 
+            # Start/stop just changed the rows: render from ONE fetch made after it.
+            renders = {}
             if "BGP" in protocols_to_refresh:
-                self._safe_update_bgp_table()
+                renders["bgp"] = self._safe_update_bgp_table
             if "OSPF" in protocols_to_refresh:
-                self._safe_update_ospf_table()
+                renders["ospf"] = self._safe_update_ospf_table
             if "IS-IS" in protocols_to_refresh:
-                self._safe_update_isis_table()
+                renders["isis"] = self._safe_update_isis_table
+            if renders:
+                self.device_db_snapshot.refresh_after_write_all(renders)
             
             logger.info(f"Refreshed protocols: {', '.join(protocols_to_refresh)}")
         
@@ -10632,6 +10643,12 @@ class DevicesTab(QWidget):
     
     def _on_device_apply_finished(self, operation_type):
         """Handle device apply completion from background worker."""
+        # The server rows just changed: the next protocol render must re-fetch,
+        # and VXLAN (applied through this worker) repaints from post-write rows.
+        if getattr(self, "vxlan_handler", None):
+            self.device_db_snapshot.refresh_after_write("vxlan", self.vxlan_handler.refresh_vxlan_table)
+        else:
+            self.device_db_snapshot.invalidate()
         try:
             # Clean up worker reference - ensure thread is stopped first
             if hasattr(self, 'db_worker'):
@@ -10775,6 +10792,8 @@ class DevicesTab(QWidget):
     
     def _on_multi_device_apply_finished(self, results, successful_count, failed_count):
         """Handle completion of multi-device apply worker."""
+        # The server rows just changed: the next protocol render must re-fetch.
+        self.device_db_snapshot.invalidate()
         # Hide the inline progress widget regardless of outcome.
         self._hide_apply_progress()
         try:
@@ -11705,26 +11724,30 @@ class DevicesTab(QWidget):
 
             # Protocol-table refresh + monitoring start/stop (moved
             # here from the former sync post-loop at :11607+).
+            # The server just wrote the new state: render only from a fetch
+            # that starts after this (never from a snapshot read before it).
+            _snap = self.device_db_snapshot
             if _proto == "BGP":
                 from PyQt5.QtCore import QTimer as _QT
-                _QT.singleShot(1000, lambda: (self.update_bgp_table(),
-                                              logger.info(f"Refreshed BGP table after {_act} operation")))
+                _QT.singleShot(1000, lambda: (_snap.refresh_after_write("bgp", self.update_bgp_table),
+                                              logger.info(f"Refreshing BGP table after {_act} operation")))
                 if _starting and success_count > 0:
                     self.start_bgp_monitoring()
                 elif not _starting and success_count > 0:
                     self.stop_bgp_monitoring()
             elif _proto == "OSPF":
                 from PyQt5.QtCore import QTimer as _QT
-                _QT.singleShot(1000, lambda: (self.update_ospf_table(),
-                                              logger.info(f"Refreshed OSPF table after {_act} operation")))
+                _QT.singleShot(1000, lambda: (_snap.refresh_after_write("ospf", self.update_ospf_table),
+                                              logger.info(f"Refreshing OSPF table after {_act} operation")))
                 if _starting and success_count > 0:
                     self.start_ospf_monitoring()
                 elif not _starting and success_count > 0:
                     self.stop_ospf_monitoring()
             elif _proto == "IS-IS":
                 from PyQt5.QtCore import QTimer as _QT
-                _QT.singleShot(1000, lambda: (self.update_isis_table() if hasattr(self, "update_isis_table") else None,
-                                              logger.info(f"Refreshed ISIS table after {_act} operation")))
+                _QT.singleShot(1000, lambda: (_snap.refresh_after_write("isis", self.update_isis_table)
+                                              if hasattr(self, "update_isis_table") else None,
+                                              logger.info(f"Refreshing ISIS table after {_act} operation")))
 
         _tw.done.connect(_on_toggle_done)
         try:

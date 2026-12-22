@@ -13,6 +13,8 @@ from PyQt5.QtGui import QIcon
 import requests
 import logging
 
+from utils.device_db_snapshot import FRESH_SEC, PENDING
+
 logger = logging.getLogger(__name__)
 
 
@@ -999,6 +1001,8 @@ class ISISHandler:
         MultiDeviceResultsDialog(s). Called via the ApplyISISWorker's
         `finished` signal so all Qt calls stay on the main thread.
         """
+        # The server rows just changed: the next render must re-fetch.
+        self.parent.device_db_snapshot.invalidate()
         try:
             progress.close()
         except Exception:
@@ -1017,7 +1021,7 @@ class ISISHandler:
         # Refresh table once (used to happen inside both underlying
         # methods; now consolidated).
         try:
-            self.update_isis_table()
+            self.parent.device_db_snapshot.refresh_after_write("isis", self.update_isis_table)
         except Exception as exc:
             logger.warning(f"[ISIS APPLY] table refresh failed: {exc}")
         if hasattr(self.parent, "main_window") and hasattr(
@@ -1096,7 +1100,10 @@ class ISISHandler:
                         self.finished_probe.emit()
 
                 _w = _IsisForceCheckWorker(server_url)
-                _w.finished_probe.connect(lambda: self.update_isis_table())
+                def _after_probe():
+                    # The force-check just rewrote the DB rows: render from a fetch made after it.
+                    self.parent.device_db_snapshot.refresh_after_write("isis", self.update_isis_table)
+                _w.finished_probe.connect(_after_probe)
                 try:
                     from utils.qthread_keepalive import keep as _keep
                     _keep(_w)
@@ -1125,9 +1132,14 @@ class ISISHandler:
         try:
             from utils.qt_table_guard import table_has_open_editor
             if table_has_open_editor(self.parent.isis_table):
+                # A render queued on a fetch would be lost: retry it.
+                if self.parent.device_db_snapshot.is_delivering():
+                    self.parent.device_db_snapshot.defer("isis", self.parent.update_isis_table)
                 return
         except Exception:
             pass
+
+        self.parent.device_db_snapshot.ensure_fresh("isis", self.parent.update_isis_table)
 
         # Block cellChanged while we rebuild — without this, every setItem fires
         # the on_isis_table_cell_changed handler, which interprets each populate
@@ -1359,7 +1371,9 @@ class ISISHandler:
                             isis_status = "Marked for Removal"
                             self.parent.set_isis_status_icon(row, "Marked for Removal", "ISIS Marked for Removal")
                         else:
-                            if isis_status_data:
+                            if isis_status_data.get("_pending"):
+                                isis_status = "Checking"
+                            elif isis_status_data:
                                 if isis_status_data.get("isis_established"):
                                     isis_status = "Established"
                                 elif isis_status_data.get("isis_running"):
@@ -1462,7 +1476,9 @@ class ISISHandler:
                             self.parent.isis_table.setItem(row, 0, QTableWidgetItem(device_name))
                             
                             # ISIS Status (with icon) - same as IPv4 row
-                            if isis_status_data:
+                            if isis_status_data.get("_pending"):
+                                isis_status = "Checking"
+                            elif isis_status_data:
                                 if isis_status_data.get("isis_established"):
                                     isis_status = "Established"
                                 elif isis_status_data.get("isis_running"):
@@ -1584,12 +1600,16 @@ class ISISHandler:
                 icon = load_icon("yellow_dot.png")
             elif status_lower in ["marked for removal"]:
                 icon = load_icon("orange_dot.png")
+            elif status_lower == "checking":
+                icon = None
+                tooltip = "Checking ISIS status…"
             else:
                 icon = load_icon("orange_dot.png")
-            
+
             # Create item with icon
             item = QTableWidgetItem()
-            item.setIcon(icon)
+            if icon is not None:
+                item.setIcon(icon)
             item.setToolTip(tooltip)
             item.setTextAlignment(Qt.AlignCenter)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)  # Make ISIS Status column non-editable
@@ -1604,15 +1624,10 @@ class ISISHandler:
     def _get_isis_status_from_database(self, device_id: str) -> dict:
         """Get ISIS status from database for a device."""
         try:
-            server_url = self.parent.get_server_url(silent=True)
-            if not server_url or not device_id:
-                return {}
-            
-            # Get device information from database
-            response = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=1)
-            if response.status_code == 200:
-                device_data = response.json()
-                
+            snap_state, device_data = self.parent.device_db_snapshot.lookup(device_id)
+            if snap_state == PENDING:
+                return {"_pending": True}
+            if device_data is not None:
                 # Extract ISIS status information
                 isis_status = {
                     "isis_running": device_data.get('isis_running', False),
@@ -3002,10 +3017,9 @@ class ISISHandler:
             # devices (gated above) so it confirms monitoring is alive without
             # being chatty for misconfigured / orphan-config devices.
             logger.info(f"[ISIS MONITORING] Periodic ISIS status check for {len(isis_devices)} devices")
-            # Use QTimer.singleShot to defer table update and avoid blocking UI thread
-            # This ensures the periodic check doesn't block the UI during table updates
-            from PyQt5.QtCore import QTimer
-            QTimer.singleShot(0, self.update_isis_table)  # Defer to next event loop iteration
+            # Fetch statuses off the UI thread, then re-render once they land.
+            self.parent.device_db_snapshot.request_refresh(
+                "isis", self.parent.update_isis_table, max_age=FRESH_SEC)
 
         except Exception as e:
             logger.error(f"[ISIS MONITORING ERROR] Error in periodic ISIS status check: {e}")
