@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 import re
@@ -384,6 +385,24 @@ def _ospf_device_lock(device_id: Optional[str]):
             _lk = _threading_ee11.RLock()
             _OSPF_DEVICE_LOCKS[device_id] = _lk
     return _lk
+
+
+# v0.5.428: a Device Apply or Start that came in before a Stop, but gets to
+# OSPF after it, does not start OSPF again. {(device, family): number}
+_OSPF_REQUESTS = itertools.count(1)
+_OSPF_STOPS: Dict[Tuple[str, str], int] = {}
+
+
+def ospf_request_number() -> int:
+    return next(_OSPF_REQUESTS)
+
+
+def ospf_families_stopped_since(device_id: str, request: Optional[int]) -> List[str]:
+    """The families stopped after ``request`` (ospf_request_number()). For
+    callers that hold the device's lock."""
+    if request is None:
+        return []
+    return [f for f in _OSPF_FAMILIES if _OSPF_STOPS.get((device_id, f), 0) > request]
 
 
 def _ospf_vrf_suffix(device_id: Optional[str]) -> str:
@@ -1013,7 +1032,10 @@ def start_ospf_neighbor(device_id: str, ospf_config: Dict[str, Any], device_name
     # v0.5.416 (audit stream-EE11): per-device lock.
     pop_ospf_error()
     with _ospf_device_lock(device_id):
-        return _start_ospf_neighbor_locked(device_id, ospf_config, device_name, af)
+        ok = _start_ospf_neighbor_locked(device_id, ospf_config, device_name, af)
+        for family in (ospf_families(af) or _OSPF_FAMILIES) if ok else ():
+            _OSPF_STOPS.pop((device_id, family), None)
+        return ok
 
 
 def _start_ospf_neighbor_locked(device_id: str, ospf_config: Dict[str, Any], device_name: str = None, af: str = None) -> bool:
@@ -1143,7 +1165,10 @@ def stop_ospf_neighbor(device_id: str, device_name: str = None, af: str = None) 
     # the same lock.
     pop_ospf_error()
     with _ospf_device_lock(device_id):
-        return _stop_ospf_neighbor_locked(device_id, device_name, af)
+        ok = _stop_ospf_neighbor_locked(device_id, device_name, af)
+        for family in (ospf_families(af) or _OSPF_FAMILIES) if ok else ():
+            _OSPF_STOPS[device_id, family] = ospf_request_number()
+        return ok
 
 
 def _stop_ospf_neighbor_locked(device_id: str, device_name: str = None, af: str = None) -> bool:

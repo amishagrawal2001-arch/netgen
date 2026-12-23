@@ -4,6 +4,7 @@ from flask_cors import CORS
 from scapy.all import Ether, Dot1Q, IP, IPv6, TCP, UDP, ICMP, ARP, Raw, sendp, wrpcap, sendpfast, rdpcap, sniff
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
+import contextlib
 import threading
 import logging
 
@@ -3019,12 +3020,42 @@ _CONTAINER_FOR_ONE_PROTOCOL = set()
 
 # v0.5.428: the "error" of a protocol that _configure_routing_protocols left out
 _DELETED_MEANWHILE = "Skipped (deleted in the meantime)"
+_STOPPED_MEANWHILE = "Skipped (stopped in the meantime)"
+
+# v0.5.428: {device_id: job numbers} of the BGP configurations on their way
+# to FRR: Stop finds nothing there yet.
+_BGP_BEING_APPLIED: Dict = {}
+
+
+@contextlib.contextmanager
+def _bgp_being_applied(device_id, job_seq):
+    jobs = _BGP_BEING_APPLIED.setdefault(device_id, set())
+    jobs.add(job_seq)
+    try:
+        yield
+    finally:
+        jobs.discard(job_seq)
+
+
+def _ospf_config_unless_stopped(device_id, config, request):
+    """v0.5.428: an OSPF config for the families that were not stopped after
+    `request` (ospf_request_number()), {} when none is left. For callers
+    that hold the device's OSPF lock."""
+    from utils.ospf import ospf_families, ospf_families_stopped_since
+    stopped = ospf_families_stopped_since(device_id, request)
+    if not stopped:
+        return config
+    logging.info(f"[PROTOCOL CONFIG] {'/'.join(stopped)} OSPF of device {device_id} was stopped in the meantime")
+    scope = ospf_families(config.get("_apply_address_families")) or ["IPv4", "IPv6"]
+    left = [f for f in scope if f not in stopped and config.get(f"{f.lower()}_enabled") is not False]
+    return dict(config, _apply_address_families=left) if left else {}
+
 
 
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
                                    ipv4=None, ipv6=None, ipv4_mask=None, ipv6_mask=None, dhcp_mode=None,
                                    isis_removals=None, isis_request=None, isis_restore=False, ospf_stored=False,
-                                   bgp_job_seq=None):
+                                   bgp_job_seq=None, ospf_request=None):
     """
     Unified helper function to configure all routing protocols.
     This is the SINGLE SOURCE OF TRUTH for protocol configuration.
@@ -3049,6 +3080,8 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
             was deleted there in the meantime is not configured (v0.5.428)
         bgp_job_seq: a _BGP_JOB_SEQ number from before bgp_config was read (optional);
             BGP neighbors deleted since then are not configured
+        ospf_request: ospf_request_number() from when the request came in (optional);
+            OSPF stopped since then is not configured
     
     Returns:
         dict with success status for each protocol
@@ -3079,7 +3112,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
                 from utils.bgp import configure_bgp_for_device
                 ipv4_full = f"{ipv4}/{ipv4_mask}" if ipv4 and ipv4_mask else ipv4
                 ipv6_full = f"{ipv6}/{ipv6_mask}" if ipv6 and ipv6_mask else ipv6
-                with _bgp_device_config_lock(device_id):
+                with _bgp_being_applied(device_id, bgp_job_seq), _bgp_device_config_lock(device_id):
                     if bgp_job_seq is not None:
                         bgp_config = _bgp_config_unless_removed(device_id, bgp_config, bgp_job_seq)
                     # v0.5.428: these three answer False when FRR refused.
@@ -3102,9 +3135,13 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring OSPF for device {device_name}")
             from utils.ospf import _ospf_device_lock, configure_ospf_neighbor, pop_ospf_error
+            skipped = _DELETED_MEANWHILE
             with _ospf_device_lock(device_id):
                 if ospf_stored:
                     ospf_config = _ospf_config_unless_deleted(device_id, ospf_config)
+                if ospf_config:
+                    skipped = _STOPPED_MEANWHILE
+                    ospf_config = _ospf_config_unless_stopped(device_id, ospf_config, ospf_request)
                 if ospf_config and not configure_ospf_neighbor(
                         device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config):
                     raise RuntimeError(pop_ospf_error() or "see the server log")
@@ -3112,7 +3149,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
                 results["ospf"]["success"] = True
                 logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
             else:
-                results["ospf"]["error"] = _DELETED_MEANWHILE
+                results["ospf"]["error"] = skipped
         except Exception as ospf_exc:
             results["ospf"]["error"] = str(ospf_exc)
             logging.error(f"[PROTOCOL CONFIG] Failed to configure OSPF for device {device_name}: {ospf_exc}", exc_info=True)
@@ -3163,6 +3200,8 @@ def start_device():
         isis_removals = isis_removal_count(device_id)
         isis_request = isis_request_number(device_id)
         _job_seq = next(_BGP_JOB_SEQ)   # the same for BGP
+        from utils.ospf import ospf_request_number
+        ospf_request = ospf_request_number()
         iface = data.get("interface", "")
         # Handle both lowercase and uppercase field names for backward compatibility
         ipv4 = data.get("ipv4") or data.get("IPv4")
@@ -3617,7 +3656,8 @@ def start_device():
                                 isis_request=isis_request,
                                 isis_restore=not data.get("isis_config"),
                                 ospf_stored="ospf_config" not in data,
-                                bgp_job_seq=_job_seq
+                                bgp_job_seq=_job_seq,
+                                ospf_request=ospf_request
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                         except Exception:
@@ -3766,7 +3806,8 @@ def start_device():
                                     isis_request=isis_request,
                                     isis_restore=not data.get("isis_config"),
                                     ospf_stored="ospf_config" not in data,
-                                    bgp_job_seq=_job_seq
+                                    bgp_job_seq=_job_seq,
+                                    ospf_request=ospf_request
                                 )
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
@@ -3779,13 +3820,13 @@ def start_device():
             restore_error = str(e) or type(e).__name__
 
         # v0.5.428: the device runs, so this stays a 200; name the
-        # protocols that do not. One deleted meanwhile is not wanted.
+        # protocols that do not. One deleted or stopped meanwhile is not wanted.
         if isis_removal_count(device_id) != isis_removals:
             wanted["IS-IS"] = False
         protocol_errors = {}
         for protocol, has_config in wanted.items():
             error = protocol_results.get(protocol.lower().replace("-", ""), {}).get("error") or restore_error
-            if has_config and error and error != _DELETED_MEANWHILE:
+            if has_config and error and error not in (_DELETED_MEANWHILE, _STOPPED_MEANWHILE):
                 protocol_errors[protocol] = error
         if protocol_errors:
             logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
@@ -4932,6 +4973,8 @@ def apply_device():
         isis_removals = isis_removal_count(device_id)
         isis_request = isis_request_number(device_id)
         _job_seq = next(_BGP_JOB_SEQ)   # the same for BGP
+        from utils.ospf import ospf_request_number
+        ospf_request = ospf_request_number()
         device_name = data.get("device_name", "")
         interface = data.get("interface", "")
         vlan = data.get("vlan", "0")
@@ -6604,7 +6647,8 @@ def apply_device():
                         isis_removals=isis_removals,
                         isis_request=isis_request,
                         ospf_stored=device_saved,
-                        bgp_job_seq=_job_seq
+                        bgp_job_seq=_job_seq,
+                        ospf_request=ospf_request
                     )
                     logging.info(f"[DEVICE APPLY] Protocol configuration results: {protocol_results}")
                     
@@ -6647,7 +6691,13 @@ def apply_device():
                             logging.warning(f"[DEVICE APPLY] Error configuring ARP/FDB from EVPN routes: {evpn_arp_fdb_exc}")
                 except Exception as protocol_exc:
                     logging.error(f"[DEVICE APPLY] Error in background protocol configuration: {protocol_exc}", exc_info=True)
+                finally:
+                    _BGP_BEING_APPLIED[device_id].discard(_job_seq)
             
+            # Before the thread runs: a Stop may come right after the answer
+            _BGP_BEING_APPLIED.setdefault(device_id, set())
+            if bgp_config and dhcp_mode != "client":
+                _BGP_BEING_APPLIED[device_id].add(_job_seq)
             # Start protocol configuration in background thread
             protocol_thread = threading.Thread(target=_configure_protocols_background, daemon=True)
             protocol_thread.start()
@@ -13075,6 +13125,7 @@ def stop_bgp():
         # client's Local AS may be edited but not applied. See the helpers
         # in utils/bgp.py for the checks behind the 200.
         from utils.bgp import BgpFrrError, apply_bgp_lines, bgp_instance_in_frr, split_bgp_neighbors
+        pending = bool(_BGP_BEING_APPLIED.get(device_id))   # before FRR is read
         try:
             instance = bgp_instance_in_frr(container, vrf_name)
             running = instance["neighbors"] if instance else {}
@@ -13083,9 +13134,11 @@ def stop_bgp():
             # names it.
             targets = split_bgp_neighbors(data.get("selected_neighbors")) or list(running)
             missing = [ip for ip in targets if ip not in running]
+            absent = ("is still being applied, try again in some seconds" if pending
+                      else "is not configured on the device")
             if missing == targets:
-                raise BgpFrrError(f"{', '.join(missing) or 'BGP'} is not configured on the device")
-            note = f"; {', '.join(missing)} is not configured on the device" if missing else ""
+                raise BgpFrrError(f"{', '.join(missing) or 'BGP'} {absent}")
+            note = f"; {', '.join(missing)} {absent}" if missing else ""
 
             to_stop = [ip for ip in targets if ip in running and not running[ip]]
             if not to_stop:

@@ -1487,6 +1487,50 @@ def test_a_delete_in_the_middle_of_a_device_apply_or_start(rig, monkeypatch, req
         assert rig.others() == others
 
 
+@pytest.mark.parametrize("request_, before", [
+    ("apply", "run_tgen_server._configure_routing_protocols"),
+    ("apply", "utils.bgp.configure_bgp_for_device"),
+    ("start", "utils.bgp.configure_bgp_for_device")])
+def test_stop_while_bgp_is_still_being_applied_says_so(rig, monkeypatch, request_, before):
+    """Device Apply answers before BGP is in FRR. Stop said that it is not
+    configured on the device, and it ran a second later."""
+    cfg, errors = config(), []
+    owner, name = before.rsplit(".", 1)
+    real = getattr(sys.modules[owner], name)
+    if request_ == "start":
+        assert rig.configure(cfg) == 200, rig.last
+        rig.frr.bgp.clear()
+
+    def stop(*selected):
+        with rig.srv.app.test_client() as client:
+            resp = client.post("/api/device/bgp/stop", json={
+                "device_id": DEVICE_ID, "device_name": "bgpA", "selected_neighbors": list(selected)})
+            errors.append((resp.status_code, resp.get_json()["error"]))
+
+    def stopped_first(*args, **kwargs):
+        stop(), stop(A4)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sys.modules[owner], name, stopped_first)
+    if request_ == "apply":
+        assert rig.device_apply(cfg) == 200, rig.last
+    else:
+        assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
+    assert [status for status, _ in errors] == [500, 500]
+    assert all("still being applied" in e and "try again" in e for _, e in errors), errors
+    assert rig.neighbors() == {A4: False, A6: False}
+    # It is there now.
+    assert rig.stop(cfg) == 200, rig.last
+    assert rig.neighbors() == {A4: True, A6: True}
+    assert rig.stop(cfg, B4) == 500 and "is not configured on the device" in rig.last["error"]
+
+
+def test_stop_does_not_blame_an_apply_that_failed(rig, monkeypatch):
+    monkeypatch.setattr(rig.srv, "_configure_routing_protocols", lambda **_k: 1 / 0)
+    assert rig.device_apply(config()) == 200, rig.last
+    assert rig.stop(config()) == 500 and "is not configured on the device" in rig.last["error"]
+
+
 def test_device_start_brings_the_route_pools_back(rig, monkeypatch):
     """The container starts from its template. FRR peered again after Device
     Stop and Start, but no longer announced the routes of the pools."""
