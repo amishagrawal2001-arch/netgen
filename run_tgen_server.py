@@ -3379,6 +3379,8 @@ def start_device():
                     # Prefer protocols from payload (latest from client), fallback to database
                     protocols = data.get("protocols", [])
                     logging.info(f"[DEVICE START] Protocols from payload: {protocols}")
+                    named = {{"ISIS": "IS-IS"}.get(str(p).upper(), str(p).upper())
+                             for p in (protocols if isinstance(protocols, list) else ())}
                     if not protocols:
                         protocols = device_data.get("protocols", [])
                         logging.info(f"[DEVICE START] Protocols from database: {protocols}")
@@ -3530,6 +3532,17 @@ def start_device():
                                 else:
                                     isis_config = isis_config_raw if isis_config_raw else {}
                                 logging.info(f"[DEVICE START] Using ISIS config from database: {bool(isis_config)}")
+                            
+                            # v0.5.428: an Apply of BGP starts the device too, for BGP. Not
+                            # the others as well: one that the user stopped came back, and
+                            # OSPF withdrew the routes of its pools for some seconds.
+                            if not container_was_stopped and named & {"BGP", "OSPF", "IS-IS"}:
+                                if "BGP" not in named and "bgp_config" not in data:
+                                    bgp_config, wanted["BGP"] = {}, False
+                                if "OSPF" not in named and "ospf_config" not in data:
+                                    ospf_config, wanted["OSPF"] = {}, False
+                                if "IS-IS" not in named and "isis_config" not in data:
+                                    isis_config, wanted["IS-IS"] = {}, False
                             
                             # Configure protocols in the container
                             # Use IP addresses from payload (latest from client) or fallback to database / DHCP lease
@@ -12643,6 +12656,7 @@ def configure_bgp():
                 import threading
                 threading.Thread(target=_cleanup_routes, daemon=True).start()
         
+        apply_warnings.extend(_stopped_bgp_neighbors(device_id, all_configured_neighbors))
         return jsonify({
             "status": "configured",
             "device_id": device_id,
@@ -12845,6 +12859,23 @@ def _bgp_drop_pool_attachments(device_id, neighbors):
     for key in list(device_db.get_device_route_pools(device_id)):
         if normalize_neighbor_ip(key) in gone:
             device_db.remove_device_route_pools(device_id, key)
+
+
+def _stopped_bgp_neighbors(device_id, neighbors):
+    """v0.5.428: warnings for the answer of an Apply: it leaves a neighbor
+    that was stopped shut down."""
+    from utils.bgp import bgp_instance_in_frr, split_bgp_neighbors
+    try:
+        container, vrf_name, err = _bgp_device_container(device_id, device_db.get_device(device_id) or {})
+        instance = bgp_instance_in_frr(container, vrf_name) if err is None else None
+        shut_down = (instance or {}).get("neighbors", {})
+        return [{
+            "code": "neighbor_stopped", "neighbor": neighbor,
+            "message": f"Neighbor {neighbor} is still stopped. Start BGP to bring it up.",
+        } for neighbor in split_bgp_neighbors(neighbors) if shut_down.get(neighbor)]
+    except Exception as exc:
+        logging.warning(f"[BGP CONFIGURE] Could not look for stopped neighbors of {device_id}: {exc}")
+        return []
 
 
 def _bgp_delete_from_device(device_id, device):

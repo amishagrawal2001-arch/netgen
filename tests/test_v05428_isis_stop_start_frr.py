@@ -1359,16 +1359,16 @@ def test_missing_device_and_container_stay_404(rig, path):
 # ─── A deleted IS-IS must not come back from the database ────────────
 #
 # Live (23 Dec): Delete cleaned FRR but the row kept isis_config, and
-# /api/device/start (Start on the Devices tab, every BGP Apply)
-# configures what the row holds.
+# /api/device/start (Start on the Devices tab) configures what the row
+# holds. (Every BGP Apply calls it too, for BGP.)
 
 
-def _device_start(rig):
+def _device_start(rig, *also):
     """What the Devices tab sends: protocols, but no configs."""
     rig.srv.device_db.update_device(DEVICE_ID, {"status": "Running"})
     return rig.post("/api/device/start", {
         "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0",
-        "vlan": "0", "ipv4": "10.77.0.1", "ipv6": "", "protocols": ["BGP", "IS-IS"]})
+        "vlan": "0", "ipv4": "10.77.0.1", "ipv6": "", "protocols": ["BGP", "IS-IS", *also]})
 
 
 def _assert_forgotten(rig, protocols):
@@ -2542,7 +2542,7 @@ def test_device_start_restores_a_stopped_isis_on_a_dhcp_client(
     with patch("time.sleep"), \
          patch("utils.bgp.configure_bgp_for_device") as bgp, \
          patch("utils.ospf.configure_ospf_neighbor", return_value=True) as ospf:
-        assert _protocol_errors(_device_start(rig)) is None
+        assert _protocol_errors(_device_start(rig, "OSPF")) is None
     assert rig.frr.isis_ifaces() == {"ngt0", "lo"} and ROUTER in rig.frr.routers
     assert rig.row()["isis_running"]
     assert not bgp.called  # no BGP on a DHCP client, and that is no error
@@ -2937,7 +2937,7 @@ def test_device_start_names_bgp_and_ospf_too(rig, quiet_host, container, bgp, os
     with patch("time.sleep"), \
          patch("utils.bgp.configure_bgp_for_device", side_effect=[bgp]), \
          patch("utils.ospf.configure_ospf_neighbor", side_effect=[ospf]):
-        assert _protocol_errors(_device_start(rig)) == errors
+        assert _protocol_errors(_device_start(rig, "OSPF")) == errors
     assert ROUTER in rig.frr.routers
 
 

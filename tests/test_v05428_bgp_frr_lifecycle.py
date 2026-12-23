@@ -1006,6 +1006,20 @@ def test_stop_without_a_selection_stops_all_neighbors(rig):
     assert rig.neighbors() == {A4: False, B4: False, A6: False}
 
 
+def test_apply_says_that_a_stopped_neighbor_stays_stopped(rig):
+    cfg = config(v4=f"{A4}, {B4}")
+    assert rig.configure(cfg) == 200 and rig.last["warnings"] == []
+    assert rig.stop(cfg, B4) == 200
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.neighbors() == {A4: False, B4: True, A6: False}
+    warning, = rig.last["warnings"]
+    assert (warning["code"], warning["neighbor"]) == ("neighbor_stopped", B4) and B4 in warning["message"]
+    # Only what was applied.
+    assert rig.configure(dict(cfg, _apply_address_families=["ipv6"])) == 200 and rig.last["warnings"] == []
+    assert rig.start(cfg) == 200
+    assert rig.configure(cfg) == 200 and rig.last["warnings"] == []
+
+
 def test_stop_of_a_bgp_that_waits_for_its_removal(rig):
     """The client has no config for it. That was a 400."""
     assert rig.configure(config()) == 200

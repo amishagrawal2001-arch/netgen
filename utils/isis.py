@@ -503,8 +503,8 @@ def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
     """v0.5.428: drop the stored IS-IS config of a device, after a Delete.
 
     Delete used to clean FRR only. The row kept ``isis_config``, and
-    /api/device/start (Start on the Devices tab, and every BGP Apply)
-    configures whatever the row holds: the deleted IS-IS came back.
+    /api/device/start (Start on the Devices tab, and then also every BGP
+    Apply) configures whatever the row holds: the deleted IS-IS came back.
     Stop keeps the config on purpose; Start needs it. False when the row
     could not be read or updated."""
     try:
