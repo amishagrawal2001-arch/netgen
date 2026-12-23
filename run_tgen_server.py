@@ -3013,6 +3013,10 @@ def _restore_lost_bgp_route_pools(device_id, device_name, job_seq):
         logging.warning(f"[BGP ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
 
 
+# v0.5.428: devices whose container an Apply or Start of one protocol
+# created. The others are not in it before the next Device Start or Apply.
+_CONTAINER_FOR_ONE_PROTOCOL = set()
+
 # v0.5.428: the "error" of a protocol that _configure_routing_protocols left out
 _DELETED_MEANWHILE = "Skipped (deleted in the meantime)"
 
@@ -3054,6 +3058,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         "ospf": {"success": False, "error": None},
         "isis": {"success": False, "error": None}
     }
+    _CONTAINER_FOR_ONE_PROTOCOL.discard(device_id)
     bgp_config = _sent_protocol_config(bgp_config)
     ospf_config = _sent_protocol_config(ospf_config)
     isis_config = _sent_protocol_config(isis_config)
@@ -3536,7 +3541,8 @@ def start_device():
                             # v0.5.428: an Apply of BGP starts the device too, for BGP. Not
                             # the others as well: one that the user stopped came back, and
                             # OSPF withdrew the routes of its pools for some seconds.
-                            if not container_was_stopped and named & {"BGP", "OSPF", "IS-IS"}:
+                            if (not container_was_stopped and device_id not in _CONTAINER_FOR_ONE_PROTOCOL
+                                    and named & {"BGP", "OSPF", "IS-IS"}):
                                 if "BGP" not in named and "bgp_config" not in data:
                                     bgp_config, wanted["BGP"] = {}, False
                                 if "OSPF" not in named and "ospf_config" not in data:
@@ -4107,6 +4113,7 @@ def device_isis_start():
             container_name = frr_manager.start_frr_container(device_id, device_config)
             container = frr_manager.client.containers.get(container_name)
             container_id = container_name
+            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
             # Wait for FRR daemons to be fully initialized
             import time
             logging.info(f"[ISIS START] Waiting 5 seconds for FRR daemons to initialize...")
@@ -4653,6 +4660,7 @@ def configure_isis():
             }
             container_name = frr_manager.start_frr_container(device_id, device_config)
             container = frr_manager.client.containers.get(container_name)
+            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
             # Wait for FRR daemons to be fully initialized
             import time
             logging.info(f"[ISIS CONFIGURE] Waiting 5 seconds for FRR daemons to initialize...")
@@ -7298,6 +7306,7 @@ def configure_ospf():
                 }), 500
 
             logging.info(f"[OSPF CONFIGURE] Successfully created FRR container: {created_container_name}")
+            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
             # Wait for FRR daemons to be fully initialized before applying configuration
             # This ensures the container is ready to accept configuration commands (like BGP does)
             import time
@@ -12083,6 +12092,7 @@ def configure_bgp():
                 }), 500
 
             logging.info(f"[BGP CONFIGURE] Successfully created FRR container: {created_container_name}")
+            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
         
         # Save device to database if it doesn't exist
         try:

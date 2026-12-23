@@ -879,6 +879,26 @@ def test_a_replaced_neighbor_in_a_container_that_was_created_anew(rig, monkeypat
     assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0"}
 
 
+def test_start_after_an_apply_that_created_the_container_restores_the_others(rig, monkeypatch):
+    """BGP Apply on a stopped device: it runs, with BGP alone in it. The
+    Device Start that follows names BGP, but OSPF and IS-IS are to run too."""
+    import utils.frr_docker as fd
+    import utils.isis
+    import utils.ospf
+    calls = []
+    monkeypatch.setattr(utils.ospf, "configure_ospf_neighbor", lambda *_a, **_k: calls.append("OSPF") or True)
+    monkeypatch.setattr(utils.isis, "configure_isis_neighbor", lambda *_a, **_k: calls.append("IS-IS") or True)
+    del rig.containers[rig.frr.name]
+    monkeypatch.setattr(fd.FRRDockerManager, "start_frr_container", lambda *_a: rig.containers.setdefault(
+        rig.frr.name, rig.frr) and rig.frr.name, raising=False)
+    assert rig.configure(config()) == 200, rig.last
+    assert calls == []
+    for restored in (["OSPF", "IS-IS"], []):
+        del calls[:]
+        assert rig.post("/api/device/start", interface="ngt0", vlan="0", protocols=["BGP"]) == 200, rig.last
+        assert calls == restored
+
+
 @pytest.mark.parametrize("how", ["rejected", "ignored"])
 def test_a_neighbor_frr_does_not_drop_is_a_500_and_stays_in_the_database(rig, how):
     assert rig.configure(config(v6="", pools={A4: ["p4"]})) == 200
