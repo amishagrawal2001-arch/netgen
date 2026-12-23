@@ -22,7 +22,6 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import docker.errors
 import pytest
 
 REPO = Path(__file__).resolve().parent.parent
@@ -54,6 +53,12 @@ def _frr_manager(missing=False, error=None):
         lambda device_id, device_name=None, dhcp_mode=None: f"ostg-frr-{device_id}"
     )
     if missing:
+        # Resolve NotFound at call time, exactly as the handler does:
+        # other test modules (test_v05418/v05419/test_bulk_edit...)
+        # swap sys.modules["docker"] / ["docker.errors"] for stubs, so
+        # a module-level import here held a different class than the
+        # one the handler catches -> 500 instead of 404 in full runs.
+        import docker.errors
         mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
     elif error is not None:
         mgr.client.containers.get.side_effect = error
