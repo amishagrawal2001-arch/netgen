@@ -65,7 +65,7 @@ _NOISE_RX = re.compile(
     re.IGNORECASE,
 )
 
-from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -1723,6 +1723,35 @@ class _ReleaseLookup(QObject):
             pass  # Qt side already gone (client is closing)
 
 
+class _GitHubProbe(QObject):
+    """Test Connection: asks the server whether it can reach GitHub, off
+    the UI thread. Behind a firewall that silently drops the traffic the
+    answer takes seconds."""
+
+    done = pyqtSignal(bool)
+
+    def start(self, client) -> None:
+        """Takes the connection over and closes it at the end."""
+        threading.Thread(target=self._run, args=(client,),
+                         name="github-probe", daemon=True).start()
+
+    def _run(self, client) -> None:
+        reached = False
+        try:
+            _, out, _ = client.exec_command(_GITHUB_CHECK_CMD, timeout=12)
+            reached = out.read().decode(errors="replace").strip().endswith("yes")
+        except Exception:  # noqa: BLE001 - no answer counts as no
+            pass
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.done.emit(reached)
+        except RuntimeError:
+            pass  # Qt side already gone (client is closing)
+
+
 class InstallServerDialog(QDialog):
     """Two-tab dialog: upgrade running server (HTTP) | fresh install (SSH)."""
 
@@ -2894,6 +2923,15 @@ class InstallServerDialog(QDialog):
         self._cancel_pending_install()
         self._show_package_choice()
         self._relayout_for_tab()
+        # On a short dialog the file rows start below the fold. Later: the
+        # form gets its new size when the event loop runs.
+        QTimer.singleShot(0, self._show_file_field)
+
+    def _show_file_field(self) -> None:
+        """Scroll until the file field and the line under it, which says
+        what Install will do with the file, are in view."""
+        if self.pkg_file_rb.isChecked():
+            self._fresh_scroll.ensureWidgetVisible(self._fresh_install_mode_label, 0, 4)
 
     def _show_package_choice(self) -> None:
         """Show the rows and texts that belong to the picked option."""
@@ -2949,6 +2987,7 @@ class InstallServerDialog(QDialog):
         ok = isinstance(result, server_release.ServerRelease)
         self._set_release(result if ok else None,
                           result.label if ok else str(result))
+        self._finish_ssh_test()
         pending = self._pending_install
         if pending is None:
             return
@@ -3235,6 +3274,8 @@ class InstallServerDialog(QDialog):
         probes (Python version, sudo capability, free disk, target's
         own /api/health). Reports each as a ✓/✗ line in the log pane
         and a one-line summary in a QMessageBox. Total budget ~5 s.
+        For a package from GitHub the internet checks follow off the UI
+        thread; _finish_ssh_test shows the summary when they are done.
 
         Doesn't kick off the install. Operators run this first to
         catch a wrong password / wrong port / dead host / Python 3.8
@@ -3269,6 +3310,7 @@ class InstallServerDialog(QDialog):
         self._recent_errors.clear()
         self._log_carry = ""
         self.ssh_test_btn.setEnabled(False)
+        self.ssh_btn.setEnabled(False)
         self._set_status(f"Testing {user}@{host}:{port}...")
         self._append_log(f"[test] connect to {user}@{host}:{port}\n")
 
@@ -3277,6 +3319,7 @@ class InstallServerDialog(QDialog):
         except Exception as e:
             self._append_log(f"[test] paramiko import failed: {e}\n")
             self.ssh_test_btn.setEnabled(True)
+            self.ssh_btn.setEnabled(True)
             return
 
         client = paramiko.SSHClient()
@@ -3391,26 +3434,68 @@ class InstallServerDialog(QDialog):
                 self._append_log(f"[test] [warn] {note}\n")
                 notes.append(note)
 
+            test = dict(passed=passed, failed=failed, notes=notes,
+                        probe=None, reached=None)
+            # v0.5.428: a package from GitHub needs a good look at the
+            # newest release, as Install does.
+            if not self.pkg_file_rb.isChecked() and (
+                    self._release is None or self._release_recheck):
+                self._start_release_lookup()
             # Probe 6 (v0.5.428): can the server reach GitHub? Only asked
             # when the server is meant to download the package itself.
             if self.pkg_server_rb.isChecked():
-                out, _ = self._test_remote(client, _GITHUB_CHECK_CMD, timeout=12)
-                if out.strip().endswith("yes"):
-                    self._append_log("[test] ✓ GitHub: the server can reach it\n")
-                    passed.append("server can reach GitHub")
-                else:
-                    note = ("The server can't reach GitHub. That's fine: this "
-                            "computer will download the package and copy it over. "
-                            "Picking the second option skips the wait.")
-                    self._append_log(f"[test] ℹ {note}\n")
-                    notes.append(note)
-
+                test["probe"] = _GitHubProbe()
+                test["probe"].done.connect(self._on_github_probe)
+                test["probe"].start(client)
+                client = None  # the probe closes it
+            self._pending_test = test
         finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-            self.ssh_test_btn.setEnabled(True)
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            if self._pending_test is None:  # ended early
+                self.ssh_test_btn.setEnabled(True)
+                self.ssh_btn.setEnabled(True)
+        self._finish_ssh_test()
+        if self._pending_test is not None:
+            self._set_status("Checking GitHub...")
+
+    def _on_github_probe(self, reached: bool) -> None:
+        if self._pending_test is not None:
+            self._pending_test.update(probe=None, reached=reached)
+            self._finish_ssh_test()
+
+    def _finish_ssh_test(self) -> None:
+        """Show Test Connection's result, once every answer is in."""
+        test = self._pending_test
+        from_github = not self.pkg_file_rb.isChecked()
+        if (test is None or test["probe"] is not None
+                or (from_github and self._release_lookup is not None)):
+            return
+        self._pending_test = None
+        self.ssh_test_btn.setEnabled(True)
+        self.ssh_btn.setEnabled(True)
+        if self._closed:
+            return
+        passed, failed, notes = test["passed"], test["failed"], test["notes"]
+        if from_github and self._release is None:
+            self._append_log(f"[test] ✗ {self._release_text}\n")
+            failed.append(self._release_text)
+        # Not asked, or no longer of interest: another option was picked.
+        if test["reached"] is not None and self.pkg_server_rb.isChecked():
+            if test["reached"]:
+                self._append_log("[test] ✓ GitHub: the server can reach it\n")
+                passed.append("server can reach GitHub")
+            else:
+                note = "The server can't reach GitHub."
+                if self._release is not None:
+                    note += (" That's fine: this computer will download the "
+                             "package and copy it over. Picking the second "
+                             "option skips the wait.")
+                self._append_log(f"[test] ℹ {note}\n")
+                notes.append(note)
 
         noted = "\n\nGood to know:\n• " + "\n• ".join(notes) if notes else ""
         if failed:
@@ -3726,8 +3811,9 @@ class InstallServerDialog(QDialog):
         popout.show()
 
     def _confirm_close(self) -> bool:
-        """Ask before closing while something runs, then stop it.
+        """Ask before closing while something runs, then tell it to stop.
         False = the user wants to stay."""
+        self._stopping = None
         if self._worker and self._worker.isRunning():
             # Differentiate the two worker types:
             #   • WheelUploadWorker (Tab 1): foreground HTTP request, no
@@ -3769,19 +3855,33 @@ class InstallServerDialog(QDialog):
                 return False
             try:
                 self._worker.stop()
-                # Detached SSH installs get longer wait — the poll loop
-                # may be mid-sleep when we ask it to stop.
-                self._worker.wait(6000 if is_detached_ssh else 2000)
             except Exception:
                 pass
-            if fetching and self._worker.spawned:
-                QMessageBox.information(
-                    self, "Install already started",
-                    "The download had just finished, so the install has "
-                    "started and goes on without this window. Re-open this "
-                    "dialog and click Install to follow it."
-                )
+            self._stopping = (self._worker, fetching)
         return True
+
+    def _wait_for_stopped(self) -> None:
+        """After the dialog is off the screen: give the worker a moment to
+        end and clean up, in case the whole client is being closed. Short,
+        because this blocks the main window. On a dead connection the
+        worker needs longer and ends by itself (see _keep_thread)."""
+        worker, fetching = self._stopping or (None, False)
+        self._stopping = None
+        if worker is None:
+            return
+        try:
+            worker.wait(1500 if isinstance(worker, SshInstallWorker) else 2000)
+        except Exception:
+            pass
+        # No longer fetching but still busy: it is just being started.
+        if fetching and (worker.spawned
+                         or (worker.isRunning() and not worker.fetching)):
+            QMessageBox.information(
+                self, "Install already started",
+                "The download had just finished, so the install has started "
+                "and goes on without this window. To follow it, open "
+                "Help → Install / Upgrade Server again and click Install."
+            )
 
     def reject(self):
         # Close button and Esc. Qt hides the dialog here without a
@@ -3793,6 +3893,7 @@ class InstallServerDialog(QDialog):
         self._closed = True
         self._pending_install = None
         super().reject()
+        self._wait_for_stopped()
 
     def closeEvent(self, e):
         if not self._confirm_close():
@@ -3810,4 +3911,5 @@ class InstallServerDialog(QDialog):
             except (RuntimeError, AttributeError):
                 pass
             self._log_popout = None
-        super().closeEvent(e)
+        super().closeEvent(e)  # calls reject() while the dialog is shown
+        self._wait_for_stopped()

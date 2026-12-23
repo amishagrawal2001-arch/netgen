@@ -101,6 +101,36 @@ print('OK')
 """)
 
 
+def test_picking_the_file_option_shows_the_file_field():
+    """At 900x780 its row starts below the fold: only the small "More
+    options below" link changed, while a wheel filled in there would be
+    installed unseen."""
+    _run(r"""
+for h in (780, 790, 800, 815, 860, 980):
+    dlg = open_fresh(h)
+    dlg.pkg_file_rb.click()
+    for _ in range(3):
+        app.processEvents()
+    for w in (dlg.ssh_wheel, dlg._fresh_install_mode_label,
+              dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb):
+        assert fully_visible(dlg, w), (h, w)
+    # Back to a short form: nothing stays scrolled away.
+    dlg.pkg_server_rb.click()
+    for _ in range(3):
+        app.processEvents()
+    for w in (dlg.ssh_password, dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb):
+        assert fully_visible(dlg, w), (h, w)
+    dlg.close()
+# The dialog is gone before the event loop gets to scrolling.
+from PyQt5 import sip
+dlg = open_fresh(780)
+dlg.pkg_file_rb.click()
+sip.delete(dlg)
+app.processEvents()
+print('OK')
+""")
+
+
 def test_more_options_cue_tracks_hidden_rows():
     _run(r"""
 dlg = open_fresh(780, from_file=True)

@@ -476,12 +476,15 @@ class Busy(FakeWorker):
     def isRunning(self):
         return self.alive
     def wait(self, ms):
+        waits.append((ms, any(d.isVisible() for d in dialogs)))
         self.alive = not self.stopped
         return not self.alive
 isd.SshInstallWorker = Busy
+dialogs, waits = [], []
 
 def started(fetching):
     dlg = open_fresh(); settle(dlg); fill(dlg); dlg.ssh_btn.click()
+    dialogs[:] = [dlg]
     workers[-1].fetching = fetching
     return dlg, workers[-1]
 
@@ -501,6 +504,11 @@ for name, close in ways.items():
     assert len(boxes) == 2, (name, boxes)
     assert 'nothing gets installed' in boxes[0][2], boxes[0]
     boxes.clear()
+    # The wait blocks the client's main window: short, and only when the
+    # dialog is off the screen.
+    (ms, dialog_shown), = waits
+    assert ms <= 2000 and not dialog_shown, (name, waits)
+    waits.clear()
     w.finished_ok.emit(False)          # late news for a closed dialog
     assert boxes == [], name
 
@@ -513,6 +521,57 @@ dlg, w = started(True)
 w.stop = lambda: (setattr(w, 'stopped', True), setattr(w, 'spawned', True))
 dlg.close()
 assert boxes[-1][1] == 'Install already started', boxes
+assert not dlg.isVisible()
+# ... and the server is slow to start the install.
+dlg, w = started(True)
+w.stop = lambda: setattr(w, 'fetching', False)
+w.wait = lambda ms: False
+dlg.close()
+assert boxes[-1][1] == 'Install already started', boxes
+# Still busy with cleaning up: nothing to say.
+boxes.clear()
+dlg, w = started(True)
+w.wait = lambda ms: False
+dlg.close()
+assert len(boxes) == 1 and not dlg.isVisible(), boxes
+print('OK')
+""")
+
+
+def test_closing_does_not_wait_for_a_worker_that_hangs():
+    """A dead connection: the worker needs longer to give up. It is kept
+    until it does; the client goes on."""
+    _run(r"""
+from utils.qthread_keepalive import _KEEP
+class Hanging(FakeWorker):
+    fetching = True
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.fetching, self.go = True, threading.Event()
+    def start(self):
+        QThread.start(self)
+    def run(self):
+        self.go.wait(20)
+        self.log_chunk.emit('late'); self.finished_ok.emit(False)
+isd.SshInstallWorker = Hanging
+import gc
+for how in ('close', 'reject'):
+    dlg = open_fresh(); settle(dlg); fill(dlg); dlg.ssh_btn.click()
+    assert spin(lambda: workers[-1].isRunning(), 5)
+    start = time.time()
+    getattr(dlg, how)()
+    assert time.time() - start < 2.5, time.time() - start
+    assert not dlg.isVisible() and workers[-1].stopped and workers[-1].isRunning()
+    w = workers.pop()
+    assert any(k is w for k in _KEEP)
+    from PyQt5 import sip
+    sip.delete(dlg)
+    go, w = w.go, None
+    del dlg
+    gc.collect()
+    go.set()
+    spin(seconds=0.3)
+assert [b[1] for b in boxes] == ['Operation in progress'] * 2, boxes
 print('OK')
 """)
 
@@ -520,48 +579,165 @@ print('OK')
 # ───────────────────────────────────────────────────── Test Connection
 
 
-def test_test_connection_reports_docker_and_github():
-    _run(r"""
-sent, says = [], {}
+_TEST_SSH = r"""
+sent, says = [], dict(docker='yes', github='yes')
 class Out:
     def __init__(self, text): self.text = text; self.channel = self
     def read(self): return self.text.encode()
     def recv_exit_status(self): return 0
 class Ssh:
+    open = 0
+    slow = None              # the server's GitHub check waits for this
     def set_missing_host_key_policy(self, p): pass
-    def connect(self, **k): pass
-    def close(self): pass
+    def connect(self, **k): Ssh.open += 1
+    def close(self): Ssh.open -= 1
     def exec_command(self, cmd, timeout=None):
         sent.append(cmd)
         for word, text in (('python3', 'Python 3.10.12'), ('df ', '50'),
                            ('systemctl', 'inactive'), ('docker', says['docker']),
                            ('github', says['github'])):
             if word in cmd:
+                if word == 'github':
+                    assert threading.current_thread() is not threading.main_thread()
+                    if Ssh.slow: Ssh.slow.wait(20)
                 return None, Out(text), None
         raise AssertionError(cmd)
 paramiko.SSHClient = Ssh
 
-def test(option, docker, github):
+def test(option, docker='yes', github='yes', dlg=None):
     says.update(docker=docker, github=github)
     del sent[:]
-    dlg = open_fresh(); settle(dlg); fill(dlg)
+    if dlg is None:
+        dlg = open_fresh(); settle(dlg); fill(dlg)
     getattr(dlg, option).click()
     dlg.ssh_test_btn.click()
-    kind, title, text = boxes.pop()
-    assert kind == 'information', 'neither is a failure'
-    return text, dlg.log_view.toPlainText(), any('github' in c for c in sent)
+    assert spin(lambda: boxes, 5), 'no result'
+    assert dlg.ssh_test_btn.isEnabled() and dlg.ssh_btn.isEnabled()
+    assert Ssh.open == 0, 'connection left open'
+    (kind, title, text), = boxes
+    boxes.clear()
+    return kind, text, dlg.log_view.toPlainText(), any('github' in c for c in sent)
+"""
 
-text, log, asked = test('pkg_server_rb', 'yes', 'yes')
+
+def test_test_connection_reports_docker_and_github():
+    _run(_TEST_SSH + r"""
+kind, text, log, asked = test('pkg_server_rb')
 assert asked and 'Docker not found' not in text + log and "can't reach" not in text
-text, log, asked = test('pkg_server_rb', 'no', 'no')
-assert asked
+assert kind == 'information' and 'Safe to click Install' in text
+kind, text, log, asked = test('pkg_server_rb', 'no', 'no')
+assert asked and kind == 'information', 'neither is a failure'
 for t in (text, log):
     assert 'Docker not found: BGP, OSPF and IS-IS need it' in t
     assert "The server can't reach GitHub" in t and 'this computer will download' in t
 for option in ('pkg_client_rb', 'pkg_file_rb'):
-    text, log, asked = test(option, 'no', 'no')
-    assert not asked and 'GitHub' not in text + log
+    kind, text, log, asked = test(option, 'no', 'no')
+    assert kind == 'information' and not asked and 'GitHub' not in text + log
     assert 'Docker not found' in text
+print('OK')
+""")
+
+
+def test_test_connection_agrees_with_what_install_will_do():
+    """No usable release: Install refuses to start, so the test must not
+    say "Safe to click Install", nor promise a download."""
+    _run(_TEST_SSH + r"""
+for problem in (sr.NoServerPackage('0.5.427'), sr.GitHubUnreachable('x'), sr.GitHubRateLimited()):
+    answers[:] = [problem]
+    for option in ('pkg_server_rb', 'pkg_client_rb'):
+        for github in ('yes', 'no'):
+            kind, text, log, asked = test(option, github=github)
+            assert kind == 'warning' and '• ' + str(problem) in text, text
+            assert str(problem) in log
+            assert 'Safe to click' not in text and "That's fine" not in text + log
+            unreachable = option == 'pkg_server_rb' and github == 'no'
+            assert ("The server can't reach GitHub." in text) == unreachable, text
+    # A file on this computer needs no release.
+    kind, text, log, asked = test('pkg_file_rb')
+    assert kind == 'information' and 'Safe to click Install' in text
+
+# The problem may be over by now: asked again, as Install does.
+answers[:] = [sr.GitHubUnreachable('x'), REL]
+dlg = open_fresh(); settle(dlg); fill(dlg)
+assert "Can't reach GitHub" in line(dlg)
+kind, text, log, asked = test('pkg_server_rb', dlg=dlg)
+assert kind == 'information' and 'Safe to click Install' in text, text
+assert line(dlg) == 'v0.5.428, 196 MB'
+n = len(lookups)
+test('pkg_server_rb', dlg=dlg)
+assert len(lookups) == n, 'a good answer is kept'
+# ... except after an install that failed: Install looks again as well.
+dlg._release_recheck = True
+answers[:] = [sr.NoServerPackage('0.5.429')]
+kind, text, log, asked = test('pkg_client_rb', dlg=dlg)
+assert kind == 'warning' and 'v0.5.429 has no server package' in text
+
+# Lookup still on its way when the test ends: it waits for the answer.
+answers[:] = [sr.NoServerPackage('0.5.427')]
+gate.clear()
+dlg = open_fresh(); fill(dlg)
+dlg.pkg_client_rb.click()
+dlg.ssh_test_btn.click()
+spin()
+assert boxes == [] and not dlg.ssh_btn.isEnabled()
+gate.set()
+assert spin(lambda: boxes, 5) and boxes[0][0] == 'warning'
+print('OK')
+""")
+
+
+def test_test_connection_does_not_freeze_on_a_silent_firewall():
+    _run(_TEST_SSH + r"""
+Ssh.slow = threading.Event()
+says['github'] = 'no'
+dlg = open_fresh(); settle(dlg); fill(dlg)
+start = time.time()
+dlg.ssh_test_btn.click()
+assert time.time() - start < 3, 'waited for the server on the UI thread'
+spin()
+assert boxes == [] and dlg.status_lbl.text() == 'Checking GitHub...'
+assert not dlg.ssh_test_btn.isEnabled() and not dlg.ssh_btn.isEnabled()
+Ssh.slow.set()
+assert spin(lambda: boxes, 5) and "The server can't reach GitHub" in boxes.pop()[2]
+assert dlg.ssh_test_btn.isEnabled() and dlg.ssh_btn.isEnabled() and Ssh.open == 0
+
+# Another option picked meanwhile: the answer is of no interest any more.
+Ssh.slow.clear()
+dlg.ssh_test_btn.click()
+dlg.pkg_file_rb.click()
+Ssh.slow.set()
+assert spin(lambda: boxes, 5)
+kind, title, text = boxes.pop()
+assert kind == 'information' and 'GitHub' not in text
+
+# Closed or deleted meanwhile: no question, no message, no crash.
+from PyQt5 import sip
+for end in (lambda d: d.close(), lambda d: d.reject(), sip.delete):
+    Ssh.slow.clear()
+    dlg = open_fresh(); settle(dlg); fill(dlg)
+    dlg.ssh_test_btn.click()
+    end(dlg)
+    Ssh.slow.set()
+    spin(lambda: Ssh.open == 0, 5); spin()
+    assert boxes == [], boxes
+Ssh.slow.clear()
+dlg = open_fresh(); settle(dlg); fill(dlg)
+dlg.ssh_test_btn.click()     # the client exits while the check runs
+print('OK')
+""")
+
+
+def test_test_connection_gives_install_back_when_the_login_fails():
+    _run(r"""
+class Ssh:
+    def set_missing_host_key_policy(self, p): pass
+    def connect(self, **k): raise OSError('refused')
+    def close(self): pass
+paramiko.SSHClient = Ssh
+dlg = open_fresh(); settle(dlg); fill(dlg)
+dlg.ssh_test_btn.click()
+assert boxes.pop()[1] == 'Test failed'
+assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
 print('OK')
 """)
 
