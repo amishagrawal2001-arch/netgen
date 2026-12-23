@@ -729,6 +729,105 @@ def test_inline_edit_of_an_old_config_adds_only_the_family_it_runs(env):
     assert _flags(device["isis_config"]) == (True, False)
 
 
+FORMATS = [
+    pytest.param(BOTH, False, id="flags"),
+    pytest.param(NET_ONLY, False, id="no-flags"),
+    pytest.param(BOTH, True, id="flags-protocols-dict"),
+    pytest.param(NET_ONLY, True, id="no-flags-protocols-dict"),
+]
+
+
+@pytest.mark.parametrize("gone,kept", [("IPv4", "IPv6"), ("IPv6", "IPv4")])
+@pytest.mark.parametrize("config,old_format", FORMATS)
+def test_delete_one_family_of_two(env, monkeypatch, config, old_format, gone, kept):
+    device = env.add(IPv6="2001:db8::2", config=config)
+    if old_format:
+        _old_format(device, config)
+    asked = _questions(env, monkeypatch)
+    assert _families(env) == ["IPv4", "IPv6"]
+    _delete_rows(env, gone)
+
+    assert env.posts == []                      # nothing changed on the server yet,
+    assert f"{kept} IS-IS is kept" in asked[0]
+    (_, title, text), = env.boxes               # and that is what the user is told
+    assert title == f"{gone} IS-IS Disabled"
+    assert "disabled in this client only" in text
+    assert "Click 'Apply ISIS Configuration' to disable it on the server" in text
+    assert _families(env) == [kept]
+
+    assert _apply(env)["title"] == "ISIS Configuration Applied"
+    (url, body), = env.posts
+    assert url == f"{SERVER}/api/device/isis/configure"
+    assert _flags(body["isis_config"]) == (kept == "IPv4", kept == "IPv6")
+    assert body["isis_config"]["area_id"] == NET_ONLY["area_id"]
+    assert _toggle_isis(env, monkeypatch) == ["d-b"]
+    assert _flags(env.posts[0][1]["isis_config"]) == (kept == "IPv4", kept == "IPv6")
+
+    # The last family: IS-IS goes as a whole.
+    _delete_rows(env, kept)
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/isis/cleanup"]
+    assert _families(env) == ["Pending Removal"]
+    assert "was removed from the server" in env.boxes[0][2]
+
+
+def test_delete_with_both_rows_selected_deletes_isis(env, monkeypatch):
+    device = env.add(IPv6="2001:db8::2", config=BOTH)
+    asked = _questions(env, monkeypatch)
+    _delete_rows(env, "IPv4", "IPv6")
+    assert asked == ["Are you sure you want to delete ISIS configuration for 'isisB'?"]
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/isis/cleanup"]
+    assert _marked(device)
+
+
+def test_deleting_the_only_family_with_an_address_deletes_isis(env, monkeypatch):
+    """Add IS-IS ticks both families, also on an IPv4-only device. Without
+    IPv4 nothing would run there, whatever the flag says."""
+    device = env.add(config=BOTH)
+    asked = _questions(env, monkeypatch)
+    _delete_rows(env, "IPv4")
+    assert "the device has no IPv6 address" in asked[0] and "no IS-IS would be left" in asked[0]
+    assert _marked(device)
+
+
+def test_deleting_the_family_without_an_address_keeps_the_other(env, monkeypatch):
+    device = env.add(config=BOTH)
+    asked = _questions(env, monkeypatch)
+    _delete_rows(env, "IPv6")
+    assert "IPv4 IS-IS is kept" in asked[0]
+    assert _flags(device["isis_config"]) == (True, False)
+
+
+def test_deleting_a_family_detaches_its_route_pools(env):
+    device = env.add(IPv6="2001:db8::2",
+                     config=dict(BOTH, route_pools={"IPv4": ["p4"], "IPv6": ["p6"]}))
+    _delete_rows(env, "IPv6")
+    assert device["isis_config"]["route_pools"] == {"IPv4": ["p4"], "IPv6": []}
+
+
+def test_already_marked_does_not_say_it_is_still_on_the_server(env):
+    env.add()
+    _delete_selected(env)
+    env.boxes.clear()
+    _delete_selected(env)
+    (_, title, text), = env.boxes
+    assert title == "Already Marked for Removal"
+    assert "finish the removal" in text and "from the server" not in text
+
+
+def test_delete_then_add_again_before_apply(env, monkeypatch):
+    device = env.add(IPv6="2001:db8::2", config=BOTH)
+    _delete_rows(env, "IPv4", "IPv6")
+    _add_isis_ipv6_only(env, monkeypatch)
+    assert _families(env) == ["IPv6"]
+    assert _toggle_isis(env, monkeypatch) == ["d-b"]      # nothing pending any more
+    assert _flags(env.posts[0][1]["isis_config"]) == (False, True)
+    assert _apply(env)["title"] == "ISIS Configuration Applied"
+    (url, body), = env.posts
+    assert url == f"{SERVER}/api/device/isis/configure"
+    assert _flags(body["isis_config"]) == (False, True)
+    assert not _marked(device)
+
+
 # ── C3: Start / Stop failures reach the user ──────────────────────
 
 PROTOCOLS = [

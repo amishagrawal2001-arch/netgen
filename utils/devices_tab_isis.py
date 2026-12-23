@@ -324,8 +324,9 @@ class ISISHandler:
             surviving AF's adjacency too. Next Apply ISIS
             Configuration reconciles via the v0.5.200 cleanup-
             then-configure path.
-          * Last enabled AF being deleted: full removal, same
-            shape as pre-fix.
+          * Last enabled AF being deleted, both rows selected, or
+            the other AF has no address: full removal, same shape
+            as pre-fix.
         """
         selected_items = self.parent.isis_table.selectedItems()
         if not selected_items:
@@ -351,49 +352,49 @@ class ISISHandler:
             return
 
         # Check if ISIS is already marked for removal
-        isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {}) or {}
+        isis_config = self._isis_config(device_info)
         if self._is_isis_pending_removal(device_info):
             QMessageBox.information(self.parent, "Already Marked for Removal",
-                                    f"ISIS configuration for '{device_name}' is already marked for removal. Click 'Apply ISIS Configuration' to remove it from the server.")
+                                    f"ISIS configuration for '{device_name}' is already marked for removal. Click 'Apply ISIS Configuration' to finish the removal.")
             return
 
-        # Determine current AF state — mirror the fallback in
-        # update_isis_table so behavior is consistent across
-        # legacy (no flags) and v0.5.207+ (explicit flags) configs.
-        device_ipv4 = bool(device_info.get("ipv4_address") or
-                           device_info.get("IPv4 Address") or
-                           (device_info.get("IPv4", "") or "").strip())
-        device_ipv6 = bool(device_info.get("ipv6_address") or
-                           device_info.get("IPv6 Address") or
-                           (device_info.get("IPv6", "") or "").strip())
-        ipv4_enabled = isis_config.get("ipv4_enabled")
-        if ipv4_enabled is None:
-            ipv4_enabled = device_ipv4
-        ipv6_enabled = isis_config.get("ipv6_enabled")
-        if ipv6_enabled is None:
-            ipv6_enabled = device_ipv6
-        both_enabled = bool(ipv4_enabled) and bool(ipv6_enabled)
+        # Both rows of the device selected: delete IS-IS as a whole.
+        table = self.parent.isis_table
+        if {"IPv4", "IPv6"} <= {table.item(i.row(), 2).text() for i in selected_items
+                                if table.item(i.row(), 0).text() == device_name
+                                and table.item(i.row(), 2)}:
+            protocol_type = ""
+
+        both_enabled = all(self._isis_families(device_info, isis_config))
+        other = {"IPv4": "IPv6", "IPv6": "IPv4"}.get(protocol_type, "")
+        addressed = dict(zip(("IPv4", "IPv6"), self._isis_addressed_families(device_info)))
 
         # Per-AF disable path — only when BOTH AFs are enabled
-        # and the operator clicked exactly one of the two rows.
-        if both_enabled and protocol_type in ("IPv4", "IPv6"):
+        # and the operator clicked exactly one of the two rows. Without
+        # an address the other one does not run, so it is no reason to
+        # keep IS-IS.
+        if both_enabled and addressed.get(other):
             reply = QMessageBox.question(
                 self.parent, "Confirm Deletion",
                 f"Disable {protocol_type} IS-IS for '{device_name}'?\n\n"
-                f"The other address family will keep running.\n"
-                f"Click 'Apply ISIS Configuration' after to sync.",
+                f"{other} IS-IS is kept.\n"
+                f"Click 'Apply ISIS Configuration' after to change it on the server.",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply != QMessageBox.Yes:
                 return
-            new_config = dict(isis_config)
-            if protocol_type == "IPv4":
-                new_config["ipv4_enabled"] = False
+            new_config = {**isis_config,
+                          "ipv4_enabled": protocol_type != "IPv4",
+                          "ipv6_enabled": protocol_type != "IPv6"}
+            # Its route pools go with it, as Detach does.
+            if isinstance(isis_config.get("route_pools"), dict):
+                new_config["route_pools"] = {**isis_config["route_pools"], protocol_type: []}
+            if isinstance(device_info["protocols"], dict):
+                device_info["protocols"]["IS-IS"] = new_config
             else:
-                new_config["ipv6_enabled"] = False
-            device_info["isis_config"] = new_config
-            # Backward-compat mirror (`is_is_config` is used by
-            # some legacy code paths — see line 317).
-            device_info["is_is_config"] = new_config
+                device_info["isis_config"] = new_config
+                # Backward-compat mirror (`is_is_config` is used by
+                # some legacy code paths — see line 317).
+                device_info["is_is_config"] = new_config
 
             self.update_isis_table()
             if hasattr(self.parent.main_window, "save_session"):
@@ -401,17 +402,19 @@ class ISISHandler:
 
             QMessageBox.information(
                 self.parent, f"{protocol_type} IS-IS Disabled",
-                f"{protocol_type} IS-IS for '{device_name}' has been "
-                f"disabled. Click 'Apply ISIS Configuration' to sync "
-                f"the change to the server."
+                f"{protocol_type} IS-IS for '{device_name}' is disabled in this "
+                f"client only. Click 'Apply ISIS Configuration' to disable it "
+                f"on the server."
             )
             return
 
         # Full removal path — deleting the last enabled AF, or
         # a row with no AF scope info. Same shape as pre-fix.
+        why = (f"\n\n{other} is enabled too, but the device has no {other} address, "
+               f"so no IS-IS would be left running." if both_enabled and other else "")
         reply = QMessageBox.question(
             self.parent, "Confirm Deletion",
-            f"Are you sure you want to delete ISIS configuration for '{device_name}'?",
+            f"Are you sure you want to delete ISIS configuration for '{device_name}'?{why}",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
