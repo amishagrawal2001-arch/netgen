@@ -82,6 +82,8 @@ class FakeFrr:
       are silent when nothing is configured.
     * any ``[no] isis <leaf>`` on an interface without that container
       fails YANG validation (area-tag is mandatory).
+    * with the netns VRF backend ``interface X`` and ``interface X vrf
+      Y`` are two interfaces; with vrf-lite the name alone finds it.
     """
 
     def __init__(self):
@@ -93,6 +95,7 @@ class FakeFrr:
         self.reject = {}       # command -> output (FRR refusing a line)
         self.running_config_result = None  # override: _ExecResult or Exception
         self.on_session = None
+        self.netns_backend = False
         self._lock = threading.Lock()
 
     # -- container API -------------------------------------------------
@@ -161,8 +164,7 @@ class FakeFrr:
             self.saved = self.running_config()
             return True, ""
         if w[0] == "interface" and (len(w) == 2 or (len(w) == 4 and w[2] == "vrf")):
-            # vrf-lite backend: the name alone identifies the interface.
-            self._cur = next(
+            self._cur = line if self.netns_backend else next(
                 (h for h in self.interfaces if h.split()[1] == w[1]), line)
             self.interfaces.setdefault(
                 self._cur, {"addr": [], "extra": [], "isis": None})
@@ -623,17 +625,25 @@ def test_stop_ignores_interfaces_of_other_instances(rig):
     assert rig.frr.isis_ifaces() == {"ngt9"}
 
 
-def test_stop_handles_interface_header_with_vrf(rig):
+@pytest.mark.parametrize("netns", [False, True], ids=["vrf-lite", "netns"])
+def test_stop_handles_interface_header_with_vrf(rig, netns):
+    """The header goes back exactly as FRR printed it: with the netns
+    backend `interface ngt0` alone would be another interface."""
     rig.add_device()
     rig.configure()
     rig.frr.interfaces[f"interface ngt0 vrf {VRF}"] = rig.frr.interfaces.pop("interface ngt0")
+    rig.frr.netns_backend = netns
+    known = set(rig.frr.interfaces)
     assert rig.toggle("stop").status_code == 200
     rig.frr.assert_no_isis()
+    assert set(rig.frr.interfaces) == known
 
 
 @pytest.mark.parametrize("unreadable", [
     _ExecResult(1, b"error"), _ExecResult(0, b""), RuntimeError("docker gone"),
-], ids=["rc1", "empty", "raises"])
+    # Cut short: looks like a running config, but names no interface.
+    _ExecResult(1, b"Building configuration...\n\nCurrent configuration:\n!\nfrr version 8.5.2\n"),
+], ids=["rc1", "empty", "raises", "rc1-truncated"])
 def test_stop_falls_back_when_running_config_unreadable(rig, unreadable):
     rig.add_device(vlan="20")
     rig.configure(interface="vlan20")
@@ -648,6 +658,28 @@ def test_start_does_not_touch_lo_without_loopback_ip(rig):
     assert rig.toggle("start").status_code == 200
     assert rig.frr.isis_ifaces() == {"ngt0"}
     assert "interface lo" not in rig.frr.interfaces
+
+
+# start_isis_neighbor and the start route's enforcement step both write
+# the interface lines. Each has to be right without the other.
+
+
+def test_start_alone_configures_the_interface(rig):
+    from utils import isis
+    rig.add_device(ipv6_address="2001:db8::1")
+    rig.configure()
+    configured = rig.frr.isis_state()
+    assert isis.stop_isis_neighbor(DEVICE_ID, DEVICE_NAME) is True
+    assert isis.start_isis_neighbor(DEVICE_ID, DEVICE_NAME, None, _client_config()) is True
+    assert rig.frr.isis_state() == configured
+
+
+def test_enforcement_step_alone_configures_the_interface(rig):
+    rig.add_device(ipv6_address="2001:db8::1", loopback_ipv4="")
+    with patch("utils.isis.start_isis_neighbor", return_value=True):
+        assert rig.toggle("start").status_code == 200
+    assert rig.frr.isis_state()[0] == {"interface ngt0": {
+        "tag": "CORE", "af": {"ip", "ipv6"}, "leaves": {"network": "point-to-point"}}}
 
 
 @pytest.mark.parametrize("device", [
