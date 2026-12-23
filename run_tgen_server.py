@@ -3892,27 +3892,64 @@ def stop_isis():
         logging.error(f"[ISIS STOP ERROR] Traceback: {traceback.format_exc()}")
         return jsonify({"error": str(e)}), 500
 
+def _isis_device_container_name(device_id, device):
+    """v0.5.428: resolve a device's FRR container for the IS-IS
+    status / cleanup endpoints.
+
+    Pre-fix both endpoints gated on ``device["container_id"]``, a
+    column nothing ever writes, so they answered 404 "Device container
+    not found" for every device -- even with an IS-IS adjacency Up.
+    Resolve the container from the device id the same way the IS-IS
+    stop handler and utils/isis_monitor.py do, and verify it exists.
+
+    Returns ``(device_name, container_name, None)`` on success, or
+    ``(device_name, None, (json_body, http_status))`` when the
+    container does not exist (404) or Docker itself failed (500 --
+    an outage is not "container missing").
+    """
+    import docker.errors
+    from utils.frr_docker import FRRDockerManager
+
+    device_name = device.get("device_name") or device.get("Device Name") or ""
+    frr_manager = FRRDockerManager()
+    container_name = frr_manager._get_container_name(device_id, device_name)
+    try:
+        frr_manager.client.containers.get(container_name)
+    except docker.errors.NotFound:
+        return device_name, None, (
+            {"error": f"Device container not found: {container_name}"}, 404,
+        )
+    except Exception as exc:
+        return device_name, None, (
+            {"error": f"Failed to look up container {container_name}: {exc}"}, 500,
+        )
+    return device_name, container_name, None
+
+
 @app.route("/api/isis/status/<device_id>", methods=["GET"])
 @require_role("viewer")
 def get_device_isis_status(device_id):
     """Get ISIS status for a device."""
     try:
         logging.info(f"[ISIS STATUS] Getting ISIS status for device {device_id}")
-        
+
         # Get device from database
         from utils.device_database import DeviceDatabase
         device = device_db.get_device(device_id)
-        
+
         if not device:
             return jsonify({"error": "Device not found"}), 404
-        
-        container_id = device.get("container_id")
-        if not container_id:
-            return jsonify({"error": "Device container not found"}), 404
-        
-        # Get ISIS status from FRR
+
+        # v0.5.428: derive the container from the device id (the
+        # `container_id` column is never populated).
+        device_name, container_name, err = _isis_device_container_name(device_id, device)
+        if err is not None:
+            logging.info(f"[ISIS STATUS] {err[0]['error']} (device {device_id})")
+            return jsonify(err[0]), err[1]
+
+        # Get ISIS status from FRR (docker exec accepts the container name)
         from utils.isis import get_isis_status
-        isis_status = get_isis_status(device_id, device.get("Device Name", ""), container_id)
+        isis_status = get_isis_status(device_id, device_name, container_name)
         
         return jsonify({
             'status': 'success',
@@ -4015,15 +4052,18 @@ def cleanup_isis():
         
         if not device:
             return jsonify({"error": "Device not found"}), 404
-        
-        container_id = device.get("container_id")
-        if not container_id:
-            return jsonify({"error": "Device container not found"}), 404
-        
+
+        # v0.5.428: derive the container from the device id (the
+        # `container_id` column is never populated).
+        device_name, container_name, err = _isis_device_container_name(device_id, device)
+        if err is not None:
+            logging.info(f"[ISIS CLEANUP] {err[0]['error']} (device {device_id})")
+            return jsonify(err[0]), err[1]
+
         # Stop ISIS on the device
         from utils.isis import stop_isis_neighbor
         isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
-        success = stop_isis_neighbor(device_id, device.get("Device Name", ""), container_id, isis_config)
+        success = stop_isis_neighbor(device_id, device_name, container_name, isis_config)
         
         if success:
             logging.info(f"[ISIS CLEANUP] Successfully cleaned up ISIS for device {device_id}")
