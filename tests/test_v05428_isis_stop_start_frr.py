@@ -2151,7 +2151,7 @@ def _unticked_dhcp_client(rig, monkeypatch):
     {"protocols": ["DHCP"], "dhcp_config": {"mode": "client"}},
     {"protocols": ["BGP"]},         # static addresses from now on
 ], ids=["stays-client", "becomes-static"])
-def test_unticked_isis_of_a_unticked_dhcp_client(rig, quiet_host, monkeypatch, over):
+def test_unticked_isis_of_a_dhcp_client(rig, quiet_host, monkeypatch, over):
     _unticked_dhcp_client(rig, monkeypatch)
     assert "warnings" not in _untick(rig, bgp_config={}, **over)
     rig.frr.assert_no_isis()
