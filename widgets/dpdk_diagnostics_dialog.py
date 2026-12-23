@@ -169,14 +169,22 @@ class DpdkDiagnosticsDialog(QDialog):
         # a reboot if /etc/fstab wasn't updated — DPDK then fails
         # with "no free hugepages" even though /proc/meminfo says
         # HugePages_Total > 0.
+        from utils.dpdk_orchestrator import ONLY_VFIO_CARDS, part_state
+
+        def card_part(key):
+            """IOMMU and vfio: no cross when no card here needs them."""
+            if status.get(key) is not False or part_state(status, key) is False:
+                return status.get(key)
+            return f"off ({ONLY_VFIO_CARDS})"
+
         rows = [
             ("DPDK installed (libdpdk)", status.get("dpdk_installed")),
             ("tx_worker binary", status.get("tx_worker_exists")),
             ("Hugepages configured", status.get("hugepages_configured")),
             ("Hugepages mounted (/mnt/huge)", status.get("hugepages_mounted")),
-            ("IOMMU enabled in kernel", status.get("iommu_enabled")),
-            ("vfio module loaded", status.get("vfio_loaded")),
-            ("vfio-pci module loaded", status.get("vfio_pci_loaded")),
+            ("IOMMU enabled in kernel", card_part("iommu_enabled")),
+            ("vfio module loaded", card_part("vfio_loaded")),
+            ("vfio-pci module loaded", card_part("vfio_pci_loaded")),
         ]
         nbound = status.get("bound_interfaces_count")
         if nbound is not None:
@@ -237,7 +245,8 @@ class DpdkDiagnosticsDialog(QDialog):
             ("DPDK Packet Generator (tx_worker)",
              verify.get("tx_worker_binary")),
             ("Hugepages", verify.get("hugepages")),
-            ("Kernel Modules", verify.get("kernel_modules")),
+            ("Kernel Modules (only for cards from Intel, Broadcom or AMD)",
+             verify.get("kernel_modules")),
         ]
         html = ["<table cellpadding='6' style='font-size:12px;'>"]
         for label, value in rows:

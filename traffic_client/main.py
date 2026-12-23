@@ -1563,7 +1563,8 @@ class TrafficGeneratorClient(
         dpdk_setup_action.setToolTip(
             "One-click DPDK setup. Surveys the server, runs install → "
             "IOMMU → VFIO → hugepages → NIC bind in sequence. Skips "
-            "already-completed steps. Pauses on reboot.\n\n"
+            "already-completed steps, and IOMMU / VFIO / bind for "
+            "NVIDIA/Mellanox cards. Pauses on reboot.\n\n"
             "Total time: ~5-15 min on a fresh host (most of it is the "
             "DPDK source build).\n\n"
             "First-time / guided alternative: Advanced → Quick Start "

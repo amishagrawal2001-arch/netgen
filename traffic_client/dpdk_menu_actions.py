@@ -467,10 +467,18 @@ class TrafficGenClientDPDKMenuActions():
 
             # IOMMU fix banner — kick off CPU-vendor lookup async so the
             # exact GRUB params are accurate (defaults to "intel" until that returns).
+            from utils.dpdk_orchestrator import part_state
             if not data.get("iommu_enabled", False):
+                # Only a warning when a card here needs it.
+                needed = part_state(data, "iommu_enabled") is False
                 warning_layout = QHBoxLayout()
-                warning_label = QLabel("WARNING: IOMMU is not enabled. Enable in GRUB:")
-                warning_label.setStyleSheet("color: red; font-weight: bold;")
+                warning_label = QLabel(
+                    "WARNING: IOMMU is not enabled. Enable in GRUB:" if needed
+                    else "IOMMU is off. For cards from Intel, Broadcom or "
+                         "AMD, enable in GRUB:")
+                warning_label.setStyleSheet(
+                    "color: red; font-weight: bold;" if needed
+                    else "color: #475569;")
                 warning_layout.addWidget(warning_label)
                 params_label = QLabel("intel_iommu=on iommu=pt")
                 params_label.setFont(QFont("Courier"))
@@ -506,8 +514,14 @@ class TrafficGenClientDPDKMenuActions():
                 
                 # Warning message with Read More button
                 warning_layout = QHBoxLayout()
-                warning_label = QLabel("⚠ VFIO modules are not loaded")
-                warning_label.setStyleSheet("color: orange; font-weight: bold; font-size: 11px;")
+                needed = part_state(data, "vfio_pci_loaded") is False
+                warning_label = QLabel(
+                    "⚠ VFIO modules are not loaded" if needed
+                    else "VFIO modules are not loaded. Only cards from Intel, "
+                         "Broadcom or AMD need them.")
+                warning_label.setStyleSheet(
+                    "color: orange; font-weight: bold; font-size: 11px;"
+                    if needed else "color: #475569; font-size: 11px;")
                 warning_layout.addWidget(warning_label)
                 
                 # Read More button
@@ -884,11 +898,17 @@ class TrafficGenClientDPDKMenuActions():
         lines.append(f"\nIOMMU Status: {iommu_status}")
         lines.append(f"  - {iommu_details}")
         
+        # NVIDIA/Mellanox cards need neither IOMMU nor vfio: a warning only
+        # when a card of this server does.
+        from utils.dpdk_orchestrator import vfio_needed
+        prefix = "WARNING: " if vfio_needed(status_data) else ""
         if not iommu_enabled:
             lines.append(f"")
-            lines.append(f"  WARNING: IOMMU is required for vfio-pci binding (Broadcom/Intel/AMD NICs)")
-            lines.append(f"  WARNING: Enable in GRUB: intel_iommu=on iommu=pt (Intel) or amd_iommu=on iommu=pt (AMD)")
-            lines.append(f"  WARNING: Then reboot the server")
+            lines.append(f"  {prefix}IOMMU is required for vfio-pci binding (Broadcom/Intel/AMD NICs)")
+            if not prefix:
+                lines.append(f"  NVIDIA/Mellanox NICs do not need it")
+            lines.append(f"  {prefix}Enable in GRUB: intel_iommu=on iommu=pt (Intel) or amd_iommu=on iommu=pt (AMD)")
+            lines.append(f"  {prefix}Then reboot the server")
         
         # VFIO module status
         vfio_pci_loaded = status_data.get('vfio_pci_loaded', False)
@@ -899,7 +919,7 @@ class TrafficGenClientDPDKMenuActions():
         
         if not vfio_pci_loaded and iommu_enabled:
             lines.append(f"")
-            lines.append(f"  WARNING: VFIO modules are not loaded")
+            lines.append(f"  {prefix}VFIO modules are not loaded")
             lines.append(f"  Manual command (SSH to server):")
             lines.append(f"    sudo modprobe vfio")
             lines.append(f"    sudo modprobe vfio-pci")
@@ -975,7 +995,9 @@ class TrafficGenClientDPDKMenuActions():
                 msg.setWindowTitle("IOMMU Not Enabled")
                 msg.setText("DPDK binding requires IOMMU, which is not enabled on this server.")
                 msg.setInformativeText(
-                    "Use Tools → DPDK → Configure IOMMU... to enable it. The server will need a reboot.\n\n"
+                    "NVIDIA/Mellanox cards need neither IOMMU nor a bind: use them as they are.\n\n"
+                    "For any other card, use Tools → DPDK → ★ Setup DPDK to turn IOMMU on. "
+                    "The server will need a reboot.\n\n"
                     "After IOMMU is on, retry Bind Interface."
                 )
                 msg.setStandardButtons(QMessageBox.Ok)
@@ -1984,7 +2006,13 @@ If DPDK still fails:
                 self, "Failed", f"Failed to bind interface: {error_msg}\n\nOutput:\n{output}"
             )
         else:
-            QMessageBox.warning(self, "Error", f"HTTP {status_code}: {full_response}")
+            # A refusal, for example for the management card: the server's
+            # sentence, not its raw answer.
+            from utils.dpdk_orchestrator import answer_error
+            QMessageBox.warning(
+                self, "Not Bound",
+                f"{interface.get('name')} was not bound. {answer_error(data)}",
+            )
     
     def _perform_unbind(self, server_address, interface):
         """Perform unbind operation via API — async; the 60s timeout used to freeze the UI."""

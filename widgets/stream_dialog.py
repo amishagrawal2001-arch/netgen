@@ -87,8 +87,9 @@ backend to saturate 100G / 400G line rate.</p>
       if missing; tail the log inline.</li>
   <li><b>Hugepages allocated</b> — Card "Hugepages". Allocate 4–8 GB on the NIC's
       NUMA node (1G pages preferred).</li>
-  <li><b>IOMMU enabled</b> — required for <code>vfio-pci</code> binding. The portal
-      detects and offers a one-click GRUB toggle (reboot needed).</li>
+  <li><b>IOMMU enabled</b> — required for <code>vfio-pci</code> binding, so not for
+      Mellanox cards. The portal detects and offers a one-click GRUB toggle
+      (reboot needed).</li>
   <li><b>NIC ready:</b>
     <ul>
       <li><b>Mellanox (mlx5):</b> no bind needed — DPDK uses <code>mlx5_core</code>
@@ -506,8 +507,8 @@ the IOMMU GRUB cmdline. Reboot if prompted.</p>
 <tr><td>Server OS</td><td>Ubuntu 22.04 / 24.04</td></tr>
 <tr><td>Server disk</td><td>4 GB</td></tr>
 <tr><td>Server RAM</td><td>4 GB (8 GB recommended)</td></tr>
-<tr><td>Server NIC</td><td>Any with DPDK PMD. Mellanox / Broadcom / AMD
-    bifurcate (no bind). Intel needs vfio bind.</td></tr>
+<tr><td>Server NIC</td><td>Any with DPDK PMD. NVIDIA/Mellanox: no bind,
+    no IOMMU. Intel / Broadcom / AMD: vfio bind and IOMMU.</td></tr>
 <tr><td>Client OS</td><td>macOS 12+ / Windows 10+ / any modern Linux</td></tr>
 <tr><td>Network</td><td>Outbound HTTPS for apt + DPDK source
     (only during DPDK install step)</td></tr>
@@ -534,7 +535,8 @@ DPDK Ready</b>. The wizard:</p>
     + sysctl)</li>
 <li>Builds <code>tx_worker</code> + installs to
     <code>/usr/local/bin/tx_worker</code></li>
-<li>Configures IOMMU GRUB cmdline if missing → prompts reboot</li>
+<li>Configures IOMMU GRUB cmdline if missing → prompts reboot
+    (not for NVIDIA/Mellanox cards)</li>
 </ol>
 
 <p>Total time on a fresh Ubuntu 24.04 box: 10–15 minutes (most
@@ -3149,7 +3151,7 @@ need both.</p>
       <td>~15 min</td><td>Yes — IOMMU</td></tr>
   <tr><td>DPDK on Mellanox</td>
       <td>Setup RDMA <b>first</b>, then Setup DPDK</td>
-      <td>~17 min</td><td>Yes — IOMMU</td></tr>
+      <td>~17 min</td><td>No</td></tr>
   <tr><td>Just packet emulation (scapy / Flask)</td>
       <td>— skip Phase 3</td><td>0</td><td>No</td></tr>
 </table>
@@ -4341,7 +4343,8 @@ inside the container:</p>
       <td>UDP + IPv4 only (TCP / ICMP / IPv6 / MPLS / QinQ fall
           back to Scapy — <em>surfaced explicitly</em> since 0.2.75
           as a Start-time warning + Engine column annotation). Needs
-          hugepages + IOMMU + NIC bound to <code>vfio-pci</code>
+          hugepages, and for cards other than Mellanox also IOMMU + NIC
+          bound to <code>vfio-pci</code>
           (Mellanox uses <code>mlx5</code> direct). One-click admin
           UI handles all of this.</td></tr>
 </table>
@@ -6569,11 +6572,27 @@ class AddStreamDialog(QDialog):
                 mw = mw.parent() if hasattr(mw, "parent") else None
             chip = getattr(mw, "dpdk_chip", None) if mw else None
             state = chip.state() if chip and hasattr(chip, "state") else "gray"
+            payload = (chip.last_payload()
+                       if chip and hasattr(chip, "last_payload") else {})
         except Exception:
-            state = "gray"
+            state, payload = "gray", {}
 
         if state == "green":
-            self._dpdk_not_ready_banner.hide()
+            # DPDK itself is complete. The card of this stream may still
+            # need more, and the dialog must not hide that.
+            from utils.dpdk_orchestrator import card_hint
+            hint = card_hint(payload) if payload else ""
+            if not hint:
+                self._dpdk_not_ready_banner.hide()
+                return
+            self._dpdk_not_ready_banner.setText(
+                f"<b>DPDK is installed</b> on the selected server. {hint} "
+                f"Without that, a stream on such a card falls back to "
+                f"Scapy.<br/>"
+                f"<a href='make-ready'>Open Make DPDK Ready…</a> to set up "
+                f"such a card."
+            )
+            self._dpdk_not_ready_banner.show()
             return
         if state == "gray":
             # No server selected / poll failed — don't shout. The
@@ -6582,12 +6601,13 @@ class AddStreamDialog(QDialog):
             return
 
         if state == "amber":
+            from utils.dpdk_orchestrator import missing_parts
+            missing = ", ".join(missing_parts(payload)) or "not known"
             msg = (
-                "<b>⚠ DPDK is partially set up</b> on the selected "
-                "server (missing one or more of hugepages / IOMMU / "
-                "vfio-pci). Some NICs (Mellanox mlx5) work anyway, "
-                "but Intel/Broadcom NICs will fall back to Scapy.<br/>"
-                "<a href='make-ready'>Open Make DPDK Ready…</a> to fix."
+                f"<b>⚠ DPDK is partially set up</b> on the selected "
+                f"server. Missing: {missing}. Streams on its cards will "
+                f"fall back to Scapy.<br/>"
+                f"<a href='make-ready'>Open Make DPDK Ready…</a> to fix."
             )
         else:  # red
             msg = (

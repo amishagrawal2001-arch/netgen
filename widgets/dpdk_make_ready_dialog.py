@@ -18,6 +18,7 @@ both reuse this dialog as a sub-step.
 
 from __future__ import annotations
 
+import html
 import json as _json
 import logging
 import re
@@ -33,9 +34,12 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.dpdk_orchestrator import (
-    Action, ActionKind, augment_with_bind_history,
-    classify_iface_driver, is_dpdk_ready, pick_default_bind_target,
-    plan, recommended_hugepages,
+    ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
+    augment_with_bind_history, card_hint, card_needs_vfio,
+    classify_iface_driver, has_dpdk_driver, is_dpdk_ready,
+    is_management_card, link_text, missing_for_vfio_cards, missing_parts,
+    part_state, pick_default_bind_target, plan, reboot_note,
+    recommended_hugepages,
 )
 
 
@@ -164,6 +168,14 @@ class MakeDpdkReadyDialog(QDialog):
         self._actions: List[Action] = []
         self._rows: List[_StepRow] = []
         self._bound_iface: Optional[str] = None
+        # The last /api/dpdk/status answer, with the steps done since, and
+        # the server's cards. None: not known.
+        self._status: dict = {}
+        self._cards: Optional[List[dict]] = None
+        # The card the user picked, as this server listed it. Set before the
+        # bind step only when that card needed more steps first.
+        self._picked: Optional[dict] = None
+        self._used_card: Optional[dict] = None
         self._workers: List[QThread] = []
 
         outer = QVBoxLayout(self)
@@ -174,11 +186,10 @@ class MakeDpdkReadyDialog(QDialog):
         # guess what "Make Ready" entails.
         hdr = QLabel(
             "<b>Make DPDK Ready</b><br/>"
-            "<span style='color:#475569;'>This dialog detects what's "
-            "missing for DPDK traffic on the selected server, then "
-            "runs each fix in sequence: install → IOMMU → VFIO "
-            "modules → hugepages → bind a NIC. Reboot is required "
-            "after IOMMU is enabled the first time.</span>"
+            "<span style='color:#475569;'>Finds what is missing for "
+            "DPDK on this server and runs each fix in turn: install, "
+            "IOMMU and VFIO (with a reboot, not for NVIDIA/Mellanox "
+            "cards), hugepages, choose a card.</span>"
         )
         hdr.setWordWrap(True)
         outer.addWidget(hdr)
@@ -374,6 +385,10 @@ class MakeDpdkReadyDialog(QDialog):
         self._close_btn.clicked.connect(self.reject)
         btns.addButton(self._close_btn, QDialogButtonBox.RejectRole)
         outer.addWidget(btns)
+        # The wrapped text at the top needs more than the default height; the
+        # buttons covered the end of the detail pane.
+        self.resize(self.width(), max(
+            self.height(), outer.totalHeightForWidth(self.width())))
 
         # Defer the initial status fetch to showEvent — that way
         # constructing the dialog (e.g. in tests) doesn't spawn a
@@ -405,13 +420,69 @@ class MakeDpdkReadyDialog(QDialog):
         w.start()
 
     def _on_status_ready(self, data, err) -> None:
-        if err:
+        error = answer_error(data, err)
+        if error:
             self._detail.setText(
                 f"<span style='color:#b91c1c;'>Failed to fetch DPDK "
-                f"status: {err}</span>"
+                f"status: {html.escape(error)}</span>"
             )
             return
-        if is_dpdk_ready(data):
+        self._status = dict(data)
+        # Which steps are needed depends on the cards, and the status answer
+        # of many servers does not list them.
+        Worker = _api_worker()
+        w = Worker(
+            method="GET",
+            url=f"{self._server_url}/api/dpdk/interfaces",
+            timeout=15,
+        )
+        w.done.connect(self._on_cards_ready)
+        w.setParent(self)
+        self._workers.append(w)
+        w.start()
+
+    def _on_cards_ready(self, data, err) -> None:
+        error = answer_error(data, err)
+        if error:
+            logger.warning(f"[MAKE READY] cards not known: {error}")
+            self._cards = self._status.get("interfaces") or None
+        else:
+            self._cards = data.get("interfaces") or []
+        self._show_plan()
+
+    def _show_plan(self) -> None:
+        """Fill the list of steps from what is known about the server."""
+        data = self._status
+        # Thread the operator's hugepage-size choice (1 GB vs 2 MB)
+        # through the planner so the allocate-hugepages action body
+        # uses the right size_kb.
+        hp_size_kb = (
+            1048576 if self._hugepage_1gb.isChecked() else 2048
+        )
+        # Cards that can't be listed need nothing here: the user can only
+        # pick a card from that list, and picking one adds its steps.
+        self._actions = plan(
+            data,
+            hugepages=self._hugepages.value(),
+            hugepage_size_kb=hp_size_kb,
+            interfaces=self._cards or [],
+            card=self._picked,
+            management_iface=self._mgmt_iface,
+        )
+        self._step_idx = 0
+        self._list.clear()
+        self._rows = []
+        for action in self._actions:
+            row = _StepRow(action)
+            self._list.addItem(row)
+            self._rows.append(row)
+        hint = " ".join(filter(None, (
+            card_hint(data, self._cards, management_iface=self._mgmt_iface),
+            reboot_note(data),
+        )))
+        hint = f"<br><br>{html.escape(hint)}" if hint else ""
+        if is_dpdk_ready(data, self._cards or [], card=self._picked,
+                         management_iface=self._mgmt_iface):
             # v0.5.39: build a positive summary of what's already in
             # place. Pre-fix the dialog showed "✓ DPDK is already
             # ready" + empty action list — operators were confused
@@ -419,71 +490,56 @@ class MakeDpdkReadyDialog(QDialog):
             # summary surfaces every component so the operator can
             # see at a glance the full state.
             rows_html = []
-            checks = [
-                ("DPDK installed (libdpdk)", data.get("dpdk_installed")),
-                ("tx_worker binary", data.get("tx_worker_exists")),
-                ("Hugepages allocated", data.get("hugepages_configured")),
-                ("Hugepages mounted (/mnt/huge)", data.get("hugepages_mounted")),
-                ("IOMMU enabled in kernel", data.get("iommu_enabled")),
-                ("vfio module loaded", data.get("vfio_loaded")),
-                ("vfio-pci module loaded", data.get("vfio_pci_loaded")),
-            ]
-            for label, ok in checks:
-                if ok is None:
+            for label, key in (
+                ("DPDK installed (libdpdk)", "dpdk_installed"),
+                ("tx_worker binary", "tx_worker_exists"),
+                ("Hugepages allocated", "hugepages_configured"),
+                ("Hugepages mounted (/mnt/huge)", "hugepages_mounted"),
+                ("IOMMU enabled in kernel", "iommu_enabled"),
+                ("vfio module loaded", "vfio_loaded"),
+                ("vfio-pci module loaded", "vfio_pci_loaded"),
+            ):
+                if data.get(key) is None:
                     continue
-                icon = "✓" if ok else "✗"
-                color = "#166534" if ok else "#b91c1c"
+                ok = part_state(data, key, self._cards,
+                                management_iface=self._mgmt_iface)
+                icon, color = {
+                    True: ("✓", "#166534"), False: ("✗", "#b91c1c"),
+                    None: ("—", "#64748b"),
+                }[ok]
+                note = f": off, {ONLY_VFIO_CARDS}" if ok is None else ""
                 rows_html.append(
-                    f"<li style='color:{color};'>{icon} {label}</li>"
+                    f"<li style='color:{color};'>{icon} {label}{note}</li>"
                 )
-            n_bound = data.get("bound_interfaces_count")
-            if n_bound is not None:
-                color = "#166534" if n_bound > 0 else "#92400e"
+            n_bound = sum(classify_iface_driver(c) == "bound"
+                          for c in self._cards or [])
+            if n_bound:
                 rows_html.append(
-                    f"<li style='color:{color};'>NICs bound to "
+                    f"<li style='color:#166534;'>NICs bound to "
                     f"vfio-pci: {n_bound}</li>"
                 )
-            dpdk_ver = data.get("dpdk_version") or "?"
-            iommu_details = data.get("iommu_details") or ""
+            dpdk_ver = html.escape(str(data.get("dpdk_version") or "?"))
             self._detail.setText(
                 "<b style='color:#166534;'>✓ DPDK is already ready "
                 "on this server.</b>"
                 f"<br><br>DPDK version: <code>{dpdk_ver}</code>"
-                f"<br>IOMMU: <code>{iommu_details}</code>"
                 "<br><br><b>Current state:</b>"
                 f"<ul>{''.join(rows_html)}</ul>"
-                "If you want to bind a (different) NIC, click "
-                "<b>Run All Steps</b> — the wizard will show only "
-                "the bind step. Otherwise close this dialog."
+                "To use another card, click <b>Choose another card…</b>. "
+                "Otherwise close this dialog." + hint
             )
-            # v0.5.39: keep Run All Steps ENABLED so the operator
-            # can still trigger a re-bind. Pre-fix it was disabled
-            # entirely (label "Nothing to do") — operator with a
-            # newly-added NIC had no entry point.
-            self._run_btn.setText("Bind another NIC…")
+            # v0.5.39: keep the button ENABLED so the operator can still
+            # trigger a re-bind. Pre-fix it was disabled entirely (label
+            # "Nothing to do") — operator with a newly-added NIC had no
+            # entry point.
+            self._run_btn.setText("Choose another card…")
             self._run_btn.setEnabled(True)
             return
-        # Thread the operator's hugepage-size choice (1 GB vs 2 MB)
-        # through the planner so the allocate-hugepages action body
-        # uses the right size_kb.
-        hp_size_kb = (
-            1048576 if self._hugepage_1gb.isChecked() else 2048
-        )
-        self._actions = plan(
-            data,
-            hugepages=self._hugepages.value(),
-            hugepage_size_kb=hp_size_kb,
-        )
-        self._list.clear()
-        self._rows = []
-        for action in self._actions:
-            row = _StepRow(action)
-            self._list.addItem(row)
-            self._rows.append(row)
         self._detail.setText(
             f"Survey complete — {len(self._actions)} action(s) needed. "
-            f"Click <b>Run All Steps</b> to proceed."
+            f"Click <b>Run All Steps</b> to proceed." + hint
         )
+        self._run_btn.setText("Run All Steps")
         self._run_btn.setEnabled(bool(self._actions))
 
     # ─────────────────────────────── action execution
@@ -491,8 +547,28 @@ class MakeDpdkReadyDialog(QDialog):
     def _on_run(self) -> None:
         self._run_btn.setEnabled(False)
         self._close_btn.setText("Cancel")
+        # A second try goes on where the first one stopped: a refused bind
+        # must not install DPDK again.
         self._step_idx = 0
+        while (self._step_idx < len(self._rows)
+               and self._rows[self._step_idx]._state == "ok"):
+            self._step_idx += 1
         self._advance()
+
+    def _step_failed(self, row: _StepRow, short: str, text: str) -> None:
+        """Mark a step as failed and say why, in the server's words."""
+        row.set_state("fail", " ".join(short.split())[:120])
+        text = html.escape(text.strip()).replace("\n", "<br>")
+        self._detail.setText(f"<span style='color:#b91c1c;'>{text}</span>")
+        self._run_btn.setText("Retry")
+        self._run_btn.setEnabled(True)
+        self._close_btn.setText("Close")
+
+    def _step_ok(self, action: Action, row: _StepRow, note: str = "") -> None:
+        """Mark a step as done, and remember what it changed."""
+        row.set_state("ok", note)
+        if not action.needs_reboot:
+            self._status.update(dict.fromkeys(action.satisfies_keys, True))
 
     def _advance(self) -> None:
         if self._step_idx >= len(self._actions):
@@ -527,15 +603,9 @@ class MakeDpdkReadyDialog(QDialog):
 
     def _on_step_done(self, action: Action, row: _StepRow,
                       data, err) -> None:
-        if err:
-            row.set_state("fail", str(err)[:120])
-            self._detail.setText(
-                f"<span style='color:#b91c1c;'>{action.label} failed: "
-                f"{err}</span>"
-            )
-            self._run_btn.setText("Retry")
-            self._run_btn.setEnabled(True)
-            self._close_btn.setText("Close")
+        error = answer_error(data, err)
+        if error:
+            self._step_failed(row, error, f"{action.label} failed: {error}")
             return
 
         # v0.5.17: INSTALL_DPDK is special. The HTTP 200 from
@@ -564,7 +634,7 @@ class MakeDpdkReadyDialog(QDialog):
             self._start_install_dpdk_poll(action, row)
             return
 
-        row.set_state("ok")
+        self._step_ok(action, row)
         if action.needs_reboot:
             # IOMMU success — reboot then come back.
             #
@@ -703,9 +773,9 @@ class MakeDpdkReadyDialog(QDialog):
         """Handle the reply from /api/system/reboot. 404 means the
         server's too old (pre-v0.5.2) and the operator must reboot
         manually."""
+        err = answer_error(data, err)
         if err:
-            err_text = str(err)
-            if "404" in err_text:
+            if isinstance(data, dict) and data.get("_status_code") == 404:
                 # Pre-v0.5.2 server — no /api/system/reboot endpoint.
                 # Tell the operator how to reboot manually.
                 QMessageBox.warning(
@@ -724,6 +794,7 @@ class MakeDpdkReadyDialog(QDialog):
                     f"Reboot the server manually and re-run Make DPDK "
                     f"Ready when it's back up.",
                 )
+            self._detail.setText("<b>The server was not rebooted.</b>")
             return
         # Success — server is rebooting.
         self._detail.setText(
@@ -756,6 +827,7 @@ class MakeDpdkReadyDialog(QDialog):
         self._install_poll_action = action
         self._install_poll_row = row
         self._install_poll_consecutive_errors = 0
+        self._install_poll_no_result = 0
         self._install_poll_log_offset = 0
         # v0.5.19: track elapsed + compute ETA from progress %.
         # `time.monotonic()` is wall-clock-independent so a host
@@ -808,6 +880,7 @@ class MakeDpdkReadyDialog(QDialog):
             # Shouldn't happen — _start_install_dpdk_poll sets both.
             return
 
+        err = answer_error(data, err)
         if err:
             self._install_poll_consecutive_errors += 1
             if self._install_poll_consecutive_errors >= 3:
@@ -878,20 +951,30 @@ class MakeDpdkReadyDialog(QDialog):
         if data.get("running"):
             return
 
+        rc = data.get("return_code")
+        if rc is None:
+            # Race: server says not running but no return_code yet. A server
+            # that restarted meanwhile never has one, so ask only a few
+            # times more.
+            self._install_poll_no_result += 1
+            if self._install_poll_no_result < 3:
+                return
         # Done. Stop the timer and decide ✓ vs ✗ based on return_code.
         self._stop_install_dpdk_poll()
-        rc = data.get("return_code")
         if rc == 0:
-            row.set_state("ok")
+            self._step_ok(action, row)
             self._detail.setText(
                 f"<b>✓ DPDK installed.</b> Continuing with remaining steps."
             )
             self._step_idx += 1
             self._advance()
         elif rc is None:
-            # Race: server says not running but no return_code yet.
-            # Restart the timer and try once more. (Should be rare.)
-            self._install_poll_timer.start()
+            self._step_failed(
+                row, "the result of the install is not known",
+                "The server does not know how the install ended; it may "
+                "have restarted. Close this window and open it again to see "
+                "what is installed.",
+            )
         else:
             row.set_state("fail", f"install_dpdk.sh exit {rc}")
             # v0.5.20: render the log tail inline in the detail pane
@@ -954,6 +1037,11 @@ class MakeDpdkReadyDialog(QDialog):
 
     def _run_bind_step(self, action: Action, row: _StepRow) -> None:
         """Fetch interfaces, show picker, then run bind."""
+        if self._picked is not None:
+            # Picked before, and the steps it needed are done now.
+            self._bind_card(action, row, self._card_name(self._picked),
+                            self._picked)
+            return
         Worker = _api_worker()
         w = Worker(
             method="GET",
@@ -969,18 +1057,15 @@ class MakeDpdkReadyDialog(QDialog):
 
     def _on_interfaces_for_bind(self, action: Action, row: _StepRow,
                                 data, err) -> None:
-        if err:
-            row.set_state("fail", f"interfaces fetch failed: {err}")
-            self._run_btn.setText("Retry")
-            self._run_btn.setEnabled(True)
+        error = answer_error(data, err)
+        if error:
+            self._step_failed(row, error, f"The cards of the server could "
+                                          f"not be listed: {error}")
             return
-        interfaces = (data or {}).get("interfaces") or []
+        interfaces = data.get("interfaces") or []
         if not interfaces:
-            row.set_state(
-                "fail", "no interfaces reported by server",
-            )
-            self._run_btn.setText("Retry")
-            self._run_btn.setEnabled(True)
+            self._step_failed(row, "no interfaces reported by server",
+                              "The server found no network cards.")
             return
 
         # v0.3.11: chain a bind-history fetch so we can show the
@@ -1039,12 +1124,12 @@ class MakeDpdkReadyDialog(QDialog):
         help_lbl = QLabel(
             "Select the NIC for DPDK traffic. The picker hides "
             "software interfaces (lo, br, bond, vnet, tun, tap, "
-            "veth…) because DPDK has no PMD for them. The "
-            "management interface is also hidden — binding it "
-            "would disconnect this client. <b>Mellanox</b> NICs "
-            "(mlx4/mlx5) run DPDK in <i>bifurcated</i> mode — no "
-            "vfio-pci bind is needed; selecting one just records "
-            "the choice and the wizard skips the rebind step."
+            "veth…) because DPDK has no PMD for them. <b>MGMT</b> "
+            "marks the management card: binding it would disconnect "
+            "this client. <b>NVIDIA/Mellanox</b> cards (mlx4/mlx5) "
+            "need no bind, no IOMMU and no vfio: they stay with their "
+            "Linux driver. Cards from Intel, Broadcom or AMD are bound "
+            "to vfio-pci and need IOMMU."
         )
         help_lbl.setWordWrap(True)
         pv.addWidget(help_lbl)
@@ -1053,6 +1138,7 @@ class MakeDpdkReadyDialog(QDialog):
         combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         combo.setMinimumContentsLength(40)
         combo.view().setTextElideMode(Qt.ElideRight)
+        listed = []
         for i in interfaces:
             if not isinstance(i, dict):
                 continue
@@ -1067,9 +1153,9 @@ class MakeDpdkReadyDialog(QDialog):
             if cls == "virtual":
                 continue
             driver = i.get("driver", "—")
-            link = i.get("link", "?")
+            link = link_text(i)
             ip = i.get("ipv4") or i.get("ipv6") or ""
-            is_mgmt = self._mgmt_iface and name == self._mgmt_iface
+            is_mgmt = is_management_card(i, self._mgmt_iface)
             # Compact format — drop the "driver=" / "link=" prefixes
             # (column position carries the meaning) and shorten the
             # badge text. Cuts ~30 chars off the typical row.
@@ -1089,12 +1175,15 @@ class MakeDpdkReadyDialog(QDialog):
                 label_bits.append("bifurcated (no bind)")
             if is_mgmt:
                 label_bits.append("MGMT")
+            if not has_dpdk_driver(i):
+                label_bits.append("no DPDK driver")
             # `name` here may have "(DPDK)" suffix if augment_with_
             # bind_history rewrote it; use the original pre-bind name
             # as the combo's data so callers downstream still see the
             # bare iface name (not "eno8303 (DPDK)").
             combo_data = i.get("_pre_bind_name") or name
             combo.addItem(" · ".join(label_bits), combo_data)
+            listed.append(i)
             if combo_data == default and cls not in ("bound",) and not is_mgmt:
                 combo.setCurrentIndex(combo.count() - 1)
         pv.addWidget(combo)
@@ -1116,10 +1205,11 @@ class MakeDpdkReadyDialog(QDialog):
             # state.
             self._detail.setText(
                 "<b>NIC bind cancelled.</b> No NIC was bound to "
-                "vfio-pci. DPDK installation is complete but no "
-                "interface is available for high-rate TX. To bind "
-                "later, click <i>Run All Steps</i> again, or use "
-                "<b>Tools → DPDK → Advanced → Bind Interface…</b>."
+                "vfio-pci. DPDK itself is installed. NVIDIA/Mellanox "
+                "cards can be used as they are; any other card must be "
+                "bound first. To bind later, click <i>Run All Steps</i> "
+                "again, or use <b>Tools → DPDK → Advanced → Bind "
+                "Interface…</b>."
             )
             self._run_btn.setText("Run All Steps")
             self._run_btn.setEnabled(True)
@@ -1137,23 +1227,50 @@ class MakeDpdkReadyDialog(QDialog):
             self._run_btn.setEnabled(True)
             return
 
+        meta = listed[combo.currentIndex()]
+        if card_needs_vfio(meta) and missing_for_vfio_cards(self._status):
+            # Such a card can't send yet. Its steps change how the server
+            # boots, so they are shown first and wait for a click.
+            missing = ", ".join(missing_for_vfio_cards(self._status))
+            self._picked = meta
+            self._show_plan()
+            self._detail.setText(
+                f"<b>{html.escape(chosen)} needs more before DPDK can use "
+                f"it: {missing}.</b><br><br>These steps were added to the "
+                f"list. IOMMU needs a reboot of the server. Click <b>Run "
+                f"All Steps</b> to go on, or close this window to leave the "
+                f"server as it is."
+            )
+            self._close_btn.setText("Close")
+            return
+        self._bind_card(action, row, chosen, meta)
+
+    @staticmethod
+    def _card_name(meta: dict) -> str:
+        """The Linux name, also for a card that DPDK owns ("eno1 (DPDK)")."""
+        return (meta.get("_pre_bind_name") or meta.get("name")
+                or meta.get("interface") or "").strip().lstrip("• ").strip()
+
+    def _bind_card(self, action: Action, row: _StepRow,
+                   chosen: str, meta: dict) -> None:
+        """Bind the chosen card, or note why it needs no bind."""
         self._bound_iface = chosen
+        self._used_card = meta
         action.body["interface"] = chosen
+        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",
+                        str(meta.get("pci") or "")):
+            action.body["pci"] = meta["pci"]
 
         # v0.3.11: short-circuit for bifurcated Mellanox NICs.
         # mlx4/mlx5 keep their kernel driver loaded and DPDK runs
         # alongside via RDMA verbs — there's no vfio-pci bind to
-        # perform. Mark the step done and proceed without HTTP.
-        chosen_meta = next(
-            (i for i in interfaces if isinstance(i, dict)
-             and (i.get("name") or i.get("interface") or "").strip().lstrip("• ").strip() == chosen),
-            None,
-        )
-        if chosen_meta and classify_iface_driver(chosen_meta) == "bifurcated":
-            row.set_state(
-                "ok",
-                f"{chosen} — bifurcated (no rebind needed)",
-            )
+        # perform. Mark the step done and proceed without HTTP. A card
+        # that is bound already needs none either.
+        kind = classify_iface_driver(meta)
+        if kind in ("bifurcated", "bound"):
+            self._step_ok(action, row, f"{chosen} — " + (
+                "bifurcated (no rebind needed)" if kind == "bifurcated"
+                else "bound already"))
             self._step_idx += 1
             self._advance()
             return
@@ -1175,29 +1292,68 @@ class MakeDpdkReadyDialog(QDialog):
 
     def _on_bind_done(self, action: Action, row: _StepRow,
                       iface: str, data, err) -> None:
-        if err:
-            row.set_state("fail", f"bind failed: {err}")
-            self._run_btn.setText("Retry")
-            self._run_btn.setEnabled(True)
-            self._close_btn.setText("Close")
+        # The next try asks for the card again.
+        self._picked = None
+        error = answer_error(data, err)
+        if error:
+            self._bound_iface = self._used_card = None
+            self._step_failed(row, f"{iface} was not bound",
+                              f"{iface} was not bound. {error}")
             return
-        row.set_state("ok", f"bound {iface}")
+        self._used_card = {**(self._used_card or {}), "name": iface,
+                           "driver": "vfio-pci"}
+        self._step_ok(action, row, f"bound {iface}")
         self._step_idx += 1
         self._advance()
 
     # ─────────────────────────────── completion
 
     def _on_all_done(self) -> None:
-        self._detail.setText(
-            f"<span style='color:#166534;'><b>✓ DPDK is ready.</b></span> "
-            f"All steps completed. Bound NIC: <code>"
-            f"{self._bound_iface or '—'}</code>."
+        """All steps ran. Ask the server once more: "ready" must be true
+        for the card that was chosen, not only for the answers so far."""
+        self._detail.setText("All steps completed. Checking the server…")
+        Worker = _api_worker()
+        w = Worker(
+            method="GET",
+            url=f"{self._server_url}/api/dpdk/status",
+            timeout=15,
         )
-        self._run_btn.setText("Done")
+        w.done.connect(self._on_final_status)
+        w.setParent(self)
+        self._workers.append(w)
+        w.start()
+
+    def _on_final_status(self, data, err) -> None:
         self._run_btn.setEnabled(False)
         self._close_btn.setText("Close")
-        if self._bound_iface:
-            self.finished_ready.emit(self._bound_iface)
+        error = answer_error(data, err)
+        if error:
+            self._detail.setText(
+                f"<span style='color:#b91c1c;'>All steps completed, but the "
+                f"server could not be checked again: {html.escape(error)}"
+                f"</span><br>Open this window again to see its state."
+            )
+            return
+        name = html.escape(self._bound_iface or "—")
+        if not is_dpdk_ready(data, card=self._used_card or {}):
+            missing = ", ".join(missing_parts(
+                data, card=self._used_card or {}))
+            self._detail.setText(
+                f"<span style='color:#b91c1c;'><b>DPDK is not ready on "
+                f"<code>{name}</code>.</b></span> Still missing: "
+                f"{html.escape(missing or 'the card is not bound')}. "
+                f"{html.escape(reboot_note(data))}"
+            )
+            return
+        how = ("It stays with its Linux driver."
+               if not card_needs_vfio(self._used_card)
+               else "It is bound to vfio-pci.")
+        self._detail.setText(
+            f"<span style='color:#166534;'><b>✓ DPDK is ready.</b></span> "
+            f"All steps completed. Card: <code>{name}</code>. {how}"
+        )
+        self._run_btn.setText("Done")
+        self.finished_ready.emit(self._bound_iface)
 
     # ─────────────────────────────── v0.3.11 fixes
 

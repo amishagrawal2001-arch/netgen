@@ -34,6 +34,7 @@ from PyQt5.QtWidgets import (
     QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from utils.dpdk_orchestrator import answer_error
 from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
 
 
@@ -560,6 +561,7 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         w.start()
 
     def _on_blast_started(self, data, err) -> None:
+        err = answer_error(data, err)
         if err:
             self._detail.setText(
                 f"<span style='color:#b91c1c;'>Sample flow failed to "

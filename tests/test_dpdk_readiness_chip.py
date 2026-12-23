@@ -70,26 +70,30 @@ def test_classify_red_when_both_hard_subsystems_missing():
 
 def test_classify_amber_when_hugepages_missing():
     """Hard subsystems present but hugepages aren't allocated — call
-    it degraded (mlx5 NICs work without hugepages)."""
+    it degraded."""
     p = _ready_payload()
     p["hugepages_configured"] = False
     state, headline, tip = classify_dpdk_status(p)
     assert state == "amber"
     assert "degraded" in headline.lower()
-    # Tooltip explains the mlx5 escape hatch so the operator isn't
-    # tricked into thinking it's broken on Mellanox hardware.
-    assert "mlx5" in tip or "Mellanox" in tip
+    # Every card needs hugepages, so there is no way around it for
+    # Mellanox cards and the tooltip must not promise one.
+    assert "Mellanox cards included" in tip
+
+
+# A card that can't send without IOMMU and vfio-pci.
+_INTEL = [{"name": "ens1f0", "driver": "i40e", "vendor": "Intel"}]
 
 
 def test_classify_amber_when_iommu_off():
-    p = _ready_payload()
+    p = {**_ready_payload(), "interfaces": _INTEL}
     p["iommu_enabled"] = False
     state, _, _ = classify_dpdk_status(p)
     assert state == "amber"
 
 
 def test_classify_amber_when_vfio_unloaded():
-    p = _ready_payload()
+    p = {**_ready_payload(), "interfaces": _INTEL}
     p["vfio_pci_loaded"] = False
     state, _, _ = classify_dpdk_status(p)
     assert state == "amber"

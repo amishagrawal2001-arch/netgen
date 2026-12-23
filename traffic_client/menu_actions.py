@@ -1,5 +1,5 @@
 #menu_actions.py#
-import json, os, requests
+import html, json, os, requests
 import subprocess
 from urllib.parse import urlparse
 from PyQt5.QtWidgets import QMessageBox, QInputDialog, QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QListWidget, QListWidgetItem, QAbstractItemView, QLabel
@@ -366,47 +366,64 @@ class TrafficGenClientMenuAction():
                 f"[DPDK AUTODETECT] probe failed for {server_url}: {err}"
             )
             return
-        data = data or {}
-        # Use the same is_dpdk_ready() helper the wizard uses.
-        try:
-            from utils.dpdk_orchestrator import is_dpdk_ready
-            if is_dpdk_ready(data):
-                logger.debug(
-                    f"[DPDK AUTODETECT] {server_url} is DPDK-ready — no "
-                    f"banner needed."
-                )
-                return
-        except Exception as e:
-            logger.debug(f"[DPDK AUTODETECT] is_dpdk_ready check failed: {e}")
+        # The same conditions as the setup dialog, the wizard and the chip.
+        from utils.dpdk_orchestrator import (
+            answer_error, card_hint, missing_software, reboot_note,
+        )
+        refused = answer_error(data)
+        if refused:
+            logger.debug(
+                f"[DPDK AUTODETECT] {server_url} did not answer the probe: "
+                f"{refused}"
+            )
             return
-        # Not ready — surface the suggestion. List what's missing for
-        # context (operator can decide if they care).
-        missing = []
-        if not data.get("dpdk_installed"):
-            missing.append("DPDK libraries")
-        if not data.get("tx_worker_exists"):
-            missing.append("tx_worker binary")
-        if not data.get("hugepages_configured"):
-            missing.append("hugepages")
-        if not data.get("iommu_enabled"):
-            missing.append("IOMMU")
-        if not data.get("vfio_pci_loaded"):
-            missing.append("vfio-pci")
-        missing_str = ", ".join(missing) if missing else "(unknown)"
+        name = server_url.split("://", 1)[-1].rstrip("/")
+        missing = missing_software(data)
+        waits = reboot_note(data)
+        if not missing:
+            # DPDK is complete. What a card may still need is a later
+            # choice of the user, so it is only mentioned.
+            hint = " ".join(filter(None, (card_hint(data), waits)))
+            text = f"DPDK is installed on {name}. {hint}".strip()
+            logger.info(f"[DPDK AUTODETECT] {text}")
+            status_bar = getattr(self, "statusBar", None)
+            if callable(status_bar) and status_bar() is not None:
+                status_bar().showMessage(text, 15000)
+            return
 
+        installed = data.get("dpdk_installed") and data.get("tx_worker_exists")
+        slower = (
+            "DPDK is needed to send at line rate. Without it, streams are "
+            "sent by Scapy, which is slower."
+        )
         msg = QMessageBox(self)
         msg.setIcon(QMessageBox.Information)
+        if installed and waits:
+            # Another setup would not help: the reboot is what is missing.
+            msg.setWindowTitle("Reboot Needed for DPDK")
+            msg.setText(f"<b>{html.escape(name)}</b> needs a reboot "
+                        f"before DPDK works.")
+            msg.setInformativeText(
+                f"Missing until then: {', '.join(missing)}.\n{waits}\n\n"
+                f"{slower}\n\n"
+                f"Reboot the server when nobody is using it."
+            )
+            msg.addButton(QMessageBox.Ok)
+            msg.exec_()
+            return
         msg.setWindowTitle("DPDK Setup Suggested")
-        msg.setText(
-            f"<b>{server_url}</b> isn't configured for DPDK yet."
-        )
+        if not data.get("dpdk_installed"):
+            msg.setText(f"DPDK is not installed on <b>{html.escape(name)}"
+                        f"</b>.")
+        else:
+            msg.setText(f"DPDK is not complete on <b>{html.escape(name)}"
+                        f"</b>.")
+        takes = ("It takes a few seconds." if installed
+                 else "It takes 5 to 15 minutes, mostly for building DPDK.")
         msg.setInformativeText(
-            f"Missing: {missing_str}\n\n"
-            f"DPDK is required for line-rate stream generation. "
-            f"Without it, streams fall back to Scapy / kernel path "
-            f"(slower).\n\n"
-            f"Run ★ Setup DPDK now? Takes ~5-15 min on a fresh "
-            f"host, mostly building the DPDK source. You can also "
+            f"Missing: {', '.join(missing)}.\n\n"
+            f"{slower}\n\n"
+            f"Run ★ Setup DPDK now? {takes} You can also "
             f"skip and run it later from Tools → DPDK → ★ Setup DPDK."
         )
         setup_btn = msg.addButton("Setup Now", QMessageBox.AcceptRole)

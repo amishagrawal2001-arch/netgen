@@ -250,6 +250,10 @@ class DpdkReadinessChip(QLabel):
         """Current state tag for tests."""
         return self._state
 
+    def last_payload(self) -> Dict[str, Any]:
+        """The last /api/dpdk/status answer, {} before the first one."""
+        return self._last_payload or {}
+
     # ─────────────────────────────────────────────── internals
     def _apply(self, payload: Dict[str, Any]) -> None:
         self._last_payload = payload
@@ -302,16 +306,24 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
     subsystem's state so a hover answers "why amber?".
 
     The hard requirements for any DPDK usage are libdpdk + tx_worker;
-    missing either is **red**. Hugepages / IOMMU / vfio-pci are
-    "usually required" — many mlx5 (Mellanox) NICs work without them
-    via the kernel driver, so we call that combination **amber** not
-    red.
+    missing either is **red**. Without hugepages no card can send:
+    **amber**. IOMMU / vfio-pci count only when no card of the server can
+    send without them (utils/dpdk_orchestrator.py): NVIDIA/Mellanox cards
+    never need them.
     """
+    from utils.dpdk_orchestrator import (
+        ONLY_VFIO_CARDS, card_hint, missing_for_vfio_cards, part_state,
+        vfio_needed,
+    )
     libdpdk = bool(payload.get("dpdk_installed"))
     tx_worker = bool(payload.get("tx_worker_exists"))
     hugepages = bool(payload.get("hugepages_configured"))
-    iommu = bool(payload.get("iommu_enabled"))
-    vfio_pci = bool(payload.get("vfio_pci_loaded"))
+    # Older servers do not send vfio_loaded; vfio-pci cannot be loaded
+    # without it.
+    payload = {**payload, "vfio_loaded": (
+        payload.get("vfio_loaded") or payload.get("vfio_pci_loaded"))}
+    iommu = part_state(payload, "iommu_enabled")
+    vfio_pci = part_state(payload, "vfio_pci_loaded")
 
     # Detail rows for the tooltip — built incrementally so the order
     # is stable.
@@ -340,8 +352,11 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         f"{payload.get('hugepage_size', '?')})" if hugepages else "not allocated"
     ))
     iommu_detail = payload.get("iommu_details") or ("on" if iommu else "off")
-    rows.append(("IOMMU", iommu_detail))
-    rows.append(("vfio-pci", "loaded" if vfio_pci else "not loaded"))
+    rows.append(("IOMMU", f"off ({ONLY_VFIO_CARDS})" if iommu is None
+                 else iommu_detail))
+    rows.append(("vfio-pci", "loaded" if vfio_pci
+                 else f"not loaded ({ONLY_VFIO_CARDS})" if vfio_pci is None
+                 else "not loaded"))
 
     # v0.3.11 fix #5: surface the bound-NIC count in the tooltip so
     # operators know their bound NICs aren't lost — they're just
@@ -373,10 +388,9 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         missing_items.append("tx_worker")
     if not hugepages:
         missing_items.append("hugepages")
-    if not iommu:
-        missing_items.append("IOMMU")
-    if not vfio_pci:
-        missing_items.append("vfio-pci")
+    cards_wait = (missing_for_vfio_cards(payload)
+                  if vfio_needed(payload) else [])
+    missing_items += cards_wait
     summary_line = ""
     if missing_items:
         summary_line = (
@@ -404,16 +418,15 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
                 tip + "\n\nUse-DPDK on streams will silently fall back "
                       "to Scapy.")
 
-    if hugepages and iommu and vfio_pci:
-        return ("green", "DPDK: ready", tip)
-
-    # libdpdk + tx_worker present, but at least one of the "usually
-    # required" subsystems is missing. Mellanox / mlx5 NICs don't need
-    # the others — call it degraded, not unusable.
-    return ("amber", "DPDK: degraded",
-            tip + "\n\nSome NICs (Mellanox / mlx5) work without "
-                  "hugepages / vfio. Others won't — check the "
-                  "specific interface state in Tools → DPDK.")
+    if not hugepages:
+        return ("amber", "DPDK: degraded",
+                tip + "\n\nWithout hugepages no card can send with DPDK, "
+                      "NVIDIA/Mellanox cards included.")
+    hint = card_hint(payload)
+    tip += f"\n\n{hint}" if hint else ""
+    if cards_wait:
+        return ("amber", "DPDK: degraded", tip)
+    return ("green", "DPDK: ready", tip)
 
 
 def _auth_headers() -> Dict[str, str]:

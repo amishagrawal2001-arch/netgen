@@ -18507,7 +18507,9 @@ def dpdk_status():
             "iommu_details": iommu_details,
             "vfio_pci_loaded": vfio_pci_loaded,
             "vfio_loaded": vfio_loaded,
-            "interfaces": interfaces,
+            # Without the DPDK tools, the kernel's own list: a client needs
+            # the cards to know whether IOMMU and vfio matter here.
+            "interfaces": interfaces or _get_interfaces_from_sys(),
             # v0.2.77: ABI / build-freshness indicators.
             "dpdk_version": dpdk_version,
             "tx_worker_built": tx_worker_built,

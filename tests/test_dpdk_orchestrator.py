@@ -158,7 +158,8 @@ def test_bind_always_included_even_when_bound_nic_exists():
 
 def test_is_dpdk_ready_requires_bound_nic():
     """All prereqs satisfied + NO bound NIC → not ready. Operator
-    still needs to bind something before traffic flows."""
+    still needs to bind something before traffic flows. (An empty list in
+    the status itself means that the server could not list its cards.)"""
     from utils.dpdk_orchestrator import is_dpdk_ready
     base = {
         "dpdk_installed": True,
@@ -168,7 +169,10 @@ def test_is_dpdk_ready_requires_bound_nic():
         "vfio_pci_loaded": True,
         "hugepages_configured": True,
     }
-    assert not is_dpdk_ready({**base, "interfaces": []})
+    assert not is_dpdk_ready({
+        **base, "interfaces": [{"name": "eth1", "driver": "i40e"}],
+    })
+    assert not is_dpdk_ready(base, [])
     assert is_dpdk_ready({
         **base, "interfaces": [{"name": "eth1", "driver": "vfio-pci"}],
     })
