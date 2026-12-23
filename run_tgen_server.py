@@ -12141,7 +12141,7 @@ def configure_bgp():
                 from utils.frr_docker import configure_bgp_neighbor
                 
                 # Get loopback IPv4 from database for use_loopback_ip check
-                loopback_ipv4 = None
+                loopback_ipv4 = device_data = None
                 try:
                     # Module-level `device_db` is already in scope —
                     # rebinding to a local would promote `device_db`
@@ -12164,7 +12164,9 @@ def configure_bgp():
                 else:
                     update_source_ipv4 = bgp_config.get("bgp_update_source_ipv4")
                     if not update_source_ipv4:
-                        update_source_ipv4 = ipv4.split('/')[0] if ipv4 else None
+                        # v0.5.428: a DHCP client sends no address, its lease is in the
+                        # row. FRR took "update-source None" for an interface.
+                        update_source_ipv4 = (ipv4 or (device_data or {}).get("ipv4_address") or "").split('/')[0]
                         logging.info(f"[BGP CONFIGURE] Using interface IPv4 {update_source_ipv4} as update-source (default)")
                 
                 for neighbor_ip in ipv4_neighbors_list:
@@ -12193,7 +12195,7 @@ def configure_bgp():
                 from utils.frr_docker import configure_bgp_neighbor
                 
                 # Get loopback IPv6 from database for use_loopback_ip check
-                loopback_ipv6 = None
+                loopback_ipv6 = device_data = None
                 try:
                     # Same scoping rationale as the loopback_ipv4
                     # block above — don't rebind device_db locally.
@@ -12213,7 +12215,7 @@ def configure_bgp():
                 else:
                     update_source_ipv6 = bgp_config.get("bgp_update_source_ipv6")
                     if not update_source_ipv6:
-                        update_source_ipv6 = ipv6.split('/')[0] if ipv6 else None
+                        update_source_ipv6 = (ipv6 or (device_data or {}).get("ipv6_address") or "").split('/')[0]
                         logging.info(f"[BGP CONFIGURE] Using interface IPv6 {update_source_ipv6} as update-source (default)")
                 
                 for neighbor_ip in ipv6_neighbors_list:

@@ -1145,6 +1145,16 @@ def test_stop_start_and_delete_on_a_dhcp_client(rig):
     assert_bgp_deleted(rig)
 
 
+def test_a_dhcp_client_peers_from_its_lease(rig):
+    """It has no address in the request and no source in the config."""
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client", "ipv4_address": "10.77.0.1/24"})
+    cfg = dict(config(v4=f"{A4},{B4}", v6=""), bgp_update_source_ipv4="")
+    assert rig.post("/api/device/bgp/configure", bgp_config=cfg, ipv4="", ipv6="") == 200, rig.last
+    sources = [line for lines in rig.blocks().values() for line in lines if "update-source" in line]
+    assert sorted(line.split()[1:] for line in sources) == [
+        [A4, "update-source", "10.77.0.1"], [B4, "update-source", "10.77.0.1"]]
+
+
 def test_start_restores_pools_of_bgp_neighbors_only(rig, monkeypatch):
     """device_route_pools is shared: OSPF and IS-IS keep theirs under the
     area id. Start took "0.0.0.0" for a BGP neighbor."""
