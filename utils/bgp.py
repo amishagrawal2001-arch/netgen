@@ -1458,8 +1458,19 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         except Exception as _vrf_exc:
             logging.warning(f"[BGP] VRF detection failed, using default VRF: {_vrf_exc}")
 
+        # v0.5.428: inbound permit-all for every neighbor/AF below, so an
+        # eBGP neighbor with no route pools doesn't discard every
+        # received route under FRR's ebgp-requires-policy. Defined in
+        # config node before `router bgp`. See
+        # utils.frr_docker.BGP_INBOUND_PERMIT_ALL_RM.
+        from utils.frr_docker import (
+            bgp_inbound_permit_all_rm_lines,
+            bgp_inbound_permit_all_neighbor_line,
+        )
+
         vtysh_commands = [
             "configure terminal",
+            *bgp_inbound_permit_all_rm_lines(),
             router_clause,
             f"bgp router-id {router_id}",
             "bgp log-neighbor-changes",
@@ -1549,8 +1560,11 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             vtysh_commands.extend([
                 "address-family ipv4 unicast",
                 f"neighbor {neighbor_ipv4} activate",
+                # v0.5.428: inbound policy (route-pool configure swaps
+                # in RM-IMPORT-<slug>; outbound untouched).
+                bgp_inbound_permit_all_neighbor_line(neighbor_ipv4),
             ])
-            
+
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
             if is_ibgp:
                 vtysh_commands.append(f"neighbor {neighbor_ipv4} next-hop-self")
@@ -1578,8 +1592,10 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             vtysh_commands.extend([
                 "address-family ipv6 unicast",
                 f"neighbor {neighbor_ipv6} activate",
+                # v0.5.428: inbound policy — see the IPv4 block above.
+                bgp_inbound_permit_all_neighbor_line(neighbor_ipv6),
             ])
-            
+
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
             if is_ibgp:
                 vtysh_commands.append(f"neighbor {neighbor_ipv6} next-hop-self")
@@ -1598,9 +1614,20 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                     logging.info(f"[BGP] Advertising IPv6 network {network}")
                 except Exception as e:
                     logging.warning(f"[BGP] Failed to calculate IPv6 network for {ipv6}: {e}")
-            
+
             vtysh_commands.append("exit-address-family")
-        
+
+            # v0.5.428: `neighbor <v6> remote-as` above also activated the
+            # IPv6 neighbor in ipv4 unicast (FRR's default `bgp default
+            # ipv4-unicast`). Give that AF the inbound permit-all too, or a
+            # DUT negotiating IPv4 unicast on this session has every IPv4
+            # route discarded. Activation (and so outbound) is unchanged.
+            vtysh_commands.extend([
+                "address-family ipv4 unicast",
+                bgp_inbound_permit_all_neighbor_line(neighbor_ipv6),
+                "exit-address-family",
+            ])
+
         # Configure BGP EVPN if VXLAN is enabled
         # Reuse vxlan_config from earlier iBGP detection if available
         if vxlan_config:

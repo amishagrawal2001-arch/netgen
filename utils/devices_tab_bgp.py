@@ -12,6 +12,8 @@ from PyQt5.QtCore import Qt, QSize, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon
 import requests
 import logging
+
+from utils.device_db_snapshot import FRESH_SEC, PENDING
 logger = logging.getLogger(__name__)
 import ipaddress
 
@@ -324,7 +326,10 @@ class BGPHandler:
                     self.finished_probe.emit()
 
             _w = _BgpRefreshWorker(server_url, selected_device_ids)
-            _w.finished_probe.connect(lambda: self.parent.update_bgp_table())
+            def _after_probe():
+                # The probe just rewrote the DB rows: render from a fetch made after it.
+                self.parent.device_db_snapshot.refresh_after_write("bgp", self.parent.update_bgp_table)
+            _w.finished_probe.connect(_after_probe)
             try:
                 from utils.qthread_keepalive import keep as _keep
                 _keep(_w)
@@ -381,16 +386,12 @@ class BGPHandler:
                 if not gateway:
                         return "Gateway Not Configured"
             
-            server_url = self.parent.get_server_url(silent=True)
-            if not server_url or not device_id:
-                return "Unknown"
-            
-            # Get device information from database instead of direct BGP status
+            snap_state, device_data = self.parent.device_db_snapshot.lookup(device_id)
+            if snap_state == PENDING:
+                return "Checking"
+
             try:
-                response = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=1)
-                if response.status_code == 200:
-                    device_data = response.json()
-                    
+                if device_data is not None:
                     # Check if device is running
                     device_status = device_data.get('status', 'Unknown')
                     if device_status != 'Running':
@@ -450,6 +451,9 @@ class BGPHandler:
         try:
             from utils.qt_table_guard import table_has_open_editor
             if table_has_open_editor(self.parent.bgp_table):
+                # A render queued on a fetch would be lost: retry it.
+                if self.parent.device_db_snapshot.is_delivering():
+                    self.parent.device_db_snapshot.defer("bgp", self.parent.update_bgp_table)
                 return
         except Exception:
             pass
@@ -611,8 +615,8 @@ class BGPHandler:
         else:
             # Update from device configurations - one row per neighbor IP
             try:
-                # Updating BGP table from device configurations
-                
+                self.parent.device_db_snapshot.ensure_fresh("bgp", self.parent.update_bgp_table)
+
                 # Get selected interfaces from server_tree (same logic as device table)
                 selected_interfaces = set()
                 if hasattr(self.parent.main_window, 'server_tree') and self.parent.main_window.server_tree:
@@ -703,6 +707,8 @@ class BGPHandler:
                                 elif bgp_state in ["Idle", "Connect", "Active"]:
                                     bgp_status_item.setIcon(self.parent.orange_dot)
                                     bgp_status_item.setToolTip(f"BGP {bgp_state}")
+                                elif bgp_state == "Checking":
+                                    bgp_status_item.setToolTip("Checking BGP status…")
                                 elif bgp_state in ["Unknown", "Unknown (No Gateway)", "Gateway Not Configured", "Device Not Configured", "Device Not Started"]:
                                     bgp_status_item.setIcon(self.parent.red_dot)
                                     bgp_status_item.setToolTip(f"BGP {bgp_state}")
@@ -774,6 +780,8 @@ class BGPHandler:
                                 elif bgp_state in ["Idle", "Connect", "Active"]:
                                     bgp_status_item.setIcon(self.parent.orange_dot)
                                     bgp_status_item.setToolTip(f"BGP {bgp_state}")
+                                elif bgp_state == "Checking":
+                                    bgp_status_item.setToolTip("Checking BGP status…")
                                 elif bgp_state in ["Unknown", "Unknown (No Gateway)", "Gateway Not Configured", "Device Not Configured", "Device Not Started"]:
                                     bgp_status_item.setIcon(self.parent.red_dot)
                                     bgp_status_item.setToolTip(f"BGP {bgp_state}")
@@ -2189,6 +2197,8 @@ class BGPHandler:
     
     def _on_bgp_apply_finished(self, results, progress, devices_to_apply_bgp, devices_to_remove_bgp):
         """Handle BGP apply completion (called from worker thread via signal)."""
+        # The server rows just changed: the next render must re-fetch.
+        self.parent.device_db_snapshot.invalidate()
         # Close progress dialog
         progress.close()
         
@@ -2275,10 +2285,8 @@ class BGPHandler:
             )
             dialog.exec_()
 
-        # CRITICAL: Defer table update to prevent UI blocking
-        # Use QTimer to defer table update to next event loop iteration
-        from PyQt5.QtCore import QTimer
-        QTimer.singleShot(0, self.update_bgp_table)
+        # Re-render from a fetch made after the apply (off the UI thread).
+        self.parent.device_db_snapshot.refresh_after_write("bgp", self.update_bgp_table)
 
 
     def start_bgp_protocol(self):
@@ -2332,7 +2340,7 @@ class BGPHandler:
             self.parent.stop_bgp_monitoring()
             return
             
-        # Update BGP table which will refresh all BGP statuses
-        self.parent.update_bgp_table()
-        # Periodic BGP status check completed
+        # Fetch statuses off the UI thread, then re-render once they land.
+        self.parent.device_db_snapshot.request_refresh(
+            "bgp", self.parent.update_bgp_table, max_age=FRESH_SEC)
     

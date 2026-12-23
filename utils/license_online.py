@@ -297,7 +297,17 @@ def heartbeat() -> Tuple[str, str]:
         clear_session()
         _audit("online-signed-out", f"reason={code}")
         return "revoked", explain(code)
-    return "offline", f"Unexpected answer from the license server (HTTP {status})."
+    # Server reached but refused the seat with a shape we don't recognise
+    # (new backend version, INVALID with no code, 4xx). Treating this as
+    # "offline" would silently extend access for OFFLINE_GRACE_HOURS, so
+    # clear the session. 5xx / 429 is a transient server-side issue — keep
+    # the session and let the offline grace window apply.
+    if status >= 500 or status == 429:
+        return "offline", f"License server busy (HTTP {status})."
+    clear_session()
+    _audit("online-signed-out", f"reason=UNRECOGNISED status={status} code={code or '-'}")
+    msg = explain(code) if code else f"The license server refused this (HTTP {status})."
+    return "revoked", msg
 
 
 def sign_out() -> str:

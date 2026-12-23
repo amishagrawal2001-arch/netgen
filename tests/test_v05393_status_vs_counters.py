@@ -43,19 +43,23 @@ def test_j1_marker_present():
 
 
 def test_j1_counters_override_tracker_miss():
+    """UPDATED in v0.5.428 (streams bug 1). This test used to pin the
+    J1 behaviour "DB Running + not in stream_tracker + tx/rx_count > 0
+    -> keep 'Running'". tx_count/rx_count are CUMULATIVE (stop_stream
+    keeps them), so that rule kept a finished stream 'Running' until
+    the poll thread reconciled, and the M3 mirror of it kept every
+    finished stream 'Running' forever. Liveness is now tracker
+    membership alone; the behaviour is covered end-to-end in
+    tests/test_v05428_stream_stats_status.py. Here we only pin that
+    the cumulative-counter override is gone."""
     src = _read("run_tgen_server.py")
-    # Scan the verifier block
     _idx = src.index("v0.5.393 (audit streams J1)")
-    body = src[_idx:_idx + 3000]
-    # Reads both tx and rx counts as ints from the stream dict
-    assert 'int(stream.get("tx_count", 0)' in body
-    assert 'int(stream.get("rx_count", 0)' in body
-    # Guards downgrade with counter check
-    assert "if tx_count_now > 0 or rx_count_now > 0:" in body
-    # Keeps Running on non-zero counters
+    body = src[_idx:_idx + 6000]
+    assert "if tx_count_now > 0 or rx_count_now > 0:" not in body
+    assert "trusting counters" not in body
+    # Liveness comes from the tracker lookup
+    assert "if is_actually_running:" in body
     assert 'actual_status = "Running"' in body
-    # Logs the drift
-    assert "tracker drift" in body.lower()
 
 
 def test_j1_still_downgrades_on_zero_counters():

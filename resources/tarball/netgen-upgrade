@@ -104,6 +104,42 @@ def _verify_new_version(timeout_s: int = 30) -> bool:
     return False
 
 
+def _keep_tarball_shim(new_bytes, current_bytes):
+    """Return new_bytes in the tarball's shim form when current_bytes has it.
+
+    v0.5.428. The tarball build (.github/workflows/build-server-tarball.yml)
+    writes bin/netgen-{install,upgrade,uninstall} as:
+        line 1   #!/bin/sh
+        line 2   the sh/Python shim: three double quotes, then
+                 exec" "$(dirname "$(readlink -f "$0")")/../netgen-venv/bin/python3" "$0" "$@"
+        line 3   the source's line 2 without its opening three quotes
+        line 4+  the source from its line 3 on
+    so the script runs under the bundled Python from any path. The wheel's
+    resources/tarball/netgen-upgrade is the plain source
+    (#!/usr/bin/env python3): copying it over verbatim dropped the shim,
+    so every later upgrade ran under whatever python3 was on PATH.
+
+    When current_bytes starts with the shim, rewrite new_bytes the same
+    way, keeping current_bytes' own first two lines, so the result is
+    byte-identical to a fresh tarball build of the same source and an
+    in-sync install compares equal. Otherwise (dev checkout, installs
+    without the shim, or new_bytes not laid out like the source) return
+    new_bytes unchanged. run_tgen_server.py and
+    scripts/tarball/netgen-upgrade carry identical copies of this
+    function (pinned by tests/test_v05428_upgrade_selfheal_keeps_shim.py).
+    """
+    cur = current_bytes.split(b"\n", 2)
+    if (len(cur) < 3 or cur[0] != b"#!/bin/sh"
+            or not cur[1].startswith(b'"""exec" ')):
+        return new_bytes
+    new = new_bytes.split(b"\n", 2)
+    if (len(new) < 3 or not new[0].startswith(b"#!")
+            or new[0] == b"#!/bin/sh"
+            or not new[1].startswith(b'"""')):
+        return new_bytes
+    return b"\n".join((cur[0], cur[1], new[1][3:], new[2]))
+
+
 def _maybe_self_update_and_reexec(wheel: Path, argv: list[str]) -> None:
     """If the wheel's bundled netgen-upgrade differs from this
     running script, overwrite this script with the bundled copy
@@ -148,6 +184,11 @@ def _maybe_self_update_and_reexec(wheel: Path, argv: list[str]) -> None:
             f"{exc}. Running with current version."
         )
         return
+
+    # v0.5.428: keep the tarball's sh/Python shim so the re-exec (and
+    # every later upgrade) runs under the bundled Python, not whatever
+    # python3 is on PATH.
+    new_bytes = _keep_tarball_shim(new_bytes, current_bytes)
 
     if new_bytes == current_bytes:
         logger.info(
@@ -470,13 +511,28 @@ def _rebuild_rx_worker(install_root: Path, venv_py: Path) -> None:
         )
 
 
+def _help_text() -> str:
+    """The module docstring for --help, without the tarball shim line.
+
+    v0.5.428: the tarball build merges its sh/Python shim into the
+    opening of the module docstring (line 2 becomes the docstring's
+    opening quotes followed by `exec" "...python3" "$0" "$@"`), so in
+    bin/netgen-upgrade __doc__ starts with that shim line.
+    """
+    doc = __doc__ or ""
+    first, sep, rest = doc.partition("\n")
+    if sep and first.startswith('exec" '):
+        return rest
+    return doc
+
+
 def main() -> int:
     _setup_logging()
     _require_root()
 
     argv = sys.argv[1:]
     if not argv or argv[0] in ("-h", "--help"):
-        print(__doc__)
+        print(_help_text())
         return 0
 
     # First non-flag arg is the wheel path.

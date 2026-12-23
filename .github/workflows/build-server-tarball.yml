@@ -389,15 +389,46 @@ jobs:
             # 2 is a lone string expression, line 3+ is the real code.
             #
             # Works at ANY extract path — the shim finds its own
-            # bundled Python via `$(dirname "$0")/../netgen-venv/bin/
-            # python3`. If the operator extracts to /tmp/netgen-server,
+            # bundled Python relative to the script's real location.
+            # If the operator extracts to /tmp/netgen-server,
             # bin/netgen-install now runs; the Python code then warns
             # about the non-canonical location + writes the systemd
             # unit against wherever they are.
+            #
+            # v0.5.428 fix of the v0.5.256 shim — no tarball had been
+            # built since v0.5.256 because of it:
+            #   * The v0.5.256 line 2
+            #       "exec" "$(cd "$(dirname "$0")" && pwd)/..." "$0" "$@"
+            #     is NOT valid Python: the nested double quotes close
+            #     the string literal early, leaving a bare `$(dirname`
+            #     (SyntaxError). The smoke test's py_compile failed
+            #     every build.
+            #   * `$(dirname "$0")` is the symlink's dir when run via
+            #     the /usr/local/bin/netgen-* symlinks netgen-install
+            #     creates (`sudo netgen-upgrade x.whl`), i.e. it looked
+            #     for /usr/local/netgen-venv. readlink -f resolves the
+            #     script's real path first.
+            # Line 2 now OPENS the module docstring: for sh it is
+            # `"" "exec"` = exec <bundled python> <script> <args>; for
+            # Python it is the start of the source's own docstring,
+            # whose first line (minus its opening quotes) follows as
+            # line 3. So the file parses, and __doc__ keeps the real
+            # text after one shim line (netgen-upgrade strips it for
+            # --help). The shim line must never contain three double
+            # quotes in a row, or Python's docstring ends early.
+            line2=$(sed -n '2p' "$src")
+            case "$line2" in
+              '"""'*) ;;
+              *)
+                echo "ERROR: $src line 2 must open the module docstring with three double quotes (the shim merges into it)"
+                exit 1
+                ;;
+            esac
             {
               echo '#!/bin/sh'
-              echo '"exec" "$(cd "$(dirname "$0")" && pwd)/../netgen-venv/bin/python3" "$0" "$@"'
-              tail -n +2 "$src"  # drop the source's `#!/usr/bin/env python3` shebang
+              printf '%s\n' '"""exec" "$(dirname "$(readlink -f "$0")")/../netgen-venv/bin/python3" "$0" "$@"'
+              printf '%s\n' "${line2#'"""'}"  # rest of the docstring's first line
+              tail -n +3 "$src"  # drop the source's `#!/usr/bin/env python3` shebang + line 2
             } > "$dst"
             chmod 0755 "$dst"
             # Sanity check the rewrite landed AND the shim still runs
@@ -489,24 +520,60 @@ jobs:
           echo "Verifying run_tgen_server is importable..."
           "$ROOT/netgen-venv/bin/python" -c "import run_tgen_server"
 
-          # Verify the install/upgrade/uninstall scripts at least
-          # parse + have the rewritten shebang. We can't actually
-          # RUN them on the CI runner (they require root + want to
-          # write /etc/systemd/...), but we can syntax-check.
+          # Verify the install/upgrade/uninstall scripts parse as
+          # Python and start with the v0.5.256 sh/Python shim. Parse
+          # with compile() rather than `py_compile`, which would
+          # write bin/__pycache__/ into the tarball.
+          #
+          # v0.5.428: the shebang check used to grep for the pre-
+          # v0.5.256 absolute `#!/opt/netgen-server/netgen-venv/bin/
+          # python`, so it could never pass once the shim landed.
           for script in netgen-install netgen-upgrade netgen-uninstall; do
             echo "Syntax-checking bin/$script..."
-            "$ROOT/netgen-venv/bin/python" -m py_compile "$ROOT/bin/$script"
-            # And confirm the shebang was rewritten to point at the
-            # bundled venv (not /usr/bin/env). Without this the
-            # rewrite step regression would surface only at the
-            # operator's first install.
-            grep -q '^#!/opt/netgen-server/netgen-venv/bin/python' \
-              "$ROOT/bin/$script" || {
-                echo "ERROR: bin/$script shebang not rewritten"
-                head -1 "$ROOT/bin/$script"
-                exit 1
-              }
+            "$ROOT/netgen-venv/bin/python" -c \
+              'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' \
+              "$ROOT/bin/$script"
+            [ "$(head -1 "$ROOT/bin/$script")" = '#!/bin/sh' ] || {
+              echo "ERROR: bin/$script line 1 is not #!/bin/sh"
+              head -2 "$ROOT/bin/$script"
+              exit 1
+            }
+            sed -n '2p' "$ROOT/bin/$script" | grep -q '^"""exec" ' || {
+              echo "ERROR: bin/$script line 2 is not the bundled-Python shim"
+              head -2 "$ROOT/bin/$script"
+              exit 1
+            }
           done
+
+          # v0.5.428: actually RUN a script through the shim, from
+          # this non-canonical extract path and through a symlink like
+          # the /usr/local/bin/netgen-* ones netgen-install creates.
+          # netgen-upgrade --help only checks for root, logs to stdout
+          # and prints its docstring, so it is safe on the runner.
+          # Syntax checks alone let the v0.5.256 shim ship broken.
+          # (Output is captured, then read with sed: `| head -1` under
+          # pipefail can fail on SIGPIPE, and a failing $(...) under
+          # set -e would exit before the error message.)
+          echo "Running bin/netgen-upgrade --help through the shim..."
+          HELP_OUT=$(sudo -n "$ROOT/bin/netgen-upgrade" --help 2>&1) || HELP_OUT="(exit $?) $HELP_OUT"
+          printf '%s\n' "$HELP_OUT" | sed -n '1,3p'
+          case "$(printf '%s\n' "$HELP_OUT" | sed -n '1p')" in
+            'netgen-upgrade — '*) ;;
+            *)
+              echo "ERROR: shim did not reach the bundled Python (or --help lost the docstring)"
+              exit 1
+              ;;
+          esac
+          ln -sf "$PWD/$ROOT/bin/netgen-upgrade" "$RUNNER_TEMP/netgen-upgrade"
+          LINK_OUT=$(sudo -n "$RUNNER_TEMP/netgen-upgrade" --help 2>&1) || LINK_OUT="(exit $?) $LINK_OUT"
+          case "$(printf '%s\n' "$LINK_OUT" | sed -n '1p')" in
+            'netgen-upgrade — '*) ;;
+            *)
+              printf '%s\n' "$LINK_OUT" | sed -n '1,3p'
+              echo "ERROR: shim fails when run through a symlink (/usr/local/bin/netgen-upgrade)"
+              exit 1
+              ;;
+          esac
 
       # ─────────────────────────────────────────────────── pack tarball
       - name: Pack tarball

@@ -190,6 +190,16 @@ route-map PERMIT_ALL_V6 permit 10
  match ipv6 address PERMIT_ALL_V6
 exit
 
+# Inbound policy for BGP neighbors (v0.5.428). FRR 8.5 "traditional"
+# defaults enable ebgp-requires-policy, so an eBGP neighbor with no
+# inbound policy discards every route it receives. No match clause:
+# permits every IPv4 and IPv6 prefix. The server binds it per neighbor
+# (and re-defines it at runtime, since this template only reaches
+# containers built from a fresh image). Keep the name in sync with
+# utils/frr_docker.py BGP_INBOUND_PERMIT_ALL_RM.
+route-map NETGEN-IMPORT-ALL permit 10
+exit
+
 #----------------------------------------------
 # Static Routes (Optional)
 #----------------------------------------------

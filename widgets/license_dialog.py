@@ -188,7 +188,6 @@ class LicenseDialog(QDialog):
                 "Locked features: DPDK Blast, RDMA Blast, "
                 "RDMA Topology, RFC 2544."
             )
-        self._deactivate_btn.setEnabled(bool(lic.jwt_token))
         # v0.5.184: when running under a trial, promote Activate to
         # the primary CTA so the operator sees "here's where I paste
         # my paid key" without hunting. Also highlight it if we're

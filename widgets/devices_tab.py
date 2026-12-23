@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
 
 from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
 from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal, QThread
-import os, json,logging,requests,ipaddress,uuid,copy
+import os, json,logging,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -22,6 +22,7 @@ from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
+from utils.server_errors import protocol_errors, request_error_reason, response_reason
 from .add_device_dialog import AddDeviceDialog
 # Audit MED #7: removed `from .unified_add_device_dialog import
 # UnifiedAddDeviceDialog`. The class was imported here but never
@@ -126,7 +127,13 @@ class DeviceOperationWorker(QThread):
                         # Signal UI update
                         self.device_status_updated.emit(row, "Running", "Device Running")
                         
-                        results.append(f"✅ {device_name}: Started successfully")
+                        # v0.5.428: the device runs, a protocol does not
+                        missing = protocol_errors(response)
+                        if missing:
+                            results.append(f"⚠️ {device_name}: Started, but without " + "; ".join(
+                                f"{protocol} ({reason})" for protocol, reason in missing.items()))
+                        else:
+                            results.append(f"✅ {device_name}: Started successfully")
                         successful_count += 1
                     else:
                         results.append(f"❌ {device_name}: Server error {response.status_code}")
@@ -460,7 +467,9 @@ class MultiDeviceApplyWorker(QThread):
                     # server). Fold them into the success message so
                     # the operator sees them in the Apply Results
                     # dialog without having to dig into logs.
-                    warnings = device_info.get("_apply_warnings") or []
+                    warnings = list(device_info.get("_apply_warnings") or [])
+                    if device_info.get("_isis_not_removed"):
+                        warnings.append({"message": device_info["_isis_not_removed"]})
                     if warnings:
                         warn_lines = "\n  ".join(
                             w.get("message", str(w)) for w in warnings
@@ -1618,6 +1627,10 @@ class DevicesTab(QWidget):
         # Migrate existing interface keys to include TG ID prefix (if needed)
         self._migrate_interface_keys()
         
+        # Protocol tables read device status from this (fetched off the UI thread).
+        from utils.device_db_snapshot import DeviceDbSnapshot
+        self.device_db_snapshot = DeviceDbSnapshot(self)
+
         # Initialize protocol handlers
         self.bgp_handler = BGPHandler(self)
         self.ospf_handler = OSPFHandler(self)
@@ -3060,7 +3073,8 @@ class DevicesTab(QWidget):
                     + ", ".join(failed_devices)
                 )
         
-        # Refresh VXLAN table and device table
+        # Refresh VXLAN table and device table (re-fetching the rows just written)
+        self.device_db_snapshot.invalidate()
         if hasattr(self, "vxlan_handler") and self.vxlan_handler:
             self.vxlan_handler.refresh_vxlan_table()
         self.update_device_table(self.main_window.all_devices)
@@ -3432,6 +3446,8 @@ class DevicesTab(QWidget):
             logging.error(f"[DEVICE STATUS UPDATE ERROR] Row {row}: {e}")
     def _on_device_operation_finished(self, results, successful_count, failed_count, selected_rows):
         """Handle completion of device operation worker."""
+        # The server rows just changed: the next protocol render must re-fetch.
+        self.device_db_snapshot.invalidate()
         # Print results to console
         if results:
             logger.debug(f"\n{'='*60}")
@@ -3482,6 +3498,15 @@ class DevicesTab(QWidget):
         # Clear the operation type flag
         if hasattr(self, '_current_operation_type'):
             delattr(self, '_current_operation_type')
+        
+        incomplete = [result for result in results if result.startswith("⚠️")]
+        if incomplete:
+            dialog = MultiDeviceResultsDialog(
+                "Device Start Incomplete",
+                f"{len(incomplete)} device(s) started, but not with all their protocols.",
+                incomplete, self)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.open()
     
     def _refresh_device_table_from_database(self, selected_rows):
         """Refresh device table status + ARP colors for the given rows.
@@ -4016,12 +4041,16 @@ class DevicesTab(QWidget):
             if not protocols_to_refresh:
                 return
                 
+            # Start/stop just changed the rows: render from ONE fetch made after it.
+            renders = {}
             if "BGP" in protocols_to_refresh:
-                self._safe_update_bgp_table()
+                renders["bgp"] = self._safe_update_bgp_table
             if "OSPF" in protocols_to_refresh:
-                self._safe_update_ospf_table()
+                renders["ospf"] = self._safe_update_ospf_table
             if "IS-IS" in protocols_to_refresh:
-                self._safe_update_isis_table()
+                renders["isis"] = self._safe_update_isis_table
+            if renders:
+                self.device_db_snapshot.refresh_after_write_all(renders)
             
             logger.info(f"Refreshed protocols: {', '.join(protocols_to_refresh)}")
         
@@ -4422,6 +4451,24 @@ class DevicesTab(QWidget):
         put("Loopback IPv4", loopback_ipv4 if loopback_ipv4 else "")
         put("Loopback IPv6", loopback_ipv6 if loopback_ipv6 else "")
 
+    @staticmethod
+    def _add_client_keys(row):
+        """v0.5.428: a device this client first sees in the server's database
+        has only the column names. Without its name nothing here finds it."""
+        for key, column in (
+            ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
+            ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
+            ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
+            ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"),
+        ):
+            value = str(row.get(column) or ("0" if key == "VLAN" else ""))
+            if column in ("ipv4_address", "ipv6_address"):
+                # A DHCP client's is the lease, not one to configure
+                value = "" if ISISHandler._is_dhcp_client(row) else value.split("/")[0]
+            row.setdefault(key, value)
+        for key, default in (("ipv4_mask", "24"), ("ipv6_mask", "64")):
+            row[key] = str(row.get(key) or default)
+
     def reload_devices_from_server(self):
         """Refresh the device list from the server-side database.
 
@@ -4497,6 +4544,7 @@ class DevicesTab(QWidget):
             url = f"{addr}/api/device/database/devices"
             loop = QEventLoop()
             worker = _DevFetchWorker(url)
+            fetched_at = time.time()
             worker.finished.connect(loop.quit)
             worker.start()
             loop.exec_()
@@ -4544,15 +4592,20 @@ class DevicesTab(QWidget):
                     if existing is not None:
                         if existing.get("_needs_apply") or existing.get("_is_new"):
                             continue  # Preserve user's pending edit
-                        existing.update({
+                        row = {
                             k: v for k, v in dev.items()
                             if not k.startswith("_")
-                        })
+                        }
+                        self.isis_handler.keep_unapplied_isis(existing, row, fetched_at)
+                        if "isis_config" in row:
+                            existing.pop("is_is_config", None)     # an old copy of it
+                        existing.update(row)
                     else:
                         # Server-side device new to us — add it,
                         # mark as already applied (no _is_new).
                         dev.setdefault("device_id", dev_id or str(uuid.uuid4()))
                         dev["Interface"] = iface
+                        self._add_client_keys(dev)
                         dev.setdefault("Status", dev.get("Status") or "Stopped")
                         bucket.append(dev)
 
@@ -6419,7 +6472,7 @@ class DevicesTab(QWidget):
                     "protocol_data": device_info.get("protocol_data", {}),
                     "bgp_config": device_info.get("bgp_config", {}),
                     "ospf_config": device_info.get("ospf_config", {}),
-                    "isis_config": device_info.get("isis_config", {}) or device_info.get("is_is_config", {}),
+                    "isis_config": ISISHandler._isis_config_to_send(device_info),
                     "dhcp_config": device_info.get("dhcp_config", {}),
                     "dhcp_mode": device_info.get("dhcp_mode", ""),
                     "vxlan_config": device_info.get("vxlan_config", {}),
@@ -6465,6 +6518,7 @@ class DevicesTab(QWidget):
             logger.debug(f"OSPF config: {device_info.get('ospf_config', {})}")
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
+            ISISHandler._keep_old_format_isis(device_info)
             # If device has an ID, fetch complete device data from database
             if device_id:
                 try:
@@ -6478,12 +6532,19 @@ class DevicesTab(QWidget):
                         db_protocols = self._convert_protocols_to_array(db_device_data.get("protocols", []))
                         existing_protocols = self._convert_protocols_to_array(device_info.get("protocols", []))
                         protocols_list = existing_protocols or db_protocols
+                        # v0.5.428: IS-IS unticked in Edit Device is not
+                        # missing here: the row's would undo that. With a
+                        # config, IS-IS came back since.
+                        isis_unticked = (device_info.get("_isis_unticked")
+                                         and not ISISHandler._isis_config(device_info))
+                        if isis_unticked:
+                            protocols_list = [p for p in protocols_list if p not in ("IS-IS", "ISIS")]
 
                         if not device_info.get("bgp_config"):
                             device_info["bgp_config"] = db_device_data.get("bgp_config", {})
                         if not device_info.get("ospf_config"):
                             device_info["ospf_config"] = db_device_data.get("ospf_config", {})
-                        if not device_info.get("isis_config"):
+                        if not device_info.get("isis_config") and not isis_unticked:
                             device_info["isis_config"] = db_device_data.get("isis_config", {}) or db_device_data.get("is_is_config", {})
                         # Preserve local vxlan_config if it exists (especially for multiple tunnels)
                         # Only use DB config if local doesn't have any
@@ -6525,8 +6586,7 @@ class DevicesTab(QWidget):
                     logger.debug(f"Error fetching device data from database: {e}")
             
             # Prepare payload for background worker
-            # Get ISIS config - handle both isis_config and is_is_config keys
-            isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
+            isis_config = ISISHandler._isis_config_to_send(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
                 protocols_list.append("DHCP")
@@ -6677,8 +6737,8 @@ class DevicesTab(QWidget):
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
             # Step 1: Apply basic device configuration (interface, IP addresses, routes)
-            # Get ISIS config - handle both isis_config and is_is_config keys
-            isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
+            ISISHandler._keep_old_format_isis(device_info)
+            isis_config = ISISHandler._isis_config_to_send(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
                 protocols_list.append("DHCP")
@@ -6770,6 +6830,11 @@ class DevicesTab(QWidget):
                 return False
             
             logger.info(f"Basic device configuration applied for {device_name}")
+            try:
+                answer = response.json()
+            except ValueError:
+                answer = None
+            self.isis_handler.read_device_apply_answer(device_info, answer)
 
             # Step 2: Configure BGP if enabled
             protocols = device_info.get("protocols", [])
@@ -6819,11 +6884,10 @@ class DevicesTab(QWidget):
                 logger.debug(f"OSPF not configured - protocols: {protocols}, ospf_config: {ospf_config}")
 
             # Step 4: Configure ISIS if enabled
-            # Get ISIS config - handle both isis_config and is_is_config keys
-            isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
+            isis_config = ISISHandler._isis_config(device_info)
             
             logger.debug(f"Checking ISIS - protocols: {protocols}, isis_config: {isis_config}")
-            if "IS-IS" in protocols and isis_config:
+            if ISISHandler._has_isis_label(device_info) and isis_config:
                 logger.info(f"Configuring ISIS for device {device_name}")
                 isis_success = self._apply_isis_to_server_sync(server_url, device_info)
                 if not isis_success:
@@ -7144,13 +7208,19 @@ class DevicesTab(QWidget):
         if dialog.exec_() != dialog.Accepted:
             return
 
+        # v0.5.428: get_values() returns None after showing a warning
+        # (invalid OSPF area / IS-IS NET). Unpacking None raised
+        # TypeError inside this Qt slot -> qFatal, client aborted.
+        _dialog_values = dialog.get_values()
+        if _dialog_values is None:
+            return
         (
             device_name, iface_name, mac, ipv4, ipv6, ipv4_mask, ipv6_mask,
             vlan, mtu, ipv4_gateway, ipv6_gateway, incr_mac, incr_ipv4, incr_ipv6, incr_gateway, incr_vlan, incr_vxlan, incr_count, ospf_config, bgp_config,
             dhcp_config, ipv4_octet_index, ipv6_hextet_index, mac_byte_index, gateway_octet_index, incr_dhcp_pool, dhcp_pool_octet_index,
             incr_loopback, loopback_ipv4_octet_index, loopback_ipv6_hextet_index, loopback_ipv4, loopback_ipv6, isis_config,
             vxlan_vni_increment_index, vxlan_local_octet_index, vxlan_remote_octet_index, vxlan_udp_increment_index
-        ) = dialog.get_values()
+        ) = _dialog_values
 
         # v0.5.377 (audit device-apply-empty-gateway-warn): confirm
         # when the operator is about to Apply an IPv4/IPv6 address
@@ -7206,7 +7276,12 @@ class DevicesTab(QWidget):
         
         # Create multiple devices if increment is enabled
         devices_to_create = []
-        
+
+        # v0.5.428: did the dialog auto-assign the IS-IS System ID?
+        # (Then each batch device gets its own, see the ISIS block.)
+        _isis_sid_auto = bool(getattr(dialog, "isis_system_id_auto", False))
+        _isis_batch_sids = set()
+
         if incr_count > 1 and (incr_mac or incr_ipv4 or incr_ipv6 or incr_gateway or incr_vlan or incr_loopback or incr_vxlan):
             # Create multiple devices with incremented values
             for i in range(incr_count):
@@ -7484,15 +7559,38 @@ class DevicesTab(QWidget):
                     logger.debug(f"Adding ISIS to device {current_name}")
                     # Create a copy of ISIS config and update it based on incremented values
                     incremented_isis_config = isis_config.copy()
-                    
+
+                    # v0.5.428: an auto-assigned System ID was derived
+                    # from device 1's addresses; copying it would give
+                    # every device in the batch the same NET (LSDB
+                    # collision). Re-derive it from this device's own
+                    # loopback / IPv4 / MAC. An operator-typed System ID
+                    # or full NET is left alone.
+                    if _isis_sid_auto and i > 0:
+                        from utils.isis_net import rederive_isis_system_id
+                        incremented_isis_config = rederive_isis_system_id(
+                            incremented_isis_config,
+                            loopback_ipv4=current_loopback_ipv4,
+                            ipv4=current_ipv4,
+                            mac=current_mac,
+                            taken=_isis_batch_sids,
+                        )
+                    _isis_batch_sids.add(incremented_isis_config.get("system_id"))
+
                     # Update interface in ISIS config if VLAN was incremented
                     if incr_vlan and i > 0:
                         if current_vlan and current_vlan != "0":
                             incremented_isis_config["interface"] = f"vlan{current_vlan}"
                     
-                    # Update IPv4/IPv6 enabled flags based on incremented addresses
-                    incremented_isis_config["ipv4_enabled"] = bool(current_ipv4)
-                    incremented_isis_config["ipv6_enabled"] = bool(current_ipv6)
+                    # Update IPv4/IPv6 enabled flags based on incremented addresses.
+                    # v0.5.428: the server follows them, so a family unticked in
+                    # the dialog stays off, and a DHCP client, which has no
+                    # address yet, keeps what was ticked. Ticked without an
+                    # address: no flag. False would keep it off once it gets one.
+                    if not (dhcp_config and (dhcp_config.get("mode") or "client").lower() == "client"):
+                        for _flag, _addr in (("ipv4_enabled", current_ipv4), ("ipv6_enabled", current_ipv6)):
+                            if not _addr and incremented_isis_config.get(_flag):
+                                del incremented_isis_config[_flag]
                     
                     # Initialize protocols as list and isis_config as separate field
                     # (Canonical key is isis_config; legacy is_is_config no longer
@@ -8129,6 +8227,18 @@ class DevicesTab(QWidget):
                 f"Failed to open NetGenAI:\n{str(e)}"
             )
     
+    def _protocols_dict_to_list(self, device):
+        """v0.5.428: old sessions keep the protocol configs in a `protocols`
+        dict. Edit Device works on a list and one key per protocol."""
+        protocols = device.get("protocols")
+        if isinstance(protocols, dict):
+            ISISHandler._keep_old_format_isis(device)
+            for name in ("BGP", "OSPF", "DHCP", "VXLAN"):
+                if protocols.get(name) and not device.get(f"{name.lower()}_config"):
+                    device[f"{name.lower()}_config"] = protocols[name]
+        if not isinstance(protocols, list):
+            device["protocols"] = self._convert_protocols_to_array(protocols)
+
     def get_device_info_by_name(self, device_name):
         """Get device info by name (wrapper around _find_device_by_name)."""
         return self._find_device_by_name(device_name)
@@ -8153,6 +8263,9 @@ class DevicesTab(QWidget):
             QMessageBox.warning(self, "Device Not Found", 
                               f"Could not find device '{device_name}' in data structure.")
             return
+
+        with self.device_mutate_lock:
+            self._protocols_dict_to_list(device_info)
 
         # Extract device information
         iface = device_info.get("Interface", "")
@@ -8215,16 +8328,19 @@ class DevicesTab(QWidget):
 
             existing_bgp  = device_info.get("bgp_config")  or {}
             existing_ospf = device_info.get("ospf_config") or {}
-            existing_isis = (device_info.get("isis_config")
-                             or device_info.get("is_is_config")
-                             or {})
+            existing_isis = ISISHandler._isis_config(device_info)
             existing_dhcp = device_info.get("dhcp_config") or {}
 
             bgp_on  = ("BGP"  in protocols_set) and bool(existing_bgp)
             ospf_on = ("OSPF" in protocols_set) and bool(existing_ospf)
             isis_on = (
-                ("ISIS" in protocols_set or "IS-IS" in protocols_set)
+                # v0.5.428: the row of a DHCP client can have the config
+                # without the label. Opened unticked, Save would drop it.
+                ("ISIS" in protocols_set or "IS-IS" in protocols_set
+                 or bool(device_info.get("isis_config")))
                 and bool(existing_isis)
+                # v0.5.428: the removal marker is truthy, but no config.
+                and not ISISHandler._is_isis_pending_removal(device_info)
             )
             dhcp_on = ("DHCP" in protocols_set) and bool(existing_dhcp)
 
@@ -8412,6 +8528,26 @@ class DevicesTab(QWidget):
                     dialog.isis_area_id_input.setText(
                         str(existing_isis.get("area_id", ""))
                     )
+                if hasattr(dialog, "isis_hello_interval_input"):
+                    dialog.isis_hello_interval_input.setText(
+                        str(existing_isis.get("hello_interval") or "10")
+                    )
+                # Else saving any change turns a deleted family on again.
+                if hasattr(dialog, "isis_toggle_ipv4") and hasattr(dialog, "isis_toggle_ipv6"):
+                    _isis_v4, _isis_v6 = ISISHandler._isis_families(device_info, existing_isis)
+                    dialog.isis_toggle_ipv4.setChecked(_isis_v4)
+                    dialog.isis_toggle_ipv6.setChecked(_isis_v6)
+                    # A family may be off only because it has no address:
+                    # tick it when it gets one in this dialog.
+                    _has_v4, _has_v6 = ISISHandler._isis_addressed_families(device_info)
+                    if not _has_v4:
+                        dialog.ipv4_checkbox.toggled.connect(
+                            lambda on: on and dialog.isis_toggle_ipv4.setChecked(True))
+                        dialog.dhcp_mode_combo.currentTextChanged.connect(
+                            lambda mode: mode == "Client" and dialog.isis_toggle_ipv4.setChecked(True))
+                    if not _has_v6:
+                        dialog.ipv6_checkbox.toggled.connect(
+                            lambda on: on and dialog.isis_toggle_ipv6.setChecked(True))
 
             # Refresh the dialog's protocol dropdown + visibility now
             # that the enable-checkboxes reflect actual state.
@@ -8476,6 +8612,12 @@ class DevicesTab(QWidget):
         # 37-tuple unpacked into 32 names threw `ValueError: too many values
         # to unpack` and the entire Save click silently failed. Matched to
         # the Add-path tuple now.
+        # v0.5.428: get_values() returns None after showing a warning
+        # (invalid OSPF area / IS-IS NET); unpacking it raised
+        # TypeError in this Qt slot and aborted the client.
+        _dialog_values = dialog.get_values()
+        if _dialog_values is None:
+            return
         (
             new_name, iface, mac, ipv4, ipv6, ipv4_mask, ipv6_mask,
             vlan, mtu, ipv4_gateway, ipv6_gateway,
@@ -8487,7 +8629,7 @@ class DevicesTab(QWidget):
             loopback_ipv4, loopback_ipv6, isis_config,
             vxlan_vni_increment_index, vxlan_local_octet_index,
             vxlan_remote_octet_index, vxlan_udp_increment_index,
-        ) = dialog.get_values()
+        ) = _dialog_values
 
         # v0.5.377 (audit device-apply-empty-gateway-warn): same
         # confirm gate as the Add-Device path. Edit-Save is the
@@ -8607,7 +8749,32 @@ class DevicesTab(QWidget):
 
             _set_protocol("OSPF", ospf_config, "ospf_config")
             _set_protocol("BGP",  bgp_config,  "bgp_config")
-            _set_protocol("IS-IS", isis_config, "isis_config")
+            # v0.5.428: a pending IS-IS removal opens unticked. Left that way
+            # it stays pending, else Apply could no longer retry it.
+            stored_isis = ISISHandler._isis_config(device_info)
+            had_isis = bool(stored_isis)
+            if ISISHandler._is_isis_pending_removal(device_info):
+                # Ticked again: it starts clean, as with Add IS-IS
+                isis_config = ISISHandler._isis_added_again(isis_config) if isis_config else stored_isis
+            elif isis_config:
+                # The dialog knows neither route pools nor these: it answers
+                # its defaults.
+                isis_config = {**stored_isis, **isis_config,
+                               **{k: stored_isis[k] for k in ("level", "metric", "hello_multiplier")
+                                  if k in stored_isis}}
+            # One label, and no old copy of the config: left here, the next
+            # Apply would send IS-IS again and the server would not remove it.
+            protocols_list[:] = dict.fromkeys("IS-IS" if p == "ISIS" else p for p in protocols_list)
+            device_info.pop("is_is_config", None)
+            if isis_config:
+                device_info.pop("_isis_unticked", None)
+
+            def _isis_extra_cleanup():
+                device_info.pop("_isis_edited", None)
+                if had_isis:
+                    device_info["_isis_unticked"] = True
+
+            _set_protocol("IS-IS", isis_config, "isis_config", extra_cleanup=_isis_extra_cleanup)
 
             def _dhcp_extra_cleanup():
                 # v0.5.229 (audit U client-6): pre-fix, disabling DHCP
@@ -10568,6 +10735,10 @@ class DevicesTab(QWidget):
         try:
             device_name = result_data.get("device_name", "Unknown")
             logger.info(f"✅ Successfully applied device configuration for '{device_name}'")
+            device = self._find_device_by_name(device_name)
+            if device:
+                self.isis_handler.read_device_apply_answer(device, result_data.get("response"))
+                self._show_isis_not_removed(self._take_isis_not_removed([device]))
 
             if hasattr(self, "dhcp_handler") and self.dhcp_handler:
                 QTimer.singleShot(200, self.dhcp_handler.refresh_dhcp_status)
@@ -10632,6 +10803,12 @@ class DevicesTab(QWidget):
     
     def _on_device_apply_finished(self, operation_type):
         """Handle device apply completion from background worker."""
+        # The server rows just changed: the next protocol render must re-fetch,
+        # and VXLAN (applied through this worker) repaints from post-write rows.
+        if getattr(self, "vxlan_handler", None):
+            self.device_db_snapshot.refresh_after_write("vxlan", self.vxlan_handler.refresh_vxlan_table)
+        else:
+            self.device_db_snapshot.invalidate()
         try:
             # Clean up worker reference - ensure thread is stopped first
             if hasattr(self, 'db_worker'):
@@ -10775,8 +10952,14 @@ class DevicesTab(QWidget):
     
     def _on_multi_device_apply_finished(self, results, successful_count, failed_count):
         """Handle completion of multi-device apply worker."""
+        # The server rows just changed: the next protocol render must re-fetch.
+        self.device_db_snapshot.invalidate()
         # Hide the inline progress widget regardless of outcome.
         self._hide_apply_progress()
+        # v0.5.428: taken now, a Retry below replaces the worker.
+        worker = getattr(self, "multi_device_apply_worker", None)
+        isis_not_removed = self._take_isis_not_removed(
+            [device_info for _, device_info in worker.devices_to_apply] if worker else [])
         try:
             # Print results to console
             if results:
@@ -10989,6 +11172,26 @@ class DevicesTab(QWidget):
 
         except Exception as e:
             logger.error(f"Error handling completion: {e}")
+        self._show_isis_not_removed(isis_not_removed)
+
+    @staticmethod
+    def _take_isis_not_removed(devices):
+        """Result lines for the devices whose unticked IS-IS the server could
+        not remove (see ISISHandler.read_device_apply_answer)."""
+        return [f"❌ {d.get('Device Name', 'Unknown')}: {d.pop('_isis_not_removed')}"
+                for d in devices if d.get("_isis_not_removed")]
+
+    def _show_isis_not_removed(self, results):
+        """One dialog for them. UI thread only."""
+        if not results:
+            return
+        self.update_isis_table()
+        dialog = MultiDeviceResultsDialog(
+            "IS-IS Not Removed from Server",
+            f"Could not remove IS-IS from {len(results)} device(s). It is marked for "
+            f"removal: click 'Apply ISIS Configuration' to try again.", results, self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
 
     def _on_bulk_arp_finished(self):
         """Handle bulk ARP check completion."""
@@ -11186,9 +11389,16 @@ class DevicesTab(QWidget):
                     if "protocols" not in device:
                         device["protocols"] = []
                     
+                    has_label = protocol in device["protocols"]
+                    if protocol in ISISHandler.ISIS_LABELS:
+                        has_label = ISISHandler._has_isis_label(device)
+                        if ISISHandler._is_isis_pending_removal(device):
+                            config = ISISHandler._isis_added_again(config)
+                        device["_isis_edited"] = True      # see keep_unapplied_isis
+                    
                     # If protocols is a list, add the protocol name to the list
                     if isinstance(device["protocols"], list):
-                        if protocol not in device["protocols"]:
+                        if not has_label:
                             device["protocols"].append(protocol)
                         # Merge with existing config to preserve fields not in the update
                         config_key = f"{protocol.lower().replace('-', '_')}_config"
@@ -11196,7 +11406,13 @@ class DevicesTab(QWidget):
                         logging.debug(f"[UPDATE PROTOCOL] Updating {device_name} with {protocol} config, key: {config_key}")
                         # For ISIS, check both is_is_config and isis_config for backward compatibility
                         if protocol in ["IS-IS", "ISIS"]:
-                            existing_config = device.get(config_key, {}) or device.get("isis_config", {})
+                            # The mirror can be older: only isis_config is always updated.
+                            existing_config = device.get("isis_config") or device.get(config_key) or {}
+                            # v0.5.428: IS-IS was deleted here and the server
+                            # refused it. Adding it again cancels the removal
+                            # and starts clean: nothing deleted is merged in.
+                            if ISISHandler._is_isis_pending_removal(device):
+                                existing_config = {}
                         else:
                             existing_config = device.get(config_key, {})
                         if existing_config:
@@ -11523,6 +11739,41 @@ class DevicesTab(QWidget):
     def stop_isis_protocol(self):
         """Stop IS-IS protocol for selected devices."""
         return self.isis_handler.stop_isis_protocol()
+    def _show_toggle_failures(self, protocol, action, failures, total, left_out=()):
+        """One dialog listing each device a protocol Start / Stop failed on.
+        UI thread only. open(), not exec_(): the caller is not held up.
+        `left_out`: devices Start skipped, their IS-IS is pending removal.
+
+        A 404 to a Stop means the server has no such device or container:
+        nothing is left running there, so it is listed apart. It is still
+        shown, because the device may be on another server: BGP and OSPF ask
+        the selected one."""
+        missing = [f for f in failures if action == "stop" and f[2] == 404]
+        failed = [f for f in failures if f not in missing]
+        title = f"{protocol} {action.capitalize()} Failed"
+        summary = []
+        if failed:
+            summary.append(f"Could not {action} {protocol} on {len(failed)} of {total} device(s)."
+                           + (" It may still be running there." if action == "stop" else ""))
+        elif missing:
+            title = f"{protocol} Not Found on Server"
+        else:
+            title = f"{protocol} Marked for Removal"
+        if missing:
+            where = "their" if protocol == "IS-IS" else "the selected"
+            summary.append(f"{len(missing)} of {total} device(s) not found on {where} "
+                           f"server, so there was nothing to stop.")
+        if left_out:
+            summary.append(f"{len(left_out)} device(s) not started: {protocol} is marked for removal "
+                           f"there. Click 'Apply ISIS Configuration' to finish the removal.")
+        dialog = MultiDeviceResultsDialog(
+            title, "\n".join(summary),
+            [f"❌ {name}: {reason}" for name, reason, _ in failed]
+            + [f"ℹ️ {name}: {reason}" for name, reason, _ in missing]
+            + [f"ℹ️ {name}: marked for removal, not started" for name in left_out], self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
+
     def _toggle_protocol_action(self, protocol, starting=True):
         """Start or stop a specific protocol for devices that have it configured."""
         server_url = self.get_server_url()
@@ -11562,20 +11813,21 @@ class DevicesTab(QWidget):
                 logger.info(f"Selected neighbors: {selected_bgp_neighbors}")
                 logger.info(f"selected_bgp_neighbors type: {type(selected_bgp_neighbors)}")
                 logger.info(f"selected_bgp_neighbors length: {len(selected_bgp_neighbors)}")
-        elif protocol == "OSPF":
-            selected_items = self.ospf_table.selectedItems()
+        elif protocol in ("OSPF", "IS-IS"):
+            protocol_table = self.ospf_table if protocol == "OSPF" else self.isis_table
+            selected_items = protocol_table.selectedItems()
             if selected_items:
                 # Get unique device names from selected rows
                 for item in selected_items:
                     row = item.row()
-                    device_name_item = self.ospf_table.item(row, 0)  # Device column
+                    device_name_item = protocol_table.item(row, 0)  # Device column
                     if device_name_item:
                         device_name = device_name_item.text()
                         # Remove "(Pending Removal)" suffix if present
                         if " (Pending Removal)" in device_name:
                             device_name = device_name.replace(" (Pending Removal)", "")
                         selected_device_names.add(device_name)
-                logger.info(f"Selected devices from OSPF table: {selected_device_names}")
+                logger.info(f"Selected devices from {protocol} table: {selected_device_names}")
 
         # Find devices that have this protocol configured
         devices_with_protocol = []
@@ -11583,7 +11835,8 @@ class DevicesTab(QWidget):
             for device in devices:
                 # Check if device has this protocol configured in the protocols dictionary
                 device_protocols = device.get("protocols", {})
-                if protocol in device_protocols:
+                if protocol in device_protocols or (
+                        protocol == "IS-IS" and ISISHandler._has_isis_label(device)):
                     # If there are selected rows, only include selected devices
                     if selected_device_names:
                         if device.get("Device Name") in selected_device_names:
@@ -11604,6 +11857,17 @@ class DevicesTab(QWidget):
 
         action = "start" if starting else "stop"
 
+        # v0.5.428: Start would bring a deleted IS-IS back, or fail on a
+        # config that is only the removal marker. Stop may still be sent.
+        left_out = []
+        if protocol == "IS-IS" and starting:
+            pending = [d for d in devices_with_protocol if ISISHandler._is_isis_pending_removal(d)]
+            left_out = [d.get("Device Name", "Unknown") for d in pending]
+            devices_with_protocol = [d for d in devices_with_protocol if d not in pending]
+            if not devices_with_protocol:
+                self._show_toggle_failures(protocol, action, [], 0, left_out)
+                return
+
         # v0.5.426 (audit stream-NN2): build the per-device POST jobs
         # list on the UI thread, then fire them from a background
         # QThread. Pre-fix the loop called `requests.post(timeout=10)`
@@ -11612,9 +11876,18 @@ class DevicesTab(QWidget):
         # N_devices × 10s. The same pattern as the KK1 Clear-All
         # worker (traffic_client/main.py).
         _jobs = []
+        unreachable = []
         for device_info in devices_with_protocol:
             device_name = device_info.get("Device Name", "Unknown")
             device_id = device_info.get("device_id")
+            device_url = server_url
+            if protocol == "IS-IS":
+                # v0.5.428: its own server, as Apply and Delete
+                device_url = self.isis_handler._isis_server_url(device_info, server_url)
+                if not device_url:
+                    unreachable.append((device_name, "its server ("
+                                        f"{self.isis_handler._isis_missing_tg(device_info)}) is not in this client", None))
+                    continue
             payload = {
                 "device_id": device_id,
                 "device_name": device_name,
@@ -11639,11 +11912,8 @@ class DevicesTab(QWidget):
                     payload["ospf_config"] = device_info["protocols"]["OSPF"]
                 else:
                     payload["ospf_config"] = device_info.get("ospf_config", {})
-            elif protocol == "IS-IS" and "protocols" in device_info and "IS-IS" in device_info["protocols"]:
-                if isinstance(device_info["protocols"], dict):
-                    payload["isis_config"] = device_info["protocols"]["IS-IS"]
-                else:
-                    payload["isis_config"] = device_info.get("isis_config", {})
+            elif protocol == "IS-IS":
+                payload["isis_config"] = ISISHandler._isis_config_to_send(device_info)
 
             if protocol == "BGP" and action == "stop":
                 url = f"{server_url}/api/device/bgp/stop"
@@ -11658,19 +11928,23 @@ class DevicesTab(QWidget):
             elif protocol == "OSPF" and action == "start":
                 url = f"{server_url}/api/device/ospf/start"
             elif protocol == "IS-IS" and action == "stop":
-                url = f"{server_url}/api/device/isis/stop"
+                url = f"{device_url}/api/device/isis/stop"
             elif protocol == "IS-IS" and action == "start":
-                url = f"{server_url}/api/device/isis/start"
+                url = f"{device_url}/api/device/isis/start"
             else:
                 url = f"{server_url}/api/device/{action}"
 
             _jobs.append({"url": url, "payload": payload, "device_name": device_name})
 
+        if not _jobs:
+            self._show_toggle_failures(protocol, action, unreachable, len(unreachable), left_out)
+            return
+
         from PyQt5.QtCore import QThread, pyqtSignal
 
         class _ProtoToggleWorker(QThread):
-            # (success_count, total)
-            done = pyqtSignal(int, int)
+            # (success_count, total, failed: [(device_name, reason, HTTP status or None), ...])
+            done = pyqtSignal(int, int, list)
 
             def __init__(self, jobs, proto, act):
                 super().__init__()
@@ -11680,6 +11954,7 @@ class DevicesTab(QWidget):
 
             def run(self):
                 _ok = 0
+                _failures = []
                 for _j in self._jobs:
                     try:
                         _r = requests.post(_j["url"], json=_j["payload"], timeout=10)
@@ -11688,15 +11963,19 @@ class DevicesTab(QWidget):
                             logging.info(f"[{self._proto} {self._act.upper()}] Success: {_j['device_name']}")
                         else:
                             logging.error(f"[{self._proto} {self._act.upper()}] Failed: {_j['device_name']} - {_r.text[:200]}")
+                            _failures.append((_j["device_name"], response_reason(_r), _r.status_code))
                     except Exception as _e:
+                        _failures.append((_j["device_name"], request_error_reason(_e), None))
                         logging.error(f"[{self._proto} {self._act.upper()}] Error: {_j['device_name']} - {_e}")
-                self.done.emit(_ok, len(self._jobs))
+                self.done.emit(_ok, len(self._jobs), _failures)
 
         _tw = _ProtoToggleWorker(_jobs, protocol, action)
 
         # Capture state we need in the slot (post-worker refresh +
         # monitoring start/stop).
-        def _on_toggle_done(success_count, total, _proto=protocol, _act=action, _starting=starting):
+        def _on_toggle_done(success_count, total, failures,
+                            _proto=protocol, _act=action, _starting=starting):
+            failures, total = failures + unreachable, total + len(unreachable)
             logger.info(f"{_proto.upper()} {_act.upper()} RESULTS: {success_count}/{total} successful")
             if success_count > 0:
                 logger.info(f"  ✅ Successfully {_act}ed {_proto} for {success_count} device(s)")
@@ -11705,26 +11984,35 @@ class DevicesTab(QWidget):
 
             # Protocol-table refresh + monitoring start/stop (moved
             # here from the former sync post-loop at :11607+).
+            # The server just wrote the new state: render only from a fetch
+            # that starts after this (never from a snapshot read before it).
+            _snap = self.device_db_snapshot
             if _proto == "BGP":
                 from PyQt5.QtCore import QTimer as _QT
-                _QT.singleShot(1000, lambda: (self.update_bgp_table(),
-                                              logger.info(f"Refreshed BGP table after {_act} operation")))
+                _QT.singleShot(1000, lambda: (_snap.refresh_after_write("bgp", self.update_bgp_table),
+                                              logger.info(f"Refreshing BGP table after {_act} operation")))
                 if _starting and success_count > 0:
                     self.start_bgp_monitoring()
                 elif not _starting and success_count > 0:
                     self.stop_bgp_monitoring()
             elif _proto == "OSPF":
                 from PyQt5.QtCore import QTimer as _QT
-                _QT.singleShot(1000, lambda: (self.update_ospf_table(),
-                                              logger.info(f"Refreshed OSPF table after {_act} operation")))
+                _QT.singleShot(1000, lambda: (_snap.refresh_after_write("ospf", self.update_ospf_table),
+                                              logger.info(f"Refreshing OSPF table after {_act} operation")))
                 if _starting and success_count > 0:
                     self.start_ospf_monitoring()
                 elif not _starting and success_count > 0:
                     self.stop_ospf_monitoring()
             elif _proto == "IS-IS":
                 from PyQt5.QtCore import QTimer as _QT
-                _QT.singleShot(1000, lambda: (self.update_isis_table() if hasattr(self, "update_isis_table") else None,
-                                              logger.info(f"Refreshed ISIS table after {_act} operation")))
+                _QT.singleShot(1000, lambda: (_snap.refresh_after_write("isis", self.update_isis_table)
+                                              if hasattr(self, "update_isis_table") else None,
+                                              logger.info(f"Refreshing ISIS table after {_act} operation")))
+
+            # Last: the refresh above is already queued (it also clears a
+            # failed BGP stop's interim "Stopping" paint).
+            if failures or left_out:
+                self._show_toggle_failures(_proto, _act, failures, total, left_out)
 
         _tw.done.connect(_on_toggle_done)
         try:
@@ -11909,6 +12197,8 @@ class DevicesTab(QWidget):
             for iface, devices in self.main_window.all_devices.items():
                 for device in devices:
                     if device.get("device_id") == device_id:
+                        if key in ("IPv4", "IPv6") and new_value:
+                            ISISHandler._isis_before_new_address(device, key)
                         device[key] = new_value
                         return
         except Exception as exc:

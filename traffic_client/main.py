@@ -2124,6 +2124,9 @@ class TrafficGeneratorClient(
             try:
                 if hasattr(self, "devices_tab") and self.devices_tab:
                     self.devices_tab.reload_devices_from_server()
+                    # The cached device-DB rows predate the wipe: drop them so
+                    # the tables paint the cleared state now, not after a fetch.
+                    self.devices_tab.device_db_snapshot.invalidate(forget_rows=True)
                     for _meth in (
                         "update_ospf_table",
                         "update_bgp_table",

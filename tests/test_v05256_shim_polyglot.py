@@ -33,8 +33,12 @@ def test_build_step_writes_polyglot_not_absolute_shebang():
     assert "sed -i '1s|.*|#!/opt/netgen-server/netgen-venv/bin/python|' \"$dst\"" not in WORKFLOW
     # New polyglot pattern is present.
     assert "#!/bin/sh" in WORKFLOW
-    # The exec line is the key uniqueness marker.
-    assert '"exec" "$(cd "$(dirname "$0")" && pwd)/../netgen-venv/bin/python3" "$0" "$@"' in WORKFLOW
+    # The exec line is the key uniqueness marker. v0.5.428: the
+    # v0.5.256 line was not valid Python (nested double quotes), so
+    # it is gone; the shim now opens the module docstring and resolves
+    # symlinks. tests/test_v05428_tarball_shim_runs.py runs it.
+    assert '"exec" "$(cd "$(dirname "$0")" && pwd)/../netgen-venv/bin/python3" "$0" "$@"' not in WORKFLOW
+    assert '"""exec" "$(dirname "$(readlink -f "$0")")/../netgen-venv/bin/python3" "$0" "$@"' in WORKFLOW
 
 
 def test_build_step_documents_polyglot_rationale():

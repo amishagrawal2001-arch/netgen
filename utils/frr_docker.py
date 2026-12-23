@@ -54,6 +54,66 @@ def _vtysh_output_has_error(output: str) -> bool:
     return False
 
 
+# v0.5.428: inbound permit-all policy for BGP neighbors.
+#
+# The netgen-frr image runs FRR 8.5 with `frr defaults traditional`,
+# where `bgp ebgp-requires-policy` is ON: an eBGP neighbor/AF with no
+# inbound policy DISCARDS every UPDATE it receives (and one with no
+# outbound policy advertises nothing). `show bgp summary` shows
+# "(Policy)" in State/PfxRcd while the session is Established, so the
+# status API reported a healthy peer that silently dropped every route
+# the DUT sent. Route pools attach RM-IMPORT-<slug> in / RM-EXPORT-<slug>
+# out per AF, but a neighbor/AF with no pools had no inbound policy.
+#
+# Every neighbor-config generator now attaches this match-less
+# permit-all route-map inbound (route-pool configure replaces it with
+# RM-IMPORT-<slug>, which also accepts everything; pool cleanup puts it
+# back). Outbound policy is deliberately untouched — we do NOT use
+# `no bgp ebgp-requires-policy`, because configure_bgp_for_device emits
+# `network <connected-subnet>` statements that would then start being
+# advertised to eBGP peers that receive nothing today.
+#
+# A dedicated name instead of the template's PERMIT_ALL: that map has
+# `match ip address PERMIT_ALL` against an access-list the template
+# declares in non-FRR syntax (`ip access-list standard ...`), and an
+# IPv4 match can never permit IPv6 routes. A route-map entry with no
+# match clause matches every prefix of every AF. It is harmless on
+# iBGP neighbors (no set clauses → no-op), so it is applied uniformly
+# and the cleanup path doesn't need to know the peer type.
+BGP_INBOUND_PERMIT_ALL_RM = "NETGEN-IMPORT-ALL"
+
+
+def bgp_inbound_permit_all_rm_lines() -> List[str]:
+    """Config-node vtysh lines that (re)define the inbound permit-all
+    route-map. Idempotent: re-entering an existing entry changes
+    nothing. Must be emitted in CONFIG node (e.g. right after
+    `configure terminal`); leaves vtysh back in CONFIG node."""
+    return [f"route-map {BGP_INBOUND_PERMIT_ALL_RM} permit 10", "exit"]
+
+
+def bgp_inbound_permit_all_neighbor_line(neighbor_ip: str) -> str:
+    """Address-family-node line binding the permit-all map inbound.
+    FRR replaces any existing inbound route-map, so re-applying is
+    idempotent."""
+    return f"neighbor {neighbor_ip} route-map {BGP_INBOUND_PERMIT_ALL_RM} in"
+
+
+def bgp_inbound_permit_all_afs(neighbor_ip: str) -> List[str]:
+    """Unicast AFs ("ipv4" / "ipv6") a neighbor needs the inbound
+    permit-all in.
+
+    Its own family, plus ipv4 unicast for an IPv6 neighbor: with FRR's
+    default `bgp default ipv4-unicast` (on under `frr defaults
+    traditional`), `neighbor <v6> remote-as X` at router level also
+    activates the IPv6 neighbor in ipv4 unicast. Binding only ipv6
+    left that AF with no inbound policy, so a DUT negotiating IPv4
+    unicast on the IPv6 session had every IPv4 route discarded. The
+    activation itself is left alone (deactivating would change what
+    is negotiated and advertised); binding an inbound map in an AF
+    that turns out not to be activated is a no-op in FRR."""
+    return ["ipv6", "ipv4"] if ":" in (neighbor_ip or "") else ["ipv4"]
+
+
 # v0.5.419 (audit stream-GG2): container_name → device_id strip
 # helper. Pre-fix, `configure_bgp_neighbor` and friends only
 # stripped the `ostg-frr-` prefix, so DHCP-client devices
@@ -461,11 +521,21 @@ class FRRDockerManager:
         # allocated ids. Assignment is persisted to a JSON file so
         # netgen-server restart doesn't churn ids (kernel VRF state
         # would mismatch what we compute afresh).
+        #
+        # v0.5.428 (srv01 VRF table-id leak): the lock and map are the
+        # CLASS-level shared allocator state (see _VRF_ALLOC_LOCK), not
+        # per-instance copies — allocation runs on throwaway instances
+        # while release runs on the lazy singleton.
         import threading as _th
-        self._vrf_alloc_lock = _th.Lock()
-        self._vrf_allocated: Dict[str, int] = {}
+        self._vrf_alloc_lock = FRRDockerManager._VRF_ALLOC_LOCK
+        self._vrf_allocated: Dict[str, int] = FRRDockerManager._VRF_ALLOCATED
         self._vrf_state_path = self._resolve_vrf_state_path()
-        self._load_vrf_allocations()
+        with self._vrf_alloc_lock:
+            if self._load_vrf_allocations():
+                logger.info(
+                    f"[VRF ALLOC] loaded {len(self._vrf_allocated)} "
+                    f"table-id assignments from {self._vrf_state_path}"
+                )
 
         # v0.5.383 (audit FRR-X1): per-device start lock. Pre-fix,
         # two concurrent apply/start calls for the same device_id
@@ -529,6 +599,33 @@ class FRRDockerManager:
     _VRF_TABLE_RANGE_HI = 3999  # 3000 slots — 100x headroom over
     #                             a realistic lab of ~30 devices
 
+    # v0.5.428 (srv01 VRF table-id leak): ONE allocator state for every
+    # FRRDockerManager in the process. Pre-fix each instance loaded its
+    # own copy of the map once at __init__: /api/device/apply allocated
+    # on throwaway instances (persisting the file) while release ran on
+    # the lazy singleton, which — if it loaded before the device existed
+    # — never saw the id, so release was a no-op and never persisted.
+    # The singleton's full-dict dump could also wipe other instances'
+    # entries, and two instances could hand out the same table id.
+    # srv01 kept both removed devices' ids in vrf_table_map.json. The
+    # file is re-read under this lock before every allocate / release /
+    # prune (see _load_vrf_allocations) and written atomically.
+    # Mutate _VRF_ALLOCATED in place only — instances alias it.
+    _VRF_ALLOC_LOCK = threading.RLock()
+    _VRF_ALLOCATED: Dict[str, int] = {}
+    _VRF_PERSIST_FAILED = False  # memory is ahead of disk → don't re-read
+
+    @classmethod
+    def _vrf_allocator_view(cls) -> "FRRDockerManager":
+        """Docker-free handle on the shared VRF table allocator, for
+        callers that must not open a docker client (server startup
+        prune). Only the allocator methods are usable on it."""
+        _obj = cls.__new__(cls)
+        _obj._vrf_alloc_lock = FRRDockerManager._VRF_ALLOC_LOCK
+        _obj._vrf_allocated = FRRDockerManager._VRF_ALLOCATED
+        _obj._vrf_state_path = _obj._resolve_vrf_state_path()
+        return _obj
+
     def _resolve_vrf_state_path(self) -> str:
         """v0.5.373 (audit vrf-table-id-collision): state-file path
         for the VRF allocation map. Prefer /var/lib/netgen-server/
@@ -549,54 +646,121 @@ class FRRDockerManager:
         # Last-resort tmpfs — survives netgen-server restart but not reboot.
         return "/tmp/netgen-vrf_table_map.json"
 
-    def _load_vrf_allocations(self) -> None:
-        """Re-hydrate the {device_id: table_id} map from disk. Called
-        exactly once at __init__ time. Silent on errors — the map is
-        an optimisation, not a source of truth; the kernel's actual
-        VRF config is."""
+    def _load_vrf_allocations(self) -> bool:
+        """Re-sync the shared {device_id: table_id} map from disk.
+
+        v0.5.428: caller must hold `_vrf_alloc_lock`. Runs at __init__
+        AND before every allocate / release / prune, so ids allocated
+        or released by another instance (or process) are seen. The map
+        is replaced in place with the file's contents and True is
+        returned. The in-memory map is kept (False) when the file is
+        absent (first run, or deleted — forgetting live ids could hand
+        a live table id out twice), unreadable, or when our last
+        persist failed (memory is ahead of disk). The map is an
+        optimisation, not a source of truth; the kernel's VRF config
+        is."""
         import json as _json
         import os as _os
+        if FRRDockerManager._VRF_PERSIST_FAILED:
+            return False
         if not _os.path.isfile(self._vrf_state_path):
-            return
+            return False
         try:
             with open(self._vrf_state_path, "r") as _fh:
                 _raw = _json.load(_fh) or {}
-            if isinstance(_raw, dict):
-                for _k, _v in _raw.items():
-                    try:
-                        _tid = int(_v)
-                    except (TypeError, ValueError):
-                        continue
-                    if self._VRF_TABLE_RANGE_LO <= _tid <= self._VRF_TABLE_RANGE_HI:
-                        self._vrf_allocated[str(_k)] = _tid
-            logger.info(
-                f"[VRF ALLOC] loaded {len(self._vrf_allocated)} "
-                f"table-id assignments from {self._vrf_state_path}"
-            )
         except Exception as _exc:
             logger.warning(
                 f"[VRF ALLOC] failed to load {self._vrf_state_path}: "
-                f"{_exc} — starting with empty allocation map"
+                f"{_exc} — keeping the in-memory allocation map"
             )
+            return False
+        if not isinstance(_raw, dict):
+            logger.warning(
+                f"[VRF ALLOC] {self._vrf_state_path} is not a JSON object "
+                f"— keeping the in-memory allocation map"
+            )
+            return False
+        _fresh: Dict[str, int] = {}
+        for _k, _v in _raw.items():
+            try:
+                _tid = int(_v)
+            except (TypeError, ValueError):
+                continue
+            if self._VRF_TABLE_RANGE_LO <= _tid <= self._VRF_TABLE_RANGE_HI:
+                _fresh[str(_k)] = _tid
+        self._vrf_allocated.clear()
+        self._vrf_allocated.update(_fresh)
+        return True
 
-    def _persist_vrf_allocations(self) -> None:
-        """Write the current map to disk. Atomic via temp+rename so
-        an interrupted write can't corrupt the file. Best-effort:
-        failure to persist only affects restart behavior, not
-        current-process correctness (the in-memory dict is
-        authoritative)."""
+    def _persist_vrf_allocations(self) -> bool:
+        """Write the current map to disk. Caller holds
+        `_vrf_alloc_lock`. Atomic: unique temp file in the same dir +
+        os.replace, so an interrupted write can't corrupt the file and
+        concurrent writers can't trample a shared `.tmp` (v0.5.428).
+        Best-effort: on failure the in-memory map stays authoritative
+        and re-reads are suspended until a write succeeds."""
         import json as _json
         import os as _os
+        import tempfile as _tempfile
+        _tmp = None
         try:
-            _tmp = f"{self._vrf_state_path}.tmp"
-            with open(_tmp, "w") as _fh:
-                _json.dump(self._vrf_allocated, _fh, indent=2, sort_keys=True)
+            _dir = _os.path.dirname(self._vrf_state_path) or "."
+            _fd, _tmp = _tempfile.mkstemp(
+                prefix=".vrf_table_map.", suffix=".tmp", dir=_dir)
+            with _os.fdopen(_fd, "w") as _fh:
+                _json.dump(dict(self._vrf_allocated), _fh, indent=2, sort_keys=True)
+                _fh.flush()
+                _os.fsync(_fh.fileno())
+            _os.chmod(_tmp, 0o644)
             _os.replace(_tmp, self._vrf_state_path)
+            _tmp = None
+            FRRDockerManager._VRF_PERSIST_FAILED = False
+            return True
         except Exception as _exc:
+            FRRDockerManager._VRF_PERSIST_FAILED = True
             logger.warning(
                 f"[VRF ALLOC] persist failed: {_exc} — assignment "
                 f"is still in memory; will re-derive on restart"
             )
+            return False
+        finally:
+            if _tmp:
+                try:
+                    _os.unlink(_tmp)
+                except OSError:
+                    pass
+
+    def _prune_vrf_allocations(self, live_device_ids) -> List[str]:
+        """v0.5.428: drop table-id assignments whose device_id is not
+        in `live_device_ids` (e.g. the device-DB ids at server start).
+        Returns the pruned ids, sorted."""
+        _live = {str(_d) for _d in (live_device_ids or ()) if _d}
+        with self._vrf_alloc_lock:
+            self._load_vrf_allocations()
+            # v0.5.428 (integration review): an id whose table is still
+            # bound to a live kernel VRF (orphan of a purged DB row) is
+            # kept, or a later device could share that table. Without a
+            # kernel view, skip the prune: a stale entry only wastes a
+            # slot, a wrongly freed one can merge two devices' routes.
+            _kernel = self._kernel_vrf_tables()
+            if _kernel is None:
+                logger.info(
+                    "[VRF ALLOC] prune skipped — could not read kernel VRFs"
+                )
+                return []
+            _dead = sorted(
+                _k for _k, _tid in self._vrf_allocated.items()
+                if _k not in _live and _tid not in _kernel
+            )
+            if _dead:
+                for _k in _dead:
+                    del self._vrf_allocated[_k]
+                self._persist_vrf_allocations()
+                logger.info(
+                    f"[VRF ALLOC] pruned {len(_dead)} stale table-id "
+                    f"assignment(s) for devices no longer present"
+                )
+        return _dead
     
     def _sanitize_container_name(self, name: str) -> str:
         """Sanitize device name for use in container naming."""
@@ -734,6 +898,18 @@ class FRRDockerManager:
         short = str(device_id).replace("-", "")[:11] or "default"
         return f"vrf-{short}"
 
+    def _kernel_vrf_tables(self) -> Optional[Dict[int, str]]:
+        """{table_id: vrf_ifname} for every VRF in the kernel, or None
+        when the kernel can't be read (no `ip`, non-Linux, bad output).
+
+        v0.5.428 (integration review): the table-id map is only an
+        optimisation; the kernel is the source of truth. Prune, release
+        and allocate consult this so a table id still bound to a live
+        VRF (an orphan whose DB row or container is gone, or a VRF the
+        id guard deliberately left alone) is never freed or handed to a
+        second device — two VRFs on one table share routes."""
+        return _read_kernel_vrf_tables()
+
     def _vrf_table(self, device_id: str) -> int:
         """Per-device routing-table id in [1000..3999].
 
@@ -752,6 +928,8 @@ class FRRDockerManager:
         import hashlib as _hashlib
         _key = str(device_id or "")
         with self._vrf_alloc_lock:
+            # v0.5.428: pick up allocations/releases made elsewhere.
+            self._load_vrf_allocations()
             _existing = self._vrf_allocated.get(_key)
             if _existing is not None:
                 return _existing
@@ -761,6 +939,23 @@ class FRRDockerManager:
             _initial = self._VRF_TABLE_RANGE_LO + (int(_h, 16) % _range_size)
 
             _in_use = set(self._vrf_allocated.values())
+            # v0.5.428: tables bound to live kernel VRFs are in use too,
+            # even when the map has forgotten them (pruned, file lost).
+            # If this device's own VRF already exists, adopt its table
+            # so the map matches the kernel again.
+            _kernel = self._kernel_vrf_tables() or {}
+            _own_vrf = self._vrf_name(_key)
+            for _ktid, _kname in _kernel.items():
+                if (_kname == _own_vrf and _ktid not in _in_use
+                        and self._VRF_TABLE_RANGE_LO <= _ktid <= self._VRF_TABLE_RANGE_HI):
+                    self._vrf_allocated[_key] = _ktid
+                    self._persist_vrf_allocations()
+                    logger.info(
+                        f"[VRF ALLOC] device_id={_key[:12]}… adopted "
+                        f"table {_ktid} from existing {_own_vrf}"
+                    )
+                    return _ktid
+            _in_use |= set(_kernel)
             _candidate = _initial
             for _step in range(_range_size):
                 _tid = self._VRF_TABLE_RANGE_LO + \
@@ -791,10 +986,27 @@ class FRRDockerManager:
         """v0.5.373: called when a device is removed (frr container
         stopped, VRF torn down) so its table id becomes reusable.
         Best-effort — leaving a stale id would only waste a slot
-        (never cause a collision), so failures to persist are OK."""
+        (never cause a collision), so failures to persist are OK.
+
+        v0.5.428: re-reads the shared map first, so an id allocated by
+        another instance (apply's throwaway manager) is really released
+        and the removal is persisted."""
         _key = str(device_id or "")
         with self._vrf_alloc_lock:
+            self._load_vrf_allocations()
             if _key in self._vrf_allocated:
+                # v0.5.428 (integration review): the id guard can now
+                # leave a VRF in place, and `ip link del` can fail. A
+                # table still bound to a live VRF stays allocated, or
+                # the next device would be given the same table.
+                _tid = self._vrf_allocated[_key]
+                _kernel = self._kernel_vrf_tables()
+                if _kernel is not None and _tid in _kernel:
+                    logger.info(
+                        f"[VRF ALLOC] device_id={_key[:12]}… keeping "
+                        f"table {_tid}: {_kernel[_tid]} still exists"
+                    )
+                    return
                 del self._vrf_allocated[_key]
                 self._persist_vrf_allocations()
 
@@ -1074,18 +1286,70 @@ class FRRDockerManager:
             logger.error(f"[VRF] _create_vrf({device_id}, {iface_name}): {exc}")
             return None
 
+    def _remove_loopback_addresses(self, device_id: str) -> None:
+        """v0.5.428: take a removed device's loopback addresses off the host.
+
+        Containers use the host's network, so they are on the host's own
+        `lo`. FRR in the container used to be asked for this, but the client
+        stops the container before it removes the device: the addresses
+        stayed. One that another device has as well is left alone."""
+        try:
+            import ipaddress
+            from utils.device_database import DeviceDatabase
+            rows = {row.get("device_id"): row for row in DeviceDatabase().get_all_devices()}
+            device = rows.pop(device_id, None) or {}
+
+            def _address(row, column):
+                try:
+                    return ipaddress.ip_address(str(row.get(column) or "").split("/")[0].strip())
+                except ValueError:
+                    return None
+
+            for column in ("loopback_ipv4", "loopback_ipv6"):
+                address = _address(device, column)
+                if address is None or address.is_loopback or address.is_unspecified:
+                    continue
+                if any(_address(row, column) == address for row in rows.values()):
+                    logger.info(f"[FRR] Keeping loopback {address}: another device has it too")
+                    continue
+                done = subprocess.run(
+                    ["ip", "addr", "del", f"{address}/{address.max_prefixlen}", "dev", "lo"],
+                    capture_output=True, text=True, timeout=10)
+                if done.returncode == 0:
+                    logger.info(f"[FRR] Removed loopback {address} of device {device_id} from the host")
+                elif "Cannot assign requested address" not in (done.stderr or ""):     # = not there
+                    logger.warning(f"[FRR] Could not remove loopback {address}: {(done.stderr or '').strip()}")
+        except Exception as exc:
+            logger.warning(f"[FRR] Could not remove the loopback addresses of {device_id}: {exc}")
+
     def _remove_vrf(self, device_id: str, iface_name: Optional[str] = None) -> bool:
         """Detach iface from VRF (if known) and delete the VRF.
-        Safe to call when nothing exists."""
+        Safe to call when nothing exists.
+
+        v0.5.428 (srv01 device-remove id guard): returns True only when
+        `ip link del` really deleted the VRF. Pre-fix it logged
+        "removed" and returned True whatever the return code was. An
+        absent VRF is now a debug-level no-op (False); any other
+        failure logs a warning and returns False."""
         vrf_name = self._vrf_name(device_id)
         try:
             if iface_name:
                 subprocess.run(["ip", "link", "set", iface_name, "nomaster"],
                                capture_output=True, text=True)
-            subprocess.run(["ip", "link", "del", vrf_name],
-                           capture_output=True, text=True)
-            logger.info(f"[VRF] device {device_id}: removed {vrf_name}")
-            return True
+            _del = subprocess.run(["ip", "link", "del", vrf_name],
+                                  capture_output=True, text=True)
+            if _del.returncode == 0:
+                logger.info(f"[VRF] device {device_id}: removed {vrf_name}")
+                return True
+            _err = (_del.stderr or "").strip()
+            if "Cannot find device" in _err or "does not exist" in _err:
+                logger.debug(f"[VRF] device {device_id}: {vrf_name} already absent")
+                return False
+            logger.warning(
+                f"[VRF] device {device_id}: failed to delete {vrf_name} "
+                f"(rc={_del.returncode}): {_err}"
+            )
+            return False
         except Exception as exc:
             logger.warning(f"[VRF] _remove_vrf({device_id}): {exc}")
             return False
@@ -1103,6 +1367,24 @@ class FRRDockerManager:
         lock helpers (v0.5.262 ARP, v0.5.264 BGP/OSPF/ISIS)."""
         with self._start_locks_meta:
             return self._start_locks[device_id]
+
+    def _address_and_mask(self, device_id: str, device_config: Dict, family: str):
+        """The device's address and prefix length for `family` (ipv4 / ipv6).
+
+        v0.5.428: most callers pass the bare address. It was taken for a /24,
+        so FRR put a second address, x/24, next to the device's own x/30.
+        """
+        address, _, mask = str(device_config[family]).strip().partition('/')
+        mask = mask or device_config.get(f'{family}_mask')
+        if not mask and device_id:
+            try:
+                from utils.device_database import DeviceDatabase
+                row = DeviceDatabase().get_device(device_id) or {}
+                if str(row.get(f'{family}_address') or '').split('/')[0] == address:
+                    mask = row.get(f'{family}_mask')
+            except Exception as exc:
+                logger.warning(f"[FRR] No stored {family} mask for {device_id}: {exc}")
+        return address, str(mask or {'ipv4': '24', 'ipv6': '64'}[family])
 
     def start_frr_container(self, device_id: str, device_config: Dict) -> Optional[str]:
         """Start FRR container on host networking.
@@ -1254,11 +1536,8 @@ class FRRDockerManager:
             ipv6 = device_config.get('ipv6', '')
             
             # Extract IPv4 address and mask
-            if ipv4 and '/' in ipv4:
-                ipv4_addr, ipv4_mask = ipv4.split('/', 1)
-            elif ipv4:
-                ipv4_addr = ipv4
-                ipv4_mask = '24'
+            if ipv4:
+                ipv4_addr, ipv4_mask = self._address_and_mask(device_id, device_config, 'ipv4')
             else:
                 # v0.5.307 (audit v6-only-dhcp-server-leak, actual
                 # root cause of the v0.5.306 "same problem" report):
@@ -1325,11 +1604,7 @@ class FRRDockerManager:
             ipv6_addr = ''
             ipv6_mask = ''
             if ipv6:
-                if '/' in ipv6:
-                    ipv6_addr, ipv6_mask = ipv6.split('/', 1)
-                else:
-                    ipv6_addr = ipv6
-                    ipv6_mask = '64'
+                ipv6_addr, ipv6_mask = self._address_and_mask(device_id, device_config, 'ipv6')
             
             # Get loopback IPs from device_config or database
             loopback_ipv4 = device_config.get('loopback_ipv4', '')
@@ -1509,11 +1784,8 @@ class FRRDockerManager:
             ipv6 = device_config.get('ipv6', '') if device_config else ''
             
             # Extract IPv4 address and mask
-            if ipv4 and '/' in ipv4:
-                ipv4_addr, ipv4_mask = ipv4.split('/', 1)
-            elif ipv4:
-                ipv4_addr = ipv4
-                ipv4_mask = '24'
+            if ipv4:
+                ipv4_addr, ipv4_mask = self._address_and_mask(device_id, device_config, 'ipv4')
             else:
                 # v0.5.307 (audit v6-only-dhcp-server-leak, actual
                 # root cause of the v0.5.306 "same problem" report):
@@ -1580,11 +1852,7 @@ class FRRDockerManager:
             ipv6_addr = ''
             ipv6_mask = ''
             if ipv6:
-                if '/' in ipv6:
-                    ipv6_addr, ipv6_mask = ipv6.split('/', 1)
-                else:
-                    ipv6_addr = ipv6
-                    ipv6_mask = '64'
+                ipv6_addr, ipv6_mask = self._address_and_mask(device_id, device_config, 'ipv6')
             
             # Get loopback IPs
             loopback_ipv4 = device_config.get('loopback_ipv4', '') if device_config else ''
@@ -2130,8 +2398,13 @@ class FRRDockerManager:
             logger.warning(f"[FRR] alt lookup {_alt_name} raised: {_e}")
             return None, primary_name
 
-    def stop_frr_container(self, device_id: str, device_name: str = None, remove: bool = False) -> bool:
+    def stop_frr_container(self, device_id: str, device_name: str = None, remove: bool = False,
+                           report: Optional[Dict[str, Any]] = None) -> bool:
         """Stop (and optionally remove) FRR container.
+
+        v0.5.428: pass a dict as `report` to learn what happened
+        (container_found / container_removed / vrf_removed). The bool
+        return is unchanged for existing callers.
 
         v0.5.382 (audit FRR-W1 + W2 + W3): three coupled fixes:
         - W2: try BOTH `ostg-frr-<id>` and `dhcp-frr-<id>` when
@@ -2153,69 +2426,8 @@ class FRRDockerManager:
 
             _stopped_ok = False
             _removed_ok = False
+            _vrf_ok = None
             if container is not None:
-                # Loopback cleanup happens before stop/remove.
-                if remove:
-                    try:
-                        from utils.device_database import DeviceDatabase
-                        device_db = DeviceDatabase()
-                        device_data = device_db.get_device(device_id) if device_id else None
-
-                        if device_data:
-                            loopback_ipv4 = device_data.get('loopback_ipv4', '')
-                            loopback_ipv6 = device_data.get('loopback_ipv6', '')
-
-                            if loopback_ipv4 or loopback_ipv6:
-                                logger.info(f"[FRR] Removing loopback IPs from container {container_name} before removal")
-
-                                # Build vtysh commands to remove loopback IPs
-                                vtysh_commands = [
-                                    "configure terminal",
-                                    "interface lo",
-                                ]
-
-                                # Remove IPv4 loopback if configured
-                                if loopback_ipv4:
-                                    loopback_ipv4_clean = loopback_ipv4.split('/')[0] if '/' in loopback_ipv4 else loopback_ipv4
-                                    vtysh_commands.append(f" no ip address {loopback_ipv4_clean}/32")
-                                    logger.info(f"[FRR] Removing loopback IPv4 {loopback_ipv4_clean}/32 from container {container_name}")
-
-                                # Remove IPv6 loopback if configured
-                                if loopback_ipv6:
-                                    loopback_ipv6_clean = loopback_ipv6.split('/')[0] if '/' in loopback_ipv6 else loopback_ipv6
-                                    vtysh_commands.append(f" no ipv6 address {loopback_ipv6_clean}/128")
-                                    logger.info(f"[FRR] Removing loopback IPv6 {loopback_ipv6_clean}/128 from container {container_name}")
-
-                                vtysh_commands.extend([
-                                    "exit",
-                                    "exit",
-                                ])
-
-                                # Execute commands using here-doc to maintain context
-                                config_commands = "\n".join(vtysh_commands)
-                                exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-
-                                try:
-                                    # v0.5.419 (audit stream-GG6 + GG12): pre-fix
-                                    # passed `timeout=10` to `container.exec_run`
-                                    # which docker-py does not accept — kwarg was
-                                    # silently discarded or raised TypeError
-                                    # swallowed by the outer except. Use the
-                                    # threading wrapper so the timeout is real.
-                                    loopback_result = _exec_run_with_timeout(container, ["bash", "-c", exec_cmd], timeout_sec=10.0)
-                                    if loopback_result is None:
-                                        logger.warning(f"[FRR] loopback-cleanup vtysh in {container_name} exceeded 10s timeout (GG6)")
-                                    elif loopback_result.exit_code == 0:
-                                        logger.info(f"[FRR] Successfully removed loopback IPs from container {container_name}")
-                                    else:
-                                        output_str = loopback_result.output.decode('utf-8') if isinstance(loopback_result.output, bytes) else str(loopback_result.output)
-                                        logger.warning(f"[FRR] Failed to remove loopback IPs from container {container_name}: {output_str}")
-                                except Exception as loopback_error:
-                                    logger.warning(f"[FRR] Error removing loopback IPs from container {container_name}: {loopback_error}")
-                    except Exception as cleanup_error:
-                        logger.warning(f"[FRR] Could not remove loopback IPs before container removal: {cleanup_error}")
-                        # Continue with container removal even if loopback cleanup fails
-
                 logger.info(f"[FRR] Stopping container {container_name}")
                 try:
                     container.stop(timeout=10)
@@ -2246,6 +2458,9 @@ class FRRDockerManager:
             else:
                 logger.info(f"[FRR] Container {container_name} not found")
 
+            if remove:
+                self._remove_loopback_addresses(device_id)
+
             # v0.5.382 (W3 + W1): VRF teardown + table release always
             # run on remove=True, regardless of whether container.stop
             # or container.remove succeeded. Pre-fix, a remove()
@@ -2253,6 +2468,7 @@ class FRRDockerManager:
             if remove:
                 try:
                     _iface = None
+                    _rec = None
                     try:
                         from utils.device_database import DeviceDatabase
                         _rec = DeviceDatabase().get_device(device_id) if device_id else None
@@ -2261,7 +2477,21 @@ class FRRDockerManager:
                             _iface = _stored.split("@", 1)[0] if _stored else None
                     except Exception:
                         _iface = None
-                    self._remove_vrf(device_id, _iface)
+                    # v0.5.428 (srv01 device-remove id guard): the VRF
+                    # name is DERIVED (11 hex chars of the id), so an
+                    # unknown id can map onto a real device's VRF —
+                    # srv01 lost vrf-b403cccccbe to a remove for
+                    # "<real id> t2-devA". Only tear it down when this
+                    # exact device_id is known: a DB row or a container
+                    # under its exact name.
+                    if container is not None or _rec:
+                        _vrf_ok = self._remove_vrf(device_id, _iface)
+                    else:
+                        logger.info(
+                            f"[VRF] device {device_id}: no DB row and no "
+                            f"container — leaving {self._vrf_name(device_id)} "
+                            f"alone (derived name may belong to another device)"
+                        )
                 except Exception as _vrf_exc:
                     logger.warning(f"[VRF] cleanup on stop failed for {device_id}: {_vrf_exc}")
                 # v0.5.382 (W1): release the VRF table id
@@ -2275,6 +2505,14 @@ class FRRDockerManager:
                         f"{device_id}: {_rel_exc}"
                     )
 
+            if report is not None:
+                report.update({
+                    "container_found": container is not None,
+                    "container_name": container_name,
+                    "container_stopped": _stopped_ok,
+                    "container_removed": _removed_ok,
+                    "vrf_removed": _vrf_ok,
+                })
             return True
 
         except Exception as e:
@@ -2441,9 +2679,54 @@ def start_frr_container(device_id: str, device_config: Dict) -> Optional[str]:
     """Start FRR container for device."""
     return frr_manager.start_frr_container(device_id, device_config)
 
-def stop_frr_container(device_id: str, device_name: str = None, remove: bool = False) -> bool:
-    """Stop (and optionally remove) FRR container for device."""
-    return frr_manager.stop_frr_container(device_id, device_name, remove=remove)
+def _read_kernel_vrf_tables() -> Optional[Dict[int, str]]:
+    """Parse `ip -d -j link show type vrf` into {table_id: ifname}.
+    None when it can't be read; {} when the kernel has no VRFs."""
+    import json as _json
+    try:
+        _out = subprocess.run(
+            ["ip", "-d", "-j", "link", "show", "type", "vrf"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    if getattr(_out, "returncode", 1) != 0:
+        return None
+    try:
+        _links = _json.loads((_out.stdout or "").strip() or "[]")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(_links, list):
+        return None
+    _tables: Dict[int, str] = {}
+    for _link in _links:
+        if not isinstance(_link, dict):
+            continue
+        _info = (_link.get("linkinfo") or {}).get("info_data") or {}
+        try:
+            _tid = int(_info.get("table"))
+        except (TypeError, ValueError):
+            continue
+        _tables[_tid] = str(_link.get("ifname") or "")
+    return _tables
+
+
+def prune_vrf_table_allocations(live_device_ids) -> List[str]:
+    """v0.5.428 (srv01 VRF table-id leak): drop vrf_table_map entries
+    whose device_id is not in `live_device_ids`. Needs no docker daemon
+    (safe at server startup). Returns the pruned ids."""
+    return FRRDockerManager._vrf_allocator_view()._prune_vrf_allocations(live_device_ids)
+
+
+def stop_frr_container(device_id: str, device_name: str = None, remove: bool = False,
+                       report: Optional[Dict[str, Any]] = None) -> bool:
+    """Stop (and optionally remove) FRR container for device.
+
+    `report` (optional dict) is filled with container_found /
+    container_removed / vrf_removed — see FRRDockerManager.stop_frr_container."""
+    if report is None:
+        return frr_manager.stop_frr_container(device_id, device_name, remove=remove)
+    return frr_manager.stop_frr_container(device_id, device_name, remove=remove, report=report)
 
 def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: str = None) -> bool:
     """Configure BGP neighbor in FRR container."""
@@ -2550,6 +2833,9 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
 
         commands = [
             "configure terminal",
+            # v0.5.428: define the inbound permit-all route-map (config
+            # node, before `router bgp`) — see BGP_INBOUND_PERMIT_ALL_RM.
+            *bgp_inbound_permit_all_rm_lines(),
             router_bgp_cmd,
         ]
         # Get router-id (must be loopback IPv4)
@@ -2607,19 +2893,31 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
             f"neighbor {neighbor_ip} timers {neighbor_config.get('keepalive', 30)} {neighbor_config.get('hold_time', 90)}",
         ])
         
-        # Configure address family based on protocol
+        # Configure address family based on protocol.
+        # v0.5.428: bind the inbound permit-all so an eBGP neighbor with
+        # no route pools doesn't discard every received route under
+        # ebgp-requires-policy. Outbound is left alone (pools own it).
         if is_ipv6:
             # IPv6 address family
             commands.extend([
                 "address-family ipv6 unicast",
                 f"neighbor {neighbor_ip} activate",
-                "exit-address-family"
+                bgp_inbound_permit_all_neighbor_line(neighbor_ip),
+                "exit-address-family",
+                # `bgp default ipv4-unicast` also activated this IPv6
+                # neighbor in ipv4 unicast (see
+                # bgp_inbound_permit_all_afs); give that AF the same
+                # inbound policy. Activation is left as is.
+                "address-family ipv4 unicast",
+                bgp_inbound_permit_all_neighbor_line(neighbor_ip),
+                "exit-address-family",
             ])
         else:
             # IPv4 address family
             commands.extend([
                 "address-family ipv4 unicast",
                 f"neighbor {neighbor_ip} activate",
+                bgp_inbound_permit_all_neighbor_line(neighbor_ip),
                 "exit-address-family"
             ])
         
@@ -2719,6 +3017,95 @@ def get_bgp_status(device_id: str, device_name: str = None) -> Dict:
             "output": str(e),
             "container_name": "unknown"
         }
+
+def _flatten_bgp_neighbors_json(payload: Dict) -> Dict[str, Dict]:
+    """Return {peer_ip: neighbor_obj} from `show bgp ... neighbors json`,
+    which is keyed by peer at top level for one VRF and wrapped as
+    {vrf_name: {peer_ip: {...}, "vrfName": ..., "vrfId": ...}} for
+    `vrf all`. Non-peer keys (vrfName / vrfId) are skipped."""
+    def _is_peer(obj) -> bool:
+        return isinstance(obj, dict) and (
+            "addressFamilyInfo" in obj or "bgpState" in obj
+        )
+
+    out: Dict[str, Dict] = {}
+    if not isinstance(payload, dict):
+        return out
+    for key, val in payload.items():
+        if _is_peer(val):
+            out[key] = val
+        elif isinstance(val, dict):
+            for k2, v2 in val.items():
+                if _is_peer(v2):
+                    out[k2] = v2
+    return out
+
+
+def bgp_peer_prefix_info(peer: Dict) -> Dict[str, Any]:
+    """v0.5.428: per-neighbor prefix counts + ebgp-requires-policy
+    state for /api/bgp/status, from one peer entry of
+    get_bgp_status_json()["peers"].
+
+    Returns:
+      prefixes_received   int accepted prefixes (pfxRcd /
+                          acceptedPrefixCounter); None unless Established
+      prefixes_sent       int advertised prefixes (pfxSnt /
+                          sentPrefixCounter); None unless Established
+      policy_blocked      True when FRR discards inbound UPDATEs for lack
+                          of an inbound policy ("(Policy)" in PfxRcd)
+      policy_blocked_out  True when FRR withholds outbound UPDATEs for
+                          lack of an outbound policy ("(Policy)" in
+                          PfxSnt; expected for an eBGP neighbor with no
+                          route pools attached)
+
+    When the summary says `peerState: "Policy"` but the direction
+    wasn't resolved: if prefixes are being accepted (FRR only counts
+    accepted prefixes, so an inbound policy exists) only the outbound
+    side is flagged; otherwise both flags are True rather than
+    claiming a clean session.
+    """
+    info: Dict[str, Any] = {
+        "prefixes_received": None,
+        "prefixes_sent": None,
+        "policy_blocked": False,
+        "policy_blocked_out": False,
+    }
+    if not isinstance(peer, dict) or str(peer.get("state") or "") != "Established":
+        return info
+
+    def _as_int(v):
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str) and v.strip().isdigit():
+            return int(v.strip())
+        return None
+
+    def _is_policy_marker(v) -> bool:
+        return isinstance(v, str) and "policy" in v.lower()
+
+    rcd = peer.get("pfxRcd", peer.get("acceptedPrefixCounter"))
+    snt = peer.get("pfxSnt", peer.get("sentPrefixCounter"))
+    in_blocked = bool(peer.get("inboundEbgpRequiresPolicy")) or _is_policy_marker(rcd)
+    out_blocked = bool(peer.get("outboundEbgpRequiresPolicy")) or _is_policy_marker(snt)
+    if (
+        str(peer.get("peerState") or "").strip().lower() == "policy"
+        and not peer.get("policyDirectionKnown")
+        and not (in_blocked or out_blocked)
+    ):
+        _accepted = _as_int(rcd)
+        if _accepted is not None and _accepted > 0:
+            in_blocked, out_blocked = False, True
+        else:
+            in_blocked = out_blocked = True
+
+    info["prefixes_received"] = _as_int(rcd)
+    info["prefixes_sent"] = _as_int(snt)
+    info["policy_blocked"] = in_blocked
+    info["policy_blocked_out"] = out_blocked
+    return info
+
 
 def get_bgp_status_json(device_id: str, device_name: str = None) -> Dict:
     """Get BGP status as structured JSON from FRR.
@@ -2848,6 +3235,48 @@ def get_bgp_status_json(device_id: str, device_name: str = None) -> Dict:
         _collect(v4, "ipv4Unicast", "ipv4")
         _collect(v6, "ipv6Unicast", "ipv6")
 
+        # v0.5.428: summary JSON flags ebgp-requires-policy only as
+        # `peerState: "Policy"`, which means inbound OR outbound policy
+        # is missing (whatever the session state). Outbound is left
+        # alone on purpose, so every eBGP neighbor without route pools
+        # keeps reporting Policy; querying whenever Policy shows up
+        # would add a third exec to nearly every status poll. Only
+        # resolve the direction from `show bgp neighbors json` when
+        # INBOUND blocking is actually possible: an Established peer
+        # (bgp_peer_prefix_info ignores policy otherwise) that accepted
+        # nothing (FRR only counts prefixes it accepted, so pfxRcd > 0
+        # proves an inbound policy exists and bgp_peer_prefix_info
+        # blames the outbound side). An eBGP peer whose DUT sends no
+        # routes still pays the extra exec. Failure here is non-fatal;
+        # bgp_peer_prefix_info() then reports both directions as
+        # blocked.
+        def _inbound_block_possible(p: Dict) -> bool:
+            if str(p.get("peerState") or "").strip().lower() != "policy":
+                return False
+            if str(p.get("state") or "") != "Established":
+                return False
+            rcd = p.get("pfxRcd")
+            return not (isinstance(rcd, int) and not isinstance(rcd, bool) and rcd > 0)
+
+        if any(_inbound_block_possible(p) for p in peers.values()):
+            nbr_payload = _run(f"show bgp {scope} neighbors json")
+            if isinstance(nbr_payload, dict):
+                nbrs = _flatten_bgp_neighbors_json(nbr_payload)
+                for peer_ip, entry in peers.items():
+                    info = nbrs.get(peer_ip)
+                    if not isinstance(info, dict):
+                        continue
+                    afi_key = "ipv6Unicast" if entry.get("family") == "ipv6" else "ipv4Unicast"
+                    af = (info.get("addressFamilyInfo") or {}).get(afi_key)
+                    if not isinstance(af, dict):
+                        continue
+                    entry["policyDirectionKnown"] = True
+                    for k in ("acceptedPrefixCounter", "sentPrefixCounter",
+                              "inboundEbgpRequiresPolicy",
+                              "outboundEbgpRequiresPolicy"):
+                        if k in af:
+                            entry[k] = af[k]
+
         return {
             "status": "success",
             "peers": peers,
@@ -2902,6 +3331,73 @@ def get_bgp_neighbors(device_id: str, device_name: str = None) -> Dict:
         
     except Exception as e:
         logger.error(f"[FRR] Failed to get BGP neighbors for device {device_id}: {e}")
+        return {
+            "status": "error",
+            "output": str(e),
+            "container_name": "unknown"
+        }
+
+
+def get_bgp_routes(device_id: str, device_name: str = None) -> Dict:
+    """Get the device's BGP RIB (IPv4 + IPv6 unicast) from its FRR
+    container.
+
+    v0.5.428: `/api/device/frr/routes/<id>` has always imported this
+    name, but it was never defined, so the endpoint returned HTTP 500
+    ("cannot import name 'get_bgp_routes'") on every call. Same shape
+    and safety rails as get_bgp_neighbors: VRF-scoped query, 10 s
+    timeout per exec, and `%`-error-marker scan so a rejected query
+    is reported as an error instead of an empty table.
+
+    Returns {"status", "container_name", "ipv4", "ipv6", "output"},
+    where "output" is the two AF tables concatenated.
+    """
+    try:
+        frr_manager._ensure_client()
+        container_name = frr_manager._get_container_name(device_id, device_name)
+        container = frr_manager.client.containers.get(container_name)
+
+        scope = _bgp_vtysh_scope(device_id)
+        tables: Dict[str, str] = {}
+        for afi in ("ipv4", "ipv6"):
+            result = _exec_run_with_timeout(
+                container, f"vtysh -c 'show bgp {scope} {afi} unicast'",
+                timeout_sec=10.0,
+            )
+            if result is None:
+                return {
+                    "status": "error",
+                    "error": f"vtysh show bgp {afi} unicast exceeded 10s timeout",
+                    "container_name": container_name,
+                }
+            output_str = (
+                result.output.decode("utf-8", errors="replace")
+                if isinstance(result.output, bytes) else str(result.output)
+            )
+            if result.exit_code != 0:
+                return {
+                    "status": "error",
+                    "output": output_str,
+                    "container_name": container_name,
+                }
+            if _vtysh_output_has_error(output_str):
+                return {
+                    "status": "error",
+                    "error": f"vtysh output contained error markers: {output_str}",
+                    "container_name": container_name,
+                }
+            tables[afi] = output_str
+
+        return {
+            "status": "success",
+            "container_name": container_name,
+            "ipv4": tables["ipv4"],
+            "ipv6": tables["ipv6"],
+            "output": "\n".join(t for t in (tables["ipv4"], tables["ipv6"]) if t),
+        }
+
+    except Exception as e:
+        logger.error(f"[FRR] Failed to get BGP routes for device {device_id}: {e}")
         return {
             "status": "error",
             "output": str(e),

@@ -970,6 +970,15 @@ class AddDeviceDialog(QDialog):
         self.isis_system_id_input.setPlaceholderText("Auto-assigned")
         self.isis_system_id_input.setEnabled(False)
         isis_right_layout.addRow("System ID:", self.isis_system_id_input)
+        # v0.5.428: track whether the operator typed the System ID
+        # (textEdited fires for user edits only, not for the Edit
+        # dialog's setText pre-fill). An untouched pre-filled System
+        # ID must never rewrite an existing full NET.
+        self._isis_system_id_user_edited = False
+        self.isis_system_id_auto = False
+        self.isis_system_id_input.textEdited.connect(
+            self._on_isis_system_id_edited
+        )
         
         self.isis_hello_interval_input = QLineEdit("10")
         self.isis_hello_interval_input.setPlaceholderText("seconds")
@@ -1679,6 +1688,9 @@ class AddDeviceDialog(QDialog):
         # OSPF IPv4/IPv6 toggles are now in Select Protocol section, no sync needed
         pass
 
+    def _on_isis_system_id_edited(self, _text=""):
+        self._isis_system_id_user_edited = True
+
     def _on_isis_toggle_changed(self):
         self._isis_ipv4_enabled_state = self.isis_toggle_ipv4.isChecked()
         self._isis_ipv6_enabled_state = self.isis_toggle_ipv6.isChecked()
@@ -1882,6 +1894,150 @@ class AddDeviceDialog(QDialog):
         # Unblock signals
         self.increment_enable_all.blockSignals(False)
 
+    def _compute_isis_identity(self, loopback_ipv4, ipv4):
+        """Resolve the IS-IS NET and System ID the dialog would send.
+
+        Returns ``(area_id, system_id, auto, error)``. ``error`` is None
+        or a ``(title, message)`` tuple for QMessageBox.warning; when it
+        is set the other fields are meaningless. ``auto`` is True when
+        the System ID was derived per device (not operator-supplied).
+
+        v0.5.428: shared by get_values(), validate_and_accept() (so an
+        invalid NET / System ID keeps the dialog open instead of being
+        found after accept, which crashed the caller) and the upstream
+        hint snapshot (so the hint knows this device's own NET).
+        """
+        # System ID field (empty = auto-assign, see below)
+        system_id_input = self.isis_system_id_input.text().strip()
+
+        # Get area_id - if it's a short format like "49.0001", construct full NET format
+        area_id_input = self.isis_area_id_input.text().strip() or "49.0001"
+
+        # v0.2.86: validate before constructing the full NET.
+        # allow_short_area=True because this dialog accepts the
+        # AFI.Area shortcut and pads it; the validator treats
+        # anything 2-14 bytes as valid short form. Bail out of
+        # submit on hard-invalid input (non-hex chars, NSEL!=00,
+        # > 20 bytes…) so the operator sees a clear reason
+        # instead of FRR rejecting it 5 seconds later.
+        try:
+            from utils.isis_net import validate_isis_net
+            _isis_err = validate_isis_net(area_id_input,
+                                          allow_short_area=True)
+            if _isis_err:
+                return None, None, False, (
+                    "Invalid ISIS Area ID / NET",
+                    f"'{area_id_input}' is not a valid ISIS Area ID "
+                    f"or NET.\n\n"
+                    f"Accepted: short form 'AFI.Area' (e.g. "
+                    f"'49.0001') which is padded to a full NET, OR "
+                    f"a complete NET like '49.0001.0000.0000.0001.00'.\n\n"
+                    f"Error: {_isis_err}",
+                )
+        except Exception:
+            # Helper missing or import failed — don't block the
+            # operator. Server-side validation still catches it.
+            pass
+
+        # v0.5.428: the System ID now ends up in the NET. Pre-fix a
+        # short area was padded with a FIXED ".0000.0000.0001.00"
+        # (System ID field ignored), so every device created with
+        # defaults got the same NET -> LSDB collisions, back-to-back
+        # adjacencies never formed.
+        #   * Full NET: kept as-is unless the operator typed a new
+        #     System ID (an Edit pre-fill never rewrites it).
+        #   * Short area: padded with the System ID field, or -- when
+        #     that is empty / the old shared default -- a per-device
+        #     System ID derived from loopback IPv4 / IPv4 / MAC
+        #     (192.168.1.1 -> 1921.6800.1001).
+        # `system_id` is always the one embedded in the NET sent.
+        from utils.isis_net import (
+            derive_isis_system_id, is_valid_system_id,
+            replace_net_system_id, system_id_from_net,
+            validate_isis_net as _validate_net,
+        )
+        _sid_typed = bool(getattr(self, "_isis_system_id_user_edited", False))
+        auto = False
+        if system_id_input and not is_valid_system_id(system_id_input):
+            if _sid_typed:
+                return None, None, False, (
+                    "Invalid ISIS System ID",
+                    f"'{system_id_input}' is not a valid ISIS System ID.\n\n"
+                    f"Format: XXXX.XXXX.XXXX (hex), e.g. 1921.6800.1001 - "
+                    f"or leave it empty to auto-assign.",
+                )
+            system_id_input = ""  # stale pre-fill: ignore it
+        if _validate_net(area_id_input) is None:
+            # Already a full NET
+            area_id = area_id_input
+            _net_sid = system_id_from_net(area_id_input) or ""
+            if (_sid_typed and system_id_input
+                    and system_id_input.upper() != _net_sid.upper()):
+                area_id = replace_net_system_id(
+                    area_id_input, system_id_input) or area_id_input
+            system_id = system_id_from_net(area_id) or system_id_input
+        else:
+            # Short format like "49.0001" -> "49.0001.<system id>.00"
+            if system_id_input and (
+                    _sid_typed or system_id_input != "0000.0000.0001"):
+                system_id = system_id_input
+            else:
+                system_id = derive_isis_system_id(
+                    loopback_ipv4, ipv4, self.mac_input.text().strip(),
+                ) or "0000.0000.0001"
+                auto = True
+            area_id = replace_net_system_id(area_id_input, system_id) or area_id_input
+        return area_id, system_id, auto, None
+
+    def _add_own_isis_net_to_hint(self, hint_isis_config, ipv4_on):
+        """v0.5.428: put THIS device's own NET / System ID (the values
+        get_values() sends) into the upstream-hint snapshot's
+        isis_config, so the renderer never suggests a peer NET with the
+        device's own System ID. Pre-fix the hint derived the peer NET
+        from the same loopback the device's auto System ID now comes
+        from -> both ends got the same System ID and the adjacency
+        never formed. Returns True when the System ID is auto-derived.
+        """
+        try:
+            area_id, system_id, auto, err = self._compute_isis_identity(
+                self.loopback_ipv4_input.text().strip() if ipv4_on else "",
+                self.ipv4_input.text().strip() if ipv4_on else "",
+            )
+        except Exception:
+            return False
+        if err:
+            return False
+        hint_isis_config["area_id"] = area_id
+        hint_isis_config["system_id"] = system_id
+        return bool(auto)
+
+    @staticmethod
+    def _rederive_hint_isis_system_ids(devices, ipv4_on):
+        """v0.5.428: scale-mode hint snapshots copy device 1's IS-IS
+        config. Mirror DevicesTab's batch Add, which re-derives an
+        auto-assigned System ID per device from that device's own
+        loopback / IPv4 / MAC, so each snapshot carries the System ID
+        that device will actually run."""
+        try:
+            from utils.isis_net import rederive_isis_system_id
+            taken = set()
+            for i, dev in enumerate(devices):
+                cfg = dev.get("isis_config")
+                if not cfg:
+                    continue
+                if i > 0:
+                    cfg = rederive_isis_system_id(
+                        cfg,
+                        loopback_ipv4=dev.get("loopback_ipv4", "") if ipv4_on else "",
+                        ipv4=dev.get("ipv4_address", ""),
+                        mac=dev.get("mac_address", ""),
+                        taken=taken,
+                    )
+                    dev["isis_config"] = cfg
+                taken.add(cfg.get("system_id"))
+        except Exception:
+            pass
+
     def get_values(self):
         """Get all form values."""
         ipv4 = self.ipv4_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
@@ -1916,50 +2072,20 @@ class AddDeviceDialog(QDialog):
             else:
                 isis_interface = base_interface
             
-            # Get system ID or use auto-assigned if empty
-            system_id = self.isis_system_id_input.text().strip()
-            if not system_id:
-                system_id = "0000.0000.0001"  # Default system ID
-            
-            # Get area_id - if it's a short format like "49.0001", construct full NET format
-            area_id_input = self.isis_area_id_input.text().strip() or "49.0001"
+            # v0.5.428: NET + System ID resolution lives in
+            # _compute_isis_identity() so validate_and_accept() runs the
+            # same checks BEFORE the dialog is accepted (and the upstream
+            # hint sees the same NET). get_values() still bails out on an
+            # error for direct callers; DevicesTab treats None as "abort".
+            area_id, system_id, _sid_auto, _isis_err = self._compute_isis_identity(
+                loopback_ipv4, ipv4,
+            )
+            if _isis_err:
+                from PyQt5.QtWidgets import QMessageBox
+                QMessageBox.warning(self, *_isis_err)
+                return None
+            self.isis_system_id_auto = _sid_auto
 
-            # v0.2.86: validate before constructing the full NET.
-            # allow_short_area=True because this dialog accepts the
-            # AFI.Area shortcut and pads it; the validator treats
-            # anything 2-14 bytes as valid short form. Bail out of
-            # submit on hard-invalid input (non-hex chars, NSEL!=00,
-            # > 20 bytes…) so the operator sees a clear reason
-            # instead of FRR rejecting it 5 seconds later.
-            try:
-                from utils.isis_net import validate_isis_net
-                _isis_err = validate_isis_net(area_id_input,
-                                              allow_short_area=True)
-                if _isis_err:
-                    from PyQt5.QtWidgets import QMessageBox
-                    QMessageBox.warning(
-                        self, "Invalid ISIS Area ID / NET",
-                        f"'{area_id_input}' is not a valid ISIS Area ID "
-                        f"or NET.\n\n"
-                        f"Accepted: short form 'AFI.Area' (e.g. "
-                        f"'49.0001') which is padded to a full NET, OR "
-                        f"a complete NET like '49.0001.0000.0000.0001.00'.\n\n"
-                        f"Error: {_isis_err}"
-                    )
-                    return None
-            except Exception:
-                # Helper missing or import failed — don't block the
-                # operator. Server-side validation still catches it.
-                pass
-
-            # If area_id is short format (e.g., "49.0001"), construct full NET format
-            if area_id_input and len(area_id_input.split('.')) <= 2:
-                # Short format like "49.0001" -> "49.0001.0000.0000.0001.00"
-                area_id = f"{area_id_input}.0000.0000.0001.00"
-            else:
-                # Already in full format
-                area_id = area_id_input
-            
             isis_config = {
                 "area_id": area_id,
                 "system_id": system_id,
@@ -2268,7 +2394,9 @@ class AddDeviceDialog(QDialog):
 
     def set_vxlan_values(self, vxlan_config):
         """Populate VXLAN fields when editing device."""
-        if not vxlan_config:
+        # v0.5.428: the server's database has a config without a VNI for a
+        # device without VXLAN. Ticked with that, the dialog cannot be saved.
+        if not vxlan_config or not (vxlan_config.get("vni") or vxlan_config.get("tunnels")):
             self.vxlan_enable_checkbox.setChecked(False)
             self.vxlan_vni_input.clear()
             self.vxlan_remote_input.clear()
@@ -2472,6 +2600,7 @@ class AddDeviceDialog(QDialog):
                 "ipv6_enabled":   ipv6_on,
             }
 
+        _isis_sid_auto = False
         if checked("isis_enable_checkbox"):
             data["isis_config"] = {
                 "isis_area":  txt("isis_area_input") or "CORE",
@@ -2481,6 +2610,8 @@ class AddDeviceDialog(QDialog):
                     if hasattr(self, "isis_level_combo") else "level-2-only"
                 ),
             }
+            # v0.5.428: + this device's own NET, see the helper.
+            _isis_sid_auto = self._add_own_isis_net_to_hint(data["isis_config"], ipv4_on)
 
         # v0.5.325 (audit rocev2-vxlan-upstream-hint): emit
         # rocev2_config so the renderer can add the switch-side
@@ -2626,7 +2757,10 @@ class AddDeviceDialog(QDialog):
             }
             try:
                 from utils.upstream_hints import expand_for_scale
-                return expand_for_scale(data, increment_meta)
+                _devs = expand_for_scale(data, increment_meta)
+                if _isis_sid_auto:  # v0.5.428
+                    self._rederive_hint_isis_system_ids(_devs, ipv4_on)
+                return _devs
             except Exception:
                 # Fall through — single-device form remains valid.
                 pass
@@ -3082,6 +3216,23 @@ class AddDeviceDialog(QDialog):
                         "Save.",
                     )
                     return
+
+        # v0.5.428: check the IS-IS NET / System ID HERE, before
+        # accept(). Pre-fix these checks ran only in get_values(),
+        # after the dialog was accepted; its `return None` was then
+        # unpacked by DevicesTab.prompt_add_device / prompt_edit_device
+        # -> TypeError in a Qt slot -> qFatal, client aborted (exit
+        # 134) and the operator's input was lost. Same inputs as
+        # get_values() so both agree on what is valid.
+        if self.isis_enable_checkbox.isChecked():
+            _isis_v4_on = self.ipv4_checkbox.isChecked()
+            _isis_err = self._compute_isis_identity(
+                self.loopback_ipv4_input.text().strip() if _isis_v4_on else "",
+                ipv4,
+            )[3]
+            if _isis_err:
+                QMessageBox.warning(self, *_isis_err)
+                return
 
         # All validations passed
         self.accept()

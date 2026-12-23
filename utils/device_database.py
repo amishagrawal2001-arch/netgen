@@ -1461,12 +1461,13 @@ class DeviceDatabase:
             logger.error(f"[DEVICE DB] Failed to update device {device_id}: {e}")
             return False
     
-    def get_device(self, device_id: str) -> Optional[Dict[str, Any]]:
+    def get_device(self, device_id: str, strict: bool = False) -> Optional[Dict[str, Any]]:
         """
         Get a device by ID.
         
         Args:
             device_id: Device ID to retrieve
+            strict: raise when the read fails, so that None means "no such row"
             
         Returns:
             Dict containing device information or None if not found
@@ -1503,6 +1504,8 @@ class DeviceDatabase:
                     
         except Exception as e:
             logger.error(f"[DEVICE DB] Failed to get device {device_id}: {e}")
+            if strict:
+                raise
             return None
     
     def get_all_devices(self, status_filter: Optional[str] = None,

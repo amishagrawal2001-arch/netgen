@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 # Just ensure urllib3 doesn't spam DEBUG messages
 logging.getLogger('urllib3').setLevel(logging.WARNING)
 
-from PyQt5.QtCore import Qt, QSize, QTimer
+from PyQt5.QtCore import Qt, QSize, QTimer, QObject, QEvent
 from PyQt5.QtWidgets import (
     QLabel,
     QPushButton,
@@ -24,7 +24,22 @@ from PyQt5.QtWidgets import (
     QTreeWidgetItem,
 )
 
+from utils.device_db_snapshot import FRESH_SEC
 from utils.qicon_loader import qicon
+
+
+class _OnShow(QObject):
+    """Calls back when the watched widget is shown: the VXLAN sub-tab
+    becoming current, or the Devices tab coming back with it current."""
+
+    def __init__(self, parent, callback):
+        super().__init__(parent)
+        self._callback = callback
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Show:
+            self._callback()
+        return False
 
 
 class VXLANHandler:
@@ -36,8 +51,15 @@ class VXLANHandler:
         self.parent = parent_tab
         self._timer = QTimer(self.parent)
         self._timer.setInterval(self.REFRESH_INTERVAL_MS)
-        self._timer.timeout.connect(self.refresh_vxlan_table)
+        self._timer.timeout.connect(self._on_timer)
         self._monitoring_active = False
+
+    def _on_timer(self):
+        # Only poll while the VXLAN sub-tab is on screen; showing it refreshes.
+        if not self.parent.vxlan_subtab.isVisible():
+            return
+        self.parent.device_db_snapshot.request_refresh(
+            "vxlan", self.refresh_vxlan_table, max_age=FRESH_SEC)
 
     def setup_vxlan_subtab(self):
         layout = QVBoxLayout(self.parent.vxlan_subtab)
@@ -263,6 +285,11 @@ class VXLANHandler:
         QTimer.singleShot(200, self.refresh_vxlan_table)
         # Ensure periodic monitoring starts even before VXLAN rows exist
         self.start_monitoring()
+        # Through the snapshot: a fresh one re-renders keeping selection/scroll,
+        # a stale one refreshes off the UI thread first.
+        self._on_show = _OnShow(self.parent.vxlan_subtab, lambda: self.parent.device_db_snapshot.request_refresh(
+            "vxlan", self.refresh_vxlan_table, max_age=FRESH_SEC))
+        self.parent.vxlan_subtab.installEventFilter(self._on_show)
 
     def _open_evpn_inject_dialog(self):
         """Launch the EVPN Type-2 inject dialog (0.2.63).
@@ -338,31 +365,14 @@ class VXLANHandler:
                 # print("[VXLAN TAB] No server URL available, using local data only")
                 logging.warning("[VXLAN TAB] No server URL available for refresh")
             
-            # Collect devices from both database and local memory
+            # Collect devices from both database and local memory. The DB rows
+            # come from the shared snapshot (fetched off the UI thread).
             devices_from_db = []
             if server_url:
-                try:
-                    response = requests.get(f"{server_url}/api/device/database/devices", timeout=5)
-                    if response.status_code == 200:
-                        payload = response.json()
-                        if isinstance(payload, dict):
-                            devices_from_db = payload.get("devices", [])
-                        elif isinstance(payload, list):
-                            devices_from_db = payload
-                        # print(f"[VXLAN TAB] Fetched {len(devices_from_db)} devices from database")
-                        logging.debug(f"[VXLAN TAB] Fetched {len(devices_from_db)} devices from database")
-                    else:
-                        # print(f"[VXLAN TAB] Failed to fetch from database: HTTP {response.status_code}")
-                        logging.warning(f"[VXLAN TAB] Failed to fetch from database: HTTP {response.status_code}")
-                except requests.exceptions.RequestException as exc:
-                    # print(f"[VXLAN TAB] Network error fetching VXLAN data from database: {exc}")
-                    logging.warning(f"[VXLAN TAB] Network error fetching VXLAN data from database: {exc}")
-                except Exception as exc:
-                    # print(f"[VXLAN TAB] Error fetching VXLAN data from database: {exc}")
-                    logging.warning(f"[VXLAN TAB] Error fetching VXLAN data from database: {exc}")
-            else:
-                # print("[VXLAN TAB] No server URL, skipping database fetch")
-                pass
+                snap = self.parent.device_db_snapshot
+                snap.ensure_fresh("vxlan", self.refresh_vxlan_table)
+                # Copies: the merge below writes vxlan_config/vxlan_state into these.
+                devices_from_db = [dict(r) for r in snap.rows()]
 
             # Also check local device data (for unapplied configurations)
             devices_from_local = []
@@ -1096,7 +1106,7 @@ class VXLANHandler:
         
         # Refresh VXLAN table and interface list
         if deleted_count > 0:
-            QTimer.singleShot(100, self.refresh_vxlan_table)
+            self.parent.device_db_snapshot.refresh_after_write("vxlan", self.refresh_vxlan_table)
             # Refresh interface list from server to remove deleted VXLAN/bridge interfaces
             # Add a small delay to ensure VXLAN interfaces are fully removed from containers
             if hasattr(self.parent, "main_window") and hasattr(self.parent.main_window, "update_server_tree"):

@@ -385,16 +385,27 @@ class LicenseActivationDialog(QDialog):
         self._signin_btn.setText("Signing in…")
         QApplication.processEvents()
         try:
-            if server and server.rstrip("/") != _online.server_url():
-                _online.save_server_url(server)
             lic, err = _online.sign_in(email, password, server=server or None)
         finally:
             self._signin_btn.setEnabled(True)
             self._signin_btn.setText("Sign in")
         if lic is None or not lic.is_valid:
-            self._signin_error.setText(err or "Sign-in failed.")
+            # Fall back to lic.reason so a session stored with a bad end_date
+            # (server clock skew, past-dated renewal) shows the real reason
+            # instead of the generic "Sign-in failed." placeholder.
+            msg = err or (lic.reason if lic is not None else "") or "Sign-in failed."
+            self._signin_error.setText(msg)
             self._signin_error.show()
             return
+        # Only persist the server URL after sign-in actually succeeds, so a
+        # typo'd address doesn't stick around across launches.
+        if server and server.rstrip("/") != _online.server_url():
+            try:
+                _online.save_server_url(server)
+            except OSError as exc:
+                # Signed-in state is fine; saving the server URL is best-effort.
+                self._signin_error.setText(f"Signed in, but couldn't save server URL: {exc}")
+                self._signin_error.show()
         self._password_edit.clear()
         end = lic.end_date.isoformat() if lic.end_date else "no end date"
         QMessageBox.information(
@@ -513,6 +524,18 @@ def run_activation_gate(parent: Optional[QWidget] = None) -> bool:
         if state == "revoked":
             signed_out_reason = reason
     if _lic.is_activated():
+        # Local JWT/trial still covers us, but tell the operator their
+        # online seat was pulled — otherwise is_activated() masks it and
+        # they'd never know their Tyllink seat moved or was revoked.
+        if signed_out_reason:
+            QMessageBox.information(
+                parent, "Signed out of Tyllink",
+                f"You were signed out of your Tyllink account on this "
+                f"computer: {signed_out_reason}\n\n"
+                f"NetGen is still running under a local license or trial "
+                f"on this device. Sign in again from "
+                f"Help → License Status… to take a seat back."
+            )
         return True
     dlg = LicenseActivationDialog(parent)
     if signed_out_reason:

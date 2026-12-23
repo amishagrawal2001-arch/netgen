@@ -14,6 +14,8 @@ from PyQt5.QtGui import QIcon
 import requests
 import logging
 
+from utils.device_db_snapshot import FRESH_SEC, PENDING, ospf_status_from_row
+
 logger = logging.getLogger(__name__)
 
 
@@ -266,7 +268,9 @@ class OSPFHandler:
                 # When the probe completes, re-render the OSPF table
                 # so the operator sees the live state the force-check
                 # just wrote. Done on the UI thread via the signal.
-                _w.finished_probe.connect(lambda: self.update_ospf_table())
+                def _after_probe():
+                    self.parent.device_db_snapshot.refresh_after_write("ospf", self.update_ospf_table)
+                _w.finished_probe.connect(_after_probe)
                 try:
                     from utils.qthread_keepalive import keep as _keep
                     _keep(_w)
@@ -314,9 +318,14 @@ class OSPFHandler:
         try:
             from utils.qt_table_guard import table_has_open_editor
             if table_has_open_editor(self.parent.ospf_table):
+                # A render queued on a fetch would be lost: retry it.
+                if self.parent.device_db_snapshot.is_delivering():
+                    self.parent.device_db_snapshot.defer("ospf", self.parent.update_ospf_table)
                 return
         except Exception:
             pass
+
+        self.parent.device_db_snapshot.ensure_fresh("ospf", self.parent.update_ospf_table)
 
         # Auto-start OSPF / ISIS monitoring only when at least one device has
         # a *real* protocol config — not just the protocol name in its
@@ -536,24 +545,20 @@ class OSPFHandler:
                         else:
                             ipv6_enabled = bool(device_ipv6)
                         
-                        # Try to get actual OSPF status from database via server
+                        # OSPF status from the server's device DB (snapshot fetched off the UI thread)
                         ospf_status_data = {}
                         ospf_data = {}  # Initialize ospf_data to avoid NameError
+                        snap_state, db_row = self.parent.device_db_snapshot.lookup(device_id)
+                        ospf_pending = snap_state == PENDING
                         try:
-                            server_url = self.parent.get_server_url(silent=True)
-                            if server_url and device_id:
-                                response = requests.get(f"{server_url}/api/ospf/status/database/{device_id}", timeout=5)
-                                if response.status_code == 200:
-                                    data = response.json()
-                                    ospf_data = data.get("ospf_status", {})
-                                    if ospf_data:
-                                        neighbors = ospf_data.get("neighbors", [])
-                                        # Group neighbors by type (IPv4/IPv6)
-                                        for neighbor in neighbors:
-                                            neighbor_type = neighbor.get("type", "Unknown")
-                                            if neighbor_type not in ospf_status_data:
-                                                ospf_status_data[neighbor_type] = []
-                                            ospf_status_data[neighbor_type].append(neighbor)
+                            if db_row is not None:
+                                ospf_data = ospf_status_from_row(db_row)
+                                # Group neighbors by type (IPv4/IPv6)
+                                for neighbor in ospf_data.get("neighbors", []):
+                                    neighbor_type = neighbor.get("type", "Unknown")
+                                    if neighbor_type not in ospf_status_data:
+                                        ospf_status_data[neighbor_type] = []
+                                    ospf_status_data[neighbor_type].append(neighbor)
                         except Exception:
                             # Don't print debug errors to reduce spam
                             pass
@@ -600,7 +605,10 @@ class OSPFHandler:
                                 dead_timer = "N/A"
                                 
                                 # Check if OSPF is running for this protocol type
-                                if protocol_type == "IPv4" and ospf_data.get("ospf_ipv4_running", False):
+                                if ospf_pending:
+                                    ospf_status = "Checking"
+                                    state = "Checking"
+                                elif protocol_type == "IPv4" and ospf_data.get("ospf_ipv4_running", False):
                                     ospf_status = "Running"
                                 elif protocol_type == "IPv6" and ospf_data.get("ospf_ipv6_running", False):
                                     ospf_status = "Running"
@@ -759,11 +767,15 @@ class OSPFHandler:
         elif ospf_status == "Down":
             icon = self.parent.red_dot
             tooltip = status_text or "OSPF Down"
+        elif ospf_status == "Checking":
+            icon = None
+            tooltip = "Checking OSPF status…"
         else:
             icon = self.parent.red_dot
             tooltip = status_text or f"OSPF Status: {ospf_status}"
-        
-        item.setIcon(icon)
+
+        if icon is not None:
+            item.setIcon(icon)
         item.setToolTip(tooltip)
         item.setTextAlignment(Qt.AlignCenter)
         item.setFlags(item.flags() & ~Qt.ItemIsEditable)  # Make OSPF Status column non-editable
@@ -2626,6 +2638,8 @@ class OSPFHandler:
     
     def _on_ospf_apply_finished(self, results, progress, devices_to_apply_ospf, devices_to_remove_ospf):
         """Handle OSPF apply completion (called from worker thread via signal)."""
+        # The server rows just changed: the next render must re-fetch.
+        self.parent.device_db_snapshot.invalidate()
         # Close progress dialog
         progress.close()
         
@@ -2940,10 +2954,9 @@ class OSPFHandler:
                         device.pop("_ospf_just_edited", None)
                         device.pop("_needs_apply", None)
         
-        # Use QTimer.singleShot to defer table update and avoid blocking UI thread
-        # This ensures the periodic check doesn't block the UI during table updates
-        from PyQt5.QtCore import QTimer
-        QTimer.singleShot(0, self.update_ospf_table)  # Defer to next event loop iteration
+        # Fetch statuses off the UI thread, then re-render once they land.
+        self.parent.device_db_snapshot.request_refresh(
+            "ospf", self.parent.update_ospf_table, max_age=FRESH_SEC)
         # Heartbeat at INFO — only fires when there are real-config OSPF
         # devices (gated above) so it confirms monitoring is alive without
         # being chatty for misconfigured / orphan-config devices.
