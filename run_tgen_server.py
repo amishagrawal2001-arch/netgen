@@ -313,9 +313,8 @@ def _stored_protocol_config(config):
 
 
 def _bgp_config_without_removed(config):
-    """v0.5.428: the BGP config to store: without the address families in
-    ``_removed_address_families`` (configure_bgp_for_device takes them
-    out of FRR) and without the underscore keys."""
+    """v0.5.428: a BGP config without the address families in its
+    ``_removed_address_families`` and without the underscore keys."""
     from utils.ospf import ospf_families
     removed = [family.lower() for family in ospf_families(config.get("_removed_address_families"))]
     config = _stored_protocol_config(config)
@@ -329,6 +328,52 @@ def _bgp_config_without_removed(config):
             neighbor: pools for neighbor, pools in config["route_pools"].items()
             if ("ipv6" if ":" in str(neighbor) else "ipv4") not in removed}
     return config
+
+
+def _bgp_config_left(config, families):
+    """v0.5.428: a BGP config without these address families, {} when no
+    neighbor is left: that is no BGP, not a ``router bgp`` without one."""
+    left = _bgp_config_without_removed(dict(config, _removed_address_families=families))
+    return left if any(left.get(f"bgp_neighbor_{af}") and left.get(f"{af}_enabled") is not False
+                       for af in ("ipv4", "ipv6")) else {}
+
+
+def _remove_bgp_families(device_id, device_name, config, families):
+    """v0.5.428: _remove_ospf_families for BGP. The FRR half is
+    configure_bgp_for_device's: it gets the families to remove, and no
+    neighbor to configure."""
+    from utils.bgp import configure_bgp_for_device
+    from utils.frr_docker import FRRDockerManager
+    device = device_db.get_device(device_id) or {}
+    stored = device.get("bgp_config") or {}
+    _name, container_name, err = _isis_device_container_name(device_id, device)
+    if err is not None and err[1] != 404:
+        return err[0]["error"]
+    # A stopped or missing container is built anew from the database.
+    if err is None and FRRDockerManager().client.containers.get(container_name).status not in (
+            "exited", "created", "dead"):
+        removal = _bgp_config_without_removed(dict(config or stored, _removed_address_families=[
+            family for family in ("IPv4", "IPv6") if family not in families]))
+        removal["_removed_address_families"] = [family.lower() for family in families]
+        if not configure_bgp_for_device(device_id, removal, device_name=device_name):
+            return "see the server log"
+    if not device:
+        return None
+    updates = {"bgp_established": any(
+        device.get(f"bgp_{family.lower()}_established") for family in ("IPv4", "IPv6") if family not in families)}
+    for family in families:
+        updates[f"bgp_{family.lower()}_established"] = False
+    if stored:
+        updates["bgp_config"] = _bgp_config_left(stored, families)
+        if not updates["bgp_config"]:
+            updates["protocols"] = [p for p in device.get("protocols") or [] if p != "BGP"]
+    if not device_db.update_device(device_id, updates):
+        return "the database was not updated"
+    for family in families:
+        for neighbor in str(stored.get(f"bgp_neighbor_{family.lower()}") or "").split(","):
+            if neighbor.strip():
+                device_db.remove_device_route_pools(device_id, neighbor.strip())
+    return None
 
 
 def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
@@ -4920,6 +4965,8 @@ def apply_device():
         from utils.ospf import keep_ipv4_deleted, ospf_families
         _ospf_raw = data.get("ospf_config") if isinstance(data.get("ospf_config"), dict) else {}
         ospf_removed = ospf_families(_ospf_raw.get("_removed_address_families"))
+        _bgp_raw = data.get("bgp_config") if isinstance(data.get("bgp_config"), dict) else {}
+        bgp_removed = ospf_families(_bgp_raw.get("_removed_address_families"))
         ospf_scope = ospf_families(ospf_config.get("_apply_address_families"))
         
         logging.info(f"[DEVICE APPLY] ID={device_id} Name='{device_name}' Interface='{interface}' VLAN={vlan}")
@@ -5154,8 +5201,8 @@ def apply_device():
             logging.warning(f"[DEVICE APPLY] duplicate-address gate skipped: {_dup_exc}")
         # ----------------------------------------------------------------
 
-        # v0.5.428: an OSPF address family the client deleted. Here and
-        # not in the background: the client names it until it gets a 200.
+        # v0.5.428: address families the client deleted. Here and not in
+        # the background: the client names them until it gets a 200.
         if ospf_removed:
             _reason = _remove_ospf_families(device_id, ospf_removed, ospf_removed)
             if _reason:
@@ -5163,12 +5210,21 @@ def apply_device():
                     "error": f"Failed to remove {' and '.join(ospf_removed)} OSPF: {_reason}"}), 500
             if ospf_config:
                 ospf_config = _ospf_config_without(ospf_config, ospf_removed, ospf_removed)
+        if bgp_removed:
+            _reason = _remove_bgp_families(device_id, device_name, bgp_config, bgp_removed)
+            if _reason:
+                return jsonify({
+                    "error": f"Failed to remove {' and '.join(bgp_removed)} BGP: {_reason}"}), 500
+            if bgp_config:
+                bgp_config = _bgp_config_left(bgp_config, bgp_removed)
+                if not bgp_config:
+                    protocols = [p for p in protocols if p != "BGP"]
         # What the database keeps of the three configs.
         _stored_row = device_db.get_device(device_id) if device_id else None
         if ospf_config:
             ospf_config = _ospf_config_without_family_timers(
                 keep_ipv4_deleted(ospf_config, (_stored_row or {}).get("ospf_config")))
-        stored_bgp_config = _bgp_config_without_removed(bgp_config)
+        stored_bgp_config = _stored_protocol_config(bgp_config)
         stored_isis_config = _stored_protocol_config(isis_config)
         stored_ospf_config = _stored_protocol_config(ospf_config)
         if ospf_scope:

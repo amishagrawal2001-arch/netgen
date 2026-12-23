@@ -7,6 +7,8 @@ FRR and in the database. The client now names it in
 """
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from tests._frr_ospf_model import (
@@ -322,24 +324,105 @@ def test_timers_of_a_scoped_apply_do_not_reach_the_other_family(rig, scope, path
     assert not [key for key in rig.row()["ospf_config"] if key.startswith("hello_interval_")]
 
 
-def test_device_apply_stores_bgp_without_the_deleted_family(rig):
-    from unittest.mock import patch
+BGP = {
+    "bgp_asn": 65001, "ipv4_enabled": True, "ipv6_enabled": True,
+    "bgp_neighbor_ipv4": "10.77.0.2", "bgp_neighbor_ipv6": "2001:db8:77::2",
+    "route_pools": {"10.77.0.2": ["p4"], "2001:db8:77::2": ["p6"]}}
+
+
+@pytest.fixture
+def bgp_rig(rig):
+    """``rig.bgp``: the configs configure_bgp_for_device gets. It removes the
+    families the key names from FRR, and answers False when FRR refuses."""
+    rig.db.update_device(DEVICE_ID, {"bgp_config": BGP})
+    for key, pool in {"10.77.0.2": "p4", "2001:db8:77::2": "p6"}.items():
+        rig.db.attach_route_pools_to_device(DEVICE_ID, key, [pool])
     with patch("utils.bgp.configure_bgp_for_device", return_value=True) as bgp:
-        resp = rig.post("/api/device/apply", {
-            "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
-            "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64",
-            "loopback_ipv4": "192.255.0.11", "protocols": ["BGP"],
-            "bgp_config": {
-                "bgp_asn": 65001, "ipv4_enabled": True, "ipv6_enabled": True,
-                "bgp_neighbor_ipv4": "10.77.0.2", "bgp_neighbor_ipv6": "2001:db8:77::2",
-                "route_pools": {"10.77.0.2": ["p4"], "2001:db8:77::2": ["p6"]},
-                "_removed_address_families": ["IPv6"]}})
-        assert resp.status_code == 200, resp.get_json()
+        rig.bgp = bgp
+        yield rig
         join_threads()
-    # The FRR half is configure_bgp_for_device's: it gets the key.
-    assert bgp.call_args[0][1]["_removed_address_families"] == ["IPv6"]
+
+
+def apply_bgp(rig, bgp_config, **over):
+    return rig.post("/api/device/apply", dict({
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+        "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64",
+        "loopback_ipv4": "192.255.0.11", "protocols": ["BGP"], "bgp_config": bgp_config}, **over))
+
+
+def test_device_apply_stores_bgp_without_the_deleted_family(bgp_rig):
+    rig = bgp_rig
+    resp = apply_bgp(rig, dict(BGP, _removed_address_families=["IPv6"]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    # Before the answer: only the removal. After it: what is left.
+    removal, rest = (call[0][1] for call in rig.bgp.call_args_list)
+    assert removal["_removed_address_families"] == ["ipv6"]
+    assert not removal["bgp_neighbor_ipv4"] and removal["bgp_neighbor_ipv6"] == "2001:db8:77::2"
     stored = rig.row()["bgp_config"]
+    assert rest == stored
     assert stored["ipv4_enabled"] is True and stored["ipv6_enabled"] is False
     assert stored["bgp_neighbor_ipv4"] == "10.77.0.2" and not stored["bgp_neighbor_ipv6"]
     assert stored["route_pools"] == {"10.77.0.2": ["p4"]}
     assert "_removed_address_families" not in stored
+    assert "2001:db8:77::2" not in rig.db.get_device_route_pools(DEVICE_ID)
+    assert rig.db.get_device_route_pools(DEVICE_ID)["10.77.0.2"] == ["p4"]
+
+
+def test_device_apply_reports_a_failed_bgp_removal(bgp_rig):
+    """It ran after the 200 and was only logged. With a 200 the client no
+    longer names the family, so nobody tried again."""
+    rig = bgp_rig
+    before, pools = rig.row(), rig.db.get_device_route_pools(DEVICE_ID)
+    rig.bgp.return_value = False
+    resp = apply_bgp(rig, dict(BGP, _removed_address_families=["ipv6"]))
+    assert resp.status_code == 500
+    assert resp.get_json()["error"].startswith("Failed to remove IPv6 BGP: ")
+    assert rig.row()["bgp_config"] == before["bgp_config"]
+    assert rig.db.get_device_route_pools(DEVICE_ID) == pools
+    assert len(rig.bgp.call_args_list) == 1
+
+
+@pytest.mark.parametrize("dhcp", [{}, {"dhcp_config": {"mode": "client"}}])
+def test_device_apply_with_only_a_bgp_removal(bgp_rig, dhcp):
+    rig = bgp_rig
+    resp = apply_bgp(rig, {"_removed_address_families": ["ipv6"]}, **dhcp)
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert [call[0][1]["_removed_address_families"] for call in rig.bgp.call_args_list] == [["ipv6"]]
+    stored = rig.row()["bgp_config"]
+    if dhcp:  # which has no BGP at all
+        assert stored == {}
+    else:
+        assert stored["bgp_neighbor_ipv4"] == "10.77.0.2" and stored["ipv6_enabled"] is False
+
+
+def test_device_apply_with_every_bgp_family_removed(bgp_rig):
+    """That is a delete of BGP: no ``router bgp`` without a neighbor."""
+    rig = bgp_rig
+    resp = apply_bgp(rig, dict(BGP, _removed_address_families=["ipv4", "ipv6"]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert [call[0][1]["_removed_address_families"] for call in rig.bgp.call_args_list] == [["ipv4", "ipv6"]]
+    assert rig.row()["bgp_config"] == {} and "BGP" not in rig.row()["protocols"]
+
+
+@pytest.mark.parametrize("gone", ["stopped", "missing"])
+def test_bgp_removal_without_a_running_container(bgp_rig, gone):
+    """No container, no BGP: it is built anew from the database."""
+    import docker.errors
+    rig = bgp_rig
+    if gone == "stopped":
+        rig.container.status = "exited"
+    else:
+        rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
+    assert rig.srv._remove_bgp_families(DEVICE_ID, DEVICE_NAME, BGP, ["IPv6"]) is None
+    assert not rig.bgp.called
+    assert rig.row()["bgp_config"]["ipv6_enabled"] is False
+
+
+def test_docker_outage_is_a_failed_bgp_removal(bgp_rig):
+    rig = bgp_rig
+    rig.mgr.client.containers.get.side_effect = RuntimeError("daemon not reachable")
+    assert "daemon not reachable" in rig.srv._remove_bgp_families(DEVICE_ID, DEVICE_NAME, BGP, ["IPv6"])
+    assert rig.row()["bgp_config"] == BGP
