@@ -256,6 +256,27 @@ def test_dpdk_that_was_kept():
     assert said[1] == "Nothing was added to it, because this server package can't install DPDK."
 
 
+NO_DRIVER = ("DPDK can't use the NVIDIA/Mellanox card of this server yet. Set up RDMA first "
+             "(install_rdma.sh, or 'Setup RDMA' in the client), then install DPDK again.")
+
+
+@pytest.mark.parametrize("lines", [
+    [f"[INFO] NETGEN-RESULT dpdk=ok  reason={NO_DRIVER}"],
+    # The wheel's installer says it in the line after.
+    ["2026-12-23 12:00:00,000 - INFO - 4. ✓ DPDK is installed",
+     f"2026-12-23 12:00:00,000 - WARNING -    {NO_DRIVER}"]])
+def test_a_card_that_dpdk_cannot_use_is_named(lines):
+    """DPDK works, but not with the card that the user wants to send with."""
+    # Only what the client's grep finds on the server.
+    found = [x for x in lines if any(p in x for p in il.RESULT_PATTERNS)]
+    result = il.parse_results("\n".join(found)).dpdk
+    for already in (False, True):
+        assert il.dpdk_sentence(result, True, already=already) == [
+            "DPDK: installed.", f"But {NO_DRIVER}"]
+        assert il.dpdk_shortfall(result, True, already) == "DPDK can't use every card"
+    assert il.level_of(lines[-1]) == il.WARNING
+
+
 def test_dpdk_that_is_only_partly_there():
     assert il.dpdk_sentence(None, False, partly=True)[0] == "DPDK: still incomplete, as chosen."
     assert il.dpdk_sentence(il.DpdkResult(il.DPDK_FAILED, "x"), True, partly=True) == [

@@ -201,6 +201,8 @@ class ServerState:
     internet: Optional[bool] = None  # can reach GitHub
     can_download: Optional[bool] = None  # ... and has curl or wget
     space: Dict[str, int] = field(default_factory=dict)  # free KB
+    # Who answered, see expect_host_key().
+    host_key: list = field(default_factory=list, compare=False, repr=False)
 
     @property
     def installed(self) -> bool:
@@ -308,6 +310,24 @@ class ProbeError(Exception):
     """str(error) is a plain reason why the server could not be checked."""
 
 
+def expect_host_key(client, known: list) -> None:
+    """Have ``client`` log in only to the computer that answered first.
+    ``known`` is empty before the first login and holds its host key after
+    that. Any other computer gives paramiko.BadHostKeyException, before it is
+    sent the user or the password."""
+    import paramiko
+
+    class First(paramiko.MissingHostKeyPolicy):
+        def missing_host_key(self, _client, name, key):
+            if known:
+                raise paramiko.BadHostKeyException(name, key, known[0][1])
+            known.append((name, key))
+
+    for name, key in known:
+        client.get_host_keys().add(name, key.get_name(), key)
+    client.set_missing_host_key_policy(First())
+
+
 def check(host: str, user: str, port: int = 22, password: Optional[str] = None,
           key_path: Optional[str] = None) -> ServerState:
     """Log in, run the script, log out. Blocks: call it off the UI thread.
@@ -318,7 +338,8 @@ def check(host: str, user: str, port: int = 22, password: Optional[str] = None,
         raise ProbeError(f"This client can't use SSH: {e}. "
                          f"Install paramiko (pip install paramiko).") from e
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    host_key: list = []
+    expect_host_key(client, host_key)
     try:
         login = dict(hostname=host, username=user, port=int(port), timeout=10)
         if key_path:
@@ -335,7 +356,9 @@ def check(host: str, user: str, port: int = 22, password: Optional[str] = None,
         except Exception as e:
             raise ProbeError(
                 f"Could not run commands on {host}: {str(e) or repr(e)}") from e
-        return parse_probe(text, host, user)
+        state = parse_probe(text, host, user)
+        state.host_key = host_key
+        return state
     finally:
         try:
             client.close()

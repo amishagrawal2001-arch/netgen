@@ -323,3 +323,136 @@ assert any('still running on lab-1' in s for s in said), said
 (srv.root / 'go').touch()
 until(lambda: any('http://lab-1:5050' in s for s in said), 40)
 """, _SERVER)
+
+
+# ─────────────────────────────── the same address, but another computer
+
+
+class _RealServer(paramiko.ServerInterface):
+    """An SSH server in this process, for paramiko's own client."""
+
+    def __init__(self, number, passwords):
+        self.number, self.passwords = number, passwords
+
+    def check_auth_password(self, user, password):
+        self.passwords.append((self.number, password))
+        return paramiko.AUTH_SUCCESSFUL
+
+    def get_allowed_auths(self, user):
+        return "password"
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED
+
+    def check_channel_exec_request(self, channel, command):
+        command = command.decode()
+        if "netgen-install.exit" in command:  # done when it is asked again
+            answer = b"RUNNING\n" if self.number == 1 else b"0\n"
+        elif command.startswith("grep"):
+            answer = b"[INFO] NETGEN-RESULT server=ok\n"
+        else:
+            answer = b"77\n" if "netgen-install.pid" in command else b""
+
+        def work():
+            time.sleep(0.05)  # not before the answer to the request itself
+            channel.sendall(answer)
+            channel.send_exit_status(0)
+            channel.close()
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+
+@pytest.mark.parametrize("when", ["the same", "while following", "before the start"])
+def test_the_password_goes_to_the_same_computer_only(monkeypatch, when):
+    """The laptop went to another network, where the same address is another
+    computer. It was logged in to there, with the password, without a word."""
+    keys = [paramiko.RSAKey.generate(2048) for _ in range(2)]
+    passwords, connections = [], []
+    real = paramiko.SSHClient.connect
+
+    def connect(self, hostname, **kw):
+        ours, theirs = socket.socketpair()
+        transport = paramiko.Transport(theirs)
+        transport.add_server_key(keys[bool(connections) and when == "while following"])
+        transport.start_server(
+            event=threading.Event(), server=_RealServer(len(connections) + 1, passwords))
+        connections.append(transport)
+        return real(self, hostname, sock=ours, look_for_keys=False, allow_agent=False, **kw)
+    monkeypatch.setattr(paramiko.SSHClient, "connect", connect)
+    worker = isd.SshInstallWorker(
+        host="lab-1", user="root", password="secret", key_path=None, wheel_path="",
+        installer_path="", extra_flags=[], resume_mode=True)
+    if when == "before the start":  # another one than looked at by the check
+        worker.host_key = [("lab-1", keys[1])]
+    ok = []
+    worker.finished_ok.connect(ok.append, Qt.DirectConnection)
+    drop = threading.Timer(1.0, lambda: connections[0].close())
+    guard = threading.Timer(20, worker.stop)
+    drop.start()
+    guard.start()
+    worker.run()
+    guard.cancel()
+    drop.cancel()
+    if when == "the same":
+        assert ok == [True] and passwords == [(1, "secret"), (2, "secret")]
+        return
+    assert passwords == [(1, "secret")] * (when == "while following")
+    assert ok == [False]
+    assert "another host key than before" in worker.failure_reason
+
+
+def test_the_check_remembers_who_answered(monkeypatch):
+    from utils import server_probe
+    key = paramiko.RSAKey.generate(2048)
+    real = paramiko.SSHClient.connect
+
+    def connect(self, hostname, **kw):
+        ours, theirs = socket.socketpair()
+        transport = paramiko.Transport(theirs)
+        transport.add_server_key(key)
+        transport.start_server(event=threading.Event(), server=_RealServer(1, []))
+        return real(self, hostname, sock=ours, look_for_keys=False, allow_agent=False, **kw)
+    monkeypatch.setattr(paramiko.SSHClient, "connect", connect)
+    (name, seen), = server_probe.check("lab-1", "root", password="x").host_key
+    assert name == "lab-1" and seen == key
+
+
+@pytest.mark.parametrize("only,dpdk,ok", [
+    (False, "failed", True), (True, "ok", True), (True, "failed", False)])
+def test_a_server_that_restarted_after_the_install(lab, only, dpdk, ok):  # noqa: F811
+    """The exit code is gone, but the log says how the install ended."""
+    from utils import install_log
+    (lab.root / LOG).write_text(
+        (f"[INFO] {install_log.ONLY_DPDK_MARK}\n" if only else "")
+        + f"[INFO] NETGEN-RESULT server=ok\n[INFO] NETGEN-RESULT dpdk={dpdk}  reason=x\n")
+    got = _follow(lab, lambda n, cmd: None)
+    assert got.ok == [ok] and "ended without a result" not in got.log, got.log
+
+
+def test_the_password_is_forgotten_at_the_end(lab):  # noqa: F811
+    (lab.root / LOG).write_text("[INFO] step one\n")
+    (lab.root / EXIT).write_text("0\n")
+    got = _follow(lab, lambda n, cmd: None)
+    assert got.ok == [True] and got.worker.password is None
+
+
+def test_refused_logins_count_only_in_a_row(lab, monkeypatch):  # noqa: F811
+    """A server that goes down and comes up refuses now and then. In between
+    it could not be reached at all: that is not one who has the wrong password."""
+    monkeypatch.setattr(isd, "RETRY_PAUSE", 1)
+    (lab.root / LOG).write_text("[INFO] step one\n")
+    real_connect, tries = lab.server.connect, []
+    refused = paramiko.AuthenticationException("Authentication failed.")
+    trouble = [None, refused, refused, OSError("No route to host"), refused, None]
+
+    def connect(**kw):
+        what = trouble[len(tries)]
+        tries.append(kw)
+        if what is not None:
+            raise what
+        real_connect(**kw)
+        if len(tries) > 1:
+            (lab.root / EXIT).write_text("0\n")
+    lab.server.connect = connect
+    got = _follow(lab, lambda n, cmd: setattr(lab.server, "lost", len(tries) == 1 and n > 3))
+    assert got.ok == [True] and len(tries) == len(trouble), got.log

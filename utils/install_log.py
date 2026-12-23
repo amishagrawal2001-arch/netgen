@@ -76,8 +76,8 @@ def level_of(line: str) -> str:
     result = _RESULT_RX.search(text)
     if result:
         part, value = result.group(1), result.group(2)
-        if value == "ok":
-            return SUCCESS
+        if value == "ok":  # with a reason: a card that it can't use
+            return WARNING if (result.group(3) or "").strip() else SUCCESS
         if value == "skipped":
             return NORMAL
         return ERROR if part == "server" else WARNING
@@ -197,7 +197,9 @@ ONLY_DPDK_MARK = "Only DPDK is installed now. netgen stays as it is."
 @dataclass(frozen=True)
 class DpdkResult:
     state: str          # DPDK_OK, DPDK_FAILED, DPDK_SKIPPED or DPDK_KEPT
-    reason: str = ""    # completes "not installed, because ..."
+    # Completes "not installed, because ...". With DPDK_OK: which card of the
+    # server DPDK can't use, as a whole sentence.
+    reason: str = ""
 
 
 def _as_reason(text: str) -> str:
@@ -213,6 +215,7 @@ class Results:
     server_failed: bool = False
     dpdk: Optional[DpdkResult] = None   # None = the log says nothing about it
     only_dpdk: bool = False             # the run was about DPDK alone
+    server_ok: bool = False             # the installer said so
 
 
 def parse_results(text: str) -> Results:
@@ -228,7 +231,7 @@ def parse_results(text: str) -> Results:
                 server = value
             elif part == "dpdk":
                 if value == "ok":
-                    dpdk = DpdkResult(DPDK_OK)
+                    dpdk = DpdkResult(DPDK_OK, reason)
                 elif value == "no-internet":
                     dpdk = DpdkResult(
                         DPDK_FAILED, reason or "the server has no internet connection")
@@ -238,8 +241,13 @@ def parse_results(text: str) -> Results:
                 else:
                     dpdk = DpdkResult(DPDK_FAILED, reason or _NOT_SAID)
             continue
+        card = _WHEEL_CARD_RX.search(line)
+        if card and dpdk is not None and dpdk.state == DPDK_OK:
+            dpdk = DpdkResult(DPDK_OK, _as_reason(card.group(1)))
+            continue
         dpdk = _wheel_line(line) or dpdk
-    return Results(server not in ("", "ok"), dpdk, ONLY_DPDK_MARK in (text or ""))
+    return Results(server not in ("", "ok"), dpdk, ONLY_DPDK_MARK in (text or ""),
+                   server == "ok")
 
 
 # How each of the older installer's own lines about DPDK reads. In the
@@ -263,6 +271,8 @@ _WHEEL_LINES = (
 # Newer wheel installers sum it up in their last lines, as information if
 # DPDK was left out on purpose and as a warning if it went wrong.
 _WHEEL_SUMMARY_RX = re.compile(r"DPDK is (?:(installed)$|not installed: (.*)$)", re.IGNORECASE)
+# The line after "DPDK is installed", if there is a card that it can't use.
+_WHEEL_CARD_RX = re.compile(r"-\s*WARNING\s*-\s*(DPDK can't use the .*)$")
 
 
 def _wheel_line(line: str) -> Optional[DpdkResult]:
@@ -281,7 +291,8 @@ def _wheel_line(line: str) -> Optional[DpdkResult]:
 
 # grep patterns for exactly the lines parse_results() reads.
 RESULT_PATTERNS = ("NETGEN-RESULT", "DPDK install", "DPDK prereqs install",
-                   "tx_worker binary present", "DPDK is ", ONLY_DPDK_MARK)
+                   "tx_worker binary present", "DPDK is ", "DPDK can't use the ",
+                   ONLY_DPDK_MARK)
 
 
 def dpdk_later(what: str = "get") -> str:
@@ -302,7 +313,7 @@ def dpdk_sentence(result: Optional[DpdkResult], wanted: Optional[bool],
     with something missing."""
     state, reason = (result.state, result.reason) if result is not None else ("", "")
     if state == DPDK_OK:
-        return ["DPDK: installed."]
+        return ["DPDK: installed."] + ([f"But {reason}."] if reason else [])
     if state == DPDK_KEPT:
         lines = [f"DPDK: {reason}."]
         if not_asked:
@@ -331,7 +342,8 @@ def dpdk_shortfall(result: Optional[DpdkResult], wanted: Optional[bool],
                    already: bool = False) -> str:
     """For the title of that box: what is not as asked for, else ""."""
     state = result.state if result is not None else ""
-    if state == DPDK_OK or not (
-            wanted or state == DPDK_FAILED or _kept_with_trouble(result)):
+    if state == DPDK_OK:
+        return "DPDK can't use every card" if result.reason else ""
+    if not (wanted or state == DPDK_FAILED or _kept_with_trouble(result)):
         return ""
     return "DPDK not updated" if already or state == DPDK_KEPT else "without DPDK"

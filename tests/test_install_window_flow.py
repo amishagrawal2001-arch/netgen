@@ -235,6 +235,9 @@ def end(ok=True, dpdk=None, wanted=True, resume=False, only=False):
 R = il.DpdkResult
 kind, title, text, log = end(dpdk=R(il.DPDK_OK))
 assert kind == 'information' and 'DPDK: installed.' in text
+kind, title, text, log = end(dpdk=R(il.DPDK_OK, "DPDK can't use the card of this server"))
+assert (kind, title) == ('warning', "Server installed, DPDK can't use every card")
+assert "But DPDK can't use the card of this server." in text and '[warn] But DPDK' in log
 for failed in (R(il.DPDK_FAILED, 'the build stopped'), R(il.DPDK_SKIPPED), None):
     kind, title, text, log = end(dpdk=failed)
     assert (kind, title) == ('warning', 'Server installed, without DPDK'), failed
@@ -816,5 +819,42 @@ assert dlg.ssh_host.currentText() == 'lab-1'
 dlg.up_server.setEditText('http://typed:1')
 dlg.update_defaults('http://third:5050')
 assert dlg.up_server.currentText() == 'http://typed:1'
+print('OK')
+""")
+
+
+def test_the_quit_watch_is_off_when_python_ends():
+    """PyQt deletes what is left when Python ends. With a filter written in
+    Python that still saw all of that, about every third run crashed."""
+    _run(r"""
+import atexit
+from PyQt5.QtCore import QEvent
+seen = []
+isd._QuitWatch.eventFilter = lambda self, watched, event: bool(seen.append(1))
+def last():  # after the window's own clean-up, before PyQt's
+    seen.clear()
+    app.sendEvent(app, QEvent(QEvent.User))
+    if seen:
+        os._exit(3)
+atexit.register(last)
+dlg = isd.InstallServerDialog()
+dlg.show()
+app.sendEvent(app, QEvent(QEvent.User))
+assert seen
+print('OK', flush=True)
+""")
+
+
+def test_only_dpdk_names_a_card_that_it_cannot_use():
+    _run(_FLOW + r"""
+server[0] = replace(INSTALLED, version='0.5.428')
+dlg = open_fresh(); settle(dlg)
+box = click_install(dlg)
+box.dpdk_btn.click()
+workers.pop().end(True, il.Results(dpdk=il.DpdkResult(
+    il.DPDK_OK, "DPDK can't use the card of this server")))
+(kind, title, text), = boxes
+assert (kind, title) == ('warning', 'DPDK installed')
+assert "But DPDK can't use the card of this server." in text, text
 print('OK')
 """)

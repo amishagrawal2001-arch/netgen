@@ -18,6 +18,7 @@ run. Output is appended into a read-only log pane as it arrives.
 
 from __future__ import annotations
 
+import atexit
 import codecs
 import html as _html
 import os
@@ -689,6 +690,9 @@ class SshInstallWorker(QThread):
         self._cut_off = False
         # Why the server could not download it itself ("" = not tried).
         self._server_problem = ""
+        # The server's host key from the first login (expect_host_key). Every
+        # later login must find the same one.
+        self.host_key: list = []
 
     def stop(self) -> None:
         self._stop = True
@@ -699,7 +703,7 @@ class SshInstallWorker(QThread):
         """A new connection to the server, logged in."""
         import paramiko
         client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        server_probe.expect_host_key(client, self.host_key)
         login = dict(hostname=self.host, username=self.user,
                      port=self.port, timeout=15)
         if self.key_path:
@@ -1197,8 +1201,16 @@ class SshInstallWorker(QThread):
         return none(_RUNNING_PID_CMD) and (self.user == "root" or none(
             f"sudo -n sh -c {_shquote(_RUNNING_PID_CMD)}"))
 
-    def _ended_without_result(self, client, last_step: str) -> None:
-        """Neither the installer nor its exit code is there any more."""
+    def _ended_without_result(self, client, log_path: str, last_step: str) -> None:
+        """Neither the installer nor its exit code is there any more. The code
+        is lost when the server restarts; the log may still know the end."""
+        self._read_results(client, log_path)
+        said, dpdk = self.results, self.results.dpdk
+        if said.server_ok:
+            failed = said.only_dpdk and (
+                dpdk is None or dpdk.state != install_log.DPDK_OK)
+            self._finish(1 if failed else 0)
+            return
         self._remove_package_dir(client)  # nobody else does it now
         reason = (f"The install on {self.host} ended without a result. It was "
                   f"stopped, or the server restarted.")
@@ -1215,6 +1227,21 @@ class SshInstallWorker(QThread):
             f"{str(error).rstrip('.')}. An install "
             f"that is running there goes on. To follow it, click Install.")
         self.log_chunk.emit(f"[client] [ERROR] {self.failure_reason}\n")
+        self.status.emit(self.failure_title)
+        self.finished_ok.emit(False)
+
+    def _other_computer(self) -> None:
+        """Another host key than at the login before. On another network the
+        same address can be another computer, and it must not get the
+        password."""
+        reason = (f"{self.host} answers with another host key than before, so this "
+                  f"may be another computer. The login was not sent to it.")
+        if self.following:
+            self.failure_title = "Install not followed any more"
+            reason += (" The install goes on on the server. To follow it, click "
+                       "Install once you know why the key is another one.")
+        self.failure_reason = reason
+        self.log_chunk.emit(f"[client] [ERROR] {reason}\n")
         self.status.emit(self.failure_title)
         self.finished_ok.emit(False)
 
@@ -1308,6 +1335,14 @@ class SshInstallWorker(QThread):
 
     def run(self) -> None:
         try:
+            self._install()
+        finally:
+            # "Not stored", says the window, and it keeps this object until
+            # the next install.
+            self.password = None
+
+    def _install(self) -> None:
+        try:
             import paramiko
         except Exception as e:
             self.log_chunk.emit(
@@ -1322,6 +1357,9 @@ class SshInstallWorker(QThread):
                             else "[client] auth: password\n")
         try:
             client = self._log_in()
+        except paramiko.BadHostKeyException:
+            self._other_computer()
+            return
         except Exception as e:
             self.log_chunk.emit(f"[client] [ERROR] SSH connect failed: {e}\n")
             self.finished_ok.emit(False)
@@ -1810,8 +1848,11 @@ class SshInstallWorker(QThread):
                     # Quiet: is the installer still there?
                     gone = gone + 1 if self._is_gone(client) else 0
                     if gone >= GONE_LOOKS:
-                        self._ended_without_result(client, last_step_label)
+                        self._ended_without_result(client, log_path, last_step_label)
                         break
+            except paramiko.BadHostKeyException:
+                self._other_computer()
+                break
             except Exception as e:
                 failed += 1
                 if isinstance(e, paramiko.AuthenticationException):
@@ -1819,6 +1860,8 @@ class SshInstallWorker(QThread):
                     if refused >= REFUSED_LOGINS:
                         self._login_refused(e)
                         break
+                else:
+                    refused = 0  # "in a row"
                 if failed == 1:  # once, not with every try
                     self.log_chunk.emit(
                         f"[client] [warn] Lost the connection to {self.host}: "
@@ -1919,9 +1962,15 @@ class _QuitWatch(QObject):
 
     def start(self) -> None:
         QApplication.instance().installEventFilter(self)
+        # PyQt deletes what is left when Python ends. A filter written in
+        # Python that still sees the events of that crashes it.
+        atexit.register(self.stop)
 
     def stop(self) -> None:
-        QApplication.instance().removeEventFilter(self)
+        atexit.unregister(self.stop)
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
 
     def eventFilter(self, watched, event):  # noqa: N802 - Qt override
         if event.type() == self._QUIT and watched is QApplication.instance():
@@ -3561,6 +3610,8 @@ class InstallServerDialog(QDialog):
         self._worker.status.connect(self._on_worker_status)
         self._worker.finished_ok.connect(self._ssh_install_finished)
         self._worker.finished.connect(self._on_worker_ended)
+        # Only the server that was looked at just now.
+        self._worker.host_key = list(getattr(self._before, "host_key", None) or [])
         # It may outlive this window (see _request_close).
         _keep_thread(self._worker)
         self._worker.start()
@@ -3657,9 +3708,15 @@ class InstallServerDialog(QDialog):
         host = getattr(worker, "host", "")
         reason = getattr(worker, "failure_reason", "")
         if ok and getattr(worker, "dpdk_only", False):
+            results = getattr(worker, "results", None)
+            result = results.dpdk if results else None
+            note = result.reason if result else ""  # a card it can't use
+            if note:
+                self._append_log(f"[client] [warn] {note}.\n")
             self._tell_result(
-                "information", "DPDK installed",
-                f"DPDK is installed on {host}. netgen itself was not changed.")
+                "warning" if note else "information", "DPDK installed",
+                f"DPDK is installed on {host}. netgen itself was not changed."
+                + (f"\n\nBut {note}." if note else ""))
         elif ok:
             results = getattr(worker, "results", None)
             result = results.dpdk if results else None
