@@ -177,7 +177,7 @@ def _ospf_exec(container, cmd, timeout_sec: float, what: str) -> str:
     return str(output or "")
 
 
-def _ospf_running_blocks(container) -> Dict[str, List[str]]:
+def ospf_running_blocks(container) -> Dict[str, List[str]]:
     """v0.5.428: ``show running-config`` as {top-level line: [lines under
     it]}. Raises when there is no running-config: an empty answer must
     not look like "no OSPF here"."""
@@ -211,6 +211,22 @@ def _ospf_interface_areas(blocks: Dict[str, List[str]], family: str) -> Dict[str
         for header, lines in blocks.items() if header.startswith("interface ")
         for line in lines if line.startswith(_OSPF_AREA[family] + " ")
     }
+
+
+def ospf_unshared_null_routes(blocks: Dict[str, List[str]]) -> List[str]:
+    """v0.5.428: prefixes of the null0 routes that only OSPF route pools
+    can be using. BGP and IS-IS advertise their pools from the same
+    routes; their prefix-lists name the ones they need."""
+    routes, shared = [], set()
+    for header, lines in blocks.items():
+        permit = re.fullmatch(r"ip(?:v6)? prefix-list (\S+) seq \d+ permit (\S+)", header)
+        if permit and permit[1] not in ("PL-OSPF-EXPORT", "PL-OSPF6-EXPORT"):
+            shared.add(permit[2])
+        for line in [header, *lines]:  # under ``vrf X``, or at the top
+            route = re.fullmatch(r"ip(?:v6)? route (\S+) Null0", line)
+            if route:
+                routes.append(route[1])
+    return [prefix for prefix in routes if prefix not in shared]
 
 
 def _ospf_send(container, lines: List[str]) -> None:
@@ -248,11 +264,11 @@ def _ospf_remove_families(container, families: List[str]) -> None:
     from the running-config, not computed: the interface, the area and
     ``network N`` in the database may differ from what FRR has.
     """
-    lines = _ospf_removal_lines(_ospf_running_blocks(container), families)
+    lines = _ospf_removal_lines(ospf_running_blocks(container), families)
     if not lines:
         return
     _ospf_send(container, lines)
-    left = _ospf_removal_lines(_ospf_running_blocks(container), families)
+    left = _ospf_removal_lines(ospf_running_blocks(container), families)
     if left:
         raise OspfConfigError(f"FRR still has OSPF after: {', '.join(left)}")
 
@@ -711,7 +727,7 @@ def _configure_ospf_neighbor_locked(
         # starts it with. FRR takes either that or ``network N area A``
         # (sent here too until now) and refuses the second one without a
         # "%", so ``network`` lines from an older server are converted.
-        blocks = _ospf_running_blocks(container)
+        blocks = ospf_running_blocks(container)
         enabled_families = [
             family for family, enabled in (("IPv4", ipv4_enabled), ("IPv6", ipv6_enabled)) if enabled]
         wanted_area = {"IPv4": area_id_ipv4, "IPv6": area_id_ipv6}
@@ -727,6 +743,12 @@ def _configure_ospf_neighbor_locked(
                         line.split()[3], wanted_area[family]):
                     logging.info(f"[OSPF CONFIGURE] Removing '{line}' from {header}")
                     vtysh_commands.extend([header, f" no {line}", "exit"])
+        # A family that is off leaves nothing behind either: the template
+        # puts both area lines on the interface, and they start OSPF as
+        # soon as anything enters a ``router ospf`` / ``router ospf6``.
+        if not _peek_partial:
+            vtysh_commands.extend(_ospf_removal_lines(
+                blocks, [family for family in _OSPF_FAMILIES if family not in enabled_families]))
         interface_lines = next(
             (lines for header, lines in blocks.items() if header.split()[:2] == ["interface", interface]), [])
         vrf_suffix = _ospf_vrf_suffix(device_id)
@@ -852,7 +874,7 @@ def _configure_ospf_neighbor_locked(
                 _note_ospf_error(f"FRR refused the configuration: {_vtysh_first_error(output_str)}")
                 return False
             # v0.5.428: a line FRR ignored gives no message at all, so look.
-            blocks = _ospf_running_blocks(container)
+            blocks = ospf_running_blocks(container)
             for family in enabled_families:
                 bound = [
                     line.split()[3] for header, line in _ospf_interface_areas(blocks, family).items()

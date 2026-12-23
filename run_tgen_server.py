@@ -286,6 +286,25 @@ def _router_vrf_suffix(device_id=None):
     return ""
 
 
+def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
+    """v0.5.428: the device's route pool attachments that belong to
+    OSPF, as ``{key: (area, family, pool names)}``.
+
+    ``device_route_pools`` keeps those of all protocols under one key: a
+    neighbour IP for BGP, a NET for IS-IS, and for OSPF ``<area>:IPv4`` /
+    ``<area>:IPv6``, or the bare area for IPv4 (old format).
+    """
+    config = (device_db.get_device(device_id) or {}).get("ospf_config") or {}
+    areas = [str(config[k]) for k in ("area_id", "area_id_ipv4") if config.get(k)]
+    found = {}
+    for key, pools in (device_db.get_device_route_pools(device_id) or {}).items():
+        typed = re.fullmatch(r"(\d+(?:\.\d+){3}|\d+):(IPv4|IPv6)", key)
+        area, family = typed.groups() if typed else (key, "IPv4")
+        if (typed or key in areas) and family in families:
+            found[key] = (area, family, pools)
+    return found
+
+
 def _bgp_router_clause(asn, device_id=None):
     """Return the right `router bgp <asn>` line for vtysh based on
     whether the device is wired into a per-device Linux VRF.
@@ -3471,7 +3490,7 @@ def start_ospf():
         logging.info(f"[OSPF START] Starting OSPF for device {device_name} (af={af})")
         
         # Start OSPF
-        from utils.ospf import start_ospf_neighbor
+        from utils.ospf import ospf_families, start_ospf_neighbor
         success = start_ospf_neighbor(device_id, ospf_config, device_name, af=af)
         
         if not success:
@@ -3481,12 +3500,13 @@ def start_ospf():
         # After starting OSPF, restore route pool configurations if they exist
         try:
             # Get route pool attachments from database
-            device_route_pools = device_db.get_device_route_pools(device_id)
+            # v0.5.428: only OSPF's own, of the families just started.
+            # Pre-fix the pools of BGP neighbours and IS-IS were
+            # advertised in OSPF as well.
+            device_route_pools = _ospf_pool_attachments(
+                device_id, ospf_families(af) or ("IPv4", "IPv6"))
             if device_route_pools:
                 logging.info(f"[OSPF START] Found route pool attachments for {len(device_route_pools)} areas, restoring them")
-                
-                # device_route_pools is a Dict[str, List[str]] (area_id -> pool_names)
-                route_pools_per_area = device_route_pools
                 
                 # Get all available route pools
                 all_pools_db = device_db.get_all_route_pools()
@@ -3502,15 +3522,8 @@ def start_ospf():
                     })
                 
                 # Restore route pool configurations for each area
-                for area_key, attached_pools in route_pools_per_area.items():
+                for area_id, neighbor_type, attached_pools in device_route_pools.values():
                     if attached_pools and all_pools:
-                        # Parse area_key: could be "area_id" (old format) or "area_id:neighbor_type" (new format)
-                        if ":" in area_key:
-                            area_id, neighbor_type = area_key.split(":", 1)
-                        else:
-                            area_id = area_key
-                            neighbor_type = "IPv4"  # Default to IPv4 for backward compatibility
-                        
                         logging.info(f"[OSPF START] Restoring route pools for area {area_id}, type {neighbor_type}: {attached_pools}")
                         # Run route advertisement configuration in background
                         def _restore_routes(area_id=area_id, af_type=neighbor_type, pools=attached_pools):
@@ -10640,6 +10653,7 @@ def configure_ospf_route_advertisement(device_id, device_name, area_id, route_po
         # (`router ospf`) with it. Adding the VRF suffix
         # places the redistribute on the right router.
         _vrf_suffix = _router_vrf_suffix(device_id)
+        _router = f"router ospf6{_vrf_suffix}" if is_ipv6 else f"router ospf{_vrf_suffix}"
         if is_ipv6:
             vtysh_commands.extend([
                 f"router ospf6{_vrf_suffix}",
@@ -10658,7 +10672,16 @@ def configure_ospf_route_advertisement(device_id, device_name, area_id, route_po
         exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
         logging.info(f"[OSPF ROUTE ADV] Executing OSPF route advertisement commands using here document")
         
-        result = container.exec_run(["bash", "-c", exec_cmd])
+        # v0.5.428: only for a router that runs. The line above creates one
+        # if there is none, and this runs 2 s after the request: it would
+        # undo a Stop or Delete that came in between. Start restores the
+        # attached pools itself.
+        from utils.ospf import _ospf_device_lock, ospf_running_blocks
+        with _ospf_device_lock(device_id):
+            if _router not in ospf_running_blocks(container):
+                logging.info(f"[OSPF ROUTE ADV] {af_type} OSPF does not run on {device_name}, nothing to advertise")
+                return False
+            result = container.exec_run(["bash", "-c", exec_cmd])
         logging.info(f"[OSPF ROUTE ADV] Command exit code: {result.exit_code}")
         
         if result.exit_code != 0:
@@ -10706,6 +10729,11 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         is_ipv6_only = af_type == "IPv6"
         is_ipv4_only = af_type == "IPv4"
 
+        # v0.5.428: what the device has. Pre-fix this removed the routes
+        # of every known pool, also those BGP or IS-IS advertise.
+        from utils.ospf import _ospf_device_lock, ospf_running_blocks, ospf_unshared_null_routes
+        _removable = set(ospf_unshared_null_routes(ospf_running_blocks(container)))
+
         # v0.5.200: OSPF parity with BGP v0.5.198 fix — match the
         # VRF suffix the advertise path used, else `no ip route X`
         # in global-VRF no-ops while VRF-scoped routes leak forever.
@@ -10742,6 +10770,8 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
 
                 # Add removal commands for each generated route (only for the specified AF)
                 for route in generated_routes:
+                    if str(route) not in _removable:
+                        continue
                     if network.version == 6 and not is_ipv4_only:
                         cleanup_commands.append(f"no ipv6 route {route} null0{_vrf_route_suffix}")
                     elif network.version == 4 and not is_ipv6_only:
@@ -10765,7 +10795,11 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
             ])
         
         # Remove OSPF redistribution based on AF
-        if not is_ipv6_only:
+        # v0.5.428: only from a router that runs: entering `router ospf6`
+        # on a device with IPv4 OSPF alone started OSPFv3 on it.
+        _vrf_suffix_c = _router_vrf_suffix(device_id)
+        with _ospf_device_lock(device_id):
+            _running = ospf_running_blocks(container)
             # v0.5.211: VRF-scoped router — see configure_ospf_
             # route_advertisement for the full context. Removing
             # `redistribute static` from the default-VRF router
@@ -10775,34 +10809,31 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
             # (broken) config we did land on the default-VRF
             # router. Post-fix cleanup targets the same VRF-
             # scoped router the configure path uses.
-            _vrf_suffix_c = _router_vrf_suffix(device_id)
-            cleanup_commands.extend([
-                f"router ospf{_vrf_suffix_c}",
-                " no redistribute static route-map RM-OSPF-EXPORT",
-                "exit"
-            ])
+            if not is_ipv6_only and f"router ospf{_vrf_suffix_c}" in _running:
+                cleanup_commands.extend([
+                    f"router ospf{_vrf_suffix_c}",
+                    " no redistribute static route-map RM-OSPF-EXPORT",
+                    "exit"
+                ])
 
-        if not is_ipv4_only:
-            _vrf_suffix_c = _router_vrf_suffix(device_id)
-            cleanup_commands.extend([
-                f"router ospf6{_vrf_suffix_c}",
-                " no redistribute static route-map RM-OSPF6-EXPORT",
-                "exit"
-            ])
-        
-        # Execute cleanup commands
-        if cleanup_commands:
+            if not is_ipv4_only and f"router ospf6{_vrf_suffix_c}" in _running:
+                cleanup_commands.extend([
+                    f"router ospf6{_vrf_suffix_c}",
+                    " no redistribute static route-map RM-OSPF6-EXPORT",
+                    "exit"
+                ])
+
+            # Execute cleanup commands
             config_commands = "\n".join(cleanup_commands)
             exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
             logging.info(f"[OSPF ROUTE CLEANUP] Executing cleanup commands")
-            
             result = container.exec_run(["bash", "-c", exec_cmd])
-            logging.info(f"[OSPF ROUTE CLEANUP] Command exit code: {result.exit_code}")
-            
-            if result.exit_code != 0:
-                logging.error(f"[OSPF ROUTE CLEANUP] Command failed: {result.output.decode()}")
-            else:
-                logging.info(f"[OSPF ROUTE CLEANUP] ✅ All cleanup commands executed successfully")
+
+        logging.info(f"[OSPF ROUTE CLEANUP] Command exit code: {result.exit_code}")
+        if result.exit_code != 0:
+            logging.error(f"[OSPF ROUTE CLEANUP] Command failed: {result.output.decode()}")
+        else:
+            logging.info(f"[OSPF ROUTE CLEANUP] ✅ All cleanup commands executed successfully")
         
         logging.info(f"[OSPF ROUTE CLEANUP] ✅ Successfully cleaned up route advertisement for {device_name}")
         return True

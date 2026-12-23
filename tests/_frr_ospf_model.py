@@ -287,7 +287,7 @@ class FakeFrr:
             out += [header, *(f" {l}" for l in sorted(lines)), "exit", "!"]
         for block in self.static_blocks:
             out += block + ["exit", "!"]
-        for header, lines in self.routers.items():
+        for header, lines in sorted(self.routers.items()):  # ospfd, then ospf6d
             out += [header, *(f" {l}" for l in sorted(lines)), "exit", "!"]
         out += self.prefix_lists + (["!"] if self.prefix_lists else [])
         for name, lines in self.route_maps.items():
