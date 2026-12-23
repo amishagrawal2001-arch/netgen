@@ -17,9 +17,12 @@ What this script does, in order:
   3. Resolve the install root. The tarball MUST be extracted to a
      final-home location BEFORE this script runs; we don't move
      ourselves around. /opt/netgen-server is the canonical home.
-  4. Build the FRR Docker image (existing Dockerfile.frr in share/).
+  4. Load the FRR Docker image included in the package
+     (share/netgen/frr-image/), no internet needed. If that fails,
+     build it from share/netgen/ostg_docker/ instead (needs internet).
      Skipped with a WARNING if Docker isn't usable — netgen still
-     starts without it; only the DHCP / FRR features are disabled.
+     starts without it, and the server loads the image by itself once
+     Docker is running and a device needs it.
   5. (Optional) Compile DPDK tx_worker against the host's libdpdk.
      Skipped if DPDK prereqs aren't met (libdpdk-dev, meson, ninja,
      etc.) — DPDK falls back to Scapy/kernel path at runtime.
@@ -57,6 +60,8 @@ The bundled venv stays intact (it was already correct).
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import shutil
@@ -75,6 +80,12 @@ SYSTEMD_UNIT_PATH = Path("/etc/systemd/system/netgen-server.service")
 SYSTEMD_UNIT_NAME = "netgen-server.service"  # matches v0.4.x for upgrade compat
 SERVER_PORT = 5050  # legacy convention; do not change without a migration plan
 LOG_PATH = Path("/var/log/netgen-install.log")
+
+FRR_IMAGE = "netgen-frr:latest"
+# Label with the SHA-256 of the Dockerfile.frr an image was built from.
+# Keep in sync with utils/frr_docker.py: at every start the server
+# replaces an image whose label doesn't match its own Dockerfile.
+FRR_DOCKERFILE_LABEL = "netgen.dockerfile_sha"
 
 # Supported OS matrix. The pre-flight gate refuses unsupported
 # distros with a clear remediation — operator can override with
@@ -116,16 +127,18 @@ def _setup_logging() -> None:
 
 
 def _run(cmd: list[str], *, check: bool = True,
-         capture: bool = False) -> subprocess.CompletedProcess:
+         capture: bool = False,
+         timeout: Optional[float] = None) -> subprocess.CompletedProcess:
     """Thin wrapper that logs the command before running. Lets the
     operator see what's about to happen instead of mysterious
-    silence."""
+    silence. Raises subprocess.TimeoutExpired after `timeout` seconds."""
     logger.info(f"$ {' '.join(cmd)}")
     return subprocess.run(
         cmd,
         check=check,
         capture_output=capture,
         text=capture,
+        timeout=timeout,
     )
 
 
@@ -272,7 +285,7 @@ def _preflight(install_root: Path, *, force: bool) -> None:
     if docker_ok:
         try:
             r = _run(["docker", "version", "--format", "{{.Server.Version}}"],
-                     check=False, capture=True)
+                     check=False, capture=True, timeout=30)
             if r.returncode == 0:
                 logger.info(f"  - Docker: ✓ ({r.stdout.strip()})")
             else:
@@ -282,14 +295,14 @@ def _preflight(install_root: Path, *, force: bool) -> None:
                     "Docker daemon is started: systemctl start docker"
                 )
                 docker_ok = False
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"  - Docker check failed: {exc}")
             docker_ok = False
     else:
         logger.warning(
             "  - Docker not found. FRR / DHCP features will be "
-            "disabled. Install Docker via your distro's docs "
-            "(https://docs.docker.com/engine/install/) and re-run "
-            "netgen-install to enable them."
+            "disabled until Docker is installed "
+            "(https://docs.docker.com/engine/install/)."
         )
 
     # 6. The bundled venv's Python must actually run.
@@ -329,7 +342,7 @@ def _preflight(install_root: Path, *, force: bool) -> None:
     return None  # all checks passed
 
 
-# ─────────────────────────────────────────────────── FRR Docker
+# ─────────────────────────────────────────────────── apt packages
 
 def _setup_lldpd() -> None:
     """v0.5.82: install + enable lldpd so the admin console can show
@@ -463,6 +476,123 @@ def _setup_arping() -> None:
         )
 
 
+# ─────────────────────────────────────────────────── FRR Docker
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _bundled_frr_image(install_root: Path) -> Optional[dict]:
+    """The FRR image archive included in the package, as {"archive",
+    "archive_sha256", "dockerfile_sha"}. None if there is none, or its
+    description (written by build-server-tarball.yml) is unreadable."""
+    image_dir = install_root / "share" / "netgen" / "frr-image"
+    archive = image_dir / "netgen-frr-image.tar.gz"
+    if not archive.exists():
+        return None
+    try:
+        meta = json.loads((image_dir / "netgen-frr-image.json").read_text(encoding="utf-8"))
+        return {"archive": archive,
+                "archive_sha256": str(meta["archive_sha256"]),
+                "dockerfile_sha": str(meta["dockerfile_sha"])}
+    except Exception as exc:
+        logger.warning(f"[FRR] Ignoring {archive}: its description is unusable ({exc!r})")
+        return None
+
+
+def _frr_image_label() -> str:
+    """Dockerfile SHA label of the local netgen-frr:latest; "" when the
+    image is absent or unlabelled."""
+    r = _run(["docker", "image", "inspect", "--format",
+              '{{index .Config.Labels "%s"}}' % FRR_DOCKERFILE_LABEL, FRR_IMAGE],
+             check=False, capture=True, timeout=60)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def _frr_image_exists() -> bool:
+    try:
+        return _run(["docker", "image", "inspect", FRR_IMAGE],
+                    check=False, capture=True, timeout=60).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def _tag_legacy_frr_image() -> None:
+    """Also tag the image as ostg-frr:latest (see _build_frr_image)."""
+    _run(["docker", "tag", FRR_IMAGE, "ostg-frr:latest"], check=False, timeout=60)
+
+
+def _load_frr_image(bundle: dict) -> bool:
+    """docker load the included image. False (after one log line) if it
+    is damaged, doesn't load, or isn't the image it should be."""
+    archive = bundle["archive"]
+    try:
+        # Checked before Docker sees the file, so a damaged archive can't
+        # replace a working image.
+        if _sha256(archive) != bundle["archive_sha256"]:
+            raise RuntimeError("the file is damaged (checksum mismatch)")
+        logger.info("[FRR] Loading the FRR image included in this package "
+                    "(no internet needed, usually under a minute)...")
+        r = _run(["docker", "load", "-i", str(archive)],
+                 check=False, capture=True, timeout=600)
+        if r.returncode != 0:
+            detail = " ".join((r.stderr or r.stdout or "").split())
+            raise RuntimeError(detail[:300] or f"docker load rc={r.returncode}")
+        if _frr_image_label() != bundle["dockerfile_sha"]:
+            raise RuntimeError(f"{FRR_IMAGE} is not the included image after the load")
+        _tag_legacy_frr_image()
+    except Exception as exc:
+        logger.warning(f"[FRR] Could not load the included FRR image: {exc}. "
+                       f"Building it instead (needs internet).")
+        return False
+    logger.info("[FRR] ✓ Image loaded (tagged netgen-frr:latest + ostg-frr:latest)")
+    return True
+
+
+def _setup_frr_image(install_root: Path) -> bool:
+    """Get netgen-frr:latest in place: keep it if it is current, else load
+    the image included in the package, else build it. Returns False when
+    there is no image afterwards (logged, never fatal — netgen still
+    starts, without the DHCP / BGP / OSPF / IS-IS features)."""
+    bundle = _bundled_frr_image(install_root)
+    try:
+        docker_ok = _run(["docker", "version", "--format", "{{.Server.Version}}"],
+                         check=False, capture=True, timeout=30).returncode == 0
+    except Exception:  # not installed, or the daemon hangs
+        docker_ok = False
+    if not docker_ok:
+        if bundle:
+            logger.warning(
+                "[FRR] Docker is not installed or not running. The FRR image is "
+                "included in this package: once Docker runs, the server loads it when "
+                "the first device needs it — no need to re-run netgen-install."
+            )
+        else:
+            logger.warning("[FRR] Docker not available — skipping FRR image build")
+        return False
+    try:
+        # Current = built from this package's Dockerfile, or from the one of
+        # a newer wheel installed since (don't go back to the older image).
+        current = {bundle["dockerfile_sha"]} if bundle else set()
+        for dockerfile in (install_root / "netgen-venv" / "lib").glob(
+                "python3*/site-packages/ostg_docker/Dockerfile.frr"):
+            current.add(_sha256(dockerfile))
+        if _frr_image_label() in current:
+            logger.info("[FRR] ✓ netgen-frr:latest is already up to date")
+            _tag_legacy_frr_image()
+            return True
+    except Exception as exc:
+        logger.warning(f"[FRR] Could not check the existing FRR image: {exc}")
+    if bundle and _load_frr_image(bundle):
+        return True
+    return _build_frr_image(install_root)
+
+
 def _build_frr_image(install_root: Path) -> bool:
     """Build the netgen-frr:latest Docker image from Dockerfile.frr.
     Returns True on success, False on failure (logged but non-fatal —
@@ -483,10 +613,8 @@ def _build_frr_image(install_root: Path) -> bool:
     ostg_docker/ has the template+script siblings. Use the subdir
     where everything coexists.
     """
-    if shutil.which("docker") is None:
-        logger.warning("[FRR] Docker not available — skipping FRR image build")
-        return False
-    logger.info("[FRR] Building netgen-frr:latest Docker image...")
+    logger.info("[FRR] Building netgen-frr:latest Docker image "
+                "(2-3 minutes, needs internet)...")
     # Prefer ostg_docker/ subdir (has all 3 files). Fall back to
     # share/netgen/ for backward-compat with any imagined pre-v0.5.11
     # tarball that put everything at share/netgen/ root.
@@ -506,12 +634,18 @@ def _build_frr_image(install_root: Path) -> bool:
             f"sibling files might be missing)"
         )
     try:
+        # --network=host: apk inside the build must use the host's resolver
+        # (Docker's bridge DNS fails behind corporate DNS). The label tells
+        # the server the image is current; without it the server built the
+        # image a second time at its first start.
         _run(
             ["docker", "build",
+             "--network=host",
+             "--label", f"{FRR_DOCKERFILE_LABEL}={_sha256(dockerfile)}",
              "-f", str(dockerfile),
              "-t", "netgen-frr:latest",
              str(context)],
-            check=True,
+            check=True, timeout=1800,
         )
         # v0.5.13: also tag as ostg-frr:latest for legacy code paths.
         # utils/frr_vrf.py:32 falls back to "ostg-frr:latest" when
@@ -524,13 +658,17 @@ def _build_frr_image(install_root: Path) -> bool:
         try:
             _run(
                 ["docker", "tag", "netgen-frr:latest", "ostg-frr:latest"],
-                check=False,
+                check=False, timeout=60,
             )
         except Exception as e:
             logger.debug(f"[FRR] legacy ostg-frr tag failed (non-fatal): {e}")
         logger.info("[FRR] ✓ Image built (tagged netgen-frr:latest + ostg-frr:latest)")
         return True
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.SubprocessError, OSError) as exc:
+        if _frr_image_exists():
+            logger.warning(f"[FRR] Docker build failed: {exc} "
+                           f"Keeping the existing {FRR_IMAGE} image.")
+            return True
         logger.warning(
             f"[FRR] Docker build failed: {exc}. FRR-dependent features "
             f"(DHCP / BGP / OSPF / VXLAN device side) will be disabled. "
@@ -810,7 +948,7 @@ def main() -> int:
     _preflight(install_root, force=force)
     _setup_lldpd()  # v0.5.82: install + enable lldpd for neighbor discovery
     _setup_arping()  # v0.5.310: iputils-arping for ARP monitor arp-warm (ARP-H3)
-    _build_frr_image(install_root)
+    _setup_frr_image(install_root)
     _write_systemd_unit(install_root)
     _create_path_symlinks(install_root)
     _create_ostg_compat_symlink(install_root)

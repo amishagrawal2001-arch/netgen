@@ -91,7 +91,8 @@ def main() -> int:
     if purge:
         # 3a. The bundled FRR Docker image.
         if shutil.which("docker"):
-            _run(["docker", "image", "rm", "-f", "netgen-frr:latest"])
+            # Both tags: removing only one just untags the image.
+            _run(["docker", "image", "rm", "-f", "netgen-frr:latest", "ostg-frr:latest"])
             # Best effort; the user might not have built it.
 
         # 3b. Install log.

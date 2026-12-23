@@ -444,7 +444,7 @@ jobs:
           Self-contained bundle:
             python-runtime/   Bundled CPython ${PBS_PYTHON_VERSION} (no system Python required)
             netgen-venv/      Pre-built venv with the wheel + dependencies
-            share/netgen/     DPDK, Docker (FRR), and other runtime resources
+            share/netgen/     DPDK, Docker (FRR image included), and other runtime resources
             bin/              Install + upgrade + uninstall scripts
 
           Install (Ubuntu 22.04 or 24.04):
@@ -484,6 +484,52 @@ jobs:
 
           ls -la "$ROOT"
           du -sh "$ROOT"
+
+      # ─────────────────────────────────────────────────── FRR image
+      # v0.5.428: ship the FRR Docker image ready-made. netgen-install
+      # used to run `docker build` on the server, which pulls alpine and
+      # apk packages, so BGP / OSPF / IS-IS / DHCP never worked on a
+      # server without internet access. Any failure here fails the
+      # package: one that silently lacks the image must not be published.
+      - name: Add the FRR Docker image to the tree
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.ver.outputs.VERSION }}"
+          ROOT="netgen-server-${VERSION}"
+          CTX="$ROOT/share/netgen/ostg_docker"
+          OUT="$ROOT/share/netgen/frr-image"
+          DOCKERFILE_SHA=$(sha256sum "$CTX/Dockerfile.frr" | cut -d' ' -f1)
+
+          # The label must equal utils/frr_docker.py's _FRR_DOCKERFILE_LABEL:
+          # the server replaces an image whose label doesn't match its own
+          # Dockerfile. --provenance/--sbom=false: attestation manifests
+          # turn the image into an index that older Docker can't load.
+          # The Dockerfile retries apk itself; this loop is for the
+          # alpine base image pull.
+          built=no
+          for attempt in 1 2 3; do
+            if docker build \
+                --platform linux/amd64 \
+                --provenance=false --sbom=false \
+                --label "netgen.dockerfile_sha=$DOCKERFILE_SHA" \
+                -t netgen-frr:latest -t ostg-frr:latest \
+                -f "$CTX/Dockerfile.frr" "$CTX"; then
+              built=yes
+              break
+            fi
+            echo "FRR image build attempt $attempt failed"
+            sleep 20
+          done
+          if [ "$built" != yes ]; then
+            echo "ERROR: could not build the FRR image"
+            exit 1
+          fi
+
+          mkdir -p "$OUT"
+          docker save netgen-frr:latest ostg-frr:latest | gzip -n -9 > "$OUT/netgen-frr-image.tar.gz"
+          # Checks the archive, then writes netgen-frr-image.json next to it.
+          python3 scripts/tarball/frr_image_archive.py write "$OUT" "$CTX/Dockerfile.frr"
+          ls -la "$OUT"
 
       # ─────────────────────────────────────────────────── smoke test
       - name: Smoke-test the staged tree
@@ -795,10 +841,10 @@ jobs:
           done
           # And derive the list of COPY src filenames from the
           # Dockerfile itself — catches any future addition that
-          # references a new sibling. We don't run docker build
-          # in CI (would need root for some buildkit setups + 2-3 min
-          # of CI time), but pinning the static contract catches the
-          # most common regression.
+          # references a new sibling. (The image itself is built from
+          # the staged tree above; this checks what operators extract,
+          # which the server still builds from when the Dockerfile
+          # changes after a wheel upgrade.)
           missing_copies=$(
             grep -E '^\s*COPY\s+\S+\s' "$FRR_CTX/Dockerfile.frr" \
               | awk '{print $2}' \
@@ -869,9 +915,79 @@ jobs:
           du -sh "$EXTRACTED/netgen-venv"
           du -sh "$EXTRACTED/share"
 
-          # Leave /opt/netgen-server in place so the next step (pack)
-          # doesn't re-extract; the artifact upload uses the original
-          # tarball file in the workspace.
+          # Leave /opt/netgen-server in place so the next step (FRR
+          # image) doesn't re-extract; the artifact upload uses the
+          # original tarball file in the workspace.
+
+      # Load the FRR image from the EXTRACTED package and start it with no
+      # network at all — what a server without internet access does.
+      - name: Verify the packaged FRR image works offline
+        run: |
+          set -euo pipefail
+          ROOT="/opt/netgen-server"
+          IMAGE_DIR="$ROOT/share/netgen/frr-image"
+          DOCKERFILE="$ROOT/share/netgen/ostg_docker/Dockerfile.frr"
+          python3 scripts/tarball/frr_image_archive.py check "$IMAGE_DIR" "$DOCKERFILE"
+
+          # The server compares the image label with the Dockerfile inside
+          # its own wheel. (-I: don't import ostg_docker from the checkout.)
+          WHEEL_DIR=$("$ROOT/netgen-venv/bin/python" -I -c \
+            'import os, ostg_docker; print(os.path.dirname(ostg_docker.__file__))')
+          if ! cmp "$WHEEL_DIR/Dockerfile.frr" "$DOCKERFILE"; then
+            echo "ERROR: the wheel's Dockerfile.frr differs from the package's; the server would rebuild the image"
+            exit 1
+          fi
+
+          # Remove what this runner built, layers in the build cache
+          # included, so the archive is the only copy left.
+          docker image rm -f netgen-frr:latest ostg-frr:latest
+          docker builder prune -af >/dev/null
+          for tag in netgen-frr:latest ostg-frr:latest; do
+            if docker image inspect "$tag" >/dev/null 2>&1; then
+              echo "ERROR: $tag is still present; the load below would prove nothing"
+              exit 1
+            fi
+          done
+          docker load -i "$IMAGE_DIR/netgen-frr-image.tar.gz"
+          WANT=$(sha256sum "$DOCKERFILE" | cut -d' ' -f1)
+          for tag in netgen-frr:latest ostg-frr:latest; do
+            GOT=$(docker image inspect --format '{{index .Config.Labels "netgen.dockerfile_sha"}}' "$tag")
+            if [ "$GOT" != "$WANT" ]; then
+              echo "ERROR: $tag has label '$GOT' after the load, expected '$WANT'"
+              exit 1
+            fi
+          done
+
+          docker run --rm --network none --entrypoint sh netgen-frr:latest -ec \
+            'command -v vtysh; dhclient --version; dnsmasq --version'
+
+          NAME=netgen-frr-offline-check
+          docker rm -f "$NAME" >/dev/null 2>&1 || true
+          trap 'docker rm -f "$NAME" >/dev/null 2>&1 || true' EXIT
+          # Same privileges as utils/frr_docker.py start_frr_container.
+          docker run -d --name "$NAME" --network none --privileged \
+            -e DEVICE_NAME=ci-check -e LOCAL_ASN=65000 -e ROUTER_ID=192.0.2.1 \
+            netgen-frr:latest
+          missing="(not checked yet)"
+          for _ in $(seq 1 30); do
+            UP=$(docker exec "$NAME" vtysh -c 'show daemons' 2>/dev/null) || UP=""
+            missing=""
+            for daemon in zebra staticd bgpd ospfd ospf6d isisd; do
+              case " $UP " in
+                *" $daemon "*) ;;
+                *) missing="$missing $daemon" ;;
+              esac
+            done
+            [ -n "$missing" ] || break
+            sleep 2
+          done
+          if [ -n "$missing" ]; then
+            echo "ERROR: FRR daemons not running in the packaged image:$missing"
+            docker logs "$NAME" 2>&1 | tail -50
+            exit 1
+          fi
+          echo "FRR daemons up:$UP"
+          docker exec "$NAME" vtysh -c 'show version'
 
       - name: Upload tarball as CI artifact
         uses: actions/upload-artifact@v4
@@ -921,6 +1037,7 @@ jobs:
             echo "- Tarball: \`${{ steps.pack.outputs.TARBALL }}\` (${{ steps.pack.outputs.TARBALL_SIZE_MB }} MB)"
             echo "- Smoke tests: ✓ imports, ✓ entry points, ✓ run_tgen_server"
             echo "- Round-trip extract: ✓"
+            echo "- FRR image: ✓ loads from the package and runs without a network"
             echo
             echo "Download the \`server-tarball-linux-x86_64\` artifact below to test on a real Noble host."
           } >> "$GITHUB_STEP_SUMMARY"
