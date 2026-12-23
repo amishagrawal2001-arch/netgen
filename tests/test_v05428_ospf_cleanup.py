@@ -7,7 +7,6 @@ anyway. The database kept OSPF, so the next Device Start brought it back.
 """
 from __future__ import annotations
 
-import docker.errors
 import pytest
 
 from tests._frr_ospf_model import (
@@ -143,6 +142,8 @@ def test_unknown_device_is_404(rig):
 
 
 def test_missing_container_is_404_and_ospf_does_not_come_back(rig):
+    # At call time, as the route does: other test modules replace the module.
+    import docker.errors
     running(rig)
     rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
     resp = rig.cleanup()
@@ -153,7 +154,7 @@ def test_missing_container_is_404_and_ospf_does_not_come_back(rig):
 
 def test_docker_outage_is_not_already_gone(rig):
     running(rig)
-    rig.mgr.client.containers.get.side_effect = docker.errors.APIError("daemon not reachable")
+    rig.mgr.client.containers.get.side_effect = RuntimeError("daemon not reachable")
     resp = rig.cleanup()
     assert resp.status_code == 500
     assert rig.row()["ospf_config"]

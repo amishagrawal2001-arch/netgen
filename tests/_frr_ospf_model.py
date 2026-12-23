@@ -31,7 +31,6 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import docker.errors
 
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
@@ -422,7 +421,7 @@ def make_rig(tmp_path, monkeypatch, frr=None):
 
     def _exec(cmd, *a, **kw):
         if container.status != "running":
-            raise docker.errors.APIError("409 Client Error: Conflict (container is not running)")
+            raise RuntimeError("409 Client Error: Conflict (container is not running)")
         return frr.exec_run(cmd, *a, **kw)
 
     container.exec_run.side_effect = _exec
