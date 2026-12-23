@@ -1319,6 +1319,9 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
         _note_isis_error(e)
         return False
 
+_CONTAINER_NOT_RUNNING = ("created", "restarting", "removing", "exited", "dead")
+
+
 def stop_isis_neighbor(device_id: str, device_name: str = None, container_id: str = None, isis_config: Dict[str, Any] = None) -> bool:
     """
     Stop ISIS on a device by removing ISIS configuration.
@@ -1355,10 +1358,18 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
         container_name = frr_manager._get_container_name(device_id, device_name)
         
         # Try to get container - if not found, skip ISIS cleanup and just update database
+        # v0.5.428: same when it is not running. Nothing runs IS-IS then,
+        # and start-frr.sh writes frr.conf anew from the template at every
+        # start, so the saved CORE config is gone too. (A paused one
+        # would go on with it.)
         try:
             container = frr_manager.client.containers.get(container_name)
+            if container.status in _CONTAINER_NOT_RUNNING:
+                container = None
         except docker.errors.NotFound:
-            logger.info(f"[ISIS STOP] Container {container_name} not found (already removed), skipping vtysh commands and updating database only")
+            container = None
+        if container is None:
+            logger.info(f"[ISIS STOP] Container {container_name} not found or not running, skipping vtysh commands and updating database only")
             # Just update database to clear ISIS status
             try:
                 device_db = DeviceDatabase()
@@ -1374,10 +1385,10 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
                     'last_isis_check': datetime.now(timezone.utc).isoformat()
                 }
                 device_db.update_device(device_id, update_data)
-                logger.info(f"[ISIS STOP] Updated ISIS status in database (container already removed)")
+                logger.info(f"[ISIS STOP] Updated ISIS status in database (no running container)")
             except Exception as db_error:
                 logger.warning(f"[ISIS STOP] Failed to update database: {db_error}")
-            return True  # Container already removed, consider ISIS cleanup complete
+            return True  # No running container, consider ISIS cleanup complete
         
         # v0.5.428: a config without usable keys (missing, or only the
         # client's removal marker) means "use the stored one".

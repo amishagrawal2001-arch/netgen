@@ -3884,11 +3884,11 @@ def stop_isis():
         from utils.frr_docker import FRRDockerManager
         frr_manager = FRRDockerManager()
         
-        # Check if container exists
+        # Check if container exists (a removal does not need it running)
         container_name = frr_manager._get_container_name(device_id, device_name)
         try:
             container = frr_manager.client.containers.get(container_name)
-            if container.status != "running":
+            if container.status != "running" and not removal:
                 logging.info(f"[ISIS STOP] Container {container_name} not running, starting it...")
                 container.start()
         except docker.errors.NotFound:

@@ -1042,6 +1042,65 @@ def test_delete_without_container_forgets_the_config_too(rig, remove):
     _assert_forgotten(rig, ["OSPF"])
 
 
+def _stop_container(rig, status="exited"):
+    """`docker stop`. The next start writes frr.conf anew from the
+    template, see start-frr.sh, so FRR comes up without IS-IS."""
+    container = rig.mgr.client.containers.get.return_value
+
+    def _exec(cmd, *_a, **_kw):
+        if container.status != "running":
+            raise RuntimeError(f"409 Conflict: container is {container.status}")
+        return rig.frr.exec_run(cmd)
+
+    def _start():
+        if container.status == "paused":
+            raise RuntimeError("cannot start a paused container")
+        container.status = "running"
+        rig.frr.interfaces.clear()
+        rig.frr.routers.clear()
+
+    container.status = status
+    container.exec_run.side_effect = _exec
+    container.start.side_effect = _start
+    return container
+
+
+@pytest.mark.parametrize("status", ["exited", "created", "restarting", "dead"])
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_delete_on_a_stopped_device(rig, quiet_host, remove, status):
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    container = _stop_container(rig, status)
+    resp = getattr(rig, remove)()
+    assert resp.status_code == 200, resp.get_json()
+    assert not container.start.called
+    _assert_forgotten(rig, ["BGP"])
+    with patch("time.sleep"):
+        assert _device_start(rig).status_code == 200
+    assert container.start.called
+    rig.frr.assert_no_isis()
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_delete_on_a_paused_container_fails(rig, remove):
+    """Its isisd goes on where it was once the container is unpaused."""
+    rig.add_device()
+    rig.configure()
+    _stop_container(rig, "paused")
+    assert getattr(rig, remove)().status_code == 500
+    assert rig.row()["isis_config"]["area_id"] == NET
+
+
+def test_stop_on_a_stopped_device_keeps_the_config(rig, quiet_host):
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    _stop_container(rig)
+    assert rig.toggle("stop").status_code == 200
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert _device_start(rig).status_code == 200
+    assert ROUTER in rig.frr.routers
+
+
 @pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
 def test_failed_delete_keeps_the_config(rig, remove):
     """FRR refused, or Docker is down: IS-IS may still run, so the
