@@ -6,7 +6,6 @@ not running") and 192.255.0.11/32 stayed on srv01's `lo` for hours."""
 from subprocess import CompletedProcess
 from unittest.mock import MagicMock, patch
 
-import docker
 import pytest
 
 from utils import frr_docker
@@ -22,7 +21,7 @@ def host():
     manager.container_prefix, manager.client = "ostg-frr", MagicMock()
     host = MagicMock(manager=manager, lo={"192.255.0.11/32", "2001:db8:ff::1/128", "192.255.0.12/32"}, rows=[A, B])
     host.container.status = "exited"
-    host.container.exec_run.side_effect = docker.errors.APIError("409: container is not running")
+    host.container.exec_run.side_effect = RuntimeError("409: container is not running")
 
     def _run(cmd, **_kw):
         if cmd[:3] == ["ip", "addr", "del"]:

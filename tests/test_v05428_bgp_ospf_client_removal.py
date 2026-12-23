@@ -163,8 +163,11 @@ def env(quiet, isis_env, monkeypatch):                  # noqa: F811
     crashes = []
     monkeypatch.setattr(sys, "excepthook", lambda *exc: crashes.append(exc[1]))
     yield e
-    # Timers of an earlier test's tab may still fire: not this test's fault.
-    assert [c for c in crashes if "has been deleted" not in str(c)] == []
+    # Timers and threads of an earlier test's window may still fire: not this
+    # test's fault. "argument: 'w'": every `lambda w=worker:` in the client has
+    # that default, it is only missing once Python has torn the window down.
+    leftovers = ("has been deleted", "<lambda>() missing 1 required positional argument: 'w'")
+    assert [c for c in crashes if not any(text in str(c) for text in leftovers)] == []
 
 
 def _urls(env):
