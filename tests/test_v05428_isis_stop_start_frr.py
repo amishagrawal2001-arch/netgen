@@ -399,7 +399,6 @@ def rig(tmp_path, monkeypatch):
     container.name = f"ostg-frr-{DEVICE_ID}"
     container.exec_run.side_effect = frr.exec_run
     mgr = MagicMock()
-    mgr.container_prefix = "ostg-frr"  # Device Start takes the id from the name
     mgr._get_container_name.side_effect = (
         lambda device_id, device_name=None, dhcp_mode=None: f"ostg-frr-{device_id}")
     mgr.client.containers.get.return_value = container
@@ -2127,7 +2126,7 @@ def test_unticked_isis_without_a_running_container(rig, quiet_host, missing):
     rig.frr.assert_no_isis()
 
 
-def _dhcp_client(rig, monkeypatch):
+def _unticked_dhcp_client(rig, monkeypatch):
     """Its container has another name, taken from the dhcp_mode of the row."""
     import docker
     rig.add_device(protocols=["DHCP", "ISIS"], ipv4_address="", dhcp_mode="client",
@@ -2150,8 +2149,8 @@ def _dhcp_client(rig, monkeypatch):
     {"protocols": ["DHCP"], "dhcp_config": {"mode": "client"}},
     {"protocols": ["BGP"]},         # static addresses from now on
 ], ids=["stays-client", "becomes-static"])
-def test_unticked_isis_of_a_dhcp_client(rig, quiet_host, monkeypatch, over):
-    _dhcp_client(rig, monkeypatch)
+def test_unticked_isis_of_a_unticked_dhcp_client(rig, quiet_host, monkeypatch, over):
+    _unticked_dhcp_client(rig, monkeypatch)
     assert "warnings" not in _untick(rig, bgp_config={}, **over)
     rig.frr.assert_no_isis()
     _assert_forgotten(rig, over["protocols"])
@@ -2159,7 +2158,7 @@ def test_unticked_isis_of_a_dhcp_client(rig, quiet_host, monkeypatch, over):
 
 def test_dhcp_client_with_isis_keeps_it(rig, quiet_host, monkeypatch):
     """Apply takes "IS-IS" off the protocols of a DHCP client."""
-    _dhcp_client(rig, monkeypatch)
+    _unticked_dhcp_client(rig, monkeypatch)
     _untick(rig, protocols=["DHCP", "IS-IS"], bgp_config={}, dhcp_config={"mode": "client"},
             isis_config=_client_config("ngt0"))
     assert ROUTER in rig.frr.routers
@@ -2169,7 +2168,7 @@ def test_dhcp_client_with_isis_keeps_it(rig, quiet_host, monkeypatch):
 def test_dhcp_client_applied_again_after_a_failed_removal(rig, quiet_host, monkeypatch):
     """The client then sends the marker and "IS-IS", and Apply takes that
     label off. The row lost its IS-IS, and with it the pending removal."""
-    _dhcp_client(rig, monkeypatch)
+    _unticked_dhcp_client(rig, monkeypatch)
     dhcp = {"protocols": ["DHCP"], "bgp_config": {}, "dhcp_config": {"mode": "client"}}
     rig.frr.reject[f"no {ROUTER}"] = "% Configuration failed."
     warning, = _untick(rig, **dhcp)["warnings"]
@@ -2306,6 +2305,81 @@ def test_import_of_a_device_without_isis(rig, quiet_host, refused):
         assert body["errors"] == []
         rig.frr.assert_no_isis()
         _assert_forgotten(rig, ["BGP"])
+
+
+# ─── Device Start on a DHCP client ───────────────────────────────────
+#
+# A DHCP client's container is dhcp-frr-<id>. Device Start cut
+# "ostg-frr-" off the name to get the device id, so no configure found
+# the container.
+
+
+def _dhcp_client(rig, monkeypatch, **over):
+    """A leased DHCP client. Containers are found by name, as in Docker."""
+    import docker.errors
+    container = rig.mgr.client.containers.get.return_value
+    container.name = f"dhcp-frr-{DEVICE_ID}"
+
+    def _name(device_id, device_name=None, dhcp_mode=None):
+        mode = dhcp_mode or (rig.db.get_device(device_id) or {}).get("dhcp_mode")
+        return f"{'dhcp' if mode == 'client' else 'ostg'}-frr-{device_id}"
+
+    def _get(name):
+        if name != container.name:
+            raise docker.errors.NotFound(name)
+        return container
+
+    rig.mgr._get_container_name.side_effect = _name
+    rig.mgr.client.containers.get.side_effect = _get
+    monkeypatch.setattr(rig.srv, "ensure_dhcp_services", lambda *a, **k: {"success": True})
+    rig.add_device(**{"ipv4_address": "10.77.0.9/30", "dhcp_mode": "client",
+                      "dhcp_config": {"mode": "client"}, "protocols": ["DHCP", "IS-IS"], **over})
+    return container
+
+
+@pytest.mark.parametrize("dhcp_config", [{"mode": "client"}, {"ipv4_enabled": True}, {}],
+                         ids=["mode-in-config", "mode-in-column", "no-config"])
+@pytest.mark.parametrize("status", ["running", "exited"])
+def test_device_start_restores_a_stopped_isis_on_a_dhcp_client(
+        rig, quiet_host, monkeypatch, status, dhcp_config):
+    _dhcp_client(rig, monkeypatch, dhcp_config=dhcp_config, bgp_config=_bgp_config(),
+                 ospf_config={"area_id": "0.0.0.0"})
+    rig.configure()
+    assert rig.toggle("stop").status_code == 200
+    rig.frr.assert_no_isis()
+    if status != "running":
+        _stop_container(rig, status)
+    with patch("time.sleep"), \
+         patch("utils.bgp.configure_bgp_for_device") as bgp, \
+         patch("utils.ospf.configure_ospf_neighbor", return_value=True) as ospf:
+        assert _device_start(rig).status_code == 200
+    assert rig.frr.isis_ifaces() == {"ngt0", "lo"} and ROUTER in rig.frr.routers
+    assert rig.row()["isis_running"]
+    assert not bgp.called  # no BGP on a DHCP client
+    assert [call.args[0] for call in ospf.call_args_list] == [DEVICE_ID]
+
+
+@pytest.mark.parametrize("dhcp_config", [None, {"mode": "client"}, {}],
+                         ids=["static", "mode-in-config", "mode-in-column"])
+def test_device_start_creates_the_container_and_restores_isis(rig, quiet_host, monkeypatch, dhcp_config):
+    import docker.errors
+    if dhcp_config is None:
+        rig.add_device()
+    else:
+        _dhcp_client(rig, monkeypatch, dhcp_config=dhcp_config, bgp_config=_bgp_config())
+    rig.configure()
+    assert rig.toggle("stop").status_code == 200
+    found = rig.mgr.client.containers.get.side_effect
+    rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("gone")
+
+    def _create(device_id, _config):
+        rig.mgr.client.containers.get.side_effect = found
+        return rig.mgr._get_container_name(device_id)
+
+    with patch("time.sleep"), patch("utils.bgp.configure_bgp_for_device") as bgp:
+        rig.mgr.start_frr_container.side_effect = _create
+        assert _device_start(rig).status_code == 200
+    assert ROUTER in rig.frr.routers and not bgp.called
 
 
 # ─── The shared normaliser ───────────────────────────────────────────

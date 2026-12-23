@@ -3012,7 +3012,9 @@ def start_device():
                     has_bgp_config = bool(data.get("bgp_config") or device_data.get("bgp_config"))
                     has_ospf_config = bool(data.get("ospf_config") or device_data.get("ospf_config"))
                     has_isis_config = bool(data.get("isis_config") or device_data.get("isis_config"))
-                    if dhcp_mode == "client":
+                    # v0.5.428: some rows have the mode in this column only
+                    dhcp_client = "client" in (dhcp_mode, (device_data.get("dhcp_mode") or "").lower())
+                    if dhcp_client:
                         has_bgp_config = False
                     
                     if (protocols and (isinstance(protocols, list) and len(protocols) > 0)) or has_bgp_config or has_ospf_config or has_isis_config:
@@ -3170,11 +3172,8 @@ def start_device():
                             ipv6_mask_for_config = ipv6_mask if ipv6_mask else device_data.get('ipv6_mask', '64')
                             ipv6_full = f"{ipv6_for_config}/{ipv6_mask_for_config}" if ipv6_for_config else ""
                             
-                            # Extract device_id and device_name from container_name for consistency
-                            # This ensures we use the actual container naming, not the request values
-                            device_id = container_name.replace(f"{frr_manager.container_prefix}-", "")
-                            # CRITICAL: device_name_from_container should be extracted from database using device_id
-                            # since container names only contain device_id, not device_name
+                            # v0.5.428: device_id stays the request's. It was taken from the container
+                            # name, which has another prefix on a DHCP client: no configure found it.
                             # Try to get device_name from database, fallback to original device_name from request
                             device_name_from_container = device_name  # Default to request value
                             try:
@@ -3197,7 +3196,7 @@ def start_device():
                                 ipv6=ipv6_for_config,
                                 ipv4_mask=ipv4_mask_for_config,
                                 ipv6_mask=ipv6_mask_for_config,
-                                dhcp_mode=dhcp_mode,
+                                dhcp_mode="client" if dhcp_client else dhcp_mode,
                                 isis_removals=isis_removals
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
@@ -3228,7 +3227,7 @@ def start_device():
                                         bgp_config = {}
                                 else:
                                     bgp_config = bgp_config_raw if bgp_config_raw else {}
-                            if dhcp_mode == "client":
+                            if dhcp_client:
                                 bgp_config = {}
                             device_config["bgp_config"] = bgp_config
                             
