@@ -560,6 +560,37 @@ class ISISHandler:
         if isinstance(device.get("protocols"), dict) and ISISHandler._isis_config(device):
             device["isis_config"] = ISISHandler._isis_config(device)
 
+    def _mark_isis_for_removal(self, device):
+        """Mark as Delete does, on a device that may have lost the label too."""
+        protocols = self.parent._convert_protocols_to_array(device.get("protocols"))
+        device["protocols"] = [p for p in protocols if p not in ("IS-IS", "ISIS")] + ["IS-IS"]
+        device["isis_config"] = {"_marked_for_removal": True}
+        device.pop("is_is_config", None)
+
+    def read_device_apply_answer(self, device, answer):
+        """v0.5.428: IS-IS unticked in Edit Device is removed by Device Apply.
+        When `answer` (HTTP 200) says that this failed, mark it for removal,
+        so Apply on the ISIS table can try again, and leave the message in
+        `_isis_not_removed`. No Qt: also runs on the apply workers."""
+        warnings = answer.get("warnings") if isinstance(answer, dict) else None
+        message = next((w.get("message") for w in warnings or []
+                        if isinstance(w, dict) and w.get("code") == "isis_not_removed"), None)
+        with self.parent.device_mutate_lock:
+            device.pop("_isis_unticked", None)
+            # A config here: IS-IS was added again meanwhile.
+            if message and not (device.get("isis_config") or device.get("is_is_config")):
+                self._mark_isis_for_removal(device)
+                device["_isis_not_removed"] = str(message)
+
+    def keep_pending_removal(self, device, row):
+        """v0.5.428: `row`, from the server, is about to be merged into
+        `device`. While the server still has the IS-IS, a pending removal
+        stays: with the config in its place, Apply would configure IS-IS."""
+        labels = self.parent._convert_protocols_to_array(row.get("protocols"))
+        if self._is_isis_pending_removal(device) and (
+                row.get("isis_config") or "IS-IS" in labels or "ISIS" in labels):
+            self._mark_isis_for_removal(row)
+
     def _isis_missing_tg(self, device):
         """The "TG n" `device` is on when no server in this client has that
         id (Remove Server keeps the server's devices), else ""."""

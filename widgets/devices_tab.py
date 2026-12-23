@@ -461,7 +461,9 @@ class MultiDeviceApplyWorker(QThread):
                     # server). Fold them into the success message so
                     # the operator sees them in the Apply Results
                     # dialog without having to dig into logs.
-                    warnings = device_info.get("_apply_warnings") or []
+                    warnings = list(device_info.get("_apply_warnings") or [])
+                    if device_info.get("_isis_not_removed"):
+                        warnings.append({"message": device_info["_isis_not_removed"]})
                     if warnings:
                         warn_lines = "\n  ".join(
                             w.get("message", str(w)) for w in warnings
@@ -4556,10 +4558,12 @@ class DevicesTab(QWidget):
                     if existing is not None:
                         if existing.get("_needs_apply") or existing.get("_is_new"):
                             continue  # Preserve user's pending edit
-                        existing.update({
+                        row = {
                             k: v for k, v in dev.items()
                             if not k.startswith("_")
-                        })
+                        }
+                        self.isis_handler.keep_pending_removal(existing, row)
+                        existing.update(row)
                     else:
                         # Server-side device new to us — add it,
                         # mark as already applied (no _is_new).
@@ -6491,12 +6495,17 @@ class DevicesTab(QWidget):
                         db_protocols = self._convert_protocols_to_array(db_device_data.get("protocols", []))
                         existing_protocols = self._convert_protocols_to_array(device_info.get("protocols", []))
                         protocols_list = existing_protocols or db_protocols
+                        # v0.5.428: IS-IS unticked in Edit Device is not
+                        # missing here: the row's would undo that.
+                        isis_unticked = device_info.get("_isis_unticked")
+                        if isis_unticked:
+                            protocols_list = [p for p in protocols_list if p not in ("IS-IS", "ISIS")]
 
                         if not device_info.get("bgp_config"):
                             device_info["bgp_config"] = db_device_data.get("bgp_config", {})
                         if not device_info.get("ospf_config"):
                             device_info["ospf_config"] = db_device_data.get("ospf_config", {})
-                        if not device_info.get("isis_config"):
+                        if not device_info.get("isis_config") and not isis_unticked:
                             device_info["isis_config"] = db_device_data.get("isis_config", {}) or db_device_data.get("is_is_config", {})
                         # Preserve local vxlan_config if it exists (especially for multiple tunnels)
                         # Only use DB config if local doesn't have any
@@ -6782,6 +6791,11 @@ class DevicesTab(QWidget):
                 return False
             
             logger.info(f"Basic device configuration applied for {device_name}")
+            try:
+                answer = response.json()
+            except ValueError:
+                answer = None
+            self.isis_handler.read_device_apply_answer(device_info, answer)
 
             # Step 2: Configure BGP if enabled
             protocols = device_info.get("protocols", [])
@@ -8267,7 +8281,10 @@ class DevicesTab(QWidget):
             bgp_on  = ("BGP"  in protocols_set) and bool(existing_bgp)
             ospf_on = ("OSPF" in protocols_set) and bool(existing_ospf)
             isis_on = (
-                ("ISIS" in protocols_set or "IS-IS" in protocols_set)
+                # v0.5.428: the row of a DHCP client can have the config
+                # without the label. Opened unticked, Save would drop it.
+                ("ISIS" in protocols_set or "IS-IS" in protocols_set
+                 or bool(device_info.get("isis_config")))
                 and bool(existing_isis)
                 # v0.5.428: the removal marker is truthy, but no config.
                 and not ISISHandler._is_isis_pending_removal(device_info)
@@ -8679,7 +8696,19 @@ class DevicesTab(QWidget):
             # it stays pending, else Apply could no longer retry it.
             if not isis_config and ISISHandler._is_isis_pending_removal(device_info):
                 isis_config = {"_marked_for_removal": True}
-            _set_protocol("IS-IS", isis_config, "isis_config")
+            had_isis = bool(device_info.get("isis_config") or device_info.get("is_is_config"))
+
+            def _isis_extra_cleanup():
+                # v0.5.428: Add IS-IS mirrors the config and the server
+                # writes "ISIS": left here, the next Apply would send IS-IS
+                # again and the server would not remove it.
+                device_info.pop("is_is_config", None)
+                if "ISIS" in protocols_list:
+                    protocols_list.remove("ISIS")
+                if had_isis:
+                    device_info["_isis_unticked"] = True
+
+            _set_protocol("IS-IS", isis_config, "isis_config", extra_cleanup=_isis_extra_cleanup)
 
             def _dhcp_extra_cleanup():
                 # v0.5.229 (audit U client-6): pre-fix, disabling DHCP
@@ -10640,6 +10669,10 @@ class DevicesTab(QWidget):
         try:
             device_name = result_data.get("device_name", "Unknown")
             logger.info(f"✅ Successfully applied device configuration for '{device_name}'")
+            device = self._find_device_by_name(device_name)
+            if device:
+                self.isis_handler.read_device_apply_answer(device, result_data.get("response"))
+                self._show_isis_not_removed(self._take_isis_not_removed([device]))
 
             if hasattr(self, "dhcp_handler") and self.dhcp_handler:
                 QTimer.singleShot(200, self.dhcp_handler.refresh_dhcp_status)
@@ -10857,6 +10890,10 @@ class DevicesTab(QWidget):
         self.device_db_snapshot.invalidate()
         # Hide the inline progress widget regardless of outcome.
         self._hide_apply_progress()
+        # v0.5.428: taken now, a Retry below replaces the worker.
+        worker = getattr(self, "multi_device_apply_worker", None)
+        isis_not_removed = self._take_isis_not_removed(
+            [device_info for _, device_info in worker.devices_to_apply] if worker else [])
         try:
             # Print results to console
             if results:
@@ -11069,6 +11106,26 @@ class DevicesTab(QWidget):
 
         except Exception as e:
             logger.error(f"Error handling completion: {e}")
+        self._show_isis_not_removed(isis_not_removed)
+
+    @staticmethod
+    def _take_isis_not_removed(devices):
+        """Result lines for the devices whose unticked IS-IS the server could
+        not remove (see ISISHandler.read_device_apply_answer)."""
+        return [f"❌ {d.get('Device Name', 'Unknown')}: {d.pop('_isis_not_removed')}"
+                for d in devices if d.get("_isis_not_removed")]
+
+    def _show_isis_not_removed(self, results):
+        """One dialog for them. UI thread only."""
+        if not results:
+            return
+        self.update_isis_table()
+        dialog = MultiDeviceResultsDialog(
+            "IS-IS Not Removed from Server",
+            f"Could not remove IS-IS from {len(results)} device(s). It is marked for "
+            f"removal: click 'Apply ISIS Configuration' to try again.", results, self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
 
     def _on_bulk_arp_finished(self):
         """Handle bulk ARP check completion."""

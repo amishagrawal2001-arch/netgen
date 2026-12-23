@@ -11,6 +11,7 @@ These tests drive the real DevicesTab offscreen, with requests.post mocked.
 import json
 import os
 import time
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -603,6 +604,185 @@ def test_unticking_isis_in_edit_device_still_drops_it(env, monkeypatch):
     assert _edit_device(env, monkeypatch,
                         lambda d: d.isis_enable_checkbox.setChecked(False))
     assert "isis_config" not in device and device["protocols"] == []
+
+
+# ── C2b: IS-IS unticked in Edit Device is removed by Device Apply ──
+
+APPLY = f"{SERVER}/api/device/apply"
+NOT_REMOVED = "IS-IS could not be removed and may still be running: vtysh exit code 1"
+APPLIED_WITHOUT_REMOVAL = _response(200, {"status": "applied", "details": {}, "warnings": [
+    {"code": "isis_not_removed", "message": NOT_REMOVED}]})
+SERVER_ROW = {"device_id": "d-b", "device_name": "isisB", "interface": "ngt1",
+              "protocols": ["ISIS"], "isis_config": dict(ADDED_IPV4), "bgp_config": {},
+              "ospf_config": {}, "dhcp_config": {}, "vxlan_config": {}, "Status": "Running"}
+
+
+@pytest.fixture
+def no_late_refresh(env, monkeypatch):
+    """A finished Apply refreshes the tab up to 3 s later: after this test."""
+    from widgets import devices_tab as dt
+    monkeypatch.setattr(dt, "QTimer", type("_Timer", (QTimer,), {
+        "singleShot": staticmethod(lambda *a: None)}))
+
+
+def _untick(env, monkeypatch, name="isisB"):
+    from widgets import devices_tab as dt
+
+    def accept(dialog):
+        dialog.isis_enable_checkbox.setChecked(False)
+        return dialog.Accepted
+
+    with monkeypatch.context() as m:
+        m.setattr(dt.AddDeviceDialog, "exec_", accept)
+        _select_device(env, name)
+        env.tab.prompt_edit_device()
+    assert env.boxes.pop()[1] == "Device Updated"
+
+
+def _apply_device(env, *names):
+    """Apply on the Devices tab, for these devices."""
+    env.posts.clear()
+    env.tab.update_device_table(env.mw.all_devices)
+    table = env.tab.devices_table
+    table.clearSelection()
+    table.setSelectionMode(table.MultiSelection)
+    for r in range(table.rowCount()):
+        if table.item(r, env.tab.COL["Device Name"]).text() in names:
+            table.selectRow(r)
+    env.tab.apply_selected_device_silent()
+    assert env.spin(lambda: not hasattr(env.tab, "multi_device_apply_worker")
+                    and not getattr(env.tab, "_apply_force_check_workers", None))
+
+
+def _sent_without_isis(env):
+    body, = [j for u, j in env.posts if u == APPLY]
+    return not body["isis_config"] and not {"IS-IS", "ISIS"} & set(body["protocols"])
+
+
+def _serve_rows(monkeypatch, *rows):
+    """What the server has in its database."""
+    def get(url, **kw):
+        if url.endswith("/api/device/database/devices"):
+            return _response(200, {"devices": [dict(r) for r in rows]})
+        for r in rows:
+            if url.endswith(f"/api/device/database/devices/{r['device_id']}"):
+                return _response(200, r)
+        raise REFUSED
+    monkeypatch.setattr(requests, "get", get)
+
+
+@pytest.mark.parametrize("label", ["IS-IS", "ISIS"])
+def test_unticked_isis_is_not_sent_again(env, monkeypatch, no_late_refresh, label):
+    """Add IS-IS keeps the config twice, and a reload brings the label the
+    server writes: Apply then sent the unticked IS-IS all the same."""
+    device = env.add()
+    env.tab._update_device_protocol("isisB", "IS-IS", dict(ADDED_IPV4))
+    device["protocols"] = [label]
+    _untick(env, monkeypatch)
+    _apply_device(env, "isisB")
+    assert _sent_without_isis(env)
+    assert device["Status"] == "Running" and device["_needs_apply"] is False
+    assert _gone_locally(device) and env.isis_rows() == []
+    assert not [k for k in device if "isis" in k]
+    assert env.results == [] and env.boxes == []
+
+
+def test_unticked_isis_the_server_could_not_remove(env, monkeypatch, no_late_refresh):
+    good, bad = env.add("isisA", "d-a"), env.add("isisB", "d-b")
+    for name in ("isisA", "isisB"):
+        _untick(env, monkeypatch, name)
+    env.answers["d-b"] = APPLIED_WITHOUT_REMOVAL
+    _apply_device(env, "isisA", "isisB")
+
+    seen, = env.results
+    assert seen["title"] == "IS-IS Not Removed from Server" and seen["ui_thread"]
+    assert "from 1 device(s)" in seen["summary"] and "to try again" in seen["summary"]
+    assert seen["results"] == [f"❌ isisB: {NOT_REMOVED}"]
+    # The device itself was applied; only its IS-IS is left to do.
+    assert bad["Status"] == "Running" and bad["_needs_apply"] is False
+    assert _marked(bad) and bad["protocols"] == ["IS-IS"] and _gone_locally(good)
+    assert [(r[0], r[2]) for r in env.isis_rows()] == [("isisB", "Pending Removal")]
+
+    del env.answers["d-b"]
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/isis/stop"]
+    assert _gone_locally(bad)
+    # The message is not shown again.
+    env.results.clear()
+    _apply_device(env, "isisB")
+    assert env.results == []
+
+
+def test_isis_added_again_while_the_device_is_applied(env):
+    device = env.add()
+    env.tab.isis_handler.read_device_apply_answer(device, APPLIED_WITHOUT_REMOVAL.json())
+    assert not _marked(device) and "_isis_not_removed" not in device
+
+
+VXLAN = {"vni": 100, "local_ip": "10.77.0.2", "remote_peers": ["10.77.0.1"]}
+
+
+@pytest.mark.parametrize("answer", [OK, APPLIED_WITHOUT_REMOVAL], ids=["removed", "failed"])
+def test_vxlan_apply_does_not_bring_unticked_isis_back(env, monkeypatch, no_late_refresh, answer):
+    """It fills in what the device lacks from the server's row."""
+    device = env.add()
+    _untick(env, monkeypatch)
+    device["vxlan_config"] = dict(VXLAN)
+    _serve_rows(monkeypatch, SERVER_ROW)
+    env.answer = answer
+    env.posts.clear()
+    assert env.tab._apply_device_to_server(SERVER, device)
+    assert env.spin(lambda: not hasattr(env.tab, "db_worker"))
+    assert _sent_without_isis(env)
+    if answer is OK:
+        assert not device.get("isis_config") and device["protocols"] == ["VXLAN"]
+        assert "_isis_unticked" not in device and env.results == []
+        return
+    seen, = env.results
+    assert seen["title"] == "IS-IS Not Removed from Server"
+    assert seen["results"] == [f"❌ isisB: {NOT_REMOVED}"]
+    assert _marked(device) and device["protocols"] == ["VXLAN", "IS-IS"]
+    assert [r[2] for r in env.isis_rows()] == ["Pending Removal"]
+
+
+def test_vxlan_apply_still_fills_in_isis_that_is_only_on_the_server(env, monkeypatch, no_late_refresh):
+    device = env.add(config={}, protocols=[], vxlan_config=dict(VXLAN))
+    _serve_rows(monkeypatch, SERVER_ROW)
+    env.posts.clear()
+    assert env.tab._apply_device_to_server(SERVER, device)
+    assert env.spin(lambda: not hasattr(env.tab, "db_worker"))
+    body, = [j for u, j in env.posts if u == APPLY]
+    assert body["isis_config"] == ADDED_IPV4 and "ISIS" in body["protocols"]
+
+
+@pytest.mark.parametrize("row,pending", [
+    (SERVER_ROW, True),
+    (dict(SERVER_ROW, isis_config={}, protocols=["BGP", "IS-IS"]), True),
+    (dict(SERVER_ROW, isis_config={}, protocols=["BGP"]), False),
+], ids=["config", "label-only", "gone"])
+def test_reload_keeps_a_removal_the_server_has_yet_to_do(env, monkeypatch, row, pending):
+    """The server announces each Device Apply, and the client reloads. With
+    the stored config in place of the marker, Apply would configure IS-IS."""
+    device = env.add(config=PENDING_CONFIG)
+    env.mw.server_interfaces[1]["online"] = False
+    _serve_rows(monkeypatch, row)
+    monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
+    # A nested event loop would delete the tabs of earlier tests here. The
+    # reload also waits for its fetch thread.
+    monkeypatch.setattr("PyQt5.QtCore.QEventLoop", MagicMock)
+    env.tab.reload_devices_from_server()
+    assert device["Status"] == "Running" and device["interface"] == "ngt1"   # it was merged
+    assert _marked(device) is pending
+    assert ("IS-IS" in device["protocols"]) is pending
+
+
+def test_edit_of_a_device_that_lost_the_label_keeps_isis(env, monkeypatch):
+    """Row of a DHCP client: Apply takes "IS-IS" off its protocols."""
+    device = env.add(protocols=[])
+    ticked = _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    assert ticked and device["MTU"] == "9000"
+    assert device["isis_config"]["area_id"] == "49.0001.1922.5500.0012.00"
+    assert device["protocols"] == ["IS-IS"]
 
 
 def test_applying_the_device_does_not_configure_a_pending_removal(env):
