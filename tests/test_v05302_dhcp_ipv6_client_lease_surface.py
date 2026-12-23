@@ -128,12 +128,13 @@ def test_run_tgen_server_export_strips_v6_lease_runtime_fields():
 
 def test_run_tgen_server_disabled_dhcp_scrub_wipes_v6_lease():
     src = _read("run_tgen_server.py")
-    # The DHCP-disabled-row scrub path (protocol un-selected) must
-    # also wipe the v6 lease surface — pre-v0.5.302 v4 was wiped
-    # but the row kept its stale v6 lease in the UI.
-    assert 'update_data["dhcp_lease_ip6"] = ""' in src
-    assert 'update_data["dhcp_lease_prefix6"] = ""' in src
-    assert 'update_data["dhcp_lease_gateway6"] = ""' in src
+    # Unselecting DHCP must also blank the v6 lease, else the UI goes on
+    # showing it. (v0.5.428: _dhcp_off_fields() holds the blank columns;
+    # its values: tests/test_v05218_dhcp_ux_bundle.py.)
+    body = src[src.index("def _dhcp_off_fields("):src.index("def _stop_former_dhcp(")]
+    for key in ("dhcp_lease_ip6", "dhcp_lease_prefix6", "dhcp_lease_gateway6"):
+        assert f'"{key}"' in body
+    assert "update_data.update(_dhcp_off_fields())" in src
 
 
 def test_device_db_schema_declares_v6_lease_columns():

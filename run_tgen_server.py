@@ -3035,6 +3035,16 @@ _NOT_IN_CONTAINER: Dict = {}
 
 def _container_started_for(device_id, protocol):
     _NOT_IN_CONTAINER[device_id] = {"BGP", "OSPF", "IS-IS"} - {protocol}
+    # Its row said "Stopped" until the next Device Start, and the monitors
+    # ask no such device for its neighbors.
+    device_db.update_device_status(device_id, "Running")
+
+
+def _container_failure(what, device_config, **more):
+    """500 for a request whose start_frr_container() gave None."""
+    reason = device_config.get("container_error") or "see the server log"
+    logging.error(f"[FRR] {what}: container not started: {reason}")
+    return jsonify({"error": f"{what}: the device's container could not be started: {reason}", **more}), 500
 
 
 def _user_set_protocol(device_id, protocol):
@@ -3077,6 +3087,119 @@ def _ospf_config_unless_stopped(device_id, config, request):
     left = [f for f in scope if f not in stopped
             and (config.get(f"{f.lower()}_enabled") is not False or (f == "IPv4" and ipv4_forced))]
     return dict(config, _apply_address_families=left) if left else {}
+
+
+def _row_has_protocol(row, key, label):
+    labels = (row or {}).get("protocols") or []
+    return bool((row or {}).get(key)) or label in [str(p).upper() for p in labels]
+
+
+def _request_drops_protocol(request, key, label):
+    """v0.5.428: does a Device Apply say that the device has no BGP / OSPF?
+    Both keys are there, without a config or the label. (IS-IS: the same,
+    see utils.isis.)"""
+    protocols = request.get("protocols")
+    if isinstance(protocols, str):
+        protocols = protocols.split(",")
+    return (key in request and str(request[key] or "{}").strip() == "{}" and protocols is not None
+            and label not in [str(p).strip().upper() for p in protocols])
+
+
+def _is_removal_marker(config):
+    return isinstance(config, dict) and bool(config.get("_marked_for_removal"))
+
+
+def _drop_unticked_protocol(device_id, label):
+    """v0.5.428: take BGP or OSPF, which was unticked in Edit Device, out of
+    FRR and the database. Returns "", or why it may still be running."""
+    try:
+        body, status = (_ospf_delete_from_device(device_id) if label == "OSPF" else
+                        _bgp_delete_from_device(device_id, device_db.get_device(device_id) or {}))
+        # 404: the container is gone, and the protocol with it
+        return "" if status in (200, 404) else re.sub(r"^Failed to [\w ]+: ", "", body["error"])
+    except Exception as exc:
+        logging.error(f"[DEVICE APPLY] Removing {label} from {device_id} failed", exc_info=True)
+        from utils.docker_outage import docker_reason
+        return docker_reason(exc)
+
+
+def _dhcp_error(outcome):
+    """Why DHCP does not work, from what ensure_dhcp_services returned; ""
+    when it does."""
+    if not isinstance(outcome, dict) or outcome.get("success") is not False:
+        return ""
+    from utils.docker_outage import docker_reason
+    if outcome.get("error"):
+        return docker_reason(outcome["error"])
+    failed = [f"{family}: {outcome[key]['error']}" for key, family in (("ipv4", "IPv4"), ("ipv6", "IPv6"))
+              if (outcome.get(key) or {}).get("error") and "skipped" not in outcome[key]["error"]]
+    return docker_reason(f"no address yet ({'; '.join(failed) or 'see the server log'})")
+
+
+def _dhcp_off_fields():
+    """The row of a device whose DHCP was switched off. With the lease
+    columns: the client went on showing the old lease (IPv4 and IPv6)."""
+    fields = dict.fromkeys((
+        "dhcp_mode", "dhcp_last_error", "dhcp_lease_ip", "dhcp_lease_mask", "dhcp_lease_gateway",
+        "dhcp_lease_server", "dhcp_lease_subnet", "dhcp_lease_ip6", "dhcp_lease_prefix6",
+        "dhcp_lease_gateway6"), "")
+    fields.update(dhcp_config={}, dhcp_state="Disabled", dhcp_running=False, dhcp_lease_expires=None,
+                  last_dhcp_check=datetime.now(timezone.utc).isoformat())
+    return fields
+
+
+def _stop_former_dhcp(device_id, row):
+    """v0.5.428: DHCP of the device was switched off, or to the other mode:
+    stop what it ran until now, and remove its container. Apply looked for
+    that in the row it had just overwritten, so dhclient or dnsmasq ran on.
+    Returns "", or why it may still be running."""
+    from utils.docker_outage import docker_reason, try_docker
+    from utils.frr_docker import FRRDockerManager
+    mode = row["dhcp_mode"].lower()
+    vlan = str(row.get("vlan") or "0")
+    interface = row.get("actual_vlan_interface") or (
+        f"vlan{vlan}" if vlan != "0" else row.get("interface") or "")
+    try:
+        manager = try_docker(FRRDockerManager)
+        stop_dhcp_services(device_db, device_id, interface, mode, remove_container=True)
+        device_db.update_device(device_id, _dhcp_off_fields())
+        name = f"dhcp-{mode}-{device_id}"
+        if any(container.name == name for container in manager.client.containers.list(
+                all=True, filters={"name": name})):
+            return "its container could not be removed"
+    except Exception as exc:
+        logging.error(f"[DEVICE APPLY] Stopping DHCP {mode} of {device_id} failed: {exc}")
+        return docker_reason(exc)
+    return ""
+
+
+def _and_list(words):
+    """"BGP, OSPF and IS-IS"."""
+    words = list(words)
+    return " and ".join(filter(None, [", ".join(words[:-1]), *words[-1:]]))
+
+
+def _container_warning(device_id, wanted, container_error, former_error=""):
+    """v0.5.428: the warning of a Device Apply whose container did not start,
+    or has no VRF; None when all is well. The answer was a plain success, and
+    BGP, OSPF and IS-IS never came up. ``wanted``: those of them the device has."""
+    from utils.frr_docker import vrf_error
+    no_vrf = vrf_error(device_id)
+    if container_error:
+        what = f", so {_and_list(wanted)} {'does' if len(wanted) == 1 else 'do'} not run" if wanted else ""
+        return {"code": "container_not_started",
+                "message": f"Its container could not be started{what}: {container_error}. "
+                           "Apply the device again to retry."}
+    if former_error:
+        return {"code": "former_container_left",
+                "message": "The container it had before the DHCP change could not be removed, so its BGP and "
+                           f"OSPF may still be running: {former_error}. Apply the device again to retry."}
+    if no_vrf:
+        blocked = [p for p in wanted if p != "BGP"]
+        what = (f"{_and_list(blocked)} cannot run" if blocked
+                else "The device is not kept apart from the others on this server")
+        return {"code": "no_vrf", "message": f"{what}: {no_vrf}"}
+    return None
 
 
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
@@ -3203,6 +3326,15 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
     
     return results
 
+def _start_failed(device_id, former_status):
+    """v0.5.428: a Device Start that failed left the device "Starting"."""
+    try:
+        if device_id:
+            device_db.update_device_status(
+                device_id, former_status if former_status and former_status != "Starting" else "Stopped")
+    except Exception as exc:
+        logging.warning(f"[DEVICE DB] Failed to update device {device_id} status: {exc}")
+
 @app.route("/api/device/start", methods=["POST"])
 @require_role("operator")
 def start_device():
@@ -3215,6 +3347,7 @@ def start_device():
     _no_config = [key for key in ("bgp_config", "ospf_config", "isis_config")
                   if not _sent_protocol_config(data.get(key))]
     data = {key: value for key, value in data.items() if key not in _no_config}
+    former_status = None
 
     try:
         logging.info(f"[DEVICE START] Function entry - starting device processing")
@@ -3242,6 +3375,7 @@ def start_device():
         # Mark device as starting to indicate in-progress lifecycle
         try:
             if device_id:
+                former_status = (device_db.get_device(device_id) or {}).get("status")
                 device_db.update_device_status(device_id, "Starting")
                 logging.info(f"[DEVICE DB] Device {device_id} status updated to Starting")
         except Exception as e:
@@ -3275,6 +3409,7 @@ def start_device():
         if not iface_name:
             error_msg = "Interface name is required when VLAN is not specified"
             logging.error(f"[DEVICE START] {error_msg}")
+            _start_failed(device_id, former_status)
             return jsonify({"error": error_msg}), 400
         
         # Prepare protocol and DHCP context before manipulating addresses
@@ -3491,17 +3626,19 @@ def start_device():
                             logging.info(f"[DEVICE START] Device {device_name} has protocol configs (BGP={has_bgp_config}, OSPF={has_ospf_config}, ISIS={has_isis_config}) - will restore FRR container")
                         
                         # Check if FRR container exists
-                        from utils.frr_docker import FRRDockerManager
-                        frr_manager = FRRDockerManager()
+                        from utils.docker_outage import try_docker
+                        from utils.frr_docker import FRRDockerManager, remove_former_container
+                        frr_manager = try_docker(FRRDockerManager)
                         container_name = frr_manager._get_container_name(device_id, device_name)
+                        remove_former_container(frr_manager, device_id, container_name)
                         
                         try:
-                            container = frr_manager.client.containers.get(container_name)
+                            container = try_docker(lambda: frr_manager.client.containers.get(container_name))
                             container_was_stopped = (container.status != "running")
                             
                             if container_was_stopped:
                                 logging.info(f"[DEVICE START] Container {container_name} exists but not running, starting it...")
-                                container.start()
+                                try_docker(container.start)
                                 # Wait for container to be ready
                                 import time
                                 time.sleep(5)
@@ -3836,12 +3973,14 @@ def start_device():
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
                                 logging.warning(f"[DEVICE START] Failed to create FRR container for device {device_name}")
-                                restore_error = "the FRR container could not be created"
+                                restore_error = (device_config.get("container_error")
+                                                 or "the FRR container could not be created")
         except Exception as e:
             logging.error(f"[DEVICE START] Failed to auto-restore protocols: {e}")
             import traceback
             logging.error(traceback.format_exc())
-            restore_error = str(e) or type(e).__name__
+            from utils.docker_outage import docker_reason
+            restore_error = docker_reason(e) or type(e).__name__
 
         # v0.5.428: the device runs, so this stays a 200; name the
         # protocols that do not. One deleted or stopped meanwhile is not wanted.
@@ -3852,6 +3991,9 @@ def start_device():
             error = protocol_results.get(protocol.lower().replace("-", ""), {}).get("error") or restore_error
             if has_config and error and error not in (_DELETED_MEANWHILE, _STOPPED_MEANWHILE):
                 protocol_errors[protocol] = error
+        dhcp_error = _dhcp_error(result.get("dhcp"))
+        if dhcp_error:
+            protocol_errors["DHCP"] = dhcp_error
         if protocol_errors:
             logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
             result["protocol_errors"] = protocol_errors
@@ -3881,6 +4023,7 @@ def start_device():
         return jsonify({"status": "started", "details": result}), 200
     except Exception as e:
         logging.error(f"[DEVICE ERROR] Failed to start device: {e}")
+        _start_failed(data.get("device_id"), former_status)
         return jsonify({"error": str(e)}), 500
 
 
@@ -4138,13 +4281,21 @@ def device_isis_start():
             pass
 
         # Check if container exists, if not create it
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
         import docker.errors
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         container_name = frr_manager._get_container_name(device_id, device_name)
+        isisd_attempts = 5
         try:
-            container = frr_manager.client.containers.get(container_name)
+            container = try_docker(lambda: frr_manager.client.containers.get(container_name))
             container_id = container.name  # Use container name for consistency
+            if container.status != "running":
+                # v0.5.428: as Apply does. It ended in a raw Docker error.
+                logging.info(f"[ISIS START] Container {container_name} not running, starting it...")
+                try_docker(container.start)
+                _container_started_for(device_id, "IS-IS")
+                isisd_attempts = 20
         except docker.errors.NotFound:
             logging.info(f"[ISIS START] Container {container_name} not found, creating it...")
             # Normalize interface name (extract base interface from labels like "TG 0 - Port: ens4np0")
@@ -4178,18 +4329,18 @@ def device_isis_start():
                 "dhcp_mode": dhcp_mode,
             }
             container_name = frr_manager.start_frr_container(device_id, device_config)
+            if not container_name:
+                return _container_failure("Failed to start ISIS", device_config)
             container = frr_manager.client.containers.get(container_name)
             container_id = container_name
             _container_started_for(device_id, "IS-IS")
-            # Wait for FRR daemons to be fully initialized
-            import time
-            logging.info(f"[ISIS START] Waiting 5 seconds for FRR daemons to initialize...")
-            time.sleep(5)
+            isisd_attempts = 20
         
         # v0.5.428: Device Start may still be busy with this device. Not
-        # longer: the client gives a Start 10 s.
+        # longer: older clients give a Start 10 s. In a new container isisd
+        # comes up last, some 10 s after the rest.
         from utils.isis import wait_for_isisd
-        wait_for_isisd(device_id, device_name, attempts=5)
+        wait_for_isisd(device_id, device_name, attempts=isisd_attempts)
         
         # Start ISIS: if still minimal config, use full configure to ensure router/interface lines
         if not isis_config or not isis_config.get("area_id") or not isis_config.get("system_id"):
@@ -4270,7 +4421,8 @@ def device_isis_start():
             
     except Exception as e:
         logging.error(f"[ISIS START ERROR] Error starting ISIS: {e}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to start ISIS: {docker_reason(e)}"}), 500
 
 @app.route("/api/device/isis/stop", methods=["POST"])
 @require_role("operator")
@@ -4337,14 +4489,11 @@ def stop_isis():
         from utils.frr_docker import FRRDockerManager
         frr_manager = FRRDockerManager()
         
-        # Check if container exists (a removal does not need it running)
+        # Check if container exists. v0.5.428: a stopped one stays stopped;
+        # nothing runs IS-IS there. Stop used to start the device.
         container_name = frr_manager._get_container_name(device_id, device_name)
         try:
-            container = frr_manager.client.containers.get(container_name)
-            if container.status != "running" and not removal:
-                logging.info(f"[ISIS STOP] Container {container_name} not running, starting it...")
-                container.start()
-                _container_started_for(device_id, "IS-IS")
+            frr_manager.client.containers.get(container_name)
         except docker.errors.NotFound:
             logging.error(f"[ISIS STOP] Container {container_name} not found")
             if removal and not remove_isis(device_db, device_id, device_name, None, isis_config):
@@ -4353,8 +4502,9 @@ def stop_isis():
         except Exception as exc:
             # v0.5.428: a Docker outage is not "container missing": the
             # client reads 404 as "already gone" and drops the config.
-            logging.error(f"[ISIS STOP] Container {container_name} lookup/start failed: {exc}")
-            return jsonify({"error": f"Failed to reach container {container_name}: {exc}"}), 500
+            logging.error(f"[ISIS STOP] Container {container_name} lookup failed: {exc}")
+            from utils.docker_outage import docker_reason
+            return jsonify({"error": f"Failed to stop ISIS: {docker_reason(exc)}"}), 500
         
         # Stop ISIS using the updated function
         from utils.isis import stop_isis_neighbor
@@ -4438,17 +4588,20 @@ def _isis_device_container_name(device_id, device):
     from utils.frr_docker import FRRDockerManager
 
     device_name = device.get("device_name") or device.get("Device Name") or ""
-    frr_manager = FRRDockerManager()
-    container_name = frr_manager._get_container_name(device_id, device_name)
+    container_name = ""
     try:
+        frr_manager = FRRDockerManager()
+        container_name = frr_manager._get_container_name(device_id, device_name)
         frr_manager.client.containers.get(container_name)
     except docker.errors.NotFound:
         return device_name, None, (
             {"error": f"Device container not found: {container_name}"}, 404,
         )
     except Exception as exc:
+        from utils.docker_outage import docker_reason
+        logging.error(f"[FRR] Could not look up container {container_name} of {device_id}: {exc}")
         return device_name, None, (
-            {"error": f"Failed to look up container {container_name}: {exc}"}, 500,
+            {"error": f"Failed to look up the device's container: {docker_reason(exc)}"}, 500,
         )
     return device_name, container_name, None
 
@@ -4697,8 +4850,9 @@ def configure_isis():
         logging.info(f"ISIS Config Keys: {list(isis_config.keys())}")
         
         # Ensure FRR container exists before configuring ISIS
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         
         # Check if container exists, if not create it
         container_name = frr_manager._get_container_name(device_id, device_name)
@@ -4730,6 +4884,8 @@ def configure_isis():
                 "dhcp_mode": dhcp_mode,
             }
             container_name = frr_manager.start_frr_container(device_id, device_config)
+            if not container_name:
+                return _container_failure("Failed to configure ISIS", device_config)
             container = frr_manager.client.containers.get(container_name)
             _container_started_for(device_id, "IS-IS")
             # Wait for FRR daemons to be fully initialized
@@ -4942,7 +5098,8 @@ def configure_isis():
         logging.error(f"[ISIS CONFIGURE ERROR] Error configuring ISIS: {e}")
         import traceback
         logging.error(f"[ISIS CONFIGURE ERROR] Traceback: {traceback.format_exc()}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to configure ISIS: {docker_reason(e)}"}), 500
 # v0.5.231 (audit P server-12): per-device apply lock. Two rapid
 # Apply POSTs for the same device_id used to race through DHCP
 # config-write, pidfile kill, and dnsmasq relaunch — an orphan
@@ -5475,6 +5632,19 @@ def apply_device():
         # in the row for the neighbors that are gone.
         if bgp_follows:
             marked_configs["bgp_config"] = "BGP"
+        # v0.5.428: unticked in Edit Device. Apply emptied the row and FRR ran
+        # on with a BGP or OSPF that no client could see. Removed below; the
+        # row keeps one that this request does not mention.
+        unticked = []
+        for key, label, config in (("bgp_config", "BGP", bgp_config or bgp_removed),
+                                   ("ospf_config", "OSPF", ospf_config or ospf_removed)):
+            if config or key in marked_configs or not _row_has_protocol(_stored_row, key, label):
+                continue
+            # (With a marker: only the BGP of a DHCP client gets here.)
+            if _request_drops_protocol(data, key, label) or _is_removal_marker(data.get(key)):
+                unticked.append((key, label))
+            else:
+                marked_configs[key] = label
         kept_protocols = [
             p for key, label in marked_configs.items() if (_stored_row or {}).get(key)
             for p in _stored_row.get("protocols") or []
@@ -5601,6 +5771,17 @@ def apply_device():
             logging.error(f"[DEVICE APPLY] {error_msg}")
             return jsonify({"error": error_msg}), 400
         
+        apply_warnings = []
+        # Before the addresses: it takes those of the interface away.
+        former_dhcp = str((_stored_row or {}).get("dhcp_mode") or "").lower()
+        if former_dhcp in ("client", "server") and former_dhcp != dhcp_mode and (
+                dhcp_mode or _request_drops_protocol(data, "dhcp_config", "DHCP")):
+            error = _stop_former_dhcp(device_id, _stored_row)
+            if error:
+                apply_warnings.append({
+                    "code": "dhcp_not_stopped",
+                    "message": f"The DHCP {former_dhcp} could not be stopped and may still be running: {error}"})
+
         # Step 1: Create VLAN interface if needed
         if vlan and vlan != "0":
             try:
@@ -6305,7 +6486,7 @@ def apply_device():
         # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
         # is replaced below (vtysh may not answer yet in a new one) and before
         # the row is written (its dhcp_mode names the container).
-        isis_kept, apply_warnings = False, []
+        isis_kept = False
         if device_id:
             isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
             isis_kept = isis_kept or bool(data.get("isis_config") and not isis_config)
@@ -6314,6 +6495,15 @@ def apply_device():
                 apply_warnings.append({
                     "code": "isis_not_removed",
                     "message": f"IS-IS could not be removed and may still be running: {isis_error}"})
+        for key, label in unticked:
+            error = _drop_unticked_protocol(device_id, label)
+            if error:
+                logging.error(f"[DEVICE APPLY] {label} of {device_name} ({device_id}) not removed: {error}")
+                marked_configs[key] = label     # the row keeps it, for the next try
+                kept_protocols.append(label)
+                apply_warnings.append({
+                    "code": f"{label.lower()}_not_removed",
+                    "message": f"{label} could not be removed and may still be running: {error}"})
 
         # Step 6: Ensure FRR container exists (even for VXLAN-only devices) and configure loopback IPs
         needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
@@ -6321,11 +6511,18 @@ def apply_device():
         container = None
         container_name = ""
         frr_manager = None
+        container_error = former_error = ""
         if needs_frr_container:
             try:
-                from utils.frr_docker import FRRDockerManager
-                frr_manager = FRRDockerManager()
-                container_name = frr_manager._get_container_name(device_id, device_name)
+                from utils.docker_outage import docker_reason, try_docker
+                from utils.frr_docker import FRRDockerManager, remove_former_container
+                frr_manager = try_docker(FRRDockerManager)
+                # v0.5.428: by the mode of this request. The row still has the
+                # former one, and DHCP switched on left the device in its old
+                # container, with BGP and OSPF, until the next Device Start.
+                container_name = frr_manager._get_container_name(
+                    device_id, device_name, dhcp_mode=dhcp_mode or "static")
+                former_error = remove_former_container(frr_manager, device_id, container_name)
                 try:
                     container = frr_manager.client.containers.get(container_name)
                     if container.status == "running":
@@ -6365,12 +6562,22 @@ def apply_device():
                             logging.info(f"[DEVICE APPLY] Created FRR container {created_container_name} for device {device_name}")
                         except Exception as retrieve_exc:
                             logging.warning(f"[DEVICE APPLY] FRR container {created_container_name} started but could not be inspected: {retrieve_exc}")
+                            container_error = docker_reason(retrieve_exc)
                     else:
                         logging.warning(f"[DEVICE APPLY] Failed to start FRR container for device {device_name}")
+                        container_error = container_device_config.get("container_error") or "see the server log"
             except Exception as e:
                 logging.warning(f"[DEVICE APPLY] Could not ensure FRR container: {e}, will configure loopback on host")
                 container_exists = False
                 container = None
+                container_error = docker_reason(e)
+            _warning = _container_warning(
+                device_id, [label for label, config in (
+                    ("BGP", bgp_config or bgp_follows), ("OSPF", ospf_config), ("IS-IS", isis_config)) if config],
+                container_error, former_error)
+            if _warning:
+                logging.error(f"[DEVICE APPLY] {device_name} ({device_id}): {_warning['message']}")
+                apply_warnings.append(_warning)
         else:
             logging.info(f"[DEVICE APPLY] Skipping FRR container provisioning (protocol-less host configuration)")
         
@@ -6601,6 +6808,8 @@ def apply_device():
                     # CRITICAL: Store actual VLAN interface name if unique-named interface was created
                     "actual_vlan_interface": result.get("actual_vlan_interface", ""),
                 }
+                if mac_address and result.get("mac_configured"):
+                    device_data["mac_address"] = mac_address    # the one on the wire
                 # v0.5.428: IS-IS deleted or applied since this request came
                 # in: its copy of the config must not go into the row.
                 with isis_unless_removed(device_id, isis_removals) as isis_wanted:
@@ -6908,91 +7117,7 @@ def apply_device():
                         update_data["dhcp_mode"] = dhcp_config.get("mode") if isinstance(dhcp_config, dict) else ""
                         logging.info(f"[DEVICE APPLY] Updating DHCP config for device {device_name}: mode={dhcp_config.get('mode')}")
                     elif existing_device.get("dhcp_mode") and ("DHCP" not in protocols):
-                        # v0.5.218 (audit fix N): pre-fix only cleared
-                        # dhcp_config/mode/state/running — the
-                        # dhcp_lease_* columns kept the stale lease
-                        # forever, so the UI showed a leased IP for
-                        # a disabled device. Explicitly wipe every
-                        # dhcp_lease_* column and the last_dhcp_check
-                        # timestamp so the disabled row renders clean.
-                        update_data["dhcp_config"] = {}
-                        update_data["dhcp_mode"] = ""
-                        update_data["dhcp_state"] = "Disabled"
-                        update_data["dhcp_running"] = False
-                        update_data["dhcp_last_error"] = ""
-                        update_data["dhcp_lease_ip"] = ""
-                        update_data["dhcp_lease_mask"] = ""
-                        update_data["dhcp_lease_gateway"] = ""
-                        update_data["dhcp_lease_server"] = ""
-                        update_data["dhcp_lease_expires"] = None
-                        update_data["dhcp_lease_subnet"] = ""
-                        # v0.5.302 (IPv6 DHCP client): also wipe v6
-                        # lease surface — pre-fix an operator who
-                        # unchecked DHCP after a v6 lease landed would
-                        # see the stale IPv6 lease persist in the UI.
-                        update_data["dhcp_lease_ip6"] = ""
-                        update_data["dhcp_lease_prefix6"] = ""
-                        update_data["dhcp_lease_gateway6"] = ""
-                        update_data["last_dhcp_check"] = datetime.now(timezone.utc).isoformat()
-                        # v0.5.229 (audit U server-8): actually STOP
-                        # the daemons. Pre-fix, this branch scrubbed
-                        # the DB row to look Disabled but never called
-                        # stop_dhcp_services — dnsmasq/dhclient kept
-                        # running in the container and clients kept
-                        # getting leases while the UI showed
-                        # "Disabled". Do it as best-effort; the row is
-                        # already scrubbed regardless.
-                        try:
-                            from utils import dhcp as _dhcp
-                            _prev_mode = str(existing_device.get("dhcp_mode") or "").lower()
-                            _prev_cfg = existing_device.get("dhcp_config") or {}
-                            if isinstance(_prev_cfg, str):
-                                try:
-                                    _prev_cfg = json.loads(_prev_cfg)
-                                except Exception:
-                                    _prev_cfg = {}
-                            if _prev_mode == "server":
-                                _dhcp.stop_dhcp_server(
-                                    device_db, device_id, interface_normalized,
-                                    container=_dhcp._ensure_dhcp_container(device_id, mode="server"),
-                                )
-                            elif _prev_mode == "client":
-                                _dhcp.stop_dhcp_client(
-                                    device_db, device_id, interface_normalized,
-                                    container=_dhcp._ensure_dhcp_container(device_id, mode="client"),
-                                    dhcp_config=_prev_cfg,
-                                )
-                            # v0.5.239 (audit U-teardown-1): remove the
-                            # DHCP container too. Pre-fix, this branch
-                            # (Edit → uncheck DHCP protocol) called
-                            # stop_dhcp_server/client to halt the
-                            # daemon but left the `dhcp-client-<uuid>`
-                            # / `dhcp-server-<uuid>` container running
-                            # forever. Operator on 2026-08-31 saw a
-                            # ``dhcp-client-0c70829b-...`` container
-                            # still ``(healthy)`` in ``docker ps`` an
-                            # hour after disabling DHCP on the device.
-                            # /api/device/remove already removes the
-                            # container via ``remove_container=True``;
-                            # match that behavior here so Edit and
-                            # Remove leave the same clean state.
-                            if _prev_mode in ("server", "client"):
-                                try:
-                                    _dhcp._stop_dhcp_container(
-                                        device_id, mode=_prev_mode, remove=True,
-                                    )
-                                except Exception as _ctr_exc:
-                                    logging.warning(
-                                        f"[DEVICE APPLY] Disable-DHCP: remove "
-                                        f"{_prev_mode} container for {device_id} "
-                                        f"raised: {_ctr_exc}"
-                                    )
-                        except Exception as _dhcp_stop_exc:
-                            logging.warning(
-                                f"[DEVICE APPLY] Disable-DHCP: stop daemons for "
-                                f"{device_id} raised: {_dhcp_stop_exc} "
-                                f"(DB row is still scrubbed to Disabled)"
-                            )
+                        update_data.update(_dhcp_off_fields())
                     
                     # Always update VXLAN fields if VXLAN protocol is present or config provided
                     if ("VXLAN" in protocols) or vxlan_config or existing_device.get("vxlan_config"):
@@ -7153,6 +7278,15 @@ def apply_device():
                 "interface": vxlan_interface,
                 "error": vxlan_error,
             }
+        # v0.5.428: these were in the details only, which no client shows.
+        for code, text, error in (
+                ("mac_not_set", "The MAC address could not be set", {
+                    "invalid_format": "it is not in the form 00:11:22:33:44:55"}.get(
+                        result.get("mac_reason"), result.get("mac_reason"))),
+                ("vxlan_failed", "VXLAN could not be set up", vxlan_error if vxlan_enabled else ""),
+                ("dhcp_failed", "DHCP does not work", _dhcp_error(result.get("dhcp")))):
+            if error:
+                apply_warnings.append({"code": code, "message": f"{text}: {error}"})
         
         _emit_event(
             "device_applied",
@@ -7304,8 +7438,9 @@ def configure_ospf():
             return parts[-1] if parts else ""
         
         # Ensure FRR container exists before configuring OSPF
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         
         # Check if container exists, if not create it
         container_name = frr_manager._get_container_name(device_id, device_name)
@@ -7347,45 +7482,10 @@ def configure_ospf():
             }
             
             logging.info(f"[OSPF CONFIGURE] Creating FRR container for device {device_name}")
-            # Same surface-real-reason pattern as the BGP path —
-            # capture the actual failure so the client sees something
-            # actionable instead of the generic "Failed to create FRR
-            # container" message.
-            ospf_frr_failure_reason = None
-            try:
-                created_container_name = frr_manager.start_frr_container(device_id, device_config)
-            except Exception as _frr_exc:
-                created_container_name = None
-                ospf_frr_failure_reason = str(_frr_exc)
+            created_container_name = frr_manager.start_frr_container(device_id, device_config)
             if not created_container_name:
-                logging.error(f"[OSPF CONFIGURE] Failed to create FRR container for device {device_name}")
-                if not ospf_frr_failure_reason:
-                    try:
-                        import subprocess as _sp
-                        ps = _sp.run(
-                            ["docker", "info"],
-                            capture_output=True, text=True, timeout=5,
-                        )
-                        if ps.returncode != 0:
-                            ospf_frr_failure_reason = (
-                                f"docker info exited {ps.returncode}: "
-                                f"{(ps.stderr or '').strip()[:200]}"
-                            )
-                    except FileNotFoundError:
-                        ospf_frr_failure_reason = "docker binary not in PATH on the server"
-                    except _sp.TimeoutExpired:
-                        ospf_frr_failure_reason = "docker info timed out — daemon hung?"
-                    except Exception as _probe_exc:
-                        ospf_frr_failure_reason = f"probe failed: {_probe_exc}"
-                if not ospf_frr_failure_reason:
-                    ospf_frr_failure_reason = (
-                        "FRR manager returned None — check the server "
-                        "log around [FRR] entries."
-                    )
-                return jsonify({
-                    "error": "Failed to create FRR container",
-                    "details": ospf_frr_failure_reason,
-                }), 500
+                return _container_failure("Failed to configure OSPF", device_config,
+                                          details="See the [FRR] lines of the server log.")
 
             logging.info(f"[OSPF CONFIGURE] Successfully created FRR container: {created_container_name}")
             _container_started_for(device_id, "OSPF")
@@ -7777,7 +7877,8 @@ def configure_ospf():
             
     except Exception as e:
         logging.error(f"[OSPF CONFIGURE ERROR] Failed to configure OSPF: {e}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to configure OSPF: {docker_reason(e)}"}), 500
 
 @app.route("/api/device/stop", methods=["POST"])
 @require_role("operator")
@@ -7815,33 +7916,24 @@ def stop_device():
         else:
             iface_name = iface_normalized
         
-        from utils.frr_docker import FRRDockerManager
-        frr_manager = None
-        container_name = None
-        if device_id:
-            try:
-                frr_manager = FRRDockerManager()
-                container_name = frr_manager._get_container_name(device_id, device_name)
-            except Exception as e:
-                logging.debug(f"[DEVICE STOP] Failed to resolve container name: {e}")
-                frr_manager = None
-
         dhcp_config = data.get("dhcp_config")
         if isinstance(dhcp_config, str):
             try:
                 dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
             except json.JSONDecodeError:
                 dhcp_config = {}
-        if (not dhcp_config) and device_id:
-            try:
-                existing_device = device_db.get_device(device_id)
-                if existing_device:
-                    dhcp_config = existing_device.get("dhcp_config", {}) or {}
-                    if isinstance(dhcp_config, str):
-                        dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
-            except Exception as e:
-                logging.debug(f"[DEVICE STOP] Failed to load DHCP config from database: {e}")
-                dhcp_config = {}
+        existing_device = None
+        try:
+            existing_device = device_db.get_device(device_id) if device_id else None
+        except Exception as e:
+            logging.debug(f"[DEVICE STOP] Failed to load the device from the database: {e}")
+        if (not dhcp_config) and existing_device:
+            dhcp_config = existing_device.get("dhcp_config", {}) or {}
+            if isinstance(dhcp_config, str):
+                try:
+                    dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
+                except json.JSONDecodeError:
+                    dhcp_config = {}
         dhcp_mode = ""
         if isinstance(dhcp_config, dict):
             dhcp_mode = (dhcp_config.get("mode") or "").lower()
@@ -7885,67 +7977,31 @@ def stop_device():
                 result["dhcp_stop_failures"] = [f"exception: {dhcp_error}"]
         
         # Stop FRR container (this stops all protocols automatically)
+        from utils.docker_outage import docker_reason, try_docker
+        from utils.frr_docker import FRRDockerManager
+
+        def _stop_container():
+            report = {}
+            stopped = FRRDockerManager().stop_frr_container(device_id, device_name, report=report)
+            if report.get("error"):
+                raise report["error"]
+            return stopped
+
+        # One without a protocol needs no container, and a server without
+        # Docker can stop it too.
+        in_docker = bool(protocols or dhcp_mode or (existing_device or {}).get("protocols"))
         try:
-            if not frr_manager:
-                frr_manager = FRRDockerManager()
-            container_name = frr_manager._get_container_name(device_id, device_name)
-            
-            logging.info(f"[DEVICE STOP] Stopping FRR container {container_name} for device {device_name}")
-            
-            container_stopped = frr_manager.stop_frr_container(device_id, device_name)
-            if container_stopped:
-                logging.info(f"[DEVICE STOP] Successfully stopped FRR container for {device_name}")
-                result["container_stopped"] = True
-                
-                # Update all protocol statuses in database to reflect container stop
-                try:
-                    update_data = {
-                        # BGP status
-                        'bgp_established': False,
-                        'bgp_ipv4_established': False,
-                        'bgp_ipv4_state': 'Idle',
-                        'bgp_ipv6_established': False,
-                        'bgp_ipv6_state': 'Idle',
-                        # OSPF status
-                        'ospf_established': False,
-                        'ospf_state': 'Down',
-                        'ospf_ipv4_running': False,
-                        'ospf_ipv4_established': False,
-                        'ospf_ipv6_running': False,
-                        'ospf_ipv6_established': False,
-                        'ospf_neighbors': None,
-                        # ISIS status
-                        'isis_running': False,
-                        'isis_state': 'Down',
-                        'isis_established': False,
-                        'isis_neighbors': None,
-                        'isis_manual_override': False,
-                        'isis_manual_override_time': None,
-                        # Update timestamps
-                        'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                        'last_ospf_check': datetime.now(timezone.utc).isoformat(),
-                        'last_isis_check': datetime.now(timezone.utc).isoformat(),
-                        'dhcp_state': 'Stopped',
-                        'dhcp_running': False,
-                        'dhcp_lease_ip': None,
-                        'dhcp_lease_mask': None,
-                        'dhcp_lease_gateway': None,
-                        # v0.5.302 (IPv6 DHCP client): v6 lease surface
-                        'dhcp_lease_ip6': None,
-                        'dhcp_lease_prefix6': None,
-                        'dhcp_lease_gateway6': None,
-                        'last_dhcp_check': datetime.now(timezone.utc).isoformat(),
-                    }
-                    device_db.update_device(device_id, update_data)
-                    logging.info(f"[DEVICE STOP] Updated all protocol statuses to stopped in database for {device_name}")
-                except Exception as e:
-                    logging.warning(f"[DEVICE STOP] Failed to update protocol statuses in database: {e}")
-            else:
-                logging.warning(f"[DEVICE STOP] Failed to stop FRR container for {device_name}")
-                result["container_stopped"] = False
+            result["container_stopped"] = bool(try_docker(_stop_container) if in_docker else _stop_container())
+            logging.info(f"[DEVICE STOP] Successfully stopped FRR container for {device_name}")
         except Exception as e:
             logging.error(f"[DEVICE STOP] Error stopping FRR container for {device_name}: {e}")
             result["container_stopped"] = False
+            if in_docker:
+                # v0.5.428: this answered "stopped" and cleared the row, while
+                # BGP, OSPF and IS-IS ran on.
+                return jsonify({
+                    "error": f"Failed to stop the device, its protocols may still run: {docker_reason(e)}",
+                    "details": result}), 500
         
         # Interface shutdown is intentionally skipped; container stop is sufficient for light stop
         result["interface_shutdown"] = False
@@ -8001,10 +8057,12 @@ def stop_device():
             # Don't fail device stop if database operation fails
 
         _emit_event("device_stopped", device_id=device_id)
-        return jsonify({
-            "status": "stopped",
-            "details": result
-        }), 200
+        answer = {"status": "stopped", "details": result}
+        if result.get("dhcp_stop_failures"):
+            answer["warnings"] = [{
+                "code": "dhcp_not_stopped",
+                "message": f"DHCP may still run: {docker_reason('; '.join(result['dhcp_stop_failures']))}"}]
+        return jsonify(answer), 200
     except Exception as e:
         logging.error(f"[DEVICE ERROR] Failed to stop device: {e}")
         return jsonify({"error": str(e)}), 500
@@ -10691,6 +10749,18 @@ def _bgp_device_config_lock(device_id):
         return _lock
 
 
+def _log_route_pool_failure(tag, device_name, exc):
+    """v0.5.428: this work waits its turn, so the device may be stopped or
+    removed by then. Its FRR forgot the routes with that: nothing went wrong,
+    and it was logged as an error with a traceback."""
+    from utils.docker_outage import docker_reason
+    reason = docker_reason(exc)
+    if reason in ("the device is stopped", "the device has no container on the server"):
+        logging.info(f"[{tag}] Nothing to do for {device_name}: {reason}")
+        return
+    logging.error(f"[{tag}] The route pools of {device_name} failed: {reason}", exc_info=exc)
+
+
 def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip, route_pools, all_pools):
     """Configure BGP route advertisement using prefix-lists and route-maps in FRR."""
     try:
@@ -11022,9 +11092,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         return True
         
     except Exception as e:
-        logging.error(f"[BGP ROUTE ADV] Error configuring route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("BGP ROUTE ADV", device_name, e)
         return False
 
 def configure_ospf_route_advertisement(device_id, device_name, area_id, route_pools, all_pools, af_type="IPv4"):
@@ -11228,9 +11296,7 @@ def configure_ospf_route_advertisement(device_id, device_name, area_id, route_po
         return True
         
     except Exception as e:
-        logging.error(f"[OSPF ROUTE ADV] Error configuring route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("OSPF ROUTE ADV", device_name, e)
         return False
 
 def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=None):
@@ -11373,9 +11439,7 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         return True
         
     except Exception as e:
-        logging.error(f"[OSPF ROUTE CLEANUP] Error cleaning up route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("OSPF ROUTE CLEANUP", device_name, e)
         return False
 
 
@@ -11656,9 +11720,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         return True
         
     except Exception as e:
-        logging.error(f"[BGP ROUTE CLEANUP] Error cleaning up route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("BGP ROUTE CLEANUP", device_name, e)
         return False
 
 
@@ -11832,9 +11894,7 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         return True
         
     except Exception as e:
-        logging.error(f"[ISIS ROUTE ADV] Error configuring route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("ISIS ROUTE ADV", device_name, e)
         return False
 
 
@@ -11968,9 +12028,7 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
         return True
         
     except Exception as e:
-        logging.error(f"[ISIS ROUTE CLEANUP] Error cleaning up route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("ISIS ROUTE CLEANUP", device_name, e)
         return False
 
 
@@ -12082,8 +12140,9 @@ def configure_bgp():
         logging.info(f"IPv4 BGP enabled: {ipv4_enabled}, IPv6 BGP enabled: {ipv6_enabled}")
         
         # Ensure FRR container exists before configuring BGP
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         
         # Check if container exists, if not create it
         container_name = frr_manager._get_container_name(device_id, device_name)
@@ -12135,54 +12194,10 @@ def configure_bgp():
             }
             
             logging.info(f"[BGP CONFIGURE] Creating FRR container for device {device_name}")
-            # Capture the actual failure reason so we can surface it
-            # to the client instead of the generic "Failed to create
-            # FRR container" message. start_frr_container catches
-            # exceptions internally and returns None — pull the
-            # exception out via a tiny wrapper so the client sees
-            # the real cause (docker daemon down, image missing,
-            # interface mismatch, etc.).
-            frr_failure_reason = None
-            try:
-                created_container_name = frr_manager.start_frr_container(device_id, device_config)
-            except Exception as _frr_exc:
-                created_container_name = None
-                frr_failure_reason = str(_frr_exc)
+            created_container_name = frr_manager.start_frr_container(device_id, device_config)
             if not created_container_name:
-                logging.error(f"[BGP CONFIGURE] Failed to create FRR container for device {device_name}")
-                # Best effort: probe docker daemon + image so we have
-                # something concrete in the JSON response even when
-                # the underlying exception was swallowed by the
-                # FRR manager.
-                if not frr_failure_reason:
-                    try:
-                        import subprocess as _sp
-                        ps = _sp.run(
-                            ["docker", "info"],
-                            capture_output=True, text=True, timeout=5,
-                        )
-                        if ps.returncode != 0:
-                            frr_failure_reason = (
-                                f"docker info exited {ps.returncode}: "
-                                f"{(ps.stderr or '').strip()[:200]}"
-                            )
-                    except FileNotFoundError:
-                        frr_failure_reason = "docker binary not in PATH on the server"
-                    except _sp.TimeoutExpired:
-                        frr_failure_reason = "docker info timed out — daemon hung?"
-                    except Exception as _probe_exc:
-                        frr_failure_reason = f"probe failed: {_probe_exc}"
-                if not frr_failure_reason:
-                    frr_failure_reason = (
-                        "FRR manager returned None — check the server "
-                        "log around [FRR] entries for the underlying "
-                        "exception (interface mismatch, bridge setup, "
-                        "permissions, etc.)"
-                    )
-                return jsonify({
-                    "error": "Failed to create FRR container",
-                    "details": frr_failure_reason,
-                }), 500
+                return _container_failure("Failed to configure BGP", device_config,
+                                          details="See the [FRR] lines of the server log.")
 
             logging.info(f"[BGP CONFIGURE] Successfully created FRR container: {created_container_name}")
             _container_started_for(device_id, "BGP")
@@ -12780,7 +12795,8 @@ def configure_bgp():
 
     except Exception as e:
         logging.error(f"[BGP CONFIGURE ERROR] {e}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to configure BGP: {docker_reason(e)}"}), 500
 
 @app.route("/api/device/vxlan/remove", methods=["POST"])
 def remove_vxlan_tunnel():
@@ -14992,6 +15008,48 @@ def cleanup_bgp_routes():
         return jsonify({"error": str(e)}), 500
 
 
+def _ospf_delete_from_device(device_id):
+    """v0.5.428: delete OSPF from a device: from its FRR, then from the
+    database. Returns ``(json_body, http_status)``, as _bgp_delete_from_device."""
+    from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_config
+    # Until the database knows, see _ospf_config_unless_deleted.
+    with _ospf_device_lock(device_id):
+        device = device_db.get_device(device_id)
+        if not device:
+            return {"error": "Device not found"}, 404
+
+        # v0.5.428: take OSPF out of the running FRR. Pre-fix this
+        # stopped the whole container, BGP and IS-IS with it, and
+        # answered 200 whatever happened.
+        _name, _container, err = _isis_device_container_name(device_id, device)
+        if err is not None and err[1] != 404:
+            return {"error": f"Failed to clean up OSPF: {err[0]['error']}"}, err[1]
+        if err is None and not remove_ospf_config(device_id):
+            return {"error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}, 500
+
+        # And out of the database, else the next Device Start or
+        # server restart configures it again.
+        _pool_keys = list(_ospf_pool_attachments(device_id))
+        if not device_db.update_device(device_id, {
+            "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
+            "ospf_config": {},
+            "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
+            "ospf_ipv4_running": False, "ospf_ipv6_running": False,
+            "ospf_ipv4_established": False, "ospf_ipv6_established": False,
+            "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
+        }):
+            return {"error": "Failed to clean up OSPF: the database was not updated"}, 500
+        for _key in _pool_keys:
+            device_db.remove_device_route_pools(device_id, _key)
+    if err is not None:
+        return err
+    return {
+        "message": f"Cleaned up OSPF configuration for device {device_id}",
+        "device_id": device_id,
+        "docker_cleanup": True,
+    }, 200
+
+
 @app.route("/api/ospf/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_ospf_routes():
@@ -15003,45 +15061,8 @@ def cleanup_ospf_routes():
         if device_id:
             # Clean up specific device - use Docker FRR manager
             logging.info(f"[OSPF CLEANUP] Starting OSPF cleanup for device {device_id}")
-            from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_config
-            # Until the database knows, see _ospf_config_unless_deleted.
-            with _ospf_device_lock(device_id):
-                device = device_db.get_device(device_id)
-                if not device:
-                    return jsonify({"error": "Device not found"}), 404
-
-                # v0.5.428: take OSPF out of the running FRR. Pre-fix this
-                # stopped the whole container, BGP and IS-IS with it, and
-                # answered 200 whatever happened.
-                _name, _container, err = _isis_device_container_name(device_id, device)
-                if err is not None and err[1] != 404:
-                    return jsonify({"error": f"Failed to clean up OSPF: {err[0]['error']}"}), err[1]
-                if err is None and not remove_ospf_config(device_id):
-                    return jsonify({
-                        "error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
-
-                # And out of the database, else the next Device Start or
-                # server restart configures it again.
-                _pool_keys = list(_ospf_pool_attachments(device_id))
-                if not device_db.update_device(device_id, {
-                    "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
-                    "ospf_config": {},
-                    "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
-                    "ospf_ipv4_running": False, "ospf_ipv6_running": False,
-                    "ospf_ipv4_established": False, "ospf_ipv6_established": False,
-                    "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
-                }):
-                    return jsonify({"error": "Failed to clean up OSPF: the database was not updated"}), 500
-                for _key in _pool_keys:
-                    device_db.remove_device_route_pools(device_id, _key)
-            if err is not None:
-                return jsonify(err[0]), err[1]
-
-            return jsonify({
-                "message": f"Cleaned up OSPF configuration for device {device_id}",
-                "device_id": device_id,
-                "docker_cleanup": True
-            }), 200
+            body, status = _ospf_delete_from_device(device_id)
+            return jsonify(body), status
         else:
             # Clean up all devices - stop all FRR containers
             _stop_all_frr_containers()

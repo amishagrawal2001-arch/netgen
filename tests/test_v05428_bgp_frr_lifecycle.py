@@ -1198,7 +1198,7 @@ def test_bgpd_down_is_an_error(rig, action):
 
     rig.frr.status = "exited"
     assert rig._toggle(action, cfg, [A4]) == 500
-    assert rig.last["error"] == f"Failed to {action} BGP: no access to FRR: container is not running"
+    assert rig.last["error"] == f"Failed to {action} BGP: the device is stopped"
     assert rig.status() == status
 
 
@@ -1435,7 +1435,8 @@ def test_failed_delete_is_a_500_and_the_database_keeps_bgp(rig, how):
 
 @pytest.mark.parametrize("extra", [{"pending_removals": ["BGP"]}, {}], ids=["pending", "unticked"])
 def test_device_apply_after_a_failed_delete_does_not_block_the_next_one(rig, extra):
-    """Whatever Device Apply made of the row, Delete goes by what FRR runs."""
+    """Unticked, Apply tries the removal itself; FRR refuses, so the row
+    keeps BGP and the answer says so."""
     others = rig.others()
     assert rig.configure(config(v4=f"{A4}, {B4}", pools={A4: ["p4"], A6: ["p6"]})) == 200
     rig.frr.ignore.add(f"no {CLAUSE}")
@@ -1443,8 +1444,8 @@ def test_device_apply_after_a_failed_delete_does_not_block_the_next_one(rig, ext
     assert rig.delete() == 500
     assert rig.device_apply({}, protocols=["OSPF"], **extra) == 200, rig.last
     assert rig.neighbors()                       # still running,
-    assert bool(rig.row()["bgp_config"]) is bool(extra)
-    assert ("BGP" in rig.row()["protocols"]) is bool(extra)
+    assert rig.row()["bgp_config"] and "BGP" in rig.row()["protocols"]
+    assert [w["code"] for w in rig.last.get("warnings", [])] == ([] if extra else ["bgp_not_removed"])
     assert rig.delete() == 500                   # and Delete still says so
 
     rig.frr.ignore.clear()

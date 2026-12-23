@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from typing import Dict, List, Any, Optional, Tuple
 from datetime import datetime, timezone
 
+from utils.docker_outage import docker_reason
 from utils.isis_net import validate_isis_net
 from utils.isis_net import compose_isis_net, is_short_area_form, system_id_from_net
 
@@ -53,7 +54,7 @@ _ISIS_LAST_ERROR = threading.local()
 
 
 def _note_isis_error(reason: Any) -> None:
-    _ISIS_LAST_ERROR.reason = " ".join(str(reason).split())[:200]
+    _ISIS_LAST_ERROR.reason = docker_reason(reason)
 
 
 def pop_isis_error() -> str:
@@ -220,25 +221,18 @@ def _isis_vrf_suffix(device_id: Optional[str]) -> str:
             ["ip", "-o", "link", "show", vrf_name],
             capture_output=True, text=True, timeout=5,
         )
-    except subprocess.TimeoutExpired as _te:
-        raise IsisVrfProbeError(
-            f"[ISIS VRF] `ip link show {vrf_name}` timed out for device "
-            f"{device_id} after 5 s — refusing to configure in the wrong "
-            f"routing instance."
-        ) from _te
     except Exception as _exc:
-        raise IsisVrfProbeError(
-            f"[ISIS VRF] probe for {vrf_name} on device {device_id} "
-            f"raised {type(_exc).__name__}: {_exc} — refusing to fall "
-            f"back to default VRF."
-        ) from _exc
+        logging.error(f"[ISIS VRF] `ip link show {vrf_name}` of device {device_id} failed: "
+                      f"{type(_exc).__name__}: {_exc}")
+        if isinstance(_exc, subprocess.TimeoutExpired):
+            raise IsisVrfProbeError("the server took too long to look for the device's VRF") from _exc
+        raise IsisVrfProbeError(f"could not look for the device's VRF: {_exc}") from _exc
     if check.returncode != 0 or not (check.stdout or "").strip():
-        raise IsisVrfProbeError(
-            f"[ISIS VRF] VRF {vrf_name!r} was registered for device "
-            f"{device_id} but `ip link show` returned rc={check.returncode}, "
-            f"stdout={(check.stdout or '')!r}, stderr={(check.stderr or '')!r} — "
-            f"refusing to fall back to default VRF."
-        )
+        logging.error(f"[ISIS VRF] {vrf_name} was registered for device {device_id}, but `ip link show` "
+                      f"gave rc={check.returncode}, stdout={(check.stdout or '')!r}, "
+                      f"stderr={(check.stderr or '')!r}; not using the default VRF instead")
+        from utils.frr_docker import missing_vrf_reason
+        raise IsisVrfProbeError(missing_vrf_reason(device_id))
     return f" vrf {vrf_name}"
 
 

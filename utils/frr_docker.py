@@ -13,6 +13,8 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
+from utils.docker_outage import docker_reason, try_docker
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -699,6 +701,30 @@ def _resolve_frr_image(client=None):
     return "ostg-frr:latest"
 
 
+# v0.5.428: {device_id: why it has no VRF}. The container starts without one
+# all the same, so nobody but the log heard of it.
+_VRF_ERRORS: Dict[str, str] = {}
+
+NO_KERNEL_VRF = "this server's kernel has no VRF support"
+
+
+def _vrf_reason(error: Any) -> str:
+    text = " ".join(str(error or "").split())
+    if any(words in text.lower() for words in ("not supported", "unknown device type")):
+        return NO_KERNEL_VRF
+    return f"its own routing table (VRF) could not be set up: {text[:160] or 'see the server log'}"
+
+
+def vrf_error(device_id: str) -> str:
+    """Why the device has no VRF, or "" if nothing is known to be wrong.
+    OSPF and IS-IS do not run without it."""
+    return _VRF_ERRORS.get(device_id, "")
+
+
+def missing_vrf_reason(device_id: str) -> str:
+    return vrf_error(device_id) or "the device's VRF is missing on the server, start the device again"
+
+
 class FRRDockerManager:
     """Manages FRR Docker containers on host networking.
 
@@ -1273,6 +1299,7 @@ class FRRDockerManager:
             )
             if create.returncode != 0 and "File exists" not in create.stderr:
                 logger.error(f"[VRF] create {vrf_name} failed: {create.stderr.strip()}")
+                _VRF_ERRORS[device_id] = _vrf_reason(create.stderr)
                 return None
             # 2. Bring the VRF up
             subprocess.run(["ip", "link", "set", vrf_name, "up"],
@@ -1291,7 +1318,9 @@ class FRRDockerManager:
                     logger.error(
                         f"[VRF] attach {iface_name} to {vrf_name} failed: {attach.stderr.strip()}"
                     )
+                    _VRF_ERRORS[device_id] = _vrf_reason(attach.stderr)
                     return None
+            _VRF_ERRORS.pop(device_id, None)
 
             # v0.5.310 (audit vrf-local-host-route-drift): when the
             # device apply path adds IPv4/IPv6 addresses to `iface_
@@ -1521,6 +1550,7 @@ class FRRDockerManager:
             return vrf_name
         except Exception as exc:
             logger.error(f"[VRF] _create_vrf({device_id}, {iface_name}): {exc}")
+            _VRF_ERRORS[device_id] = _vrf_reason(exc)
             return None
 
     def _remove_loopback_addresses(self, device_id: str) -> None:
@@ -1630,7 +1660,21 @@ class FRRDockerManager:
         check-then-create window against concurrent applies for
         the same device_id (was a 409 Conflict → silent stream-
         failed-while-container-running race).
+
+        v0.5.428: tries again for about 15 s while Docker is away. None
+        when it could not be started; ``device_config["container_error"]``
+        then has the reason for the user.
         """
+        device_config.pop("container_error", None)
+        try:
+            return try_docker(lambda: self._start_frr_container(device_id, device_config))
+        except Exception as e:
+            logger.error(f"[FRR] Failed to start FRR container for device {device_id}: {e}")
+            device_config["container_error"] = docker_reason(e)
+            return None
+
+    def _start_frr_container(self, device_id: str, device_config: Dict) -> Optional[str]:
+        """One try of start_frr_container; raises what Docker raised."""
         _start_lock = self._start_lock_for(device_id)
         _start_lock.acquire()
         try:
@@ -1729,6 +1773,7 @@ class FRRDockerManager:
             else:
                 # Interface is required - log error and return None
                 logger.error(f"[FRR] Interface name is required when VLAN is not specified for device {device_id}")
+                device_config["container_error"] = "the device has no interface"
                 return None
 
             # --- Provision the device's VRF before starting FRR ---------
@@ -1936,6 +1981,8 @@ class FRRDockerManager:
                         f"-f /opt/netgen/Dockerfile.frr /opt/netgen "
                         f"(see server log for [FRR BUILD] BuildError details)"
                     )
+                    device_config["container_error"] = (
+                        "the FRR image is missing on the server and could not be built")
                     return None
             except Exception as e:
                 # Don't block on a docker daemon glitch — let containers.run
@@ -1971,9 +2018,6 @@ class FRRDockerManager:
             
             return container_name
 
-        except Exception as e:
-            logger.error(f"[FRR] Failed to start FRR container for device {device_id}: {e}")
-            return None
         finally:
             # v0.5.383 (audit FRR-X1): always release the per-device
             # start lock so a subsequent apply on this same device
@@ -2588,7 +2632,8 @@ class FRRDockerManager:
             logger.error(f"[FRR] Traceback: {traceback.format_exc()}")
             return False
     
-    def _find_existing_container(self, device_id: str, device_name: str = None):
+    def _find_existing_container(self, device_id: str, device_name: str = None,
+                                 errors: Optional[list] = None):
         """v0.5.382 (audit FRR-W2): look up the container under
         BOTH candidate prefixes.
 
@@ -2603,7 +2648,8 @@ class FRRDockerManager:
         would then reap 5 min later, yanking the VRF out from under
         whatever the operator did next.
 
-        Returns (container, actual_name) or (None, primary_name).
+        Returns (container, actual_name) or (None, primary_name). When
+        Docker did not say, the exception is added to ``errors``.
         """
         primary_name = self._get_container_name(device_id, device_name)
         try:
@@ -2613,6 +2659,8 @@ class FRRDockerManager:
             pass
         except Exception as _e:
             logger.warning(f"[FRR] primary lookup {primary_name} raised: {_e}")
+            if errors is not None:
+                errors.append(_e)
             return None, primary_name
         # Try the alt prefix (mode-flipped since creation).
         _alt_prefix = (self.container_prefix
@@ -2633,6 +2681,8 @@ class FRRDockerManager:
             return None, primary_name
         except Exception as _e:
             logger.warning(f"[FRR] alt lookup {_alt_name} raised: {_e}")
+            if errors is not None:
+                errors.append(_e)
             return None, primary_name
 
     def stop_frr_container(self, device_id: str, device_name: str = None, remove: bool = False,
@@ -2658,8 +2708,9 @@ class FRRDockerManager:
             # v0.5.386 (audit FRR-B4): reconnect docker client if
             # dockerd was restarted since our last successful call.
             self._ensure_client()
+            _errors: list = []
             container, container_name = self._find_existing_container(
-                device_id, device_name)
+                device_id, device_name, _errors)
 
             _stopped_ok = False
             _removed_ok = False
@@ -2670,6 +2721,7 @@ class FRRDockerManager:
                     container.stop(timeout=10)
                     _stopped_ok = True
                 except Exception as _stop_exc:
+                    _errors.append(_stop_exc)
                     logger.warning(
                         f"[FRR] container.stop() failed for "
                         f"{container_name}: {_stop_exc}"
@@ -2749,12 +2801,37 @@ class FRRDockerManager:
                     "container_stopped": _stopped_ok,
                     "container_removed": _removed_ok,
                     "vrf_removed": _vrf_ok,
+                    # v0.5.428: why it may still run (an exception), or None
+                    "error": _errors[-1] if _errors else None,
                 })
             return True
 
         except Exception as e:
             logger.error(f"[FRR] Failed to stop FRR container for device {device_id}: {e}")
+            if report is not None:
+                report["error"] = e
             return False
+
+
+def remove_former_container(manager: Any, device_id: str, current: str) -> str:
+    """v0.5.428: a device has another container as a DHCP client. When that
+    is switched on or off, the old one ran on with its BGP and OSPF on the
+    same interface. Remove it. Returns why that failed, or ""."""
+    import docker.errors
+    for mode in ("client", "static"):
+        name = manager._get_container_name(device_id, None, dhcp_mode=mode)
+        if name == current:
+            continue
+        try:
+            try_docker(lambda: manager.client.containers.get(name).remove(force=True))
+            logger.info(f"[FRR] Removed {name}: {device_id} uses {current} now")
+        except docker.errors.NotFound:
+            pass
+        except Exception as exc:
+            logger.error(f"[FRR] Could not remove {name}, which {device_id} no longer uses: {exc}")
+            return docker_reason(exc)
+    return ""
+
 
 # Global instance — lazily created.
 #

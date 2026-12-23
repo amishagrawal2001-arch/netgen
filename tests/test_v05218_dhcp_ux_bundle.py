@@ -498,20 +498,10 @@ def test_M_is_dhclient_running_no_longer_uses_unanchored_substring():
 # ---------------------------------------------------------------------------
 
 def test_N_disable_dhcp_clears_all_lease_fields():
-    src = _run_tgen_server_src()
-    # Find the "elif existing_device.get("dhcp_mode")" disable
-    # branch and inspect the surrounding block.
-    m = re.search(
-        r'elif existing_device\.get\("dhcp_mode"\) and \('
-        r'"DHCP" not in protocols\):(.+?)(?:\n\s{16,20}[a-z]|'
-        r'\n\s{20}#\s+Always update VXLAN)',
-        src, re.DOTALL,
-    )
-    assert m, (
-        "The /api/device/apply DHCP-disable branch could not be "
-        "located — layout regressed"
-    )
-    branch = m.group(1)
+    """(That Apply writes them, and stops DHCP first:
+    test_v05428_apply_tells_the_truth.py)"""
+    import run_tgen_server as srv
+    fields = srv._dhcp_off_fields()
     for field in (
         "dhcp_lease_ip",
         "dhcp_lease_mask",
@@ -519,9 +509,12 @@ def test_N_disable_dhcp_clears_all_lease_fields():
         "dhcp_lease_server",
         "dhcp_lease_expires",
         "dhcp_lease_subnet",
+        "dhcp_lease_ip6",
+        "dhcp_lease_prefix6",
+        "dhcp_lease_gateway6",
     ):
-        assert f'"{field}"' in branch, (
-            f"Disable-DHCP branch no longer clears {field} — the "
+        assert field in fields and not fields[field], (
+            f"Switching DHCP off no longer clears {field} — the "
             f"UI will keep showing a stale lease on a disabled "
             f"row (Bug N)."
         )

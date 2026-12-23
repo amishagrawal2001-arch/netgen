@@ -141,12 +141,13 @@ def test_failed_cleanup_is_500_and_the_db_still_has_it(rig, answer):
     assert rig.container.status == "running"
 
 
-@pytest.mark.parametrize("sent, keeps", [
-    ({"ospf_config": {"_marked_for_removal": True}}, True),
-    ({"ospf_config": {}, "pending_removals": ["OSPF"]}, True),
-    ({"ospf_config": {}}, False)], ids=["marker", "pending", "unticked"])
-def test_device_apply_after_a_failed_cleanup_does_not_forget_ospf(rig, sent, keeps):
-    """Nor does it block the next cleanup, which goes by what FRR runs."""
+@pytest.mark.parametrize("sent, warned", [
+    ({"ospf_config": {"_marked_for_removal": True}}, []),
+    ({"ospf_config": {}, "pending_removals": ["OSPF"]}, []),
+    ({"ospf_config": {}}, ["ospf_not_removed"])], ids=["marker", "pending", "unticked"])
+def test_device_apply_after_a_failed_cleanup_does_not_forget_ospf(rig, sent, warned):
+    """Nor does it block the next cleanup, which goes by what FRR runs.
+    Unticked, Apply tries the removal itself and says that it failed."""
     running(rig)
     before = rig.row()["ospf_config"]
     rig.frr.reject["no ipv6 ospf6 area 0.0.0.0"] = "% Configuration failed."
@@ -158,8 +159,8 @@ def test_device_apply_after_a_failed_cleanup_does_not_forget_ospf(rig, sent, kee
     assert resp.status_code == 200, resp.get_json()
     join_threads()
     assert rig.frr.ospf_lines("IPv6"), "still there"
-    assert rig.row()["ospf_config"] == (before if keeps else {})
-    assert ("OSPF" in rig.row()["protocols"]) is keeps
+    assert rig.row()["ospf_config"] == before and "OSPF" in rig.row()["protocols"]
+    assert [w["code"] for w in resp.get_json().get("warnings", [])] == warned
     assert rig.cleanup().status_code == 500
     rig.frr.reject.clear()
     assert rig.cleanup().status_code == 200
