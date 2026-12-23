@@ -899,6 +899,32 @@ def test_start_after_an_apply_that_created_the_container_restores_the_others(rig
         assert calls == restored
 
 
+def test_device_start_does_not_take_the_ipv4_address_away(rig, monkeypatch):
+    """Not even for a moment: BGP Apply ends with a Device Start, and OSPF
+    lost its neighbors, and the routes of its pools, for 10 s."""
+    on_link, gone = {"10.77.0.1/24"}, []
+
+    def ip(cmd, *_a, **_k):
+        code = 0
+        if cmd[:2] == ["ip", "addr"]:
+            action, address = cmd[2:4]
+            if action == "del":
+                gone.append(address)
+                code = 0 if address in on_link else 2
+                on_link.discard(address)
+            else:
+                code = 2 if action == "add" and address in on_link else 0
+                on_link.add(address)
+        return SimpleNamespace(returncode=code, stdout=f"7: {VRF}: <NOARP,MASTER,UP>\n", stderr="")
+
+    monkeypatch.setattr(rig.srv.subprocess, "run", ip)
+    for address in ("10.77.0.1", "10.77.0.9"):   # there already, and not yet
+        assert rig.post("/api/device/start", interface="ngt0", vlan="0", ipv4=address,
+                        ipv4_mask="24", protocols=["BGP"]) == 200, rig.last
+        assert rig.last["details"]["ipv4_configured"] is True and f"{address}/24" in on_link
+    assert gone == []
+
+
 @pytest.mark.parametrize("how", ["rejected", "ignored"])
 def test_a_neighbor_frr_does_not_drop_is_a_500_and_stays_in_the_database(rig, how):
     assert rig.configure(config(v6="", pools={A4: ["p4"]})) == 200

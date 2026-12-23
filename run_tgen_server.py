@@ -3340,13 +3340,10 @@ def start_device():
         # Step 2: Configure IPv4 address if provided
         if ipv4:
             try:
-                # Remove existing IPv4 address if any
-                subprocess.run(["ip", "addr", "del", f"{ipv4}/{ipv4_mask}", "dev", iface_name], 
-                             capture_output=True, text=True, timeout=5)
-                
-                # Add new IPv4 address
+                # v0.5.428: not "del" and "add": OSPF lost its neighbors
+                # over that, on a device that was already running.
                 ipv4_result = subprocess.run([
-                    "ip", "addr", "add", f"{ipv4}/{ipv4_mask}", "dev", iface_name
+                    "ip", "addr", "replace", f"{ipv4}/{ipv4_mask}", "dev", iface_name
                 ], capture_output=True, text=True, timeout=5)
                 
                 if ipv4_result.returncode == 0:
