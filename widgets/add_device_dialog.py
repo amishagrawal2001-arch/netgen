@@ -2394,7 +2394,9 @@ class AddDeviceDialog(QDialog):
 
     def set_vxlan_values(self, vxlan_config):
         """Populate VXLAN fields when editing device."""
-        if not vxlan_config:
+        # v0.5.428: the server's database has a config without a VNI for a
+        # device without VXLAN. Ticked with that, the dialog cannot be saved.
+        if not vxlan_config or not (vxlan_config.get("vni") or vxlan_config.get("tunnels")):
             self.vxlan_enable_checkbox.setChecked(False)
             self.vxlan_vni_input.clear()
             self.vxlan_remote_input.clear()

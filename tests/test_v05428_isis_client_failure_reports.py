@@ -538,7 +538,9 @@ def test_adding_isis_again_starts_clean(env, monkeypatch, saved_by_older_client)
     _add_isis_ipv6_only(env, monkeypatch)
     config = device["isis_config"]
     assert (config["ipv4_enabled"], config["ipv6_enabled"]) == (False, True)
-    assert "route_pools" not in config and not _marked(device)
+    # The server refused the Delete, so it still has the pools: without the
+    # key it would keep them.
+    assert config["route_pools"] == {"IPv4": [], "IPv6": []} and not _marked(device)
     assert [r[2] for r in env.isis_rows()] == ["IPv6"]
 
 
@@ -595,6 +597,7 @@ def test_ticking_isis_in_edit_device_cancels_the_pending_removal(env, monkeypatc
     _edit_device(env, monkeypatch, lambda d: d.isis_enable_checkbox.setChecked(True))
     assert not _marked(device) and device["isis_config"]["area_id"]
     assert device["protocols"] == ["IS-IS"]
+    assert device["isis_config"]["route_pools"] == {"IPv4": [], "IPv6": []}
     # Nothing left of the deleted config for a later Add IS-IS to merge in.
     assert "is_is_config" not in device
 
@@ -604,6 +607,68 @@ def test_unticking_isis_in_edit_device_still_drops_it(env, monkeypatch):
     assert _edit_device(env, monkeypatch,
                         lambda d: d.isis_enable_checkbox.setChecked(False))
     assert "isis_config" not in device and device["protocols"] == []
+
+
+FULL = {"area_id": "49.0001.1922.5500.0012.00", "system_id": "1922.5500.0012",
+        "interface": "ngt1", "ipv4_enabled": True, "ipv6_enabled": False,
+        "level": "Level-1", "metric": "77", "hello_interval": "7", "hello_multiplier": "5",
+        "route_pools": {"IPv4": ["p1"], "IPv6": []}}
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+def test_editing_the_device_keeps_the_other_isis_settings(env, monkeypatch, old_format):
+    """The dialog has no route pools, level, metric or multiplier. Saving a
+    new MTU put its defaults in place, and the pools were gone."""
+    device = env.add(config=FULL)
+    if old_format:
+        _old_format(device, FULL)
+    assert _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    assert {**device["isis_config"], "interface": "ngt1"} == FULL
+
+    _edit_device(env, monkeypatch, lambda d: d.isis_hello_interval_input.setText("9"))
+    assert {**device["isis_config"], "interface": "ngt1"} == dict(FULL, hello_interval="9")
+
+
+def test_unticking_isis_of_an_old_session(env, monkeypatch, no_late_refresh):
+    """Its `protocols` is a dict: Save raised, and the device was half saved."""
+    bgp = {"bgp_asn": "65001", "bgp_neighbor_ipv4": "10.77.0.1"}
+    device = env.add()
+    device["protocols"] = {"BGP": dict(bgp), "IS-IS": device.pop("isis_config")}
+    assert _edit_device(env, monkeypatch, lambda d: d.isis_enable_checkbox.setChecked(False))
+    assert device["protocols"] == ["BGP"] and "isis_config" not in device
+    assert device["bgp_config"]["bgp_asn"] == "65001"
+    _apply_device(env, "isisB")
+    assert _sent_without_isis(env)
+
+
+# ── The label "ISIS": servers before v0.5.428 store it ─────────────
+
+def test_isis_with_the_other_label_can_be_deleted(env):
+    device = env.add(protocols=["ISIS", "BGP"])
+    _delete_selected(env)
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/isis/cleanup"]
+    assert _marked(device)
+    device["protocols"] = ["ISIS", "BGP"]
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device) and device["protocols"] == ["BGP"]
+
+
+def test_isis_with_the_other_label_is_applied_and_toggled(env, monkeypatch, no_late_refresh):
+    device = env.add(protocols=["ISIS"])
+    _apply_device(env, "isisB")
+    assert f"{SERVER}/api/device/isis/configure" in [u for u, _ in env.posts]
+    assert device["protocols"] == ["ISIS"]
+    for starting in (True, False):
+        assert _toggle_isis(env, monkeypatch, starting) == ["d-b"]
+        assert env.posts[0][1]["isis_config"]["area_id"] == "49.0001.1922.5500.0012.00"
+
+
+def test_isis_never_gets_both_labels(env, monkeypatch):
+    device = env.add(protocols=["ISIS"])
+    env.tab._update_device_protocol("isisB", "IS-IS", dict(ADDED_IPV4))
+    assert device["protocols"] == ["ISIS"]
+    _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    assert device["protocols"] == ["IS-IS"]
 
 
 # ── C2b: IS-IS unticked in Edit Device is removed by Device Apply ──
@@ -869,20 +934,142 @@ def test_delete_during_a_reload_is_not_undone_by_it(env, monkeypatch, next_row, 
     """The reload asked the server before the Delete: its rows are older."""
     device = env.add()
     env.tab.update_isis_table()
-    real = env.tab.isis_handler.keep_pending_removal
+    real = env.tab.isis_handler.keep_unapplied_isis
 
     def _deleted_first(*args):
         _delete_selected(env)
         real(*args)
 
     with monkeypatch.context() as m:
-        m.setattr(env.tab.isis_handler, "keep_pending_removal", _deleted_first)
+        m.setattr(env.tab.isis_handler, "keep_unapplied_isis", _deleted_first)
         _reload(env, monkeypatch, SERVER_ROW)
     assert "was removed from the server" in env.boxes[-1][2]
     assert _marked(device) and device["protocols"] == ["IS-IS"]
     # The next one has what came after it.
     _reload(env, monkeypatch, next_row)
     assert device["isis_config"] == left
+
+
+def _add_isis(env):
+    env.tab._update_device_protocol("isisB", "IS-IS", dict(ADDED_IPV4))
+
+
+@pytest.mark.parametrize("change", [
+    lambda env, mp: _edit_isis(env, mp, "77"),
+    lambda env, mp: _edit_hello(env, "7"),
+    lambda env, mp: _delete_rows(env, "IPv6"),
+    lambda env, mp: _add_isis(env),
+], ids=["edit", "inline-edit", "delete-family", "add"])
+def test_reload_keeps_isis_changes_that_are_not_applied(env, monkeypatch, change):
+    """The server announces every Device Apply, of any device, and the client
+    reloads: what was changed on the ISIS table was gone without a word."""
+    device = env.add(IPv6="2001:db8::2", config=dict(ADDED_ELSEWHERE, ipv6_enabled=True))
+    row = dict(SERVER_ROW, isis_config=dict(device["isis_config"]))
+    if change.__code__.co_names[0] == "_add_isis":
+        device.update(isis_config={}, protocols=[])
+        row.update(isis_config={}, protocols=["BGP"])
+    change(env, monkeypatch)
+    changed = dict(device["isis_config"])
+    assert changed != row["isis_config"]
+    env.posts.clear()
+
+    _reload(env, monkeypatch, row)
+    assert device["interface"] == "ngt1"                                     # it was merged
+    assert device["isis_config"] == changed
+    assert {"IS-IS", "ISIS"} & set(device["protocols"]) and env.isis_rows()
+    env.answer = FAIL_JSON
+    assert _apply(env)["title"] == "ISIS Configuration Failed"
+    _reload(env, monkeypatch, row)
+    assert device["isis_config"] == changed
+
+    # Applied: from here on the server's is the one that counts.
+    env.answer = OK
+    assert _apply(env)["title"] == "ISIS Configuration Applied"
+    assert env.posts[0][1]["isis_config"]["area_id"] == changed["area_id"]
+    _reload(env, monkeypatch, SERVER_ROW)
+    assert device["isis_config"] == ADDED_IPV4
+
+
+def test_reload_after_an_edit_during_the_apply_keeps_it(env, monkeypatch):
+    device = env.add()
+    _edit_hello(env, "7")
+
+    def _edited_meanwhile(url, **kw):
+        device["isis_config"] = dict(device["isis_config"], hello_interval="8")
+        return OK
+
+    monkeypatch.setattr(requests, "post", _edited_meanwhile)
+    assert _apply(env)["title"] == "ISIS Configuration Applied"
+    _reload(env, monkeypatch, SERVER_ROW)
+    assert device["isis_config"]["hello_interval"] == "8"
+
+
+def test_reload_after_a_device_apply_takes_the_servers_isis(env, monkeypatch, no_late_refresh):
+    device = env.add()
+    _edit_hello(env, "7")
+    _apply_device(env, "isisB")
+    _reload(env, monkeypatch, SERVER_ROW)
+    assert device["isis_config"] == ADDED_IPV4
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["session", "reload"])
+def test_an_old_copy_of_the_config_does_not_bring_isis_back(env, monkeypatch, reload):
+    """Older versions wrote is_is_config next to isis_config and left it
+    there. With IS-IS gone, Apply (no row selected) configured it again."""
+    device = env.add(config=ADDED_IPV4, is_is_config=dict(ADDED_IPV4))
+    if reload:
+        _reload(env, monkeypatch, dict(SERVER_ROW, isis_config={}, protocols=["BGP"]))
+        assert "is_is_config" not in device
+    else:
+        del device["isis_config"]
+        device["protocols"] = ["BGP"]
+    env.posts.clear()
+    env.tab.isis_handler.apply_isis_configurations()
+    env.spin(lambda: env.posts, timeout=0.5)
+    assert env.posts == []
+
+
+def test_an_old_session_with_only_that_copy_still_has_isis(env):
+    device = env.add(config=ADDED_IPV4)
+    device["is_is_config"] = device.pop("isis_config")
+    _apply(env)
+    assert env.posts[0][1]["isis_config"]["area_id"] == ADDED_IPV4["area_id"]
+
+
+def test_edit_device_after_a_reload_has_no_vxlan(env, monkeypatch):
+    """The server stores a VXLAN config for every device. Edit Device opened
+    with VXLAN ticked and refused to save without a VNI."""
+    from utils.vxlan import normalize_config
+    device = env.add()
+    stored = dict(normalize_config({"udp_port": 4789}), enabled=False)
+    _reload(env, monkeypatch, dict(SERVER_ROW, vxlan_config=stored))
+    assert device["vxlan_config"] == stored
+    ticked = []
+    _edit_device(env, monkeypatch, lambda d: ticked.append(d.vxlan_enable_checkbox.isChecked()))
+    assert ticked == [False] and "vxlan_config" not in device
+    device["vxlan_config"] = dict(VXLAN)
+    _edit_device(env, monkeypatch, lambda d: ticked.append(d.vxlan_enable_checkbox.isChecked()))
+    assert ticked[1] and device["vxlan_config"]["vni"] == 100
+
+
+def test_a_device_first_seen_on_the_server_can_be_used(env, monkeypatch):
+    """It came with the database's column names only: no name in any table,
+    and no address in what Apply sends."""
+    _reload(env, monkeypatch, dict(
+        SERVER_ROW, vlan="20", ipv4_address="10.77.0.2", ipv4_mask="30", ipv4_gateway="10.77.0.1",
+        ipv6_address="", mac_address="02:00:00:00:00:02"),
+        dict(SERVER_ROW, device_id="d-c", device_name="isisC", dhcp_mode="client", ipv4_address="10.9.9.9"))
+    device, client = env.mw.all_devices[IFACE]
+    assert (device["Device Name"], device["VLAN"], device["IPv4"], device["ipv4_mask"]) == (
+        "isisB", "20", "10.77.0.2", "30")
+    assert (device["IPv4 Gateway"], device["MAC Address"]) == ("10.77.0.1", "02:00:00:00:00:02")
+    assert client["IPv4"] == "" and client["VLAN"] == "0"         # that one is a lease
+    assert [r[0] for r in env.isis_rows()] == ["isisB", "isisC"]
+    _apply(env, select="isisB")
+    (_, body), = env.posts
+    assert (body["device_name"], body["vlan"], body["ipv4"]) == ("isisB", "20", "10.77.0.2")
+    _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    assert device["MTU"] == "9000" and device["IPv4"] == "10.77.0.2"
 
 
 def test_edit_of_a_device_that_lost_the_label_keeps_isis(env, monkeypatch):
@@ -1380,7 +1567,8 @@ def test_stop_404_does_not_say_it_may_still_be_running(env, protocol, key, slug,
     assert "Failed" not in seen["title"] and protocol in seen["title"]
     assert "Could not" not in seen["summary"]
     assert "may still be running" not in seen["summary"]
-    assert "2 of 3 device(s) not found on the selected server" in seen["summary"]
+    where = "their" if protocol == "IS-IS" else "the selected"
+    assert f"2 of 3 device(s) not found on {where} server" in seen["summary"]
     assert [line[:7] for line in seen["results"]] == ["ℹ️ dev2", "ℹ️ dev3"]
     assert all("Device not found" in line for line in seen["results"])
 
@@ -1396,7 +1584,7 @@ def test_stop_lists_a_404_apart_from_real_failures(env):
     assert seen["title"] == "IS-IS Stop Failed"
     assert "Could not stop IS-IS on 1 of 3 device(s)" in seen["summary"]
     assert "may still be running" in seen["summary"]
-    assert "1 of 3 device(s) not found on the selected server" in seen["summary"]
+    assert "1 of 3 device(s) not found on their server" in seen["summary"]
     failed, missing = seen["results"]
     assert failed.startswith("❌ dev3") and "area-tag instance" in failed
     assert missing.startswith("ℹ️ dev2")
@@ -1456,6 +1644,46 @@ def _toggle_isis(env, monkeypatch, starting=True):
     act = "start" if starting else "stop"
     assert {u for u, _ in env.posts} <= {f"{SERVER}/api/device/isis/{act}"}
     return [body["device_id"] for _, body in env.posts]
+
+
+@pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])
+def test_toggle_isis_asks_the_server_that_runs_the_device(env, starting):
+    """As Apply and Delete. Its device on another server got a 404 from the
+    selected one, and its IS-IS went on running."""
+    env.add("dev1", "d1")
+    env.add("dev2", "d2", iface="TG 1 - ngt1")
+    act = "start" if starting else "stop"
+    env.answer = FAIL_JSON
+    env.tab._toggle_protocol_action("IS-IS", starting=starting)
+    assert env.spin(lambda: env.results)
+    assert {u: b["device_id"] for u, b in env.posts} == {
+        f"{SERVER}/api/device/isis/{act}": "d1", f"{OTHER_SERVER}/api/device/isis/{act}": "d2"}
+
+
+@pytest.mark.parametrize("alone", [False, True])
+def test_toggle_isis_names_a_device_whose_server_is_not_here(env, alone):
+    env.add("dev2", "d2", iface="TG 1 - ngt1")
+    if not alone:
+        env.add("dev1", "d1")
+    _remove_server_tg1(env)
+    env.tab._toggle_protocol_action("IS-IS", starting=False)
+    assert env.spin(lambda: env.results)
+    assert [b["device_id"] for _, b in env.posts] == ([] if alone else ["d1"])
+    seen, = env.results
+    assert f"Could not stop IS-IS on 1 of {1 if alone else 2} device(s)" in seen["summary"]
+    assert seen["results"] == ["❌ dev2: its server (TG 1) is not in this client"]
+
+
+@pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])
+def test_toggle_isis_acts_on_the_selected_rows(env, monkeypatch, starting):
+    """As BGP and OSPF. Stop on one row stopped IS-IS on every device."""
+    for name, did in (("dev1", "d1"), ("dev2", "d2"), ("dev3", "d3")):
+        env.add(name, did)
+    env.isis_rows()
+    env.tab.isis_table.selectRow(1)
+    assert _toggle_isis(env, monkeypatch, starting) == ["d2"]
+    env.tab.isis_table.clearSelection()
+    assert _toggle_isis(env, monkeypatch, starting) == ["d1", "d2", "d3"]
 
 
 @pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
