@@ -2019,13 +2019,6 @@ class BGPHandler:
             else:
                 bgp_config = device_info.get("bgp_config", {})
             
-            # Get current neighbor IPs
-            ipv4_neighbors = bgp_config.get("bgp_neighbor_ipv4", "")
-            ipv4_ips = [ip.strip() for ip in ipv4_neighbors.split(",") if ip.strip()] if ipv4_neighbors else []
-            
-            ipv6_neighbors = bgp_config.get("bgp_neighbor_ipv6", "")
-            ipv6_ips = [ip.strip() for ip in ipv6_neighbors.split(",") if ip.strip()] if ipv6_neighbors else []
-            
             if column == 3:  # Neighbor IP changed (column 3 after adding BGP Status)
                 neighbor_ip_item = self.parent.bgp_table.item(row, 3)
                 neighbor_type_item = self.parent.bgp_table.item(row, 2)
@@ -2033,7 +2026,21 @@ class BGPHandler:
                 if neighbor_ip_item and neighbor_type_item:
                     neighbor_ip = neighbor_ip_item.text().strip()
                     neighbor_type = neighbor_type_item.text()
+                    af = neighbor_type.lower()
                     families_before = families_on_server(device_info, "BGP")
+
+                    # v0.5.428: this device's other neighbors of the family, as
+                    # the table shows them. The row was looked up by column 1,
+                    # the status icon: every edit changed the first neighbor.
+                    def neighbors(rows):
+                        found = []
+                        for i in rows:
+                            cells = [self.parent.bgp_table.item(i, c) for c in (0, 2, 3)]
+                            if all(cells) and [c.text() for c in cells[:2]] == [device_name, neighbor_type]:
+                                found.append(cells[2].text().strip())
+                        return [ip for ip in found if ip]
+                    above = neighbors(range(row))
+                    below = neighbors(range(row + 1, self.parent.bgp_table.rowCount()))
                     
                     # Validate IP address format
                     try:
@@ -2047,48 +2054,17 @@ class BGPHandler:
                         QMessageBox.warning(self.parent, f"Invalid {neighbor_type} Address", 
                                           f"'{neighbor_ip}' is not a valid {neighbor_type} address.")
                         # Revert to original value
-                        if neighbor_type == "IPv4" and ipv4_ips:
-                            neighbor_ip_item.setText(ipv4_ips[0] if ipv4_ips else "")
-                        elif neighbor_type == "IPv6" and ipv6_ips:
-                            neighbor_ip_item.setText(ipv6_ips[0] if ipv6_ips else "")
+                        before = [ip.strip() for ip in (bgp_config.get(f"bgp_neighbor_{af}") or "").split(",")
+                                  if ip.strip()]
+                        neighbor_ip_item.setText(
+                            before[len(above)] if len(before) > len(above) + len(below) else "")
                         return
                     
-                    if neighbor_type == "IPv4":
-                        # Update IPv4 neighbor IPs - find the correct IPv4 row index
-                        # IPv4 rows come first, so we need to find which IPv4 row this is
-                        ipv4_row_index = 0
-                        for i in range(row):
-                            if self.parent.bgp_table.item(i, 1) and self.parent.bgp_table.item(i, 1).text() == "IPv4":
-                                ipv4_row_index += 1
-                        
-                        # Replace the IP at the correct IPv4 index
-                        if ipv4_row_index < len(ipv4_ips):
-                            ipv4_ips[ipv4_row_index] = neighbor_ip
-                        else:
-                            # If index is beyond current list, add new IP
-                            ipv4_ips.append(neighbor_ip)
-                        
-                        bgp_config["bgp_neighbor_ipv4"] = ",".join(filter(None, ipv4_ips))
-                    elif neighbor_type == "IPv6":
-                        # Update IPv6 neighbor IPs - find the correct IPv6 row index
-                        # IPv6 rows come after IPv4 rows, so we need to find which IPv6 row this is
-                        ipv6_row_index = 0
-                        for i in range(row):
-                            if self.parent.bgp_table.item(i, 1) and self.parent.bgp_table.item(i, 1).text() == "IPv6":
-                                ipv6_row_index += 1
-                        
-                        # Replace the IP at the correct IPv6 index
-                        if ipv6_row_index < len(ipv6_ips):
-                            ipv6_ips[ipv6_row_index] = neighbor_ip
-                        else:
-                            # If index is beyond current list, add new IP
-                            ipv6_ips.append(neighbor_ip)
-                        
-                        bgp_config["bgp_neighbor_ipv6"] = ",".join(filter(None, ipv6_ips))
+                    if af in FAMILIES:
+                        bgp_config[f"bgp_neighbor_{af}"] = ",".join(filter(None, [*above, neighbor_ip, *below]))
                     
                     # v0.5.428: clearing a family's last neighbor deletes the
                     # family, like Delete. Typing one in again undoes that.
-                    af = neighbor_type.lower()
                     if af in families_before:
                         bgp_config[f"{af}_enabled"] = bool(bgp_config[f"bgp_neighbor_{af}"])
                         list_removed_families(device_info, "BGP", bgp_config, [af])

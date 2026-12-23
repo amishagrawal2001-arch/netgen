@@ -1,10 +1,12 @@
-"""v0.5.428: BGP Apply in the client.
+"""v0.5.428: BGP Apply and inline edits of the BGP table, in the client.
 
 * After a BGP Apply the client starts the device. It read the status code of
   that answer only and logged it, so a protocol the server could not start was
   reported as "BGP Applied Successfully".
 * That Start carried the client's whole BGP config: with one row selected, an
   edit in another row went to FRR too, but not to the database.
+* An edit of a neighbor cell looked for the family in column 1, the status
+  icon, so an edit of the second neighbor changed the first one.
 """
 import pytest
 import requests
@@ -13,8 +15,8 @@ from tests.test_v05428_bgp_ospf_client_removal import BGP, BGP4, env, isis_env, 
 from tests.test_v05428_isis_client_failure_reports import _response
 
 START = "/api/device/start"
-A, B = "10.77.0.1", "10.77.0.3"
-A6, B6 = "2001:db8:77::1", "2001:db8:77::3"
+A, B, C = "10.77.0.1", "10.77.0.3", "10.77.0.5"
+A6, B6, C6 = "2001:db8:77::1", "2001:db8:77::3", "2001:db8:77::5"
 TWO = dict(BGP4, ipv6_enabled=True, bgp_neighbor_ipv4=f"{A}, {B}",
            bgp_neighbor_ipv6=f"{A6}, {B6}", bgp_update_source_ipv6="2001:db8:77::2")
 
@@ -55,3 +57,69 @@ def test_start_after_apply_leaves_the_config_to_the_server(env):    # noqa: F811
     (applied,), (started,) = env.sent(BGP.configure), env.sent(START)
     assert applied["bgp_config"]["_apply_address_families"] == ["ipv4"]
     assert "bgp_config" not in started and started["protocols"] == ["BGP"]
+
+
+# ── Inline edit of a neighbor ─────────────────────────────────────
+
+@pytest.fixture
+def table(env):                                                     # noqa: F811
+    """Two devices with two neighbors per family; devB's rows are edited."""
+    env.device_a = BGP.add(env, "devA", "d-a", config=TWO)
+    env.device_b = BGP.add(env, "devB", "d-b", config=TWO)
+    env.edit = lambda ip, new: _edit(env, "devB", ip, new)
+    env.neighbors = lambda af: env.device_b["bgp_config"][f"bgp_neighbor_{af}"].replace(" ", "")
+    BGP.rows(env)
+    yield env
+    assert env.device_a["bgp_config"] == TWO
+
+
+def _edit(env, name, ip, new):                                      # noqa: F811
+    table = BGP.table(env)
+    row, = [i for i in range(table.rowCount())
+            if (table.item(i, 0).text(), table.item(i, 3).text()) == (name, ip)]
+    table.item(row, 3).setText(new)
+    return row
+
+
+@pytest.mark.parametrize("af, ips, new", [("ipv4", (A, B), C), ("ipv6", (A6, B6), C6)])
+def test_an_edit_changes_the_neighbor_of_its_row(table, af, ips, new):
+    first, second = ips
+    table.edit(second, new)
+    assert table.neighbors(af) == f"{first},{new}"
+    table.edit(first, second)
+    assert table.neighbors(af) == f"{second},{new}"
+    other = {"ipv4": f"{A6},{B6}", "ipv6": f"{A},{B}"}[af]
+    assert table.neighbors({"ipv4": "ipv6", "ipv6": "ipv4"}[af]) == other
+
+
+@pytest.mark.parametrize("af, ips, new", [("ipv4", (A, B), C), ("ipv6", (A6, B6), C6)])
+@pytest.mark.parametrize("cleared", [0, 1], ids=["first", "second"])
+def test_clearing_one_of_two_neighbors_keeps_the_other(table, af, ips, new, cleared):
+    left = ips[1 - cleared]
+    row = table.edit(ips[cleared], "")
+    assert table.neighbors(af) == left
+    config = table.device_b["bgp_config"]
+    assert config[f"{af}_enabled"] is True and "_removed_address_families" not in config
+    # The cleared row is still there: neither it nor the other one is mixed up.
+    table.edit(left, new)
+    assert table.neighbors(af) == new
+    BGP.table(table).item(row, 3).setText(left)
+    assert table.neighbors(af) == ",".join([left, new] if cleared == 0 else [new, left])
+
+
+def test_clearing_both_neighbors_deletes_the_family(table):
+    table.edit(B6, "")
+    table.edit(A6, "")
+    config = table.device_b["bgp_config"]
+    assert config["bgp_neighbor_ipv6"] == "" and config["ipv6_enabled"] is False
+    assert config["_removed_address_families"] == ["ipv6"]
+
+
+@pytest.mark.parametrize("ip", [A, B, A6, B6])
+def test_a_wrong_address_puts_the_rows_own_one_back(table, ip):
+    row = table.edit(ip, "10.77.0.")
+    assert BGP.table(table).item(row, 3).text() == ip
+    assert len(table.boxes) == 1 and "is not a valid" in table.boxes[0][2]
+    assert table.device_b["bgp_config"] == TWO or [
+        v.replace(" ", "") for k, v in sorted(table.device_b["bgp_config"].items())
+        if k.startswith("bgp_neighbor")] == [f"{A},{B}", f"{A6},{B6}"]
