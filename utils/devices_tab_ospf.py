@@ -15,6 +15,11 @@ import requests
 import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING, ospf_status_from_row
+from utils.devices_tab_bgp import (
+    add_pending_removal_row, delete_protocol, is_pending_removal, protocol_config, real_config,
+    remove_protocol_from_devices, say_already_marked, say_marked_for_removal,
+    show_apply_results, split_apply)
+from utils.server_errors import request_error_reason, response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -424,6 +429,10 @@ class OSPFHandler:
                     continue
                     
                 for device in devices:
+                    if is_pending_removal(device, "OSPF"):
+                        add_pending_removal_row(
+                            self.parent.ospf_table, device.get("Device Name", ""), "OSPF", 3)
+                        continue
                     # Check for OSPF in protocols list (new format) or ospf_config field
                     has_ospf = False
                     ospf_config = {}
@@ -886,12 +895,6 @@ class OSPFHandler:
         protocol_type_item = self.parent.ospf_table.item(row, 3)  # Neighbor Type column (IPv4 or IPv6)
         protocol_type = protocol_type_item.text() if protocol_type_item else "Unknown"
         
-        # Verify that we have a valid protocol type
-        if protocol_type not in ["IPv4", "IPv6"]:
-            QMessageBox.warning(self.parent, "Invalid Selection", 
-                              f"Could not determine address family for selected row. Protocol type: {protocol_type}")
-            return
-        
         # Find the device in all_devices
         device_info = None
         for iface, devices in self.parent.main_window.all_devices.items():
@@ -901,6 +904,16 @@ class OSPFHandler:
                     break
             if device_info:
                 break
+        
+        if device_info and is_pending_removal(device_info, "OSPF"):
+            say_marked_for_removal(self.parent, "OSPF", device_name)
+            return
+        
+        # Verify that we have a valid protocol type
+        if protocol_type not in ["IPv4", "IPv6"]:
+            QMessageBox.warning(self.parent, "Invalid Selection", 
+                              f"Could not determine address family for selected row. Protocol type: {protocol_type}")
+            return
         
         if not device_info:
             QMessageBox.warning(self.parent, "Device Not Found", f"Device '{device_name}' not found.")
@@ -1094,9 +1107,10 @@ class OSPFHandler:
             will diff-reconcile via the v0.5.199 cleanup-then-
             configure path.
           * If the deleted row is the last enabled AF: full
-            removal, same shape as before (protocol removed
-            from `protocols`, ospf_config marked for removal,
-            /api/ospf/cleanup fired).
+            removal (/api/ospf/cleanup fired, ospf_config
+            marked for removal). v0.5.428: OSPF stays in
+            `protocols` until Apply finished the removal, or
+            its row is gone and Apply can not select it.
         """
         selected_items = self.parent.ospf_table.selectedItems()
         if not selected_items:
@@ -1121,6 +1135,10 @@ class OSPFHandler:
                     break
             if device_info:
                 break
+
+        if device_info and is_pending_removal(device_info, "OSPF"):
+            say_already_marked(self.parent, "OSPF", device_name)
+            return
 
         # Check if device has OSPF configuration (handle both old and new formats)
         has_ospf = False
@@ -1187,38 +1205,7 @@ class OSPFHandler:
         if reply != QMessageBox.Yes:
             return
 
-        device_id = device_info.get("device_id")
-        if device_id:
-            server_url = self.parent.get_server_url()
-            if server_url:
-                try:
-                    response = requests.post(f"{server_url}/api/ospf/cleanup",
-                                             json={"device_id": device_id},
-                                             timeout=10)
-                    if response.status_code == 200:
-                        logger.info(f"OSPF configuration removed from server for {device_name}")
-                    else:
-                        error_msg = response.json().get("error", "Unknown error")
-                        logger.error(f"Server OSPF cleanup failed for {device_name}: {error_msg}")
-                except requests.exceptions.RequestException as e:
-                    logger.warning(f"Network error removing OSPF from server for {device_name}: {str(e)}")
-            else:
-                logger.warning("No server URL available, removing OSPF configuration locally only")
-
-        if "protocols" in device_info:
-            if isinstance(device_info["protocols"], list):
-                if "OSPF" in device_info["protocols"]:
-                    device_info["protocols"].remove("OSPF")
-                device_info["ospf_config"] = {"_marked_for_removal": True}
-            elif isinstance(device_info["protocols"], dict):
-                device_info["protocols"]["OSPF"] = {"_marked_for_removal": True}
-
-        self.update_ospf_table()
-        if hasattr(self.parent.main_window, "save_session"):
-            self.parent.main_window.save_session()
-
-        QMessageBox.information(self.parent, "OSPF Configuration Marked for Removal",
-                                f"OSPF configuration for '{device_name}' has been marked for removal. Click 'Apply OSPF Configuration' to remove it from the server.")
+        delete_protocol(self.parent, "OSPF", device_info, self.update_ospf_table)
     
     def on_p2p_checkbox_changed(self, checkbox, state):
         """Handle P2P checkbox state change."""
@@ -1619,6 +1606,9 @@ class OSPFHandler:
             # Final check - ensure device_info is now a dict
             if not isinstance(device_info, dict):
                 logger.error(f"[OSPF ROUTE POOLS] Final check failed: device_info is still not a dict for '{device_name}'")
+                continue
+            
+            if is_pending_removal(device_info, "OSPF"):
                 continue
             
             # Get OSPF config for this device
@@ -2125,6 +2115,9 @@ class OSPFHandler:
                 logger.error(f"[OSPF ROUTE POOLS] Final check failed: device_info is still not a dict for '{device_name}'")
                 continue
             
+            if is_pending_removal(device_info, "OSPF"):
+                continue
+            
             # Get OSPF config for this device
             # Check if OSPF is in the protocols list
             protocols = device_info.get("protocols", [])
@@ -2271,101 +2264,11 @@ class OSPFHandler:
             QMessageBox.critical(self.parent, "No Server", "No server selected.")
             return
 
-        # Get selected rows from the OSPF table
-        # CRITICAL: Use selectedRanges() to get actual selected rows, not all selected items
-        # This ensures we only process explicitly selected rows, not all cells in those rows
-        selected_ranges = self.parent.ospf_table.selectedRanges()
-        selected_rows_set = set()
-        
-        # Collect unique row indices from selected ranges
-        for range_obj in selected_ranges:
-            top_row = range_obj.topRow()
-            bottom_row = range_obj.bottomRow()
-            for row in range(top_row, bottom_row + 1):
-                selected_rows_set.add(row)
-        
-        # If no rows are explicitly selected, show message
-        if not selected_rows_set:
-            QMessageBox.information(self.parent, "No Selection", 
-                                  "Please select OSPF table rows to apply configuration.")
-            return
-        
-        # Handle both OSPF application and removal
-        devices_to_apply_ospf = []  # Devices that need OSPF configuration applied
-        devices_to_remove_ospf = []  # Devices that need OSPF configuration removed
-        
-        # Track selected rows with their address family (IPv4/IPv6)
-        selected_rows = {}  # {device_name: {row_index, protocol_type}}
-        for row in selected_rows_set:
-            device_name_item = self.parent.ospf_table.item(row, 0)  # Device column
-            if not device_name_item:
-                continue
-            device_name = device_name_item.text()
-            protocol_type_item = self.parent.ospf_table.item(row, 3)  # Neighbor Type column (IPv4 or IPv6)
-            protocol_type = protocol_type_item.text() if protocol_type_item else "Unknown"
-            
-            if device_name not in selected_rows:
-                selected_rows[device_name] = []
-            selected_rows[device_name].append({
-                "row": row,
-                "protocol_type": protocol_type
-            })
-        
-        # Find devices and determine if they need OSPF applied or removed
-        # Group by device and track which address families are selected
-        for device_name, row_info_list in selected_rows.items():
-            for iface, devices in self.parent.main_window.all_devices.items():
-                for device in devices:
-                    if device.get("Device Name") == device_name:
-                        ospf_config = device.get("ospf_config", {})
-                        if ospf_config:
-                            if ospf_config.get("_marked_for_removal"):
-                                # Device is marked for OSPF removal
-                                devices_to_remove_ospf.append(device)
-                            else:
-                                # Device has normal OSPF config - needs application
-                                # Store which address families are selected for this device
-                                # Deduplicate the address families (in case multiple cells in same row are selected)
-                                selected_afs = list(set([ri["protocol_type"] for ri in row_info_list]))
-                                device["_selected_address_families"] = selected_afs
-                                devices_to_apply_ospf.append(device)
-                                
-                                # Save the configuration to device before applying
-                                # This ensures any edits made via Edit OSPF dialog are saved
-                                if device.get("_needs_apply"):
-                                    # IMPORTANT: Get the latest ospf_config from device_info to ensure we have all updates
-                                    # The ospf_config might have been updated in memory but not yet saved
-                                    latest_ospf_config = device.get("ospf_config", {})
-                                    if latest_ospf_config and isinstance(latest_ospf_config, dict):
-                                        # Use the latest config from device_info (which has the updates from Edit dialog)
-                                        # This ensures we're using the config that was updated in memory
-                                        ospf_config = latest_ospf_config.copy()
-                                    
-                                    # Update the device protocol configuration to save changes
-                                    # This will merge properly and preserve area_id_ipv4 and area_id_ipv6
-                                    self.parent._update_device_protocol(device_name, "OSPF", ospf_config)
-                                    
-                                    # Clear the flag
-                                    device["_needs_apply"] = False
-                                    
-                                    # CRITICAL: Ensure device_info has the updated config after _update_device_protocol
-                                    # Re-read from device to get the merged config
-                                    for iface2, devices2 in self.parent.main_window.all_devices.items():
-                                        for device2 in devices2:
-                                            if device2.get("Device Name") == device_name:
-                                                updated_ospf_config = device2.get("ospf_config", {})
-                                                if updated_ospf_config:
-                                                    device["ospf_config"] = updated_ospf_config
-                                                    ospf_config = updated_ospf_config.copy()
-                                                break
-                                        if device.get("ospf_config"):
-                                            break
-                        else:
-                            # Device was in OSPF table but no longer has OSPF config - needs removal
-                            devices_to_remove_ospf.append(device)
-                        break
-
-        # Check if we have any work to do
+        # v0.5.428: with no row selected it covers every device, like BGP and
+        # IS-IS. It answered "Please select OSPF table rows", even when the
+        # row of a deleted OSPF was gone.
+        devices_to_apply_ospf, devices_to_remove_ospf, device_address_families = split_apply(
+            self.parent, self.parent.ospf_table, "OSPF", 3)  # Column 3 is "Neighbor Type"
         if not devices_to_apply_ospf and not devices_to_remove_ospf:
             QMessageBox.information(self.parent, "No OSPF Changes", 
                                   "No OSPF configurations to apply or remove.")
@@ -2378,21 +2281,22 @@ class OSPFHandler:
         class ApplyOSPFWorker(QThread):
             finished = pyqtSignal(dict)  # Emit results dict when done
             
-            def __init__(self, server_url, devices_to_apply_ospf, devices_to_remove_ospf, parent_handler):
+            def __init__(self, server_url, devices_to_apply_ospf, devices_to_remove_ospf, device_address_families, parent_handler):
                 super().__init__()
                 self.server_url = server_url
                 self.devices_to_apply_ospf = devices_to_apply_ospf
                 self.devices_to_remove_ospf = devices_to_remove_ospf
+                self.device_address_families = device_address_families
                 self.parent_handler = parent_handler
             
             def run(self):
                 """Run OSPF apply operations in background thread."""
-                results = {
-                    "success_count": 0,
-                    "failed_devices": [],
-                    "removal_success_count": 0,
-                    "removal_failed_devices": []
-                }
+                applied = {"results": [], "success_count": 0, "failed_count": 0}
+
+                def failed(device_name, reason):
+                    applied["results"].append(f"❌ {device_name}: {reason}")
+                    applied["failed_count"] += 1
+                    logger.error(f"Failed to apply OSPF for {device_name}: {reason}")
                 
                 # Handle OSPF application
                 for device_info in self.devices_to_apply_ospf:
@@ -2400,33 +2304,13 @@ class OSPFHandler:
                     device_id = device_info.get("device_id")
                     
                     if not device_id:
-                        results["failed_devices"].append(f"{device_name}: Missing device ID")
+                        failed(device_name, "missing device ID")
                         continue
                         
                     try:
                         # Prepare OSPF configuration payload
-                        # CRITICAL: Get the latest ospf_config from the device in all_devices
-                        # This ensures we have the most up-to-date config including any inline edits
-                        # First, try to get it from device_info (which might be a copy)
-                        ospf_config = device_info.get("ospf_config", {}).copy()
-                        
-                        # Then, re-read from all_devices to ensure we have the latest config
-                        # This is important because inline edits update the device in all_devices
-                        for iface_check, devices_check in self.parent_handler.parent.main_window.all_devices.items():
-                            for device_check in devices_check:
-                                if device_check.get("Device Name") == device_name:
-                                    latest_ospf_config = device_check.get("ospf_config", {})
-                                    if latest_ospf_config and isinstance(latest_ospf_config, dict):
-                                        # Use the latest config from all_devices
-                                        ospf_config = latest_ospf_config.copy()
-                                    break
-                            # Check if we found the device
-                            for device_check in devices_check:
-                                if device_check.get("Device Name") == device_name:
-                                    break
-                            else:
-                                continue
-                            break
+                        # (a copy: device_info is the device in all_devices itself)
+                        ospf_config = real_config(protocol_config(device_info, "OSPF"))
                         
                         # CRITICAL: When applying only one address family, we need to preserve the other family's enabled status
                         # Load current OSPF config from database to ensure we have the latest ipv4_enabled/ipv6_enabled values
@@ -2452,7 +2336,7 @@ class OSPFHandler:
                         
                         # CRITICAL: Filter ospf_config to only include fields relevant to selected address families
                         # This prevents sending area_id_ipv4 when only IPv6 is selected, and vice versa
-                        selected_address_families = device_info.get("_selected_address_families", [])
+                        selected_address_families = sorted(self.device_address_families.get(device_name, ()))
                         if selected_address_families:
                             # Create a filtered config with only the fields relevant to selected address families
                             filtered_ospf_config = {}
@@ -2539,64 +2423,20 @@ class OSPFHandler:
                                                json=payload, timeout=30)
                         
                         if response.status_code == 200:
-                            results["success_count"] += 1
+                            applied["success_count"] += 1
+                            applied["results"].append(f"✅ {device_name}: OSPF applied")
                             logger.info(f"OSPF configuration applied for {device_name}")
                         else:
-                            error_msg = response.json().get("error", "Unknown error")
-                            results["failed_devices"].append(f"{device_name}: {error_msg}")
-                            logger.error(f"Failed to apply OSPF for {device_name}: {error_msg}")
+                            failed(device_name, response_reason(response))
                             
-                    except requests.exceptions.RequestException as e:
-                        results["failed_devices"].append(f"{device_name}: Network error - {str(e)}")
-                        logger.error(f"Network error applying OSPF for {device_name}: {str(e)}")
                     except Exception as e:
-                        results["failed_devices"].append(f"{device_name}: {str(e)}")
-                        logger.error(f"Error applying OSPF for {device_name}: {str(e)}")
+                        failed(device_name, request_error_reason(e))
                 
-                # Handle OSPF removal
-                for device_info in self.devices_to_remove_ospf:
-                    device_name = device_info.get("Device Name", "Unknown")
-                    device_id = device_info.get("device_id")
-                    
-                    if not device_id:
-                        results["removal_failed_devices"].append(f"{device_name}: Missing device ID")
-                        continue
-                        
-                    try:
-                        # Call OSPF cleanup endpoint to remove OSPF configuration
-                        response = requests.post(f"{self.server_url}/api/ospf/cleanup", 
-                                               json={"device_id": device_id}, 
-                                               timeout=30)
-                        
-                        if response.status_code == 200:
-                            results["removal_success_count"] += 1
-                            logger.info(f"OSPF configuration removed for {device_name}")
-                            
-                            # Remove OSPF configuration from client data after successful server removal
-                            if "protocols" in device_info:
-                                if isinstance(device_info["protocols"], dict):
-                                    if device_info["protocols"].get("OSPF", {}).get("_marked_for_removal"):
-                                        del device_info["protocols"]["OSPF"]
-                                else:
-                                    if device_info.get("ospf_config", {}).get("_marked_for_removal"):
-                                        del device_info["ospf_config"]
-                                    # If no other protocols, remove the protocols key entirely
-                                    if "protocols" in device_info and not device_info["protocols"]:
-                                        del device_info["protocols"]
-                        else:
-                            error_msg = response.json().get("error", "Unknown error")
-                            results["removal_failed_devices"].append(f"{device_name}: {error_msg}")
-                            logger.error(f"Failed to remove OSPF for {device_name}: {error_msg}")
-                            
-                    except requests.exceptions.RequestException as e:
-                        results["removal_failed_devices"].append(f"{device_name}: Network error - {str(e)}")
-                        logger.error(f"Network error removing OSPF for {device_name}: {str(e)}")
-                    except Exception as e:
-                        results["removal_failed_devices"].append(f"{device_name}: {str(e)}")
-                        logger.error(f"Error removing OSPF for {device_name}: {str(e)}")
+                removed = remove_protocol_from_devices(
+                    self.parent_handler.parent, "OSPF", self.devices_to_remove_ospf, self.server_url)
                 
                 # Emit results when done
-                self.finished.emit(results)
+                self.finished.emit({"applied": applied, "removed": removed})
         
         # Show progress dialog while applying
         from PyQt5.QtWidgets import QProgressDialog
@@ -2607,10 +2447,10 @@ class OSPFHandler:
         progress.show()
         
         # Create and start worker thread
-        worker = ApplyOSPFWorker(server_url, devices_to_apply_ospf, devices_to_remove_ospf, self)
+        worker = ApplyOSPFWorker(server_url, devices_to_apply_ospf, devices_to_remove_ospf, device_address_families, self)
         # CRITICAL: Set parent to ensure proper cleanup
         worker.setParent(self.parent)
-        worker.finished.connect(lambda results: self._on_ospf_apply_finished(results, progress, devices_to_apply_ospf, devices_to_remove_ospf))
+        worker.finished.connect(lambda results: self._on_ospf_apply_finished(results, progress, devices_to_apply_ospf))
         # No finished→deleteLater: destroys the C++ QThread mid-teardown
         # → "QThread: Destroyed while thread is still running" SIGABRT on
         # PyQt5 5.15.11 + Python 3.14. The _ospf_apply_workers list below
@@ -2636,7 +2476,7 @@ class OSPFHandler:
         # Return early - results will be handled in _on_ospf_apply_finished
         return
     
-    def _on_ospf_apply_finished(self, results, progress, devices_to_apply_ospf, devices_to_remove_ospf):
+    def _on_ospf_apply_finished(self, results, progress, devices_to_apply_ospf):
         """Handle OSPF apply completion (called from worker thread via signal)."""
         # The server rows just changed: the next render must re-fetch.
         self.parent.device_db_snapshot.invalidate()
@@ -2655,76 +2495,11 @@ class OSPFHandler:
             
             self._ospf_apply_workers = [w for w in self._ospf_apply_workers if is_worker_running(w)]
         
-        # Extract results
-        success_count = results["success_count"]
-        failed_devices = results["failed_devices"]
-        removal_success_count = results["removal_success_count"]
-        removal_failed_devices = results["removal_failed_devices"]
-        
-        # Show results - combine application and removal results
-        total_success = success_count + removal_success_count
-        total_failed = len(failed_devices) + len(removal_failed_devices)
-        total_operations = len(devices_to_apply_ospf) + len(devices_to_remove_ospf)
-        
-        if total_operations == 0:
-            QMessageBox.information(self.parent, "No OSPF Operations", "No OSPF operations to perform.")
-            return
-        
-        # Build result messages
-        all_results = []
-        
-        # Add OSPF application results
-        if devices_to_apply_ospf:
-            for device_info in devices_to_apply_ospf:
-                device_name = device_info.get("Device Name", "Unknown")
-                if device_name not in [f.split(":")[0] for f in failed_devices]:
-                    all_results.append(f"✅ Applied OSPF to {device_name}")
-        
-        # Add OSPF removal results  
-        if devices_to_remove_ospf:
-            for device_info in devices_to_remove_ospf:
-                device_name = device_info.get("Device Name", "Unknown")
-                if device_name not in [f.split(":")[0] for f in removal_failed_devices]:
-                    all_results.append(f"✅ Removed OSPF from {device_name}")
-        
-        # Add failed operations
-        all_results.extend([f"❌ {failed}" for failed in failed_devices])
-        all_results.extend([f"❌ {failed}" for failed in removal_failed_devices])
-        
-        # Show appropriate dialog
-        if total_success == total_operations:
-            # All successful
-            if len(devices_to_apply_ospf) > 0 and len(devices_to_remove_ospf) > 0:
-                title = "OSPF Operations Completed"
-                message = f"Successfully applied OSPF to {success_count} device(s) and removed OSPF from {removal_success_count} device(s)."
-            elif len(devices_to_apply_ospf) > 0:
-                title = "OSPF Applied Successfully"
-                message = f"OSPF configuration applied successfully for {success_count} device(s)."
-            else:
-                title = "OSPF Removed Successfully"
-                message = f"OSPF configuration removed successfully from {removal_success_count} device(s)."
-            
-            QMessageBox.information(self.parent, title, message)
-        elif total_success > 0:
-            # Partial success - use scrollable dialog
-            from widgets.devices_tab import MultiDeviceResultsDialog
-            dialog = MultiDeviceResultsDialog(
-                "OSPF Operations Partially Completed", 
-                f"Completed {total_success} of {total_operations} OSPF operations.",
-                all_results,
-                self.parent
-            )
-            dialog.exec_()
-        else:
-            # All failed - use scrollable dialog
-            from widgets.devices_tab import MultiDeviceResultsDialog
-            dialog = MultiDeviceResultsDialog(
-                "OSPF Operations Failed", 
-                "Failed to complete any OSPF operations.",
-                all_results,
-                self.parent
-            )
-            dialog.exec_()
+        # A finished removal must not come back with the next session load.
+        if hasattr(self.parent.main_window, "save_session"):
+            self.parent.main_window.save_session()
+
+        show_apply_results(self.parent, "OSPF", results["applied"], results["removed"])
 
         # CRITICAL: Defer database reload and table update to prevent UI blocking
         # Use QTimer to defer these operations to next event loop iteration

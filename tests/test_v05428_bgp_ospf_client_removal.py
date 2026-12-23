@@ -2,6 +2,9 @@
 
 F1  BGP Delete answered "marked for removal" and Apply "removed successfully"
     whatever the server did; the row disappeared at once.
+F2  Same for OSPF.
+F3  OSPF Delete dropped "OSPF" from the device, so its row was gone and Apply
+    answered "Please select OSPF table rows".
 
 These tests drive the real DevicesTab offscreen, with requests mocked.
 """
@@ -95,7 +98,7 @@ class Proto:
 
 BGP = Proto("BGP", BGP4, 2)
 OSPF = Proto("OSPF", OSPF4, 3)
-BOTH = pytest.mark.parametrize("p", [BGP], ids=repr)
+BOTH = pytest.mark.parametrize("p", [BGP, OSPF], ids=repr)
 
 
 @pytest.fixture
