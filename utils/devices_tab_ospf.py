@@ -16,10 +16,11 @@ import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING, ospf_status_from_row
 from utils.devices_tab_bgp import (
-    FAMILIES, REMOVED_FAMILIES, add_pending_removal_row, config_to_send, delete_protocol,
-    failed_apply_line, families_were_removed, is_pending_removal, list_removed_families,
-    protocol_config, real_config, remove_protocol_from_devices, say_already_marked,
-    say_marked_for_removal, show_apply_results, split_apply, store_protocol_config)
+    FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, config_to_send,
+    delete_protocol, failed_apply_line, families_were_removed, is_pending_removal,
+    list_removed_families, protocol_config, real_config, remove_protocol_from_devices,
+    say_already_marked, say_marked_for_removal, show_apply_results, split_apply,
+    store_protocol_config)
 from utils.server_errors import request_error_reason, response_reason
 
 logger = logging.getLogger(__name__)
@@ -964,8 +965,10 @@ class OSPFHandler:
             # Preserve existing OSPF config fields that are not in the dialog
             # (ipv4_enabled, ipv6_enabled, interface, route_pools, etc.)
             if current_ospf_config:
-                ospf_config.setdefault("ipv4_enabled", current_ospf_config.get("ipv4_enabled", False))
-                ospf_config.setdefault("ipv6_enabled", current_ospf_config.get("ipv6_enabled", False))
+                # v0.5.428: a missing flag stays missing. False would be taken for a deletion.
+                for flag in ("ipv4_enabled", "ipv6_enabled"):
+                    if flag in current_ospf_config:
+                        ospf_config.setdefault(flag, current_ospf_config[flag])
                 ospf_config.setdefault("interface", current_ospf_config.get("interface", ""))
                 # CRITICAL: Preserve route_pools to prevent accidental removal when editing config
                 if "route_pools" in current_ospf_config:
@@ -2331,9 +2334,11 @@ class OSPFHandler:
                         # flag comes from the database: this client may not know it is on,
                         # and the apply must not turn it off. v0.5.428: a family that is
                         # applied or was deleted keeps its flag from here. The old database
-                        # value turned a deleted family on again.
+                        # value turned a deleted family on again. (Both off without a
+                        # deletion: Edit OSPF of an older client did that.)
+                        all_off = not active_families(device_info, "OSPF", ospf_config)
                         unknown = [af for af, name in FAMILIES.items() if af not in removed_afs and (
-                            f"{af}_enabled" not in ospf_config
+                            f"{af}_enabled" not in ospf_config or all_off
                             or (selected_address_families and name not in selected_address_families))]
                         if unknown:
                             try:

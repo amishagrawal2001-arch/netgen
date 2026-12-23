@@ -395,6 +395,69 @@ def test_bgp_partial_apply_is_unchanged_without_a_deleted_family(env):
     assert sent["_apply_address_families"] == ["ipv4"] and LIST not in sent
 
 
+# ── OSPF configs without flags: nothing is off that was not deleted ──
+
+def _edit_ospf(env, monkeypatch, area=None):
+    """Edit OSPF on the IPv4 row."""
+    from widgets.add_ospf_dialog import AddOspfDialog
+
+    def accept(dialog):
+        if area:
+            dialog.area_id_input.setText(area)
+        return dialog.Accepted
+
+    monkeypatch.setattr(AddOspfDialog, "exec_", accept)
+    OSPF.rows(env)
+    env.tab.ospf_table.selectRow(0)
+    OSPF.click(env, "edit")
+
+
+@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "row-selected"])
+@pytest.mark.parametrize("missing", [("ipv4", "ipv6"), ("ipv6",)], ids=["no-flags", "no-ipv6-flag"])
+def test_ospf_edit_without_flags_does_not_turn_a_family_off(env, monkeypatch, missing, select):
+    """Edit OSPF wrote False for a flag it did not find, and Apply then removed
+    the family from the server."""
+    device = _add(env, OSPF, config=_without_flags(OSPF, *missing))
+    _edit_ospf(env, monkeypatch, area="0.0.0.9")
+    assert OSPF.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
+    OSPF.apply(env, select)
+    sent, = _sent(env, OSPF)
+    assert sent["ipv4_enabled"] is sent["ipv6_enabled"] is True and LIST not in sent
+    assert sent["area_id_ipv4"] == "0.0.0.9"
+    assert OSPF.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
+    assert device["ospf_config"]["ipv6_enabled"] is True
+
+
+@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "row-selected"])
+def test_ospf_add_without_flags_does_not_turn_the_other_family_off(env, monkeypatch, select):
+    """Add only adds, also when the config does not say what is on."""
+    from widgets.add_ospf_dialog import AddOspfDialog
+
+    def ipv6_only(dialog):
+        dialog.enable_ipv4_checkbox.setChecked(False)
+        dialog.enable_ipv6_checkbox.setChecked(True)
+        return dialog.Accepted
+
+    monkeypatch.setattr(AddOspfDialog, "exec_", ipv6_only)
+    _add(env, OSPF, config=_without_flags(OSPF, "ipv4", "ipv6"))
+    _select_device(env, "dev1")
+    env.tab.ospf_handler.prompt_add_ospf()
+    assert OSPF.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
+    OSPF.apply(env, select)
+    sent, = _sent(env, OSPF)
+    assert sent["ipv4_enabled"] is sent["ipv6_enabled"] is True
+
+
+def test_ospf_with_both_families_off_is_not_a_removal(env):
+    """Sessions saved after an older client's Edit OSPF look like this. Only
+    Delete removes OSPF."""
+    _add(env, OSPF, config=dict(DUAL[OSPF], ipv4_enabled=False, ipv6_enabled=False))
+    OSPF.apply(env)
+    sent, = _sent(env, OSPF)
+    assert sent["ipv4_enabled"] is sent["ipv6_enabled"] is True
+    assert OSPF.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
+
+
 # ── OSPF: a partial apply sends the area ──────────────────────────
 
 @FAMILY

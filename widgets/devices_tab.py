@@ -11487,6 +11487,12 @@ class DevicesTab(QWidget):
                                     merged_config["ipv4_enabled"] = True
                                 if existing_config.get("ipv6_enabled"):
                                     merged_config["ipv6_enabled"] = True
+                                # v0.5.428: older configs have no flags.
+                                # One that is on stays without, or Apply
+                                # would turn it off on the server.
+                                for af in active_families(device, "OSPF", existing_config):
+                                    if not merged_config.get(f"{af}_enabled"):
+                                        merged_config.pop(f"{af}_enabled", None)
                             device[config_key] = merged_config
                             # For ISIS, also update isis_config for backward compatibility
                             if protocol in ["IS-IS", "ISIS"]:
