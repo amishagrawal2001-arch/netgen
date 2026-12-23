@@ -566,6 +566,20 @@ def test_the_status_text_warns_only_when_a_card_needs_it():
     assert "WARNING: IOMMU is required" in text
 
 
+def test_the_menu_shows_the_servers_sentence_for_a_refused_bind(monkeypatch):
+    from traffic_client.dpdk_menu_actions import (
+        TrafficGenClientDPDKMenuActions as Menu)
+    said = []
+    monkeypatch.setattr(QMessageBox, "warning",
+                        lambda _parent, title, text: said.append((title, text)))
+    answer = {"error": "Streams are running on ens1f0. Stop them first.",
+              "code": "STREAMS_RUNNING", "can_force": False,
+              "_status_code": 409, "_full_text": '{"code": "STREAMS_RUNNING"}'}
+    Menu._handle_bind_result(None, URL, {"name": "ens1f0"}, False, answer, "")
+    assert said == [("Not Bound", "ens1f0 was not bound. Streams are running "
+                                  "on ens1f0. Stop them first.")]
+
+
 def test_diagnostics_shows_no_cross_for_what_no_card_needs(qapp):
     from widgets.dpdk_diagnostics_dialog import DpdkDiagnosticsDialog
     render = DpdkDiagnosticsDialog._render_status_html
