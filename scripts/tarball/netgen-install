@@ -359,10 +359,17 @@ def _apt_install(package: str) -> Tuple[bool, str]:
     be killed: killing dpkg halfway leaves a broken package behind. The
     limit is needed when DNS servers are configured but don't answer: apt
     then waits on every single file (over 6 minutes for lldpd alone).
+
+    No --no-download on the install step: after the download there is
+    nothing left to fetch, and apt can't install a package from a local
+    `file:` repository (mounted ISO, offline mirror) with that option.
     """
     global _apt_unreachable
     env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-    install = ["apt-get", "install", "-y", "-o", "APT::Sandbox::User=root"]
+    install = ["apt-get", "install", "-y", "-o", "APT::Sandbox::User=root",
+               "-o", "Acquire::Retries=1",
+               "-o", "Acquire::http::Timeout=10",
+               "-o", "Acquire::https::Timeout=10"]
     try:
         # Already there: don't let apt look for a newer version online.
         have = _run(["dpkg-query", "-W", "-f", "${Status}", package],
@@ -375,10 +382,7 @@ def _apt_install(package: str) -> Tuple[bool, str]:
                     f"{APT_DOWNLOAD_TIMEOUT_S} s without one)")
         try:
             res = _run(
-                install + ["-o", "Acquire::Retries=1",
-                           "-o", "Acquire::http::Timeout=10",
-                           "-o", "Acquire::https::Timeout=10",
-                           "--download-only", package],
+                install + ["--download-only", package],
                 check=False, capture=True, env=env,
                 timeout=APT_DOWNLOAD_TIMEOUT_S,
             )
@@ -387,8 +391,7 @@ def _apt_install(package: str) -> Tuple[bool, str]:
             return False, (f"no answer from the package mirror within "
                            f"{APT_DOWNLOAD_TIMEOUT_S} s")
         if res.returncode == 0:
-            res = _run(install + ["--no-download", package],
-                       check=False, capture=True, env=env)
+            res = _run(install + [package], check=False, capture=True, env=env)
         if res.returncode == 0:
             return True, ""
         detail = " ".join((res.stderr or res.stdout or "").split())

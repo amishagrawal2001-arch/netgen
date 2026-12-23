@@ -522,14 +522,20 @@ def test_missing_apt_get_does_not_stop_the_install(installer, monkeypatch, tmp_p
     assert len(_warnings(caplog)) == 2
 
 
-def test_download_then_install(installer, fake_apt):
-    """Only the download is time-limited; the install step can't fetch."""
-    fake_apt.script("exit 0")
+def test_download_then_install(installer, fake_apt, caplog):
+    """Only the download is time-limited. The install step works for a
+    package from a local `file:` repository (mounted ISO, offline mirror)
+    too: apt doesn't copy that one to its cache, and then fails like this
+    when --no-download is given."""
+    fake_apt.script('case "$*" in *--no-download*)\n'
+                    "  echo 'E: Internal Error, Pathname to install is not absolute' >&2\n"
+                    "  exit 100;;\nesac")
     installer._setup_lldpd()
     first, second = fake_apt.calls
     assert "--download-only" in first and first.endswith(" lldpd")
-    assert "--no-download" in second and second.endswith(" lldpd")
-    assert fake_apt.conf.exists()
+    assert "--download-only" not in second and second.endswith(" lldpd")
+    assert "Acquire::Retries=1" in second  # bounded, should it fetch after all
+    assert fake_apt.conf.exists() and not _warnings(caplog)
 
 
 def test_installed_package_needs_no_apt(installer, fake_apt):
