@@ -17961,6 +17961,7 @@ def dpdk_status():
         # Check if DPDK is installed
         dpdk_installed = False
         tx_worker_exists = False
+        tx_worker_path_found = None     # stays None on a server without the DPDK worker
         hugepages_configured = False
         hugepages_available = 0
         hugepage_size = "N/A"
