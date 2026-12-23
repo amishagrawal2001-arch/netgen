@@ -1182,6 +1182,33 @@ def test_a_dhcp_client_peers_from_its_lease(rig):
         [A4, "update-source", "10.77.0.1"], [B4, "update-source", "10.77.0.1"]]
 
 
+@pytest.mark.parametrize("family", [None, "IPv4", "IPv6"])
+def test_isis_without_pools_keeps_the_routes_of_the_others(rig, family):
+    """Every Apply of IS-IS without route pools removed the null0 routes
+    of all known pools, so BGP and OSPF advertised theirs no longer."""
+    assert rig.configure(config(pools={A4: ["p4"], A6: ["p6"]})) == 200
+    bgp, others, statics = rig.bgp(), rig.others(), rig.statics()
+    rig.db.add_route_pool({"name": "p-isis", "subnet": "172.21.0.0/24", "route_count": 1})
+    rig.frr.session([
+        "configure terminal", f"ip route 172.21.0.1/32 null0 vrf {VRF}",
+        "ip prefix-list PL-ISIS-EXPORT seq 5 permit 172.21.0.1/32",
+        "ip prefix-list PL-ISIS-EXPORT seq 10 permit 172.16.0.1/32"])   # BGP's too
+    assert rig.srv.cleanup_isis_route_advertisement(DEVICE_ID, "bgpA", "49.0001", af_type=family)
+    assert rig.statics() == sorted(statics + (["172.21.0.1/32"] if family == "IPv6" else []))
+    assert rig.bgp() == bgp and rig.others() == others
+    assert rig.pools_sent_to(A4) == P4 and rig.pools_sent_to(A6) == P6
+    assert any("PL-ISIS-EXPORT" in h for h in rig.blocks()) == (family == "IPv6")
+
+
+def test_isis_route_cleanup_without_a_running_config_removes_no_routes(rig, monkeypatch):
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200
+    statics = rig.statics()
+    with monkeypatch.context() as patched:
+        patched.setattr(rig.frr, "running_config", lambda: "")
+        rig.srv.cleanup_isis_route_advertisement(DEVICE_ID, "bgpA", "49.0001")
+    assert rig.statics() == statics
+
+
 def test_start_restores_pools_of_bgp_neighbors_only(rig, monkeypatch):
     """device_route_pools is shared: OSPF and IS-IS keep theirs under the
     area id. Start took "0.0.0.0" for a BGP neighbor."""

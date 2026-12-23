@@ -3,7 +3,7 @@ import logging
 import re
 import subprocess
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from utils.isis import (
     _isis_config_dict, isis_config_or_stored, normalize_isis_interface, resolve_isis_interface)
@@ -241,14 +241,18 @@ def _ospf_interface_areas(blocks: Dict[str, List[str]], family: str) -> Dict[str
     }
 
 
-def ospf_unshared_null_routes(blocks: Dict[str, List[str]]) -> List[str]:
-    """v0.5.428: prefixes of the null0 routes that only OSPF route pools
-    can be using. BGP and IS-IS advertise their pools from the same
-    routes; their prefix-lists name the ones they need."""
+_OSPF_EXPORT_LISTS = ("PL-OSPF-EXPORT", "PL-OSPF6-EXPORT")
+
+
+def unshared_null_routes(blocks: Dict[str, List[str]], own_lists: Tuple[str, ...] = _OSPF_EXPORT_LISTS) -> List[str]:
+    """v0.5.428: prefixes of the null0 routes that only the route pools of
+    the protocol with ``own_lists`` can be using. BGP, OSPF and IS-IS
+    advertise their pools from the same routes; their prefix-lists name
+    the ones they need."""
     routes, shared = [], set()
     for header, lines in blocks.items():
         permit = re.fullmatch(r"ip(?:v6)? prefix-list (\S+) seq \d+ permit (\S+)", header)
-        if permit and permit[1] not in ("PL-OSPF-EXPORT", "PL-OSPF6-EXPORT"):
+        if permit and permit[1] not in own_lists:
             shared.add(permit[2])
         for line in [header, *lines]:  # under ``vrf X``, or at the top
             route = re.fullmatch(r"ip(?:v6)? route (\S+) Null0", line)
@@ -283,7 +287,7 @@ def _ospf_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> Li
 def _ospf_pool_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> List[str]:
     """Lines that remove the families' route pools: the null0 routes no
     other protocol uses, the route-map and the prefix-list."""
-    unshared = set(ospf_unshared_null_routes(blocks))
+    unshared = set(unshared_null_routes(blocks))
     lines: List[str] = []
     for family in families:
         permits = [line for line in blocks if line.startswith(_OSPF_EXPORT_LIST[family] + " ")]

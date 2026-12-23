@@ -11072,11 +11072,6 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         is_ipv6_only = af_type == "IPv6"
         is_ipv4_only = af_type == "IPv4"
 
-        # v0.5.428: what the device has. Pre-fix this removed the routes
-        # of every known pool, also those BGP or IS-IS advertise.
-        from utils.ospf import _ospf_device_lock, ospf_running_blocks, ospf_unshared_null_routes
-        _removable = set(ospf_unshared_null_routes(ospf_running_blocks(container)))
-
         # v0.5.200: OSPF parity with BGP v0.5.198 fix — match the
         # VRF suffix the advertise path used, else `no ip route X`
         # in global-VRF no-ops while VRF-scoped routes leak forever.
@@ -11094,6 +11089,7 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
             logging.debug(f"[OSPF ROUTE CLEANUP] VRF lookup failed: {_vrf_exc}")
 
         # Remove static routes for all pools (both IPv4 and IPv6, or filtered by af_type)
+        route_commands = {}
         for pool in all_pools_db:
             pool_name = pool["pool_name"]
             subnet = pool["subnet"]
@@ -11113,12 +11109,10 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
 
                 # Add removal commands for each generated route (only for the specified AF)
                 for route in generated_routes:
-                    if str(route) not in _removable:
-                        continue
                     if network.version == 6 and not is_ipv4_only:
-                        cleanup_commands.append(f"no ipv6 route {route} null0{_vrf_route_suffix}")
+                        route_commands[str(route)] = f"no ipv6 route {route} null0{_vrf_route_suffix}"
                     elif network.version == 4 and not is_ipv6_only:
-                        cleanup_commands.append(f"no ip route {route} null0{_vrf_route_suffix}")
+                        route_commands[str(route)] = f"no ip route {route} null0{_vrf_route_suffix}"
 
             except Exception as e:
                 logging.warning(f"[OSPF ROUTE CLEANUP] Failed to generate routes for pool {pool_name}: {e}")
@@ -11141,8 +11135,13 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         # v0.5.428: only from a router that runs: entering `router ospf6`
         # on a device with IPv4 OSPF alone started OSPFv3 on it.
         _vrf_suffix_c = _router_vrf_suffix(device_id)
+        from utils.ospf import _ospf_device_lock, ospf_running_blocks, unshared_null_routes
         with _ospf_device_lock(device_id):
             _running = ospf_running_blocks(container)
+            # v0.5.428: what the device has. Pre-fix this removed the routes
+            # of every known pool, also those BGP or IS-IS advertise.
+            cleanup_commands[1:1] = [
+                route_commands[route] for route in unshared_null_routes(_running) if route in route_commands]
             # v0.5.211: VRF-scoped router — see configure_ospf_
             # route_advertisement for the full context. Removing
             # `redistribute static` from the default-VRF router
@@ -11623,7 +11622,8 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         logging.info(f"[ISIS ROUTE ADV] Executing ISIS route advertisement commands using here document")
         
         from utils.isis import isis_request_outdated, isis_unless_removed
-        with isis_unless_removed(device_id, removals) as wanted:
+        from utils.ospf import _ospf_device_lock   # as in cleanup_isis_route_advertisement
+        with isis_unless_removed(device_id, removals) as wanted, _ospf_device_lock(device_id):
             wanted = wanted and not isis_request_outdated(device_id, request)
             result = container.exec_run(["bash", "-c", exec_cmd]) if wanted else None
         if result is None:
@@ -11684,6 +11684,7 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
 
         from utils.device_database import DeviceDatabase
         all_pools_db = device_db.get_all_route_pools()
+        route_commands = {}
 
         for pool in all_pools_db:
             pool_name = pool["pool_name"]
@@ -11702,9 +11703,9 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
 
                 for route in generated_routes:
                     if network.version == 6 and not is_ipv4_only:
-                        cleanup_commands.append(f"no ipv6 route {route} null0{_vrf_route_suffix}")
+                        route_commands[str(route)] = f"no ipv6 route {route} null0{_vrf_route_suffix}"
                     elif network.version == 4 and not is_ipv6_only:
-                        cleanup_commands.append(f"no ip route {route} null0{_vrf_route_suffix}")
+                        route_commands[str(route)] = f"no ip route {route} null0{_vrf_route_suffix}"
 
             except Exception as e:
                 logging.warning(f"[ISIS ROUTE CLEANUP] Failed to generate routes for pool {pool_name}: {e}")
@@ -11741,12 +11742,24 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
         router_commands.append("exit")
         
         from utils.isis import isis_request_outdated, isis_unless_removed
-        with isis_unless_removed(device_id, removals) as wanted:
+        from utils.ospf import OspfConfigError, _ospf_device_lock, ospf_running_blocks, unshared_null_routes
+        # The OSPF lock too: a route-pool job of OSPF deletes its prefix-list
+        # before it writes it again.
+        with isis_unless_removed(device_id, removals) as wanted, _ospf_device_lock(device_id):
             if wanted and isis_request_outdated(device_id, request, "row"):
                 logging.info(f"[ISIS ROUTE CLEANUP] Skipping {device_name}: a later request has its own route pools")
                 return False
             if wanted and not isis_request_outdated(device_id, request):
                 cleanup_commands.extend(router_commands)
+            # v0.5.428: only the routes IS-IS alone uses. Pre-fix an Apply of
+            # IS-IS without route pools removed those of BGP and OSPF.
+            try:
+                cleanup_commands[1:1] = [
+                    route_commands[route] for route in unshared_null_routes(
+                        ospf_running_blocks(container), ("PL-ISIS-EXPORT", "PL-ISIS6-EXPORT"))
+                    if route in route_commands]
+            except OspfConfigError as running_exc:
+                logging.warning(f"[ISIS ROUTE CLEANUP] Static routes stay on {device_name}: {running_exc}")
             config_commands = "\n".join(cleanup_commands)
             exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
             logging.info(f"[ISIS ROUTE CLEANUP] Executing cleanup commands")
