@@ -38,13 +38,14 @@ SAMPLE_HEALTH = {
     "iommu": {"enabled": True,
               "cmdline_excerpt":
                   "BOOT_IMAGE=/vmlinuz intel_iommu=on iommu=pt"},
-    "vfio": {"vfio_pci": True, "vfio_iommu_type1": True},
-    "hugepages": {"by_node": [
-        {"node": 0, "nr_hugepages": 1024,
-         "free_hugepages": 1024, "size_kb": 2048},
-        {"node": 1, "nr_hugepages": 1024,
-         "free_hugepages": 1020, "size_kb": 2048},
-    ]},
+    # As /api/admin/health sends them.
+    "vfio": {"vfio_loaded": True, "vfio_pci_loaded": True},
+    "hugepages": {
+        "total": 2048, "free": 2044,
+        "mounted": True, "mount_point": "/mnt/huge",
+        "per_size": {"2MB": 2048, "1GB": 0},
+        "per_node": {"node0": {"2MB": 1024, "1GB": 0},
+                     "node1": {"2MB": 1024, "1GB": 0}}},
     "tx_worker": {"present": True,
                   "path": "/usr/local/bin/tx_worker"},
     "install_running": False,
@@ -86,12 +87,11 @@ SAMPLE_RDMA = [
 ]
 
 
-SAMPLE_BIND_HISTORY = [
-    {"timestamp": "2026-06-16T22:00:00Z",
-     "pci": "0000:2b:00.0",
-     "from_driver": "mlx5_core", "to_driver": "vfio-pci",
-     "action": "bind"},
-]
+# As /api/admin/bind_history sends it.
+SAMPLE_BIND_HISTORY = {
+    "0000:2b:00.0": {"name": "ens2f0np0", "kernel_driver": "mlx5_core",
+                     "bound_at": "2026-06-16T22:00:00.123456"},
+}
 
 
 SAMPLE_ORPHANS = [
@@ -192,7 +192,8 @@ def test_hugepages_section_renders_per_node_rows():
     assert "node 0" in html
     assert "node 1" in html
     assert "1024" in html
-    assert "2048 kB" in html
+    assert "2MB" in html and "1GB" not in html
+    assert "mounted at /mnt/huge" in html
 
 
 def test_interfaces_section_renders_pcie_and_numa():
@@ -232,7 +233,8 @@ def test_bind_history_section_renders_recent():
         snapshot=_build_full_snapshot(), generated_at="x")
     assert "bind history" in html.lower()
     assert "0000:2b:00.0" in html
-    assert "vfio-pci" in html
+    assert "2026-06-16T22:00:00<" in html
+    assert "ens2f0np0" in html and "mlx5_core" in html
 
 
 def test_orphans_section_renders_when_present_and_skipped_when_empty():

@@ -320,6 +320,62 @@ def test_a_failed_mount_gives_back_only_the_new_pages(server, pages):
     assert pages.now(2048) == 512
 
 
+# ---- the report ----
+
+@pytest.fixture
+def report(server, monkeypatch):
+    """Export Report on a server whose own answers are given here."""
+    answers = {
+        "/api/admin/health": {
+            "hostname": "lab", "vfio": {"vfio_pci_loaded": True},
+            "problems": [{"level": "bad", "text": "Docker is <down>."}]},
+        "/api/interfaces": [{"name": "ens2f0", "operstate": "up", "mtu": 1500,
+                             "ip_addresses": [[2, "10.0.0.6", "255.0.0.0"]]}],
+        "/api/dpdk/interfaces": {"interfaces": [
+            {"name": "ens2f0", "driver": "ice", "card_model": "E810"},
+            {"name": "0000:2c:00.0 (no interface)", "driver": "vfio-pci"}]},
+        "/api/rdma/devices": {"devices": []},
+        "/api/streams/orphans": {"orphans": []},
+    }
+    for path, answer in answers.items():
+        rule = next(r for r in server.srv.app.url_map.iter_rules()
+                    if r.rule == path and "GET" in r.methods)
+        monkeypatch.setitem(
+            server.srv.app.view_functions, rule.endpoint,
+            server.srv.require_role("viewer")(
+                lambda path=path: server.srv.jsonify(answers[path])
+                if answers[path] is not None else ("no", 500)))
+    return answers
+
+
+def test_the_report_works_after_a_bind(server, report):
+    server.client.post("/api/admin/bind_history", json={
+        "pci": "0000:2b:00.0", "name": "ens2f0", "kernel_driver": "ice"})
+    r = get(server, "/api/admin/report.html")
+    html = r.get_data(as_text=True)
+    assert r.status_code == 200 and html.startswith("<!DOCTYPE html>")
+    for text in ("0000:2b:00.0", "E810", "10.0.0.6", "(no interface)",
+                 "Docker is &lt;down&gt;."):
+        assert text in html
+    assert "could not be read" not in html.lower()
+
+
+def test_the_report_names_what_it_could_not_read(server, report):
+    report["/api/rdma/devices"] = report["/api/admin/health"] = None
+    html = get(server, "/api/admin/report.html").get_data(as_text=True)
+    assert "Could not be read: server health, RDMA cards." in html
+    assert "MISSING" not in html        # unknown is not missing
+
+
+def test_the_report_is_complete_with_a_login(server, report, monkeypatch):
+    monkeypatch.setattr(server.srv, "_AUTH_TOKEN_MAP", {"t0k": "viewer"})
+    assert get(server, "/api/admin/report.html").status_code == 401
+    r = get(server, "/api/admin/report.html",
+            headers={"Authorization": "Bearer t0k"})
+    html = r.get_data(as_text=True)
+    assert "E810" in html and "Could not be read" not in html
+
+
 # ---- what a card was called before DPDK took it ----
 
 def test_an_empty_value_does_not_replace_what_unbind_needs(server):

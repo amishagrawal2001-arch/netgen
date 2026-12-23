@@ -21677,6 +21677,29 @@ def admin_journal():
         return jsonify({"error": str(_e), "lines": []}), 500
 
 
+def _login_of_request():
+    """The caller's token, for calls that this server makes to itself.
+    Without it they are refused as soon as a login is set."""
+    token = request.headers.get("Authorization")
+    return {"Authorization": token} if token else {}
+
+
+def _report_interfaces(interfaces, cards):
+    """Rows for the report: what Linux says about each interface, with the
+    driver and model of its card, and the cards that DPDK has."""
+    by_name = {card.get("name"): card for card in cards}
+    rows = []
+    for row in interfaces:
+        card = by_name.pop(row.get("name"), None) or {}
+        rows.append({**row,
+                     "driver": card.get("driver"),
+                     "nic_model": card.get("card_model")})
+    rows.extend({"name": card.get("name"), "driver": card.get("driver"),
+                 "nic_model": card.get("card_model")}
+                for card in by_name.values())
+    return rows
+
+
 @app.route("/api/admin/report.html", methods=["GET"])
 @require_role("viewer")  # same surface as /admin and diag_bundle
 def admin_report_html():
@@ -21706,33 +21729,38 @@ def admin_report_html():
     # GET runs through the same Flask routing + auth + serialisers
     # as a real request.
     client = app.test_client()
+    login = _login_of_request()
+    unreadable = []
 
-    def _get_json(path: str, default):
+    def _get_json(path: str, what: str) -> Any:
+        """The answer, or {} when there is none; the report then says
+        that `what` could not be read."""
         try:
-            r = client.get(path)
-            if r.status_code != 200:
-                return default
-            return r.get_json(force=True) or default
+            r = client.get(path, headers=login)
+            if r.status_code == 200:
+                return r.get_json(force=True) or {}
+            logger.warning(f"[admin-report] {path}: HTTP {r.status_code}")
         except Exception as exc:
-            logger.debug(f"[admin-report] {path}: {exc}")
-            return default
+            logger.warning(f"[admin-report] {path}: {exc}")
+        unreadable.append(what)
+        return {}
 
-    health = _get_json("/api/admin/health", {})
-    interfaces = (_get_json("/api/interfaces", {}) or {}
-                  ).get("interfaces", [])
-    rdma_devices = (_get_json("/api/rdma/devices", {}) or {}
-                    ).get("devices", [])
-    bind_history = (_get_json("/api/admin/bind_history", {}) or {}
-                    ).get("history", [])
-    orphans = (_get_json("/api/streams/orphans", {}) or {}
-               ).get("orphans", [])
-
+    health = _get_json("/api/admin/health", "server health")
+    interfaces = _get_json("/api/interfaces", "network interfaces") or []
+    cards = _get_json("/api/dpdk/interfaces", "network cards")
     snapshot = {
         "health": health,
-        "interfaces": interfaces,
-        "rdma_devices": rdma_devices,
-        "bind_history": bind_history,
-        "orphans": orphans,
+        "interfaces": _report_interfaces(
+            interfaces, cards.get("interfaces") or []),
+        "rdma_devices": _get_json(
+            "/api/rdma/devices", "RDMA cards").get("devices") or [],
+        "bind_history": _get_json(
+            "/api/admin/bind_history",
+            "cards bound to DPDK").get("history") or {},
+        "orphans": _get_json(
+            "/api/streams/orphans",
+            "leftover traffic programs").get("orphans") or [],
+        "unreadable": unreadable,
     }
 
     # Best-effort server version — read from pyproject.toml that
@@ -21746,11 +21774,15 @@ def admin_report_html():
 
     generated_at = datetime.now(timezone.utc).strftime(
         "%Y-%m-%d %H:%M:%S UTC")
-    html = build_admin_report_html(
-        snapshot=snapshot,
-        generated_at=generated_at,
-        server_version=server_version,
-    )
+    try:
+        html = build_admin_report_html(
+            snapshot=snapshot,
+            generated_at=generated_at,
+            server_version=server_version,
+        )
+    except Exception as exc:
+        logger.exception("[admin-report] build failed")
+        return jsonify({"error": f"The report could not be made: {exc}"}), 500
     host = (health.get("hostname") or "netgen").replace(".", "-")
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     fname = f"netgen-admin-report-{host}-{ts}.html"
@@ -21808,9 +21840,10 @@ def admin_diag_bundle():
     # Uses test_client() so we run through the same Flask
     # routing/auth/serialization as a real request.
     client = app.test_client()
+    login = _login_of_request()
 
     def _fetch(path: str) -> dict:
-        r = client.get(path)
+        r = client.get(path, headers=login)
         # Some endpoints return non-JSON on error; tolerate.
         try:
             return r.get_json(force=True) or {"_status": r.status_code,
