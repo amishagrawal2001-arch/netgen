@@ -136,6 +136,26 @@ def test_failed_cleanup_is_500_and_the_db_still_has_it(rig, answer):
     assert rig.container.status == "running"
 
 
+def test_device_apply_after_a_failed_cleanup_does_not_forget_ospf(rig):
+    running(rig)
+    before = rig.row()["ospf_config"]
+    rig.frr.reject["no ipv6 ospf6 area 0.0.0.0"] = "% Configuration failed."
+    assert rig.cleanup().status_code == 500
+    resp = rig.post("/api/device/apply", {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+        "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64",
+        "loopback_ipv4": "192.255.0.11", "protocols": ["BGP", "IS-IS"],
+        "ospf_config": {"_marked_for_removal": True}})
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.frr.ospf_lines("IPv6"), "still there"
+    assert rig.row()["ospf_config"] == before and "OSPF" in rig.row()["protocols"]
+    rig.frr.reject.clear()
+    assert rig.cleanup().status_code == 200
+    assert rig.frr.ospf_lines() == []
+    assert_db_without_ospf(rig)
+
+
 def test_unknown_device_is_404(rig):
     resp = rig.cleanup()
     assert resp.status_code == 404 and resp.get_json()["error"]

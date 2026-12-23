@@ -5174,8 +5174,18 @@ def apply_device():
         if ospf_scope:
             stored_ospf_config = _ospf_config_in_scope(
                 stored_ospf_config, (_stored_row or {}).get("ospf_config") or {}, ospf_scope)
-        elif ospf_removed and not ospf_config:
-            stored_ospf_config = (_stored_row or {}).get("ospf_config") or {}
+        # v0.5.428: a removal marker is no order to forget the stored config.
+        # The client holds one while a cleanup has failed: FRR still runs the
+        # protocol, and only a cleanup that worked takes it off the database.
+        # (IS-IS: drop_unticked_isis below.)
+        marked_configs = {
+            key: label for key, label in (("bgp_config", "BGP"), ("ospf_config", "OSPF"))
+            if data.get(key) and not _sent_protocol_config(data[key])
+            and not (key == "bgp_config" and dhcp_mode == "client")}
+        kept_protocols = [
+            p for key, label in marked_configs.items() if (_stored_row or {}).get(key)
+            for p in _stored_row.get("protocols") or []
+            if str(p).upper() == label and p not in protocols]
 
         result = {
             "device_id": device_id,
@@ -6005,6 +6015,7 @@ def apply_device():
         isis_kept, apply_warnings = False, []
         if device_id:
             isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
+            isis_kept = isis_kept or bool(data.get("isis_config") and not isis_config)
             if isis_error:
                 logging.error(f"[DEVICE APPLY] IS-IS of {device_name} ({device_id}) not removed: {isis_error}")
                 apply_warnings.append({
@@ -6306,6 +6317,9 @@ def apply_device():
                         logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
                         device_db.add_device(device_data)
                     else:
+                        for key in marked_configs:
+                            del device_data[key]
+                        device_data["protocols"] = device_data["protocols"] + kept_protocols
                         logging.info(f"[DEVICE APPLY] Updating device {device_id} in database with VXLAN config")
                         device_db.update_device(device_id, device_data)
         except Exception as db_exc:
@@ -6680,7 +6694,7 @@ def apply_device():
                     
                     # Update protocols list if provided
                     if protocols:
-                        update_data["protocols"] = protocols
+                        update_data["protocols"] = protocols + kept_protocols
                         logging.info(f"[DEVICE APPLY] Updating protocols list for device {device_name}: {protocols}")
                     
                     # Update database if there are changes

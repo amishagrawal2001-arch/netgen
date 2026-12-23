@@ -52,6 +52,49 @@ def test_device_apply_ignores_the_marker(rig, marker):
         assert rig.row()[f"{p}_config"] == {}
 
 
+STORED = {
+    "bgp": {"bgp_asn": 65001, "bgp_neighbor_ipv4": "10.77.0.2"},
+    "ospf": ui_config("ngt0"),
+    "isis": {"area_id": "49.0001.1922.5500.0011.00"}}
+LABEL = {"bgp": "BGP", "ospf": "OSPF", "isis": "IS-IS"}
+
+
+@pytest.mark.parametrize("marker", [m for m in MARKERS if m])
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_device_apply_keeps_what_the_marker_did_not_remove(rig, protocol, marker):
+    """The cleanup failed, so FRR still runs it. The marker is no config,
+    and no order to forget the stored one either."""
+    rig.add_device(protocols=["OSPF", "BGP", "IS-IS"], **{f"{p}_config": STORED[p] for p in PROTOCOLS})
+    others = [p for p in PROTOCOLS if p != protocol]
+    resp = rig.post("/api/device/apply", dict(apply_body(
+        **{f"{p}_config": STORED[p] for p in others}, **{f"{protocol}_config": marker}),
+        protocols=[LABEL[p] for p in others]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    row = rig.row()
+    assert not rig.called[protocol].called
+    assert {p: row[f"{p}_config"] for p in PROTOCOLS} == STORED
+    assert sorted(row["protocols"]) == ["BGP", "IS-IS", "OSPF"]
+    # Once it is gone, the marker does not bring the label back.
+    gone = {f"{protocol}_config": {}}
+    if protocol == "isis":   # the label alone counts there, see row_has_isis; remove_isis drops both
+        gone["protocols"] = ["BGP", "OSPF"]
+    rig.db.update_device(DEVICE_ID, gone)
+    assert rig.post("/api/device/apply", dict(apply_body(**{f"{protocol}_config": marker}),
+                                              protocols=[])).status_code == 200
+    join_threads()
+    assert rig.row()[f"{protocol}_config"] == {} and LABEL[protocol] not in rig.row()["protocols"]
+
+
+def test_device_apply_of_a_dhcp_client_still_drops_bgp(rig):
+    rig.add_device(bgp_config=STORED["bgp"])
+    resp = rig.post("/api/device/apply", apply_body(
+        bgp_config={"_marked_for_removal": True}, dhcp_config={"mode": "client"}))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.row()["bgp_config"] == {} and "BGP" not in rig.row()["protocols"]
+
+
 def test_device_apply_of_a_new_device_does_not_store_the_marker(rig):
     resp = rig.post("/api/device/apply", apply_body(
         bgp_config={"bgp_asn": 65001, "bgp_neighbor_ipv4": "10.77.0.2"},
