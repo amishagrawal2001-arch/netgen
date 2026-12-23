@@ -974,6 +974,124 @@ def test_missing_device_and_container_stay_404(rig, path):
     assert "error" in resp.get_json()
 
 
+# ─── A deleted IS-IS must not come back from the database ────────────
+#
+# Live (23 Dec): Delete cleaned FRR but the row kept isis_config, and
+# /api/device/start (Start on the Devices tab, every BGP Apply)
+# configures what the row holds.
+
+
+def _device_start(rig):
+    """What the Devices tab sends: protocols, but no configs."""
+    rig.srv.device_db.update_device(DEVICE_ID, {"status": "Running"})
+    return rig.post("/api/device/start", {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0",
+        "vlan": "0", "ipv4": "10.77.0.1", "ipv6": "", "protocols": ["BGP", "IS-IS"]})
+
+
+def _assert_forgotten(rig, protocols):
+    row = rig.row()
+    assert row["isis_config"] == {}
+    assert row["protocols"] == protocols
+    _assert_db_stopped(rig)
+
+
+@pytest.fixture
+def quiet_host(monkeypatch):
+    """Device Start also sets up the host interface; not under test."""
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k:
+                        subprocess.CompletedProcess(cmd, 0, "", ""))
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_device_start_does_not_bring_deleted_isis_back(rig, quiet_host, remove):
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    assert getattr(rig, remove)().status_code == 200
+    _assert_forgotten(rig, ["BGP"])
+    assert _device_start(rig).status_code == 200
+    rig.frr.assert_no_isis()
+
+
+def test_device_start_still_restores_a_stopped_isis(rig, quiet_host):
+    """Stop is not Delete. Also proves the test above can fail."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    assert rig.toggle("stop").status_code == 200
+    rig.frr.assert_no_isis()
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert rig.row()["protocols"] == ["BGP", "IS-IS"]
+    assert _device_start(rig).status_code == 200
+    assert ROUTER in rig.frr.routers
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_delete_without_container_forgets_the_config_too(rig, remove):
+    rig.add_device(protocols=["ISIS", "OSPF"])
+    rig.configure()
+    import docker.errors
+    rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("gone")
+    assert getattr(rig, remove)().status_code == 404
+    _assert_forgotten(rig, ["OSPF"])
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_failed_delete_keeps_the_config(rig, remove):
+    """FRR refused, or Docker is down: IS-IS may still run, so the
+    client must be able to try again and must not hear "gone"."""
+    rig.add_device()
+    rig.configure()
+    rig.frr.reject[f"no {ROUTER}"] = "% Unknown command: no router isis CORE"
+    assert getattr(rig, remove)().status_code == 500
+    assert rig.row()["isis_config"]["area_id"] == NET
+    rig.frr.reject.clear()
+    rig.mgr.client.containers.get.side_effect = RuntimeError("docker is down")
+    resp = getattr(rig, remove)()
+    assert resp.status_code == 500
+    assert "docker is down" in resp.get_json()["error"]
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert rig.row()["protocols"] == ["IS-IS"]
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_delete_says_so_when_the_config_cannot_be_forgotten(rig, monkeypatch, remove):
+    rig.add_device()
+    rig.configure()
+    real = rig.db.update_device
+    monkeypatch.setattr(rig.db, "update_device", lambda d, data:
+                        False if data.get("isis_config") == {} else real(d, data))
+    resp = getattr(rig, remove)()
+    assert resp.status_code == 500
+    assert "saved configuration could not be deleted" in resp.get_json()["error"]
+
+
+def test_device_apply_does_not_take_the_removal_marker_for_a_config(rig, quiet_host):
+    """Device Apply between Delete and Apply ISIS sends the marker."""
+    rig.add_device(protocols=["IS-IS"])
+    rig.configure()
+    assert rig.cleanup().status_code == 200
+    with patch.object(rig.srv, "_configure_routing_protocols", return_value={}) as configure:
+        resp = rig.post("/api/device/apply", {
+            "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv4_mask": "30", "protocols": ["IS-IS"],
+            "isis_config": {"_marked_for_removal": True}})
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.row()["isis_config"] == {}
+    assert all(not call.kwargs.get("isis_config") for call in configure.call_args_list)
+    rig.frr.assert_no_isis()
+
+
+def test_isis_added_again_after_delete_has_only_the_new_values(rig):
+    rig.add_device()
+    rig.configure(metric="77")
+    assert rig.cleanup().status_code == 200
+    config = _client_config()
+    del config["metric"]
+    assert rig.apply(config).status_code == 200
+    assert rig.row()["isis_config"].get("metric") != "77"
+    assert {"IS-IS", "ISIS"} & set(rig.row()["protocols"])
+
+
 # ─── The shared normaliser ───────────────────────────────────────────
 
 

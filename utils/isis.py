@@ -340,6 +340,40 @@ def isis_config_or_stored(raw: Any, device_data: Any) -> Dict[str, Any]:
     return dict(_isis_config_dict(row.get("isis_config")) or _isis_config_dict(row.get("is_is_config")))
 
 
+def is_isis_removal_request(raw: Any) -> bool:
+    """v0.5.428: True for the config the client sends after a Delete
+    (``{"_marked_for_removal": true}``): IS-IS is to go, not to pause."""
+    return bool(_isis_config_dict(raw).get("_marked_for_removal"))
+
+
+def forget_isis_config(device_db: Any, device_id: str) -> bool:
+    """v0.5.428: drop the stored IS-IS config of a device, after a Delete.
+
+    Delete used to clean FRR only. The row kept ``isis_config``, and
+    /api/device/start (Start on the Devices tab, and every BGP Apply)
+    configures whatever the row holds: the deleted IS-IS came back.
+    Stop keeps the config on purpose; Start needs it. False when the row
+    could not be updated."""
+    with _isis_device_lock(device_id):
+        row = device_db.get_device(device_id)
+        if not row:
+            return False    # get_device answers None on a DB error too
+        protocols = row.get("protocols") or []
+        update = {
+            "isis_config": {},
+            "isis_running": False, "isis_established": False, "isis_state": "Down",
+            "isis_neighbors": None, "isis_areas": None, "isis_system_id": None,
+            "isis_net": None, "isis_uptime": None,
+        }
+        if isinstance(protocols, list):
+            update["protocols"] = [p for p in protocols
+                                   if str(p).upper() not in ("ISIS", "IS-IS")]
+        elif isinstance(protocols, dict):
+            update["protocols"] = {k: v for k, v in protocols.items()
+                                   if str(k).upper() not in ("ISIS", "IS-IS")}
+        return bool(device_db.update_device(device_id, update))
+
+
 def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface: Any = None,
                            *, use_stored: bool = True) -> str:
     """v0.5.428: the interface IS-IS runs on; one rule for configure,

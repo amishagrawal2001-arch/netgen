@@ -3844,8 +3844,12 @@ def stop_isis():
         # after a Delete sends only {"_marked_for_removal": true}, which
         # is not a config either.
         from utils.isis import (
+            forget_isis_config, is_isis_removal_request,
             isis_config_or_stored, normalize_isis_interface, resolve_isis_interface,
         )
+        # Apply on a deleted IS-IS: the stored config goes too. A plain
+        # Stop keeps it for the next Start.
+        removal = is_isis_removal_request(isis_config)
         isis_config = isis_config_or_stored(isis_config, device)
         
         logging.info(f"[ISIS STOP] ISIS config from request or device: {isis_config}")
@@ -3857,6 +3861,7 @@ def stop_isis():
                 isis_config, device, data.get("interface")))
         
         # Ensure FRR container exists - use FRRDockerManager
+        import docker.errors
         from utils.frr_docker import FRRDockerManager
         frr_manager = FRRDockerManager()
         
@@ -3867,9 +3872,16 @@ def stop_isis():
             if container.status != "running":
                 logging.info(f"[ISIS STOP] Container {container_name} not running, starting it...")
                 container.start()
-        except Exception:
+        except docker.errors.NotFound:
             logging.error(f"[ISIS STOP] Container {container_name} not found")
+            if removal and not forget_isis_config(device_db, device_id):
+                return jsonify({"error": _ISIS_FORGET_FAILED}), 500
             return jsonify({"error": f"Container not found: {container_name}"}), 404
+        except Exception as exc:
+            # v0.5.428: a Docker outage is not "container missing": the
+            # client reads 404 as "already gone" and drops the config.
+            logging.error(f"[ISIS STOP] Container {container_name} lookup/start failed: {exc}")
+            return jsonify({"error": f"Failed to reach container {container_name}: {exc}"}), 500
         
         # Stop ISIS using the updated function
         from utils.isis import stop_isis_neighbor
@@ -3877,6 +3889,9 @@ def stop_isis():
         success = stop_isis_neighbor(device_id, device_name, None, isis_config)
         
         if success:
+            if removal and not forget_isis_config(device_db, device_id):
+                logging.error(f"[ISIS STOP] {_ISIS_FORGET_FAILED} (device {device_id})")
+                return jsonify({"error": _ISIS_FORGET_FAILED}), 500
             logging.info(f"[ISIS STOP] Successfully stopped ISIS for {device_name}")
             return jsonify({
                 "status": "success",
@@ -3895,6 +3910,9 @@ def stop_isis():
         import traceback
         logging.error(f"[ISIS STOP ERROR] Traceback: {traceback.format_exc()}")
         return jsonify({"error": str(e)}), 500
+
+_ISIS_FORGET_FAILED = ("IS-IS was stopped, but its saved configuration could not be deleted; "
+                       "starting the device would bring it back")
 
 def _isis_device_container_name(device_id, device):
     """v0.5.428: resolve a device's FRR container for the IS-IS
@@ -4059,9 +4077,14 @@ def cleanup_isis():
 
         # v0.5.428: derive the container from the device id (the
         # `container_id` column is never populated).
+        from utils.isis import forget_isis_config
         device_name, container_name, err = _isis_device_container_name(device_id, device)
         if err is not None:
             logging.info(f"[ISIS CLEANUP] {err[0]['error']} (device {device_id})")
+            # No container: nothing runs IS-IS, but Device Start would
+            # create one from the stored config.
+            if err[1] == 404 and not forget_isis_config(device_db, device_id):
+                return jsonify({"error": _ISIS_FORGET_FAILED}), 500
             return jsonify(err[0]), err[1]
 
         # Stop ISIS on the device
@@ -4070,6 +4093,9 @@ def cleanup_isis():
         success = stop_isis_neighbor(device_id, device_name, container_name, isis_config)
         
         if success:
+            if not forget_isis_config(device_db, device_id):
+                logging.error(f"[ISIS CLEANUP] {_ISIS_FORGET_FAILED} (device {device_id})")
+                return jsonify({"error": _ISIS_FORGET_FAILED}), 500
             logging.info(f"[ISIS CLEANUP] Successfully cleaned up ISIS for device {device_id}")
             return jsonify({
                 "status": "success",
@@ -4733,6 +4759,11 @@ def apply_device():
             bgp_config = {}
         ospf_config = data.get("ospf_config", {})
         isis_config = data.get("isis_config", {})
+        # v0.5.428: a deleted IS-IS waiting for its own Apply is no
+        # config: neither run it nor store the marker as one.
+        from utils.isis import is_isis_removal_request
+        if is_isis_removal_request(isis_config):
+            isis_config = {}
         
         logging.info(f"[DEVICE APPLY] ID={device_id} Name='{device_name}' Interface='{interface}' VLAN={vlan}")
         logging.info(f"[DEVICE APPLY] IPv4={ipv4}/{ipv4_mask} IPv6={ipv6}/{ipv6_mask}")
