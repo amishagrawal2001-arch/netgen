@@ -1286,6 +1286,42 @@ class FRRDockerManager:
             logger.error(f"[VRF] _create_vrf({device_id}, {iface_name}): {exc}")
             return None
 
+    def _remove_loopback_addresses(self, device_id: str) -> None:
+        """v0.5.428: take a removed device's loopback addresses off the host.
+
+        Containers use the host's network, so they are on the host's own
+        `lo`. FRR in the container used to be asked for this, but the client
+        stops the container before it removes the device: the addresses
+        stayed. One that another device has as well is left alone."""
+        try:
+            import ipaddress
+            from utils.device_database import DeviceDatabase
+            rows = {row.get("device_id"): row for row in DeviceDatabase().get_all_devices()}
+            device = rows.pop(device_id, None) or {}
+
+            def _address(row, column):
+                try:
+                    return ipaddress.ip_address(str(row.get(column) or "").split("/")[0].strip())
+                except ValueError:
+                    return None
+
+            for column in ("loopback_ipv4", "loopback_ipv6"):
+                address = _address(device, column)
+                if address is None or address.is_loopback or address.is_unspecified:
+                    continue
+                if any(_address(row, column) == address for row in rows.values()):
+                    logger.info(f"[FRR] Keeping loopback {address}: another device has it too")
+                    continue
+                done = subprocess.run(
+                    ["ip", "addr", "del", f"{address}/{address.max_prefixlen}", "dev", "lo"],
+                    capture_output=True, text=True, timeout=10)
+                if done.returncode == 0:
+                    logger.info(f"[FRR] Removed loopback {address} of device {device_id} from the host")
+                elif "Cannot assign requested address" not in (done.stderr or ""):     # = not there
+                    logger.warning(f"[FRR] Could not remove loopback {address}: {(done.stderr or '').strip()}")
+        except Exception as exc:
+            logger.warning(f"[FRR] Could not remove the loopback addresses of {device_id}: {exc}")
+
     def _remove_vrf(self, device_id: str, iface_name: Optional[str] = None) -> bool:
         """Detach iface from VRF (if known) and delete the VRF.
         Safe to call when nothing exists.
@@ -2392,68 +2428,6 @@ class FRRDockerManager:
             _removed_ok = False
             _vrf_ok = None
             if container is not None:
-                # Loopback cleanup happens before stop/remove.
-                if remove:
-                    try:
-                        from utils.device_database import DeviceDatabase
-                        device_db = DeviceDatabase()
-                        device_data = device_db.get_device(device_id) if device_id else None
-
-                        if device_data:
-                            loopback_ipv4 = device_data.get('loopback_ipv4', '')
-                            loopback_ipv6 = device_data.get('loopback_ipv6', '')
-
-                            if loopback_ipv4 or loopback_ipv6:
-                                logger.info(f"[FRR] Removing loopback IPs from container {container_name} before removal")
-
-                                # Build vtysh commands to remove loopback IPs
-                                vtysh_commands = [
-                                    "configure terminal",
-                                    "interface lo",
-                                ]
-
-                                # Remove IPv4 loopback if configured
-                                if loopback_ipv4:
-                                    loopback_ipv4_clean = loopback_ipv4.split('/')[0] if '/' in loopback_ipv4 else loopback_ipv4
-                                    vtysh_commands.append(f" no ip address {loopback_ipv4_clean}/32")
-                                    logger.info(f"[FRR] Removing loopback IPv4 {loopback_ipv4_clean}/32 from container {container_name}")
-
-                                # Remove IPv6 loopback if configured
-                                if loopback_ipv6:
-                                    loopback_ipv6_clean = loopback_ipv6.split('/')[0] if '/' in loopback_ipv6 else loopback_ipv6
-                                    vtysh_commands.append(f" no ipv6 address {loopback_ipv6_clean}/128")
-                                    logger.info(f"[FRR] Removing loopback IPv6 {loopback_ipv6_clean}/128 from container {container_name}")
-
-                                vtysh_commands.extend([
-                                    "exit",
-                                    "exit",
-                                ])
-
-                                # Execute commands using here-doc to maintain context
-                                config_commands = "\n".join(vtysh_commands)
-                                exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-
-                                try:
-                                    # v0.5.419 (audit stream-GG6 + GG12): pre-fix
-                                    # passed `timeout=10` to `container.exec_run`
-                                    # which docker-py does not accept — kwarg was
-                                    # silently discarded or raised TypeError
-                                    # swallowed by the outer except. Use the
-                                    # threading wrapper so the timeout is real.
-                                    loopback_result = _exec_run_with_timeout(container, ["bash", "-c", exec_cmd], timeout_sec=10.0)
-                                    if loopback_result is None:
-                                        logger.warning(f"[FRR] loopback-cleanup vtysh in {container_name} exceeded 10s timeout (GG6)")
-                                    elif loopback_result.exit_code == 0:
-                                        logger.info(f"[FRR] Successfully removed loopback IPs from container {container_name}")
-                                    else:
-                                        output_str = loopback_result.output.decode('utf-8') if isinstance(loopback_result.output, bytes) else str(loopback_result.output)
-                                        logger.warning(f"[FRR] Failed to remove loopback IPs from container {container_name}: {output_str}")
-                                except Exception as loopback_error:
-                                    logger.warning(f"[FRR] Error removing loopback IPs from container {container_name}: {loopback_error}")
-                    except Exception as cleanup_error:
-                        logger.warning(f"[FRR] Could not remove loopback IPs before container removal: {cleanup_error}")
-                        # Continue with container removal even if loopback cleanup fails
-
                 logger.info(f"[FRR] Stopping container {container_name}")
                 try:
                     container.stop(timeout=10)
@@ -2483,6 +2457,9 @@ class FRRDockerManager:
                     logger.info(f"[FRR] Container {container_name} stopped successfully (not removed)")
             else:
                 logger.info(f"[FRR] Container {container_name} not found")
+
+            if remove:
+                self._remove_loopback_addresses(device_id)
 
             # v0.5.382 (W3 + W1): VRF teardown + table release always
             # run on remove=True, regardless of whether container.stop
