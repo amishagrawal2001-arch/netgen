@@ -298,11 +298,15 @@ def test_delete_long_reason_is_capped(env):
 PENDING_CONFIG = {"_marked_for_removal": True}
 
 
-def _apply(env):
-    """Apply with no row selected (= every device); returns the results dialog."""
+def _apply(env, select=None):
+    """Apply on the `select`ed device's row, or with no row selected (= every
+    device); returns the results dialog."""
     env.results.clear()
     env.posts.clear()
-    env.tab.isis_table.clearSelection()
+    table = env.tab.isis_table
+    table.clearSelection()
+    if select:
+        table.selectRow([r[0] for r in env.isis_rows()].index(select))
     env.tab.isis_handler.apply_isis_configurations()
     assert env.spin(lambda: env.results), "Apply never reported a result"
     assert len(env.results) == 1
@@ -356,6 +360,19 @@ def test_apply_reports_a_partial_removal(env):
     assert seen["title"] == "ISIS Configuration Removal Partial"
     assert "1 succeeded, 1 failed" in seen["summary"]
     assert _gone_locally(good) and _marked(bad)
+
+
+def test_apply_on_a_selected_row_removes_only_that_device(env):
+    """Selecting the Pending Removal row and clicking Apply is the usual
+    retry. The marker must go to stop, never to configure."""
+    other = env.add("isisA", "d-a", config=PENDING_CONFIG)
+    device = env.add("isisB", "d-b", config=PENDING_CONFIG)
+    seen = _apply(env, select="isisB")
+    assert [(u, j["device_id"]) for u, j in env.posts] == [
+        (f"{SERVER}/api/device/isis/stop", "d-b")]
+    assert seen["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device)
+    assert _marked(other) and [r[0] for r in env.isis_rows()] == ["isisA"]
 
 
 def test_failed_configure_is_not_titled_partially_applied(env):
