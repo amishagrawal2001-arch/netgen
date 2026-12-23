@@ -10864,6 +10864,20 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         if not is_ipv4_only:
             cleanup_commands.append(f"no route-map {_rm['rm_export_v6']} permit 10")
 
+        # v0.5.428: `no neighbor X route-map <name> in` removes the
+        # inbound map whatever its name, which left the neighbor with NO
+        # inbound policy after a pool detach — under FRR's
+        # ebgp-requires-policy an eBGP peer then discards every route it
+        # receives. Put the inbound permit-all back in the neighbor's
+        # own AF (the one configure_bgp_for_device activates it in).
+        # Outbound stays removed, exactly as before.
+        from utils.frr_docker import (
+            bgp_inbound_permit_all_rm_lines,
+            bgp_inbound_permit_all_neighbor_line,
+        )
+        _nbr_is_v6 = ":" in (neighbor_ip or "")
+        cleanup_commands.extend(bgp_inbound_permit_all_rm_lines())
+
         # Remove BGP redistribution and route-map configurations based on AF
         cleanup_commands.append(_bgp_router_clause(bgp_asn, device_id))
 
@@ -10873,8 +10887,10 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
                 f"  no redistribute static route-map {_rm['rm_export']}",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import']} in",
-                " exit-address-family"
             ])
+            if not _nbr_is_v6:
+                cleanup_commands.append(f"  {bgp_inbound_permit_all_neighbor_line(neighbor_ip)}")
+            cleanup_commands.append(" exit-address-family")
 
         if not is_ipv4_only:
             cleanup_commands.extend([
@@ -10882,8 +10898,10 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
                 f"  no redistribute static route-map {_rm['rm_export_v6']}",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export_v6']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import_v6']} in",
-                " exit-address-family"
             ])
+            if _nbr_is_v6:
+                cleanup_commands.append(f"  {bgp_inbound_permit_all_neighbor_line(neighbor_ip)}")
+            cleanup_commands.append(" exit-address-family")
         
         cleanup_commands.extend([
             "exit",
@@ -12842,11 +12860,23 @@ def start_bgp():
                 logging.info(f"[BGP START] BGP configuration is complete, proceeding with standard start")
 
         # Build vtysh commands to remove shutdown from BGP neighbors that need to be started.
+        # v0.5.428: also (re)bind the inbound permit-all in each started
+        # neighbor's AF. Neighbors configured before this release have
+        # no inbound policy, so under FRR's ebgp-requires-policy an eBGP
+        # peer discards every route it receives; binding it here lets
+        # Start heal them without a full re-apply. Neighbors with route
+        # pools get RM-IMPORT-<slug> back from the restore thread below
+        # (both accept everything). Outbound is untouched.
+        from utils.frr_docker import (
+            bgp_inbound_permit_all_rm_lines,
+            bgp_inbound_permit_all_neighbor_line,
+        )
         # Scope the `router bgp` block to the device's VRF so we edit
         # the instance that's actually peering (the default-VRF block
         # is a phantom from the image init — see _bgp_router_clause).
         commands = [
             "configure terminal",
+            *bgp_inbound_permit_all_rm_lines(),
             _bgp_router_clause(bgp_asn, device_id),
         ]
 
@@ -12854,7 +12884,15 @@ def start_bgp():
         for neighbor_type, neighbor_ip in neighbors_to_start:
             commands.append(f"no neighbor {neighbor_ip} shutdown")
             logging.info(f"[BGP START] Adding no shutdown command for {neighbor_type} neighbor {neighbor_ip}")
-            
+
+        for neighbor_type, neighbor_ip in neighbors_to_start:
+            _afi = "ipv6" if ":" in neighbor_ip else "ipv4"
+            commands.extend([
+                f" address-family {_afi} unicast",
+                f"  {bgp_inbound_permit_all_neighbor_line(neighbor_ip)}",
+                " exit-address-family",
+            ])
+
         commands.extend([
             "end",
             "write"

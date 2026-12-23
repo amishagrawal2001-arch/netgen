@@ -54,6 +54,50 @@ def _vtysh_output_has_error(output: str) -> bool:
     return False
 
 
+# v0.5.428: inbound permit-all policy for BGP neighbors.
+#
+# The netgen-frr image runs FRR 8.5 with `frr defaults traditional`,
+# where `bgp ebgp-requires-policy` is ON: an eBGP neighbor/AF with no
+# inbound policy DISCARDS every UPDATE it receives (and one with no
+# outbound policy advertises nothing). `show bgp summary` shows
+# "(Policy)" in State/PfxRcd while the session is Established, so the
+# status API reported a healthy peer that silently dropped every route
+# the DUT sent. Route pools attach RM-IMPORT-<slug> in / RM-EXPORT-<slug>
+# out per AF, but a neighbor/AF with no pools had no inbound policy.
+#
+# Every neighbor-config generator now attaches this match-less
+# permit-all route-map inbound (route-pool configure replaces it with
+# RM-IMPORT-<slug>, which also accepts everything; pool cleanup puts it
+# back). Outbound policy is deliberately untouched — we do NOT use
+# `no bgp ebgp-requires-policy`, because configure_bgp_for_device emits
+# `network <connected-subnet>` statements that would then start being
+# advertised to eBGP peers that receive nothing today.
+#
+# A dedicated name instead of the template's PERMIT_ALL: that map has
+# `match ip address PERMIT_ALL` against an access-list the template
+# declares in non-FRR syntax (`ip access-list standard ...`), and an
+# IPv4 match can never permit IPv6 routes. A route-map entry with no
+# match clause matches every prefix of every AF. It is harmless on
+# iBGP neighbors (no set clauses → no-op), so it is applied uniformly
+# and the cleanup path doesn't need to know the peer type.
+BGP_INBOUND_PERMIT_ALL_RM = "NETGEN-IMPORT-ALL"
+
+
+def bgp_inbound_permit_all_rm_lines() -> List[str]:
+    """Config-node vtysh lines that (re)define the inbound permit-all
+    route-map. Idempotent: re-entering an existing entry changes
+    nothing. Must be emitted in CONFIG node (e.g. right after
+    `configure terminal`); leaves vtysh back in CONFIG node."""
+    return [f"route-map {BGP_INBOUND_PERMIT_ALL_RM} permit 10", "exit"]
+
+
+def bgp_inbound_permit_all_neighbor_line(neighbor_ip: str) -> str:
+    """Address-family-node line binding the permit-all map inbound.
+    FRR replaces any existing inbound route-map, so re-applying is
+    idempotent."""
+    return f"neighbor {neighbor_ip} route-map {BGP_INBOUND_PERMIT_ALL_RM} in"
+
+
 # v0.5.419 (audit stream-GG2): container_name → device_id strip
 # helper. Pre-fix, `configure_bgp_neighbor` and friends only
 # stripped the `ostg-frr-` prefix, so DHCP-client devices
@@ -2705,6 +2749,9 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
 
         commands = [
             "configure terminal",
+            # v0.5.428: define the inbound permit-all route-map (config
+            # node, before `router bgp`) — see BGP_INBOUND_PERMIT_ALL_RM.
+            *bgp_inbound_permit_all_rm_lines(),
             router_bgp_cmd,
         ]
         # Get router-id (must be loopback IPv4)
@@ -2762,12 +2809,16 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
             f"neighbor {neighbor_ip} timers {neighbor_config.get('keepalive', 30)} {neighbor_config.get('hold_time', 90)}",
         ])
         
-        # Configure address family based on protocol
+        # Configure address family based on protocol.
+        # v0.5.428: bind the inbound permit-all so an eBGP neighbor with
+        # no route pools doesn't discard every received route under
+        # ebgp-requires-policy. Outbound is left alone (pools own it).
         if is_ipv6:
             # IPv6 address family
             commands.extend([
                 "address-family ipv6 unicast",
                 f"neighbor {neighbor_ip} activate",
+                bgp_inbound_permit_all_neighbor_line(neighbor_ip),
                 "exit-address-family"
             ])
         else:
@@ -2775,6 +2826,7 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
             commands.extend([
                 "address-family ipv4 unicast",
                 f"neighbor {neighbor_ip} activate",
+                bgp_inbound_permit_all_neighbor_line(neighbor_ip),
                 "exit-address-family"
             ])
         
