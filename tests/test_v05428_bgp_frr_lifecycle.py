@@ -956,6 +956,14 @@ def test_stop_without_a_selection_stops_all_neighbors(rig):
     assert rig.neighbors() == {A4: False, B4: False, A6: False}
 
 
+def test_stop_of_a_bgp_that_waits_for_its_removal(rig):
+    """The client has no config for it. That was a 400."""
+    assert rig.configure(config()) == 200
+    assert rig.stop({}) == 200, rig.last
+    assert rig.neighbors() == {A4: True, A6: True}
+    assert rig.post("/api/device/bgp/stop", device_id="") == 400
+
+
 def test_stop_one_of_several_neighbors(rig):
     cfg = config(v4=f"{A4},{B4}")
     assert rig.configure(cfg) == 200, rig.last

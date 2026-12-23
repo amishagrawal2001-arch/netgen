@@ -12872,11 +12872,11 @@ def stop_bgp():
     try:
         device_id = data.get("device_id")
         device_name = data.get("device_name")
-        # Handle both 'bgp_config' and 'bgp' field names for backward compatibility
-        bgp_config = data.get("bgp_config", data.get("bgp", {}))
         
-        if not device_id or not bgp_config:
-            return jsonify({"error": "Missing device_id or BGP configuration"}), 400
+        # v0.5.428: without a config too, which Stop does not use. A BGP
+        # that waits for its removal has none, and may still be running.
+        if not device_id:
+            return jsonify({"error": "Missing device_id"}), 400
 
         device_data = device_db.get_device(device_id)
         if not device_data:
