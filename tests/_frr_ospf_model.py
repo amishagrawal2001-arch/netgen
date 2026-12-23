@@ -453,6 +453,22 @@ def make_rig(tmp_path, monkeypatch, frr=None):
     ospf.OSPF_INSTANCES.pop(DEVICE_ID, None)
 
 
+def ospf_lock_is_held():
+    """Whether another thread would have to wait for the device's lock."""
+    from utils import ospf
+    lock, got = ospf._ospf_device_lock(DEVICE_ID), []
+
+    def probe():
+        got.append(lock.acquire(blocking=False))
+        if got[0]:
+            lock.release()
+
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join()
+    return not got[0]
+
+
 def join_threads(timeout=10):
     """Wait for the route-pool threads the handlers start."""
     for t in threading.enumerate():

@@ -7,10 +7,14 @@ anyway. The database kept OSPF, so the next Device Start brought it back.
 """
 from __future__ import annotations
 
+import threading
+from unittest.mock import patch
+
 import pytest
 
 from tests._frr_ospf_model import (
-    BGP_ISIS_BLOCKS, DEVICE_ID, DEVICE_NAME, FakeFrr, join_threads, make_rig, ui_config,
+    BGP_ISIS_BLOCKS, DEVICE_ID, DEVICE_NAME, FakeFrr, join_threads, make_rig, ospf_lock_is_held,
+    ui_config,
 )
 
 
@@ -154,6 +158,88 @@ def test_device_apply_after_a_failed_cleanup_does_not_forget_ospf(rig):
     assert rig.cleanup().status_code == 200
     assert rig.frr.ospf_lines() == []
     assert_db_without_ospf(rig)
+
+
+@pytest.fixture
+def late_apply(rig):
+    """A Device Apply that has answered 200; ``go()`` lets its background
+    thread configure the protocols, which it does 1 to 10 s later."""
+    gate = threading.Event()
+    real = rig.srv._configure_routing_protocols
+
+    def late(**kwargs):
+        assert gate.wait(10)
+        return real(**kwargs)
+
+    def go():
+        gate.set()
+        join_threads()
+
+    running(rig)
+    with patch.object(rig.srv, "_configure_routing_protocols", late), \
+         patch("utils.bgp.configure_bgp_for_device", return_value=True):
+        resp = rig.post("/api/device/apply", {
+            "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64",
+            "loopback_ipv4": "192.255.0.11", "protocols": ["OSPF"], "ospf_config": ui_config("ngt0")})
+        assert resp.status_code == 200, resp.get_json()
+        rig.go = go
+        yield rig
+        go()
+
+
+def test_cleanup_right_after_a_device_apply(late_apply):
+    rig = late_apply
+    assert rig.cleanup().status_code == 200
+    rig.go()
+    assert rig.frr.ospf_lines() == []
+    assert rig.row()["ospf_config"] == {}
+
+
+@pytest.mark.parametrize("gone,kept", [("ipv4", "IPv6"), ("ipv6", "IPv4")])
+def test_family_removal_right_after_a_device_apply(late_apply, gone, kept):
+    rig = late_apply
+    assert rig.configure({"_removed_address_families": [gone]}).status_code == 200
+    rig.go()
+    assert rig.frr.attached(kept) and rig.frr.ospf_lines("IPv" + gone[-1]) == []
+
+
+def test_device_apply_alone_still_configures_ospf(late_apply):
+    rig = late_apply
+    rig.frr.routers.clear()
+    rig.go()
+    assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+
+
+def test_device_apply_whose_database_write_failed_still_configures(rig):
+    """Then the row says nothing about a delete."""
+    with patch.object(rig.db, "add_device", return_value=False):
+        resp = rig.post("/api/device/apply", {
+            "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv4_mask": "30", "loopback_ipv4": "192.255.0.11",
+            "protocols": ["OSPF"], "ospf_config": ui_config("ngt0")})
+        assert resp.status_code == 200, resp.get_json()
+        join_threads()
+    assert rig.frr.attached("IPv4")
+
+
+@pytest.mark.parametrize("removal", [
+    lambda rig: rig.cleanup(),
+    lambda rig: rig.configure({"_removed_address_families": ["ipv4", "ipv6"]})])
+def test_removal_holds_the_lock_until_the_database_knows(rig, removal):
+    """Else a waiting Apply gets in between, and reads that OSPF is still
+    wanted."""
+    running(rig)
+    held = []
+    real = rig.db.update_device
+
+    def update(*args):
+        held.append(ospf_lock_is_held())
+        return real(*args)
+
+    with patch.object(rig.db, "update_device", update):
+        assert removal(rig).status_code == 200
+    assert held and held[0], "the first write is the removal's"
 
 
 def test_unknown_device_is_404(rig):

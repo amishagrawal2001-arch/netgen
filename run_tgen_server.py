@@ -400,28 +400,46 @@ def _remove_ospf_families(device_id, families, deleted=()):
     FRR, then in the database. Returns None, or the short reason it
     failed; the database is then unchanged. The rest of the stored config
     stays. ``deleted``: the ones the user deleted, see _ospf_config_without."""
-    from utils.ospf import pop_ospf_error, remove_ospf_families
-    device = device_db.get_device(device_id)
-    _name, _container, err = _isis_device_container_name(device_id, device or {})
-    if err is not None and err[1] != 404:
-        return err[0]["error"]
-    # No container, no OSPF.
-    if err is None and not remove_ospf_families(device_id, families):
-        return pop_ospf_error() or "see the server log"
-    if not device:
+    from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_families
+    # Until the database knows, see _ospf_config_unless_deleted.
+    with _ospf_device_lock(device_id):
+        device = device_db.get_device(device_id)
+        _name, _container, err = _isis_device_container_name(device_id, device or {})
+        if err is not None and err[1] != 404:
+            return err[0]["error"]
+        # No container, no OSPF.
+        if err is None and not remove_ospf_families(device_id, families):
+            return pop_ospf_error() or "see the server log"
+        if not device:
+            return None
+        pool_keys = list(_ospf_pool_attachments(device_id, families))
+        updates = {}
+        if device.get("ospf_config"):
+            updates["ospf_config"] = _ospf_config_without(device["ospf_config"], families, deleted)
+        for family in families:
+            updates[f"ospf_{family.lower()}_running"] = False
+            updates[f"ospf_{family.lower()}_established"] = False
+        if not device_db.update_device(device_id, updates):
+            return "the database was not updated"
+        for key in pool_keys:
+            device_db.remove_device_route_pools(device_id, key)
         return None
-    pool_keys = list(_ospf_pool_attachments(device_id, families))
-    updates = {}
-    if device.get("ospf_config"):
-        updates["ospf_config"] = _ospf_config_without(device["ospf_config"], families, deleted)
-    for family in families:
-        updates[f"ospf_{family.lower()}_running"] = False
-        updates[f"ospf_{family.lower()}_established"] = False
-    if not device_db.update_device(device_id, updates):
-        return "the database was not updated"
-    for key in pool_keys:
-        device_db.remove_device_route_pools(device_id, key)
-    return None
+
+
+def _ospf_config_unless_deleted(device_id, config):
+    """v0.5.428: an OSPF config that was stored, without the families
+    deleted since then; {} when none is left. For callers that hold the
+    device's OSPF lock: a delete has it until the database knows."""
+    from utils.ospf import ospf_families
+    stored = (device_db.get_device(device_id) or {}).get("ospf_config")
+    scope = ospf_families(config.get("_apply_address_families")) or ["IPv4", "IPv6"]
+    deleted = [family for family in scope if not stored or (
+        config.get(f"{family.lower()}_enabled") is not False
+        and stored.get(f"{family.lower()}_enabled") is False)]
+    if not deleted:
+        return config
+    logging.info(f"[PROTOCOL CONFIG] {'/'.join(deleted)} OSPF of device {device_id} was deleted in the meantime")
+    return {} if deleted == scope else _ospf_config_without(config, deleted)
 
 
 def _ospf_config_without(config, families, deleted=()):
@@ -2898,7 +2916,7 @@ def _restore_isis_route_pools(device_id, device_name, isis_config, removals, req
 
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
                                    ipv4=None, ipv6=None, ipv4_mask=None, ipv6_mask=None, dhcp_mode=None,
-                                   isis_removals=None, isis_request=None, isis_restore=False):
+                                   isis_removals=None, isis_request=None, isis_restore=False, ospf_stored=False):
     """
     Unified helper function to configure all routing protocols.
     This is the SINGLE SOURCE OF TRUTH for protocol configuration.
@@ -2919,6 +2937,8 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         isis_request: isis_request_number() from when the request came in (optional);
             IS-IS is skipped when a later one changed it meanwhile
         isis_restore: isis_config is the row's, not one the request brought
+        ospf_stored: ospf_config is in the database since the request: what
+            was deleted there in the meantime is not configured (v0.5.428)
     
     Returns:
         dict with success status for each protocol
@@ -2963,11 +2983,18 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
     if ospf_config:
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring OSPF for device {device_name}")
-            from utils.ospf import configure_ospf_neighbor, pop_ospf_error
-            if not configure_ospf_neighbor(device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config):
-                raise RuntimeError(pop_ospf_error() or "see the server log")
-            results["ospf"]["success"] = True
-            logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
+            from utils.ospf import _ospf_device_lock, configure_ospf_neighbor, pop_ospf_error
+            with _ospf_device_lock(device_id):
+                if ospf_stored:
+                    ospf_config = _ospf_config_unless_deleted(device_id, ospf_config)
+                if ospf_config and not configure_ospf_neighbor(
+                        device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config):
+                    raise RuntimeError(pop_ospf_error() or "see the server log")
+            if ospf_config:
+                results["ospf"]["success"] = True
+                logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
+            else:
+                results["ospf"]["error"] = "Skipped (deleted in the meantime)"
         except Exception as ospf_exc:
             results["ospf"]["error"] = str(ospf_exc)
             logging.error(f"[PROTOCOL CONFIG] Failed to configure OSPF for device {device_name}: {ospf_exc}", exc_info=True)
@@ -6331,6 +6358,7 @@ def apply_device():
         
         # CRITICAL: Save/update device in database BEFORE starting protocol config thread
         # so that BGP EVPN can read VXLAN config from the database
+        device_saved = False
         try:
             if device_id:
                 existing_device = device_db.get_device(device_id)
@@ -6371,13 +6399,13 @@ def apply_device():
                         keep_stored_isis(device_data, device_db.get_device(device_id))
                     if not existing_device:
                         logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
-                        device_db.add_device(device_data)
+                        device_saved = device_db.add_device(device_data)
                     else:
                         for key in marked_configs:
                             del device_data[key]
                         device_data["protocols"] = device_data["protocols"] + kept_protocols
                         logging.info(f"[DEVICE APPLY] Updating device {device_id} in database with VXLAN config")
-                        device_db.update_device(device_id, device_data)
+                        device_saved = device_db.update_device(device_id, device_data)
         except Exception as db_exc:
             logging.warning(f"[DEVICE DB] Failed to save device {device_id} to database before protocol config: {db_exc}")
         
@@ -6428,7 +6456,8 @@ def apply_device():
                         ipv6_mask=ipv6_mask,
                         dhcp_mode=dhcp_mode,
                         isis_removals=isis_removals,
-                        isis_request=isis_request
+                        isis_request=isis_request,
+                        ospf_stored=device_saved
                     )
                     logging.info(f"[DEVICE APPLY] Protocol configuration results: {protocol_results}")
                     
@@ -15039,35 +15068,37 @@ def cleanup_ospf_routes():
         if device_id:
             # Clean up specific device - use Docker FRR manager
             logging.info(f"[OSPF CLEANUP] Starting OSPF cleanup for device {device_id}")
-            device = device_db.get_device(device_id)
-            if not device:
-                return jsonify({"error": "Device not found"}), 404
+            from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_config
+            # Until the database knows, see _ospf_config_unless_deleted.
+            with _ospf_device_lock(device_id):
+                device = device_db.get_device(device_id)
+                if not device:
+                    return jsonify({"error": "Device not found"}), 404
 
-            # v0.5.428: take OSPF out of the running FRR. Pre-fix this
-            # stopped the whole container, BGP and IS-IS with it, and
-            # answered 200 whatever happened.
-            from utils.ospf import pop_ospf_error, remove_ospf_config
-            _name, _container, err = _isis_device_container_name(device_id, device)
-            if err is not None and err[1] != 404:
-                return jsonify({"error": f"Failed to clean up OSPF: {err[0]['error']}"}), err[1]
-            if err is None and not remove_ospf_config(device_id):
-                return jsonify({
-                    "error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
+                # v0.5.428: take OSPF out of the running FRR. Pre-fix this
+                # stopped the whole container, BGP and IS-IS with it, and
+                # answered 200 whatever happened.
+                _name, _container, err = _isis_device_container_name(device_id, device)
+                if err is not None and err[1] != 404:
+                    return jsonify({"error": f"Failed to clean up OSPF: {err[0]['error']}"}), err[1]
+                if err is None and not remove_ospf_config(device_id):
+                    return jsonify({
+                        "error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
 
-            # And out of the database, else the next Device Start or
-            # server restart configures it again.
-            _pool_keys = list(_ospf_pool_attachments(device_id))
-            if not device_db.update_device(device_id, {
-                "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
-                "ospf_config": {},
-                "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
-                "ospf_ipv4_running": False, "ospf_ipv6_running": False,
-                "ospf_ipv4_established": False, "ospf_ipv6_established": False,
-                "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
-            }):
-                return jsonify({"error": "Failed to clean up OSPF: the database was not updated"}), 500
-            for _key in _pool_keys:
-                device_db.remove_device_route_pools(device_id, _key)
+                # And out of the database, else the next Device Start or
+                # server restart configures it again.
+                _pool_keys = list(_ospf_pool_attachments(device_id))
+                if not device_db.update_device(device_id, {
+                    "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
+                    "ospf_config": {},
+                    "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
+                    "ospf_ipv4_running": False, "ospf_ipv6_running": False,
+                    "ospf_ipv4_established": False, "ospf_ipv6_established": False,
+                    "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
+                }):
+                    return jsonify({"error": "Failed to clean up OSPF: the database was not updated"}), 500
+                for _key in _pool_keys:
+                    device_db.remove_device_route_pools(device_id, _key)
             if err is not None:
                 return jsonify(err[0]), err[1]
 

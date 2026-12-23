@@ -70,7 +70,7 @@ _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
-from tests._frr_ospf_model import join_threads, make_rig, ui_config  # noqa: E402
+from tests._frr_ospf_model import join_threads, make_rig, ospf_lock_is_held, ui_config  # noqa: E402
 
 
 def _read(rel: str) -> str:
@@ -133,10 +133,9 @@ def test_mm1_teardown_removes_router_and_interface_lines(ospf_rig, name):
     assert rig.configure(ui_config("ngt0", area_id_ipv6="0.0.0.2")).status_code == 200
     join_threads()
     assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
-    lock = ospf._ospf_device_lock(rig.row()["device_id"])
     held = []
     real = rig.container.exec_run.side_effect
-    rig.container.exec_run.side_effect = lambda cmd, *a, **kw: (held.append(lock.locked()), real(cmd))[1]
+    rig.container.exec_run.side_effect = lambda cmd, *a, **kw: (held.append(ospf_lock_is_held()), real(cmd))[1]
     assert getattr(ospf, name)(rig.row()["device_id"]) is True
     assert rig.frr.ospf_lines() == []
     assert held and all(held), "under the per-device lock"

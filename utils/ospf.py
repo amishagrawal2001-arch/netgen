@@ -356,9 +356,11 @@ def remove_ospf_families(device_id: str, families: List[str], device_name: Optio
 # other's `configure terminal` state. Mirrors v0.5.383 X1 for BGP.
 # Keyed by device_id; falsy device_id → dummy no-op lock (nothing
 # to serialize against).
+# v0.5.428: re-entrant, for callers that hold it over more than one of
+# these functions, e.g. over a removal and its database update.
 import threading as _threading_ee11
 
-_OSPF_DEVICE_LOCKS: Dict[str, _threading_ee11.Lock] = {}
+_OSPF_DEVICE_LOCKS: Dict[str, Any] = {}
 _OSPF_DEVICE_LOCKS_GUARD = _threading_ee11.Lock()
 
 
@@ -375,7 +377,7 @@ def _ospf_device_lock(device_id: Optional[str]):
     with _OSPF_DEVICE_LOCKS_GUARD:
         _lk = _OSPF_DEVICE_LOCKS.get(device_id)
         if _lk is None:
-            _lk = _threading_ee11.Lock()
+            _lk = _threading_ee11.RLock()
             _OSPF_DEVICE_LOCKS[device_id] = _lk
     return _lk
 
