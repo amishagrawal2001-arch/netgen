@@ -11735,7 +11735,10 @@ def configure_bgp():
         # v0.5.428: take the internal keys out of the config: they steer
         # this request and are never stored. What remains empty, e.g. of
         # {"_marked_for_removal": true}, is not a config.
-        from utils.bgp import bgp_config_is_empty, bgp_config_neighbors, bgp_removed_families
+        from utils.bgp import (
+            bgp_config_is_empty, bgp_config_neighbors, bgp_removed_families,
+            normalize_neighbor_ip, split_bgp_neighbors,
+        )
         apply_address_families = bgp_config.get("_apply_address_families") or []
         if isinstance(apply_address_families, str):
             apply_address_families = [apply_address_families]
@@ -11754,6 +11757,13 @@ def configure_bgp():
         bgp_config = _bgp_config_in_scope(
             device_id, bgp_config, removed_families,
             apply_address_families if is_partial_apply else ["ipv4", "ipv6"])
+        # The client keeps the pools of a neighbor it deleted or gave
+        # another address; applied, they would bring its routes back.
+        if isinstance(bgp_config.get("route_pools"), dict):
+            _neighbors = split_bgp_neighbors(bgp_config.get("bgp_neighbor_ipv4")) + split_bgp_neighbors(
+                bgp_config.get("bgp_neighbor_ipv6"))
+            bgp_config["route_pools"] = {
+                n: pools for n, pools in bgp_config["route_pools"].items() if normalize_neighbor_ip(n) in _neighbors}
         if removed_families and not bgp_config_neighbors(bgp_config):
             # No address family left: that is a delete of BGP.
             body, status = _bgp_delete_from_device(device_id, device_db.get_device(device_id) or {})

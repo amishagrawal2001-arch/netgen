@@ -689,6 +689,12 @@ def test_deleting_the_neighbor_the_redistribute_line_names_keeps_the_others_pool
     assert rig.neighbors() == {A4: False} and rig.pools_sent_to(A4) == P4
 
 
+def leftovers_of(rig, neighbor):
+    slug = re.sub("[.:]", "_", neighbor)
+    return [l for h, ls in rig.blocks().items() for l in [h, *ls]
+            if re.search(rf"-{slug}\b", l) or f"neighbor {neighbor} " in f"{l} "]
+
+
 # ─── more routes than one command can hold ───────────────────────────
 
 
@@ -1166,6 +1172,35 @@ def test_a_deleted_family_leaves_frr_and_the_database(rig, family, gone, kept, s
     running, row = rig.frr.running_config(), rig.row()["bgp_config"]
     assert rig.configure(cfg) == 200, rig.last
     assert rig.frr.running_config() == running and rig.row()["bgp_config"] == row
+
+
+@pytest.mark.parametrize("family,gone,kept", [("ipv6", A6, A4), ("ipv4", A4, A6)])
+def test_the_next_apply_does_not_bring_the_deleted_familys_pools_back(rig, family, gone, kept):
+    """The client keeps route_pools of the deleted neighbor, and drops the
+    `_removed_address_families` marker after the 200."""
+    others, pools = rig.others(), {A4: ["p4"], A6: ["p6"]}
+    assert rig.configure(config(pools=pools)) == 200, rig.last
+    cfg = config(**{f"v{family[-1]}": ""}, pools=pools)
+    assert rig.configure({**cfg, "_removed_address_families": [family]}) == 200, rig.last
+    before = rig.frr.running_config()
+    for extra in ({}, {}, {"_apply_address_families": ["ipv4", "ipv6"]}):
+        assert rig.configure({**cfg, **extra}) == 200, rig.last
+        assert leftovers_of(rig, gone) == [] and rig.others() == others
+        assert sorted(rig.frr.running_config().splitlines()) == sorted(before.splitlines())
+        assert rig.row()["bgp_config"]["route_pools"] == {kept: pools[kept]}
+        assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", kept}
+
+
+def test_a_partial_apply_leaves_the_pools_of_the_other_family_alone(rig, monkeypatch):
+    """Applying them again would withdraw the routes for a moment."""
+    pools = {A4: ["p4"], A6: ["p6"]}
+    assert rig.configure(config(pools=pools)) == 200
+    touched = []
+    for name in ("cleanup_bgp_route_advertisement", "configure_bgp_route_advertisement"):
+        monkeypatch.setattr(rig.srv, name, lambda _d, _n, _asn, neighbor, *_a: touched.append(neighbor))
+    assert rig.configure(config(pools=pools, _apply_address_families=["ipv4"])) == 200, rig.last
+    assert set(touched) == {A4}
+    assert rig.row()["bgp_config"]["route_pools"] == pools
 
 
 def test_a_deleted_family_goes_under_the_as_number_frr_runs(rig):
