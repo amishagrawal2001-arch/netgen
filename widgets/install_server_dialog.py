@@ -3418,7 +3418,9 @@ class InstallServerDialog(QDialog):
                 client,
                 "systemctl is-active netgen-server.service 2>/dev/null || echo missing"
             )
-            state = out.strip() or "missing"
+            # v0.5.428: systemctl prints "inactive" for an unknown unit too,
+            # and the shell adds "missing" on a second line.
+            state = "active" if out.split()[:1] == ["active"] else "not running"
             if state == "active":
                 self._append_log(
                     "[test] ℹ netgen-server already active on this host — "

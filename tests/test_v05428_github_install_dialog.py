@@ -625,6 +625,17 @@ def test(option, docker='yes', github='yes', dlg=None):
 """
 
 
+def test_test_connection_shows_the_service_state_on_one_line():
+    _run(_TEST_SSH.replace("('systemctl', 'inactive')", "('systemctl', says.get('unit', 'inactive\\nmissing'))") + r"""
+kind, text, log, asked = test('pkg_file_rb')
+assert 'netgen-server=not running' in text and 'missing' not in text + log
+says['unit'] = 'active\n'
+kind, text, log, asked = test('pkg_file_rb')
+assert 'netgen-server=active' in text and 'already active' in log
+print('OK')
+""")
+
+
 def test_test_connection_reports_a_kernel_without_vrf():
     _run(_TEST_SSH + r"""
 kind, text, log, asked = test('pkg_server_rb')
