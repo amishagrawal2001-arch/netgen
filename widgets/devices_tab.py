@@ -11257,6 +11257,11 @@ class DevicesTab(QWidget):
                         # For ISIS, check both is_is_config and isis_config for backward compatibility
                         if protocol in ["IS-IS", "ISIS"]:
                             existing_config = device.get(config_key, {}) or device.get("isis_config", {})
+                            # v0.5.428: IS-IS was deleted here and the server
+                            # refused it. Adding it again cancels the removal
+                            # and starts clean: nothing deleted is merged in.
+                            if ISISHandler._is_isis_pending_removal(device):
+                                existing_config = {}
                         else:
                             existing_config = device.get(config_key, {})
                         if existing_config:
@@ -11293,11 +11298,6 @@ class DevicesTab(QWidget):
                                     merged_config["ipv4_enabled"] = True
                                 if existing_config.get("ipv6_enabled"):
                                     merged_config["ipv6_enabled"] = True
-                                # v0.5.428: a removal the server refused stays
-                                # pending; adding IS-IS again cancels it, else
-                                # the next Apply would remove the new config.
-                                if "_marked_for_removal" not in config:
-                                    merged_config.pop("_marked_for_removal", None)
                             # For OSPF config, ensure area_id_ipv4 and area_id_ipv6 are preserved if not in update
                             elif protocol == "OSPF":
                                 # CRITICAL: Only preserve fields that are NOT being updated

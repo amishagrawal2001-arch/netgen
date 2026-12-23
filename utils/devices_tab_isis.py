@@ -447,6 +447,9 @@ class ISISHandler:
             device_info["protocols"]["IS-IS"] = {"_marked_for_removal": True}
         else:
             device_info["isis_config"] = {"_marked_for_removal": True}
+        # The legacy mirror still holds the deleted config: a later Add IS-IS
+        # would merge it back in.
+        device_info.pop("is_is_config", None)
 
         self.update_isis_table()
         if hasattr(self.parent.main_window, "save_session"):

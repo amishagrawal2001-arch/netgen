@@ -412,12 +412,50 @@ def test_adding_isis_again_cancels_the_pending_removal(env):
     assert [r[2] for r in env.isis_rows()] == ["IPv4"]
 
 
+ADDED_IPV4 = {"area_id": "49.0001.1922.5500.0012.00", "system_id": "1922.5500.0012",
+              "ipv4_enabled": True, "ipv6_enabled": False,
+              "route_pools": {"IPv4": ["p1"]}}
+
+
 def _select_device(env, name="isisB"):
     env.tab.update_device_table(env.mw.all_devices)
     table = env.tab.devices_table
     col = env.tab.COL["Device Name"]
     names = [table.item(r, col).text() for r in range(table.rowCount())]
     table.selectRow(names.index(name))
+
+
+def _add_isis_ipv6_only(env, monkeypatch):
+    """Add IS-IS through its real dialog, with only IPv6 ticked."""
+    from widgets.add_isis_dialog import AddIsisDialog
+
+    def accept(dialog):
+        dialog.enable_ipv4_checkbox.setChecked(False)
+        dialog.enable_ipv6_checkbox.setChecked(True)
+        return dialog.Accepted
+
+    monkeypatch.setattr(AddIsisDialog, "exec_", accept)
+    _select_device(env)
+    env.tab.isis_handler.prompt_add_isis()
+
+
+@pytest.mark.parametrize("saved_by_older_client", [False, True])
+def test_adding_isis_again_starts_clean(env, monkeypatch, saved_by_older_client):
+    """Add IS-IS merges into the config that is there. The one that was
+    deleted must not come back through that merge."""
+    device = env.add(IPv6="2001:db8::2")
+    env.tab._update_device_protocol("isisB", "IS-IS", dict(ADDED_IPV4))
+    env.answer = FAIL_JSON
+    _delete_selected(env)
+    assert _apply(env)["title"] == "ISIS Configuration Removal Failed"
+    if saved_by_older_client:                  # its Delete left the mirror
+        device["is_is_config"] = dict(ADDED_IPV4)
+
+    _add_isis_ipv6_only(env, monkeypatch)
+    config = device["isis_config"]
+    assert (config["ipv4_enabled"], config["ipv6_enabled"]) == (False, True)
+    assert "route_pools" not in config and not _marked(device)
+    assert [r[2] for r in env.isis_rows()] == ["IPv6"]
 
 
 def _edit_device(env, monkeypatch, change):
@@ -462,6 +500,19 @@ def test_editing_the_device_keeps_the_pending_removal(env, monkeypatch, old_form
     assert _apply(env)["title"] == "ISIS Configuration Removed"
     assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/isis/stop"]
     assert _gone_locally(device)
+
+
+def test_ticking_isis_in_edit_device_cancels_the_pending_removal(env, monkeypatch):
+    device = env.add()
+    env.tab._update_device_protocol("isisB", "IS-IS", dict(ADDED_IPV4))
+    env.answer = FAIL_JSON
+    _delete_selected(env)
+
+    _edit_device(env, monkeypatch, lambda d: d.isis_enable_checkbox.setChecked(True))
+    assert not _marked(device) and device["isis_config"]["area_id"]
+    assert device["protocols"] == ["IS-IS"]
+    # Nothing left of the deleted config for a later Add IS-IS to merge in.
+    assert "is_is_config" not in device
 
 
 def test_unticking_isis_in_edit_device_still_drops_it(env, monkeypatch):
