@@ -30690,6 +30690,43 @@ def _resolve_ai_settings_path():
     return new_default
 
 
+def _prune_vrf_table_map_at_startup() -> None:
+    """v0.5.428 (srv01 VRF table-id leak): drop vrf_table_map.json
+    entries for device_ids no longer in the device DB (leaked by the
+    pre-fix allocator, whose releases were often no-ops).
+
+    The ids are read straight from SQLite (read-only) rather than via
+    get_all_devices(), which caps rows and returns [] on error —
+    pruning against a truncated or empty set would drop LIVE devices'
+    table ids. Any read error skips the prune."""
+    try:
+        import sqlite3 as _sqlite3
+        from pathlib import Path as _Path
+        _uri = _Path(device_db.db_path).resolve().as_uri() + "?mode=ro"
+        with _sqlite3.connect(_uri, uri=True) as _conn:
+            _live = {
+                _row[0] for _row in _conn.execute("SELECT device_id FROM devices")
+                if _row[0]
+            }
+    except Exception as _exc:
+        logging.warning(
+            f"[STARTUP CLEANUP] VRF table-map prune skipped — could not "
+            f"read device ids: {_exc}"
+        )
+        return
+    try:
+        from utils.frr_docker import prune_vrf_table_allocations
+        _pruned = prune_vrf_table_allocations(_live)
+        if _pruned:
+            logging.info(
+                f"[STARTUP CLEANUP] VRF table-map: pruned {len(_pruned)} "
+                f"stale entr{'y' if len(_pruned) == 1 else 'ies'}: "
+                f"{', '.join(_pruned)}"
+            )
+    except Exception as _exc:
+        logging.warning(f"[STARTUP CLEANUP] VRF table-map prune failed: {_exc}")
+
+
 def main(argv=None):
     import argparse, os
     # Enable DEBUG logging when OSTG_DEBUG=1 is set
@@ -30765,6 +30802,10 @@ def main(argv=None):
             "(non-fatal, server continues)",
             _reap_exc,
         )
+
+    # v0.5.428 (srv01 VRF table-id leak): drop table-id assignments of
+    # devices that are gone. File + SQLite only — no docker, no network.
+    _prune_vrf_table_map_at_startup()
 
     # Self-heal: deploy FRR Dockerfile + ostg_docker/ from the wheel to
     # /opt/netgen/. Wheel-only upgrades (Install Guide §9a) don't touch

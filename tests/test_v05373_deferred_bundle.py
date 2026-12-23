@@ -76,9 +76,16 @@ def test_d1_marker_present():
 
 
 def test_d1_allocator_dict_exists():
+    # v0.5.428 (srv01 VRF table-id leak): this used to pin a fresh
+    # per-instance `self._vrf_allocated: Dict[str, int] = {}` — that
+    # per-instance copy WAS the leak (apply allocated on throwaway
+    # instances, release on the singleton never saw the id). The map
+    # and lock are now class-level shared state that instances alias;
+    # behaviour is covered by tests/test_v05428_vrf_table_alloc_shared.py.
     src = _read("utils/frr_docker.py")
-    assert "self._vrf_allocated: Dict[str, int] = {}" in src
-    assert "self._vrf_alloc_lock" in src
+    assert "_VRF_ALLOCATED: Dict[str, int] = {}" in src
+    assert "self._vrf_allocated: Dict[str, int] = FRRDockerManager._VRF_ALLOCATED" in src
+    assert "self._vrf_alloc_lock = FRRDockerManager._VRF_ALLOC_LOCK" in src
 
 
 def test_d1_wider_range():

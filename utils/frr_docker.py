@@ -461,11 +461,21 @@ class FRRDockerManager:
         # allocated ids. Assignment is persisted to a JSON file so
         # netgen-server restart doesn't churn ids (kernel VRF state
         # would mismatch what we compute afresh).
+        #
+        # v0.5.428 (srv01 VRF table-id leak): the lock and map are the
+        # CLASS-level shared allocator state (see _VRF_ALLOC_LOCK), not
+        # per-instance copies — allocation runs on throwaway instances
+        # while release runs on the lazy singleton.
         import threading as _th
-        self._vrf_alloc_lock = _th.Lock()
-        self._vrf_allocated: Dict[str, int] = {}
+        self._vrf_alloc_lock = FRRDockerManager._VRF_ALLOC_LOCK
+        self._vrf_allocated: Dict[str, int] = FRRDockerManager._VRF_ALLOCATED
         self._vrf_state_path = self._resolve_vrf_state_path()
-        self._load_vrf_allocations()
+        with self._vrf_alloc_lock:
+            if self._load_vrf_allocations():
+                logger.info(
+                    f"[VRF ALLOC] loaded {len(self._vrf_allocated)} "
+                    f"table-id assignments from {self._vrf_state_path}"
+                )
 
         # v0.5.383 (audit FRR-X1): per-device start lock. Pre-fix,
         # two concurrent apply/start calls for the same device_id
@@ -529,6 +539,33 @@ class FRRDockerManager:
     _VRF_TABLE_RANGE_HI = 3999  # 3000 slots — 100x headroom over
     #                             a realistic lab of ~30 devices
 
+    # v0.5.428 (srv01 VRF table-id leak): ONE allocator state for every
+    # FRRDockerManager in the process. Pre-fix each instance loaded its
+    # own copy of the map once at __init__: /api/device/apply allocated
+    # on throwaway instances (persisting the file) while release ran on
+    # the lazy singleton, which — if it loaded before the device existed
+    # — never saw the id, so release was a no-op and never persisted.
+    # The singleton's full-dict dump could also wipe other instances'
+    # entries, and two instances could hand out the same table id.
+    # srv01 kept both removed devices' ids in vrf_table_map.json. The
+    # file is re-read under this lock before every allocate / release /
+    # prune (see _load_vrf_allocations) and written atomically.
+    # Mutate _VRF_ALLOCATED in place only — instances alias it.
+    _VRF_ALLOC_LOCK = threading.RLock()
+    _VRF_ALLOCATED: Dict[str, int] = {}
+    _VRF_PERSIST_FAILED = False  # memory is ahead of disk → don't re-read
+
+    @classmethod
+    def _vrf_allocator_view(cls) -> "FRRDockerManager":
+        """Docker-free handle on the shared VRF table allocator, for
+        callers that must not open a docker client (server startup
+        prune). Only the allocator methods are usable on it."""
+        _obj = cls.__new__(cls)
+        _obj._vrf_alloc_lock = FRRDockerManager._VRF_ALLOC_LOCK
+        _obj._vrf_allocated = FRRDockerManager._VRF_ALLOCATED
+        _obj._vrf_state_path = _obj._resolve_vrf_state_path()
+        return _obj
+
     def _resolve_vrf_state_path(self) -> str:
         """v0.5.373 (audit vrf-table-id-collision): state-file path
         for the VRF allocation map. Prefer /var/lib/netgen-server/
@@ -549,54 +586,107 @@ class FRRDockerManager:
         # Last-resort tmpfs — survives netgen-server restart but not reboot.
         return "/tmp/netgen-vrf_table_map.json"
 
-    def _load_vrf_allocations(self) -> None:
-        """Re-hydrate the {device_id: table_id} map from disk. Called
-        exactly once at __init__ time. Silent on errors — the map is
-        an optimisation, not a source of truth; the kernel's actual
-        VRF config is."""
+    def _load_vrf_allocations(self) -> bool:
+        """Re-sync the shared {device_id: table_id} map from disk.
+
+        v0.5.428: caller must hold `_vrf_alloc_lock`. Runs at __init__
+        AND before every allocate / release / prune, so ids allocated
+        or released by another instance (or process) are seen. The map
+        is replaced in place with the file's contents and True is
+        returned. The in-memory map is kept (False) when the file is
+        absent (first run, or deleted — forgetting live ids could hand
+        a live table id out twice), unreadable, or when our last
+        persist failed (memory is ahead of disk). The map is an
+        optimisation, not a source of truth; the kernel's VRF config
+        is."""
         import json as _json
         import os as _os
+        if FRRDockerManager._VRF_PERSIST_FAILED:
+            return False
         if not _os.path.isfile(self._vrf_state_path):
-            return
+            return False
         try:
             with open(self._vrf_state_path, "r") as _fh:
                 _raw = _json.load(_fh) or {}
-            if isinstance(_raw, dict):
-                for _k, _v in _raw.items():
-                    try:
-                        _tid = int(_v)
-                    except (TypeError, ValueError):
-                        continue
-                    if self._VRF_TABLE_RANGE_LO <= _tid <= self._VRF_TABLE_RANGE_HI:
-                        self._vrf_allocated[str(_k)] = _tid
-            logger.info(
-                f"[VRF ALLOC] loaded {len(self._vrf_allocated)} "
-                f"table-id assignments from {self._vrf_state_path}"
-            )
         except Exception as _exc:
             logger.warning(
                 f"[VRF ALLOC] failed to load {self._vrf_state_path}: "
-                f"{_exc} — starting with empty allocation map"
+                f"{_exc} — keeping the in-memory allocation map"
             )
+            return False
+        if not isinstance(_raw, dict):
+            logger.warning(
+                f"[VRF ALLOC] {self._vrf_state_path} is not a JSON object "
+                f"— keeping the in-memory allocation map"
+            )
+            return False
+        _fresh: Dict[str, int] = {}
+        for _k, _v in _raw.items():
+            try:
+                _tid = int(_v)
+            except (TypeError, ValueError):
+                continue
+            if self._VRF_TABLE_RANGE_LO <= _tid <= self._VRF_TABLE_RANGE_HI:
+                _fresh[str(_k)] = _tid
+        self._vrf_allocated.clear()
+        self._vrf_allocated.update(_fresh)
+        return True
 
-    def _persist_vrf_allocations(self) -> None:
-        """Write the current map to disk. Atomic via temp+rename so
-        an interrupted write can't corrupt the file. Best-effort:
-        failure to persist only affects restart behavior, not
-        current-process correctness (the in-memory dict is
-        authoritative)."""
+    def _persist_vrf_allocations(self) -> bool:
+        """Write the current map to disk. Caller holds
+        `_vrf_alloc_lock`. Atomic: unique temp file in the same dir +
+        os.replace, so an interrupted write can't corrupt the file and
+        concurrent writers can't trample a shared `.tmp` (v0.5.428).
+        Best-effort: on failure the in-memory map stays authoritative
+        and re-reads are suspended until a write succeeds."""
         import json as _json
         import os as _os
+        import tempfile as _tempfile
+        _tmp = None
         try:
-            _tmp = f"{self._vrf_state_path}.tmp"
-            with open(_tmp, "w") as _fh:
-                _json.dump(self._vrf_allocated, _fh, indent=2, sort_keys=True)
+            _dir = _os.path.dirname(self._vrf_state_path) or "."
+            _fd, _tmp = _tempfile.mkstemp(
+                prefix=".vrf_table_map.", suffix=".tmp", dir=_dir)
+            with _os.fdopen(_fd, "w") as _fh:
+                _json.dump(dict(self._vrf_allocated), _fh, indent=2, sort_keys=True)
+                _fh.flush()
+                _os.fsync(_fh.fileno())
+            _os.chmod(_tmp, 0o644)
             _os.replace(_tmp, self._vrf_state_path)
+            _tmp = None
+            FRRDockerManager._VRF_PERSIST_FAILED = False
+            return True
         except Exception as _exc:
+            FRRDockerManager._VRF_PERSIST_FAILED = True
             logger.warning(
                 f"[VRF ALLOC] persist failed: {_exc} — assignment "
                 f"is still in memory; will re-derive on restart"
             )
+            return False
+        finally:
+            if _tmp:
+                try:
+                    _os.unlink(_tmp)
+                except OSError:
+                    pass
+
+    def _prune_vrf_allocations(self, live_device_ids) -> List[str]:
+        """v0.5.428: drop table-id assignments whose device_id is not
+        in `live_device_ids` (e.g. the device-DB ids at server start).
+        Returns the pruned ids, sorted."""
+        _live = {str(_d) for _d in (live_device_ids or ()) if _d}
+        with self._vrf_alloc_lock:
+            self._load_vrf_allocations()
+            _dead = sorted(_k for _k in self._vrf_allocated if _k not in _live)
+            if _dead:
+                for _k in _dead:
+                    del self._vrf_allocated[_k]
+                self._persist_vrf_allocations()
+                logger.info(
+                    f"[VRF ALLOC] pruned {len(_dead)} stale table-id "
+                    f"assignment(s) for devices no longer present"
+                )
+        return _dead
     
     def _sanitize_container_name(self, name: str) -> str:
         """Sanitize device name for use in container naming."""
@@ -752,6 +842,8 @@ class FRRDockerManager:
         import hashlib as _hashlib
         _key = str(device_id or "")
         with self._vrf_alloc_lock:
+            # v0.5.428: pick up allocations/releases made elsewhere.
+            self._load_vrf_allocations()
             _existing = self._vrf_allocated.get(_key)
             if _existing is not None:
                 return _existing
@@ -791,9 +883,14 @@ class FRRDockerManager:
         """v0.5.373: called when a device is removed (frr container
         stopped, VRF torn down) so its table id becomes reusable.
         Best-effort — leaving a stale id would only waste a slot
-        (never cause a collision), so failures to persist are OK."""
+        (never cause a collision), so failures to persist are OK.
+
+        v0.5.428: re-reads the shared map first, so an id allocated by
+        another instance (apply's throwaway manager) is really released
+        and the removal is persisted."""
         _key = str(device_id or "")
         with self._vrf_alloc_lock:
+            self._load_vrf_allocations()
             if _key in self._vrf_allocated:
                 del self._vrf_allocated[_key]
                 self._persist_vrf_allocations()
@@ -2485,6 +2582,13 @@ def cleanup_all_containers() -> int:
 def start_frr_container(device_id: str, device_config: Dict) -> Optional[str]:
     """Start FRR container for device."""
     return frr_manager.start_frr_container(device_id, device_config)
+
+def prune_vrf_table_allocations(live_device_ids) -> List[str]:
+    """v0.5.428 (srv01 VRF table-id leak): drop vrf_table_map entries
+    whose device_id is not in `live_device_ids`. Needs no docker daemon
+    (safe at server startup). Returns the pruned ids."""
+    return FRRDockerManager._vrf_allocator_view()._prune_vrf_allocations(live_device_ids)
+
 
 def stop_frr_container(device_id: str, device_name: str = None, remove: bool = False,
                        report: Optional[Dict[str, Any]] = None) -> bool:
