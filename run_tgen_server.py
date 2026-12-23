@@ -13123,19 +13123,23 @@ def stop_bgp():
         try:
             instance = bgp_instance_in_frr(container, vrf_name)
             running = instance["neighbors"] if instance else {}
-            # Without a selection: every neighbor the device has.
+            # Without a selection: every neighbor the device has. One that
+            # was added but not applied has nothing to stop; the answer
+            # names it.
             targets = split_bgp_neighbors(data.get("selected_neighbors")) or list(running)
             missing = [ip for ip in targets if ip not in running]
-            if missing or not targets:
+            if missing == targets:
                 raise BgpFrrError(f"{', '.join(missing) or 'BGP'} is not configured on the device")
+            note = f"; {', '.join(missing)} is not configured on the device" if missing else ""
 
-            to_stop = [ip for ip in targets if not running[ip]]
+            to_stop = [ip for ip in targets if ip in running and not running[ip]]
             if not to_stop:
                 return jsonify({
                     "status": "already_stopped",
                     "device_id": device_id,
                     "device_name": device_name,
-                    "message": "All BGP neighbors are already stopped"
+                    "not_configured": missing,
+                    "message": f"All BGP neighbors are already stopped{note}"
                 }), 200
 
             apply_bgp_lines(container, [
@@ -13170,7 +13174,8 @@ def stop_bgp():
             "device_name": device_name,
             "neighbor_ips": to_stop,
             "neighbors_stopped": [{"type": _bgp_families_of([ip])[0], "ip": ip} for ip in to_stop],
-            "message": f"BGP neighbors {to_stop} shut down successfully"
+            "not_configured": missing,
+            "message": f"BGP neighbors {to_stop} shut down successfully{note}"
         }), 200
             
     except Exception as e:

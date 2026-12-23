@@ -93,11 +93,15 @@ class FakeFrr:
       after it are unknown commands.
     * ``neighbor X ...`` needs ``neighbor X remote-as`` first, also for
       the ``no`` forms; ``no neighbor X`` alone is silent. X is one
-      address, never a list.
+      address in any spelling, never a list.
     * an IPv6 neighbor is active in ipv4 unicast too.
     * ``no router bgp`` of an instance that is not there, ``no ip route``
       of a missing route and ``no network`` of a missing network are
       errors; ``no route-map`` / ``no prefix-list`` are silent.
+    * there is one ``redistribute static`` per address family; ``no
+      route-map X permit N`` removes that entry only.
+    * Linux takes at most 128 KiB in one argument, so a longer
+      ``bash -c`` script never starts (exit code 255).
     * bgpd crashes (signal 11) when a route-map that was deleted and
       created again while BGP used it, as each re-apply of route pools
       does, is deleted after the `router bgp` that used it. Real FRR
@@ -114,7 +118,7 @@ class FakeFrr:
         self.bgp = {}            # vrf -> instance
         self.route_maps = {}     # name -> {seq: [lines]}
         self.prefix_lists = {}   # (af, name) -> {seq: rule}
-        self.statics = []        # (af, prefix, vrf)
+        self.statics = {}        # {(af, prefix, vrf): None}, in order
         self.others = ""
         self._stale = {"deleted": set(), "recreated": set(), "dangling": set()}   # route-maps
         self.reject = {}         # command -> output instead of running it
@@ -128,6 +132,8 @@ class FakeFrr:
         if self.status != "running":
             raise RuntimeError("container is not running")
         args = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+        if max(len(a.encode()) for a in args) >= 128 * 1024:
+            return self._result(f"exec /bin/{args[0]}: argument list too long\n", 255)
         with self._lock:
             if args[:2] == ["bash", "-c"]:
                 script = re.search(r"<< 'EOF'\n(.*)\nEOF", args[2], re.S).group(1)
@@ -160,6 +166,9 @@ class FakeFrr:
         return "\n".join(out) + "\n"
 
     def _run(self, line):
+        m = re.match(r"((?:no )?neighbor )(\S*:\S*)(.*)", line)
+        if m:
+            line = m.group(1) + str(ipaddress.ip_address(m.group(2))) + m.group(3)
         if line in ("end", "configure terminal"):
             self._node = "exec" if line == "end" else "config"
             return None
@@ -211,8 +220,12 @@ class FakeFrr:
             self._entry = self.route_maps.setdefault(m.group(1), {}).setdefault(m.group(2), [])
             self._node = "routemap"
             return None
-        m = re.fullmatch(r"no route-map (\S+)(?: permit \d+)?", line)
+        m = re.fullmatch(r"no route-map (\S+)(?: permit (\d+))?", line)
         if m:
+            entries = self.route_maps.get(m.group(1), {})
+            entries.pop(m.group(2), None)
+            if m.group(2) and entries:
+                return None
             self.route_maps.pop(m.group(1), None)
             if m.group(1) in self._stale["dangling"]:
                 self.bgpd_up = False
@@ -235,9 +248,9 @@ class FakeFrr:
         if m:
             key = (m.group(2), m.group(3), m.group(4) or "")
             if not m.group(1):
-                self.statics += [key] if key not in self.statics else []
+                self.statics[key] = None
             elif key in self.statics:
-                self.statics.remove(key)
+                del self.statics[key]
             else:
                 return "% Refusing to remove a non-existent route"
             return None
@@ -374,7 +387,7 @@ class FakeFrr:
         self.route_maps["RM-OSPF-EXPORT"] = {"10": ["match ip address prefix-list PL-OSPF-EXPORT"]}
         self.prefix_lists[("ip", "PL-OSPF-EXPORT")] = {
             100 + 5 * i: f"permit {p}" for i, p in enumerate(OSPF_ROUTES)}
-        self.statics += [("ip", p, VRF) for p in OSPF_ROUTES]
+        self.statics.update({("ip", p, VRF): None for p in OSPF_ROUTES})
 
 
 # ─── rig: Flask app + real database + that FRR ───────────────────────
@@ -444,6 +457,37 @@ class Rig:
     def statics(self):
         return sorted(l.split()[2] for l in self.blocks().get(f"vrf {VRF}", []) if " route " in f" {l}")
 
+    def pools_sent_to(self, neighbor):
+        """The static routes BGP announces to a neighbor: in each address
+        family it is active in, those that are redistributed and that its
+        outbound route-map lets through. An eBGP neighbor without one gets
+        nothing (ebgp-requires-policy)."""
+        blocks, lines = self.blocks(), self.bgp() or []
+        remote_as = [l.split()[-1] for l in lines if l.startswith(f"neighbor {neighbor} remote-as ")][0]
+
+        def permitted(route_map):
+            lists = {l.split()[-1] for h, ls in blocks.items() if h.startswith(f"route-map {route_map} permit ")
+                     for l in ls if " address prefix-list " in l}
+            return {h.split()[-1] for h in blocks if " prefix-list " in h and h.split()[2] in lists}
+
+        sent, family = set(), {}
+        for line in lines:
+            words = line.split()
+            if words[0] == "address-family":
+                family = {"active": True} if words[1] == "ipv4" else {}
+            elif line == f"neighbor {neighbor} activate":
+                family["active"] = True
+            elif words[:2] == ["redistribute", "static"]:
+                family["redistribute"] = words[-1]
+            elif words[:3] == ["neighbor", neighbor, "route-map"] and words[-1] == "out":
+                family["out"] = words[3]
+            elif words[0] == "exit-address-family" and "redistribute" in family and "active" in family:
+                if "out" in family:
+                    sent |= permitted(family["redistribute"]) & permitted(family["out"])
+                elif remote_as == CLAUSE.split()[2]:
+                    sent |= permitted(family["redistribute"])
+        return sorted(sent & set(self.statics()))
+
     def others(self):
         """Everything OSPF and IS-IS need."""
         keep = ("interface ngt0", "router ospf", "router isis", "route-map RM-OSPF", "ip prefix-list PL-OSPF")
@@ -483,7 +527,8 @@ def rig(monkeypatch, tmp_path):
                    "loopback_ipv4": "192.255.0.11", "protocols": ["OSPF", "IS-IS"],
                    "ospf_config": {"area_id": "0.0.0.0", "ipv4_enabled": True},
                    "isis_config": {"area_id": "49.0001"}, "status": "Running"})
-    for name, subnet, count in (("p4", "172.16.0.0/24", 3), ("p6", "2001:db8:100::/64", 2),
+    for name, subnet, count in (("p4", "172.16.0.0/24", 3), ("p5", "172.30.0.0/24", 2),
+                                ("p6", "2001:db8:100::/64", 2),
                                 ("p-ospf", "172.20.0.0/24", 1)):
         db.add_route_pool({"name": name, "subnet": subnet, "route_count": count, "increment_type": "host"})
     db.attach_route_pools_to_device(DEVICE_ID, "0.0.0.0", ["p-ospf"])   # OSPF's, keyed by area
@@ -564,6 +609,12 @@ def config(v4=A4, v6=A6, pools=None, **extra):
             "route_pools": pools or {}, **extra}
 
 
+IBGP = {"bgp_remote_asn": "65001", "mode": "iBGP", "bgp_mode": "iBGP"}
+P4 = ["172.16.0.1/32", "172.16.0.2/32", "172.16.0.3/32"]
+P5 = ["172.30.0.1/32", "172.30.0.2/32"]
+P6 = ["2001:db8:100::1/128", "2001:db8:100::2/128"]
+
+
 # ─── several neighbors of one address family ─────────────────────────
 
 
@@ -572,10 +623,9 @@ def test_several_neighbors_keep_their_own_pool_routes(rig):
     of every pool the server knows: the other neighbor's, and OSPF's."""
     others = rig.others()
     assert rig.configure(config(v4=f"{A4},{B4}", pools={A4: ["p4"]})) == 200, rig.last
-    assert [r for r in rig.statics() if r.startswith("172.16.")] == [
-        "172.16.0.1/32", "172.16.0.2/32", "172.16.0.3/32"]
+    assert [r for r in rig.statics() if r.startswith("172.16.")] == P4
     assert f"neighbor {A4} route-map RM-EXPORT-10_77_0_2 out" in rig.bgp()
-    assert "redistribute static route-map RM-EXPORT-10_77_0_2" in rig.bgp()
+    assert rig.pools_sent_to(A4) == P4 and rig.pools_sent_to(B4) == []
     assert rig.others() == others
 
 
@@ -699,13 +749,40 @@ def test_what_frr_did_not_do_is_a_500_and_not_in_the_database(rig, action, line,
     assert {k: after[k] for k in after if k != "updated_at"} == {k: before[k] for k in before if k != "updated_at"}
 
 
-@pytest.mark.parametrize("action", ["stop", "start"])
-def test_a_neighbor_that_was_never_applied_is_an_error(rig, action):
+def test_an_as_number_mismatch_is_an_error_line():
+    """It has no `%`. Usually rejected lines follow, but not after a lone
+    `router bgp` line."""
+    from utils.bgp import _vtysh_first_error
+    line = "BGP is already running; AS is 65001"
+    assert _vtysh_first_error(f"frr# router bgp 65010\n{line}\nfrr# end\n") == line
+    assert _vtysh_first_error("frr# router bgp 65001\nfrr# end\n") == ""
+
+
+@pytest.mark.parametrize("action,selected", [("stop", [B4]), ("start", [B4]), ("start", [A4, B4])])
+def test_a_neighbor_that_was_never_applied_is_an_error(rig, action, selected):
     assert rig.configure(config(v6="")) == 200
     before = rig.frr.running_config()
-    assert rig._toggle(action, config(v4=f"{A4},{B4}", v6=""), [A4, B4]) == 500
+    assert rig._toggle(action, config(v4=f"{A4},{B4}", v6=""), selected) == 500
     assert B4 in rig.last["error"]
     assert rig.frr.running_config() == before
+
+
+def test_stop_shuts_down_the_running_ones_of_a_selection(rig):
+    """A row that was added but not applied has nothing to stop; the
+    neighbor next to it stayed up because of it."""
+    assert rig.configure(config(v6="")) == 200
+    rig.established("ipv4")
+    edited = config()   # with an IPv6 neighbor that is not applied yet
+    assert rig.stop(edited, A4, A6) == 200, rig.last
+    assert rig.neighbors() == {A4: True}
+    assert rig.last["status"] == "stopped" and rig.last["neighbor_ips"] == [A4]
+    assert rig.last["not_configured"] == [A6] and f"{A6} is not configured" in rig.last["message"]
+    assert rig.status()["bgp_ipv4_state"] == "Idle"
+
+    assert rig.stop(edited, A4, A6) == 200
+    assert rig.last["status"] == "already_stopped" and rig.last["not_configured"] == [A6]
+    assert rig.stop(config(v6=""), A4) == 200
+    assert rig.last["not_configured"] == [] and rig.last["message"] == "All BGP neighbors are already stopped"
 
 
 @pytest.mark.parametrize("action", ["stop", "start"])
