@@ -35,10 +35,11 @@ These tests pin the COMMAND STRINGS so anyone reverting to bare
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 
-_INSTALLER_PATH = "/Users/surajsharma/dev/netgen/install_ostg_complete.py"
-_DPDK_SH_PATH = "/Users/surajsharma/dev/netgen/resources/dpdk/install_dpdk.sh"
+_INSTALLER_PATH = str(Path(__file__).resolve().parents[1] / "install_ostg_complete.py")
+_DPDK_SH_PATH = str(Path(__file__).resolve().parents[1] / "resources/dpdk/install_dpdk.sh")
 
 
 def _installer_src():

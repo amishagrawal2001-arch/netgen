@@ -1,29 +1,40 @@
 #!/bin/bash
 # =============================================================================
-# install_dpdk.sh - User-Friendly DPDK Installation Script
+# install_dpdk.sh - DPDK Installation Script
 # =============================================================================
-# This script provides an interactive, step-by-step DPDK installation process
-# with automatic detection, progress indicators, and error handling.
+# Installs what netgen needs to send and receive with DPDK: build tools and
+# libraries, DPDK itself, netgen's tx_worker and rx_worker, hugepages and the
+# VFIO drivers. A DPDK that is already here is used when it works.
+#
+# --auto asks nothing. It is also used when there is no terminal to ask on. It
+# leaves alone what can cut a server off or break other software on it: it hands
+# no network card to DPDK, doesn't touch the boot settings, doesn't reboot, and
+# installs no package that would remove, downgrade or replace another one. What
+# is left to do is listed at the end.
+#
+# The last line of the output always says how it ended:
+#   DPDK-RESULT ok|failed|no-internet reason=<one sentence>
+# Exit code: 0 DPDK is ready to use, 3 no internet, 75 ready after a reboot
+# (only when run by hand), anything else: DPDK is not ready.
 # =============================================================================
 
 set -euo pipefail
+# The ERR trap below must also see what fails inside functions.
+set -E
 
-# Colors for output
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m' # No Color
+# Colours only for a person at a terminal: in a log file they are noise.
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'
+    GREEN='\033[0;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'
+    NC='\033[0m' # No Color
+else
+    RED='' GREEN='' YELLOW='' BLUE='' NC=''
+fi
 
-# v0.5.371 (audit install-dpdk-must-not-fail): summary + trap.
-# Mirror v0.5.369 install_rdma.sh's "script never dies mid-flight
-# without an operator-visible reason" bar.
-#
-# Each step increments the appropriate counter so the final banner
-# can report exactly what did and didn't succeed — the admin
-# console's DPDK card is the source of truth for runtime state
-# (bound BDFs, hugepages, tx_worker), but the log stream is where
-# operators go when a Step failed and they need "why".
+# v0.5.371 (audit install-dpdk-must-not-fail): state of every part, shown
+# at the end and when the script is stopped.
 NETGEN_DPDK_STATUS=(
     "source_ready=unknown"
     "deps_ready=unknown"
@@ -45,52 +56,90 @@ _netgen_dpdk_set() {
     done
 }
 
-# v0.5.371 (audit install-dpdk-must-not-fail): SIGINT / SIGTERM /
-# unexpected-exit trap. Pre-fix Ctrl-C mid-Step-5 left the operator
-# with a half-populated /opt/dpdk-build/build/, cached apt state,
-# a stale /tmp/dpdk_deps_install.log — and NO summary line telling
-# them "the install was interrupted at Step 5 of 8; run the script
-# again to resume, or `rm -rf /opt/dpdk-build` for a fresh start".
-# Now the trap always emits a status line the log stream can grep.
-_netgen_dpdk_trap() {
-    local rc=$?
-    local sig="${1:-EXIT}"
-    if [[ "$sig" != "EXIT" ]]; then
-        echo ""
-        log_warning "════════════════════════════════════════════════════════════"
-        log_warning "  install_dpdk.sh received $sig (rc=$rc)"
-        log_warning "  Install did NOT complete. Status so far:"
-        for kv in "${NETGEN_DPDK_STATUS[@]}"; do
-            log_warning "    $kv"
-        done
-        log_warning "  Recovery: re-run the script — completed steps are"
-        log_warning "  idempotent; interrupted steps will resume."
-        log_warning "  Full apt log: /tmp/dpdk_deps_install.log"
-        log_warning "════════════════════════════════════════════════════════════"
-    fi
+# How it ended, for the last line of the output.
+RESULT_STATE="failed"
+FAIL_REASON=""
+INSTALLING=0          # 1 once the work starts: --help needs no result line
+SUMMARY_DONE=0
+CURRENT_STEP="the start"
+LAST_ERR_CMD=""
+LAST_ERR_RC=0
+LAST_ERR_LINE=0
+
+# fail STATE REASON: remember why DPDK is not ready, and say it.
+fail() {
+    RESULT_STATE="$1"
+    FAIL_REASON="$2"
+    log_error "$2"
 }
-trap '_netgen_dpdk_trap INT'  INT
-trap '_netgen_dpdk_trap TERM' TERM
+
+# What is left for the user to do, in plain words, for the end of the output.
+TODO=()
+add_todo() {
+    TODO+=("$1")
+}
+
+# v0.5.371 (audit install-dpdk-must-not-fail): Ctrl-C, or a stop by the
+# installer, must end the script and still say where it was. The EXIT trap
+# prints the state of every part (NETGEN_DPDK_STATUS).
+_netgen_dpdk_trap() {
+    local sig="$1" code="$2"
+    FAIL_REASON="It was stopped (signal $sig) at: $CURRENT_STEP. Run it again to go on."
+    RESULT_STATE="failed"
+    exit "$code"
+}
+trap '_netgen_dpdk_trap INT 130'  INT
+trap '_netgen_dpdk_trap TERM 143' TERM
+
+# The script must never end without a reason, whatever command failed.
+_netgen_dpdk_on_exit() {
+    local rc=$?
+    trap - EXIT ERR INT TERM
+    set +eE
+    [[ $INSTALLING -eq 1 ]] || exit "$rc"
+    if [[ $rc -eq 0 || $rc -eq 75 ]]; then
+        RESULT_STATE="ok"
+        FAIL_REASON=""
+    else
+        [[ "$RESULT_STATE" == "ok" ]] && RESULT_STATE="failed"
+        if [[ -z "$FAIL_REASON" ]]; then
+            FAIL_REASON="It stopped at: $CURRENT_STEP. This command ended with code $LAST_ERR_RC: $LAST_ERR_CMD"
+            log_error "$FAIL_REASON (line $LAST_ERR_LINE of install_dpdk.sh)"
+        fi
+        [[ $SUMMARY_DONE -eq 1 ]] || (step_summary)
+        [[ "$RESULT_STATE" == "no-internet" ]] && rc=3
+    fi
+    # One line, whatever the reason holds.
+    FAIL_REASON="$(printf '%s' "$FAIL_REASON" | tr '\r\n\t' '   ')"
+    echo "DPDK-RESULT $RESULT_STATE reason=$FAIL_REASON"
+    exit "$rc"
+}
+trap 'LAST_ERR_RC=$? LAST_ERR_CMD=$BASH_COMMAND LAST_ERR_LINE=$LINENO' ERR
+trap '_netgen_dpdk_on_exit' EXIT
 
 # Script directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-# Default values
-# v0.5.21: HOME may be unset when the script is spawned by the
-# Flask server's /api/admin/install_dpdk endpoint — systemd
-# services don't inherit a user shell environment. Combined with
-# `set -u` at line 9, "$HOME" alone dies with "HOME: unbound
-# variable". Use ${HOME:-/root} so the reference is safe even
-# under strict mode.
-# Also: the old default was "$HOME/SURAJ/dpdk" — a stale dev path
-# from the original developer's machine. Replaced with /opt/dpdk-build
-# which is a sane system-wide location and matches the OPT-prefix
-# convention this project uses (/opt/netgen-server, /opt/OSTG).
+# A service or a detached install gives no HOME, TERM or full PATH. git, pip and
+# meson read HOME, so it is exported and not only set here.
 : "${HOME:=/root}"
+: "${TERM:=dumb}"
+export HOME TERM
+export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 DPDK_DIR="${DPDK_DIR:-/opt/dpdk-build}"
+# Only this folder is ours to clean up. One given with --dpdk-dir is not.
+OWN_DPDK_DIR="/opt/dpdk-build"
 AUTO_MODE="${AUTO_MODE:-0}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+REBUILD=0
+WORKERS_ONLY=0
+MULTIARCH="$(uname -m)-linux-gnu"
+# pkg-config folder of the DPDK in use; empty while there is none.
+DPDK_PC=""
+TX_WORKER_DONE=0
+APT_LOG=/tmp/dpdk_deps_install.log
 
 # Helper functions
 log_info() {
@@ -110,6 +159,7 @@ log_error() {
 }
 
 log_step() {
+    CURRENT_STEP="$1"
     echo ""
     echo -e "${BLUE}═══════════════════════════════════════════════════════════${NC}"
     echo -e "${BLUE}  $1${NC}"
@@ -118,19 +168,14 @@ log_step() {
 
 # Check if running as root
 check_root() {
-    if [[ $EUID -ne 0 ]]; then
-        log_error "This script must be run as root (use sudo)"
+    if [[ "$(id -u)" != "0" ]]; then
+        fail failed "This script must be run as root (use sudo)."
         exit 1
     fi
 }
 
-# v0.3.11: distro support check. The package-install step uses apt
-# exclusively (libdpdk-dev / libibverbs-dev / etc) and a wrong-distro
-# run fails cryptically several steps deep with 'apt-get: command
-# not found'. Detect upfront and either succeed (Ubuntu / Debian)
-# or exit with a clear actionable message (RHEL / CentOS / Fedora /
-# Alpine / Arch). RHEL-family support would need a parallel
-# package-name map; out of scope for now.
+# v0.3.11: packages are installed with apt only. Say so at once on another
+# distribution instead of failing later with "apt-get: command not found".
 check_supported_distro() {
     local id="" id_like=""
     if [[ -r /etc/os-release ]]; then
@@ -145,56 +190,46 @@ check_supported_distro() {
             return 0
             ;;
         "")
-            log_warning "Could not read /etc/os-release. Proceeding on "
-            log_warning "assumption this is an apt-based distro."
+            log_info "Could not read /etc/os-release. Going on as for Ubuntu."
             return 0
             ;;
     esac
     # Some downstream Debian derivatives set ID_LIKE=debian.
     case "$id_like" in
         *debian*|*ubuntu*)
-            log_info "Detected ${PRETTY_NAME:-$id} (Debian-family) — "
-            log_info "proceeding via apt."
+            log_info "Detected ${PRETTY_NAME:-$id} (Debian-family) — supported."
             return 0
             ;;
     esac
-    log_error "Unsupported distro: ${PRETTY_NAME:-$id}"
-    log_error ""
-    log_error "install_dpdk.sh currently supports Ubuntu and Debian "
-    log_error "(and derivatives). RHEL / CentOS / Fedora / Alpine / "
-    log_error "Arch use different package names and aren't auto-"
-    log_error "installed yet."
-    log_error ""
-    log_error "Manual install path: install DPDK + dependencies via "
-    log_error "your distro's package manager, then build tx_worker:"
-    log_error "  cd resources/dpdk/tx_worker && meson setup build && "
-    log_error "  ninja -C build"
-    log_error ""
-    log_error "Required packages (RHEL/Fedora equivalents):"
-    log_error "  dpdk-devel  pkgconf-pkg-config  meson  ninja-build"
-    log_error "  numactl-devel  elfutils-libelf-devel  libpcap-devel"
-    log_error "  rdma-core-devel  libmlx5  kernel-devel"
+    fail failed "netgen can install DPDK only on Ubuntu and Debian. This server runs ${PRETTY_NAME:-$id}."
+    log_info "To do it by hand: install DPDK and its build packages with the package"
+    log_info "manager of this server (RHEL/Fedora: dpdk-devel pkgconf-pkg-config meson"
+    log_info "ninja-build numactl-devel elfutils-libelf-devel libpcap-devel rdma-core-devel),"
+    log_info "then run this script with --workers-only."
     exit 1
 }
 
-# Prompt for user input
+# Ask only when somebody can answer. When the input ends, the default counts.
 prompt_yes_no() {
     local prompt="$1"
     local default="${2:-y}"
+    local hint="Y/n"
     local response
-    
+    [[ "$default" == "y" ]] || hint="y/N"
+
     if [[ "$AUTO_MODE" == "1" ]]; then
         echo "$default"
         return
     fi
-    
+
     while true; do
-        read -p "$prompt [Y/n]: " response
+        read -r -p "$prompt [$hint]: " response || response=""
         response="${response:-$default}"
         case "$response" in
             [Yy]* ) echo "y"; return;;
             [Nn]* ) echo "n"; return;;
-            * ) echo "Please answer yes or no.";;
+            # The caller reads stdout: this line is for the person.
+            * ) echo "Please answer yes or no." >&2;;
         esac
     done
 }
@@ -204,835 +239,803 @@ prompt_input() {
     local prompt="$1"
     local default="$2"
     local response
-    
+
     if [[ "$AUTO_MODE" == "1" ]]; then
         echo "$default"
         return
     fi
-    
-    read -p "$prompt [$default]: " response
+
+    read -r -p "$prompt [$default]: " response || response=""
     echo "${response:-$default}"
 }
 
-# Detect DPDK source location
-detect_dpdk_source() {
-    # v0.5.21: removed "$HOME/SURAJ/dpdk" (stale dev path); added
-    # "/opt/dpdk-build" (the new default DPDK_DIR). Search order:
-    # new default first → legacy locations from older installs.
-    local possible_locations=(
-        "/opt/dpdk-build"
-        "/opt/dpdk"
-        "/usr/src/dpdk"
-        "${HOME}/dpdk"
-    )
-    
-    for loc in "${possible_locations[@]}"; do
-        if [[ -d "$loc" && -f "$loc/meson.build" ]]; then
-            echo "$loc"
-            return 0
+# ─── what is on this server ──────────────────────────────────────────────────
+
+# pkg-config folders of every DPDK found here, the usual place first.
+# /opt/mellanox/dpdk is the one that comes with NVIDIA DOCA.
+dpdk_pc_dirs() {
+    local d
+    for d in "/usr/local/lib/$MULTIARCH" /usr/local/lib /usr/local/lib64 \
+             "/usr/lib/$MULTIARCH" /usr/lib64 \
+             "/opt/netgen-dpdk/lib/$MULTIARCH" /opt/netgen-dpdk/lib64 \
+             "/opt/mellanox/dpdk/lib/$MULTIARCH" /opt/mellanox/dpdk/lib64; do
+        if [[ -f "$d/pkgconfig/libdpdk.pc" ]]; then
+            echo "$d/pkgconfig"
         fi
     done
-    
+    return 0
+}
+
+# The library folder that belongs to a pkg-config folder.
+dpdk_libdir() {
+    dirname "$(dirname "$(readlink -f "$1/libdpdk.pc")")"
+}
+
+dpdk_version() {
+    sed -n 's/^Version: *//p' "$1/libdpdk.pc" 2>/dev/null || true
+}
+
+# Can this DPDK drive an NVIDIA/Mellanox card?
+dpdk_has_mlx5() {
+    local libdir f
+    libdir="$(dpdk_libdir "$1")"
+    for f in "$libdir"/librte_net_mlx5.* "$libdir"/dpdk/pmds-*/librte_net_mlx5.*; do
+        if [[ -e "$f" ]]; then return 0; fi
+    done
     return 1
 }
 
-# Detect NIC type from PCI address
-detect_nic_type() {
-    local pci="$1"
-    local vendor=$(lspci -n -s "$pci" 2>/dev/null | awk '{print $3}' | cut -d: -f1)
-    
-    case "$vendor" in
-        15b3) echo "mellanox" ;;      # NVIDIA/Mellanox
-        14e4) echo "broadcom" ;;     # Broadcom NetXtreme-E
-        8086) echo "intel" ;;        # Intel
-        1022|1023|1002) echo "amd" ;; # AMD (various vendor IDs)
-        *) echo "unknown" ;;
-    esac
+mellanox_card_present() {
+    local f
+    for f in /sys/bus/pci/devices/*/vendor; do
+        if [[ -r "$f" && "$(cat "$f")" == "0x15b3" ]]; then return 0; fi
+    done
+    return 1
 }
 
-# Get NIC vendor name
-get_nic_vendor_name() {
-    local vendor_id="$1"
-    case "$vendor_id" in
-        15b3) echo "NVIDIA/Mellanox" ;;
-        14e4) echo "Broadcom" ;;
-        8086) echo "Intel" ;;
-        1022|1023|1002) echo "AMD" ;;
-        *) echo "Unknown" ;;
-    esac
+# A card that DPDK can only use after it was handed to vfio-pci.
+vfio_card_present() {
+    local dev
+    for dev in /sys/bus/pci/devices/*; do
+        [[ -r "$dev/vendor" && -r "$dev/class" ]] || continue
+        [[ "$(cat "$dev/class")" == 0x02* ]] || continue
+        case "$(cat "$dev/vendor")" in
+            0x8086|0x14e4) return 0 ;;
+        esac
+    done
+    return 1
 }
 
-# Get DPDK binding recommendation
-get_binding_recommendation() {
-    local nic_type="$1"
-    case "$nic_type" in
-        mellanox)
-            echo "KEEP kernel driver (mlx5_core) - DPDK mlx5 PMD works with kernel driver"
-            ;;
-        broadcom)
-            echo "Bind to vfio-pci for DPDK"
-            ;;
-        intel)
-            echo "Bind to vfio-pci for DPDK (typical)"
-            ;;
-        amd)
-            echo "Bind to vfio-pci for DPDK (typical)"
-            ;;
-        *)
-            echo "Check DPDK documentation for this vendor"
-            ;;
-    esac
+# Files that a DPDK build needs to include the driver for NVIDIA/Mellanox cards.
+mlx5_build_files_present() {
+    [[ -f /usr/include/infiniband/mlx5dv.h ]]
 }
 
-# Check if DPDK is already installed
-check_dpdk_installed() {
-    if pkg-config --exists libdpdk 2>/dev/null; then
-        local version=$(pkg-config --modversion libdpdk)
-        log_success "DPDK is already installed (version $version)"
-        # v0.5.61 (audit M8): warn loudly when the installed
-        # version differs from what THIS install_dpdk.sh ships
-        # (currently 23.11.x). Pre-fix the prompt just said
-        # "reinstall?" with no version context — operators
-        # answered yes/no without knowing they were about to
-        # upgrade across an ABI boundary that would orphan
-        # tx_worker until the wheel rebuild reran.
-        local target_major_minor="23.11"
-        if [[ -n "$version" ]] \
-            && ! echo "$version" | grep -q "^${target_major_minor}"; then
-            log_warning "Installed DPDK version $version differs from this script's target ($target_major_minor)."
-            log_warning "tx_worker linked against the old ABI WILL break until rebuilt."
-            log_warning "If reinstalling, ensure Step 6 (tx_worker rebuild) runs afterward."
+# Sets DPDK_PC to the DPDK to use, or to nothing when one must be built.
+choose_installed_dpdk() {
+    local d fallback=""
+    DPDK_PC=""
+    if [[ "$REBUILD" == "1" ]]; then return 0; fi
+    while IFS= read -r d; do
+        if mellanox_card_present && ! dpdk_has_mlx5 "$d"; then
+            if [[ -z "$fallback" ]]; then fallback="$d"; fi
+            continue
         fi
+        DPDK_PC="$d"
+        return 0
+    done < <(dpdk_pc_dirs)
+    # None of them can drive the NVIDIA card. A new build only helps when the
+    # files for that driver are here by now.
+    if [[ -n "$fallback" ]] && ! mlx5_build_files_present; then
+        DPDK_PC="$fallback"
+    fi
+    return 0
+}
+
+# Say which DPDK is here, and what a different version means.
+check_dpdk_installed() {
+    choose_installed_dpdk
+    if [[ -z "$DPDK_PC" ]]; then return 1; fi
+    local version target_major_minor="23.11"
+    version="$(dpdk_version "$DPDK_PC")"
+    log_success "DPDK is already installed: version ${version:-unknown} in $(dpdk_libdir "$DPDK_PC")"
+    if [[ -n "$version" && "$version" != "$target_major_minor"* ]]; then
+        log_info "netgen is tested with DPDK $target_major_minor. This one is used if tx_worker can be built with it and starts (same ABI)."
+    fi
+    return 0
+}
+
+have_source() {
+    [[ -f "$DPDK_DIR/meson.build" && -d "$DPDK_DIR/lib" ]]
+}
+
+pkg_installed() {
+    local state
+    state="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
+    # "hold ok installed" is a package that the user keeps at its version.
+    [[ "$state" == *" ok installed" ]]
+}
+
+# True when a build dependency is here, from a package or in another way.
+have_dep() {
+    case "$1" in
+        meson)       if command -v meson >/dev/null 2>&1; then return 0; fi ;;
+        ninja-build) if command -v ninja >/dev/null 2>&1; then return 0; fi ;;
+        pkg-config)  if command -v pkg-config >/dev/null 2>&1; then return 0; fi ;;
+        git)         if command -v git >/dev/null 2>&1; then return 0; fi ;;
+        python3-pyelftools)
+            if python3 -c "import elftools" 2>/dev/null; then return 0; fi ;;
+    esac
+    pkg_installed "$1"
+}
+
+# The packages without which nothing can be built. With a DPDK that is already
+# here, only netgen's own programs are built: that needs less.
+missing_essentials() {
+    local pkg out=""
+    for pkg in build-essential meson ninja-build pkg-config libnuma-dev libelf-dev python3-pyelftools; do
+        case "$pkg" in
+            libelf-dev|python3-pyelftools)
+                if [[ -n "$DPDK_PC" ]]; then continue; fi ;;
+        esac
+        if ! have_dep "$pkg"; then out="$out $pkg"; fi
+    done
+    echo "${out# }"
+}
+
+# ─── internet ────────────────────────────────────────────────────────────────
+
+# host:port of a web address; "local" for a package source on this server.
+uri_site() {
+    local uri="$1" rest port=80
+    case "$uri" in
+        # Also a list of mirrors in a file: only apt can tell what is in it.
+        file:*|copy:*|cdrom:*|*:/[!/]*) echo local; return ;;
+        *https*://*) port=443 ;;
+    esac
+    rest="${uri#*://}"
+    rest="${rest%%/*}"
+    rest="${rest##*@}"
+    case "$rest" in
+        \[*\]:*) port="${rest##*:}"; rest="${rest%:*}" ;;
+        \[*\])   ;;
+        *:*)     port="${rest##*:}"; rest="${rest%:*}" ;;
+    esac
+    rest="${rest#[}"
+    rest="${rest%]}"
+    if [[ -n "$rest" ]]; then echo "$rest:$port"; fi
+}
+
+# Where apt gets its packages. Behind a proxy only the proxy has to answer.
+apt_sites() {
+    local proxy uri
+    proxy="$(apt-config dump 2>/dev/null \
+        | sed -n 's/^Acquire::http[s]*::Proxy "\(..*\)";$/\1/p' | tail -1 || true)"
+    [[ -n "$proxy" ]] || proxy="${http_proxy:-${https_proxy:-}}"
+    if [[ -n "$proxy" && "$proxy" != "DIRECT" ]]; then
+        uri_site "$proxy"
         return 0
     fi
-    return 1
+    { apt-get indextargets --format '$(URI)' 2>/dev/null || true; } | sort -u \
+        | while IFS= read -r uri; do uri_site "$uri"; done | sort -u
+}
+
+source_sites() {
+    local proxy="${https_proxy:-${HTTPS_PROXY:-}}"
+    [[ -n "$proxy" ]] || proxy="$(git config --get http.proxy 2>/dev/null || true)"
+    if [[ -n "$proxy" ]]; then
+        uri_site "$proxy"
+    else
+        echo dpdk.org:443
+        echo github.com:443
+    fi
+}
+
+# True when one of the host:port pairs answers. All are tried at once, so a
+# server without internet is known in seconds and not after minutes of apt.
+any_site_answers() {
+    local site dir answered=1 probe
+    dir="$(mktemp -d)"
+    # The second one is for a server whose IPv6 leads nowhere: the first would
+    # wait for the IPv6 address until its time is up.
+    local probes=(
+        'exec 3<>"/dev/tcp/$0/$1"'
+        'read -r ip _ < <(getent ahostsv4 "$0") && exec 3<>"/dev/tcp/$ip/$1"'
+    )
+    for site in "$@"; do
+        if [[ "$site" == "local" ]]; then
+            : > "$dir/ok"
+            continue
+        fi
+        for probe in "${probes[@]}"; do
+            (
+                if timeout 6 bash -c "$probe" "${site%:*}" "${site##*:}" >/dev/null 2>&1; then
+                    : > "$dir/ok"
+                fi
+            ) &
+        done
+    done
+    wait
+    if [[ -e "$dir/ok" ]]; then answered=0; fi
+    rm -rf "$dir"
+    return $answered
+}
+
+PACKAGES_REACHABLE=""
+packages_reachable() {
+    local sites
+    if [[ -z "$PACKAGES_REACHABLE" ]]; then
+        sites="$(apt_sites)"
+        PACKAGES_REACHABLE=no
+        # shellcheck disable=SC2086
+        if any_site_answers $sites; then PACKAGES_REACHABLE=yes; fi
+    fi
+    [[ "$PACKAGES_REACHABLE" == "yes" ]]
+}
+
+SOURCE_REACHABLE=""
+source_reachable() {
+    local sites
+    if [[ -z "$SOURCE_REACHABLE" ]]; then
+        sites="$(source_sites)"
+        SOURCE_REACHABLE=no
+        # shellcheck disable=SC2086
+        if any_site_answers $sites; then SOURCE_REACHABLE=yes; fi
+    fi
+    [[ "$SOURCE_REACHABLE" == "yes" ]]
+}
+
+# Is there anything to download, and can it be downloaded?
+check_internet() {
+    local missing
+    missing="$(missing_essentials)"
+    if [[ -n "$missing" ]]; then
+        log_info "Packages to download: $missing"
+        if ! packages_reachable; then
+            fail no-internet "This server has no internet access, and DPDK needs packages that are not here: $missing."
+            return 1
+        fi
+        log_success "The package servers can be reached"
+    fi
+    if [[ -z "$DPDK_PC" && "$SKIP_BUILD" != "1" ]] && ! have_source; then
+        log_info "DPDK itself has to be downloaded"
+        if ! source_reachable; then
+            fail no-internet "This server can't reach dpdk.org or github.com, and DPDK is not here."
+            return 1
+        fi
+        log_success "The DPDK download site can be reached"
+    fi
+    if [[ -z "$missing" && ( -n "$DPDK_PC" || -f "$DPDK_DIR/meson.build" ) ]]; then
+        log_success "Everything needed is already here: no download"
+    fi
+    return 0
+}
+
+# ─── packages ────────────────────────────────────────────────────────────────
+
+# Seconds to wait for another program that is installing packages.
+APT_LOCK_WAIT=600
+APT_LOCKED=0
+
+# Runs an apt command and shows its output. On a fresh server the automatic
+# updates often hold the package lock for some minutes: wait, but not forever.
+apt_run() {
+    local cmd="$1" part rc start=$SECONDS
+    part="$(mktemp)"
+    while :; do
+        rc=0
+        # The log is for root only. fd 9 is the lock of this script: a service
+        # that a package starts must not keep it.
+        (umask 077 && eval "$cmd" </dev/null 2>&1 9>&- | tee -a "$APT_LOG" "$part") || rc=$?
+        if [[ $rc -eq 0 ]]; then break; fi
+        if ! grep -c -e 'Could not get lock' -e 'Unable to acquire the dpkg frontend lock' \
+                -e 'Unable to lock' -e 'is locked by another process' "$part" >/dev/null; then
+            break
+        fi
+        if [[ $((SECONDS - start)) -ge $APT_LOCK_WAIT ]]; then
+            APT_LOCKED=1
+            break
+        fi
+        log_info "Another program is installing packages on this server. Waiting for it to finish ($((SECONDS - start)) of at most $APT_LOCK_WAIT seconds)..."
+        sleep 10
+        : > "$part"
+    done
+    rm -f "$part"
+    return "$rc"
+}
+
+APT_UPDATED=0
+apt_refresh() {
+    if [[ $APT_UPDATED -eq 1 ]]; then return 0; fi
+    APT_UPDATED=1
+    log_info "Updating package lists..."
+    local MAX_RETRIES=2 RETRY_COUNT=0 APT_UPDATE_SUCCESS=0
+    # The exit code of apt decides, not its text: that changes between versions.
+    while [[ $RETRY_COUNT -lt $MAX_RETRIES ]]; do
+        if apt_run "apt-get update -o APT::Sandbox::User=root --option Acquire::http::Timeout=30 --option Acquire::ftp::Timeout=30"; then
+            APT_UPDATE_SUCCESS=1
+            break
+        fi
+        if [[ $APT_LOCKED -eq 1 ]]; then break; fi
+        RETRY_COUNT=$((RETRY_COUNT + 1))
+        if [[ $RETRY_COUNT -lt $MAX_RETRIES ]]; then
+            log_info "Updating the package lists failed. Trying again in 5 seconds..."
+            sleep 5
+        fi
+    done
+    if [[ $APT_UPDATE_SUCCESS -eq 1 ]]; then return 0; fi
+    # Often one unrelated package source is broken. The others still work.
+    log_info "Not every package source of this server answered. Going on with the lists that are here."
+    if grep -c -E 'NO_PUBKEY|no longer signed|404 +Not Found' "$APT_LOG" >/dev/null 2>&1; then
+        log_info "These sources don't work (not needed for DPDK):"
+        { grep -E 'NO_PUBKEY|no longer signed|404 +Not Found' "$APT_LOG" || true; } | sort -u | tail -5
+    fi
+    return 0
+}
+
+# Looks at an install before it is done. Returns 0 when it only adds packages
+# (or updates a library they need). Else APT_HARM says what it would do to
+# this server; it is empty when apt can't do the install at all.
+#
+# NVIDIA's network software (DOCA/OFED) brings its own rdma-core and libibverbs.
+# Ubuntu's packages would push them out and take the cards down with them.
+APT_HARM=""
+apt_install_is_safe() {
+    local out rc=0
+    APT_HARM=""
+    out="$(LC_ALL=C; export LC_ALL; eval "$deps_install_cmd -s $1" </dev/null 2>&1)" || rc=$?
+    APT_HARM="$(printf '%s\n' "$out" | awk '
+        function add(what, name) { if (!seen[what name]++) list = list (list ? ", " : "") what " " name }
+        /^Remv /                                          { add("remove", $2); next }
+        /^The following packages will be REMOVED:/        { mode = "remove"; next }
+        /^The following packages will be DOWNGRADED:/     { mode = "downgrade"; next }
+        mode != "" && /^  /  { for (i = 1; i <= NF; i++) { sub(/\*$/, "", $i); add(mode, $i) } next }
+                             { mode = "" }
+        /^Inst / && $3 ~ /^\[/ {
+            if ($2 ~ /mlnx|mlx|mellanox|mofed|ofed|doca|nvidia|cuda|rdma|ibverbs|ibumad|ibnetdisc|infiniband|^ucx|dpdk|^librte/ ||
+                $3 ~ /mlnx|mofed|doca/) add("replace", $2)
+        }
+        END { print list }')"
+    [[ $rc -eq 0 && -z "$APT_HARM" ]]
+}
+
+# Installs what can be installed without harm: all at once, else one by one, so
+# that a single bad package can't stop the others. REFUSED lists what was left
+# out to protect the server.
+REFUSED=""
+install_packages() {
+    local pkgs="$1" pkg
+    REFUSED=""
+    if apt_install_is_safe "$pkgs"; then
+        if apt_run "$deps_install_cmd $pkgs"; then return 0; fi
+        if [[ $APT_LOCKED -eq 1 ]]; then return 1; fi
+        log_info "Not everything could be installed at once. Trying the packages one by one..."
+    elif [[ -n "$APT_HARM" ]]; then
+        log_info "Installing everything at once would change other software on this server ($APT_HARM). Trying the packages one by one, without the ones that do this..."
+    else
+        log_info "Not every package is available here. Trying them one by one..."
+    fi
+    for pkg in $pkgs; do
+        if have_dep "$pkg"; then continue; fi
+        if apt_install_is_safe "$pkg"; then
+            apt_run "$deps_install_cmd $pkg" || log_info "$pkg could not be installed (see $APT_LOG)"
+            if [[ $APT_LOCKED -eq 1 ]]; then return 1; fi
+        elif [[ -n "$APT_HARM" ]]; then
+            log_info "$pkg is left out: installing it would $APT_HARM."
+            REFUSED="$REFUSED$pkg (would $APT_HARM) "
+        else
+            log_info "$pkg is not available from the package sources of this server"
+        fi
+    done
+    return 0
+}
+
+# Why the packages in $1 are still missing, as one sentence for the user.
+why_missing() {
+    if [[ $APT_LOCKED -eq 1 ]]; then
+        echo "Another program kept the package system of this server busy for $((APT_LOCK_WAIT / 60)) minutes (often the automatic updates). Try again later."
+    elif grep -c 'dpkg was interrupted' "$APT_LOG" >/dev/null 2>&1; then
+        echo "An earlier package install on this server was cut off. Run 'dpkg --configure -a' on it, then try again."
+    elif [[ -n "$REFUSED" ]]; then
+        echo "DPDK needs packages that would change other software on this server, so nothing was replaced: ${REFUSED% }."
+    else
+        echo "These packages could not be installed: $1. To try it by hand: apt-get install $1"
+    fi
+}
+
+# ─── the steps ───────────────────────────────────────────────────────────────
+
+# Free space in MB at a path, or at the nearest folder that exists.
+free_mb() {
+    local path="$1"
+    while [[ ! -d "$path" && "$path" != "/" ]]; do path="$(dirname "$path")"; done
+    df -Pk "$path" 2>/dev/null | awk 'NR == 2 { print int($4 / 1024) }' || true
+}
+
+# Two installs at once would fight over apt and over the build folders.
+only_one_at_a_time() {
+    if command -v flock >/dev/null 2>&1 && [[ -d /run && -w /run ]]; then
+        exec 9>/run/netgen-install-dpdk.lock
+        if ! flock -n 9; then
+            fail failed "Another DPDK installation is already running on this server. Wait until it has finished."
+            exit 1
+        fi
+    fi
 }
 
 # Step 1: Pre-flight checks
 step_preflight() {
     log_step "Step 1: Pre-flight Checks"
-    
+
     check_root
-    # v0.3.11: bail early on non-apt distros with a clear actionable
-    # message instead of failing deep in step 4 with 'apt-get not
-    # found'. RPM-family operators get pointed at the manual path.
+    # A distribution without apt fails here with a clear message, not later.
     check_supported_distro
 
-    log_info "Checking system requirements..."
-    
-    # Check disk space (need at least 2GB).
-    # v0.5.61 (audit M7): pre-fix only checked `/`. On lab boxes
-    # where /opt (DPDK_DIR) and /usr/local (install target) are
-    # separate mounts, the check was meaningless. Walk the set of
-    # paths the install actually writes to.
-    local low_space=0
-    for path in / "/usr/local" "${DPDK_DIR:-/opt/dpdk-build}" "${DPDK_DIR:-/opt}"; do
-        if [[ ! -d "$path" ]]; then
-            # parent mount is what matters when the dir doesn't
-            # exist yet; df handles non-existent paths by walking
-            # up to the nearest mount point.
-            :
+    only_one_at_a_time
+
+    log_info "Checking what is already here..."
+    if check_dpdk_installed; then
+        if [[ "$AUTO_MODE" != "1" ]] \
+                && [[ $(prompt_yes_no "Build and install DPDK again?" n) == "y" ]]; then
+            REBUILD=1
+            DPDK_PC=""
         fi
-        # v0.5.191: `df | tail -1 | awk | sed` under `set -euo pipefail`
-        # dies immediately because `tail -1` closes stdin before df
-        # finishes writing, sending SIGPIPE to df, pipefail catches the
-        # non-zero, and set -e kills the whole script — silently, since
-        # avail= assignment is on the same line so nothing reaches the
-        # log after "Checking system requirements...". Trailing
-        # `|| true` neutralises the pipe failure without hiding real
-        # errors (avail just ends up empty, which the [[ -n ]] guard
-        # below already handles).
-        local avail=""
-        avail=$(df -BG "$path" 2>/dev/null | tail -1 | awk '{print $4}' | sed 's/G//' || true)
-        if [[ -n "$avail" ]] && [[ "$avail" =~ ^[0-9]+$ ]] && [[ $avail -lt 2 ]]; then
-            log_warning "Low disk space on $path: ${avail}GB available (recommended: 2GB+)"
+    elif [[ "$REBUILD" == "1" ]]; then
+        log_info "DPDK will be built again, as asked"
+    elif [[ -n "$(dpdk_pc_dirs)" ]]; then
+        log_info "The DPDK on this server can't drive its NVIDIA/Mellanox card. It will be built again."
+    else
+        log_info "DPDK is not installed yet"
+    fi
+
+    # The build needs about 2 GB. /opt and /usr/local can be separate disks.
+    local path avail low_space=0
+    for path in / "/usr/local" "$DPDK_DIR"; do
+        avail="$(free_mb "$path")"
+        if [[ "$avail" =~ ^[0-9]+$ ]] && [[ $avail -lt 2048 ]]; then
+            log_info "Only $avail MB free for $path (2048 MB are needed to build DPDK)"
             low_space=1
         fi
     done
-    if [[ $low_space -eq 1 ]]; then
-        if [[ $(prompt_yes_no "Continue anyway?") != "y" ]]; then
+    if [[ $low_space -eq 1 && -z "$DPDK_PC" && "$SKIP_BUILD" != "1" ]]; then
+        if [[ "$AUTO_MODE" == "1" ]] || [[ $(prompt_yes_no "Continue anyway?" n) != "y" ]]; then
+            fail failed "There is not enough free disk space to build DPDK: 2 GB are needed."
             exit 1
         fi
-    else
-        log_success "Disk space OK on /, /usr/local, and DPDK build dir"
+    elif [[ $low_space -eq 0 ]]; then
+        log_success "Enough free disk space"
     fi
-    
-    # Check network connectivity
-    if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
-        log_success "Network connectivity OK"
-    else
-        log_warning "Network connectivity check failed"
-        log_warning "Dependency installation may fail without internet"
-    fi
-    
-    # Check if DPDK already installed
-    if check_dpdk_installed; then
-        if [[ $(prompt_yes_no "DPDK is already installed. Reinstall?") != "y" ]]; then
-            log_info "Skipping installation"
-            exit 0
+
+    check_internet
+}
+
+# Detect DPDK source location. Without anybody to ask, only our own folder
+# counts: another DPDK tree on the server belongs to somebody else.
+detect_dpdk_source() {
+    local loc
+    for loc in "$DPDK_DIR" "/opt/dpdk-build" "/opt/dpdk" "/usr/src/dpdk" "${HOME}/dpdk"; do
+        if [[ -d "$loc" && -f "$loc/meson.build" ]]; then
+            echo "$loc"
+            return 0
         fi
-    fi
+        if [[ "$AUTO_MODE" == "1" ]]; then break; fi
+    done
+    return 0
 }
 
 # Step 2: Detect DPDK source
 step_detect_dpdk_source() {
     log_step "Step 2: DPDK Source Detection"
-    
-    if [[ -n "${DPDK_DIR:-}" && -d "$DPDK_DIR" && -f "$DPDK_DIR/meson.build" ]]; then
-        log_success "DPDK source found: $DPDK_DIR"
+
+    if [[ -n "$DPDK_PC" ]]; then
+        log_info "Not needed: the DPDK that is already installed is used"
+        _netgen_dpdk_set source_ready not_needed
         return 0
     fi
-    
+    if have_source; then
+        log_success "DPDK source found: $DPDK_DIR"
+        _netgen_dpdk_set source_ready ok
+        return 0
+    fi
+
     log_info "Searching for DPDK source..."
-    local detected=$(detect_dpdk_source)
-    
-    if [[ -n "$detected" ]]; then
+    local detected
+    detected="$(detect_dpdk_source)"
+    if [[ -n "$detected" && "$detected" != "$DPDK_DIR" ]]; then
         log_success "DPDK source detected: $detected"
         DPDK_DIR="$detected"
-    else
-        log_warning "DPDK source not found"
-        # v0.5.21: prompt default is the new /opt/dpdk-build path,
-        # not the legacy "$HOME/SURAJ/dpdk" dev path.
-        DPDK_DIR=$(prompt_input "Enter DPDK source directory" "/opt/dpdk-build")
-        
-        if [[ ! -d "$DPDK_DIR" ]]; then
-            log_error "Directory does not exist: $DPDK_DIR"
-            if [[ $(prompt_yes_no "Clone DPDK from git?") == "y" ]]; then
-                step_clone_dpdk
-            else
-                log_error "Cannot proceed without DPDK source"
-                exit 1
-            fi
-        fi
+        _netgen_dpdk_set source_ready ok
+        return 0
     fi
+
+    log_info "DPDK source not found: it has to be downloaded"
+    DPDK_DIR="$(prompt_input "Folder for the DPDK source" "$DPDK_DIR")"
+    if have_source; then
+        _netgen_dpdk_set source_ready ok
+        return 0
+    fi
+    if [[ $(prompt_yes_no "Clone DPDK from git?") != "y" ]]; then
+        fail failed "There is no DPDK source to build from."
+        exit 1
+    fi
+    step_clone_dpdk
 }
 
 # Step 3: Clone DPDK if needed
 step_clone_dpdk() {
     log_step "Step 3: Cloning DPDK"
 
-    local target_dir=$(dirname "$DPDK_DIR")
-    local dpdk_name=$(basename "$DPDK_DIR")
+    local target_dir dpdk_name
+    target_dir="$(dirname "$DPDK_DIR")"
+    dpdk_name="$(basename "$DPDK_DIR")"
 
     log_info "Cloning DPDK to: $DPDK_DIR"
+    _netgen_dpdk_set source_ready blocked
 
-    # v0.5.371 (audit install-dpdk-must-not-fail): git binary is
-    # needed for the DPDK source clone but the audit found it's
-    # neither in _NETGEN_HOST_DEPS nor apt-installed by any earlier
-    # step. On a fresh Ubuntu 24.04 minimal image, this is a hard
-    # abort at Step 3 with no recovery hint. Auto-install it (best
-    # effort — apt has already been used above; if it fails now,
-    # fall back to a clear log_warning + set source_ready=blocked).
+    # v0.5.371 (audit install-dpdk-must-not-fail): a minimal server has no
+    # git. Install it instead of stopping here.
     if ! command -v git >/dev/null 2>&1; then
-        log_warning "git not found on PATH — attempting auto-install..."
-        set +e
-        DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            -o APT::Sandbox::User=root --fix-missing git 2>&1 | \
-                tee -a /tmp/dpdk_deps_install.log
-        _git_rc=${PIPESTATUS[0]}
-        set -e
-        if [[ $_git_rc -ne 0 ]] || ! command -v git >/dev/null 2>&1; then
-            log_error "Could not install git (rc=$_git_rc)."
-            log_error "Recovery:"
-            log_error "  sudo apt-get install -y git"
-            log_error "Then re-run this script."
-            _netgen_dpdk_set source_ready blocked
-            return 1
-        fi
-        log_success "git installed."
-    fi
-
-    # Make sure the parent dir exists before we cd into it. Default
-    # DPDK_DIR is /opt/dpdk-build (v0.5.21 — was $HOME/SURAJ/dpdk
-    # which was a stale dev path); on a fresh box with no parent
-    # directory, the old `cd "$target_dir"` failed with
-    # "No such file or directory" and the install died at Step 3
-    # before git ever ran — operators hit this from the /admin
-    # Install DPDK button on every brand-new box.
-    if [[ ! -d "$target_dir" ]]; then
-        log_info "Parent directory $target_dir doesn't exist — creating it"
-        if ! mkdir -p "$target_dir"; then
-            # v0.5.371: soften exit → warn + return so the summary
-            # banner reports "source_ready=blocked" with the reason.
-            log_error "Failed to create $target_dir (permission denied?)"
-            _netgen_dpdk_set source_ready blocked
+        log_info "git is missing: installing it"
+        apt_refresh
+        install_packages "git ca-certificates" || true
+        if ! command -v git >/dev/null 2>&1; then
+            fail failed "$(why_missing git)"
             return 1
         fi
     fi
 
-    cd "$target_dir" || {
-        log_error "cd $target_dir failed after mkdir — filesystem issue"
-        _netgen_dpdk_set source_ready blocked
+    if ! mkdir -p "$target_dir" || ! cd "$target_dir"; then
+        fail failed "The folder $target_dir can't be used for the DPDK source."
         return 1
-    }
+    fi
 
-    # If a partial clone is already there (previous attempt that died
-    # mid-download), git clone refuses with "destination path already
-    # exists and is not an empty directory". Detect + clean.
-    if [[ -d "$dpdk_name" ]]; then
+    if [[ -e "$dpdk_name" ]]; then
+        # A clone that was cut off can still hold everything.
         if [[ -d "$dpdk_name/.git" ]]; then
-            log_info "$DPDK_DIR already exists as a git repo — reusing"
-            cd "$dpdk_name"
-            git checkout v23.11 2>/dev/null || git checkout main 2>/dev/null || true
+            (cd "$dpdk_name" && git checkout -f v23.11) >/dev/null 2>&1 || true
+        fi
+        if [[ -f "$dpdk_name/meson.build" && -d "$dpdk_name/lib" ]]; then
+            cd "$SCRIPT_DIR"
             log_success "DPDK source ready (reused existing clone)"
+            _netgen_dpdk_set source_ready ok
             return 0
-        else
-            log_warning "$DPDK_DIR exists but isn't a git repo — removing for fresh clone"
+        fi
+        # Only our own folder is removed: --dpdk-dir can name anything.
+        if [[ "$DPDK_DIR" == "$OWN_DPDK_DIR" ]]; then
+            log_info "$DPDK_DIR holds no complete DPDK source: removing it for a fresh download"
             rm -rf "$dpdk_name"
+        elif [[ -n "$(ls -A "$dpdk_name" 2>/dev/null)" ]]; then
+            fail failed "$DPDK_DIR is not empty and holds no DPDK source. Empty it or name another folder with --dpdk-dir."
+            return 1
         fi
     fi
 
-    # v0.5.371 (audit install-dpdk-must-not-fail): retry the clone
-    # with backoff + shallow. Pre-fix any DNS blip / firewall
-    # transient / dpdk.org timeout blew away the whole install with
-    # no retry. Now we try 3 times (full clone → shallow → shallow-
-    # to-mirror) before surfacing the failure. Even then, downgrade
-    # `exit 1` to `return 1` + summary-status so the trap can
-    # explain what's missing.
-    local _clone_ok=0
+    if ! source_reachable; then
+        fail no-internet "This server can't reach dpdk.org or github.com to download DPDK."
+        return 1
+    fi
+
+    # v0.5.371 (audit install-dpdk-must-not-fail): several places and ways, as
+    # a site can be blocked or slow. Small downloads first; the last one works
+    # with web servers that only offer the whole history.
+    # git must not ask for a password, and must give up on a dead connection.
+    export GIT_TERMINAL_PROMPT=0 GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60
+    local _clone_ok=0 _clone_rc _try
     local _clone_attempts=(
-        "git clone https://dpdk.org/git/dpdk $dpdk_name"
         "git clone --depth 1 --branch v23.11 https://dpdk.org/git/dpdk $dpdk_name"
         "git clone --depth 1 --branch v23.11 https://github.com/DPDK/dpdk.git $dpdk_name"
+        "git clone https://dpdk.org/git/dpdk $dpdk_name"
     )
     for _try in "${_clone_attempts[@]}"; do
         log_info "clone: $_try"
-        set +e
-        eval "$_try"
-        _clone_rc=$?
-        set -e
-        if [[ $_clone_rc -eq 0 ]] && [[ -d "$dpdk_name/.git" ]]; then
+        _clone_rc=0
+        $_try </dev/null || _clone_rc=$?
+        if [[ $_clone_rc -eq 0 && -d "$dpdk_name/.git" ]]; then
             _clone_ok=1
             break
         fi
-        log_warning "clone attempt failed (rc=$_clone_rc); retrying after 5s"
+        log_info "This download did not work (code $_clone_rc). Trying another way..."
         rm -rf "$dpdk_name" 2>/dev/null || true
         sleep 5
     done
 
     if [[ $_clone_ok -ne 1 ]]; then
-        log_error "All DPDK clone attempts failed."
-        log_error "If your lab firewalls dpdk.org AND github.com, pre-stage the source:"
-        log_error "  1) Download DPDK 23.11 tarball on a network-reachable host:"
-        log_error "     curl -L -o dpdk-23.11.tar.xz https://fast.dpdk.org/rel/dpdk-23.11.tar.xz"
-        log_error "  2) scp to this host, extract into $DPDK_DIR"
-        log_error "  3) Set DPDK_DIR=$DPDK_DIR and re-run this script"
-        _netgen_dpdk_set source_ready blocked
+        fail failed "DPDK could not be downloaded from dpdk.org or github.com."
+        log_info "Without access to them, put the source on this server yourself:"
+        log_info "  1) Download https://fast.dpdk.org/rel/dpdk-23.11.tar.xz on another computer"
+        log_info "  2) Copy it here and unpack it into $DPDK_DIR"
+        log_info "  3) Run this script again"
         return 1
     fi
 
     cd "$dpdk_name"
-    # v0.5.371: only need checkout if the first clone (full, no
-    # branch) worked — the shallow clones already targeted v23.11.
-    set +e
-    git checkout v23.11 2>/dev/null || git checkout main 2>/dev/null
-    set -e
-
-    # v0.3.2: fail-early sanity check on the clone. Pre-v0.3.2 a
-    # corrupted clone (no meson.build) only surfaced ~60 s later
-    # during the build step as a cryptic meson error. Confirm the
-    # tree looks like a DPDK source checkout RIGHT NOW.
-    #
-    # v0.5.371: downgrade exit 1 → return 1 + source_ready=blocked.
-    # The trap will surface the reason.
+    git checkout v23.11 2>/dev/null || true
+    # Find a cut-off download now, not in the middle of the build.
     if [[ ! -f meson.build ]] || [[ ! -d lib ]]; then
-        log_error "DPDK source tree looks incomplete (missing meson.build or lib/)"
-        log_error "The git clone may have been interrupted. Delete $DPDK_DIR and re-run."
-        _netgen_dpdk_set source_ready blocked
+        fail failed "The DPDK download in $DPDK_DIR is not complete. Run the installation again."
         return 1
     fi
+    cd "$SCRIPT_DIR"
     log_success "DPDK cloned successfully"
     _netgen_dpdk_set source_ready ok
 }
 
-# Check if DPDK dependencies are installed
+# Check if DPDK dependencies are installed (only says what it finds)
 check_dpdk_dependencies() {
-    local missing=0
-    local deps=("meson" "ninja" "pkg-config" "gcc")
-    local lib_deps=("libnuma-dev" "libelf-dev" "libpcap-dev")
-    
+    local missing=0 dep
+
     log_info "Checking DPDK build dependencies..."
-    
-    # Check binaries
-    for dep in "${deps[@]}"; do
+    for dep in meson ninja pkg-config gcc; do
         if command -v "$dep" >/dev/null 2>&1; then
             log_success "$dep found"
         else
-            log_warning "$dep not found"
+            log_info "$dep not found"
             missing=1
         fi
     done
-    
-    # Check libraries (try pkg-config first, then dpkg)
-    for lib in "${lib_deps[@]}"; do
-        local lib_name=$(echo "$lib" | sed 's/-dev$//')
-        if pkg-config --exists "$lib_name" 2>/dev/null || \
-           dpkg -l | grep -q "^ii.*$lib "; then
-            log_success "$lib found"
+    for dep in libnuma-dev libelf-dev libpcap-dev; do
+        if pkg_installed "$dep"; then
+            log_success "$dep found"
         else
-            log_warning "$lib not found"
+            log_info "$dep not found"
             missing=1
         fi
     done
-
-    # v0.5.29: also probe the Python elftools module that DPDK 23.11
-    # meson hard-requires at buildtools/meson.build:58. Diagnostic
-    # only — the apt install runs unconditionally now, so the result
-    # doesn't gate anything, but the log line tells the operator
-    # whether the package is actually present.
+    # The module and not the package: it can also come from pip.
     if python3 -c "import elftools" 2>/dev/null; then
         log_success "python3-pyelftools found (elftools module importable)"
     else
-        log_warning "python3-pyelftools not found (elftools module missing)"
+        log_info "python3-pyelftools not found (elftools module missing)"
         missing=1
     fi
-
     return $missing
 }
+
+# How packages are installed:
+#  * --force-confdef / --force-confold: DEBIAN_FRONTEND alone doesn't stop
+#    dpkg's own question about a changed configuration file.
+#  * APT::Sandbox::User=root: started from the netgen-server service, apt may
+#    not switch to its _apt user (systemd blocks setgroups) and every download
+#    fails.
+#  * --fix-missing: one file that a broken package source can't deliver must
+#    not stop the rest.
+#  * --no-remove: apt stops rather than take a package away.
+apt_common="DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Sandbox::User=root --option Acquire::http::Timeout=30 --option Acquire::ftp::Timeout=30"
+deps_install_cmd="$apt_common --fix-missing --no-remove"
+
+# DPDK 23.11 apt dependency catalog (what each package is for), for
+# deps_required and deps_optional below:
+#
+#   needed for every build:
+#     build-essential, meson, ninja-build, pkg-config
+#     libnuma-dev           — memory and CPU layout, needed by DPDK's core
+#   needed to build DPDK itself:
+#     libelf-dev, python3-pyelftools (DPDK's meson setup stops without it)
+#   DPDK leaves out a part when its library is missing:
+#     libpcap-dev           — capture files
+#     libssl-dev            — crypto drivers and crypto examples
+#     libjansson-dev        — telemetry output
+#     libbsd-dev, zlib1g-dev, libfdt-dev, libarchive-dev — examples (built
+#                             because of -Dexamples=all), compression
+#     libbpf-dev, libxdp-dev — AF_XDP; in Ubuntu's 'universe' repository, which
+#                             some lab servers don't have
+#   lldpd                   — neighbours in the admin console
+#
+# RDMA packages (for NVIDIA/Mellanox cards) are NOT here: install_rdma.sh
+# installs them. Run it first when DPDK shall drive such a card.
+deps_required="build-essential meson ninja-build pkg-config libnuma-dev libelf-dev libpcap-dev python3-pyelftools libssl-dev libjansson-dev libbsd-dev zlib1g-dev libfdt-dev libarchive-dev lldpd"
+deps_optional="libbpf-dev libxdp-dev"
 
 # Step 4: Install dependencies
 step_install_dependencies() {
     log_step "Step 4: Installing Build Dependencies"
 
-    # v0.5.29: ALWAYS run apt install — do NOT early-return based on
-    # check_dpdk_dependencies. The check function only verifies 7
-    # packages (meson, ninja, pkg-config, gcc, libnuma-dev,
-    # libelf-dev, libpcap-dev) — the actual apt batch installs
-    # 16+ packages including python3-pyelftools (v0.5.25 add),
-    # libssl-dev / libjansson-dev / libbpf-dev / libxdp-dev /
-    # libbsd-dev / zlib1g-dev / libfdt-dev / libarchive-dev
-    # (v0.5.26 adds). Pre-fix, an operator who'd run Setup DPDK
-    # in v0.5.13 or earlier (which only installed the 7 checked
-    # packages) would have the check PASS post-upgrade-to-v0.5.28
-    # — apt-install would be SKIPPED — and the meson setup at
-    # Step 5 would fail with "missing python module: elftools"
-    # because python3-pyelftools never got installed.
-    #
-    # Real failure on srv06 (Jun 8 2026): Make DPDK Ready in
-    # v0.5.28 → Step 5 elftools error → infinite loop unless
-    # operator manually apt-installs.
-    #
-    # The fix: drop the early-return. apt-get install is idempotent
-    # for already-installed packages (it logs "X is already the
-    # newest version" and moves on), costs ~5-10s on subsequent
-    # runs. That's a tiny price for the operator-trust invariant:
-    # "Make DPDK Ready installs every dep the script knows about,
-    # every time, regardless of host state."
-    #
-    # check_dpdk_dependencies stays — its diagnostic logging is
-    # useful — but it no longer GATES the apt install.
+    # Only a report. What is missing is worked out package by package below:
+    # the few names it checks are not everything the build needs.
     check_dpdk_dependencies || true
-
-    log_info "Installing/refreshing all DPDK build dependencies (idempotent)..."
 
     if [[ "$AUTO_MODE" != "1" ]]; then
         if [[ $(prompt_yes_no "Run apt install for DPDK build dependencies?") != "y" ]]; then
             log_warning "Skipping dependency installation"
-            if ! check_dpdk_dependencies; then
-                log_error "Required dependencies are missing"
-                if [[ $(prompt_yes_no "Continue anyway? (may fail later)") != "y" ]]; then
-                    exit 1
-                fi
+            if [[ -n "$(missing_essentials)" ]] \
+                    && [[ $(prompt_yes_no "Packages are missing: $(missing_essentials). Continue anyway? (may fail later)" n) != "y" ]]; then
+                fail failed "The build packages were not installed, as you asked."
+                exit 1
             fi
             return 0
         fi
     fi
 
-    log_info "Running dependency installation..."
-    
-    # Install dependencies directly
-    log_info "Updating package lists..."
-    MAX_RETRIES=3
-    RETRY_COUNT=0
-    APT_UPDATE_SUCCESS=0
-    
-    # v0.5.55 (audit H6): use exit code, NOT string-match. Pre-fix
-    # `apt-get update | grep -q "Reading package lists"` would:
-    #   (a) FALSE-positive when apt prints that line on stdout then
-    #       fails for an unrelated reason (DNS, repo signature 404,
-    #       Hash mismatch) — we mark APT_UPDATE_SUCCESS=1 anyway.
-    #   (b) FALSE-negative when apt succeeds but the output format
-    #       changes — newer apt versions sometimes omit the literal
-    #       string on fully-cached refreshes.
-    # With `set -o pipefail` (enabled in this script's header), the
-    # actual apt-get exit code propagates through the tail pipeline;
-    # check $? directly.
-    while [[ $RETRY_COUNT -lt $MAX_RETRIES ]]; do
-        if apt-get update -y \
-            -o APT::Sandbox::User=root \
-            --option Acquire::http::Timeout=30 \
-            --option Acquire::ftp::Timeout=30 2>&1 \
-            | tail -20 | sed 's/^/[apt-update] /'; then
-            APT_UPDATE_SUCCESS=1
-            break
+    local wanted="$deps_required $deps_optional" pkg missing=""
+    if [[ -n "$DPDK_PC" ]]; then
+        # Only netgen's own programs are built: change as little as possible.
+        wanted="$(missing_essentials)"
+    elif [[ "$AUTO_MODE" == "1" ]]; then
+        # Unattended, only what the build needs. lldpd is a service of its own
+        # (netgen-install sets it up). Kernel headers would make DKMS rebuild
+        # the graphics and network drivers of this server; DPDK 23.11 builds no
+        # kernel module and doesn't need them.
+        wanted="${wanted/ lldpd/}"
+    else
+        # On cloud images vfio-pci can be missing and has to be built.
+        local kernel_headers
+        kernel_headers="linux-headers-$(uname -r 2>/dev/null || echo generic)"
+        if ! apt-cache show "$kernel_headers" >/dev/null 2>&1; then
+            log_info "$kernel_headers not in apt repos; falling back to linux-headers-generic"
+            kernel_headers="linux-headers-generic"
         fi
-        RETRY_COUNT=$((RETRY_COUNT + 1))
-        if [[ $RETRY_COUNT -lt $MAX_RETRIES ]]; then
-            log_warning "Update failed, retrying in 5 seconds..."
-            sleep 5
-        fi
+        wanted="$wanted $kernel_headers"
+    fi
+    for pkg in $wanted; do
+        if ! have_dep "$pkg"; then missing="$missing $pkg"; fi
     done
-    
-    if [[ $APT_UPDATE_SUCCESS -eq 0 ]]; then
-        log_warning "apt-get update failed after $MAX_RETRIES attempts"
-        log_warning "Continuing anyway (using cached package lists)..."
-    fi
-    
-    log_info "Installing build dependencies..."
-    # linux-headers-$(uname -r): vfio-pci is in-tree on stock Ubuntu / Debian
-    # kernels, but cloud / minimal images (Azure, GCP, container-optimized)
-    # frequently strip the modules and need the matching headers to either
-    # rebuild vfio-pci or to compile out-of-tree NIC PMD modules at runtime.
-    # Cheap to install (~80 MB) and silent no-op when already present.
-    local kernel_headers="linux-headers-$(uname -r 2>/dev/null || echo generic)"
-    # v0.5.61 (audit M6): the precise `linux-headers-X.Y.Z-N-generic`
-    # package may NOT exist in apt on hosts running an older or
-    # out-of-band kernel (HWE rolled forward, custom kernel,
-    # snapshot rollback). If apt-cache can't find it, fall back
-    # to the meta-package `linux-headers-generic` which always
-    # tracks the latest stable kernel from the host's repo. Worst
-    # case: vfio-pci is in-tree on the running kernel and the
-    # fallback installs headers for a different kernel — the apt
-    # install still succeeds and the operator can manually
-    # `apt-get install linux-headers-$(uname -r)` later when the
-    # repo catches up.
-    if ! apt-cache show "$kernel_headers" >/dev/null 2>&1; then
-        log_warning "$kernel_headers not in apt repos; falling back to linux-headers-generic"
-        kernel_headers="linux-headers-generic"
-    fi
-    # v0.3.16: pass dpkg --force-confdef + --force-confold so that an
-    # apt-get install never hangs on a CONFFILE prompt for a package
-    # whose default config differs from the system's existing copy.
-    # Without these flags, packages like containerd.io (whose
-    # /etc/containerd/config.toml conflicts with whatever the host
-    # had before) trigger an interactive dpkg prompt that EOFs in
-    # any nohup-detached install context. The DEBIAN_FRONTEND env
-    # var alone does NOT cover dpkg's own conffile prompt; the
-    # Dpkg::Options::= flags are mandatory for it.
-    #
-    # DPDK 23.11 apt dependency catalog (current as of v0.5.27):
-    #
-    # ─── v0.5.27 SPLIT ───────────────────────────────────────────────
-    # Operator request: "rdma install should be separate, it should
-    # not be part of dpdk install". RDMA stack (libibverbs-dev,
-    # rdma-core, perftest, libmlx5-dev) moved to install_rdma.sh —
-    # Tools → RDMA → Setup RDMA in the GUI, or sudo install_rdma.sh
-    # on CLI.
-    #
-    # If you intend to use DPDK with Mellanox NICs (drivers/net/mlx5),
-    # run install_rdma.sh BEFORE this script so the mlx5 PMD picks
-    # up libibverbs at meson configure time. On Intel / Broadcom /
-    # virtio hosts no RDMA stack is needed at all.
-    # ──────────────────────────────────────────────────────────────────
-    #
-    #   MANDATORY (meson setup fails without them):
-    #     build-essential       — gcc/g++/make + C11 toolchain
-    #     meson, ninja-build    — DPDK's build system
-    #     pkg-config            — library discovery
-    #     libnuma-dev           — EAL hard-requires NUMA topology
-    #     python3-pyelftools    — meson buildtools/check-symbols.sh
-    #                             (v0.5.25 — see meson.build:58)
-    #     ${kernel_headers}     — kmod / kni / KNI module build
-    #
-    #   STRONGLY RECOMMENDED (driver compile errors without them):
-    #     libelf-dev            — BPF library
-    #     libpcap-dev           — pcap PMD + pdump
-    #
-    #   OPTIONAL — added v0.5.26 because `-Dexamples=all` (line ~592)
-    #   transitively pulls in every example's deps, and DPDK 23.11
-    #   enables telemetry by default:
-    #     libssl-dev            — crypto PMDs (drivers/crypto/openssl)
-    #                             + crypto examples (l2fwd-crypto,
-    #                             ipsec-secgw)
-    #     libjansson-dev        — telemetry JSON encoding (DPDK 23.11
-    #                             default-enables telemetry)
-    #     libbpf-dev            — BPF library + AF_XDP PMD
-    #     libxdp-dev            — AF_XDP PMD (paired with libbpf)
-    #     libbsd-dev            — BSD-isms (strlcpy/etc.) used by
-    #                             some examples + lib/eal portability
-    #     zlib1g-dev            — compression PMDs (compress/zlib)
-    #     libfdt-dev            — Flattened Device Tree config
-    #                             (mostly ARM, harmless on x86)
-    #     libarchive-dev        — resource-pack tests + some examples
-    #
-    # All optional deps are silently NO-OP'd by meson if the
-    # corresponding feature isn't requested — adding them costs
-    # ~20-40 MB of apt download/install but eliminates the "Make
-    # DPDK Ready" surface for downstream feature requests (someone
-    # wanting AF_XDP, telemetry export, etc. doesn't need a re-roll).
-    # v0.5.31: -o APT::Sandbox::User=root disables apt's
-    # unprivileged-download sandbox. Required because the
-    # netgen-server systemd unit has RestrictSUIDSGID=true (and/or
-    # a seccomp filter blocking setgroups). When apt tries to drop
-    # to the `_apt` user for downloads, setgroups() returns EPERM
-    # and apt fails the entire batch with:
-    #
-    #   E: setgroups 65534 failed - Operation not permitted
-    #   E: Could not open file .../python3-pyelftools_0.30-1_all.deb
-    #      - open (13: Permission denied)
-    #
-    # Real failure on srv06 (Jun 8 2026, post v0.5.29): the apt
-    # batch failed silently → python3-pyelftools never installed →
-    # Step 5 meson errored out THREE upgrades in a row.
-    #
-    # Telling apt to stay root for downloads sidesteps it cleanly.
-    # Safe: netgen-server.service runs as root anyway.
-    # v0.5.82: include lldpd in the apt-deps list so existing
-    # netgen servers running "Make DPDK Ready" get LLDP installed
-    # too (fresh installs get it via netgen-install's _setup_lldpd
-    # step). Tiny package, no real cost; admin console iface table
-    # surfaces neighbors as soon as lldpcli is on PATH.
-    # v0.5.192: split deps into REQUIRED (all-or-fail) and OPTIONAL
-    # (best-effort, missing → warning, not fatal). AF_XDP support
-    # is the poster child: `libxdp-dev` and `libbpf-dev` enable the
-    # AF_XDP PMD which most operators don't need, but they live in
-    # Ubuntu's `universe` repo which isn't always enabled on
-    # locked-down lab boxes. Pre-fix, ONE `apt-get install` line
-    # bundled everything, so `E: Unable to locate package libxdp-dev`
-    # blew away the whole install even though 99% of the packages
-    # were fetchable. Operator hit this on san-ft-ai-srv01
-    # 2026-07-19 (Ubuntu 22.04.5, universe not fully populated).
-    # v0.5.371 (audit install-dpdk-must-not-fail): mirror the
-    # install_rdma.sh v0.5.369 shape — add --fix-missing to the
-    # main install so a single 404 on a stale external repo can't
-    # abort the whole batch. Follow with a per-package retry on
-    # essentials + dpkg-query post-check. Broken-repo detection
-    # in the update log surfaces GPG / 404 / "no longer signed"
-    # so the operator knows which .list to disable.
-    local apt_common="DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o APT::Sandbox::User=root --option Acquire::http::Timeout=30 --option Acquire::ftp::Timeout=30"
-    local deps_required="build-essential meson ninja-build pkg-config libnuma-dev libelf-dev libpcap-dev python3-pyelftools libssl-dev libjansson-dev libbsd-dev zlib1g-dev libfdt-dev libarchive-dev lldpd ${kernel_headers}"
-    local deps_optional="libbpf-dev libxdp-dev"   # AF_XDP PMD
-    local deps_install_cmd="$apt_common --fix-missing $deps_required"
+    missing="${missing# }"
 
-    # v0.5.371: surface broken external repos before the install
-    # batch runs — same pattern as install_rdma.sh v0.5.369.
-    if [[ -f /tmp/dpdk_apt_update.log ]] && \
-           grep -qE 'NO_PUBKEY|no longer signed|404 +Not Found' /tmp/dpdk_apt_update.log 2>/dev/null; then
-        log_warning "Detected broken external apt repo(s):"
-        grep -E 'NO_PUBKEY|no longer signed|404 +Not Found' /tmp/dpdk_apt_update.log 2>/dev/null | \
-            head -5 | sed 's/^/  /' | while IFS= read -r _line; do
-                log_warning "$_line"
-            done
-        log_warning "Install will proceed with --fix-missing so 404 fetches are skipped."
-        log_warning "To silence, disable the offending repo:"
-        log_warning "  grep -rl <domain> /etc/apt/sources.list.d/"
-        log_warning "  sudo mv <file>.list <file>.list.disabled"
-    fi
-
-    # v0.3.2: tighten umask around the temp-log tee so the file is
-    # 0600 (owner-only) instead of the default 0644 (world-readable).
-    # apt-get output isn't high-sensitivity, but there's no reason
-    # to leak package names + error fragments to every user on the
-    # host. The (subshell) keeps the umask change scoped — outer
-    # process umask is untouched after the block exits.
-    #
-    # v0.5.371: wrap in `set +e ... set -e` so a non-zero return
-    # doesn't abort the script under `pipefail`, then handle the
-    # failure explicitly.
-    set +e
-    (umask 077 && eval "$deps_install_cmd" 2>&1 | tee /tmp/dpdk_deps_install.log)
-    _deps_rc=${PIPESTATUS[0]}
-    set -e
-
-    if [[ $_deps_rc -eq 0 ]]; then
-        log_success "Required dependencies installed successfully"
+    if [[ -z "$missing" ]]; then
+        log_success "All packages for the build are already here"
+    elif ! packages_reachable; then
+        log_info "No internet access: going on without $missing"
     else
-        # v0.5.371: per-package retry loop for the essentials.
-        # Isolates any single bad .deb (stale external repo,
-        # broken sig, 404) so it can't block the rest. Followed
-        # by dpkg-query post-check on the true essentials — those
-        # are what determine whether Step 5 build can proceed.
-        log_warning "Batched deps install returned rc=$_deps_rc — retrying essentials individually"
-        for pkg in build-essential meson ninja-build pkg-config libnuma-dev libelf-dev libpcap-dev python3-pyelftools; do
-            set +e
-            eval "$apt_common --fix-missing --no-install-recommends $pkg" 2>&1 | tee -a /tmp/dpdk_deps_install.log
-            _pkg_rc=${PIPESTATUS[0]}
-            set -e
-            if [[ $_pkg_rc -eq 0 ]]; then
-                log_success "$pkg installed (or already at latest)"
-            else
-                log_warning "$pkg install returned rc=$_pkg_rc (see /tmp/dpdk_deps_install.log)"
-            fi
-        done
-
-        # NVIDIA-unrelated-package detection (legacy signal kept
-        # for the ops log — some hosts really do have broken nvidia
-        # transactions holding the dpkg-lock queue).
-        if grep -q "nvidia\|unmet dependencies" /tmp/dpdk_deps_install.log 2>/dev/null; then
-            log_warning "Log shows nvidia / unmet-deps chatter — recovery:"
-            log_warning "  apt --fix-broken install"
-        fi
+        apt_refresh
+        log_info "Installing build dependencies: $missing"
+        install_packages "$missing" || true
     fi
 
-    # v0.5.371: try the optional AF_XDP set separately. Always
-    # wrapped in set +e; missing on 'universe' is common on
-    # locked-down lab boxes and MUST not abort the script.
-    log_info "Installing optional AF_XDP deps ($deps_optional)..."
-    set +e
-    (umask 077 && eval "$apt_common --fix-missing $deps_optional" 2>&1 | tee -a /tmp/dpdk_deps_install.log)
-    _afxdp_rc=${PIPESTATUS[0]}
-    set -e
-    if [[ $_afxdp_rc -eq 0 ]]; then
-        log_success "Optional AF_XDP deps installed"
-    else
-        log_warning "Optional AF_XDP deps unavailable — AF_XDP PMD will be missing but DPDK builds fine without it."
-        log_warning "If AF_XDP is needed, enable Ubuntu 'universe' repo:"
-        log_warning "  sudo add-apt-repository universe && sudo apt-get update"
-    fi
-
-    # v0.5.371 (audit install-dpdk-must-not-fail): dpkg-query post-
-    # check on true essentials. If these are all present, Step 5
-    # build can proceed regardless of what else fell short. If ANY
-    # is missing, we set deps_ready=degraded and Step 5 will report
-    # the shortfall clearly — but the script keeps going, matching
-    # the RDMA v0.5.369 shape.
-    _deps_essential_missing=""
-    for pkg in build-essential meson ninja-build pkg-config libnuma-dev libelf-dev python3-pyelftools; do
-        if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | \
-                grep -q '^install ok installed'; then
-            _deps_essential_missing="${_deps_essential_missing}${pkg} "
-        fi
-    done
-    if [[ -z "$_deps_essential_missing" ]]; then
-        _netgen_dpdk_set deps_ready ok
-        log_success "All essential DPDK build deps installed."
-    else
+    # What counts is what is here now, not what apt said.
+    missing="$(missing_essentials)"
+    if [[ -n "$missing" ]]; then
         _netgen_dpdk_set deps_ready degraded
-        log_warning "Essential deps missing after all fallbacks: ${_deps_essential_missing}"
-        log_warning "Step 5 build will likely fail. Broken external apt repo is the likely cause."
-        log_warning "Recovery:"
-        log_warning "  1) grep -rl <domain> /etc/apt/sources.list.d/"
-        log_warning "  2) sudo mv <file>.list <file>.list.disabled"
-        log_warning "  3) sudo apt-get update && re-run this script"
+        fail failed "$(why_missing "$missing")"
+        return 1
     fi
+    _netgen_dpdk_set deps_ready ok
+    log_success "All essential DPDK build deps installed."
+}
 
-    # v0.5.30: HARD GATE on python3-pyelftools.
-    #
-    # srv06 trap (Jun 8 2026): even with v0.5.29's always-run apt
-    # install, the `if ... else ...` block above falls into a
-    # "Continue anyway?" prompt on apt failure. In AUTO_MODE that
-    # prompt returns "y" automatically → script continues → Step 5
-    # meson dies with the famous "missing python module: elftools"
-    # and the operator has no signal that apt is the actual cause.
-    #
-    # Hard gate the elftools probe AFTER apt runs:
-    #   - If the module is importable → proceed (apt did its job)
-    #   - If still missing → exit 1 with a precise diagnostic that
-    #     points at /tmp/dpdk_deps_install.log (PRESERVED, not rm'd)
-    #     so the operator can see what apt actually did.
-    #
-    # This converts the failure mode from "silent continuation
-    # → confusing meson error 100 lines later" to "loud,
-    # actionable error in Step 4 with the apt log right there."
-    # v0.5.371 (audit install-dpdk-must-not-fail): pyelftools
-    # hard-gate softened to a LOUD warning that flips
-    # deps_ready=degraded. Step 5 build will still fail if
-    # elftools is missing but the script no longer exits — the
-    # final summary banner will name pyelftools as the specific
-    # blocker so the operator has an actionable message even if
-    # the terminal has already scrolled past the apt log.
-    if ! python3 -c "import elftools" 2>/dev/null; then
-        _netgen_dpdk_set deps_ready degraded
-        log_error ""
-        log_error "════════════════════════════════════════════════════════════"
-        log_error "  CRITICAL: python3-pyelftools is NOT installed."
-        log_error "  DPDK 23.11 meson setup hard-requires the 'elftools'"
-        log_error "  Python module. Step 5 will fail with:"
-        log_error "    buildtools/meson.build:58:8: missing python module: elftools"
-        log_error ""
-        log_error "  Most likely cause: apt-install failed for pyelftools."
-        log_error "  See the apt install log at:"
-        log_error "    /tmp/dpdk_deps_install.log"
-        log_error ""
-        log_error "  Manual recovery:"
-        log_error "    apt-get update && apt-get install -y python3-pyelftools"
-        log_error ""
-        log_error "  Then re-run Make DPDK Ready."
-        log_error "════════════════════════════════════════════════════════════"
-        log_error ""
-        if [[ -r /tmp/dpdk_deps_install.log ]]; then
-            log_error "Last 30 lines of apt install log:"
-            tail -30 /tmp/dpdk_deps_install.log | while IFS= read -r line; do
-                log_error "  | $line"
-            done
-        fi
-        # v0.5.371: log preserved (was preserved on exit anyway);
-        # script continues to Step 5 which reports the failure
-        # cleanly in context. Removed `exit 1`.
-    else
-        log_success "python3-pyelftools verified (elftools module importable)"
-        rm -f /tmp/dpdk_deps_install.log
-    fi
-
-    # v0.5.27: libmlx5-dev (Mellanox PMD dev headers) and the full
-    # RDMA stack (libibverbs-dev, rdma-core, perftest) moved to
-    # install_rdma.sh. If you intend to drive Mellanox NICs with
-    # DPDK's mlx5 PMD, run install_rdma.sh BEFORE this script so
-    # the mlx5 PMD picks up libibverbs at meson configure time.
-    #
-    # Detect Mellanox hardware + warn if RDMA stack is missing —
-    # this is the most common surprise that DPDK Mellanox-PMD
-    # users hit.
-    if command -v lspci >/dev/null 2>&1 && lspci 2>/dev/null | grep -qi mellanox; then
-        if ! ldconfig -p 2>/dev/null | grep -q libibverbs; then
-            log_warning ""
-            log_warning "Mellanox NIC detected but libibverbs is NOT installed."
-            log_warning "DPDK's mlx5 PMD will be silently skipped at meson"
-            log_warning "configure time. To drive Mellanox NICs from DPDK:"
-            log_warning ""
-            log_warning "  1. Run install_rdma.sh first (sudo /opt/netgen-server/share/netgen/resources/dpdk/install_rdma.sh)"
-            log_warning "  2. Or use the GUI: Tools → RDMA → Setup RDMA"
-            log_warning "  3. Then re-run this script — mlx5 PMD will compile."
-            log_warning ""
-        else
-            log_info "Mellanox NIC + libibverbs detected — mlx5 PMD will compile."
-        fi
-    fi
+# Compiler jobs that fit into the memory: each can need about 1 GB.
+build_jobs() {
+    local cpus mem
+    cpus="$(nproc 2>/dev/null || echo 2)"
+    mem="$(awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc/meminfo 2>/dev/null || true)"
+    if [[ "$mem" =~ ^[0-9]+$ ]] && [[ $mem -lt $cpus ]]; then cpus=$mem; fi
+    if [[ $cpus -lt 1 ]]; then cpus=1; fi
+    echo "$cpus"
 }
 
 # Step 5: Build DPDK
 step_build_dpdk() {
     log_step "Step 5: Building DPDK"
-    
-    if [[ "$SKIP_BUILD" == "1" ]]; then
-        log_info "Skipping DPDK build (--skip-build flag)"
+
+    if [[ -n "$DPDK_PC" ]]; then
+        log_info "Not needed: DPDK $(dpdk_version "$DPDK_PC") is already installed"
+        _netgen_dpdk_set dpdk_built ok
         return 0
     fi
-    
+    if [[ "$SKIP_BUILD" == "1" ]]; then
+        log_info "Skipping DPDK build (--skip-build flag)"
+        _netgen_dpdk_set dpdk_built skipped
+        return 0
+    fi
+
     log_info "Building DPDK from: $DPDK_DIR"
-    log_warning "This may take 10-30 minutes depending on your CPU..."
-    
+    log_info "This may take 10-30 minutes depending on your CPU..."
     if [[ $(prompt_yes_no "Continue with build?") != "y" ]]; then
         log_warning "Skipping DPDK build"
         SKIP_BUILD=1
+        _netgen_dpdk_set dpdk_built skipped
         return 0
     fi
-    
-    log_info "Starting DPDK build..."
-    
-    # Build DPDK using meson and ninja
-    cd "$DPDK_DIR"
-    
+
+    # Beside NVIDIA's DPDK, ours gets a folder of its own: in /usr/local its
+    # libraries could be loaded by DOCA programs instead of the right ones.
+    local prefix="/usr/local"
+    if [[ -d /opt/mellanox/dpdk ]]; then prefix="/opt/netgen-dpdk"; fi
+
     # Drivers we always disable on x86_64:
-    #   net/mana         — Microsoft Azure NIC PMD; requires IBVERBS_PRIVATE_34
-    #                      symbols which Ubuntu 22.04's libibverbs doesn't ship,
-    #                      so the link step fails with "undefined reference to
-    #                      ibv_cmd_query_*". No real Azure mana NIC = nothing
-    #                      lost by skipping.
-    #   NXP fslmc / DPAA — DPAA2/QorIQ ARM SoC bus + drivers. Build fine on ARM
-    #                      but on x86_64 pmdinfogen.py crashes parsing the
-    #                      generated .o files (DPDK 23.11 + pyelftools 0.27 on
-    #                      Ubuntu 22.04). Operator-reported on san-ft-ai-srv01
-    #                      2026-07-19: ninja step 720/3719 failed at
-    #                      `meson runpython pmdinfogen.py elf libtmp_rte_bus_fslmc.a.p/*.o`
-    #                      with `subprocess exit 2 / Unhandled python exception
-    #                      This is a Meson bug and should be reported!`.
-    #                      Disable at meson configure time — these drivers
-    #                      target NXP QorIQ ARM boards, useless on x86 anyway.
-    #                      Full family (bus + net + mempool + event + crypto +
-    #                      raw) all depend on bus/fslmc or bus/dpaa; disabling
-    #                      those two would work but explicit is safer against
-    #                      meson dependency-resolution changes.
+    #   net/mana         — Microsoft Azure card; needs libibverbs symbols that
+    #                      Ubuntu 22.04 doesn't have, so linking fails.
+    #   NXP fslmc / DPAA — ARM boards. On Ubuntu 22.04 DPDK's own build tool
+    #                      crashes on them (step 720 of 3719).
     local meson_disable="net/mana"
     meson_disable+=",bus/fslmc,bus/dpaa"
     meson_disable+=",net/dpaa2,net/dpaa"
@@ -1040,477 +1043,319 @@ step_build_dpdk() {
     meson_disable+=",event/dpaa2,event/dpaa"
     meson_disable+=",crypto/dpaa2_sec,crypto/dpaa_sec"
     meson_disable+=",raw/dpaa2_qdma,raw/dpaa2_cmdif"
-    local meson_opts=("-Dexamples=all" "-Ddisable_drivers=${meson_disable}")
+    local meson_opts=("--prefix=$prefix" "-Dexamples=all" "-Ddisable_drivers=${meson_disable}")
+    # The settings of an earlier, failed build must not be used again.
+    if [[ -d "$DPDK_DIR/build" ]]; then
+        if [[ "$DPDK_DIR" == "$OWN_DPDK_DIR" ]]; then
+            rm -rf "$DPDK_DIR/build"
+        else
+            meson_opts+=("--wipe")
+        fi
+    fi
 
-    # v0.5.371 (audit install-dpdk-must-not-fail): downgrade the
-    # four `exit 1` sites (meson setup, meson reconfigure, ninja
-    # compile, ninja install) to `return 1` + dpdk_built=failed.
-    # Under `set -euo pipefail` the `|| { ... }` short-circuit
-    # still runs, but returning instead of exiting means Step 6
-    # (tx_worker) and Step 7 (hugepages) still get to run — the
-    # trap + summary banner reports precisely what failed.
-    if [[ ! -d "build" ]]; then
-        log_info "Configuring DPDK build (disabling: ${meson_disable})..."
-        set +e
-        meson setup build "${meson_opts[@]}"
-        _meson_rc=$?
-        set -e
-        if [[ $_meson_rc -ne 0 ]]; then
-            log_error "DPDK meson setup failed (rc=$_meson_rc)."
-            log_error "Common causes:"
-            log_error "  - python3-pyelftools missing (see Step 4 log)"
-            log_error "  - libnuma / libpcap dev headers missing"
-            log_error "  - unwritable /opt/dpdk-build/build (disk full?)"
-            _netgen_dpdk_set dpdk_built failed
-            cd "$SCRIPT_DIR"
-            return 1
-        fi
-    else
-        log_info "DPDK build directory exists, wiping and reconfiguring..."
-        # --wipe drops cached config from a previous failed run so the new
-        # disable_drivers flag is actually applied (without --wipe meson
-        # would honour the old options.txt and re-build the same broken set).
-        set +e
-        meson setup build --wipe "${meson_opts[@]}"
-        _meson_rc=$?
-        set -e
-        if [[ $_meson_rc -ne 0 ]]; then
-            log_error "DPDK meson reconfigure failed (rc=$_meson_rc)."
-            _netgen_dpdk_set dpdk_built failed
-            cd "$SCRIPT_DIR"
-            return 1
-        fi
+    # v0.5.371 (audit install-dpdk-must-not-fail): say which part of the build
+    # failed instead of just ending. Nothing is installed before all is built,
+    # so a DPDK that works today stays as it is.
+    _netgen_dpdk_set dpdk_built failed
+    cd "$DPDK_DIR"
+    log_info "Configuring DPDK build (disabling: ${meson_disable})..."
+    if ! meson setup build "${meson_opts[@]}"; then
+        fail failed "DPDK could not be prepared for building (meson setup failed). The output above shows why."
+        return 1
     fi
 
     log_info "Compiling DPDK (this may take 10-30 minutes)..."
-    set +e
-    ninja -C build
-    _ninja_rc=$?
-    set -e
-    if [[ $_ninja_rc -ne 0 ]]; then
-        log_error "DPDK ninja compile failed (rc=$_ninja_rc)."
-        log_error "Common causes:"
-        log_error "  - out of memory (need ~4 GB RAM for parallel compile)"
-        log_error "  - a specific PMD's build broke — check build/meson-logs/"
-        _netgen_dpdk_set dpdk_built failed
-        cd "$SCRIPT_DIR"
+    if ! ninja -C build -j "$(build_jobs)"; then
+        fail failed "Building DPDK failed. The output above shows why; too little memory is a common cause (about 4 GB are needed)."
         return 1
     fi
 
-    log_info "Installing DPDK to /usr/local..."
-    set +e
-    ninja -C build install
-    _install_rc=$?
-    set -e
-    if [[ $_install_rc -ne 0 ]]; then
-        log_error "DPDK install to /usr/local failed (rc=$_install_rc)."
-        log_error "Binaries built but not installed. Manual recovery:"
-        log_error "  cd $DPDK_DIR && sudo ninja -C build install"
+    log_info "Installing DPDK to $prefix..."
+    # A link of ours to another DPDK must not be written through.
+    local f
+    for f in libdpdk.pc libdpdk-libs.pc; do
+        if [[ -L "/usr/local/lib/$MULTIARCH/pkgconfig/$f" ]]; then
+            rm -f "/usr/local/lib/$MULTIARCH/pkgconfig/$f"
+        fi
+    done
+    if ! ninja -C build install; then
         _netgen_dpdk_set dpdk_built built_not_installed
-        cd "$SCRIPT_DIR"
+        fail failed "DPDK was built but could not be installed to $prefix."
         return 1
     fi
-
     cd "$SCRIPT_DIR"
+
+    local d
+    while IFS= read -r d; do
+        case "$d" in "$prefix"/*) DPDK_PC="$d"; break ;; esac
+    done < <(dpdk_pc_dirs)
+    if [[ -z "$DPDK_PC" ]]; then
+        fail failed "DPDK was installed to $prefix, but its files were not found there."
+        return 1
+    fi
+    ldconfig || true
     log_success "DPDK built and installed successfully"
     _netgen_dpdk_set dpdk_built ok
+}
+
+# Starts a worker without network card, hugepages or shared files, so that a
+# running DPDK program is not disturbed. It prints its usage once DPDK is up:
+# proof that the libraries fit and that this CPU can run them.
+WORKER_OUTPUT=""
+worker_starts() {
+    local bin="$1" cpu
+    cpu="$(awk '/^Cpus_allowed_list:/ { split($2, part, /[,-]/); print part[1] }' /proc/self/status 2>/dev/null || true)"
+    WORKER_OUTPUT="$(timeout -k 5 60 "$bin" -l "${cpu:-0}" --no-pci --no-huge --no-shconf \
+        --no-telemetry -m 64 -- --help </dev/null 2>&1 || true)"
+    [[ "$WORKER_OUTPUT" == *"Usage:"* ]]
+}
+
+# build_worker NAME: builds netgen's NAME (tx_worker or rx_worker) with the DPDK
+# in DPDK_PC and puts it into /usr/local/bin. The old program stays until the new
+# one has been built and has started.
+build_worker() {
+    local name="$1" src="$SCRIPT_DIR/$1" libdir
+    libdir="$(dpdk_libdir "$DPDK_PC")"
+    log_info "Building $name with DPDK $(dpdk_version "$DPDK_PC") from $libdir"
+
+    if [[ ! -f "$src/$name.c" ]]; then
+        WORKER_PROBLEM="its source is not in $src"
+        return 1
+    fi
+    # A build folder from another DPDK version would be used again as it is.
+    rm -rf "$src/build"
+    # The library folder is written into the program (as DT_RPATH, which goes
+    # before LD_LIBRARY_PATH), so that it finds this DPDK and no other one.
+    if ! PKG_CONFIG_PATH="$DPDK_PC" LDFLAGS="-Wl,--disable-new-dtags,-rpath,$libdir" \
+            meson setup "$src/build" "$src"; then
+        WORKER_PROBLEM="its build could not be prepared (meson setup failed)"
+        return 1
+    fi
+    # Not 'meson compile': the meson of Ubuntu 20.04 doesn't have it.
+    if ! ninja -C "$src/build"; then
+        WORKER_PROBLEM="it could not be compiled"
+        return 1
+    fi
+    if [[ ! -x "$src/build/$name" ]]; then
+        WORKER_PROBLEM="the build gave no program"
+        return 1
+    fi
+    if ! worker_starts "$src/build/$name"; then
+        WORKER_PROBLEM="it was built but does not start"
+        printf '%s\n' "$WORKER_OUTPUT" | tail -15
+        return 1
+    fi
+    if ! { mkdir -p /usr/local/bin && install -m755 "$src/build/$name" "/usr/local/bin/$name"; }; then
+        WORKER_PROBLEM="it could not be copied to /usr/local/bin"
+        return 1
+    fi
+    log_success "Installed $name to /usr/local/bin/$name"
+    return 0
+}
+WORKER_PROBLEM=""
+
+# From which source a worker was built, to see later whether it is up to date.
+STAMP_DIR=/usr/local/share/netgen
+worker_source_id() {
+    cksum < "$SCRIPT_DIR/$1/$1.c" 2>/dev/null || true
+}
+worker_is_current() {
+    [[ -x "/usr/local/bin/$1" && -f "$STAMP_DIR/$1.source" ]] \
+        && [[ "$(cat "$STAMP_DIR/$1.source")" == "$(worker_source_id "$1")" ]] \
+        && worker_starts "/usr/local/bin/$1"
+}
+remember_worker_source() {
+    { mkdir -p "$STAMP_DIR" && worker_source_id "$1" > "$STAMP_DIR/$1.source"; } 2>/dev/null || true
+}
+
+# The server and netgen-upgrade ask pkg-config for DPDK in its usual places. A
+# DPDK somewhere else gets a link there; one that is already there is kept.
+make_dpdk_visible() {
+    local dir="/usr/local/lib/$MULTIARCH/pkgconfig" f
+    case "$DPDK_PC" in /usr/local/*|/usr/lib*) return 0 ;; esac
+    mkdir -p "$dir" || return 0
+    for f in libdpdk.pc libdpdk-libs.pc; do
+        [[ -f "$DPDK_PC/$f" ]] || continue
+        if [[ -L "$dir/$f" || ! -e "$dir/$f" ]]; then
+            ln -sfn "$DPDK_PC/$f" "$dir/$f" || true
+        fi
+    done
+    log_info "The DPDK in $(dpdk_libdir "$DPDK_PC") is now also found by the netgen server"
 }
 
 # Step 6: Build tx_worker
 step_build_tx_worker() {
     log_step "Step 6: Building tx_worker Application"
-    
-    log_info "Building tx_worker application..."
-    
-    # Ensure we use the correct DPDK installation (from /usr/local)
-    # Set PKG_CONFIG_PATH to prioritize /usr/local installation
-    export PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-    
-    # Verify DPDK libraries are accessible
-    local dpdk_libdir=$(PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig" pkg-config --variable=libdir libdpdk 2>/dev/null || echo "")
-    
-    if [[ -z "$dpdk_libdir" ]]; then
-        log_warning "Could not detect DPDK library directory via pkg-config"
-        log_info "Trying to find DPDK libraries..."
-        
-        if [[ -d "/usr/local/lib/x86_64-linux-gnu" ]] && \
-           ls /usr/local/lib/x86_64-linux-gnu/librte_*.so* >/dev/null 2>&1; then
-            log_success "Found DPDK libraries in /usr/local/lib/x86_64-linux-gnu"
-            dpdk_libdir="/usr/local/lib/x86_64-linux-gnu"
-        else
-            # v0.5.371 (audit install-dpdk-must-not-fail): downgrade
-            # exit 1 → warn + return so summary banner reports
-            # "tx_worker_built=blocked (no DPDK libs)".
-            log_error "DPDK libraries not found. Make sure DPDK was installed correctly."
-            _netgen_dpdk_set tx_worker_built blocked
-            return 1
-        fi
-    else
-        log_info "Using DPDK libraries from: $dpdk_libdir"
-    fi
-    
-    # Clean build directory to remove cached meson configuration
-    log_info "Cleaning build directory to remove cached configuration..."
-    if [[ -d "$SCRIPT_DIR/tx_worker/build" ]]; then
-        rm -rf "$SCRIPT_DIR/tx_worker/build"
-        log_success "Build directory cleaned"
-    fi
-    
-    # Build with explicit DPDK tree to ensure correct paths
-    log_info "Building with DPDK from: $DPDK_DIR"
-    
-    # Set PKG_CONFIG_PATH to prioritize /usr/local installation
-    export PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-    
-    # Verify pkg-config finds the correct DPDK
-    local dpdk_version=$(PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig" pkg-config --modversion libdpdk 2>/dev/null || echo "")
-    if [[ -n "$dpdk_version" ]]; then
-        log_info "Detected DPDK version: $dpdk_version"
-        local dpdk_libdir=$(PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig" pkg-config --variable=libdir libdpdk 2>/dev/null || echo "")
-        if [[ "$dpdk_libdir" != "/usr/local/lib/x86_64-linux-gnu" ]] && [[ "$dpdk_libdir" != "/usr/local/lib" ]]; then
-            log_warning "pkg-config reports libdir as: $dpdk_libdir (expected /usr/local/lib/x86_64-linux-gnu)"
-            log_info "Forcing PKG_CONFIG_PATH to use /usr/local installation"
-        fi
-    fi
-    
-    # Build with explicit PKG_CONFIG_PATH
-    if PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig" \
-       ./dpdk_tx_worker.sh --dpdk-tree "$DPDK_DIR" --rewrite-src; then
-        log_success "tx_worker built successfully"
-    else
-        log_error "tx_worker build failed"
-        log_info "Troubleshooting steps:"
-        echo ""
-        log_info "1. Check DPDK installation:"
-        echo "   ls -la /usr/local/lib/x86_64-linux-gnu/librte_*.so* | head -5"
-        echo ""
-        log_info "2. Verify pkg-config finds correct DPDK:"
-        echo "   PKG_CONFIG_PATH=/usr/local/lib/x86_64-linux-gnu/pkgconfig pkg-config --modversion libdpdk"
-        echo "   PKG_CONFIG_PATH=/usr/local/lib/x86_64-linux-gnu/pkgconfig pkg-config --variable=libdir libdpdk"
-        echo ""
-        log_info "3. Manual build (clean and rebuild):"
-        echo "   cd tx_worker"
-        echo "   rm -rf build"
-        echo "   PKG_CONFIG_PATH=/usr/local/lib/x86_64-linux-gnu/pkgconfig meson setup build"
-        echo "   PKG_CONFIG_PATH=/usr/local/lib/x86_64-linux-gnu/pkgconfig ninja -C build"
-        echo ""
-        # v0.5.371: downgrade exit → return + status flag.
-        _netgen_dpdk_set tx_worker_built failed
+
+    if [[ -z "$DPDK_PC" ]]; then
+        _netgen_dpdk_set tx_worker_built blocked
+        fail failed "DPDK is not installed, so netgen's DPDK sender can't be built."
         return 1
     fi
-
-    # Step 6.1: Verify library compatibility and configure library paths
-    log_info "Verifying library compatibility..."
-
-    local tx_worker_bin="$SCRIPT_DIR/tx_worker/build/tx_worker"
-    if [[ ! -f "$tx_worker_bin" ]]; then
-        # v0.5.371: downgrade exit → return + status flag.
-        log_error "tx_worker binary not found at $tx_worker_bin"
+    if [[ $TX_WORKER_DONE -eq 1 ]]; then
+        log_info "Already built"
+    elif ! build_worker tx_worker; then
         _netgen_dpdk_set tx_worker_built failed
+        fail failed "netgen's DPDK sender (tx_worker) can't be used: $WORKER_PROBLEM."
         return 1
     fi
-    
-    # Check for missing libraries
-    local missing_libs=$(LD_LIBRARY_PATH="/usr/local/lib/x86_64-linux-gnu:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib" \
-                         ldd "$tx_worker_bin" 2>&1 | grep "not found" || true)
-    
-    if [[ -n "$missing_libs" ]]; then
-        log_warning "Missing libraries detected:"
-        echo "$missing_libs"
-        echo ""
-        
-        # Check for version mismatch (e.g., .so.22 vs .so.26)
-        local version_mismatch=$(echo "$missing_libs" | grep -oE "librte_[^.]*\.so\.[0-9]+" | head -1 || true)
-        if [[ -n "$version_mismatch" ]]; then
-            local required_version=$(echo "$version_mismatch" | grep -oE "[0-9]+$")
-            log_warning "Version mismatch detected: binary requires DPDK $required_version"
-            
-            # Find installed DPDK version
-            local installed_libs=$(find /usr/local/lib/x86_64-linux-gnu -name "librte_eal.so.*" 2>/dev/null | head -1 || true)
-            if [[ -n "$installed_libs" ]]; then
-                local installed_version=$(echo "$installed_libs" | grep -oE "[0-9]+$" || echo "unknown")
-                log_warning "Installed DPDK version: $installed_version"
-                
-                if [[ "$required_version" != "$installed_version" ]]; then
-                    log_error "Version mismatch: binary requires DPDK $required_version but $installed_version is installed"
-                    log_info "Rebuilding tx_worker against installed DPDK version..."
-                    
-                    # Clean and rebuild
-                    if [[ -d "$SCRIPT_DIR/tx_worker/build" ]]; then
-                        rm -rf "$SCRIPT_DIR/tx_worker/build"
-                    fi
-                    
-                    if PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig" \
-                       ./dpdk_tx_worker.sh --dpdk-tree "$DPDK_DIR" --rewrite-src; then
-                        log_success "tx_worker rebuilt successfully"
-                    else
-                        # v0.5.371: downgrade exit → return + flag.
-                        log_error "Failed to rebuild tx_worker"
-                        _netgen_dpdk_set tx_worker_built failed
-                        return 1
-                    fi
-                fi
-            fi
-        fi
-        
-        # Update ldconfig to ensure libraries are found
-        log_info "Updating library cache (ldconfig)..."
-        if ldconfig 2>/dev/null; then
-            log_success "Library cache updated"
-        else
-            log_warning "ldconfig failed (may need root privileges)"
-        fi
-    else
-        log_success "All required libraries found"
-    fi
-    
-    # Verify binary can find libraries with proper LD_LIBRARY_PATH
-    log_info "Verifying library path configuration..."
-    local test_ld_path="/usr/local/lib/x86_64-linux-gnu:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib"
-    local test_result=$(LD_LIBRARY_PATH="$test_ld_path" ldd "$tx_worker_bin" 2>&1 | grep -c "not found" || echo "0")
-    
-    if [[ "$test_result" == "0" ]]; then
-        log_success "Library path configuration verified"
-    else
-        log_warning "Some libraries still not found even with LD_LIBRARY_PATH set"
-        log_info "The application will set LD_LIBRARY_PATH automatically at runtime"
-    fi
-    
-    # Create a note about LD_LIBRARY_PATH for systemd service
-    log_info "Creating library path configuration note..."
-    cat > "$SCRIPT_DIR/.ld_library_path_note.txt" <<EOF
-# DPDK Library Path Configuration
-# 
-# The tx_worker binary requires DPDK libraries from:
-#   /usr/local/lib/x86_64-linux-gnu
-#   /usr/local/lib
-#
-# The application (utils/dpdk_tx_worker.py) automatically sets LD_LIBRARY_PATH
-# at runtime to include these paths.
-#
-# If running tx_worker manually, set:
-#   export LD_LIBRARY_PATH="/usr/local/lib/x86_64-linux-gnu:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib"
-#
-# Or update system-wide library cache:
-#   echo "/usr/local/lib/x86_64-linux-gnu" > /etc/ld.so.conf.d/dpdk.conf
-#   ldconfig
-EOF
-    log_success "Library path configuration documented"
+    remember_worker_source tx_worker
+    make_dpdk_visible
+    _netgen_dpdk_set tx_worker_built ok
 
-    # Step 6.2: Expose tx_worker at the paths the server's admin probe checks.
-    #
-    # install_dpdk.sh resolves SCRIPT_DIR from $BASH_SOURCE — wherever it was
-    # invoked from. Operators often run it directly from a git checkout
-    # (e.g. /root/netgen/resources/dpdk/install_dpdk.sh), so the binary lands
-    # under /root/netgen/.../tx_worker/build/tx_worker. Meanwhile the
-    # server's /api/admin/health probe (run_tgen_server.py ~L12960) only
-    # checks /opt/netgen/.../, /opt/OSTG/.../, and /usr/local/bin/tx_worker.
-    # Result: admin portal reports "tx_worker binary Not built" even though
-    # the binary exists and works. Bridge the gap by symlinking into the
-    # canonical roots and dropping a copy on PATH.
-    local _txw="$SCRIPT_DIR/tx_worker/build/tx_worker"
-    if [[ -x "$_txw" ]]; then
-        for canon in /opt/netgen/resources/dpdk/tx_worker/build \
-                     /opt/OSTG/resources/dpdk/tx_worker/build; do
-            if [[ -d "$(dirname "$canon")" ]]; then
-                mkdir -p "$canon"
-                local _target="$canon/tx_worker"
-                # CRITICAL: skip when source and target are the SAME
-                # file. When /admin's Install DPDK button runs this
-                # script, SCRIPT_DIR=/opt/netgen/resources/dpdk — so
-                # _txw IS already at the canonical path, and
-                # `ln -sfn X X` errors with "are the same file" under
-                # `set -euo pipefail`. The whole install aborts here,
-                # and the operator never gets past Step 6 to Step 7
-                # (Configure Hugepages). That's exactly the failure
-                # mode on svl-hp-ai-srv02: install completed enough
-                # to build tx_worker but never allocated hugepages,
-                # so subsequent DPDK streams started + exited in 1 s.
-                #
-                # Bash's `-ef` tests "same inode + device" — handles
-                # both the direct-same-path case and the
-                # symlink-already-points-here case. Returns false
-                # when target doesn't exist yet (first install on a
-                # fresh box), which is what we want — fall through to
-                # `ln` and create it.
-                if [[ "$_txw" -ef "$_target" ]]; then
-                    log_info "tx_worker already at $_target — no symlink needed"
-                    continue
-                fi
-                # Wrap in || true so any other ln failure (permission
-                # denied on a read-only mount, etc.) doesn't abort the
-                # install at Step 6. Log it and move on; hugepages +
-                # subsequent steps are more important than this
-                # convenience symlink.
-                if ln -sfn "$_txw" "$_target" 2>/dev/null; then
-                    log_success "Linked tx_worker → $_target"
-                else
-                    log_warning "Could not link $_target (skipping — non-fatal)"
-                fi
-            fi
-        done
-        # Stash a copy on PATH so ad-hoc invocations (`tx_worker --help`) work
-        # without LD_LIBRARY_PATH gymnastics — the wrapper in
-        # utils/dpdk_tx_worker.py handles env setup when launched via the API.
-        if install -m755 "$_txw" /usr/local/bin/tx_worker 2>/dev/null; then
-            log_success "Installed tx_worker to /usr/local/bin/tx_worker"
+    # The admin console also looks into these folders. The script can run from
+    # a git checkout, so link the program there. -ef: the same file already.
+    local _txw="$SCRIPT_DIR/tx_worker/build/tx_worker" canon
+    for canon in /opt/netgen/resources/dpdk/tx_worker/build \
+                 /opt/OSTG/resources/dpdk/tx_worker/build; do
+        if [[ -d "$(dirname "$canon")" && ! "$_txw" -ef "$canon/tx_worker" ]]; then
+            { mkdir -p "$canon" && ln -sfn "$_txw" "$canon/tx_worker"; } 2>/dev/null \
+                || log_info "Could not link $canon/tx_worker (not needed: /usr/local/bin is used first)"
         fi
-    fi
+    done
 }
 
-# Step 6.5 (v0.5.105): Build rx_worker — symmetric companion to
-# tx_worker, line-rate accurate RX counter without going through
-# the kernel netdev. Built the simple way (direct meson) instead
-# of using dpdk_tx_worker.sh's ABI-detection ceremony — rx_worker
-# is brand new so there's no legacy ABI to navigate.
-#
-# Failure is non-fatal: rx_worker enables the DPDK RX engine; if
-# the build fails, the Scapy RX engine still works. Operators
-# can re-run install_dpdk.sh to retry.
+# Step 6.5: Build rx_worker, the receiving side. Without it netgen still
+# receives with its normal engine, so a failure doesn't stop the installation.
 step_build_rx_worker() {
     log_step "Step 6.5: Building rx_worker Application"
 
-    local rx_src="$SCRIPT_DIR/rx_worker"
-    if [[ ! -d "$rx_src" || ! -f "$rx_src/rx_worker.c" ]]; then
-        log_warning "rx_worker sources not found at $rx_src — skipping."
-        log_info "  (Pre-v0.5.105 layouts don't ship rx_worker; that's expected.)"
+    if build_worker rx_worker; then
+        remember_worker_source rx_worker
+        _netgen_dpdk_set rx_worker_built ok
         return 0
     fi
+    log_warning "netgen's DPDK receiver (rx_worker) can't be used: $WORKER_PROBLEM."
+    add_todo "Receiving with DPDK doesn't work on this server. Sending with DPDK and normal receiving do."
+    _netgen_dpdk_set rx_worker_built failed
+}
 
-    log_info "Building rx_worker from $rx_src..."
-    export PKG_CONFIG_PATH="/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+# The highest number of hugepages that another file of this server asks for.
+hugepages_set_elsewhere() {
+    local f n max=0
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
+        [[ -r "$f" && "$f" != "$1" ]] || continue
+        n="$(sed -n 's/^[[:space:]]*vm[./]nr_hugepages[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$f" | tail -1)"
+        if [[ -n "$n" && $n -gt $max ]]; then max=$n; fi
+    done
+    echo "$max"
+}
 
-    if [[ -d "$rx_src/build" ]]; then
-        rm -rf "$rx_src/build"
-    fi
-
-    if ! meson setup "$rx_src/build" "$rx_src" 2>&1; then
-        log_warning "rx_worker meson setup failed (DPDK RX feature unavailable; "
-        log_warning "Scapy RX still works). Re-run install_dpdk.sh to retry."
-        return 0
-    fi
-    if ! meson compile -C "$rx_src/build" 2>&1; then
-        log_warning "rx_worker compile failed (DPDK RX feature unavailable)."
-        return 0
-    fi
-
-    local rx_bin="$rx_src/build/rx_worker"
-    if [[ ! -x "$rx_bin" ]]; then
-        log_warning "rx_worker build reported success but $rx_bin missing."
-        return 0
-    fi
-
-    # Install to /usr/local/bin/ — canonical resolver path used by
-    # utils/dpdk_rx_worker.py:_resolve_rx_worker_bin (same pattern as
-    # tx_worker).
-    if install -m755 "$rx_bin" /usr/local/bin/rx_worker 2>/dev/null; then
-        log_success "Installed rx_worker to /usr/local/bin/rx_worker"
-    else
-        log_warning "install to /usr/local/bin/ failed (non-fatal); the binary"
-        log_warning "is at $rx_bin and can be copied manually."
-    fi
+read_number() {
+    local n
+    n="$(cat "$1" 2>/dev/null || true)"
+    if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; else echo 0; fi
 }
 
 # Step 7: Configure hugepages
 step_configure_hugepages() {
     log_step "Step 7: Configuring Hugepages"
-    
-    local current=$(grep HugePages_Total /proc/meminfo | awk '{print $2}')
-    
-    if [[ $current -gt 0 ]]; then
-        log_success "Hugepages already configured: $current pages"
-        if [[ $(prompt_yes_no "Reconfigure hugepages?") != "y" ]]; then
-            return 0
-        fi
-    fi
-    
-    log_info "DPDK requires hugepages to function"
-    log_info "Recommended: 1024 pages (2GB) for normal use"
-    log_info "For high-speed traffic: 2048+ pages (4GB+)"
-    
-    # Prompt for hugepages with validation
-    local pages=""
-    while [[ -z "$pages" ]] || ! [[ "$pages" =~ ^[0-9]+$ ]]; do
-        local input=$(prompt_input "Enter number of 2MB hugepages" "1024")
-        input=${input:-1024}
-        
-        # Validate input is numeric
-        if [[ "$input" =~ ^[0-9]+$ ]]; then
-            pages="$input"
-        else
-            log_error "Invalid input: '$input'. Please enter a number (e.g., 1024)"
-            log_info "If you meant to answer 'yes', please enter a number instead (default: 1024)"
-        fi
-    done
-    
-    log_info "Setting $pages hugepages..."
-    # v0.5.371 (audit install-dpdk-must-not-fail): pre-fix the
-    # sysfs write was unguarded — under `set -euo pipefail` a
-    # failure (memory pressure, sandbox interaction, sysfs perms
-    # under a stricter systemd unit) silently aborted the whole
-    # script. Wrap in `set +e` + capture rc + log the failure so
-    # the operator knows partial allocation happened but the
-    # script keeps going.
-    set +e
-    echo "$pages" > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-    _huge_rc=$?
-    set -e
-    if [[ $_huge_rc -ne 0 ]]; then
-        log_warning "Failed to write nr_hugepages (rc=$_huge_rc)."
-        log_warning "Possible causes: insufficient memory, sysfs perms, or"
-        log_warning "systemd unit ProtectSystem=strict blocking /sys writes."
-        _netgen_dpdk_set hugepages_configured partial
+
+    local sysctl_conf="/etc/sysctl.d/99-netgen-hugepages.conf"
+    local tmpfiles_conf="/etc/tmpfiles.d/netgen-hugepages.conf"
+    if [[ ! -e /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages ]]; then
+        log_warning "The kernel of this server has no 2 MB hugepages"
+        add_todo "DPDK needs hugepages, and the kernel of this server offers no 2 MB ones."
+        _netgen_dpdk_set hugepages_configured failed
+        return 0
     fi
 
-    # Verify — the running kernel's actual allocation, not our
-    # requested value. Under memory pressure the kernel may allocate
-    # fewer than requested (kswapd couldn't free enough contiguous
-    # 2 MB blocks). Report both numbers so the operator sees the
-    # gap.
-    local new_total=$(grep HugePages_Total /proc/meminfo | awk '{print $2}')
-    if [[ $new_total -ge $pages ]]; then
-        log_success "Hugepages configured: $new_total pages"
+    local current giant default_kb available_mb
+    current="$(read_number /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages)"
+    giant="$(read_number /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages)"
+    default_kb="$(awk '/^Hugepagesize:/ { print $2 }' /proc/meminfo 2>/dev/null || true)"
+    available_mb="$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || true)"
+    [[ "$available_mb" =~ ^[0-9]+$ ]] || available_mb=0
+
+    if [[ $giant -ge 2 && $current -eq 0 ]]; then
+        log_success "This server already has $giant hugepages of 1 GB. They are used as they are."
         _netgen_dpdk_set hugepages_configured ok
-    elif [[ $new_total -gt 0 ]]; then
-        log_warning "Partial allocation: requested $pages but got $new_total (memory fragmentation)"
-        log_warning "Reboot and retry, or free memory (drop caches, stop containers)."
+        return 0
+    fi
+
+    # 2 GB is enough for normal use. Reserved memory is lost for everything else
+    # on the server, so take at most a quarter of what is free now.
+    local pages=1024 limit=$(((available_mb + current * 2) / 8))
+    if [[ $pages -gt $limit ]]; then pages=$limit; fi
+
+    if [[ "$AUTO_MODE" != "1" ]]; then
+        log_info "This server has $current hugepages of 2 MB"
+        log_info "Recommended: 1024 pages (2GB) for normal use, 2048+ (4GB+) for high speed"
+        local input=""
+        if [[ $current -gt $pages ]]; then pages=$current; fi
+        while ! [[ "$input" =~ ^[0-9]+$ ]]; do
+            input="$(prompt_input "Enter number of 2MB hugepages" "$pages")"
+        done
+        pages="$input"
+    elif [[ $pages -lt 64 && $current -lt 64 ]]; then
+        log_warning "This server has too little free memory for hugepages ($available_mb MB free)"
+        add_todo "DPDK needs hugepages, but only $available_mb MB of memory are free. Free some memory, then set them in the admin console (Hugepages)."
+        _netgen_dpdk_set hugepages_configured failed
+        return 0
+    elif [[ $current -ge $pages ]]; then
+        # Somebody set up more, for something else: never make it less.
+        log_success "Enough hugepages are already set up: $current of 2 MB"
+        pages=$current
+    fi
+
+    if [[ $current -ne $pages ]]; then
+        log_info "Setting $pages hugepages..."
+        # v0.5.371 (audit install-dpdk-must-not-fail): the kernel can refuse
+        # this. What counts is what it gave, read back below.
+        set +e
+        echo "$pages" > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+        set -e
+        current="$(read_number /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages)"
+    fi
+    if [[ $current -ge $pages ]]; then
+        log_success "Hugepages configured: $current pages of 2 MB"
+        _netgen_dpdk_set hugepages_configured ok
+    elif [[ $current -gt 0 ]]; then
+        log_warning "Only $current of $pages hugepages could be set up: the free memory is in too small pieces"
+        add_todo "Only $current of $pages hugepages could be set up. After the next restart of the server all of them are there."
         _netgen_dpdk_set hugepages_configured partial
     else
-        log_warning "Zero hugepages allocated. Kernel likely has no free contiguous 2 MB blocks."
+        log_warning "No hugepages could be set up: the free memory is in too small pieces"
+        add_todo "DPDK can't send yet: no hugepages could be set up. After the next restart of the server they are there."
         _netgen_dpdk_set hugepages_configured failed
     fi
 
-    # Persist across reboots. Writing to /sys is volatile — reboot wipes
-    # hugepages and the next netgen-server start fails to allocate any
-    # mbufs. Drop a sysctl snippet so systemd-sysctl restores the
-    # allocation on boot.
-    local sysctl_conf="/etc/sysctl.d/99-netgen-hugepages.conf"
-    log_info "Persisting hugepages config to $sysctl_conf ..."
-    cat > "$sysctl_conf" <<EOF
-# Written by Netgen install_dpdk.sh — DPDK 2 MB hugepages.
-# Increase / decrease and run \`sysctl --system\` to apply without reboot.
-vm.nr_hugepages = $pages
-EOF
-    log_success "Hugepages persisted: $sysctl_conf"
-
-    # v0.5.51: apply the sysctl now so the running kernel reflects
-    # the new value WITHOUT needing reboot. Pre-fix we only wrote
-    # the file; the running kernel kept the old nr_hugepages value
-    # until next reboot.
-    if command -v sysctl >/dev/null 2>&1; then
-        if sysctl --system >/dev/null 2>&1; then
-            log_success "sysctl --system reloaded; running kernel updated"
-        else
-            log_warning "sysctl --system failed; reboot to apply"
-            netgen_mark_reboot_required "sysctl --system reload failed"
+    # Keep them after a restart. Another file can ask for more: files are read
+    # in the order of their names and the last one wins, so ours must not
+    # lower that.
+    if [[ -n "$default_kb" && "$default_kb" != "2048" ]]; then
+        # vm.nr_hugepages counts pages of the default size. Where that is 1 GB,
+        # 1024 of them would take all the memory.
+        rm -f "$sysctl_conf"
+        if mkdir -p /etc/tmpfiles.d && printf '%s\n%s\n' \
+                "# Written by Netgen install_dpdk.sh: hugepages of 2 MB for DPDK." \
+                "w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages - - - - $pages" \
+                > "$tmpfiles_conf"; then
+            log_success "Hugepages persisted: $tmpfiles_conf"
         fi
+        return 0
+    fi
+    local elsewhere
+    elsewhere="$(hugepages_set_elsewhere "$sysctl_conf")"
+    if [[ $elsewhere -ge $pages && ! -e "$sysctl_conf" ]]; then
+        log_info "Another file of this server already asks for $elsewhere hugepages at every start"
+        return 0
+    fi
+    if [[ $elsewhere -gt $pages ]]; then pages=$elsewhere; fi
+    if mkdir -p /etc/sysctl.d && cat > "$sysctl_conf" <<EOT
+# Written by Netgen install_dpdk.sh: hugepages of 2 MB for DPDK, set at every
+# start of the server.
+vm.nr_hugepages = $pages
+EOT
+    then
+        log_success "Hugepages persisted: $sysctl_conf"
+    else
+        log_warning "Could not write $sysctl_conf: the hugepages are gone after a restart"
     fi
 }
 
-# v0.5.51: track when the operator MUST reboot for changes to take
-# effect. step_summary surfaces the requirement; also touches
-# /var/run/netgen-reboot-required so /api/dpdk/status can pick it
-# up without re-scanning the install log.
+# v0.5.51: what only works after a reboot. Only a run by hand changes such
+# things. /api/dpdk/status reads the marker file.
 REBOOT_REQUIRED=0
 REBOOT_REASONS=()
 
@@ -1535,15 +1380,34 @@ netgen_mark_reboot_required() {
     fi
 }
 
-# v0.5.51: enable IOMMU for vfio-pci by editing /etc/default/grub.
-# Pre-fix install_dpdk.sh bound NICs to vfio-pci (step 8) on hosts
-# where IOMMU was OFF, the kernel refused to attach vfio-pci to
-# any device ("No IOMMU support" or noiommu fallback), and DPDK
-# apps failed 1 second after "bind success". This step adds the
-# right kernel cmdline for the detected CPU vendor and surfaces a
-# reboot requirement when changes are made.
+# Is the IOMMU on in the running kernel? AMD servers switch it on by themselves,
+# so the kernel's own list counts and not only the boot settings.
+iommu_active() {
+    local group
+    for group in /sys/kernel/iommu_groups/*; do
+        if [[ -e "$group" ]]; then return 0; fi
+    done
+    return 1
+}
+
+# v0.5.51: Intel and Broadcom cards are handed to DPDK through vfio-pci, and
+# that needs the IOMMU. When run by hand, switch it on in the boot settings.
 step_configure_iommu() {
     log_step "Step 7b: Configuring IOMMU (kernel cmdline)"
+
+    if iommu_active; then
+        log_success "IOMMU already active in running kernel"
+        _netgen_dpdk_set iommu_configured ok
+        return 0
+    fi
+    if [[ "$AUTO_MODE" == "1" ]]; then
+        # The boot settings are not changed without a person who agrees: a
+        # mistake there keeps the server from starting, and it needs a reboot.
+        log_info "IOMMU is off. The boot settings of this server are not changed."
+        _netgen_dpdk_set iommu_configured off
+        add_todo "IOMMU is off. Only Intel and Broadcom cards need it for DPDK; NVIDIA/Mellanox cards work without it. Switch it on in the admin console (Configure IOMMU). It needs a reboot."
+        return 0
+    fi
 
     local vendor=""
     if [[ -r /proc/cpuinfo ]]; then
@@ -1568,9 +1432,9 @@ step_configure_iommu() {
     # Already-on check via /proc/cmdline (live kernel).
     local live_cmdline=""
     [[ -r /proc/cmdline ]] && live_cmdline=$(cat /proc/cmdline 2>/dev/null)
-    if echo "$live_cmdline" | grep -qE "(^| )${needed_param}( |$)" \
-       && echo "$live_cmdline" | grep -qE "(^| )iommu=pt( |$)"; then
+    if [[ " $live_cmdline " == *" $needed_param "* && " $live_cmdline " == *" iommu=pt "* ]]; then
         log_success "IOMMU already active in running kernel"
+        _netgen_dpdk_set iommu_configured ok
         return 0
     fi
 
@@ -1585,18 +1449,14 @@ step_configure_iommu() {
     # case where GRUB has the params but kernel hasn't been
     # rebooted yet.
     #
-    # v0.5.371 (audit install-dpdk-must-not-fail): comment-aware
-    # grep. Pre-fix `grep -qE "GRUB_CMDLINE_LINUX[A-Z_]*=..."`
-    # matched commented-out example lines like
-    # `#GRUB_CMDLINE_LINUX_DEFAULT="... intel_iommu=on"` (the
-    # Ubuntu default in some /etc/default/grub versions). The
-    # script then skipped the real edit + flagged reboot-required
-    # → IOMMU never turned on. Filter comment lines with `grep -v
-    # '^\s*#'` first.
+    # v0.5.371 (audit install-dpdk-must-not-fail): leave out comment lines
+    # first. Ubuntu's file can hold the setting in a commented example, and
+    # that was taken for "already done".
+    # grep -c and not -q: -q stops early, and pipefail takes that for a failure.
     if grep -v '^\s*#' "$grub_file" | \
-       grep -qE "GRUB_CMDLINE_LINUX[A-Z_]*=.*${needed_param}" \
+       grep -cE "GRUB_CMDLINE_LINUX[A-Z_]*=.*${needed_param}" >/dev/null \
        && grep -v '^\s*#' "$grub_file" | \
-       grep -qE "GRUB_CMDLINE_LINUX[A-Z_]*=.*iommu=pt"; then
+       grep -cE "GRUB_CMDLINE_LINUX[A-Z_]*=.*iommu=pt" >/dev/null; then
         log_warning "GRUB already has IOMMU params; reboot required to activate"
         netgen_mark_reboot_required "IOMMU enabled in GRUB but not yet active"
         _netgen_dpdk_set iommu_configured pending_reboot
@@ -1650,7 +1510,7 @@ step_configure_iommu() {
         local cfg="/boot/grub2/grub.cfg"
         if [[ -d /boot/efi/EFI ]]; then
             local efi_dir
-            efi_dir=$(ls /boot/efi/EFI 2>/dev/null | head -1)
+            efi_dir=$(ls /boot/efi/EFI 2>/dev/null | head -1 || true)
             [[ -n "$efi_dir" ]] && cfg="/boot/efi/EFI/${efi_dir}/grub.cfg"
         fi
         if grub2-mkconfig -o "$cfg" 2>&1 | tail -5 | sed 's/^/[grub] /'; then
@@ -1663,64 +1523,141 @@ step_configure_iommu() {
     if [[ $rebuilt -eq 1 ]]; then
         log_success "GRUB config rebuilt"
         netgen_mark_reboot_required "IOMMU $needed_param + iommu=pt added to GRUB"
+        _netgen_dpdk_set iommu_configured pending_reboot
     else
         log_warning "GRUB config NOT rebuilt; restoring backup"
         cp "$backup" "$grub_file"
     fi
 }
 
+# Load the drivers through which Intel and Broadcom cards are handed to DPDK,
+# now and at every start. Loading them changes no card.
+step_load_vfio() {
+    log_info "Loading the VFIO drivers..."
+    if modprobe vfio-pci 2>&1; then
+        log_success "vfio-pci is loaded"
+        _netgen_dpdk_set vfio_ready ok
+        { mkdir -p /etc/modules-load.d && printf '%s\n%s\n' \
+            "# Written by Netgen install_dpdk.sh: driver for DPDK network cards." \
+            "vfio-pci" > /etc/modules-load.d/netgen-vfio.conf; } 2>/dev/null \
+            || log_info "Could not store this for the next start of the server"
+        return 0
+    fi
+    log_info "The kernel of this server has no vfio-pci driver"
+    _netgen_dpdk_set vfio_ready missing
+    add_todo "The vfio-pci driver could not be loaded. Only Intel and Broadcom cards need it for DPDK. On a cloud server, the package linux-modules-extra-$(uname -r) can hold it."
+}
+
+# Detect NIC type from PCI address
+detect_nic_type() {
+    local pci="$1"
+    local vendor=$(lspci -n -s "$pci" 2>/dev/null | awk '{print $3}' | cut -d: -f1)
+
+    case "$vendor" in
+        15b3) echo "mellanox" ;;      # NVIDIA/Mellanox
+        14e4) echo "broadcom" ;;     # Broadcom NetXtreme-E
+        8086) echo "intel" ;;        # Intel
+        1022|1023|1002) echo "amd" ;; # AMD (various vendor IDs)
+        *) echo "unknown" ;;
+    esac
+}
+
+# Get NIC vendor name
+get_nic_vendor_name() {
+    local vendor_id="$1"
+    case "$vendor_id" in
+        15b3) echo "NVIDIA/Mellanox" ;;
+        14e4) echo "Broadcom" ;;
+        8086) echo "Intel" ;;
+        1022|1023|1002) echo "AMD" ;;
+        *) echo "Unknown" ;;
+    esac
+}
+
+# Get DPDK binding recommendation
+get_binding_recommendation() {
+    local nic_type="$1"
+    case "$nic_type" in
+        mellanox)
+            echo "KEEP kernel driver (mlx5_core) - DPDK mlx5 PMD works with kernel driver"
+            ;;
+        broadcom)
+            echo "Bind to vfio-pci for DPDK"
+            ;;
+        intel)
+            echo "Bind to vfio-pci for DPDK (typical)"
+            ;;
+        amd)
+            echo "Bind to vfio-pci for DPDK (typical)"
+            ;;
+        *)
+            echo "Check DPDK documentation for this vendor"
+            ;;
+    esac
+}
+
 # Step 8: NIC binding (optional)
 step_nic_binding() {
     log_step "Step 8: NIC Binding (Optional)"
-    
+
+    if [[ "$AUTO_MODE" == "1" ]]; then
+        # Linux loses a card that is handed to DPDK. If it is the one that
+        # connects this server, nobody can reach the server any more.
+        log_info "No network card is changed"
+        if vfio_card_present; then
+            add_todo "To use an Intel or Broadcom card with DPDK, choose the test port in the admin console or in the client (Bind interface to DPDK). Never choose the port that connects this server to your network."
+        fi
+        return 0
+    fi
+
     log_info "Checking available network interfaces..."
-    
+
     if ! command -v dpdk-devbind.py >/dev/null 2>&1; then
         log_warning "dpdk-devbind.py not found, skipping NIC binding"
         return 0
     fi
-    
+
     # Parse and display NIC information in a user-friendly format
     echo ""
     log_info "Available Network Interfaces:"
     echo ""
     printf "%-15s %-20s %-15s %-12s %-10s %s\n" "PCI Address" "Interface" "Driver" "NUMA" "Type" "Status"
     echo "────────────────────────────────────────────────────────────────────────────────────────────"
-    
+
     local nic_list=()
     while IFS= read -r line; do
         if [[ "$line" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f] ]]; then
             local pci=$(echo "$line" | awk '{print $1}')
             local desc=$(echo "$line" | sed "s/^$pci //" | sed "s/ numa_node=.*//")
-            local numa=$(echo "$line" | grep -o "numa_node=[0-9-]*" | cut -d= -f2)
-            local iface=$(echo "$line" | grep -o "if=[^ ]*" | cut -d= -f2)
-            local driver=$(echo "$line" | grep -o "drv=[^ ]*" | cut -d= -f2)
-            local active=$(echo "$line" | grep -q "*Active*" && echo "Active" || echo "")
-            
+            local numa=$(echo "$line" | grep -o "numa_node=[0-9-]*" | cut -d= -f2 || true)
+            local iface=$(echo "$line" | grep -o "if=[^ ]*" | cut -d= -f2 || true)
+            local driver=$(echo "$line" | grep -o "drv=[^ ]*" | cut -d= -f2 || true)
+            local active=$([[ "$line" == *"*Active*"* ]] && echo "Active" || echo "")
+
             # Detect NIC type
             local nic_type=$(detect_nic_type "$pci")
             local vendor_id=$(lspci -n -s "$pci" 2>/dev/null | awk '{print $3}' | cut -d: -f1)
             local type_label=$(get_nic_vendor_name "$vendor_id")
-            
+
             # Shorten description if too long
             if [[ ${#desc} -gt 50 ]]; then
                 desc="${desc:0:47}..."
             fi
-            
+
             printf "%-15s %-20s %-15s %-12s %-10s %s\n" "$pci" "${iface:-N/A}" "${driver:-N/A}" "Node $numa" "$type_label" "$active"
-            
+
             # Store for later use
             nic_list+=("$pci|$iface|$driver|$nic_type|$desc")
         fi
     done < <(dpdk-devbind.py --status 2>/dev/null | grep -A 100 "Network devices" | grep -E "^[0-9a-f]{4}:" || true)
-    
+
     echo ""
-    
+
     if [[ ${#nic_list[@]} -eq 0 ]]; then
         log_warning "No network interfaces found"
         return 0
     fi
-    
+
     log_info "NIC to Interface Mapping Summary:"
     echo ""
     for nic_info in "${nic_list[@]}"; do
@@ -1728,7 +1665,7 @@ step_nic_binding() {
         local vendor_id=$(lspci -n -s "$pci" 2>/dev/null | awk '{print $3}' | cut -d: -f1)
         local vendor_name=$(get_nic_vendor_name "$vendor_id")
         local recommendation=$(get_binding_recommendation "$nic_type")
-        
+
         echo "  • $pci → $iface ($driver) - $desc"
         echo "    Vendor: $vendor_name (ID: $vendor_id)"
         case "$nic_type" in
@@ -1744,12 +1681,12 @@ step_nic_binding() {
         esac
     done
     echo ""
-    
-    if [[ $(prompt_yes_no "Bind a NIC to DPDK?") != "y" ]]; then
+
+    if [[ $(prompt_yes_no "Bind a NIC to DPDK?" n) != "y" ]]; then
         log_info "Skipping NIC binding"
         return 0
     fi
-    
+
     echo ""
     log_info "Available NICs for binding:"
     local index=1
@@ -1758,25 +1695,25 @@ step_nic_binding() {
         IFS='|' read -r pci iface driver nic_type desc <<< "$nic_info"
         local vendor_id=$(lspci -n -s "$pci" 2>/dev/null | awk '{print $3}' | cut -d: -f1)
         local vendor_name=$(get_nic_vendor_name "$vendor_id")
-        
+
         if [[ "$nic_type" == "mellanox" ]]; then
             echo "  [$index] $pci → $iface ($driver) [$vendor_name - Skip binding]"
         else
             echo "  [$index] $pci → $iface ($driver) [$vendor_name]"
             pci_choices+=("$pci")
         fi
-        ((index++))
+        index=$((index + 1))
     done
     echo "  [0] Enter PCI address manually"
     echo ""
-    
+
     local choice=$(prompt_input "Select NIC number or enter PCI address" "")
-    
+
     local pci=""
     if [[ "$choice" =~ ^[0-9]+$ ]] && [[ $choice -gt 0 ]] && [[ $choice -le ${#nic_list[@]} ]]; then
         local selected_info="${nic_list[$((choice-1))]}"
         IFS='|' read -r pci iface driver nic_type desc <<< "$selected_info"
-        
+
         if [[ "$nic_type" == "mellanox" ]]; then
             log_warning "Mellanox NIC selected - DO NOT bind to vfio-pci"
             log_info "Mellanox mlx5 PMD works with kernel driver (mlx5_core)"
@@ -1789,37 +1726,37 @@ step_nic_binding() {
         # Assume it's a PCI address
         pci="$choice"
     fi
-    
+
     if [[ -z "$pci" ]]; then
         log_warning "No PCI address provided, skipping"
         return 0
     fi
-    
+
     # Detect NIC type
     local nic_type=$(detect_nic_type "$pci")
-    
+
     # Get vendor info
     local vendor_id=$(lspci -n -s "$pci" 2>/dev/null | awk '{print $3}' | cut -d: -f1)
     local vendor_name=$(get_nic_vendor_name "$vendor_id")
     local recommendation=$(get_binding_recommendation "$nic_type")
-    
+
     if [[ "$nic_type" == "mellanox" ]]; then
         log_warning "$vendor_name NIC detected - DO NOT bind to vfio-pci"
         log_info "$recommendation"
         log_info "No binding needed for Mellanox/NVIDIA NICs"
         return 0
     fi
-    
+
     log_info "Binding $pci ($vendor_name) to DPDK..."
     log_info "Recommendation: $recommendation"
-    
+
     # Use dpdk_bind.sh for binding (if available)
     if [[ -f "$SCRIPT_DIR/dpdk_bind.sh" ]]; then
         if ./dpdk_bind.sh bind "$pci"; then
             log_success "NIC bound successfully"
         else
             log_warning "Binding failed or device already bound"
-            if [[ $(prompt_yes_no "Try with --force?") == "y" ]]; then
+            if [[ $(prompt_yes_no "Try with --force?" n) == "y" ]]; then
                 ./dpdk_bind.sh bind "$pci" --force || true
             fi
         fi
@@ -1842,227 +1779,263 @@ step_nic_binding() {
 # Step 9: Configure library paths
 step_configure_library_paths() {
     log_step "Step 9: Configuring Library Paths"
-    
-    log_info "Ensuring DPDK libraries are accessible..."
-    
-    # Check if /etc/ld.so.conf.d/dpdk.conf exists
-    local ldconf_file="/etc/ld.so.conf.d/dpdk.conf"
-    local dpdk_lib_path="/usr/local/lib/x86_64-linux-gnu"
-    
-    if [[ -d "$dpdk_lib_path" ]] && ls "$dpdk_lib_path"/librte_*.so* >/dev/null 2>&1; then
-        log_info "DPDK libraries found in: $dpdk_lib_path"
-        
-        # Check if already configured
-        if [[ -f "$ldconf_file" ]] && grep -q "$dpdk_lib_path" "$ldconf_file" 2>/dev/null; then
-            log_success "Library path already configured in $ldconf_file"
-        else
-            log_info "Adding DPDK library path to system configuration..."
-            
-            if [[ $(prompt_yes_no "Update system library cache? (recommended)") == "y" ]]; then
-                echo "$dpdk_lib_path" > "$ldconf_file"
-                if ldconfig; then
-                    log_success "Library cache updated successfully"
-                    log_info "DPDK libraries are now available system-wide"
-                else
-                    log_warning "ldconfig failed (may need to run manually as root)"
-                    log_info "Run manually: sudo ldconfig"
-                fi
-            else
-                log_info "Skipping system library cache update"
-                log_info "The application will set LD_LIBRARY_PATH automatically at runtime"
-            fi
-        fi
+
+    local libdir ldconf_file="/etc/ld.so.conf.d/dpdk.conf"
+    libdir="$(dpdk_libdir "$DPDK_PC")"
+    case "$libdir" in
+        /usr/local/*) ;;
+        *)
+            # Not for the whole system: other programs would load these
+            # libraries too. netgen's programs know their folder.
+            log_success "netgen's programs use the libraries in $libdir"
+            return 0
+            ;;
+    esac
+    if [[ -f "$ldconf_file" ]] && grep -qxF "$libdir" "$ldconf_file" 2>/dev/null; then
+        log_success "Library path already configured in $ldconf_file"
+    elif { mkdir -p /etc/ld.so.conf.d && echo "$libdir" > "$ldconf_file"; } 2>/dev/null; then
+        log_success "DPDK libraries are now available system-wide ($libdir)"
     else
-        log_warning "DPDK libraries not found in $dpdk_lib_path"
-        log_info "Make sure DPDK was installed correctly"
+        log_info "Could not write $ldconf_file (not needed: netgen's programs know the folder)"
     fi
-    
-    # Verify tx_worker can find libraries
-    local tx_worker_bin="$SCRIPT_DIR/tx_worker/build/tx_worker"
-    if [[ -f "$tx_worker_bin" ]]; then
-        log_info "Verifying tx_worker library dependencies..."
-        local missing=$(LD_LIBRARY_PATH="/usr/local/lib/x86_64-linux-gnu:/usr/local/lib:/usr/lib/x86_64-linux-gnu:/usr/lib" \
-                        ldd "$tx_worker_bin" 2>&1 | grep "not found" || true)
-        
-        if [[ -z "$missing" ]]; then
-            log_success "tx_worker library dependencies verified"
-        else
-            log_warning "Some libraries still missing:"
-            echo "$missing"
-            log_info "The application will set LD_LIBRARY_PATH at runtime to resolve this"
-        fi
+    ldconfig || log_info "ldconfig failed. Run it again as root if another program can't find DPDK."
+}
+
+# Can netgen send with DPDK now? This is what the server looks at, plus a real
+# start of the program. USABLE_PROBLEM says what is wrong.
+USABLE_PROBLEM=""
+check_dpdk_usable() {
+    local bin=/usr/local/bin/tx_worker lost
+    USABLE_PROBLEM=""
+    if [[ ! -x "$bin" ]]; then
+        USABLE_PROBLEM="netgen's DPDK sender ($bin) is missing."
+        return 1
     fi
+    lost="$(ldd "$bin" 2>&1 | grep "not found" || true)"
+    if [[ -n "$lost" ]]; then
+        printf '%s\n' "$lost"
+        USABLE_PROBLEM="netgen's DPDK sender doesn't find its DPDK libraries."
+        return 1
+    fi
+    # Without PKG_CONFIG_PATH: that is how the server asks.
+    if ! env -u PKG_CONFIG_PATH pkg-config --exists libdpdk; then
+        USABLE_PROBLEM="DPDK was installed, but pkg-config doesn't find it, so the netgen server wouldn't either."
+        return 1
+    fi
+    if ! worker_starts "$bin"; then
+        printf '%s\n' "$WORKER_OUTPUT" | tail -15
+        USABLE_PROBLEM="netgen's DPDK sender is installed but does not start."
+        return 1
+    fi
+    return 0
 }
 
 # Step 10: Verification
 step_verification() {
     log_step "Step 10: Verification"
-    
-    log_info "Running verification checks..."
-    echo ""
-    
-    if bash verify_dpdk.sh; then
-        log_success "Verification completed"
-    else
-        log_warning "Some verification checks failed (see output above)"
+
+    if ! check_dpdk_usable; then
+        fail failed "$USABLE_PROBLEM"
+        return 1
+    fi
+    log_success "DPDK $(dpdk_version "$DPDK_PC") works and netgen's sender starts"
+    if mellanox_card_present && ! dpdk_has_mlx5 "$DPDK_PC"; then
+        add_todo "This server has an NVIDIA/Mellanox card, and DPDK can't use it yet. Set up RDMA first (install_rdma.sh, or 'Setup RDMA' in the client), then install DPDK again."
+    fi
+    # The long report is for a person who set things up by hand.
+    if [[ "$AUTO_MODE" != "1" ]]; then
+        bash verify_dpdk.sh || true
     fi
 }
 
 # Step 11: Summary and next steps
 step_summary() {
-    log_step "Installation Complete!"
-
-    # v0.5.371 (audit install-dpdk-must-not-fail): status summary
-    # matching what the /admin console DPDK card renders. Pre-fix
-    # the "Installation completed successfully" line was hardcoded
-    # regardless of what actually worked — an install that failed
-    # at Step 5 but exited 0 (or was force-killed by the operator)
-    # left the operator with a misleading "success" banner and no
-    # per-step breakdown. Now each key step's true state comes out
-    # of NETGEN_DPDK_STATUS.
-    local _overall_ok=1
-    echo ""
-    log_info "═══════════════ Install summary ══════════════════════════════"
+    # v0.5.371 (audit install-dpdk-must-not-fail): the real state of every
+    # part, never a fixed "success".
+    if [[ "$RESULT_STATE" == "ok" ]]; then
+        log_step "DPDK Is Ready"
+    else
+        log_step "DPDK Is Not Ready"
+    fi
+    local _overall_ok=1 kv key val line
     for kv in "${NETGEN_DPDK_STATUS[@]}"; do
-        local key="${kv%%=*}"
-        local val="${kv#*=}"
+        key="${kv%%=*}"
+        val="${kv#*=}"
         case "$val" in
-            ok)                log_success "  $key: ok" ;;
-            unknown|skipped)   log_info    "  $key: $val" ;;
-            *)                 log_warning "  $key: $val"; _overall_ok=0 ;;
+            ok)                          log_success "  $key: ok" ;;
+            unknown|skipped|not_needed|off|missing) log_info "  $key: ${val/unknown/not done}" ;;
+            *)                           log_warning "  $key: $val"; _overall_ok=0 ;;
         esac
     done
-    log_info "════════════════════════════════════════════════════════════"
     echo ""
+    if [[ "$RESULT_STATE" != "ok" ]]; then
+        log_error "DPDK is not ready: $FAIL_REASON"
+        log_info "netgen itself is not affected: it goes on sending without DPDK."
+        return 0
+    fi
     if [[ $_overall_ok -eq 1 ]]; then
         log_success "DPDK installation completed successfully"
     else
-        log_warning "DPDK installation completed with warnings. See summary above."
-        log_warning "Individual step statuses are also reflected in the /admin"
-        log_warning "console DPDK card. Re-run this script to retry failed steps."
+        log_success "DPDK is installed, but not every part of it (see above)"
     fi
-    echo ""
-    
-    echo "Next steps:"
-    echo "  1. Verify installation:"
-    echo "     cd /opt/OSTG/resources/dpdk"
-    echo "     sudo bash verify_dpdk.sh"
-    echo ""
-    echo "  2. Library paths are configured:"
-    echo "     - DPDK libraries are in: /usr/local/lib/x86_64-linux-gnu"
-    echo "     - The application automatically sets LD_LIBRARY_PATH at runtime"
-    echo "     - If needed, library cache was updated with: sudo ldconfig"
-    echo ""
-    echo "  3. Bind NICs to DPDK (if not done):"
-    echo "     sudo ./dpdk_bind.sh bind <PCI_ADDRESS>"
-    echo "     sudo ./dpdk_bind.sh status  # Check status"
-    echo ""
-    echo "  4. Unbind NICs (return to kernel driver):"
-    echo "     sudo ./dpdk_bind.sh unbind <PCI_ADDRESS>"
-    echo ""
-    echo "  5. Enable DPDK in UI when creating streams"
-    echo ""
-    echo "Note: If you encounter 'command not found' (exit code 127) errors:"
-    echo "  - The script automatically rebuilds tx_worker if library versions mismatch"
-    echo "  - Library paths are configured automatically"
-    echo "  - Check .ld_library_path_note.txt for manual configuration if needed"
-    echo ""
-    
-    log_info "For more information, see:"
-    echo "  - README_ALL/DPDK_FIRST_TIME_INSTALLATION.md"
-    echo "  - README_ALL/DPDK_SCRIPTS_USAGE_GUIDE.md"
-    echo ""
+    if [[ ${#TODO[@]} -gt 0 ]]; then
+        echo ""
+        echo "Still to do, if you need it:"
+        for line in "${TODO[@]}"; do
+            echo "  - $line"
+        done
+    fi
 
-    # v0.5.51: if any step set REBOOT_REQUIRED, surface it loudly
-    # at the end so the operator (or the wizard parsing this log)
-    # doesn't miss it. The /var/run/netgen-reboot-required marker
-    # was already written by netgen_mark_reboot_required.
+    # v0.5.51: only a run by hand changes something that needs a reboot.
+    # 75 (EX_TEMPFAIL) tells the admin console "done, but reboot".
     if [[ ${REBOOT_REQUIRED:-0} -eq 1 ]]; then
         echo ""
-        echo -e "${YELLOW}╔═══════════════════════════════════════════════════════════╗${NC}"
-        echo -e "${YELLOW}║                  REBOOT REQUIRED                          ║${NC}"
-        echo -e "${YELLOW}╚═══════════════════════════════════════════════════════════╝${NC}"
-        echo ""
-        echo "The following changes only take effect after reboot:"
-        for r in "${REBOOT_REASONS[@]}"; do
-            echo "  - $r"
+        echo -e "${YELLOW}REBOOT REQUIRED${NC}. These changes only take effect after a reboot:"
+        for line in "${REBOOT_REASONS[@]}"; do
+            echo "  - $line"
         done
-        echo ""
         echo "Reboot with: sudo systemctl reboot"
-        echo ""
-        # Exit code 75 = EX_TEMPFAIL (sysexits.h). Convention used
-        # for "operation succeeded but needs a follow-up". The
-        # /api/admin/install_dpdk endpoint parses this to surface
-        # "reboot needed" in the response.
+        SUMMARY_DONE=1
         exit 75
     fi
 }
 
+# netgen brought a newer tx_worker / rx_worker source (an update or a new
+# install): build only these with the DPDK that is here. Nothing else changes.
+update_workers() {
+    log_step "Updating netgen's DPDK programs"
+    only_one_at_a_time
+    choose_installed_dpdk
+    if [[ -z "$DPDK_PC" ]]; then
+        fail failed "DPDK is not installed on this server."
+        return 1
+    fi
+    if worker_is_current tx_worker && worker_is_current rx_worker; then
+        log_success "They are up to date"
+    elif [[ -n "$(missing_essentials)" ]]; then
+        fail failed "netgen's DPDK sender could not be updated, because these packages are missing: $(missing_essentials). The old one was kept."
+        return 1
+    else
+        if ! build_worker tx_worker; then
+            fail failed "netgen's DPDK sender could not be updated: $WORKER_PROBLEM. The old one was kept."
+            return 1
+        fi
+        remember_worker_source tx_worker
+        if build_worker rx_worker; then
+            remember_worker_source rx_worker
+        else
+            log_warning "netgen's DPDK receiver could not be updated: $WORKER_PROBLEM"
+        fi
+        make_dpdk_visible
+    fi
+    if ! check_dpdk_usable; then
+        fail failed "$USABLE_PROBLEM"
+        return 1
+    fi
+    RESULT_STATE="ok"
+}
+
+usage() {
+    echo "Usage: $0 [options]"
+    echo ""
+    echo "Options:"
+    echo "  --auto              Ask nothing. Network cards, boot settings and other"
+    echo "                      software of the server are left alone"
+    echo "  --rebuild           Build DPDK again even if one is already installed"
+    echo "  --workers-only      Only build netgen's tx_worker and rx_worker again"
+    echo "  --skip-build        Skip DPDK build step"
+    echo "  --dpdk-dir DIR      Specify DPDK source directory"
+    echo "  --help, -h          Show this help"
+}
+
 # Main installation flow
 main() {
-    clear
-    echo -e "${BLUE}"
-    echo "╔═══════════════════════════════════════════════════════════╗"
-    echo "║         DPDK Installation Wizard                          ║"
-    echo "║         User-Friendly Installation Script                 ║"
-    echo "╚═══════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
-    echo ""
-    
-    # Parse command line arguments
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --auto)
-                AUTO_MODE=1
-                shift
-                ;;
-            --skip-build)
-                SKIP_BUILD=1
-                shift
-                ;;
+            --auto)         AUTO_MODE=1 ;;
+            --rebuild)      REBUILD=1 ;;
+            --workers-only) WORKERS_ONLY=1; AUTO_MODE=1 ;;
+            --skip-build)   SKIP_BUILD=1 ;;
             --dpdk-dir)
+                if [[ $# -lt 2 ]]; then
+                    log_error "--dpdk-dir needs a folder"
+                    exit 2
+                fi
                 DPDK_DIR="$2"
-                shift 2
+                shift
                 ;;
             --help|-h)
-                echo "Usage: $0 [options]"
-                echo ""
-                echo "Options:"
-                echo "  --auto              Run in non-interactive mode (use defaults)"
-                echo "  --skip-build        Skip DPDK build step"
-                echo "  --dpdk-dir DIR      Specify DPDK source directory"
-                echo "  --help, -h          Show this help"
+                usage
                 exit 0
                 ;;
             *)
                 log_error "Unknown option: $1"
                 echo "Use --help for usage information"
-                exit 1
+                exit 2
                 ;;
         esac
+        shift
     done
-    
-    # Run installation steps. v0.5.51: step_configure_iommu runs
-    # between hugepages and NIC binding — binding to vfio-pci is
-    # the operation that needs IOMMU active, so the cmdline must
-    # be enqueued before we touch sysfs.
+
+    # Nobody can answer without a terminal: never wait for an answer there.
+    if [[ ! -t 0 ]]; then AUTO_MODE=1; fi
+    if [[ "$AUTO_MODE" == "1" ]]; then
+        exec </dev/null
+        # Packages must not open a dialog (debconf, changed files, "which
+        # services should be restarted?"), and must not restart services of
+        # other software on this server.
+        export DEBIAN_FRONTEND=noninteractive DEBIAN_PRIORITY=critical
+        export APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
+    fi
+    INSTALLING=1
+
+    # 'clear' fails without a real terminal, and with 'set -e' that ended the
+    # script here before it had done anything.
+    if [[ -t 1 ]]; then clear || true; fi
+    echo -e "${BLUE}"
+    echo "╔═══════════════════════════════════════════════════════════╗"
+    echo "║                  DPDK Installation                        ║"
+    echo "╚═══════════════════════════════════════════════════════════╝"
+    echo -e "${NC}"
+    rm -f "$APT_LOG"
+
+    if [[ $WORKERS_ONLY -eq 1 ]]; then
+        check_root
+        update_workers
+        return 0
+    fi
+
+    # Run installation steps. A step that DPDK can't do without ends the script
+    # when it fails; the EXIT trap then says why. The IOMMU step comes before
+    # the NIC binding, which needs it.
     step_preflight
     step_detect_dpdk_source
     step_install_dependencies
+    # A DPDK that was here before must prove that netgen can use it.
+    if [[ -n "$DPDK_PC" ]]; then
+        if build_worker tx_worker; then
+            TX_WORKER_DONE=1
+        else
+            log_info "netgen can't use the DPDK that is already here: $WORKER_PROBLEM."
+            log_info "It is left as it is, and netgen gets a DPDK of its own."
+            DPDK_PC=""
+            step_detect_dpdk_source
+            step_install_dependencies
+        fi
+    fi
     step_build_dpdk
     step_build_tx_worker
-    # v0.5.105: rx_worker is the companion to tx_worker. Failure is
-    # non-fatal (DPDK RX engine becomes unavailable; Scapy RX still
-    # works), so we don't gate Step 7+ on its success.
+    # rx_worker is optional: a failure there doesn't stop the rest.
     step_build_rx_worker
     step_configure_hugepages
     step_configure_iommu
+    step_load_vfio
     step_nic_binding
     step_configure_library_paths
     step_verification
+    RESULT_STATE="ok"
     step_summary
 }
 
 # Run main function
 main "$@"
-
