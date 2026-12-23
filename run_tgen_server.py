@@ -10572,43 +10572,33 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         # only the 20 that matched PL-EXPORT should have been. The
         # catch-all is dropped; implicit deny handles non-matching
         # routes correctly.
-        vtysh_commands.extend([
-            f"no route-map {_rm['rm_export']}",
-            f"route-map {_rm['rm_export']} permit 10",
-            f" match ip address prefix-list {_rm['pl_export']}",
-            f"route-map {_rm['rm_import']} permit 10",
-            f" match ip address prefix-list {_rm['pl_import']}",
-            f"no route-map {_rm['rm_export_v6']}",
-            f"route-map {_rm['rm_export_v6']} permit 10",
-            f" match ipv6 address prefix-list {_rm['pl_export_v6']}",
-        ])
-        
+        # v0.5.428: changed where they are, not deleted and created again,
+        # see bgp_route_map_lines.
+        from utils.bgp import bgp_redistribute_lines, bgp_route_map_lines, read_bgp_running_config
+        try:
+            _running = read_bgp_running_config(container)
+        except Exception as _running_exc:
+            logging.warning(f"[BGP ROUTE ADV] Could not read the pools of the other neighbors: {_running_exc}")
+            _running = ""
+        _export_v6 = [f"match ipv6 address prefix-list {_rm['pl_export_v6']}"]
+
         # For IPv6 routes, set the next-hop to the device's IPv6 address
         # This ensures the protocol next-hop is on the interface (fixes "Protocol nexthop is not on the interface")
-        # IMPORTANT: This must be INSIDE the route-map RM-EXPORT-IPV6 permit 10 block
         # FRR syntax: "set ipv6 next-hop global <ipv6_address>" (not "nexthop")
-        # After setting, we need to exit the route-map permit block before defining permit 20
         if ipv6_pools_check and device_ipv6 and is_ipv6_neighbor:
-            vtysh_commands.append(f" set ipv6 next-hop global {device_ipv6}")
-            vtysh_commands.append("exit")  # Exit route-map permit 10 block
+            _export_v6.append(f"set ipv6 next-hop global {device_ipv6}")
             logging.info(f"[BGP ROUTE ADV] Setting IPv6 next-hop to {device_ipv6} for route-map {_rm['rm_export_v6']} permit 10")
         elif ipv6_pools_check and is_ipv6_neighbor:
             logging.warning(f"[BGP ROUTE ADV] IPv6 pools configured but device IPv6 address not found - next-hop may be incorrect")
             logging.warning(f"[BGP ROUTE ADV] device_ipv6={device_ipv6}, ipv6_pools_check={bool(ipv6_pools_check)}, is_ipv6_neighbor={is_ipv6_neighbor}")
-            # Still need to exit if we didn't set nexthop
-            vtysh_commands.append("exit")
-        else:
-            # No IPv6 pools or not IPv6 neighbor, still need to exit the route-map block
-            vtysh_commands.append("exit")
-        
-        # Continue with remaining route-map configurations.
-        # v0.5.200: removed the RM-EXPORT-IPV6 permit 20 catch-all
-        # for the same reason as its IPv4 twin above.
-        vtysh_commands.extend([
-            f"route-map {_rm['rm_import_v6']} permit 10",
-            f" match ipv6 address prefix-list {_rm['pl_import_v6']}",
-        ])
-        
+
+        for _map, _map_body in (
+                (_rm["rm_export"], [f"match ip address prefix-list {_rm['pl_export']}"]),
+                (_rm["rm_import"], [f"match ip address prefix-list {_rm['pl_import']}"]),
+                (_rm["rm_export_v6"], _export_v6),
+                (_rm["rm_import_v6"], [f"match ipv6 address prefix-list {_rm['pl_import_v6']}"])):
+            vtysh_commands.extend(bgp_route_map_lines(_running, _map, _map_body))
+
         # v0.5.198: scope static routes to the device's VRF so
         # `redistribute static` inside `router bgp <asn> vrf <name>`
         # actually sees them. Pre-fix, static routes landed in the
@@ -10638,13 +10628,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
 
         # v0.5.428: what BGP redistributes is shared by the neighbors of an
         # address family, see utils.bgp._REDISTRIBUTE_MAPS.
-        from utils.bgp import bgp_redistribute_lines, read_bgp_running_config
         _router_clause = _bgp_router_clause(bgp_asn, device_id)
-        try:
-            _running = read_bgp_running_config(container)
-        except Exception as _running_exc:
-            logging.warning(f"[BGP ROUTE ADV] Could not read the pools of the other neighbors: {_running_exc}")
-            _running = ""
         _redistribute = {}
         for _family, _has_pools in (("ipv4", ipv4_pools_check), ("ipv6", ipv6_pools_check)):
             if _has_pools:
@@ -11138,8 +11122,12 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         return False
 
 
-def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip, af_type=None):
-    """Clean up BGP route advertisement by removing static routes, prefix-lists, and route-maps."""
+def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip, af_type=None,
+                                    keep_route_maps=False):
+    """Clean up BGP route advertisement by removing static routes, prefix-lists, and route-maps.
+
+    keep_route_maps: for a caller that configures the neighbor's pools next,
+    see utils.bgp.bgp_route_map_lines (v0.5.428)."""
     try:
         from utils.frr_docker import FRRDockerManager
 
@@ -11225,6 +11213,8 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         except Exception as _others_exc:
             logging.warning(f"[BGP ROUTE CLEANUP] Could not read which pool routes are in use: {_others_exc}")
             _redistribute = {f: ([], ["no redistribute static"]) for f in _families}
+        if keep_route_maps:
+            _redistribute = {f: ([], []) for f in _families}
 
         # Remove static routes for all pools (both IPv4 and IPv6, or filtered by af_type)
         for pool in all_pools_db:
@@ -11274,10 +11264,10 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
             cleanup_commands.append(f"no ipv6 prefix-list {_rm['pl_export_v6']}")
 
         # Remove route-maps based on AF
-        if not is_ipv6_only:
+        if not is_ipv6_only and not keep_route_maps:
             cleanup_commands.append(f"no route-map {_rm['rm_export']} permit 10")
 
-        if not is_ipv4_only:
+        if not is_ipv4_only and not keep_route_maps:
             cleanup_commands.append(f"no route-map {_rm['rm_export_v6']} permit 10")
 
         # v0.5.428: `no neighbor X route-map <name> in` removes the
@@ -12506,7 +12496,7 @@ def configure_bgp():
                             return
                         try:
                             cleanup_bgp_route_advertisement(
-                                device_id, device_name, bgp_asn, neighbor_ip
+                                device_id, device_name, bgp_asn, neighbor_ip, keep_route_maps=True
                             )
                         except Exception as _clean_exc:
                             logging.warning(

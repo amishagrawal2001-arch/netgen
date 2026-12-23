@@ -681,6 +681,33 @@ def test_an_ipv4_pool_on_an_ipv6_neighbor(rig):
     assert rig.pools_sent_to(A4) == P4 and rig.statics() == sorted({*P4, *OSPF_ROUTES})
 
 
+def test_pools_change_the_route_maps_where_they_are(rig):
+    """Start deleted each map and created it again. On real FRR that crashed
+    bgpd while the sessions came up; it came back without its neighbors."""
+    cfg = config(v4=f"{A4},{B4}", pools={A4: ["p4"], B4: ["p5"], A6: ["p6"]})
+    assert rig.configure(cfg) == 200
+    before = {h: sorted(ls) for h, ls in rig.blocks().items()}
+    for _ in range(2):
+        assert rig.stop(cfg) == 200 and rig.start(cfg) == 200, rig.last
+        assert {h: sorted(ls) for h, ls in rig.blocks().items()} == before
+    assert rig.configure(config(v4=f"{A4},{B4}", pools={A4: ["p5"], B4: ["p4"], A6: ["p6"]})) == 200
+    assert rig.pools_sent_to(A4) == P5 and rig.pools_sent_to(B4) == P4
+    assert rig.frr._stale["recreated"] == set()
+
+
+def test_route_map_lines_replace_what_is_there():
+    from utils.bgp import bgp_route_map_lines
+    match, old = "match ipv6 address prefix-list PL", "set ipv6 next-hop global 2001:db8::1"
+    running = "\n".join([
+        "route-map RM permit 10", f" {match}", f" {old}", "exit", "!",
+        "route-map RM permit 20", "exit", "!",                  # a catch-all of an older server
+        "route-map RM-2 permit 20", "exit", "!", "end"])
+    new = old.replace("::1", "::2")
+    assert bgp_route_map_lines(running, "RM", [match, new]) == [
+        "no route-map RM permit 20", "route-map RM permit 10", f"no {old}", match, new, "exit"]
+    assert bgp_route_map_lines("", "RM", [match]) == ["route-map RM permit 10", match, "exit"]
+
+
 def test_start_repairs_a_redistribute_line_of_one_neighbor(rig):
     """What an older server left behind: only one neighbor's pools in BGP."""
     cfg = config(v4=f"{A4},{B4}", v6="", pools={A4: ["p4"], B4: ["p5"]})

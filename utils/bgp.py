@@ -1655,6 +1655,24 @@ def bgp_redistribute_lines(running_config: str, vrf_name: str, router_clause: st
     return map_lines, family_lines.get(router_clause, [])
 
 
+def bgp_route_map_lines(running_config: str, name: str, body: List[str]) -> List[str]:
+    """Lines that make route-map `name` one `permit 10` entry with `body`,
+    whatever it was before.
+
+    Not `no route-map` and then a new one: FRR 8.5.2's bgpd keeps a deleted
+    map for 5 s, takes it for the new one of that name and crashes (signal
+    11) when it advertises routes just then, as after a Start. It comes back
+    without its neighbors."""
+    lines, entry = [], f"route-map {name} permit 10"
+    stale = []
+    for header, old in _bgp_blocks(running_config):
+        if header == entry:
+            stale = [" ".join(line.split()) for line in old]
+        elif header.startswith(f"route-map {name} "):
+            lines.append(f"no {header}")
+    return [*lines, entry, *(f"no {line}" for line in stale if line not in body), *body, "exit"]
+
+
 def _drop_policy_lines(blocks: List[tuple], is_ours) -> List[str]:
     """`no` lines for the route-maps and prefix-lists `is_ours(name)`
     accepts, and for the pool routes only they redistribute. `blocks` is
