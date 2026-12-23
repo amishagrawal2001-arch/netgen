@@ -222,3 +222,73 @@ def test_server_startup_prune_skips_when_db_unreadable(alloc, monkeypatch, tmp_p
     srv._prune_vrf_table_map_at_startup()
 
     assert alloc.read_file() == {"live-1": 1001}
+
+
+# ─────────── review follow-up: cross-process and defensive paths (were untested)
+
+
+def _free_ids(fd, taken, n):
+    lo = fd.FRRDockerManager._VRF_TABLE_RANGE_LO
+    out = []
+    t = lo
+    while len(out) < n:
+        if t not in taken:
+            out.append(t)
+        t += 1
+    return out
+
+
+def test_release_rereads_file_written_by_another_process(alloc):
+    """Release must re-read the file: another process may have allocated
+    ids since our last read. Without the re-read, releasing our own id
+    dumped our stale map and wiped theirs, and releasing an id we never
+    saw in memory was a no-op that left it in the file."""
+    m = alloc.new()
+    t_a = m._vrf_table("dev-A")
+    t_b, t_c = _free_ids(alloc.fd, {t_a}, 2)
+    alloc.state.write_text(json.dumps({"dev-A": t_a, "dev-B": t_b, "dev-C": t_c}))
+
+    m._release_vrf_table("dev-A")
+    assert alloc.read_file() == {"dev-B": t_b, "dev-C": t_c}
+
+    m._release_vrf_table("dev-C")  # allocated by the other process only
+    assert alloc.read_file() == {"dev-B": t_b}
+
+
+def test_deleted_state_file_does_not_forget_live_assignments(alloc):
+    """A missing file must not clear the in-memory map: the live ids are
+    still in use in the kernel, so forgetting them could hand the same
+    table id to a second device."""
+    k1, k2 = _colliding_pair(alloc.fd)
+    m = alloc.new()
+    t1 = m._vrf_table(k1)
+    alloc.state.unlink()
+
+    t2 = m._vrf_table(k2)
+
+    assert t2 != t1, f"{k1} and {k2} both got table {t1}"
+    assert alloc.read_file() == {k1: t1, k2: t2}
+
+
+def test_failed_persist_keeps_memory_ahead_of_stale_file(alloc, monkeypatch):
+    """After a failed write the file is stale; re-reading it would drop
+    the id we just handed out and allow a duplicate. Re-reads stay
+    suspended until a write succeeds, which then carries both ids."""
+    k1, k2 = _colliding_pair(alloc.fd)
+    alloc.state.write_text(json.dumps({}))
+    m = alloc.new()
+
+    real_mkstemp = tempfile.mkstemp
+
+    def _disk_full(*a, **k):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(tempfile, "mkstemp", _disk_full)
+    t1 = m._vrf_table(k1)
+    assert alloc.read_file() == {}  # the write really failed
+
+    monkeypatch.setattr(tempfile, "mkstemp", real_mkstemp)
+    t2 = m._vrf_table(k2)
+
+    assert t2 != t1, f"{k1} and {k2} both got table {t1}"
+    assert alloc.read_file() == {k1: t1, k2: t2}
