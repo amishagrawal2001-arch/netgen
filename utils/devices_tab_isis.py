@@ -14,6 +14,7 @@ import requests
 import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
+from utils.server_errors import request_error_reason, response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -415,23 +416,32 @@ class ISISHandler:
         if reply != QMessageBox.Yes:
             return
 
+        # What the server did decides what the user is told below. Pre-fix
+        # (v0.5.428) a failed cleanup was only logged and the user still read
+        # "marked for removal, click Apply", with IS-IS left running.
+        outcome, reason = "local", ""
         device_id = device_info.get("device_id")
-        if device_id:
-            server_url = self.parent.get_server_url()
-            if server_url:
-                try:
-                    response = requests.post(f"{server_url}/api/isis/cleanup",
-                                             json={"device_id": device_id},
-                                             timeout=10)
-                    if response.status_code == 200:
-                        logger.info(f"ISIS configuration removed from server for {device_name}")
-                    else:
-                        error_msg = response.json().get("error", "Unknown error")
-                        logger.error(f"Server ISIS cleanup failed for {device_name}: {error_msg}")
-                except requests.exceptions.RequestException as e:
-                    logger.warning(f"Network error removing ISIS from server for {device_name}: {str(e)}")
-            else:
-                logger.warning("No server URL available, removing ISIS configuration locally only")
+        server_url = self._isis_server_url(device_info, self.parent.get_server_url(silent=True))
+        if device_id and server_url:
+            try:
+                response = requests.post(f"{server_url}/api/isis/cleanup",
+                                         json={"device_id": device_id},
+                                         timeout=10)
+                if response.status_code == 200:
+                    outcome = "removed"
+                    logger.info(f"ISIS configuration removed from server for {device_name}")
+                elif response.status_code == 404:
+                    outcome = "gone"
+                    logger.info(f"ISIS cleanup: {device_name} is already gone from the server")
+                else:
+                    outcome, reason = "failed", response_reason(response)
+                    logger.error(f"Server ISIS cleanup failed for {device_name} "
+                                 f"(HTTP {response.status_code}): {response.text[:500]}")
+            except Exception as e:
+                outcome, reason = "failed", request_error_reason(e)
+                logger.warning(f"Error removing ISIS from server for {device_name}: {e}")
+        else:
+            logger.warning("No server URL available, marking ISIS configuration for removal locally only")
 
         if isinstance(device_info["protocols"], dict):
             device_info["protocols"]["IS-IS"] = {"_marked_for_removal": True}
@@ -442,8 +452,34 @@ class ISISHandler:
         if hasattr(self.parent.main_window, "save_session"):
             self.parent.main_window.save_session()
 
-        QMessageBox.information(self.parent, "ISIS Configuration Marked for Removal",
-                                f"ISIS configuration for '{device_name}' has been marked for removal. Click 'Apply ISIS Configuration' to remove it from the server.")
+        if outcome == "failed":
+            QMessageBox.warning(
+                self.parent, "IS-IS Not Removed from Server",
+                f"Could not remove IS-IS for '{device_name}' from the server:\n{reason}\n\n"
+                f"IS-IS may still be running there. It is marked for removal: "
+                f"click 'Apply ISIS Configuration' to try again.")
+        elif outcome == "local":
+            QMessageBox.information(
+                self.parent, "ISIS Configuration Marked for Removal",
+                f"IS-IS for '{device_name}' is only marked for removal in this client; "
+                f"the server was not contacted.\n\n"
+                f"Select a server and click 'Apply ISIS Configuration' to remove it there.")
+        else:
+            done = ("was removed from the server" if outcome == "removed"
+                    else "is already gone from the server")
+            QMessageBox.information(
+                self.parent, "ISIS Configuration Removed from Server",
+                f"IS-IS for '{device_name}' {done}.\n\n"
+                f"Click 'Apply ISIS Configuration' to finish removing it from this client.")
+
+
+    def _isis_server_url(self, device, server_url):
+        """The server that runs `device` (same choice as the apply path), or
+        `server_url`. A 404 there means "already gone"; from another server
+        it would mean nothing. None when no server is selected."""
+        if not server_url:
+            return None
+        return self.parent._get_server_url_from_interface(device.get("Interface", "")) or server_url
 
 
     def apply_isis_configurations(self):

@@ -1,0 +1,261 @@
+"""v0.5.428: the client must say so when the server fails to remove, stop or
+start a protocol.
+
+Live run on san-rt-ai-srv01 (23 Dec): GUI IS-IS Delete got HTTP 500 from
+/api/isis/cleanup and still said "marked for removal, click Apply"; Apply
+counted every failed removal as a success and dropped the config, so it could
+not be retried; Stop IS-IS got HTTP 500 and only logged it.
+
+These tests drive the real DevicesTab offscreen, with requests.post mocked.
+"""
+import json
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import requests  # noqa: E402
+from PyQt5.QtCore import QThread, QTimer  # noqa: E402
+from PyQt5.QtWidgets import QMessageBox, QTreeWidget, QWidget  # noqa: E402
+
+from traffic_client.menu_actions import TrafficGenClientMenuAction  # noqa: E402
+
+SERVER = "http://srv0:5050"
+OTHER_SERVER = "http://srv1:5050"
+IFACE = "TG 0 - ngt1"
+
+
+# ── harness ───────────────────────────────────────────────────────
+
+def _response(status, body):
+    r = requests.Response()
+    r.status_code = status
+    r._content = (body if isinstance(body, str) else json.dumps(body)).encode()
+    return r
+
+
+OK = _response(200, {"status": "success"})
+GONE = _response(404, {"error": "Device not found"})
+FAIL_JSON = _response(500, {"error": "area-tag instance does not exist"})
+FAIL_HTML = _response(502, "<html><h1>502 Bad Gateway</h1></html>")
+FAIL_JSON_LIST = _response(500, ["not", "a", "dict"])
+TIMEOUT = requests.exceptions.ReadTimeout("read timed out (10)")
+REFUSED = requests.exceptions.ConnectionError("HTTPConnectionPool(...): refused")
+
+# (outcome, what the user must be told)
+FAILURES = [
+    pytest.param(FAIL_JSON, "area-tag instance does not exist", id="500-json"),
+    pytest.param(FAIL_HTML, "HTTP 502", id="502-html"),
+    pytest.param(FAIL_JSON_LIST, "HTTP 500", id="500-json-not-a-dict"),
+    pytest.param(TIMEOUT, "did not answer in time", id="timeout"),
+    pytest.param(REFUSED, "could not reach the server", id="refused"),
+]
+
+
+class _MainWindow(TrafficGenClientMenuAction, QWidget):
+    def __init__(self):
+        QWidget.__init__(self)
+        self.server_tree = QTreeWidget(self)
+        self.server_url = SERVER
+        self.server_interfaces = [
+            {"tg_id": 0, "address": SERVER, "online": True, "interfaces": []},
+            {"tg_id": 1, "address": OTHER_SERVER, "online": True, "interfaces": []},
+        ]
+        self.all_devices = {}
+        self.streams = {}
+        self.removed_servers = set()
+        self.removed_interfaces = set()
+        self.bgp_route_pools = []
+        self.saves = 0
+
+    def save_session(self, *a, **kw):
+        self.saves += 1
+
+
+class _Env:
+    """The tab, every dialog shown, every POST sent, and what POST answers."""
+
+    def __init__(self):
+        self.boxes = []       # (kind, title, text)
+        self.results = []     # MultiDeviceResultsDialog: dict(title, summary, results, ...)
+        self.posts = []       # (url, json)
+        self.answers = {}     # device_id -> Response | Exception
+        self.answer = OK
+
+    def post(self, url, json=None, timeout=None, **kw):
+        self.posts.append((url, json))
+        out = self.answers.get((json or {}).get("device_id"), self.answer)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    def add(self, name="isisB", device_id="d-b", iface=IFACE, protocol="IS-IS",
+            key="isis_config", config=None, **extra):
+        device = {
+            "Device Name": name, "device_id": device_id, "Interface": iface,
+            "VLAN": "0", "IPv4": "10.77.0.2", "IPv6": "",
+            "protocols": [protocol],
+            key: dict(config if config is not None else
+                      {"interface": iface, "area_id": "49.0001.1922.5500.0012.00",
+                       "ipv4_enabled": True, "ipv6_enabled": False}),
+        }
+        device.update(extra)
+        self.mw.all_devices.setdefault(iface, []).append(device)
+        return device
+
+    def rows(self, table):
+        return [[table.item(r, c).text() if table.item(r, c) else None
+                 for c in range(table.columnCount())] for r in range(table.rowCount())]
+
+    def isis_rows(self):
+        self.tab.update_isis_table()
+        return self.rows(self.tab.isis_table)
+
+    def spin(self, until, timeout=5.0):
+        end = time.monotonic() + timeout
+        while not until() and time.monotonic() < end:
+            self.app.processEvents()
+            time.sleep(0.005)
+        self.app.processEvents()
+        return until()
+
+
+@pytest.fixture
+def env(qapp, monkeypatch):
+    from widgets import devices_tab as dt
+
+    e = _Env()
+    e.app = qapp
+
+    def _no_get(*a, **kw):
+        raise requests.exceptions.ConnectionError("no server in tests")
+
+    monkeypatch.setattr(requests, "get", _no_get)
+    monkeypatch.setattr(requests, "post", e.post)
+
+    def _box(kind):
+        def show(parent, title, text, *a, **kw):
+            e.boxes.append((kind, title, text))
+            return QMessageBox.Ok
+        return staticmethod(show)
+
+    for kind in ("information", "warning", "critical"):
+        monkeypatch.setattr(QMessageBox, kind, _box(kind))
+    monkeypatch.setattr(QMessageBox, "question",
+                        staticmethod(lambda *a, **kw: QMessageBox.Yes))
+
+    class _Results:
+        def __init__(self, title, summary, results, parent=None):
+            self.seen = {"title": title, "summary": summary, "results": list(results),
+                         "ui_thread": QThread.currentThread() is qapp.thread()}
+
+        def _show(self):
+            e.results.append(self.seen)
+
+        exec_ = open = _show
+
+        def setAttribute(self, *a):
+            pass
+
+    e.real_results_dialog = dt.MultiDeviceResultsDialog
+    monkeypatch.setattr(dt, "MultiDeviceResultsDialog", _Results)
+
+    e.mw = _MainWindow()
+    e.tab = dt.DevicesTab(e.mw)
+    e.mw.devices_tab = e.tab
+    for t in e.tab.findChildren(QTimer) + [
+            v for v in vars(e.tab).values() if isinstance(v, QTimer)]:
+        t.stop()
+    e.posts.clear()
+    e.boxes.clear()
+    yield e
+    # No worker may outlive the monkeypatched requests.
+    e.spin(lambda: not e.tab.device_db_snapshot.is_fetching())
+    for attr in ("bgp", "ospf", "isis"):
+        getattr(e.tab, f"stop_{attr}_monitoring")()
+    e.tab.deleteLater()
+    e.mw.deleteLater()
+    qapp.processEvents()
+
+
+def _delete_selected(env):
+    env.tab.update_isis_table()
+    env.tab.isis_table.selectRow(0)
+    env.tab.isis_handler.prompt_delete_isis()
+
+
+def _marked(device):
+    return (device.get("isis_config") or {}).get("_marked_for_removal") is True
+
+
+# ── C1: Delete says what the server did ───────────────────────────
+
+@pytest.mark.parametrize("outcome,reason", FAILURES)
+def test_delete_warns_when_the_server_cleanup_fails(env, outcome, reason):
+    device = env.add()
+    env.answer = outcome
+    _delete_selected(env)
+
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/isis/cleanup"]
+    assert len(env.boxes) == 1, env.boxes
+    kind, title, text = env.boxes[0]
+    assert kind == "warning", (title, text)
+    assert "isisB" in text and reason in text
+    assert "may still be running" in text and "try again" in text
+    assert "<html>" not in text
+    # The marker flow is unchanged, so Apply can retry.
+    assert _marked(device)
+    assert env.mw.saves == 1
+
+
+def test_delete_says_removed_when_the_server_cleanup_worked(env):
+    device = env.add()
+    _delete_selected(env)
+    assert len(env.boxes) == 1
+    kind, title, text = env.boxes[0]
+    assert kind == "information"
+    assert "isisB" in text and "was removed from the server" in text
+    assert "Apply ISIS Configuration" in text          # what Apply still does
+    assert "may still be running" not in text
+    assert _marked(device)
+
+
+def test_delete_404_means_already_gone_not_a_failure(env):
+    device = env.add()
+    env.answer = GONE
+    _delete_selected(env)
+    assert len(env.boxes) == 1
+    kind, _, text = env.boxes[0]
+    assert kind == "information"
+    assert "isisB" in text and "already gone from the server" in text
+    assert _marked(device)
+
+
+def test_delete_without_a_server_says_marked_here_only(env):
+    device = env.add()
+    env.mw.server_url = None
+    _delete_selected(env)
+    assert env.posts == []
+    assert len(env.boxes) == 1, env.boxes              # one message, not two
+    kind, _, text = env.boxes[0]
+    assert kind == "information"
+    assert "isisB" in text and "only marked for removal in this client" in text
+    assert _marked(device)
+
+
+def test_delete_asks_the_server_that_runs_the_device(env):
+    """404 now reads as "already gone": that is only true of the device's own
+    server, the one Apply configures it on, not of whichever is selected."""
+    env.add(iface="TG 1 - ngt1")
+    _delete_selected(env)
+    assert [u for u, _ in env.posts] == [f"{OTHER_SERVER}/api/isis/cleanup"]
+
+
+def test_delete_long_reason_is_capped(env):
+    env.add()
+    env.answer = _response(500, {"error": "vtysh failed\n" + "x" * 5000})
+    _delete_selected(env)
+    text = env.boxes[0][2]
+    assert "vtysh failed" in text and len(text) < 600
