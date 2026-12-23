@@ -157,6 +157,12 @@ def resolve_ospf_interface(ospf_config: Any, device_data: Any, request_interface
         config, row, request_interface, use_stored=use_stored)
 
 
+def _ospf_ipv4_forced_on(config: Dict[str, Any], device_data: Any) -> bool:
+    """Whether IPv4 OSPF is on whatever its flag says: a DHCP client's is
+    off for as long as it has no lease."""
+    return ((device_data or {}).get("dhcp_mode") or "").lower() == "client"
+
+
 def _ospf_container(device_id: str, device_name: Optional[str]):
     """The device's FRR container, or OspfConfigError when there is none."""
     import docker.errors
@@ -710,7 +716,7 @@ def _configure_ospf_neighbor_locked(
                 ipv4_enabled = True
             else:
                 ipv4_enabled = False
-        if dhcp_mode == "client":
+        if _ospf_ipv4_forced_on(ospf_config, device_data):
             ipv4_enabled = True
         # Default to False for ipv6_enabled if IPv6 address exists, otherwise use config value
         ipv6_enabled = ospf_config.get("ipv6_enabled")
@@ -1013,9 +1019,15 @@ def _start_ospf_neighbor_locked(device_id: str, ospf_config: Dict[str, Any], dev
             raise OspfConfigError("this device has no OSPF configuration")
         families = ospf_families(af)
         af_norm = families[0].lower() if len(families) == 1 else None
+        for family in families:
+            flag = f"{family.lower()}_enabled"
+            if config.get(flag) is None:  # stored before there were flags
+                config[flag] = True
+            # The database would go on saying that the family is off.
+            if not config[flag] and not (family == "IPv4" and _ospf_ipv4_forced_on(config, device_data)):
+                raise OspfConfigError(f"{family} OSPF is not enabled on this device")
         if families:
             config["_apply_address_families"] = families
-            config.update({f"{family.lower()}_enabled": True for family in families})
         if not _configure_ospf_neighbor_locked(device_id, config, device_name):
             return False
         if device_id not in OSPF_INSTANCES:

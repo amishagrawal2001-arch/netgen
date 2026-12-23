@@ -368,6 +368,34 @@ def test_start_only_starts_the_enabled_family(rig):
     assert rig.frr.running_config() == before
 
 
+@pytest.mark.parametrize("af", ["ipv4", "IPv6"])
+def test_start_of_a_family_that_is_off_is_refused(rig, af):
+    other = next(f for f in BOTH if f.lower() != af.lower())
+    before = configured(rig, other)
+    db_before = _status(rig)
+    resp = rig.toggle("start", af=af)
+    assert resp.status_code == 500
+    assert "not enabled" in resp.get_json()["error"]
+    assert rig.frr.running_config() == before
+    assert _status(rig) == db_before
+
+
+def test_start_of_one_family_of_a_config_without_flags(rig):
+    """Stored before there were flags for the families."""
+    config = ui_config("ngt0")
+    del config["ipv4_enabled"], config["ipv6_enabled"]
+    rig.add_device(ospf_config=config, ipv6_address="")
+    assert rig.toggle("start", af="ipv6").status_code == 200
+    assert rig.frr.attached("IPv6") and not rig.frr.attached("IPv4")
+
+
+def test_start_ipv4_of_a_dhcp_client_without_a_lease(rig):
+    rig.add_device(ipv4_address="", ospf_config=only("IPv6", interface="ngt0"))
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
+    assert rig.toggle("start", af="ipv4").status_code == 200
+    assert rig.frr.attached("IPv4") and not rig.frr.attached("IPv6")
+
+
 def test_start_ipv6_of_a_dhcp_client_leaves_ipv4_down(rig):
     rig.add_device(dhcp_mode="client", ipv4_address="", ospf_config=ui_config("ngt0"))
     rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
