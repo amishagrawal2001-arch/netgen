@@ -16,30 +16,40 @@ Fix in widgets/install_server_dialog.SshInstallWorker.run() poll loop:
      the popup shows the loop is alive + elapsed time + the last
      known step.
 
-These tests pin the pure parsing/format logic — the actual poll
+These tests cover the parsing/format logic — the actual poll
 behavior requires a live SSH channel which we don't mock here. If
 either regression hits, the bug surfaces as silent popups again."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
+from utils.install_log import step_of
 
-# Mirror the patterns from widgets/install_server_dialog.py so a
-# divergence (someone tightens the regex) gets caught here too.
-_ANSI = re.compile(r"\x1b\[[0-9;]*m")
-_STEP_LINE = re.compile(r"^\[(?:INFO|WARNING|ERROR|DEBUG)\]\s+(.+?)\s*$")
+_DIALOG = Path(__file__).resolve().parent.parent / "widgets" / "install_server_dialog.py"
 
 
 def _scan_latest_step(chunk: str) -> str | None:
-    """Reproduces _update_step_from's parsing logic exactly so the
-    tests stay synced with the production code shape."""
+    """What the poll loop takes from a chunk: the last line that names a
+    step."""
     best = None
     for raw in chunk.splitlines():
-        stripped = _ANSI.sub("", raw).strip()
-        m = _STEP_LINE.match(stripped)
-        if m:
-            best = m.group(1)
+        best = step_of(raw) or best
     return best
+
+
+def test_steps_of_both_installers_as_they_are_in_the_log_file():
+    """The log file has a time in front, which the first version of this
+    did not know: the status line never changed."""
+    assert _scan_latest_step(
+        "2026-12-23 12:42:03,427 - INFO - Installing Docker...") == "Installing Docker..."
+    assert _scan_latest_step(
+        "2026-12-23 19:43:57,809 [INFO] [FRR] Loading the image") == "[FRR] Loading the image"
+    for noise in ("2026-12-23 19:43:57,841 [INFO] $ systemctl daemon-reload",
+                  "2026-12-23 12:55:58,882 - INFO - ",
+                  "2026-12-23 12:55:58,882 - INFO - ============",
+                  "NETGEN-RESULT dpdk=ok"):
+        assert _scan_latest_step(noise) is None, noise
 
 
 def test_strips_ansi_color_codes_from_step_lines():
@@ -119,9 +129,7 @@ def test_heartbeat_interval_constant_is_sane():
     to spam the popup during normal flow, short enough that a real
     silent stretch surfaces a heartbeat within < 1 min."""
     # Read the constant from the source so a divergence trips us.
-    src = open(
-        "/Users/surajsharma/dev/netgen/widgets/install_server_dialog.py"
-    ).read()
+    src = _DIALOG.read_text()
     m = re.search(r"_HEARTBEAT_SECS\s*=\s*(\d+)", src)
     assert m is not None, "_HEARTBEAT_SECS not found in source"
     secs = int(m.group(1))

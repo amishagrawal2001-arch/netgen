@@ -1,0 +1,631 @@
+"""What is on a server before netgen gets installed there, and what an
+install would do to it.
+
+One small read-only sh script, run over SSH, answers everything at once.
+It has to work on any Linux and on servers with any older netgen, so it
+relies on nothing that netgen itself ships. No Qt import, so it can be
+tested without a display.
+"""
+from __future__ import annotations
+
+import os
+import re
+import socket
+import time
+from dataclasses import dataclass, field
+from shlex import quote as _shquote
+from typing import Dict, List, Optional
+
+# The script limits every step that could hang. This is for a server that
+# stops answering altogether.
+PROBE_LIMIT = 45
+
+# "ng-" in front of every answer, so that anything a login shell prints is
+# ignored. Nothing here may write, start or load anything.
+_SCRIPT = r"""
+PATH="$PATH:/usr/local/bin:/usr/local/sbin:/usr/sbin:/sbin"
+say() { printf 'ng-%s\n' "$*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+if have timeout; then lim() { timeout "$@"; }; else lim() { shift; "$@"; }; fi
+if [ "$(id -u)" = 0 ]; then as=; say sudo root
+elif lim 5 sudo -n true >/dev/null 2>&1; then as='sudo -n'; say sudo yes
+else as=; say sudo no; fi
+
+p=$(cat /var/run/netgen-install.pid 2>/dev/null)
+if [ -n "$p" ] && { kill -0 "$p" 2>/dev/null || [ -d "/proc/$p" ]; }; then say running "$p"; fi
+
+see() {
+  if have curl; then curl -s -o /dev/null --connect-timeout 4 --max-time 5 "$1"
+  else
+    wget -q --tries=1 --timeout=4 -O /dev/null "$1"
+    rc=$?; [ $rc = 0 ] || [ $rc = 8 ]
+  fi
+}
+# Takes up to 10 seconds behind a firewall that drops everything: meanwhile
+# the rest is looked at.
+(
+  if ! have curl && ! have wget; then say internet notool
+  elif see https://github.com/robots.txt && see https://release-assets.githubusercontent.com/
+  then say internet yes; else say internet no; fi
+) &
+
+say arch "$(uname -m)"
+say kernel "$(uname -r)"
+say os "$(sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | tr -d '"')"
+have python3 && say python "$(python3 --version 2>&1 | tr -d '\r' | sed -n 's/^Python //p')"
+
+unit=; file=; exe=
+for u in netgen-server ostg-server; do
+  for d in /etc/systemd/system /lib/systemd/system /usr/lib/systemd/system; do
+    if [ -z "$unit" ] && [ -e "$d/$u.service" ]; then unit=$u; file=$d/$u.service; fi
+  done
+done
+if [ -n "$unit" ]; then
+  exe=$(sed -n 's/^ExecStart=//p' "$file" 2>/dev/null | head -n 1)
+  say service "$unit $(lim 5 systemctl is-active "$unit" 2>/dev/null | head -n 1)"
+fi
+if [ -x /opt/netgen-server/bin/netgen-install ]; then
+  say files package
+  if grep -q -e --dpdk-only /opt/netgen-server/bin/netgen-install 2>/dev/null
+  then say dpdkonly yes; else say dpdkonly no; fi
+elif [ -d /opt/netgen ] || [ -d /opt/OSTG ]; then say files old
+fi
+
+version() {
+  for i in "$@"; do
+    [ -d "$i" ] || continue
+    v=${i##*/ostg_trafficgen-}
+    say version "${v%.dist-info}"
+    return 0
+  done
+  return 1
+}
+package() { version /opt/netgen-server/netgen-venv/lib/python3*/site-packages/ostg_trafficgen-*.dist-info; }
+wheel() {
+  version /usr/local/lib/python3*/dist-packages/ostg_trafficgen-*.dist-info \
+    /usr/local/lib/python3*/site-packages/ostg_trafficgen-*.dist-info \
+    /usr/lib/python3*/dist-packages/ostg_trafficgen-*.dist-info \
+    /usr/lib/python3*/site-packages/ostg_trafficgen-*.dist-info \
+    /opt/netgen/*/lib/python3*/site-packages/ostg_trafficgen-*.dist-info \
+    /opt/OSTG/*/lib/python3*/site-packages/ostg_trafficgen-*.dist-info
+}
+# Both may be there; the service says which one is in use.
+case $exe in */opt/netgen-server/*|'') package || wheel ;; *) wheel || package ;; esac
+
+port=$(printf '%s\n' "$exe" | sed -n 's/.*--port[ =]\([0-9][0-9]*\).*/\1/p')
+[ -n "$port" ] || port=$(sed -n 's/^Environment="*PORT=\([0-9][0-9]*\).*/\1/p' "$file" 2>/dev/null | tail -n 1)
+api() {
+  if have curl; then curl -s -f --noproxy '*' --connect-timeout 3 --max-time 6 "http://127.0.0.1:${port:-5050}$1"
+  else http_proxy= HTTP_PROXY= wget -q --tries=1 --timeout=6 -O - "http://127.0.0.1:${port:-5050}$1"
+  fi 2>/dev/null | tr -d ' \n'
+}
+h=$(api /api/health)
+case $h in *'"status":"ok"'*)
+  say api "$(printf '%s\n' "$h" | sed -n 's/.*"netgen_version":"\([^"]*\)".*/\1/p')"
+  say devices "$(api /api/device/database/devices |
+    sed -n -e 's/^{"count":\([0-9]*\),.*/\1/p' -e 's/.*,"count":\([0-9]*\)}$/\1/p' | head -n 1)"
+  s=$(api '/api/streams/stats?status=Running')
+  case $s in *'"active_streams"'*)
+    say streams "$(printf '%s\n' "$s" | sed 's/"status":"Running"/\
+&/g' | grep -c '^"status":"Running"')" ;;
+  esac ;;
+esac
+
+if have docker; then
+  v=$(lim 6 $as docker version --format '{{.Server.Version}}' 2>/dev/null | head -n 1)
+  if [ -n "$v" ]; then say docker running "$v"
+  elif [ "$(lim 5 systemctl is-active docker 2>/dev/null)" = active ]; then say docker running
+  else say docker stopped; fi
+else say docker missing; fi
+
+# A dry run (-n): loads nothing, and knows a module built into the kernel.
+if [ -d /sys/module/vrf ]; then say vrf yes
+elif have modprobe; then
+  if lim 5 modprobe -n vrf >/dev/null 2>&1; then say vrf yes; else say vrf no; fi
+fi
+
+for d in /usr/local/lib /usr/local/lib64 /usr/local/lib/x86_64-linux-gnu; do
+  PKG_CONFIG_PATH="$PKG_CONFIG_PATH:$d/pkgconfig"
+done
+export PKG_CONFIG_PATH
+v=$(lim 5 pkg-config --modversion libdpdk 2>/dev/null)
+if [ -z "$v" ] && ldconfig -p 2>/dev/null | grep -q 'librte_eal'; then v=yes; fi
+say dpdklibs "${v:-no}"
+w='no'
+for f in /usr/local/bin/tx_worker /opt/netgen/resources/dpdk/tx_worker/build/tx_worker \
+    /opt/OSTG/resources/dpdk/tx_worker/build/tx_worker \
+    /opt/netgen-server/share/netgen/resources/dpdk/tx_worker/build/tx_worker; do
+  [ -x "$f" ] || continue
+  # Built for another DPDK version it is there, but does not start.
+  if have ldd && lim 5 ldd "$f" 2>/dev/null | grep -q 'not found'; then w="broken $f"; else w="ok $f"; fi
+  break
+done
+say worker "$w"
+n=0
+for f in /sys/kernel/mm/hugepages/hugepages-*/nr_hugepages; do
+  if [ -r "$f" ]; then n=$((n + $(cat "$f"))); fi
+done
+say hugepages "$n"
+
+if have ollama; then
+  if [ "$(lim 5 systemctl is-active ollama 2>/dev/null)" = active ]; then say ollama running
+  else say ollama stopped; fi
+else say ollama missing; fi
+
+for d in /opt /tmp; do
+  t=$d; [ -d "$t" ] || t=/
+  say space "$d $(df -Pk "$t" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}')"
+done
+wait
+say end
+"""
+
+
+def probe_command() -> str:
+    return f"sh -c {_shquote(_SCRIPT)}"
+
+
+# ───────────────────────────────────────────────────────────── the answer
+
+
+@dataclass
+class ServerState:
+    """What the server said. None or "" = it did not say."""
+    host: str = ""
+    user: str = "root"
+    complete: bool = False          # the script ran to its end
+    sudo: Optional[bool] = None     # may act as root
+    install_pid: str = ""           # an install that is running right now
+    arch: str = ""
+    kernel: str = ""
+    os_name: str = ""
+    python: str = ""
+    version: str = ""               # installed netgen
+    unit: str = ""                  # its systemd service, and
+    service: str = ""               # what systemd says about it
+    files: str = ""                 # "package", "old" or ""
+    dpdk_only: bool = False         # its installer can add DPDK alone
+    api: bool = False               # the netgen server answers
+    devices: Optional[int] = None
+    streams: Optional[int] = None
+    docker: str = ""                # running, stopped, missing
+    docker_version: str = ""
+    vrf: Optional[bool] = None
+    dpdk_libs: str = ""             # a version, "yes", "no"
+    worker: str = ""                # ok, broken, no
+    worker_path: str = ""
+    hugepages: Optional[int] = None
+    ollama: str = ""                # running, stopped, missing
+    internet: Optional[bool] = None  # can reach GitHub
+    can_download: Optional[bool] = None  # ... and has curl or wget
+    space: Dict[str, int] = field(default_factory=dict)  # free KB
+
+    @property
+    def installed(self) -> bool:
+        return bool(self.version or self.unit or self.files or self.api)
+
+    @property
+    def running(self) -> bool:
+        return self.api or self.service == "active"
+
+    @property
+    def dpdk_missing(self) -> List[str]:
+        """The parts of DPDK known to be missing."""
+        parts = []
+        if self.dpdk_libs == "no":
+            parts.append("libraries")
+        if self.worker == "no":
+            parts.append("traffic program")
+        elif self.worker == "broken":
+            parts.append("traffic program that fits the libraries")
+        if self.hugepages == 0:
+            parts.append("reserved memory (hugepages)")
+        return parts
+
+    @property
+    def dpdk_ready(self) -> bool:
+        return bool(self.dpdk_libs and self.worker == "ok"
+                    and self.hugepages and not self.dpdk_missing)
+
+
+def _number(text: str) -> Optional[int]:
+    return int(text) if re.fullmatch(r"[0-9]{1,15}", text) else None
+
+
+def _plain(text: str) -> str:
+    """The server's own words are shown to the user: one short line."""
+    return re.sub(r"[^\w .,:()/+~@-]", "", text).strip()[:80]
+
+
+def parse_probe(text: str, host: str = "", user: str = "root") -> ServerState:
+    s = ServerState(host=host, user=user)
+    for raw in text.splitlines():
+        raw = raw.strip()
+        if not raw.startswith("ng-"):
+            continue
+        key, _, value = raw[3:].partition(" ")
+        value = _plain(value)
+        first, _, rest = value.partition(" ")
+        if key == "sudo":
+            s.sudo = value in ("root", "yes")
+        elif key == "running":
+            s.install_pid = value if value.isdigit() else ""
+        elif key in ("arch", "kernel", "python"):
+            setattr(s, key, value)
+        elif key == "os":
+            s.os_name = value
+        elif key == "service":
+            s.unit, s.service = first, rest
+        elif key == "files":
+            s.files = value
+        elif key == "dpdkonly":
+            s.dpdk_only = value == "yes"
+        elif key == "version":
+            if not s.version and version_key(value):
+                s.version = value
+        elif key == "api":
+            s.api = True
+            # Two Pythons may each hold a netgen: this is the one in use.
+            if version_key(value):
+                s.version = value
+        elif key == "devices":
+            s.devices = _number(value)
+        elif key == "streams":
+            s.streams = _number(value)
+        elif key == "docker":
+            s.docker, s.docker_version = first, rest
+        elif key == "vrf":
+            s.vrf = value == "yes"
+        elif key == "dpdklibs":
+            s.dpdk_libs = value
+        elif key == "worker":
+            s.worker, s.worker_path = first, rest
+        elif key == "hugepages":
+            s.hugepages = _number(value)
+        elif key == "ollama":
+            s.ollama = value
+        elif key == "internet":
+            s.internet = {"yes": True, "no": False}.get(value)
+            s.can_download = {"yes": True, "no": False, "notool": False}.get(value)
+        elif key == "space":
+            free = _number(rest)
+            if free is not None:
+                s.space[first] = free
+        elif key == "end":
+            s.complete = True
+    return s
+
+
+class ProbeError(Exception):
+    """str(error) is a plain reason why the server could not be checked."""
+
+
+def check(host: str, user: str, port: int = 22, password: Optional[str] = None,
+          key_path: Optional[str] = None) -> ServerState:
+    """Log in, run the script, log out. Blocks: call it off the UI thread.
+    Raises ProbeError when the login does not work."""
+    try:
+        import paramiko
+    except Exception as e:
+        raise ProbeError(f"This client can't use SSH: {e}. "
+                         f"Install paramiko (pip install paramiko).") from e
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        login = dict(hostname=host, username=user, port=int(port), timeout=10)
+        if key_path:
+            login["key_filename"] = key_path
+        else:
+            login["password"] = password or ""
+        try:
+            client.connect(**login)
+        except Exception as e:
+            raise ProbeError(
+                f"Can't log in to {user}@{host}:{port}: {str(e) or repr(e)}") from e
+        try:
+            text = _run_limited(client, probe_command(), PROBE_LIMIT)
+        except Exception as e:
+            raise ProbeError(
+                f"Could not run commands on {host}: {str(e) or repr(e)}") from e
+        return parse_probe(text, host, user)
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
+def _run_limited(client, command: str, seconds: float) -> str:
+    """The command's output, or what there is of it after ``seconds``."""
+    _, out, _ = client.exec_command(command, timeout=15)
+    channel = out.channel
+    channel.settimeout(1.0)
+    data, end = b"", time.monotonic() + seconds
+    try:
+        while time.monotonic() < end:
+            try:
+                part = channel.recv(32768)
+            except socket.timeout:
+                continue
+            if not part:
+                break
+            data += part
+            if b"ng-end" in data:
+                break
+    finally:
+        channel.close()
+    return data.decode("utf-8", errors="replace")
+
+
+# ───────────────────────────────────────────────────── as a list to read
+
+OK, NONE, WARN, UNKNOWN = "ok", "none", "warn", "unknown"
+MARKS = {OK: "✓", NONE: "–", WARN: "!", UNKNOWN: "?"}
+
+
+@dataclass(frozen=True)
+class Check:
+    mark: str
+    name: str
+    text: str
+
+    @property
+    def log_line(self) -> str:
+        tag = "[warn] " if self.mark == WARN else f"{MARKS[self.mark]} "
+        return f"[check] {tag}{self.name}: {self.text}"
+
+
+def count(n: int, what: str) -> str:
+    return f"{n} {what}" if n == 1 else f"{n} {what}s"
+
+
+def _gb(kb: int) -> str:
+    gb = kb / (1024 * 1024)
+    return f"{gb:.0f} GB" if gb >= 10 else f"{gb:.1f} GB"
+
+
+def checks(s: ServerState) -> List[Check]:
+    """What is there and what is missing, one short line each."""
+    unknown = "could not be checked"
+    out = []
+
+    if not s.installed:
+        out.append(Check(NONE, "netgen server", "not installed") if s.complete
+                   else Check(UNKNOWN, "netgen server", unknown))
+    else:
+        parts = [f"v{s.version}" if s.version else "installed, version unknown",
+                 "running" if s.running else "not running"]
+        if s.api and s.devices is not None:
+            parts.append(count(s.devices, "device"))
+        if s.api and s.streams is not None:
+            parts.append(count(s.streams, "running stream"))
+        out.append(Check(OK if s.running else WARN, "netgen server", ", ".join(parts)))
+
+    if s.sudo is False:
+        out.append(Check(WARN, "Rights", f"user {s.user} needs sudo without a password"))
+
+    if s.docker == "running":
+        version = f" ({s.docker_version})" if s.docker_version else ""
+        out.append(Check(OK, "Docker", f"running{version}"))
+    elif s.docker == "stopped":
+        out.append(Check(WARN, "Docker", "installed but not running. "
+                                         "BGP, OSPF, IS-IS and DHCP need it"))
+    elif s.docker == "missing":
+        out.append(Check(WARN, "Docker", "not installed. "
+                                         "BGP, OSPF, IS-IS and DHCP need it"))
+    else:
+        out.append(Check(UNKNOWN, "Docker", unknown))
+
+    if s.vrf:
+        out.append(Check(OK, "VRF kernel module", "found"))
+    elif s.vrf is False:
+        out.append(Check(
+            WARN, "VRF kernel module", "missing. BGP, OSPF and IS-IS need it. "
+            f"On Ubuntu: sudo apt install linux-modules-extra-{s.kernel}"))
+    else:
+        out.append(Check(UNKNOWN, "VRF kernel module", unknown))
+
+    out.append(_dpdk_check(s, unknown))
+
+    if s.ollama in ("running", "stopped"):
+        out.append(Check(OK, "Ollama (AI assistant)",
+                         "running" if s.ollama == "running" else "installed, not running"))
+    elif s.ollama == "missing":
+        out.append(Check(NONE, "Ollama (AI assistant)", "not installed (optional)"))
+    else:
+        out.append(Check(UNKNOWN, "Ollama (AI assistant)", unknown))
+
+    if s.internet:
+        out.append(Check(OK, "Internet", "the server can reach GitHub"))
+    elif s.internet is False:
+        out.append(Check(NONE, "Internet", "the server can't reach GitHub"))
+    elif s.can_download is False:
+        out.append(Check(UNKNOWN, "Internet",
+                         "can't be checked, the server has no curl or wget"))
+    else:
+        out.append(Check(UNKNOWN, "Internet", unknown))
+
+    if s.space:
+        low = s.space.get("/opt", 1 << 40) < 4 * 1024 * 1024
+        text = ", ".join(f"{_gb(kb)} in {place}" for place, kb in s.space.items())
+        out.append(Check(WARN if low else OK, "Free space", text))
+    else:
+        out.append(Check(UNKNOWN, "Free space", unknown))
+    return out
+
+
+def _dpdk_check(s: ServerState, unknown: str) -> Check:
+    if s.dpdk_ready:
+        version = f" ({s.dpdk_libs})" if s.dpdk_libs != "yes" else ""
+        return Check(OK, "DPDK", f"installed{version}")
+    missing = s.dpdk_missing
+    if s.dpdk_libs == "no" and s.worker == "no":
+        return Check(NONE, "DPDK", "not installed")
+    if missing:
+        return Check(NONE, "DPDK", "incomplete, missing: " + ", ".join(missing))
+    return Check(UNKNOWN, "DPDK", unknown)
+
+
+# ───────────────────────────────────────────────── what an install will do
+
+
+def version_key(version: str) -> tuple:
+    """(0, 5, 428) for "0.5.428"; () when it is no version."""
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+[\w.+-]*", version or ""):
+        return ()
+    return tuple(int(x) for x in re.findall(r"\d+", version)[:4])
+
+
+def version_in_name(path: str) -> str:
+    """The version in a package's or wheel's file name, else ""."""
+    m = re.search(r"-(\d+(?:\.\d+)+)(?:-|\.tar\.gz$)", os.path.basename(path or ""))
+    return m.group(1) if m else ""
+
+
+@dataclass(frozen=True)
+class Source:
+    """What gets installed, and from where."""
+    kind: str                   # "release", "package" (a file) or "wheel" (a file)
+    version: str = ""
+    label: str = ""             # "v0.5.428, 196 MB" or the file's name
+    automatic: bool = False     # release: the server downloads it if it can
+
+
+FRESH, UPGRADE, REINSTALL, OLDER, REPLACE, UNSURE = (
+    "fresh", "upgrade", "reinstall", "older", "replace", "unsure")
+
+
+@dataclass
+class Plan:
+    host: str
+    kind: str
+    title: str
+    action: str                             # text of the button that starts it
+    steps: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+    blockers: List[str] = field(default_factory=list)  # can't be done at all
+    default_cancel: bool = False
+    offer_dpdk_only: bool = False
+    server_downloads: bool = False
+    dpdk: bool = False                      # ask the installer for DPDK
+    dpdk_not_asked: str = ""                # ticked, but this is in the way
+    dpdk_already: bool = False              # there before, and left alone
+
+
+NO_INTERNET_FOR_DPDK = "the server has no internet connection"
+
+
+def make_plan(s: ServerState, source: Source, dpdk: bool) -> Plan:
+    host, new, old = s.host, source.version, s.version
+    to = f"v{new}" if new else "the picked version"
+    if not s.complete and not s.installed:
+        plan = Plan(host, UNSURE, f"Install netgen {to} on {host}", "Install")
+        plan.warnings.append("The server could not be checked completely.")
+    elif not s.installed:
+        plan = Plan(host, FRESH, f"Install netgen {to} on {host}", "Install")
+    elif not (version_key(old) and version_key(new)):
+        plan = Plan(host, REPLACE, f"Replace netgen on {host} with {to}", "Replace")
+        plan.warnings.append(
+            "netgen is already on the server, but its version is unknown."
+            if not version_key(old) else
+            f"netgen v{old} is already on the server.")
+    elif version_key(old) < version_key(new):
+        plan = Plan(host, UPGRADE, f"Upgrade netgen on {host} from v{old} to {to}", "Upgrade")
+    elif version_key(old) == version_key(new):
+        plan = Plan(host, REINSTALL, f"netgen {to} is already on {host}", "Reinstall")
+    else:
+        plan = Plan(host, OLDER, f"{host} has a newer netgen (v{old}) than this package ({to})",
+                    "Install older version", default_cancel=True)
+        plan.warnings.append(f"This would replace v{old} with the older {to}.")
+
+    if s.sudo is False:
+        plan.blockers.append(
+            f"User {s.user} needs sudo without a password on {host}. "
+            f"Set that up, or log in as root.")
+    if source.kind != "wheel" and s.arch and s.arch != "x86_64":
+        plan.blockers.append(
+            f"{host} has a {s.arch} processor. The server package only runs on x86_64.")
+
+    _plan_transfer(plan, s, source)
+    if plan.kind == REINSTALL:
+        plan.steps.append(f"Install the same version ({to}) again.")
+        if s.dpdk_ready:
+            plan.default_cancel = True  # nothing is missing
+    if s.installed and (s.running or not s.complete):
+        plan.steps.append("Restart the netgen server.")
+        interrupted = _interrupted(s)
+        if interrupted:
+            plan.warnings.append(interrupted)
+    _plan_dpdk(plan, s, source, dpdk)
+    return plan
+
+
+def _plan_transfer(plan: Plan, s: ServerState, source: Source) -> None:
+    if source.kind != "release":
+        plan.steps.append(f"This computer copies {source.label} to the server.")
+        if source.kind == "wheel":
+            if s.internet is False:
+                plan.warnings.append(
+                    "This older kind of package needs internet on the server. "
+                    "The server has none, so the install will probably fail. "
+                    "Use the full package instead.")
+            if s.complete and version_key(s.python) < (3, 9):
+                plan.warnings.append(
+                    "This older kind of package needs Python 3.9 or newer on the server.")
+        return
+    # Unknown: let the server try. This computer steps in when that fails.
+    plan.server_downloads = source.automatic and s.can_download is not False
+    what = f"the full package ({source.label})"
+    if plan.server_downloads:
+        plan.steps.append(f"The server downloads {what} from GitHub.")
+    elif source.automatic:
+        why = ("the server can't reach GitHub" if s.internet is False
+               else "the server has no curl or wget")
+        plan.steps.append(f"This computer downloads {what} from GitHub and "
+                          f"copies it over, because {why}.")
+    else:
+        plan.steps.append(f"This computer downloads {what} from GitHub and copies it over.")
+
+
+def _interrupted(s: ServerState) -> str:
+    if not s.running:
+        return ""
+    if s.devices is None and s.streams is None:
+        return "Devices and streams that are running now will be interrupted."
+    parts = [count(n, what) for n, what in (
+        (s.devices, "device"), (s.streams, "running stream")) if n]
+    if not parts:
+        return ""
+    return " and ".join(parts) + " will be interrupted."
+
+
+def _plan_dpdk(plan: Plan, s: ServerState, source: Source, wanted: bool) -> None:
+    if not wanted:
+        plan.dpdk_already = s.dpdk_ready
+        plan.steps.append("Leave DPDK as it is." if s.dpdk_ready
+                          else "Do not install DPDK (not ticked).")
+        return
+    if s.internet is False:
+        if s.dpdk_ready:
+            plan.dpdk_already = True
+            plan.steps.append("Leave DPDK as it is.")
+            return
+        plan.dpdk_not_asked = NO_INTERNET_FOR_DPDK
+        plan.warnings.append(
+            "DPDK will not be installed: it needs internet on the server.")
+        return
+    plan.dpdk = True
+    plan.steps.append(
+        "Check DPDK and bring it up to date." if s.dpdk_ready else
+        "Install DPDK: 10 to 30 minutes, reserves memory (hugepages).")
+    if plan.kind in (REINSTALL, OLDER) and s.dpdk_missing and not plan.blockers:
+        if s.dpdk_only:
+            plan.offer_dpdk_only = True
+        else:
+            plan.warnings.append(
+                "The installed netgen can't add DPDK on its own: upgrade the "
+                "server first, or use Tools > DPDK > Setup DPDK.")
+
+
+ONLY_DPDK_STEP = ("Install DPDK: 10 to 30 minutes, reserves memory "
+                  "(hugepages). netgen stays as it is.")

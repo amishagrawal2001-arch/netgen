@@ -1,22 +1,20 @@
 """v0.5.428 — Fresh install tab: pick where the server package comes from.
 
-Three options: the server downloads the newest release from GitHub
-(default), this computer downloads it and copies it over (server without
-internet access), or a file on this computer (as before).
+Three options: automatic (default: the server downloads the newest release
+from GitHub if it can, else this computer does and copies it over), always
+copy it over (server without internet access), or a file on this computer.
 
 Dialog tests run in a subprocess with an offscreen QApplication, like the
 other install-dialog tests (constructing QDialogs inside pytest aborts on
-macOS + Python 3.14). GitHub, SSH and message boxes are all faked.
+macOS + Python 3.14). GitHub, SSH, the check of the server and message
+boxes are all faked. What happens between the click on Install and the
+worker is in test_install_window_flow.py.
 """
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
-
-import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -65,6 +63,31 @@ def box(kind):
     return staticmethod(show)
 for kind in ('information', 'warning', 'critical', 'question'):
     setattr(QMessageBox, kind, box(kind))
+real_tell, real_ask = InstallServerDialog._tell, InstallServerDialog._ask
+InstallServerDialog._tell = lambda self, kind, title, text: boxes.append((kind, title, text))
+# The question on closing: recorded, answered with `choice`.
+asked, choice = [], ['background']
+def ask(self, title, text, buttons, default, stay):
+    asked.append((title, text, [b[1] for b in buttons], default))
+    return choice[0]
+InstallServerDialog._ask = ask
+
+# The server: answers with `server[0]` as soon as `probe_gate` lets it.
+from dataclasses import replace
+from utils import server_probe as sp
+EMPTY = sp.ServerState(
+    complete=True, sudo=True, arch='x86_64', python='3.12.3', docker='running',
+    docker_version='29.6.1', vrf=True, dpdk_libs='no', worker='no', hugepages=0,
+    ollama='missing', internet=True, can_download=True, space={'/opt': 60 << 20})
+server, checks, probe_gate = [EMPTY], [], threading.Event()
+probe_gate.set()
+def check(host, user, port, password, key_path):
+    checks.append(threading.current_thread() is threading.main_thread())
+    probe_gate.wait()
+    if isinstance(server[0], Exception):
+        raise server[0]
+    return replace(server[0], host=host, user=user)
+sp.check = check
 
 def spin(until=lambda: False, seconds=0.1):
     end = time.time() + seconds
@@ -87,8 +110,12 @@ def open_fresh(height=780):
 def fill(dlg, host='lab-1'):
     dlg.ssh_host.setEditText(host)
     dlg.ssh_password.setText('pw')
-    dlg._probe_existing_install = lambda *a, **k: running[0]
-running = [None]
+
+def install(dlg, button='install_btn'):
+    # Click Install and answer the box that says what will be done.
+    dlg.ssh_btn.click()
+    assert spin(lambda: dlg._question is not None, 5), (boxes, dlg.log_view.toPlainText())
+    getattr(dlg._question, button).click()
 
 # A worker that records its arguments and never runs unless told to.
 workers = []
@@ -101,6 +128,8 @@ class FakeWorker(QThread):
         super().__init__()
         self.args, self.host = kw, kw['host']
         self.failure_reason, self.fetching, self.spawned = '', False, False
+        self.starting, self.results = False, None
+        self.dpdk_only = kw.get('dpdk_only', False)
         self.stopped = False
         workers.append(self)
     def start(self):
@@ -221,29 +250,41 @@ def test_options_defaults_and_switching():
 for h in (780, 980):
     dlg = open_fresh(h)
     settle(dlg)
-    assert dlg.pkg_server_rb.isChecked()
-    texts = [b.text() for b in (dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb)]
-    assert texts[0] == 'Latest release: server downloads it from GitHub'
-    assert 'server has no internet' in texts[1]
-    file_rows = (dlg.ssh_wheel, dlg.ssh_installer, dlg.flag_no_dpdk,
+    assert dlg.pkg_auto_rb.isChecked()
+    texts = [b.text() for b in (dlg.pkg_auto_rb, dlg.pkg_copy_rb, dlg.pkg_file_rb)]
+    assert texts == [
+        'Automatic (recommended): newest version from GitHub',
+        'Copy from this computer (server has no internet): full package from GitHub',
+        'File on this computer']
+    # What the package holds, next to the options.
+    about = dlg._pkg_about_lbl.text()
+    for part in ('netgen server', 'Python', 'FRR', 'No internet needed on the server'):
+        assert part in about, about
+    dlg.ssh_wheel.setText('/x/a.whl')
+    file_rows = (dlg.ssh_wheel, dlg.ssh_installer,
                  dlg.flag_skip_dpdk_build, dlg._fresh_install_mode_label)
     form = dlg._fresh_scroll.widget()
     heights = {}
-    for rb, from_file in ((dlg.pkg_client_rb, False), (dlg.pkg_file_rb, True),
-                          (dlg.pkg_server_rb, False)):
+    for rb, from_file in ((dlg.pkg_copy_rb, False), (dlg.pkg_file_rb, True),
+                          (dlg.pkg_auto_rb, False)):
         rb.click()
         spin()
-        assert [w.isVisibleTo(dlg) for w in file_rows] == [from_file] * 5, rb.text()
+        assert [w.isVisibleTo(dlg) for w in file_rows] == [from_file] * 4, rb.text()
+        assert dlg.dpdk_cb.isVisibleTo(dlg), 'DPDK is a choice for every package'
         heights[from_file] = form.sizeHint().height()
         assert (line(dlg) == 'v0.5.428, 196 MB') != from_file, line(dlg)
         # All three choices readable without scrolling, at any size.
         assert dlg._fresh_scroll.horizontalScrollBar().maximum() == 0
         view = dlg._fresh_scroll.viewport()
-        for b in (dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb):
+        for b in (dlg.pkg_auto_rb, dlg.pkg_copy_rb, dlg.pkg_file_rb):
             top = b.mapTo(view, b.rect().topLeft()).y()
             assert 0 <= top and top + b.height() <= view.height(), (h, b.text())
-        assert dlg._fresh_more_hint.isVisible() == from_file
-    assert heights[False] < heights[True] - 150
+        bar = dlg._fresh_scroll.verticalScrollBar()
+        hidden = bar.maximum() - bar.value() > 12
+        assert dlg._fresh_more_hint.isVisible() == hidden, (h, from_file)
+        assert hidden or not from_file or h == 980, (h, from_file)
+        assert h == 780 or from_file or bar.maximum() == 0, 'the short form fits'
+    assert heights[False] < heights[True] - 100
     dlg.close()
 assert len(lookups) == 2, 'switching must not look up again'
 print('OK')
@@ -259,9 +300,11 @@ dlg.pkg_file_rb.click()
 assert dlg.ssh_wheel.text() == '/x/ostg_trafficgen-0.5.427-py3-none-any.whl'
 assert 'Legacy wheel install' in dlg._fresh_install_mode_label.text()
 assert dlg.ssh_installer.isEnabled()
-assert '/tmp/netgen_install/' in line(dlg)
+assert 'copied to the server' in line(dlg)
 dlg.ssh_wheel.setText('/x/netgen-server-0.5.428-linux-x86_64.tar.gz')
-assert not dlg.ssh_installer.isEnabled() and not dlg.flag_no_dpdk.isEnabled()
+assert not dlg.ssh_installer.isEnabled()
+# Only the older wheel can leave the build of DPDK out.
+assert not dlg.flag_skip_dpdk_build.isVisibleTo(dlg) and dlg.dpdk_cb.isVisibleTo(dlg)
 print('OK')
 """)
 
@@ -272,22 +315,23 @@ print('OK')
 def test_install_passes_the_release_and_the_choice():
     _run(r"""
 isd.SshInstallWorker = FakeWorker
-for option, server_downloads in (('pkg_server_rb', True), ('pkg_client_rb', False)):
+for option, server_downloads in (('pkg_auto_rb', True), ('pkg_copy_rb', False)):
     dlg = open_fresh()
     settle(dlg)
     getattr(dlg, option).click()
     # Whatever is in the hidden file fields plays no role.
     dlg.ssh_wheel.setText('/nowhere/x.whl')
-    dlg.flag_no_dpdk.setChecked(True)
+    dlg.flag_skip_dpdk_build.setChecked(True)
     fill(dlg)
-    dlg.ssh_btn.click()
+    install(dlg)
     assert workers.pop().args == dict(
         host='lab-1', user='root', port=22, password='pw', key_path=None,
         wheel_path='', installer_path='', tarball_path=None, extra_flags=[],
-        resume_mode=False, release=REL, server_downloads=server_downloads)
+        resume_mode=False, dpdk_only=False, dpdk=True,
+        release=REL, server_downloads=server_downloads)
     assert not dlg.ssh_btn.isEnabled()
     dlg.close()
-assert len(lookups) == 2 and boxes == []
+assert len(lookups) == 2 and boxes == [] and checks == [False, False]
 print('OK')
 """)
 
@@ -308,48 +352,30 @@ settle(dlg)
 dlg.pkg_file_rb.click()
 fill(dlg)
 dlg.ssh_installer.setText(installer)
-base = dict(host='lab-1', user='root', port=22, password='pw', key_path=None, resume_mode=False)
+base = dict(host='lab-1', user='root', port=22, password='pw', key_path=None,
+            resume_mode=False, dpdk_only=False)
 dlg.ssh_wheel.setText(wheel)
-dlg.flag_skip_dpdk_build.setChecked(True)
-dlg.ssh_btn.click()
-assert workers.pop().args == dict(base, wheel_path=wheel, installer_path=installer,
-                                  tarball_path=None, extra_flags=['--skip-dpdk-build'])
-dlg.ssh_btn.setEnabled(True)
-dlg.flag_skip_dpdk_build.setChecked(False)
+for dpdk, skip, flags in ((True, False, []), (True, True, ['--skip-dpdk-build']),
+                          (False, True, ['--no-dpdk'])):
+    dlg.dpdk_cb.setChecked(dpdk)
+    dlg.flag_skip_dpdk_build.setChecked(skip)
+    install(dlg)
+    assert workers.pop().args == dict(base, wheel_path=wheel, installer_path=installer,
+                                      tarball_path=None, extra_flags=flags, dpdk=None)
+    dlg.ssh_btn.setEnabled(True)
 dlg.ssh_wheel.setText(tarball)
-dlg.ssh_btn.click()
-assert workers.pop().args == dict(base, wheel_path='', installer_path='',
-                                  tarball_path=tarball, extra_flags=[])
-dlg.ssh_btn.setEnabled(True)
+for dpdk in (True, False):
+    dlg.dpdk_cb.setChecked(dpdk)
+    install(dlg)
+    assert workers.pop().args == dict(base, wheel_path='', installer_path='',
+                                      tarball_path=tarball, extra_flags=[], dpdk=dpdk)
+    dlg.ssh_btn.setEnabled(True)
 dlg.ssh_wheel.setText('/nowhere.whl')
 dlg.ssh_btn.click()
+assert spin(lambda: boxes, 5)
 assert workers == [] and boxes[-1][:2] == ('warning', 'Missing')
+assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
 assert len(lookups) == 1
-print('OK')
-""")
-
-
-def test_flags_ticked_before_picking_a_tarball_do_not_crash():
-    """The boxes are greyed out for a tarball but stay ticked. Install
-    then called QPlainTextEdit.append, which does not exist: the client
-    aborted."""
-    _run(r"""
-import tempfile
-isd.SshInstallWorker = FakeWorker
-tarball = os.path.join(tempfile.mkdtemp(), 'netgen-server-0.5.428-linux-x86_64.tar.gz')
-open(tarball, 'w').close()
-dlg = open_fresh()
-settle(dlg)
-dlg.pkg_file_rb.click()
-fill(dlg)
-dlg.ssh_wheel.setText('/x/a.whl')
-dlg.flag_no_dpdk.setChecked(True)
-dlg.flag_skip_dpdk_build.setChecked(True)
-dlg.ssh_wheel.setText(tarball)
-dlg.ssh_btn.click()
-assert workers[0].args['tarball_path'] == tarball and workers[0].args['extra_flags'] == []
-log = dlg.log_view.toPlainText()
-assert '--no-dpdk: ignored' in log and '--skip-dpdk-build: ignored' in log
 print('OK')
 """)
 
@@ -366,14 +392,15 @@ dlg.ssh_btn.click()
 spin()
 assert not dlg.ssh_btn.isEnabled() and not dlg.ssh_test_btn.isEnabled()
 assert dlg.status_lbl.text() == 'Checking the newest release...'
-assert workers == [] and boxes == []
+assert workers == [] and boxes == [] and dlg._question is None
 gate.set()
 settle(dlg)
+spin(lambda: boxes, 5)
 # Second answer: a different problem. Say so, and let the user try again.
 assert boxes == [('warning', 'Install not started',
                   'v0.5.427 has no server package yet. Choose a file instead.')], boxes
 assert workers == [] and dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
-dlg.ssh_btn.click()
+install(dlg)
 settle(dlg)
 assert len(lookups) == 3
 assert workers[0].args['release'] == REL and workers[0].args['host'] == 'lab-1'
@@ -389,9 +416,11 @@ gate.clear()
 dlg = open_fresh()
 fill(dlg)
 dlg.ssh_btn.click()
-assert workers == []
+spin()
+assert workers == [] and dlg._question is None
 gate.set()
-settle(dlg)
+assert spin(lambda: dlg._question is not None, 5)
+dlg._question.install_btn.click()
 assert len(lookups) == 1 and len(workers) == 1
 print('OK')
 """)
@@ -408,7 +437,8 @@ dlg.pkg_file_rb.click()
 assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
 gate.set()
 settle(dlg)
-assert workers == [] and boxes == []
+spin()
+assert workers == [] and boxes == [] and dlg._question is None
 
 gate.clear()
 answers[:] = [sr.GitHubUnreachable()]
@@ -418,27 +448,39 @@ dlg.ssh_btn.click()
 dlg.close()
 gate.set()
 settle(dlg)
-assert workers == [] and boxes == [], 'message box after closing'
+spin()
+assert workers == [] and boxes == [] and dlg._question is None, 'message box after closing'
 print('OK')
 """)
 
 
-def test_resume_needs_no_lookup_in_any_mode():
+def test_resume_needs_no_release_in_any_mode():
     _run(r"""
 isd.SshInstallWorker = FakeWorker
-running[0] = '4242'
+server[0] = replace(EMPTY, install_pid='4242')
 answers[:] = [sr.GitHubUnreachable()]
-for option in ('pkg_server_rb', 'pkg_client_rb', 'pkg_file_rb'):
+for option in ('pkg_auto_rb', 'pkg_copy_rb', 'pkg_file_rb'):
     dlg = open_fresh()
     settle(dlg)
-    n = len(lookups)
     getattr(dlg, option).click()
     dlg.ssh_wheel.setText('')
     fill(dlg)
     dlg.ssh_btn.click()
-    assert boxes.pop()[1] == 'Install already running'
+    assert spin(lambda: dlg._question is not None, 5)
+    settle(dlg)
+    box = dlg._question
+    # (macOS shows no title on such a box, so the text has to say it.)
+    assert 'An install is still running on lab-1' in box.text() and '4242' in box.text()
+    assert box.defaultButton() is box.button(QMessageBox.Yes)
+    box.button(QMessageBox.Yes).click()
     assert workers.pop().args['resume_mode'] is True, option
-    assert len(lookups) == n
+    dlg.close()
+    # "No" starts nothing.
+    dlg = open_fresh(); settle(dlg); fill(dlg); dlg.ssh_btn.click()
+    assert spin(lambda: dlg._question is not None, 5)
+    dlg._question.button(QMessageBox.No).click()
+    spin()
+    assert workers == [] and dlg.ssh_btn.isEnabled() and dlg._question is None
     dlg.close()
 assert boxes == []
 print('OK')
@@ -452,28 +494,27 @@ def test_end_messages():
     _run(r"""
 isd.SshInstallWorker = FakeWorker
 def finish(host, ok, reason=''):
-    dlg = open_fresh(); settle(dlg); fill(dlg, host); dlg.ssh_btn.click()
+    dlg = open_fresh(); settle(dlg); fill(dlg, host); install(dlg)
     workers[-1].failure_reason = reason
     workers[-1].log_chunk.emit('[client] [ERROR] ' + (reason or 'from the log') + '\n')
     workers[-1].finished_ok.emit(ok)
     assert dlg.ssh_btn.isEnabled()
     return dlg, boxes.pop()
 _, (kind, _t, text) = finish('10.0.0.5', True)
-assert kind == 'information' and 'http://10.0.0.5:5050' in text and '<host>' not in text
+assert 'http://10.0.0.5:5050' in text and '<host>' not in text
 assert 'Server → Add TGEN Chassis' in text
 assert 'http://[fd00::5]:5050' in finish('fd00::5', True)[1][2]
 dlg, b = finish('lab-1', False, 'The server and this computer both failed.')
 assert b == ('critical', 'Install failed', 'The server and this computer both failed.')
 # The release may be gone by now: ask GitHub again next time.
-n = len(lookups); dlg.ssh_btn.click(); settle(dlg)
+n = len(lookups); install(dlg); settle(dlg)
 assert len(lookups) == n + 1
 assert 'from the log' in finish('lab-1', False)[1][2]
 print('OK')
 """)
 
 
-def test_closing_during_the_download_stops_it():
-    _run(r"""
+_BUSY = r"""
 class Busy(FakeWorker):
     def start(self):
         self.alive = True
@@ -487,7 +528,7 @@ isd.SshInstallWorker = Busy
 dialogs, waits = [], []
 
 def started(fetching):
-    dlg = open_fresh(); settle(dlg); fill(dlg); dlg.ssh_btn.click()
+    dlg = open_fresh(); settle(dlg); fill(dlg); install(dlg)
     dialogs[:] = [dlg]
     workers[-1].fetching = fetching
     return dlg, workers[-1]
@@ -497,29 +538,42 @@ ways = {
     'Close button': lambda d: d.findChild(QDialogButtonBox).button(QDialogButtonBox.Close).click(),
     'Esc': lambda d: QTest.keyClick(d, Qt.Key_Escape),
 }
+"""
+
+
+def test_closing_during_the_download_asks():
+    """Go on in the background (default), stop, or stay."""
+    _run(_BUSY + r"""
 for name, close in ways.items():
     dlg, w = started(True)
-    reply[0] = QMessageBox.No
+    choice[0] = 'stay'
     close(dlg)
     assert dlg.isVisible() and not w.stopped, name
-    reply[0] = QMessageBox.Yes
+    assert asked.pop()[2:] == (['Keep going in the background', 'Stop the install', 'Stay'],
+                               'background'), name
+    choice[0] = 'background'
+    close(dlg)
+    assert not dlg.isVisible() and not w.stopped and w.isRunning(), name
+    assert waits == [], 'nothing to wait for'
+    dlg.show()
+    spin()
+    choice[0] = 'stop'
     close(dlg)
     assert not dlg.isVisible() and w.stopped, name
-    assert len(boxes) == 2, (name, boxes)
-    assert 'nothing gets installed' in boxes[0][2], boxes[0]
-    boxes.clear()
+    assert len(asked) == 2, (name, asked)
+    asked.clear()
     # The wait blocks the client's main window: short, and only when the
-    # dialog is off the screen.
+    # window is off the screen.
     (ms, dialog_shown), = waits
     assert ms <= 2000 and not dialog_shown, (name, waits)
     waits.clear()
-    w.finished_ok.emit(False)          # late news for a closed dialog
+    w.finished_ok.emit(False)          # late news from a stopped install
     assert boxes == [], name
+    # The window is ready for the next one.
+    dlg.show()
+    assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
 
-dlg, w = started(False)                # the install itself is running
-dlg.close()
-assert 'install itself will continue' in boxes.pop()[2] and w.stopped
-
+choice[0] = 'stop'
 # The download ended while the question was on screen.
 dlg, w = started(True)
 w.stop = lambda: (setattr(w, 'stopped', True), setattr(w, 'spawned', True))
@@ -528,7 +582,7 @@ assert boxes[-1][1] == 'Install already started', boxes
 assert not dlg.isVisible()
 # ... and the server is slow to start the install.
 dlg, w = started(True)
-w.stop = lambda: setattr(w, 'fetching', False)
+w.stop = lambda: setattr(w, 'starting', True)
 w.wait = lambda ms: False
 dlg.close()
 assert boxes[-1][1] == 'Install already started', boxes
@@ -537,7 +591,19 @@ boxes.clear()
 dlg, w = started(True)
 w.wait = lambda ms: False
 dlg.close()
-assert len(boxes) == 1 and not dlg.isVisible(), boxes
+assert boxes == [] and not dlg.isVisible(), boxes
+print('OK')
+""")
+
+
+def test_closing_while_the_server_installs_asks_nothing():
+    _run(_BUSY + r"""
+for name, close in ways.items():
+    dlg, w = started(False)
+    close(dlg)
+    assert not dlg.isVisible() and not w.stopped and w.isRunning(), name
+    assert asked == boxes == waits == [], name
+    w.alive = False
 print('OK')
 """)
 
@@ -548,7 +614,6 @@ def test_closing_does_not_wait_for_a_worker_that_hangs():
     _run(r"""
 from utils.qthread_keepalive import _KEEP
 class Hanging(FakeWorker):
-    fetching = True
     def __init__(self, **kw):
         super().__init__(**kw)
         self.fetching, self.go = True, threading.Event()
@@ -559,8 +624,9 @@ class Hanging(FakeWorker):
         self.log_chunk.emit('late'); self.finished_ok.emit(False)
 isd.SshInstallWorker = Hanging
 import gc
+choice[0] = 'stop'
 for how in ('close', 'reject'):
-    dlg = open_fresh(); settle(dlg); fill(dlg); dlg.ssh_btn.click()
+    dlg = open_fresh(); settle(dlg); fill(dlg); install(dlg)
     assert spin(lambda: workers[-1].isRunning(), 5)
     start = time.time()
     getattr(dlg, how)()
@@ -575,7 +641,7 @@ for how in ('close', 'reject'):
     gc.collect()
     go.set()
     spin(seconds=0.3)
-assert [b[1] for b in boxes] == ['Operation in progress'] * 2, boxes
+assert boxes == [] and len(asked) == 2, (boxes, asked)
 print('OK')
 """)
 
@@ -583,150 +649,100 @@ print('OK')
 # ───────────────────────────────────────────────────── Test Connection
 
 
-_TEST_SSH = r"""
-sent, says = [], dict(docker='yes', github='yes')
-class Out:
-    def __init__(self, text): self.text = text; self.channel = self
-    def read(self): return self.text.encode()
-    def recv_exit_status(self): return 0
-class Ssh:
-    open = 0
-    slow = None              # the server's GitHub check waits for this
-    def set_missing_host_key_policy(self, p): pass
-    def connect(self, **k): Ssh.open += 1
-    def close(self): Ssh.open -= 1
-    def exec_command(self, cmd, timeout=None):
-        sent.append(cmd)
-        for word, text in (('python3', 'Python 3.10.12'), ('df ', '50'),
-                           ('systemctl', 'inactive'), ('docker', says['docker']),
-                           ('modprobe', says.get('vrf', 'ok')),
-                           ('github', says['github'])):
-            if word in cmd:
-                if word == 'github':
-                    assert threading.current_thread() is not threading.main_thread()
-                    if Ssh.slow: Ssh.slow.wait(20)
-                return None, Out(text), None
-        raise AssertionError(cmd)
-paramiko.SSHClient = Ssh
-
-def test(option, docker='yes', github='yes', dlg=None):
-    says.update(docker=docker, github=github)
-    del sent[:]
+_TEST = r"""
+def test(option, dlg=None, **known):
+    server[0] = replace(EMPTY, **known)
     if dlg is None:
         dlg = open_fresh(); settle(dlg); fill(dlg)
     getattr(dlg, option).click()
     dlg.ssh_test_btn.click()
     assert spin(lambda: boxes, 5), 'no result'
     assert dlg.ssh_test_btn.isEnabled() and dlg.ssh_btn.isEnabled()
-    assert Ssh.open == 0, 'connection left open'
     (kind, title, text), = boxes
     boxes.clear()
-    return kind, text, dlg.log_view.toPlainText(), any('github' in c for c in sent)
+    assert title == 'Test Connection' and dlg._question is None and workers == []
+    return kind, text, dlg.log_view.toPlainText()
 """
 
 
-def test_test_connection_shows_the_service_state_on_one_line():
-    _run(_TEST_SSH.replace("('systemctl', 'inactive')", "('systemctl', says.get('unit', 'inactive\\nmissing'))") + r"""
-kind, text, log, asked = test('pkg_file_rb')
-assert 'netgen-server=not running' in text and 'missing' not in text + log
-says['unit'] = 'active\n'
-kind, text, log, asked = test('pkg_file_rb')
-assert 'netgen-server=active' in text and 'already active' in log
+def test_test_connection_shows_the_same_list_as_install():
+    _run(_TEST + r"""
+isd.SshInstallWorker = FakeWorker
+dlg = open_fresh(); settle(dlg); fill(dlg)
+kind, text, log = test('pkg_auto_rb', dlg)
+assert kind == 'information' and 'You can click Install' in text
+found = [c for c in log.splitlines() if c.startswith('[check] ')]
+for name in ('netgen server: not installed', 'Docker: running (29.6.1)',
+             'VRF kernel module: found', 'DPDK: not installed',
+             'Ollama (AI assistant): not installed (optional)',
+             'Internet: the server can reach GitHub', 'Free space: 60 GB in /opt'):
+    assert name in text, (name, text)
+    assert any(name in f for f in found), (name, found)
+dlg.ssh_btn.click()
+assert spin(lambda: dlg._question is not None, 5)
+assert [f for f in dlg.log_view.toPlainText().splitlines()
+        if f.startswith('[check] ')][:len(found)] == found
 print('OK')
 """)
 
 
-def test_test_connection_reports_a_kernel_without_vrf():
-    _run(_TEST_SSH + r"""
-kind, text, log, asked = test('pkg_server_rb')
-assert 'VRF' not in text + log
-says['vrf'] = 'no-vrf 6.8.0-155-generic\n'
-kind, text, log, asked = test('pkg_server_rb')
-assert kind == 'information' and 'Safe to click Install' in text, 'a warning, not a failure'
+def test_test_connection_reports_what_is_missing():
+    """Warnings, not failures: Install can go on."""
+    _run(_TEST + r"""
+kind, text, log = test('pkg_auto_rb', docker='missing', vrf=False,
+                       kernel='6.8.0-155-generic', internet=False, can_download=False)
+assert kind == 'information' and 'You can click Install' in text
 for t in (text, log):
-    assert 'no VRF module: BGP, OSPF and IS-IS need it' in t
+    assert 'Docker: not installed. BGP, OSPF, IS-IS and DHCP need it' in t
     assert 'sudo apt install linux-modules-extra-6.8.0-155-generic' in t
-print('OK')
-""")
-
-
-@pytest.mark.parametrize("modprobe,want", [
-    ("exit 0", "ok"), ("exit 1", "no-vrf"), (None, "ok")])
-def test_vrf_probe_runs_in_a_plain_shell(tmp_path, modprobe, want):
-    """The real command, with the server's modprobe replaced."""
-    from widgets.install_server_dialog import _VRF_PROBE
-    if os.path.isdir("/sys/module/vrf"):
-        pytest.skip("this machine has VRF loaded")
-    for tool in ("sh", "uname"):
-        os.symlink(shutil.which(tool), tmp_path / tool)
-    if modprobe:
-        (tmp_path / "modprobe").write_text(f"#!/bin/sh\n{modprobe}\n")
-        (tmp_path / "modprobe").chmod(0o755)
-    elif shutil.which("modprobe", path="/sbin:/usr/sbin"):
-        pytest.skip("this machine has a modprobe")
-    out = subprocess.run(_VRF_PROBE, shell=True, capture_output=True, text=True,
-                         env={"PATH": str(tmp_path)}).stdout.split()
-    assert out[0] == want
-    assert len(out) == (2 if want == "no-vrf" else 1)
-
-
-def test_test_connection_reports_docker_and_github():
-    _run(_TEST_SSH + r"""
-kind, text, log, asked = test('pkg_server_rb')
-assert asked and 'Docker not found' not in text + log and "can't reach" not in text
-assert kind == 'information' and 'Safe to click Install' in text
-kind, text, log, asked = test('pkg_server_rb', 'no', 'no')
-assert asked and kind == 'information', 'neither is a failure'
-for t in (text, log):
-    assert 'Docker not found: BGP, OSPF and IS-IS need it' in t
-    assert "The server can't reach GitHub" in t and 'this computer will download' in t
-for option in ('pkg_client_rb', 'pkg_file_rb'):
-    kind, text, log, asked = test(option, 'no', 'no')
-    assert kind == 'information' and not asked and 'GitHub' not in text + log
-    assert 'Docker not found' in text
+    assert "the server can't reach GitHub" in t
+    assert 'DPDK will not be installed: it needs internet' in t or t is log
+kind, text, log = test('pkg_auto_rb', unit='netgen-server', service='active', version='0.5.427')
+assert 'netgen server: v0.5.427, running' in text
+assert 'Upgrade netgen on lab-1 from v0.5.427 to v0.5.428' in text
+kind, text, log = test('pkg_auto_rb', install_pid='77')
+assert 'An install is running on this server right now' in text
+kind, text, log = test('pkg_auto_rb', sudo=False)
+assert kind == 'warning' and "Install can't start yet" in text and 'sudo without a password' in text
 print('OK')
 """)
 
 
 def test_test_connection_agrees_with_what_install_will_do():
     """No usable release: Install refuses to start, so the test must not
-    say "Safe to click Install", nor promise a download."""
-    _run(_TEST_SSH + r"""
+    say that you can click Install."""
+    _run(_TEST + r"""
 for problem in (sr.NoServerPackage('0.5.427'), sr.GitHubUnreachable('x'), sr.GitHubRateLimited()):
     answers[:] = [problem]
-    for option in ('pkg_server_rb', 'pkg_client_rb'):
-        for github in ('yes', 'no'):
-            kind, text, log, asked = test(option, github=github)
-            assert kind == 'warning' and '• ' + str(problem) in text, text
-            assert str(problem) in log
-            assert 'Safe to click' not in text and "That's fine" not in text + log
-            unreachable = option == 'pkg_server_rb' and github == 'no'
-            assert ("The server can't reach GitHub." in text) == unreachable, text
+    for option in ('pkg_auto_rb', 'pkg_copy_rb'):
+        kind, text, log = test(option)
+        assert kind == 'warning' and '• ' + str(problem) in text, text
+        assert str(problem) in log and 'You can click Install' not in text
     # A file on this computer needs no release.
-    kind, text, log, asked = test('pkg_file_rb')
-    assert kind == 'information' and 'Safe to click Install' in text
+    kind, text, log = test('pkg_file_rb')
+    assert kind == 'information' and 'You can click Install' in text
 
 # The problem may be over by now: asked again, as Install does.
 answers[:] = [sr.GitHubUnreachable('x'), REL]
 dlg = open_fresh(); settle(dlg); fill(dlg)
 assert "Can't reach GitHub" in line(dlg)
-kind, text, log, asked = test('pkg_server_rb', dlg=dlg)
-assert kind == 'information' and 'Safe to click Install' in text, text
+kind, text, log = test('pkg_auto_rb', dlg)
+assert kind == 'information', text
 assert line(dlg) == 'v0.5.428, 196 MB'
 n = len(lookups)
-test('pkg_server_rb', dlg=dlg)
+test('pkg_auto_rb', dlg)
 assert len(lookups) == n, 'a good answer is kept'
 # ... except after an install that failed: Install looks again as well.
 dlg._release_recheck = True
 answers[:] = [sr.NoServerPackage('0.5.429')]
-kind, text, log, asked = test('pkg_client_rb', dlg=dlg)
+kind, text, log = test('pkg_copy_rb', dlg)
 assert kind == 'warning' and 'v0.5.429 has no server package' in text
 
 # Lookup still on its way when the test ends: it waits for the answer.
 answers[:] = [sr.NoServerPackage('0.5.427')]
 gate.clear()
 dlg = open_fresh(); fill(dlg)
-dlg.pkg_client_rb.click()
+dlg.pkg_copy_rb.click()
 dlg.ssh_test_btn.click()
 spin()
 assert boxes == [] and not dlg.ssh_btn.isEnabled()
@@ -737,80 +753,54 @@ print('OK')
 
 
 def test_test_connection_does_not_freeze_on_a_silent_firewall():
-    _run(_TEST_SSH + r"""
-Ssh.slow = threading.Event()
-says['github'] = 'no'
+    _run(_TEST + r"""
+from PyQt5 import sip
+probe_gate.clear()
 dlg = open_fresh(); settle(dlg); fill(dlg)
 start = time.time()
 dlg.ssh_test_btn.click()
-assert time.time() - start < 3, 'waited for the server on the UI thread'
+assert time.time() - start < 1, 'waited for the server on the UI thread'
 spin()
-assert boxes == [] and dlg.status_lbl.text() == 'Checking GitHub...'
+assert boxes == [] and dlg.status_lbl.text() == 'Checking lab-1...'
 assert not dlg.ssh_test_btn.isEnabled() and not dlg.ssh_btn.isEnabled()
-Ssh.slow.set()
-assert spin(lambda: boxes, 5) and "The server can't reach GitHub" in boxes.pop()[2]
-assert dlg.ssh_test_btn.isEnabled() and dlg.ssh_btn.isEnabled() and Ssh.open == 0
-
-# Another option picked meanwhile: the answer is of no interest any more.
-Ssh.slow.clear()
-dlg.ssh_test_btn.click()
-dlg.pkg_file_rb.click()
-Ssh.slow.set()
-assert spin(lambda: boxes, 5)
-kind, title, text = boxes.pop()
-assert kind == 'information' and 'GitHub' not in text
+probe_gate.set()
+assert spin(lambda: boxes, 5) and checks == [False]
+boxes.clear()
+assert dlg.ssh_test_btn.isEnabled() and dlg.ssh_btn.isEnabled()
 
 # Closed or deleted meanwhile: no question, no message, no crash.
-from PyQt5 import sip
-for end in (lambda d: d.close(), lambda d: d.reject(), sip.delete):
-    Ssh.slow.clear()
-    dlg = open_fresh(); settle(dlg); fill(dlg)
-    dlg.ssh_test_btn.click()
-    end(dlg)
-    Ssh.slow.set()
-    spin(lambda: Ssh.open == 0, 5); spin()
-    assert boxes == [], boxes
-Ssh.slow.clear()
+for button in ('ssh_test_btn', 'ssh_btn'):
+    for end in (lambda d: d.close(), lambda d: d.reject(), sip.delete):
+        probe_gate.clear()
+        dlg = open_fresh(); settle(dlg); fill(dlg)
+        getattr(dlg, button).click()
+        end(dlg)
+        probe_gate.set()
+        spin()
+        assert boxes == [] and app.activeModalWidget() is None, boxes
+        if not sip.isdeleted(dlg):
+            # Opened again, it is ready.
+            dlg.show()
+            assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
+            assert dlg._question is None
+            dlg.close()
+probe_gate.clear()
 dlg = open_fresh(); settle(dlg); fill(dlg)
 dlg.ssh_test_btn.click()     # the client exits while the check runs
 print('OK')
 """)
 
 
-def test_test_connection_gives_install_back_when_the_login_fails():
+def test_a_login_that_fails_gives_the_buttons_back():
     _run(r"""
-class Ssh:
-    def set_missing_host_key_policy(self, p): pass
-    def connect(self, **k): raise OSError('refused')
-    def close(self): pass
-paramiko.SSHClient = Ssh
+server[0] = sp.ProbeError("Can't log in to root@lab-1:22: Authentication failed.")
 dlg = open_fresh(); settle(dlg); fill(dlg)
-dlg.ssh_test_btn.click()
-assert boxes.pop()[1] == 'Test failed'
-assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
+for button, title in (('ssh_test_btn', 'Test failed'), ('ssh_btn', 'Install not started')):
+    getattr(dlg, button).click()
+    assert spin(lambda: boxes, 5)
+    kind, shown, text = boxes.pop()
+    assert (kind, shown) == ('warning', title) and 'Authentication failed' in text
+    assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
+    assert '[ERROR]' in dlg.log_view.toPlainText()
 print('OK')
 """)
-
-
-def test_github_check_command(tmp_path):
-    """Run the check itself with a fake curl / wget."""
-    sys.path.insert(0, str(REPO))
-    from widgets.install_server_dialog import _GITHUB_CHECK_CMD
-
-    def ask(**tools):
-        d = tmp_path / str(len(list(tmp_path.iterdir())))
-        d.mkdir()
-        (d / "sh").symlink_to("/bin/sh")
-        for name, script in tools.items():
-            (d / name).write_text("#!/bin/sh\n" + script)
-            (d / name).chmod(0o755)
-        return subprocess.run(["/bin/sh", "-c", _GITHUB_CHECK_CMD], env={"PATH": str(d)},
-                              capture_output=True, text=True, timeout=20).stdout.strip()
-
-    assert ask() == "no"
-    assert ask(curl="exit 0") == "yes"
-    assert ask(curl="exit 28") == "no"
-    # github.com answers, the host with the files does not.
-    assert ask(curl='case "$*" in *release-assets*) exit 7;; esac') == "no"
-    assert ask(wget="exit 8") == "yes"      # any answer will do
-    assert ask(wget="exit 4") == "no"
