@@ -2308,10 +2308,13 @@ def test_import_of_a_device_without_isis(rig, quiet_host, refused):
 
 
 # ─── Device Start on a DHCP client ───────────────────────────────────
+
+
+# ─── Device Start tells what it restored; DHCP clients ───────────────
 #
 # A DHCP client's container is dhcp-frr-<id>. Device Start cut
 # "ostg-frr-" off the name to get the device id, so no configure found
-# the container.
+# the container, and nobody looked at what configure returned.
 
 
 def _dhcp_client(rig, monkeypatch, **over):
@@ -2337,6 +2340,13 @@ def _dhcp_client(rig, monkeypatch, **over):
     return container
 
 
+def _protocol_errors(resp):
+    """Device Start still answers 200: older clients read nothing else."""
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["status"] == "started"
+    return resp.get_json()["details"].get("protocol_errors")
+
+
 @pytest.mark.parametrize("dhcp_config", [{"mode": "client"}, {"ipv4_enabled": True}, {}],
                          ids=["mode-in-config", "mode-in-column", "no-config"])
 @pytest.mark.parametrize("status", ["running", "exited"])
@@ -2352,10 +2362,10 @@ def test_device_start_restores_a_stopped_isis_on_a_dhcp_client(
     with patch("time.sleep"), \
          patch("utils.bgp.configure_bgp_for_device") as bgp, \
          patch("utils.ospf.configure_ospf_neighbor", return_value=True) as ospf:
-        assert _device_start(rig).status_code == 200
+        assert _protocol_errors(_device_start(rig)) is None
     assert rig.frr.isis_ifaces() == {"ngt0", "lo"} and ROUTER in rig.frr.routers
     assert rig.row()["isis_running"]
-    assert not bgp.called  # no BGP on a DHCP client
+    assert not bgp.called  # no BGP on a DHCP client, and that is no error
     assert [call.args[0] for call in ospf.call_args_list] == [DEVICE_ID]
 
 
@@ -2377,9 +2387,55 @@ def test_device_start_creates_the_container_and_restores_isis(rig, quiet_host, m
         return rig.mgr._get_container_name(device_id)
 
     with patch("time.sleep"), patch("utils.bgp.configure_bgp_for_device") as bgp:
+        # Docker refuses: the device starts, IS-IS does not.
+        rig.mgr.start_frr_container.return_value = None
+        assert _protocol_errors(_device_start(rig)) == {
+            "IS-IS": "the FRR container could not be created"}
+        rig.frr.assert_no_isis()
         rig.mgr.start_frr_container.side_effect = _create
-        assert _device_start(rig).status_code == 200
+        assert _protocol_errors(_device_start(rig)) is None
     assert ROUTER in rig.frr.routers and not bgp.called
+
+
+def test_device_start_names_a_protocol_it_could_not_restore(rig, quiet_host):
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    assert rig.toggle("stop").status_code == 200
+    rig.frr.reject[f"net {NET}"] = "% Invalid NET"
+    assert _protocol_errors(_device_start(rig)) == {"IS-IS": "% Invalid NET"}
+    rig.frr.reject.clear()
+    assert _protocol_errors(_device_start(rig)) is None
+    with patch.object(rig.srv, "_configure_routing_protocols", side_effect=RuntimeError("x")), \
+         patch("time.sleep"):
+        assert _protocol_errors(_device_start(rig)) == {"IS-IS": "x"}
+
+
+@pytest.mark.parametrize("isis_config", [{}, {"_marked_for_removal": True}],
+                         ids=["ticked-only", "deleted-on-an-older-server"])
+def test_device_start_without_isis_reports_nothing(rig, quiet_host, isis_config):
+    rig.add_device(protocols=["IS-IS"], isis_config=isis_config)
+    assert _protocol_errors(_device_start(rig)) is None
+    rig.frr.assert_no_isis()
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["skipped", "failed-before"])
+def test_isis_deleted_during_device_start_is_no_error(rig, quiet_host, fails):
+    from utils import isis
+    rig.add_device(protocols=["BGP", "IS-IS"], bgp_config=_bgp_config())
+    rig.configure()
+    real = isis.configure_isis_neighbor
+
+    def _configure(*args, **kwargs):
+        if fails:
+            assert rig.cleanup().status_code == 200
+            return False
+        return real(*args, **kwargs)
+
+    with patch("utils.bgp.configure_bgp_for_device", side_effect=lambda *_a, **_k:
+               None if fails else rig.cleanup()), \
+         patch("utils.isis.configure_isis_neighbor", side_effect=_configure):
+        assert _protocol_errors(_device_start(rig)) is None
+    rig.frr.assert_no_isis()
 
 
 # ─── The shared normaliser ───────────────────────────────────────────

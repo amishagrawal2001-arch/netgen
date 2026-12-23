@@ -2740,9 +2740,10 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
     if isis_config and isinstance(isis_config, dict) and len(isis_config) > 0:
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring ISIS for device {device_name}")
-            from utils.isis import configure_isis_neighbor
-            configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config,
-                                    removals=isis_removals)
+            from utils.isis import configure_isis_neighbor, pop_isis_error
+            if not configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config,
+                                           removals=isis_removals):
+                raise RuntimeError(pop_isis_error() or "see the server log")
             results["isis"]["success"] = True
             logging.info(f"[PROTOCOL CONFIG] ✅ ISIS configured successfully for device {device_name}")
         except Exception as isis_exc:
@@ -2768,7 +2769,7 @@ def start_device():
         device_name = data.get("device_name", f"device_{device_id}")
         # v0.5.428: before the row is read; IS-IS is configured last,
         # and a Delete may come in while BGP / OSPF still run.
-        from utils.isis import isis_removal_count
+        from utils.isis import is_isis_removal_request, isis_removal_count
         isis_removals = isis_removal_count(device_id)
         iface = data.get("interface", "")
         # Handle both lowercase and uppercase field names for backward compatibility
@@ -2982,6 +2983,7 @@ def start_device():
         # Recompute protocol context using latest database state (after potential DHCP refresh)
         dhcp_mode = (dhcp_config.get("mode") or "").lower() if isinstance(dhcp_config, dict) else ""
         # Auto-restore FRR container and protocols if device was previously configured
+        wanted, protocol_results, restore_error = {}, {}, ""
         try:
             if device_id:
                 device_data = device_db.get_device(device_id)
@@ -3016,6 +3018,10 @@ def start_device():
                     dhcp_client = "client" in (dhcp_mode, (device_data.get("dhcp_mode") or "").lower())
                     if dhcp_client:
                         has_bgp_config = False
+                    # Older servers stored the removal marker as a config
+                    isis_marked = is_isis_removal_request(data.get("isis_config") or device_data.get("isis_config"))
+                    wanted = {"BGP": has_bgp_config, "OSPF": has_ospf_config,
+                              "IS-IS": has_isis_config and not isis_marked}
                     
                     if (protocols and (isinstance(protocols, list) and len(protocols) > 0)) or has_bgp_config or has_ospf_config or has_isis_config:
                         if protocols:
@@ -3347,10 +3353,25 @@ def start_device():
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
                                 logging.warning(f"[DEVICE START] Failed to create FRR container for device {device_name}")
+                                restore_error = "the FRR container could not be created"
         except Exception as e:
             logging.error(f"[DEVICE START] Failed to auto-restore protocols: {e}")
             import traceback
             logging.error(traceback.format_exc())
+            restore_error = str(e) or type(e).__name__
+
+        # v0.5.428: the device runs, so this stays a 200; name the
+        # protocols that do not. IS-IS deleted meanwhile is not wanted.
+        if isis_removal_count(device_id) != isis_removals:
+            wanted["IS-IS"] = False
+        protocol_errors = {}
+        for protocol, has_config in wanted.items():
+            error = protocol_results.get(protocol.lower().replace("-", ""), {}).get("error") or restore_error
+            if has_config and error:
+                protocol_errors[protocol] = error
+        if protocol_errors:
+            logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
+            result["protocol_errors"] = protocol_errors
 
         def _trigger_monitor_async(label: str, check_fn):
             def _runner():

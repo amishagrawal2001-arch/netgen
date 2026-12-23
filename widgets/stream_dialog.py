@@ -864,7 +864,9 @@ companion — see §20.</p>
   <tr><td class="method">POST</td><td><code>/api/device/apply</code></td>
       <td>Create or reconfigure a device: VLAN subif, IP, protocols, VRF.</td></tr>
   <tr><td class="method">POST</td><td><code>/api/device/start</code></td>
-      <td>Resume a stopped device (restarts its FRR container, preserves VRF).</td></tr>
+      <td>Resume a stopped device (restarts its FRR container, preserves VRF).
+          A protocol that did not come back is named in
+          <code>details.protocol_errors</code>.</td></tr>
   <tr><td class="method">POST</td><td><code>/api/device/stop</code></td>
       <td>Stop a device's FRR container (Exited state — container + VRF preserved).</td></tr>
   <tr><td class="method">POST</td><td><code>/api/device/remove</code></td>
