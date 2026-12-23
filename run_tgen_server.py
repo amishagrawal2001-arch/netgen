@@ -9411,11 +9411,20 @@ def remove_device():
             # the sub-iface, kept it (still-in-use), or found it
             # already gone.
             _payload["vlan_teardown"] = vlan_teardown_report
+        if not already_absent:
+            _note_device_removal(device_name or device_id, db_removed)
         return jsonify(_payload), 200
 
     except Exception as e:
         logging.error(f"[REMOVE ERROR] {e}")
+        _note_device_removal(device_name or device_id, False)
         return jsonify({"error": str(e)}), 500
+
+
+def _note_device_removal(device, done):
+    """For the list of changes. Removing all devices is one entry there."""
+    if not request.environ.get("netgen.clear_all"):
+        _admin_audit("remove_device", device, rc="ok" if done else "fail")
 
 
 @app.route("/api/devices/clear_all", methods=["POST"])
@@ -9477,6 +9486,9 @@ def clear_all_devices():
                     "/api/device/remove",
                     json={"device_id": did, "device_name": dname},
                     headers=fwd_headers,
+                    # The log names who asked, and not this server.
+                    environ_base={"REMOTE_ADDR": request.remote_addr or "",
+                                  "netgen.clear_all": True},
                 )
                 body = {}
                 try:
@@ -9499,6 +9511,11 @@ def clear_all_devices():
                 })
 
     removed = sum(1 for r in results if r["status_code"] == 200)
+    done = removed == len(devices)
+    _admin_audit("remove_all_devices",
+                 ("" if done else f"{removed} of ")
+                 + _count(len(devices), "device"),
+                 rc="ok" if done else "fail")
     return jsonify({
         "total": len(devices),
         "removed": removed,
@@ -14422,6 +14439,15 @@ def populate_mapping():
         "device_ip_mapping": DEVICE_IP_MAPPING
     }), 200
 
+def _address_is_gone(removal):
+    """Did this `ip addr del` leave the address off the card? The kernel
+    removes the other addresses of a network with its first one, and then
+    does not know them any more."""
+    return removal.returncode == 0 or bool(re.search(
+        "Cannot assign requested address|Address not found",
+        removal.stderr or ""))
+
+
 @app.route("/api/device/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_device_interface():
@@ -14438,21 +14464,23 @@ def cleanup_device_interface():
     device_specific = data.get("device_specific", False)
     device_id = data.get("device_id", "")
     device_name = data.get("device_name", "")
-    
+
     if not interface:
         return jsonify({"error": "Interface is required"}), 400
-    
+
+    # Nothing is changed, so nothing is noted, until the card is allowed.
+    whole_card, actual_interface, removed_ips = False, interface, []
     try:
         # Determine the actual interface name - check both old and new naming conventions
         if vlan != "0":
             # Try new naming convention first
             new_interface = f"vlan{vlan}"
             old_interface = f"vlan{vlan}@{interface}"
-            
+
             # Check which interface actually exists
             new_exists = subprocess.run(["ip", "link", "show", new_interface], capture_output=True).returncode == 0
             old_exists = subprocess.run(["ip", "link", "show", old_interface], capture_output=True).returncode == 0
-            
+
             if new_exists:
                 actual_interface = new_interface
                 # Interface naming logic
@@ -14464,14 +14492,14 @@ def cleanup_device_interface():
             actual_interface = interface
 
         whole_vlan = bool(remove_vlan and vlan != "0")
-        whole_card = whole_vlan or not (device_specific and device_id)
         did = "vlan_remove" if whole_vlan else "address_remove"
         forced = _strict_true(data.get("force", False))
-        if whole_card:
+        if whole_vlan or not (device_specific and device_id):
             management = _management_card_refusal(
                 "remove" if whole_vlan else "cleanup", actual_interface)
             if management and not _confirmed(management, data):
                 return _refused(did, [management], actual_interface)
+            whole_card = True
 
         # Check if we should remove the entire VLAN interface
         if whole_vlan:
@@ -14505,16 +14533,19 @@ def cleanup_device_interface():
                               capture_output=True, text=True, timeout=10)
         
         if result.returncode != 0:
+            if whole_card:
+                _admin_audit(did, actual_interface, rc="fail", force=forced)
             return jsonify({
-                "success": False, 
+                "success": False,
                 "message": f"Interface {actual_interface} not found or error getting info",
                 "error": result.stderr
             }), 200
-        
+
         # Parse and remove IP addresses
         lines = result.stdout.split('\n')
         removed_ips = []
-        
+        failed = []     # (address, why)
+
         for line in lines:
             line = line.strip()
             if line.startswith('inet '):
@@ -14532,10 +14563,12 @@ def cleanup_device_interface():
                 remove_cmd = ["ip", "addr", "del", ip_part, "dev", actual_interface]
                 remove_result = subprocess.run(remove_cmd, capture_output=True, text=True, timeout=5)
                 
-                if remove_result.returncode == 0:
+                if _address_is_gone(remove_result):
                     removed_ips.append(ip_part)
                     # Remove from device mapping
                     _remove_ip_from_device_mapping(ip_addr, device_id, actual_interface)
+                else:
+                    failed.append((ip_part, remove_result.stderr.strip()))
             
             elif line.startswith('inet6 ') and not line.startswith('inet6 fe80:'):
                 # Extract IPv6 address with CIDR (skip link-local)
@@ -14552,28 +14585,48 @@ def cleanup_device_interface():
                 remove_cmd = ["ip", "addr", "del", ip_part, "dev", actual_interface]
                 remove_result = subprocess.run(remove_cmd, capture_output=True, text=True, timeout=5)
                 
-                if remove_result.returncode == 0:
+                if _address_is_gone(remove_result):
                     removed_ips.append(ip_part)
                     # Remove from device mapping
                     _remove_ip_from_device_mapping(ip_addr, device_id, actual_interface)
+                else:
+                    failed.append((ip_part, remove_result.stderr.strip()))
 
         if whole_card:
-            _admin_audit(did, actual_interface, rc="ok", force=forced,
+            _admin_audit(did, actual_interface, force=forced,
+                         rc="fail" if failed else "ok",
                          address=", ".join(removed_ips))
+        if failed:
+            left = ", ".join(address for address, _ in failed)
+            return jsonify({
+                "success": False,
+                "message": f"These addresses are still on {actual_interface}: "
+                           f"{left}",
+                "error": failed[0][1],
+                "removed_ips": removed_ips,
+                "failed_ips": [address for address, _ in failed],
+                "interface": actual_interface
+            }), 200
         return jsonify({
             "success": True,
             "message": f"Interface {actual_interface} cleaned up successfully",
             "removed_ips": removed_ips,
             "interface": actual_interface
         }), 200
-        
+
     except subprocess.TimeoutExpired:
+        if whole_card:
+            _admin_audit(did, actual_interface, rc="fail", force=forced,
+                         address=", ".join(removed_ips))
         return jsonify({
-            "success": False, 
+            "success": False,
             "message": f"Cleanup timeout for interface {actual_interface}",
             "error": "Command timed out"
         }), 200
     except Exception as e:
+        if whole_card:
+            _admin_audit(did, actual_interface, rc="fail", force=forced,
+                         address=", ".join(removed_ips))
         return jsonify({
             "success": False, 
             "message": f"Cleanup error for interface {actual_interface}: {str(e)}",
@@ -16967,11 +17020,13 @@ def restore_database():
     """Restore database from backup."""
     try:
         success = device_db.restore_database()
+        _admin_audit("restore_device_database", rc="ok" if success else "fail")
         if success:
             return jsonify({"status": "success", "message": "Database restored successfully"}), 200
         else:
             return jsonify({"error": "Failed to restore database"}), 500
     except Exception as e:
+        _admin_audit("restore_device_database", rc="fail")
         logging.error(f"[DEVICE DB] Failed to restore database: {e}")
         return jsonify({"error": str(e)}), 500
 
@@ -16980,15 +17035,21 @@ def restore_database():
 @require_role("admin")
 def cleanup_database():
     """Clean up old data from database."""
+    target = ""
     try:
         data = request.get_json() or {}
         days = data.get('days', 30)
+        target = f"older than {days} days"
         success = device_db.cleanup_old_data(days)
+        _admin_audit("clean_device_database", target,
+                     rc="ok" if success else "fail")
         if success:
             return jsonify({"status": "success", "message": f"Cleaned up data older than {days} days"}), 200
         else:
             return jsonify({"error": "Failed to cleanup database"}), 500
     except Exception as e:
+        if target:
+            _admin_audit("clean_device_database", target, rc="fail")
         logging.error(f"[DEVICE DB] Failed to cleanup database: {e}")
         return jsonify({"error": str(e)}), 500
 
@@ -30000,6 +30061,7 @@ def _invalidate_iface_caches(iface):
 # the change itself) does not empty the list.
 _ADMIN_ACTIONS_FILE = "/var/lib/netgen-server/admin-actions.jsonl"
 _ADMIN_ACTIONS_KEEP = 200
+_ADMIN_ACTIONS_KEEP_DEVICES = 50
 _ADMIN_ACTIONS_LOCK = threading.Lock()
 
 
@@ -30040,7 +30102,11 @@ def _save_action(action, target, fields):
     }
     with _ADMIN_ACTIONS_LOCK:
         os.makedirs(os.path.dirname(_ADMIN_ACTIONS_FILE), exist_ok=True)
-        rows = [*_saved_actions(), row][-_ADMIN_ACTIONS_KEEP:]
+        rows = [*_saved_actions(), row]
+        # Devices come and go in normal work. They must not push out the rest.
+        devices = [r for r in rows if r.get("action") == "remove_device"]
+        old = {id(r) for r in devices[:-_ADMIN_ACTIONS_KEEP_DEVICES]}
+        rows = [r for r in rows if id(r) not in old][-_ADMIN_ACTIONS_KEEP:]
         tmp = _ADMIN_ACTIONS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.writelines(json.dumps(r) + "\n" for r in rows)

@@ -113,6 +113,135 @@ def test_what_linux_refused_is_in_the_list(cards, path, body, action):
     assert (row["action"], row["rc"]) == (action, "fail")
 
 
+TWO_ADDRESSES = ("    inet 10.0.0.6/24 scope global ens2f0\n"
+                 "    inet 10.0.0.7/24 scope global secondary ens2f0\n"
+                 "    inet6 fd00::6/64 scope global\n")
+
+
+def test_a_cleanup_that_leaves_addresses_failed(cards):
+    cards.host.answer("ip", "addr", "show", out=TWO_ADDRESSES)
+    cards.host.answer("ip", "addr", "del", "fd00::6/64", code=2,
+                      err="RTNETLINK answers: Operation not permitted\n")
+    d = post(cards, "/api/device/cleanup", {"interface": "ens2f0"}).get_json()
+    assert (d["success"], d["removed_ips"], d["failed_ips"]) == (
+        False, ["10.0.0.6/24", "10.0.0.7/24"], ["fd00::6/64"])
+    assert "fd00::6/64" in d["message"] and "not permitted" in d["error"]
+    row, = last(cards, 20)
+    assert (row["rc"], row["address"]) == (
+        "fail", "10.0.0.6/24, 10.0.0.7/24")
+
+
+@pytest.mark.parametrize("words", [
+    "RTNETLINK answers: Cannot assign requested address\n",
+    "Error: ipv4: Address not found.\n"])
+def test_an_address_that_went_with_the_first_one_is_gone(cards, words):
+    cards.host.answer("ip", "addr", "show", out=TWO_ADDRESSES)
+    cards.host.answer("ip", "addr", "del", "10.0.0.7/24", code=2, err=words)
+    d = post(cards, "/api/device/cleanup", {"interface": "ens2f0"}).get_json()
+    assert (d["success"], len(d["removed_ips"])) == (True, 3)
+    assert last(cards)[0]["rc"] == "ok"
+
+
+@pytest.mark.parametrize("fault", ["not there", "no answer", "error"])
+def test_a_cleanup_that_did_not_work_is_in_the_list(cards, monkeypatch, fault):
+    import subprocess
+    if fault == "not there":
+        cards.host.answer("ip", "addr", "show", code=1, err="no such device")
+    else:
+        run = subprocess.run
+
+        def stuck(cmd, **kw):
+            if cmd[:3] == ["ip", "addr", "show"]:
+                raise (subprocess.TimeoutExpired(cmd, 10)
+                       if fault == "no answer" else OSError("no memory"))
+            return run(cmd, **kw)
+        monkeypatch.setattr(subprocess, "run", stuck)
+    d = post(cards, "/api/device/cleanup", {"interface": "ens2f0"}).get_json()
+    assert d["success"] is False
+    row, = last(cards, 20)
+    assert (row["action"], row["target"], row["rc"]) == (
+        "address_remove", "ens2f0", "fail")
+
+
+# ---- devices and their database ----
+
+@pytest.mark.parametrize("works", [True, False, "error"])
+@pytest.mark.parametrize("path, method, action, target", [
+    ("restore", "restore_database", "restore_device_database", ""),
+    ("cleanup", "cleanup_old_data", "clean_device_database",
+     "older than 7 days"),
+])
+def test_a_change_of_the_device_database_is_in_the_list(
+        server, monkeypatch, path, method, action, target, works):
+    def change(*_a):
+        if works == "error":
+            raise OSError("disk full")
+        return works
+    monkeypatch.setattr(server.srv.device_db, method, change)
+    r = post(server, f"/api/device/database/{path}", {"days": 7})
+    assert r.status_code == (200 if works is True else 500)
+    row, = last(server, 20)
+    assert (row["action"], row["target"], row["caller"], row["rc"]) == (
+        action, target, "10.9.9.9", "ok" if works is True else "fail")
+
+
+@pytest.fixture
+def devices(server, monkeypatch):
+    """Three devices without a container; d2 can't be removed."""
+    srv = server.srv
+    rows = {f"d{n}": {"device_id": f"d{n}", "device_name": f"router-{n}",
+                      "interface": "", "vlan": "0"} for n in (1, 2, 3)}
+    server.host.devices = list(rows.values())
+    server.host.answers.append((lambda cmd: True, 0, ""))
+    monkeypatch.setattr(srv, "_device_id_format_error", lambda _id: None,
+                        raising=False)
+    monkeypatch.setattr(srv.device_db, "get_device", rows.get)
+
+    def remove(device_id):
+        if device_id == "d2":
+            raise OSError("disk full")
+        return True
+    monkeypatch.setattr(srv.device_db, "remove_device", remove)
+    from utils import frr_docker
+
+    class NoDocker:
+        def __init__(self, *_a, **_k):
+            raise RuntimeError("no Docker here")
+    monkeypatch.setattr(frr_docker, "FRRDockerManager", NoDocker)
+    monkeypatch.setattr(frr_docker, "stop_frr_container",
+                        lambda *_a, **_k: True)
+    return server
+
+
+def test_a_removed_device_is_in_the_list(devices):
+    assert post(devices, "/api/device/remove",
+                {"device_id": "d1"}).status_code == 200
+    row, = last(devices, 20)
+    assert (row["action"], row["target"], row["caller"], row["rc"]) == (
+        "remove_device", "router-1", "10.9.9.9", "ok")
+
+
+def test_removing_all_devices_is_one_entry(devices, caplog):
+    caplog.set_level(logging.INFO)
+    r = post(devices, "/api/devices/clear_all").get_json()
+    assert r["total"] == 3
+    row, = last(devices, 20)
+    assert (row["action"], row["caller"]) == ("remove_all_devices", "10.9.9.9")
+    assert row["target"].endswith("3 devices")
+    asked = [m for m in caplog.messages if "POST /api/device/remove from" in m]
+    assert len(asked) == 3 and all("10.9.9.9" in m for m in asked)
+
+
+def test_removed_devices_do_not_push_out_the_rest(server):
+    with server.srv.app.test_request_context(environ_base=CALLER):
+        server.srv._admin_audit("reboot", rc="ok")
+        for n in range(250):
+            server.srv._admin_audit("remove_device", f"router-{n}", rc="ok")
+    rows = last(server, 200)
+    assert rows[-1]["action"] == "reboot"
+    assert (len(rows), rows[0]["target"]) == (51, "router-249")
+
+
 @pytest.mark.parametrize("path, action", [
     ("/api/system/restart_service", "restart"),
     ("/api/system/reboot", "reboot"),

@@ -36,7 +36,7 @@ class Host:
         self.other_names = {"enp1s0f0": "eno1",    # what `ip a` calls altname
                             "enp43s0f0": "ens2f0"}
         self.ip_broken = False
-        self.answers = []       # (predicate, returncode, stdout)
+        self.answers = []       # (predicate, returncode, stdout[, stderr])
         self.net = tmp_path / "net"
         self.pci = tmp_path / "pci"
         for name, pci, driver in (("eno1", "0000:01:00.0", "tg3"),
@@ -63,9 +63,10 @@ class Host:
     def run(self, cmd, **_kw):
         cmd = [str(c) for c in cmd]
         self.commands.append(cmd)
-        for predicate, code, out in self.answers:
+        for predicate, code, out, *err in self.answers:
             if predicate(cmd):
-                return SimpleNamespace(returncode=code, stdout=out, stderr="")
+                return SimpleNamespace(returncode=code, stdout=out,
+                                       stderr="".join(err))
         if cmd[0] == "ip" and self.ip_broken:
             return SimpleNamespace(returncode=1, stdout="", stderr="broken")
         text = " ".join(cmd)
@@ -93,11 +94,11 @@ class Host:
             raise AssertionError(f"unexpected command: {text}")
         return SimpleNamespace(returncode=0, stdout=out, stderr="")
 
-    def answer(self, *start, code=0, out=""):
+    def answer(self, *start, code=0, out="", err=""):
         """Answer commands that begin with these words."""
         start = list(start)
         self.answers.insert(
-            0, (lambda cmd: cmd[:len(start)] == start, code, out))
+            0, (lambda cmd: cmd[:len(start)] == start, code, out, err))
 
     def popen(self, cmd, **_kw):
         self.commands.append([str(c) for c in cmd])
