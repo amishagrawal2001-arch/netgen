@@ -830,6 +830,61 @@ def test_reload_keeps_a_removal_the_server_has_yet_to_do(env, monkeypatch, row, 
     assert ("IS-IS" in device["protocols"]) is pending
 
 
+ADDED_ELSEWHERE = dict(ADDED_IPV4, area_id="49.0002.1922.5500.0099.00")
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["", "device-edited-meanwhile"])
+@pytest.mark.parametrize("outcome", [OK, GONE], ids=["removed", "gone"])
+def test_reload_shows_an_isis_added_after_a_confirmed_delete(
+        env, monkeypatch, no_late_refresh, outcome, edited):
+    """By an import, another client or the CLI. Only the marker is left here:
+    kept, the next Apply (no row selected: all devices) removes the new one."""
+    device = env.add()
+    env.answer = outcome
+    _delete_selected(env)
+    env.answer = OK
+    if edited:
+        _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+        assert _marked(device)
+        _apply_device(env, "isisB")
+    _reload(env, monkeypatch, dict(SERVER_ROW, isis_config=ADDED_ELSEWHERE))
+    assert device["isis_config"] == ADDED_ELSEWHERE and device["protocols"] == ["ISIS"]
+    assert _apply(env)["title"] == "ISIS Configuration Applied"
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/isis/configure"]
+
+
+def test_reload_after_a_refused_delete_keeps_the_removal(env, monkeypatch):
+    device = env.add()
+    env.answer = FAIL_JSON
+    _delete_selected(env)
+    _reload(env, monkeypatch, SERVER_ROW)
+    assert _marked(device) and device["protocols"] == ["IS-IS"]
+
+
+@pytest.mark.parametrize("next_row,left", [
+    (dict(SERVER_ROW, isis_config={}, protocols=[]), {}),
+    (dict(SERVER_ROW, isis_config=ADDED_ELSEWHERE), ADDED_ELSEWHERE),
+], ids=["deleted", "added-elsewhere"])
+def test_delete_during_a_reload_is_not_undone_by_it(env, monkeypatch, next_row, left):
+    """The reload asked the server before the Delete: its rows are older."""
+    device = env.add()
+    env.tab.update_isis_table()
+    real = env.tab.isis_handler.keep_pending_removal
+
+    def _deleted_first(*args):
+        _delete_selected(env)
+        real(*args)
+
+    with monkeypatch.context() as m:
+        m.setattr(env.tab.isis_handler, "keep_pending_removal", _deleted_first)
+        _reload(env, monkeypatch, SERVER_ROW)
+    assert "was removed from the server" in env.boxes[-1][2]
+    assert _marked(device) and device["protocols"] == ["IS-IS"]
+    # The next one has what came after it.
+    _reload(env, monkeypatch, next_row)
+    assert device["isis_config"] == left
+
+
 def test_edit_of_a_device_that_lost_the_label_keeps_isis(env, monkeypatch):
     """Row of a DHCP client: Apply takes "IS-IS" off its protocols."""
     device = env.add(protocols=[])

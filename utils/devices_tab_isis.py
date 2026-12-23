@@ -12,6 +12,7 @@ from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QIcon
 import requests
 import logging
+import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.server_errors import request_error_reason, response_reason
@@ -447,10 +448,13 @@ class ISISHandler:
         else:
             logger.warning("No server URL available, marking ISIS configuration for removal locally only")
 
+        marker = {"_marked_for_removal": True}
+        if outcome in ("removed", "gone"):
+            marker["_removed_at"] = time.time()     # see keep_pending_removal
         if isinstance(device_info["protocols"], dict):
-            device_info["protocols"]["IS-IS"] = {"_marked_for_removal": True}
+            device_info["protocols"]["IS-IS"] = marker
         else:
-            device_info["isis_config"] = {"_marked_for_removal": True}
+            device_info["isis_config"] = marker
         # The legacy mirror still holds the deleted config: a later Add IS-IS
         # would merge it back in.
         device_info.pop("is_is_config", None)
@@ -487,10 +491,16 @@ class ISISHandler:
 
 
     @staticmethod
+    def _isis_removal_marker(device):
+        """What Delete left in place of this device's IS-IS config, or None."""
+        config = ISISHandler._isis_config(device)
+        marked = isinstance(config, dict) and config.get("_marked_for_removal")
+        return config if marked else None
+
+    @staticmethod
     def _is_isis_pending_removal(device):
         """True if Delete marked this device's IS-IS for removal."""
-        config = ISISHandler._isis_config(device)
-        return isinstance(config, dict) and bool(config.get("_marked_for_removal"))
+        return ISISHandler._isis_removal_marker(device) is not None
 
     @staticmethod
     def _isis_config(device):
@@ -560,11 +570,11 @@ class ISISHandler:
         if isinstance(device.get("protocols"), dict) and ISISHandler._isis_config(device):
             device["isis_config"] = ISISHandler._isis_config(device)
 
-    def _mark_isis_for_removal(self, device):
+    def _mark_isis_for_removal(self, device, marker=None):
         """Mark as Delete does, on a device that may have lost the label too."""
         protocols = self.parent._convert_protocols_to_array(device.get("protocols"))
         device["protocols"] = [p for p in protocols if p not in ("IS-IS", "ISIS")] + ["IS-IS"]
-        device["isis_config"] = {"_marked_for_removal": True}
+        device["isis_config"] = marker or {"_marked_for_removal": True}
         device.pop("is_is_config", None)
 
     def read_device_apply_answer(self, device, answer):
@@ -582,14 +592,21 @@ class ISISHandler:
                 self._mark_isis_for_removal(device)
                 device["_isis_not_removed"] = str(message)
 
-    def keep_pending_removal(self, device, row):
-        """v0.5.428: `row`, from the server, is about to be merged into
-        `device`. While the server still has the IS-IS, a pending removal
-        stays: with the config in its place, Apply would configure IS-IS."""
+    def keep_pending_removal(self, device, row, fetched_at):
+        """v0.5.428: `row`, asked of the server at `fetched_at`, is about to
+        be merged into `device`. While the server still has the IS-IS, a
+        pending removal stays: with the config in its place, Apply would
+        configure IS-IS. A config the server has after it confirmed the
+        removal was added since: that one stays, Apply must not remove it."""
+        marker = self._isis_removal_marker(device)
+        if not marker:
+            return
+        config = row.get("isis_config")
+        if config and fetched_at >= marker.get("_removed_at", float("inf")):
+            return
         labels = self.parent._convert_protocols_to_array(row.get("protocols"))
-        if self._is_isis_pending_removal(device) and (
-                row.get("isis_config") or "IS-IS" in labels or "ISIS" in labels):
-            self._mark_isis_for_removal(row)
+        if config or "IS-IS" in labels or "ISIS" in labels:
+            self._mark_isis_for_removal(row, marker)
 
     def _isis_missing_tg(self, device):
         """The "TG n" `device` is on when no server in this client has that

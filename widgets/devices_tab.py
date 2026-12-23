@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
 
 from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
 from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal, QThread
-import os, json,logging,requests,ipaddress,uuid,copy
+import os, json,logging,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -4511,6 +4511,7 @@ class DevicesTab(QWidget):
             url = f"{addr}/api/device/database/devices"
             loop = QEventLoop()
             worker = _DevFetchWorker(url)
+            fetched_at = time.time()
             worker.finished.connect(loop.quit)
             worker.start()
             loop.exec_()
@@ -4562,7 +4563,7 @@ class DevicesTab(QWidget):
                             k: v for k, v in dev.items()
                             if not k.startswith("_")
                         }
-                        self.isis_handler.keep_pending_removal(existing, row)
+                        self.isis_handler.keep_pending_removal(existing, row, fetched_at)
                         existing.update(row)
                     else:
                         # Server-side device new to us — add it,
@@ -8696,8 +8697,7 @@ class DevicesTab(QWidget):
             _set_protocol("BGP",  bgp_config,  "bgp_config")
             # v0.5.428: a pending IS-IS removal opens unticked. Left that way
             # it stays pending, else Apply could no longer retry it.
-            if not isis_config and ISISHandler._is_isis_pending_removal(device_info):
-                isis_config = {"_marked_for_removal": True}
+            isis_config = isis_config or ISISHandler._isis_removal_marker(device_info)
             had_isis = bool(device_info.get("isis_config") or device_info.get("is_is_config"))
             if isis_config:
                 device_info.pop("_isis_unticked", None)
