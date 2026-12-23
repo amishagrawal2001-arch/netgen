@@ -6707,7 +6707,15 @@ def configure_ospf():
             return jsonify({"error": "Missing device_id or OSPF configuration"}), 400
 
         # Import OSPF utilities
-        from utils.ospf import configure_ospf_neighbor
+        from utils.ospf import configure_ospf_neighbor, pop_ospf_error, resolve_ospf_interface
+        
+        # v0.5.428: the client sends its label ("TG 0 - ngt0"). Resolve it
+        # once, by the rule Start and Stop use, for FRR and the database.
+        _row = device_db.get_device(device_id) or {"vlan": data.get("vlan"), "interface": interface}
+        ospf_config = dict(ospf_config)
+        ospf_config["interface"] = resolve_ospf_interface(ospf_config, _row, interface, use_stored=False)
+        if not ospf_config["interface"]:
+            return jsonify({"error": f"Failed to configure OSPF: no usable interface (got {interface!r})"}), 500
         
         # Configure OSPF neighbor using FRR Docker
         logging.info(f"OSPF Config Debug: {ospf_config}")
@@ -7239,7 +7247,8 @@ def configure_ospf():
                 }), 200
             else:
                 logging.error(f"[OSPF CONFIGURE] Failed to configure OSPF for device {device_name}")
-                return jsonify({"error": "Failed to configure OSPF"}), 500
+                return jsonify({
+                    "error": f"Failed to configure OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
                 
         except Exception as e:
             logging.error(f"[OSPF CONFIGURE] Error configuring OSPF for device {device_name}: {e}")
