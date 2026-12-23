@@ -167,7 +167,7 @@ def test_lldp_raw_endpoint_returns_stdout_and_returncode():
 def test_health_includes_block_devices():
     src = _src()
     m = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
+        r"def _block_devices\(\)[\s\S]+?return\s+jsonify\(out\)",
         src,
     )
     body = m.group(0)
@@ -183,7 +183,7 @@ def test_health_includes_block_devices():
 def test_health_block_devices_capped_at_64():
     src = _src()
     m = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
+        r"def _block_devices\(\)[\s\S]+?return\s+jsonify\(out\)",
         src,
     )
     body = m.group(0)

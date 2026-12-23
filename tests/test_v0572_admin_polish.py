@@ -20,6 +20,7 @@ danger Configure IOMMU button gets a ⚠ glyph + aria-label.
 """
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -31,43 +32,26 @@ def _src() -> str:
     return _SERVER.read_text()
 
 
-def test_module_loaded_memoized():
-    src = _src()
-    health = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
-        src,
-    ).group(0)
-    # Cache attribute attached to the function.
-    assert re.search(
-        r"api_admin_health\._module_cache",
-        health,
-    ), (
-        "_module_loaded doesn't attach a cache to the endpoint"
-    )
-    # TTL constant exists.
-    assert re.search(
-        r"_MODULE_CACHE_TTL\s*=\s*\d+",
-        health,
-    ), "No TTL constant on the module cache"
-
-
-def test_module_loaded_uses_two_clause_builtin_check():
-    """The improvement-class fix: builtin detection now mirrors
-    /api/dpdk/verify's two clauses ((builtin) literal OR no
-    `filename:` line). Pre-fix /api/admin/health disagreed with
-    /api/dpdk/verify on builtin-vfio_pci kernels."""
-    src = _src()
-    health = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
-        src,
-    ).group(0)
-    assert re.search(
-        r'"\(builtin\)"\s+in\s+mi\.stdout\s+or\s+"filename:"\s+not\s+in',
-        health,
-    ), (
-        "_module_loaded doesn't use the two-clause builtin check; "
-        "/api/admin/health will disagree with /api/dpdk/verify"
-    )
+def test_kernel_modules_are_read_without_a_program(monkeypatch, tmp_path):
+    """Clients ask for the health all the time. modinfo and lsmod for each
+    module used to hold the answer up; the kernel's own files say the same.
+    A module that is built in is never in the list of loaded ones."""
+    from utils import admin_status
+    release = tmp_path / "lib" / os.uname().release
+    release.mkdir(parents=True)
+    (release / "modules.builtin").write_text(
+        "kernel/drivers/vfio/vfio.ko\nkernel/drivers/vfio/pci/vfio-pci.ko\n")
+    loaded = tmp_path / "modules"
+    loaded.write_text("ib_uverbs 163840 2 rdma_ucm,mlx5_ib, Live 0x0\n"
+                      "vfio_pci_core 90112 1 pds_vfio_pci, Live 0x0\n")
+    monkeypatch.setattr(admin_status, "LIB_MODULES", str(tmp_path / "lib"))
+    monkeypatch.setattr(admin_status, "PROC_MODULES", str(loaded))
+    monkeypatch.setattr(admin_status.subprocess, "run", None)
+    names = ("vfio", "vfio-pci", "ib_uverbs", "rdma_ucm")
+    assert admin_status.loaded_modules(names) == {
+        "vfio": True, "vfio-pci": True, "ib_uverbs": True, "rdma_ucm": False}
+    (release / "modules.builtin").unlink()
+    assert not any(admin_status.loaded_modules(("vfio", "vfio-pci")).values())
 
 
 def test_per_row_bind_handler_uses_toast_fail_detailed():

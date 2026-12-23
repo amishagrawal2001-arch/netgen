@@ -1,0 +1,566 @@
+"""The state of the server on the admin page: true, complete and never late."""
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from tests.admin_console_host import server  # noqa: F401
+from utils import admin_status
+
+STAT = "Id={}.service\nLoadState={}\nActiveState={}\nNRestarts={}\n" \
+       "ActiveEnterTimestampMonotonic={}\nInactiveExitTimestampMonotonic={}\n"
+
+
+def put(path, text=""):
+    """A file where admin_status looks for it on the pretend server."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(text)
+
+
+def get(server, path="/api/admin/health"):
+    answer = server.client.get(path)
+    assert answer.status_code == 200, answer.get_data(as_text=True)[:300]
+    return answer.get_json()
+
+
+def texts(health, card=None):
+    return [p["text"] for p in health["problems"]
+            if card in (None, p["card"])]
+
+
+# ---- IOMMU ----
+
+@pytest.fixture
+def grub(server, monkeypatch, tmp_path):
+    """The boot settings of the pretend server, never those of this one."""
+    file, real = tmp_path / "grub", os.path.exists
+    file.write_text('GRUB_CMDLINE_LINUX_DEFAULT="quiet intel_iommu=on '
+                    'iommu=pt"\nGRUB_CMDLINE_LINUX=""\n')
+    monkeypatch.setattr(os.path, "exists", lambda p: (
+        True if str(p) == "/etc/default/grub" else real(p)))
+    monkeypatch.setattr(
+        server.srv, "open", lambda p, *a, **k: open(
+            file if str(p) == "/etc/default/grub" else p, *a, **k),
+        raising=False)
+    server.host.answer("cp")
+    server.host.answer("update-grub")
+    return file
+
+
+def cpu(vendor_id):
+    put(admin_status.PROC_CPUINFO, f"processor\t: 0\nvendor_id\t: {vendor_id}\n")
+
+
+def iommu(server, **body):
+    r = server.client.post("/api/dpdk/iommu", json=body)
+    return r.status_code, r.get_json()
+
+
+@pytest.mark.parametrize("vendor_id,option", [
+    ("AuthenticAMD", "amd_iommu=on"), ("GenuineIntel", "intel_iommu=on")])
+def test_iommu_settings_follow_the_processor_of_the_server(
+        server, grub, vendor_id, option):
+    cpu(vendor_id)
+    grub.write_text('GRUB_CMDLINE_LINUX=""\n')
+    code, answer = iommu(server, enable=True)
+    assert (code, answer["success"], answer["reboot_needed"]) == (
+        200, True, True)
+    assert grub.read_text() == f'GRUB_CMDLINE_LINUX="{option} iommu=pt"\n'
+    # The page asks for the reboot, also after it is loaded again.
+    health = get(server)
+    assert health["reboot_needed"] is True
+    assert "IOMMU was turned on in the boot settings" in str(
+        health["reboot_reasons"])
+    assert get(server, "/api/admin/actions")["actions"][0]["action"] == "iommu"
+
+
+def test_iommu_settings_are_not_guessed(server, grub):
+    before = grub.read_text()
+    assert iommu(server, enable=True)[0] == 400     # no processor known
+    cpu("AuthenticAMD")
+    code, answer = iommu(server, enable=True, cpu_vendor="intel")
+    assert code == 400 and "AMD processor, not Intel" in answer["error"]
+    assert grub.read_text() == before
+    assert not server.host.ran("update-grub")
+
+
+def test_iommu_off_removes_the_options_of_the_dpdk_install_too(server, grub):
+    cpu("GenuineIntel")
+    put(admin_status.PROC_CMDLINE, "ro quiet intel_iommu=on iommu=pt\n")
+    assert iommu(server, enable=False)[1]["reboot_needed"] is True
+    assert grub.read_text() == ('GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'
+                                'GRUB_CMDLINE_LINUX=""\n')
+
+
+def test_no_reboot_is_asked_for_what_already_runs(server, grub):
+    cpu("GenuineIntel")
+    put(admin_status.PROC_CMDLINE, "ro intel_iommu=on iommu=pt\n")
+    code, answer = iommu(server, enable=True)
+    assert answer["reboot_needed"] is False
+    assert "No reboot is needed" in answer["message"]
+    assert get(server)["reboot_needed"] is False
+
+
+def test_a_new_reboot_reason_keeps_the_old_ones(server):
+    put(admin_status.REBOOT_MARKER, "# x\n#   - Hugepages need it\n")
+    admin_status.add_reboot_reason("IOMMU needs it")
+    admin_status.add_reboot_reason("IOMMU needs it")
+    assert admin_status.reboot_reasons() == [
+        "Hugepages need it", "IOMMU needs it"]
+
+
+@pytest.mark.parametrize("options,in_use,enabled,words", [
+    ("quiet", ["ivhd0"], True, "AMD IOMMU enabled"),    # on without an option
+    ("amd_iommu=on iommu=pt", ["ivhd0"], True, "(passthrough mode)"),
+    ("amd_iommu=on iommu=pt", [], False, "BIOS"),       # asked for, not there
+    ("quiet", [], False, "not enabled in kernel"),
+])
+def test_iommu_state_comes_from_the_kernel(
+        server, options, in_use, enabled, words):
+    cpu("AuthenticAMD")
+    put(admin_status.PROC_CMDLINE, options)
+    os.makedirs(admin_status.SYS_IOMMU)
+    for name in in_use:
+        put(f"{admin_status.SYS_IOMMU}/{name}")
+    status, health = get(server, "/api/dpdk/status"), get(server)
+    assert status["iommu_enabled"] is health["iommu"]["enabled"] is enabled
+    assert words in status["iommu_details"]
+    assert health["iommu"]["cmdline_excerpt"] == options
+
+
+@pytest.mark.parametrize("vendor_id,answer", [
+    ("AuthenticAMD", "amd"), ("GenuineIntel", "intel"),
+    ("0x41", "unknown")])
+def test_the_processor_is_not_guessed(server, vendor_id, answer):
+    cpu(vendor_id)
+    assert get(server, "/api/dpdk/cpu-vendor")["vendor"] == answer
+
+
+# ---- the table of tools ----
+
+@pytest.fixture
+def tools(server, monkeypatch):
+    """dnsmasq and libpcap come from other packages than the table names."""
+    have = {name: f"/usr/bin/{name}" for name in (
+        "arping", "lldpcli", "ip", "ping", "dnsmasq", "docker", "ib_send_bw")}
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: have.get(name))
+    installed = {"iputils-arping": "3:20240117", "lldpd": "1.0.18",
+                 "iproute2": "6.1.0", "iputils-ping": "3:20240117",
+                 "dnsmasq-base": "2.90", "libpcap0.8t64": "1.10.4",
+                 "perftest": "24.01"}
+    owners = {"/usr/bin/dnsmasq": "dnsmasq-base",
+              "/lib/x86_64-linux-gnu/libpcap.so.0.8": "libpcap0.8t64:amd64"}
+    host = server.host
+    run = host.run
+
+    def dpkg(cmd, **kw):
+        if cmd[0] != "dpkg-query":
+            return run(cmd, **kw)
+        if cmd[1] == "-W":
+            known = {n: installed[n] for n in cmd[4:] if n in installed}
+            out = [f"{n}\t{v}\tii \n" for n, v in known.items()]
+            if "dnsmasq" in cmd:    # removed, but its settings are left
+                out.append("dnsmasq\t2.90\trc \n")
+        else:
+            known = {p: owners[p] for p in cmd[2:] if p in owners}
+            out = [f"{owner}: {p}\n" for p, owner in known.items()]
+        return SimpleNamespace(returncode=1, stdout="".join(out), stderr="")
+    monkeypatch.setattr(admin_status.subprocess, "run", dpkg)
+    host.answer("ldconfig", out=(
+        "\tlibpcap.so.0.8 (libc6,x86-64) => "
+        "/lib/x86_64-linux-gnu/libpcap.so.0.8\n"))
+    return {"have": have, "installed": installed}
+
+
+def table(server):
+    return {row["name"]: row
+            for row in get(server, "/api/admin/deps")["packages"]}
+
+
+def test_the_table_names_the_real_package_and_its_version(server, tools):
+    rows = table(server)
+    assert (rows["lldpd"]["version"], rows["lldpd"]["package"],
+            rows["lldpd"]["note"]) == ("1.0.18", "lldpd", "")
+    for name, package, version in (
+            ("dnsmasq", "dnsmasq-base", "2.90"),
+            ("libpcap0.8", "libpcap0.8t64", "1.10.4")):
+        assert rows[name]["installed"] is True
+        assert (rows[name]["package"], rows[name]["version"]) == (
+            package, version)
+        assert "from another package" in rows[name]["note"]
+    assert rows["ethtool"]["installed"] is False
+    assert rows["ethtool"]["version"] == ""
+
+
+def test_the_table_has_what_netgen_needs_most(server, tools, monkeypatch):
+    rows = table(server)
+    assert {name: rows[name]["criticality"] for name in rows
+            if not rows[name]["installable"]} == {
+        "Docker": "critical", "FRR image": "critical", "DPDK": "optional",
+        "RDMA tools": "optional", "Ollama": "optional"}
+    # Docker is installed, but it is down.
+    assert rows["Docker"]["installed"] is True
+    assert rows["Docker"]["note"] == "It does not answer."
+    assert "Not known" in rows["FRR image"]["note"]
+    assert (rows["RDMA tools"]["installed"],
+            rows["RDMA tools"]["version"]) == (True, "24.01")
+    assert rows["Ollama"]["installed"] is False
+    monkeypatch.setattr(admin_status, "_docker_client", DockerEngine)
+    rows = table(server)
+    assert (rows["Docker"]["version"], rows["FRR image"]["installed"]) == (
+        "28.1", True)
+
+
+def test_the_table_says_how_to_get_what_it_can_not_install(server, tools):
+    for name in ("Docker", "FRR image", "DPDK", "RDMA tools", "Ollama"):
+        r = server.client.post("/api/admin/deps/install", json={"name": name})
+        assert r.status_code == 400
+        assert "manifest" not in r.get_json()["error"]
+    assert not server.host.ran("apt-get")
+
+
+def test_an_installed_package_is_in_the_last_changes(server, tools):
+    server.host.answer("apt-get")
+    server.client.post("/api/admin/deps/install", json={"name": "ethtool"})
+    last = get(server, "/api/admin/actions")["actions"][0]
+    assert (last["action"], last["target"]) == ("install_package", "ethtool")
+
+
+# ---- health ----
+
+class DockerEngine:
+    """Docker with an FRR image, two running devices and a stopped one."""
+    images_there = {"netgen-frr:latest": 1766000000}
+    asked = 0
+
+    def __init__(self):
+        type(self).asked += 1
+        self.api = self
+
+    def version(self):
+        return {"Version": "28.1"}
+
+    def info(self):
+        return {"DockerRootDir": "/data/docker"}
+
+    def containers(self, all=False):
+        return [{"Names": [f"/{name}"], "State": state} for name, state in (
+            ("ostg-frr-a", "running"), ("dhcp-frr-b", "running"),
+            ("ostg-frr-c", "exited"), ("someone-elses", "running"))]
+
+    def images(self, name=None):
+        created = self.images_there.get(name)
+        return [{"Created": created}] if created else []
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def ready(server, monkeypatch):
+    """A server without any problem and without DPDK."""
+    monkeypatch.setattr(admin_status, "_docker_client", DockerEngine)
+    up = time.monotonic()
+    server.uptime = up
+    server.services = {
+        "containerd": ["loaded", "active", 0, int((up - 9000) * 1e6), 1],
+        "docker": ["loaded", "active", 0, int((up - 9000) * 1e6), 1]}
+    server.host.answers.insert(0, (
+        lambda cmd: cmd[:2] == ["systemctl", "show"] and "docker" in cmd,
+        0, _Live(lambda: "\n".join(
+            STAT.format(name, *state)
+            for name, state in server.services.items()))))
+    server.host.answer("systemctl", "show", "netgen-server",
+                       out="ActiveState=active\nMainPID=1\nMemoryCurrent=\n")
+    server.host.answer("pkg-config", code=1)
+    server.host.answer("dpkg-query", code=1)
+    server.host.answer("lsblk", out='{"blockdevices": []}')
+    server.host.answer("git", out="abc1234 2026-12-23T10:00:00-08:00\n")
+    server.disk = {"free": 50}
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(
+        total=100 * 1024**3, free=server.disk["free"] * 1024**3))
+    monkeypatch.setattr(server.srv, "_STARTUP_NETGEN_VERSION",
+                        get_version())
+    return server
+
+
+class _Live(str):
+    """The answer of a command, made again each time it is read."""
+
+    def __new__(cls, make):
+        text = super().__new__(cls, "live")
+        text.make = make
+        return text
+
+    def strip(self, *_a):
+        return self.make().strip()
+
+
+def get_version():
+    from importlib.metadata import version
+    try:
+        return version("ostg-trafficgen")
+    except Exception:
+        return "unknown"
+
+
+def test_health_of_a_server_without_problems(ready):
+    health = get(ready)
+    assert health["problems"] == []
+    assert health["summary"] == {"level": "ok",
+                                 "text": "Ready. No problems found."}
+    engine = health["engine"]
+    assert (engine["docker_ok"], engine["docker_version"],
+            engine["docker_error"]) == (True, "28.1", "")
+    assert engine["frr_image"]["present"] is True
+    assert engine["frr_image"]["created"].startswith("2025-12-1")
+    assert engine["containers"] == {"running": 2, "stopped": 1}
+    assert engine["containerd"]["active"] is True
+    assert engine["containerd"]["restarting"] is False
+    assert health["build"] == {"commit": "abc1234",
+                               "date": "2026-12-23T10:00:00-08:00"}
+    assert health["busy"] == {"kind": "", "text": "", "since": ""}
+    assert (health["last_install"], health["auth_required"]) == (None, False)
+    assert health["dpdk"]["ready"] is False
+    assert health["dpdk"]["next_step"] == "Install DPDK."
+    assert health["dpdk"]["vendor_copy"] is None
+    # What released clients read is still there.
+    assert health["issues"] == [] and health["health"] == "healthy"
+    for field in ("disk", "rdma", "service", "system", "tools_present",
+                  "netgen_version", "hugepages", "vfio", "tx_worker"):
+        assert field in health
+
+
+@pytest.mark.parametrize("state,restarting", [
+    ([3, 120, 125], True),          # came back two minutes ago
+    ([3, 7200, 7205], False),       # has been quiet for two hours
+    ([0, 120, 125], False),         # started by a person
+])
+def test_a_service_that_restarts_by_itself_is_a_warning(
+        ready, state, restarting):
+    restarts, active, left = state
+    ready.services["containerd"] = [
+        "loaded", "active", restarts, int((ready.uptime - active) * 1e6),
+        int((ready.uptime - left) * 1e6)]
+    health = get(ready)
+    service = health["engine"]["containerd"]
+    assert (service["restarts"], service["restarting"]) == (
+        restarts, restarting)
+    since = time.mktime(time.strptime(service["since"][:19],
+                                      "%Y-%m-%dT%H:%M:%S"))
+    assert abs(time.time() - active - since) < 5
+    assert bool(texts(health, "engine")) is restarting
+    assert health["summary"]["level"] == ("warn" if restarting else "ok")
+
+
+def test_an_unknown_service_is_not_called_stopped(ready):
+    ready.services["containerd"] = ["not-found", "inactive", 0, 0, 0]
+    health = get(ready)
+    assert health["engine"]["containerd"] is None
+    assert health["problems"] == []
+
+
+def test_docker_that_is_down_is_the_first_problem(ready, monkeypatch):
+    def down():
+        raise ConnectionError("connection refused\nmore")
+    monkeypatch.setattr(admin_status, "_docker_client", down)
+    ready.disk["free"] = 12
+    health = get(ready)
+    assert health["engine"]["docker_ok"] is False
+    assert health["engine"]["docker_error"] == "connection refused"
+    assert [p["level"] for p in health["problems"]] == ["bad", "warn"]
+    assert health["summary"]["level"] == "bad"
+    assert health["summary"]["text"].startswith("Not ready. Docker ")
+    assert health["summary"]["text"].endswith(" And 1 more.")
+
+
+def test_a_missing_frr_image_is_named(ready, monkeypatch):
+    monkeypatch.setattr(DockerEngine, "images_there", {})
+    monkeypatch.delenv("NETGEN_FRR_IMAGE", raising=False)
+    monkeypatch.delenv("OSTG_FRR_IMAGE", raising=False)
+    health = get(ready)
+    assert health["engine"]["frr_image"] == {"present": False, "created": ""}
+    assert "FRR image is missing" in texts(health, "engine")[0]
+    # An image under its old name is used, so it counts.
+    monkeypatch.setattr(DockerEngine, "images_there",
+                        {"ostg-frr:latest": 1766000000})
+    assert get(ready)["engine"]["frr_image"]["present"] is True
+
+
+def test_health_does_not_wait_for_what_hangs(ready, monkeypatch):
+    """The client gives up after 4 seconds and calls the server offline."""
+    let_go = threading.Event()
+
+    def hangs(*_a, **_k):
+        let_go.wait(60)
+        raise OSError("too late")
+    real = admin_status.subprocess.run
+    monkeypatch.setattr(admin_status, "_docker_client", hangs)
+    monkeypatch.setattr(shutil, "disk_usage", hangs)
+    monkeypatch.setattr(admin_status.subprocess, "run", lambda cmd, **k: (
+        hangs() if cmd[0] in ("systemctl", "lsblk") else real(cmd, **k)))
+    threads = threading.active_count()
+    try:
+        start = time.monotonic()
+        health = get(ready)
+        assert time.monotonic() - start < 3.3
+        assert health["engine"]["docker_ok"] is False
+        assert "Docker does not answer. Devices may not start." in texts(health)
+        assert {"disk", "server"} <= {p["card"] for p in health["problems"]}
+        # The next one does not wait at all, and nothing piles up.
+        start, hanging = time.monotonic(), threading.active_count()
+        get(ready)
+        assert time.monotonic() - start < 1
+        assert threading.active_count() <= hanging
+        assert hanging - threads < 10
+    finally:
+        let_go.set()
+
+
+def test_health_never_fails(ready, monkeypatch):
+    def broken(*_a, **_k):
+        raise RuntimeError("broken")
+    for name in ("_dpdk_libraries", "_jobs_now", "_netgen_service",
+                 "_netgen_folders", "_netgen_disks", "_mounted_disks",
+                 "_block_devices", "_rdma_state", "_netgen_build"):
+        monkeypatch.setattr(ready.srv, name, broken)
+    monkeypatch.setattr(admin_status, "engine_state", broken)
+    monkeypatch.setattr(admin_status, "service_states", broken)
+    health = get(ready)
+    assert health["upgrade_running"] is False
+    assert "not known whether an install" in " ".join(texts(health, "server"))
+    assert health["summary"]["level"] == "bad"
+
+
+# ---- the runner of the checks ----
+
+def test_a_slow_check_gives_its_last_answer():
+    checks, slow = admin_status.Checks(), threading.Event()
+    slow.set()
+    answers = iter("abc")
+
+    def check():
+        value = next(answers)
+        slow.wait(5)
+        return value
+    asked = {"x": (check, 0.2)}
+    assert checks.run(asked) == ({"x": "a"}, {})
+    slow.clear()
+    values, late = checks.run(asked)
+    assert values == {"x": "a"} and late["x"] >= 0.2
+    checks._kept["x"] = (time.monotonic() - 601, 0, "a")    # too old to show
+    assert checks.run(asked)[0] == {"x": None}
+    slow.set()
+    until = time.monotonic() + 2
+    while checks._running and time.monotonic() < until:
+        time.sleep(0.01)
+    assert checks._kept["x"][2] == "b"      # it was never started twice
+
+
+def test_a_check_that_fails_keeps_the_others():
+    values, late = admin_status.Checks().run({
+        "bad": (lambda: 1 / 0, 1), "good": (lambda: 7, 1)})
+    assert (values, late) == ({"bad": None, "good": 7}, {})
+
+
+# ---- disks ----
+
+def test_each_disk_is_named_once(monkeypatch, tmp_path):
+    where = {"/opt/x": ("/dev/sda2", "/"), "/var/lib/y": ("/dev/sda2", "/"),
+             "/data/docker": ("/dev/sdb1", "/data")}
+    free = {"/": 12, "/data": 0.5}
+    monkeypatch.setattr(admin_status, "_disk_of", where.get)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: SimpleNamespace(
+        total=100 * 1024**3, free=int(free[p] * 1024**3)))
+    main, data = admin_status.disks([
+        ("Program", "/opt/x"), ("Data", "/var/lib/y"),
+        ("Docker", "/data/docker")])
+    assert main == {"name": "Main disk", "path": "/", "free_mb": 12288,
+                    "total_mb": 102400, "free_percent": 12.0, "level": "warn"}
+    assert (data["name"], data["level"]) == ("Docker", "bad")
+
+
+@pytest.mark.parametrize("free_mb,percent,level", [
+    (50000, 50, "ok"), (50000, 14.9, "warn"), (50000, 9.9, "bad"),
+    (1000, 50, "bad")])
+def test_when_a_disk_is_too_full(free_mb, percent, level):
+    assert admin_status._disk_level(free_mb, percent) == level
+
+
+def test_a_folder_that_is_not_there_yet_is_on_the_disk_above(tmp_path):
+    assert admin_status._disk_of(str(tmp_path / "a" / "b")) == \
+        admin_status._disk_of(str(tmp_path))
+
+
+# ---- DPDK ----
+
+def dpdk(**changes):
+    health = {"dpdk": {"installed": True}, "tx_worker": {"present": True},
+              "hugepages": {"mounted": True, "per_size": {"2MB": 0, "1GB": 4}}}
+    for key, value in changes.items():
+        health[key] = value
+    return admin_status.dpdk_next_step(health, None)
+
+
+def test_dpdk_is_ready_only_with_all_its_parts():
+    assert dpdk() == (True, "")
+    assert dpdk(reboot_needed=True)[0] is True      # it works without it
+    for part, words in (
+            ({"dpdk": {}}, "Install DPDK"),
+            ({"tx_worker": {}}, "Run Install DPDK again"),
+            ({"hugepages": {"mounted": True, "per_size": {"2MB": 0}}},
+             "Set aside memory"),
+            ({"hugepages": {"mounted": False, "per_size": {"2MB": 8}}},
+             "not mounted"),
+            ({"hugepages": {}, "reboot_needed": True}, "Reboot the server")):
+        ready, step = dpdk(**part)
+        assert ready is False and words in step
+
+
+def test_dpdk_from_nvidia_is_found_but_not_used(ready):
+    put(f"{admin_status.VENDOR_DPDK}/lib/x86_64-linux-gnu/pkgconfig/"
+        f"libdpdk.pc", "Name: DPDK\nVersion: 22.11.2404\n")
+    health = get(ready)
+    assert health["dpdk"]["installed"] is False
+    assert health["dpdk"]["vendor_copy"]["version"] == "22.11.2404"
+    assert "netgen can't use it" in health["dpdk"]["next_step"]
+    assert health["problems"] == []         # not set up is no fault
+    row = {r["name"]: r for r in get(ready, "/api/admin/deps")[
+        "packages"]}["DPDK"]
+    assert row["installed"] is False and "netgen can't use it" in row["note"]
+
+
+def test_dpdk_that_is_installed_but_not_ready_is_a_problem(ready):
+    ready.host.answer("pkg-config", out="23.11.0\n")
+    health = get(ready)
+    assert health["dpdk"]["ready"] is False
+    assert texts(health, "dpdk")[0].startswith(
+        "DPDK is installed but not ready.")
+
+
+# ---- login ----
+
+def test_a_list_of_logins_counts_as_a_login(server, monkeypatch):
+    monkeypatch.setattr(server.srv, "_AUTH_TOKEN_MAP", {"t0k": "viewer"})
+    assert get(server, "/api/health")["auth_required"] is True
+    r = server.client.get("/api/admin/health",
+                          headers={"Authorization": "Bearer t0k"})
+    assert r.get_json()["auth_required"] is True
+
+
+# ---- build ----
+
+def test_the_build_of_an_installed_package_is_known_when_pip_knows_it(
+        monkeypatch, tmp_path):
+    import importlib.metadata as metadata
+    source = {"text": '{"url": "file:///tmp/x.whl", "archive_info": {}}'}
+    monkeypatch.setattr(metadata, "distribution", lambda _n: SimpleNamespace(
+        read_text=lambda _f: source["text"]))
+    assert admin_status.build_stamp(str(tmp_path)) is None
+    source["text"] = '{"vcs_info": {"commit_id": "0123456789abcdef"}}'
+    assert admin_status.build_stamp(str(tmp_path)) == {
+        "commit": "01234567", "date": ""}

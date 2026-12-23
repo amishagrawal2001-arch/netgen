@@ -31,8 +31,8 @@ def _src() -> str:
 
 def _health_body() -> str:
     src = _src()
-    m = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
+    m = re.search(      # with its slow parts, which stand before it
+        r"def _dpdk_libraries\(\)[\s\S]+?return\s+jsonify\(out\)",
         src,
     )
     return m.group(0)

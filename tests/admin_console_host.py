@@ -119,6 +119,25 @@ class Streams:
         return list(self.rows)
 
 
+def pretend_files(monkeypatch, tmp_path, srv):
+    """Where utils/admin_status.py looks: below tmp_path, and no Docker."""
+    try:
+        from utils import admin_status
+    except ImportError:
+        return      # the tests also run on the version before it
+    for name, path in vars(admin_status).items():
+        if name.isupper() and str(path).startswith("/"):
+            monkeypatch.setattr(admin_status, name, f"{tmp_path}/root{path}")
+    (tmp_path / "root" / "run").mkdir(parents=True)
+
+    def no_docker():
+        raise ConnectionError("Docker is not here")
+    monkeypatch.setattr(admin_status, "_docker_client", no_docker)
+    monkeypatch.setattr(admin_status, "_docker_root", None)
+    monkeypatch.setattr(srv, "_ADMIN_CHECKS", admin_status.Checks())
+    monkeypatch.setattr(srv, "_NETGEN_BUILD", {})
+
+
 @pytest.fixture
 def server(monkeypatch, tmp_path):
     """run_tgen_server on the pretend host; `server.host` is the host."""
@@ -165,6 +184,9 @@ def server(monkeypatch, tmp_path):
             monkeypatch.setattr(srv, name, str(state / file))
     monkeypatch.setattr(srv, "_ensure_dpdk_rebind_unit_installed",
                         lambda: True)
+    monkeypatch.setattr(srv, "_local_ollama_version", lambda: "",
+                        raising=False)
+    pretend_files(monkeypatch, tmp_path, srv)
     for kind in ("_ADMIN_INSTALL_STATE", "_ADMIN_INSTALL_RDMA_STATE",
                  "_ADMIN_UPGRADE_STATE", "_ADMIN_PACKAGE_STATE"):
         if not hasattr(srv, kind):

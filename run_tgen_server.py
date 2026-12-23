@@ -32,6 +32,9 @@ from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import ensure_dhcp_services, stop_dhcp_services
 from utils import vxlan as vxlan_utils
+from utils import admin_status
+from utils import host_packages as _host_packages
+from utils import hugepages as _hugepages
 
 
 # Initialize Flask app and CORS
@@ -1505,7 +1508,7 @@ def api_health():
         pass
     return jsonify({
         "status": "ok",
-        "auth_required": bool(_AUTH_TOKEN),
+        "auth_required": bool(_AUTH_TOKEN_MAP),
         "version": 1,
         "netgen_version": netgen_version,
         "running_version": _STARTUP_NETGEN_VERSION,
@@ -18898,28 +18901,11 @@ def dpdk_status():
         except Exception:
             pass
         
-        # Check IOMMU status
-        try:
-            with open("/proc/cmdline", "r") as f:
-                cmdline = f.read()
-            
-            # Check for Intel IOMMU
-            if "intel_iommu=on" in cmdline:
-                iommu_enabled = True
-                iommu_details = "Intel IOMMU enabled"
-                if "iommu=pt" in cmdline:
-                    iommu_details += " (passthrough mode)"
-            # Check for AMD IOMMU
-            elif "amd_iommu=on" in cmdline:
-                iommu_enabled = True
-                iommu_details = "AMD IOMMU enabled"
-                if "iommu=pt" in cmdline:
-                    iommu_details += " (passthrough mode)"
-            else:
-                iommu_details = "IOMMU not enabled in kernel (required for vfio-pci)"
-        except Exception as e:
-            iommu_details = f"Could not check IOMMU: {e}"
-        
+        # The same answer as on the admin page
+        _iommu = admin_status.iommu_state()
+        iommu_enabled = _iommu["enabled"]
+        iommu_details = _iommu["details"]
+
         # Check if vfio-pci module is loaded or builtin
         try:
             # First check if modules are builtin (always available)
@@ -18990,26 +18976,11 @@ def dpdk_status():
             except Exception as e:
                 logging.debug(f"[DPDK STATUS] Failed to get interface status: {e}")
         
-        # v0.5.51: surface the install_dpdk.sh reboot-required
-        # marker so the admin chip can warn even after the install
-        # log has scrolled off. The shell writes this file via
-        # netgen_mark_reboot_required() when it edits GRUB or the
-        # sysctl reload fails.
-        reboot_needed = False
-        reboot_reasons = []
-        for marker_path in ("/run/netgen-reboot-required",
-                            "/var/run/netgen-reboot-required"):
-            if os.path.isfile(marker_path):
-                reboot_needed = True
-                try:
-                    with open(marker_path) as f:
-                        for ln in f:
-                            ln = ln.strip()
-                            if ln.startswith("#   - "):
-                                reboot_reasons.append(ln[len("#   - "):])
-                except Exception:
-                    pass
-                break
+        # /run/netgen-reboot-required, from the DPDK install or the IOMMU
+        # button: the page can warn also after the install log is gone.
+        _reasons = admin_status.reboot_reasons()
+        reboot_needed = _reasons is not None
+        reboot_reasons = _reasons or []
         return jsonify({
             "dpdk_installed": dpdk_installed,
             "tx_worker_exists": tx_worker_exists,
@@ -21956,50 +21927,19 @@ def dpdk_accelerators():
     })
 
 
+_CPU_NAMES = {"intel": "Intel", "amd": "AMD"}
+
+
 @app.route("/api/dpdk/cpu-vendor", methods=["GET"])
 def dpdk_cpu_vendor():
     """Detect CPU vendor (Intel or AMD) for IOMMU configuration."""
-    try:
-        import subprocess
-        
-        vendor = "intel"  # default
-        
-        # Check /proc/cpuinfo for vendor
-        try:
-            with open("/proc/cpuinfo", "r") as f:
-                cpuinfo = f.read()
-                if "AuthenticAMD" in cpuinfo or "amd" in cpuinfo.lower():
-                    vendor = "amd"
-                elif "GenuineIntel" in cpuinfo or "intel" in cpuinfo.lower():
-                    vendor = "intel"
-        except Exception:
-            pass
-        
-        # Also check lscpu output
-        try:
-            result = subprocess.run(
-                ["lscpu"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                output = result.stdout.lower()
-                if "amd" in output or "authenticamd" in output:
-                    vendor = "amd"
-                elif "intel" in output or "genuineintel" in output:
-                    vendor = "intel"
-        except Exception:
-            pass
-        
-        return jsonify({
-            "vendor": vendor,
-            "iommu_param": "amd_iommu=on" if vendor == "amd" else "intel_iommu=on"
-        }), 200
-        
-    except Exception as e:
-        logging.error(f"[DPDK CPU VENDOR] Error: {e}")
-        return jsonify({"error": str(e)}), 500
+    # Released clients go on with "intel" and "amd" only, and tell the user
+    # to look at the server for any other answer.
+    vendor = admin_status.cpu_vendor() or "unknown"
+    return jsonify({
+        "vendor": vendor,
+        "iommu_param": f"{vendor}_iommu=on" if vendor in _CPU_NAMES else "",
+    })
 
 
 @app.route("/api/dpdk/load_modules", methods=["POST"])
@@ -22393,6 +22333,7 @@ def dpdk_load_modules():
             error_message += "\n\nTry manually: sudo modprobe vfio && sudo modprobe vfio-pci"
             
             logging.error(f"[DPDK LOAD MODULES] {error_message}")
+            _admin_audit("load_modules", "vfio, vfio-pci", rc="fail")
             return jsonify({
                 "success": False,
                 "message": error_message,
@@ -22439,6 +22380,7 @@ def dpdk_load_modules():
                 f"next reboot."
             )
 
+        _admin_audit("load_modules", "vfio, vfio-pci", rc="ok")
         return jsonify({
             "success": True,
             "message": f"Successfully loaded modules: {', '.join(loaded_modules)}",
@@ -22465,16 +22407,28 @@ def dpdk_configure_iommu():
         
         data = request.get_json() or {}
         enable = data.get("enable", True)
-        cpu_vendor = data.get("cpu_vendor", "intel").lower()
-        # v0.5.60 (audit M3 cont): allowlist cpu_vendor — pre-fix
-        # any string other than "amd" silently fell through to
-        # the Intel branch, so a typo like "intl" wrote Intel
-        # IOMMU params on an AMD box (which the AMD kernel
-        # quietly ignores → IOMMU stays off → vfio-pci fails).
-        if cpu_vendor not in ("intel", "amd"):
+        # The admin page can't tell the processor, but this server can. The
+        # wrong setting does nothing, so a wrong guess would not be noticed.
+        detected = admin_status.cpu_vendor()
+        cpu_vendor = str(data.get("cpu_vendor") or detected or "").lower()
+        if not cpu_vendor and enable:
+            return jsonify({
+                "success": False,
+                "error": ("This server's processor is not known to netgen, so "
+                          "it can't choose the IOMMU setting. Nothing was "
+                          "changed."),
+            }), 400
+        if cpu_vendor and cpu_vendor not in ("intel", "amd"):
             return jsonify({
                 "success": False,
                 "error": f"Invalid cpu_vendor {cpu_vendor!r}; supported: 'intel', 'amd'",
+            }), 400
+        if detected and cpu_vendor != detected:
+            return jsonify({
+                "success": False,
+                "error": (f"This server has an {_CPU_NAMES[detected]} "
+                          f"processor, not {_CPU_NAMES[cpu_vendor]}. Nothing "
+                          f"was changed."),
             }), 400
         # v0.5.68 (audit C2): strict bool. Pre-fix `reboot: "false"`
         # (a truthy string!) triggered `sh -c "sleep 10 && reboot"`.
@@ -22490,6 +22444,7 @@ def dpdk_configure_iommu():
                     "the same JSON body. Refusing to reboot."
                 ),
             }), 400
+        target = "on" if enable else "off"
         if reboot and enable:
             # Before anything is written. Every caller is asked: no
             # released client can start this reboot, so none is locked out.
@@ -22592,7 +22547,19 @@ def dpdk_configure_iommu():
         
         # Update the line
         lines[cmdline_line_index] = f'GRUB_CMDLINE_LINUX="{new_cmdline}"'
-        
+        if not enable:
+            # The DPDK install writes the same options into the _DEFAULT line.
+            for i, line in enumerate(lines):
+                if line.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
+                    lines[i] = re.sub(
+                        r'[ ]*\b((intel_iommu|amd_iommu)=on|iommu=pt)\b',
+                        '', line)
+        # Whether the running kernel already has what is asked for.
+        options = {iommu_param, "iommu=pt"} if enable else {
+            "intel_iommu=on", "amd_iommu=on", "iommu=pt"}
+        booted = options & set(admin_status.boot_options())
+        reboot_needed = booted != (options if enable else set())
+
         # Write back to file
         try:
             # Create backup
@@ -22620,11 +22587,16 @@ def dpdk_configure_iommu():
                 # v0.5.92 (audit M12): timeout on restore too.
                 subprocess.run(["cp", backup_file, grub_file],
                                check=True, timeout=10)
+                _admin_audit("iommu", target, rc="fail")
                 return jsonify({
                     "success": False,
                     "message": f"Failed to update GRUB: {result.stderr}"
                 }), 500
-            
+
+            if reboot_needed:
+                admin_status.add_reboot_reason(
+                    f"IOMMU was turned {target} in the boot settings")
+            _admin_audit("iommu", target, rc="ok", reboot=reboot and enable)
             # Reboot if requested
             if reboot and enable:
                 # Schedule reboot in 10 seconds
@@ -22634,13 +22606,21 @@ def dpdk_configure_iommu():
                 return jsonify({
                     "success": True,
                     "message": f"IOMMU configured successfully. Server will reboot in 10 seconds.",
-                    "backup_file": backup_file
+                    "backup_file": backup_file,
+                    "cpu_vendor": cpu_vendor,
+                    "reboot_needed": reboot_needed,
                 }), 200
             else:
                 return jsonify({
                     "success": True,
-                    "message": f"IOMMU configuration updated. Reboot required to apply changes.",
-                    "backup_file": backup_file
+                    "message": (
+                        "IOMMU configuration updated. Reboot required to "
+                        "apply changes." if reboot_needed else
+                        f"IOMMU was already set to {target} when the server "
+                        f"started. No reboot is needed."),
+                    "backup_file": backup_file,
+                    "cpu_vendor": cpu_vendor,
+                    "reboot_needed": reboot_needed,
                 }), 200
                 
         except Exception as e:
@@ -23394,18 +23374,16 @@ _NETGEN_HOST_DEPS = [
     {
         "name": "iputils-arping",
         "binary": "arping",
-        "purpose": "ARP monitor arp-warm primitive. Without it the "
-                   "gateway ARP status can incorrectly show orange "
-                   "on hosts where the VRF routing table populates "
-                   "late (v0.5.278 ARP-H3 → v0.5.310 auto-install).",
+        "purpose": "Checks that a device can reach its gateway. Without it "
+                   "the gateway of a new device can look unreachable for "
+                   "some time.",
         "criticality": "recommended",
         "since_version": "v0.5.278",
     },
     {
         "name": "lldpd",
         "binary": "lldpcli",
-        "purpose": "LLDP neighbor discovery — per-interface Neighbor "
-                   "column in the admin console (v0.5.82).",
+        "purpose": "Shows which switch port each card is connected to.",
         "criticality": "recommended",
         "since_version": "v0.5.82",
     },
@@ -23414,45 +23392,37 @@ _NETGEN_HOST_DEPS = [
         "binary": None,  # library, not a binary
         "check_cmd": ["ldconfig", "-p"],
         "check_grep": "libpcap.so",
-        "purpose": "Scapy runtime dependency. Missing it means "
-                   "netgen-server can't import scapy → traffic-gen "
-                   "features fail at import time.",
+        "purpose": "Lets netgen send and capture packets.",
         "criticality": "critical",
         "since_version": "v0.4.0",
     },
     {
         "name": "ethtool",
         "binary": "ethtool",
-        "purpose": "Interface stat + link parameter probes (line "
-                   "speed, ring size, driver) in the Network "
-                   "Interfaces table + Down/Up buttons.",
+        "purpose": "Reads the speed, driver and counters of the cards.",
         "criticality": "recommended",
         "since_version": "v0.4.0",
     },
     {
         "name": "iproute2",
         "binary": "ip",
-        "purpose": "Core interface management (ip link/addr/route/"
-                   "neigh). Universally preinstalled but checked "
-                   "for completeness — a broken install without "
-                   "this breaks every device apply.",
+        "purpose": "Sets up cards, addresses and routes. No device works "
+                   "without it.",
         "criticality": "critical",
         "since_version": "v0.4.0",
     },
     {
         "name": "iputils-ping",
         "binary": "ping",
-        "purpose": "Health-check ping for self-check and gateway "
-                   "reachability probes.",
+        "purpose": "Checks whether an address answers.",
         "criticality": "recommended",
         "since_version": "v0.4.0",
     },
     {
         "name": "dnsmasq",
         "binary": "dnsmasq",
-        "purpose": "DHCP server backend. Optional on the host — "
-                   "the FRR-container flow (default) spins dnsmasq "
-                   "inside the container, not on the host.",
+        "purpose": "Gives out addresses (DHCP). Usually runs inside a "
+                   "container instead.",
         "criticality": "optional",
         "since_version": "v0.5.222",
     },
@@ -23483,24 +23453,107 @@ def _dep_installed(dep):
     return False
 
 
+# What the table can't install itself, and what to do instead.
+_DEPS_INSTALLED_ELSEWHERE = {
+    "Docker": "Docker can't be installed from here. Install Docker Engine on "
+              "the server (docs.docker.com/engine/install), then restart "
+              "netgen.",
+    "FRR image": "The FRR image is made by itself when the first device "
+                 "starts.",
+    "DPDK": "Use the Install DPDK button on this page.",
+    "RDMA tools": "Use the Install RDMA tools button on this page.",
+    "Ollama": "Ollama can't be installed from here. It is only needed for the "
+              "AI assistant without a cloud service (ollama.com/download).",
+}
+
+
+def _local_ollama_version():
+    """Its version when it runs on this server, else ""."""
+    from urllib.request import ProxyHandler, build_opener
+    try:
+        # Never through the proxy of a company network.
+        with build_opener(ProxyHandler({})).open(
+                "http://127.0.0.1:11434/api/version", timeout=1) as r:
+            return str(json.load(r).get("version") or "")
+    except Exception:
+        return ""
+
+
+def _big_deps():
+    """Rows for what is not one system package: (name, criticality, purpose,
+    installed, version, note)."""
+    import shutil
+    found, late = _ADMIN_CHECKS.run({
+        "engine": (admin_status.engine_state, _ENGINE_LIMIT),
+        "dpdk": (_dpdk_libraries, 2),
+        "ollama": (_local_ollama_version, 1.5),
+        "perftest": (lambda: _host_packages.where_from(
+            [{"name": "perftest", "binary": "ib_send_bw"}]), 2),
+    })
+    engine = found["engine"] or admin_status.no_engine("")
+    docker = engine["docker_ok"]
+    image = engine["frr_image"]
+    dpdk = found["dpdk"] or {}
+    vendor = dpdk.get("vendor_copy")
+    rdma = bool(shutil.which("ib_send_bw"))
+    return [
+        ("Docker", "critical",
+         "Runs the devices. Each device that uses BGP, OSPF, IS-IS or DHCP "
+         "has its own container.",
+         docker or bool(shutil.which("docker")), engine["docker_version"],
+         "" if docker else "It does not answer." if shutil.which("docker")
+         else ""),
+        ("FRR image", "critical",
+         "The program for BGP, OSPF, IS-IS and DHCP. It is made when the "
+         "first device starts.",
+         image["present"], image["created"][:10],
+         "" if docker else "Not known, because Docker does not answer."),
+        ("DPDK", "optional", "Sends traffic at the full speed of the card.",
+         bool(dpdk.get("installed")), dpdk.get("version") or "",
+         f"DPDK {vendor['version']} from NVIDIA is in {vendor['path']}, but "
+         f"netgen can't use it. It needs its own copy."
+         if vendor and not dpdk.get("installed") else ""),
+        ("RDMA tools", "optional", "Tests RDMA cards (bandwidth and delay).",
+         rdma, ((found["perftest"] or {}).get("perftest") or {}).get(
+             "version", "") if rdma else "", ""),
+        ("Ollama", "optional",
+         "Answers in the AI assistant without a cloud service.",
+         bool(found["ollama"] or shutil.which("ollama")),
+         found["ollama"] or "", ""),
+    ]
+
+
 @app.route("/api/admin/deps", methods=["GET"])
 @require_role("viewer")
 def api_admin_deps():
-    """v0.5.312: enumerate netgen host-side apt packages with
-    installed status. UI card drives off this."""
-    return jsonify({
-        "packages": [
-            {
-                "name": dep["name"],
-                "binary": dep.get("binary"),
-                "purpose": dep["purpose"],
-                "criticality": dep["criticality"],
-                "since_version": dep["since_version"],
-                "installed": _dep_installed(dep),
-            }
-            for dep in _NETGEN_HOST_DEPS
-        ],
-    })
+    """What netgen needs on this server, and what is there."""
+    installed = {dep["name"]: _dep_installed(dep) for dep in _NETGEN_HOST_DEPS}
+    sources = _host_packages.where_from(
+        [dep for dep in _NETGEN_HOST_DEPS if installed[dep["name"]]])
+    rows = [
+        {
+            "name": dep["name"],
+            "binary": dep.get("binary"),
+            "purpose": dep["purpose"],
+            "criticality": dep["criticality"],
+            "since_version": dep["since_version"],
+            "installed": installed[dep["name"]],
+            "installable": True,
+            **sources.get(dep["name"],
+                          {"package": "", "version": "", "note": ""}),
+        }
+        for dep in _NETGEN_HOST_DEPS
+    ]
+    rows += [
+        {
+            "name": name, "binary": None, "purpose": purpose,
+            "criticality": criticality, "since_version": "",
+            "installed": present, "installable": False, "package": "",
+            "version": version, "note": note,
+        }
+        for name, criticality, purpose, present, version, note in _big_deps()
+    ]
+    return jsonify({"packages": rows})
 
 
 @app.route("/api/admin/deps/install", methods=["POST"])
@@ -23521,6 +23574,8 @@ def api_admin_deps_install():
     """
     data = request.get_json(silent=True) or {}
     name = str(data.get("name") or "").strip()
+    if name in _DEPS_INSTALLED_ELSEWHERE:
+        return jsonify({"error": _DEPS_INSTALLED_ELSEWHERE[name]}), 400
     dep = next((d for d in _NETGEN_HOST_DEPS if d["name"] == name), None)
     if not dep:
         return jsonify({
@@ -23554,6 +23609,7 @@ def api_admin_deps_install():
         )
         installed_now = _dep_installed(dep)
         ok = res.returncode == 0 and installed_now
+        _admin_audit("install_package", name, rc="ok" if ok else "fail")
         payload = {
             "success": ok,
             "installed": installed_now,
@@ -23566,6 +23622,7 @@ def api_admin_deps_install():
         }
         return jsonify(payload), (200 if ok else 500)
     except subprocess.TimeoutExpired:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
@@ -23589,6 +23646,298 @@ def api_admin_deps_install():
         }), 500
     finally:
         _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
+
+
+# ---- The parts of /api/admin/health that can hang ----
+#
+# Every client asks for the health all the time and gives up after 4
+# seconds. These run side by side, each with its own limit.
+
+_ADMIN_CHECKS = admin_status.Checks()
+_ENGINE_LIMIT = 2.5
+
+# (card, what to say) when a check has no answer.
+_CHECK_FAILED = {
+    "jobs": ("server", "It is not known whether an install or upgrade is "
+                       "running: the server did not answer in time."),
+    "service": ("server", "The state of the netgen service could not be "
+                          "read."),
+    "services": ("engine", "The state of the Docker services could not be "
+                           "read."),
+    "dpdk": ("dpdk", "It could not be read whether DPDK is installed."),
+    "rdma": ("rdma", "The RDMA cards could not be read."),
+    "disks": ("disk", "The free disk space could not be read."),
+    "mounts": ("disk", "A disk does not answer. It may be a network disk "
+                       "whose server is down."),
+    "block_devices": ("disk", "The list of disks could not be read."),
+}
+
+
+def _dpdk_libraries():
+    """The DPDK that netgen can use, and a copy that came with the card."""
+    out = {"installed": False, "version": None}
+    try:
+        result = subprocess.run(
+            ["pkg-config", "--modversion", "libdpdk"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if result.returncode == 0:
+            out = {"installed": True, "version": (result.stdout or "").strip()}
+    except FileNotFoundError:
+        pass
+    out["vendor_copy"] = admin_status.vendor_dpdk()
+    return out
+
+
+def _jobs_now():
+    """What is being installed, and what was installed last."""
+    return {
+        **{kind: _job_result(kind)[0] for kind in ("dpdk", "rdma", "upgrade")},
+        "busy": _busy(),
+        "last_install": _last_install(),
+    }
+
+
+def _netgen_service():
+    """The netgen service itself, as systemd sees it."""
+    service = {
+        "active": None, "since_iso": None, "pid": None,
+        "uptime_sec": None, "mem_mb": None,
+    }
+    try:
+        _r = subprocess.run(
+            ["systemctl", "show", "netgen-server",
+             "--property=ActiveState,ActiveEnterTimestamp,MainPID,MemoryCurrent"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except FileNotFoundError:
+        return service      # a server without systemd
+    if _r.returncode == 0:
+        _kv = {}
+        for _line in _r.stdout.splitlines():
+            if "=" in _line:
+                _k, _v = _line.split("=", 1)
+                _kv[_k.strip()] = _v.strip()
+        service["active"] = (_kv.get("ActiveState") == "active")
+        service["since_iso"] = _kv.get("ActiveEnterTimestamp") or None
+        try:
+            service["pid"] = int(_kv.get("MainPID") or 0) or None
+        except ValueError:
+            pass
+        try:
+            _mem = int(_kv.get("MemoryCurrent") or 0)
+            service["mem_mb"] = round(_mem / 1024 / 1024, 1) if _mem else None
+        except ValueError:
+            pass    # "[not set]"
+    # Uptime from /proc/<pid>/stat if we found the PID.
+    if service.get("pid"):
+        try:
+            with open("/proc/uptime") as _uf:
+                _sys_uptime = float(_uf.read().split()[0])
+            with open(f"/proc/{service['pid']}/stat") as _sf:
+                _starttime_jiffies = int(_sf.read().split()[21])
+            _hz = os.sysconf("SC_CLK_TCK")
+            service["uptime_sec"] = max(
+                0, int(_sys_uptime - _starttime_jiffies / _hz)
+            )
+        except Exception:
+            pass
+    return service
+
+
+def _netgen_folders():
+    """Free space where installs and netgen's own files go. A full /tmp
+    stops the DPDK install half way."""
+    disk = {}
+    import shutil as _shutil
+    for _label, _path in (
+        ("tmp", "/tmp"),
+        ("var_lib_netgen", "/var/lib/netgen"),
+        ("opt_netgen", "/opt/netgen-server"),
+    ):
+        try:
+            _u = _shutil.disk_usage(_path)
+            disk[_label] = {
+                # The text about a nearly full disk needs less than a MB.
+                "free_bytes": _u.free,
+                "free_mb": _u.free // (1024 * 1024),
+                "total_mb": _u.total // (1024 * 1024),
+            }
+        except Exception:
+            disk[_label] = None
+    return disk
+
+
+def _netgen_disks():
+    """The disks that netgen needs, each one once."""
+    return admin_status.disks([
+        ("Program", os.path.dirname(os.path.abspath(__file__))),
+        ("Data", "/var/lib/netgen-server"),
+        ("Data", os.path.dirname(os.path.abspath(device_db.db_path))),
+        ("Docker", admin_status.docker_root()),
+    ])
+
+
+def _mounted_disks():
+    """Every mounted disk with its free space. Asking a network disk whose
+    server is down never ends."""
+    import shutil as _shutil
+    mounts = []
+    try:
+        # Skip pseudo-FS types — they're not "disks" in the
+        # operator's mental model.
+        _skip_types = {
+            "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup",
+            "cgroup2", "pstore", "bpf", "tracefs", "debugfs",
+            "securityfs", "configfs", "fusectl", "mqueue",
+            "hugetlbfs", "ramfs", "rpc_pipefs", "autofs",
+            "binfmt_misc", "selinuxfs", "fuse.snapfuse",
+            "fuse.gvfsd-fuse", "nsfs", "overlay", "squashfs",
+        }
+        _seen_devices = set()
+        with open("/proc/mounts") as _mf:
+            for line in _mf:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                device, mountpoint, fstype = parts[0], parts[1], parts[2]
+                if fstype in _skip_types:
+                    continue
+                # Dedupe bind mounts pointing at the same device.
+                if device.startswith("/dev/") and device in _seen_devices:
+                    continue
+                _seen_devices.add(device)
+                # Filter to mountpoints rooted in / (skip
+                # /var/lib/docker/overlay2/* containers).
+                if "/docker/" in mountpoint or "/containers/" in mountpoint:
+                    continue
+                try:
+                    _u = _shutil.disk_usage(mountpoint)
+                except Exception:
+                    continue
+                mounts.append({
+                    "mountpoint": mountpoint,
+                    "device": device,
+                    "fstype": fstype,
+                    "total_mb": _u.total // (1024 * 1024),
+                    "free_mb": _u.free // (1024 * 1024),
+                    "used_pct": (
+                        int(100 * (_u.total - _u.free) / _u.total)
+                        if _u.total else 0
+                    ),
+                })
+        # Sort largest-first so the boot disk floats to the top.
+        mounts.sort(key=lambda m: -m["total_mb"])
+        # Cap to 16 entries — enterprise boxes with many LUNs
+        # don't need to spam the dashboard.
+        if len(mounts) > 16:
+            mounts = mounts[:16]
+    except Exception as _de:
+        logging.debug(f"[DISK] /proc/mounts read failed: {_de}")
+    return mounts
+
+
+def _block_devices():
+    """All disks and their partitions, mounted or not. lsblk -J gives a
+    tree; this is a flat list where each entry names its parent."""
+    block_devices = []
+    try:
+        _r = subprocess.run(
+            ["lsblk", "-J", "-b",
+             "-o", "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,SERIAL"],
+            capture_output=True, text=True, timeout=4,
+        )
+        if _r.returncode == 0 and _r.stdout.strip():
+            _bd = json.loads(_r.stdout)
+            def _walk(nodes, parent=None):
+                for n in nodes or []:
+                    if not isinstance(n, dict):
+                        continue
+                    name = n.get("name") or ""
+                    if not name:
+                        continue
+                    # Skip loop devices + ramdisks — operator
+                    # cares about real disks + partitions.
+                    if name.startswith("loop") or name.startswith("ram"):
+                        continue
+                    try:
+                        size = int(n.get("size") or 0)
+                    except (TypeError, ValueError):
+                        size = 0
+                    entry = {
+                        "name": name,
+                        "parent": parent,
+                        "type": n.get("type") or "",
+                        "size_bytes": size,
+                        "fstype": n.get("fstype") or "",
+                        "mountpoint": n.get("mountpoint") or "",
+                        "model": (n.get("model") or "").strip(),
+                        "serial": (n.get("serial") or "").strip(),
+                    }
+                    block_devices.append(entry)
+                    _walk(n.get("children"), parent=name)
+            _walk(_bd.get("blockdevices"))
+    except FileNotFoundError:
+        pass
+    # Cap to a sane upper bound.
+    return block_devices[:64]
+
+
+def _rdma_state():
+    """RDMA test tools, kernel modules and ports. Reading a port asks the
+    card, and a card that hangs does not answer."""
+    rdma = {
+        "perftest_installed": False,
+        "tools": {},
+        "modules_loaded": {},
+        "hca_count": 0,
+        "ports_active": 0,
+        "ports_total": 0,
+    }
+    import shutil as _sh
+    # perftest CLI tools — same list install_rdma.sh installs.
+    for tool in ("ib_send_bw", "ib_write_bw", "ib_read_bw",
+                 "ib_send_lat", "rping"):
+        rdma["tools"][tool] = bool(_sh.which(tool))
+    rdma["perftest_installed"] = rdma["tools"].get("ib_send_bw", False)
+    # RDMA kernel modules — same list install_rdma.sh writes
+    # to /etc/modules-load.d/netgen-rdma.conf.
+    rdma["modules_loaded"] = admin_status.loaded_modules((
+        "ib_uverbs", "rdma_cm", "rdma_ucm", "ib_umad", "iw_cm"))
+    # HCA + port count from /sys/class/infiniband.
+    _ib_root = "/sys/class/infiniband"
+    if os.path.isdir(_ib_root):
+        _hcas = [
+            h for h in os.listdir(_ib_root)
+            if os.path.isdir(os.path.join(_ib_root, h))
+        ]
+        rdma["hca_count"] = len(_hcas)
+        for hca in _hcas:
+            _ports_dir = os.path.join(_ib_root, hca, "ports")
+            if not os.path.isdir(_ports_dir):
+                continue
+            for port in os.listdir(_ports_dir):
+                rdma["ports_total"] += 1
+                try:
+                    with open(os.path.join(_ports_dir, port, "state")) as _sf:
+                        state = _sf.read().strip()
+                    # State format: "4: ACTIVE" / "1: DOWN"
+                    if "ACTIVE" in state.upper():
+                        rdma["ports_active"] += 1
+                except Exception:
+                    pass
+    return rdma
+
+
+# The program that runs does not change, so it is read once.
+_NETGEN_BUILD = {}
+
+
+def _netgen_build():
+    if not _NETGEN_BUILD:
+        _NETGEN_BUILD["build"] = admin_status.build_stamp(
+            os.path.dirname(os.path.abspath(__file__)))
+    return _NETGEN_BUILD["build"]
 
 
 @app.route("/api/admin/health", methods=["GET"])
@@ -23643,80 +23992,36 @@ def api_admin_health():
             ),
         },
     }
-    # DPDK libs presence
-    try:
-        result = subprocess.run(
-            ["pkg-config", "--modversion", "libdpdk"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode == 0:
-            out["dpdk"] = {"installed": True, "version": (result.stdout or "").strip()}
-        else:
-            out["dpdk"] = {"installed": False, "version": None}
-    except Exception:
-        out["dpdk"] = {"installed": False, "version": None}
+    checks, late = _ADMIN_CHECKS.run({
+        "engine": (admin_status.engine_state, _ENGINE_LIMIT),
+        "services": (lambda: admin_status.service_states(
+            ("containerd", "docker")), 2),
+        "service": (_netgen_service, 2),
+        "jobs": (_jobs_now, 2.5),
+        "dpdk": (_dpdk_libraries, 2),
+        "rdma": (_rdma_state, 2),
+        "folders": (_netgen_folders, 1.5),
+        "disks": (_netgen_disks, 1.5),
+        "mounts": (_mounted_disks, 1.5),
+        "block_devices": (_block_devices, 2),
+        "build": (_netgen_build, 2),
+        "memory": (_hugepages.why_next_start_fails, 1),
+    })
+    # A check that hangs keeps its last answer for some time; say so before
+    # that answer is old.
+    not_read = [("warn", *_CHECK_FAILED[name]) for name in _CHECK_FAILED
+                if checks[name] is None or late.get(name, 0) > 30]
 
-    # IOMMU
-    try:
-        with open("/proc/cmdline", "r") as f:
-            cmdline = f.read()
-        out["iommu"] = {
-            "enabled": ("intel_iommu=on" in cmdline) or ("amd_iommu=on" in cmdline),
-            "cmdline_excerpt": cmdline.strip()[:200],
-        }
-    except Exception:
-        out["iommu"] = {"enabled": False, "cmdline_excerpt": ""}
+    libraries = dict(checks["dpdk"] or {"installed": False, "version": None})
+    vendor_copy = libraries.pop("vendor_copy", None)
+    out["dpdk"] = libraries
 
-    # VFIO modules — check both `modinfo` for "(builtin)" AND `lsmod` for
-    # loadable modules. Ubuntu kernels often ship vfio_pci as builtin, in
-    # which case it never appears in lsmod but is still always-available.
-    # v0.5.72 (audit M6): memoize lsmod + modinfo for 10 s.
-    # Pre-fix the admin polling loop (every 30 s) ran 4 subprocs
-    # each call: 2× modinfo + 2× lsmod, up to 5 s timeout each.
-    # On a host where lsmod hangs (kdump-contended /proc) the
-    # Flask worker stalled for 25 s. Cache stays consistent
-    # within a single response, plus survives across the 30 s
-    # poll cycle.
-    import time as _time
-    _now_ts = _time.time()
-    _MODULE_CACHE_TTL = 10.0
-    if not hasattr(api_admin_health, "_module_cache"):
-        api_admin_health._module_cache = {}  # type: ignore[attr-defined]
+    out["iommu"] = admin_status.iommu_state()
 
-    def _module_loaded(name):
-        cache = api_admin_health._module_cache  # type: ignore[attr-defined]
-        ent = cache.get(name)
-        if ent and (_now_ts - ent[0]) < _MODULE_CACHE_TTL:
-            return ent[1]
-        result = False
-        try:
-            mi = subprocess.run(["modinfo", name], capture_output=True, text=True, timeout=5)
-            if mi.returncode == 0:
-                # v0.5.72 (audit H5-class): mirror /api/dpdk/verify's
-                # two-clause builtin check. Some kernels' modinfo
-                # doesn't emit the "(builtin)" literal but omits the
-                # `filename:` line for built-in modules.
-                if "(builtin)" in mi.stdout or "filename:" not in mi.stdout:
-                    result = True
-        except Exception:
-            pass
-        if not result:
-            try:
-                ls = subprocess.run(["lsmod"], capture_output=True, text=True, timeout=5)
-                if ls.returncode == 0:
-                    import re as _re
-                    # lsmod uses underscores in names regardless of how they're written
-                    # in modinfo (vfio-pci → vfio_pci); normalise for the regex match.
-                    normalised = name.replace("-", "_")
-                    result = bool(_re.search(rf"^{normalised}\s", ls.stdout, _re.MULTILINE))
-            except Exception:
-                pass
-        cache[name] = (_now_ts, result)
-        return result
-
+    modules = admin_status.loaded_modules(("vfio", "vfio-pci"))
     out["vfio"] = {
-        "vfio_loaded": _module_loaded("vfio"),
-        "vfio_pci_loaded": _module_loaded("vfio-pci"),
+        "vfio_loaded": modules["vfio"],
+        "vfio_pci_loaded": modules["vfio-pci"],
     }
 
     # Hugepages
@@ -23856,80 +24161,23 @@ def api_admin_health():
     # site-packages tree.
     # The same answer that bind and restart go by: an install goes on in
     # its own unit when this server restarts and has no process to ask.
-    out["install_running"] = _job_result("dpdk")[0]
+    jobs = checks["jobs"] or {}
+    out["install_running"] = bool(jobs.get("dpdk"))
     out["install_log_path"] = _ADMIN_INSTALL_STATE.get("log_path")
-    out["rdma_install_running"] = _job_result("rdma")[0]
-    out["upgrade_running"] = _job_result("upgrade")[0]
+    out["rdma_install_running"] = bool(jobs.get("rdma"))
+    out["upgrade_running"] = bool(jobs.get("upgrade"))
+    out["busy"] = jobs.get("busy") or {"kind": "", "text": "", "since": ""}
+    out["last_install"] = jobs.get("last_install")
 
-    # v0.5.69 (audit H1): surface the reboot-required marker that
-    # /api/dpdk/status has read since v0.5.51. Pre-fix an operator
-    # who edited IOMMU via /api/dpdk/iommu got `health: healthy`
-    # back from the admin chip and never knew the reboot was
-    # required to activate `intel_iommu=on`.
-    _reboot_needed = False
-    _reboot_reasons = []
-    for _marker_path in ("/run/netgen-reboot-required",
-                          "/var/run/netgen-reboot-required"):
-        if os.path.isfile(_marker_path):
-            _reboot_needed = True
-            try:
-                with open(_marker_path) as _mf:
-                    for _ln in _mf:
-                        _ln = _ln.strip()
-                        if _ln.startswith("#   - "):
-                            _reboot_reasons.append(_ln[len("#   - "):])
-            except Exception:
-                pass
-            break
-    out["reboot_needed"] = _reboot_needed
-    out["reboot_reasons"] = _reboot_reasons
+    # /run/netgen-reboot-required, from the DPDK install or the IOMMU button.
+    _reasons = admin_status.reboot_reasons()
+    out["reboot_needed"] = _reasons is not None
+    out["reboot_reasons"] = _reasons or []
 
-    # v0.5.78 (audit HIGH #4): service status. The admin console is
-    # SERVED BY the netgen-server unit but displays nothing about
-    # it — operators can't see "active since X" or "last journal
-    # line" without SSH. Best-effort: systemctl show + journal tail.
-    service = {
+    service = checks["service"] or {
         "active": None, "since_iso": None, "pid": None,
         "uptime_sec": None, "mem_mb": None,
     }
-    try:
-        _r = subprocess.run(
-            ["systemctl", "show", "netgen-server",
-             "--property=ActiveState,ActiveEnterTimestamp,MainPID,MemoryCurrent"],
-            capture_output=True, text=True, timeout=3,
-        )
-        if _r.returncode == 0:
-            _kv = {}
-            for _line in _r.stdout.splitlines():
-                if "=" in _line:
-                    _k, _v = _line.split("=", 1)
-                    _kv[_k.strip()] = _v.strip()
-            service["active"] = (_kv.get("ActiveState") == "active")
-            service["since_iso"] = _kv.get("ActiveEnterTimestamp") or None
-            try:
-                service["pid"] = int(_kv.get("MainPID") or 0) or None
-            except Exception:
-                pass
-            try:
-                _mem = int(_kv.get("MemoryCurrent") or 0)
-                service["mem_mb"] = round(_mem / 1024 / 1024, 1) if _mem else None
-            except Exception:
-                pass
-    except Exception:
-        pass
-    # Uptime from /proc/<pid>/stat if we found the PID.
-    if service.get("pid"):
-        try:
-            with open("/proc/uptime") as _uf:
-                _sys_uptime = float(_uf.read().split()[0])
-            with open(f"/proc/{service['pid']}/stat") as _sf:
-                _starttime_jiffies = int(_sf.read().split()[21])
-            _hz = os.sysconf("SC_CLK_TCK")
-            service["uptime_sec"] = max(
-                0, int(_sys_uptime - _starttime_jiffies / _hz)
-            )
-        except Exception:
-            pass
     out["service"] = service
 
     # Operator-requested (Jun 10 2026): expose host hardware in the
@@ -24025,137 +24273,12 @@ def api_admin_health():
         pass
     out["system"] = system
 
-    # v0.5.78 (audit MEDIUM #9): disk-space visibility on the install
-    # + log paths. A full /tmp silently aborts install_dpdk.sh step
-    # 5; a full /var/lib/netgen corrupts bind_history.json's atomic
-    # rename. Operator has no warning until something fails.
-    disk = {}
-    import shutil as _shutil
-    for _label, _path in (
-        ("tmp", "/tmp"),
-        ("var_lib_netgen", "/var/lib/netgen"),
-        ("opt_netgen", "/opt/netgen-server"),
-    ):
-        try:
-            _u = _shutil.disk_usage(_path)
-            disk[_label] = {
-                # v0.5.330: stash raw bytes so the "Disk critical:
-                # X MB free" formatter can drop to KB/bytes when
-                # free < 1 MB (integer-divide otherwise floors to 0
-                # → operator can't tell 0-bytes from 900-KB).
-                "free_bytes": _u.free,
-                "free_mb": _u.free // (1024 * 1024),
-                "total_mb": _u.total // (1024 * 1024),
-            }
-        except Exception:
-            disk[_label] = None
-    # Operator-requested (Jun 10): enumerate every real mounted
-    # filesystem so the dashboard shows per-disk free/total, not
-    # just the three netgen-relevant paths.
-    mounts = []
-    try:
-        # Skip pseudo-FS types — they're not "disks" in the
-        # operator's mental model.
-        _skip_types = {
-            "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup",
-            "cgroup2", "pstore", "bpf", "tracefs", "debugfs",
-            "securityfs", "configfs", "fusectl", "mqueue",
-            "hugetlbfs", "ramfs", "rpc_pipefs", "autofs",
-            "binfmt_misc", "selinuxfs", "fuse.snapfuse",
-            "fuse.gvfsd-fuse", "nsfs", "overlay", "squashfs",
-        }
-        _seen_devices = set()
-        with open("/proc/mounts") as _mf:
-            for line in _mf:
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                device, mountpoint, fstype = parts[0], parts[1], parts[2]
-                if fstype in _skip_types:
-                    continue
-                # Dedupe bind mounts pointing at the same device.
-                if device.startswith("/dev/") and device in _seen_devices:
-                    continue
-                _seen_devices.add(device)
-                # Filter to mountpoints rooted in / (skip
-                # /var/lib/docker/overlay2/* containers).
-                if "/docker/" in mountpoint or "/containers/" in mountpoint:
-                    continue
-                try:
-                    _u = _shutil.disk_usage(mountpoint)
-                except Exception:
-                    continue
-                mounts.append({
-                    "mountpoint": mountpoint,
-                    "device": device,
-                    "fstype": fstype,
-                    "total_mb": _u.total // (1024 * 1024),
-                    "free_mb": _u.free // (1024 * 1024),
-                    "used_pct": (
-                        int(100 * (_u.total - _u.free) / _u.total)
-                        if _u.total else 0
-                    ),
-                })
-        # Sort largest-first so the boot disk floats to the top.
-        mounts.sort(key=lambda m: -m["total_mb"])
-        # Cap to 16 entries — enterprise boxes with many LUNs
-        # don't need to spam the dashboard.
-        if len(mounts) > 16:
-            mounts = mounts[:16]
-    except Exception as _de:
-        logging.debug(f"[DISK] /proc/mounts read failed: {_de}")
-    disk["mounts"] = mounts
-    # Operator-requested (Jun 10): show ALL block devices on the
-    # server, not just mounted partitions. lsblk -J emits a JSON
-    # tree of devices + their children (partitions). We flatten
-    # to a list with name / size / type / fstype / mountpoint /
-    # parent so the dashboard can group partitions under their
-    # parent disk.
-    block_devices = []
-    try:
-        _r = subprocess.run(
-            ["lsblk", "-J", "-b",
-             "-o", "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,SERIAL"],
-            capture_output=True, text=True, timeout=4,
-        )
-        if _r.returncode == 0 and _r.stdout.strip():
-            import json as _json
-            _bd = _json.loads(_r.stdout)
-            def _walk(nodes, parent=None):
-                for n in nodes or []:
-                    if not isinstance(n, dict):
-                        continue
-                    name = n.get("name") or ""
-                    if not name:
-                        continue
-                    # Skip loop devices + ramdisks — operator
-                    # cares about real disks + partitions.
-                    if name.startswith("loop") or name.startswith("ram"):
-                        continue
-                    try:
-                        size = int(n.get("size") or 0)
-                    except (TypeError, ValueError):
-                        size = 0
-                    entry = {
-                        "name": name,
-                        "parent": parent,
-                        "type": n.get("type") or "",
-                        "size_bytes": size,
-                        "fstype": n.get("fstype") or "",
-                        "mountpoint": n.get("mountpoint") or "",
-                        "model": (n.get("model") or "").strip(),
-                        "serial": (n.get("serial") or "").strip(),
-                    }
-                    block_devices.append(entry)
-                    _walk(n.get("children"), parent=name)
-            _walk(_bd.get("blockdevices"))
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
-    except Exception as _be:
-        logging.debug(f"[DISK] lsblk failed: {_be}")
-    # Cap to a sane upper bound.
-    disk["block_devices"] = block_devices[:64]
+    disk = dict(checks["folders"] or {
+        "tmp": None, "var_lib_netgen": None, "opt_netgen": None})
+    disk["mounts"] = checks["mounts"] or []
+    disk["block_devices"] = checks["block_devices"] or []
     out["disk"] = disk
+    out["disks"] = checks["disks"] or []
     # Stash disk warnings — the main `issues` list isn't created
     # until later in the function. Merged in below.
     # v0.5.85 hot-fix: `disk` now has a "mounts" key (list) too,
@@ -24196,64 +24319,10 @@ def api_admin_health():
                 f"Disk low: {_label} only {_info['free_mb']} MB free"
             )
 
-    # v0.5.74 (audit F6): RDMA stack status.
-    # Pre-fix /api/admin/health surfaced DPDK / vfio / hugepages /
-    # tx_worker / IOMMU but NOTHING about RDMA. The admin console
-    # couldn't tell the operator if perftest was installed, if the
-    # RDMA modules were loaded, or if any HCA ports were active —
-    # they had to poll /api/rdma/devices + something we didn't have
-    # for module state.
-    rdma = {
-        "perftest_installed": False,
-        "tools": {},
-        "modules_loaded": {},
-        "hca_count": 0,
-        "ports_active": 0,
-        "ports_total": 0,
+    out["rdma"] = checks["rdma"] or {
+        "perftest_installed": False, "tools": {}, "modules_loaded": {},
+        "hca_count": 0, "ports_active": 0, "ports_total": 0,
     }
-    try:
-        # perftest CLI tools — same list install_rdma.sh installs.
-        for tool in ("ib_send_bw", "ib_write_bw", "ib_read_bw",
-                     "ib_send_lat", "rping"):
-            import shutil as _sh
-            rdma["tools"][tool] = bool(_sh.which(tool))
-        rdma["perftest_installed"] = rdma["tools"].get(
-            "ib_send_bw", False
-        )
-        # RDMA kernel modules — same list install_rdma.sh writes
-        # to /etc/modules-load.d/netgen-rdma.conf (v0.5.62 sync'd
-        # this to the canonical set).
-        for mod in ("ib_uverbs", "rdma_cm", "rdma_ucm",
-                    "ib_umad", "iw_cm"):
-            rdma["modules_loaded"][mod] = _module_loaded(mod)
-        # HCA + port count from /sys/class/infiniband.
-        try:
-            _ib_root = "/sys/class/infiniband"
-            if os.path.isdir(_ib_root):
-                _hcas = [
-                    h for h in os.listdir(_ib_root)
-                    if os.path.isdir(os.path.join(_ib_root, h))
-                ]
-                rdma["hca_count"] = len(_hcas)
-                for hca in _hcas:
-                    _ports_dir = os.path.join(_ib_root, hca, "ports")
-                    if not os.path.isdir(_ports_dir):
-                        continue
-                    for port in os.listdir(_ports_dir):
-                        rdma["ports_total"] += 1
-                        try:
-                            with open(os.path.join(_ports_dir, port, "state")) as _sf:
-                                state = _sf.read().strip()
-                            # State format: "4: ACTIVE" / "1: DOWN"
-                            if "ACTIVE" in state.upper():
-                                rdma["ports_active"] += 1
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-    except Exception as _re:
-        logging.debug(f"[ADMIN HEALTH] RDMA probe failed: {_re}")
-    out["rdma"] = rdma
 
     # v0.5.69 (audit H1): version-vs-target match for libdpdk.
     # The install_dpdk.sh script targets 23.11 (v0.5.61 added the
@@ -24331,6 +24400,25 @@ def api_admin_health():
     out["issues"] = issues
     out["degraded"] = bool(issues)
     out["health"] = "degraded" if issues else "healthy"
+
+    # The same things in words, for the page. `issues` stays as released
+    # clients know it.
+    services = checks["services"] or {}
+    out["engine"] = {
+        **(checks["engine"] or admin_status.no_engine(
+            "Docker did not answer in time.")),
+        "containerd": services.get("containerd"),
+        "docker_service": services.get("docker"),
+    }
+    out["dpdk"]["vendor_copy"] = vendor_copy
+    out["dpdk"]["ready"], out["dpdk"]["next_step"] = (
+        admin_status.dpdk_next_step(out, vendor_copy))
+    out["build"] = checks["build"]
+    out["auth_required"] = bool(_AUTH_TOKEN_MAP)
+    if checks["memory"]:
+        not_read.append(("bad", "dpdk", checks["memory"]))
+    out["problems"] = admin_status.problems(out, late, not_read)
+    out["summary"] = admin_status.summary(out["problems"])
 
     return jsonify(out)
 
