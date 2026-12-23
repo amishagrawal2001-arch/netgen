@@ -11706,6 +11706,38 @@ def configure_bgp():
         # neighbor, is deleted after this point.
         _job_seq = next(_BGP_JOB_SEQ)
 
+        # v0.5.428: take the internal keys out of the config: they steer
+        # this request and are never stored. What remains empty, e.g. of
+        # {"_marked_for_removal": true}, is not a config.
+        from utils.bgp import bgp_config_is_empty, bgp_config_neighbors, bgp_removed_families
+        apply_address_families = bgp_config.get("_apply_address_families") or []
+        if isinstance(apply_address_families, str):
+            apply_address_families = [apply_address_families]
+        apply_address_families = [str(af).strip().lower() for af in apply_address_families]
+        removed_families = bgp_removed_families(bgp_config)
+        is_partial_apply = bool(apply_address_families)
+        if bgp_config_is_empty(bgp_config):
+            if not removed_families:
+                return jsonify({"error": "Missing device_id or BGP configuration"}), 400
+            is_partial_apply = True   # nothing to apply, only to remove
+        bgp_config = {k: v for k, v in bgp_config.items() if not str(k).startswith("_")}
+        if removed_families:
+            err = _bgp_delete_families(device_id, removed_families, bgp_config)
+            if err is not None:
+                return jsonify(err[0]), err[1]
+        bgp_config = _bgp_config_in_scope(
+            device_id, bgp_config, removed_families,
+            apply_address_families if is_partial_apply else ["ipv4", "ipv6"])
+        if removed_families and not bgp_config_neighbors(bgp_config):
+            # No address family left: that is a delete of BGP.
+            body, status = _bgp_delete_from_device(device_id, device_db.get_device(device_id) or {})
+            if status not in (200, 404):   # 404: the container is gone, and BGP with it
+                return jsonify(body), status
+            return jsonify({
+                "status": "removed", "device_id": device_id, "device_name": device_name,
+                "neighbor_ip": "", "neighbor_as": "", "route_added": False, "warnings": [],
+            }), 200
+
         # Import FRR Docker utilities
         from utils.frr_docker import configure_bgp_neighbor
         
@@ -11714,9 +11746,6 @@ def configure_bgp():
         logging.info(f"BGP Config Keys: {list(bgp_config.keys())}")
         
         # Check if this is a partial apply (only selected address families)
-        apply_address_families = bgp_config.get("_apply_address_families", [])
-        is_partial_apply = bool(apply_address_families)
-        
         if is_partial_apply:
             logging.info(f"[BGP CONFIGURE] Partial apply detected for address families: {apply_address_families}")
             # Get existing BGP config to preserve unselected families
@@ -12320,7 +12349,8 @@ def configure_bgp():
         success = True
         
         # Configure IPv4 BGP neighbors (handle single or multiple neighbors uniformly)
-        if ipv4_enabled and bgp_config.get("bgp_neighbor_ipv4"):
+        if (ipv4_enabled and bgp_config.get("bgp_neighbor_ipv4")
+                and (not is_partial_apply or "ipv4" in apply_address_families)):
             ipv4_neighbors_str = bgp_config.get("bgp_neighbor_ipv4", "")
             ipv4_neighbors_list = [n.strip() for n in ipv4_neighbors_str.split(",") if n.strip()] if ipv4_neighbors_str else []
             
@@ -12371,7 +12401,8 @@ def configure_bgp():
                         logging.error(f"[BGP CONFIGURE] Failed to configure IPv4 BGP neighbor {neighbor_ip}")
         
         # Configure IPv6 BGP neighbors (handle single or multiple neighbors uniformly)
-        if ipv6_enabled and bgp_config.get("bgp_neighbor_ipv6"):
+        if (ipv6_enabled and bgp_config.get("bgp_neighbor_ipv6")
+                and (not is_partial_apply or "ipv6" in apply_address_families)):
             ipv6_neighbors_str = bgp_config.get("bgp_neighbor_ipv6", "")
             ipv6_neighbors_list = [n.strip() for n in ipv6_neighbors_str.split(",") if n.strip()] if ipv6_neighbors_str else []
             
@@ -12524,6 +12555,17 @@ def configure_bgp():
                     if s.strip()]
         _v4_neighbors = _split_neighbor_field(bgp_config.get("bgp_neighbor_ipv4", ""))
         _v6_neighbors = _split_neighbor_field(bgp_config.get("bgp_neighbor_ipv6", ""))
+        if is_partial_apply:
+            # v0.5.428: the pools of a family that is not being applied
+            # stay as they are; re-applying them would withdraw the routes
+            # for a moment.
+            if "ipv4" not in apply_address_families:
+                _v4_neighbors = []
+            if "ipv6" not in apply_address_families:
+                _v6_neighbors = []
+            route_pools_per_neighbor = {
+                n: pools for n, pools in (route_pools_per_neighbor or {}).items()
+                if _bgp_families_of([n])[0].lower() in apply_address_families}
         all_configured_neighbors = _v4_neighbors + _v6_neighbors
         # Preserve legacy neighbor_ip for downstream code that still
         # expects a single value (mostly logging + the v0.5.197
@@ -12973,6 +13015,71 @@ def _bgp_delete_from_device(device_id, device):
         "device_id": device_id,
         "docker_cleanup": running,
     }, 200
+
+
+def _bgp_delete_families(device_id, families, bgp_config):
+    """v0.5.428: delete these address families from a device's BGP, in FRR
+    and then in the database. Returns None, or ``(json_body, http_status)``
+    when FRR refused; the database then still has them."""
+    from utils.bgp import (
+        BgpFrrError, bgp_config_neighbor_names, bgp_config_without_families,
+        remove_bgp_families_from_frr, split_bgp_neighbors,
+    )
+    device = device_db.get_device(device_id) or {}
+    names = [n for n in bgp_config_neighbor_names(device.get("bgp_config")) + bgp_config_neighbor_names(bgp_config)
+             if _bgp_families_of([n])[0].lower() in families]
+    _bgp_note_removed(device_id, split_bgp_neighbors(names))
+    what = "/".join({"ipv4": "IPv4", "ipv6": "IPv6"}[f] for f in families)
+    with _bgp_device_config_lock(device_id):
+        container, vrf_name, err = _bgp_device_container(device_id, device)
+        if err is not None and err[1] != 404:
+            return {"error": f"Failed to remove {what} BGP: {err[0]['error']}"}, err[1]
+        # (A stopped or missing container is built anew, without BGP.)
+        if container is not None and container.status not in ("exited", "created", "dead"):
+            try:
+                names += remove_bgp_families_from_frr(container, vrf_name, families, names)
+            except BgpFrrError as exc:
+                logging.error(f"[BGP CONFIGURE] {device_id}: {exc}")
+                return {"error": f"Failed to remove {what} BGP: {exc}"}, 500
+        if not device:
+            return None
+        update = {"bgp_established": any(
+            device.get(f"bgp_{f}_established") for f in ("ipv4", "ipv6") if f not in families)}
+        for family in families:
+            update.update({f"bgp_{family}_established": False, f"bgp_{family}_state": "Unknown"})
+        if device.get("bgp_config"):
+            update["bgp_config"] = bgp_config_without_families(device["bgp_config"], families)
+        if not device_db.update_device(device_id, update):
+            return {"error": f"Failed to remove {what} BGP: the database could not be updated"}, 500
+        _bgp_drop_pool_attachments(device_id, names)
+    logging.info(f"[BGP CONFIGURE] {what} BGP removed from device {device_id}")
+    return None
+
+
+def _bgp_config_in_scope(device_id, bgp_config, removed_families, families):
+    """The config to apply: `bgp_config` for the address families in scope,
+    the stored one for the others, so that they stay exactly as they are,
+    whatever the client sent for them."""
+    from utils.bgp import bgp_config_is_empty, bgp_config_without_families
+    from utils.isis import _isis_config_dict
+    config = bgp_config_without_families(bgp_config, removed_families)
+    others = [f for f in ("ipv4", "ipv6") if f not in families and f not in removed_families]
+    if not others:
+        return config
+    stored = _isis_config_dict((device_db.get_device(device_id) or {}).get("bgp_config"))
+    if bgp_config_is_empty(stored):
+        return {**config, **{f"{f}_enabled": False for f in others}}
+    for family in others:
+        config[f"{family}_enabled"] = stored.get(
+            f"{family}_enabled", bool(stored.get(f"bgp_neighbor_{family}")))
+        for key in (f"bgp_neighbor_{family}", f"bgp_update_source_{family}"):
+            config[key] = stored.get(key, "")
+    if "route_pools" in config or stored.get("route_pools"):
+        config["route_pools"] = {
+            n: p for source, wanted in ((config, False), (stored, True))
+            for n, p in (source.get("route_pools") or {}).items()
+            if (_bgp_families_of([n])[0].lower() in others) is wanted}
+    return config
 
 
 def _bgp_families_of(neighbors):

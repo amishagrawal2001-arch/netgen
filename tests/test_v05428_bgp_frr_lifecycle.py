@@ -933,6 +933,147 @@ def test_delete_overtakes_waiting_route_pool_jobs(rig, monkeypatch):
     assert_bgp_deleted(rig)
 
 
+# ─── one address family deleted ──────────────────────────────────────
+
+
+@pytest.mark.parametrize("family,gone,kept", [("ipv6", A6, A4), ("ipv4", A4, A6)])
+@pytest.mark.parametrize("scope", ["other", "both", "same", None])
+def test_a_deleted_family_leaves_frr_and_the_database(rig, family, gone, kept, scope):
+    pools = {A4: ["p4"], A6: ["p6"]}
+    assert rig.configure(config(pools=pools)) == 200, rig.last
+    rig.established("ipv4", "ipv6")
+    others, before = rig.others(), rig.bgp()
+    other = {"ipv4": "ipv6", "ipv6": "ipv4"}[family]
+
+    cfg = config(v4="" if family == "ipv4" else A4, v6="" if family == "ipv6" else A6,
+                 pools={kept: pools[kept]}, _removed_address_families=[family.upper()])
+    if scope:
+        cfg["_apply_address_families"] = {"other": [other], "both": ["ipv4", "ipv6"], "same": [family]}[scope]
+    assert rig.configure(cfg) == 200, rig.last
+
+    assert rig.neighbors() == {kept: False}
+    after = rig.bgp()
+    assert not [l for l in after if gone in l]
+    kept_slug = re.sub("[.:]", "_", kept)
+    assert not [h for h in rig.bgp_leftovers() if re.sub("[.:]", "_", gone) in h]
+    assert [h for h in rig.bgp_leftovers() if kept_slug in h]
+    assert sorted(l for l in after if kept in l) == sorted(l for l in before if kept in l)
+    # Only the kept family's network and pool routes are left.
+    assert [l for l in after if l.startswith("network ")] == [
+        "network 10.77.0.0/24" if other == "ipv4" else "network 2001:db8:77::/64"]
+    assert rig.others() == others
+    assert ("2001:db8:100::1/128" in rig.statics()) == (kept == A6)
+    assert ("172.16.0.1/32" in rig.statics()) == (kept == A4)
+
+    stored = rig.row()["bgp_config"]
+    assert stored[f"{family}_enabled"] is False and stored[f"{other}_enabled"] is True
+    assert stored[f"bgp_neighbor_{family}"] == "" and stored[f"bgp_neighbor_{other}"] == kept
+    assert stored["route_pools"] == {kept: pools[kept]}
+    assert not [k for k in stored if k.startswith("_")]
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", kept}
+    assert "BGP" in rig.row()["protocols"]
+    status = rig.status()
+    assert (status[f"bgp_{family}_established"], status[f"bgp_{family}_state"]) == (0, "Unknown")
+    assert (status[f"bgp_{other}_established"], status[f"bgp_{other}_state"]) == (1, "Established")
+
+    assert rig.frr.bgpd_up
+
+    # The client repeats it until it saw a 200.
+    running, row = rig.frr.running_config(), rig.row()["bgp_config"]
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.frr.running_config() == running and rig.row()["bgp_config"] == row
+
+
+def test_a_deleted_family_goes_under_the_as_number_frr_runs(rig):
+    assert rig.configure(config()) == 200
+    rig.db.update_device(DEVICE_ID, {"bgp_config": config(bgp_asn="65010")})
+    from utils.bgp import configure_bgp_for_device
+    # Applied through /api/device/apply and /api/device/start as well,
+    # which hand the config straight to this function.
+    cfg = config(v6="", _removed_address_families=["ipv6"])
+    assert configure_bgp_for_device(DEVICE_ID, cfg, "10.77.0.1/24", "2001:db8:77::1/64", "bgpA") is True
+    assert rig.neighbors() == {A4: False}
+    assert cfg["_removed_address_families"] == ["ipv6"]   # the caller's dict is its own
+
+    # Nothing to configure, but IPv4 was not deleted: it stays.
+    v6_only = config(v4="", v6="", _removed_address_families=["ipv6"])
+    assert configure_bgp_for_device(DEVICE_ID, v6_only, None, None, "bgpA") is True
+    assert rig.neighbors() == {A4: False}
+    both = config(v4="", v6="", _removed_address_families=["ipv4", "ipv6"])
+    assert configure_bgp_for_device(DEVICE_ID, both, None, None, "bgpA") is True
+    assert rig.bgp_leftovers() == []
+
+
+@pytest.mark.parametrize("how", ["rejected", "ignored"])
+def test_failed_family_delete_is_a_500_and_the_database_keeps_it(rig, how):
+    assert rig.configure(config(pools={A6: ["p6"]})) == 200
+    before = rig.row()["bgp_config"]
+    if how == "rejected":
+        rig.frr.reject[f"no neighbor {A6}"] = "% Failed: something in FRR"
+    else:
+        rig.frr.ignore.add(f"no neighbor {A6}")
+    cfg = config(v6="", _removed_address_families=["ipv6"], _apply_address_families=["ipv4"])
+    assert rig.configure(cfg) == 500
+    assert A6 in rig.last["error"] or "something in FRR" in rig.last["error"]
+    assert rig.row()["bgp_config"] == before
+    assert A6 in rig.db.get_device_route_pools(DEVICE_ID)
+
+
+def test_deleting_the_last_family_removes_bgp(rig):
+    others = rig.others()
+    assert rig.configure(config(pools={A4: ["p4"], A6: ["p6"]})) == 200
+    cfg = config(v4="", v6="", _removed_address_families=["ipv4", "ipv6"])
+    assert rig.configure(cfg) == 200, rig.last
+    assert_bgp_deleted(rig)
+    assert rig.others() == others
+    assert rig.configure(cfg) == 200, rig.last
+    assert_bgp_deleted(rig)
+
+
+def test_a_client_that_does_not_send_the_key_gets_the_partial_apply(rig):
+    """Out of scope and not listed as removed: stays exactly as it is, in
+    FRR and in the database."""
+    assert rig.configure(config(pools={A6: ["p6"]})) == 200
+    before = rig.bgp()
+    cfg = config(v4=B4, v6="", _apply_address_families=["IPv4"])
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.neighbors() == {A6: False, B4: False}
+    assert sorted(l for l in rig.bgp() if A6 in l) == sorted(l for l in before if A6 in l)
+    stored = rig.row()["bgp_config"]
+    assert stored["bgp_neighbor_ipv4"] == B4 and stored["bgp_neighbor_ipv6"] == A6
+    assert stored["ipv6_enabled"] is True and stored["route_pools"] == {A6: ["p6"]}
+    assert not [k for k in stored if k.startswith("_")]
+
+
+def test_detached_pools_leave_the_inbound_permit_all(rig):
+    """A neighbor keeps the inbound route-map it has when BGP is applied
+    again, but not one that is about to be deleted."""
+    assert rig.configure(config(pools={A4: ["p4"], A6: ["p6"]})) == 200
+    assert f"neighbor {A4} route-map RM-IMPORT-10_77_0_2 in" in rig.bgp()
+    assert rig.configure(config()) == 200
+    assert [l for l in rig.bgp() if "route-map" in l and not l.endswith("NETGEN-IMPORT-ALL in")] == []
+    assert len([l for l in rig.bgp() if l.endswith("NETGEN-IMPORT-ALL in")]) == 3   # A6 in both families
+
+
+@pytest.mark.parametrize("cfg", [{"_marked_for_removal": True}, {"_marked_for_removal": True, "bgp_asn": ""}])
+def test_a_config_of_internal_markers_only_is_not_a_config(rig, cfg):
+    assert rig.configure(config()) == 200
+    before = rig.row()["bgp_config"]
+    assert rig.configure(cfg) == 400
+    assert rig.row()["bgp_config"] == before
+    assert rig.neighbors() == {A4: False, A6: False}
+    # Nothing of the kind is stored for a new device either.
+    rig.db.remove_device(DEVICE_ID)
+    assert rig.configure(cfg) == 400
+    assert rig.row() is None
+
+
+def test_internal_keys_are_not_stored_for_a_new_device(rig):
+    rig.db.remove_device(DEVICE_ID)
+    assert rig.configure(config(v6="", _apply_address_families=["ipv4"])) == 200, rig.last
+    assert not [k for k in rig.row()["bgp_config"] if k.startswith("_")]
+
+
 # ─── round trip ──────────────────────────────────────────────────────
 
 

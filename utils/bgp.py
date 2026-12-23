@@ -1384,12 +1384,39 @@ def bgp_config_neighbor_names(bgp_config: Any) -> List[str]:
     return list(dict.fromkeys(n for n in [*names, *(pools if isinstance(pools, dict) else ())] if n))
 
 
+def _neighbor_family(neighbor: str) -> str:
+    return "ipv6" if ":" in neighbor else "ipv4"
+
+
 def bgp_config_is_empty(bgp_config: Any) -> bool:
     """True when there is nothing in it but internal markers and empty
     values, e.g. the {"_marked_for_removal": true} a client leaves behind
     after a Delete. That is no config and must never be stored."""
     return all(str(k).startswith("_") or v in (None, "", [], {})
                for k, v in _config_dict(bgp_config).items())
+
+
+def bgp_removed_families(bgp_config: Any) -> List[str]:
+    """Address families the client deleted: `_removed_address_families`,
+    in any letter case."""
+    raw = _config_dict(bgp_config).get("_removed_address_families") or []
+    wanted = {str(f).strip().lower() for f in ([raw] if isinstance(raw, str) else raw)}
+    return [f for f in _BGP_FAMILIES if f in wanted]
+
+
+def bgp_config_without_families(bgp_config: Any, families: List[str]) -> Dict[str, Any]:
+    """Copy of a BGP config with these address families off (flag,
+    neighbors, update-source, route pools) and the marker for them gone."""
+    config = dict(_config_dict(bgp_config))
+    config.pop("_removed_address_families", None)
+    for family in families:
+        config[f"{family}_enabled"] = False
+        config[f"bgp_neighbor_{family}"] = ""
+        config[f"bgp_update_source_{family}"] = ""
+    if isinstance(config.get("route_pools"), dict):
+        config["route_pools"] = {n: p for n, p in config["route_pools"].items()
+                                 if _neighbor_family(n) not in families}
+    return config
 
 
 def _exec_output(result) -> str:
@@ -1596,6 +1623,83 @@ def remove_bgp_from_frr(container, device_id: str, vrf_name: str) -> List[str]:
     return [n for inst in instances for n in inst["neighbors"]]
 
 
+def _family_removal_lines(running_config: str, vrf_name: str, families: List[str],
+                          spellings: List[str]) -> List[str]:
+    """The lines remove_bgp_families_from_frr sends; policies first, see
+    _bgp_removal_lines."""
+    lines = []
+    blocks = _bgp_blocks(running_config)
+    owned = set()
+    for inst in _device_bgp_blocks(running_config, vrf_name):
+        gone = [n for n in inst["neighbors"] if _neighbor_family(n) in families]
+        names = [*gone, *(s for s in spellings if _neighbor_family(s) in families)]
+        slugs = {re.sub(r"[^0-9A-Za-z]", "_", n) for n in names}
+        owned |= {f"{kind}-{slug}" for slug in slugs
+                  for kind in ("PL-EXPORT", "PL-IMPORT", "RM-EXPORT", "RM-IMPORT",
+                               "RM-EXPORT-IPV6", "RM-IMPORT-IPV6")}
+        if not gone:
+            continue   # e.g. the template's instance: nothing of ours in it
+        body = [f"no neighbor {n}" for n in gone]
+        family = None
+        for raw in inst["lines"]:
+            words = raw.split()
+            if words[0] == "address-family":
+                family = words[1] if words[2:] == ["unicast"] else None
+            elif words[0] == "exit-address-family":
+                family = None
+            elif family and ((words[0] == "network" and family in families)
+                             or (words[:2] == ["redistribute", "static"] and words[-1] in owned)):
+                what = f"network {words[1]}" if words[0] == "network" else " ".join(words)
+                body += [f"address-family {family} unicast", f"no {what}", "exit-address-family"]
+        lines += [inst["clause"], *body, "exit"]
+    headers = {inst["clause"] for inst in _device_bgp_blocks(running_config, vrf_name)}
+    if not owned:
+        return lines
+    return _drop_policy_lines([b for b in blocks if b[0] not in headers], owned.__contains__) + lines
+
+
+def remove_bgp_families_from_frr(container, vrf_name: str, families: List[str],
+                                 spellings: Any = ()) -> List[str]:
+    """Remove every neighbor of `families` from the device's BGP, with the
+    networks, route-maps, prefix-lists and pool routes only they use; the
+    other family is not touched. `spellings` are the neighbors as the
+    client wrote them (pool objects are named after that). Returns the
+    neighbors removed; BgpFrrError when one is still there."""
+    running = read_bgp_running_config(container)
+    instances = _device_bgp_blocks(running, vrf_name)
+    if not instances:
+        _require_bgpd(container)
+    spellings = [str(s).strip() for s in spellings if s]
+    lines = _family_removal_lines(running, vrf_name, families, spellings)
+    if lines:
+        apply_bgp_lines(container, lines)
+        left = _family_removal_lines(read_bgp_running_config(container), vrf_name, families, spellings)
+        if left:
+            raise BgpFrrError(f"FRR still has it after `{next(line for line in left if line.startswith('no '))}`")
+    return [n for inst in instances for n in inst["neighbors"] if _neighbor_family(n) in families]
+
+
+def _neighbors_with_inbound_map(container, vrf_name: str) -> set:
+    """{(ipv4|ipv6, neighbor)} that have an inbound route-map in FRR.
+    Empty when the running config cannot be read."""
+    try:
+        running = read_bgp_running_config(container)
+    except Exception as exc:
+        logging.warning(f"[BGP] Could not read the inbound route-maps in use: {exc}")
+        return set()
+    defined = {header.split()[1] for header, _lines in _bgp_blocks(running) if header.startswith("route-map ")}
+    bound = set()
+    for inst in _device_bgp_blocks(running, vrf_name):
+        family = None
+        for words in (raw.split() for raw in inst["lines"]):
+            if words[0] == "address-family":
+                family = words[1] if words[2:] == ["unicast"] else None
+            elif (family and inst["vrf"] == (vrf_name or "") and len(words) == 5 and words[2] == "route-map"
+                    and words[4] == "in" and words[3] in defined):
+                bound.add((family, words[1]))
+    return bound
+
+
 def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None, ipv6: str = None, device_name: str = None) -> bool:
     """
     Configure BGP for a device in FRR container.
@@ -1627,6 +1731,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         loopback_ipv6 = None
         device_ipv4 = None
         device_ipv6 = None
+        device_data = None
         try:
             from utils.device_database import DeviceDatabase
             device_db = DeviceDatabase()
@@ -1652,6 +1757,25 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         except Exception as e:
             logging.warning(f"[BGP] Could not retrieve device data from database: {e}")
         
+        # v0.5.428: an address family the client deleted
+        # (`_removed_address_families`) goes from FRR whichever families
+        # are being applied, and is not configured again below.
+        removed_families = bgp_removed_families(bgp_config)
+        if removed_families:
+            vrf_name = frr_manager.vrf_name_for_device(device_id) or ""
+            remove_bgp_families_from_frr(
+                container, vrf_name, removed_families,
+                bgp_config_neighbor_names(bgp_config)
+                + bgp_config_neighbor_names((device_data or {}).get("bgp_config")))
+            bgp_config = bgp_config_without_families(bgp_config, removed_families)
+            if not bgp_config_neighbors(bgp_config):
+                # Nothing to configure. (FRR may still have the other
+                # family: a partial apply does not mention it.)
+                if not (bgp_instance_in_frr(container, vrf_name) or {}).get("neighbors"):
+                    logging.info(f"[BGP] No BGP neighbor left for device {device_id}, removing BGP")
+                    remove_bgp_from_frr(container, device_id, vrf_name)
+                return True
+
         # Router ID must be loopback IPv4
         if loopback_ipv4:
             router_id = loopback_ipv4
@@ -1833,6 +1957,16 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             logging.warning(f"[BGP] No BGP neighbors configured for device {device_id}")
             return False
         
+        # v0.5.428: a neighbor keeps the inbound route-map it has, e.g. the
+        # RM-IMPORT-<slug> of its route pools: a partial apply also comes
+        # through here for the address family that is not being applied, and
+        # nothing would bind that map again.
+        _has_inbound = _neighbors_with_inbound_map(
+            container, frr_manager.vrf_name_for_device(device_id) or "")
+
+        def _inbound_policy(family, neighbors):
+            return [bgp_inbound_permit_all_neighbor_line(n) for n in neighbors if (family, n) not in _has_inbound]
+
         # Configure IPv4 address family if IPv4 neighbor exists
         if neighbor_ipv4:
             logging.info(f"[BGP] Configuring IPv4 address family for neighbor {neighbor_ipv4}")
@@ -1842,7 +1976,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                     f"neighbor {_nbr} activate",
                     # v0.5.428: inbound policy (route-pool configure swaps
                     # in RM-IMPORT-<slug>; outbound untouched).
-                    bgp_inbound_permit_all_neighbor_line(_nbr),
+                    *_inbound_policy("ipv4", [_nbr]),
                 ])
 
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
@@ -1874,7 +2008,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                 vtysh_commands.extend([
                     f"neighbor {_nbr} activate",
                     # v0.5.428: inbound policy — see the IPv4 block above.
-                    bgp_inbound_permit_all_neighbor_line(_nbr),
+                    *_inbound_policy("ipv6", [_nbr]),
                 ])
 
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
@@ -1905,7 +2039,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             # route discarded. Activation (and so outbound) is unchanged.
             vtysh_commands.extend([
                 "address-family ipv4 unicast",
-                *(bgp_inbound_permit_all_neighbor_line(_nbr) for _nbr in neighbors_ipv6),
+                *_inbound_policy("ipv4", neighbors_ipv6),
                 "exit-address-family",
             ])
 
