@@ -544,6 +544,16 @@ class ISISHandler:
         return {**config, **{flag: on for flag, on in flags if on or config.get(flag) is False}}
 
     @staticmethod
+    def _isis_before_new_address(device, af):
+        """`device` is about to get an `af` address in the device table. If
+        it has none yet, IS-IS may be off for `af` only for that reason
+        (older versions stored it so): turn it on."""
+        config, flag = ISISHandler._isis_config(device), f"{af.lower()}_enabled"
+        has = dict(zip(("IPv4", "IPv6"), ISISHandler._isis_addressed_families(device)))
+        if config.get(flag) is False and not has[af]:
+            config[flag] = True
+
+    @staticmethod
     def _keep_old_format_isis(device):
         """Device Apply turns a protocols dict into a list of names: move the
         IS-IS config, or its removal marker, out of it first."""

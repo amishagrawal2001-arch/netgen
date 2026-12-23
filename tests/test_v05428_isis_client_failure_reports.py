@@ -954,6 +954,28 @@ def test_editing_an_ipv4_device_does_not_bring_the_ipv6_row_back(env, monkeypatc
     assert _families(env) == ["IPv4"]
 
 
+def _type_ipv6(env, value):
+    """Type an address in the device table."""
+    _select_device(env)
+    table = env.tab.devices_table
+    table.item(table.currentRow(), env.tab.COL["IPv6"]).setText(value)
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+def test_a_first_address_typed_in_the_device_table_runs_isis(env, old_format):
+    device = env.add(config=OLD_BULK_IPV4)
+    if old_format:
+        _old_format(device, OLD_BULK_IPV4)
+    _type_ipv6(env, V6)
+    assert device["IPv6"] == V6
+    assert _families(env) == _runs(env, device) == ["IPv4", "IPv6"]
+    # A family deleted while it has an address stays deleted.
+    _delete_rows(env, "IPv6")
+    _type_ipv6(env, "2001:db8::3")
+    assert device["IPv6"] == "2001:db8::3"
+    assert _families(env) == _runs(env, device) == ["IPv4"]
+
+
 def test_inline_edit_does_not_bring_an_unticked_family_back(env, monkeypatch):
     """Edit Device updates isis_config only. The inline edit then merged into
     the older is_is_config, where IPv6 was still on."""

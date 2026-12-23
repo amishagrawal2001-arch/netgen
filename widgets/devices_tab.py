@@ -12049,6 +12049,8 @@ class DevicesTab(QWidget):
             for iface, devices in self.main_window.all_devices.items():
                 for device in devices:
                     if device.get("device_id") == device_id:
+                        if key in ("IPv4", "IPv6") and new_value:
+                            ISISHandler._isis_before_new_address(device, key)
                         device[key] = new_value
                         return
         except Exception as exc:
