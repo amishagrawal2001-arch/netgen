@@ -325,6 +325,31 @@ print('OK')
 """)
 
 
+def test_flags_ticked_before_picking_a_tarball_do_not_crash():
+    """The boxes are greyed out for a tarball but stay ticked. Install
+    then called QPlainTextEdit.append, which does not exist: the client
+    aborted."""
+    _run(r"""
+import tempfile
+isd.SshInstallWorker = FakeWorker
+tarball = os.path.join(tempfile.mkdtemp(), 'netgen-server-0.5.428-linux-x86_64.tar.gz')
+open(tarball, 'w').close()
+dlg = open_fresh()
+settle(dlg)
+dlg.pkg_file_rb.click()
+fill(dlg)
+dlg.ssh_wheel.setText('/x/a.whl')
+dlg.flag_no_dpdk.setChecked(True)
+dlg.flag_skip_dpdk_build.setChecked(True)
+dlg.ssh_wheel.setText(tarball)
+dlg.ssh_btn.click()
+assert workers[0].args['tarball_path'] == tarball and workers[0].args['extra_flags'] == []
+log = dlg.log_view.toPlainText()
+assert '--no-dpdk: ignored' in log and '--skip-dpdk-build: ignored' in log
+print('OK')
+""")
+
+
 def test_install_looks_again_after_a_failed_lookup():
     _run(r"""
 isd.SshInstallWorker = FakeWorker

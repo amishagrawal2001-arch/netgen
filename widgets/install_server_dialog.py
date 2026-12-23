@@ -3020,19 +3020,20 @@ class InstallServerDialog(QDialog):
         # flags AND log a one-line "ignored: ..." so the operator
         # knows the checkbox state didn't carry forward.
         flags = []
+        ignored = []  # logged once the worker is started (that clears the log)
         is_tarball_mode = bool(wheel) and wheel.lower().endswith(".tar.gz")
         if self.flag_no_dpdk.isChecked():
             if is_tarball_mode:
-                self.log_view.append(
+                ignored.append(
                     "[client] --no-dpdk: ignored on tarball install "
-                    "(netgen-install handles DPDK via runtime detection)"
+                    "(netgen-install handles DPDK via runtime detection)\n"
                 )
             else:
                 flags.append("--no-dpdk")
         if self.flag_skip_dpdk_build.isChecked():
             if is_tarball_mode:
-                self.log_view.append(
-                    "[client] --skip-dpdk-build: ignored on tarball install"
+                ignored.append(
+                    "[client] --skip-dpdk-build: ignored on tarball install\n"
                 )
             else:
                 flags.append("--skip-dpdk-build")
@@ -3051,6 +3052,8 @@ class InstallServerDialog(QDialog):
             extra_flags=flags,
             resume_mode=resume_mode,
         )
+        for note in ignored:
+            self._append_log(note)
 
     def _launch_install(self, *, host, user, port, password, key_path,
                         resume_mode, wheel_path="", installer_path="",
