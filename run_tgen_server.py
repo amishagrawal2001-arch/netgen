@@ -35,6 +35,7 @@ from utils import admin_status
 from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
 from utils import own_calls
+from utils.other_sites import from_browser as _from_browser
 from utils.other_sites import other_site as _other_site
 from utils.other_sites import strange_name as _strange_name
 
@@ -4814,7 +4815,6 @@ def device_isis_start():
     """Start ISIS on a device."""
     data = request.get_json()
     logging.info(f"[ISIS START] Incoming request from {request.remote_addr}")
-    logging.debug(f"[ISIS START] Headers: {dict(request.headers)}")
     logging.info(f"[ISIS START] Payload: {data}")
     if not data:
         return jsonify({"error": "Missing ISIS configuration"}), 400
@@ -5364,7 +5364,6 @@ def configure_isis():
     """Configure ISIS for a specific device using FRR."""
     data = request.get_json()
     logging.info(f"[ISIS CONFIGURE] Incoming request from {request.remote_addr}")
-    logging.debug(f"[ISIS CONFIGURE] Headers: {dict(request.headers)}")
     logging.info(f"[ISIS CONFIGURE] Payload: {data}")
     
     if not data:
@@ -16843,8 +16842,6 @@ def import_devices():
         # We re-enter apply_device() in-process by POSTing to the
         # local Flask server — avoids duplicating the apply pipeline
         # but adds an HTTP hop. For typical batches this is fine.
-        import requests as _requests
-
         for entry in devices:
             if not isinstance(entry, dict):
                 failed += 1
@@ -16857,10 +16854,9 @@ def import_devices():
             apply_payload.setdefault("ipv4", entry.get("ipv4_address", ""))
             apply_payload.setdefault("ipv6", entry.get("ipv6_address", ""))
             try:
-                r = _requests.post(
+                r = own_calls.post(
                     f"{_SELF_URL}/api/device/apply",
                     json=apply_payload,
-                    headers=own_calls.login(),
                     timeout=60,
                 )
                 if r.status_code == 200:
@@ -21600,12 +21596,9 @@ def admin_lldp_raw():
 
 
 # v0.5.92 (audit M11): redact bearer tokens before returning
-# journal text. If OSTG_LOG_LEVEL=DEBUG ever gets set, two
-# `logging.debug(dict(request.headers))` sites would dump live
-# `Authorization: Bearer <token>` lines into the journal. The
-# /api/admin/journal endpoint reads journal verbatim, so a
-# viewer with admin-token-after-rotation could exfil the
-# old-but-still-valid token.
+# journal text. Older versions wrote the headers of some requests to the
+# log, with live `Authorization: Bearer <token>` lines, and the journal
+# keeps those. A viewer could read a token that still works there.
 _RE_BEARER_TOKEN = re.compile(
     r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE,
 )
@@ -31330,7 +31323,6 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     — see _rfc2544_decide_step)."""
     import time as _t
     import uuid as _uuid
-    import requests as _req
 
     base_url = _SELF_URL
     attempts = []
@@ -31429,9 +31421,9 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # start→stop window and hand THAT to `_decide_step`.
         tx_window_start = _t.monotonic()
         try:
-            _req.post(f"{base_url}/api/traffic/start",
-                      json={"streams": {f"Port:{tx_iface}": [stream_data]}},
-                      headers=own_calls.login(), timeout=10)
+            own_calls.post(f"{base_url}/api/traffic/start",
+                           json={"streams": {f"Port:{tx_iface}": [stream_data]}},
+                           timeout=10)
         except Exception as e:
             logging.warning(f"[RFC 2544] start failed: {e}")
 
@@ -31463,10 +31455,10 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
 
         # Stop and read final counters
         try:
-            _req.post(f"{base_url}/api/traffic/stop",
-                      json={"streams": [{"interface": tx_iface,
-                                          "stream_id": stream_id}]},
-                      headers=own_calls.login(), timeout=15)
+            own_calls.post(f"{base_url}/api/traffic/stop",
+                           json={"streams": [{"interface": tx_iface,
+                                              "stream_id": stream_id}]},
+                           timeout=15)
         except Exception as e:
             logging.warning(f"[RFC 2544] stop failed: {e}")
         tx_window_end = _t.monotonic()
@@ -31482,9 +31474,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # capped at 3 s so a truly-dead stream doesn't wedge us.
         def _read_stats_once():
             try:
-                _r = _req.get(f"{base_url}/api/streams/stats",
-                              params={"status": "all"},
-                              headers=own_calls.login(), timeout=10)
+                _r = own_calls.get(f"{base_url}/api/streams/stats",
+                                   params={"status": "all"}, timeout=10)
                 _streams = _r.json().get("active_streams", []) if _r.ok else []
                 _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
                 if _ours is None:
@@ -31815,7 +31806,6 @@ def rfc2544_stop():
     Idempotent — calling on an already-stopped test returns ok=True
     with `was_running=False`.
     """
-    import requests as _req
     with _RFC2544_LOCK:
         was_running = bool(_RFC2544_STATE.get("running"))
         sid = _RFC2544_STATE.get("active_stream_id")
@@ -31827,10 +31817,9 @@ def rfc2544_stop():
     # instead of waiting duration_per_step+1.5s to time out.
     if was_running and sid and iface:
         try:
-            _req.post(
+            own_calls.post(
                 f"{_SELF_URL}/api/traffic/stop",
                 json={"streams": [{"interface": iface, "stream_id": sid}]},
-                headers=own_calls.login(),
                 timeout=5,
             )
         except Exception as e:
@@ -32088,6 +32077,27 @@ def preflight_check():
 
 _LATENCY_SAMPLERS = {}            # {(iface_name, udp_port): LatencySampler}
 _LATENCY_SAMPLERS_LOCK = __import__("threading").Lock()
+# Each one is a thread that reads a card, and it does not end by itself.
+_LATENCY_SAMPLERS_MAX = 64
+
+
+def _why_no_latency_sampler(iface):
+    """(text, status) when this request may not start one, else None.
+
+    It is started by a read, because released clients only read. So the
+    caller is looked at: no viewer, and no picture on a website.
+    """
+    if (_ROLE_RANK.get(_role_for_request(), 0) < _ROLE_RANK["operator"]
+            or _from_browser(request.headers)):
+        return (f"The delay on {iface} is not measured yet. The netgen client "
+                f"of an operator starts that."), 404
+    from utils.latency_sampler import _iface_exists
+    if not _iface_exists(iface):
+        return f"This server has no network card named {iface}.", 404
+    if len(_LATENCY_SAMPLERS) >= _LATENCY_SAMPLERS_MAX:
+        return ("The delay is measured in too many places already. Stop one "
+                "first."), 503
+    return None
 
 
 def _get_or_start_latency_sampler(iface, udp_port=4791):
@@ -32149,8 +32159,16 @@ def latency_stats():
         udp_port = int(request.args.get("udp_port") or 4791)
     except Exception:
         udp_port = 4791
+    if not 0 < udp_port < 65536:
+        udp_port = 4791
 
-    s = _get_or_start_latency_sampler(iface, udp_port=udp_port)
+    s = _LATENCY_SAMPLERS.get((iface, udp_port))
+    if s is None:
+        refused = _why_no_latency_sampler(iface)
+        if refused:
+            return jsonify({
+                "ok": False, "error": refused[0], "iface": iface}), refused[1]
+        s = _get_or_start_latency_sampler(iface, udp_port=udp_port)
     if s is None:
         return jsonify({
             "ok": False,
@@ -32517,6 +32535,43 @@ def _resolve_ai_settings_path():
     return new_default
 
 
+# Older versions wrote the key here too, readable for every user.
+_OLD_AI_SCRIPT = "/opt/OSTG/source_ai_settings.sh"
+
+
+def _save_ai_settings(settings):
+    """Keep the AI key and address for the next start, in a file that only
+    its owner can read and that a shell can source. Returns its path."""
+    path = _resolve_ai_settings_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    text = ""
+    for name in ("openai_api_key", "openai_api_base"):
+        if settings.get(name):
+            value = settings[name].replace("'", "'\"'\"'")
+            text += f"export {name.upper()}='{value}'\n"
+    # A new file, so that it is private before the key is in it.
+    new = path + ".new"
+    if os.path.lexists(new):
+        os.remove(new)
+    with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                   "w") as f:
+        f.write(text)
+    os.replace(new, path)
+    if os.path.lexists(_OLD_AI_SCRIPT):
+        os.remove(_OLD_AI_SCRIPT)
+    return path
+
+
+def _hide_old_ai_script():
+    """The key that an older version left readable for every user."""
+    try:
+        if os.path.isfile(_OLD_AI_SCRIPT):
+            os.chmod(_OLD_AI_SCRIPT, 0o600)
+    except OSError as exc:
+        logging.warning(f"[AI SETTINGS] {_OLD_AI_SCRIPT} holds the AI key "
+                        f"and every user can read it: {exc}")
+
+
 def _prune_vrf_table_map_at_startup() -> None:
     """v0.5.428 (srv01 VRF table-id leak): drop vrf_table_map.json
     entries for device_ids no longer in the device DB (leaked by the
@@ -32665,6 +32720,7 @@ def main(argv=None):
 
     # An upgrade that was running when the server before this one ended.
     _watch_upgrade()
+    _hide_old_ai_script()
 
     # v0.5.56 (audit H8): self-heal the systemd caps drop-in so
     # existing tarball installs get the expanded capability set
@@ -33179,37 +33235,9 @@ def main(argv=None):
                 if not os.path.exists(settings_dir):
                     os.makedirs(settings_dir, mode=0o755)
                 
-                # Save to .env file (can be sourced)
-                settings_file = _resolve_ai_settings_path()
-                with open(settings_file, 'w') as f:
-                    if ai_settings.get("openai_api_key"):
-                        # Escape single quotes in the value
-                        api_key_escaped = ai_settings['openai_api_key'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_KEY='{api_key_escaped}'\n")
-                    if ai_settings.get("openai_api_base"):
-                        api_base_escaped = ai_settings['openai_api_base'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_BASE='{api_base_escaped}'\n")
-                
-                # Make file readable only by owner
-                os.chmod(settings_file, 0o600)
-                
-                # Also create a shell script that can be sourced
-                script_file = "/opt/OSTG/source_ai_settings.sh"
-                with open(script_file, 'w') as f:
-                    f.write("#!/bin/bash\n")
-                    f.write("# OSTG AI Settings - Source this file to export AI environment variables\n")
-                    f.write(f"# Generated automatically by OSTG server\n\n")
-                    if ai_settings.get("openai_api_key"):
-                        api_key_escaped = ai_settings['openai_api_key'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_KEY='{api_key_escaped}'\n")
-                    if ai_settings.get("openai_api_base"):
-                        api_base_escaped = ai_settings['openai_api_base'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_BASE='{api_base_escaped}'\n")
-                
-                os.chmod(script_file, 0o755)
-                
-                logging.info(f"[AI SETTINGS] Settings persisted to {settings_file} and {script_file}")
-                logging.info(f"[AI SETTINGS] To use these settings, run: source {_resolve_ai_settings_path()}")
+                settings_file = _save_ai_settings(ai_settings)
+                logging.info(f"[AI SETTINGS] Settings persisted to {settings_file}")
+                logging.info(f"[AI SETTINGS] To use these settings, run: source {settings_file}")
             except Exception as e:
                 logging.warning(f"[AI SETTINGS] Could not persist settings to file: {e}")
             

@@ -89,6 +89,14 @@ def _is_own_name(name, allowed):
             or name in _own_names())
 
 
+def from_browser(headers):
+    """Does a browser send this, and not the client, curl or a script? A
+    page can change some of these headers, but not hide all of them."""
+    return bool("Origin" in headers or "Accept-Language" in headers
+                or "Sec-Fetch-Site" in headers
+                or (headers.get("User-Agent") or "").startswith("Mozilla"))
+
+
 def strange_name(headers, allowed=""):
     """The name that a browser used for this server, when this server does
     not know it; else None. `allowed`: more names, as "a.example b.example".
@@ -102,9 +110,8 @@ def strange_name(headers, allowed=""):
     if headers.get("Sec-Fetch-Site") or (
             headers.get("Origin") or "").startswith("https://"):
         return None     # browsers say the first only over https
-    if not ("Origin" in headers or "Accept-Language" in headers
-            or (headers.get("User-Agent") or "").startswith("Mozilla")):
-        return None     # the client, curl or a script
+    if not from_browser(headers):
+        return None
     more = {name.lower() for name in re.split(r"[\s,]+", allowed) if name}
     for address in (headers.get("Host") or "",
                     *(headers.get("X-Forwarded-Host") or "").split(",")):

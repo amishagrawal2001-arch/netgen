@@ -387,6 +387,19 @@ def _server_config(interface="ngt0", **over):
 REAL_ROUTE_FUNCTIONS = {}  # the rig replaces these
 
 
+def _about_the_management_card(cmd):
+    """What `ip` says when the server asks which card it is reached over:
+    eno1, so a device may use any other. None for other commands."""
+    text = " ".join(cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+    if text.startswith("ip -o link show dev "):
+        return subprocess.CompletedProcess(
+            cmd, 0, f"7: {cmd[-1]}: <BROADCAST,UP> mtu 1500", "")
+    if "route show default" in text or "route get" in text:
+        return subprocess.CompletedProcess(
+            cmd, 0, "default via 10.0.0.1 dev eno1 proto static", "")
+    return None
+
+
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     import run_tgen_server as srv
@@ -409,6 +422,8 @@ def rig(tmp_path, monkeypatch):
         # The start route's enforcement step used to go through a host
         # shell: `docker exec <container> ... vtysh << EOF`.
         text = " ".join(cmd) if isinstance(cmd, (list, tuple)) else str(cmd)
+        if _about_the_management_card(cmd):
+            return _about_the_management_card(cmd)
         assert "docker exec" in text, f"unexpected host command: {cmd!r}"
         res = frr.exec_run(text)
         return subprocess.CompletedProcess(cmd, 0, res.output.decode(), "")
@@ -1382,6 +1397,7 @@ def _assert_forgotten(rig, protocols):
 def quiet_host(monkeypatch):
     """Device Start also sets up the host interface; not under test."""
     monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k:
+                        _about_the_management_card(cmd) or
                         subprocess.CompletedProcess(cmd, 0, "", ""))
 
 
@@ -2392,12 +2408,13 @@ def test_import_of_a_device_without_isis(rig, quiet_host, refused):
         rig.frr.reject[f"no {ROUTER}"] = "% Unknown command: no router isis CORE"
     device = json.loads(json.dumps(dict(rig.row(), protocols=["BGP"], isis_config={}), default=str))
 
-    def _local_post(url, json=None, headers=None, timeout=None):
+    def _local_post(_session, method, url, json=None, headers=None, timeout=None):
+        assert method == "POST"
         assert headers["Authorization"], "refused once the server has a login"
         resp = rig.post(url[url.index("/api/"):], json)
         return MagicMock(status_code=resp.status_code, text=resp.get_data(as_text=True), json=resp.get_json)
 
-    with patch.object(requests, "post", _local_post), _hold_apply_thread([]):
+    with patch.object(requests.Session, "request", _local_post), _hold_apply_thread([]):
         body = rig.post("/api/devices/import", {"devices": [device]}).get_json()
     assert (body["imported"], body["failed"]) == (1, 0), body
     if refused:

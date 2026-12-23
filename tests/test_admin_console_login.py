@@ -176,20 +176,18 @@ def own_calls_in(locked, monkeypatch):
     import requests
     answers = []
 
-    def through(method):
-        def send(url, params=None, json=None, headers=None, timeout=None):
-            assert url.startswith("http://127.0.0.1:"), url
-            path = "/" + url.split("/", 3)[3]
-            r = locked.client.open(
-                path, method=method, query_string=params, json=json,
-                headers=headers, environ_base={"REMOTE_ADDR": "127.0.0.1"})
-            answers.append((path, r.status_code))
-            return SimpleNamespace(
-                status_code=r.status_code, ok=r.status_code < 400,
-                json=r.get_json, text=r.get_data(as_text=True))
-        return send
-    monkeypatch.setattr(requests, "get", through("GET"))
-    monkeypatch.setattr(requests, "post", through("POST"))
+    def send(_session, method, url, params=None, json=None, headers=None,
+             timeout=None, **_options):
+        assert url.startswith("http://127.0.0.1:"), url
+        path = "/" + url.split("/", 3)[3]
+        r = locked.client.open(
+            path, method=method, query_string=params, json=json,
+            headers=headers, environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        answers.append((path, r.status_code))
+        return SimpleNamespace(
+            status_code=r.status_code, ok=r.status_code < 400,
+            json=r.get_json, text=r.get_data(as_text=True))
+    monkeypatch.setattr(requests.Session, "request", send)
     return answers
 
 
@@ -255,22 +253,179 @@ def test_stopping_an_rfc2544_test_is_let_in(locked, own_calls_in, monkeypatch):
 
 
 def test_every_own_call_has_the_login():
-    """A new call of the server to itself needs it too."""
+    """A new call of the server to itself goes through own_calls too."""
     files = [REPO / "run_tgen_server.py", *(REPO / "server").glob("*.py"),
              *(REPO / "utils").glob("*_monitor.py")]
     calls = 0
     for file in files:
         for node in ast.walk(ast.parse(file.read_text())):
-            if not (isinstance(node, ast.Call) and
-                    ast.unparse(node.func).split(".")[0] in
-                    ("requests", "_requests", "_req") and
-                    ast.unparse(node.func).split(".")[-1] in
-                    ("get", "post", "put", "delete", "request")):
+            if not isinstance(node, ast.Call):
                 continue
-            calls += 1
-            assert "own_calls.login()" in ast.unparse(node), (
+            called = ast.unparse(node.func).split(".")
+            if called in (["own_calls", "get"], ["own_calls", "post"]):
+                calls += 1
+            assert not (called[0] in ("requests", "_requests", "_req") and
+                        called[-1] in ("get", "post", "put", "delete",
+                                       "request")), (
                 f"{file.name}:{node.lineno}")
     assert calls == 8
+
+
+def test_own_calls_do_not_go_to_the_proxy_of_the_company(
+        locked, monkeypatch, tmp_path):
+    """The proxy got the server's own token, and no status came back."""
+    import http.server
+    import threading
+    from utils import own_calls
+    asked, answered = [], []
+
+    class Listener(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            (asked if self.path.startswith("http") else answered).append(
+                self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *_a):
+            pass
+    proxy = http.server.HTTPServer(("127.0.0.1", 0), Listener)
+    target = http.server.HTTPServer(("127.0.0.1", 0), Listener)
+    for listener in (proxy, target):
+        threading.Thread(target=listener.serve_forever, daemon=True).start()
+    try:
+        for name in list(os.environ):
+            if name.lower().endswith("_proxy"):
+                monkeypatch.delenv(name)
+        monkeypatch.setenv("http_proxy",
+                           f"http://127.0.0.1:{proxy.server_port}")
+        monkeypatch.setenv("NETRC", str(tmp_path / "netrc"))
+        (tmp_path / "netrc").write_text(
+            "machine 127.0.0.1 login a password b\n")
+        monitor = locked.srv.arp_monitor
+        monkeypatch.setattr(monitor, "server_url",
+                            f"http://127.0.0.1:{target.server_port}")
+        monitor._check_single_device_arp_status(
+            {"device_id": "d1", "device_name": "d1"})
+    finally:
+        for listener in (proxy, target):
+            listener.shutdown()
+            listener.server_close()
+    assert (asked, answered) == ([], [own_calls.login()["Authorization"]])
+
+
+# ── A key and a measurement that everybody could have ──────────────
+
+def test_the_key_of_the_ai_is_for_its_owner_only(server, monkeypatch,
+                                                 tmp_path):
+    srv, old = server.srv, tmp_path / "source_ai_settings.sh"
+    settings = tmp_path / "new folder" / "ai.env"
+    monkeypatch.setenv("NETGEN_AI_SETTINGS_PATH", str(settings))
+    monkeypatch.setattr(srv, "_OLD_AI_SCRIPT", str(old), raising=False)
+    old.write_text("export OPENAI_API_KEY='sk-old'\n")
+    old.chmod(0o755)
+    srv._hide_old_ai_script()       # at every start
+    assert old.stat().st_mode & 0o777 == 0o600
+    modes, real = [], os.fdopen
+    monkeypatch.setattr(os, "fdopen", lambda fd, *a: (
+        modes.append(os.fstat(fd).st_mode & 0o777), real(fd, *a))[1])
+    for key in ("sk-first", "sk-it's"):
+        assert srv._save_ai_settings({
+            "openai_api_key": key, "openai_api_base": None}) == str(settings)
+    # Private before the key was in it, and no copy is left.
+    assert modes == [0o600, 0o600]
+    assert settings.stat().st_mode & 0o777 == 0o600
+    assert os.listdir(settings.parent) == ["ai.env"]
+    assert not old.exists()
+    assert settings.read_text() == (
+        "export OPENAI_API_KEY='sk-it'\"'\"'s'\n")
+
+
+def test_the_ai_settings_are_written_in_one_place_only():
+    """main() holds the route, so it is read and not called."""
+    text = (REPO / "run_tgen_server.py").read_text()
+    route = text[text.index("def set_ai_settings():"):]
+    route = route[:route.index("# Initialize AI Troubleshooting")]
+    assert "_save_ai_settings(ai_settings)" in route
+    assert "open(" not in route
+    assert text.count('"/opt/OSTG/source_ai_settings.sh"') == 1
+
+
+@pytest.mark.parametrize("path", [
+    "/api/device/isis/start", "/api/device/isis/configure"])
+def test_no_request_writes_its_login_to_the_log(locked, caplog, path):
+    caplog.set_level("DEBUG")
+    locked.client.post(path, json={}, **as_(OPERATOR))
+    assert caplog.messages
+    assert OPERATOR not in caplog.text
+
+
+@pytest.fixture
+def samplers(locked, monkeypatch):
+    """Which measurements were started, as (card, port)."""
+    from utils import latency_sampler
+    started = []
+
+    class Sampler:
+        def __init__(self, iface, udp_port, window_size):
+            self.what = (iface, udp_port)
+
+        def start(self):
+            started.append(self.what)
+
+        def stats(self):
+            return {"samples_seen": 1}
+
+        def stats_by_stream(self):
+            return {}
+    monkeypatch.setattr(latency_sampler, "LatencySampler", Sampler)
+    monkeypatch.setattr(latency_sampler, "_list_local_interfaces",
+                        lambda: ["eno1", "ens2f0"])
+    monkeypatch.setattr(locked.srv, "_LATENCY_SAMPLERS", {})
+    return started
+
+
+def latency(server, token, query="iface=ens2f0", **headers):
+    call = as_(token)
+    call["headers"].update(headers)
+    r = server.client.get(f"/api/latency/stats?{query}", **call)
+    return r.status_code, r.get_json()
+
+
+def test_the_client_starts_the_measurement_by_reading(locked, samplers):
+    for _ in range(2):
+        status, answer = latency(locked, OPERATOR)
+        assert (status, answer["ok"], answer["samples_seen"]) == (200, True, 1)
+    assert samplers == [("ens2f0", 4791)]
+    # Now a viewer and a browser may look at it.
+    assert latency(locked, VIEWER)[0] == 200
+    assert latency(locked, VIEWER, **{"User-Agent": "Mozilla/5.0"})[0] == 200
+    assert latency(locked, OPERATOR, "iface=ens2f0&udp_port=99999")[0] == 200
+    assert samplers == [("ens2f0", 4791)]
+
+
+@pytest.mark.parametrize("token, query, headers, words", [
+    (VIEWER, "iface=ens2f0", {}, "not measured yet"),
+    # a picture on any website, on a server without a login
+    (ADMIN, "iface=ens2f0", {"User-Agent": "Mozilla/5.0"}, "not measured yet"),
+    (OPERATOR, "iface=nothere", {}, "no network card named nothere"),
+])
+def test_not_everybody_starts_a_measurement(locked, samplers, token, query,
+                                            headers, words):
+    """Each one is a thread that never ends."""
+    status, answer = latency(locked, token, query, **headers)
+    assert (status, answer["ok"]) == (404, False)
+    assert words in answer["error"]
+    assert samplers == []
+
+
+def test_measurements_are_limited(locked, samplers):
+    for port in range(1, 70):
+        status, answer = latency(locked, OPERATOR,
+                                 f"iface=ens2f0&udp_port={port}")
+    assert status == 503 and "too many" in answer["error"]
+    assert len(samplers) == 64
+    assert latency(locked, OPERATOR, "iface=ens2f0&udp_port=1")[0] == 200
 
 
 def test_the_own_token_works_only_on_the_server(locked):

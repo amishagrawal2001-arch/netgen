@@ -20,6 +20,25 @@ def login():
     return {"Authorization": f"Bearer {_TOKEN}"}
 
 
+def _call(method, url, **options):
+    import requests
+    with requests.Session() as session:
+        # Without the settings of the system: behind a company proxy they
+        # sent these calls, and the token, to that proxy.
+        session.trust_env = False
+        return session.request(method, url, headers=login(), **options)
+
+
+def get(url, **options):
+    """requests.get for this server's own API, with the login."""
+    return _call("GET", url, **options)
+
+
+def post(url, **options):
+    """requests.post for this server's own API, with the login."""
+    return _call("POST", url, **options)
+
+
 def is_own(token, caller):
     """Is this the server's own token, sent from the server itself?"""
     return caller in _OWN_ADDRESSES and hmac.compare_digest(

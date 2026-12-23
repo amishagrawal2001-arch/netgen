@@ -1418,9 +1418,8 @@ class ARPStatusMonitor:
         
         try:
             # Call the server's ARP status API
-            response = requests.get(
+            response = own_calls.get(
                 f"{self.server_url}/api/device/arp/{device_id}",
-                headers=own_calls.login(),
                 timeout=10
             )
             

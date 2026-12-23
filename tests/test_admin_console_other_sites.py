@@ -1,5 +1,6 @@
 """A website that an operator has open can't control the server."""
 import io
+import socket
 
 import pytest
 
@@ -145,11 +146,10 @@ def names(monkeypatch, tmp_path):
         "127.0.0.1 localhost\n10.0.0.5 traffic.corp.example tg  # old name\n")
     (tmp_path / "resolv.conf").write_text(
         "nameserver 10.0.0.2\nsearch lab.example.com Eng.Example.com\n")
-    monkeypatch.setattr(other_sites, "HOSTS_FILE", str(tmp_path / "hosts"))
-    monkeypatch.setattr(other_sites, "RESOLV_CONF",
-                        str(tmp_path / "resolv.conf"))
-    monkeypatch.setattr(other_sites.socket, "gethostname",
-                        lambda: "Srv06.old.example")
+    for name, file in (("HOSTS_FILE", "hosts"), ("RESOLV_CONF", "resolv.conf")):
+        monkeypatch.setattr(other_sites, name, str(tmp_path / file),
+                            raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: "Srv06.old.example")
     monkeypatch.delenv("NETGEN_ALLOWED_HOSTS", raising=False)
 
 
@@ -165,9 +165,9 @@ BROWSER = {"User-Agent": "Mozilla/5.0", "Accept-Language": "en"}
     ("127.0.0.1:5050", {"X-Forwarded-Host": "evil.example"}),
 ])
 def test_a_page_under_a_strange_name_reads_and_changes_nothing(
-        server, names, host, more, caplog):
+        server, names, host, more, caplog, monkeypatch):
     caplog.set_level("WARNING")
-    server.srv._STRANGE_NAMES.clear()
+    monkeypatch.setattr(server.srv, "_STRANGE_NAMES", set(), raising=False)
     headers = {**BROWSER, **more}
     for _ in range(2):
         read = server.client.get("/api/admin/actions",

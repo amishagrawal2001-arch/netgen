@@ -200,9 +200,10 @@ def test_a_change_leaves_both_lines(server, lines):
         ("INFO", "[RESPONSE] 200 for POST /api/system/reboot")]
 
 
-def test_a_read_that_changes_something_leaves_both_lines(server, lines):
+def test_reading_the_log_of_an_upgrade_is_only_a_read(server, lines):
+    """It restarted the server once. A client asks for it all the time."""
     server.client.get("/api/admin/upgrade_wheel/log", environ_base=CALLER)
-    assert [level for level, _ in lines()] == ["INFO", "INFO"]
+    assert {level for level, _ in lines()} == {"DEBUG"}
 
 
 def test_a_read_that_fails_leaves_a_line(server, lines):

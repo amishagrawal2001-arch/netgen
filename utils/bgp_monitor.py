@@ -215,9 +215,8 @@ class BGPStatusMonitor:
 
         try:
             # Call the server's BGP status API
-            response = requests.get(
+            response = own_calls.get(
                 f"{self.server_url}/api/bgp/status/{device_id}",
-                headers=own_calls.login(),
                 timeout=10
             )
 
