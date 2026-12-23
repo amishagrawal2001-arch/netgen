@@ -403,6 +403,17 @@ class ISISMonitor:
             result = self.device_db.update_device(device_id, update_data)
             logger.info(f"[ISIS MONITOR] Database update result: {result}")
             
+            # v0.5.428: IS-IS may have been deleted since FRR was read,
+            # and a row without IS-IS is never polled again: "Up" would
+            # stay. Look after the write, so that one of the two always
+            # sees the other; Delete's lock is held for seconds.
+            from .isis import ISIS_STATUS_DOWN, row_has_isis
+            row = self.device_db.get_device(device_id)
+            if row and not row_has_isis(row):
+                logger.info(f"[ISIS MONITOR] Device {device_id} has no IS-IS any more, status set to Down")
+                self.device_db.update_device(device_id, dict(ISIS_STATUS_DOWN))
+                return
+            
             # Log ISIS status event.
             # v0.5.264 (audit ISIS-F3): dedup against the last-logged
             # isis_state per device.

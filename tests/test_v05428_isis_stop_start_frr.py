@@ -25,6 +25,7 @@ the tests assert the resulting FRR state, not the command strings.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import sqlite3
@@ -1160,6 +1161,62 @@ def test_isis_added_again_after_delete_has_only_the_new_values(rig):
     assert rig.apply(config).status_code == 200
     assert rig.row()["isis_config"].get("metric") != "77"
     assert {"IS-IS", "ISIS"} & set(rig.row()["protocols"])
+
+
+def _monitor_pass(rig, monkeypatch, meanwhile=lambda: None):
+    """One status check that finds the adjacency up; `meanwhile` runs
+    between its FRR read and its database write."""
+    from utils import frr_docker, isis_monitor
+    monitor = isis_monitor.ISISMonitor.__new__(isis_monitor.ISISMonitor)
+    monitor.device_db = rig.db
+    monkeypatch.setattr(frr_docker, "frr_manager", rig.mgr)
+
+    def _status(*_a, **_k):
+        meanwhile()
+        return {"isis_running": True, "isis_established": True, "isis_state": "Up",
+                "neighbors": [{"state": "Up", "id": "R2"}], "areas": [], "net": NET,
+                "system_id": "1922.5500.0011", "uptime": "00:01:00"}
+
+    monkeypatch.setattr("utils.isis.get_isis_status", _status)
+    monitor._check_device_isis_status(DEVICE_ID, DEVICE_NAME)
+    return rig.row()
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_monitor_check_during_a_delete_leaves_the_device_down(rig, monkeypatch, remove):
+    """Nothing polls a row without IS-IS, so "Up" would stay for good."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    assert rig.apply(_client_config()).status_code == 200
+    row = _monitor_pass(rig, monkeypatch, lambda: getattr(rig, remove)())
+    _assert_forgotten(rig, ["BGP"])
+    assert not row["isis_established"] and not row["isis_running"]
+    assert row["isis_state"] == "Down"
+    assert not row["isis_neighbors"] and not row["isis_net"]
+
+
+def test_monitor_does_not_wait_for_the_isis_lock(rig, monkeypatch):
+    """A configure holds it for seconds."""
+    from utils import isis
+    rig.add_device()
+    assert rig.apply(_client_config()).status_code == 200
+    rows = []
+    with isis._isis_device_lock(DEVICE_ID):
+        check = threading.Thread(target=lambda: rows.append(_monitor_pass(rig, monkeypatch)), daemon=True)
+        check.start()
+        check.join(10)
+    assert rows and rows[0]["isis_state"] == "Up"
+
+
+@pytest.mark.parametrize("row", [
+    {"protocols": ["IS-IS"], "isis_config": {}},
+    {"protocols": [], "isis_config": {"area_id": NET}},
+])
+def test_monitor_status_of_a_device_with_isis_is_kept(rig, monkeypatch, row):
+    rig.add_device()
+    rig.db.update_device(DEVICE_ID, row)
+    after = _monitor_pass(rig, monkeypatch)
+    assert after["isis_state"] == "Up" and after["isis_established"]
+    assert [n["id"] for n in json.loads(after["isis_neighbors"])] == ["R2"]
 
 
 # One column holds the BGP neighbors, the OSPF areas and the IS-IS area.

@@ -389,6 +389,19 @@ _ISIS_FORGET_FAILED = ("IS-IS was stopped, but its saved configuration could not
                        "starting the device would bring it back")
 
 
+def row_has_isis(row: Dict[str, Any]) -> bool:
+    """v0.5.428: a config or the label; the monitor polls no other rows."""
+    return bool(_isis_config_dict(row.get("isis_config")) or _isis_config_dict(row.get("is_is_config"))
+                or any(_is_isis_label(p) for p in protocol_list(row.get("protocols"))))
+
+
+ISIS_STATUS_DOWN = {
+    "isis_running": False, "isis_established": False, "isis_state": "Down",
+    "isis_neighbors": None, "isis_areas": None, "isis_system_id": None,
+    "isis_net": None, "isis_uptime": None,
+}
+
+
 def forget_isis_route_pools(device_db: Any, device_id: str, area_id: Any = None) -> bool:
     """v0.5.428: drop the route pools attached to a device's IS-IS.
 
@@ -421,12 +434,7 @@ def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
     if not forget_isis_route_pools(device_db, device_id, _isis_config_dict(row.get("isis_config")).get("area_id")):
         return False
     protocols = row.get("protocols")
-    update = {
-        "isis_config": {},
-        "isis_running": False, "isis_established": False, "isis_state": "Down",
-        "isis_neighbors": None, "isis_areas": None, "isis_system_id": None,
-        "isis_net": None, "isis_uptime": None,
-    }
+    update = {"isis_config": {}, **ISIS_STATUS_DOWN}
     if isinstance(protocols, dict):
         update["protocols"] = {k: v for k, v in protocols.items() if not _is_isis_label(k)}
     else:
