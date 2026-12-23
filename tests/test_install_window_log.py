@@ -246,6 +246,56 @@ assert at_bottom(view) and last_shown(view)
 """, _LOG)
 
 
+def test_a_window_shown_again_is_full_of_lines():
+    """It showed the newest line at the top and nothing below: while a text
+    view is hidden, Qt has another idea of where its end is. The scroll
+    bar was at its end all the same, so that alone proves nothing."""
+    run(r"""
+def check(view, why):
+    page = view.verticalScrollBar().pageStep()
+    shown = view.blockCount() - view.firstVisibleBlock().blockNumber()
+    assert page > 10 and page - 2 <= shown <= page + 2, (why, shown, 'of', page)
+    assert at_bottom(view) and last_shown(view), why
+dlg = open_window()
+dlg._append_log(lines(0, 80))
+pump()
+window, view = popout(dlg)
+check(dlg.log_view, 'open'); check(view, 'open')
+# The pop-out was closed, the install window stayed.
+for first, count in ((80, 1), (81, 59)):
+    window.close()
+    pump()
+    dlg._append_log(lines(first, count))
+    pump()
+    assert popout(dlg)[1] is view
+    check(view, 'pop-out opened again')
+# Both were closed, and no line comes any more after that.
+dlg.close()
+for n in range(5):
+    dlg._append_log(lines(140 + n * 20, 20))
+    pump(1)
+dlg.bring_forward()
+pump()
+check(dlg.log_view, 'install window opened again')
+popout(dlg)
+check(view, 'pop-out opened with it')
+# With another size than before.
+dlg.close()
+dlg._append_log(lines(240, 60))
+dlg.resize(1000, 1000)
+dlg.show()
+pump()
+check(dlg.log_view, 'opened larger')
+# A reader is still left alone.
+user_scrolls(dlg.log_view, 50)
+dlg.close()
+dlg._append_log(lines(300, 60))
+dlg.show()
+pump()
+assert top(dlg.log_view).endswith('line 50'), top(dlg.log_view)
+""", _LOG)
+
+
 def test_text_cut_anywhere_gives_the_same_lines():
     run(r"""
 text = lines(0, 40).replace('INFO', 'WARNING') + '[client] installer exit rc=0\n'

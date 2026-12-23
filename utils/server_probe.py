@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from shlex import quote as _shquote
 from typing import Dict, List, Optional
 
+from utils.install_log import UNSUPPORTED_REASON
+
 # The script limits every step that could hang. This is for a server that
 # stops answering altogether.
 PROBE_LIMIT = 45
@@ -226,6 +228,12 @@ class ServerState:
     def dpdk_ready(self) -> bool:
         return bool(self.dpdk_libs and self.worker == "ok"
                     and self.hugepages and not self.dpdk_missing)
+
+    @property
+    def dpdk_partly(self) -> bool:
+        """Some of it is there, and something is missing."""
+        return bool(self.dpdk_missing) and not (
+            self.dpdk_libs == "no" and self.worker == "no")
 
 
 def _number(text: str) -> Optional[int]:
@@ -458,11 +466,10 @@ def _dpdk_check(s: ServerState, unknown: str) -> Check:
     if s.dpdk_ready:
         version = f" ({s.dpdk_libs})" if s.dpdk_libs != "yes" else ""
         return Check(OK, "DPDK", f"installed{version}")
-    missing = s.dpdk_missing
-    if s.dpdk_libs == "no" and s.worker == "no":
+    if s.dpdk_partly:
+        return Check(NONE, "DPDK", "incomplete, missing: " + ", ".join(s.dpdk_missing))
+    if s.dpdk_missing:
         return Check(NONE, "DPDK", "not installed")
-    if missing:
-        return Check(NONE, "DPDK", "incomplete, missing: " + ", ".join(missing))
     return Check(UNKNOWN, "DPDK", unknown)
 
 
@@ -509,7 +516,6 @@ class Plan:
     server_downloads: bool = False
     dpdk: bool = False                      # ask the installer for DPDK
     dpdk_not_asked: str = ""                # ticked, but this is in the way
-    dpdk_already: bool = False              # there before, and left alone
 
 
 NO_INTERNET_FOR_DPDK = "the server has no internet connection"
@@ -601,30 +607,36 @@ def _interrupted(s: ServerState) -> str:
 
 def _plan_dpdk(plan: Plan, s: ServerState, source: Source, wanted: bool) -> None:
     if not wanted:
-        plan.dpdk_already = s.dpdk_ready
         plan.steps.append("Leave DPDK as it is." if s.dpdk_ready
                           else "Do not install DPDK (not ticked).")
         return
+    # The package that is on the server now is this one or a newer one, so
+    # its installer shows what this one can do. (Not for a picked file: a
+    # newer build may carry the same version.)
+    can_not = (plan.kind in (REINSTALL, OLDER) and source.kind == "release"
+               and s.files == "package" and not s.dpdk_only)
+    if s.dpdk_ready and (s.internet is False or can_not):
+        plan.steps.append("Leave DPDK as it is.")
+        return
     if s.internet is False:
-        if s.dpdk_ready:
-            plan.dpdk_already = True
-            plan.steps.append("Leave DPDK as it is.")
-            return
         plan.dpdk_not_asked = NO_INTERNET_FOR_DPDK
         plan.warnings.append(
             "DPDK will not be installed: it needs internet on the server.")
+        return
+    if can_not:
+        plan.dpdk_not_asked = UNSUPPORTED_REASON
+        plan.default_cancel = True  # it would not bring what is missing
+        plan.warnings.append(
+            f"DPDK will not be installed: netgen v{source.version} can't do that. "
+            f"To get DPDK, use Tools > DPDK > Setup DPDK.")
         return
     plan.dpdk = True
     plan.steps.append(
         "Check DPDK and bring it up to date." if s.dpdk_ready else
         "Install DPDK: 10 to 30 minutes, reserves memory (hugepages).")
-    if plan.kind in (REINSTALL, OLDER) and s.dpdk_missing and not plan.blockers:
-        if s.dpdk_only:
-            plan.offer_dpdk_only = True
-        else:
-            plan.warnings.append(
-                "The installed netgen can't add DPDK on its own: upgrade the "
-                "server first, or use Tools > DPDK > Setup DPDK.")
+    plan.offer_dpdk_only = bool(
+        plan.kind in (REINSTALL, OLDER) and s.dpdk_only and s.dpdk_missing
+        and not plan.blockers)
 
 
 ONLY_DPDK_STEP = ("Install DPDK: 10 to 30 minutes, reserves memory "

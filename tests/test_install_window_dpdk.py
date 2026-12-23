@@ -60,8 +60,9 @@ def test_the_option_reaches_the_package_and_the_answer_comes_back(lab, said, sta
     assert got.ok == [True], got.log
     assert _calls(lab) == ["--with-dpdk"]
     assert got.worker.results.dpdk == il.DpdkResult(state, reason)
-    assert got.status[-1] == ("Server installed" if state == il.DPDK_OK
-                              else "Server installed, without DPDK")
+    # What became of DPDK is told by the window (test_install_window_flow.py):
+    # it knows whether DPDK was there before.
+    assert got.status[-1] == "Server installed"
 
 
 def test_dpdk_not_wanted(lab):  # noqa: F811
@@ -205,6 +206,63 @@ def test_never_silent_when_dpdk_was_asked_for():
         "DPDK: was already installed, unchanged."]
     # Followed only, and the log says nothing: neither do we.
     assert il.dpdk_sentence(None, None) == []
+
+
+def _said(line, *args, **kw):
+    """(title addition, sentences) for what an installer printed."""
+    result = il.parse_results(f"[INFO] NETGEN-RESULT server=ok\n[INFO] {line}\n").dpdk
+    already = kw.get("already", False)
+    return (il.dpdk_shortfall(result, args[0], already),
+            il.dpdk_sentence(result, *args, **kw))
+
+
+@pytest.mark.parametrize("why", [il.UNSUPPORTED_REASON, "The package mirror did not answer."])
+def test_dpdk_that_is_there_is_never_called_not_installed(why):
+    """A server with working DPDK was upgraded, and the box at the end said
+    "DPDK: not installed" and sent the user to set it up again."""
+    line = f"NETGEN-RESULT dpdk=failed  reason={why}"
+    assert il.dpdk_sentence(il.parse_results(line).dpdk, True, already=True) == [
+        "DPDK: was already installed. It was not updated, because "
+        + why[0].lower() + why[1:].rstrip(".") + ".",
+        "To update it later: Tools > DPDK > Setup DPDK."]
+    assert _said(line, True, already=True)[0] == "DPDK not updated"
+    # The old installer calls it that when it was told to leave DPDK alone.
+    result = il.parse_results("2026-12-23 12:00:00,000 - INFO - 4. DPDK is NOT installed: "
+                              "The install was started with --no-dpdk.").dpdk
+    assert il.dpdk_shortfall(result, False, True) == ""
+    assert il.dpdk_sentence(result, False, already=True) == [
+        "DPDK: was already installed, unchanged (the install was started with --no-dpdk)."]
+
+
+KEPT = "The DPDK that was already on this server was kept"
+
+
+def test_dpdk_that_was_kept():
+    """What the package's installer says when DPDK was not asked for but is
+    there. It was dropped: "not installed, as chosen"."""
+    line = f"NETGEN-RESULT dpdk=skipped  reason={KEPT}"
+    kept = "DPDK: the DPDK that was already on this server was kept"
+    # Followed after a restart of the client; not ticked, and incomplete.
+    assert _said(line + ".", None) == ("", [kept + "."])
+    assert _said(line + ".", False, partly=True) == ("", [kept + "."])
+    # A problem with it is not hidden behind "unchanged".
+    short, said = _said(line + ", but: Building the DPDK sender failed.", False, already=True)
+    assert short == "DPDK not updated"
+    assert said == [kept + ", but: Building the DPDK sender failed.",
+                    "To complete it later: Tools > DPDK > Setup DPDK."]
+    # Ticked, incomplete, and the server has no internet for the rest.
+    short, said = _said(line + ".", True, il.UNSUPPORTED_REASON, partly=True)
+    assert short == "DPDK not updated" and said[0] == kept + "."
+    assert said[1] == "Nothing was added to it, because this server package can't install DPDK."
+
+
+def test_dpdk_that_is_only_partly_there():
+    assert il.dpdk_sentence(None, False, partly=True)[0] == "DPDK: still incomplete, as chosen."
+    assert il.dpdk_sentence(il.DpdkResult(il.DPDK_FAILED, "x"), True, partly=True) == [
+        "DPDK: still incomplete, because x.", "To complete it later: Tools > DPDK > Setup DPDK."]
+    # A reason is never swallowed.
+    assert "because it ended with an error: x." in _said(
+        "NETGEN-RESULT dpdk=skipped  reason=It ended with an error: x", False)[1][0]
 
 
 # ─────────────────────────────────────────── levels, and what gets quoted

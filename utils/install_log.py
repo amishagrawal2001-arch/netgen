@@ -177,6 +177,10 @@ class Reader:
 # ─────────────────────────────────────────── what became of DPDK
 
 DPDK_OK, DPDK_FAILED, DPDK_SKIPPED = "ok", "failed", "skipped"
+# Not asked for, but there from before: the reason is then a whole sentence
+# about it, "The DPDK that was already on this server was kept[, but: ...]".
+DPDK_KEPT = "kept"
+_KEPT_RX = re.compile(r"\bkept\b")
 
 # Printed by the client's own start command when the package's installer has
 # no --with-dpdk option yet.
@@ -192,7 +196,7 @@ ONLY_DPDK_MARK = "Only DPDK is installed now. netgen stays as it is."
 
 @dataclass(frozen=True)
 class DpdkResult:
-    state: str          # DPDK_OK, DPDK_FAILED or DPDK_SKIPPED
+    state: str          # DPDK_OK, DPDK_FAILED, DPDK_SKIPPED or DPDK_KEPT
     reason: str = ""    # completes "not installed, because ..."
 
 
@@ -229,7 +233,8 @@ def parse_results(text: str) -> Results:
                     dpdk = DpdkResult(
                         DPDK_FAILED, reason or "the server has no internet connection")
                 elif value == "skipped":
-                    dpdk = DpdkResult(DPDK_SKIPPED, reason)
+                    dpdk = DpdkResult(
+                        DPDK_KEPT if _KEPT_RX.search(reason) else DPDK_SKIPPED, reason)
                 else:
                     dpdk = DpdkResult(DPDK_FAILED, reason or _NOT_SAID)
             continue
@@ -279,29 +284,54 @@ RESULT_PATTERNS = ("NETGEN-RESULT", "DPDK install", "DPDK prereqs install",
                    "tx_worker binary present", "DPDK is ", ONLY_DPDK_MARK)
 
 
-def dpdk_later() -> str:
-    return "To get it later: Tools > DPDK > Setup DPDK."
+def dpdk_later(what: str = "get") -> str:
+    return f"To {what} it later: Tools > DPDK > Setup DPDK."
+
+
+def _kept_with_trouble(result: Optional[DpdkResult]) -> bool:
+    return result is not None and result.state == DPDK_KEPT and ", but" in result.reason
 
 
 def dpdk_sentence(result: Optional[DpdkResult], wanted: Optional[bool],
-                  not_asked: str = "", already: bool = False) -> List[str]:
+                  not_asked: str = "", already: bool = False,
+                  partly: bool = False) -> List[str]:
     """What the box at the end says about DPDK, as lines. ``wanted``: True /
     False, or None when this client did not start the install and can't
     know. ``not_asked``: why the client did not even ask for it.
-    ``already``: it was there before and this install left it alone."""
-    if result is not None and result.state == DPDK_OK:
+    ``already`` / ``partly``: DPDK was there before the install, complete or
+    with something missing."""
+    state, reason = (result.state, result.reason) if result is not None else ("", "")
+    if state == DPDK_OK:
         return ["DPDK: installed."]
+    if state == DPDK_KEPT:
+        lines = [f"DPDK: {reason}."]
+        if not_asked:
+            lines.append(f"Nothing was added to it, because {not_asked}.")
+        if wanted or not_asked or _kept_with_trouble(result):
+            lines.append(dpdk_later("complete"))
+        return lines
+    why = not_asked or reason
+    missed = bool(wanted or not_asked or state == DPDK_FAILED)
+    if missed and not why:
+        why = ("the installer skipped it" if result is not None
+               else "the install log does not mention it")
     if already:
-        return ["DPDK: was already installed, unchanged."]
-    if not_asked:
-        return [f"DPDK: not installed, because {not_asked}.", dpdk_later()]
-    if result is not None and result.state == DPDK_FAILED:
-        return [f"DPDK: not installed, because {result.reason}.", dpdk_later()]
-    if wanted:
-        why = (result.reason if result is not None else "") or (
-            "the installer skipped it" if result is not None
-            else "the install log does not mention it")
-        return [f"DPDK: not installed, because {why}.", dpdk_later()]
-    if wanted is None and result is None:
+        if missed:
+            return [f"DPDK: was already installed. It was not updated, because {why}.",
+                    dpdk_later("update")]
+        return ["DPDK: was already installed, unchanged" + (f" ({why})." if why else ".")]
+    if wanted is None and result is None and not missed:
         return []
-    return ["DPDK: not installed, as chosen.", dpdk_later()]
+    lacking = "still incomplete" if partly else "not installed"
+    return [f"DPDK: {lacking}, " + (f"because {why}." if why else "as chosen."),
+            dpdk_later("complete" if partly else "get")]
+
+
+def dpdk_shortfall(result: Optional[DpdkResult], wanted: Optional[bool],
+                   already: bool = False) -> str:
+    """For the title of that box: what is not as asked for, else ""."""
+    state = result.state if result is not None else ""
+    if state == DPDK_OK or not (
+            wanted or state == DPDK_FAILED or _kept_with_trouble(result)):
+        return ""
+    return "DPDK not updated" if already or state == DPDK_KEPT else "without DPDK"

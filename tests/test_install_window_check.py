@@ -92,6 +92,7 @@ def _list(state):
 RELEASE = sp.Source("release", "0.5.428", "v0.5.428, 196 MB", automatic=True)
 COPY = sp.Source("release", "0.5.428", "v0.5.428, 196 MB")
 WHEEL = sp.Source("wheel", "0.5.428", "a.whl")
+PACKAGE = sp.Source("package", "0.5.428", "a.tar.gz")
 
 
 # ─────────────────────────────────────────────── the script, for real
@@ -335,13 +336,38 @@ def test_only_dpdk_is_missing():
     no_dpdk = dict(dpdk_libs="no", worker="no", hugepages=0)
     plan = sp.make_plan(_state(**no_dpdk), RELEASE, True)
     assert plan.offer_dpdk_only and not plan.default_cancel
-    # Its installer is too old for that, or DPDK is not wanted, or can't be had.
-    plan = sp.make_plan(_state(dpdk_only=False, **no_dpdk), RELEASE, True)
-    assert not plan.offer_dpdk_only and "upgrade the server first" in plan.warnings[-1]
+    # DPDK is not wanted, or can't be had.
     assert not sp.make_plan(_state(**no_dpdk), RELEASE, False).offer_dpdk_only
     assert not sp.make_plan(_state(internet=False, **no_dpdk), RELEASE, True).offer_dpdk_only
     # An upgrade brings DPDK along: one button is enough.
     assert not sp.make_plan(_state(version="0.5.427", **no_dpdk), RELEASE, True).offer_dpdk_only
+
+
+def test_a_version_that_cannot_install_dpdk_promises_nothing():
+    """The newest release is there and has no option for DPDK. The box listed
+    "Install DPDK" and offered the reinstall as the default: it restarts the
+    server for nothing."""
+    missing = dict(dpdk_only=False, dpdk_libs="no", worker="no", hugepages=0)
+    for version in ("0.5.428", "0.5.500"):
+        plan = sp.make_plan(_state(version=version, devices=12, **missing), RELEASE, True)
+        assert not plan.dpdk and not plan.offer_dpdk_only and plan.default_cancel
+        assert not any("DPDK" in step for step in plan.steps), plan.steps
+        assert plan.warnings[-1] == (
+            "DPDK will not be installed: netgen v0.5.428 can't do that. "
+            "To get DPDK, use Tools > DPDK > Setup DPDK.")
+        assert "upgrade the server first" not in " ".join(plan.warnings)
+        assert plan.dpdk_not_asked == "this server package can't install DPDK"
+    # DPDK is there: nothing to say, it stays.
+    plan = sp.make_plan(_state(dpdk_only=False), RELEASE, True)
+    assert not plan.dpdk and "Leave DPDK as it is." in plan.steps and plan.warnings == []
+    # A newer version, a picked file (it may be a newer build of the same
+    # version), or an old kind of install: not known, so it is tried.
+    for state, source in ((_state(version="0.5.427", **missing), RELEASE),
+                          (_state(**missing), PACKAGE), (_state(**missing), WHEEL),
+                          (_state(**{**missing, "files": "old"}), RELEASE)):
+        plan = sp.make_plan(state, source, True)
+        assert plan.dpdk and not plan.default_cancel and plan.warnings == []
+        assert any(step.startswith("Install DPDK") for step in plan.steps)
 
 
 def test_the_server_is_newer():
@@ -358,7 +384,8 @@ def test_dpdk_without_internet_is_said_before_the_start():
     assert "DPDK will not be installed: it needs internet on the server." in plan.warnings
     # There already: left alone, nothing to warn about.
     plan = sp.make_plan(_state(version="0.5.427", internet=False), RELEASE, True)
-    assert not plan.dpdk and plan.dpdk_already and plan.warnings == []
+    assert not plan.dpdk and plan.dpdk_not_asked == "" and plan.warnings == []
+    assert "Leave DPDK as it is." in plan.steps
 
 
 def test_other_things_in_the_way():

@@ -36,7 +36,7 @@ from widgets.install_log_view import InstallLogView, InstallLogWindow
 
 from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QRadioButton,
     QScrollArea, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
@@ -253,6 +253,8 @@ class WheelUploadWorker(QThread):
                     break
                 self.log_chunk.emit(f"[client] [warn] log poll error: {e} (retrying)\n")
             time.sleep(2)
+        if self._stop:
+            return  # the user, who stopped it, is told by the window
 
         # 3. Wait for /api/health to come back (server reboot)
         #
@@ -330,6 +332,8 @@ class WheelUploadWorker(QThread):
             except Exception:
                 pass
             time.sleep(2)
+        if self._stop:
+            return
 
         # Deadline passed. If the server came up but is on the
         # WRONG version, say so explicitly — the operator's biggest
@@ -592,6 +596,15 @@ _LEFT_BEHIND: dict = {}
 COPY_SILENT_LIMIT = 30
 COPY_SILENT_LIMIT_CLOSED = 5
 
+# Following an install after the connection was lost: the longest pause (in
+# seconds) between two tries, and how many refused logins in a row end it. A
+# server that is starting may refuse one, but some block who goes on trying.
+RETRY_PAUSE = 30
+REFUSED_LOGINS = 3
+# So many looks in a row that find neither the installer nor its exit code
+# mean that it was killed, or that the server restarted.
+GONE_LOOKS = 4
+
 
 class SshInstallWorker(QThread):
     """SSH into a bare host, put the server package there, install it."""
@@ -658,6 +671,7 @@ class SshInstallWorker(QThread):
         self._stop = False
         # Plain reason for the failure dialog ("" = see the log lines).
         self.failure_reason = ""
+        self.failure_title = "Install failed"
         # True while the package is being downloaded or copied. Until it
         # turns False, stop() cancels the install and nothing was changed
         # on the server.
@@ -666,6 +680,8 @@ class SshInstallWorker(QThread):
         self.starting = False
         # True once the detached installer was started on the server.
         self.spawned = False
+        # True once this only watches an install that runs by itself.
+        self.following = False
         self._tarball_remote_for_spawn: Optional[str] = None
         # Private directory on the server that holds the fetched package.
         self._package_dir: Optional[str] = None
@@ -676,6 +692,58 @@ class SshInstallWorker(QThread):
 
     def stop(self) -> None:
         self._stop = True
+
+    # -- the connection ---------------------------------------------------
+
+    def _log_in(self):
+        """A new connection to the server, logged in."""
+        import paramiko
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        login = dict(hostname=self.host, username=self.user,
+                     port=self.port, timeout=15)
+        if self.key_path:
+            login["key_filename"] = self.key_path
+        else:
+            login["password"] = self.password
+        try:
+            client.connect(**login)
+        except Exception:
+            self._hang_up(client)
+            raise
+        try:
+            # Shows when the connection is gone, and keeps firewalls from
+            # dropping one that is quiet for minutes.
+            client.get_transport().set_keepalive(20)
+        except Exception:
+            pass
+        return client
+
+    @staticmethod
+    def _hang_up(client) -> None:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _is_open(client) -> bool:
+        transport = client.get_transport()
+        return transport is not None and transport.is_active()
+
+    def _ask(self, client, command: str) -> bytes:
+        """The whole output of a short command. Raises when the connection
+        was lost on the way: the output then just ends early."""
+        _, out, _ = client.exec_command(command, timeout=15)
+        data = out.read()
+        deadline = time.monotonic() + 15
+        while not out.channel.exit_status_ready():
+            if time.monotonic() > deadline:
+                raise TimeoutError("no answer")
+            time.sleep(0.01)
+        if out.channel.recv_exit_status() == -1:
+            raise ConnectionError("the connection was lost")
+        return data
 
     # -- package from GitHub (v0.5.428) ----------------------------------
 
@@ -1092,21 +1160,16 @@ class SshInstallWorker(QThread):
                 f"sudo {run} --dpdk-only")
 
     def _read_results(self, client, log_path: str) -> None:
-        """What the installer said about its parts. Read from the file, not
-        from what was streamed: a dropped connection may have cut that."""
+        """What the installer said about its parts. Read from the file: one
+        who follows an install may not have seen it from the start."""
         patterns = " ".join(f"-e {_shquote(p)}" for p in install_log.RESULT_PATTERNS)
-        try:
-            _, out, _ = client.exec_command(
-                f"grep -a {patterns} {log_path} | tail -n 400", timeout=15)
-            text = out.read().decode("utf-8", errors="replace")
-        except Exception as e:
-            self.log_chunk.emit(f"[client] [warn] could not read the results: {e}\n")
-            text = ""
-        self.results = install_log.parse_results(text)
+        text = self._ask(client, f"grep -a {patterns} {log_path} | tail -n 400")
+        self.results = install_log.parse_results(text.decode("utf-8", errors="replace"))
 
-    def _finish(self, client, log_path: str, rc: int) -> None:
-        """The installer ended: say how, truthfully about DPDK too."""
-        self._read_results(client, log_path)
+    def _finish(self, rc: int) -> None:
+        """The installer ended and its results were read: say how. What
+        became of DPDK is told by the window, which knows what was asked for
+        and what was there before."""
         dpdk = self.results.dpdk
         if self.resume_mode and self.results.only_dpdk:
             self.dpdk_only = True  # that is what was started back then
@@ -1120,13 +1183,40 @@ class SshInstallWorker(QThread):
             self.status.emit("DPDK was not installed")
             self.finished_ok.emit(False)
         elif rc == 0 and not self.results.server_failed:
-            missing = dpdk is not None and dpdk.state == install_log.DPDK_FAILED
-            self.status.emit("Server installed, without DPDK" if missing
-                             else "Server installed")
+            self.status.emit("Server installed")
             self.finished_ok.emit(True)
         else:
             self.status.emit(f"Install failed (rc={rc})")
             self.finished_ok.emit(False)
+
+    def _is_gone(self, client) -> bool:
+        """No installer runs. Some servers hide the processes of others, so
+        a user without root rights has to look again with them."""
+        def none(command: str) -> bool:
+            return self._ask(client, command).split()[-1:] == [b"NONE"]
+        return none(_RUNNING_PID_CMD) and (self.user == "root" or none(
+            f"sudo -n sh -c {_shquote(_RUNNING_PID_CMD)}"))
+
+    def _ended_without_result(self, client, last_step: str) -> None:
+        """Neither the installer nor its exit code is there any more."""
+        self._remove_package_dir(client)  # nobody else does it now
+        reason = (f"The install on {self.host} ended without a result. It was "
+                  f"stopped, or the server restarted.")
+        if last_step:
+            reason += f" Its last step was: {last_step}."
+        self._fail(f"{reason} To try again, click Install.")
+        self.finished_ok.emit(False)
+
+    def _login_refused(self, error: Exception) -> None:
+        """While following: the server is there, but lets us in no more."""
+        self.failure_title = "Install not followed any more"
+        self.failure_reason = (
+            f"{self.host} does not accept the login any more: "
+            f"{str(error).rstrip('.')}. An install "
+            f"that is running there goes on. To follow it, click Install.")
+        self.log_chunk.emit(f"[client] [ERROR] {self.failure_reason}\n")
+        self.status.emit(self.failure_title)
+        self.finished_ok.emit(False)
 
     # -- file on this computer -------------------------------------------
 
@@ -1228,23 +1318,10 @@ class SshInstallWorker(QThread):
             return
 
         self.status.emit(f"Connecting to {self.user}@{self.host}...")
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-
+        self.log_chunk.emit(f"[client] auth: key {self.key_path}\n" if self.key_path
+                            else "[client] auth: password\n")
         try:
-            kwargs = {
-                "hostname": self.host,
-                "username": self.user,
-                "port": self.port,
-                "timeout": 15,
-            }
-            if self.key_path:
-                kwargs["key_filename"] = self.key_path
-                self.log_chunk.emit(f"[client] auth: key {self.key_path}\n")
-            else:
-                kwargs["password"] = self.password
-                self.log_chunk.emit("[client] auth: password\n")
-            client.connect(**kwargs)
+            client = self._log_in()
         except Exception as e:
             self.log_chunk.emit(f"[client] [ERROR] SSH connect failed: {e}\n")
             self.finished_ok.emit(False)
@@ -1614,8 +1691,12 @@ class SshInstallWorker(QThread):
         # many large packages can each be 5–15 min with no log output);
         # operator reported "popup doesn't show full install progress
         # and something wrong" but the install was actually fine.
+        self.following = True
         self.status.emit("Install running on server — streaming log...")
         log_offset = 0
+        failed = 0   # looks in a row without an answer
+        refused = 0  # logins in a row that were refused
+        gone = 0     # looks in a row that found no installer and no result
         decode = codecs.getincrementaldecoder("utf-8")("replace").decode
         idle_polls = 0
         install_started_at = time.time()
@@ -1640,17 +1721,37 @@ class SshInstallWorker(QThread):
 
         while not self._stop:
             try:
+                # One look without an answer can be chance (sshd restarts
+                # during apt). A second one, or a closed connection, means
+                # that this connection is of no use any more: the computer
+                # slept, or has another network now.
+                if failed and (failed > 1 or not self._is_open(client)):
+                    self._hang_up(client)
+                    client = self._log_in()
+                    refused = 0
+                # First whether it has ended, then the log: so nothing that
+                # it wrote before its end is missed. Only the last word
+                # counts, a login shell may print something first.
+                answer = self._ask(
+                    client, f"if [ -s {exit_path} ]; then cat {exit_path}; "
+                            f"else echo RUNNING; fi").decode(errors="replace")
+                word = (answer.split() or ["RUNNING"])[-1]
                 # Read new bytes since last offset. tail -c +N starts at
                 # byte N (1-indexed in tail's syntax, hence +1).
-                tail_cmd = f"tail -c +{log_offset + 1} {log_path} 2>/dev/null"
-                _, tail_stdout, _ = client.exec_command(tail_cmd, timeout=15)
-                data = tail_stdout.read()
+                data = self._ask(
+                    client, f"tail -c +{log_offset + 1} {log_path} 2>/dev/null")
+                if failed:
+                    failed = 0
+                    self.log_chunk.emit(f"[client] {self.host} answers again\n")
+                    self.status.emit(f"Install: {last_step_label}" if last_step_label
+                                     else "Install running on server — streaming log...")
                 # A character can be cut in two at the end. Count the bytes
                 # as they came, or the next read starts at the wrong place.
                 log_offset += len(data)
-                new = decode(data)
+                new = decode(data, word != "RUNNING")
                 now = time.time()
                 if new:
+                    gone = 0
                     self.log_chunk.emit(new)
                     idle_polls = 0
                     last_emit_at = now
@@ -1694,39 +1795,45 @@ class SshInstallWorker(QThread):
                             self.log_chunk.emit(ln)
                         last_heartbeat_at = now
 
-                # Is the installer still alive?
-                exit_check = (
-                    f"if [ -f {exit_path} ]; then "
-                    f"cat {exit_path}; "
-                    f"else echo RUNNING; fi"
-                )
-                _, status_stdout, _ = client.exec_command(exit_check, timeout=10)
-                status_line = status_stdout.read().decode().strip()
-                if status_line and status_line != "RUNNING":
-                    # Final tail pass to capture anything written between
-                    # last poll and process exit
-                    _, tail_stdout, _ = client.exec_command(
-                        f"tail -c +{log_offset + 1} {log_path} 2>/dev/null",
-                        timeout=15,
-                    )
-                    final_tail = decode(tail_stdout.read(), True)
-                    if final_tail:
-                        self.log_chunk.emit(final_tail)
+                if word != "RUNNING":
+                    # Before anything is said: without the connection it
+                    # starts over, with a new one.
+                    self._read_results(client, log_path)
                     try:
-                        rc = int(status_line)
+                        rc = int(word)
                     except ValueError:
                         rc = -1
                     self.log_chunk.emit(f"[client] installer exit rc={rc}\n")
-                    self._finish(client, log_path, rc)
+                    self._finish(rc)
                     break
+                if not new:
+                    # Quiet: is the installer still there?
+                    gone = gone + 1 if self._is_gone(client) else 0
+                    if gone >= GONE_LOOKS:
+                        self._ended_without_result(client, last_step_label)
+                        break
             except Exception as e:
-                # Transient SSH errors are expected on long installs (sshd
-                # restart during apt, network blip). Log but keep polling.
-                self.log_chunk.emit(f"[client] [warn] poll error: {e} (retrying)\n")
+                failed += 1
+                if isinstance(e, paramiko.AuthenticationException):
+                    refused += 1
+                    if refused >= REFUSED_LOGINS:
+                        self._login_refused(e)
+                        break
+                if failed == 1:  # once, not with every try
+                    self.log_chunk.emit(
+                        f"[client] [warn] Lost the connection to {self.host}: "
+                        f"{str(e) or repr(e)}. The install runs there by itself. "
+                        f"Trying again...\n")
+                    self.status.emit(
+                        f"Lost the connection to {self.host}. Trying again...")
             # Adaptive backoff: poll fast (1s) while output is flowing,
-            # slow down to 5s when idle to reduce SSH churn. In short
+            # slow down to 5s when idle to reduce SSH churn, and wait
+            # longer and longer for a server that does not answer. In short
             # steps, so that closing the dialog doesn't wait for it.
-            for _ in range(10 if idle_polls < 3 else 50):
+            pause = 1 if idle_polls < 3 else 5
+            if failed:
+                pause = RETRY_PAUSE if refused else min(RETRY_PAUSE, 2 ** (failed - 1))
+            for _ in range(int(pause * 10)):
                 if self._stop:
                     break
                 time.sleep(0.1)
@@ -1738,11 +1845,7 @@ class SshInstallWorker(QThread):
                 "[client] To follow it again, click Install for this server.\n"
             )
             self.status.emit("Monitoring stopped — install still running on target")
-
-        try:
-            client.close()
-        except Exception:
-                pass
+        self._hang_up(client)
 
 
 # ---------------------------------------------------------------------------
@@ -1799,6 +1902,41 @@ class _ServerCheck(QObject):
             self.done.emit(self, result)
         except RuntimeError:
             pass  # Qt side already gone (client is closing)
+
+
+class _QuitWatch(QObject):
+    """Knows whether the whole client is quitting (Cmd+Q). Qt then closes
+    all windows, in no fixed order, and a window can't see why it is closed.
+    Only on while the install window is open: it looks at every event."""
+
+    # QEvent.Quit, which PyQt5 has no name for.
+    _QUIT = 20
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.quitting = False
+        self._level = 0
+
+    def start(self) -> None:
+        QApplication.instance().installEventFilter(self)
+
+    def stop(self) -> None:
+        QApplication.instance().removeEventFilter(self)
+
+    def eventFilter(self, watched, event):  # noqa: N802 - Qt override
+        if event.type() == self._QUIT and watched is QApplication.instance():
+            self.quitting = True
+            self._level = QThread.currentThread().loopLevel()
+            QTimer.singleShot(0, self._over)
+        return False
+
+    def _over(self) -> None:
+        # A question about quitting runs a loop of its own, and may be on
+        # the screen for long.
+        if QThread.currentThread().loopLevel() > self._level:
+            QTimer.singleShot(50, self._over)
+        else:
+            self.quitting = False
 
 
 class InstallServerDialog(QDialog):
@@ -1867,14 +2005,19 @@ class InstallServerDialog(QDialog):
         # The question that is on screen (does not block other windows).
         self._question: Optional[QDialog] = None
         self._boxes: list = []
-        # What the running install was asked to do (server_probe.Plan).
+        # What the running install was asked to do (server_probe.Plan), and
+        # what was on the server before (server_probe.ServerState).
         self._plan: Optional[server_probe.Plan] = None
+        self._before: Optional[server_probe.ServerState] = None
+        # The worker whose result was told: its thread may need a moment more.
+        self._told_worker: Optional[QThread] = None
         # Closing: (worker that was told to stop, was it still fetching).
         self._stopping: Optional[tuple] = None
         # A worker the user stopped. It may need a while to end.
         self._stopped_worker: Optional[QThread] = None
         self._closed = False
         self._quitting = False
+        self._quit_watch = _QuitWatch(self)
         # Splits the stream into lines and keeps what a failure box quotes.
         self._reader = install_log.Reader()
 
@@ -1936,6 +2079,13 @@ class InstallServerDialog(QDialog):
             Qt.TextSelectableByMouse,
         )
         log_header.addWidget(self.status_lbl, 1)
+        self.unfollow_btn = QPushButton("Stop following")
+        self.unfollow_btn.setToolTip(
+            "The install goes on on the server. To follow it again, click Install.")
+        self.unfollow_btn.setMaximumHeight(28)
+        self.unfollow_btn.clicked.connect(self._stop_following)
+        self.unfollow_btn.hide()
+        log_header.addWidget(self.unfollow_btn)
         self.popout_btn = QPushButton("Pop out ↗")
         self.popout_btn.setToolTip("Show this log in a window of its own.")
         self.popout_btn.setMaximumWidth(110)
@@ -2488,7 +2638,7 @@ class InstallServerDialog(QDialog):
         pip-over-SSH path. Reuses the SSH credentials entered on this tab.
         """
         if self._worker and self._worker.isRunning():
-            QMessageBox.information(self, "Busy", "An operation is already in progress.")
+            self._say_busy()
             return
         url = (self.up_server.currentText() or "").strip()
         wheel = (self.up_wheel.text() or "").strip()
@@ -2500,7 +2650,7 @@ class InstallServerDialog(QDialog):
             QMessageBox.warning(self, "Missing", "Pick a valid wheel file.")
             return
 
-        self._clear_log()
+        self._new_log()
         self._set_status("Starting manual SSH upgrade...")
         self._set_upgrade_busy(True)
         self._http_broken = False
@@ -2510,7 +2660,7 @@ class InstallServerDialog(QDialog):
 
     def _start_upgrade(self) -> None:
         if self._worker and self._worker.isRunning():
-            QMessageBox.information(self, "Busy", "An operation is already in progress.")
+            self._say_busy()
             return
         url = (self.up_server.currentText() or "").strip()
         wheel = (self.up_wheel.text() or "").strip()
@@ -2522,7 +2672,7 @@ class InstallServerDialog(QDialog):
             QMessageBox.warning(self, "Missing", "Pick a valid wheel file.")
             return
 
-        self._clear_log()
+        self._new_log()
         self._set_status("Starting upgrade...")
         self._set_upgrade_busy(True)
         # Track whether HTTP failed in a recoverable way (5xx / network),
@@ -2560,11 +2710,12 @@ class InstallServerDialog(QDialog):
             return  # stopped by the user, who knows
         if ok:
             # Clean success — clear fallback state and report.
+            self._told_worker = self._worker
             self._http_broken = False
             self._http_broken_reason = ""
             self._set_upgrade_busy(False)
-            self._tell("information", "Upgrade complete",
-                       "Server has restarted with the new wheel.")
+            self._tell_result("information", "Upgrade complete",
+                              "Server has restarted with the new wheel.")
             return
 
         # Failure path. Try SSH fallback if:
@@ -2575,6 +2726,7 @@ class InstallServerDialog(QDialog):
             return
 
         # No fallback available — show the captured errors.
+        self._told_worker = self._worker
         self._set_upgrade_busy(False)
         if self._http_broken:
             self._show_failure_dialog(
@@ -3027,7 +3179,13 @@ class InstallServerDialog(QDialog):
     def showEvent(self, e):  # noqa: N802 - Qt override
         super().showEvent(e)
         self._closed = False
+        self._quit_watch.start()
         self._lookup_on_first_view()
+
+    def hideEvent(self, e):  # noqa: N802 - Qt override
+        super().hideEvent(e)
+        if not e.spontaneous():  # that would be: minimized
+            self._quit_watch.stop()
 
     def _start_release_lookup(self) -> None:
         if self._release_lookup is not None:
@@ -3159,7 +3317,7 @@ class InstallServerDialog(QDialog):
     def _login(self) -> Optional[dict]:
         """The login that was filled in, or None after saying what is missing."""
         if self._worker and self._worker.isRunning():
-            QMessageBox.information(self, "Busy", "An operation is already in progress.")
+            self._say_busy()
             return None
         host = (self.ssh_host.currentText() or "").strip()
         if not host:
@@ -3182,7 +3340,7 @@ class InstallServerDialog(QDialog):
 
     def _start_check(self, login: dict, on_done) -> None:
         """Look at the server off the UI thread. One at a time."""
-        self._clear_log()
+        self._new_log()
         self.ssh_btn.setEnabled(False)
         self.ssh_test_btn.setEnabled(False)
         self._set_status(f"Checking {login['host']}...")
@@ -3286,7 +3444,7 @@ class InstallServerDialog(QDialog):
             pending = self._pending_install
             self._cancel_pending_install()
             if pending is not None and result == QMessageBox.Yes:
-                self._plan = None
+                self._plan, self._before = None, state
                 self._launch_install(resume_mode=True, **pending["login"])
         self._open_question(box, answered)
 
@@ -3313,7 +3471,7 @@ class InstallServerDialog(QDialog):
         if self._worker and self._worker.isRunning():
             # An upgrade was started on the other tab meanwhile.
             self._cancel_pending_install()
-            QMessageBox.information(self, "Busy", "An operation is already in progress.")
+            self._say_busy()
             return
         state = pending["state"]
         plan = server_probe.make_plan(state, self._picked_source(), self.dpdk_cb.isChecked())
@@ -3334,9 +3492,10 @@ class InstallServerDialog(QDialog):
                 self._append_log("[client] cancelled. Nothing was changed.\n")
                 self._set_status("Cancelled. Nothing was changed.")
             elif box.choice == DPDK_ONLY:
-                self._plan = plan
+                self._plan, self._before = plan, state
                 self._launch_install(dpdk_only=True, resume_mode=False, **waiting["login"])
             else:
+                self._plan, self._before = plan, state
                 self._start_planned(plan, waiting["login"])
         self._open_question(box, answered)
 
@@ -3359,7 +3518,6 @@ class InstallServerDialog(QDialog):
             self._append_log(f"[check] [warn] {warning}\n")
 
     def _start_planned(self, plan, login: dict) -> None:
-        self._plan = plan
         if not self.pkg_file_rb.isChecked():
             self._launch_install(
                 release=self._release, server_downloads=plan.server_downloads,
@@ -3484,10 +3642,13 @@ class InstallServerDialog(QDialog):
             self.ssh_btn.setEnabled(True)
             self.ssh_test_btn.setEnabled(True)
             self.install_state.emit("")
+            self._show_following()
 
     def _ssh_install_finished(self, ok: bool) -> None:
         if not self._is_current(self.sender()):
             return  # stopped by the user, who knows
+        self._told_worker = self._worker
+        self._show_following()
         self.ssh_btn.setEnabled(True)
         self.install_state.emit("")
         if self._quitting:
@@ -3496,33 +3657,37 @@ class InstallServerDialog(QDialog):
         host = getattr(worker, "host", "")
         reason = getattr(worker, "failure_reason", "")
         if ok and getattr(worker, "dpdk_only", False):
-            self._tell("information", "DPDK installed",
-                       f"DPDK is installed on {host}. netgen itself was not changed.")
+            self._tell_result(
+                "information", "DPDK installed",
+                f"DPDK is installed on {host}. netgen itself was not changed.")
         elif ok:
             results = getattr(worker, "results", None)
             result = results.dpdk if results else None
             wanted = None
             if plan is not None:
                 wanted = plan.dpdk or bool(plan.dpdk_not_asked)
+            before = self._before
+            already = before is not None and before.dpdk_ready
             dpdk = install_log.dpdk_sentence(
-                result, wanted, plan.dpdk_not_asked if plan else "",
-                plan.dpdk_already if plan else False)
-            failed = result is not None and result.state == install_log.DPDK_FAILED
-            without = failed or (bool(wanted) and dpdk != ["DPDK: installed."])
+                result, wanted, plan.dpdk_not_asked if plan else "", already,
+                before is not None and before.dpdk_partly)
+            short = install_log.dpdk_shortfall(result, wanted, already)
             for line in dpdk:
-                self._append_log(f"[client] {'[warn] ' if without else ''}{line}\n")
+                self._append_log(f"[client] {'[warn] ' if short else ''}{line}\n")
             shown = f"[{host}]" if ":" in host else host
-            self._tell(
-                "warning" if without else "information",
-                "Server installed, without DPDK" if without else "Server installed",
+            title = f"Server installed, {short}" if short else "Server installed"
+            self._set_status(title)
+            self._tell_result(
+                "warning" if short else "information", title,
                 f"Server installed. It runs at http://{shown}:5050\n\n"
                 + "".join(f"{line}\n" for line in dpdk) + ("\n" if dpdk else "")
-                + "To use it, add it with Server → Add TGEN Chassis.")
+                + "To use the server, add it with Server → Add TGEN Chassis.")
         elif reason:
             # The release may have been replaced meanwhile: the next
             # Install looks it up again.
             self._release_recheck = True
-            self._tell("critical", "Install failed", reason)
+            self._tell_result(
+                "critical", getattr(worker, "failure_title", "Install failed"), reason)
         else:
             self._show_failure_dialog(
                 "Install failed", f"The install on {host} did not complete.")
@@ -3536,7 +3701,7 @@ class InstallServerDialog(QDialog):
             text = f"{lead}\n\n{what}\n• " + "\n• ".join(c[:200] for c in causes)
         else:
             text = f"{lead}\n\nThe log does not say why."
-        self._tell("critical", title, text)
+        self._tell_result("critical", title, text)
 
     # -- Shared helpers ------------------------------------------------------
 
@@ -3549,6 +3714,11 @@ class InstallServerDialog(QDialog):
     def _clear_log(self) -> None:
         self.log_view.clear()
         self._reader.reset()
+
+    def _new_log(self) -> None:
+        """For something new. One that was stopped has no say in it."""
+        self._stopped_worker = None
+        self._clear_log()
 
     # Slots of the worker's signals. A worker that the user has stopped can
     # still have something to say.
@@ -3569,6 +3739,7 @@ class InstallServerDialog(QDialog):
     def _on_worker_status(self, text: str) -> None:
         if self._may_speak(self.sender()):
             self._set_status(text)
+            self._show_following()
 
     def _set_status(self, text: str) -> None:
         self.status_lbl.setText(text)
@@ -3579,7 +3750,7 @@ class InstallServerDialog(QDialog):
         """A message must be seen while this window is hidden, too."""
         return self if self.isVisible() else self._owner
 
-    def _tell(self, kind: str, title: str, text: str) -> None:
+    def _tell(self, kind: str, title: str, text: str) -> QMessageBox:
         """A message box that nobody has to answer before going on."""
         icon = {"information": QMessageBox.Information,
                 "warning": QMessageBox.Warning,
@@ -3593,6 +3764,22 @@ class InstallServerDialog(QDialog):
         box.finished.connect(lambda _r: self._boxes.remove(box)
                              if box in self._boxes else None)
         box.show()
+        return box
+
+    def _tell_result(self, kind: str, title: str, text: str) -> None:
+        """How an install or upgrade ended. That must be read: closing this
+        window does not close it (see _put_away)."""
+        box = self._tell(kind, title, text)
+        if box is not None:
+            box.setProperty("result", True)
+
+    def _say_busy(self) -> None:
+        text = "An operation is already in progress."
+        if self._is_following():
+            text = (f"This window is following the install on {self._worker.host}. "
+                    f"To do something else, click \"Stop following\" above the log. "
+                    f"The install itself goes on.")
+        QMessageBox.information(self, "Busy", text)
 
     def _open_question(self, box, answered) -> None:
         """Show ``box`` without waiting. Only this window is blocked by it."""
@@ -3621,6 +3808,29 @@ class InstallServerDialog(QDialog):
         clicked = box.clickedButton()
         return next((a for a, b in made.items() if b is clicked), stay)
 
+    # -- an install that runs on the server by itself ------------------------
+
+    def _busy_worker(self) -> Optional[QThread]:
+        """The one that is at work and has not told its result yet."""
+        worker = self._worker
+        busy = worker is not None and worker.isRunning() and worker is not self._told_worker
+        return worker if busy else None
+
+    def _is_following(self) -> bool:
+        return bool(getattr(self._busy_worker(), "following", False))
+
+    def _show_following(self) -> None:
+        self.unfollow_btn.setVisible(self._is_following())
+
+    def _stop_following(self) -> None:
+        """Leave the install alone and be ready for something else. The only
+        way out when the server can't be reached any more."""
+        if not self._is_following():
+            return
+        worker = self._worker
+        self._set_status(f"Not followed any more. The install on {worker.host} goes on.")
+        self._stop_worker(worker, False)
+        self._stopping = None  # nothing to wait for
 
     # -- Log popout window ---------------------------------------------------
 
@@ -3666,27 +3876,33 @@ class InstallServerDialog(QDialog):
         """The window is about to be closed: ask where that would stop
         something. False = the user wants to stay."""
         self._stopping = None
-        worker = self._worker
-        if not (worker and worker.isRunning()):
+        worker = self._busy_worker()
+        if worker is None:
             return True
-        if not isinstance(worker, SshInstallWorker):
+        install = isinstance(worker, SshInstallWorker)
+        if install and not worker.fetching:
+            return True  # runs on the server; this window just hides
+        if install:
+            answer = self._ask(
+                "Install in progress", self._not_started_text(worker),
+                (("background", "Keep going in the background", QMessageBox.AcceptRole),
+                 ("stop", "Stop the install", QMessageBox.DestructiveRole),
+                 ("stay", "Stay", QMessageBox.RejectRole)),
+                default="background", stay="stay")
+        else:
             # Tab 1: the upload is a request of this client; it can't go on
             # without it.
-            if not self._confirm_abort_upgrade():
-                return False
-            self._stop_worker(worker, False)
-            return True
-        if not worker.fetching:
-            return True  # runs on the server; this window just hides
-        answer = self._ask(
-            "Install in progress", self._not_started_text(worker),
-            (("background", "Keep going in the background", QMessageBox.AcceptRole),
-             ("stop", "Stop the install", QMessageBox.DestructiveRole),
-             ("stay", "Stay", QMessageBox.RejectRole)),
-            default="background", stay="stay")
+            answer = "stop" if self._confirm_abort_upgrade() else "stay"
+        if answer == "stay":
+            return False
+        # The question may have been on the screen for long: an upload that
+        # failed may go on over SSH, with another worker.
+        worker = self._busy_worker()
+        if worker is None:
+            return False  # it ended meanwhile, and that is still to be read
         if answer == "stop":
-            self._stop_worker(worker, True)
-        return answer != "stay"
+            self._stop_worker(worker, install)
+        return True
 
     def _not_started_text(self, worker) -> str:
         if worker.dpdk_only:
@@ -3717,6 +3933,7 @@ class InstallServerDialog(QDialog):
         self.ssh_test_btn.setEnabled(True)
         self._set_upgrade_busy(False)
         self.install_state.emit("")
+        self._show_following()
 
     def _wait_for_stopped(self) -> None:
         """After the window is off the screen: give the worker a moment to
@@ -3758,7 +3975,11 @@ class InstallServerDialog(QDialog):
             self._check = None
             self._end_test("Ready.")
         for box in list(self._boxes):
-            box.close()
+            if self._quitting or not box.property("result"):
+                box.close()
+            elif box.parentWidget() is self:
+                box.setParent(self._owner, box.windowFlags())
+                box.show()  # it is hidden by getting another parent
         if self._log_popout is not None:
             self._log_popout.close()
         # The fields say "not stored".
@@ -3770,8 +3991,8 @@ class InstallServerDialog(QDialog):
 
         An install that already runs on the server goes on there; after a
         restart Install offers to follow it."""
-        worker = self._worker
-        if worker and worker.isRunning():
+        worker = self._busy_worker()
+        if worker is not None:
             fetching = isinstance(worker, SshInstallWorker) and worker.fetching
             if fetching:
                 answer = self._ask(
@@ -3787,7 +4008,9 @@ class InstallServerDialog(QDialog):
                 if not self._confirm_abort_upgrade():
                     return False
             self._quitting = True
-            self._stop_worker(worker, fetching)
+            worker = self._busy_worker()  # may have changed meanwhile
+            if worker is not None:
+                self._stop_worker(worker, fetching)
         self._quitting = True
         self._put_away()
         self.hide()
@@ -3805,6 +4028,13 @@ class InstallServerDialog(QDialog):
         self._wait_for_stopped()
 
     def closeEvent(self, e):
+        if (not self._closed and self._quit_watch.quitting
+                and self._owner is not None and self._owner.isVisible()):
+            # The client is quitting: its main window comes first. It asks
+            # everything there is to ask, for this window too (prepare_quit).
+            if not self._owner.close():
+                e.ignore()
+                return
         if not self._closed:
             if not self._request_close():
                 e.ignore()

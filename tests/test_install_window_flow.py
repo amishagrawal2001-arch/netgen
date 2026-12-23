@@ -251,6 +251,48 @@ print('OK')
 """)
 
 
+def test_the_message_at_the_end_when_dpdk_was_there_before():
+    """An upgrade with the defaults, of a server with working DPDK, by a
+    package that can't install DPDK: all of them so far."""
+    _run(_FLOW + r"""
+READY = dict(dpdk_libs='24.11.1', worker='ok', hugepages=1024)
+R = il.DpdkResult
+def end(dpdk, wanted=True, resume=False, **state):
+    server[0] = replace(INSTALLED, install_pid='77' if resume else '', **{**READY, **state})
+    dlg = open_fresh(); settle(dlg)
+    dlg.dpdk_cb.setChecked(wanted)
+    box = click_install(dlg)
+    box.button(QMessageBox.Yes).click() if resume else box.install_btn.click()
+    workers.pop().end(True, il.Results(dpdk=dpdk))
+    said.append(dlg.status_lbl.text())
+    dlg.close()
+    (kind, title, text), = boxes
+    boxes.clear()
+    said.append(title)
+    return kind, title, text
+said = []           # status line, title of the box, status line, ...
+cannot = R(il.DPDK_FAILED, il.UNSUPPORTED_REASON)
+for resume in (False, True):
+    kind, title, text = end(cannot, resume=resume)
+    assert 'not installed' not in text, text
+    assert title == 'Server installed, DPDK not updated'
+    assert "It was not updated, because this server package can't install DPDK." in text
+kind, title, text = end(None, wanted=False)
+assert (kind, title) == ('information', 'Server installed') and 'installed, unchanged.' in text
+kept = R(il.DPDK_KEPT, 'the DPDK that was already on this server was kept')
+for args in (dict(wanted=False, hugepages=0), dict(resume=True), dict(resume=True, hugepages=0)):
+    kind, title, text = end(kept, **args)
+    assert (kind, title) == ('information', 'Server installed'), args
+    assert 'DPDK: the DPDK that was already on this server was kept.' in text, text
+# It was not there: as before.
+kind, title, text = end(cannot, dpdk_libs='no', worker='no', hugepages=0)
+assert (kind, title) == ('warning', 'Server installed, without DPDK')
+assert 'DPDK: not installed, because' in text
+assert said[::2] == said[1::2], said
+print('OK')
+""")
+
+
 def test_a_failed_install_quotes_the_cause():
     _run(_FLOW + r"""
 def fail(log):
@@ -438,7 +480,289 @@ print('OK')
 """)
 
 
+_REAL_BOXES = r"""
+from PyQt5.QtCore import QTimer
+InstallServerDialog._tell, InstallServerDialog._ask = real_tell, real_ask
+def messages():
+    return [t for t in app.topLevelWidgets() if isinstance(t, QMessageBox) and t.isVisible()]
+def said():
+    return sorted(t.text() + t.informativeText() for t in messages())
+def press(label):
+    box = app.activeModalWidget()
+    [b for b in box.buttons() if b.text() == label][0].click()
+"""
+
+
+def test_a_result_that_comes_while_the_question_is_open_stays():
+    """The copy failed while "Keep going in the background?" was on the
+    screen. The answer to it closed the failure box as well, and nobody
+    ever heard that nothing was installed."""
+    _run(_MAIN + _REAL_BOXES + r"""
+for label in ('Keep going in the background', 'Stop the install'):
+    dlg = open_from_menu()
+    click_install(dlg).install_btn.click()
+    w = workers.pop()
+    w.fetching = True
+    def meanwhile():
+        w.end(False, reason='No space left on lab-1.')
+        assert len(messages()) == 2
+        press(label)
+    QTimer.singleShot(50, meanwhile)
+    dlg.close()
+    spin()
+    assert dlg.isVisible(), 'the window is gone, and with it the bad news'
+    assert said() == ['No space left on lab-1.'] and not w.stopped and chip() == ''
+    messages()[0].close()
+    dlg.close()
+    assert not dlg.isVisible()
+print('OK')
+""")
+
+
+def test_a_result_that_was_not_read_stays_when_the_window_is_closed():
+    _run(_MAIN + _REAL_BOXES + r"""
+dlg = open_from_menu()
+click_install(dlg).install_btn.click()
+workers.pop().end(False, reason='No space left on lab-1.')
+dlg._tell('information', 'Test Connection', 'Only of use next to the window.')
+assert len(messages()) == 2
+dlg.close()
+spin()
+assert not dlg.isVisible()
+(box,) = messages()
+assert box.text() == 'No space left on lab-1.' and box.parent() is main and not box.isModal()
+# Opening and closing the window again does not take it away either.
+open_from_menu().close()
+assert messages() == [box]
+box.button(QMessageBox.Ok).click()
+assert messages() == [] and dlg._boxes == []
+# Quitting takes everything along.
+open_from_menu()
+click_install(dlg).install_btn.click()
+workers.pop().end(False, reason='Again.')
+main.close()
+assert main.quits == 1 and messages() == []
+print('OK')
+""")
+
+
+# ────────────────────── following an install that runs on the server
+
+
+def test_stop_following():
+    """The window is one for all. While it followed an install whose server
+    could not be reached any more, nothing else could be done with it."""
+    _run(_MAIN + r"""
+dlg = open_from_menu()
+assert not dlg.unfollow_btn.isVisible()
+click_install(dlg).install_btn.click()
+w = workers.pop()
+w.fetching = True
+w.status.emit('Copying the package to the server: 3 of 196 MB')
+assert not dlg.unfollow_btn.isVisible(), 'this one can only be stopped'
+w.fetching, w.following = False, True
+w.status.emit('Install running')
+assert dlg.unfollow_btn.isVisible()
+# Whatever is refused meanwhile says what to do.
+dlg.ssh_test_btn.click()
+(kind, title, text), = boxes
+assert title == 'Busy' and 'install on lab-1' in text and '"Stop following"' in text
+boxes.clear()
+dlg.unfollow_btn.click()
+assert w.stopped and chip() == '' and not dlg.unfollow_btn.isVisible()
+assert dlg.ssh_btn.isEnabled() and dlg.ssh_test_btn.isEnabled()
+assert 'install on lab-1 goes on' in dlg.status_lbl.text()
+w.end(False)
+assert boxes == [] and asked == []
+# And the next one can start at once, also while the old one is still ending.
+click_install(dlg, 'lab-2').install_btn.click()
+assert workers.pop().host == 'lab-2' and chip() == 'Installing netgen on lab-2...'
+print('OK')
+""")
+
+
+def test_a_stopped_install_does_not_speak_into_the_next_one():
+    _run(_FLOW + r"""
+import tempfile
+wheel = os.path.join(tempfile.mkdtemp(), 'ostg_trafficgen-0.5.428-py3-none-any.whl')
+open(wheel, 'w').close()
+class Upload(Endless, FakeWorker):
+    from PyQt5.QtCore import pyqtSignal
+    http_endpoint_broken = pyqtSignal(str)
+    def __init__(self, url, path, token): super().__init__(host=url)
+isd.WheelUploadWorker = Upload
+def next_install(dlg):
+    probe_gate.clear()
+    fill(dlg, 'lab-2')
+    dlg.ssh_btn.click()
+def test_connection(dlg):
+    probe_gate.clear()
+    fill(dlg, 'lab-2')
+    dlg.ssh_test_btn.click()
+def upgrade(dlg):
+    dlg.up_wheel.setText(wheel)
+    dlg.up_btn.click()
+for what_next in (next_install, test_connection, upgrade):
+    dlg = open_fresh(); settle(dlg)
+    click_install(dlg).install_btn.click()
+    old = workers.pop()
+    old.fetching = True
+    choice[0] = 'stop'
+    dlg.close()
+    old.status.emit('Stopped. Nothing was installed.')      # it may say how it ended
+    assert dlg.status_lbl.text() == 'Stopped. Nothing was installed.'
+    dlg.show()
+    what_next(dlg)
+    status, log = dlg.status_lbl.text(), dlg.log_view.toPlainText()
+    old.log_chunk.emit('[client] [warn] could not remove /tmp/x on lab-1\n')
+    old.status.emit('Stopped. Nothing was installed.')
+    assert (dlg.status_lbl.text(), dlg.log_view.toPlainText()) == (status, log), what_next
+    probe_gate.set()
+    spin()
+print('OK')
+""")
+
+
+# ─────────────────────────────────────────────── quitting with Cmd+Q
+
+
+def test_cmd_q_asks_one_question():
+    """Qt then closes all windows, in no fixed order. When the install
+    window was the first, it offered to go on in the background, and the
+    main window said right after that quitting stops the install."""
+    _run(r"""
+from PyQt5.QtCore import QCoreApplication, QObject
+class InstallWindowFirst(QObject):
+    # Qt's own order depends on memory addresses.
+    def eventFilter(self, watched, event):
+        if event.type() == 20 and watched is app:
+            if order[0]().close():
+                order[1]().close()
+            return True
+        return False
+""" + _MAIN + r"""
+real_order = InstallWindowFirst()
+app.installEventFilter(real_order)
+def cmd_q():
+    QCoreApplication.sendEvent(app, QEvent(QEvent.Type(20)))
+for first in ('install window', 'main window'):
+    order = [lambda: main._install_window, lambda: main]
+    if first == 'main window':
+        order.reverse()
+    dlg = open_from_menu()
+    if not workers:
+        click_install(dlg).install_btn.click()
+        workers[0].fetching = True
+    w = workers[0]
+    choice[0] = 'stay'
+    cmd_q()
+    (title, text, labels, default), = asked
+    assert 'Quitting now stops that' in text and default == 'stay', (first, text)
+    assert main.isVisible() and dlg.isVisible() and not w.stopped and main.quits == 0
+    asked.clear()
+    # Not quitting any more: closing only the window asks its own question.
+    spin()
+    choice[0] = 'background'
+    dlg.close()
+    assert 'Keep going in the background' in asked.pop()[2] and not dlg.isVisible()
+    assert main.isVisible() and not w.stopped
+order = [lambda: dlg, lambda: main]
+open_from_menu()
+choice[0] = 'quit'
+cmd_q()
+assert len(asked) == 1 and w.stopped and main.quits == 1, (asked, main.quits)
+assert not dlg.isVisible()
+print('OK')
+""")
+
+
+def test_cmd_q_as_qt_does_it():
+    """With Qt's own order and the real question."""
+    _run(_MAIN + _REAL_BOXES + r"""
+from PyQt5.QtCore import QCoreApplication
+dlg = open_from_menu()
+click_install(dlg).install_btn.click()
+workers[0].fetching = True
+seen = []
+def answer():
+    box = app.activeModalWidget()
+    if box is not None:
+        seen.append(box.text())
+        # As slow as a user: the client must still know that it is quitting.
+        QTimer.singleShot(200, lambda: box.defaultButton().click())
+        QTimer.singleShot(400, answer)
+QTimer.singleShot(50, answer)
+QCoreApplication.sendEvent(app, QEvent(QEvent.Type(20)))
+spin(seconds=0.6)
+assert len(seen) == 1 and 'Quitting now stops that' in seen[0], seen
+assert main.isVisible() and dlg.isVisible() and not workers[0].stopped
+print('OK')
+""")
+
+
 # ─────────────────────────────────────────────── the other tab, as it was
+
+
+def test_an_aborted_upgrade_does_not_report_a_sick_server():
+    """The window is kept now, so what the stopped upgrade wrote is seen:
+    "server did not return to health within 90s", 2 seconds after the stop."""
+    _run(_FLOW + r"""
+import tempfile, requests
+wheel = os.path.join(tempfile.mkdtemp(), 'ostg_trafficgen-0.5.428-py3-none-any.whl')
+open(wheel, 'w').close()
+running = [True]
+def answer(url, **k):
+    body = ({'log': 'Processing wheel\n', 'running': running[0], 'return_code': 0} if 'log' in url
+            else {'status': 'ok', 'netgen_version': '0.5.427'})
+    if 'health' in url: health.append(url)
+    return SimpleNamespace(status_code=200, text='', json=lambda: body)
+requests.post = lambda url, **k: SimpleNamespace(
+    status_code=200, text='', json=lambda: {'pid': 1, 'log_path': '/x'})
+requests.get = answer
+# While pip runs, and while it waits for the server to come back.
+for running[0] in (True, False):
+    health = []
+    dlg = InstallServerDialog(default_server_url='http://x:5050')
+    dlg.show()
+    dlg.up_wheel.setText(wheel)
+    dlg.up_btn.click()
+    w = dlg._worker
+    assert spin(lambda: 'Processing' in dlg.log_view.toPlainText() and (running[0] or health), 10)
+    dlg.close()
+    assert w.wait(5000)
+    spin()
+    assert dlg.status_lbl.text() == 'Upgrade stopped.', dlg.status_lbl.text()
+    log = dlg.log_view.toPlainText()
+    assert 'did not return' not in log and '[ERROR]' not in log, log
+    assert log.endswith('upgrade stopped by closing the window.')
+print('OK')
+""")
+
+
+def test_an_upgrade_that_ends_while_the_question_is_open():
+    _run(_MAIN + r"""
+import tempfile
+wheel = os.path.join(tempfile.mkdtemp(), 'ostg_trafficgen-0.5.428-py3-none-any.whl')
+open(wheel, 'w').close()
+class Upload(Endless, FakeWorker):
+    from PyQt5.QtCore import pyqtSignal
+    http_endpoint_broken = pyqtSignal(str)
+    def __init__(self, url, path, token): super().__init__(host=url)
+isd.WheelUploadWorker = Upload
+dlg = open_from_menu()
+dlg.tabs.setCurrentIndex(0)
+dlg.up_wheel.setText(wheel)
+dlg.up_btn.click()
+w = workers.pop()
+def question(parent, title, text, *a):
+    w.end(True)
+    return QMessageBox.Yes
+QMessageBox.question = staticmethod(question)
+dlg.close()
+assert dlg.isVisible() and not w.stopped
+assert [b[1] for b in boxes] == ['Upgrade complete'] and 'stopped' not in dlg.log_view.toPlainText()
+print('OK')
+""")
 
 
 def test_closing_an_upgrade_is_still_an_abort_question():

@@ -5,7 +5,8 @@ from __future__ import annotations
 
 from PyQt5.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
-    QColor, QFont, QKeySequence, QPalette, QTextBlockFormat, QTextCharFormat, QTextCursor,
+    QColor, QFont, QKeySequence, QPalette, QResizeEvent, QTextBlockFormat,
+    QTextCharFormat, QTextCursor,
 )
 from PyQt5.QtWidgets import (
     QHBoxLayout, QPlainTextEdit, QPushButton, QShortcut, QVBoxLayout, QWidget,
@@ -269,12 +270,15 @@ class InstallLogView(QPlainTextEdit):
         super().showEvent(e)
         self._pressed = False
         # Lines that came while it was hidden are only measured from now on.
-        QTimer.singleShot(0, self._catch_up)
+        self._catch_up()
+        QTimer.singleShot(0, self._catch_up)  # and with its final size
 
     def _catch_up(self) -> None:
-        if self.is_following():
-            self._to_bottom()
-        self._show_jump()
+        # While hidden, Qt lets the scroll range end with the last line at
+        # the top of the view, and showing it does not correct that. A
+        # resize does.
+        size = self.viewport().size()
+        self.resizeEvent(QResizeEvent(size, size))
 
     def changeEvent(self, e):  # noqa: N802 - Qt override
         super().changeEvent(e)
