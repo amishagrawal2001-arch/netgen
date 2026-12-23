@@ -13253,18 +13253,15 @@ def _bgp_bind_inbound_for_established(container, bgp_asn, device_id, neighbor_ip
         return []
 
 
-def _bgp_reapply_for_start(device_id, device_data, instance, client_config, missing):
+def _bgp_reapply_for_start(device_id, device_data, instance, missing):
     """v0.5.428: Start for neighbors FRR does not have (a recreated
-    container starts without BGP): put the stored config back, or the
-    client's when the server has none. BgpFrrError if `missing` is not in
-    it; adding a neighbor that was never applied is Apply's job."""
-    from utils.bgp import (
-        BgpFrrError, bgp_config_neighbors, bgp_config_is_empty, configure_bgp_for_device,
-    )
+    container starts without BGP): put the stored config back. BgpFrrError
+    if `missing` is not in it: adding a neighbor that was never applied, or
+    that another client deleted, is Apply's job."""
+    from utils.bgp import BgpFrrError, bgp_config_neighbors, configure_bgp_for_device
     from utils.isis import _isis_config_dict
-    stored = _isis_config_dict(device_data.get("bgp_config"))
-    config = _isis_config_dict(client_config) if bgp_config_is_empty(stored) else stored
-    config = {k: v for k, v in config.items() if not str(k).startswith("_")}
+    config = {k: v for k, v in _isis_config_dict(device_data.get("bgp_config")).items()
+              if not str(k).startswith("_")}
     unknown = [ip for ip in missing if ip not in bgp_config_neighbors(config)]
     if unknown:
         raise BgpFrrError(f"{', '.join(unknown)} is not configured on the device, apply BGP first")
@@ -13322,14 +13319,13 @@ def start_bgp():
             # Without a selection: every neighbor the device has or, if
             # FRR lost it, should have.
             targets = split_bgp_neighbors(data.get("selected_neighbors")) or list(dict.fromkeys(
-                [*running, *(bgp_config_neighbors(device_data.get("bgp_config"))
-                             or bgp_config_neighbors(bgp_config))]))
+                [*running, *bgp_config_neighbors(device_data.get("bgp_config"))]))
             if not targets:
-                raise BgpFrrError("no BGP neighbor is configured on the device")
+                raise BgpFrrError("no BGP neighbor is configured on the device, apply BGP first")
 
             reapplied = [ip for ip in targets if ip not in running]
             if reapplied:
-                _bgp_reapply_for_start(device_id, device_data, instance, bgp_config, reapplied)
+                _bgp_reapply_for_start(device_id, device_data, instance, reapplied)
                 instance = bgp_instance_in_frr(container, vrf_name)
                 running = instance["neighbors"] if instance else {}
                 missing = [ip for ip in targets if ip not in running]

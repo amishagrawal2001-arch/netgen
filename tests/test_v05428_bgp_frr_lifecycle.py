@@ -1189,6 +1189,17 @@ def test_start_puts_back_bgp_that_frr_lost(rig):
     assert {h: sorted(ls) for h, ls in rig.blocks().items()} == before
 
 
+@pytest.mark.parametrize("selected", [(), (A4,)])
+def test_start_does_not_bring_a_deleted_bgp_back(rig, selected):
+    """Of a client that did not see the Delete. It ran in FRR, and the
+    database had no BGP: no Stop at the next Device Stop, no monitoring."""
+    cfg = config(pools={A4: ["p4"]})
+    assert rig.configure(cfg) == 200 and rig.delete() == 200, rig.last
+    assert rig.start(cfg, *selected) == 500
+    assert "apply BGP first" in rig.last["error"]
+    assert_bgp_deleted(rig)
+
+
 def test_stop_start_and_delete_on_a_dhcp_client(rig):
     """Its container is dhcp-frr-<id>. Start cut only "ostg-frr-" off that
     name and took the rest for the device id."""
