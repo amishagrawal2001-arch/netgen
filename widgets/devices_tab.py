@@ -17,7 +17,7 @@ import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from utils.qicon_loader import qicon,r_icon
-from utils.devices_tab_bgp import BGPHandler
+from utils.devices_tab_bgp import BGPHandler, is_pending_removal, say_marked_for_removal
 from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
@@ -3136,6 +3136,9 @@ class DevicesTab(QWidget):
         is_ipv6 = protocol_type == "IPv6"
 
         device_info = self._find_device_by_name(device_name)
+        if device_info and is_pending_removal(device_info, "BGP"):
+            say_marked_for_removal(self, "BGP", device_name)
+            return
         if not device_info or "BGP" not in device_info.get("protocols", []):
             QMessageBox.warning(self, "No BGP Configuration", f"No BGP configuration found for device '{device_name}'.")
             return
@@ -3206,59 +3209,10 @@ class DevicesTab(QWidget):
             self.main_window.save_session()
 
     def prompt_delete_bgp(self):
-        """Delete BGP configuration for selected device(s)."""
-        selected_items = self.bgp_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a BGP configuration to delete.")
-            return
-
-        row = selected_items[0].row()
-        device_name = self.bgp_table.item(row, 0).text()
-
-        if (
-            QMessageBox.question(
-                self,
-                "Confirm Deletion",
-                f"Are you sure you want to delete BGP configuration for '{device_name}'?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            != QMessageBox.Yes
-        ):
-            return
-
-        device_info = self._find_device_by_name(device_name)
-        if not device_info or "BGP" not in device_info.get("protocols", []):
-            QMessageBox.warning(self, "No BGP Configuration", f"No BGP configuration found for device '{device_name}'.")
-            return
-
-        device_id = device_info.get("device_id")
-        if device_id:
-            server_url = self.get_server_url()
-            if server_url:
-                try:
-                    response = requests.post(
-                        f"{server_url}/api/bgp/cleanup",
-                        json={"device_id": device_id},
-                        timeout=10,
-                    )
-                    if response.status_code == 200:
-                        logger.info(f"✅ BGP configuration removed from server for {device_name}")
-                    else:
-                        error_msg = response.json().get("error", "Unknown error")
-                        logger.error(f"⚠️ Server BGP cleanup failed for {device_name}: {error_msg}")
-                except requests.exceptions.RequestException as exc:
-                    logger.error(f"⚠️ Network error removing BGP from server for {device_name}: {exc}")
-
-        device_info["bgp_config"] = {"_marked_for_removal": True}
-        self.update_bgp_table()
-        if hasattr(self.main_window, "save_session"):
-            self.main_window.save_session()
-        QMessageBox.information(
-            self,
-            "BGP Configuration Marked for Removal",
-            f"BGP configuration for '{device_name}' has been marked for removal. Click 'Apply BGP' to remove it from the server.",
-        )
+        """Delete the selected BGP neighbor, or BGP when it is the last one."""
+        # v0.5.428: this was an older copy that always deleted every neighbor
+        # and hid a failed cleanup from the user.
+        self.bgp_handler.prompt_delete_bgp()
     def prompt_attach_route_pools(self):
         """Attach route pools to the selected BGP neighbors."""
         selected_items = self.bgp_table.selectedItems()

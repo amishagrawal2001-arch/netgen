@@ -14,8 +14,262 @@ import requests
 import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
+from utils.server_errors import request_error_reason, response_reason
 logger = logging.getLogger(__name__)
 import ipaddress
+import json
+
+
+# ── Removing BGP or OSPF (used by devices_tab_ospf.py and widgets/devices_tab.py too) ──
+#
+# Delete marks the whole protocol with {"_marked_for_removal": True}: it stays
+# in the table as "Pending Removal" until the server confirmed.
+
+
+def protocol_config(device, protocol):
+    """The "BGP" or "OSPF" config of `device`, {} if it has none. Old sessions
+    keep it in a protocols dict."""
+    protocols = device.get("protocols")
+    config = protocols.get(protocol) if isinstance(protocols, dict) else None
+    config = config or device.get(f"{protocol.lower()}_config")
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except ValueError:
+            config = None
+    return config if isinstance(config, dict) else {}
+
+
+def store_protocol_config(device, protocol, config):
+    if isinstance(device.get("protocols"), dict):
+        device["protocols"][protocol] = config
+    else:
+        device[f"{protocol.lower()}_config"] = config
+
+
+def drop_protocol(device, protocol):
+    """Forget `protocol` on `device`, its label included."""
+    device.pop(f"{protocol.lower()}_config", None)
+    protocols = device.get("protocols")
+    if isinstance(protocols, dict):
+        protocols.pop(protocol, None)
+    elif isinstance(protocols, list) and protocol in protocols:
+        protocols.remove(protocol)
+
+
+def is_pending_removal(device, protocol):
+    """True if Delete marked `protocol` for removal on this device."""
+    return bool(protocol_config(device, protocol).get("_marked_for_removal"))
+
+
+def real_config(config):
+    """`config` without what only this client uses, or {} when nothing real is
+    left of it (a removal marker is not a config)."""
+    if not isinstance(config, dict) or config.get("_marked_for_removal"):
+        return {}
+    real = {k: v for k, v in config.items() if not str(k).startswith("_")}
+    return real if any(v not in (None, "", {}, []) for v in real.values()) else {}
+
+
+def _still_configured(server_url, protocol, device_id):
+    """Whether the server's own record of the device still has `protocol`.
+    True as well when it cannot be read."""
+    try:
+        row = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=5)
+        if row.status_code == 404:
+            return False
+        row = row.json() if row.status_code == 200 else None
+        protocols = row["protocols"] if isinstance(row, dict) else None
+    except Exception as e:
+        logger.warning(f"[{protocol} CLEANUP] Could not read the device's record: {e}")
+        return True
+    return (not isinstance(row, dict) or protocol in (protocols or [])
+            or bool(real_config(protocol_config(row, protocol))))
+
+
+def ask_server_to_remove(server_url, protocol, device_id, timeout):
+    """Remove `protocol` from one device: ("removed", ""), ("gone", "") when
+    the server no longer has the device, or ("failed", why)."""
+    try:
+        response = requests.post(f"{server_url}/api/{protocol.lower()}/cleanup",
+                                 json={"device_id": device_id}, timeout=timeout)
+    except Exception as e:
+        logger.warning(f"[{protocol} CLEANUP] {device_id}: {e}")
+        return "failed", request_error_reason(e)
+    if response.status_code == 404:
+        return "gone", ""
+    if response.status_code != 200:
+        logger.error(f"[{protocol} CLEANUP] {device_id}: HTTP {response.status_code}: "
+                     f"{response.text[:500]}")
+        return "failed", response_reason(response)
+    try:
+        body = response.json()
+    except Exception:
+        body = None
+    # Servers before v0.5.428 answer 200 even if they removed nothing.
+    if (isinstance(body, dict) and body.get("docker_cleanup") is False
+            and _still_configured(server_url, protocol, device_id)):
+        logger.error(f"[{protocol} CLEANUP] {device_id}: 200, but nothing was removed")
+        return "failed", "the server did not remove it (it may be an older version)"
+    return "removed", ""
+
+
+def delete_protocol(tab, protocol, device, update_table):
+    """Delete all of `protocol`, once the user agreed: ask the server that runs
+    the device, mark it for removal here, and say what happened."""
+    name = device.get("Device Name", "")
+    outcome, reason = "local", ""
+    server_url = tab.isis_handler._isis_server_url(device, tab.get_server_url(silent=True))
+    if device.get("device_id") and server_url:
+        outcome, reason = ask_server_to_remove(server_url, protocol, device["device_id"], 10)
+
+    store_protocol_config(device, protocol, {"_marked_for_removal": True})
+    update_table()
+    if hasattr(tab.main_window, "save_session"):
+        tab.main_window.save_session()
+
+    apply = f"'Apply {protocol} Configuration'"
+    if outcome == "failed":
+        QMessageBox.warning(
+            tab, f"{protocol} Not Removed from Server",
+            f"Could not remove {protocol} for '{name}' from the server:\n{reason}\n\n"
+            f"{protocol} may still be running there. It is marked for removal: "
+            f"click {apply} to try again.")
+    elif outcome == "local":
+        missing_tg = tab.isis_handler._isis_missing_tg(device)
+        if missing_tg:
+            next_step = (f"Its server ({missing_tg}) is not in this client, so {protocol} may "
+                         f"still be running there. {apply} will remove it from this client only.")
+        else:
+            next_step = f"Select a server and click {apply} to remove it there."
+        QMessageBox.information(
+            tab, f"{protocol} Configuration Marked for Removal",
+            f"{protocol} for '{name}' is only marked for removal in this client; "
+            f"the server was not contacted.\n\n{next_step}")
+    else:
+        done = ("was removed from the server" if outcome == "removed"
+                else "is already gone from the server")
+        QMessageBox.information(
+            tab, f"{protocol} Configuration Removed from Server",
+            f"{protocol} for '{name}' {done}.\n\n"
+            f"Click {apply} to finish removing it from this client.")
+
+
+def remove_protocol_from_devices(tab, protocol, devices, server_url):
+    """Finish the pending removals: {"results": lines, "success_count",
+    "failed_count"}. A device whose server did not confirm stays pending, so
+    the next Apply tries again. No Qt calls: runs in the Apply workers."""
+    results, success_count, failed_count = [], 0, 0
+    for device in devices:
+        name, device_id = device.get("Device Name", "Unknown"), device.get("device_id")
+        own_url = tab.isis_handler._isis_server_url(device, server_url)
+        missing_tg = tab.isis_handler._isis_missing_tg(device)
+        outcome, reason = "local", ""
+        if not device_id:
+            outcome, reason = "failed", "missing device ID"
+        elif own_url:
+            outcome, reason = ask_server_to_remove(own_url, protocol, device_id, 30)
+        if outcome == "failed":
+            results.append(f"❌ {name}: {protocol} not removed from the server: {reason}\n"
+                           f"It is still marked for removal. Click Apply to try again.")
+            failed_count += 1
+            continue
+        drop_protocol(device, protocol)
+        success_count += 1
+        if outcome == "removed":
+            results.append(f"✅ {name}: {protocol} removed (server + local)")
+        elif outcome == "gone":
+            results.append(f"✅ {name}: {protocol} removed (already gone from the server)")
+        else:
+            why = (f"Its server ({missing_tg}) is not in this client, so {protocol} may still "
+                   f"be running there." if missing_tg else "No server was asked.")
+            results.append(f"⚠️ {name}: {protocol} removed locally only. {why}")
+    return {"results": results, "success_count": success_count, "failed_count": failed_count}
+
+
+def split_apply(tab, table, protocol, type_column):
+    """What an Apply covers: (devices to configure, devices to remove
+    `protocol` from, {device name: types of its selected rows}). No row
+    selected means every device."""
+    selected = {}
+    for index in table.selectedIndexes():
+        name, kind = table.item(index.row(), 0), table.item(index.row(), type_column)
+        if name:
+            selected.setdefault(name.text(), set()).add(kind.text().strip() if kind else "")
+    to_apply, to_remove = [], []
+    for devices in tab.main_window.all_devices.values():
+        for device in devices:
+            if selected and device.get("Device Name") not in selected:
+                continue
+            if is_pending_removal(device, protocol):
+                to_remove.append(device)
+            elif real_config(protocol_config(device, protocol)):
+                to_apply.append(device)
+            elif selected:                  # listed in the table, but has no config
+                to_remove.append(device)
+    return to_apply, to_remove, selected
+
+
+def show_apply_results(tab, protocol, applied, removed):
+    """One dialog for an Apply. Both arguments are shaped like the result of
+    remove_protocol_from_devices()."""
+    done = applied["success_count"] + removed["success_count"]
+    failed = applied["failed_count"] + removed["failed_count"]
+    lines = applied["results"] + removed["results"]
+    if not failed and not any(line.startswith("⚠️") for line in lines):
+        if applied["success_count"] and removed["success_count"]:
+            title = f"{protocol} Operations Completed"
+            message = (f"Successfully applied {protocol} to {applied['success_count']} device(s) "
+                       f"and removed {protocol} from {removed['success_count']} device(s).")
+        elif applied["success_count"]:
+            title = f"{protocol} Applied Successfully"
+            message = (f"{protocol} configuration applied successfully for "
+                       f"{applied['success_count']} device(s).")
+        else:
+            title = f"{protocol} Removed Successfully"
+            message = (f"{protocol} configuration removed successfully from "
+                       f"{removed['success_count']} device(s).")
+        QMessageBox.information(tab, title, message)
+        return
+    message = f"Completed {done} of {done + failed} {protocol} operations."
+    if not failed:
+        title = f"{protocol} Operations Completed"
+    elif done:
+        title = f"{protocol} Operations Partially Completed"
+    else:
+        title = f"{protocol} Operations Failed"
+        message = f"Failed to complete any {protocol} operations."
+    from widgets.devices_tab import MultiDeviceResultsDialog
+    MultiDeviceResultsDialog(title, message, lines, tab).exec_()
+
+
+def add_pending_removal_row(table, name, protocol, type_column):
+    """Show a deleted `protocol` until the server confirmed. Nothing in the
+    row can be edited, and `name` stays as it is: Apply looks it up."""
+    row = table.rowCount()
+    table.insertRow(row)
+    for column in range(table.columnCount()):
+        item = QTableWidgetItem({0: name, type_column: "Pending Removal"}.get(column, ""))
+        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+        item.setToolTip(f"{protocol} is marked for removal. Click 'Apply {protocol} "
+                        f"Configuration' to finish removing it.")
+        table.setItem(row, column, item)
+
+
+def say_already_marked(tab, protocol, name):
+    """Delete was clicked on a "Pending Removal" row."""
+    QMessageBox.information(
+        tab, "Already Marked for Removal",
+        f"{protocol} for '{name}' is already marked for removal. Click 'Apply {protocol} "
+        f"Configuration' to finish removing it.")
+
+
+def say_marked_for_removal(tab, protocol, name):
+    """Edit was clicked on a "Pending Removal" row."""
+    QMessageBox.information(
+        tab, "Marked for Removal",
+        f"{protocol} for '{name}' is marked for removal. Click 'Apply {protocol} Configuration' "
+        f"to finish removing it, or add {protocol} to the device again.")
 
 
 class BGPHandler:
@@ -665,6 +919,12 @@ class BGPHandler:
                     if not devices:
                         continue
                     for device in devices:
+                        # v0.5.428: the marker has no neighbors, so the row
+                        # used to vanish before the removal was finished.
+                        if is_pending_removal(device, "BGP"):
+                            add_pending_removal_row(
+                                self.parent.bgp_table, device.get("Device Name", ""), "BGP", 2)
+                            continue
                         if "protocols" in device and "BGP" in device["protocols"]:
                             # Handle both old format (dict) and new format (list)
                             if isinstance(device["protocols"], dict):
@@ -674,12 +934,6 @@ class BGPHandler:
                             
                             device_name = device.get("Device Name", "")
                             bgp_device_count += 1
-                            
-                            # Check if device is marked for removal
-                            is_marked_for_removal = bgp_config.get("_marked_for_removal", False)
-                            if is_marked_for_removal:
-                                # Still show the device in the table but mark it as pending removal
-                                pass
                             
                             # Get IPv4 neighbor IPs
                             ipv4_neighbors = bgp_config.get("bgp_neighbor_ipv4", "")
@@ -694,9 +948,8 @@ class BGPHandler:
                                 row = self.parent.bgp_table.rowCount()
                                 self.parent.bgp_table.insertRow(row)
                                 
-                                # Device name (column 0) - show status for removal
-                                display_name = f"{device_name} (Pending Removal)" if is_marked_for_removal else device_name
-                                self.parent.bgp_table.setItem(row, 0, QTableWidgetItem(display_name))
+                                # Device name (column 0)
+                                self.parent.bgp_table.setItem(row, 0, QTableWidgetItem(device_name))
                                 
                                 # BGP Status (column 1) - Icon only, no text or background color
                                 bgp_state = self.parent._get_bgp_neighbor_state(device.get("device_id"), ipv4_ip, device)
@@ -767,9 +1020,8 @@ class BGPHandler:
                                 row = self.parent.bgp_table.rowCount()
                                 self.parent.bgp_table.insertRow(row)
                                 
-                                # Device name (column 0) - show status for removal
-                                display_name = f"{device_name} (Pending Removal)" if is_marked_for_removal else device_name
-                                self.parent.bgp_table.setItem(row, 0, QTableWidgetItem(display_name))
+                                # Device name (column 0)
+                                self.parent.bgp_table.setItem(row, 0, QTableWidgetItem(device_name))
                                 
                                 # BGP Status (column 1) - Icon only, no text or background color
                                 bgp_state = self.parent._get_bgp_neighbor_state(device.get("device_id"), ipv6_ip, device)
@@ -1069,6 +1321,9 @@ class BGPHandler:
                 logger.error(f"[BGP ROUTE POOLS] Final check failed: device_info is still not a dict for '{device_name}'")
                 continue
             
+            if is_pending_removal(device_info, "BGP"):
+                continue
+            
             # Get BGP config for this device
             # Check if BGP is in the protocols list
             protocols = device_info.get("protocols", [])
@@ -1319,6 +1574,9 @@ class BGPHandler:
         # Find the device in all_devices using safe helper
         device_info = self.parent._find_device_by_name(device_name)
         
+        if device_info and is_pending_removal(device_info, "BGP"):
+            say_marked_for_removal(self.parent, "BGP", device_name)
+            return
         if not device_info or "protocols" not in device_info or "BGP" not in device_info["protocols"]:
             QMessageBox.warning(self.parent, "No BGP Configuration", f"No BGP configuration found for device '{device_name}'.")
             return
@@ -1496,6 +1754,9 @@ class BGPHandler:
         # Find the device in all_devices using safe helper
         device_info = self.parent._find_device_by_name(device_name)
 
+        if device_info and is_pending_removal(device_info, "BGP"):
+            say_already_marked(self.parent, "BGP", device_name)
+            return
         if not (device_info and "protocols" in device_info
                 and "BGP" in device_info["protocols"]):
             QMessageBox.warning(self.parent, "No BGP Configuration",
@@ -1589,35 +1850,7 @@ class BGPHandler:
         if reply != QMessageBox.Yes:
             return
 
-        device_id = device_info.get("device_id")
-        if device_id:
-            server_url = self.parent.get_server_url()
-            if server_url:
-                try:
-                    response = requests.post(f"{server_url}/api/bgp/cleanup",
-                                             json={"device_id": device_id},
-                                             timeout=10)
-                    if response.status_code == 200:
-                        logger.info(f"BGP configuration removed from server for {device_name}")
-                    else:
-                        error_msg = response.json().get("error", "Unknown error")
-                        logger.error(f"Server BGP cleanup failed for {device_name}: {error_msg}")
-                except requests.exceptions.RequestException as e:
-                    logger.warning(f"Network error removing BGP from server for {device_name}: {str(e)}")
-            else:
-                logger.warning("No server URL available, removing BGP configuration locally only")
-
-        if isinstance(device_info["protocols"], dict):
-            device_info["protocols"]["BGP"] = {"_marked_for_removal": True}
-        else:
-            device_info["bgp_config"] = {"_marked_for_removal": True}
-
-        self.parent.update_bgp_table()
-        if hasattr(self.parent.main_window, "save_session"):
-            self.parent.main_window.save_session()
-
-        QMessageBox.information(self.parent, "BGP Configuration Marked for Removal",
-                                f"BGP configuration for '{device_name}' has been marked for removal. Click 'Apply BGP Configuration' to remove it from the server.")
+        delete_protocol(self.parent, "BGP", device_info, self.parent.update_bgp_table)
 
 
     def on_bgp_table_cell_changed(self, row, column):
@@ -1897,104 +2130,16 @@ class BGPHandler:
             QMessageBox.critical(self.parent, "No Server", "No server selected.")
             return
 
-        # Get selected rows from the BGP table
-        selected_items = self.parent.bgp_table.selectedItems()
-        selected_devices = []
-        
-        if selected_items:
-            # Get unique device names from selected BGP table rows
-            selected_device_names = set()
-            for item in selected_items:
-                row = item.row()
-                device_name = self.parent.bgp_table.item(row, 0).text()  # Device column
-                selected_device_names.add(device_name)
-            
-            # Find the devices in all_devices
-            for device_name in selected_device_names:
-                for iface, devices in self.parent.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            selected_devices.append(device)
-                            break
-
-        # Handle both BGP application and removal
-        devices_to_apply_bgp = []  # Devices that need BGP configuration applied
-        devices_to_remove_bgp = []  # Devices that need BGP configuration removed
-        
-        if selected_items:
-            # If BGP table rows are selected, process only those devices
-            selected_device_names = set()
-            for item in selected_items:
-                row = item.row()
-                device_name = self.parent.bgp_table.item(row, 0).text()  # Device column
-                selected_device_names.add(device_name)
-            
-            # Find devices and determine if they need BGP applied or removed
-            for device_name in selected_device_names:
-                for iface, devices in self.parent.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            bgp_config = device.get("bgp_config", {})
-                            if bgp_config:
-                                if bgp_config.get("_marked_for_removal"):
-                                    # Device is marked for BGP removal
-                                    devices_to_remove_bgp.append(device)
-                                else:
-                                    # Device has normal BGP config - needs application
-                                    devices_to_apply_bgp.append(device)
-                            else:
-                                # Device was in BGP table but no longer has BGP config - needs removal
-                                devices_to_remove_bgp.append(device)
-                            break
-        else:
-            # If no BGP table rows selected, process all devices
-            # Find devices that need BGP applied or removed
-            for iface, devices in self.parent.main_window.all_devices.items():
-                for device in devices:
-                    bgp_config = device.get("bgp_config", {})
-                    if bgp_config:
-                        if bgp_config.get("_marked_for_removal"):
-                            # Device is marked for BGP removal
-                            devices_to_remove_bgp.append(device)
-                        else:
-                            # Device has normal BGP config - needs application
-                            devices_to_apply_bgp.append(device)
-            
-            # Check if we have any work to do
-            if not devices_to_apply_bgp and not devices_to_remove_bgp:
-                # Check if there are any devices at all
-                total_devices = sum(len(devices) for devices in self.parent.main_window.all_devices.values())
-                if total_devices == 0:
-                    QMessageBox.information(self.parent, "No Devices", 
-                                          "No devices found to apply BGP configuration to.")
-                    return
-                else:
-                    # There are devices but none have BGP config
-                    QMessageBox.information(self.parent, "No BGP Configuration", 
-                                          "No devices have BGP configuration to apply or remove.")
-                    return
-
-        # Check if we have any work to do
+        devices_to_apply_bgp, devices_to_remove_bgp, device_address_families = split_apply(
+            self.parent, self.parent.bgp_table, "BGP", 2)  # Column 2 is "Neighbor Type"
         if not devices_to_apply_bgp and not devices_to_remove_bgp:
-            QMessageBox.information(self.parent, "No BGP Changes", 
-                                  "No BGP configurations to apply or remove.")
+            if not any(self.parent.main_window.all_devices.values()):
+                QMessageBox.information(self.parent, "No Devices", 
+                                      "No devices found to apply BGP configuration to.")
+            else:
+                QMessageBox.information(self.parent, "No BGP Configuration", 
+                                      "No devices have BGP configuration to apply or remove.")
             return
-        
-        # Track which address families are selected for each device
-        device_address_families = {}  # device_name -> set of address families (IPv4, IPv6)
-        
-        if selected_items:
-            # Track selected address families from BGP table rows
-            for item in selected_items:
-                row = item.row()
-                device_name = self.parent.bgp_table.item(row, 0).text()  # Device column
-                neighbor_type_item = self.parent.bgp_table.item(row, 2)  # Column 2 is "Neighbor Type"
-                
-                if neighbor_type_item:
-                    protocol_type = neighbor_type_item.text().strip()
-                    if device_name not in device_address_families:
-                        device_address_families[device_name] = set()
-                    device_address_families[device_name].add(protocol_type)
         
         # CRITICAL: Run BGP apply operations in background thread to prevent UI blocking
         # Use QThread to handle blocking network requests asynchronously
@@ -2011,12 +2156,12 @@ class BGPHandler:
             
             def run(self):
                 """Run BGP apply operations in background thread."""
-                results = {
-                    "success_count": 0,
-                    "failed_devices": [],
-                    "removal_success_count": 0,
-                    "removal_failed_devices": []
-                }
+                applied = {"results": [], "success_count": 0, "failed_count": 0}
+
+                def failed(device_name, reason):
+                    applied["results"].append(f"❌ {device_name}: {reason}")
+                    applied["failed_count"] += 1
+                    logger.error(f"Failed to apply BGP for {device_name}: {reason}")
         
                 # Handle BGP application
                 for device_info in self.devices_to_apply_bgp:
@@ -2024,12 +2169,12 @@ class BGPHandler:
                     device_id = device_info.get("device_id")
                     
                     if not device_id:
-                        results["failed_devices"].append(f"{device_name}: Missing device ID")
+                        failed(device_name, "missing device ID")
                         continue
                     
                     try:
                         # Prepare BGP configuration payload
-                        bgp_config = device_info.get("bgp_config", {}).copy()
+                        bgp_config = real_config(protocol_config(device_info, "BGP"))
                         
                         # If specific address families were selected, add flag to indicate partial apply
                         if device_name in self.device_address_families:
@@ -2065,7 +2210,8 @@ class BGPHandler:
                         )
                         
                         if response.status_code == 200:
-                            results["success_count"] += 1
+                            applied["success_count"] += 1
+                            applied["results"].append(f"✅ {device_name}: BGP applied")
                             logger.info(f"BGP configuration applied for {device_name}")
                             
                             # After successful BGP configuration, start the BGP service
@@ -2099,63 +2245,16 @@ class BGPHandler:
                                 logger.error(f"BGP configured but failed to start service for {device_name}: {start_error}")
                                 
                         else:
-                            error_msg = response.json().get("error", "Unknown error")
-                            results["failed_devices"].append(f"{device_name}: {error_msg}")
-                            logger.error(f"Failed to apply BGP for {device_name}: {error_msg}")
+                            failed(device_name, response_reason(response))
                             
-                    except requests.exceptions.RequestException as e:
-                        results["failed_devices"].append(f"{device_name}: Network error - {str(e)}")
-                        logger.error(f"Network error applying BGP for {device_name}: {str(e)}")
                     except Exception as e:
-                        results["failed_devices"].append(f"{device_name}: {str(e)}")
-                        logger.error(f"Error applying BGP for {device_name}: {str(e)}")
+                        failed(device_name, request_error_reason(e))
 
-                # Handle BGP removal
-                for device_info in self.devices_to_remove_bgp:
-                    device_name = device_info.get("Device Name", "Unknown")
-                    device_id = device_info.get("device_id")
-                    
-                    if not device_id:
-                        results["removal_failed_devices"].append(f"{device_name}: Missing device ID")
-                        continue
-                    
-                    try:
-                        # Call BGP cleanup endpoint to remove BGP configuration
-                        response = requests.post(
-                            f"{self.server_url}/api/bgp/cleanup",
-                            json={"device_id": device_id}, 
-                            timeout=30,
-                        )
-                        
-                        if response.status_code == 200:
-                            results["removal_success_count"] += 1
-                            logger.info(f"BGP configuration removed for {device_name}")
-                            
-                            # Remove BGP configuration from client data after successful server removal
-                            if "protocols" in device_info:
-                                if isinstance(device_info["protocols"], dict):
-                                    if device_info["protocols"].get("BGP", {}).get("_marked_for_removal"):
-                                        del device_info["protocols"]["BGP"]
-                                else:
-                                    if device_info.get("bgp_config", {}).get("_marked_for_removal"):
-                                        del device_info["bgp_config"]
-                                    # If no other protocols, remove the protocols key entirely
-                                    if not device_info["protocols"]:
-                                        del device_info["protocols"]
-                        else:
-                            error_msg = response.json().get("error", "Unknown error")
-                            results["removal_failed_devices"].append(f"{device_name}: {error_msg}")
-                            logger.error(f"Failed to remove BGP for {device_name}: {error_msg}")
-                            
-                    except requests.exceptions.RequestException as e:
-                        results["removal_failed_devices"].append(f"{device_name}: Network error - {str(e)}")
-                        logger.error(f"Network error removing BGP for {device_name}: {str(e)}")
-                    except Exception as e:
-                        results["removal_failed_devices"].append(f"{device_name}: {str(e)}")
-                        logger.error(f"Error removing BGP for {device_name}: {str(e)}")
+                removed = remove_protocol_from_devices(
+                    self.parent_handler.parent, "BGP", self.devices_to_remove_bgp, self.server_url)
                 
                 # Emit results when done
-                self.finished.emit(results)
+                self.finished.emit({"applied": applied, "removed": removed})
         
         # Show progress dialog while applying
         from PyQt5.QtWidgets import QProgressDialog
@@ -2169,7 +2268,7 @@ class BGPHandler:
         worker = ApplyBGPWorker(server_url, devices_to_apply_bgp, devices_to_remove_bgp, device_address_families, self)
         # CRITICAL: Set parent to ensure proper cleanup
         worker.setParent(self.parent)
-        worker.finished.connect(lambda results: self._on_bgp_apply_finished(results, progress, devices_to_apply_bgp, devices_to_remove_bgp))
+        worker.finished.connect(lambda results: self._on_bgp_apply_finished(results, progress))
         # No finished→deleteLater: destroys the C++ QThread mid-teardown
         # → "QThread: Destroyed while thread is still running" SIGABRT on
         # PyQt5 5.15.11 + Python 3.14. The _bgp_apply_workers list below
@@ -2195,7 +2294,7 @@ class BGPHandler:
         # Return early - results will be handled in _on_bgp_apply_finished
         return
     
-    def _on_bgp_apply_finished(self, results, progress, devices_to_apply_bgp, devices_to_remove_bgp):
+    def _on_bgp_apply_finished(self, results, progress):
         """Handle BGP apply completion (called from worker thread via signal)."""
         # The server rows just changed: the next render must re-fetch.
         self.parent.device_db_snapshot.invalidate()
@@ -2214,79 +2313,13 @@ class BGPHandler:
             
             self._bgp_apply_workers = [w for w in self._bgp_apply_workers if is_worker_running(w)]
         
-        # Extract results
-        success_count = results["success_count"]
-        failed_devices = results["failed_devices"]
-        removal_success_count = results["removal_success_count"]
-        removal_failed_devices = results["removal_failed_devices"]
-
-        # Show results - combine application and removal results
-        total_success = success_count + removal_success_count
-        total_failed = len(failed_devices) + len(removal_failed_devices)
-        total_operations = len(devices_to_apply_bgp) + len(devices_to_remove_bgp)
-        
-        if total_operations == 0:
-            QMessageBox.information(self.parent, "No BGP Operations", "No BGP operations to perform.")
-            return
-        
-        # Build result messages
-        all_results = []
-        
-        # Add BGP application results
-        if devices_to_apply_bgp:
-            for device_info in devices_to_apply_bgp:
-                device_name = device_info.get("Device Name", "Unknown")
-                if device_name not in [f.split(":")[0] for f in failed_devices]:
-                    all_results.append(f"✅ Applied BGP to {device_name}")
-        
-        # Add BGP removal results  
-        if devices_to_remove_bgp:
-            for device_info in devices_to_remove_bgp:
-                device_name = device_info.get("Device Name", "Unknown")
-                if device_name not in [f.split(":")[0] for f in removal_failed_devices]:
-                    all_results.append(f"✅ Removed BGP from {device_name}")
-        
-        # Add failed operations
-        all_results.extend([f"❌ {failed}" for failed in failed_devices])
-        all_results.extend([f"❌ {failed}" for failed in removal_failed_devices])
-        
-        # Show appropriate dialog
-        if total_success == total_operations:
-            # All successful
-            if len(devices_to_apply_bgp) > 0 and len(devices_to_remove_bgp) > 0:
-                title = "BGP Operations Completed"
-                message = f"Successfully applied BGP to {success_count} device(s) and removed BGP from {removal_success_count} device(s)."
-            elif len(devices_to_apply_bgp) > 0:
-                title = "BGP Applied Successfully"
-                message = f"BGP configuration applied successfully for {success_count} device(s)."
-            else:
-                title = "BGP Removed Successfully"
-                message = f"BGP configuration removed successfully from {removal_success_count} device(s)."
-            
-            QMessageBox.information(self.parent, title, message)
-        elif total_success > 0:
-            # Partial success - use scrollable dialog
-            from widgets.devices_tab import MultiDeviceResultsDialog
-            dialog = MultiDeviceResultsDialog(
-                "BGP Operations Partially Completed", 
-                f"Completed {total_success} of {total_operations} BGP operations.",
-                all_results,
-                self.parent
-            )
-            dialog.exec_()
-        else:
-            # All failed - use scrollable dialog
-            from widgets.devices_tab import MultiDeviceResultsDialog
-            dialog = MultiDeviceResultsDialog(
-                "BGP Operations Failed", 
-                "Failed to complete any BGP operations.",
-                all_results,
-                self.parent
-            )
-            dialog.exec_()
-
         # Re-render from a fetch made after the apply (off the UI thread).
         self.parent.device_db_snapshot.refresh_after_write("bgp", self.update_bgp_table)
+        # A finished removal must not come back with the next session load.
+        if hasattr(self.parent.main_window, "save_session"):
+            self.parent.main_window.save_session()
+
+        show_apply_results(self.parent, "BGP", results["applied"], results["removed"])
 
 
     def start_bgp_protocol(self):
