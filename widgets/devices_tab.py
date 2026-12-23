@@ -11286,6 +11286,11 @@ class DevicesTab(QWidget):
                                     merged_config["ipv4_enabled"] = True
                                 if existing_config.get("ipv6_enabled"):
                                     merged_config["ipv6_enabled"] = True
+                                # v0.5.428: a removal the server refused stays
+                                # pending; adding IS-IS again cancels it, else
+                                # the next Apply would remove the new config.
+                                if "_marked_for_removal" not in config:
+                                    merged_config.pop("_marked_for_removal", None)
                             # For OSPF config, ensure area_id_ipv4 and area_id_ipv6 are preserved if not in update
                             elif protocol == "OSPF":
                                 # CRITICAL: Only preserve fields that are NOT being updated

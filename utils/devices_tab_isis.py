@@ -352,7 +352,7 @@ class ISISHandler:
 
         # Check if ISIS is already marked for removal
         isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {}) or {}
-        if isinstance(isis_config, dict) and isis_config.get("_marked_for_removal"):
+        if self._is_isis_pending_removal(device_info):
             QMessageBox.information(self.parent, "Already Marked for Removal",
                                     f"ISIS configuration for '{device_name}' is already marked for removal. Click 'Apply ISIS Configuration' to remove it from the server.")
             return
@@ -473,6 +473,15 @@ class ISISHandler:
                 f"Click 'Apply ISIS Configuration' to finish removing it from this client.")
 
 
+    @staticmethod
+    def _is_isis_pending_removal(device):
+        """True if Delete marked this device's IS-IS for removal. Old sessions
+        keep the config (and so the marker) in a protocols dict."""
+        protocols = device.get("protocols")
+        config = protocols.get("IS-IS") if isinstance(protocols, dict) else None
+        config = config or device.get("isis_config") or device.get("is_is_config")
+        return isinstance(config, dict) and bool(config.get("_marked_for_removal"))
+
     def _isis_server_url(self, device, server_url):
         """The server that runs `device` (same choice as the apply path), or
         `server_url`. A 404 there means "already gone"; from another server
@@ -527,23 +536,21 @@ class ISISHandler:
                     for device in devices:
                         if device.get("Device Name") == device_name:
                             isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
-                            if isis_config:
-                                if isis_config.get("_marked_for_removal"):
-                                    # Device is marked for ISIS removal
-                                    devices_to_remove_isis.append(device)
-                                else:
-                                    # Device needs ISIS configuration applied
-                                    devices_to_apply_isis.append(device)
+                            if self._is_isis_pending_removal(device):
+                                # Device is marked for ISIS removal
+                                devices_to_remove_isis.append(device)
+                            elif isis_config:
+                                # Device needs ISIS configuration applied
+                                devices_to_apply_isis.append(device)
         else:
             # If no ISIS table rows are selected, process all devices with ISIS configurations
             for iface, devices in self.parent.main_window.all_devices.items():
                 for device in devices:
                     isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
-                    if isis_config:
-                        if isis_config.get("_marked_for_removal"):
-                            devices_to_remove_isis.append(device)
-                        else:
-                            devices_to_apply_isis.append(device)
+                    if self._is_isis_pending_removal(device):
+                        devices_to_remove_isis.append(device)
+                    elif isis_config:
+                        devices_to_apply_isis.append(device)
 
         # v0.5.214: run the network-heavy apply+remove work in a
         # background QThread with a modal QProgressDialog wrapping
@@ -772,114 +779,29 @@ class ISISHandler:
 
 
     def _remove_isis_from_devices(self, devices, server_url):
-        """Remove ISIS configuration from the specified devices.
+        """Remove ISIS configuration from the specified devices, on the
+        calling (UI) thread.
 
-        v0.2.93: same MultiDeviceResultsDialog treatment as the
-        apply path — per-device results collected and shown at the
-        end so operators see what actually happened.
+        v0.5.428: same removal as the threaded Apply path. This used to be
+        a copy that counted failed server removals as successes and left
+        `isis_config` behind.
         """
-        results = []
-        success_count = 0
-        failed_count = 0
-        try:
-            for device in devices:
-                device_id = device.get("device_id")
-                device_name = device.get("Device Name", "Unknown")
-                isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
+        out = self._remove_isis_network(devices, server_url)
 
-                if not device_id:
-                    results.append(
-                        f"ℹ️ {device_name}: skipped (no device_id)"
-                    )
-                    continue
-                
-                # Try to remove ISIS configuration from server first (for Docker-based devices)
-                server_removal_success = False
-                if server_url:
-                    try:
-                        # Prepare ISIS removal data
-                        isis_data = {
-                            "device_id": device_id,
-                            "device_name": device_name,
-                            "isis_config": isis_config
-                        }
-                        
-                        # Send ISIS removal request to server
-                        response = requests.post(f"{server_url}/api/device/isis/stop", 
-                                               json=isis_data, 
-                                               timeout=10)
-                        
-                        if response.status_code == 200:
-                            logger.info(f"ISIS configuration removed from server for {device_name}")
-                            server_removal_success = True
-                        else:
-                            error_msg = response.json().get("error", "Unknown error")
-                            logger.error(f"Server ISIS removal failed for {device_name}: {error_msg}")
-                            # Continue with local removal even if server fails
-                    except requests.exceptions.RequestException as e:
-                        logger.warning(f"Network error removing ISIS from server for {device_name}: {str(e)}")
-                        # Continue with local removal even if server fails
-                else:
-                    logger.warning(f"No server URL available, removing ISIS configuration locally only for {device_name}")
-                
-                # Always remove ISIS configuration from device data (local removal)
-                # This ensures the configuration is removed regardless of server status
-                if isinstance(device.get("protocols"), dict):
-                    device["protocols"].pop("IS-IS", None)
-                    logger.info(f"ISIS configuration removed locally for {device_name} (dict format)")
-                else:
-                    device.pop("is_is_config", None)
-                    # Remove IS-IS from protocols list
-                    protocols = device.get("protocols", [])
-                    if isinstance(protocols, list) and "IS-IS" in protocols:
-                        protocols.remove("IS-IS")
-                        logger.info(f"ISIS configuration removed locally for {device_name} (list format)")
+        # Refresh ISIS table after removing configurations
+        self.update_isis_table()
 
-                # Record per-device result. Server-side removal +
-                # local removal both happen — call out which path
-                # succeeded for transparency.
-                if server_removal_success:
-                    results.append(
-                        f"✅ {device_name}: ISIS removed (server + local)"
-                    )
-                    success_count += 1
-                else:
-                    # Local removal worked even if server removal
-                    # didn't — typical for non-Docker devices or when
-                    # the FRR container's already down.
-                    results.append(
-                        f"⚠️ {device_name}: ISIS removed locally only "
-                        f"(server removal skipped or failed; check logs)"
-                    )
-                    success_count += 1  # local removal IS a success
-
-            # Refresh ISIS table after removing configurations
-            self.update_isis_table()
-
-            # Save session
-            if hasattr(self.parent.main_window, "save_session"):
-                self.parent.main_window.save_session()
-
-        except Exception as e:
-            logger.error(f"Error removing ISIS configurations: {str(e)}")
-            results.append(f"❌ Error removing ISIS configurations: {e}")
-            failed_count += 1
+        # Save session
+        if hasattr(self.parent.main_window, "save_session"):
+            self.parent.main_window.save_session()
 
         # Per-device results dialog (v0.2.93).
-        if results:
+        if out["results"]:
             try:
                 from widgets.devices_tab import MultiDeviceResultsDialog
-                summary = (
-                    f"Removed ISIS configuration: "
-                    f"{success_count} succeeded, {failed_count} failed"
-                )
-                title = (
-                    "ISIS Configuration Removed"
-                    if failed_count == 0
-                    else "ISIS Configuration Removal Partial"
-                )
+                title, summary = self._isis_results_heading("remove", out)
                 MultiDeviceResultsDialog(
-                    title, summary, results, self.parent
+                    title, summary, out["results"], self.parent
                 ).exec_()
             except Exception as dlg_exc:
                 logger.warning(
@@ -974,6 +896,12 @@ class ISISHandler:
         return `{"results": [...], "success_count": N,
         "failed_count": N}`. Safe to call from a QThread.run().
 
+        v0.5.428: a device whose server removal failed keeps its
+        pending-removal marker (so the next Apply retries) and counts
+        as failed. Pre-fix it was dropped here and counted as a success
+        while IS-IS kept running on the server. 200 and 404 (device or
+        container already gone) drop it, and so does having no server.
+
         Local-only cleanup (mutating the client's `all_devices`
         dict) is still done here rather than deferred to the UI
         thread — dict mutation isn't a Qt call and doesn't need
@@ -992,45 +920,65 @@ class ISISHandler:
                 results.append(f"ℹ️ {device_name}: skipped (no device_id)")
                 continue
 
-            server_removal_success = False
-            if server_url:
+            device_server_url = self._isis_server_url(device, server_url)
+            done = f"⚠️ {device_name}: ISIS removed locally only (no server selected)"
+            if device_server_url:
+                reason = None
                 try:
                     isis_data = {"device_id": device_id,
                                  "device_name": device_name,
                                  "isis_config": isis_config}
-                    response = requests.post(f"{server_url}/api/device/isis/stop",
+                    response = requests.post(f"{device_server_url}/api/device/isis/stop",
                                              json=isis_data, timeout=10)
                     if response.status_code == 200:
-                        server_removal_success = True
+                        done = f"✅ {device_name}: ISIS removed (server + local)"
+                    elif response.status_code == 404:
+                        done = f"✅ {device_name}: ISIS removed (already gone from the server)"
                     else:
-                        try:
-                            error_msg = response.json().get("error", "Unknown error")
-                        except Exception:
-                            error_msg = response.text
-                        logger.error(f"Server ISIS removal failed for {device_name}: {error_msg}")
-                except requests.exceptions.RequestException as e:
-                    logger.warning(f"Network error removing ISIS from server for {device_name}: {e}")
+                        reason = response_reason(response)
+                        logger.error(f"Server ISIS removal failed for {device_name} "
+                                     f"(HTTP {response.status_code}): {response.text[:500]}")
+                except Exception as e:
+                    reason = request_error_reason(e)
+                    logger.warning(f"Error removing ISIS from server for {device_name}: {e}")
+                if reason:
+                    results.append(
+                        f"❌ {device_name}: ISIS not removed from the server: {reason}\n"
+                        f"It is still marked for removal. Click Apply to try again.")
+                    failed_count += 1
+                    continue
 
-            # Always remove from client's all_devices — legacy behavior.
-            if isinstance(device.get("protocols"), dict):
-                device["protocols"].pop("IS-IS", None)
-            else:
-                device.pop("is_is_config", None)
-                device.pop("isis_config", None)
-                protocols = device.get("protocols", [])
-                if isinstance(protocols, list) and "IS-IS" in protocols:
-                    protocols.remove("IS-IS")
-
-            if server_removal_success:
-                results.append(f"✅ {device_name}: ISIS removed (server + local)")
-            else:
-                results.append(
-                    f"⚠️ {device_name}: ISIS removed locally only "
-                    f"(server removal skipped or failed; check logs)")
+            device.pop("is_is_config", None)
+            device.pop("isis_config", None)
+            protocols = device.get("protocols")
+            if isinstance(protocols, dict):
+                protocols.pop("IS-IS", None)
+            elif isinstance(protocols, list) and "IS-IS" in protocols:
+                protocols.remove("IS-IS")
+            results.append(done)
             success_count += 1
 
         return {"results": results, "success_count": success_count,
                 "failed_count": failed_count}
+
+    @staticmethod
+    def _isis_results_heading(kind, payload):
+        """(title, summary) of the results dialog; kind is "apply" or "remove"."""
+        success, failed = payload["success_count"], payload["failed_count"]
+        if kind == "apply":
+            past = "Applied"
+            title_ok = "ISIS Configuration Applied"
+            title_partial = "ISIS Configuration Partially Applied"
+            title_failed = "ISIS Configuration Failed"
+        else:
+            past = "Removed"
+            title_ok = "ISIS Configuration Removed"
+            title_partial = "ISIS Configuration Removal Partial"
+            title_failed = "ISIS Configuration Removal Failed"
+        summary = f"{past} ISIS configuration: {success} succeeded, {failed} failed"
+        if failed == 0:
+            return title_ok, summary
+        return (title_partial if success else title_failed), summary
 
     def _on_isis_apply_finished(self, out, progress):
         """UI-thread handler: close progress, refresh table, show
@@ -1074,18 +1022,7 @@ class ISISHandler:
                               ("remove", out.get("remove"))):
             if not payload or not payload.get("results"):
                 continue
-            success = payload["success_count"]
-            failed = payload["failed_count"]
-            if kind == "apply":
-                verb, past = "Applied", "Applied"
-                title_ok = "ISIS Configuration Applied"
-                title_partial = "ISIS Configuration Partially Applied"
-            else:
-                verb, past = "Removed", "Removed"
-                title_ok = "ISIS Configuration Removed"
-                title_partial = "ISIS Configuration Removal Partial"
-            summary = f"{past} ISIS configuration: {success} succeeded, {failed} failed"
-            title = title_ok if failed == 0 else title_partial
+            title, summary = self._isis_results_heading(kind, payload)
             try:
                 MultiDeviceResultsDialog(title, summary,
                                          payload["results"], self.parent).exec_()
@@ -1456,7 +1393,7 @@ class ISISHandler:
                         
                         # Neighbor Type for first row is already set above based on enabled AFs
                         # If neither IPv4 nor IPv6 is enabled, show N/A
-                        if not (ipv4_enabled or ipv6_enabled):
+                        if not (ipv4_enabled or ipv6_enabled) and not is_marked_for_removal:
                             self.parent.isis_table.setItem(row, 2, QTableWidgetItem("No Neighbors"))
                         
                         # Neighbor Hostname (for first row - no neighbor, show N/A)
@@ -1737,6 +1674,10 @@ class ISISHandler:
             
             if not isis_config:
                 return True  # No ISIS config to apply
+            if self._is_isis_pending_removal(device_info):
+                # Only Apply on the ISIS table removes it. The marker has no
+                # NET: configuring it would fail the whole device apply.
+                return True
             
             # Prepare ISIS payload using the configure endpoint
             # v0.5.213: same route_pools_per_area / all_route_pools

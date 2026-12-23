@@ -85,6 +85,8 @@ class _Env:
         self.answer = OK
 
     def post(self, url, json=None, timeout=None, **kw):
+        if "force-check" in url:         # the tabs' own background probes
+            raise REFUSED
         self.posts.append((url, json))
         out = self.answers.get((json or {}).get("device_id"), self.answer)
         if isinstance(out, Exception):
@@ -259,3 +261,161 @@ def test_delete_long_reason_is_capped(env):
     _delete_selected(env)
     text = env.boxes[0][2]
     assert "vtysh failed" in text and len(text) < 600
+
+
+# ── C2: Apply keeps a removal the server refused, and says so ─────
+
+PENDING_CONFIG = {"_marked_for_removal": True}
+
+
+def _apply(env):
+    """Apply with no row selected (= every device); returns the results dialog."""
+    env.results.clear()
+    env.posts.clear()
+    env.tab.isis_table.clearSelection()
+    env.tab.isis_handler.apply_isis_configurations()
+    assert env.spin(lambda: env.results), "Apply never reported a result"
+    assert len(env.results) == 1
+    return env.results[0]
+
+
+def _gone_locally(device):
+    return ("IS-IS" not in device["protocols"]
+            and "isis_config" not in device and "is_is_config" not in device)
+
+
+@pytest.mark.parametrize("outcome,reason", FAILURES)
+def test_apply_keeps_the_pending_removal_when_the_server_fails(env, outcome, reason):
+    device = env.add(config=PENDING_CONFIG)
+    env.answer = outcome
+    seen = _apply(env)
+
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/isis/stop"]
+    assert seen["title"] == "ISIS Configuration Removal Failed"
+    assert "0 succeeded, 1 failed" in seen["summary"]
+    assert len(seen["results"]) == 1
+    line = seen["results"][0]
+    assert line.startswith("❌ isisB") and reason in line and "<html>" not in line
+    # Still pending, on screen too, so the next Apply retries ...
+    assert _marked(device) and device["protocols"] == ["IS-IS"]
+    assert [r[2] for r in env.isis_rows()] == ["Pending Removal"]
+    # ... and finishes once the server answers.
+    env.answer = OK
+    seen = _apply(env)
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/isis/stop"]
+    assert seen["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device) and env.isis_rows() == []
+
+
+@pytest.mark.parametrize("outcome", [OK, GONE], ids=["200", "404"])
+def test_apply_drops_the_config_when_removed_or_already_gone(env, outcome):
+    device = env.add(config=PENDING_CONFIG, is_is_config={"area_id": "old"})
+    env.answer = outcome
+    seen = _apply(env)
+    assert seen["title"] == "ISIS Configuration Removed"
+    assert "1 succeeded, 0 failed" in seen["summary"]
+    assert seen["results"][0].startswith("✅ isisB")
+    assert _gone_locally(device) and env.isis_rows() == []
+
+
+def test_apply_reports_a_partial_removal(env):
+    good = env.add("isisA", "d-a", config=PENDING_CONFIG)
+    bad = env.add("isisB", "d-b", config=PENDING_CONFIG)
+    env.answers["d-b"] = FAIL_JSON
+    seen = _apply(env)
+    assert seen["title"] == "ISIS Configuration Removal Partial"
+    assert "1 succeeded, 1 failed" in seen["summary"]
+    assert _gone_locally(good) and _marked(bad)
+
+
+def test_failed_configure_is_not_titled_partially_applied(env):
+    env.add()
+    env.answer = FAIL_JSON
+    seen = _apply(env)
+    assert seen["title"] == "ISIS Configuration Failed"
+    assert "0 succeeded, 1 failed" in seen["summary"]
+
+
+def test_apply_removes_on_the_server_that_runs_the_device(env):
+    env.add(iface="TG 1 - ngt1", config=PENDING_CONFIG)
+    _apply(env)
+    assert [u for u, _ in env.posts] == [f"{OTHER_SERVER}/api/device/isis/stop"]
+
+
+def test_remove_without_a_server_stays_local_only(env):
+    device = env.add(config=PENDING_CONFIG)
+    out = env.tab.isis_handler._remove_isis_network([device], None)
+    assert env.posts == []
+    assert (out["success_count"], out["failed_count"]) == (1, 0)
+    assert out["results"][0].startswith("⚠️ isisB")
+    assert _gone_locally(device)
+
+
+def test_synchronous_twin_behaves_the_same(env):
+    """_remove_isis_from_devices popped only is_is_config, so isis_config kept
+    the marker on a device whose IS-IS label was gone."""
+    device = env.add(config=PENDING_CONFIG, is_is_config={"area_id": "old"})
+    env.answer = FAIL_JSON
+    env.tab._remove_isis_from_devices([device], SERVER)
+    assert _marked(device) and device["protocols"] == ["IS-IS"]
+    assert env.results[-1]["title"] == "ISIS Configuration Removal Failed"
+    assert "0 succeeded, 1 failed" in env.results[-1]["summary"]
+
+    env.answer = OK
+    env.tab._remove_isis_from_devices([device], SERVER)
+    assert _gone_locally(device)
+    assert env.results[-1]["title"] == "ISIS Configuration Removed"
+
+
+def test_pending_removal_survives_a_session_reload(env, tmp_path):
+    env.add(config=PENDING_CONFIG)
+    env.answer = FAIL_JSON
+    _apply(env)
+
+    env.mw._current_session_path = str(tmp_path / "session.json")
+    env.mw._save_session_impl()
+    env.mw.load_session(skip_servers=True)
+    env.mw.server_url = SERVER
+    device = env.mw.all_devices[IFACE][0]
+    assert _marked(device)
+    assert [r[2] for r in env.isis_rows()] == ["Pending Removal"]
+
+    env.answer = OK
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device)
+
+
+def test_old_format_device_can_be_deleted_and_retried(env):
+    """Sessions with a protocols dict keep the marker in protocols["IS-IS"];
+    Apply looked only at isis_config and silently skipped them."""
+    device = env.add(config={})
+    device.pop("isis_config")
+    device["protocols"] = {"IS-IS": {"interface": IFACE, "ipv4_enabled": True}}
+    env.answer = FAIL_JSON
+    _delete_selected(env)
+    assert "try again" in env.boxes[-1][2]
+    _delete_selected(env)
+    assert env.boxes[-1][1] == "Already Marked for Removal"
+
+    assert _apply(env)["title"] == "ISIS Configuration Removal Failed"
+    assert device["protocols"]["IS-IS"] == PENDING_CONFIG
+    env.answer = OK
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device)
+
+
+def test_adding_isis_again_cancels_the_pending_removal(env):
+    device = env.add(config=PENDING_CONFIG)
+    env.tab._update_device_protocol("isisB", "IS-IS", {
+        "area_id": "49.0001.1922.5500.0012.00", "ipv4_enabled": True, "ipv6_enabled": False})
+    assert not _marked(device)
+    assert [r[2] for r in env.isis_rows()] == ["IPv4"]
+
+
+def test_applying_the_device_does_not_configure_a_pending_removal(env):
+    """The marker has no NET: configure would answer 400 and fail the whole
+    device start."""
+    device = env.add(config=PENDING_CONFIG)
+    env.answer = _response(400, {"error": "ISIS NET is empty"})
+    assert env.tab._apply_isis_to_server_sync(SERVER, device) is True
+    assert env.posts == [] and "_apply_error" not in device
