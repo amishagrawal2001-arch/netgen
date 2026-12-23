@@ -116,7 +116,7 @@ def test_a_dpdk_step_that_takes_too_long_does_not_end_the_install(installer):
         return real(command, **kw)
     it.run_command = slow
     it.run()
-    assert "DPDK is NOT installed: It took longer than 90 minutes" in it.text
+    assert "DPDK is NOT installed: The DPDK installation took longer than 90 minutes" in it.text
 
 
 def test_the_script_is_missing(installer):

@@ -1814,7 +1814,7 @@ class NetgenInstaller:
                 check=False, timeout=time_limit + 120,
             )
         except subprocess.TimeoutExpired:
-            self._dpdk_not_installed(f"It took longer than {time_limit // 60} minutes and was stopped.")
+            self._dpdk_not_installed(f"The DPDK installation took longer than {time_limit // 60} minutes and was stopped.")
             return
         answer = self.run_command(
             f"grep -a ^DPDK-RESULT {shlex.quote(log_path)}", check=False, capture_output=True)

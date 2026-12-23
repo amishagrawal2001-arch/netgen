@@ -241,8 +241,9 @@ assert "But DPDK can't use the card of this server." in text and '[warn] But DPD
 for failed in (R(il.DPDK_FAILED, 'the build stopped'), R(il.DPDK_SKIPPED), None):
     kind, title, text, log = end(dpdk=failed)
     assert (kind, title) == ('warning', 'Server installed, without DPDK'), failed
-    assert 'DPDK: not installed, because ' in text and 'Setup DPDK' in text, text
-    assert '[warn] DPDK: not installed' in log
+    what = 'DPDK: not ready, because ' if failed and failed.reason else 'DPDK: not installed, because '
+    assert what in text and 'Setup DPDK' in text, text
+    assert '[warn] ' + what in log
 assert 'because the build stopped.' in end(dpdk=R(il.DPDK_FAILED, 'the build stopped'))[2]
 kind, title, text, log = end(dpdk=None, wanted=False)
 assert kind == 'information' and 'DPDK: not installed, as chosen.' in text
@@ -290,7 +291,7 @@ for args in (dict(wanted=False, hugepages=0), dict(resume=True), dict(resume=Tru
 # It was not there: as before.
 kind, title, text = end(cannot, dpdk_libs='no', worker='no', hugepages=0)
 assert (kind, title) == ('warning', 'Server installed, without DPDK')
-assert 'DPDK: not installed, because' in text
+assert "DPDK: not ready, because this server package can't install DPDK." in text
 assert said[::2] == said[1::2], said
 print('OK')
 """)

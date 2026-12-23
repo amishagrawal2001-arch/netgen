@@ -440,7 +440,7 @@ def test_an_unexpected_failure_names_the_step_and_the_command(server):
         'log_info "This may take 10-30 minutes', 'cp /no/such/file /nowhere\n    log_info "This may', 1))
     run = server.run("--auto")
     assert run.rc == 1, run
-    assert run.last.startswith("DPDK-RESULT failed reason=It stopped at: Step 5: Building DPDK."), run
+    assert run.last.startswith("DPDK-RESULT failed reason=The DPDK installation stopped at: Step 5: Building DPDK."), run
     assert "cp /no/such/file /nowhere" in run.last
 
 
@@ -449,7 +449,7 @@ def test_a_stopped_install_says_so_and_ends(server):
     server._tool(server.state / "tools/ninja-build/ninja", 'kill -TERM $PPID; exit 0')
     run = server.run("--auto")
     assert run.rc == 143, run
-    assert run.last.startswith("DPDK-RESULT failed reason=It was stopped (signal TERM) at: Step 5"), run
+    assert run.last.startswith("DPDK-RESULT failed reason=The DPDK installation was stopped (signal TERM) at: Step 5"), run
     assert "Step 6" not in run.out
 
 
@@ -1078,6 +1078,15 @@ def test_workers_only_without_build_tools(server):
     run = server.run("--workers-only")
     assert run.rc == 1 and "packages are missing: build-essential meson" in run.last, run
     assert "echo old" in server.read("usr/local/bin/tx_worker")
+
+
+def test_workers_only_without_dpdk(server):
+    """Nothing is updated and nothing failed: there is no DPDK."""
+    server._tool(server.root / "usr/local/bin/tx_worker", "echo old")
+    run = server.run("--workers-only")
+    assert run.rc == 1, run
+    assert run.last == ("DPDK-RESULT skipped reason=netgen's DPDK sender is on this server, "
+                        "but the DPDK libraries that it needs are not."), run
 
 
 def test_workers_only_keeps_a_working_sender(server):

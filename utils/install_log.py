@@ -197,7 +197,7 @@ ONLY_DPDK_MARK = "Only DPDK is installed now. netgen stays as it is."
 @dataclass(frozen=True)
 class DpdkResult:
     state: str          # DPDK_OK, DPDK_FAILED, DPDK_SKIPPED or DPDK_KEPT
-    # Completes "not installed, because ...". With DPDK_OK: which card of the
+    # Completes "not ready, because ...". With DPDK_OK: which card of the
     # server DPDK can't use, as a whole sentence.
     reason: str = ""
 
@@ -333,7 +333,10 @@ def dpdk_sentence(result: Optional[DpdkResult], wanted: Optional[bool],
         return ["DPDK: was already installed, unchanged" + (f" ({why})." if why else ".")]
     if wanted is None and result is None and not missed:
         return []
-    lacking = "still incomplete" if partly else "not installed"
+    # A failure can come after DPDK itself was installed: no memory for it, or
+    # a program that does not start.
+    lacking = ("still incomplete" if partly else
+               "not ready" if state == DPDK_FAILED else "not installed")
     return [f"DPDK: {lacking}, " + (f"because {why}." if why else "as chosen."),
             dpdk_later("complete" if partly else "get")]
 

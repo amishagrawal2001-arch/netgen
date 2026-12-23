@@ -1179,7 +1179,7 @@ def _run_dpdk_script(install_root: Path, args: list[str], limit_s: float) -> Tup
             full_log.close()
 
     if timed_out:
-        return "failed", f"It took longer than {limit_s / 3600:g} hours and was stopped."
+        return "failed", f"The DPDK installation took longer than {limit_s / 60:g} minutes and was stopped."
     if result:
         state, reason = result[-1]
         # The exit code has the last word: 0 is the promise that DPDK works.
@@ -1218,7 +1218,7 @@ def _install_dpdk(install_root: Path) -> Tuple[str, str]:
         logger.info("[DPDK] The running server doesn't see DPDK yet: restarting it")
         _run(["systemctl", "restart", SYSTEMD_UNIT_NAME], check=False)
         if not _verify_running() or not _server_sees_dpdk():
-            return "failed", "DPDK is installed, but the netgen server doesn't find it."
+            return "failed", "The netgen server doesn't find the DPDK that was installed."
     if state != "ok":
         logger.info("netgen itself works without DPDK. To try DPDK again (10-40 minutes): "
                     "sudo netgen-install --dpdk-only")
@@ -1246,6 +1246,8 @@ def _keep_dpdk(install_root: Path) -> Tuple[str, str]:
     state, reason = _run_dpdk_script(install_root, ["--workers-only"], WORKER_TIME_LIMIT_S)
     if state == "ok":
         return "skipped", "The DPDK that was already on this server was kept."
+    if state == "skipped":  # a sender is here, but no DPDK
+        return state, reason
     return "skipped", f"The DPDK that was already on this server was kept, but: {reason}"
 
 
@@ -1298,7 +1300,7 @@ def _main(argv: list[str], results: dict) -> int:
     if dpdk_only:
         if _ask_server("/api/health") is not None:
             results["server"] = "ok"
-        results["dpdk"], results["reason"] = "failed", "It was not started."
+        results["dpdk"], results["reason"] = "failed", "The DPDK installation was not started."
     _require_root()
     if "--no-dpdk" in argv and (dpdk_only or with_dpdk):
         logger.error("--no-dpdk can't be used together with --with-dpdk or --dpdk-only.")
@@ -1310,7 +1312,7 @@ def _main(argv: list[str], results: dict) -> int:
     logger.info(f"[STARTUP] Log file: {LOG_PATH}")
 
     if dpdk_only:
-        results["reason"] = "It was stopped."
+        results["reason"] = "The DPDK installation was stopped."
         results["dpdk"], results["reason"] = _install_dpdk(install_root)
         return 0 if results["dpdk"] == "ok" else 1
 
@@ -1342,13 +1344,13 @@ def _main(argv: list[str], results: dict) -> int:
 
     # netgen is installed from here on: nothing about DPDK changes that.
     if with_dpdk:
-        results["dpdk"], results["reason"] = "failed", "It was stopped."
+        results["dpdk"], results["reason"] = "failed", "The DPDK installation was stopped."
     try:
         results["dpdk"], results["reason"] = (
             _install_dpdk(install_root) if with_dpdk else _keep_dpdk(install_root))
     except Exception as exc:
         logger.error(f"[DPDK] {exc}")
-        results["reason"] = f"It ended with an error: {exc}"
+        results["reason"] = f"The DPDK installation ended with an error: {exc}"
     return 0
 
 

@@ -1183,8 +1183,8 @@ class SshInstallWorker(QThread):
                 self.finished_ok.emit(True)
                 return
             why = dpdk.reason if dpdk is not None and dpdk.reason else f"error {rc}"
-            self.failure_reason = f"DPDK was not installed on {self.host}: {why}."
-            self.status.emit("DPDK was not installed")
+            self.failure_reason = f"DPDK is not ready on {self.host}: {why}."
+            self.status.emit("DPDK is not ready")
             self.finished_ok.emit(False)
         elif rc == 0 and not self.results.server_failed:
             self.status.emit("Server installed")

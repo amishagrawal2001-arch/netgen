@@ -298,7 +298,7 @@ def test_dpdk_that_the_server_never_finds_is_a_failure(install):
     install.dpdk(OK)
     install.dpdk_status = {"dpdk_installed": False, "tx_worker_exists": True}
     assert install("--with-dpdk") == 0
-    assert install.results[1] == "dpdk=failed  reason=DPDK is installed, but the netgen server doesn't find it."
+    assert install.results[1] == "dpdk=failed  reason=The netgen server doesn't find the DPDK that was installed."
 
 
 # ── a server that already has DPDK ──────────────────────────────────
@@ -318,6 +318,15 @@ def test_a_sender_that_can_not_be_updated_is_named(install, tmp_path):
     assert install("--no-dpdk") == 0
     assert install.results == ["server=ok", "dpdk=skipped  reason=The DPDK that was already on "
                                "this server was kept, but: It could not be compiled."]
+
+
+def test_a_sender_without_dpdk_is_no_dpdk_that_was_kept(install, tmp_path):
+    """"The DPDK that was already on this server was kept, but: DPDK is not
+    installed on this server." """
+    install.mp.setattr(install.mod, "TX_WORKER_BIN", tmp_path)
+    install.dpdk("echo 'DPDK-RESULT skipped reason=The libraries are not here.'; exit 1")
+    assert install() == 0
+    assert install.results == ["server=ok", "dpdk=skipped  reason=The libraries are not here."]
 
 
 @pytest.mark.parametrize("ldd, kept", [("librte_eal.so.22 => not found", False),
@@ -401,7 +410,7 @@ def test_a_stopped_installer_ends_the_dpdk_build_and_says_so(install, tmp_path):
     proc.terminate()
     out, _ = proc.communicate(timeout=60)
     assert proc.returncode == 143
-    assert out.splitlines()[-1] == "[INFO] NETGEN-RESULT dpdk=failed  reason=It was stopped."
+    assert out.splitlines()[-1] == "[INFO] NETGEN-RESULT dpdk=failed  reason=The DPDK installation was stopped."
     assert not alive(int(pid.read_text()))
 
 

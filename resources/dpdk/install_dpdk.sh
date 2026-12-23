@@ -14,6 +14,7 @@
 #
 # The last line of the output always says how it ended:
 #   DPDK-RESULT ok|failed|no-internet|skipped reason=<one sentence>
+# The sentence is shown on its own, and after "DPDK: not ready, because ".
 # "ok" can have a reason too: a card of this server that DPDK can't use yet.
 # Exit code: 0 DPDK is ready to use, 3 no internet, 4 only the packages were
 # installed (--skip-build), 75 ready after a reboot (only when run by hand),
@@ -87,7 +88,7 @@ add_todo() {
 # prints the state of every part (NETGEN_DPDK_STATUS).
 _netgen_dpdk_trap() {
     local sig="$1" code="$2"
-    FAIL_REASON="It was stopped (signal $sig) at: $CURRENT_STEP. Run it again to go on."
+    FAIL_REASON="The DPDK installation was stopped (signal $sig) at: $CURRENT_STEP. Run it again to go on."
     RESULT_STATE="failed"
     exit "$code"
 }
@@ -106,7 +107,7 @@ _netgen_dpdk_on_exit() {
     else
         [[ "$RESULT_STATE" == "ok" ]] && RESULT_STATE="failed"
         if [[ -z "$FAIL_REASON" ]]; then
-            FAIL_REASON="It stopped at: $CURRENT_STEP. This command ended with code $LAST_ERR_RC: $LAST_ERR_CMD"
+            FAIL_REASON="The DPDK installation stopped at: $CURRENT_STEP. This command ended with code $LAST_ERR_RC: $LAST_ERR_CMD"
             log_error "$FAIL_REASON (line $LAST_ERR_LINE of install_dpdk.sh)"
         fi
         [[ $SUMMARY_DONE -eq 1 ]] || (step_summary)
@@ -1146,13 +1147,13 @@ step_build_dpdk() {
     cd "$DPDK_DIR"
     log_info "Configuring DPDK build (disabling: ${meson_disable})..."
     if ! meson setup build "${meson_opts[@]}"; then
-        fail failed "DPDK could not be prepared for building (meson setup failed). The output above shows why."
+        fail failed "DPDK could not be prepared for building (meson setup failed). The output of the build shows why."
         return 1
     fi
 
     log_info "Compiling DPDK (this may take 10-30 minutes)..."
     if ! ninja -C build -j "$(build_jobs)"; then
-        fail failed "Building DPDK failed. The output above shows why; too little memory is a common cause (about 4 GB are needed)."
+        fail failed "Building DPDK failed. The output of the build shows why; too little memory is a common cause (about 4 GB are needed)."
         return 1
     fi
 
@@ -1176,7 +1177,7 @@ step_build_dpdk() {
         case "$d" in "$prefix"/*) DPDK_PC="$d"; break ;; esac
     done < <(dpdk_pc_dirs)
     if [[ -z "$DPDK_PC" ]]; then
-        fail failed "DPDK was installed to $prefix, but its files were not found there."
+        fail failed "DPDK was built, but its files were not found in $prefix afterwards."
         return 1
     fi
     if [[ "$prefix" == "/usr/local" ]]; then
@@ -1280,7 +1281,7 @@ step_build_tx_worker() {
 
     if [[ -z "$DPDK_PC" ]]; then
         _netgen_dpdk_set tx_worker_built blocked
-        fail failed "DPDK is not installed, so netgen's DPDK sender can't be built."
+        fail failed "There is no DPDK on this server to build netgen's DPDK sender with."
         return 1
     fi
     if [[ $TX_WORKER_DONE -eq 1 ]]; then
@@ -1977,12 +1978,12 @@ check_dpdk_usable() {
     fi
     # Only with netgen's own folder: that is how the server asks.
     if ! PKG_CONFIG_PATH="$OWN_DPDK_PREFIX/lib/$MULTIARCH/pkgconfig" pkg-config --exists libdpdk; then
-        USABLE_PROBLEM="DPDK was installed, but pkg-config doesn't find it, so the netgen server wouldn't either."
+        USABLE_PROBLEM="pkg-config doesn't find the DPDK that netgen's sender was built with, so the netgen server wouldn't either."
         return 1
     fi
     if ! worker_starts "$bin"; then
         printf '%s\n' "$WORKER_OUTPUT" | tail -15
-        USABLE_PROBLEM="netgen's DPDK sender is installed but does not start."
+        USABLE_PROBLEM="netgen's DPDK sender does not start."
         return 1
     fi
     return 0
@@ -2084,7 +2085,8 @@ update_workers() {
     only_one_at_a_time
     choose_installed_dpdk
     if [[ -z "$DPDK_PC" ]]; then
-        fail failed "DPDK is not installed on this server."
+        # Not a failed update: there is nothing to update for.
+        fail skipped "netgen's DPDK sender is on this server, but the DPDK libraries that it needs are not."
         return 1
     fi
     if worker_is_current tx_worker && worker_is_current rx_worker; then

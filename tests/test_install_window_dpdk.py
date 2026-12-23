@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tarfile
 import time
+from pathlib import Path
 
 import pytest
 
@@ -109,7 +111,7 @@ def test_only_dpdk(lab, rc, said, ok):  # noqa: F811
     assert _calls(lab)[-1] == "--dpdk-only" and len(lab.server.copied) == copied
     assert not (lab.root / "opt/netgen-server.bak").exists(), "the server was replaced"
     assert got.worker.failure_reason == (
-        "" if ok else "DPDK was not installed on lab-1: no compiler.")
+        "" if ok else "DPDK is not ready on lab-1: no compiler.")
     # The same run, followed by a client that did not start it. The result
     # lines alone look like those of a whole install.
     got = lab.run(release=False, resume_mode=True)
@@ -163,14 +165,13 @@ def test_characters_cut_in_two_do_not_lose_lines(lab):  # noqa: F811
 
 def test_the_reported_install():
     """The user's own log: DPDK failed after 16 ms and nobody was told."""
-    from pathlib import Path
     log = (Path(__file__).parent / "data/install_log_wheel.txt").read_text()
     result = il.parse_results(log).dpdk
     assert result == il.DpdkResult(
         il.DPDK_FAILED, "its installer stopped with error 1. Details: "
                         "/var/log/netgen-install-dpdk.log on the server")
     assert il.dpdk_sentence(result, True) == [
-        f"DPDK: not installed, because {result.reason}.",
+        f"DPDK: not ready, because {result.reason}.",
         "To get it later: Tools > DPDK > Setup DPDK."]
 
 
@@ -198,7 +199,7 @@ def test_what_the_log_says_about_dpdk(line, want):
 def test_never_silent_when_dpdk_was_asked_for():
     for result in (None, il.DpdkResult(il.DPDK_SKIPPED), il.DpdkResult(il.DPDK_FAILED, "x")):
         first, later = il.dpdk_sentence(result, wanted=True)
-        assert first.startswith("DPDK: not installed, because ") and "Setup DPDK" in later
+        assert re.match("DPDK: not (installed|ready), because ", first) and "Setup DPDK" in later
     assert il.dpdk_sentence(il.DpdkResult(il.DPDK_OK), True) == ["DPDK: installed."]
     assert "because the server has no internet connection" in il.dpdk_sentence(
         il.DpdkResult(il.DPDK_SKIPPED), True, "the server has no internet connection")[0]
@@ -284,6 +285,63 @@ def test_dpdk_that_is_only_partly_there():
     # A reason is never swallowed.
     assert "because it ended with an error: x." in _said(
         "NETGEN-RESULT dpdk=skipped  reason=It ended with an error: x", False)[1][0]
+
+
+REPO = Path(__file__).parent.parent
+
+
+def _reasons():
+    """Every reason that the installers can give, from their source, as
+    (installer, state, sentence)."""
+    script = (REPO / "resources/dpdk/install_dpdk.sh").read_text()
+    package = (REPO / "scripts/tarball/netgen-install").read_text()
+    wheel = (REPO / "install_ostg_complete.py").read_text()
+    text = r'"((?:[^"\\]|\\.)+)"'
+    problems = re.findall(r'\bWORKER_PROBLEM=' + text, script)
+    found = re.findall(r'(?<!\w)fail (failed|no-internet|skipped) ' + text, script)
+    found += [("failed", t) for t in re.findall(
+        r'\b(?:USABLE_PROBLEM|FAIL_REASON|OK_NOTE)=' + text, script)]
+    found += [("failed", t) for t in re.findall(r'\bno_hugepages ' + text, script)]
+    why_missing = script[script.index("why_missing() {"):]
+    found += [("failed", t) for t in re.findall(
+        r'echo ' + text, why_missing[:why_missing.index("\n}\n")])]
+    for state, reason in found:
+        # Only a variable, which has its text from elsewhere here, or a build
+        # that was not asked for.
+        if re.fullmatch(r"\$\w+|\$\(.*", reason) or "as asked" in reason:
+            continue
+        for problem in problems if "$WORKER_PROBLEM" in reason else [""]:
+            yield "script", state, reason.replace("$WORKER_PROBLEM", problem)
+    for before in (r'"failed", \(?f?', r'results\["reason"\] = f?'):
+        for reason in re.findall(before + text, package):
+            if " " in reason:  # else it is the state
+                yield "package", "failed", reason
+    for reason in re.findall(r'_dpdk_not_installed\(f?' + text, wheel):
+        yield "wheel", "failed", reason
+
+
+def test_every_reason_reads_right():
+    """"DPDK: not installed, because DPDK was installed, but pkg-config doesn't
+    find it": each sentence was right on its own."""
+    seen = {"script": 0, "package": 0, "wheel": 0}
+    for source, state, reason in _reasons():
+        seen[source] += 1
+        line = f"[INFO] NETGEN-RESULT dpdk={state}  reason={reason}"
+        if source == "wheel":
+            line = f"2026-12-23 12:00:00,000 - WARNING - 4. DPDK is NOT installed: {reason}"
+        kept = f"[INFO] NETGEN-RESULT dpdk=skipped  reason={KEPT}, but: {reason}"
+        asked = il.dpdk_sentence(il.parse_results(line).dpdk, True)[0]
+        for sentence in (
+                asked, il.dpdk_sentence(il.parse_results(line).dpdk, True, already=True)[0],
+                il.dpdk_sentence(il.parse_results(line).dpdk, True, partly=True)[0],
+                il.dpdk_sentence(il.parse_results(kept).dpdk, False, already=True)[0]):
+            # "it" is DPDK there, and not the installation.
+            assert not re.search(r"(because|but:) it ", sentence, re.IGNORECASE), sentence
+            assert "above" not in sentence, sentence  # nothing is, in a message box
+            assert "DPDK is not installed" not in sentence, sentence
+        if state != "skipped":
+            assert asked.startswith("DPDK: not ready, because "), asked
+    assert seen["script"] > 40 and seen["package"] >= 9 and seen["wheel"] == 3, seen
 
 
 # ─────────────────────────────────────────── levels, and what gets quoted
