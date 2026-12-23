@@ -184,13 +184,14 @@ def test_a5_collects_all_neighbors():
 
 
 def test_a5_cleanup_loops_all_neighbors():
-    """The cleanup branch (no route_pools_per_neighbor) must loop
-    all_configured_neighbors, not just the first-picked one."""
+    """The cleanup (no route_pools_per_neighbor) must cover
+    all_configured_neighbors, not just the first-picked one. What it does:
+    test_v05428_bgp_frr_lifecycle.py, test_an_apply_without_pools_*."""
     src = _read("run_tgen_server.py")
     _idx = src.index("v0.5.385 (audit BGP-A5)")
     body = src[_idx:_idx + 5000]
-    assert "for _n in all_configured_neighbors:" in body
-    assert "device_db.remove_device_route_pools(device_id, _n)" in body
+    assert "_without_pools = [n for n in all_configured_neighbors if" in body
+    assert "_bgp_drop_pool_attachments(device_id, _without_pools)" in body
 
 
 def test_a5_split_helper_behavioral():

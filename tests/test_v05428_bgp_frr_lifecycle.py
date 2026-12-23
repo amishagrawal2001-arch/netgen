@@ -1920,6 +1920,15 @@ def test_an_apply_of_unknown_pools_only_detaches_the_former_ones(rig):
     assert "0.0.0.0" in rig.db.get_device_route_pools(DEVICE_ID)    # OSPF's
 
 
+def test_an_apply_without_pools_detaches_those_of_every_neighbor(rig):
+    both = f"{A4}, {B4}"
+    assert rig.configure(config(v4=both, pools={A4: ["p4"], B4: ["p5"], A6: ["p6"]})) == 200, rig.last
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {A4, B4, A6, "0.0.0.0"}
+    assert rig.configure(config(v4=both)) == 200, rig.last
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0"}     # OSPF's
+    assert [rig.pools_sent_to(n) for n in (A4, B4, A6)] == [[], [], []]
+
+
 def test_a_neighbor_that_route_pools_does_not_name_has_none(rig):
     both = f"{A4}, {B4}"
     assert rig.configure(config(v4=both, pools={A4: ["p4"], B4: ["p5"]})) == 200, rig.last

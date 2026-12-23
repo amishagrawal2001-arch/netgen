@@ -242,7 +242,9 @@ def test_z4_clamp_precedes_configure_call():
     src = _read("run_tgen_server.py")
     _clamp_pos = src.index("v0.5.384 (audit OSPF-Z4)")
     # Find the next call to configure_ospf_neighbor after the clamp
-    _call_pos = src.index("configure_ospf_neighbor(device_id, ospf_config", _clamp_pos)
+    # (v0.5.428: with the families of it that were not stopped meanwhile)
+    _scope_pos = src.index("to_run = _ospf_config_unless_stopped(device_id, ospf_config", _clamp_pos)
+    _call_pos = src.index("configure_ospf_neighbor(device_id, to_run", _scope_pos)
     assert _call_pos > _clamp_pos, (
         "Clamp must precede configure_ospf_neighbor call"
     )
