@@ -1,0 +1,116 @@
+2026-12-23 12:36:34,344 - INFO - ============================================================
+2026-12-23 12:36:34,344 - INFO - Netgen 0.0.0 Complete Installation Script (Python Version)
+2026-12-23 12:36:34,345 - INFO - ============================================================
+2026-12-23 12:36:34,345 - INFO - System: linux ubuntu
+2026-12-23 12:36:34,345 - INFO - Package Manager: apt
+2026-12-23 12:36:34,345 - INFO - Python Command: python3
+2026-12-23 12:36:34,345 - INFO - Installing Netgen locally...
+2026-12-23 12:36:34,360 - INFO - dpkg state clean (no half-configured packages)
+2026-12-23 12:36:34,360 - INFO - Checking for prior OSTG install to clean up...
+2026-12-23 12:36:34,874 - INFO - ✓ Legacy OSTG artifacts cleaned up (if any were present)
+2026-12-23 12:36:34,874 - INFO - Installing system dependencies...
+2026-12-23 12:36:34,905 - INFO - ✓ No apt/dpkg lock held
+2026-12-23 12:36:36,550 - INFO - Checking and fixing GPG keys for apt repositories...
+2026-12-23 12:36:38,980 - INFO - Adding missing GPG key: DC726C5E41B9CC50
+2026-12-23 12:37:26,833 - INFO - Adding missing GPG key: DC726C5E41B9CC50
+2026-12-23 12:37:45,552 - WARNING - apt-get update had some issues, but continuing...
+2026-12-23 12:40:30,729 - INFO - Installing RDMA userspace + perftest (for Tools → RDMA)...
+2026-12-23 12:40:30,763 - INFO - ✓ No apt/dpkg lock held
+2026-12-23 12:40:33,877 - WARNING - libmlx5-dev not available — skipping (host lacks Mellanox MOFED apt repo). RDMA + perftest still work via libibverbs-dev; this only affects Mellanox-specific build flags. Add MOFED repo and re-run install for full Mellanox dev headers.
+2026-12-23 12:40:33,879 - WARNING - perftest binary not on PATH after install — Tools → RDMA will report 'perftest not installed'. See Install Guide §10 for the manual install path.
+2026-12-23 12:40:33,879 - INFO - Installing Python dependencies...
+2026-12-23 12:40:33,881 - INFO - Checking and fixing GPG keys for apt repositories...
+2026-12-23 12:40:35,804 - INFO - Adding missing GPG key: DC726C5E41B9CC50
+2026-12-23 12:40:38,298 - INFO - Adding missing GPG key: DC726C5E41B9CC50
+2026-12-23 12:41:42,006 - WARNING - apt-get update had some issues, but continuing...
+2026-12-23 12:41:52,813 - WARNING - apt-get update had some issues after adding PPA, but continuing...
+2026-12-23 12:42:00,603 - INFO - Bootstrapping pip for python3.10...
+2026-12-23 12:42:02,811 - INFO -   ✓ pip installed via ensurepip
+2026-12-23 12:42:03,425 - INFO -   ✓ pip 24.0 from /usr/lib/python3/dist-packages/pip (python 3.10)
+2026-12-23 12:42:03,427 - INFO - ✓ Python 3.10 installed successfully: Python 3.10.22
+2026-12-23 12:42:03,427 - INFO - Installing Docker...
+2026-12-23 12:42:03,446 - INFO - ✓ Docker already installed: Docker version 29.6.1, build 8900f1d
+2026-12-23 12:42:03,446 - INFO - Installing Netgen traffic generator...
+2026-12-23 12:42:03,449 - INFO - Using pre-built wheel: /tmp/netgen_install/ostg_trafficgen-0.5.427-py3-none-any.whl (skipping `python -m build` — no source tree expected)
+2026-12-23 12:42:03,457 - INFO - Detected PEP 668 (EXTERNALLY-MANAGED) on target — pip installs will pass --break-system-packages
+2026-12-23 12:42:06,013 - INFO - Installing wheel dependencies (Flask, scapy, requests, ...)
+2026-12-23 12:42:19,929 - WARNING - Deps pass blocked by distutils-installed conflict; retrying with --ignore-installed
+2026-12-23 12:42:55,319 - INFO - Backfilling requests' transitive deps (certifi, urllib3, charset-normalizer, idna)...
+2026-12-23 12:42:58,022 - INFO -   ✓ backfill sanity ok: /usr/local/lib/python3.12/dist-packages/certifi/cacert.pem
+2026-12-23 12:42:58,022 - INFO - Verifying wheel deps are importable...
+2026-12-23 12:42:58,217 - INFO -   ✓ py: /usr/bin/python3 3.12.3
+site-packages: ['/usr/local/lib/python3.12/dist-packages', '/usr/lib/python3/dist-packages']
+ok: flask
+ok: scapy
+ok: requests
+2026-12-23 12:42:58,217 - INFO - Deploying bundled assets from wheel to /opt/netgen/ (resources/dpdk + ostg_docker + Dockerfile.frr)...
+2026-12-23 12:42:58,243 - INFO - ✓ Bundled assets deployed to /opt/netgen/
+2026-12-23 12:42:58,262 - INFO - ✓ tx_worker source deployed to /opt/netgen/resources/dpdk/tx_worker
+2026-12-23 12:42:58,262 - INFO - ✓ DPDK runtime tree deployed to /opt/netgen/resources/dpdk
+2026-12-23 12:42:58,267 - INFO - ✓ Compatibility symlink /opt/OSTG/resources → /opt/netgen/resources (server still uses legacy path)
+2026-12-23 12:42:58,267 - INFO - ✓ Netgen installed successfully
+2026-12-23 12:42:58,268 - INFO - Installing DPDK runtime (apt prereqs + DPDK build + tx_worker)...
+2026-12-23 12:42:58,268 - INFO - This will take 10-20 minutes on a fresh box. Tail progress with:
+2026-12-23 12:42:58,268 - INFO -   ssh root@<host> 'tail -f /var/log/netgen-install-dpdk.log'
+2026-12-23 12:42:58,284 - WARNING - DPDK install exited rc=1. Continuing with the rest of the install — netgen-server will start fine without DPDK; streams that need it will fall back to the Scapy/kernel path.
+2026-12-23 12:42:58,284 - WARNING - Diagnose with:  ssh root@<host> 'tail -200 /var/log/netgen-install-dpdk.log'
+2026-12-23 12:42:58,284 - WARNING - Or retry from the /admin portal once netgen-server is up.
+2026-12-23 12:42:58,284 - INFO - Installing AI dependencies...
+2026-12-23 12:43:00,194 - INFO - ✓ Installed scikit-learn>=1.3.0
+2026-12-23 12:43:02,142 - INFO - ✓ Installed pandas>=2.0.0
+2026-12-23 12:43:04,030 - INFO - ✓ Installed numpy>=1.24.0
+2026-12-23 12:43:04,032 - INFO - ✓ AI dependencies installed successfully
+2026-12-23 12:43:04,032 - INFO - Installing Ollama (local LLM)...
+2026-12-23 12:43:04,034 - INFO - Downloading and installing Ollama...
+2026-12-23 12:43:25,013 - INFO - Starting Ollama service...
+2026-12-23 12:43:30,160 - INFO - ✓ Ollama installed successfully: ollama version is 0.40.25
+2026-12-23 12:43:30,160 - INFO - Pulling essential LLM models for OSTG AI features...
+2026-12-23 12:43:30,160 - INFO - This may take several minutes depending on your internet connection...
+2026-12-23 12:43:30,160 - INFO - Downloading llama3.2:latest...
+2026-12-23 12:53:30,162 - WARNING - Failed to install Ollama: Command 'ollama pull llama3.2:latest' timed out after 599.9999884087592 seconds
+2026-12-23 12:53:30,162 - WARNING - Ollama is optional. Test plan generation will use template-based generation instead.
+2026-12-23 12:53:30,162 - INFO - To install Ollama manually: curl -fsSL https://ollama.ai/install.sh | sh
+2026-12-23 12:53:30,162 - INFO - Setting up Docker FRR image...
+2026-12-23 12:53:30,238 - INFO - Using docker buildx for platform-specific build...
+2026-12-23 12:55:43,887 - INFO - ✓ Docker FRR image built successfully
+2026-12-23 12:55:43,888 - INFO - ✓ Docker FRR setup completed
+2026-12-23 12:55:43,888 - INFO - Creating systemd services...
+2026-12-23 12:55:43,889 - INFO - Using ostg-server at: /usr/local/bin/ostg-server
+2026-12-23 12:55:44,754 - INFO - ✓ Systemd services created successfully
+2026-12-23 12:55:44,754 - INFO - Starting Netgen services...
+2026-12-23 12:55:44,813 - INFO - netgen-server already active — restarting so the new wheel loads in memory (start would be a no-op on a live unit)
+2026-12-23 12:55:47,862 - INFO - ✓ Netgen server started successfully
+2026-12-23 12:55:47,863 - INFO - Verifying installation...
+2026-12-23 12:55:47,867 - INFO - ✓ ostg-server command available
+2026-12-23 12:55:47,869 - INFO - ✓ ostg-client command available
+2026-12-23 12:55:47,871 - INFO - ✓ ostg-docker-install command available
+2026-12-23 12:55:47,911 - INFO - ✓ Docker image netgen-frr:latest available
+2026-12-23 12:55:47,918 - INFO - ✓ netgen-server.service enabled
+2026-12-23 12:55:47,925 - WARNING - ✗ netgen-client.service not enabled
+2026-12-23 12:55:47,933 - WARNING - ✗ netgen-cleanup.service not enabled
+2026-12-23 12:55:47,938 - INFO - ✓ netgen-cleanup.timer enabled
+2026-12-23 12:55:47,938 - INFO - ✓ Installation verification completed
+2026-12-23 12:55:47,938 - INFO - Testing FRR functionality...
+2026-12-23 12:55:58,339 - INFO - ✓ FRR daemons are running
+2026-12-23 12:55:58,693 - WARNING - Could not verify FRR daemons are running
+2026-12-23 12:55:58,770 - INFO - ✓ Host networking is working (can reach external IPs)
+2026-12-23 12:55:58,876 - INFO - ✓ Test container cleaned up
+2026-12-23 12:55:58,876 - INFO - ============================================================
+2026-12-23 12:55:58,876 - INFO - Netgen installation completed successfully!
+2026-12-23 12:55:58,876 - INFO - ============================================================
+2026-12-23 12:55:58,876 - INFO - 
+2026-12-23 12:55:58,882 - INFO - Next steps:
+2026-12-23 12:55:58,882 - INFO - 1. ✓ Netgen server is already running
+2026-12-23 12:55:58,882 - INFO - 2. ✓ Systemd services are configured
+2026-12-23 12:55:58,882 - INFO - 3. ✓ Docker FRR image is ready
+2026-12-23 12:55:58,882 - INFO - 4. You can now create devices and configure BGP
+2026-12-23 12:55:58,882 - INFO - 
+2026-12-23 12:55:58,882 - INFO - To monitor logs:
+2026-12-23 12:55:58,882 - INFO -   journalctl -u netgen-server -f
+2026-12-23 12:55:58,882 - INFO - 
+2026-12-23 12:55:58,882 - INFO - To check status:
+2026-12-23 12:55:58,882 - INFO -   systemctl status netgen-server.service
+2026-12-23 12:55:58,882 - INFO - 
+2026-12-23 12:55:58,882 - INFO - Full install log saved to:
+2026-12-23 12:55:58,882 - INFO -   /tmp/netgen_install_20261223_123634.log
+2026-12-23 12:55:58,882 - INFO - ============================================================

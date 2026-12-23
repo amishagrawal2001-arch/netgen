@@ -70,7 +70,7 @@ def test_log_view_has_min_height():
     src = _src()
     # Find the log_view section.
     m = re.search(
-        r"self\.log_view\s*=\s*QPlainTextEdit\(\)([\s\S]+?)log_layout\.addWidget\(self\.log_view",
+        r"self\.log_view\s*=\s*InstallLogView\(\)([\s\S]+?)log_layout\.addWidget\(self\.log_view",
         src,
     )
     assert m, "log_view construction block not found"
@@ -99,7 +99,7 @@ def test_log_view_size_policy_expanding():
     and a resized dialog has empty space below the log."""
     src = _src()
     m = re.search(
-        r"self\.log_view\s*=\s*QPlainTextEdit\(\)([\s\S]+?)log_layout\.addWidget\(self\.log_view",
+        r"self\.log_view\s*=\s*InstallLogView\(\)([\s\S]+?)log_layout\.addWidget\(self\.log_view",
         src,
     )
     block = m.group(0)

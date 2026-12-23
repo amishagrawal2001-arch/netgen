@@ -15,7 +15,7 @@ Pins:
     hides once they're in view (or after clicking it).
   * At the height the dialog opens at on a normal screen (980) the
     whole default form fits: no cue. (The package from GitHub is the
-    default since v0.5.428; the wheel/installer/flags rows only show for
+    default since v0.5.428; the wheel/installer rows only show for
     "File on this computer", which is longer and scrolls, with the cue.)
   * The log box is never squeezed below its minimum (QBoxLayout treats
     a height-for-width child's height as its minimum, which clipped
@@ -112,13 +112,13 @@ for h in (780, 790, 800, 815, 860, 980):
     for _ in range(3):
         app.processEvents()
     for w in (dlg.ssh_wheel, dlg._fresh_install_mode_label,
-              dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb):
+              dlg.pkg_auto_rb, dlg.pkg_copy_rb, dlg.pkg_file_rb):
         assert fully_visible(dlg, w), (h, w)
     # Back to a short form: nothing stays scrolled away.
-    dlg.pkg_server_rb.click()
+    dlg.pkg_auto_rb.click()
     for _ in range(3):
         app.processEvents()
-    for w in (dlg.ssh_password, dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb):
+    for w in (dlg.ssh_password, dlg.pkg_auto_rb, dlg.pkg_copy_rb, dlg.pkg_file_rb):
         assert fully_visible(dlg, w), (h, w)
     dlg.close()
 # The dialog is gone before the event loop gets to scrolling.
@@ -134,6 +134,8 @@ print('OK')
 def test_more_options_cue_tracks_hidden_rows():
     _run(r"""
 dlg = open_fresh(780, from_file=True)
+dlg.ssh_wheel.setText('/x/a.whl')   # the longest form: it has one more option
+app.processEvents()
 bar = dlg._fresh_scroll.verticalScrollBar()
 assert bar.maximum() > 16, 'form unexpectedly fits at 780; cue test is moot'
 assert not fully_visible(dlg, dlg.flag_skip_dpdk_build)
@@ -169,7 +171,8 @@ def test_dialog_opening_height_fits_whole_form_without_cue():
 dlg = open_fresh(InstallServerDialog._default_height(1080))
 assert dlg.height() == 980, dlg.height()
 assert not dlg._fresh_more_hint.isVisible()
-for w in (dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb, dlg.ssh_btn, dlg.ssh_test_btn):
+for w in (dlg.pkg_auto_rb, dlg.pkg_copy_rb, dlg.pkg_file_rb, dlg.dpdk_cb,
+          dlg.ssh_btn, dlg.ssh_test_btn):
     assert fully_visible(dlg, w), w.text()
 print('OK')
 """)

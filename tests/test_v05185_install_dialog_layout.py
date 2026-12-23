@@ -31,24 +31,6 @@ if str(REPO) not in sys.path:
 # ── source-level guards (fast, no Qt) ─────────────────────────────
 
 
-def test_flags_groupbox_stylesheet_has_clearance():
-    """Bug root cause: `padding-top:6px` overlapped the first
-    checkbox with the title glyph. Enforce ≥12."""
-    import re
-    src = (REPO / "widgets" / "install_server_dialog.py").read_text()
-    # Grab the flags_box.setStyleSheet call.
-    m = re.search(
-        r'flags_box\.setStyleSheet\(\s*"([^"]+)"\s*"([^"]+)"',
-        src)
-    assert m, "flags_box setStyleSheet block not found"
-    sheet = m.group(1) + m.group(2)
-    for prop in ("margin-top", "padding-top"):
-        mm = re.search(prop + r":\s*(\d+)px", sheet)
-        assert mm, f"{prop} missing from flags stylesheet"
-        assert int(mm.group(1)) >= 12, \
-            f"{prop}={mm.group(1)}px too tight (need ≥12)"
-
-
 def test_form_has_explicit_vertical_spacing():
     src = (REPO / "widgets" / "install_server_dialog.py").read_text()
     # Look inside _build_fresh_install_tab for setVerticalSpacing.
@@ -92,9 +74,7 @@ def test_dialog_constructs_and_wires_scrollarea_live():
 import os, sys
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 sys.path.insert(0, %r)
-from PyQt5.QtWidgets import (
-    QApplication, QScrollArea, QFormLayout, QGroupBox,
-)
+from PyQt5.QtWidgets import QApplication, QScrollArea, QFormLayout
 app = QApplication(sys.argv)
 from widgets.install_server_dialog import InstallServerDialog
 dlg = InstallServerDialog(default_server_url='http://x:5050')
@@ -110,8 +90,21 @@ layout = form_w.layout()
 assert isinstance(layout, QFormLayout)
 assert layout.verticalSpacing() >= 8, layout.verticalSpacing()
 assert layout.horizontalSpacing() >= 8, layout.horizontalSpacing()
-boxes = [g for g in form_w.findChildren(QGroupBox) if 'flags' in g.title()]
-assert boxes, 'flags QGroupBox missing'
+# The flags box is gone: DPDK is one option for every kind of package.
+# What this file protects is that no two rows overlap.
+dlg.pkg_file_rb.click()
+dlg.ssh_wheel.setText('/x/a.whl')
+dlg.resize(900, 780); dlg.show()
+for _ in range(4): app.processEvents()
+rows = [dlg.ssh_host, dlg.auth_pw_rb, dlg.ssh_password, dlg.pkg_auto_rb,
+        dlg.pkg_copy_rb, dlg._pkg_about_lbl, dlg.pkg_file_rb, dlg.ssh_wheel,
+        dlg._fresh_install_mode_label, dlg.ssh_installer,
+        dlg.dpdk_cb, dlg.flag_skip_dpdk_build]
+ends = 0
+for row in rows:
+    top = row.mapTo(form_w, row.rect().topLeft()).y()
+    assert row.isVisibleTo(form_w) and top >= ends, (row, top, ends)
+    ends = top + row.height()
 assert dlg.ssh_test_btn.sizeHint().height() > 0
 assert dlg.ssh_btn.sizeHint().height() > 0
 # v0.5.428: the action buttons live outside the scroll area.

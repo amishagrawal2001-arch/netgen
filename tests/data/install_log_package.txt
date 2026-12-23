@@ -1,0 +1,49 @@
+2026-12-23 19:43:54,555 [INFO] [STARTUP] Install root: /opt/netgen-server
+2026-12-23 19:43:54,555 [INFO] [STARTUP] Log file: /var/log/netgen-install.log
+2026-12-23 19:43:54,555 [INFO] [PRE-FLIGHT] Checking environment...
+2026-12-23 19:43:54,556 [INFO]   - OS: ubuntu 24.04
+2026-12-23 19:43:54,556 [INFO]   - Tarball layout: ✓ (/opt/netgen-server)
+2026-12-23 19:43:54,556 [INFO]   - Disk free: 60.9 GB
+2026-12-23 19:43:54,556 [INFO]   - systemd: ✓
+2026-12-23 19:43:54,556 [INFO] $ docker version --format {{.Server.Version}}
+2026-12-23 19:43:54,582 [INFO]   - Docker: ✓ (29.6.1)
+2026-12-23 19:43:54,583 [INFO] $ /opt/netgen-server/netgen-venv/bin/python --version
+2026-12-23 19:43:54,585 [INFO]   - Bundled Python: ✓ (Python 3.10.14)
+2026-12-23 19:43:54,585 [INFO] $ /opt/netgen-server/netgen-venv/bin/python -c import flask, scapy.all, requests, psutil
+2026-12-23 19:43:56,767 [INFO]   - Core deps importable: ✓ (flask, scapy, requests, psutil)
+2026-12-23 19:43:56,767 [INFO] [LLDP] Installing lldpd + enabling system-wide LLDP discovery
+2026-12-23 19:43:56,767 [INFO] $ dpkg-query -W -f ${Status} lldpd
+2026-12-23 19:43:56,781 [INFO] [LLDP] Wrote config: /etc/lldpd.d/netgen-server.conf
+2026-12-23 19:43:56,781 [INFO] $ systemctl enable --now lldpd
+2026-12-23 19:43:57,730 [INFO] $ systemctl is-active lldpd
+2026-12-23 19:43:57,736 [INFO] [LLDP] lldpd is active — admin console will show neighbors as switches advertise.
+2026-12-23 19:43:57,736 [INFO] [ARPING] Installing iputils-arping (ARP monitor arp-warm primitive, v0.5.278 fix)
+2026-12-23 19:43:57,736 [INFO] $ dpkg-query -W -f ${Status} iputils-arping
+2026-12-23 19:43:57,750 [INFO] $ which arping
+2026-12-23 19:43:57,751 [INFO] [ARPING] arping installed at /usr/bin/arping — arp-warm primitive ready
+2026-12-23 19:43:57,751 [INFO] $ docker version --format {{.Server.Version}}
+2026-12-23 19:43:57,778 [INFO] $ docker image inspect --format {{index .Config.Labels "netgen.context_sha"}} netgen-frr:latest
+2026-12-23 19:43:57,809 [INFO] [FRR] ✓ netgen-frr:latest is already up to date
+2026-12-23 19:43:57,809 [INFO] $ docker tag netgen-frr:latest ostg-frr:latest
+2026-12-23 19:43:57,841 [INFO] [SYSTEMD] Backing up existing unit to /etc/systemd/system/netgen-server.service.bak
+2026-12-23 19:43:57,841 [INFO] [SYSTEMD] ✓ Wrote /etc/systemd/system/netgen-server.service
+2026-12-23 19:43:57,841 [INFO] $ systemctl daemon-reload
+2026-12-23 19:43:58,137 [INFO] $ systemctl enable netgen-server.service
+2026-12-23 19:43:58,418 [INFO] $ systemctl restart netgen-server.service
+2026-12-23 19:43:58,465 [INFO] [SYSTEMD] ✓ netgen-server.service restarted
+2026-12-23 19:43:58,465 [INFO] [PATH] ✓ /usr/local/bin/netgen-install → /opt/netgen-server/bin/netgen-install
+2026-12-23 19:43:58,466 [INFO] [PATH] ✓ /usr/local/bin/netgen-upgrade → /opt/netgen-server/bin/netgen-upgrade
+2026-12-23 19:43:58,466 [INFO] [PATH] ✓ /usr/local/bin/netgen-uninstall → /opt/netgen-server/bin/netgen-uninstall
+2026-12-23 19:43:58,466 [WARNING] [COMPAT] /opt/OSTG exists as a real directory; not replacing. DPDK runtime calls will use the legacy path. To finish migration: `sudo rm -rf /opt/OSTG && sudo ln -s /opt/netgen-server/share/netgen /opt/OSTG`.
+2026-12-23 19:43:58,466 [INFO] [COMPAT] ✓ /opt/netgen → /opt/netgen-server (already correct)
+2026-12-23 19:43:58,467 [INFO] [VERIFY] Waiting for http://localhost:5050/api/health (up to 60s)...
+2026-12-23 19:44:02,481 [INFO] [VERIFY] ✓ Server responding: {"auth_required":false,"netgen_version":"0.5.427","restart_pending":false,"running_version":"0.5.427","status":"ok","version":1}
+2026-12-23 19:44:02,481 [INFO] ============================================================
+2026-12-23 19:44:02,481 [INFO] netgen-server installation complete.
+2026-12-23 19:44:02,481 [INFO] ============================================================
+2026-12-23 19:44:02,481 [INFO]   Status: systemctl status netgen-server.service
+2026-12-23 19:44:02,481 [INFO]   Logs:   journalctl -u netgen-server.service -f
+2026-12-23 19:44:02,481 [INFO]   API:    http://<host>:5050/api/health
+2026-12-23 19:44:02,481 [INFO] 
+2026-12-23 19:44:02,482 [INFO] To upgrade later (wheel-based, no full reinstall):
+2026-12-23 19:44:02,482 [INFO]   sudo netgen-upgrade /path/to/ostg_trafficgen-*.whl

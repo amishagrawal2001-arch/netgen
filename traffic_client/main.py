@@ -947,6 +947,13 @@ class TrafficGeneratorClient(
             # Discard / Save (success or failed) → fall through to
             # the normal close path.
 
+        # The install window may be in the middle of something that ends
+        # with the client; it asks. It has no parent, so it has to be told.
+        install_window = getattr(self, "_install_window", None)
+        if install_window is not None and not install_window.prepare_quit():
+            event.ignore()
+            return
+
         # v0.5.388 (audit devices-tab D4): persist window layout
         # BEFORE the shutdown teardown starts destroying widgets.
         # Best-effort — teardown continues even if save fails.
@@ -1888,9 +1895,8 @@ class TrafficGeneratorClient(
         # full install_ostg_complete.py provisioning flow.
         install_server_action = QAction("Install / Upgrade Server...", self)
         install_server_action.setToolTip(
-            "Upload a wheel to upgrade a running netgen-server, OR SSH "
-            "into a fresh Linux host and run install_ostg_complete.py "
-            "(apt + Docker + FRR + DPDK + systemd)."
+            "Upgrade a running netgen server, or install netgen on a "
+            "Linux server over SSH."
         )
         install_server_action.triggered.connect(self.show_install_server_dialog)
         help_menu.addAction(install_server_action)
@@ -1920,7 +1926,9 @@ class TrafficGeneratorClient(
             QMessageBox.warning(self, "Help unavailable", f"Could not open guide: {e}")
 
     def show_install_server_dialog(self):
-        """Open the Install / Upgrade Server dialog (Help menu).
+        """Open the Install / Upgrade Server window (Help menu), or bring
+        it forward. There is one, and it does not block this window: an
+        install goes on while it is closed, and is there again here.
 
         Pre-fills the Server URL field from the currently-connected server
         and the auth token from NETGEN_AUTH_TOKEN env, so the common
@@ -1952,14 +1960,34 @@ class TrafficGeneratorClient(
         except Exception:
             pass
 
-        default_token = os.environ.get("NETGEN_AUTH_TOKEN", "")
+        window = getattr(self, "_install_window", None)
+        if window is None:
+            window = InstallServerDialog(
+                owner=self,
+                default_server_url=default_url,
+                default_auth_token=os.environ.get("NETGEN_AUTH_TOKEN", ""),
+            )
+            window.install_state.connect(self._show_install_state)
+            self._install_window = window
+        else:
+            window.update_defaults(default_url)
+        window.bring_forward()
 
-        dlg = InstallServerDialog(
-            parent=self,
-            default_server_url=default_url,
-            default_auth_token=default_token,
-        )
-        dlg.exec_()
+    def _show_install_state(self, text: str):
+        """"Installing netgen on <host>..." in the status bar while an
+        install runs; a click opens its window."""
+        chip = getattr(self, "_install_chip", None)
+        if chip is None:
+            from PyQt5.QtWidgets import QPushButton
+            chip = QPushButton(self)
+            chip.setFlat(True)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.setToolTip("Show the install")
+            chip.clicked.connect(self.show_install_server_dialog)
+            self.statusBar().addPermanentWidget(chip)
+            self._install_chip = chip
+        chip.setText(text)
+        chip.setVisible(bool(text))
 
     def clear_all_devices_on_server(self):
         """Tools → Clear All Devices — bulk cleanup on the selected server.
