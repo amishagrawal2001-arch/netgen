@@ -30,6 +30,7 @@ both platforms."""
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 
 
 _SPECS = (
@@ -129,7 +130,7 @@ def test_install_ostg_complete_py_exists_at_repo_root():
     presence too."""
     import os
     assert os.path.isfile(
-        "/Users/surajsharma/dev/netgen/install_ostg_complete.py"
+        str(Path(__file__).resolve().parents[1] / "install_ostg_complete.py")
     ), "install_ostg_complete.py missing from repo root"
 
 

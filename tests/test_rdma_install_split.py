@@ -32,8 +32,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-_INSTALLER = "/Users/surajsharma/dev/netgen/install_ostg_complete.py"
-_DPDK_SH = "/Users/surajsharma/dev/netgen/resources/dpdk/install_dpdk.sh"
+_INSTALLER = str(Path(__file__).resolve().parents[1] / "install_ostg_complete.py")
+_DPDK_SH = str(Path(__file__).resolve().parents[1] / "resources/dpdk/install_dpdk.sh")
 
 
 def _helper_body():
@@ -120,23 +120,14 @@ def test_rdma_userspace_mlx5_install_is_check_false():
     )
 
 
-def test_rdma_userspace_warns_on_mlx5_failure():
-    """When libmlx5-dev install fails, helper must log a WARNING
-    explaining why (not silent skip — operator should know).
-
-    Uses ``.*?`` greedy across newlines instead of ``[^)]*`` because
-    the warning text contains literal `(host lacks ... )` parens
-    that would break a `)`-excluding regex."""
+def test_rdma_userspace_says_why_mlx5_is_missing():
+    """When libmlx5-dev can't be installed, the helper must say so. Not as a
+    WARNING: a host without NVIDIA's repository is fine, there is nothing to
+    do for the user, and the log was full of orange lines like this one."""
     body = _helper_body()
-    assert re.search(
-        r'self\.log\(\s*"libmlx5-dev not available.*?"WARNING"',
-        body,
-        re.DOTALL,
-    ), (
-        "helper should log a WARNING when libmlx5-dev install fails "
-        "(operator needs to know MOFED-specific headers aren't "
-        "available)"
-    )
+    m = re.search(r'self\.log\(\s*"libmlx5-dev not available.*?\n\s*\)\n', body, re.DOTALL)
+    assert m, "helper should say that libmlx5-dev is not available"
+    assert '"WARNING"' not in m.group(0)
 
 
 def test_install_dpdk_sh_no_longer_installs_libmlx5():

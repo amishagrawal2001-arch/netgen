@@ -31,9 +31,10 @@ Both raw call sites converted (docker + influxdb keyrings)."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 
-_INSTALLER_PATH = "/Users/surajsharma/dev/netgen/install_ostg_complete.py"
+_INSTALLER_PATH = str(Path(__file__).resolve().parents[1] / "install_ostg_complete.py")
 
 
 def _installer_src():
