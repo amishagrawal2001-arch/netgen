@@ -254,6 +254,23 @@ LATER = {
 }
 
 
+def test_device_start_brings_the_route_pools_back(rig):
+    """The container starts from its template, without them."""
+    def announced():
+        maps = [m for m in rig.frr.route_maps if m.startswith("RM-OSPF")]
+        return rig.frr.routes, maps, [p.split()[-1] for p in rig.frr.prefix_lists]
+
+    before = announced()
+    assert all(before)
+    rig.frr.routers.clear()
+    rig.frr.route_maps = {}
+    rig.frr.prefix_lists, rig.frr.routes = [], []
+    _device_start(rig, dhcp_mode="", dhcp_config={}, ipv4="10.77.0.1", ipv6="2001:db8:77::1")
+    join_threads()
+    assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+    assert [sorted(part) for part in announced()] == [sorted(part) for part in before]
+
+
 @pytest.mark.parametrize("later", LATER)
 def test_dhcp_client_deleted_ipv4_stays_deleted(dhcp_rig, later):
     """Its IPv4 flag is also off while it has no lease, and is then forced

@@ -2852,6 +2852,104 @@ def _restore_isis_route_pools(device_id, device_name, isis_config, removals, req
         logging.warning(f"[ISIS ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
 
 
+def _route_pools_for_frr():
+    """All route pools of the database, as configure_*_route_advertisement wants them."""
+    return [{
+        "name": pool["pool_name"],
+        "subnet": pool["subnet"],
+        "count": pool["route_count"],
+        "first_host": pool["first_host_ip"],
+        "last_host": pool["last_host_ip"],
+        "increment_type": pool.get("increment_type", "host"),
+    } for pool in device_db.get_all_route_pools()]
+
+
+def _restore_ospf_route_pools(device_id, device_name, families=("IPv4", "IPv6")):
+    """v0.5.428: advertise the attached route pools again, in the background,
+    after a Start of OSPF or of the device.
+
+    Only OSPF's own, of the families just started. Pre-fix the pools of BGP
+    neighbours and IS-IS were advertised in OSPF as well."""
+    try:
+        attached = [a for a in _ospf_pool_attachments(device_id, families).values() if a[2]]
+        all_pools = _route_pools_for_frr() if attached else []
+        if not all_pools:
+            logging.info(f"[OSPF ROUTE ADV] No route pools to restore for device {device_id}")
+            return
+        for area_id, af_type, pools in attached:
+            logging.info(f"[OSPF ROUTE ADV] Restoring route pools for area {area_id}, type {af_type}: {pools}")
+            threading.Thread(
+                target=configure_ospf_route_advertisement, daemon=True,
+                args=(device_id, device_name, area_id, pools, all_pools), kwargs={"af_type": af_type}).start()
+    except Exception as e:
+        logging.warning(f"[OSPF ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
+
+
+def _restore_bgp_route_pools(device_id, device_name, bgp_asn, neighbors, job_seq):
+    """v0.5.428: advertise the attached route pools of these neighbors again,
+    in the background, after a Start of BGP or of the device.
+
+    job_seq: a _BGP_JOB_SEQ number; not for neighbors deleted since then."""
+    from utils.bgp import split_bgp_neighbors
+    try:
+        # OSPF and IS-IS keep theirs in the same table (under the area id)
+        attached = {
+            neighbor: pools for neighbor, pools in device_db.get_device_route_pools(device_id).items()
+            if pools and set(split_bgp_neighbors(neighbor)) & set(neighbors)
+        }
+        if not attached:
+            logging.info(f"[BGP ROUTE ADV] No route pools to restore for device {device_id}")
+            return
+        all_pools = _route_pools_for_frr()
+        # v0.5.197: split attached into known / unknown so a
+        # stale attachment (pool since deleted, or attach
+        # committed without saving the pool) doesn't silently
+        # skip everything. Advertise the known subset; log a
+        # WARNING for the unknown one(s).
+        known_pool_names = {p["name"] for p in all_pools}
+        for neighbor_ip, attached_pools in attached.items():
+            known_pools = [n for n in attached_pools if n in known_pool_names]
+            unknown_pools = [n for n in attached_pools if n not in known_pool_names]
+            if unknown_pools:
+                logging.warning(
+                    f"[BGP ROUTE ADV] Neighbor {neighbor_ip}: attached "
+                    f"pool(s) {unknown_pools} do not exist on the "
+                    f"server — skipping. Re-create them via Manage "
+                    f"Route Pools and re-apply BGP."
+                )
+            if not known_pools:
+                continue
+            logging.info(f"[BGP START] Restoring route pools for neighbor {neighbor_ip}: {known_pools}")
+
+            def _restore_routes(neighbor_ip=neighbor_ip):
+                with _bgp_device_config_lock(device_id):
+                    # Read again: an Apply may have changed them meanwhile
+                    pools = [n for n in device_db.get_device_route_pools(device_id).get(neighbor_ip) or ()
+                             if n in known_pool_names]
+                    if pools and not _bgp_removed_since(device_id, neighbor_ip, job_seq):
+                        configure_bgp_route_advertisement(
+                            device_id, device_name, bgp_asn, neighbor_ip, pools, all_pools)
+            threading.Thread(target=_restore_routes, daemon=True).start()
+    except Exception as e:
+        logging.warning(f"[BGP ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
+
+
+def _restore_lost_bgp_route_pools(device_id, device_name, job_seq):
+    """For Device Start: only the neighbors without a pool in FRR. An Apply
+    of BGP starts the device too, and does its route pools itself."""
+    from utils.bgp import bgp_instance_in_frr, read_bgp_running_config
+    try:
+        container, vrf_name, err = _bgp_device_container(device_id, device_db.get_device(device_id))
+        instance = bgp_instance_in_frr(container, vrf_name) if err is None else None
+        if instance:
+            running = read_bgp_running_config(container)
+            lost = [n for n in instance["neighbors"]
+                    if not re.search(rf"^route-map {_bgp_pl_rm_names(n)['rm_export']} ", running, re.M)]
+            _restore_bgp_route_pools(device_id, device_name, instance["asn"], lost, job_seq)
+    except Exception as e:
+        logging.warning(f"[BGP ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
+
+
 # v0.5.428: the "error" of a protocol that _configure_routing_protocols left out
 _DELETED_MEANWHILE = "Skipped (deleted in the meantime)"
 
@@ -3610,6 +3708,12 @@ def start_device():
         if protocol_errors:
             logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
             result["protocol_errors"] = protocol_errors
+        # The container forgets the route pools when it stops. (Those of IS-IS:
+        # see _configure_routing_protocols.)
+        if protocol_results.get("ospf", {}).get("success"):
+            _restore_ospf_route_pools(device_id, device_name)
+        if protocol_results.get("bgp", {}).get("success"):
+            _restore_lost_bgp_route_pools(device_id, device_name, _job_seq)
 
         def _trigger_monitor_async(label: str, check_fn):
             def _runner():
@@ -3664,45 +3768,7 @@ def start_ospf():
                 "error": f"Failed to start OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
         
         # After starting OSPF, restore route pool configurations if they exist
-        try:
-            # Get route pool attachments from database
-            # v0.5.428: only OSPF's own, of the families just started.
-            # Pre-fix the pools of BGP neighbours and IS-IS were
-            # advertised in OSPF as well.
-            device_route_pools = _ospf_pool_attachments(
-                device_id, ospf_families(af) or ("IPv4", "IPv6"))
-            if device_route_pools:
-                logging.info(f"[OSPF START] Found route pool attachments for {len(device_route_pools)} areas, restoring them")
-                
-                # Get all available route pools
-                all_pools_db = device_db.get_all_route_pools()
-                all_pools = []
-                for pool in all_pools_db:
-                    all_pools.append({
-                        "name": pool["pool_name"],
-                        "subnet": pool["subnet"],
-                        "count": pool["route_count"],
-                        "first_host": pool["first_host_ip"],
-                        "last_host": pool["last_host_ip"],
-                        "increment_type": pool.get("increment_type", "host")
-                    })
-                
-                # Restore route pool configurations for each area
-                for area_id, neighbor_type, attached_pools in device_route_pools.values():
-                    if attached_pools and all_pools:
-                        logging.info(f"[OSPF START] Restoring route pools for area {area_id}, type {neighbor_type}: {attached_pools}")
-                        # Run route advertisement configuration in background
-                        def _restore_routes(area_id=area_id, af_type=neighbor_type, pools=attached_pools):
-                            configure_ospf_route_advertisement(
-                                device_id, device_name, area_id, 
-                                pools, all_pools, af_type=af_type
-                            )
-                        import threading
-                        threading.Thread(target=_restore_routes, daemon=True).start()
-            else:
-                logging.info(f"[OSPF START] No route pool attachments found for device {device_id}")
-        except Exception as e:
-            logging.warning(f"[OSPF START] Failed to restore route pool configurations: {e}")
+        _restore_ospf_route_pools(device_id, device_name, ospf_families(af) or ("IPv4", "IPv6"))
         
         # Update device status in database
         try:
@@ -13261,73 +13327,8 @@ def start_bgp():
             device_db.update_device(device_id, update_data)
 
         # After starting BGP, restore route pool configurations if they exist
-        try:
-            # Get route pool attachments from database. v0.5.428: OSPF and
-            # IS-IS keep theirs in the same table (under the area id), so
-            # take those of the neighbors started here only, or of all BGP
-            # neighbors when the whole config was put back.
-            _restore_for = set(running) if reapplied else set(to_start)
-            device_route_pools = {
-                neighbor: pools for neighbor, pools in device_db.get_device_route_pools(device_id).items()
-                if set(split_bgp_neighbors(neighbor)) & _restore_for
-            }
-            if device_route_pools:
-                logging.info(f"[BGP START] Found route pool attachments for {len(device_route_pools)} neighbors, restoring them")
-                
-                # device_route_pools is already a Dict[str, List[str]] (neighbor_ip -> pool_names)
-                route_pools_per_neighbor = device_route_pools
-                bgp_asn = instance["asn"]
-                
-                # Get all available route pools
-                all_pools_db = device_db.get_all_route_pools()
-                all_pools = []
-                for pool in all_pools_db:
-                    all_pools.append({
-                        "name": pool["pool_name"],
-                        "subnet": pool["subnet"],
-                        "count": pool["route_count"],
-                        "first_host": pool["first_host_ip"],
-                        "last_host": pool["last_host_ip"],
-                        "increment_type": pool.get("increment_type", "host")
-                    })
-                
-                # v0.5.197: split attached into known / unknown so a
-                # stale attachment (pool since deleted, or attach
-                # committed without saving the pool) doesn't silently
-                # skip everything. Advertise the known subset; log a
-                # WARNING for the unknown one(s).
-                known_pool_names = {p["name"] for p in all_pools}
-
-                # Restore route pool configurations for each neighbor
-                for neighbor_ip, attached_pools in route_pools_per_neighbor.items():
-                    if not attached_pools:
-                        continue
-                    known_pools = [n for n in attached_pools if n in known_pool_names]
-                    unknown_pools = [n for n in attached_pools if n not in known_pool_names]
-                    if unknown_pools:
-                        logging.warning(
-                            f"[BGP START] Neighbor {neighbor_ip}: attached "
-                            f"pool(s) {unknown_pools} do not exist on the "
-                            f"server — skipping. Re-create them via Manage "
-                            f"Route Pools and re-apply BGP."
-                        )
-                    if known_pools:
-                        logging.info(f"[BGP START] Restoring route pools for neighbor {neighbor_ip}: {known_pools}")
-                        # Run route advertisement configuration in background
-                        def _restore_routes(neighbor_ip=neighbor_ip, pools=known_pools):
-                            with _bgp_device_config_lock(device_id):
-                                if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
-                                    return
-                                configure_bgp_route_advertisement(
-                                    device_id, device_name, bgp_asn, neighbor_ip,
-                                    pools, all_pools
-                                )
-                        import threading
-                        threading.Thread(target=_restore_routes, daemon=True).start()
-            else:
-                logging.info(f"[BGP START] No route pool attachments found for device {device_id}")
-        except Exception as e:
-            logging.warning(f"[BGP START] Failed to restore route pool configurations: {e}")
+        _restore_bgp_route_pools(
+            device_id, device_name, instance["asn"], set(running) if reapplied else set(to_start), _job_seq)
         
         return jsonify({
             "status": "started",

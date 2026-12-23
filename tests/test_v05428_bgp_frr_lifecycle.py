@@ -1392,6 +1392,38 @@ def test_a_delete_in_the_middle_of_a_device_apply_or_start(rig, monkeypatch, req
         assert rig.others() == others
 
 
+def test_device_start_brings_the_route_pools_back(rig, monkeypatch):
+    """The container starts from its template. FRR peered again after Device
+    Stop and Start, but no longer announced the routes of the pools."""
+    cfg = config(v4=f"{A4},{B4}", pools={A4: ["p4"], A6: ["p6"]})
+    assert rig.configure(cfg) == 200, rig.last
+    before = {n: rig.pools_sent_to(n) for n in (A4, B4, A6)}
+    assert before[A4] == P4 and set(P6) <= set(before[A6])
+    rig.frr.bgp.clear(), rig.frr.route_maps.clear(), rig.frr.prefix_lists.clear(), rig.frr.statics.clear()
+    assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
+    assert {n: rig.pools_sent_to(n) for n in before} == before
+
+    # Apply of BGP starts the device first: what FRR still has is left alone.
+    calls = []
+    monkeypatch.setattr(rig.srv, "configure_bgp_route_advertisement", lambda *a, **k: calls.append(a))
+    assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
+    assert calls == []
+
+
+@pytest.mark.parametrize("now", [["p5"], []])
+def test_route_pools_changed_while_device_start_restores_them(rig, now):
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200, rig.last
+    rig.frr.route_maps.clear(), rig.frr.prefix_lists.clear(), rig.frr.statics.clear()
+    with rig.srv._bgp_device_config_lock(DEVICE_ID):
+        rig.srv._restore_lost_bgp_route_pools(DEVICE_ID, "bgpA", next(rig.srv._BGP_JOB_SEQ))
+        if now:
+            rig.db.attach_route_pools_to_device(DEVICE_ID, A4, now)
+        else:
+            rig.db.remove_device_route_pools(DEVICE_ID, A4)
+    rig.settle()
+    assert rig.pools_sent_to(A4) == (P5 if now else [])
+
+
 def test_a_waiting_route_pool_job_does_not_bring_bgp_back(rig):
     """Pools go into FRR from a background thread; Delete can overtake it."""
     lock = rig.srv._bgp_device_config_lock(DEVICE_ID)
