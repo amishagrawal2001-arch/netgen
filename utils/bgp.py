@@ -1,5 +1,6 @@
 #bgp.py#
 import ipaddress
+import itertools
 import json
 import logging
 import re
@@ -1509,8 +1510,16 @@ def _device_bgp_blocks(running_config: str, vrf_name: str) -> List[Dict[str, Any
         if not match or (match.group(2) or "") not in ("", vrf_name or ""):
             continue
         neighbors: Dict[str, bool] = {}   # {neighbor: shut down?}
+        unicast: Dict[str, List[str]] = {af: [] for af in _BGP_FAMILIES}   # address-family lines
+        family = None
         for raw in lines:
             words = raw.split()
+            if words[0] == "address-family":
+                family = words[1] if words[2:] == ["unicast"] else None
+            elif words[0] == "exit-address-family":
+                family = None
+            elif family in unicast:
+                unicast[family].append(" ".join(words))
             if words[0] != "neighbor" or len(words) < 3:
                 continue
             if words[2] == "remote-as":
@@ -1518,7 +1527,7 @@ def _device_bgp_blocks(running_config: str, vrf_name: str) -> List[Dict[str, Any
             elif words[2] == "shutdown":
                 neighbors[words[1]] = True
         found.append({"clause": header, "asn": match.group(1), "vrf": match.group(2) or "",
-                      "neighbors": neighbors, "lines": lines})
+                      "neighbors": neighbors, "unicast": unicast})
     return sorted(found, key=lambda inst: not inst["vrf"])
 
 
@@ -1569,11 +1578,81 @@ def _prefix_lists(blocks: List[tuple]) -> Dict[tuple, set]:
     return lists
 
 
-def bgp_static_routes_of_others(running_config: str, own_list: str) -> set:
+def _pool_neighbor(name: str) -> str:
+    """The neighbor a route-pool object is named after ("10.77.0.2" for
+    PL-EXPORT-10_77_0_2), "" for any other name."""
+    match = re.fullmatch(r"(?:RM|PL)-(?:EXPORT|IMPORT)(?:-IPV6)?-(\w+)", name)
+    for separator in ".:" if match else "":
+        try:
+            return str(ipaddress.ip_address(match.group(1).replace("_", separator)))
+        except ValueError:
+            pass
+    return ""
+
+
+def bgp_static_routes_of_others(running_config: str, vrf_name: str, own_list: str) -> set:
     """Prefixes that a prefix-list other than `own_list` permits: another
-    BGP neighbor, OSPF or IS-IS redistributes their static route."""
+    BGP neighbor, OSPF or IS-IS redistributes their static route. The
+    list of a neighbor that is no longer in FRR does not count."""
+    neighbors = {n for inst in _device_bgp_blocks(running_config, vrf_name) for n in inst["neighbors"]}
     return {prefix for (_af, name), prefixes in _prefix_lists(_bgp_blocks(running_config)).items()
-            if name != own_list for prefix in prefixes}
+            if name != own_list and (not neighbors or _pool_neighbor(name) in {"", *neighbors})
+            for prefix in prefixes}
+
+
+# FRR has one `redistribute static` per address family. It names this
+# route-map, which has one entry per neighbor with route pools; what a
+# neighbor gets of them is up to its own RM-EXPORT-<slug> `out`. With the
+# neighbor's own map there, only the pools applied last were in BGP.
+_REDISTRIBUTE_MAPS = {"ipv4": "RM-EXPORT-ALL", "ipv6": "RM-EXPORT-IPV6-ALL"}
+
+
+def _redistribute_lines(blocks: List[tuple], instances: List[Dict[str, Any]], family: str,
+                        add: str = "", drop: Any = ()) -> tuple:
+    """What makes BGP redistribute the pools of the neighbors FRR has, and
+    of the prefix-list `add`, but not of the lists in `drop`: (lines for
+    the route-map, {`router bgp` clause: lines for the address family})."""
+    shared, af = _REDISTRIBUTE_MAPS[family], {"ipv4": "ip", "ipv6": "ipv6"}[family]
+    neighbors = {n for inst in instances for n in inst["neighbors"]}
+    wanted = [name for kind, name in _prefix_lists(blocks)
+              if kind == af and name.startswith("PL-EXPORT-") and _pool_neighbor(name) in neighbors
+              and name not in drop]
+    wanted += [add] if add and add not in wanted else []
+
+    entries = {}   # {sequence number: prefix-list}
+    for header, lines in blocks:
+        match = re.fullmatch(rf"route-map {shared} permit (\d+)", header)
+        if match:
+            entries[int(match.group(1))] = lines[0].split()[-1] if lines else ""
+    free = (seq for seq in itertools.count(10, 10) if seq not in entries)
+    map_lines = []
+    for name in wanted:
+        if name not in entries.values():
+            map_lines += [f"route-map {shared} permit {next(free)}",
+                          f"match {af} address prefix-list {name}", "exit"]
+    map_lines += [f"no route-map {shared} permit {seq}" for seq, name in entries.items() if name not in wanted]
+
+    line = f"redistribute static route-map {shared}"
+    family_lines = {}
+    for inst in instances:
+        ours = next((l for l in inst["unicast"][family] if l.startswith("redistribute static route-map RM-EXPORT")), "")
+        if ours and not wanted:
+            family_lines[inst["clause"]] = [f"no {ours}"]
+        elif ours and ours != line:
+            family_lines[inst["clause"]] = [line]
+    return map_lines, family_lines
+
+
+def bgp_redistribute_lines(running_config: str, vrf_name: str, router_clause: str, family: str,
+                           add: str = "", drop: str = "") -> tuple:
+    """For a route-pool job of one neighbor: (route-map lines, address
+    family lines) that add its prefix-list to what BGP redistributes, or
+    take it out, without touching the pools of the other neighbors."""
+    map_lines, family_lines = _redistribute_lines(
+        _bgp_blocks(running_config), _device_bgp_blocks(running_config, vrf_name), family, add, [drop])
+    if add:
+        return map_lines, [f"redistribute static route-map {_REDISTRIBUTE_MAPS[family]}"]
+    return map_lines, family_lines.get(router_clause, [])
 
 
 def _drop_policy_lines(blocks: List[tuple], is_ours) -> List[str]:
@@ -1640,60 +1719,66 @@ def remove_bgp_from_frr(container, device_id: str, vrf_name: str) -> List[str]:
     return [n for inst in instances for n in inst["neighbors"]]
 
 
-def _family_removal_lines(running_config: str, vrf_name: str, families: List[str],
-                          spellings: List[str]) -> List[str]:
-    """The lines remove_bgp_families_from_frr sends; policies first, see
+def _neighbor_removal_lines(running_config: str, vrf_name: str, is_gone, spellings: List[str],
+                            families: Any = ()) -> List[str]:
+    """The lines _remove_neighbors sends; policies first, see
     _bgp_removal_lines."""
-    lines = []
-    blocks = _bgp_blocks(running_config)
-    owned = set()
-    for inst in _device_bgp_blocks(running_config, vrf_name):
-        gone = [n for n in inst["neighbors"] if _neighbor_family(n) in families]
-        names = [*gone, *(s for s in spellings if _neighbor_family(s) in families)]
-        slugs = {re.sub(r"[^0-9A-Za-z]", "_", n) for n in names}
-        owned |= {f"{kind}-{slug}" for slug in slugs
-                  for kind in ("PL-EXPORT", "PL-IMPORT", "RM-EXPORT", "RM-IMPORT",
-                               "RM-EXPORT-IPV6", "RM-IMPORT-IPV6")}
-        if not gone:
-            continue   # e.g. the template's instance: nothing of ours in it
+    blocks, instances = _bgp_blocks(running_config), _device_bgp_blocks(running_config, vrf_name)
+    slugs = {re.sub(r"[^0-9A-Za-z]", "_", n)
+             for n in [*spellings, *(n for inst in instances for n in inst["neighbors"] if is_gone(n))]}
+    owned = {f"{kind}-{slug}" for slug in slugs
+             for kind in ("PL-EXPORT", "PL-IMPORT", "RM-EXPORT", "RM-IMPORT", "RM-EXPORT-IPV6", "RM-IMPORT-IPV6")}
+
+    lines, redistribute = [], {}
+    for family in _BGP_FAMILIES:
+        map_lines, redistribute[family] = _redistribute_lines(blocks, instances, family, drop=owned)
+        lines += map_lines
+    headers = {inst["clause"] for inst in instances}
+    lines += _drop_policy_lines(
+        [b for b in blocks if b[0] not in headers
+         and not (b[0].startswith("route-map ") and b[0].split()[1] in _REDISTRIBUTE_MAPS.values())],
+        owned.__contains__)
+
+    for inst in instances:
+        gone = [n for n in inst["neighbors"] if is_gone(n)]
         body = [f"no neighbor {n}" for n in gone]
-        family = None
-        for raw in inst["lines"]:
-            words = raw.split()
-            if words[0] == "address-family":
-                family = words[1] if words[2:] == ["unicast"] else None
-            elif words[0] == "exit-address-family":
-                family = None
-            elif family and ((words[0] == "network" and family in families)
-                             or (words[:2] == ["redistribute", "static"] and words[-1] in owned)):
-                what = f"network {words[1]}" if words[0] == "network" else " ".join(words)
-                body += [f"address-family {family} unicast", f"no {what}", "exit-address-family"]
-        lines += [inst["clause"], *body, "exit"]
-    headers = {inst["clause"] for inst in _device_bgp_blocks(running_config, vrf_name)}
-    if not owned:
-        return lines
-    return _drop_policy_lines([b for b in blocks if b[0] not in headers], owned.__contains__) + lines
+        for family in _BGP_FAMILIES:
+            changes = list(redistribute[family].get(inst["clause"], []))
+            if gone and family in families:
+                changes += [f"no network {l.split()[1]}" for l in inst["unicast"][family] if l.startswith("network ")]
+            if changes:
+                body += [f"address-family {family} unicast", *changes, "exit-address-family"]
+        if body:
+            lines += [inst["clause"], *body, "exit"]
+    return lines
 
 
-def remove_bgp_families_from_frr(container, vrf_name: str, families: List[str],
-                                 spellings: Any = ()) -> List[str]:
-    """Remove every neighbor of `families` from the device's BGP, with the
-    networks, route-maps, prefix-lists and pool routes only they use; the
-    other family is not touched. `spellings` are the neighbors as the
-    client wrote them (pool objects are named after that). Returns the
-    neighbors removed; BgpFrrError when one is still there."""
+def _remove_neighbors(container, vrf_name: str, is_gone, spellings: Any, families: Any = ()) -> List[str]:
+    """Remove the neighbors `is_gone(ip)` accepts from the device's BGP,
+    with the route-maps, prefix-lists and pool routes only they use, and
+    the networks of `families`. `spellings` are the neighbors as the client
+    wrote them (pool objects are named after that). Returns the neighbors
+    removed; BgpFrrError when one is still there."""
     running = read_bgp_running_config(container)
     instances = _device_bgp_blocks(running, vrf_name)
     if not instances:
         _require_bgpd(container)
     spellings = [str(s).strip() for s in spellings if s]
-    lines = _family_removal_lines(running, vrf_name, families, spellings)
+    lines = _neighbor_removal_lines(running, vrf_name, is_gone, spellings, families)
     if lines:
         apply_bgp_lines(container, lines)
-        left = _family_removal_lines(read_bgp_running_config(container), vrf_name, families, spellings)
+        left = _neighbor_removal_lines(read_bgp_running_config(container), vrf_name, is_gone, spellings, families)
         if left:
-            raise BgpFrrError(f"FRR still has it after `{next(line for line in left if line.startswith('no '))}`")
-    return [n for inst in instances for n in inst["neighbors"] if _neighbor_family(n) in families]
+            raise BgpFrrError(f"FRR still has it after `{next((l for l in left if l.startswith('no ')), left[0])}`")
+    return [n for inst in instances for n in inst["neighbors"] if is_gone(n)]
+
+
+def remove_bgp_families_from_frr(container, vrf_name: str, families: List[str],
+                                 spellings: Any = ()) -> List[str]:
+    """Remove every neighbor of `families`, and the networks advertised
+    there; the other family is not touched. See _remove_neighbors."""
+    return _remove_neighbors(container, vrf_name, lambda n: _neighbor_family(n) in families,
+                             [s for s in spellings if _neighbor_family(str(s)) in families], families)
 
 
 def _neighbors_with_inbound_map(container, vrf_name: str) -> set:
@@ -1707,13 +1792,12 @@ def _neighbors_with_inbound_map(container, vrf_name: str) -> set:
     defined = {header.split()[1] for header, _lines in _bgp_blocks(running) if header.startswith("route-map ")}
     bound = set()
     for inst in _device_bgp_blocks(running, vrf_name):
-        family = None
-        for words in (raw.split() for raw in inst["lines"]):
-            if words[0] == "address-family":
-                family = words[1] if words[2:] == ["unicast"] else None
-            elif (family and inst["vrf"] == (vrf_name or "") and len(words) == 5 and words[2] == "route-map"
-                    and words[4] == "in" and words[3] in defined):
-                bound.add((family, words[1]))
+        if inst["vrf"] != (vrf_name or ""):
+            continue
+        for family, lines in inst["unicast"].items():
+            for words in (line.split() for line in lines):
+                if len(words) == 5 and words[2] == "route-map" and words[4] == "in" and words[3] in defined:
+                    bound.add((family, words[1]))
     return bound
 
 

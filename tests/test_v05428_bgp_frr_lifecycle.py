@@ -629,6 +629,66 @@ def test_several_neighbors_keep_their_own_pool_routes(rig):
     assert rig.others() == others
 
 
+@pytest.mark.parametrize("pools,sent", [
+    ({A4: ["p4"], B4: ["p5"], A6: ["p6"]}, {A4: P4, B4: P5, A6: P6}),
+    ({A4: ["p4", "p5"], B4: ["p5"]}, {A4: P4 + P5, B4: P5, A6: []}),        # a pool both have
+], ids=["own", "shared"])
+def test_every_neighbor_gets_its_own_pools(rig, pools, sent):
+    """FRR has one `redistribute static` per address family, and each
+    neighbor's pool job pointed it at its own route-map: only the pools of
+    the last one were in BGP, and Start of one neighbor withdrew the
+    routes of the others."""
+    others, cfg = rig.others(), config(v4=f"{A4},{B4}", pools=pools)
+
+    def advertised():
+        return {n: rig.pools_sent_to(n) for n in sent}
+
+    for _ in range(2):
+        assert rig.configure(cfg) == 200, rig.last
+        assert advertised() == sent
+    for neighbor in sent:
+        assert rig.stop(cfg, neighbor) == 200 and rig.start(cfg, neighbor) == 200, rig.last
+        assert advertised() == sent
+
+    # Detach the pools of one, attach them again.
+    without = config(v4=f"{A4},{B4}", pools={n: p for n, p in pools.items() if n != A4})
+    assert rig.configure(without) == 200
+    assert advertised() == {**sent, A4: []}
+    assert [ls for h, ls in rig.blocks().items() if h.startswith("route-map RM-EXPORT-ALL ")] == [
+        ["match ip address prefix-list PL-EXPORT-10_77_0_3"]]
+    assert rig.configure(cfg) == 200
+    assert advertised() == sent
+    assert rig.others() == others
+
+    assert rig.configure(config(v4=f"{A4},{B4}")) == 200
+    assert advertised() == {A4: [], B4: [], A6: []}
+    assert not [l for l in rig.bgp() if l.startswith("redistribute")]
+    assert rig.delete() == 200, rig.last
+    assert rig.bgp_leftovers() == [] and rig.others() == others
+
+
+def test_start_repairs_a_redistribute_line_of_one_neighbor(rig):
+    """What an older server left behind: only one neighbor's pools in BGP."""
+    cfg = config(v4=f"{A4},{B4}", v6="", pools={A4: ["p4"], B4: ["p5"]})
+    assert rig.configure(cfg) == 200
+    rig.frr.session(["configure terminal", CLAUSE, "address-family ipv4 unicast",
+                     "redistribute static route-map RM-EXPORT-10_77_0_3", "end"])
+    assert rig.pools_sent_to(A4) == []
+    assert rig.stop(cfg, B4) == 200 and rig.start(cfg, B4) == 200
+    assert rig.pools_sent_to(A4) == P4 and rig.pools_sent_to(B4) == P5
+
+
+def test_deleting_the_neighbor_the_redistribute_line_names_keeps_the_others_pools(rig):
+    cfg = config(pools={A4: ["p4"], A6: ["p5", "p6"]})
+    assert rig.configure(cfg) == 200, rig.last
+    rig.frr.session(["configure terminal", CLAUSE, "address-family ipv4 unicast",
+                     "redistribute static route-map RM-EXPORT-2001_db8_77__2", "end"])
+    # IPv4 is not in scope, so no job puts its pools back.
+    assert rig.configure(config(v6="", pools={A4: ["p4"]}, _removed_address_families=["ipv6"],
+                                _apply_address_families=["ipv6"])) == 200, rig.last
+    assert rig.neighbors() == {A4: False} and rig.pools_sent_to(A4) == P4
+
+
 # ─── more routes than one command can hold ───────────────────────────
 
 
@@ -649,6 +709,17 @@ def test_delete_with_thousands_of_pool_routes(rig):
     assert rig.delete() == 200, rig.last
     assert_bgp_deleted(rig)
     assert rig.frr.running_config() == before
+
+
+def test_pools_of_thousands_of_routes(rig):
+    """The same limit for the pool jobs, which only logged that it failed."""
+    neighbors, cfg = big_config(rig, 100, 3000)
+    assert rig.configure(cfg) == 200, rig.last
+    assert [len(rig.pools_sent_to(n)) for n in neighbors] == [100, 3000]
+    assert rig.configure(dict(cfg, route_pools={neighbors[0]: ["big1"], neighbors[1]: ["big0"]})) == 200
+    assert [len(rig.pools_sent_to(n)) for n in neighbors] == [3000, 100]
+    assert rig.configure(dict(cfg, route_pools={})) == 200
+    assert rig.statics() == sorted(OSPF_ROUTES) and not [h for h in rig.blocks() if " PL-EXPORT-" in h]
 
 
 def test_long_command_lists_are_split_between_config_commands():

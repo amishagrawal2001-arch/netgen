@@ -10629,6 +10629,22 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         except Exception as _vrf_exc:
             logging.debug(f"[BGP ROUTE ADV] VRF lookup failed: {_vrf_exc}")
 
+        # v0.5.428: what BGP redistributes is shared by the neighbors of an
+        # address family, see utils.bgp._REDISTRIBUTE_MAPS.
+        from utils.bgp import bgp_redistribute_lines, read_bgp_running_config
+        _router_clause = _bgp_router_clause(bgp_asn, device_id)
+        try:
+            _running = read_bgp_running_config(container)
+        except Exception as _running_exc:
+            logging.warning(f"[BGP ROUTE ADV] Could not read the pools of the other neighbors: {_running_exc}")
+            _running = ""
+        _redistribute = {}
+        for _family, _has_pools in (("ipv4", ipv4_pools_check), ("ipv6", ipv6_pools_check)):
+            if _has_pools:
+                _map_lines, _redistribute[_family] = bgp_redistribute_lines(
+                    _running, _vrf_route_suffix.removeprefix(" vrf "), _router_clause, _family, add=_rm["pl_export"])
+                vtysh_commands.extend(_map_lines)
+
         # Add static routes for each route (so BGP can advertise them)
         for pool_name in route_pools:
             pool = next((p for p in all_pools if p["name"] == pool_name), None)
@@ -10663,7 +10679,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         
         # Apply route-maps to BGP neighbor and add network statements
         bgp_commands = [
-            _bgp_router_clause(bgp_asn, device_id),
+            _router_clause,
         ]
         
         # Separate IPv4 and IPv6 pools
@@ -10688,7 +10704,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         if ipv4_pools:
             bgp_commands.append(" address-family ipv4 unicast")
             # Use redistribute static instead of individual network statements
-            bgp_commands.append(f"  redistribute static route-map {_rm['rm_export']}")
+            bgp_commands.extend(f"  {line}" for line in _redistribute["ipv4"])
             logging.info(f"[BGP ROUTE ADV] Using redistribute static for IPv4 pools")
 
             # Add IPv4 neighbor route-map configurations
@@ -10702,7 +10718,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         if ipv6_pools:
             bgp_commands.append(" address-family ipv6 unicast")
             # Use redistribute static instead of individual network statements
-            bgp_commands.append(f"  redistribute static route-map {_rm['rm_export_v6']}")
+            bgp_commands.extend(f"  {line}" for line in _redistribute["ipv6"])
             logging.info(f"[BGP ROUTE ADV] Using redistribute static for IPv6 pools")
 
             # Add IPv6 neighbor route-map configurations
@@ -11184,21 +11200,24 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         # v0.5.428: but not the ones another BGP neighbor, OSPF or IS-IS
         # still redistributes: with two neighbors, the cleanup for the one
         # without pools took the other one's routes away. The same goes for
-        # `redistribute static`: there is one per address family, and FRR
-        # drops it whatever route-map the `no` form names.
+        # `redistribute static`: there is one per address family, see
+        # utils.bgp._REDISTRIBUTE_MAPS.
+        from utils.bgp import (
+            bgp_redistribute_lines, bgp_static_routes_of_others, read_bgp_running_config,
+        )
+        _router_clause = _bgp_router_clause(bgp_asn, device_id)
+        _families = [] if is_ipv6_only else ["ipv4"]
+        _families += [] if is_ipv4_only else ["ipv6"]
         _routes_of_others = set()
-        _redistributes = None
         try:
-            from utils.bgp import bgp_static_routes_of_others, read_bgp_running_config
             _running = read_bgp_running_config(container)
-            _routes_of_others = bgp_static_routes_of_others(_running, _rm["pl_export"])
-            _redistributes = {line.strip() for line in _running.splitlines()}
+            _vrf = _vrf_route_suffix.removeprefix(" vrf ")
+            _routes_of_others = bgp_static_routes_of_others(_running, _vrf, _rm["pl_export"])
+            _redistribute = {
+                f: bgp_redistribute_lines(_running, _vrf, _router_clause, f, drop=_rm["pl_export"]) for f in _families}
         except Exception as _others_exc:
             logging.warning(f"[BGP ROUTE CLEANUP] Could not read which pool routes are in use: {_others_exc}")
-
-        def _no_redistribute(route_map):
-            line = f"redistribute static route-map {route_map}"
-            return [f"  no {line}"] if _redistributes is None or line in _redistributes else []
+            _redistribute = {f: ([], ["no redistribute static"]) for f in _families}
 
         # Remove static routes for all pools (both IPv4 and IPv6, or filtered by af_type)
         for pool in all_pools_db:
@@ -11231,6 +11250,9 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
                 logging.warning(f"[BGP ROUTE CLEANUP] Failed to generate routes for pool {pool_name}: {e}")
                 continue
         
+        for _map_lines, _family_lines in _redistribute.values():
+            cleanup_commands.extend(_map_lines)
+
         # Remove prefix-list entries based on AF.
         # v0.5.200: previously enumerated seq 5..50 explicitly. But
         # configure generates seq += 5 per route with NO cap — a
@@ -11269,12 +11291,12 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         cleanup_commands.extend(bgp_inbound_permit_all_rm_lines())
 
         # Remove BGP redistribution and route-map configurations based on AF
-        cleanup_commands.append(_bgp_router_clause(bgp_asn, device_id))
+        cleanup_commands.append(_router_clause)
 
         if not is_ipv6_only:
             cleanup_commands.extend([
                 " address-family ipv4 unicast",
-                *_no_redistribute(_rm['rm_export']),
+                *(f"  {line}" for line in _redistribute["ipv4"][1]),
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import']} in",
                 # Every neighbor is enabled in ipv4 unicast (an IPv6 one
@@ -11286,7 +11308,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         if not is_ipv4_only:
             cleanup_commands.extend([
                 " address-family ipv6 unicast",
-                *_no_redistribute(_rm['rm_export_v6']),
+                *(f"  {line}" for line in _redistribute["ipv6"][1]),
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export_v6']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import_v6']} in",
             ])
