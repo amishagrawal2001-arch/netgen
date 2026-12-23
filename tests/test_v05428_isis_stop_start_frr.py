@@ -2468,28 +2468,33 @@ def _at(clock, sleep, when, request):
 
 
 def _wait_for_isisd_and(rig, waiting, when, request, isisd_up=8):
-    """Device Start / Device Apply waits for isisd with metric 10, since
-    5 / 1. Returns the answer to `request`."""
+    """Device Start (of a stopped / a missing container) or Device Apply
+    waits for isisd with metric 10, since 5 / 3 / 1. Returns the answer
+    to `request`."""
+    import docker.errors
     rig.add_device(protocols=["BGP", "IS-IS"], ipv6_address="2001:db8::1")
     rig.configure()
-    if waiting == "device-start":
-        clock, sleep = _slow_isisd(_stop_container(rig), isisd_up)
-        sleep, answers = _at(clock, sleep, when, request)
+    clock, sleep = _slow_isisd(_stop_container(rig), isisd_up)
+    sleep, answers = _at(clock, sleep, when, request)
+    container = rig.mgr.client.containers.get.return_value
+    if waiting == "device-apply":
+        container.start()
+        _device_apply_held(rig)(sleep)
+    else:
+        if waiting == "device-start-new":
+            def _create(device_id, _config):
+                container.start()
+                rig.mgr.client.containers.get.side_effect = None
+                return f"ostg-frr-{device_id}"
+            rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("gone")
+            rig.mgr.start_frr_container.side_effect = _create
         with patch("time.sleep", side_effect=sleep):
             assert _protocol_errors(_device_start(rig)) is None
-    else:
-        run_background = _device_apply_held(rig)
-        clock, sleep = _slow_isisd(rig.mgr.client.containers.get.return_value, isisd_up)
-        rig.frr.interfaces.clear()
-        rig.frr.routers.clear()
-        clock["isisd_up"] = isisd_up
-        sleep, answers = _at(clock, sleep, when, request)
-        run_background(sleep)
     assert len(answers) == 1
     return answers[0]
 
 
-WAITING = pytest.mark.parametrize("waiting", ["device-start", "device-apply"])
+WAITING = pytest.mark.parametrize("waiting", ["device-start", "device-start-new", "device-apply"])
 
 
 @WAITING
