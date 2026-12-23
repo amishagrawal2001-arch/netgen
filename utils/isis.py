@@ -595,6 +595,30 @@ def isis_family_lines(isis_config: Dict[str, Any], device_data: Any,
     return lines + [f" no {af} router isis CORE" for af in _isis_families_off(isis_config, device_data)]
 
 
+def isis_family_is_off(af_type: Any, isis_config: Dict[str, Any], device_data: Any) -> bool:
+    """v0.5.428: _isis_families_off for a route pool type, "IPv4" or "IPv6"."""
+    return ("ipv6" if af_type == "IPv6" else "ip") in _isis_families_off(isis_config, device_data)
+
+
+def isis_active_route_pools(isis_config: Dict[str, Any], device_data: Any) -> Any:
+    """v0.5.428: the config's route pools, {"IPv4": [..], "IPv6": [..]} or
+    the old plain list (IPv4), emptied for a family that is switched off.
+    The config itself keeps them for when it is switched on again."""
+    pools = isis_config.get("route_pools", [])
+    if isinstance(pools, dict):
+        return {af: [] if isis_family_is_off(af, isis_config, device_data) else names
+                for af, names in pools.items()}
+    return [] if isis_family_is_off("IPv4", isis_config, device_data) else pools
+
+
+def _isis_no_redistribute_lines(isis_config: Dict[str, Any], device_data: Any) -> List[str]:
+    """v0.5.428: router lines that stop the route pools of a family that
+    is switched off. FRR puts them into the LSP even when no interface
+    runs the family; the ``no`` is silent when there are none."""
+    return [f" no redistribute {'ipv6' if af == 'ipv6' else 'ipv4'} static level-2"
+            for af in _isis_families_off(isis_config, device_data)]
+
+
 def _stop_isis_without_family(device_id: str, device_name: str, isis_config: Dict[str, Any],
                               device_data: Any) -> None:
     """v0.5.428: no family is left. FRR would take the router and reject
@@ -1103,6 +1127,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             f"is-type {frr_level}",
             *_stale_net_lines,
             f"net {area_id}",
+            *_isis_no_redistribute_lines(isis_config, device_data),
             "exit",
             # Configure interface ISIS
             f"interface {interface}",
@@ -1365,6 +1390,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             f"router isis CORE{_vrf_suffix}",
             f"is-type {frr_level}",
             f"net {area_id}",
+            *_isis_no_redistribute_lines(isis_config, device_data),
             "exit",
         ]
         for iface in interfaces_to_enable:

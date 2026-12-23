@@ -3778,6 +3778,7 @@ def device_isis_start():
         # Restore route pool configurations if they exist
         if success:
             try:
+                from utils.isis import isis_family_is_off
                 route_pools_per_area = device_db.get_device_route_pools(device_id)
                 if route_pools_per_area:
                     # Get all route pools
@@ -3802,6 +3803,11 @@ def device_isis_start():
                             else:
                                 area_id = area_key
                                 neighbor_type = "IPv4"  # Default to IPv4 for backward compatibility
+                            
+                            # v0.5.428: switched off after they were attached
+                            if isis_family_is_off(neighbor_type, isis_config, device):
+                                logging.info(f"[ISIS START] {neighbor_type} is switched off for ISIS, not restoring the route pools of {area_key}")
+                                continue
                             
                             logging.info(f"[ISIS START] Restoring route pools for area {area_id}, type {neighbor_type}: {attached_pools}")
                             # Run route advertisement configuration in background
@@ -4224,10 +4230,10 @@ def configure_isis():
         # the request's own. The client sends "vlan0" for an untagged
         # device added through Add IS-IS; that is not an interface.
         # A device not in the DB yet is judged by the request's VLAN.
-        from utils.isis import resolve_isis_interface
+        from utils.isis import isis_active_route_pools, resolve_isis_interface
+        device_row = device_db.get_device(device_id) or {"vlan": data.get("vlan")}
         isis_config["interface"] = resolve_isis_interface(
-            isis_config, device_db.get_device(device_id) or {"vlan": data.get("vlan")},
-            interface, use_stored=False)
+            isis_config, device_row, interface, use_stored=False)
 
         # Import ISIS utilities
         from utils.isis import configure_isis_neighbor
@@ -4278,7 +4284,7 @@ def configure_isis():
         # Save ISIS route pool attachments to database (similar to BGP and OSPF)
         try:
             from utils.device_database import DeviceDatabase
-            route_pools_data = isis_config.get("route_pools", [])
+            route_pools_data = isis_active_route_pools(isis_config, device_row)
             area_id = isis_config.get("area_id", "49.0001.0000.0000.0001.00")
             
             # Both the old list format and the new dict format (per neighbor
@@ -4499,7 +4505,7 @@ def configure_isis():
             
             # After configuring ISIS, apply route pool configurations if they exist
             try:
-                route_pools_data = isis_config.get("route_pools", [])
+                route_pools_data = isis_active_route_pools(isis_config, device_row)
                 area_id = isis_config.get("area_id", "49.0001.0000.0000.0001.00")
                 
                 # Get all available route pools

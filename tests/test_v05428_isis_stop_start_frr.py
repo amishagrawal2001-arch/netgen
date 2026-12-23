@@ -200,6 +200,12 @@ class FakeFrr:
         if w[:2] == ["no", "net"] and w[2:] and w[2] in self.routers[self._cur]["net"]:
             self.routers[self._cur]["net"].remove(w[2])
             return True, ""
+        if w[0] == "redistribute":
+            self.routers[self._cur].setdefault("redistribute", {})[w[1]] = line
+            return True, ""
+        if w[:2] == ["no", "redistribute"]:  # silent when there is none
+            self.routers[self._cur].get("redistribute", {}).pop(w[2], None)
+            return True, ""
         return False, ""
 
     def _in_interface(self, line):
@@ -255,6 +261,7 @@ class FakeFrr:
             if r["is-type"]:
                 out.append(f" is-type {r['is-type']}")
             out += [f" net {n}" for n in r["net"]]
+            out += [f" {line}" for line in r.get("redistribute", {}).values()]
             out += ["exit", "!"]
         out.append("end")
         return "\n".join(out) + "\n"
@@ -845,6 +852,71 @@ def test_dhcp_client_flags_are_no_choice(rig, how):
     resp = rig.apply(config, ipv4="") if how == "apply" else rig.toggle("start", config, ipv4="")
     assert resp.status_code == 200, resp.get_json()
     assert _families(rig) == {"ngt0": {"ip"}}
+
+
+@pytest.fixture
+def real_pools(rig, quiet_host, monkeypatch):
+    """Route pools reach the fake FRR. FRR 8.5.2 advertises them also for
+    a family that no interface runs. Returns the families it does."""
+    for name, function in REAL_ROUTE_FUNCTIONS.items():
+        monkeypatch.setattr(rig.srv, name, function)
+    monkeypatch.setattr(rig.srv, "_router_vrf_suffix", lambda _d: VRF_SUFFIX)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    for name, subnet in (("P1", "198.51.100.0/24"), ("P6", "2001:db8:6::/64")):
+        assert rig.db.add_route_pool({"name": name, "subnet": subnet, "route_count": 2})
+    before = set(threading.enumerate())
+
+    def _advertised():
+        for thread in set(threading.enumerate()) - before:
+            thread.join(10)
+        return set(rig.frr.routers[ROUTER].get("redistribute", {}))
+    return _advertised
+
+
+POOLS = {"IPv4": ["P1"], "IPv6": ["P6"]}
+
+
+@pytest.mark.parametrize("off", ["ip", "ipv6"])
+@pytest.mark.parametrize("how", ["apply", "start", "start-from-row", "device-start"])
+def test_route_pools_of_a_family_switched_off_go_with_it(rig, real_pools, how, off):
+    rig.add_device(**DUAL)
+    config = _client_config("ngt0", ipv4_enabled=True, ipv6_enabled=True, route_pools=POOLS)
+    assert rig.apply(config, ipv6="2001:db8::1").status_code == 200
+    assert real_pools() == {"ipv4", "ipv6"}
+    one_off = config | {OFF[off]: False}
+    left = {"ipv6"} if off == "ip" else {"ipv4"}
+    assert _use_by(rig, how, one_off).status_code == 200
+    assert real_pools() == left
+
+    # Start advertises what is attached.
+    assert rig.toggle("stop", one_off).status_code == 200
+    assert rig.toggle("start", one_off, ipv6="2001:db8::1").status_code == 200
+    assert real_pools() == left
+
+    if how == "apply":
+        assert rig.row()["isis_config"]["route_pools"] == POOLS
+        assert list(rig.db.get_device_route_pools(DEVICE_ID)) == [f"{NET}:IPv6" if off == "ip" else f"{NET}:IPv4"]
+    # Switched on again, they are back.
+    assert rig.apply(config, ipv6="2001:db8::1").status_code == 200
+    assert real_pools() == {"ipv4", "ipv6"}
+
+
+def test_old_route_pool_list_is_ipv4(rig, real_pools):
+    rig.add_device(**DUAL)
+    config = _client_config("ngt0", ipv4_enabled=False, ipv6_enabled=True, route_pools=["P1"])
+    assert rig.apply(config, ipv6="2001:db8::1").status_code == 200
+    assert real_pools() == set()
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {}
+    assert rig.apply(config | {"ipv4_enabled": True, "ipv6_enabled": False}, ipv6="2001:db8::1").status_code == 200
+    assert real_pools() == {"ipv4"}
+
+
+def test_route_pools_of_a_dhcp_client_stay(rig, real_pools):
+    """Both flags are False there without anyone switching IS-IS off."""
+    rig.add_device(ipv4_address="", loopback_ipv4="", dhcp_mode="client")
+    config = _client_config("ngt0", ipv4_enabled=False, ipv6_enabled=False, route_pools={"IPv4": ["P1"]})
+    assert rig.apply(config, ipv4="").status_code == 200
+    assert real_pools() == {"ipv4"}
 
 
 # ─── S4: a marker-only config is a missing config ────────────────────
@@ -1441,7 +1513,8 @@ def test_delete_drops_the_route_pools_of_isis_only(rig, remove):
 def test_apply_replaces_the_route_pools_of_isis_only(rig, pools, attached):
     rig.add_device()
     _attach_pools(rig, **{NET: ["P1"], f"{NET}:IPv4": ["P1"], f"{NET}:IPv6": ["P6"]})
-    config = _client_config() if pools is None else _client_config(route_pools=pools)
+    config = _client_config(ipv6_enabled=True) if pools is None else _client_config(
+        ipv6_enabled=True, route_pools=pools)
     assert rig.apply(config).status_code == 200
     assert rig.db.get_device_route_pools(DEVICE_ID) == {**OTHER_POOLS, **attached}
 
