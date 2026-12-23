@@ -614,6 +614,121 @@ def test_applying_the_device_does_not_configure_a_pending_removal(env):
     assert env.posts == [] and "_apply_error" not in device
 
 
+# ── Address families: what is shown, said and sent ────────────────
+#
+# The server runs IS-IS for the families the config enables, so every
+# request must carry ipv4_enabled and ipv6_enabled as the table shows them.
+
+NET_ONLY = {"area_id": "49.0001.1922.5500.0012.00", "system_id": "1922.5500.0012"}
+BOTH = dict(NET_ONLY, ipv4_enabled=True, ipv6_enabled=True)
+
+
+def _flags(config):
+    return config.get("ipv4_enabled"), config.get("ipv6_enabled")
+
+
+def _questions(env, monkeypatch):
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda parent, title, text, *a, **kw: asked.append(text) or QMessageBox.Yes))
+    return asked
+
+
+def _families(env):
+    return [r[2] for r in env.isis_rows()]
+
+
+def _delete_rows(env, *families):
+    """Select the device's row(s) of these families, click Delete."""
+    env.boxes.clear()
+    env.posts.clear()
+    shown = _families(env)
+    table = env.tab.isis_table
+    table.setSelectionMode(table.MultiSelection)
+    table.clearSelection()
+    for family in families:
+        table.selectRow(shown.index(family))
+    env.tab.isis_handler.prompt_delete_isis()
+    table.clearSelection()
+
+
+DHCP_CLIENT = {"mode": "client", "ipv4_enabled": True, "ipv6_enabled": False}
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+@pytest.mark.parametrize("config,extra,expected", [
+    pytest.param(BOTH, {"IPv6": "2001:db8::2"}, (True, True), id="both"),
+    pytest.param(dict(BOTH, ipv6_enabled=False), {"IPv6": "2001:db8::2"}, (True, False),
+                 id="ipv4-only"),
+    pytest.param(NET_ONLY, {"IPv6": "2001:db8::2"}, (True, True), id="no-flags-dual-stack"),
+    pytest.param(NET_ONLY, {}, (True, False), id="no-flags-ipv4"),
+    pytest.param(NET_ONLY, {"IPv4": "", "IPv6": "2001:db8::2"}, (False, True), id="no-flags-ipv6"),
+    pytest.param(NET_ONLY, {"IPv4": "", "dhcp_mode": "client", "dhcp_config": DHCP_CLIENT},
+                 (True, False), id="no-flags-dhcp-client"),
+    pytest.param(NET_ONLY, {"IPv4": ""}, (True, True), id="no-flags-no-address"),
+])
+def test_every_request_carries_both_family_flags(env, monkeypatch, config, extra,
+                                                 expected, old_format):
+    device = env.add(config=config, **extra)
+    if old_format:
+        _old_format(device, config)
+    assert _families(env) == [af for af, on in zip(("IPv4", "IPv6"), expected) if on]
+
+    _apply(env)
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/isis/configure"]
+    assert _toggle_isis(env, monkeypatch) == ["d-b"]
+    sent = [env.posts[0][1]]
+    env.posts.clear()
+    assert env.tab._apply_device_to_server_sync(SERVER, device)
+    assert [u.rsplit("/api/")[-1] for u, _ in env.posts] == ["device/apply", "device/isis/configure"]
+    for body in sent + [body for _, body in env.posts]:
+        assert _flags(body["isis_config"]) == expected
+        assert body["isis_config"]["area_id"] == NET_ONLY["area_id"]
+
+
+def test_device_apply_keeps_the_pending_removal_of_an_old_session(env):
+    """Device Apply turns the protocols dict into a list of names, and the
+    marker in it was lost: Apply ISIS then did nothing at all."""
+    device = env.add()
+    _old_format(device, device["isis_config"])
+    env.answer = REFUSED
+    _delete_selected(env)
+    env.answer = OK
+    assert env.tab._apply_device_to_server_sync(SERVER, device)
+    assert _marked(device) and _families(env) == ["Pending Removal"]
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device)
+
+
+def test_vxlan_apply_keeps_the_pending_removal_of_an_old_session(env, monkeypatch):
+    """This path fills an empty isis_config from the server's row, which
+    still has the config when Delete failed."""
+    device = env.add()
+    _old_format(device, device["isis_config"])
+    env.answer = REFUSED
+    _delete_selected(env)
+    env.answer = OK
+    env.posts.clear()
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _response(
+        200, {"isis_config": BOTH, "protocols": ["IS-IS"]}))
+    assert env.tab._apply_device_to_server(SERVER, device)
+    assert env.spin(lambda: env.posts and not hasattr(env.tab, "db_worker"))
+    assert env.posts[0][1]["isis_config"] == PENDING_CONFIG
+    assert _marked(device) and _families(env) == ["Pending Removal"]
+
+
+def _edit_hello(env, value):
+    env.tab.update_isis_table()
+    env.tab.isis_table.item(0, 9).setText(value)
+
+
+def test_inline_edit_of_an_old_config_adds_only_the_family_it_runs(env):
+    device = env.add(config=NET_ONLY)
+    _edit_hello(env, "7")
+    assert device["isis_config"]["hello_interval"] == "7"
+    assert _flags(device["isis_config"]) == (True, False)
+
+
 # ── C3: Start / Stop failures reach the user ──────────────────────
 
 PROTOCOLS = [
@@ -750,6 +865,7 @@ def _toggle_isis(env, monkeypatch, starting=True):
     refreshed = _refreshes(env, monkeypatch)
     env.posts.clear()
     env.results.clear()
+    env.boxes.clear()
     env.tab._toggle_protocol_action("IS-IS", starting=starting)
     env.spin(lambda: refreshed or (env.results and not env.posts))
     assert env.boxes == []
@@ -768,7 +884,6 @@ def test_start_does_not_start_a_deleted_isis(env, monkeypatch, old_format):
         _old_format(device, device["isis_config"])
     env.answer = REFUSED
     _delete_selected(env)
-    env.boxes.clear()
     env.answer = OK
 
     assert _toggle_isis(env, monkeypatch) == []

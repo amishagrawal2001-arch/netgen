@@ -6431,7 +6431,7 @@ class DevicesTab(QWidget):
                     "protocol_data": device_info.get("protocol_data", {}),
                     "bgp_config": device_info.get("bgp_config", {}),
                     "ospf_config": device_info.get("ospf_config", {}),
-                    "isis_config": device_info.get("isis_config", {}) or device_info.get("is_is_config", {}),
+                    "isis_config": ISISHandler._isis_config_to_send(device_info),
                     "dhcp_config": device_info.get("dhcp_config", {}),
                     "dhcp_mode": device_info.get("dhcp_mode", ""),
                     "vxlan_config": device_info.get("vxlan_config", {}),
@@ -6477,6 +6477,7 @@ class DevicesTab(QWidget):
             logger.debug(f"OSPF config: {device_info.get('ospf_config', {})}")
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
+            ISISHandler._keep_old_format_isis(device_info)
             # If device has an ID, fetch complete device data from database
             if device_id:
                 try:
@@ -6537,8 +6538,7 @@ class DevicesTab(QWidget):
                     logger.debug(f"Error fetching device data from database: {e}")
             
             # Prepare payload for background worker
-            # Get ISIS config - handle both isis_config and is_is_config keys
-            isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
+            isis_config = ISISHandler._isis_config_to_send(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
                 protocols_list.append("DHCP")
@@ -6689,8 +6689,8 @@ class DevicesTab(QWidget):
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
             # Step 1: Apply basic device configuration (interface, IP addresses, routes)
-            # Get ISIS config - handle both isis_config and is_is_config keys
-            isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
+            ISISHandler._keep_old_format_isis(device_info)
+            isis_config = ISISHandler._isis_config_to_send(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
                 protocols_list.append("DHCP")
@@ -11749,10 +11749,7 @@ class DevicesTab(QWidget):
                 else:
                     payload["ospf_config"] = device_info.get("ospf_config", {})
             elif protocol == "IS-IS" and "protocols" in device_info and "IS-IS" in device_info["protocols"]:
-                if isinstance(device_info["protocols"], dict):
-                    payload["isis_config"] = device_info["protocols"]["IS-IS"]
-                else:
-                    payload["isis_config"] = device_info.get("isis_config", {})
+                payload["isis_config"] = ISISHandler._isis_config_to_send(device_info)
 
             if protocol == "BGP" and action == "stop":
                 url = f"{server_url}/api/device/bgp/stop"
