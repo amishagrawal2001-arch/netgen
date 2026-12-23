@@ -959,6 +959,73 @@ def test_the_result_of_an_upgrade_is_reported_at_once(server, upgrade):
     assert (answer["running"], answer["return_code"]) == (False, 0)
 
 
+def finish(server, upgrade):
+    """The package is installed; systemd forgot the unit."""
+    upgrade.code = 0
+    with open(server.srv._ADMIN_UPGRADE_STATE["log_path"], "a") as log:
+        log.write("Successfully installed ostg-trafficgen-1\n")
+
+
+def restarts(server):
+    return server.host.ran("systemctl restart netgen-server")
+
+
+def test_reading_the_log_does_not_restart_the_server(server, upgrade):
+    """Any website can make a browser read it."""
+    upload(server)
+    finish(server, upgrade)
+    for _ in range(2):
+        answer = upgrade_log(server)
+        assert (answer["running"], answer["return_code"],
+                answer["restart_scheduled"]) == (False, 0, True)
+        assert answer["finished_at"]
+    assert restarts(server) == []
+
+
+def test_the_new_version_starts_without_anybody_reading_the_log(
+        server, upgrade):
+    """The restart came only when a client asked for the log."""
+    upload(server)
+    assert server.srv._note_upgrade_end() is False
+    assert restarts(server) == []
+    finish(server, upgrade)
+    server.watch_upgrade()
+    until = time.monotonic() + 5
+    while not restarts(server) and time.monotonic() < until:
+        time.sleep(0.01)
+    assert server.srv._note_upgrade_end() is True
+    assert len(restarts(server)) == 1
+    with open(server.srv._ADMIN_UPGRADE_STATE_FILE) as f:
+        saved = json.load(f)
+    assert (saved["return_code"], saved["restart_scheduled"]) == (0, True)
+    assert saved["finished_at"]
+
+
+@pytest.mark.parametrize("why", ["helper", "new", "failed"])
+def test_no_restart_that_is_not_needed(server, upgrade, monkeypatch, why):
+    srv = server.srv
+    upload(server)
+    finish(server, upgrade)
+    if why == "helper":         # it restarts the server itself
+        srv._ADMIN_UPGRADE_STATE["upgrade_mode"] = "tarball:netgen-upgrade"
+    elif why == "new":          # started after the upgrade had ended
+        monkeypatch.setattr(srv, "_PROCESS_STARTED", time.time() + 5)
+    else:
+        with open(srv._ADMIN_UPGRADE_STATE["log_path"], "w") as log:
+            log.write("ERROR: no space left\n")
+        upgrade.code = 1
+    assert srv._note_upgrade_end() is True
+    assert restarts(server) == []
+    answer = upgrade_log(server)
+    assert (answer["return_code"], answer["restart_scheduled"]) == (
+        (1, False) if why == "failed" else (0, True))
+
+
+def test_without_an_upgrade_nothing_is_waited_for(server):
+    assert server.srv._note_upgrade_end() is True
+    assert not (server.state / "upgrade-state.json").exists()
+
+
 def test_an_upgrade_that_could_not_be_started_failed(server, upgrade):
     upload(server)
     upgrade.code = 1

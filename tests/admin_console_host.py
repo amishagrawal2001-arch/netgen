@@ -186,6 +186,9 @@ def server(monkeypatch, tmp_path):
                         lambda: True)
     monkeypatch.setattr(srv, "_local_ollama_version", lambda: "",
                         raising=False)
+    # The pretend upgrades never end, so nothing waits for them.
+    watch_upgrade = getattr(srv, "_watch_upgrade", None)
+    monkeypatch.setattr(srv, "_watch_upgrade", lambda: None, raising=False)
     pretend_files(monkeypatch, tmp_path, srv)
     for kind in ("_ADMIN_INSTALL_STATE", "_ADMIN_INSTALL_RDMA_STATE",
                  "_ADMIN_UPGRADE_STATE", "_ADMIN_PACKAGE_STATE"):
@@ -195,7 +198,7 @@ def server(monkeypatch, tmp_path):
         monkeypatch.setattr(srv, kind, {k: None for k in saved})
 
     return SimpleNamespace(srv=srv, host=host, streams=streams, state=state,
-                           script=str(script),
+                           script=str(script), watch_upgrade=watch_upgrade,
                            client=srv.app.test_client())
 
 

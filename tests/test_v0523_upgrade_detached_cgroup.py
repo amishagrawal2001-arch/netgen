@@ -249,22 +249,18 @@ def test_log_endpoint_skips_server_side_restart_when_detached():
     server-side restart trigger (sh -c 'sleep 2 && systemctl
     restart netgen-server') MUST be skipped — otherwise we get a
     double-restart race where the first restart kills the
-    in-flight netgen-upgrade script."""
-    body = _log_endpoint_body()
-    # The restart-scheduling block must check systemd_unit to gate
-    # whether to spawn the detached restart shell.
-    # Pattern: the existing `subprocess.Popen(["sh", "-c", "sleep 2
-    # && systemctl restart netgen-server"], ...)` block must be
-    # behind a `not systemd_unit` guard.
+    in-flight netgen-upgrade script. The log endpoint itself restarts
+    nothing: reading must not change anything."""
+    assert "systemctl restart" not in _log_endpoint_body()
     m = re.search(
-        r"if return_code == 0[\s\S]+?subprocess\.Popen\(\s*\[\"sh\"",
-        body,
+        r"restart = return_code == 0[\s\S]+?subprocess\.Popen\(\s*\[\"sh\"",
+        _function("_note_upgrade_end"),
     )
     assert m, "Server-side restart trigger block not found"
     guard = m.group(0)
-    assert "not systemd_unit" in guard, (
-        "Server-side restart trigger isn't gated on `not "
-        "systemd_unit` — would race with the netgen-upgrade "
+    assert "not _helper_restarts" in guard, (
+        "Server-side restart trigger isn't gated on the helper that "
+        "restarts by itself — would race with the netgen-upgrade "
         "script's own restart call."
     )
 
@@ -274,13 +270,12 @@ def test_log_endpoint_flags_restart_scheduled_when_detached():
     to know restart_scheduled=True so it switches to polling
     /api/health. Without the flag the client would assume the
     upgrade never finished cleanly."""
-    body = _log_endpoint_body()
-    # After the restart-skip path, restart_scheduled must still be
-    # set to True so the client transitions to /api/health polling.
+    # It follows from the result alone, whoever restarts the server, so the
+    # client transitions to /api/health polling.
     assert re.search(
-        r'elif return_code == 0 and systemd_unit:[\s\S]+?'
-        r'_ADMIN_UPGRADE_STATE\[["\']restart_scheduled["\']\]\s*=\s*True',
-        body,
+        r'"restart_scheduled": bool\([\s\S]+?'
+        r'or not running and return_code == 0\)',
+        _log_endpoint_body(),
     ), (
         "Detached path doesn't set restart_scheduled=True — client "
         "would keep polling the log endpoint forever."

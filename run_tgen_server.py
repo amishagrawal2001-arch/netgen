@@ -36,6 +36,7 @@ from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
 from utils import own_calls
 from utils.other_sites import other_site as _other_site
+from utils.other_sites import strange_name as _strange_name
 
 
 app = Flask(__name__)
@@ -709,23 +710,51 @@ def require_role(required: str):
     return _decorator
 
 
-# These change something although they are read requests.
-_CHANGING_GETS = {"/api/streams/save", "/api/streams/load",
-                  "/api/admin/upgrade_wheel/log"}
-
-
 def _changes_something():
-    """Can the current request change anything on this server?"""
-    return (request.method not in ("GET", "HEAD", "OPTIONS")
-            or request.path in _CHANGING_GETS)
+    """Can the current request change anything on this server?
+
+    A GET never may: browsers send it for a picture on any website, and
+    without https they do not say from where.
+    """
+    return request.method not in ("GET", "HEAD", "OPTIONS")
+
+
+_STRANGE_NAMES = set()      # those that are in the log already
+
+
+def _refuse_strange_name():
+    """A website that gave its own name this server's address must not even
+    read. With a login it can't anyway: it has none."""
+    if _login_needed() or not request.path.startswith("/api/"):
+        return None
+    name = _strange_name(request.headers,
+                         os.environ.get("NETGEN_ALLOWED_HOSTS", ""))
+    if name is None:
+        return None
+    if name not in _STRANGE_NAMES and len(_STRANGE_NAMES) < 100:
+        _STRANGE_NAMES.add(name)        # an open page asks all the time
+        logging.warning(
+            f"[OTHER SITE] refused {request.method} {request.path} from "
+            f"{request.remote_addr}, and all that follow: {name[:200]!r} is "
+            f"not known as a name of this server")
+    return jsonify({
+        "ok": False,
+        "error": f"This server does not know the name {name[:200]}, so it "
+                 f"does not answer: another website could be behind it. Open "
+                 f"the page with the server's address, or add the name to "
+                 f"NETGEN_ALLOWED_HOSTS in the settings of the netgen-server "
+                 f"service and restart netgen.",
+        "code": "UNKNOWN_NAME",
+    }), 403
 
 
 @app.before_request
 def _refuse_other_sites():
     """A website that somebody has open must not control this server
     through the browser."""
-    if not _changes_something():
-        return None
+    refused = _refuse_strange_name()
+    if refused or not _changes_something():
+        return refused
     page = _other_site(request.headers)
     if page is None:
         return None
@@ -2037,16 +2066,12 @@ def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> None:
         )
 
 
-@app.route("/api/streams/save", methods=["GET"])
+@app.route("/api/streams/save", methods=["POST"])
 @require_role("operator")
 def save_session():
-    # v0.5.366 (audit route-auth-sweep, MP1): pre-fix, this GET
-    # endpoint wrote `stream_session.json` on disk with no role
-    # gate — a `<img src="…streams/save">` in a viewer's browser
-    # (or any CSRF vector) overwrote the session file. Operator-
-    # role gate closes the CSRF class of attack because the
-    # bearer token isn't automatically included on cross-site
-    # requests.
+    # v0.5.366 (audit route-auth-sweep, MP1): it writes a file, so it needs
+    # the operator role, and POST: a GET is sent for a picture on any
+    # website, which is enough on a server without a login.
     import json
     from utils.path_utils import get_ostg_data_directory
     
@@ -2058,7 +2083,7 @@ def save_session():
     return jsonify({"message": "Session saved.", "file": session_file})
 
 
-@app.route("/api/streams/load", methods=["GET"])
+@app.route("/api/streams/load", methods=["POST"])
 @require_role("operator")  # v0.5.396 (audit streams M5): mutates global STREAMS
 def load_session():
     import json
@@ -25572,6 +25597,10 @@ _ADMIN_UPGRADE_STATE = {
 # write thread) could double-Popen pip.
 _ADMIN_UPGRADE_LOCK = threading.Lock()
 
+# An upgrade that ended before this has nothing to restart: this process
+# already runs its version.
+_PROCESS_STARTED = psutil.Process().create_time()
+
 # v0.5.23: state file the server reloads on startup. We need this
 # because the upgrade now intentionally restarts the server (via
 # netgen-upgrade's own systemctl call) — the post-restart server's
@@ -26280,6 +26309,7 @@ def api_admin_upgrade_wheel():
         })
         _admin_upgrade_persist()
         _delete_old_upgrades(keep=wheel_dir)
+    _watch_upgrade()
     _admin_audit("upgrade", safe_name, rc="ok",
                  version=wheel_version, sha256=wheel_sha256,
                  force=options["force"], busy=other_job["kind"] or "-",
@@ -26298,87 +26328,95 @@ def api_admin_upgrade_wheel():
     })
 
 
+def _note_upgrade_end():
+    """Keep the result of an upgrade that has ended, and restart this
+    server when nothing else does. False while it runs."""
+    # The lock is held from the question to the note, so that the end of
+    # one upgrade is never noted for the next one.
+    with _ADMIN_UPGRADE_LOCK:
+        state = _ADMIN_UPGRADE_STATE
+        if state.get("finished_at") or not (
+                state.get("process") is not None
+                or state.get("systemd_unit")):
+            return True
+        running, return_code = _job_result("upgrade")
+        if running:
+            return False
+        log_path = state.get("log_path") or ""
+        try:
+            already_new = os.path.getmtime(log_path) < _PROCESS_STARTED
+        except OSError:
+            already_new = False
+        state["finished_at"] = datetime.now().isoformat()
+        state["return_code"] = return_code
+
+        # v0.5.368 (audit upgrade-wheel-legacy-no-restart): only the
+        # tarball helper (/opt/netgen-server/bin/netgen-upgrade) restarts
+        # the server itself. Every other way runs plain pip, which leaves
+        # the old code in memory while /api/health already reads the new
+        # version from disk.
+        _upgrade_mode = state.get("upgrade_mode") or ""
+        _helper_restarts = _upgrade_mode.startswith("tarball:")
+        restart = return_code == 0 and not _helper_restarts and \
+            not already_new and not state.get("restart_scheduled")
+        if return_code == 0:
+            # The client now waits for /api/health, not for more log lines.
+            state["restart_scheduled"] = True
+        _admin_upgrade_persist()
+        if restart:
+            try:
+                with open(log_path, "ab") as lf:
+                    lf.write(b"[upgrade] pip ok; scheduling systemctl restart in 2s\n")
+                # Detached shell so the restart survives this process dying
+                subprocess.Popen(
+                    ["sh", "-c", "sleep 2 && systemctl restart netgen-server"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except Exception as e:
+                logging.error(f"[UPGRADE] restart not started: {e}")
+    return True
+
+
+def _watch_upgrade():
+    """Wait for the end of the upgrade. In its own thread and not when
+    somebody reads the log: reading must not restart the server."""
+    def watch():
+        while True:
+            try:
+                if _note_upgrade_end():
+                    return
+            except Exception as exc:
+                logging.warning(f"[UPGRADE] its state is not known: {exc}")
+            time.sleep(1)
+    threading.Thread(target=watch, name="upgrade-watch", daemon=True).start()
+
+
 @app.route("/api/admin/upgrade_wheel/log", methods=["GET"])
 # v0.5.370 (audit upgrade-wheel-log-viewer-role-elevation): pre-fix
 # this GET was `@require_role("viewer")` because the response body
 # leaks wheel paths / pip output that a viewer role documented for
-# observability could see. But the SAME handler ALSO schedules a
-# `systemctl restart netgen-server` when it detects pip
-# completion (v0.5.368 legacy-path fix). Viewer role → viewer can
-# trigger a service restart just by polling the log. Bump to
-# operator; viewer's read-only observability is best served by
-# /api/health which we now also emit `running_version` +
-# `restart_pending` on (v0.5.370 B8) so they can tell whether an
-# upgrade landed without needing the pip log at all.
+# observability could see. Bump to operator; viewer's read-only
+# observability is best served by /api/health which we now also emit
+# `running_version` + `restart_pending` on (v0.5.370 B8) so they can
+# tell whether an upgrade landed without needing the pip log at all.
 @require_role("operator")
 def api_admin_upgrade_wheel_log():
-    """Tail the upgrade log + report status. Triggers restart when pip done."""
+    """Tail the upgrade log + report status. Changes nothing:
+    _watch_upgrade notes the end and restarts the server."""
     log_path = _ADMIN_UPGRADE_STATE.get("log_path")
     if not log_path or not os.path.isfile(log_path):
         return jsonify({"running": False, "log": "", "log_path": None})
 
     # The same answer that a second upload goes by. An upgrade that was
-    # just started counts as running, so nothing below marks it as ended.
-    systemd_unit = _ADMIN_UPGRADE_STATE.get("systemd_unit")
-    proc = _ADMIN_UPGRADE_STATE.get("process")
+    # just started counts as running, so it is not reported as ended.
     running, return_code = _job_result("upgrade")
-
-    if not running and _ADMIN_UPGRADE_STATE.get("finished_at") is None:
-        # Only stamp finished_at once we genuinely have a tracked
-        # exit (proc handle, or systemd_unit set). If both are
-        # absent we're in the post-reload "no upgrade ever
-        # started" state — leave finished_at None.
-        if proc is not None or systemd_unit:
-            import datetime as _dt
-            _ADMIN_UPGRADE_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_UPGRADE_STATE["return_code"] = return_code
-
-            # v0.5.368 (audit upgrade-wheel-legacy-no-restart):
-            # pre-fix, the restart-decision keyed off `systemd_unit`:
-            # if set, we assumed "the netgen-upgrade helper script
-            # will restart the server itself" and did nothing. That's
-            # only true for the tarball path
-            # (`upgrade_mode = "tarball:netgen-upgrade"`, which
-            # actually runs `/opt/netgen-server/bin/netgen-upgrade`).
-            # For the legacy path (`upgrade_mode = "legacy:system-
-            # pip+…"`, which srv04's system-pip layout uses), the
-            # systemd-run wrap runs RAW pip — pip installs the wheel
-            # to disk and exits. NO restart. The running process
-            # keeps the old code in memory; `/api/health` LIES about
-            # the version because it reads on-disk metadata; the
-            # client polls health, sees the new version, declares
-            # "upgrade verified", and hands control back to a
-            # server still running the pre-upgrade code.
-            # Fix: schedule the restart whenever `upgrade_mode`
-            # starts with `legacy:` — the raw-pip path has no
-            # helper, so netgen-server must trigger its own restart.
-            # Skip only when the tarball helper is in charge.
-            _upgrade_mode = _ADMIN_UPGRADE_STATE.get("upgrade_mode") or ""
-            _helper_restarts = _upgrade_mode.startswith("tarball:")
-            if return_code == 0 and not _helper_restarts and \
-                    not _ADMIN_UPGRADE_STATE.get("restart_scheduled"):
-                _ADMIN_UPGRADE_STATE["restart_scheduled"] = True
-                try:
-                    with open(log_path, "ab") as lf:
-                        lf.write(b"[upgrade] pip ok; scheduling systemctl restart in 2s\n")
-                    # Detached shell so the restart survives this process dying
-                    subprocess.Popen(
-                        ["sh", "-c", "sleep 2 && systemctl restart netgen-server"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except Exception as e:
-                    with open(log_path, "ab") as lf:
-                        lf.write(f"[upgrade] restart scheduling failed: {e}\n".encode())
-            elif return_code == 0 and _helper_restarts:
-                # The netgen-upgrade tarball script issues its own
-                # restart when pip + import-check + verify succeed.
-                # Flag restart_scheduled so the client knows to
-                # wait for /api/health instead of expecting more
-                # log output.
-                _ADMIN_UPGRADE_STATE["restart_scheduled"] = True
-            _admin_upgrade_persist()
+    finished_at = _ADMIN_UPGRADE_STATE.get("finished_at")
+    if not running and finished_at is None and (
+            _ADMIN_UPGRADE_STATE.get("process") is not None
+            or _ADMIN_UPGRADE_STATE.get("systemd_unit")):
+        finished_at = _log_end_time(log_path)
 
     try:
         with open(log_path, "rb") as f:
@@ -26398,8 +26436,11 @@ def api_admin_upgrade_wheel_log():
         "log_path": log_path,
         "wheel_name": _ADMIN_UPGRADE_STATE.get("wheel_name"),
         "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-        "finished_at": _ADMIN_UPGRADE_STATE.get("finished_at"),
-        "restart_scheduled": _ADMIN_UPGRADE_STATE.get("restart_scheduled", False),
+        "finished_at": finished_at,
+        # A restart follows every upgrade that worked.
+        "restart_scheduled": bool(
+            _ADMIN_UPGRADE_STATE.get("restart_scheduled")
+            or not running and return_code == 0),
         "log": data,
     })
 
@@ -32621,6 +32662,9 @@ def main(argv=None):
 
     # Bind and unbind run a script that a package upgrade does not touch.
     _ensure_dpdk_bind_script_current()
+
+    # An upgrade that was running when the server before this one ended.
+    _watch_upgrade()
 
     # v0.5.56 (audit H8): self-heal the systemd caps drop-in so
     # existing tarball installs get the expanded capability set

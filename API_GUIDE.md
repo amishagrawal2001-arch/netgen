@@ -194,8 +194,8 @@ Aggregated status of every background monitor (ARP / BGP / OSPF / ISIS / DHCP). 
 | POST | `/api/traffic/stop` | Stop traffic streams. |
 | POST | `/api/traffic/restart` | Restart traffic. |
 | POST | `/api/traffic/rx_monitor` | Start/control RX monitoring. |
-| GET | `/api/streams/save` | Save stream session to file. |
-| GET | `/api/streams/load` | Load stream session from file. |
+| POST | `/api/streams/save` | Save stream session to file. |
+| POST | `/api/streams/load` | Load stream session from file. |
 | GET | `/api/streams/stats` | Get stream statistics. Query: `tg_id`, `status`. |
 | POST | `/api/streams/register` | Register streams. |
 | POST | `/api/streams/update` | Update stream configuration. |

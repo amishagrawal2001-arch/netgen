@@ -72,15 +72,20 @@ def test_state_stores_upgrade_mode():
     assert '"upgrade_mode": upgrade_mode' in body
 
 
+def _completion_branch():
+    """It was in the log endpoint, where any website could trigger it.
+    What it does is tested in test_admin_console_guards.py."""
+    src = _src()
+    start = src.index("def _note_upgrade_end(")
+    return src[start:src.index("\n\n\ndef ", start)]
+
+
 def test_completion_branch_keys_off_upgrade_mode_not_systemd_unit():
     """The completion branch must read `upgrade_mode` from state
     and short-circuit only when the mode starts with `tarball:`.
     Structural check for the exact pattern."""
-    src = _src()
-    _log_fn_idx = src.index("def api_admin_upgrade_wheel_log(")
-    _next = src.index("\n@app.route", _log_fn_idx + 1)
-    body = src[_log_fn_idx:_next]
-    assert '_ADMIN_UPGRADE_STATE.get("upgrade_mode")' in body
+    body = _completion_branch()
+    assert 'state.get("upgrade_mode")' in body
     assert '_upgrade_mode.startswith("tarball:")' in body
 
 
@@ -90,10 +95,7 @@ def test_legacy_path_triggers_restart():
     same restart code lived under `not systemd_unit`, which was
     always False on modern hosts (systemd-run is always
     available). Post-fix the guard is on the mode."""
-    src = _src()
-    _log_fn_idx = src.index("def api_admin_upgrade_wheel_log(")
-    _next = src.index("\n@app.route", _log_fn_idx + 1)
-    body = src[_log_fn_idx:_next]
+    body = _completion_branch()
     # Restart guard: `not _helper_restarts`.
     assert "not _helper_restarts" in body
     # Restart shell command must still be there.
@@ -104,24 +106,19 @@ def test_tarball_path_still_short_circuits():
     """Guard against the fix regressing the tarball path.
     Pre-fix behavior for the tarball layout was to let the helper
     do its own restart — the fix must preserve that."""
-    src = _src()
-    _log_fn_idx = src.index("def api_admin_upgrade_wheel_log(")
-    _next = src.index("\n@app.route", _log_fn_idx + 1)
-    body = src[_log_fn_idx:_next]
-    # Post-fix, tarball-only branch flags restart_scheduled without
-    # calling systemctl — same shape as before but keyed on the
-    # mode rather than systemd_unit.
-    assert "elif return_code == 0 and _helper_restarts:" in body
+    body = _completion_branch()
+    # restart_scheduled is set for every upgrade that worked, before and
+    # apart from the restart that this server starts itself.
+    assert body.index("restart = return_code == 0 and not _helper_restarts") \
+        < body.index('state["restart_scheduled"] = True') \
+        < body.index("        if restart:") < body.index("subprocess.Popen(")
 
 
 def test_no_bare_systemd_unit_gate_survived():
     """Regression guard: the pre-fix pattern
     `not systemd_unit and not _ADMIN_UPGRADE_STATE.get(
     "restart_scheduled")` must be gone from the completion branch."""
-    src = _src()
-    _log_fn_idx = src.index("def api_admin_upgrade_wheel_log(")
-    _next = src.index("\n@app.route", _log_fn_idx + 1)
-    body = src[_log_fn_idx:_next]
+    body = _completion_branch()
     _code_only = "\n".join(
         _l for _l in body.splitlines()
         if not _l.lstrip().startswith("#")
