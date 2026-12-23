@@ -112,11 +112,13 @@ def quiet(monkeypatch):
     """No background polls, which are not under test. They start from one-shot
     timers that outlive the test, and its mocked requests."""
     from utils.devices_tab_dhcp import DHCPHandler
+    from utils.devices_tab_vxlan import VXLANHandler
     from widgets.devices_tab import DevicesTab
     from widgets.evpn_active_chip import EvpnActiveChip
     from widgets.preflight_bar import PreflightBar
     for cls, poll in ((DevicesTab, "_refresh_monitor_health"), (EvpnActiveChip, "refresh"),
-                      (PreflightBar, "refresh"), (DHCPHandler, "refresh_dhcp_status")):
+                      (PreflightBar, "refresh"), (DHCPHandler, "refresh_dhcp_status"),
+                      (VXLANHandler, "refresh_vxlan_table")):
         monkeypatch.setattr(cls, poll, _no_poll)
 
 
@@ -657,13 +659,48 @@ def test_device_start_does_not_name_a_pending_removal(env, p):
 
 
 @BOTH               # Stop of IS-IS sends its marker, which the server knows
-@pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])
-def test_start_and_stop_do_not_send_the_marker(env, p, starting):
+def test_stop_does_not_send_the_marker(env, p):
     p.add(env, config=PENDING_CONFIG)
     p.rows(env)
     p.table(env).selectRow(0)
-    env.tab._toggle_protocol_action(p.name, starting=starting)
+    env.tab._toggle_protocol_action(p.name, starting=False)
     assert env.spin(lambda: env.posts)
     (_, payload), = env.posts
     assert _no_marker(payload)
     assert "" not in payload.get("selected_neighbors", [])
+
+
+@ALL
+@pytest.mark.parametrize("select", [False, True], ids=["nothing-selected", "all-selected"])
+def test_start_leaves_out_a_pending_removal(env, p, select):
+    """A server that refused the Delete still has the config: Start would set
+    the deleted protocol up again."""
+    p.add(env, "devA", "d-a")
+    p.add(env, "devB", "d-b", config=PENDING_CONFIG)
+    if select and p is not ISIS:
+        p.rows(env)
+        p.table(env).selectAll()
+    env.tab._toggle_protocol_action(p.name, starting=True)
+    assert env.spin(lambda: env.results)
+    assert [j["device_id"] for _, j in env.posts] == ["d-a"]
+    assert env.boxes == []
+    assert env.results[0]["results"] == ["ℹ️ devB: marked for removal, not started"]
+
+
+@ALL
+def test_start_of_only_pending_removals_says_so(env, p):
+    p.add(env, config=PENDING_CONFIG)
+    env.tab._toggle_protocol_action(p.name, starting=True)
+    env.spin(lambda: False, timeout=0.05)
+    assert env.posts == []
+    seen, = env.results
+    assert seen["title"] == f"{p.name} Marked for Removal" and "dev1" in seen["results"][0]
+
+
+@ALL
+def test_stop_still_covers_a_pending_removal(env, p):
+    """It may still run there, and stopping it does no harm."""
+    p.add(env, config=PENDING_CONFIG)
+    env.tab._toggle_protocol_action(p.name, starting=False)
+    assert env.spin(lambda: env.posts)
+    assert [j["device_id"] for _, j in env.posts] == ["d-1"]

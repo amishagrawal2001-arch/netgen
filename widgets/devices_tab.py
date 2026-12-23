@@ -11739,7 +11739,7 @@ class DevicesTab(QWidget):
     def _show_toggle_failures(self, protocol, action, failures, total, left_out=()):
         """One dialog listing each device a protocol Start / Stop failed on.
         UI thread only. open(), not exec_(): the caller is not held up.
-        `left_out`: devices Start skipped, their IS-IS is pending removal.
+        `left_out`: devices Start skipped, `protocol` is pending removal there.
 
         A 404 to a Stop means the server has no such device or container:
         nothing is left running there, so it is listed apart. It is still
@@ -11762,7 +11762,8 @@ class DevicesTab(QWidget):
                            f"server, so there was nothing to stop.")
         if left_out:
             summary.append(f"{len(left_out)} device(s) not started: {protocol} is marked for removal "
-                           f"there. Click 'Apply ISIS Configuration' to finish the removal.")
+                           f"there. Click 'Apply {protocol.replace('-', '')} Configuration' to finish "
+                           f"the removal.")
         dialog = MultiDeviceResultsDialog(
             title, "\n".join(summary),
             [f"❌ {name}: {reason}" for name, reason, _ in failed]
@@ -11854,11 +11855,12 @@ class DevicesTab(QWidget):
 
         action = "start" if starting else "stop"
 
-        # v0.5.428: Start would bring a deleted IS-IS back, or fail on a
-        # config that is only the removal marker. Stop may still be sent.
+        # v0.5.428: Start would bring a deleted protocol back, or fail on a
+        # config that is only the removal marker. Stop may still be sent: it
+        # may be running there.
         left_out = []
-        if protocol == "IS-IS" and starting:
-            pending = [d for d in devices_with_protocol if ISISHandler._is_isis_pending_removal(d)]
+        if protocol in CONFIG_KEYS and starting:
+            pending = [d for d in devices_with_protocol if is_pending_removal(d, protocol)]
             left_out = [d.get("Device Name", "Unknown") for d in pending]
             devices_with_protocol = [d for d in devices_with_protocol if d not in pending]
             if not devices_with_protocol:
