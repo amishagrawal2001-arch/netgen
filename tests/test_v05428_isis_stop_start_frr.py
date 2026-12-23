@@ -427,6 +427,16 @@ def test_stop_of_v4_v6_device_succeeds(rig):
     _assert_db_stopped(rig)
 
 
+def test_stop_is_idempotent(rig):
+    rig.add_device()
+    rig.configure()
+    assert rig.toggle("stop").status_code == 200
+    before = rig.frr.running_config()
+    assert rig.toggle("stop").status_code == 200
+    assert rig.cleanup().status_code == 200
+    assert rig.frr.running_config() == before
+
+
 # ─── S2: UI labels never reach vtysh ─────────────────────────────────
 
 LABELS = ["ngt0", "TG 0 - ngt0", "TG 0 - Port: ngt0", "Port: ngt0", "- ngt0",
@@ -549,6 +559,116 @@ def test_tagged_device_start_uses_vlan_interface_only(rig):
     rig.frr.assert_no_isis()
     assert rig.toggle("start", vlan="20").status_code == 200
     assert rig.frr.isis_state() == configured
+
+
+# ─── S3: nothing is left behind, nothing else is touched ─────────────
+
+
+def test_stop_removes_isis_from_loopback_and_keeps_the_rest(rig):
+    rig.add_device()
+    rig.configure()
+    assert rig.frr.isis_ifaces() == {"ngt0", "lo"}
+    without_isis = "\n".join(
+        l for l in rig.frr.running_config().splitlines() if "isis" not in l
+        and "is-type" not in l and " net " not in l)
+    assert rig.toggle("stop").status_code == 200
+    rig.frr.assert_no_isis()
+    lo = rig.frr.interfaces["interface lo"]
+    assert lo["addr"] == ["ip address 192.255.0.11/32"]
+    after = rig.frr.running_config()
+    assert "ip ospf area 0.0.0.0" in after
+    assert f"router bgp 65001 vrf {VRF}" in after
+    assert f"router ospf vrf {VRF}" in after
+    # Only IS-IS lines went (the router block's own `exit` / `!` aside).
+    assert after.splitlines()[:-1] == without_isis.splitlines()[:len(after.splitlines()) - 1]
+
+
+def test_stop_cleans_renamed_port_and_old_vlan_without_stubs(rig):
+    """Interfaces the current config no longer names."""
+    rig.add_device()
+    rig.configure()
+    for name in ("ngt9", "vlan33"):
+        rig.frr.session(f"configure terminal\ninterface {name}\n"
+                        "ip router isis CORE\nisis hello-interval 10\nexit\nend")
+    known = set(rig.frr.interfaces)
+    assert rig.toggle("stop", _client_config("renamed0")).status_code == 200
+    rig.frr.assert_no_isis()
+    assert set(rig.frr.interfaces) == known  # no `interface renamed0` stub
+
+
+def test_stop_ignores_interfaces_of_other_instances(rig):
+    rig.add_device()
+    rig.configure()
+    rig.frr.session("configure terminal\ninterface ngt9\nip router isis OTHER\nexit\nend")
+    assert rig.toggle("stop").status_code == 200
+    assert rig.frr.isis_ifaces() == {"ngt9"}
+
+
+def test_stop_handles_interface_header_with_vrf(rig):
+    rig.add_device()
+    rig.configure()
+    rig.frr.interfaces[f"interface ngt0 vrf {VRF}"] = rig.frr.interfaces.pop("interface ngt0")
+    assert rig.toggle("stop").status_code == 200
+    rig.frr.assert_no_isis()
+
+
+@pytest.mark.parametrize("unreadable", [
+    _ExecResult(1, b"error"), _ExecResult(0, b""), RuntimeError("docker gone"),
+], ids=["rc1", "empty", "raises"])
+def test_stop_falls_back_when_running_config_unreadable(rig, unreadable):
+    rig.add_device(vlan="20")
+    rig.configure(interface="vlan20")
+    rig.frr.running_config_result = unreadable
+    assert rig.toggle("stop", _client_config("vlan20")).status_code == 200
+    rig.frr.running_config_result = None
+    rig.frr.assert_no_isis()
+
+
+def test_start_does_not_touch_lo_without_loopback_ip(rig):
+    rig.add_device(loopback_ipv4="")
+    assert rig.toggle("start").status_code == 200
+    assert rig.frr.isis_ifaces() == {"ngt0"}
+    assert "interface lo" not in rig.frr.interfaces
+
+
+@pytest.mark.parametrize("device", [
+    {},
+    {"ipv6_address": "2001:db8::1", "loopback_ipv6": "2001:db8:ff::11"},
+    {"loopback_ipv4": ""},
+    {"ipv4_address": "", "loopback_ipv4": "", "ipv6_address": "2001:db8::1",
+     "loopback_ipv6": "2001:db8:ff::11/128"},
+], ids=["v4", "v4+v6", "no-loopback", "v6-only"])
+def test_round_trip_configure_stop_start_stop(rig, device):
+    rig.add_device(**device)
+    rig.configure()
+    configured = rig.frr.isis_state()
+    config = rig.frr.running_config()
+
+    assert rig.toggle("stop").status_code == 200
+    rig.frr.assert_no_isis()
+    _assert_db_stopped(rig)
+
+    assert rig.toggle("start").status_code == 200
+    assert rig.frr.isis_state() == configured
+    assert rig.frr.running_config() == config
+    row = rig.row()
+    assert row["isis_running"] and row["isis_state"] == "Starting"
+
+    assert rig.toggle("stop").status_code == 200
+    rig.frr.assert_no_isis()
+    _assert_db_stopped(rig)
+
+
+# ─── S4: a marker-only config is a missing config ────────────────────
+
+
+def test_marked_for_removal_apply_removes_everything(rig):
+    """Live B: HTTP 200 while lo still ran IS-IS."""
+    rig.add_device()
+    rig.configure()
+    assert rig.remove_marked().status_code == 200
+    rig.frr.assert_no_isis()
+    _assert_db_stopped(rig)
 
 
 # ─── The shared normaliser ───────────────────────────────────────────

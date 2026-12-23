@@ -249,7 +249,9 @@ def _isis_stale_net_lines(old_nets: Any, new_net: str) -> List[str]:
 
 # A name vtysh takes as one `interface <name>` token and Linux accepts
 # (IFNAMSIZ leaves 15 characters).
-_ISIS_IFNAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,14}")
+_ISIS_IFNAME = r"[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,14}"
+_ISIS_IFNAME_RE = re.compile(_ISIS_IFNAME)
+_ISIS_IFACE_HEADER_RE = re.compile(rf"interface {_ISIS_IFNAME}( vrf {_ISIS_IFNAME})?")
 
 
 def normalize_isis_interface(value: Any) -> str:
@@ -324,6 +326,53 @@ def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface
         if raw:
             logger.warning(f"[ISIS] Skipping {source} interface {raw!r}: not an interface name")
     return ""
+
+
+def _isis_running_interfaces(running_config: Any) -> Optional[List[str]]:
+    """v0.5.428: the ``interface ...`` header of every interface that
+    runs ``ip router isis CORE`` / ``ipv6 router isis CORE`` in ``show
+    running-config`` output, exactly as FRR prints it (with ``vrf X`` if
+    there is one). None when the text is not a running config."""
+    if isinstance(running_config, bytes):
+        running_config = running_config.decode("utf-8", "replace")
+    if not isinstance(running_config, str) or not re.search(
+        r"(?m)^(Current configuration:|frr version |interface |router )", running_config,
+    ):
+        return None
+    headers: List[str] = []
+    header = ""
+    for raw in running_config.splitlines():
+        if not raw.strip():
+            continue
+        line = " ".join(raw.split())
+        if not raw[:1].isspace():
+            # Top-level line: a new block, or `exit` / `!` closing one.
+            header = line if line.startswith("interface ") else ""
+        elif header and header not in headers and line in (
+            "ip router isis CORE", "ipv6 router isis CORE",
+        ):
+            if _ISIS_IFACE_HEADER_RE.fullmatch(header):
+                headers.append(header)
+            else:
+                logger.warning(f"[ISIS] Skipping {header!r}: not an interface name")
+                header = ""
+    return headers
+
+
+def _isis_loopback_lines(device_data: Any) -> List[str]:
+    """v0.5.428: vtysh lines that put IS-IS on ``lo``, [] when the
+    device has no loopback IP. Shared by configure and start: stop takes
+    IS-IS off ``lo``, so start has to put it back."""
+    if not device_data:
+        return []
+    ipv4 = str(device_data.get("loopback_ipv4") or "").strip().split("/")[0]
+    ipv6 = str(device_data.get("loopback_ipv6") or "").strip().split("/")[0]
+    lines: List[str] = []
+    if ipv4:
+        lines += [f" ip address {ipv4}/32", " ip router isis CORE"]
+    if ipv6:
+        lines += [f" ipv6 address {ipv6}/128", " ipv6 router isis CORE"]
+    return ["interface lo", *lines, "exit"] if lines else []
 
 
 def _isis_interface_timer_lines(
@@ -869,37 +918,11 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         vtysh_commands.extend(_isis_interface_timer_lines(isis_config))
         vtysh_commands.append("exit")
         
-        # Add loopback interface to ISIS if loopback IPs are configured
-        loopback_ipv4 = None
-        loopback_ipv6 = None
-        if device_data:
-            loopback_ipv4 = device_data.get('loopback_ipv4')
-            if loopback_ipv4 and loopback_ipv4.strip():
-                loopback_ipv4 = loopback_ipv4.strip().split('/')[0]
-            loopback_ipv6 = device_data.get('loopback_ipv6')
-            if loopback_ipv6 and loopback_ipv6.strip():
-                loopback_ipv6 = loopback_ipv6.strip().split('/')[0]
-            logging.info(f"[ISIS CONFIGURE] Retrieved loopback IPs from database - IPv4: {loopback_ipv4}, IPv6: {loopback_ipv6}")
-        else:
-            logging.warning(f"[ISIS CONFIGURE] device_data is None, cannot retrieve loopback IPs")
-        
-        # Configure loopback interface for ISIS if loopback IPs exist
-        # Note: Loopback should be configured for ISIS based on loopback IPs, not main interface IPs
-        # Configure loopback IPs and ISIS together
-        if loopback_ipv4 or loopback_ipv6:
-            logging.info(f"[ISIS CONFIGURE] Configuring loopback interface for ISIS - IPv4: {loopback_ipv4}, IPv6: {loopback_ipv6}")
-            vtysh_commands.append("interface lo")
-            if loopback_ipv4:
-                vtysh_commands.append(f" ip address {loopback_ipv4}/32")
-                vtysh_commands.append(" ip router isis CORE")
-                logging.info(f"[ISIS CONFIGURE] Adding loopback interface with IPv4 {loopback_ipv4}/32 to ISIS")
-            if loopback_ipv6:
-                vtysh_commands.append(f" ipv6 address {loopback_ipv6}/128")
-                vtysh_commands.append(" ipv6 router isis CORE")
-                logging.info(f"[ISIS CONFIGURE] Adding loopback interface with IPv6 {loopback_ipv6}/128 to ISIS")
-            vtysh_commands.append("exit")
-        else:
-            logging.info(f"[ISIS CONFIGURE] No loopback IPs configured, skipping loopback interface configuration for ISIS")
+        # Add the loopback to ISIS if the device has loopback IPs (by
+        # its loopback IPs, not the main interface's)
+        _loopback_lines = _isis_loopback_lines(device_data)
+        logging.info(f"[ISIS CONFIGURE] Loopback lines for {device_name}: {_loopback_lines or 'none (no loopback IP)'}")
+        vtysh_commands.extend(_loopback_lines)
         
         vtysh_commands.extend([
             "end",
@@ -1154,6 +1177,8 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             # metric lines that used to be silently dropped.
             vtysh_commands.extend(_isis_interface_timer_lines(isis_config))
             vtysh_commands.append("exit")
+        # v0.5.428: stop takes IS-IS off lo; keep advertising it.
+        vtysh_commands.extend(_isis_loopback_lines(device_data))
         # Remove None entries from optional lines
         vtysh_commands = [c for c in vtysh_commands if c]
         vtysh_commands.extend(["end", "write"])
@@ -1319,32 +1344,42 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
             logger.error(f"[ISIS STOP] {_vrf_exc}")
             return False
 
-        # Build a list of interfaces to clean: configured interface and VLAN from device record
-        interfaces_to_clean = []
+        # v0.5.428: ask FRR which interfaces run IS-IS instead of
+        # guessing. This covers `lo` (configure puts IS-IS there, stop
+        # never removed it), a renamed port and an old VLAN, and makes
+        # no stub `interface X` blocks.
+        interfaces_to_clean = None
         try:
-            device_db = DeviceDatabase()
-            device_data = device_db.get_device(device_id)
-            # v0.5.428: never the UI label, never `vlan0`.
-            _configured = normalize_isis_interface(interface)
-            for _name in (
-                _configured,
-                resolve_isis_interface(isis_config, device_data),
-            ):
-                if _name and _name not in interfaces_to_clean:
-                    interfaces_to_clean.append(_name)
-        except Exception as _iface_exc:
-            logger.warning(f"[ISIS STOP] iface enumeration failed: {_iface_exc}")
+            from utils.frr_docker import _exec_run_with_timeout
+            _rc = _exec_run_with_timeout(
+                container, "vtysh -c 'show running-config'", timeout_sec=5)
+            if _rc is not None and _rc.exit_code == 0:
+                interfaces_to_clean = _isis_running_interfaces(_rc.output)
+        except Exception as _rc_exc:
+            logger.warning(f"[ISIS STOP] Could not read running config: {_rc_exc}")
 
-        # v0.5.417 (audit stream-FF7): NEVER fall back to hardcoded
-        # `vlan20`. If we have no interfaces to clean but we still
-        # want the router-level teardown (FF4), proceed with the
-        # router-level cleanup alone — that at least stops the
-        # isisd instance so it doesn't keep originating LSPs.
-        if not interfaces_to_clean:
+        if interfaces_to_clean is None:
+            # Running config unreadable: the interfaces configure and
+            # start can have used (never a UI label, never `vlan0`).
+            # v0.5.417 (audit stream-FF7): NEVER fall back to hardcoded
+            # `vlan20`; with no name resolved the router-level teardown
+            # (FF4) below still stops the isisd instance.
+            device_data = None
+            try:
+                device_data = DeviceDatabase().get_device(device_id)
+            except Exception as _iface_exc:
+                logger.warning(f"[ISIS STOP] iface enumeration failed: {_iface_exc}")
+            _names = [
+                normalize_isis_interface(interface),
+                normalize_isis_interface(
+                    _isis_config_dict((device_data or {}).get("isis_config")).get("interface")),
+                resolve_isis_interface(isis_config, device_data),
+                "lo",
+            ]
+            interfaces_to_clean = [f"interface {n}" for n in dict.fromkeys(_names) if n]
             logger.warning(
-                f"[ISIS STOP] No interfaces resolved for device "
-                f"{device_name} ({device_id}); router-level teardown "
-                f"only (v0.5.417 FF7 — no hardcoded `vlan20`)."
+                f"[ISIS STOP] Running config of {device_name} ({device_id}) not "
+                f"readable; cleaning {interfaces_to_clean}"
             )
 
         # Convert level to FRR format for removal
@@ -1366,9 +1401,9 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
         # `no isis <leaf>` after them fails YANG validation ("Mandatory
         # node area-tag instance does not exist") and made every stop
         # of a healthy device report failure.
-        for iface in interfaces_to_clean:
+        for _header in interfaces_to_clean:
             vtysh_commands.extend([
-                f"interface {iface}",
+                _header,
                 "no ip router isis CORE",
                 "no ipv6 router isis CORE",
                 "exit",
