@@ -2669,7 +2669,7 @@ def stop_traffic():
 
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
                                    ipv4=None, ipv6=None, ipv4_mask=None, ipv6_mask=None, dhcp_mode=None,
-                                   isis_removals=None):
+                                   isis_removals=None, isis_request=None):
     """
     Unified helper function to configure all routing protocols.
     This is the SINGLE SOURCE OF TRUTH for protocol configuration.
@@ -2687,6 +2687,8 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         dhcp_mode: DHCP mode (optional, "client" will skip BGP)
         isis_removals: isis_removal_count() from before isis_config was read (optional);
             IS-IS deleted since then is skipped
+        isis_request: isis_request_number() from before isis_config was read (optional);
+            IS-IS is skipped when a later request changed it meanwhile
     
     Returns:
         dict with success status for each protocol
@@ -2743,7 +2745,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
             from utils.isis import configure_isis_neighbor, pop_isis_error, wait_for_isisd
             wait_for_isisd(device_id, device_name)
             if not configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config,
-                                           removals=isis_removals):
+                                           removals=isis_removals, request=isis_request):
                 raise RuntimeError(pop_isis_error() or "see the server log")
             results["isis"]["success"] = True
             logging.info(f"[PROTOCOL CONFIG] ✅ ISIS configured successfully for device {device_name}")
@@ -2770,7 +2772,7 @@ def start_device():
         device_name = data.get("device_name", f"device_{device_id}")
         # v0.5.428: before the row is read; IS-IS is configured last,
         # and a Delete may come in while BGP / OSPF still run.
-        from utils.isis import is_isis_removal_request, isis_removal_count
+        from utils.isis import is_isis_removal_request, isis_removal_count, isis_request_number
         isis_removals = isis_removal_count(device_id)
         iface = data.get("interface", "")
         # Handle both lowercase and uppercase field names for backward compatibility
@@ -2987,6 +2989,7 @@ def start_device():
         wanted, protocol_results, restore_error = {}, {}, ""
         try:
             if device_id:
+                isis_request = isis_request_number(device_id)
                 device_data = device_db.get_device(device_id)
                 if device_data:
                     # Check if device has any protocols configured
@@ -3204,7 +3207,8 @@ def start_device():
                                 ipv4_mask=ipv4_mask_for_config,
                                 ipv6_mask=ipv6_mask_for_config,
                                 dhcp_mode="client" if dhcp_client else dhcp_mode,
-                                isis_removals=isis_removals
+                                isis_removals=isis_removals,
+                                isis_request=isis_request
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                         except Exception:
@@ -3349,7 +3353,8 @@ def start_device():
                                     ipv4_mask=ipv4_mask_for_config,
                                     ipv6_mask=ipv6_mask_for_config,
                                     dhcp_mode=dhcp_mode,
-                                    isis_removals=isis_removals
+                                    isis_removals=isis_removals,
+                                    isis_request=isis_request
                                 )
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
@@ -4656,7 +4661,8 @@ def apply_device():
     try:
         device_id = data.get("device_id")
         from utils.isis import (
-            drop_unticked_isis, isis_removal_count, isis_unless_removed, keep_stored_isis,
+            drop_unticked_isis, isis_removal_count, isis_request_number, isis_request_outdated,
+            isis_unless_removed, keep_stored_isis,
         )
         isis_removals = isis_removal_count(device_id)
         device_name = data.get("device_name", "")
@@ -6195,6 +6201,9 @@ def apply_device():
                         device_db.update_device(device_id, device_data)
         except Exception as db_exc:
             logging.warning(f"[DEVICE DB] Failed to save device {device_id} to database before protocol config: {db_exc}")
+        # v0.5.428: after the row is written; what changes IS-IS from here
+        # on is newer than isis_config and must survive the thread below.
+        isis_request = isis_request_number(device_id)
         
         # Configure routing protocols if container exists and configs are provided
         # Use unified helper function to ensure consistency across all code paths
@@ -6242,7 +6251,8 @@ def apply_device():
                         ipv4_mask=ipv4_mask,
                         ipv6_mask=ipv6_mask,
                         dhcp_mode=dhcp_mode,
-                        isis_removals=isis_removals
+                        isis_removals=isis_removals,
+                        isis_request=isis_request
                     )
                     logging.info(f"[DEVICE APPLY] Protocol configuration results: {protocol_results}")
                     
@@ -6571,7 +6581,8 @@ def apply_device():
                     if update_data:
                         update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
                         with isis_unless_removed(device_id, isis_removals) as isis_wanted:
-                            if isis_kept or not isis_wanted:
+                            if (isis_kept or not isis_wanted
+                                    or isis_request_outdated(device_id, isis_request)):
                                 keep_stored_isis(update_data, device_db.get_device(device_id))
                             device_db.update_device(device_id, update_data)
                         logging.info(f"[DEVICE APPLY] Updated device {device_name} in database with: {list(update_data.keys())}")

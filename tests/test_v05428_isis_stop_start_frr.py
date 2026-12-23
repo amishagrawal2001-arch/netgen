@@ -1663,8 +1663,8 @@ def _device_apply_held(rig, **over):
     with _hold_apply_thread(pending):
         assert _device_apply(rig, **over).status_code == 200
 
-    def _run():
-        with patch("utils.bgp.configure_bgp_for_device") as bgp, patch("time.sleep"):
+    def _run(sleep=None):
+        with patch("utils.bgp.configure_bgp_for_device") as bgp, patch("time.sleep", side_effect=sleep):
             for target in pending:
                 target()
         assert bgp.called
@@ -2442,6 +2442,107 @@ def test_device_start_does_not_wait_forever_for_isisd(rig, quiet_host):
     with patch("time.sleep", side_effect=sleep):
         assert _protocol_errors(_device_start(rig)) == {"IS-IS": "isisd is not running"}
     assert clock["now"] < 20
+
+
+# The wait does not hold the lock, so another request can get in. It is
+# newer than the config that waits.
+
+
+def _metrics(rig):
+    """In FRR ("" without IS-IS) and in the row."""
+    iface = rig.frr.interfaces.get("interface ngt0") or {}
+    return (iface.get("isis") or {"leaves": {}})["leaves"].get("metric", ""), rig.row()["isis_config"]["metric"]
+
+
+def _at(clock, sleep, when, request):
+    """A time.sleep during which `request` comes in, once it is `when`."""
+    answers = []
+
+    def _sleep(seconds):
+        sleep(seconds)
+        if clock["now"] >= when and not answers:
+            answers.append(None)    # the request may sleep, too
+            answers[0] = request()
+    return _sleep, answers
+
+
+def _wait_for_isisd_and(rig, waiting, when, request):
+    """isisd is up at 8; Device Start / Device Apply waits for it with
+    metric 10 since 5 / 1. Returns the answer to `request`."""
+    rig.add_device(protocols=["BGP", "IS-IS"], ipv6_address="2001:db8::1")
+    rig.configure()
+    if waiting == "device-start":
+        clock, sleep = _slow_isisd(_stop_container(rig), 8)
+        sleep, answers = _at(clock, sleep, when, request)
+        with patch("time.sleep", side_effect=sleep):
+            assert _protocol_errors(_device_start(rig)) is None
+    else:
+        run_background = _device_apply_held(rig)
+        clock, sleep = _slow_isisd(rig.mgr.client.containers.get.return_value, 8)
+        rig.frr.interfaces.clear()
+        rig.frr.routers.clear()
+        clock["isisd_up"] = 8
+        sleep, answers = _at(clock, sleep, when, request)
+        run_background(sleep)
+    assert len(answers) == 1
+    return answers[0]
+
+
+WAITING = pytest.mark.parametrize("waiting", ["device-start", "device-apply"])
+
+
+@WAITING
+@pytest.mark.parametrize("request_, status, left", [
+    (lambda rig: rig.apply(_client_config(metric="77")), 200, ("77", "77")),
+    (lambda rig: rig.toggle("stop"), 200, ("", "10")),
+    (lambda rig: rig.toggle("start", _client_config(metric="77")), 200, ("77", "10")),
+    (lambda rig: rig.apply(_client_config(metric="77", ipv4_enabled=False)), 500, ("", "77")),
+], ids=["apply", "stop", "start", "apply-without-family"])
+def test_isis_changed_while_an_older_config_waits_for_isisd(rig, quiet_host, waiting, request_, status, left):
+    """It answered 200, and seconds later the old config was back."""
+    resp = _wait_for_isisd_and(rig, waiting, 8, lambda: request_(rig))
+    assert resp.status_code == status, resp.get_json()
+    assert _metrics(rig) == left
+
+
+@WAITING
+def test_failed_request_does_not_stop_a_waiting_config(rig, quiet_host, waiting):
+    resp = _wait_for_isisd_and(rig, waiting, 6, lambda: rig.toggle("stop"))
+    assert resp.status_code == 500
+    assert _metrics(rig) == ("10", "10")
+
+
+@pytest.mark.parametrize("newer_first", [False, True])
+def test_newer_device_apply_wins(rig, quiet_host, newer_first):
+    """Both answered; their threads run in any order."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    older = _device_apply_held(rig)
+    newer = _device_apply_held(rig, isis_config=_client_config("ngt0", metric="77"))
+    for run in (newer, older) if newer_first else (older, newer):
+        run()
+    assert _metrics(rig) == ("77", "77")
+
+
+@pytest.mark.parametrize("write, left", [(1, "10"), (2, "77")])
+def test_isis_applied_before_device_apply_writes_the_row(rig, quiet_host, monkeypatch, write, left):
+    """The first write makes the config of Device Apply the newer one;
+    the second one must not go back to it. FRR and the row agree."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    real, seen, answers, thread = rig.db.get_device, [], [], threading.Thread
+
+    def _get(device_id, *a, **k):
+        row = real(device_id, *a, **k)
+        if sys._getframe(1).f_code.co_name == "apply_device":
+            seen.append(1)
+            if len(seen) == write:
+                with patch.object(threading, "Thread", thread):  # _device_apply_held holds them back
+                    answers.append(rig.apply(_client_config(metric="77")).status_code)
+        return row
+
+    monkeypatch.setattr(rig.db, "get_device", _get)
+    _device_apply_held(rig)()
+    assert answers == [200]
+    assert _metrics(rig) == (left, left)
 
 
 def test_configure_does_not_wait_for_a_running_isisd(rig):

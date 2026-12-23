@@ -122,6 +122,36 @@ def isis_unless_removed(device_id: Optional[str], removals: Optional[int]):
         yield removals is None or isis_removal_count(device_id) == removals
 
 
+# v0.5.428: Device Start and Device Apply wait for isisd without the lock,
+# with a config they took before. An Apply, Stop or Start of IS-IS that got
+# through meanwhile is newer and has to stay. So requests are numbered when
+# they take their config; one that is older than the last that got through
+# is skipped.
+_ISIS_REQUESTS: Dict[str, int] = {}         # last number given out
+_ISIS_REQUESTS_DONE: Dict[str, int] = {}    # highest that got through
+
+_ISIS_NO_FAMILY = "IS-IS was stopped, no address family is left: "
+
+
+def isis_request_number(device_id: Optional[str]) -> int:
+    with _ISIS_DEVICE_LOCKS_GUARD:
+        number = _ISIS_REQUESTS.get(device_id or "", 0) + 1
+        _ISIS_REQUESTS[device_id or ""] = number
+    return number
+
+
+def isis_request_outdated(device_id: Optional[str], request: Optional[int]) -> bool:
+    return request is not None and request < _ISIS_REQUESTS_DONE.get(device_id or "", 0)
+
+
+def _isis_request_done(device_id: Optional[str], ok: bool, request: Optional[int] = None) -> bool:
+    """Under the lock, with the result of the request; returns it. An
+    Apply that leaves no address family is an error, but it got through."""
+    if ok or getattr(_ISIS_LAST_ERROR, "reason", "").startswith(_ISIS_NO_FAMILY):
+        _ISIS_REQUESTS_DONE[device_id or ""] = request or isis_request_number(device_id)
+    return ok
+
+
 class IsisVrfProbeError(RuntimeError):
     """Raised by _isis_vrf_suffix when a VRF name is registered for a
     device but the kernel probe fails — pre-v0.5.417, the code
@@ -665,7 +695,7 @@ def _stop_isis_without_family(device_id: str, device_name: str, isis_config: Dic
         return
     off = _isis_families_off(isis_config, device_data)
     if _stop_isis_neighbor_locked(device_id, device_name, None, isis_config):
-        _note_isis_error("IS-IS was stopped, no address family is left: " + ", ".join(
+        _note_isis_error(_ISIS_NO_FAMILY + ", ".join(
             f"{name} " + ("is switched off for IS-IS" if af in off else "has no address")
             for af, name in (("ip", "IPv4"), ("ipv6", "IPv6"))))
 
@@ -960,7 +990,7 @@ def wait_for_isisd(device_id: str, device_name: str = None, attempts: int = 10) 
         logger.debug(f"[ISIS] Could not wait for isisd of {device_name} ({device_id}): {e}")
 
 
-def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None, removals: int = None) -> bool:
+def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None, removals: int = None, request: int = None) -> bool:
     """Configure ISIS for a device in FRR container.
 
     v0.5.417 (audit stream-FF8): public wrapper acquires the per-
@@ -968,16 +998,20 @@ def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_
 
     v0.5.428: ``removals`` is isis_removal_count() from before
     ``isis_config`` was read. IS-IS deleted since then: nothing is
-    configured or saved, and that is no failure.
+    configured or saved, and that is no failure. The same when a later
+    request than ``request`` (isis_request_number()) got through.
     """
     with isis_unless_removed(device_id, removals) as wanted:
         _note_isis_error("")
         if not wanted:
             logger.info(f"[ISIS CONFIGURE] Skipping {device_name} ({device_id}): IS-IS was deleted meanwhile")
             return True
-        return _configure_isis_neighbor_locked(
+        if isis_request_outdated(device_id, request):
+            logger.info(f"[ISIS CONFIGURE] Skipping {device_name} ({device_id}): a later request changed IS-IS meanwhile")
+            return True
+        return _isis_request_done(device_id, _configure_isis_neighbor_locked(
             device_id, isis_config, device_name=device_name, ipv4=ipv4, ipv6=ipv6,
-        )
+        ), request)
 
 
 def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None) -> bool:
@@ -1315,7 +1349,8 @@ def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isi
         if not wanted:
             logger.info(f"[ISIS START] Skipping {device_name} ({device_id}): IS-IS was deleted meanwhile")
             return True
-        return _start_isis_neighbor_locked(device_id, device_name, container_id, isis_config)
+        return _isis_request_done(device_id, _start_isis_neighbor_locked(
+            device_id, device_name, container_id, isis_config))
 
 
 def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: str, isis_config: Dict[str, Any]) -> bool:
@@ -1550,7 +1585,8 @@ def stop_isis_neighbor(device_id: str, device_name: str = None, container_id: st
     """
     with _isis_device_lock(device_id):
         _note_isis_error("")
-        return _stop_isis_neighbor_locked(device_id, device_name, container_id, isis_config)
+        return _isis_request_done(device_id, _stop_isis_neighbor_locked(
+            device_id, device_name, container_id, isis_config))
 
 
 def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, container_id: str = None, isis_config: Dict[str, Any] = None) -> bool:
