@@ -7155,13 +7155,19 @@ class DevicesTab(QWidget):
         if dialog.exec_() != dialog.Accepted:
             return
 
+        # v0.5.428: get_values() returns None after showing a warning
+        # (invalid OSPF area / IS-IS NET). Unpacking None raised
+        # TypeError inside this Qt slot -> qFatal, client aborted.
+        _dialog_values = dialog.get_values()
+        if _dialog_values is None:
+            return
         (
             device_name, iface_name, mac, ipv4, ipv6, ipv4_mask, ipv6_mask,
             vlan, mtu, ipv4_gateway, ipv6_gateway, incr_mac, incr_ipv4, incr_ipv6, incr_gateway, incr_vlan, incr_vxlan, incr_count, ospf_config, bgp_config,
             dhcp_config, ipv4_octet_index, ipv6_hextet_index, mac_byte_index, gateway_octet_index, incr_dhcp_pool, dhcp_pool_octet_index,
             incr_loopback, loopback_ipv4_octet_index, loopback_ipv6_hextet_index, loopback_ipv4, loopback_ipv6, isis_config,
             vxlan_vni_increment_index, vxlan_local_octet_index, vxlan_remote_octet_index, vxlan_udp_increment_index
-        ) = dialog.get_values()
+        ) = _dialog_values
 
         # v0.5.377 (audit device-apply-empty-gateway-warn): confirm
         # when the operator is about to Apply an IPv4/IPv6 address
@@ -8509,6 +8515,12 @@ class DevicesTab(QWidget):
         # 37-tuple unpacked into 32 names threw `ValueError: too many values
         # to unpack` and the entire Save click silently failed. Matched to
         # the Add-path tuple now.
+        # v0.5.428: get_values() returns None after showing a warning
+        # (invalid OSPF area / IS-IS NET); unpacking it raised
+        # TypeError in this Qt slot and aborted the client.
+        _dialog_values = dialog.get_values()
+        if _dialog_values is None:
+            return
         (
             new_name, iface, mac, ipv4, ipv6, ipv4_mask, ipv6_mask,
             vlan, mtu, ipv4_gateway, ipv6_gateway,
@@ -8520,7 +8532,7 @@ class DevicesTab(QWidget):
             loopback_ipv4, loopback_ipv6, isis_config,
             vxlan_vni_increment_index, vxlan_local_octet_index,
             vxlan_remote_octet_index, vxlan_udp_increment_index,
-        ) = dialog.get_values()
+        ) = _dialog_values
 
         # v0.5.377 (audit device-apply-empty-gateway-warn): same
         # confirm gate as the Add-Device path. Edit-Save is the
