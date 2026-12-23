@@ -2103,9 +2103,12 @@ def test_apply_with_the_removal_marker_does_not_remove(rig, quiet_host):
     rig.configure()
     assert "warnings" not in _untick(rig, protocols=["BGP", "IS-IS"],
                                      isis_config={"_marked_for_removal": True})
-    assert ROUTER in rig.frr.routers
+    _assert_isis_kept(rig, ["BGP", "IS-IS"])
     assert rig.remove_marked().status_code == 200
     rig.frr.assert_no_isis()
+    # Deleted by now: the label of the marked IS-IS does not go back.
+    _untick(rig, protocols=["BGP", "IS-IS"], isis_config={"_marked_for_removal": True})
+    _assert_forgotten(rig, ["BGP"])
 
 
 @pytest.mark.parametrize("missing", [False, True], ids=["exited", "missing"])
@@ -2161,6 +2164,26 @@ def test_dhcp_client_with_isis_keeps_it(rig, quiet_host, monkeypatch):
             isis_config=_client_config("ngt0"))
     assert ROUTER in rig.frr.routers
     assert rig.row()["isis_config"]["area_id"] == NET
+
+
+def test_dhcp_client_applied_again_after_a_failed_removal(rig, quiet_host, monkeypatch):
+    """The client then sends the marker and "IS-IS", and Apply takes that
+    label off. The row lost its IS-IS, and with it the pending removal."""
+    _dhcp_client(rig, monkeypatch)
+    dhcp = {"protocols": ["DHCP"], "bgp_config": {}, "dhcp_config": {"mode": "client"}}
+    rig.frr.reject[f"no {ROUTER}"] = "% Configuration failed."
+    warning, = _untick(rig, **dhcp)["warnings"]
+    assert warning["code"] == "isis_not_removed"
+    rig.frr.reject.clear()
+    marked = {"protocols": ["DHCP", "IS-IS"], "isis_config": {"_marked_for_removal": True}}
+    assert "warnings" not in _untick(rig, **{**dhcp, **marked})
+    assert ROUTER in rig.frr.routers
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert rig.row()["protocols"] == ["DHCP", "ISIS"]
+    # A later untick can remove it.
+    assert "warnings" not in _untick(rig, **dhcp)
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["DHCP"])
 
 
 def test_unticked_isis_with_a_new_vlan(rig, quiet_host):

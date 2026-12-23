@@ -485,8 +485,11 @@ def drop_unticked_isis(device_db: Any, device_id: str, device_name: str,
     Returns (keep, error). ``keep``: the row must go on holding its IS-IS,
     since the request says nothing about it or, with an ``error``, since
     the removal failed."""
-    if _isis_config_dict(request.get("isis_config")):
-        return False, ""    # a config, or the removal marker (has its own Apply)
+    config = request.get("isis_config")
+    if is_isis_removal_request(config):
+        return True, ""     # its own Apply removes it; until then the row stays
+    if _isis_config_dict(config):
+        return False, ""
     drops = _request_drops_isis(request)
     try:
         row = device_db.get_device(device_id, strict=True)
