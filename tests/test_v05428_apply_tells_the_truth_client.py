@@ -7,7 +7,7 @@ import pytest
 import requests
 
 from tests.test_v05428_isis_client_failure_reports import (
-    FAIL_JSON, IFACE, OK, OTHER_SERVER, PROTOCOLS, REFUSED, SERVER, TIMEOUT, _apply_device, _response,
+    FAIL_JSON, IFACE, OK, OTHER_SERVER, PROTOCOLS, REFUSED, SERVER, TIMEOUT, _apply_device, _edit_device, _response,
     _select_device, _start_devices, _started)
 from tests.test_v05428_isis_client_failure_reports import env, no_late_refresh  # noqa: F401
 
@@ -60,6 +60,20 @@ def test_a_later_step_that_started_the_container_takes_the_warning_back(env, no_
     assert "something else" in seen["results"][0] and "no Docker" not in seen["results"][0]
 
 
+@pytest.mark.parametrize("fields", [
+    {"protocols": ["DHCP"], "isis_config": {}, "dhcp_config": {"mode": "client"}, "bgp_config": BGP},
+    {"protocols": ["IS-IS"], "isis_config": {"_marked_for_removal": True}},
+], ids=["bgp-without-its-label", "isis-marked-for-removal"])
+def test_a_step_that_sent_nothing_does_not_take_the_warning_back(env, no_late_refresh, fields):  # noqa: F811
+    """The device was shown as applied, and its container was not there."""
+    env.add(**fields)
+    _answers(env, {"/api/device/apply": _warns(NOT_STARTED)})
+    _apply_device(env, "isisB")
+    assert [url for url, _body in env.posts] == [APPLY]
+    seen, = env.results
+    assert seen["title"] == "Applied with Warnings" and "no Docker" in seen["results"][0]
+
+
 def test_the_warnings_of_the_bgp_step_do_not_replace_the_others(env, no_late_refresh):  # noqa: F811
     env.add(protocol="BGP", key="bgp_config", config=BGP)
     _answers(env, {"/api/device/apply": _warns({"code": "dhcp_failed", "message": "DHCP does not work"}),
@@ -98,18 +112,24 @@ def test_unticked_protocol_the_server_could_not_remove(env, no_late_refresh, pro
     assert f"{protocol} could not be removed. It is marked for removal: click 'Apply {protocol}" in line
 
 
+def _no_failure_dialog(monkeypatch):
+    """The "Device apply failed" dialog, which waits for a click."""
+    from widgets import devices_tab as dt
+
+    class _Box:
+        Warning = Ok = ActionRole = 0
+        __init__ = setIcon = setWindowTitle = setText = setStandardButtons = lambda self, *_a: None
+        addButton = exec_ = clickedButton = lambda self, *_a: None
+
+    monkeypatch.setattr(dt, "QMessageBox", _Box)
+
+
 @pytest.mark.parametrize("answer", [OK, FAIL_JSON], ids=["applied", "failed"])
 def test_an_edit_during_an_apply_still_has_to_be_applied(env, no_late_refresh, monkeypatch, answer):  # noqa: F811
     """The answer cleared the mark, and the next reload brought the old
     address back."""
-    from widgets import devices_tab as dt
     device = env.add()
     device["_needs_apply"] = True
-
-    class _Box:         # the "Device apply failed" dialog
-        Warning = Ok = ActionRole = 0
-        __init__ = setIcon = setWindowTitle = setText = setStandardButtons = lambda self, *_a: None
-        addButton = exec_ = clickedButton = lambda self, *_a: None
 
     def edited_meanwhile():
         device.update(IPv4="10.77.0.99", _needs_apply=True)
@@ -117,11 +137,30 @@ def test_an_edit_during_an_apply_still_has_to_be_applied(env, no_late_refresh, m
 
     _answers(env, {"/api/device/apply": edited_meanwhile})
     if answer is FAIL_JSON:
-        monkeypatch.setattr(dt, "QMessageBox", _Box)
+        _no_failure_dialog(monkeypatch)
     _apply_device(env, "isisB")
     assert device["_needs_apply"] is True
     if answer is OK:
         assert "changed while it was being applied" in env.results[0]["results"][0]
+
+
+def test_an_ospf_edit_during_a_failed_apply_keeps_the_mark_of_the_device(env, no_late_refresh, monkeypatch):  # noqa: F811
+    """"OSPF" was left as the mark, and Apply OSPF took that one away: the
+    new address, never applied, counted as applied."""
+    from utils.pending_apply import ospf_applied, ospf_edited
+    device = env.add(protocol="OSPF", key="ospf_config", config=OSPF)
+    device.update(IPv4="10.77.0.99", _needs_apply=True)
+
+    def edited_meanwhile():
+        ospf_edited(device)
+        return FAIL_JSON
+
+    _answers(env, {"/api/device/apply": edited_meanwhile})
+    _no_failure_dialog(monkeypatch)
+    _apply_device(env, "isisB")
+    assert device["_needs_apply"] is True
+    ospf_applied(device)
+    assert device["_needs_apply"] is True
 
 
 def test_an_apply_without_an_edit_clears_the_mark(env, no_late_refresh):  # noqa: F811
@@ -183,6 +222,66 @@ def test_vxlan_apply_does_not_bring_an_unticked_bgp_back(env, no_late_refresh, m
     body, = [body for url, body in env.posts if url == APPLY]
     assert body["protocols"] == ["VXLAN"]
     assert not body["bgp_config"] and not body["ospf_config"] and not body["dhcp_config"]
+
+
+TUNNELS = [VXLAN, {"vni": 200, "remote_peers": ["10.9.9.8"], "local_ip": "10.77.0.2"}]
+
+
+@pytest.mark.parametrize("how", ["vxlan-apply", "device-apply"])
+@pytest.mark.parametrize("count", [1, 2])
+def test_apply_sends_and_keeps_the_tunnels(env, no_late_refresh, count, how):  # noqa: F811
+    """Add VXLAN stores {"tunnels": [...]}. Both Applies took that for a
+    tunnel without a VNI: {} went to the server, which deleted them, and the
+    client forgot them and said "applied"."""
+    device = env.add(protocols=["VXLAN"], isis_config={}, vxlan_config={"tunnels": [dict(t) for t in TUNNELS[:count]]})
+    if how == "vxlan-apply":
+        assert "applied successfully" in _apply_vxlan(env)["results"][0]
+    else:
+        _apply_device(env, "isisB")
+    body, = [body for url, body in env.posts if url == APPLY]
+    sent = body["vxlan_config"]["tunnels"]
+    assert body["protocols"] == ["VXLAN"] and device["vxlan_config"]["tunnels"] == sent
+    assert [{key: tunnel[key] for key in VXLAN} for tunnel in sent] == TUNNELS[:count]
+    assert len({tunnel["vxlan_interface"] for tunnel in sent}) == count
+    assert all(tunnel["underlay_interface"] and tunnel["overlay_interface"] for tunnel in sent)
+
+
+def test_edit_device_shows_the_first_tunnel_and_keeps_the_others(env, monkeypatch):  # noqa: F811
+    """Its VXLAN fields were empty, so it could not be saved; with a VNI
+    typed in, the other tunnels were gone."""
+    device = env.add(protocols=["VXLAN"], isis_config={}, vxlan_config={"tunnels": [dict(t) for t in TUNNELS]})
+    seen = []
+
+    def change(dialog):
+        seen.append((dialog.vxlan_enable_checkbox.isChecked(), dialog.vxlan_vni_input.text(),
+                     dialog.vxlan_remote_input.text()))
+        dialog.vxlan_remote_input.setText("10.9.9.7")
+
+    _edit_device(env, monkeypatch, change)
+    assert seen == [(True, "100", "10.9.9.9")]
+    assert [(t["vni"], t["remote_peers"]) for t in device["vxlan_config"]["tunnels"]] == [
+        (100, ["10.9.9.7"]), (200, ["10.9.9.8"])]
+    assert device["VXLAN"] == "VNI 100 -> 10.9.9.7; VNI 200 -> 10.9.9.8"
+
+
+def test_a_pasted_device_gets_tunnels_of_its_own(env):  # noqa: F811
+    """It would have used the VXLAN interface of the device it was copied from."""
+    from PyQt5.QtWidgets import QLabel, QTreeWidget, QTreeWidgetItem
+    source = env.add(protocols=["VXLAN"], isis_config={}, vxlan_config={"tunnels": [
+        {**tunnel, "vxlan_interface": f"vx{tunnel['vni']}-db"} for tunnel in TUNNELS]})
+    tree = env.mw.server_tree = QTreeWidget()
+    server = QTreeWidgetItem(tree)
+    port = QTreeWidgetItem(server, ["ngt7"])
+    tree.setItemWidget(server, 0, QLabel("TG 0"))
+    label = QLabel("TG 0", tree.itemWidget(server, 0))
+    port.setSelected(True)
+    env.mw.copied_device = source
+    env.tab.paste_device_to_interface()
+    pasted, = env.mw.all_devices["TG 0 - ngt7"]
+    tunnels = pasted["vxlan_config"]["tunnels"]
+    assert [t["vni"] for t in tunnels] == [100, 200] and label is not None
+    assert {t["underlay_interface"] for t in tunnels} == {"ngt7"}
+    assert not {t["vxlan_interface"] for t in tunnels} & {"vx100-db", "vx200-db"}
 
 
 # ── Start and Stop ─────────────────────────────────────────────────

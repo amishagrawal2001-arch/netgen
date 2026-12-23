@@ -6609,70 +6609,15 @@ class DevicesTab(QWidget):
             else:
                 device_info["dhcp_config"] = {}
 
-            # Handle multiple tunnels format: {"tunnels": [tunnel1, tunnel2, ...]}
-            vxlan_config = device_info.get("vxlan_config", {})
-            logger.debug(f"Before processing, vxlan_config type: {type(vxlan_config)}, keys: {list(vxlan_config.keys()) if isinstance(vxlan_config, dict) else 'N/A'}")
-            if isinstance(vxlan_config, dict) and "tunnels" in vxlan_config:
-                # Multiple tunnels format - process each tunnel
-                tunnels = vxlan_config.get("tunnels", [])
-                logger.debug(f"Found {len(tunnels)} tunnel(s) in vxlan_config")
-                processed_tunnels = []
-                for idx, tunnel in enumerate(tunnels):
-                    logger.debug(f"Processing tunnel {idx+1}/{len(tunnels)}: VNI={tunnel.get('vni') if isinstance(tunnel, dict) else 'N/A'}, keys={list(tunnel.keys()) if isinstance(tunnel, dict) else 'N/A'}")
-                    if isinstance(tunnel, dict):
-                        # Ensure required fields are present before processing
-                        if not tunnel.get("vni") and not tunnel.get("VNI"):
-                            logger.debug(f"Tunnel {idx+1} missing VNI, skipping")
-                            continue
-                        processed_tunnel = self._with_vxlan_interfaces(
-                            tunnel,
-                            iface_label,
-                            device_info.get("VLAN", "0"),
-                            device_id=device_info.get("device_id"),
-                        )
-                        if processed_tunnel:
-                            processed_tunnels.append(processed_tunnel)
-                            logger.debug(f"Tunnel {idx+1} processed successfully, VNI={processed_tunnel.get('vni')}")
-                        else:
-                            # If processing failed but tunnel has VNI, preserve it anyway
-                            if tunnel.get("vni") or tunnel.get("VNI"):
-                                logger.debug(f"Tunnel {idx+1} processing returned empty but has VNI, preserving original")
-                                # Add interface info manually
-                                tunnel_copy = dict(tunnel)
-                                iface_norm = self._normalize_iface_label(iface_label)
-                                vlan_str = str(device_info.get("VLAN", "0") or "0")
-                                overlay_iface = iface_norm
-                                if vlan_str and vlan_str != "0":
-                                    overlay_iface = f"vlan{vlan_str}"
-                                tunnel_copy["underlay_interface"] = iface_norm
-                                tunnel_copy["overlay_interface"] = overlay_iface
-                                processed_tunnels.append(tunnel_copy)
-                            else:
-                                logger.debug(f"Tunnel {idx+1} processing returned empty and no VNI, skipping")
-                    else:
-                        logger.debug(f"Tunnel {idx+1} is not a dict, skipping")
-                if processed_tunnels:
-                    device_info["vxlan_config"] = {"tunnels": processed_tunnels}
-                    if "VXLAN" not in protocols_list:
-                        protocols_list.append("VXLAN")
-                    logger.debug(f"Processing {len(processed_tunnels)} VXLAN tunnel(s)")
-                else:
-                    logger.debug(f"No tunnels processed successfully, clearing vxlan_config")
-                    device_info["vxlan_config"] = {}
-            else:
-                # Single tunnel format (backward compatibility)
-                vxlan_config = self._with_vxlan_interfaces(
-                    vxlan_config,
-                    iface_label,
-                    device_info.get("VLAN", "0"),
-                    device_id=device_info.get("device_id"),
-                )
-                if vxlan_config:
-                    device_info["vxlan_config"] = vxlan_config
-                    if "VXLAN" not in protocols_list:
-                        protocols_list.append("VXLAN")
-                else:
-                    device_info["vxlan_config"] = {}
+            vxlan_config = self._with_vxlan_interfaces(
+                device_info.get("vxlan_config"),
+                iface_label,
+                device_info.get("VLAN", "0"),
+                device_id=device_info.get("device_id"),
+            )
+            device_info["vxlan_config"] = vxlan_config
+            if vxlan_config and "VXLAN" not in protocols_list:
+                protocols_list.append("VXLAN")
             
             payload = {
                 "device_id": device_id,
@@ -6770,12 +6715,9 @@ class DevicesTab(QWidget):
                 device_info.get("VLAN", "0"),
                 device_id=device_info.get("device_id"),
             )
-            if vxlan_config:
-                device_info["vxlan_config"] = vxlan_config
-                if "VXLAN" not in protocols_list:
-                    protocols_list.append("VXLAN")
-            else:
-                device_info["vxlan_config"] = {}
+            device_info["vxlan_config"] = vxlan_config
+            if vxlan_config and "VXLAN" not in protocols_list:
+                protocols_list.append("VXLAN")
             
             basic_payload = {
                 "device_id": device_id,
@@ -6842,6 +6784,10 @@ class DevicesTab(QWidget):
                 answer = None
             self.isis_handler.read_device_apply_answer(device_info, answer)
 
+            # Each of the next steps starts the container if Device Apply could
+            # not: then that warning is no longer true.
+            container_started = False
+
             # Step 2: Configure BGP if enabled
             protocols = device_info.get("protocols", [])
             bgp_config = basic_payload["bgp_config"]
@@ -6870,6 +6816,7 @@ class DevicesTab(QWidget):
                         device_info["_apply_error"] = "BGP configuration failed (check server logs)"
                     return False
                 logger.info(f"BGP configured for device {device_name}")
+                container_started = True
             else:
                 logger.debug(f"BGP not configured - protocols: {protocols}, bgp_config: {bgp_config}")
 
@@ -6886,6 +6833,7 @@ class DevicesTab(QWidget):
                         device_info["_apply_error"] = "OSPF configuration failed (check server logs)"
                     return False
                 logger.info(f"OSPF configured for device {device_name}")
+                container_started = True
             else:
                 logger.debug(f"OSPF not configured - protocols: {protocols}, ospf_config: {ospf_config}")
 
@@ -6902,11 +6850,13 @@ class DevicesTab(QWidget):
                         device_info["_apply_error"] = "ISIS configuration failed (check server logs)"
                     return False
                 logger.info(f"ISIS configured for device {device_name}")
+                # (Nothing is sent for one that is marked for removal.)
+                if not ISISHandler._is_isis_pending_removal(device_info):
+                    container_started = True
             else:
                 logger.debug(f"ISIS not configured - protocols: {protocols}, isis_config: {isis_config}")
 
-            # Each of these starts the container if Device Apply could not.
-            if bgp_config or ospf_config or isis_config:
+            if container_started:
                 device_info["_apply_warnings"] = [
                     w for w in device_info.get("_apply_warnings", []) if w.get("code") != "container_not_started"]
             return True
@@ -8133,21 +8083,16 @@ class DevicesTab(QWidget):
             # Fresh MAC (audit HIGH #4c).
             new_device["MAC Address"] = _fresh_mac(copied_device.get("MAC Address", ""))
 
-            # If the source had a VXLAN config, retarget its
-            # underlay_interface to the paste destination so it
-            # binds against the new port (matches the pre-rewrite
-            # behavior; only difference is we no longer rebuild the
-            # config from scratch).
+            # If the source had a VXLAN config, retarget its tunnels to
+            # the paste destination so they bind against the new port.
+            # Not with the source's vxlan_interface: that one is in use.
             vxlan_cfg = new_device.get("vxlan_config")
             if vxlan_cfg:
-                normalized = self._normalize_vxlan_config(vxlan_cfg)
-                if normalized:
-                    normalized["underlay_interface"] = self._normalize_iface_label(target_interface)
-                    if isinstance(normalized, dict) and "tunnels" in normalized:
-                        new_device["vxlan_config"] = normalized
-                    else:
-                        new_device["vxlan_config"] = {"tunnels": [normalized]}
-                    new_device["VXLAN"] = self._format_vxlan_summary(normalized)
+                tunnels = [{key: value for key, value in tunnel.items() if key != "vxlan_interface"}
+                           for tunnel in vxlan_cfg.get("tunnels") or [vxlan_cfg]]
+                new_device["vxlan_config"] = self._with_vxlan_interfaces(
+                    {"tunnels": tunnels}, target_interface, new_device.get("VLAN"), new_device["device_id"])
+                new_device["VXLAN"] = self._format_vxlan_summary(new_device["vxlan_config"])
 
             # Ensure protocols list survives the deep-copy (defensive;
             # the deep copy should preserve it already).
@@ -8859,6 +8804,10 @@ class DevicesTab(QWidget):
         # Lock released — VXLAN normalization touches helpers that
         # don't need the lock, and the subsequent assignments are
         # single-key writes that are individually GIL-safe.
+        old_tunnels = (device_info.get("vxlan_config") or {}).get("tunnels")
+        if new_vxlan_config and old_tunnels:
+            # The dialog has the first one only.
+            new_vxlan_config = {"tunnels": [new_vxlan_config, *old_tunnels[1:]]}
         normalized_edit_vxlan = self._with_vxlan_interfaces(
             new_vxlan_config,
             iface,
@@ -9176,6 +9125,8 @@ class DevicesTab(QWidget):
         return {}
 
     def _format_vxlan_summary(self, vxlan_config):
+        if isinstance(vxlan_config, dict) and vxlan_config.get("tunnels"):
+            return "; ".join(filter(None, map(self._format_vxlan_summary, vxlan_config["tunnels"])))
         config = self._normalize_vxlan_config(vxlan_config)
         if not config or not config.get("vni"):
             return ""
@@ -9200,6 +9151,14 @@ class DevicesTab(QWidget):
         Returns:
             Updated VXLAN configuration with interface fields
         """
+        # v0.5.428: Add VXLAN always stores {"tunnels": [...]}. Taken for one
+        # tunnel, that has no VNI, and Apply deleted them all.
+        if isinstance(vxlan_config, dict) and vxlan_config.get("tunnels"):
+            tunnels = [
+                self._with_vxlan_interfaces(tunnel, iface_label, vlan_value, device_id) or tunnel
+                for tunnel in vxlan_config["tunnels"]
+                if isinstance(tunnel, dict) and (tunnel.get("vni") or tunnel.get("VNI"))]
+            return {"tunnels": tunnels} if tunnels else {}
         config = self._normalize_vxlan_config(vxlan_config)
         if not config:
             return {}
