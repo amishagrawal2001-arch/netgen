@@ -78,6 +78,17 @@ def test_iommu_settings_follow_the_processor_of_the_server(
     assert get(server, "/api/admin/actions")["actions"][0]["action"] == "iommu"
 
 
+def test_the_reboot_after_iommu_settings_is_in_the_list(server, grub):
+    cpu("AuthenticAMD")
+    grub.write_text('GRUB_CMDLINE_LINUX=""\n')
+    code, answer = iommu(server, enable=True, reboot=True, confirm="REBOOT",
+                         force=True)
+    assert code == 200, answer
+    assert [(a["action"], a["target"], a["forced"]) for a in
+            get(server, "/api/admin/actions")["actions"]] == [
+        ("reboot", "", True), ("iommu", "on", True)]
+
+
 def test_iommu_settings_are_not_guessed(server, grub):
     before = grub.read_text()
     assert iommu(server, enable=True)[0] == 400     # no processor known

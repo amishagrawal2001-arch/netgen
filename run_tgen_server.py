@@ -777,11 +777,19 @@ def _require_bearer_token():
     return None
 
 
+def _request_log_level(status=200):
+    """Clients read the state all the time. That fills the log and pushes
+    out what matters, and the web server writes a line for each request
+    anyway. Changes and failures always get their own lines."""
+    return (logging.INFO if _changes_something() or status >= 400
+            else logging.DEBUG)
+
+
 # Global request/response logging to help trace API calls (including ISIS)
 @app.before_request
 def _log_request_info():
     try:
-        logging.info(f"[REQUEST] {request.method} {request.path} from {request.remote_addr}")
+        logging.log(_request_log_level(), f"[REQUEST] {request.method} {request.path} from {request.remote_addr}")
         # For ISIS endpoints, include payload
         if request.method == 'POST' and request.path.startswith('/api/device/isis'):
             try:
@@ -794,7 +802,8 @@ def _log_request_info():
 @app.after_request
 def _log_response_info(response):
     try:
-        logging.info(f"[RESPONSE] {response.status_code} for {request.method} {request.path}")
+        logging.log(_request_log_level(response.status_code),
+                    f"[RESPONSE] {response.status_code} for {request.method} {request.path}")
     except Exception:
         pass
     return response
@@ -1405,7 +1414,7 @@ def _install_state_load():
         pass
 
 
-def _install_started(kind, proc, log_path, unit, exit_code_path):
+def _install_started(kind, proc, log_path, unit, exit_code_path, force=False):
     """Record a new install; the caller holds _ADMIN_INSTALL_LOCK."""
     _job_states()[kind].update({
         "process": proc, "log_path": log_path, "systemd_unit": unit,
@@ -1414,7 +1423,7 @@ def _install_started(kind, proc, log_path, unit, exit_code_path):
         "finished_at": None, "return_code": None,
     })
     _install_state_save()
-    _admin_audit(f"install_{kind}", rc="ok")
+    _admin_audit(f"install_{kind}", rc="ok", force=force)
 
 
 def _stop_install(kind):
@@ -2647,6 +2656,8 @@ def api_streams_orphans_reap():
             f"terminated={result['terminated']} "
             f"killed={result['killed']} failed={result['failed']}"
         )
+        _admin_audit("orphans_reap", ", ".join(map(str, pids)),
+                     rc="fail" if result["failed"] else "ok")
         return jsonify(result)
     except Exception as exc:
         logging.exception("[orphans] reap failed")
@@ -22718,13 +22729,16 @@ def dpdk_configure_iommu():
             if reboot_needed:
                 admin_status.add_reboot_reason(
                     f"IOMMU was turned {target} in the boot settings")
-            _admin_audit("iommu", target, rc="ok", reboot=reboot and enable)
+            forced = _strict_true(data.get("force", False))
+            _admin_audit("iommu", target, rc="ok", force=forced,
+                         reboot=reboot and enable)
             # Reboot if requested
             if reboot and enable:
                 # Schedule reboot in 10 seconds
-                subprocess.Popen(["sh", "-c", "sleep 10 && reboot"], 
-                              stdout=subprocess.DEVNULL, 
+                subprocess.Popen(["sh", "-c", "sleep 10 && reboot"],
+                              stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
+                _admin_audit("reboot", rc="ok", force=forced)
                 return jsonify({
                     "success": True,
                     "message": f"IOMMU configured successfully. Server will reboot in 10 seconds.",
@@ -23755,12 +23769,14 @@ def api_admin_deps_install():
             ),
         }), 504
     except FileNotFoundError:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
             "error": "apt-get not found — this host isn't Debian/Ubuntu.",
         }), 500
     except Exception as exc:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
@@ -25214,8 +25230,9 @@ def api_admin_install_dpdk():
                 env=env, start_new_session=True,
             )
             _install_started("dpdk", new_proc, log_path, unit_name,
-                             exit_code_path)
+                             exit_code_path, force)
     except Exception as e:
+        _admin_audit("install_dpdk", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch install: {e}"}), 500
 
     return jsonify({
@@ -25916,8 +25933,9 @@ def api_admin_install_rdma():
                 env=env, start_new_session=True,
             )
             _install_started("rdma", new_proc, log_path, unit_name,
-                             exit_code_path)
+                             exit_code_path, force)
     except Exception as e:
+        _admin_audit("install_rdma", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch RDMA install: {e}"}), 500
 
     return jsonify({
@@ -26071,6 +26089,11 @@ def api_admin_upgrade_wheel():
                 raise ValueError(
                     f"wheel is for project {_project!r}, expected 'ostg-trafficgen'"
                 )
+            # From the package: the file name is whatever was typed.
+            wheel_version = next(
+                (_ln.split(":", 1)[1].strip()
+                 for _ln in _metadata.splitlines()
+                 if _ln.lower().startswith("version:")), "")
     except Exception as _ze:
         try:
             os.unlink(wheel_path)
@@ -26213,6 +26236,9 @@ def api_admin_upgrade_wheel():
             )
         except Exception as e:
             log_fh.close()
+            _admin_audit("upgrade", safe_name, rc="fail",
+                         version=wheel_version, sha256=wheel_sha256,
+                         force=options["force"])
             return jsonify({"ok": False, "error": f"Failed to spawn pip: {e}"}), 500
 
         _ADMIN_UPGRADE_STATE.update({
@@ -26234,7 +26260,8 @@ def api_admin_upgrade_wheel():
         })
         _admin_upgrade_persist()
         _delete_old_upgrades(keep=wheel_dir)
-    _admin_audit("upgrade", safe_name, rc="ok", sha256=wheel_sha256,
+    _admin_audit("upgrade", safe_name, rc="ok",
+                 version=wheel_version, sha256=wheel_sha256,
                  force=options["force"], busy=other_job["kind"] or "-",
                  **work)
 
@@ -30923,19 +30950,24 @@ def api_admin_interface_ip():
             return _refused("address_remove", [management], iface)
 
     cmd = ["ip", "addr", "add" if action == "add" else "del", f"{address}/{prefix}", "dev", iface]
+
+    def _record(rc):
+        _admin_audit(f"address_{action}", iface, rc=rc,
+                     address=f"{address}/{prefix}",
+                     force=_strict_true(data.get("force", False)))
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
     except Exception as e:
+        _record("fail")
         return jsonify({"error": f"ip command failed: {e}"}), 500
     if result.returncode != 0:
+        _record("fail")
         return jsonify({
             "error": (result.stderr or result.stdout or "ip command exited non-zero").strip(),
             "cmd": " ".join(cmd),
             "rc": result.returncode,
         }), 500
-    _admin_audit(f"address_{action}", iface, rc="ok",
-                 address=f"{address}/{prefix}",
-                 force=_strict_true(data.get("force", False)))
+    _record("ok")
     return jsonify({
         "success": True, "iface": iface, "action": action,
         "address": f"{address}/{prefix}",
@@ -32202,13 +32234,14 @@ def interface_admin(iface):
             ["ip", "link", "set", "dev", iface, state],
             capture_output=True, text=True, timeout=10,
         )
+        _admin_audit(f"iface_{state}", iface,
+                     rc="ok" if r.returncode == 0 else "fail",
+                     force=_strict_true(data.get("force", False)))
         if r.returncode != 0:
             return jsonify({
                 "ok": False,
                 "error": (r.stderr or r.stdout or "ip link set failed").strip(),
             }), 500
-        _admin_audit(f"iface_{state}", iface, rc="ok",
-                     force=_strict_true(data.get("force", False)))
         # Step 4 — read the kernel's view back so the client can
         # show the operator what actually happened (not just what
         # was asked).
@@ -32312,6 +32345,7 @@ def system_restart_service():
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM RESTART] failed to schedule: {exc}")
+        _admin_audit("restart", rc="fail")
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
@@ -32397,6 +32431,7 @@ def system_reboot():
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM REBOOT] failed to schedule: {exc}")
+        _admin_audit("reboot", rc="fail")
         return jsonify({
             "ok": False,
             "error": str(exc),
