@@ -828,6 +828,85 @@ def test_delete_then_add_again_before_apply(env, monkeypatch):
     assert not _marked(device)
 
 
+def _edit_isis(env, monkeypatch, metric):
+    """Edit IS-IS through its real dialog."""
+    from widgets.add_isis_dialog import AddIsisDialog
+
+    def accept(dialog):
+        dialog.metric_input.setText(metric)
+        return dialog.Accepted
+
+    monkeypatch.setattr(AddIsisDialog, "exec_", accept)
+    env.tab.update_isis_table()
+    env.tab.isis_table.selectRow(0)
+    env.tab.isis_handler.prompt_edit_isis()
+
+
+def test_editing_isis_does_not_bring_a_deleted_family_back(env, monkeypatch):
+    """The dialog has no family checkboxes in edit mode; its values replaced
+    the whole config, and without flags both families run."""
+    device = env.add(IPv6="2001:db8::2", config=dict(BOTH, route_pools={"IPv4": ["p4"]}))
+    _delete_rows(env, "IPv6")
+    _edit_isis(env, monkeypatch, "77")
+    config = device["isis_config"]
+    assert config["metric"] == "77"
+    assert _flags(config) == (True, False) and _families(env) == ["IPv4"]
+    assert config["route_pools"]["IPv4"] == ["p4"]
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+def test_editing_the_device_does_not_bring_a_deleted_family_back(env, monkeypatch, old_format):
+    device = env.add(IPv6="2001:db8::2", config=BOTH)
+    if old_format:
+        _old_format(device, BOTH)
+    _delete_rows(env, "IPv6")
+    assert _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    assert _flags(device["isis_config"]) == (True, False) and _families(env) == ["IPv4"]
+
+
+def test_inline_edit_does_not_bring_an_unticked_family_back(env, monkeypatch):
+    """Edit Device updates isis_config only. The inline edit then merged into
+    the older is_is_config, where IPv6 was still on."""
+    device = env.add(IPv6="2001:db8::2")
+    env.tab._update_device_protocol("isisB", "IS-IS", dict(BOTH))
+    _edit_device(env, monkeypatch, lambda d: d.isis_toggle_ipv6.setChecked(False))
+    assert _flags(device["isis_config"]) == (True, False)
+    _edit_hello(env, "7")
+    assert device["isis_config"]["hello_interval"] == "7"
+    assert _flags(device["isis_config"]) == (True, False)
+
+
+@pytest.mark.parametrize("change,expected", [
+    pytest.param(lambda d: None, (True, True), id="both"),
+    pytest.param(lambda d: d.isis_toggle_ipv6.setChecked(False), (True, False), id="ipv6-unticked"),
+    pytest.param(lambda d: d.ipv6_checkbox.setChecked(False), (True, False), id="no-ipv6-address"),
+    pytest.param(lambda d: (d.dhcp_enable_checkbox.setChecked(True),
+                            d.dhcp_mode_combo.setCurrentText("Client"),
+                            d.isis_toggle_ipv6.setChecked(False)), (True, False), id="dhcp-client"),
+])
+def test_adding_several_devices_sets_the_ticked_families(env, monkeypatch, change, expected):
+    from PyQt5.QtWidgets import QTreeWidgetItem
+    from widgets import devices_tab as dt
+
+    def accept(dialog):
+        dialog.ipv4_checkbox.setChecked(True)
+        dialog.ipv6_checkbox.setChecked(True)
+        dialog.isis_enable_checkbox.setChecked(True)
+        dialog.increment_checkbox_mac.setChecked(True)
+        dialog.increment_count.setValue(2)
+        change(dialog)
+        return dialog.Accepted
+
+    monkeypatch.setattr(dt.AddDeviceDialog, "exec_", accept)
+    server = QTreeWidgetItem(env.mw.server_tree, ["TG 0"])
+    port = QTreeWidgetItem(server, ["ngt1"])
+    env.mw.server_tree.setCurrentItem(port)
+    env.tab.prompt_add_device()
+    devices = [d for lst in env.mw.all_devices.values() for d in lst]
+    assert len(devices) == 2, env.boxes
+    assert [_flags(d["isis_config"]) for d in devices] == [expected] * 2
+
+
 # ── C3: Start / Stop failures reach the user ──────────────────────
 
 PROTOCOLS = [

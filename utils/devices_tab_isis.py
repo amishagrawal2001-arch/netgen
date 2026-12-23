@@ -277,9 +277,7 @@ class ISISHandler:
             return
 
         # Get current ISIS configuration
-        # protocols is a list (e.g., ["OSPF", "BGP", "ISIS"]), not a dict
-        # ISIS config is stored separately in isis_config or is_is_config
-        current_isis = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
+        current_isis = self._isis_config(device_info)
 
         # Create dialog with current ISIS configuration in edit mode
         from widgets.add_isis_dialog import AddIsisDialog
@@ -289,6 +287,9 @@ class ISISHandler:
             return
 
         new_isis_config = dialog.get_values()
+        # The edit dialog has no address families or route pools: keep them.
+        if not self._is_isis_pending_removal(device_info):
+            new_isis_config = {**current_isis, **new_isis_config}
         
         # Update the device with new ISIS configuration
         if isinstance(device_info["protocols"], dict):

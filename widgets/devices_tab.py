@@ -7530,9 +7530,13 @@ class DevicesTab(QWidget):
                         if current_vlan and current_vlan != "0":
                             incremented_isis_config["interface"] = f"vlan{current_vlan}"
                     
-                    # Update IPv4/IPv6 enabled flags based on incremented addresses
-                    incremented_isis_config["ipv4_enabled"] = bool(current_ipv4)
-                    incremented_isis_config["ipv6_enabled"] = bool(current_ipv6)
+                    # Update IPv4/IPv6 enabled flags based on incremented addresses.
+                    # v0.5.428: the server follows them, so a family unticked in
+                    # the dialog stays off, and a DHCP client, which has no
+                    # address yet, keeps what was ticked.
+                    if not (dhcp_config and (dhcp_config.get("mode") or "client").lower() == "client"):
+                        for _flag, _addr in (("ipv4_enabled", current_ipv4), ("ipv6_enabled", current_ipv6)):
+                            incremented_isis_config[_flag] = bool(_addr) and isis_config.get(_flag, True)
                     
                     # Initialize protocols as list and isis_config as separate field
                     # (Canonical key is isis_config; legacy is_is_config no longer
@@ -8255,9 +8259,7 @@ class DevicesTab(QWidget):
 
             existing_bgp  = device_info.get("bgp_config")  or {}
             existing_ospf = device_info.get("ospf_config") or {}
-            existing_isis = (device_info.get("isis_config")
-                             or device_info.get("is_is_config")
-                             or {})
+            existing_isis = ISISHandler._isis_config(device_info)
             existing_dhcp = device_info.get("dhcp_config") or {}
 
             bgp_on  = ("BGP"  in protocols_set) and bool(existing_bgp)
@@ -8454,6 +8456,11 @@ class DevicesTab(QWidget):
                     dialog.isis_area_id_input.setText(
                         str(existing_isis.get("area_id", ""))
                     )
+                # Else saving any change turns a deleted family on again.
+                if hasattr(dialog, "isis_toggle_ipv4") and hasattr(dialog, "isis_toggle_ipv6"):
+                    _isis_v4, _isis_v6 = ISISHandler._isis_families(device_info, existing_isis)
+                    dialog.isis_toggle_ipv4.setChecked(_isis_v4)
+                    dialog.isis_toggle_ipv6.setChecked(_isis_v6)
 
             # Refresh the dialog's protocol dropdown + visibility now
             # that the enable-checkboxes reflect actual state.
@@ -11256,7 +11263,8 @@ class DevicesTab(QWidget):
                         logging.debug(f"[UPDATE PROTOCOL] Updating {device_name} with {protocol} config, key: {config_key}")
                         # For ISIS, check both is_is_config and isis_config for backward compatibility
                         if protocol in ["IS-IS", "ISIS"]:
-                            existing_config = device.get(config_key, {}) or device.get("isis_config", {})
+                            # The mirror can be older: only isis_config is always updated.
+                            existing_config = device.get("isis_config") or device.get(config_key) or {}
                             # v0.5.428: IS-IS was deleted here and the server
                             # refused it. Adding it again cancels the removal
                             # and starts clean: nothing deleted is merged in.
