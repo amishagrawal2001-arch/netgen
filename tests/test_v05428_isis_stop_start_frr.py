@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1641,16 +1642,25 @@ def _device_apply(rig, **over):
     return rig.post("/api/device/apply", body)
 
 
-def _device_apply_held(rig):
+@contextmanager
+def _hold_apply_thread(pending):
+    """What Device Apply starts in the background goes to `pending`."""
+    real = threading.Thread
+
+    def _thread(*args, target=None, **kwargs):
+        if getattr(target, "__name__", "") != "_configure_protocols_background":
+            return real(*args, target=target, **kwargs)
+        return MagicMock(start=lambda: pending.append(target))
+
+    with patch.object(threading, "Thread", _thread):
+        yield
+
+
+def _device_apply_held(rig, **over):
     """Device Apply; returns what it left to its background thread."""
     pending = []
-
-    class _Thread:
-        def __init__(self, target=None, daemon=None):
-            self.start = lambda: pending.append(target)
-
-    with patch.object(threading, "Thread", _Thread):
-        assert _device_apply(rig).status_code == 200
+    with _hold_apply_thread(pending):
+        assert _device_apply(rig, **over).status_code == 200
 
     def _run():
         with patch("utils.bgp.configure_bgp_for_device") as bgp, patch("time.sleep"):
@@ -2013,6 +2023,266 @@ def test_delete_stops_and_forgets_under_one_lock(rig, monkeypatch):
     # A plain Stop is no removal.
     assert rig.toggle("stop").status_code == 200
     assert isis.isis_removal_count(DEVICE_ID) == before + 1
+
+
+# ─── IS-IS unticked in Edit Device, then Device Apply ────────────────
+#
+# The request then has no IS-IS label and no config. Apply emptied the row
+# and left IS-IS running in FRR, where no client could reach it any more.
+
+
+def _untick(rig, **over):
+    """That Device Apply, without its background thread."""
+    with _hold_apply_thread([]):
+        resp = _device_apply(rig, **{"protocols": ["BGP"], "isis_config": {}, **over})
+    assert resp.status_code == 200, resp.get_json()
+    return resp.get_json()
+
+
+def _assert_isis_kept(rig, protocols):
+    assert ROUTER in rig.frr.routers and rig.frr.isis_ifaces() == {"ngt0", "lo"}
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert rig.row()["protocols"] == protocols
+
+
+@pytest.mark.parametrize("over, left", [
+    ({}, ["BGP"]), ({"protocols": "BGP"}, ["BGP"]), ({"protocols": []}, []),
+    ({"isis_config": None}, ["BGP"]), ({"isis_config": "{}"}, ["BGP"]),
+], ids=repr)
+@pytest.mark.parametrize("label", ["IS-IS", "ISIS"])
+def test_unticked_isis_leaves_frr_and_the_row(rig, quiet_host, label, over, left):
+    from utils import isis
+    rig.add_device(protocols=["BGP", label])
+    rig.configure()
+    _attach_pools(rig, **{NET: ["P1"]})
+    before = isis.isis_removal_count(DEVICE_ID)
+    answer = _untick(rig, **over)
+    assert "warnings" not in answer
+    rig.frr.assert_no_isis()
+    assert "router bgp 65001" in rig.frr.running_config()
+    _assert_forgotten(rig, left)
+    assert rig.db.get_device_route_pools(DEVICE_ID) == OTHER_POOLS
+    assert isis.isis_removal_count(DEVICE_ID) == before + 1
+    with patch("utils.bgp.configure_bgp_for_device"):
+        assert _device_start(rig).status_code == 200
+    rig.frr.assert_no_isis()
+    # Nothing left to remove.
+    _untick(rig, **over)
+    assert isis.isis_removal_count(DEVICE_ID) == before + 1
+
+
+@pytest.mark.parametrize("without", [["isis_config"], ["protocols"], ["protocols", "isis_config"]],
+                         ids="+".join)
+def test_apply_that_does_not_mention_isis_leaves_it_alone(rig, quiet_host, without):
+    """A script may send addresses only. Apply emptied the row then too."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    body = {"device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv4_mask": "30", "protocols": ["BGP"], "isis_config": {}}
+    for key in without:
+        del body[key]
+    with _hold_apply_thread([]):
+        assert rig.post("/api/device/apply", body).status_code == 200
+    _assert_isis_kept(rig, (["BGP"] if "protocols" in body else []) + ["IS-IS"])
+
+
+@pytest.mark.parametrize("over", [
+    {"protocols": ["BGP", "IS-IS"]}, {"protocols": "BGP,ISIS"}, {"isis_config": "{broken"},
+], ids=repr)
+def test_apply_with_only_half_of_isis_leaves_it_alone(rig, quiet_host, over):
+    """E.g. an old session, with the config inside its protocols dict."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    assert "warnings" not in _untick(rig, **over)
+    _assert_isis_kept(rig, ["BGP", "IS-IS"])
+
+
+def test_apply_with_the_removal_marker_does_not_remove(rig, quiet_host):
+    """Apply on the ISIS table does."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    assert "warnings" not in _untick(rig, protocols=["BGP", "IS-IS"],
+                                     isis_config={"_marked_for_removal": True})
+    assert ROUTER in rig.frr.routers
+    assert rig.remove_marked().status_code == 200
+    rig.frr.assert_no_isis()
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["exited", "missing"])
+def test_unticked_isis_without_a_running_container(rig, quiet_host, missing):
+    import docker
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    _stop_container(rig)
+    if missing:
+        rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
+    assert "warnings" not in _untick(rig)
+    _assert_forgotten(rig, ["BGP"])
+    rig.mgr.client.containers.get.side_effect = None
+    with patch("utils.bgp.configure_bgp_for_device"), patch("time.sleep"):
+        assert _device_start(rig).status_code == 200
+    rig.frr.assert_no_isis()
+
+
+def _dhcp_client(rig, monkeypatch):
+    """Its container has another name, taken from the dhcp_mode of the row."""
+    import docker
+    rig.add_device(protocols=["DHCP", "ISIS"], ipv4_address="", dhcp_mode="client",
+                   dhcp_config={"mode": "client"})
+    rig.configure()
+    container = rig.mgr.client.containers.get.return_value
+    rig.mgr._get_container_name.side_effect = lambda device_id, *_a, **_k: (
+        "dhcp-frr-" if (rig.row() or {}).get("dhcp_mode") == "client" else "ostg-frr-") + device_id
+
+    def _get(name):
+        if not name.startswith("dhcp-frr-"):
+            raise docker.errors.NotFound(name)
+        return container
+
+    rig.mgr.client.containers.get.side_effect = _get
+    monkeypatch.setattr(rig.srv, "ensure_dhcp_services", lambda *_a, **_k: {"success": True})
+
+
+@pytest.mark.parametrize("over", [
+    {"protocols": ["DHCP"], "dhcp_config": {"mode": "client"}},
+    {"protocols": ["BGP"]},         # static addresses from now on
+], ids=["stays-client", "becomes-static"])
+def test_unticked_isis_of_a_dhcp_client(rig, quiet_host, monkeypatch, over):
+    _dhcp_client(rig, monkeypatch)
+    assert "warnings" not in _untick(rig, bgp_config={}, **over)
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, over["protocols"])
+
+
+def test_dhcp_client_with_isis_keeps_it(rig, quiet_host, monkeypatch):
+    """Apply takes "IS-IS" off the protocols of a DHCP client."""
+    _dhcp_client(rig, monkeypatch)
+    _untick(rig, protocols=["DHCP", "IS-IS"], bgp_config={}, dhcp_config={"mode": "client"},
+            isis_config=_client_config("ngt0"))
+    assert ROUTER in rig.frr.routers
+    assert rig.row()["isis_config"]["area_id"] == NET
+
+
+def test_unticked_isis_with_a_new_vlan(rig, quiet_host):
+    rig.add_device(protocols=["BGP", "IS-IS"], vlan="20")
+    rig.configure(interface="vlan20")
+    assert rig.frr.isis_ifaces() == {"vlan20", "lo"}
+    _untick(rig, vlan="30")
+    rig.frr.assert_no_isis()
+    assert rig.row()["vlan"] == 30
+
+
+def test_unticked_isis_with_vxlan(rig, quiet_host):
+    rig.add_device(protocols=["IS-IS"])
+    rig.configure()
+    vxlan = {"vni": 100, "local_ip": "10.77.0.1", "remote_peers": ["10.77.0.2"]}
+    with patch.object(rig.srv.vxlan_utils, "ensure_vxlan_interface",
+                      return_value={"success": True, "config": vxlan, "interface": "vxlan100"}):
+        _untick(rig, protocols=["VXLAN"], bgp_config={}, vxlan_config=vxlan)
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["VXLAN"])
+
+
+@pytest.mark.parametrize("failure", ["frr", "docker", "row", "forget"])
+def test_unticked_isis_that_cannot_be_removed(rig, quiet_host, monkeypatch, failure):
+    """The rest is applied; the row keeps its IS-IS and the answer says so."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    real_get, real_update = rig.db.get_device, rig.db.update_device
+    if failure == "frr":
+        rig.frr.reject[f"no {ROUTER}"] = reason = "% Unknown command: no router isis CORE"
+    elif failure == "docker":
+        reason = "docker is down"
+        rig.mgr.client.containers.get.side_effect = RuntimeError(reason)
+    elif failure == "row":
+        reason = "database is locked"
+
+        def _get(device_id, strict=False):
+            if strict:
+                raise sqlite3.OperationalError(reason)
+            return real_get(device_id)
+        monkeypatch.setattr(rig.db, "get_device", _get)
+    else:
+        reason = "saved configuration could not be deleted"
+        monkeypatch.setattr(rig.db, "update_device", lambda d, data:
+                            False if data.get("isis_config") == {} else real_update(d, data))
+    answer = _untick(rig, ipv4="10.77.0.5")
+    assert answer["status"] == "applied"
+    warning, = answer["warnings"]
+    assert warning["code"] == "isis_not_removed"
+    assert "may still be running" in warning["message"] and reason in warning["message"]
+    row = real_get(DEVICE_ID)
+    assert row["isis_config"]["area_id"] == NET and row["protocols"] == ["BGP", "IS-IS"]
+    assert row["ipv4_address"] == "10.77.0.5"
+
+    # The next try, from either button.
+    rig.frr.reject.clear()
+    rig.mgr.client.containers.get.side_effect = None
+    monkeypatch.setattr(rig.db, "get_device", real_get)
+    monkeypatch.setattr(rig.db, "update_device", real_update)
+    if failure == "docker":
+        assert rig.remove_marked().status_code == 200
+    else:
+        assert "warnings" not in _untick(rig)
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
+def test_unticked_isis_beats_the_thread_of_an_earlier_apply(rig, quiet_host):
+    """Apply, untick, Apply: the first one has yet to configure IS-IS."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    first = _device_apply_held(rig)
+    second = _device_apply_held(rig, protocols=["BGP"], isis_config={})
+    first()
+    second()
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
+def test_isis_applied_while_the_unticked_one_is_removed(rig, quiet_host, monkeypatch):
+    """The row write that follows must not empty the new config."""
+    from utils import isis
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    real = isis.remove_isis
+
+    def _remove(*args, **kwargs):
+        done = real(*args, **kwargs)
+        assert rig.apply(_client_config(metric="20")).status_code == 200
+        return done
+
+    monkeypatch.setattr(isis, "remove_isis", _remove)
+    _untick(rig)
+    assert rig.row()["isis_config"]["metric"] == "20"
+    assert rig.row()["protocols"] == ["BGP", "ISIS"]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_import_of_a_device_without_isis(rig, quiet_host, refused):
+    """Import sends each device through Device Apply."""
+    import requests
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    if refused:
+        rig.frr.reject[f"no {ROUTER}"] = "% Unknown command: no router isis CORE"
+    device = json.loads(json.dumps(dict(rig.row(), protocols=["BGP"], isis_config={}), default=str))
+
+    def _local_post(url, json=None, timeout=None):
+        resp = rig.post(url[url.index("/api/"):], json)
+        return MagicMock(status_code=resp.status_code, text=resp.get_data(as_text=True), json=resp.get_json)
+
+    with patch.object(requests, "post", _local_post), _hold_apply_thread([]):
+        body = rig.post("/api/devices/import", {"devices": [device]}).get_json()
+    assert (body["imported"], body["failed"]) == (1, 0), body
+    if refused:
+        error, = body["errors"]
+        assert error.startswith(DEVICE_NAME) and "IS-IS could not be removed" in error
+        assert ROUTER in rig.frr.routers
+        assert rig.row()["isis_config"]["area_id"] == NET
+    else:
+        assert body["errors"] == []
+        rig.frr.assert_no_isis()
+        _assert_forgotten(rig, ["BGP"])
 
 
 # ─── The shared normaliser ───────────────────────────────────────────

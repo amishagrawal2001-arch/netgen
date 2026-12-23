@@ -467,6 +467,40 @@ def remove_isis(device_db: Any, device_id: str, device_name: str = None,
         return True
 
 
+def _request_drops_isis(request: Dict[str, Any]) -> bool:
+    """v0.5.428: True when a Device Apply request says the device has no
+    IS-IS: both keys are there, without a config or the label. One that
+    leaves a key out does not say so."""
+    return ("isis_config" in request and str(request["isis_config"] or "{}").strip() == "{}"
+            and request.get("protocols") is not None
+            and not any(_is_isis_label(p) for p in protocol_list(request["protocols"])))
+
+
+def drop_unticked_isis(device_db: Any, device_id: str, device_name: str,
+                       request: Dict[str, Any]) -> Tuple[bool, str]:
+    """v0.5.428: Device Apply: remove the IS-IS of the row when the request
+    drops it (unticked in Edit Device). Apply used to empty the row only;
+    FRR ran on with an IS-IS that no client could see any more.
+
+    Returns (keep, error). ``keep``: the row must go on holding its IS-IS,
+    since the request says nothing about it or, with an ``error``, since
+    the removal failed."""
+    if _isis_config_dict(request.get("isis_config")):
+        return False, ""    # a config, or the removal marker (has its own Apply)
+    drops = _request_drops_isis(request)
+    try:
+        row = device_db.get_device(device_id, strict=True)
+    except Exception as exc:
+        return True, str(exc) if drops else ""
+    if not row or not row_has_isis(row):
+        return False, ""
+    if not drops:
+        return True, ""
+    if remove_isis(device_db, device_id, device_name):
+        return False, ""
+    return True, pop_isis_error() or "see the server log"
+
+
 def store_started_isis(device_db: Any, device_id: str, isis_config: Dict[str, Any],
                        removals: Optional[int]) -> None:
     """v0.5.428: Start on an IS-IS that was added but never applied. The

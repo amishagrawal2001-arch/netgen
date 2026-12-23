@@ -4634,7 +4634,9 @@ def apply_device():
 
     try:
         device_id = data.get("device_id")
-        from utils.isis import isis_removal_count, isis_unless_removed, keep_stored_isis
+        from utils.isis import (
+            drop_unticked_isis, isis_removal_count, isis_unless_removed, keep_stored_isis,
+        )
         isis_removals = isis_removal_count(device_id)
         device_name = data.get("device_name", "")
         interface = data.get("interface", "")
@@ -5862,6 +5864,18 @@ def apply_device():
                 logging.warning(f"[DEVICE APPLY] Error adding host route to IPv6 gateway: {e}")
                 result["ipv6_gateway_route_added"] = False
         
+        # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
+        # is replaced below (vtysh may not answer yet in a new one) and before
+        # the row is written (its dhcp_mode names the container).
+        isis_kept, apply_warnings = False, []
+        if device_id:
+            isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
+            if isis_error:
+                logging.error(f"[DEVICE APPLY] IS-IS of {device_name} ({device_id}) not removed: {isis_error}")
+                apply_warnings.append({
+                    "code": "isis_not_removed",
+                    "message": f"IS-IS could not be removed and may still be running: {isis_error}"})
+
         # Step 6: Ensure FRR container exists (even for VXLAN-only devices) and configure loopback IPs
         needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
         container_exists = False
@@ -6150,7 +6164,7 @@ def apply_device():
                 # v0.5.428: IS-IS deleted since this request came in: its
                 # copy of the config must not go into the row.
                 with isis_unless_removed(device_id, isis_removals) as isis_wanted:
-                    if not isis_wanted:
+                    if isis_kept or not isis_wanted:
                         keep_stored_isis(device_data, device_db.get_device(device_id))
                     if not existing_device:
                         logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
@@ -6536,7 +6550,7 @@ def apply_device():
                     if update_data:
                         update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
                         with isis_unless_removed(device_id, isis_removals) as isis_wanted:
-                            if not isis_wanted:
+                            if isis_kept or not isis_wanted:
                                 keep_stored_isis(update_data, device_db.get_device(device_id))
                             device_db.update_device(device_id, update_data)
                         logging.info(f"[DEVICE APPLY] Updated device {device_name} in database with: {list(update_data.keys())}")
@@ -6679,10 +6693,10 @@ def apply_device():
             device_name=device_name,
             interface=interface,
         )
-        return jsonify({
-            "status": "applied",
-            "details": result
-        }), 200
+        answer = {"status": "applied", "details": result}
+        if apply_warnings:
+            answer["warnings"] = apply_warnings  # as in the BGP configure answer
+        return jsonify(answer), 200
 
     except Exception as e:
         logging.error(f"[DEVICE APPLY ERROR] Failed to apply device configuration: {e}")
@@ -15864,6 +15878,9 @@ def import_devices():
                 )
                 if r.status_code == 200:
                     imported += 1
+                    for warning in (r.json() or {}).get("warnings") or []:
+                        errors.append(f"{entry.get('device_name') or entry.get('device_id')}: "
+                                      f"{warning.get('message')}")
                 else:
                     failed += 1
                     name = entry.get("device_name") or entry.get("device_id") or "?"
