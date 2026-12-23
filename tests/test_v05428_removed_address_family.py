@@ -395,6 +395,118 @@ def test_bgp_partial_apply_is_unchanged_without_a_deleted_family(env):
     assert sent["_apply_address_families"] == ["ipv4"] and LIST not in sent
 
 
+# ── BGP: every way to lose a family's last neighbor lists the family ─
+
+def _clear_cell(env, monkeypatch, af):
+    BGP.rows(env)
+    row = [t for _, t in BGP.shown(env)].index(LABEL[af])
+    env.tab.bgp_table.item(row, 3).setText("")
+
+
+def _edit_bgp(env, monkeypatch, af):
+    """Edit BGP on the family's row: tick the other family instead."""
+    from widgets.add_bgp_dialog import AddBgpDialog
+
+    def other_only(dialog):
+        getattr(dialog, f"{af}_enabled").setChecked(False)
+        getattr(dialog, f"{OTHER[af]}_enabled").setChecked(True)
+        return dialog.Accepted
+
+    monkeypatch.setattr(AddBgpDialog, "exec_", other_only)
+    env.tab.bgp_table.selectRow([t for _, t in BGP.shown(env)].index(LABEL[af]))
+    BGP.click(env, "edit")
+
+
+def _add_bgp(env, monkeypatch, af):
+    """Add BGP with only the other family ticked."""
+    from widgets.add_bgp_dialog import AddBgpDialog
+
+    def other_only(dialog):
+        getattr(dialog, f"{af}_enabled").setChecked(False)
+        getattr(dialog, f"{OTHER[af]}_enabled").setChecked(True)
+        getattr(dialog, f"bgp_neighbor_{OTHER[af]}_input").setText(
+            DUAL[BGP][f"bgp_neighbor_{OTHER[af]}"])
+        return dialog.Accepted
+
+    monkeypatch.setattr(AddBgpDialog, "exec_", other_only)
+    _select_device(env, "dev1")
+    env.tab.prompt_add_bgp()
+
+
+def _no_address(env, monkeypatch, af):
+    _edit_device(env, monkeypatch, BGP,
+                 lambda d: getattr(d, f"{af}_checkbox").setChecked(False))
+
+
+def _no_gateway(env, monkeypatch, af):
+    _edit_device(env, monkeypatch, BGP,
+                 lambda d: getattr(d, f"{af}_gateway_input").setText(""))
+
+
+LOSE = pytest.mark.parametrize(
+    "lose", [_clear_cell, _edit_bgp, _add_bgp, _no_address, _no_gateway],
+    ids=lambda f: f.__name__.strip("_"))
+GATEWAYS = {"IPv4 Gateway": "10.77.0.1", "IPv6 Gateway": "2001:db8::1"}
+
+
+@FAMILY
+@LOSE
+@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "survivor-selected"])
+def test_bgp_family_that_lost_its_last_neighbor_is_removed(env, monkeypatch, lose, af, select):
+    """Its row is gone, so only the other family can be selected. The Apply
+    was partial then: the session kept running, out of sight."""
+    device = _add(env, BGP, **GATEWAYS)
+    lose(env, monkeypatch, af)
+    assert device["bgp_config"][LIST] == [af]
+    assert BGP.shown(env) == [("dev1", LABEL[OTHER[af]])]
+    env.answer = FAIL_JSON
+    assert f"{LABEL[af]} BGP may still be running" in BGP.apply(env, select)
+    env.answer = OK
+    BGP.apply(env, select)
+    sent, = _sent(env, BGP)
+    assert sent[LIST] == [af] and "_apply_address_families" not in sent
+    assert not sent.get(f"bgp_neighbor_{af}")
+    assert LIST not in device["bgp_config"]
+
+
+@FAMILY
+def test_bgp_cleared_neighbor_is_retired_until_one_is_typed_in_again(env, monkeypatch, af):
+    device = _add(env, BGP)
+    _clear_cell(env, monkeypatch, af)
+    # As after Delete: Edit Device would add a ticked family again
+    assert device["bgp_config"][f"{af}_enabled"] is False
+    # The table is not rebuilt yet: the empty cell is still there
+    row = [r[2] for r in env.rows(env.tab.bgp_table)].index(LABEL[af])
+    env.tab.bgp_table.item(row, 3).setText(DUAL[BGP][f"bgp_neighbor_{af}"])
+    assert LIST not in device["bgp_config"]
+    assert device["bgp_config"][f"{af}_enabled"] is True
+
+
+def test_bgp_clearing_one_of_several_neighbors_keeps_the_family(env, monkeypatch):
+    device = _add(env, BGP, config=dict(DUAL[BGP], bgp_neighbor_ipv6="2001:db8::1,2001:db8::9"))
+    _clear_cell(env, monkeypatch, "ipv6")
+    config = device["bgp_config"]
+    assert config["bgp_neighbor_ipv6"] == "2001:db8::9"
+    assert LIST not in config and config["ipv6_enabled"] is True
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+@pytest.mark.parametrize("handler", ["tab", "bgp_handler"])
+def test_bgp_edit_of_one_family_does_not_remove_the_other(env, monkeypatch, handler, old_format):
+    """Not even when the config has no flag for it, or is in the old format."""
+    from widgets.add_bgp_dialog import AddBgpDialog
+    monkeypatch.setattr(AddBgpDialog, "exec_", lambda d: d.Accepted)
+    device = _add(env, BGP, config=_without_flags(BGP, "ipv4", "ipv6"))
+    if old_format:
+        device["protocols"] = {"BGP": device.pop("bgp_config")}
+    BGP.rows(env)
+    env.tab.bgp_table.selectRow(0)
+    (env.tab if handler == "tab" else env.tab.bgp_handler).prompt_edit_bgp()
+    assert LIST not in _config(BGP, device)
+    assert _config(BGP, device).get("ipv6_enabled") is not False
+    assert BGP.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
+
+
 # ── OSPF configs without flags: nothing is off that was not deleted ──
 
 def _edit_ospf(env, monkeypatch, area=None):
@@ -428,9 +540,7 @@ def test_ospf_edit_without_flags_does_not_turn_a_family_off(env, monkeypatch, mi
     assert device["ospf_config"]["ipv6_enabled"] is True
 
 
-@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "row-selected"])
-def test_ospf_add_without_flags_does_not_turn_the_other_family_off(env, monkeypatch, select):
-    """Add only adds, also when the config does not say what is on."""
+def _add_ospf_ipv6(env, monkeypatch):
     from widgets.add_ospf_dialog import AddOspfDialog
 
     def ipv6_only(dialog):
@@ -439,13 +549,27 @@ def test_ospf_add_without_flags_does_not_turn_the_other_family_off(env, monkeypa
         return dialog.Accepted
 
     monkeypatch.setattr(AddOspfDialog, "exec_", ipv6_only)
-    _add(env, OSPF, config=_without_flags(OSPF, "ipv4", "ipv6"))
     _select_device(env, "dev1")
     env.tab.ospf_handler.prompt_add_ospf()
+
+
+@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "row-selected"])
+def test_ospf_add_without_flags_does_not_turn_the_other_family_off(env, monkeypatch, select):
+    """Add only adds, also when the config does not say what is on."""
+    _add(env, OSPF, config=_without_flags(OSPF, "ipv4", "ipv6"))
+    _add_ospf_ipv6(env, monkeypatch)
     assert OSPF.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
     OSPF.apply(env, select)
     sent, = _sent(env, OSPF)
     assert sent["ipv4_enabled"] is sent["ipv6_enabled"] is True
+
+
+def test_ospf_add_to_an_old_format_device_only_adds(env, monkeypatch):
+    device = _add(env, OSPF, config=dict(DUAL[OSPF], ipv6_enabled=False))
+    device["protocols"] = {"OSPF": device.pop("ospf_config")}
+    _add_ospf_ipv6(env, monkeypatch)
+    assert LIST not in _config(OSPF, device)
+    assert OSPF.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
 
 
 def test_ospf_with_both_families_off_is_not_a_removal(env):

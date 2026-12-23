@@ -111,9 +111,20 @@ def removed_families(device, protocol, config):
     return sorted((listed & set(FAMILIES)) - active_families(device, protocol, config))
 
 
+def families_on_server(device, protocol):
+    """The address families of `protocol` the server may be running: the ones
+    that are on here, and the deleted ones it did not confirm yet."""
+    if is_pending_removal(device, protocol):
+        return set(FAMILIES)
+    config = protocol_config(device, protocol)
+    return (active_families(device, protocol, config)
+            | set(removed_families(device, protocol, config)))
+
+
 def list_removed_families(device, protocol, config, removed=()):
     """Add `removed` to the deleted families in `config`, and take off the
-    ones it turns on. Returns `config`."""
+    ones it turns on. So with families_on_server() of before a change, it
+    lists what the change took away. Returns `config`."""
     config[REMOVED_FAMILIES] = [*(config.get(REMOVED_FAMILIES) or []), *removed]
     config[REMOVED_FAMILIES] = removed_families(device, protocol, config)
     if not config[REMOVED_FAMILIES]:
@@ -1768,19 +1779,11 @@ class BGPHandler:
             merged_bgp_config["bgp_neighbor_ipv6"] = new_bgp_config.get("bgp_neighbor_ipv6", "")
             merged_bgp_config["bgp_update_source_ipv6"] = new_bgp_config.get("bgp_update_source_ipv6", "")
             merged_bgp_config["ipv6_enabled"] = new_bgp_config.get("ipv6_enabled", True)
-            # Preserve IPv4 fields
-            merged_bgp_config["bgp_neighbor_ipv4"] = current_bgp.get("bgp_neighbor_ipv4", "")
-            merged_bgp_config["bgp_update_source_ipv4"] = current_bgp.get("bgp_update_source_ipv4", "")
-            merged_bgp_config["ipv4_enabled"] = current_bgp.get("ipv4_enabled", False)
         else:
             # Update IPv4 fields only
             merged_bgp_config["bgp_neighbor_ipv4"] = new_bgp_config.get("bgp_neighbor_ipv4", "")
             merged_bgp_config["bgp_update_source_ipv4"] = new_bgp_config.get("bgp_update_source_ipv4", "")
             merged_bgp_config["ipv4_enabled"] = new_bgp_config.get("ipv4_enabled", True)
-            # Preserve IPv6 fields
-            merged_bgp_config["bgp_neighbor_ipv6"] = current_bgp.get("bgp_neighbor_ipv6", "")
-            merged_bgp_config["bgp_update_source_ipv6"] = current_bgp.get("bgp_update_source_ipv6", "")
-            merged_bgp_config["ipv6_enabled"] = current_bgp.get("ipv6_enabled", False)
         
         # Update common fields (these apply to both families)
         merged_bgp_config["bgp_mode"] = new_bgp_config.get("bgp_mode", merged_bgp_config.get("bgp_mode", "eBGP"))
@@ -1788,12 +1791,6 @@ class BGPHandler:
         merged_bgp_config["bgp_remote_asn"] = new_bgp_config.get("bgp_remote_asn", merged_bgp_config.get("bgp_remote_asn", ""))
         merged_bgp_config["bgp_keepalive"] = new_bgp_config.get("bgp_keepalive", merged_bgp_config.get("bgp_keepalive", "30"))
         merged_bgp_config["bgp_hold_time"] = new_bgp_config.get("bgp_hold_time", merged_bgp_config.get("bgp_hold_time", "90"))
-        
-        # Update the device with merged BGP configuration
-        if isinstance(device_info["protocols"], dict):
-            device_info["protocols"]["BGP"] = merged_bgp_config
-        else:
-            device_info["bgp_config"] = merged_bgp_config
         
         # Update the device using the protocol update method
         self.parent._update_device_protocol(device_name, "BGP", merged_bgp_config)
@@ -1989,6 +1986,7 @@ class BGPHandler:
                 if neighbor_ip_item and neighbor_type_item:
                     neighbor_ip = neighbor_ip_item.text().strip()
                     neighbor_type = neighbor_type_item.text()
+                    families_before = families_on_server(device_info, "BGP")
                     
                     # Validate IP address format
                     try:
@@ -2023,7 +2021,7 @@ class BGPHandler:
                             # If index is beyond current list, add new IP
                             ipv4_ips.append(neighbor_ip)
                         
-                        bgp_config["bgp_neighbor_ipv4"] = ",".join(ipv4_ips)
+                        bgp_config["bgp_neighbor_ipv4"] = ",".join(filter(None, ipv4_ips))
                     elif neighbor_type == "IPv6":
                         # Update IPv6 neighbor IPs - find the correct IPv6 row index
                         # IPv6 rows come after IPv4 rows, so we need to find which IPv6 row this is
@@ -2039,7 +2037,14 @@ class BGPHandler:
                             # If index is beyond current list, add new IP
                             ipv6_ips.append(neighbor_ip)
                         
-                        bgp_config["bgp_neighbor_ipv6"] = ",".join(ipv6_ips)
+                        bgp_config["bgp_neighbor_ipv6"] = ",".join(filter(None, ipv6_ips))
+                    
+                    # v0.5.428: clearing a family's last neighbor deletes the
+                    # family, like Delete. Typing one in again undoes that.
+                    af = neighbor_type.lower()
+                    if af in families_before:
+                        bgp_config[f"{af}_enabled"] = bool(bgp_config[f"bgp_neighbor_{af}"])
+                        list_removed_families(device_info, "BGP", bgp_config, [af])
             
             elif column == 4:  # Source IP changed (column 4 after adding BGP Status)
                 source_ip_item = self.parent.bgp_table.item(row, 4)
