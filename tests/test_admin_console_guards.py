@@ -85,6 +85,10 @@ TAKE_AWAY = [
     ("/api/interface/reset", {"interface": "TG 0 - Port: eno1"}),
     ("/api/admin/interface_ip", {"iface": "eno1", "action": "remove",
                                  "address": "10.0.0.5", "prefix_len": 24}),
+    ("/api/device/cleanup", {"interface": "eno1"}),
+    # either one alone does not limit it to the addresses of a device
+    ("/api/device/cleanup", {"interface": "eno1", "device_specific": True}),
+    ("/api/device/cleanup", {"interface": "eno1", "device_id": "d1"}),
 ]
 
 
@@ -163,6 +167,61 @@ def test_the_second_name_of_the_management_card_is_no_way_round(
         assert r.get_json()["code"] == "MANAGEMENT_CARD"
         assert r.get_json()["type_to_confirm"] == "eno1"
     assert changed_something(server) == []
+
+
+def cleanup(server, **body):
+    return post(server, "/api/device/cleanup", body)
+
+
+def test_a_cleanup_of_the_management_card_can_be_forced(server):
+    server.host.answer("ip", "addr", "show",
+                       out="    inet 10.0.0.5/24 scope global eno1\n"
+                           "    inet6 2001:db8::5/64 scope global\n"
+                           "    inet6 fe80::1/64 scope link\n")
+    server.host.answer("ip", "addr", "del")
+    r = cleanup(server, interface="eno1", force=True, confirm="eno1")
+    assert (r.status_code, r.get_json()["removed_ips"]) == (
+        200, ["10.0.0.5/24", "2001:db8::5/64"])
+
+
+def test_a_cleanup_for_one_device_needs_no_question(server, monkeypatch):
+    """What the client sends when a device is changed or removed. It takes
+    away the addresses of that device only."""
+    monkeypatch.setattr(server.srv, "_is_ip_owned_by_device",
+                        lambda ip, device, card: ip == "10.0.0.7")
+    server.host.answer("ip", "addr", "show",
+                       out="    inet 10.0.0.5/24 scope global eno1\n"
+                           "    inet 10.0.0.7/24 scope global eno1\n")
+    server.host.answer("ip", "addr", "del")
+    r = cleanup(server, interface="eno1", device_specific=True,
+                device_id="d1", vlan="0", cleanup_only=True)
+    assert (r.status_code, r.get_json()["removed_ips"]) == (
+        200, ["10.0.0.7/24"])
+
+
+def test_a_cleanup_does_not_remove_the_management_vlan(server):
+    host = server.host
+    host.on_top("vlan20", "eno1")
+    host.default4 = "default via 10.0.0.1 dev vlan20 proto static\n"
+    host.answer("ip", "link", "show", "vlan20")
+    host.answer("ip", "link", "show", "vlan20@eno1", code=1)
+    for more in ({"remove_vlan": True}, {}):
+        r = cleanup(server, interface="eno1", vlan="20", **more)
+        assert (r.status_code, r.get_json()["type_to_confirm"]) == (
+            409, "vlan20")
+    assert changed_something(server) == []
+
+
+def test_a_cleanup_removes_a_vlan_of_a_test_card(server):
+    """The client does this when the VLAN of a device is changed."""
+    host = server.host
+    host.on_top("vlan30", "ens2f0")
+    for words in (("show",), ("set",), ("del",)):
+        host.answer("ip", "link", *words)
+    r = cleanup(server, interface="ens2f0", vlan="30", remove_vlan=True,
+                cleanup_only=True)
+    assert (r.status_code, r.get_json()["removed_vlan"]) == (200, "vlan30")
+    assert host.ran("del", "vlan30")
 
 
 def test_a_test_card_can_be_named_by_its_second_name(server):
@@ -567,6 +626,70 @@ def test_a_package_install_waits_for_other_installs(server, monkeypatch):
     r = post(server, "/api/admin/deps/install", {"name": "lldpd"})
     assert (r.status_code, r.get_json()["code"]) == (409, "BUSY")
     assert not server.host.ran("apt-get")
+
+
+@pytest.fixture
+def rdma_tools_missing(server, monkeypatch):
+    """The package install that the server starts by itself. apt-get asks
+    what the server says meanwhile and puts it into the returned list."""
+    from utils import system_deps
+    during = []
+
+    def apt_get(cmd):
+        if cmd[0] == "apt-get":
+            r = post(server, "/api/system/restart_service", headers=PAGE)
+            during.append((cmd[1], r.status_code, r.get_json().get("code")))
+        return cmd[0] == "apt-get"
+    server.host.answers.insert(0, (apt_get, 0, ""))
+    monkeypatch.setattr(system_deps, "_attempted", False)
+    monkeypatch.setattr(system_deps, "_is_killed", lambda: False)
+    monkeypatch.setattr(system_deps, "_perftest_installed", lambda: False)
+    monkeypatch.setattr(system_deps, "_detect_package_manager",
+                        lambda: "apt")
+    monkeypatch.setattr(system_deps, "_log", lambda *a: None)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    return during
+
+
+def test_the_package_install_at_the_start_counts_as_running(
+        server, rdma_tools_missing):
+    from utils.system_deps import ensure_rdma_userspace_installed
+    ensure_rdma_userspace_installed(turn=server.srv._package_install_turn)
+    assert [d[1:] for d in rdma_tools_missing] == [(409, "BUSY")] * 2
+    assert server.srv._busy()["kind"] == ""
+    row = server.client.get("/api/admin/actions").get_json()["actions"][-1]
+    assert (row["action"], row["target"], row["caller"]) == (
+        "install_package", "RDMA tools", "this server")
+    source = inspect.getsource(server.srv.main)
+    assert "(turn=_package_install_turn)" in source
+
+
+def test_the_package_install_at_the_start_waits_for_its_turn(
+        server, rdma_tools_missing, monkeypatch):
+    """An install that outlived a restart still holds the package lock."""
+    from utils.system_deps import ensure_rdma_userspace_installed
+    srv, waits = server.srv, []
+    install_running(server)
+
+    def sleep(seconds):
+        waits.append(seconds)
+        assert not rdma_tools_missing
+        if len(waits) == 3:
+            srv._job_states()["dpdk"].update(process=None)
+    monkeypatch.setattr(srv.time, "sleep", sleep)
+    ensure_rdma_userspace_installed(turn=srv._package_install_turn)
+    assert len(waits) == 3 and len(rdma_tools_missing) == 2
+
+
+def test_the_package_install_at_the_start_gives_up_in_the_end(
+        server, rdma_tools_missing):
+    from functools import partial
+    from utils.system_deps import ensure_rdma_userspace_installed
+    install_running(server)
+    ensure_rdma_userspace_installed(
+        turn=partial(server.srv._package_install_turn, wait=0))
+    assert not rdma_tools_missing
+    assert server.srv._busy()["kind"] == "dpdk"
 
 
 def test_only_one_install_at_a_time(server):

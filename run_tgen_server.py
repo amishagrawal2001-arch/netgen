@@ -974,6 +974,8 @@ _CARD_ACTIONS = {
     "down": "Turning it off",
     "reset": "Resetting it",
     "address": "Removing this address",
+    "cleanup": "Removing its addresses",
+    "remove": "Removing it",
 }
 
 
@@ -1477,6 +1479,29 @@ def _install_refusal(kind, force):
                         f"until it has finished.")
     refusal["log_path"] = _job_states()[kind].get("log_path")
     return _refused(f"install_{kind}", [refusal])
+
+
+@contextlib.contextmanager
+def _package_install_turn(name="RDMA tools", wait=1800, poll=5):
+    """Around an install that the server starts by itself: waits until no
+    other one runs, then counts as the running one. A restart in between
+    would leave the packages half installed."""
+    until = time.monotonic() + wait
+    while True:
+        with _ADMIN_INSTALL_LOCK:
+            busy = _busy()
+            if not busy["kind"]:
+                _ADMIN_PACKAGE_STATE.update(
+                    name=name, started_at=datetime.now().isoformat())
+                break
+        if time.monotonic() >= until:
+            raise TimeoutError(busy["text"])
+        time.sleep(poll)
+    try:
+        _admin_audit("install_package", name, rc="ok")
+        yield
+    finally:
+        _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
 
 
 def _last_install():
@@ -14365,7 +14390,11 @@ def populate_mapping():
 @app.route("/api/device/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_device_interface():
-    """Clean up IP addresses from an interface (remove all IPs) or remove entire VLAN interface."""
+    """Clean up IP addresses from an interface (remove all IPs) or remove entire VLAN interface.
+
+    Answers 409 for the management card unless "force" is true and
+    "confirm" holds its name. Removing the addresses of one device
+    ("device_specific" with "device_id") needs neither."""
     data = request.get_json()
     interface = data.get("interface")
     vlan = data.get("vlan", "0")
@@ -14398,9 +14427,19 @@ def cleanup_device_interface():
                 actual_interface = new_interface
         else:
             actual_interface = interface
-        
+
+        whole_vlan = bool(remove_vlan and vlan != "0")
+        whole_card = whole_vlan or not (device_specific and device_id)
+        did = "vlan_remove" if whole_vlan else "address_remove"
+        forced = _strict_true(data.get("force", False))
+        if whole_card:
+            management = _management_card_refusal(
+                "remove" if whole_vlan else "cleanup", actual_interface)
+            if management and not _confirmed(management, data):
+                return _refused(did, [management], actual_interface)
+
         # Check if we should remove the entire VLAN interface
-        if remove_vlan and vlan != "0":
+        if whole_vlan:
             # First, bring down the interface
             down_result = subprocess.run(["ip", "link", "set", actual_interface, "down"], 
                                        capture_output=True, text=True, timeout=5)
@@ -14408,10 +14447,12 @@ def cleanup_device_interface():
             # Then remove the VLAN interface
             remove_result = subprocess.run(["ip", "link", "del", actual_interface], 
                                          capture_output=True, text=True, timeout=5)
-            
+
+            _admin_audit(did, actual_interface, force=forced,
+                         rc="ok" if remove_result.returncode == 0 else "fail")
             if remove_result.returncode == 0:
                 return jsonify({
-                    "success": True, 
+                    "success": True,
                     "message": f"VLAN interface {actual_interface} removed successfully",
                     "removed_vlan": actual_interface,
                     "interface": actual_interface
@@ -14480,9 +14521,12 @@ def cleanup_device_interface():
                     removed_ips.append(ip_part)
                     # Remove from device mapping
                     _remove_ip_from_device_mapping(ip_addr, device_id, actual_interface)
-        
+
+        if whole_card:
+            _admin_audit(did, actual_interface, rc="ok", force=forced,
+                         address=", ".join(removed_ips))
         return jsonify({
-            "success": True, 
+            "success": True,
             "message": f"Interface {actual_interface} cleaned up successfully",
             "removed_ips": removed_ips,
             "interface": actual_interface
@@ -29903,12 +29947,15 @@ def _save_action(action, target, fields):
     try:
         caller = request.remote_addr or ""
     except RuntimeError:    # not in a request
-        caller = ""
+        caller = "this server"
     row = {
         "time": datetime.now().astimezone().isoformat(timespec="seconds"),
         "action": str(action), "target": str(target or "")[:200],
         "caller": caller, "forced": fields.get("force") is True,
         "rc": "refused" if rc == "busy" else rc[:40],
+        # Only these: error texts and the like can hold anything.
+        **{key: str(fields[key])[:100] for key in
+           ("address", "version", "sha256") if fields.get(key)},
     }
     with _ADMIN_ACTIONS_LOCK:
         os.makedirs(os.path.dirname(_ADMIN_ACTIONS_FILE), exist_ok=True)
@@ -32596,7 +32643,7 @@ def main(argv=None):
         def _rdma_userspace_autoinstall():
             try:
                 from utils.system_deps import ensure_rdma_userspace_installed
-                ensure_rdma_userspace_installed()
+                ensure_rdma_userspace_installed(turn=_package_install_turn)
             except Exception as e:
                 logging.warning(f"[STARTUP RDMA AUTO-INSTALL] failed: {e}")
 
