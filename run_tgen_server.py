@@ -14733,6 +14733,21 @@ def get_device_bgp_status_batch():
         }), 500
 
 
+def _stop_all_frr_containers():
+    """Stop the running FRR containers of all devices. v0.5.428: a DHCP
+    client's (dhcp-frr-<id>) too; those kept running, BGP and OSPF with them."""
+    from utils.frr_docker import FRRDockerManager, _CONTAINER_NAME_PREFIXES, _strip_container_prefix
+    frr_manager = FRRDockerManager()
+    try:
+        for container in frr_manager.client.containers.list():
+            if container.name.startswith(_CONTAINER_NAME_PREFIXES):
+                device_id = _strip_container_prefix(container.name)
+                frr_manager.stop_frr_container(device_id)
+                logging.info(f"Stopped FRR container for device {device_id}")
+    except Exception as e:
+        logging.warning(f"Failed to stop some FRR containers: {e}")
+
+
 @app.route("/api/bgp/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_bgp_routes():
@@ -14751,20 +14766,8 @@ def cleanup_bgp_routes():
             return jsonify(body), status
         else:
             # Clean up all devices - stop all FRR containers
-            from utils.frr_docker import FRRDockerManager
-            
-            frr_manager = FRRDockerManager()
-            
-            # Get all running FRR containers and stop them
-            try:
-                containers = frr_manager.client.containers.list(filters={"name": frr_manager.container_prefix})
-                for container in containers:
-                    device_id_from_container = container.name.replace(f"{frr_manager.container_prefix}-", "")
-                    frr_manager.stop_frr_container(device_id_from_container)
-                    logging.info(f"Stopped FRR container for device {device_id_from_container}")
-            except Exception as e:
-                logging.warning(f"Failed to stop some FRR containers: {e}")
-            
+            _stop_all_frr_containers()
+
             # Also clean up system FRR if any
             try:
                 from utils import bgp
@@ -14833,20 +14836,8 @@ def cleanup_ospf_routes():
             }), 200
         else:
             # Clean up all devices - stop all FRR containers
-            from utils.frr_docker import FRRDockerManager
-            
-            frr_manager = FRRDockerManager()
-            
-            # Get all running FRR containers and stop them
-            try:
-                containers = frr_manager.client.containers.list(filters={"name": frr_manager.container_prefix})
-                for container in containers:
-                    device_id_from_container = container.name.replace(f"{frr_manager.container_prefix}-", "")
-                    frr_manager.stop_frr_container(device_id_from_container)
-                    logging.info(f"Stopped FRR container for device {device_id_from_container}")
-            except Exception as e:
-                logging.warning(f"Failed to stop some FRR containers: {e}")
-            
+            _stop_all_frr_containers()
+
             # Also clean up system FRR if any
             try:
                 from utils import ospf

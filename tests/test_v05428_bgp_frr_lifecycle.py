@@ -560,7 +560,7 @@ def rig(monkeypatch, tmp_path):
             self.client = client
 
         def _get_container_name(self, device_id, device_name=None, dhcp_mode=None):
-            return f"ostg-frr-{device_id}"
+            return frr.name
 
         def vrf_name_for_device(self, _device_id):
             return VRF
@@ -1114,6 +1114,25 @@ def test_start_puts_back_bgp_that_frr_lost(rig):
     rig.frr.bgp.clear()
     assert rig.start(cfg, A4) == 200, rig.last
     assert {h: sorted(ls) for h, ls in rig.blocks().items()} == before
+
+
+def test_stop_start_and_delete_on_a_dhcp_client(rig):
+    """Its container is dhcp-frr-<id>. Start cut only "ostg-frr-" off that
+    name and took the rest for the device id."""
+    del rig.containers[rig.frr.name]
+    rig.frr.name = f"dhcp-frr-{DEVICE_ID}"
+    rig.containers[rig.frr.name] = rig.frr
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client", "ipv4_address": "10.77.0.1/24"})
+    cfg = config(pools={A4: ["p4"], A6: ["p6"]})
+    assert rig.configure(cfg) == 200, rig.last
+    before = {h: sorted(ls) for h, ls in rig.blocks().items()}
+    assert rig.stop(cfg) == 200 and rig.neighbors() == {A4: True, A6: True}
+    assert rig.start(cfg) == 200 and rig.neighbors() == {A4: False, A6: False}
+    rig.frr.bgp.clear()
+    assert rig.start(cfg) == 200, rig.last
+    assert {h: sorted(ls) for h, ls in rig.blocks().items()} == before
+    assert rig.delete() == 200, rig.last
+    assert_bgp_deleted(rig)
 
 
 def test_start_restores_pools_of_bgp_neighbors_only(rig, monkeypatch):

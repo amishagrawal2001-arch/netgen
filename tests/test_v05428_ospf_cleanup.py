@@ -8,7 +8,7 @@ anyway. The database kept OSPF, so the next Device Start brought it back.
 from __future__ import annotations
 
 import threading
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -274,3 +274,18 @@ def test_stopped_container_stays_stopped(rig):
     assert rig.cleanup().status_code == 200
     assert rig.container.status == "exited" and not rig.container.start.called
     assert_db_without_ospf(rig)
+
+
+@pytest.mark.parametrize("protocol", ["ospf", "bgp"])
+def test_cleanup_of_all_devices_includes_dhcp_clients(rig, protocol):
+    """Only ostg-frr-* was listed: a DHCP client went on running."""
+    names = [f"ostg-frr-{DEVICE_ID}", "dhcp-frr-client-1", "netgen-db", "my-ostg-frr-notes"]
+    running = []
+    for name in names:
+        running.append(MagicMock())
+        running[-1].name = name       # MagicMock(name=...) is something else
+    rig.mgr.client.containers.list.side_effect = lambda all=False, filters=None: [
+        c for c in running if not filters or filters["name"] in c.name]
+    with patch("utils.bgp.cleanup_all_bgp_routes"), patch("utils.ospf.cleanup_all_ospf_routes"):
+        assert rig.post(f"/api/{protocol}/cleanup", {}).status_code == 200
+    assert [c.args for c in rig.mgr.stop_frr_container.call_args_list] == [(DEVICE_ID,), ("client-1",)]
