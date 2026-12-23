@@ -91,7 +91,9 @@ def test_a_failed_dpdk_step_is_no_plain_success(installer, state, reason):
     assert "successfully" not in it.text
     assert "installation completed, but without DPDK" in it.text
     end = it.text[it.text.index("Next steps"):]
-    assert f"DPDK is NOT installed: {reason}" in end and "install_dpdk.sh" in end
+    assert f"DPDK is NOT installed: {reason}" in end
+    # Typed in as it is, it must not ask about boot settings or cards.
+    assert "resources/dpdk/install_dpdk.sh --auto" in end
 
 
 def test_a_script_that_ends_without_a_word(installer):
@@ -134,11 +136,31 @@ def test_no_dpdk_was_asked_for(installer):
 
 def test_only_the_packages(installer):
     it = installer(skip_dpdk_build=True)
-    it.dpdk_script('echo "skip=$SKIP_BUILD"; echo "DPDK-RESULT failed reason=DPDK was not built."; exit 1')
+    it.dpdk_script('echo "skip=$SKIP_BUILD"; echo "DPDK-RESULT skipped reason=DPDK was not built."; exit 4')
     it.run()
     assert "skip=1" in it.dpdk_log.read_text()
     assert "completed successfully!" in it.text and it.warnings == []
     assert "started with --skip-dpdk-build. DPDK was not built." in it.text
+
+
+@pytest.mark.parametrize("state, reason", [
+    ("no-internet", "This server has no internet access, and DPDK needs packages that are not here: meson."),
+    ("failed", "An earlier package install on this server was cut off.")])
+def test_only_the_packages_but_they_are_missing(installer, state, reason):
+    """It said 'the packages were handled' and 'completed successfully'."""
+    it = installer(skip_dpdk_build=True)
+    it.dpdk_script(f"echo 'DPDK-RESULT {state} reason={reason}'; exit 3")
+    it.run()
+    assert "successfully" not in it.text and "but without DPDK" in it.text
+    assert f"DPDK is not installed: {reason}" in it.warnings
+
+
+def test_a_card_that_dpdk_can_not_use_is_named(installer):
+    it = installer()
+    it.dpdk_script("echo 'DPDK-RESULT ok reason=Set up RDMA first.'")
+    it.run()
+    assert "✓ DPDK is installed" in it.text
+    assert [w.strip() for w in it.warnings] == ["Set up RDMA first."]
 
 
 # ── other wrong lines ───────────────────────────────────────────────

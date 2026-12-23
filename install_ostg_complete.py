@@ -1819,17 +1819,17 @@ class NetgenInstaller:
         answer = self.run_command(
             f"grep -a ^DPDK-RESULT {shlex.quote(log_path)}", check=False, capture_output=True)
         lines = (answer.stdout or "").strip().splitlines()
-        match = re.match(r"DPDK-RESULT (ok|failed|no-internet) reason=(.*)", lines[-1]) if lines else None
+        match = re.match(r"DPDK-RESULT (ok|failed|no-internet|skipped) reason=(.*)", lines[-1]) if lines else None
         if match is None:
             self._dpdk_not_installed(f"The DPDK script ended without a result. See {log_path} on the server.")
         elif match.group(1) == "ok":
-            self.dpdk_result = ("ok", "")
+            self.dpdk_result = ("ok", match.group(2).strip())
             self.log("✓ DPDK is installed")
-        elif self.skip_dpdk_build:
+        elif match.group(1) == "skipped":
             # Asked for: the packages are there, DPDK itself is not.
             self.dpdk_result = ("skipped", "The install was started with --skip-dpdk-build. "
                                 + match.group(2).strip())
-            self.log("The packages that DPDK needs were handled; DPDK itself was not built.")
+            self.log(match.group(2).strip())
         else:
             self._dpdk_not_installed(match.group(2).strip(), match.group(1))
 
@@ -1842,6 +1842,8 @@ class NetgenInstaller:
         state, reason = self.dpdk_result
         if state == "ok":
             self.log(f"{step}. ✓ DPDK is installed")
+            if reason:      # a card that it can't use yet
+                self.log(f"   {reason}", "WARNING")
             return
         self.log(f"{step}. DPDK is NOT installed: {reason}",
                  "INFO" if state == "skipped" else "WARNING")
@@ -1849,7 +1851,7 @@ class NetgenInstaller:
         if state == "no-internet":
             self.log("   Give the server internet access first.")
         self.log("   To install it: admin console > Install DPDK, or on the server:")
-        self.log(f"   sudo bash {INSTALL_DIR}/resources/dpdk/install_dpdk.sh")
+        self.log(f"   sudo bash {INSTALL_DIR}/resources/dpdk/install_dpdk.sh --auto")
 
     def install_ai_dependencies(self):
         """Install AI/ML dependencies for AI-powered features"""
