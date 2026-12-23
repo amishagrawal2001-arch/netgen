@@ -287,6 +287,41 @@ def test_ipv4_turned_off_on_a_static_device_is_not_a_delete(rig):
     assert rig.frr.attached("IPv4")
 
 
+def _timers(rig):
+    return sorted(line for line in rig.frr.ifaces["ngt0"] if "interval" in line)
+
+
+@pytest.mark.parametrize("path", ["configure", "device apply"])
+@pytest.mark.parametrize("scope", ["IPv4", "IPv6"])
+def test_timers_of_a_scoped_apply_do_not_reach_the_other_family(rig, scope, path):
+    """The timers have one key for both families. The other one kept its own
+    in FRR, but got the new ones at the next Start."""
+    config = both(hello_interval="5", dead_interval="20", _apply_address_families=[scope])
+    resp = rig.configure(config) if path == "configure" else apply_device(rig, config)
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    before = _timers(rig)
+    word = {"IPv4": "ip ospf", "IPv6": "ipv6 ospf6"}
+    assert f"{word[scope]} hello-interval 5" in before
+    assert f"{word[OTHER[scope]]} hello-interval 5" not in before
+    _stop_start(rig)
+    assert _timers(rig) == before
+    # The client reads the config back and sends it with the next changes.
+    config = dict(rig.row()["ospf_config"], hello_interval="7", dead_interval="28")
+    assert rig.configure(dict(config, _apply_address_families=[scope])).status_code == 200
+    before = _timers(rig)
+    assert f"{word[scope]} hello-interval 7" in before
+    assert not [line for line in before if line.startswith(word[OTHER[scope]] + " hello")]
+    _stop_start(rig)
+    assert _timers(rig) == before
+    # A full apply gives both what the client shows for both.
+    assert rig.configure(config).status_code == 200
+    _stop_start(rig)
+    assert [line for line in _timers(rig) if "hello" in line] == [
+        "ip ospf hello-interval 7", "ipv6 ospf6 hello-interval 7"]
+    assert not [key for key in rig.row()["ospf_config"] if key.startswith("hello_interval_")]
+
+
 def test_device_apply_stores_bgp_without_the_deleted_family(rig):
     from unittest.mock import patch
     with patch("utils.bgp.configure_bgp_for_device", return_value=True) as bgp:

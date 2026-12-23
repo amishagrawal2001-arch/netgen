@@ -681,6 +681,10 @@ def _configure_ospf_neighbor_locked(
         router_id_from_config = ospf_config.get("router_id", "")
         hello_interval = ospf_config.get("hello_interval", "10")
         dead_interval = ospf_config.get("dead_interval", "40")
+        # v0.5.428: one for both families, unless the stored config has a
+        # family's own (from an apply of the other one alone).
+        hello = {af: ospf_config.get(f"hello_interval_{af}") or hello_interval for af in ("ipv4", "ipv6")}
+        dead = {af: ospf_config.get(f"dead_interval_{af}") or dead_interval for af in ("ipv4", "ipv6")}
         # Support separate graceful restart for IPv4 and IPv6, with backward compatibility
         # CRITICAL: Check if keys exist, not just truthiness, to properly handle False values
         graceful_restart = ospf_config.get("graceful_restart", False)  # For backward compatibility
@@ -869,8 +873,8 @@ def _configure_ospf_neighbor_locked(
             # when the container is created, not via vtysh commands here
             vtysh_commands.extend([
                 f"interface {interface}",
-                f" ip ospf hello-interval {hello_interval}",
-                f" ip ospf dead-interval {dead_interval}",
+                f" ip ospf hello-interval {hello['ipv4']}",
+                f" ip ospf dead-interval {dead['ipv4']}",
                 f" ip ospf area {area_id_ipv4}",
                 " no ip ospf passive",  # Use modern interface-level command
             ])
@@ -907,8 +911,8 @@ def _configure_ospf_neighbor_locked(
             # when the container is created, not via vtysh commands here
             vtysh_commands.extend([
                 f"interface {interface}",
-                f" ipv6 ospf6 hello-interval {hello_interval}",
-                f" ipv6 ospf6 dead-interval {dead_interval}",
+                f" ipv6 ospf6 hello-interval {hello['ipv6']}",
+                f" ipv6 ospf6 dead-interval {dead['ipv6']}",
                 f" ipv6 ospf6 area {area_id_ipv6}",
             ])
             

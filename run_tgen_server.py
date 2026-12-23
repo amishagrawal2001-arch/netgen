@@ -392,6 +392,19 @@ def _ospf_config_without(config, families, deleted=()):
     return config
 
 
+# Both address families share these in the client. _ospf_config_in_scope
+# stores ``<key>_ipv4`` / ``<key>_ipv6`` when a family runs with another value.
+_OSPF_TIMERS = {"hello_interval": "10", "dead_interval": "40"}
+
+
+def _ospf_config_without_family_timers(config):
+    """v0.5.428: a copy of an OSPF config without the families' own timers.
+    The client reads those from the database and sends them back, but shows
+    and changes only the shared ones."""
+    own = [f"{timer}_{af}" for timer in _OSPF_TIMERS for af in ("ipv4", "ipv6")]
+    return {key: value for key, value in config.items() if key not in own}
+
+
 def _ospf_config_in_scope(sent, stored, scope):
     """v0.5.428: the OSPF config to store after a partial apply: what was
     sent, but the family that is not in ``scope`` as it is stored."""
@@ -408,6 +421,10 @@ def _ospf_config_in_scope(sent, stored, scope):
             config.pop(key, None)
             if value is not None:
                 config[key] = value
+        for key, default in _OSPF_TIMERS.items():
+            value = stored.get(f"{key}_{fam}") or stored.get(key) or default
+            if str(value) != str(config.get(key) or default):
+                config[f"{key}_{fam}"] = value
         if isinstance(config.get("route_pools"), dict):
             pools = {f: p for f, p in config["route_pools"].items() if f != family}
             if isinstance(stored.get("route_pools"), dict) and family in stored["route_pools"]:
@@ -5149,7 +5166,8 @@ def apply_device():
         # What the database keeps of the three configs.
         _stored_row = device_db.get_device(device_id) if device_id else None
         if ospf_config:
-            ospf_config = keep_ipv4_deleted(ospf_config, (_stored_row or {}).get("ospf_config"))
+            ospf_config = _ospf_config_without_family_timers(
+                keep_ipv4_deleted(ospf_config, (_stored_row or {}).get("ospf_config")))
         stored_bgp_config = _bgp_config_without_removed(bgp_config)
         stored_isis_config = _stored_protocol_config(isis_config)
         stored_ospf_config = _stored_protocol_config(ospf_config)
@@ -6540,7 +6558,7 @@ def apply_device():
                             except Exception:
                                 existing_ospf_config = {}
                         
-                        merged_ospf_config = existing_ospf_config.copy() if existing_ospf_config else {}
+                        merged_ospf_config = _ospf_config_without_family_timers(existing_ospf_config or {})
                         merged_ospf_config.update(stored_ospf_config)  # New values override existing ones
                         # Ensure graceful_restart fields are preserved if not explicitly set
                         if "graceful_restart_ipv4" not in ospf_config and "graceful_restart_ipv4" in existing_ospf_config:
@@ -6874,7 +6892,8 @@ def configure_ospf():
         # v0.5.428: the client sends its label ("TG 0 - ngt0"). Resolve it
         # once, by the rule Start and Stop use, for FRR and the database.
         _row = device_db.get_device(device_id) or {"vlan": data.get("vlan"), "interface": interface}
-        ospf_config = keep_ipv4_deleted(ospf_config, _row.get("ospf_config"))
+        ospf_config = _ospf_config_without_family_timers(
+            keep_ipv4_deleted(ospf_config, _row.get("ospf_config")))
         ospf_config["interface"] = resolve_ospf_interface(ospf_config, _row, interface, use_stored=False)
         if not ospf_config["interface"]:
             return jsonify({"error": f"Failed to configure OSPF: no usable interface (got {interface!r})"}), 500
@@ -7084,7 +7103,7 @@ def configure_ospf():
                 # Update device with OSPF protocol and configuration
                 # Merge with existing OSPF config to preserve fields like graceful_restart
                 # that might not be explicitly updated
-                merged_ospf_config = existing_ospf_config.copy() if existing_ospf_config else {}
+                merged_ospf_config = _ospf_config_without_family_timers(existing_ospf_config or {})
                 
                 # Remove the _apply_address_families flag before saving (it's only for this apply operation)
                 ospf_config_to_save = _stored_protocol_config(ospf_config)
