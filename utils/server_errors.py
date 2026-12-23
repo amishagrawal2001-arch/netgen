@@ -22,6 +22,16 @@ def response_reason(response) -> str:
     return _short(text) if text else f"the server returned HTTP {response.status_code}"
 
 
+def protocol_errors(response) -> dict:
+    """{protocol: reason} for what a Device Start that worked could not
+    restore. Servers before v0.5.428 do not say. Never raises."""
+    try:
+        errors = response.json()["details"]["protocol_errors"]
+        return {str(protocol): _short(reason) for protocol, reason in errors.items()}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def request_error_reason(exc: BaseException) -> str:
     """Why the request got no usable answer."""
     if isinstance(exc, requests.exceptions.Timeout):

@@ -1569,3 +1569,56 @@ def test_failed_bgp_stop_dialog_does_not_hold_up_the_refresh(env, monkeypatch):
     assert dialogs() == [dialog]                        # still open meanwhile
     dialog.accept()
     assert env.spin(lambda: not dialogs())
+
+
+# ── Device Start: the device runs, a protocol does not ────────────
+
+
+def _start_devices(env, *answers):
+    """Select every row, press Start; the log lines and the devices."""
+    devices = [env.add(f"dev{i}", f"d{i}") for i in range(len(answers))]
+    env.answers.update({f"d{i}": answer for i, answer in enumerate(answers)})
+    env.tab.update_device_table(env.mw.all_devices)
+    env.tab.devices_table.selectAll()
+    done = []
+    finish = env.tab._on_device_operation_finished
+    env.tab._on_device_operation_finished = lambda *a: (finish(*a), done.append(a))
+    env.tab.start_selected_devices()
+    assert env.spin(lambda: done and env.tab.operation_worker.isFinished())
+    env.tab.stop_device_status_monitoring()
+    env.spin(lambda: False, timeout=0.3)    # its refreshes, 250 ms later at most
+    lines, _good, _bad, _rows = done[0]
+    return lines, devices
+
+
+def _started(**details):
+    return _response(200, {"status": "started", "details": details})
+
+
+def test_device_start_names_a_protocol_that_was_not_restored(env):
+    lines, devices = _start_devices(
+        env,
+        _started(protocol_errors={"IS-IS": "isisd is not running", "OSPF": "x\n" * 500}),
+        _started(interface_up=True))
+    assert [device["Status"] for device in devices] == ["Running", "Running"]
+    assert lines[0].startswith("⚠️ dev0: Started, but without IS-IS (isisd is not running); OSPF (x x")
+    assert len(lines[0]) < 300
+    assert lines[1] == "✅ dev1: Started successfully"
+    seen, = env.results
+    assert seen["ui_thread"]
+    assert seen["title"] == "Device Start Incomplete" and seen["results"] == lines[:1]
+
+
+@pytest.mark.parametrize("answer", [
+    OK, _started(), _started(protocol_errors={}), _started(protocol_errors="?"),
+    _response(200, {"details": None}), _response(200, ["?"]), _response(200, "started"),
+], ids=["no-details", "older-server", "empty", "not-a-dict", "null", "list", "no-json"])
+def test_device_start_without_protocol_errors_stays_silent(env, answer):
+    lines, (device,) = _start_devices(env, answer)
+    assert lines == ["✅ dev0: Started successfully"] and device["Status"] == "Running"
+    assert env.results == []
+
+
+def test_failed_device_start_is_no_incomplete_one(env):
+    lines, _devices = _start_devices(env, FAIL_JSON)
+    assert lines == ["❌ dev0: Server error 500"] and env.results == []

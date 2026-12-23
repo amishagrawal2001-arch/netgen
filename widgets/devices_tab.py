@@ -22,7 +22,7 @@ from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
-from utils.server_errors import request_error_reason, response_reason
+from utils.server_errors import protocol_errors, request_error_reason, response_reason
 from .add_device_dialog import AddDeviceDialog
 # Audit MED #7: removed `from .unified_add_device_dialog import
 # UnifiedAddDeviceDialog`. The class was imported here but never
@@ -127,7 +127,13 @@ class DeviceOperationWorker(QThread):
                         # Signal UI update
                         self.device_status_updated.emit(row, "Running", "Device Running")
                         
-                        results.append(f"✅ {device_name}: Started successfully")
+                        # v0.5.428: the device runs, a protocol does not
+                        missing = protocol_errors(response)
+                        if missing:
+                            results.append(f"⚠️ {device_name}: Started, but without " + "; ".join(
+                                f"{protocol} ({reason})" for protocol, reason in missing.items()))
+                        else:
+                            results.append(f"✅ {device_name}: Started successfully")
                         successful_count += 1
                     else:
                         results.append(f"❌ {device_name}: Server error {response.status_code}")
@@ -3492,6 +3498,15 @@ class DevicesTab(QWidget):
         # Clear the operation type flag
         if hasattr(self, '_current_operation_type'):
             delattr(self, '_current_operation_type')
+        
+        incomplete = [result for result in results if result.startswith("⚠️")]
+        if incomplete:
+            dialog = MultiDeviceResultsDialog(
+                "Device Start Incomplete",
+                f"{len(incomplete)} device(s) started, but not with all their protocols.",
+                incomplete, self)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.open()
     
     def _refresh_device_table_from_database(self, selected_rows):
         """Refresh device table status + ARP colors for the given rows.
