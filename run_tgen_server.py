@@ -4104,6 +4104,28 @@ def configure_isis():
         if not device_id or not isis_config:
             return jsonify({"error": "Missing device_id or ISIS configuration"}), 400
 
+        # v0.5.428: resolve the NET up-front. A valid full NET is used
+        # as-is; a short AFI.Area is composed with the System ID. An
+        # unusable NET is a client error: answer 400 with the reason
+        # (pre-fix this surfaced as a bare 500 "Failed to configure
+        # ISIS" after the container was touched, with the real
+        # "NET too short ..." only in the server log). Writing the
+        # resolved NET + its System ID back into isis_config keeps the
+        # route-pool keys and the DB merge below consistent with what
+        # FRR actually runs.
+        from utils.isis import _resolve_isis_net, IsisNetError
+        from utils.isis_net import system_id_from_net
+        try:
+            _resolved_net = _resolve_isis_net(
+                isis_config.get("area_id"), device_id=device_id,
+                system_id=isis_config.get("system_id"),
+            )
+        except IsisNetError as _net_exc:
+            logging.error(f"[ISIS CONFIGURE] {_net_exc}")
+            return jsonify({"error": str(_net_exc)}), 400
+        isis_config["area_id"] = _resolved_net
+        isis_config["system_id"] = system_id_from_net(_resolved_net)
+
         # CRITICAL: Normalize interface name from UI label format
         def normalize_iface(iface_str):
             """Normalize interface name from UI label format."""

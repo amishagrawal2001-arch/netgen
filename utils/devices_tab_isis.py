@@ -1862,6 +1862,12 @@ class ISISHandler:
                                 # preserving ipv4/ipv6 enable flags.
                                 if "area_id" not in isis_config or isis_config.get("area_id") != new_isis_net:
                                     isis_config["area_id"] = new_isis_net
+                                    # v0.5.428: keep System ID in step with
+                                    # the NET FRR will run.
+                                    from utils.isis_net import system_id_from_net
+                                    _net_sid = system_id_from_net(new_isis_net)
+                                    if _net_sid:
+                                        isis_config["system_id"] = _net_sid
                                 if "ipv4_enabled" not in isis_config:
                                     isis_config["ipv4_enabled"] = current_isis_config.get("ipv4_enabled", True)
                                 if "ipv6_enabled" not in isis_config:
@@ -1948,7 +1954,21 @@ class ISISHandler:
                                 # Note: isis_config was already initialized from current_isis_config at line 7372
                                 # So we just need to update the system_id field (don't copy again)
                                 isis_config["system_id"] = normalized_system_id
-                                
+
+                                # v0.5.428: the server runs `net <area_id>`,
+                                # so a System ID edit must rewrite the NET's
+                                # System ID part or it never reaches FRR.
+                                # Only on an actual change: an unchanged
+                                # System ID never rewrites the stored NET.
+                                _old_sid = str(current_isis_config.get("system_id") or "")
+                                if normalized_system_id.upper() != _old_sid.upper():
+                                    from utils.isis_net import replace_net_system_id
+                                    _new_net = replace_net_system_id(
+                                        isis_config.get("area_id"), normalized_system_id,
+                                    )
+                                    if _new_net:
+                                        isis_config["area_id"] = _new_net
+
                                 # Debug: Log the update
                                 # Debug logs disabled
                                 
@@ -2833,9 +2853,11 @@ class ISISHandler:
         # Find the device's interface from all_devices
         device_interface = None
         device_vlan = None
+        found_device = None
         for iface, devices in self.parent.main_window.all_devices.items():
             for device in devices:
                 if device.get("Device Name") == device_name:
+                    found_device = device
                     device_vlan = device.get("VLAN", "")
                     # Use VLAN interface (e.g., vlan21) instead of physical interface
                     if device_vlan:
@@ -2845,9 +2867,25 @@ class ISISHandler:
                     break
             if device_interface:
                 break
-        
+
         # Create ISIS config with the VLAN interface
         isis_config = {"interface": device_interface} if device_interface else {}
+
+        # v0.5.428: seed a per-device System ID / NET (derived from the
+        # device's loopback / IPv4 / MAC). Pre-fix the dialog defaulted
+        # every device to 49.0001.0000.0000.0001.00, so two devices
+        # added with defaults collided in the LSDB.
+        if found_device:
+            from utils.isis_net import derive_isis_system_id, compose_isis_net
+            _sid = derive_isis_system_id(
+                found_device.get("Loopback IPv4", ""),
+                found_device.get("IPv4", ""),
+                found_device.get("MAC Address", ""),
+            )
+            _net = compose_isis_net("49.0001", _sid) if _sid else None
+            if _net:
+                isis_config["system_id"] = _sid
+                isis_config["area_id"] = _net
         
         from widgets.add_isis_dialog import AddIsisDialog
         dialog = AddIsisDialog(self.parent, device_name, edit_mode=False, isis_config=isis_config)

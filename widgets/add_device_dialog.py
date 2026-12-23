@@ -970,6 +970,15 @@ class AddDeviceDialog(QDialog):
         self.isis_system_id_input.setPlaceholderText("Auto-assigned")
         self.isis_system_id_input.setEnabled(False)
         isis_right_layout.addRow("System ID:", self.isis_system_id_input)
+        # v0.5.428: track whether the operator typed the System ID
+        # (textEdited fires for user edits only, not for the Edit
+        # dialog's setText pre-fill). An untouched pre-filled System
+        # ID must never rewrite an existing full NET.
+        self._isis_system_id_user_edited = False
+        self.isis_system_id_auto = False
+        self.isis_system_id_input.textEdited.connect(
+            self._on_isis_system_id_edited
+        )
         
         self.isis_hello_interval_input = QLineEdit("10")
         self.isis_hello_interval_input.setPlaceholderText("seconds")
@@ -1679,6 +1688,9 @@ class AddDeviceDialog(QDialog):
         # OSPF IPv4/IPv6 toggles are now in Select Protocol section, no sync needed
         pass
 
+    def _on_isis_system_id_edited(self, _text=""):
+        self._isis_system_id_user_edited = True
+
     def _on_isis_toggle_changed(self):
         self._isis_ipv4_enabled_state = self.isis_toggle_ipv4.isChecked()
         self._isis_ipv6_enabled_state = self.isis_toggle_ipv6.isChecked()
@@ -1916,11 +1928,9 @@ class AddDeviceDialog(QDialog):
             else:
                 isis_interface = base_interface
             
-            # Get system ID or use auto-assigned if empty
-            system_id = self.isis_system_id_input.text().strip()
-            if not system_id:
-                system_id = "0000.0000.0001"  # Default system ID
-            
+            # System ID field (empty = auto-assign, see below)
+            system_id_input = self.isis_system_id_input.text().strip()
+
             # Get area_id - if it's a short format like "49.0001", construct full NET format
             area_id_input = self.isis_area_id_input.text().strip() or "49.0001"
 
@@ -1952,13 +1962,56 @@ class AddDeviceDialog(QDialog):
                 # operator. Server-side validation still catches it.
                 pass
 
-            # If area_id is short format (e.g., "49.0001"), construct full NET format
-            if area_id_input and len(area_id_input.split('.')) <= 2:
-                # Short format like "49.0001" -> "49.0001.0000.0000.0001.00"
-                area_id = f"{area_id_input}.0000.0000.0001.00"
-            else:
-                # Already in full format
+            # v0.5.428: the System ID now ends up in the NET. Pre-fix a
+            # short area was padded with a FIXED ".0000.0000.0001.00"
+            # (System ID field ignored), so every device created with
+            # defaults got the same NET -> LSDB collisions, back-to-back
+            # adjacencies never formed.
+            #   * Full NET: kept as-is unless the operator typed a new
+            #     System ID (an Edit pre-fill never rewrites it).
+            #   * Short area: padded with the System ID field, or -- when
+            #     that is empty / the old shared default -- a per-device
+            #     System ID derived from loopback IPv4 / IPv4 / MAC
+            #     (192.168.1.1 -> 1921.6800.1001).
+            # `system_id` is always the one embedded in the NET sent.
+            from utils.isis_net import (
+                derive_isis_system_id, is_valid_system_id,
+                replace_net_system_id, system_id_from_net,
+                validate_isis_net as _validate_net,
+            )
+            _sid_typed = bool(getattr(self, "_isis_system_id_user_edited", False))
+            self.isis_system_id_auto = False
+            if system_id_input and not is_valid_system_id(system_id_input):
+                if _sid_typed:
+                    from PyQt5.QtWidgets import QMessageBox
+                    QMessageBox.warning(
+                        self, "Invalid ISIS System ID",
+                        f"'{system_id_input}' is not a valid ISIS System ID.\n\n"
+                        f"Format: XXXX.XXXX.XXXX (hex), e.g. 1921.6800.1001 - "
+                        f"or leave it empty to auto-assign."
+                    )
+                    return None
+                system_id_input = ""  # stale pre-fill: ignore it
+            if _validate_net(area_id_input) is None:
+                # Already a full NET
                 area_id = area_id_input
+                _net_sid = system_id_from_net(area_id_input) or ""
+                if (_sid_typed and system_id_input
+                        and system_id_input.upper() != _net_sid.upper()):
+                    area_id = replace_net_system_id(
+                        area_id_input, system_id_input) or area_id_input
+                system_id = system_id_from_net(area_id) or system_id_input
+            else:
+                # Short format like "49.0001" -> "49.0001.<system id>.00"
+                if system_id_input and (
+                        _sid_typed or system_id_input != "0000.0000.0001"):
+                    system_id = system_id_input
+                else:
+                    system_id = derive_isis_system_id(
+                        loopback_ipv4, ipv4, self.mac_input.text().strip(),
+                    ) or "0000.0000.0001"
+                    self.isis_system_id_auto = True
+                area_id = replace_net_system_id(area_id_input, system_id) or area_id_input
             
             isis_config = {
                 "area_id": area_id,

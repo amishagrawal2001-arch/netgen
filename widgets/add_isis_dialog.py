@@ -80,6 +80,14 @@ class AddIsisDialog(QDialog):
         system_id_default = self.isis_config.get("system_id", "0000.0000.0001")
         self.system_id_input = QLineEdit(system_id_default)
         self.system_id_input.setPlaceholderText("e.g., 0000.0000.0001")
+        self.system_id_input.setToolTip(
+            "Editing the System ID rewrites the System ID part of the NET "
+            "(the NET is what FRR runs)."
+        )
+        # v0.5.428: only an operator edit of the System ID may rewrite
+        # an existing full NET (textEdited is not fired by setText).
+        self._system_id_user_edited = False
+        self.system_id_input.textEdited.connect(self._on_system_id_edited)
         layout.addRow("System ID:", self.system_id_input)
 
         # Level
@@ -133,9 +141,13 @@ class AddIsisDialog(QDialog):
         in `_update_device_protocol` preserves whatever was
         stored — same shape as OSPF v0.5.205.
         """
+        area_id, system_id = self._resolve_net(
+            self.area_id_input.text().strip(),
+            self.system_id_input.text().strip(),
+        )
         values = {
-            "area_id": self.area_id_input.text().strip(),
-            "system_id": self.system_id_input.text().strip(),
+            "area_id": area_id,
+            "system_id": system_id,
             "level": self.level_combo.currentText(),
             "hello_interval": self.hello_interval_input.text().strip(),
             "hello_multiplier": self.hello_multiplier_input.text().strip(),
@@ -146,6 +158,35 @@ class AddIsisDialog(QDialog):
             values["ipv4_enabled"] = self.enable_ipv4_checkbox.isChecked()
             values["ipv6_enabled"] = self.enable_ipv6_checkbox.isChecked()
         return values
+
+    def _on_system_id_edited(self, _text=""):
+        self._system_id_user_edited = True
+
+    def _resolve_net(self, area_id, system_id):
+        """v0.5.428: make the System ID reach FRR.
+
+        Pre-fix `system_id` was sent alongside an unchanged NET, and
+        the server only runs `net <area_id>`, so System ID edits never
+        took effect.
+          * Full NET: kept as-is unless the operator typed a different
+            System ID, in which case the NET's System ID part is
+            replaced. The returned system_id is the NET's own.
+          * Short AFI.Area + valid System ID: composed into a full NET.
+        """
+        from utils.isis_net import (
+            is_valid_system_id, replace_net_system_id, system_id_from_net,
+            validate_isis_net,
+        )
+        if validate_isis_net(area_id) is None:
+            net_sid = system_id_from_net(area_id) or ""
+            if (self._system_id_user_edited and is_valid_system_id(system_id)
+                    and system_id.upper() != net_sid.upper()):
+                area_id = replace_net_system_id(area_id, system_id) or area_id
+            return area_id, system_id_from_net(area_id) or system_id
+        composed = replace_net_system_id(area_id, system_id)
+        if composed:
+            return composed, system_id
+        return area_id, system_id
 
     def accept(self):
         """Validate and accept the dialog."""
@@ -171,14 +212,24 @@ class AddIsisDialog(QDialog):
 
         # Validate Area ID (NET) format
         area_id = self.area_id_input.text().strip()
+        system_id = self.system_id_input.text().strip()
         if area_id:
             # NET format: XX.XXXX.XXXX.XXXX.XXXX.XX (13 octets)
-            if not re.match(r'^[0-9A-Fa-f]{2}(\.[0-9A-Fa-f]{4}){4}\.[0-9A-Fa-f]{2}$', area_id):
-                QMessageBox.warning(self, "Invalid Area ID", "Area ID (NET) must be in format XX.XXXX.XXXX.XXXX.XXXX.XX")
+            # v0.5.428: a short AFI.Area (e.g. 49.0001) is also accepted;
+            # it is combined with the System ID into the NET.
+            from utils.isis_net import is_short_area_form, validate_isis_net
+            is_short_area = (
+                is_short_area_form(area_id)
+                and validate_isis_net(area_id, allow_short_area=True) is None
+            )
+            if not is_short_area and not re.match(r'^[0-9A-Fa-f]{2}(\.[0-9A-Fa-f]{4}){4}\.[0-9A-Fa-f]{2}$', area_id):
+                QMessageBox.warning(self, "Invalid Area ID", "Area ID (NET) must be in format XX.XXXX.XXXX.XXXX.XXXX.XX, or a short area such as 49.0001 together with a System ID")
+                return False
+            if is_short_area and not re.match(r'^[0-9A-Fa-f]{4}(\.[0-9A-Fa-f]{4}){2}$', system_id):
+                QMessageBox.warning(self, "Missing System ID", "A short Area ID needs a System ID (XXXX.XXXX.XXXX) to build the NET")
                 return False
 
         # Validate System ID format
-        system_id = self.system_id_input.text().strip()
         if system_id:
             # System ID format: XXXX.XXXX.XXXX (6 octets)
             if not re.match(r'^[0-9A-Fa-f]{4}(\.[0-9A-Fa-f]{4}){2}$', system_id):

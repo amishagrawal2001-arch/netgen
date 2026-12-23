@@ -7217,7 +7217,12 @@ class DevicesTab(QWidget):
         
         # Create multiple devices if increment is enabled
         devices_to_create = []
-        
+
+        # v0.5.428: did the dialog auto-assign the IS-IS System ID?
+        # (Then each batch device gets its own, see the ISIS block.)
+        _isis_sid_auto = bool(getattr(dialog, "isis_system_id_auto", False))
+        _isis_batch_sids = set()
+
         if incr_count > 1 and (incr_mac or incr_ipv4 or incr_ipv6 or incr_gateway or incr_vlan or incr_loopback or incr_vxlan):
             # Create multiple devices with incremented values
             for i in range(incr_count):
@@ -7495,7 +7500,24 @@ class DevicesTab(QWidget):
                     logger.debug(f"Adding ISIS to device {current_name}")
                     # Create a copy of ISIS config and update it based on incremented values
                     incremented_isis_config = isis_config.copy()
-                    
+
+                    # v0.5.428: an auto-assigned System ID was derived
+                    # from device 1's addresses; copying it would give
+                    # every device in the batch the same NET (LSDB
+                    # collision). Re-derive it from this device's own
+                    # loopback / IPv4 / MAC. An operator-typed System ID
+                    # or full NET is left alone.
+                    if _isis_sid_auto and i > 0:
+                        from utils.isis_net import rederive_isis_system_id
+                        incremented_isis_config = rederive_isis_system_id(
+                            incremented_isis_config,
+                            loopback_ipv4=current_loopback_ipv4,
+                            ipv4=current_ipv4,
+                            mac=current_mac,
+                            taken=_isis_batch_sids,
+                        )
+                    _isis_batch_sids.add(incremented_isis_config.get("system_id"))
+
                     # Update interface in ISIS config if VLAN was incremented
                     if incr_vlan and i > 0:
                         if current_vlan and current_vlan != "0":

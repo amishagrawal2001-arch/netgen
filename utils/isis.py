@@ -13,6 +13,7 @@ from typing import Dict, List, Any, Optional
 from datetime import datetime, timezone
 
 from utils.isis_net import validate_isis_net
+from utils.isis_net import compose_isis_net, is_short_area_form, system_id_from_net
 
 
 # v0.5.417 (audit stream-FF3): vtysh returns exit-code 0 even when
@@ -151,13 +152,20 @@ class IsisNetError(ValueError):
     catch and surface the reason to the operator."""
 
 
-def _resolve_isis_net(area_id: Any, *, device_id: Optional[str] = None) -> str:
+def _resolve_isis_net(area_id: Any, *, device_id: Optional[str] = None,
+                      system_id: Any = None) -> str:
     """v0.5.417 (audit stream-FF5 + FF9): single choke point that
     validates the operator-supplied NET before we hand it to vtysh.
 
     - Empty / None NET → `IsisNetError` (no hardcoded fallback).
     - Malformed NET → `IsisNetError` with the validator's reason.
     - Valid NET → returned stripped.
+
+    v0.5.428: the System ID now reaches FRR. A valid full NET in
+    `area_id` is still used as-is (never rewritten). A short
+    ``AFI.Area`` (e.g. ``49.0001``) plus a valid ``xxxx.xxxx.xxxx``
+    `system_id` is composed into ``<area>.<system_id>.00``. A short
+    area without a valid System ID → `IsisNetError` naming both.
 
     The device_id is included in the exception message for triage.
     """
@@ -170,6 +178,21 @@ def _resolve_isis_net(area_id: Any, *, device_id: Optional[str] = None) -> str:
             f"NET per device before starting ISIS."
         )
     _reason = validate_isis_net(_raw)
+    if _reason and is_short_area_form(_raw) and validate_isis_net(
+        _raw, allow_short_area=True,
+    ) is None:
+        # v0.5.428: short AFI.Area — build the NET from the System ID.
+        _sid = "" if system_id is None else str(system_id).strip()
+        _composed = compose_isis_net(_raw, _sid)
+        if _composed:
+            return _composed
+        raise IsisNetError(
+            f"ISIS NET {_raw!r} for device {device_id or '<unknown>'} is "
+            f"invalid: {_reason}. It is a short AFI.Area, so a valid "
+            f"System ID (xxxx.xxxx.xxxx) is needed to build the NET, but "
+            f"system_id is {_sid!r}. Supply a full NET "
+            f"(e.g. {_raw}.1921.6800.1001.00) or a valid System ID."
+        )
     if _reason:
         raise IsisNetError(
             f"ISIS NET {_raw!r} for device {device_id or '<unknown>'} is "
@@ -446,9 +469,12 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         # v0.5.417 (audit stream-FF5 + FF9): validate NET at the top
         # so we bail before touching the container if the operator
         # never configured one (or gave us garbage).
+        # v0.5.428: pass system_id so a short area is composed into a
+        # full NET instead of being rejected ("NET too short").
         try:
             area_id_validated = _resolve_isis_net(
                 isis_config.get("area_id"), device_id=device_id,
+                system_id=isis_config.get("system_id"),
             )
         except IsisNetError as _net_exc:
             logging.error(f"[ISIS CONFIGURE] {_net_exc}")
@@ -539,7 +565,11 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         # already been validated at the top of this function and
         # `area_id_validated` is guaranteed to be a well-formed NET.
         area_id = area_id_validated
-        system_id = isis_config.get("system_id") or "0000.0000.0001"
+        # v0.5.428: the stored System ID is the one embedded in the NET
+        # FRR actually runs. Pre-fix it was the raw `system_id` field
+        # (or a shared "0000.0000.0001" default), which never reached
+        # FRR and could disagree with `net`.
+        system_id = system_id_from_net(area_id) or isis_config.get("system_id") or ""
         level = isis_config.get("level") or "Level-2"
         hello_interval = isis_config.get("hello_interval") or "10"
         hello_multiplier = isis_config.get("hello_multiplier") or "3"
@@ -880,6 +910,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
         try:
             area_id = _resolve_isis_net(
                 isis_config.get("area_id"), device_id=device_id,
+                system_id=isis_config.get("system_id"),  # v0.5.428
             )
         except IsisNetError as _net_exc:
             logger.error(f"[ISIS START] {_net_exc}")
