@@ -11590,13 +11590,27 @@ class DevicesTab(QWidget):
         return self.isis_handler.stop_isis_protocol()
     def _show_toggle_failures(self, protocol, action, failures, total):
         """One dialog listing each device a protocol Start / Stop failed on.
-        UI thread only. open(), not exec_(): the caller is not held up."""
-        summary = f"Could not {action} {protocol} on {len(failures)} of {total} device(s)."
-        if action == "stop":
-            summary += " It may still be running there."
+        UI thread only. open(), not exec_(): the caller is not held up.
+
+        A 404 to a Stop means the selected server has no such device or
+        container: nothing is left running there, so it is listed apart. It
+        is still shown, because the device may be on another server."""
+        missing = [f for f in failures if action == "stop" and f[2] == 404]
+        failed = [f for f in failures if f not in missing]
+        title = f"{protocol} {action.capitalize()} Failed"
+        summary = []
+        if failed:
+            summary.append(f"Could not {action} {protocol} on {len(failed)} of {total} device(s)."
+                           + (" It may still be running there." if action == "stop" else ""))
+        else:
+            title = f"{protocol} Not Found on Server"
+        if missing:
+            summary.append(f"{len(missing)} of {total} device(s) not found on the selected "
+                           f"server, so there was nothing to stop.")
         dialog = MultiDeviceResultsDialog(
-            f"{protocol} {action.capitalize()} Failed", summary,
-            [f"❌ {name}: {reason}" for name, reason in failures], self)
+            title, "\n".join(summary),
+            [f"❌ {name}: {reason}" for name, reason, _ in failed]
+            + [f"ℹ️ {name}: {reason}" for name, reason, _ in missing], self)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.open()
 
@@ -11746,7 +11760,7 @@ class DevicesTab(QWidget):
         from PyQt5.QtCore import QThread, pyqtSignal
 
         class _ProtoToggleWorker(QThread):
-            # (success_count, total, [(device_name, reason), ...] failed)
+            # (success_count, total, failed: [(device_name, reason, HTTP status or None), ...])
             done = pyqtSignal(int, int, list)
 
             def __init__(self, jobs, proto, act):
@@ -11766,9 +11780,9 @@ class DevicesTab(QWidget):
                             logging.info(f"[{self._proto} {self._act.upper()}] Success: {_j['device_name']}")
                         else:
                             logging.error(f"[{self._proto} {self._act.upper()}] Failed: {_j['device_name']} - {_r.text[:200]}")
-                            _failures.append((_j["device_name"], response_reason(_r)))
+                            _failures.append((_j["device_name"], response_reason(_r), _r.status_code))
                     except Exception as _e:
-                        _failures.append((_j["device_name"], request_error_reason(_e)))
+                        _failures.append((_j["device_name"], request_error_reason(_e), None))
                         logging.error(f"[{self._proto} {self._act.upper()}] Error: {_j['device_name']} - {_e}")
                 self.done.emit(_ok, len(self._jobs), _failures)
 

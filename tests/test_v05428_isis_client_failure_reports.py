@@ -617,8 +617,7 @@ def test_toggle_failure_shows_one_dialog(env, monkeypatch, protocol, key, slug, 
     assert refreshed == [slug]                          # refresh kept, once
 
 
-@pytest.mark.parametrize("outcome,reason", FAILURES + [
-    pytest.param(GONE, "Device not found", id="404")])
+@pytest.mark.parametrize("outcome,reason", FAILURES)
 def test_stop_isis_failure_reasons(env, outcome, reason):
     env.add()
     env.answer = outcome
@@ -626,6 +625,53 @@ def test_stop_isis_failure_reasons(env, outcome, reason):
     assert env.spin(lambda: env.results), "Stop failed and the user was not told"
     line, = env.results[0]["results"]
     assert "isisB" in line and reason in line and "<html>" not in line
+
+
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_stop_404_does_not_say_it_may_still_be_running(env, protocol, key, slug, config):
+    """404 = no such device or container there. Stop with no selection covers
+    every device, so never-applied ones would warn on each Stop."""
+    for name, did in (("dev1", "d1"), ("dev2", "d2"), ("dev3", "d3")):
+        env.add(name, did, protocol=protocol, key=key, config=config)
+    env.answers = {"d2": GONE, "d3": GONE}
+    env.tab._toggle_protocol_action(protocol, starting=False)
+    assert env.spin(lambda: env.results)
+
+    seen, = env.results
+    assert "Failed" not in seen["title"] and protocol in seen["title"]
+    assert "Could not" not in seen["summary"]
+    assert "may still be running" not in seen["summary"]
+    assert "2 of 3 device(s) not found on the selected server" in seen["summary"]
+    assert [line[:7] for line in seen["results"]] == ["ℹ️ dev2", "ℹ️ dev3"]
+    assert all("Device not found" in line for line in seen["results"])
+
+
+def test_stop_lists_a_404_apart_from_real_failures(env):
+    for name, did in (("dev1", "d1"), ("dev2", "d2"), ("dev3", "d3")):
+        env.add(name, did)
+    env.answers = {"d2": GONE, "d3": FAIL_JSON}
+    env.tab.isis_handler.stop_isis_protocol()
+    assert env.spin(lambda: env.results)
+
+    seen, = env.results
+    assert seen["title"] == "IS-IS Stop Failed"
+    assert "Could not stop IS-IS on 1 of 3 device(s)" in seen["summary"]
+    assert "may still be running" in seen["summary"]
+    assert "1 of 3 device(s) not found on the selected server" in seen["summary"]
+    failed, missing = seen["results"]
+    assert failed.startswith("❌ dev3") and "area-tag instance" in failed
+    assert missing.startswith("ℹ️ dev2")
+
+
+def test_start_404_is_a_failure(env):
+    env.add()
+    env.answer = GONE
+    env.tab.isis_handler.start_isis_protocol()
+    assert env.spin(lambda: env.results)
+    seen, = env.results
+    assert seen["title"] == "IS-IS Start Failed"
+    assert "Could not start IS-IS on 1 of 1 device(s)" in seen["summary"]
+    assert seen["results"] == ["❌ isisB: Device not found"]
 
 
 def test_toggle_long_reason_is_capped(env):
