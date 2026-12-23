@@ -1278,13 +1278,18 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
         vtysh_commands = [
             "configure terminal",
         ]
-        # Remove from all target interfaces
+        # Remove from all target interfaces.
+        # v0.5.428: these two lines are all it takes. Once both address
+        # families are off FRR destroys the interface's whole isis
+        # container (timers, metric, network type included), so any
+        # `no isis <leaf>` after them fails YANG validation ("Mandatory
+        # node area-tag instance does not exist") and made every stop
+        # of a healthy device report failure.
         for iface in interfaces_to_clean:
             vtysh_commands.extend([
                 f"interface {iface}",
                 "no ip router isis CORE",
                 "no ipv6 router isis CORE",
-                "no isis network point-to-point",
                 "exit",
             ])
         # v0.5.417 (audit stream-FF4): actually stop ISIS.
