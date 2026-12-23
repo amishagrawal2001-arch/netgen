@@ -4147,30 +4147,15 @@ def configure_isis():
         
         interface_normalized = normalize_iface(interface) if interface else ""
         
-        # CRITICAL: Normalize interface name in isis_config if present
-        # For untagged interfaces (VLAN 0), interface should be just the interface name (e.g., "ens4np0")
-        # For tagged interfaces, interface should be the VLAN interface name (e.g., "vlan20")
-        if isis_config.get("interface"):
-            isis_config_interface = isis_config.get("interface", "")
-            if isis_config_interface:
-                isis_config_interface_normalized = normalize_iface(isis_config_interface)
-                # If VLAN is 0 and interface still has "TG" prefix, extract just the interface name
-                vlan = data.get("vlan", "0")
-                if vlan == "0" or vlan == 0:
-                    # For untagged interfaces, ensure it's just the interface name
-                    if "TG" in isis_config_interface_normalized or " - " in isis_config_interface_normalized:
-                        # Extract just the interface name after " - "
-                        if " - " in isis_config_interface_normalized:
-                            isis_config_interface_normalized = isis_config_interface_normalized.split(" - ", 1)[-1].strip()
-                        elif "TG" in isis_config_interface_normalized:
-                            # Handle "TG 0 - ens4np0" format
-                            parts = isis_config_interface_normalized.split()
-                            if len(parts) >= 3 and parts[0] == "TG":
-                                isis_config_interface_normalized = parts[-1]
-                isis_config["interface"] = isis_config_interface_normalized
-                logging.info(f"[ISIS CONFIGURE] Normalized interface from '{isis_config_interface}' to '{isis_config_interface_normalized}'")
-            else:
-                isis_config["interface"] = ""
+        # v0.5.428: resolve the interface by the rule start and stop use:
+        # vlan<N> for a tagged device, else the configured port, else
+        # the request's own. The client sends "vlan0" for an untagged
+        # device added through Add IS-IS; that is not an interface.
+        # A device not in the DB yet is judged by the request's VLAN.
+        from utils.isis import resolve_isis_interface
+        isis_config["interface"] = resolve_isis_interface(
+            isis_config, device_db.get_device(device_id) or {"vlan": data.get("vlan")},
+            interface, use_stored=False)
 
         # Import ISIS utilities
         from utils.isis import configure_isis_neighbor

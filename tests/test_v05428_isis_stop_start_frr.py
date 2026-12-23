@@ -15,6 +15,9 @@ Seen live (FRR 8.5.2, client driven by hand):
       Once Stop does, Start has to put it back.
   S4  A removal request with only ``{"_marked_for_removal": true}`` is
       truthy, so the DB config was never consulted.
+  S5  Configure still took ``vlan0`` literally (the client's Add IS-IS
+      sends it for an untagged device with VLAN "0"): IS-IS ran on an
+      interface that does not exist and never on the port.
 
 The fake container below models the FRR rules those bugs depend on, so
 the tests assert the resulting FRR state, not the command strings.
@@ -729,6 +732,85 @@ def test_start_with_marker_only_config_uses_stored_config(rig):
     assert rig.toggle("stop").status_code == 200
     assert rig.toggle("start", {"_marked_for_removal": True}).status_code == 200
     assert rig.frr.isis_state() == configured
+
+
+# ─── S5: configure picks the interface by the same rule ──────────────
+
+
+@pytest.mark.parametrize("name", ["vlan0", "", "TG 0", "TG 0 - ngt0", "ngt0"])
+def test_apply_on_untagged_device_uses_the_port(rig, name):
+    """Add IS-IS + Apply on an untagged device whose VLAN is "0"."""
+    rig.add_device()
+    resp = rig.apply(_client_config(name))
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.isis_ifaces() == {"lo", "ngt0"}
+    assert not [l for l in _all_lines(rig.frr) if "vlan0" in l]
+    assert rig.row()["isis_config"]["interface"] == "ngt0"
+    # Start keeps it where configure put it.
+    configured = rig.frr.isis_state()
+    assert rig.toggle("stop", _client_config(name)).status_code == 200
+    rig.frr.assert_no_isis()
+    assert rig.toggle("start", _client_config(name)).status_code == 200
+    assert rig.frr.isis_state() == configured
+
+
+def test_configure_function_resolves_the_interface_itself(rig):
+    """Device Apply calls it without going through the route."""
+    from utils import isis
+    for name in ("vlan0", "TG 0 - ngt0"):
+        rig.add_device(interface="TG 0 - ngt0", loopback_ipv4="")
+        assert isis.configure_isis_neighbor(DEVICE_ID, _client_config(name), DEVICE_NAME) is True
+        assert rig.frr.isis_ifaces() == {"ngt0"}
+        assert rig.row()["isis_config"]["interface"] == "ngt0"
+
+
+def test_apply_uses_request_interface_before_the_device_row(rig):
+    """The port was just changed in the client; the stored IS-IS config
+    and the device row still name the old one."""
+    rig.add_device(interface="ngt3", loopback_ipv4="", isis_config=_server_config("ngt3"))
+    resp = rig.apply(_client_config("vlan0"), interface="TG 0 - ngt7")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.isis_ifaces() == {"ngt7"}
+
+
+def test_configure_ignores_the_config_it_replaces(rig):
+    """Device moved from ngt3 to ngt0: the old IS-IS config is no
+    fallback for the new one."""
+    from utils import isis
+    rig.add_device(loopback_ipv4="", isis_config=_server_config("ngt3"))
+    assert isis.configure_isis_neighbor(DEVICE_ID, _client_config("vlan0"), DEVICE_NAME) is True
+    assert rig.frr.isis_ifaces() == {"ngt0"}
+
+
+@pytest.mark.parametrize("name", ["vlan20", "vlan0", "TG 0 - ngt0"])
+@pytest.mark.parametrize("known", [True, False], ids=["in-db", "not-in-db"])
+def test_apply_on_tagged_device_uses_the_vlan_interface(rig, name, known):
+    if known:
+        rig.add_device(vlan="20", loopback_ipv4="")
+    resp = rig.apply(_client_config(name), vlan="20")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.isis_ifaces() == {"vlan20"}
+
+
+def test_apply_without_any_usable_interface_fails_loudly(rig):
+    rig.add_device(interface="TG 0")
+    resp = rig.apply(_client_config("vlan0"), interface="TG 0")
+    assert resp.status_code == 500
+    assert "interface" in resp.get_json()["error"]
+    assert rig.frr.sessions == []  # not even a router block
+    assert not rig.row()["isis_running"]
+
+
+def test_stop_fallback_cleans_vlan0_left_by_an_older_build(rig):
+    """Configure used to run IS-IS on `vlan0` and store that name."""
+    rig.add_device()
+    rig.configure()
+    rig.frr.session("configure terminal\ninterface vlan0\nip router isis CORE\nexit\nend")
+    rig.db.update_device(DEVICE_ID, {"isis_config": _server_config("vlan0")})
+    rig.frr.running_config_result = _ExecResult(1, b"")
+    assert rig.remove_marked().status_code == 200
+    rig.frr.assert_no_isis()
+    _assert_db_stopped(rig)
 
 
 # ─── Failure reporting and unchanged guarantees ──────────────────────

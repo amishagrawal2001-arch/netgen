@@ -340,19 +340,23 @@ def isis_config_or_stored(raw: Any, device_data: Any) -> Dict[str, Any]:
     return dict(_isis_config_dict(row.get("isis_config")) or _isis_config_dict(row.get("is_is_config")))
 
 
-def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface: Any = None) -> str:
-    """v0.5.428: the interface IS-IS runs on, by the rule configure
-    uses: ``vlan<N>`` for a tagged device (the port in the label is only
-    its parent), else the configured interface. When the given config
-    has no usable one, try the stored config, the request's top-level
-    ``interface`` and the device's own. "" when nothing is usable."""
+def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface: Any = None,
+                           *, use_stored: bool = True) -> str:
+    """v0.5.428: the interface IS-IS runs on; one rule for configure,
+    start and stop: ``vlan<N>`` for a tagged device (the port in the
+    label is only its parent), else the configured interface. When the
+    given config has no usable one, try the stored config, the request's
+    top-level ``interface`` and the device's own. "" when nothing is
+    usable. Configure passes ``use_stored=False``: it replaces the
+    stored config, which may still name a port the device has left."""
     vlan_if = _isis_vlan_interface(device_data)
     if vlan_if:
         return vlan_if
     device_data = device_data or {}
+    stored = _isis_config_dict(device_data.get("isis_config")) if use_stored else {}
     for source, raw in (
         ("isis_config", _isis_config_dict(isis_config).get("interface")),
-        ("stored isis_config", _isis_config_dict(device_data.get("isis_config")).get("interface")),
+        ("stored isis_config", stored.get("interface")),
         ("request", request_interface),
         ("device", device_data.get("interface")),
     ):
@@ -787,7 +791,6 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         hello_interval = isis_config.get("hello_interval") or "10"
         hello_multiplier = isis_config.get("hello_multiplier") or "3"
         metric = isis_config.get("metric") or "10"
-        interface = isis_config.get("interface") or ""
         
         # Convert level to FRR format
         level_map = {
@@ -802,88 +805,18 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         device_db = DeviceDatabase()
         device_data = device_db.get_device(device_id) if device_id else None
         
-        # Determine interface name (with VLAN if applicable) - prioritize database over config
-        if not interface and device_data:
-            interface_from_db = device_data.get("interface", "")
-            vlan = device_data.get("vlan", "0")
-            
-            # CRITICAL: Normalize interface name - remove leading " - " or "- " prefix if present
-            # This handles cases where interface is stored as "- ens4np0" instead of "ens4np0"
-            if interface_from_db:
-                interface_from_db = interface_from_db.strip()
-                if interface_from_db.startswith("- "):
-                    interface_from_db = interface_from_db[2:].strip()
-                elif interface_from_db.startswith(" - "):
-                    interface_from_db = interface_from_db[3:].strip()
-            # CRITICAL: Check if a unique-named VLAN interface was created (e.g., vlan20-ens4np0)
-            actual_vlan_interface = device_data.get("actual_vlan_interface", "")
-            if actual_vlan_interface and actual_vlan_interface.strip():
-                actual_vlan_interface = actual_vlan_interface.strip()
-                logging.info(f"[ISIS CONFIGURE] Found actual VLAN interface name '{actual_vlan_interface}' in database, will use it instead of 'vlan{vlan}'")
-            # CRITICAL: Validate interface name when VLAN is not used
-            # NOTE: For VLAN interfaces, use the actual interface name if available (e.g., vlan20-ens4np0),
-            # otherwise use just vlan{vlan} - Linux and FRR can reference VLAN interfaces
-            # by their base name (vlan21) even though ip link show displays them as vlan21@ens5np0
-            if vlan and vlan != "0":
-                # Use actual interface name if unique-named interface was created, otherwise use vlan{vlan}
-                if actual_vlan_interface:
-                    interface = actual_vlan_interface
-                else:
-                    interface = f"vlan{vlan}"
-            elif interface_from_db:
-                interface = interface_from_db
-            else:
-                # Interface is required - log error and use empty string (will cause configuration to fail gracefully)
-                logging.error(f"[ISIS CONFIGURE] Interface name is required when VLAN is not specified for device {device_id}")
-                interface = ""  # Will cause vtysh commands to fail, but better than silently using wrong interface
-        else:
-            # CRITICAL: Normalize interface name if it was set from config
-            if interface:
-                interface = interface.strip()
-                if interface.startswith("- "):
-                    interface = interface[2:].strip()
-                elif interface.startswith(" - "):
-                    interface = interface[3:].strip()
-            
-            vlan = device_data.get("vlan", "0") if device_data else "0"
-            
-            # CRITICAL: If interface is still invalid (e.g., "- ens4np0" or empty) and VLAN is 0,
-            # use the interface from database
-            if (not interface or interface.startswith("-")) and vlan == "0" and device_data:
-                interface_from_db = device_data.get("interface", "")
-                if interface_from_db:
-                    interface_from_db = interface_from_db.strip()
-                    if interface_from_db.startswith("- "):
-                        interface_from_db = interface_from_db[2:].strip()
-                    elif interface_from_db.startswith(" - "):
-                        interface_from_db = interface_from_db[3:].strip()
-                    if interface_from_db:
-                        interface = interface_from_db
-                        logging.info(f"[ISIS CONFIGURE] Using normalized interface '{interface}' from database for non-VLAN device")
-            # CRITICAL: Check if a unique-named VLAN interface was created (e.g., vlan20-ens4np0)
-            actual_vlan_interface = None
-            if device_data:
-                actual_vlan_interface = device_data.get("actual_vlan_interface", "")
-                if actual_vlan_interface and actual_vlan_interface.strip():
-                    actual_vlan_interface = actual_vlan_interface.strip()
-                    logging.info(f"[ISIS CONFIGURE] Found actual VLAN interface name '{actual_vlan_interface}' in database, will use it instead of 'vlan{vlan}'")
-            # CRITICAL: Validate interface name when VLAN is not used
-            # NOTE: For VLAN interfaces, use the actual interface name if available (e.g., vlan20-ens4np0),
-            # otherwise use just vlan{vlan} - Linux and FRR can reference VLAN interfaces
-            # by their base name (vlan21) even though ip link show displays them as vlan21@ens5np0
-            if vlan and vlan != "0":
-                # Use actual interface name if unique-named interface was created, otherwise use vlan{vlan}
-                if actual_vlan_interface:
-                    interface = actual_vlan_interface
-                else:
-                    interface = f"vlan{vlan}"
-            elif interface:
-                # interface already set from config
-                pass
-            else:
-                # Interface is required - log error and use empty string (will cause configuration to fail gracefully)
-                logging.error(f"[ISIS CONFIGURE] Interface name is required when VLAN is not specified for device {device_id}")
-                interface = ""  # Will cause vtysh commands to fail, but better than silently using wrong interface
+        # v0.5.428: same rule as start and stop. Pre-fix the configured
+        # name was used as sent; the client's Add IS-IS sends "vlan0"
+        # for an untagged device, so IS-IS ran on an interface that
+        # does not exist and the adjacency never came up.
+        interface = resolve_isis_interface(isis_config, device_data, use_stored=False)
+        if not interface:
+            logging.error(
+                f"[ISIS CONFIGURE] No usable interface for device {device_name} "
+                f"({device_id}): isis_config has {isis_config.get('interface')!r}"
+            )
+            _note_isis_error("no usable interface configured")
+            return False
         
         # Determine address families based on configured IPs
         enable_ipv4 = bool(ipv4 and ipv4.strip())
@@ -1391,10 +1324,12 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
             # v0.5.417 (audit stream-FF7): NEVER fall back to hardcoded
             # `vlan20`; with no name resolved the router-level teardown
             # (FF4) below still stops the isisd instance.
+            _stored_if = _isis_config_dict((device_data or {}).get("isis_config")).get("interface")
             _names = [
                 normalize_isis_interface(interface),
-                normalize_isis_interface(
-                    _isis_config_dict((device_data or {}).get("isis_config")).get("interface")),
+                normalize_isis_interface(_stored_if),
+                # Older builds did run IS-IS on "vlan0" and stored that.
+                "vlan0" if _stored_if == "vlan0" else "",
                 resolve_isis_interface(isis_config, device_data),
                 "lo",
             ]
