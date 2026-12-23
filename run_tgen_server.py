@@ -7838,7 +7838,40 @@ def remove_device():
         
         # Call the device manager to handle protocol cleanup
         from utils.device_manager import DeviceManager
-        result = DeviceManager.remove_device_protocols(data)
+        # v0.5.428 (srv01 clear-all IP leak): remove_device_protocols
+        # reads interface/IPs only from what it is given (its
+        # ACTIVE_DEVICES fallback is never filled in production).
+        # Clear All posts just {device_id, device_name}, so every
+        # device's static IPs stayed on the port (198.18.2.1/30 and
+        # 198.18.2.2/30 left on ngt0/ngt1). Fill blanks from the DB
+        # row we already loaded; non-empty body values still win, so
+        # the client's per-row Delete payload is passed through as-is.
+        _proto_payload = dict(data)
+        if device_info:
+            def _blank(_v):
+                if _v is None:
+                    return True
+                if isinstance(_v, str):
+                    return not _v.strip()
+                if isinstance(_v, (list, tuple, dict)):
+                    return not _v
+                return False
+
+            _db_vlan = device_info.get("vlan")
+            _db_fill = {
+                "interface": str(device_info.get("interface") or "").strip(),
+                "vlan": "" if _db_vlan is None else str(_db_vlan).strip(),
+                # exact-IP removal needs the bare address
+                "ipv4": str(device_info.get("ipv4_address") or "").split("/", 1)[0].strip(),
+                "ipv4_mask": str(device_info.get("ipv4_mask") or "").strip(),
+                "ipv6": str(device_info.get("ipv6_address") or "").split("/", 1)[0].strip(),
+                "ipv6_mask": str(device_info.get("ipv6_mask") or "").strip(),
+                "protocols": device_info.get("protocols") or [],
+            }
+            for _k, _v in _db_fill.items():
+                if _blank(_proto_payload.get(_k)) and not _blank(_v):
+                    _proto_payload[_k] = _v
+        result = DeviceManager.remove_device_protocols(_proto_payload)
 
         # Clean up OSPF configuration from server if device has OSPF
         if device_info:
