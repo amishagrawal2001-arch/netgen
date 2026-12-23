@@ -1,4 +1,6 @@
 """The admin console says what is true, also when something can't be read."""
+import re
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -175,3 +177,140 @@ def test_a_restart_does_not_promise_that_no_device_runs(
         server, broken_db, monkeypatch):
     monkeypatch.setattr(server.srv, "device_db", broken_db)
     assert server.srv._running_work()["devices"] is None
+
+
+# ---- the last changes ----
+
+def test_the_last_changes_are_kept_over_a_restart(server):
+    server.host.answer("ip", "link", "set")
+    post = server.client.post
+    assert get(server, "/api/admin/actions").get_json() == {"actions": []}
+    post("/api/admin/iface/eno1/down", json={},
+         environ_base={"REMOTE_ADDR": "10.9.9.9"})          # refused
+    post("/api/admin/iface/ens2f0/down", json={"force": True},
+         environ_base={"REMOTE_ADDR": "10.9.9.9"})
+    post("/api/admin/iface/bad%20name/down", json={})       # nothing tried
+    d = get(server, "/api/admin/actions?limit=20").get_json()["actions"]
+    assert [(a["action"], a["target"], a["forced"], a["rc"], a["caller"])
+            for a in d] == [
+        ("iface_down", "ens2f0", True, "ok", "10.9.9.9"),
+        ("iface_down", "eno1", False, "refused", "10.9.9.9")]
+    assert re.search(r"T\d\d:\d\d:\d\d[+-]\d\d:\d\d$", d[0]["time"])
+    assert (server.state / "actions.jsonl").exists()
+    newest = get(server, "/api/admin/actions?limit=1").get_json()["actions"]
+    assert newest == d[:1]
+
+
+def test_the_list_of_changes_stays_short_and_survives_a_bad_line(server):
+    file = server.state / "actions.jsonl"
+    file.write_text('{"action": "bi')
+    with server.srv.app.test_request_context():
+        for i in range(server.srv._ADMIN_ACTIONS_KEEP + 5):
+            server.srv._admin_audit("bind", f"card{i}", rc="ok")
+    assert len(file.read_text().splitlines()) == server.srv._ADMIN_ACTIONS_KEEP
+    d = get(server, "/api/admin/actions?limit=9999").get_json()["actions"]
+    assert d[0]["target"] == f"card{server.srv._ADMIN_ACTIONS_KEEP + 4}"
+
+
+# ---- the server log ----
+
+def log(text, who="python3[7]"):
+    return f"Dec 24 10:00:01 host {who}: {text}"
+
+
+LOG = [     # oldest first
+    log("2026-12-24 10:00:01,1 - ERROR - [BGP] old problem"),
+    log("2026-12-24 10:00:02,1 - INFO - all well - WARNING - not one"),
+    log("printed text"),
+    log("2026-12-24 10:00:03,1 - ERROR - request failed"),
+    log("Traceback (most recent call last):"),
+    log('  File "x.py", line 1, in f'),
+    log("ValueError: Bearer abc123"),
+    log("netgen-server.service: Failed with result 'exit-code'.",
+        "systemd[1]"),
+    log("Started netgen-server.service - netgen.", "systemd[1]"),
+    log("2026-12-24 10:00:04,1 - WARNING - [DHCP] pool is full"),
+    *[log(f"2026-12-24 10:00:05,1 - INFO - GET /api/{i}")
+      for i in range(1000)],
+]
+
+
+@pytest.fixture
+def journal(monkeypatch):
+    """journalctl --reverse with the lines of LOG."""
+    started = []
+
+    class Journal:
+        def __init__(self, cmd, **_kw):
+            assert cmd[0] == "journalctl" and "--reverse" in cmd
+            started.append(cmd)
+            self.stdout, self.error = iter(LOG[::-1]), ""
+
+        def kill(self):
+            pass
+
+        def communicate(self):
+            return "", self.error
+    monkeypatch.setattr(subprocess, "Popen", Journal)
+    Journal.started = started
+    return Journal
+
+
+def test_warnings_are_found_behind_a_thousand_other_lines(server, journal):
+    d = get(server, "/api/admin/journal"
+                    "?lines=500&level=warning&since_hours=24").get_json()
+    assert journal.started[0][-2:] == ["--since", "24 hours ago"]
+    assert d["complete"] and d["count"] == len(d["lines"])
+    expected = [LOG[0], *LOG[3:8], LOG[9]]
+    expected[4] = expected[4].replace("abc123", "[REDACTED]")
+    assert d["lines"] == expected
+
+
+def test_the_log_filter_by_level_and_number(server, journal):
+    d = get(server, "/api/admin/journal?lines=1&level=warning").get_json()
+    assert d["lines"] == [LOG[9]]
+    d = get(server, "/api/admin/journal?level=error").get_json()
+    assert LOG[9] not in d["lines"] and LOG[3] in d["lines"]
+    for bad in ("level=loud", "since_hours=x", "since_hours=0",
+                "since_hours=1%20or%20so"):
+        assert get(server, f"/api/admin/journal?{bad}").status_code == 400
+
+
+def test_a_log_that_is_too_long_to_search_says_so(
+        server, journal, monkeypatch):
+    class Endless(journal):
+        killed = False
+
+        def __init__(self, cmd, **kw):
+            super().__init__(cmd, **kw)
+            self.stdout = self.lines()
+
+        def lines(self):
+            while not self.killed:
+                yield LOG[1]
+
+        def kill(self):
+            self.killed = True
+    monkeypatch.setattr(subprocess, "Popen", Endless)
+    monkeypatch.setattr(server.srv, "_JOURNAL_SEARCH_SEC", 0.05)
+    d = get(server, "/api/admin/journal?level=warning").get_json()
+    assert d["complete"] is False
+    assert "searched back to Dec 24 10:00:01" in d["lines"][0]
+
+
+def test_a_log_that_cannot_be_read_is_an_error(server, journal, monkeypatch):
+    def none(self, cmd, **_kw):
+        self.stdout, self.error = iter(()), "No journal files were found."
+    monkeypatch.setattr(journal, "__init__", none)
+    r = get(server, "/api/admin/journal?level=warning")
+    assert r.status_code == 500
+    assert "No journal files" in r.get_json()["error"]
+
+
+def test_the_plain_log_can_be_limited_in_time(server):
+    server.host.answer("journalctl", out="a\nb\n")
+    d = get(server, "/api/admin/journal?lines=5&since_hours=2").get_json()
+    assert d["lines"] == ["a", "b"]
+    assert server.host.commands[-1][-2:] == ["--since", "2 hours ago"]
+    get(server, "/api/admin/journal?lines=5")
+    assert "--since" not in server.host.commands[-1]

@@ -21526,6 +21526,80 @@ def _redact_journal_secrets(text):
         return text
 
 
+# The level is in the text: everything that netgen prints has the same
+# priority in the journal.
+_RE_LOG_LEVEL = re.compile(r" - (DEBUG|INFO|WARNING|ERROR|CRITICAL) - ")
+_RE_SERVICE_FAILED = re.compile(
+    r" systemd\[\d+\]: .*(?:exited|killed|[Ff]ailed|timed out|core-dump)")
+_JOURNAL_LEVELS = {"warning": {"WARNING", "ERROR", "CRITICAL"},
+                   "error": {"ERROR", "CRITICAL"}}
+_JOURNAL_SEARCH_SEC = 8
+
+
+def _journal_problems(newest_first, level, limit):
+    """The newest `limit` lines of this level or worse, oldest first.
+
+    Tracebacks stay whole: their lines have no level of their own, and in
+    this order they come before the line that they belong to."""
+    wanted = _JOURNAL_LEVELS[level]
+    found, without_level = [], []
+
+    def end_block():
+        if any("Traceback (most recent call last)" in line
+               for line in without_level):
+            found.extend(without_level)
+        without_level.clear()
+
+    for line in newest_first:
+        line = line.rstrip("\n")
+        match = _RE_LOG_LEVEL.search(line)
+        if match or _RE_SERVICE_FAILED.search(line):
+            end_block()
+            if not match or match.group(1) in wanted:
+                found.append(line)
+            if len(found) >= limit:
+                break
+        elif len(without_level) < 200:
+            without_level.append(line)
+    else:
+        end_block()
+    return found[:limit][::-1]
+
+
+def _search_journal(level, hours, limit):
+    """(lines, None), or (lines, time) when the search had to stop at that
+    time: a busy server writes millions of lines a day."""
+    proc = subprocess.Popen(
+        ["journalctl", "-u", "netgen-server", "--reverse", "--no-pager",
+         "--output=short", "--since", f"{hours} hours ago"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        errors="replace")
+    stopped = threading.Event()
+
+    def stop():
+        stopped.set()
+        proc.kill()
+    timer = threading.Timer(_JOURNAL_SEARCH_SEC, stop)
+    timer.daemon = True
+    timer.start()
+    last = [""]
+
+    def read():
+        for line in proc.stdout:
+            last[0] = line
+            yield line
+    try:
+        lines = _journal_problems(read(), level, limit)
+    finally:
+        timer.cancel()
+        proc.kill()         # it may have more lines than were wanted
+        _, error = proc.communicate()
+    if not last[0] and not stopped.is_set() and (error or "").strip():
+        raise RuntimeError(error.strip())
+    # "Dec 24 10:00:01"
+    return lines, (last[0][:15].strip() or "now") if stopped.is_set() else None
+
+
 @app.route("/api/admin/journal", methods=["GET"])
 @require_role("viewer")  # v0.5.80 (audit MEDIUM #11): journal can leak PCI topology
 def admin_journal():
@@ -21538,16 +21612,39 @@ def admin_journal():
     Output is verbatim journal text; the admin console renders
     it in a <pre> with monospace + scroll. No structured
     parsing — operator reads raw.
+
+    ?level=warning (or error) searches the whole time for such lines
+    instead of the newest ones; ?since_hours=24 says how far back.
     """
     try:
         lines = int(request.args.get("lines", 50))
     except (TypeError, ValueError):
         lines = 50
     lines = max(1, min(500, lines))
+    level = (request.args.get("level") or "").strip().lower()
+    if level and level not in _JOURNAL_LEVELS:
+        return jsonify({"error": "level must be warning or error",
+                        "lines": []}), 400
+    since = request.args.get("since_hours")
+    if since is not None and not re.fullmatch(r"[1-9]\d{0,3}", since):
+        return jsonify({"error": "since_hours must be a whole number of hours",
+                        "lines": []}), 400
+    if level:
+        try:
+            _found, _until = _search_journal(level, int(since or 24), lines)
+        except Exception as _e:
+            return jsonify({"error": str(_e), "lines": []}), 500
+        if _until:
+            _found.insert(0, f"(The log is very long. It was searched back "
+                             f"to {_until}.)")
+        _split = [_redact_journal_secrets(line) for line in _found]
+        return jsonify({"lines": _split, "count": len(_split),
+                        "complete": not _until})
     try:
         _r = subprocess.run(
             ["journalctl", "-u", "netgen-server",
-             "-n", str(lines), "--no-pager", "--output=short"],
+             "-n", str(lines), "--no-pager", "--output=short",
+             *(["--since", f"{since} hours ago"] if since else [])],
             capture_output=True, text=True, timeout=5,
         )
         if _r.returncode != 0:
@@ -29561,6 +29658,68 @@ def _invalidate_iface_caches(iface):
 # of their own — operators couldn't reconstruct who issued
 # what action from journalctl. This helper standardises the
 # format so all admin mutations grep cleanly.
+# The last changes, for the admin page. A file, so that a restart (often
+# the change itself) does not empty the list.
+_ADMIN_ACTIONS_FILE = "/var/lib/netgen-server/admin-actions.jsonl"
+_ADMIN_ACTIONS_KEEP = 200
+_ADMIN_ACTIONS_LOCK = threading.Lock()
+
+
+def _saved_actions():
+    """The saved changes, oldest first."""
+    rows = []
+    try:
+        with open(_ADMIN_ACTIONS_FILE, encoding="utf-8",
+                  errors="replace") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def _save_action(action, target, fields):
+    rc = str(fields.get("rc") or "")
+    if action == "iface_details" or rc == "invalid_name":
+        return              # nothing was changed or tried
+    try:
+        caller = request.remote_addr or ""
+    except RuntimeError:    # not in a request
+        caller = ""
+    row = {
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "action": str(action), "target": str(target or "")[:200],
+        "caller": caller, "forced": fields.get("force") is True,
+        "rc": "refused" if rc == "busy" else rc[:40],
+    }
+    with _ADMIN_ACTIONS_LOCK:
+        os.makedirs(os.path.dirname(_ADMIN_ACTIONS_FILE), exist_ok=True)
+        rows = [*_saved_actions(), row][-_ADMIN_ACTIONS_KEEP:]
+        tmp = _ADMIN_ACTIONS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        os.replace(tmp, _ADMIN_ACTIONS_FILE)
+
+
+@app.route("/api/admin/actions", methods=["GET"])
+@require_role("viewer")
+def admin_actions():
+    """The last changes made to this server, newest first."""
+    limit = request.args.get("limit", 20, type=int)
+    limit = max(1, min(_ADMIN_ACTIONS_KEEP, limit))
+    try:
+        rows = _saved_actions()
+    except OSError as exc:
+        return jsonify({"error": f"The list of changes can't be read: {exc}",
+                        "actions": []}), 500
+    return jsonify({"actions": rows[::-1][:limit]})
+
+
 def _admin_audit(action, iface=None, **fields):
     """Emit one INFO line per admin mutation. Format:
 
@@ -29585,6 +29744,7 @@ def _admin_audit(action, iface=None, **fields):
         for k, v in fields.items():
             parts.append(f"{k}={v}")
         logging.info("[ADMIN] " + " ".join(parts))
+        _save_action(action, iface, fields)
     except Exception as _e:
         # Audit logging is best-effort — must NEVER crash the
         # handler. Print to stderr if logging is broken.
