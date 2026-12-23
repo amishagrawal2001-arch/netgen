@@ -2594,6 +2594,42 @@ def test_device_start_names_a_protocol_it_could_not_restore(rig, quiet_host):
         assert _protocol_errors(_device_start(rig)) == {"IS-IS": "x"}
 
 
+@pytest.mark.parametrize("bgp, ospf, errors", [
+    (True, True, None),
+    (False, True, {"BGP": "see the server log"}),
+    (True, False, {"OSPF": "see the server log"}),
+    (RuntimeError("bgpd is not running"), False, {"BGP": "bgpd is not running", "OSPF": "see the server log"}),
+])
+@pytest.mark.parametrize("container", ["found", "created"])
+def test_device_start_names_bgp_and_ospf_too(rig, quiet_host, container, bgp, ospf, errors):
+    """Both answer False when FRR refuses; it was taken for a success."""
+    import docker.errors
+    rig.add_device(bgp_config=_bgp_config(), ospf_config={"area_id": "0.0.0.0"})
+    rig.configure()
+    if container == "created":
+        rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("gone")
+
+        def _create(device_id, _config):
+            rig.mgr.client.containers.get.side_effect = None
+            return f"ostg-frr-{device_id}"
+        rig.mgr.start_frr_container.side_effect = _create
+    with patch("time.sleep"), \
+         patch("utils.bgp.configure_bgp_for_device", side_effect=[bgp]), \
+         patch("utils.ospf.configure_ospf_neighbor", side_effect=[ospf]):
+        assert _protocol_errors(_device_start(rig)) == errors
+    assert ROUTER in rig.frr.routers
+
+
+def test_pending_removal_is_not_a_protocol_to_restore(rig, quiet_host):
+    """Device Apply stores the marker of a deleted BGP or OSPF."""
+    marker = {"_marked_for_removal": True}
+    rig.add_device(protocols=["BGP", "OSPF"], bgp_config=marker, ospf_config=marker)
+    with patch("time.sleep"), \
+         patch("utils.bgp.configure_bgp_for_device", return_value=False), \
+         patch("utils.ospf.configure_ospf_neighbor", return_value=False):
+        assert _protocol_errors(_device_start(rig)) is None
+
+
 @pytest.mark.parametrize("isis_config", [{}, {"_marked_for_removal": True}],
                          ids=["ticked-only", "deleted-on-an-older-server"])
 def test_device_start_without_isis_reports_nothing(rig, quiet_host, isis_config):
@@ -2616,7 +2652,7 @@ def test_isis_deleted_during_device_start_is_no_error(rig, quiet_host, fails):
         return real(*args, **kwargs)
 
     with patch("utils.bgp.configure_bgp_for_device", side_effect=lambda *_a, **_k:
-               None if fails else rig.cleanup()), \
+               fails or rig.cleanup()), \
          patch("utils.isis.configure_isis_neighbor", side_effect=_configure):
         assert _protocol_errors(_device_start(rig)) is None
     rig.frr.assert_no_isis()

@@ -2715,7 +2715,9 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
                 from utils.bgp import configure_bgp_for_device
                 ipv4_full = f"{ipv4}/{ipv4_mask}" if ipv4 and ipv4_mask else ipv4
                 ipv6_full = f"{ipv6}/{ipv6_mask}" if ipv6 and ipv6_mask else ipv6
-                configure_bgp_for_device(device_id, bgp_config, ipv4_full, ipv6_full, device_name)
+                # v0.5.428: these three answer False when FRR refused.
+                if not configure_bgp_for_device(device_id, bgp_config, ipv4_full, ipv6_full, device_name):
+                    raise RuntimeError("see the server log")
                 results["bgp"]["success"] = True
                 logging.info(f"[PROTOCOL CONFIG] ✅ BGP configured successfully for device {device_name}")
             except Exception as bgp_exc:
@@ -2729,7 +2731,8 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring OSPF for device {device_name}")
             from utils.ospf import configure_ospf_neighbor
-            configure_ospf_neighbor(device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config)
+            if not configure_ospf_neighbor(device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config):
+                raise RuntimeError("see the server log")
             results["ospf"]["success"] = True
             logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
         except Exception as ospf_exc:
@@ -3022,10 +3025,14 @@ def start_device():
                     dhcp_client = "client" in (dhcp_mode, (device_data.get("dhcp_mode") or "").lower())
                     if dhcp_client:
                         has_bgp_config = False
-                    # Older servers stored the removal marker as a config
-                    isis_marked = is_isis_removal_request(data.get("isis_config") or device_data.get("isis_config"))
-                    wanted = {"BGP": has_bgp_config, "OSPF": has_ospf_config,
-                              "IS-IS": has_isis_config and not isis_marked}
+                    # The row may hold the client's removal marker (the same
+                    # one for all three) in place of a config
+                    wanted = {
+                        protocol: has_config and not is_isis_removal_request(data.get(key) or device_data.get(key))
+                        for protocol, key, has_config in (
+                            ("BGP", "bgp_config", has_bgp_config),
+                            ("OSPF", "ospf_config", has_ospf_config),
+                            ("IS-IS", "isis_config", has_isis_config))}
                     
                     if (protocols and (isinstance(protocols, list) and len(protocols) > 0)) or has_bgp_config or has_ospf_config or has_isis_config:
                         if protocols:
