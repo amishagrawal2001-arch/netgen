@@ -2442,6 +2442,24 @@ def stop_traffic():
                 f"index {_bad_idx}"
             ),
         }), 400
+    # v0.5.428 (streams bug 7, review follow-up): a non-string
+    # 'interface' reached normalize_iface() -> .strip() ->
+    # AttributeError -> HTML 500, after any earlier entries had already
+    # been stopped. Reject non-string interface / stream_id up front.
+    # Missing, null or empty values are still skipped below as before.
+    _bad_type_idx = [
+        i for i, e in enumerate(stop_list)
+        if any(e.get(k) is not None and not isinstance(e.get(k), str)
+               for k in ("interface", "stream_id"))
+    ]
+    if _bad_type_idx:
+        return jsonify({
+            "error": (
+                "Invalid stop request: 'interface' and 'stream_id' must "
+                "be strings; bad entries in 'streams' at index "
+                f"{_bad_type_idx}"
+            ),
+        }), 400
     stopped = []
     # v0.5.428 (streams bug 7): stream_ids that matched nothing (neither
     # by id nor by name), so callers can tell "stopped" from "no such

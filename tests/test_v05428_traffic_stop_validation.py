@@ -143,3 +143,62 @@ def test_tracked_stream_is_stopped(srv):
     assert ev.is_set()
     assert srv.stream_tracker.find_stream_by_id("ngt0", sid) is None
     assert sid in srv._test_stopped_in_db
+
+
+# ─── non-string interface / stream_id -> 400 (review follow-up) ───
+
+
+@pytest.mark.parametrize("entry", [
+    {"interface": 5, "stream_id": "abc"},
+    {"interface": ["ngt0"], "stream_id": "abc"},
+    {"interface": {"name": "ngt0"}, "stream_id": "abc"},
+    {"interface": "ngt0", "stream_id": 5},
+    {"interface": "ngt0", "stream_id": ["abc"]},
+], ids=["iface-int", "iface-list", "iface-dict", "sid-int", "sid-list"])
+def test_non_string_interface_or_stream_id_is_400(srv, entry):
+    """A non-string 'interface' reached normalize_iface() ->
+    iface_str.strip() -> AttributeError -> HTML 500. Rejected up front
+    now, together with a non-string 'stream_id'."""
+    r = _post(srv, json={"streams": [entry]})
+    assert r.status_code == 400, (r.status_code, r.get_data(as_text=True))
+    err = (r.get_json() or {}).get("error", "")
+    assert "interface" in err and "stream_id" in err
+
+
+def test_bad_field_type_after_valid_entry_does_not_half_apply(srv):
+    """[valid tracked entry, {"interface": 5, ...}] used to stop the
+    first stream and then 500. The whole body is now rejected before
+    any stop runs."""
+    sid = str(uuid.uuid4())
+    ev = threading.Event()
+    srv.stream_tracker.add_stream({
+        "interface": "ngt0", "stream_id": sid,
+        "stream_name": "keep-me", "stop_event": ev,
+    })
+    try:
+        r = _post(srv, json={"streams": [
+            {"interface": "ngt0", "stream_id": sid},
+            {"interface": 5, "stream_id": "x"},
+        ]})
+        still_tracked = srv.stream_tracker.find_stream_by_id("ngt0", sid)
+    finally:
+        srv.stream_tracker.remove_stream_by_id("ngt0", sid)
+    assert r.status_code == 400, (r.status_code, r.get_data(as_text=True))
+    assert not ev.is_set()
+    assert still_tracked is not None
+    assert sid not in srv._test_stopped_in_db
+
+
+def test_null_or_empty_fields_are_still_skipped(srv):
+    """Missing / null / empty interface or stream_id keeps today's
+    skip-with-warning behaviour (not a 400)."""
+    r = _post(srv, json={"streams": [
+        {"interface": None, "stream_id": "abc"},
+        {"interface": "", "stream_id": "abc"},
+        {"interface": "ngt0", "stream_id": None},
+        {"interface": "ngt0", "stream_id": ""},
+    ]})
+    assert r.status_code == 200, (r.status_code, r.get_data(as_text=True))
+    body = r.get_json()
+    assert body["stopped"] == []
+    assert body["not_found"] == []
