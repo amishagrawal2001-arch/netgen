@@ -461,6 +461,27 @@ def remove_isis(device_db: Any, device_id: str, device_name: str = None,
         return True
 
 
+def store_started_isis(device_db: Any, device_id: str, isis_config: Dict[str, Any],
+                       removals: Optional[int]) -> None:
+    """v0.5.428: Start on an IS-IS that was added but never applied. The
+    monitor and Device Start know only what the row holds, so give it the
+    config and the label if it has none; a stored config stays."""
+    with isis_unless_removed(device_id, removals) as wanted:
+        row = device_db.get_device(device_id) if wanted else None
+        if not row:
+            return
+        update: Dict[str, Any] = {}
+        if not _isis_config_dict(row.get("isis_config")):
+            net = _resolve_isis_net(isis_config.get("area_id"), device_id=device_id,
+                                    system_id=isis_config.get("system_id"))
+            update["isis_config"] = dict(isis_config, area_id=net, system_id=system_id_from_net(net))
+        protocols = protocol_list(row.get("protocols"))
+        if not any(_is_isis_label(p) for p in protocols):
+            update["protocols"] = protocols + ["IS-IS"]
+        if update:
+            device_db.update_device(device_id, update)
+
+
 def keep_stored_isis(update: Dict[str, Any], row: Any) -> None:
     """v0.5.428: make a row update leave IS-IS as the row has it now."""
     update.pop("isis_config", None)

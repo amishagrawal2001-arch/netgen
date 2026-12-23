@@ -916,6 +916,60 @@ def test_start_with_the_removal_marker_is_refused(rig, deleted):
     rig.frr.assert_no_isis()
 
 
+# ─── Start on an IS-IS that was added but never applied ──────────────
+
+
+@pytest.mark.parametrize("before", ["never-had-it", "deleted"])
+def test_start_stores_a_config_the_row_lacks(rig, quiet_host, before):
+    rig.add_device(protocols=["BGP"])
+    if before == "deleted":
+        rig.configure(metric="77")
+        assert rig.cleanup().status_code == 200
+    given = _client_config(area_id="49.0001", metric="20", ipv6_enabled=False)
+    assert rig.toggle("start", given).status_code == 200
+    row = rig.row()
+    assert row["isis_config"] == {**given, "area_id": NET, "interface": "ngt0"}
+    assert row["protocols"] == ["BGP", "IS-IS"]
+    started = rig.frr.isis_state()
+    # Device Start works from the row alone.
+    assert rig.toggle("stop").status_code == 200
+    assert _device_start(rig).status_code == 200
+    assert rig.frr.isis_state() == started
+
+
+def test_start_does_not_replace_a_stored_config(rig):
+    rig.add_device(protocols=["ISIS"])
+    rig.configure(metric="77")
+    stored = rig.row()["isis_config"]
+    assert rig.toggle("start", _client_config(metric="20")).status_code == 200
+    assert rig.row()["isis_config"] == stored
+    assert rig.row()["protocols"] == ["ISIS"]
+
+
+def test_failed_start_stores_nothing(rig):
+    rig.add_device(protocols=["BGP"])
+    rig.frr.reject["is-type level-2-only"] = "% Unknown command: is-type level-2-only"
+    assert rig.toggle("start").status_code == 500
+    assert rig.row()["isis_config"] == {}
+    assert rig.row()["protocols"] == ["BGP"]
+
+
+def test_delete_during_the_start_of_an_unapplied_isis(rig):
+    from utils import isis
+    rig.add_device(protocols=["BGP"])
+    real = isis.start_isis_neighbor
+
+    def _start(*args, **kwargs):
+        done = real(*args, **kwargs)
+        assert rig.cleanup().status_code == 200
+        return done
+
+    with patch("utils.isis.start_isis_neighbor", side_effect=_start):
+        assert rig.toggle("start").status_code == 409
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
 # ─── S5: configure picks the interface by the same rule ──────────────
 
 

@@ -3764,6 +3764,13 @@ def device_isis_start():
             except Exception as e:
                 logging.warning(f"[ISIS START] Interface enforcement step failed: {e}")
         
+        if success:
+            try:
+                from utils.isis import store_started_isis
+                store_started_isis(device_db, device_id, isis_config, removals)
+            except Exception as e:
+                logging.warning(f"[ISIS START] Failed to store the ISIS config of device {device_id}: {e}")
+        
         if success and isis_removal_count(device_id) != removals:
             logging.info(f"[ISIS START] {_ISIS_DELETED_MEANWHILE} (device {device_id})")
             return jsonify({"error": _ISIS_DELETED_MEANWHILE}), 409
