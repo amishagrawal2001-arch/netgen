@@ -182,6 +182,13 @@ def _area_hex(area_or_net) -> Optional[str]:
     return None
 
 
+def isis_net_area(area_or_net) -> Optional[str]:
+    """Dotted AFI+Area of a valid full NET or a short ``AFI.Area``
+    (``49.0001.1921.6800.1001.00`` -> ``49.0001``). None if invalid."""
+    area_hex = _area_hex(area_or_net)
+    return _format_net_hex(area_hex) if area_hex else None
+
+
 def compose_isis_net(area, system_id) -> Optional[str]:
     """Build a full NET from a short ``AFI.Area`` and a System ID.
     Returns None when either part is invalid."""

@@ -599,7 +599,7 @@ def _render(device_data: dict, vendor: str) -> str:
             sections.append(ospf)
 
     if isis_config:
-        isis = _isis_stanza(vendor, vlan, loopback_v4, isis_config)
+        isis = _isis_stanza(vendor, vlan, loopback_v4, isis_config, ipv4_gw)
         if isis:
             sections.append(isis)
 
@@ -1362,18 +1362,50 @@ def _vxlan_stanza(vendor: str, vlan: str, vxlan_config: dict) -> str:
     return ""
 
 
-def _isis_stanza(vendor: str, vlan: str, loopback_ipv4: str,
-                 isis_config: dict) -> str:
-    level_raw = _first(isis_config.get("isis_level"), isis_config.get("level"), "level-2-only")
-    if level_raw.startswith("level-"):
-        level_short = level_raw.replace("-only", "")
-    else:
-        level_short = "level-2"
+def _isis_peer_net(isis_config: dict, loopback_ipv4: str,
+                   gateway_ipv4: str = "") -> str:
+    """NET to suggest for the UPSTREAM router.
+
+    Historic rule: an explicit `isis_net` / `net`, else synthesized
+    from the netgen loopback. v0.5.428: the netgen device's own NET
+    now embeds a System ID derived from that same loopback with the
+    same convention, so the synthesized peer NET carried the device's
+    own System ID -- routers drop IIHs with their own System ID and
+    the adjacency never forms. When the device's own System ID is
+    known (isis_config `area_id` / `system_id`) and the peer NET
+    would repeat it, derive the peer's System ID from the upstream's
+    own address (the device's IPv4 gateway) instead, keeping the
+    area; with no usable gateway emit a placeholder the operator must
+    fill in rather than a NET that cannot work.
+    """
+    from utils.isis_net import (
+        is_valid_system_id, isis_net_area, replace_net_system_id,
+        system_id_from_ipv4, system_id_from_net,
+    )
     net = _first(
         isis_config.get("isis_net"),
         isis_config.get("net"),
         _isis_net_from_loopback(loopback_ipv4),
     )
+    own_sid = system_id_from_net(isis_config.get("area_id"))
+    if not own_sid and is_valid_system_id(isis_config.get("system_id")):
+        own_sid = str(isis_config.get("system_id")).strip()
+    if not own_sid or (system_id_from_net(net) or "").upper() != own_sid.upper():
+        return net
+    gw_sid = system_id_from_ipv4(gateway_ipv4)
+    if gw_sid and gw_sid.upper() != own_sid.upper():
+        return replace_net_system_id(net, gw_sid) or net
+    return f"{isis_net_area(net) or '49.0001'}.<UPSTREAM-SYSTEM-ID>.00"
+
+
+def _isis_stanza(vendor: str, vlan: str, loopback_ipv4: str,
+                 isis_config: dict, gateway_ipv4: str = "") -> str:
+    level_raw = _first(isis_config.get("isis_level"), isis_config.get("level"), "level-2-only")
+    if level_raw.startswith("level-"):
+        level_short = level_raw.replace("-only", "")
+    else:
+        level_short = "level-2"
+    net = _isis_peer_net(isis_config, loopback_ipv4, gateway_ipv4)
     area = _first(isis_config.get("isis_area"), isis_config.get("area"), "CORE")
 
     if vendor == "juniper":

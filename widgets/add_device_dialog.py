@@ -1989,6 +1989,55 @@ class AddDeviceDialog(QDialog):
             area_id = replace_net_system_id(area_id_input, system_id) or area_id_input
         return area_id, system_id, auto, None
 
+    def _add_own_isis_net_to_hint(self, hint_isis_config, ipv4_on):
+        """v0.5.428: put THIS device's own NET / System ID (the values
+        get_values() sends) into the upstream-hint snapshot's
+        isis_config, so the renderer never suggests a peer NET with the
+        device's own System ID. Pre-fix the hint derived the peer NET
+        from the same loopback the device's auto System ID now comes
+        from -> both ends got the same System ID and the adjacency
+        never formed. Returns True when the System ID is auto-derived.
+        """
+        try:
+            area_id, system_id, auto, err = self._compute_isis_identity(
+                self.loopback_ipv4_input.text().strip() if ipv4_on else "",
+                self.ipv4_input.text().strip() if ipv4_on else "",
+            )
+        except Exception:
+            return False
+        if err:
+            return False
+        hint_isis_config["area_id"] = area_id
+        hint_isis_config["system_id"] = system_id
+        return bool(auto)
+
+    @staticmethod
+    def _rederive_hint_isis_system_ids(devices, ipv4_on):
+        """v0.5.428: scale-mode hint snapshots copy device 1's IS-IS
+        config. Mirror DevicesTab's batch Add, which re-derives an
+        auto-assigned System ID per device from that device's own
+        loopback / IPv4 / MAC, so each snapshot carries the System ID
+        that device will actually run."""
+        try:
+            from utils.isis_net import rederive_isis_system_id
+            taken = set()
+            for i, dev in enumerate(devices):
+                cfg = dev.get("isis_config")
+                if not cfg:
+                    continue
+                if i > 0:
+                    cfg = rederive_isis_system_id(
+                        cfg,
+                        loopback_ipv4=dev.get("loopback_ipv4", "") if ipv4_on else "",
+                        ipv4=dev.get("ipv4_address", ""),
+                        mac=dev.get("mac_address", ""),
+                        taken=taken,
+                    )
+                    dev["isis_config"] = cfg
+                taken.add(cfg.get("system_id"))
+        except Exception:
+            pass
+
     def get_values(self):
         """Get all form values."""
         ipv4 = self.ipv4_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
@@ -2549,6 +2598,7 @@ class AddDeviceDialog(QDialog):
                 "ipv6_enabled":   ipv6_on,
             }
 
+        _isis_sid_auto = False
         if checked("isis_enable_checkbox"):
             data["isis_config"] = {
                 "isis_area":  txt("isis_area_input") or "CORE",
@@ -2558,6 +2608,8 @@ class AddDeviceDialog(QDialog):
                     if hasattr(self, "isis_level_combo") else "level-2-only"
                 ),
             }
+            # v0.5.428: + this device's own NET, see the helper.
+            _isis_sid_auto = self._add_own_isis_net_to_hint(data["isis_config"], ipv4_on)
 
         # v0.5.325 (audit rocev2-vxlan-upstream-hint): emit
         # rocev2_config so the renderer can add the switch-side
@@ -2703,7 +2755,10 @@ class AddDeviceDialog(QDialog):
             }
             try:
                 from utils.upstream_hints import expand_for_scale
-                return expand_for_scale(data, increment_meta)
+                _devs = expand_for_scale(data, increment_meta)
+                if _isis_sid_auto:  # v0.5.428
+                    self._rederive_hint_isis_system_ids(_devs, ipv4_on)
+                return _devs
             except Exception:
                 # Fall through — single-device form remains valid.
                 pass
