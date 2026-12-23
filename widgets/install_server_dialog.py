@@ -1475,8 +1475,9 @@ class SshInstallWorker(QThread):
         # Wrapper script that:
         #   1. Truncates the log file
         #   2. Writes its own pid to pid_path
-        #   3. Runs the installer, captures exit code, writes to exit_path
-        #   4. Cleans up the pid file
+        #   3. Runs the installer, captures its exit code
+        #   4. Removes the pid file, then writes the code to exit_path: the
+        #      client takes that as the end, and the next install may start
         # A package fetched from GitHub is removed here, by the server,
         # whether the install worked or not: the client may be gone by then.
         # Wrapped in `nohup sh -c '...' < /dev/null > /dev/null 2>&1 &`
@@ -1489,8 +1490,8 @@ class SshInstallWorker(QThread):
             f"({installer_invocation}) >> {log_path} 2>&1; "
             f"rc=$?; "
             f"{remove_package}"
-            f"echo $rc > {exit_path}; "
-            f"rm -f {pid_path}"
+            f"rm -f {pid_path}; "
+            f"echo $rc > {exit_path}"
         )
         spawn_cmd = (
             f"nohup sh -c {_shquote(wrapper)} < /dev/null > /dev/null 2>&1 & "

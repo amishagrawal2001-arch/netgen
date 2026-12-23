@@ -396,7 +396,7 @@ def test_failed_install_still_removes_the_package(lab):
     # The server does it itself, so it also happens with the client gone.
     path = lab.server.dirs[0][0]
     (spawn,) = lab.server.spawns
-    assert re.search(rf"rc=\$\?; rm -rf {re.escape(path)}; echo \$rc > ", spawn)
+    assert re.search(rf"rc=\$\?; rm -rf {re.escape(path)}; rm -f \S+; echo \$rc > ", spawn)
 
 
 @pytest.mark.parametrize("break_it,why,user", [
@@ -543,6 +543,21 @@ def test_install_started_by_someone_else_during_the_download(lab, user):
     assert "already running on lab-1" in got.worker.failure_reason
     assert not got.worker.spawned
     _no_package_left(lab)
+
+
+def test_next_install_right_after_one_ended(lab):
+    """The process number is gone by the time the end is reported."""
+    real, drop = lab.server.exec_command, "rm -f /var/run/netgen-install.pid"
+
+    def exec_command(cmd, timeout=None):
+        if "nohup" in cmd:
+            assert drop in cmd
+            cmd = cmd.replace(drop, f"sleep 1.5; {drop}")
+        return real(cmd, timeout)
+    lab.server.exec_command = exec_command
+    assert lab.run().ok == [True]
+    got = lab.run()
+    assert got.ok == [True], got.worker.failure_reason
 
 
 def test_running_install_is_seen_without_root():
