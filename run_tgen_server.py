@@ -4997,6 +4997,8 @@ def apply_device():
 
         bgp_config = _sent_protocol_config(data.get("bgp_config"))
         dhcp_mode = (dhcp_config.get("mode") or "").lower() if isinstance(dhcp_config, dict) else ""
+        # The client configures it in a request of its own, after this one.
+        bgp_follows = dhcp_mode == "client" and bool(bgp_config)
         if dhcp_mode == "client":
             logging.info(f"[DEVICE APPLY] DHCP client mode detected for device {device_id}; ignoring static IPv4/IPv6 values and BGP configuration")
             ipv4 = ""
@@ -5306,6 +5308,10 @@ def apply_device():
             key: label for key, label in (("bgp_config", "BGP"), ("ospf_config", "OSPF"))
             if (data.get(key) or label in pending_removals) and not _sent_protocol_config(data.get(key))
             and not (key == "bgp_config" and dhcp_mode == "client")}
+        # Nor is the {} above, for the BGP of a DHCP client: BGP Apply looks
+        # in the row for the neighbors that are gone.
+        if bgp_follows:
+            marked_configs["bgp_config"] = "BGP"
         kept_protocols = [
             p for key, label in marked_configs.items() if (_stored_row or {}).get(key)
             for p in _stored_row.get("protocols") or []

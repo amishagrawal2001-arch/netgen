@@ -816,6 +816,29 @@ def test_device_apply_drops_a_neighbor_without_a_running_container(rig, gone):
     assert rig.row()["bgp_config"]["bgp_neighbor_ipv4"] == A4
 
 
+@pytest.mark.parametrize("before", ["static", "client"])
+def test_device_apply_of_a_dhcp_client_leaves_its_bgp_to_the_bgp_apply(rig, monkeypatch, before):
+    """It runs no BGP itself, there is no lease yet, and wrote {} over the
+    config. BGP Apply, which follows, did not find the deleted neighbor."""
+    monkeypatch.setattr(rig.srv, "ensure_dhcp_services", lambda *_a, **_k: {"success": True})
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client" if before == "client" else ""})
+    assert rig.configure(config(v4=f"{A4},{B4}", v6="", pools={A4: ["p4"], B4: ["p5"]})) == 200, rig.last
+    others, cfg = rig.others(), config(v4=B4, v6="", pools={B4: ["p5"]})
+    dhcp = {"dhcp_config": {"mode": "client"}, "protocols": ["BGP", "DHCP"], "ipv4": "", "ipv6": ""}
+    for _ in range(2):
+        assert rig.device_apply(cfg, **dhcp) == 200, rig.last
+        assert "BGP" in rig.row()["protocols"] and rig.row()["bgp_config"]
+        assert B4 in rig.neighbors()
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.neighbors() == {B4: False} and leftovers_of(rig, A4) == [] and rig.others() == others
+    assert rig.pools_sent_to(B4) == P5
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", B4}
+    assert rig.row()["bgp_config"]["bgp_neighbor_ipv4"] == B4
+    # Unticked in Edit Device: as with any other device.
+    assert rig.device_apply({}, **dict(dhcp, protocols=["DHCP"])) == 200, rig.last
+    assert rig.row()["bgp_config"] == {} and "BGP" not in rig.row()["protocols"]
+
+
 def test_a_neighbor_in_another_spelling_is_not_dropped(rig):
     others, other = rig.others(), "2001:DB8:77:0::2"
     assert rig.configure(config(v4="", v6=other, pools={other: ["p6"]})) == 200, rig.last
