@@ -126,22 +126,52 @@ elif have modprobe; then
   if lim 5 modprobe -n vrf >/dev/null 2>&1; then say vrf yes; else say vrf no; fi
 fi
 
-for d in /usr/local/lib /usr/local/lib64 /usr/local/lib/x86_64-linux-gnu; do
+# As the netgen server looks for it (pkg_config_env() in utils/dpdk_tx_worker.py):
+# netgen's own DPDK first. install_dpdk.sh puts it there when the usual place
+# has one of somebody else.
+m=$(uname -m)-linux-gnu
+PKG_CONFIG_PATH=/opt/netgen-dpdk/lib/$m/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
+for d in /usr/local/lib/$m /usr/local/lib /usr/local/lib64; do
   PKG_CONFIG_PATH="$PKG_CONFIG_PATH:$d/pkgconfig"
 done
 export PKG_CONFIG_PATH
 v=$(lim 5 pkg-config --modversion libdpdk 2>/dev/null)
+libs=$(lim 5 pkg-config --variable=libdir libdpdk 2>/dev/null)
 if [ -z "$v" ] && ldconfig -p 2>/dev/null | grep -q 'librte_eal'; then v=yes; fi
 say dpdklibs "${v:-no}"
-w='no'
-for f in /usr/local/bin/tx_worker /opt/netgen/resources/dpdk/tx_worker/build/tx_worker \
-    /opt/OSTG/resources/dpdk/tx_worker/build/tx_worker \
-    /opt/netgen-server/share/netgen/resources/dpdk/tx_worker/build/tx_worker; do
-  [ -x "$f" ] || continue
-  # Built for another DPDK version it is there, but does not start.
-  if have ldd && lim 5 ldd "$f" 2>/dev/null | grep -q 'not found'; then w="broken $f"; else w="ok $f"; fi
-  break
-done
+# The program that the server would start (_resolve_tx_worker_bin() there).
+starts() {
+  [ -n "$1" ] && [ -e "$1" ] || return 1
+  w="ok $1"
+  # Built for another DPDK version it is there, but does not start. The
+  # server tells it where the libraries are; ldd does not know that.
+  if have ldd && (
+    LD_LIBRARY_PATH="${libs:+$libs:}/usr/local/lib/$m:/usr/local/lib"
+    export LD_LIBRARY_PATH
+    lim 5 ldd "$1" 2>/dev/null
+  ) | grep -q 'not found'; then w="broken $1"; fi
+}
+# In the Python that netgen runs in: what the netgen package brought.
+brought() {
+  for i in "$@"; do starts "$i/resources/dpdk/tx_worker/build/tx_worker" && return; done
+  return 1
+}
+in_package() { brought /opt/netgen-server/netgen-venv/lib/python3*/site-packages; }
+in_wheel() {
+  brought /usr/local/lib/python3*/dist-packages /usr/local/lib/python3*/site-packages \
+    /usr/lib/python3*/dist-packages /usr/lib/python3*/site-packages \
+    /opt/netgen/*/lib/python3*/site-packages /opt/OSTG/*/lib/python3*/site-packages
+}
+set_by_user=
+if [ -n "$unit" ]; then
+  set_by_user=$(lim 5 systemctl show -p Environment "$unit" 2>/dev/null |
+    sed -n 's/^Environment=\(.* \)*TX_WORKER_BIN=\([^ ]*\).*/\2/p')
+fi
+w=no
+starts "$set_by_user" || starts /usr/local/bin/tx_worker ||
+  starts /opt/netgen/resources/dpdk/tx_worker/build/tx_worker ||
+  starts /opt/OSTG/resources/dpdk/tx_worker/build/tx_worker ||
+  case $exe in */opt/netgen-server/*|'') in_package || in_wheel ;; *) in_wheel || in_package ;; esac
 say worker "$w"
 n=0
 for f in /sys/kernel/mm/hugepages/hugepages-*/nr_hugepages; do
@@ -233,9 +263,11 @@ class ServerState:
 
     @property
     def dpdk_partly(self) -> bool:
-        """Some of it is there, and something is missing."""
+        """Some of it is there, and something is missing. A program that does
+        not start is no part of it: every netgen package brings one, and it
+        needs the libraries."""
         return bool(self.dpdk_missing) and not (
-            self.dpdk_libs == "no" and self.worker == "no")
+            self.dpdk_libs == "no" and self.worker in ("no", "broken"))
 
 
 def _number(text: str) -> Optional[int]:

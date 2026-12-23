@@ -224,6 +224,151 @@ def test_dpdk_parts(host):
     assert s.dpdk_ready and s.hugepages == 16 and _list(s)["DPDK"] == (sp.OK, "installed")
 
 
+PACKAGED = "opt/netgen-server/share/netgen/resources/dpdk/tx_worker/build/tx_worker"
+VENV = "opt/netgen-server/netgen-venv/lib/python3.10/site-packages/resources/dpdk/tx_worker/build/tx_worker"
+
+
+def test_the_program_from_the_package_is_no_dpdk(host):
+    """Seen on two servers that never had DPDK: "incomplete, missing:
+    libraries, traffic program that fits the libraries, ...". Every netgen
+    package brings a program that needs the libraries of DPDK."""
+    from utils import install_log as il
+    _package_install(host)
+    host.file(PACKAGED, "#!/bin/sh\n", 0o755)
+    host.file(VENV, "#!/bin/sh\n", 0o755)
+    (host.root / "opt/OSTG").symlink_to(host.root / "opt/netgen-server/share/netgen")
+    host.tool("ldd", "echo '  librte_eal.so.25 => not found'")
+    host.tool("pkg-config", "exit 1")
+    for pages in ("0", "512"):  # hugepages may be there for other software
+        host.file("sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages", pages + "\n")
+        s = host.ask()
+        assert s.worker == "broken" and _list(s)["DPDK"] == (sp.NONE, "not installed")
+        assert not s.dpdk_partly
+        # The box at the end, and the plan.
+        assert il.dpdk_sentence(None, False, partly=s.dpdk_partly)[0] == (
+            "DPDK: not installed, as chosen.")
+        assert sp.make_plan(s, RELEASE, dpdk=True).dpdk
+    # With the libraries of somebody else there is a part of it.
+    host.tool("pkg-config", "echo 21.11.1")
+    s = host.ask()
+    assert s.dpdk_partly and "that fits the libraries" in _list(s)["DPDK"][1]
+
+
+# pkg-config, as far as the check needs it: it looks into the folders of
+# PKG_CONFIG_PATH in that order, then into its own ones.
+PKG_CONFIG = r"""
+IFS=:
+for d in $PKG_CONFIG_PATH {root}/usr/lib/x86_64-linux-gnu/pkgconfig; do
+  [ -f "$d/libdpdk.pc" ] || continue
+  case "$1" in
+    --modversion) sed -n 's/^Version: *//p' "$d/libdpdk.pc" ;;
+    --variable=libdir) sed -n 's/^libdir=//p' "$d/libdpdk.pc" ;;
+  esac
+  exit 0
+done
+exit 1"""
+# ldd: the program needs librte_eal.so.25. "rpath" in it: the folder that the
+# installer wrote into it.
+LDD = r"""
+IFS=:
+for d in $(sed -n 's/^rpath=//p' "$1") $LD_LIBRARY_PATH; do
+  if [ -e "$d/librte_eal.so.25" ]; then echo "  librte_eal.so.25 => $d/librte_eal.so.25"; exit 0; fi
+done
+echo '  librte_eal.so.25 => not found'"""
+
+
+def _dpdk_in(host, prefix, version, lib="librte_eal.so.25"):
+    libdir = f"{prefix}/lib/x86_64-linux-gnu"
+    host.file(f"{libdir}/pkgconfig/libdpdk.pc",
+              f"libdir={host.root}/{libdir}\nVersion: {version}\n")
+    host.file(f"{libdir}/{lib}")
+    host.tool("pkg-config", PKG_CONFIG.replace("{root}", str(host.root)))
+    host.tool("ldd", LDD)
+    host.file("sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages", "1024\n")
+    return f"{host.root}/{libdir}"
+
+
+@pytest.mark.parametrize("rpath", [True, False])
+@pytest.mark.parametrize("other", ["", "usr/local", "usr"])
+def test_netgens_own_dpdk(host, other, rpath):
+    """install_dpdk.sh puts it into /opt/netgen-dpdk when the usual place has
+    one of somebody else. The check said that DPDK was missing."""
+    libdir = _dpdk_in(host, "opt/netgen-dpdk", "24.11.1")
+    if other:
+        _dpdk_in(host, other, "21.11.4", "librte_eal.so.22")
+    host.file("usr/local/bin/tx_worker", f"rpath={libdir}\n" if rpath else "", 0o755)
+    s = host.ask()
+    assert _list(s)["DPDK"] == (sp.OK, "installed (24.11.1)") and s.dpdk_ready
+
+
+def test_the_dpdk_of_nvidia_doca(host):
+    """The installer uses it where it is and leaves a link for the server."""
+    libdir = _dpdk_in(host, "opt/mellanox/dpdk", "22.11.0")
+    host.file("usr/local/bin/tx_worker", "", 0o755)
+    assert host.ask().dpdk_libs == "no"  # not used by netgen: the server finds none
+    link = host.root / "usr/local/lib/x86_64-linux-gnu/pkgconfig/libdpdk.pc"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(f"{libdir}/pkgconfig/libdpdk.pc")
+    assert _list(host.ask())["DPDK"] == (sp.OK, "installed (22.11.0)")
+
+
+@pytest.mark.parametrize("wheel", [False, True])
+def test_the_program_that_the_server_would_start(host, wheel, monkeypatch):
+    """In the order of _resolve_tx_worker_bin() in utils/dpdk_tx_worker.py."""
+    from utils import dpdk_tx_worker
+    packaged = VENV
+    if wheel:
+        host.file("etc/systemd/system/netgen-server.service",
+                  "[Service]\nExecStart=/usr/local/bin/ostg-server --port 5050\n")
+        packaged = "usr/local/lib/python3.12/dist-packages/resources/dpdk/tx_worker/build/tx_worker"
+    else:
+        _package_install(host)
+    real = os.path.exists
+
+    def server():
+        """What the server finds. (Its own package is not on this pretend
+        server; that place is the last one here.)"""
+        def exists(path):
+            path = str(path)
+            return real(path) if path.startswith(str(host.root)) else real(f"{host.root}{path}")
+        monkeypatch.setattr(dpdk_tx_worker.os.path, "exists", exists)
+        try:
+            found = dpdk_tx_worker._resolve_tx_worker_bin()
+        finally:
+            monkeypatch.setattr(dpdk_tx_worker.os.path, "exists", real)
+        found = found.replace(str(host.root), "")
+        return found if real(f"{host.root}{found}") else "/" + packaged
+
+    host.tool("ldd", "echo")
+    places = [packaged, "opt/OSTG/resources/dpdk/tx_worker/build/tx_worker",
+              "opt/netgen/resources/dpdk/tx_worker/build/tx_worker", "usr/local/bin/tx_worker"]
+    assert host.ask().worker == "no"
+    for place in places:
+        host.file(place, "", 0o644)  # the server makes it executable itself
+        s = host.ask()
+        # The answer is cut at 80 letters, and the test's folder is long.
+        assert s.worker == "ok" and f"{host.root}/{place}".startswith(s.worker_path), s
+        assert _raw_worker(host) == f"/{place}" == server()
+    host.file("srv/mine", "")
+    host.tool("systemctl", 'case "$*" in *Environment*) echo "Environment=A=1 '
+                           f'TX_WORKER_BIN={host.root}/srv/mine B=2";; *) echo active;; esac')
+    monkeypatch.setenv("TX_WORKER_BIN", f"{host.root}/srv/mine")
+    assert _raw_worker(host) == "/srv/mine" == server()
+
+
+def _raw_worker(host):
+    """The program that the check looked at."""
+    seen = []
+    real = sp.parse_probe
+    try:
+        sp.parse_probe = lambda text, *a: seen.append(text) or real(text, *a)
+        host.ask()
+    finally:
+        sp.parse_probe = real
+    line, = [x for x in seen[0].splitlines() if x.startswith("ng-worker ")]
+    return line.split(" ", 2)[2].replace(str(host.root), "")
+
+
 def test_docker_and_vrf(host):
     host.tool("docker", "exit 1")
     host.tool("modprobe", "exit 1")
