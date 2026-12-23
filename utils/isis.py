@@ -201,6 +201,52 @@ def _resolve_isis_net(area_id: Any, *, device_id: Optional[str] = None,
     return _raw
 
 
+def _isis_running_nets(running_config: Any, router_line: str) -> List[str]:
+    """v0.5.428: NETs configured under ``router_line`` (for example
+    ``router isis CORE`` or ``router isis CORE vrf X``) in
+    ``show running-config`` output. Other instances are ignored."""
+    if isinstance(running_config, bytes):
+        running_config = running_config.decode("utf-8", "replace")
+    if not isinstance(running_config, str):
+        return []
+    want = " ".join(router_line.split())
+    nets: List[str] = []
+    in_block = False
+    for raw in running_config.splitlines():
+        if not raw.strip():
+            continue
+        if not raw[:1].isspace():
+            # Top-level line: a new block, or `exit` / `!` closing one.
+            in_block = " ".join(raw.split()) == want
+            continue
+        parts = raw.split()
+        if in_block and len(parts) == 2 and parts[0] == "net":
+            nets.append(parts[1])
+    return nets
+
+
+def _isis_stale_net_lines(old_nets: Any, new_net: str) -> List[str]:
+    """v0.5.428: ``no net <old>`` for every configured NET that is not
+    ``new_net`` (compared as bare hex, so dot grouping / case do not
+    matter). Emitted before ``net <new>`` so a changed NET replaces
+    the running one instead of being added next to it."""
+    def _key(n: Any) -> str:
+        return str(n).strip().replace(".", "").lower()
+
+    new_key = _key(new_net)
+    out: List[str] = []
+    seen = set()
+    for net in old_nets or ():
+        if not isinstance(net, str) or validate_isis_net(net.strip()) is not None:
+            continue
+        key = _key(net)
+        if key == new_key or key in seen:
+            continue
+        seen.add(key)
+        out.append(f"no net {net.strip()}")
+    return out
+
+
 def _isis_interface_timer_lines(
     isis_config: Dict[str, Any],
     *,
@@ -687,6 +733,33 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         # Note: Interface IP addresses (IPv4/IPv6) are configured via frr.conf.template
         # when the container is created, not via vtysh commands here
         logging.info(f"[ISIS CONFIGURE] About to build ISIS commands - enable_ipv4={enable_ipv4}, enable_ipv6={enable_ipv6}, area_id={area_id}, interface={interface}, frr_level={frr_level}")
+
+        # v0.5.428: REPLACE the running NET, don't add next to it.
+        # Pre-fix only `net <new>` was sent: FRR rejected a NET with a
+        # different System ID ("System ID must not change when defining
+        # additional area addresses" -> configure False -> HTTP 500,
+        # old NET kept) and silently added a second area address for
+        # an area-only change. That made a System ID / NET edit on a
+        # running device (the way to fix colliding default NETs) a
+        # no-op. Read the NETs FRR has for this instance; if the
+        # running config can't be read, fall back to the NET this
+        # device was last configured with (DB `isis_net`).
+        _running_nets = None
+        try:
+            _rc = exec_run_with_timeout("vtysh -c 'show running-config'", timeout_sec=5)
+            if _rc is not None and _rc.exit_code == 0:
+                _running_nets = _isis_running_nets(
+                    _rc.output, f"router isis CORE{_vrf_suffix}",
+                )
+        except Exception as _rc_exc:
+            logging.warning(f"[ISIS CONFIGURE] Could not read running config for stale NETs: {_rc_exc}")
+        if _running_nets is None:
+            _prev_net = device_data.get("isis_net") if isinstance(device_data, dict) else None
+            _running_nets = [_prev_net] if _prev_net else []
+        _stale_net_lines = _isis_stale_net_lines(_running_nets, area_id)
+        if _stale_net_lines:
+            logging.info(f"[ISIS CONFIGURE] Replacing NET(s) for {device_name}: {_stale_net_lines} -> net {area_id}")
+
         vtysh_commands = [
             "configure terminal",
             # Configure router-level ISIS first. The optional ` vrf <name>`
@@ -696,6 +769,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             # function via `_vrf_suffix` (FF2 fail-closed).
             f"router isis CORE{_vrf_suffix}",
             f"is-type {frr_level}",
+            *_stale_net_lines,
             f"net {area_id}",
             "exit",
             # Configure interface ISIS
