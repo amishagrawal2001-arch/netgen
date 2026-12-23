@@ -7,6 +7,7 @@ import sqlite3
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 from datetime import datetime, timedelta, timezone
@@ -1618,6 +1619,16 @@ class DeviceDatabase:
                 devices = []
                 for row in cursor.fetchall():
                     device = dict(row)
+                    # LIKE finds "eth10" for eth1 too, and a reset of eth1
+                    # removes every device that is returned here. The label
+                    # can be "TG 0 - Port: eth1" or "vlan5@eth1".
+                    names = [device.get('interface') or ""]
+                    if include_vlans:
+                        names.append(names[0].rpartition("@")[2])
+                    names += re.split(r"[\s:@]+",
+                                      device.get('server_interface') or "")
+                    if interface not in names:
+                        continue
                     # Parse JSON fields
                     device['protocols'] = json.loads(device['protocols'] or '[]')
                     device['bgp_config'] = json.loads(device['bgp_config'] or '{}')
@@ -1636,9 +1647,9 @@ class DeviceDatabase:
                     device['vxlan_config'] = self._prepare_vxlan_config(device.get('vxlan_config'))
                     device['vxlan_enabled'] = bool(device.get('vxlan_enabled'))
                     devices.append(device)
-                
+
                 return devices
-                
+
         except Exception as e:
             logger.error(f"[DEVICE DB] Failed to get devices by interface {interface}: {e}")
             return []

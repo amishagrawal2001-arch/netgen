@@ -146,6 +146,24 @@ def bgp_inbound_permit_all_afs(neighbor_ip: str) -> List[str]:
 _CONTAINER_NAME_PREFIXES = ("ostg-frr-", "dhcp-frr-")
 
 
+def _server_is_reached_over(iface_name: str) -> bool:
+    """Would the server itself be cut off without this card or VLAN? Yes
+    when that can't be told."""
+    from flask import has_request_context, request
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, collect_management_ifaces, main_name,
+    )
+    try:
+        return (main_name(iface_name) or iface_name) in \
+            collect_management_ifaces(
+                remote_addr=request.remote_addr if has_request_context()
+                else None,
+                ssh_client_env=os.environ.get("SSH_CLIENT"))
+    except SafetyCheckError as exc:
+        logger.warning(f"[VRF] could not check {iface_name}: {exc}")
+        return True
+
+
 def _strip_container_prefix(container_name: str) -> str:
     """Return the device_id substring of a container name, stripping
     whichever known prefix matched. If no known prefix matches, return
@@ -1283,6 +1301,15 @@ class FRRDockerManager:
                                   capture_output=True, text=True)
             already_in_vrf = f"master {vrf_name}" in (show.stdout or "")
             if not already_in_vrf:
+                # Every way to start a device ends here. The device then
+                # works without a table of its own, and the server stays
+                # reachable.
+                if _server_is_reached_over(iface_name):
+                    logger.error(
+                        f"[VRF] {iface_name} stays out of {vrf_name}: the "
+                        f"server is reached over it"
+                    )
+                    return None
                 attach = subprocess.run(
                     ["ip", "link", "set", iface_name, "master", vrf_name],
                     capture_output=True, text=True,

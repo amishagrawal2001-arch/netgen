@@ -1,6 +1,7 @@
 ## here is the server side code for a traffic generator app ##
 from flask import (
-    Flask, after_this_request, jsonify, request, send_file,
+    Flask, after_this_request, has_request_context, jsonify, request,
+    send_file,
 )
 from scapy.all import Ether, Dot1Q, IP, IPv6, TCP, UDP, ICMP, ARP, Raw, sendp, wrpcap, sendpfast, rdpcap, sniff
 from concurrent.futures import ThreadPoolExecutor
@@ -1015,11 +1016,14 @@ _CARD_ACTIONS = {
     "address": "Removing this address",
     "cleanup": "Removing its addresses",
     "remove": "Removing it",
+    "device": "Putting a device on it",
 }
 
 
 def _this_connection():
     """(caller's address, this server's address) of the current request."""
+    if not has_request_context():
+        return None, None
     try:
         local = request.environ["werkzeug.socket"].getsockname()[0]
     except Exception:
@@ -1088,6 +1092,63 @@ def _management_card_refusal(action, interface=None, pci=None):
         "code": "MANAGEMENT_CARD", "can_force": True,
         "type_to_confirm": hit, "interface": hit,
     }
+
+
+def _device_card_refusal(card, vlan, device_id):
+    """Why a device must not go onto this card, or None.
+
+    A device without a VLAN takes the whole card: its MAC, the addresses of
+    its network, and a routing table of its own. With a VLAN it takes only
+    that, so the management card is fine unless the server is reached over
+    a VLAN of that name, on this card or on another one: the container of
+    the device goes by the name.
+    """
+    from utils.dpdk_bind_safety import SYS_NET
+    if not vlan or vlan == "0":
+        refusal = _management_card_refusal("device", card)
+        if not refusal:
+            return None
+        # Already in the routing table of this device: nobody reaches the
+        # server over it. Its DHCP client can leave a default route behind,
+        # and that must not stop a second Apply.
+        from utils.frr_docker import FRRDockerManager
+        try:
+            table = os.path.basename(os.readlink(
+                f"{SYS_NET}/{_main_card_name(card)}/master"))
+            if table == FRRDockerManager._vrf_name(None, device_id):
+                return None
+        except OSError:
+            pass
+        refusal["error"] += " Use another card, or a VLAN on this one."
+        return refusal
+    refusal = _management_card_refusal("device", f"vlan{vlan}")
+    if refusal:
+        refusal["error"] += " Use another VLAN."
+    return refusal
+
+
+def _device_refused(action, card, vlan, device_id, body):
+    """The answer when a device must not go onto this card, or None."""
+    refusal = _device_card_refusal(card, vlan, device_id)
+    if not refusal:
+        return None
+    # Everywhere else only an admin may cut the server off.
+    refusal["can_force"] = _role_for_request() == "admin"
+    if refusal["can_force"] and _confirmed(refusal, body):
+        _admin_audit(action, refusal["interface"], force=True)
+        return None
+    return _refused(action, [refusal], refusal["interface"])
+
+
+def _server_needs(names):
+    """Those of these interfaces that the server itself is reached over; all
+    of them when that can't be told."""
+    try:
+        management = _management_ifaces()
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] {', '.join(names)} kept: {exc}")
+        return set(names)
+    return {name for name in names if name in management}
 
 
 def _confirmed(refusal, body):
@@ -3988,14 +4049,6 @@ def start_device():
         
         logging.info(f"[DEVICE START] Extracted values: device_id={device_id}, iface={iface}, vlan={vlan}, ipv4={ipv4}, ipv6={ipv6}")
 
-        # Mark device as starting to indicate in-progress lifecycle
-        try:
-            if device_id:
-                device_db.update_device_status(device_id, "Starting")
-                logging.info(f"[DEVICE DB] Device {device_id} status updated to Starting")
-        except Exception as e:
-            logging.warning(f"[DEVICE DB] Failed to update device {device_id} status to Starting: {e}")
-
         # Normalize interface name (extract base interface from labels like "TG 0 - Port: ens4np0")
         def normalize_iface(iface_str):
             """Normalize interface name from UI label format."""
@@ -4008,9 +4061,23 @@ def start_device():
                 s = s.rsplit(":", 1)[-1].strip()
             parts = s.split()
             return parts[-1] if parts else ""
-        
+
         # Normalize interface name
         iface_normalized = normalize_iface(iface)
+
+        # A start sets the addresses too, and its DHCP client removes them.
+        refused = _device_refused("start_device", iface_normalized, vlan,
+                                  device_id, data)
+        if refused:
+            return refused
+
+        # Mark device as starting to indicate in-progress lifecycle
+        try:
+            if device_id:
+                device_db.update_device_status(device_id, "Starting")
+                logging.info(f"[DEVICE DB] Device {device_id} status updated to Starting")
+        except Exception as e:
+            logging.warning(f"[DEVICE DB] Failed to update device {device_id} status to Starting: {e}")
 
         # Light start: enable interface and configure IP addresses if provided
         result = {"device_id": device_id, "device": device_name, "interface": iface_normalized}
@@ -5995,6 +6062,11 @@ def apply_device():
         # Normalize interface name
         interface_normalized = normalize_iface(interface)
 
+        refused = _device_refused("add_device", interface_normalized, vlan,
+                                  device_id, data)
+        if refused:
+            return refused
+
         # --- Multi-device-on-same-interface validation gate -------------
         # Two devices can share a physical NIC only via different VLAN
         # tags (each ends up on its own vlanN subinterface, which can
@@ -6399,7 +6471,11 @@ def apply_device():
                         _self_heal_candidates = [vlan_name_only]
                         if _alt_cand not in _self_heal_candidates:
                             _self_heal_candidates.append(_alt_cand)
+                        # Not made by netgen, but by whoever set up the server.
+                        _needed = _server_needs(_self_heal_candidates)
                         for _cand in _self_heal_candidates:
+                            if _cand in _needed:
+                                continue
                             try:
                                 subprocess.run(
                                     ["ip", "link", "set", _cand, "down"],
@@ -8856,7 +8932,7 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
                     f"still-in-use-by device_id={d.get('device_id')}"
                 ),
             }
-    deleted = []
+    deleted, kept = [], None
     # v0.5.305: use _vlan_alt_name so the alt candidate matches the
     # truncated form Apply-create actually put on the wire (was
     # naive f-string in v0.5.304 → missed leaks on parents > 8
@@ -8888,6 +8964,9 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
             )
             if not _parent_ok:
                 continue
+            if _server_needs([candidate]):
+                kept = f"the server is reached over {candidate}"
+                continue
             subprocess.run(
                 ["ip", "link", "set", candidate, "down"],
                 capture_output=True, text=True, timeout=5,
@@ -8900,7 +8979,7 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
                 deleted.append(candidate)
         except Exception:
             continue
-    return {"deleted": deleted, "kept_reason": None}
+    return {"deleted": deleted, "kept_reason": kept}
 
 
 # v0.5.428 (srv01 device-remove id guard): accepted device_id shape for
@@ -14634,6 +14713,14 @@ def cleanup_device_interface():
         }), 200
 
 
+def _vlan_card(link):
+    """The card below a VLAN, from what `ip link show` prints for it
+    ("5: vlan21@ens4np0: <..."), or None. Compared as a whole name: "eth1"
+    is also a part of "vlan5@eth10"."""
+    found = re.match(r"\s*\d+:\s+[^:@\s]+@([^:\s]+):", link)
+    return found.group(1) if found else None
+
+
 @app.route("/api/interface/reset", methods=["POST"])
 @require_role("admin")   # removes devices, as /api/device/remove does
 def reset_interface_with_vlans():
@@ -14705,7 +14792,7 @@ def reset_interface_with_vlans():
                         # Format 1: vlan20@{base_interface} - directly associated
                         if '@' in current_iface:
                             # Extract the parent interface from vlanXX@parent
-                            if f"@{base_interface}" in current_iface:
+                            if _vlan_card(line) == base_interface:
                                 vlan_interfaces.append(current_iface)
                                 logging.info(f"[INTERFACE RESET] Found VLAN with @ format: {current_iface} (parent: {base_interface})")
                             else:
@@ -14719,9 +14806,7 @@ def reset_interface_with_vlans():
                                 link_check = subprocess.run(["ip", "-d", "link", "show", current_iface],
                                                           capture_output=True, text=True, timeout=5)
                                 if link_check.returncode == 0:
-                                    # Look for parent interface in output
-                                    # The output will contain something like "link/ether ... parent ens4np0" or similar
-                                    if base_interface in link_check.stdout:
+                                    if _vlan_card(link_check.stdout) == base_interface:
                                         vlan_interfaces.append(current_iface)
                                         logging.debug(f"[INTERFACE RESET] Found standalone VLAN: {current_iface} (parent: {base_interface})")
                             except Exception as e:
@@ -14741,7 +14826,7 @@ def reset_interface_with_vlans():
                             iface_name = parts[1].strip()
                             # Check if it matches our base interface
                             if iface_name.startswith('vlan'):
-                                if '@' in iface_name and f"@{base_interface}" in iface_name:
+                                if '@' in iface_name and _vlan_card(line) == base_interface:
                                     if iface_name not in vlan_interfaces:
                                         vlan_interfaces.append(iface_name)
                                         logging.debug(f"[INTERFACE RESET] Found VLAN via type vlan: {iface_name}")
@@ -14750,7 +14835,7 @@ def reset_interface_with_vlans():
                                     try:
                                         link_check = subprocess.run(["ip", "-d", "link", "show", iface_name],
                                                                   capture_output=True, text=True, timeout=5)
-                                        if link_check.returncode == 0 and base_interface in link_check.stdout:
+                                        if link_check.returncode == 0 and _vlan_card(link_check.stdout) == base_interface:
                                             if iface_name not in vlan_interfaces:
                                                 vlan_interfaces.append(iface_name)
                                                 logging.debug(f"[INTERFACE RESET] Found standalone VLAN via type vlan: {iface_name}")
@@ -14862,7 +14947,7 @@ def reset_interface_with_vlans():
                     # For standalone vlanXX format, verify parent interface matches using ip link
                     link_result = subprocess.run(["ip", "-d", "link", "show", vlan_iface],
                                                capture_output=True, text=True, timeout=5)
-                    if link_result.returncode != 0 or base_interface not in link_result.stdout:
+                    if link_result.returncode != 0 or _vlan_card(link_result.stdout) != base_interface:
                         logging.debug(f"[INTERFACE RESET] VLAN {vlan_iface} is not linked to {base_interface}, skipping")
                         continue
                 
