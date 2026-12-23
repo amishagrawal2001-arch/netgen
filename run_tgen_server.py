@@ -2413,12 +2413,40 @@ def start_traffic():
 @app.route("/api/traffic/stop", methods=["POST"])
 @require_role("operator")
 def stop_traffic():
-    data = request.get_json()
-    if not data or "streams" not in data:
-        return jsonify({"error": "Invalid stop request"}), 400
+    # v0.5.428 (streams bug 7): validate the body shape up front.
+    # Pre-fix, `for entry in data["streams"]: entry.get(...)` raised on
+    # anything but a list of dicts -- the /api/traffic/start shape
+    # {"streams": {"TG 1 - Port: ngt0": [...]}} iterated string keys
+    # (AttributeError), streams=null raised TypeError -- and with no
+    # errorhandler the caller got an HTML 500. Checked before any stop
+    # runs so a bad body never half-applies.
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or "streams" not in data:
+        return jsonify({"error": "Invalid stop request: body must be a JSON object with a 'streams' list"}), 400
 
     stop_list = data["streams"]
+    if not isinstance(stop_list, list):
+        return jsonify({
+            "error": (
+                "Invalid stop request: 'streams' must be a list of "
+                "{\"interface\": ..., \"stream_id\": ...} objects, got "
+                f"{type(stop_list).__name__}"
+            ),
+        }), 400
+    _bad_idx = [i for i, e in enumerate(stop_list) if not isinstance(e, dict)]
+    if _bad_idx:
+        return jsonify({
+            "error": (
+                "Invalid stop request: every 'streams' entry must be an "
+                "object with 'interface' and 'stream_id'; bad entries at "
+                f"index {_bad_idx}"
+            ),
+        }), 400
     stopped = []
+    # v0.5.428 (streams bug 7): stream_ids that matched nothing (neither
+    # by id nor by name), so callers can tell "stopped" from "no such
+    # stream". Extra key; clients that only check resp.ok are unaffected.
+    not_found = []
 
     logging.info(f"🛑 Stop request received: {stop_list}")
 
@@ -2611,11 +2639,13 @@ def stop_traffic():
                         f"orphaned, use /api/streams/orphans/reap "
                         f"(admin) to target them explicitly."
                     )
+                    not_found.append(stream_id)
             else:
                 logging.warning(f"❌ Stream ID '{stream_id}' not found on interface '{interface_normalized}' and no stream_name provided for fallback")
+                not_found.append(stream_id)
 
     _emit_event("stream_stopped", count=len(stopped), stream_ids=stopped)
-    return jsonify({"stopped": stopped}), 200
+    return jsonify({"stopped": stopped, "not_found": not_found}), 200
 
 
 
