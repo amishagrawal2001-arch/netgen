@@ -304,6 +304,17 @@ def _isis_config_dict(raw: Any) -> Dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def isis_config_or_stored(raw: Any, device_data: Any) -> Dict[str, Any]:
+    """v0.5.428: the given isis_config, or a copy of the stored one when
+    it holds nothing but internal markers. After a Delete the client
+    sends ``{"_marked_for_removal": true}``: truthy, but no config."""
+    config = _isis_config_dict(raw)
+    if any(v not in (None, "") for k, v in config.items() if not str(k).startswith("_")):
+        return config
+    row = device_data or {}
+    return dict(_isis_config_dict(row.get("isis_config")) or _isis_config_dict(row.get("is_is_config")))
+
+
 def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface: Any = None) -> str:
     """v0.5.428: the interface IS-IS runs on, by the rule configure
     uses: ``vlan<N>`` for a tagged device (the port in the label is only
@@ -1296,44 +1307,18 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
                 logger.warning(f"[ISIS STOP] Failed to update database: {db_error}")
             return True  # Container already removed, consider ISIS cleanup complete
         
-        # Normalize isis_config if provided as JSON string
-        if isinstance(isis_config, str):
-            try:
-                parsed = json.loads(isis_config)
-                # Handle double-encoded JSON strings
-                if isinstance(parsed, str):
-                    try:
-                        parsed = json.loads(parsed)
-                    except Exception:
-                        pass
-                isis_config = parsed if isinstance(parsed, dict) else None
-            except Exception:
-                isis_config = None
-
-        # Get ISIS config and device info from database if not provided
-        if not isis_config:
-            device_db = DeviceDatabase()
-            device_data = device_db.get_device(device_id)
-            if device_data:
-                isis_config_str = device_data.get("isis_config") or device_data.get("is_is_config")
-                if isis_config_str:
-                    if isinstance(isis_config_str, str):
-                        try:
-                            parsed = json.loads(isis_config_str)
-                            if isinstance(parsed, str):
-                                try:
-                                    parsed = json.loads(parsed)
-                                except Exception:
-                                    pass
-                            isis_config = parsed if isinstance(parsed, dict) else None
-                        except Exception:
-                            isis_config = None
-                    else:
-                        isis_config = isis_config_str
+        # v0.5.428: a config without usable keys (missing, or only the
+        # client's removal marker) means "use the stored one".
+        device_data = None
+        try:
+            device_data = DeviceDatabase().get_device(device_id)
+        except Exception as _db_exc:
+            logger.warning(f"[ISIS STOP] device lookup failed: {_db_exc}")
+        isis_config = isis_config_or_stored(isis_config, device_data)
         
         # Get interface and net from config if available
-        interface = (isis_config or {}).get("interface", None)
-        level = (isis_config or {}).get("level", "Level-2")
+        interface = isis_config.get("interface")
+        level = isis_config.get("level", "Level-2")
 
         # v0.5.417 (audit stream-FF2): probe VRF fail-closed. Same
         # rationale as start/configure — writing `no router isis`
@@ -1364,11 +1349,6 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
             # v0.5.417 (audit stream-FF7): NEVER fall back to hardcoded
             # `vlan20`; with no name resolved the router-level teardown
             # (FF4) below still stops the isisd instance.
-            device_data = None
-            try:
-                device_data = DeviceDatabase().get_device(device_id)
-            except Exception as _iface_exc:
-                logger.warning(f"[ISIS STOP] iface enumeration failed: {_iface_exc}")
             _names = [
                 normalize_isis_interface(interface),
                 normalize_isis_interface(

@@ -3616,8 +3616,8 @@ def device_isis_start():
         # configure and the enforcement step below. The client sends
         # its UI label in isis_config ("TG 0 - ngt0"), which vtysh
         # rejects as an unknown command.
-        from utils.isis import _isis_config_dict, resolve_isis_interface
-        isis_config = _isis_config_dict(isis_config)
+        from utils.isis import isis_config_or_stored, resolve_isis_interface
+        isis_config = isis_config_or_stored(isis_config, device)
         isis_config["interface"] = resolve_isis_interface(
             isis_config, device, data.get("interface"))
         if not isis_config["interface"]:
@@ -3838,16 +3838,18 @@ def stop_isis():
             logging.error(f"[ISIS STOP] Device {device_id} not found in database")
             return jsonify({"error": "Device not found"}), 404
         
-        # Get ISIS config from device if not provided
-        if not isis_config:
-            isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
+        # Get ISIS config from device if not provided. v0.5.428: Apply
+        # after a Delete sends only {"_marked_for_removal": true}, which
+        # is not a config either.
+        from utils.isis import (
+            isis_config_or_stored, normalize_isis_interface, resolve_isis_interface,
+        )
+        isis_config = isis_config_or_stored(isis_config, device)
         
         logging.info(f"[ISIS STOP] ISIS config from request or device: {isis_config}")
 
         # v0.5.428: no usable interface name in the config -> stored
         # config, then the request's top-level `interface`.
-        from utils.isis import _isis_config_dict, normalize_isis_interface, resolve_isis_interface
-        isis_config = _isis_config_dict(isis_config)
         if not normalize_isis_interface(isis_config.get("interface")):
             isis_config = dict(isis_config, interface=resolve_isis_interface(
                 isis_config, device, data.get("interface")))

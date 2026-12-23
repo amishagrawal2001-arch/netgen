@@ -671,6 +671,77 @@ def test_marked_for_removal_apply_removes_everything(rig):
     _assert_db_stopped(rig)
 
 
+@pytest.mark.parametrize("marker", [
+    {"_marked_for_removal": True}, '{"_marked_for_removal": true}', {}, None])
+def test_marker_only_config_uses_db_config_in_fallback(rig, marker):
+    """Without a running-config the interface must come from the DB."""
+    from utils import isis
+    # Device row's own interface differs, so only the stored IS-IS
+    # config can name the right one.
+    rig.add_device(interface="ngt3")
+    rig.configure(interface="ngt0")
+    rig.frr.running_config_result = _ExecResult(1, b"")
+    assert isis.stop_isis_neighbor(DEVICE_ID, DEVICE_NAME, None, marker) is True
+    rig.frr.assert_no_isis()
+
+
+def test_route_marker_only_config_uses_db_config_in_fallback(rig):
+    rig.add_device(interface="ngt3")
+    rig.configure(interface="ngt0")
+    rig.frr.running_config_result = _ExecResult(1, b"")
+    assert rig.remove_marked().status_code == 200
+    rig.frr.assert_no_isis()
+
+
+def test_isis_config_or_stored():
+    from utils.isis import isis_config_or_stored as pick
+    stored = {"interface": "ngt0", "area_id": NET}
+    row = {"isis_config": stored}
+    for missing in (None, {}, "", "junk", [], {"_marked_for_removal": True}, {"interface": ""}):
+        assert pick(missing, row) == stored
+        assert pick(missing, None) == {}
+    assert pick(None, row) is not stored  # callers edit the result
+    given = {"interface": "ngt1", "_marked_for_removal": True}
+    assert pick(given, row) == given
+
+
+def test_start_with_marker_only_config_uses_stored_config(rig):
+    """Timers included, not just area / system id / level."""
+    rig.add_device()
+    rig.configure(hello_interval="5", metric="77")
+    configured = rig.frr.isis_state()
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start", {"_marked_for_removal": True}).status_code == 200
+    assert rig.frr.isis_state() == configured
+
+
+# ─── Failure reporting and unchanged guarantees ──────────────────────
+
+
+def test_stop_and_start_hold_the_device_lock(rig):
+    from utils import isis
+    rig.add_device()
+    rig.configure()
+    held = []
+    rig.frr.on_session = lambda: held.append(isis._isis_device_lock(DEVICE_ID).locked())
+    assert isis.stop_isis_neighbor(DEVICE_ID, DEVICE_NAME) is True
+    assert isis.start_isis_neighbor(DEVICE_ID, DEVICE_NAME, None, _client_config()) is True
+    assert held and all(held)
+
+
+@pytest.mark.parametrize("path", ["/api/device/isis/stop", "/api/isis/cleanup"])
+def test_missing_device_and_container_stay_404(rig, path):
+    body = {"device_id": DEVICE_ID, "device_name": DEVICE_NAME, "isis_config": _client_config()}
+    assert rig.post(path, body).status_code == 404
+    rig.add_device()
+    # Looked up at call time: other modules swap sys.modules["docker"].
+    import docker.errors
+    rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("gone")
+    resp = rig.post(path, body)
+    assert resp.status_code == 404
+    assert "error" in resp.get_json()
+
+
 # ─── The shared normaliser ───────────────────────────────────────────
 
 
