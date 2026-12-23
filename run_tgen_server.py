@@ -312,6 +312,25 @@ def _stored_protocol_config(config):
     return {key: value for key, value in config.items() if not str(key).startswith("_")}
 
 
+def _bgp_config_without_removed(config):
+    """v0.5.428: the BGP config to store: without the address families in
+    ``_removed_address_families`` (configure_bgp_for_device takes them
+    out of FRR) and without the underscore keys."""
+    from utils.ospf import ospf_families
+    removed = [family.lower() for family in ospf_families(config.get("_removed_address_families"))]
+    config = _stored_protocol_config(config)
+    for family in ("ipv4", "ipv6"):
+        if family in removed:
+            config[f"{family}_enabled"] = False
+            config[f"bgp_neighbor_{family}"] = ""
+            config[f"bgp_update_source_{family}"] = ""
+    if removed and isinstance(config.get("route_pools"), dict):
+        config["route_pools"] = {
+            neighbor: pools for neighbor, pools in config["route_pools"].items()
+            if ("ipv6" if ":" in str(neighbor) else "ipv4") not in removed}
+    return config
+
+
 def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
     """v0.5.428: the device's route pool attachments that belong to
     OSPF, as ``{key: (area, family, pool names)}``.
@@ -329,6 +348,67 @@ def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
         if (typed or key in areas) and family in families:
             found[key] = (area, family, pools)
     return found
+
+
+def _remove_ospf_families(device_id, families):
+    """v0.5.428: delete OSPF address families of a device, first from its
+    FRR, then from the database. Returns None, or the short reason it
+    failed; the database is then unchanged. The rest of the stored config
+    stays."""
+    from utils.ospf import pop_ospf_error, remove_ospf_families
+    device = device_db.get_device(device_id)
+    _name, _container, err = _isis_device_container_name(device_id, device or {})
+    if err is not None and err[1] != 404:
+        return err[0]["error"]
+    # No container, no OSPF.
+    if err is None and not remove_ospf_families(device_id, families):
+        return pop_ospf_error() or "see the server log"
+    if not device:
+        return None
+    pool_keys = list(_ospf_pool_attachments(device_id, families))
+    updates = {}
+    if device.get("ospf_config"):
+        updates["ospf_config"] = _ospf_config_without(device["ospf_config"], families)
+    for family in families:
+        updates[f"ospf_{family.lower()}_running"] = False
+        updates[f"ospf_{family.lower()}_established"] = False
+    if not device_db.update_device(device_id, updates):
+        return "the database was not updated"
+    for key in pool_keys:
+        device_db.remove_device_route_pools(device_id, key)
+    return None
+
+
+def _ospf_config_without(config, families):
+    """v0.5.428: a copy of an OSPF config with these families off."""
+    config = dict(config, **{f"{family.lower()}_enabled": False for family in families})
+    if isinstance(config.get("route_pools"), dict):
+        config["route_pools"] = {
+            family: pools for family, pools in config["route_pools"].items() if family not in families}
+    return config
+
+
+def _ospf_config_in_scope(sent, stored, scope):
+    """v0.5.428: the OSPF config to store after a partial apply: what was
+    sent, but the family that is not in ``scope`` as it is stored."""
+    config = dict(sent)
+    for family in ("IPv4", "IPv6"):
+        if family in scope:
+            continue
+        fam = family.lower()
+        was = {f"{fam}_enabled": stored.get(f"{fam}_enabled", False)}
+        for key in ("area_id", "graceful_restart", "p2p"):
+            was[f"{key}_{fam}"] = stored.get(f"{key}_{fam}", stored.get(key))
+        for key, value in was.items():
+            config.pop(key, None)
+            if value is not None:
+                config[key] = value
+        if isinstance(config.get("route_pools"), dict):
+            pools = {f: p for f, p in config["route_pools"].items() if f != family}
+            if isinstance(stored.get("route_pools"), dict) and family in stored["route_pools"]:
+                pools[family] = stored["route_pools"][family]
+            config["route_pools"] = pools
+    return config
 
 
 def _bgp_router_clause(asn, device_id=None):
@@ -4815,6 +4895,10 @@ def apply_device():
         from utils.isis import is_isis_removal_request
         isis_config = {} if is_isis_removal_request(data.get("isis_config")) else _sent_protocol_config(
             data.get("isis_config"))
+        from utils.ospf import ospf_families
+        _ospf_raw = data.get("ospf_config") if isinstance(data.get("ospf_config"), dict) else {}
+        ospf_removed = ospf_families(_ospf_raw.get("_removed_address_families"))
+        ospf_scope = ospf_families(ospf_config.get("_apply_address_families"))
         
         logging.info(f"[DEVICE APPLY] ID={device_id} Name='{device_name}' Interface='{interface}' VLAN={vlan}")
         logging.info(f"[DEVICE APPLY] IPv4={ipv4}/{ipv4_mask} IPv6={ipv6}/{ipv6_mask}")
@@ -5047,6 +5131,26 @@ def apply_device():
             # apply on a DB lookup hiccup.
             logging.warning(f"[DEVICE APPLY] duplicate-address gate skipped: {_dup_exc}")
         # ----------------------------------------------------------------
+
+        # v0.5.428: an OSPF address family the client deleted. Here and
+        # not in the background: the client names it until it gets a 200.
+        if ospf_removed:
+            _reason = _remove_ospf_families(device_id, ospf_removed)
+            if _reason:
+                return jsonify({
+                    "error": f"Failed to remove {' and '.join(ospf_removed)} OSPF: {_reason}"}), 500
+            if ospf_config:
+                ospf_config = _ospf_config_without(ospf_config, ospf_removed)
+        # What the database keeps of the three configs.
+        _stored_row = device_db.get_device(device_id) if device_id else None
+        stored_bgp_config = _bgp_config_without_removed(bgp_config)
+        stored_isis_config = _stored_protocol_config(isis_config)
+        stored_ospf_config = _stored_protocol_config(ospf_config)
+        if ospf_scope:
+            stored_ospf_config = _ospf_config_in_scope(
+                stored_ospf_config, (_stored_row or {}).get("ospf_config") or {}, ospf_scope)
+        elif ospf_removed and not ospf_config:
+            stored_ospf_config = (_stored_row or {}).get("ospf_config") or {}
 
         result = {
             "device_id": device_id,
@@ -6133,10 +6237,6 @@ def apply_device():
                 logging.error(f"[DEVICE APPLY] VXLAN setup failed for {device_id}: {vxlan_exc}", exc_info=True)
                 result["vxlan_error"] = vxlan_error
         
-        stored_bgp_config = _stored_protocol_config(bgp_config)
-        stored_ospf_config = _stored_protocol_config(ospf_config)
-        stored_isis_config = _stored_protocol_config(isis_config)
-        
         # CRITICAL: Save/update device in database BEFORE starting protocol config thread
         # so that BGP EVPN can read VXLAN config from the database
         try:
@@ -6752,11 +6852,16 @@ def configure_ospf():
         # Handle both 'ospf_config' and 'ospf' field names for backward compatibility
         ospf_config = data.get("ospf_config", data.get("ospf", {}))
         
-        if not device_id or not _sent_protocol_config(ospf_config):
-            return jsonify({"error": "Missing device_id or OSPF configuration"}), 400
-
         # Import OSPF utilities
-        from utils.ospf import configure_ospf_neighbor, pop_ospf_error, resolve_ospf_interface
+        from utils.ospf import (
+            configure_ospf_neighbor, ospf_families, pop_ospf_error, resolve_ospf_interface)
+        
+        # v0.5.428: address families the client deleted.
+        removed_families = ospf_families(
+            ospf_config.get("_removed_address_families")) if isinstance(ospf_config, dict) else []
+        has_config = bool(_sent_protocol_config(ospf_config))
+        if not device_id or not (has_config or removed_families):
+            return jsonify({"error": "Missing device_id or OSPF configuration"}), 400
         
         # v0.5.428: the client sends its label ("TG 0 - ngt0"). Resolve it
         # once, by the rule Start and Stop use, for FRR and the database.
@@ -6773,7 +6878,8 @@ def configure_ospf():
         
         # Check if specific address families are selected for this apply operation
         # This allows applying only selected address families without affecting others
-        apply_address_families = ospf_config.get("_apply_address_families", [])
+        # v0.5.428: in any letter case; the comparisons below need "IPv4"
+        apply_address_families = ospf_families(ospf_config.get("_apply_address_families"))
         is_partial_apply = bool(apply_address_families)
         
         # Check if IPv4 and/or IPv6 OSPF is enabled
@@ -6785,6 +6891,40 @@ def configure_ospf():
             ipv4_enabled = ipv4_enabled and "IPv4" in apply_address_families
             ipv6_enabled = ipv6_enabled and "IPv6" in apply_address_families
             logging.info(f"[OSPF CONFIGURE] Partial apply: only configuring {apply_address_families}")
+        
+        # v0.5.428: take out what was deleted, by name or (full apply) by
+        # its flag, before anything is stored or configured. The client
+        # names the family in ``_removed_address_families``: its Apply is
+        # scoped to the family that is left, and used to skip every
+        # removal check.
+        if has_config and not is_partial_apply and _row.get("ospf_config"):
+            # A DHCP client's IPv4 flag is off while it has no lease, and
+            # configure_ospf_neighbor turns it on again.
+            _dhcp_client = (_row.get("dhcp_mode") or "").lower() == "client"
+            removed_families += [
+                family for family, enabled in (("IPv4", ipv4_enabled or _dhcp_client), ("IPv6", ipv6_enabled))
+                if not enabled and family not in removed_families
+                and _row["ospf_config"].get(f"{family.lower()}_enabled")]
+        if removed_families:
+            logging.info(f"[OSPF CONFIGURE] Removing {removed_families} OSPF from {device_name}")
+            reason = _remove_ospf_families(device_id, removed_families)
+            if reason:
+                return jsonify({
+                    "error": f"Failed to remove {' and '.join(removed_families)} OSPF: {reason}"}), 500
+            ospf_config = _ospf_config_without(ospf_config, removed_families)
+            ipv4_enabled = ipv4_enabled and "IPv4" not in removed_families
+            ipv6_enabled = ipv6_enabled and "IPv6" not in removed_families
+            if not has_config or not (ipv4_enabled or ipv6_enabled):
+                return jsonify({
+                    "status": "success",
+                    "message": f"Removed {' and '.join(removed_families)} OSPF from device {device_name}",
+                    "device_id": device_id,
+                    "device_name": device_name,
+                    "ospf_config": ospf_config
+                }), 200
+        pool_families = [
+            family for family in (apply_address_families or ["IPv4", "IPv6"])
+            if family not in removed_families]
         
         logging.info(f"IPv4 OSPF enabled: {ipv4_enabled}, IPv6 OSPF enabled: {ipv6_enabled}")
         
@@ -6923,7 +7063,6 @@ def configure_ospf():
             else:
                 logging.info(f"[OSPF CONFIGURE] Device {device_id} already exists in database")
                 
-                # IMPORTANT: Check for IPv6 removal BEFORE updating database
                 # Get existing OSPF config before it's overwritten
                 existing_ospf_config = existing_device.get("ospf_config", {})
                 if isinstance(existing_ospf_config, str):
@@ -6933,37 +7072,6 @@ def configure_ospf():
                     except Exception:
                         existing_ospf_config = {}
                 
-                # Only check for removal if this is NOT a partial apply (all address families are being updated)
-                # If this is a partial apply, don't remove configurations for unselected address families
-                if not is_partial_apply:
-                    # Check if IPv4 was previously enabled but now disabled - remove IPv4 OSPF
-                    existing_ipv4_enabled = existing_ospf_config.get("ipv4_enabled", False)
-                    
-                    if existing_ipv4_enabled and not ipv4_enabled:
-                        logging.info(f"[OSPF CONFIGURE] IPv4 was enabled but now disabled - removing IPv4 OSPF configuration")
-                        try:
-                            from utils.ospf import stop_ospf_neighbor
-                            # Stop IPv4 OSPF
-                            stop_ospf_neighbor(device_id, device_name, af="IPv4")
-                            logging.info(f"[OSPF CONFIGURE] Successfully removed IPv4 OSPF configuration")
-                        except Exception as e:
-                            logging.warning(f"[OSPF CONFIGURE] Failed to remove IPv4 OSPF configuration: {e}")
-                    
-                    # Check if IPv6 was previously enabled but now disabled - remove IPv6 OSPF
-                    existing_ipv6_enabled = existing_ospf_config.get("ipv6_enabled", False)
-                    
-                    if existing_ipv6_enabled and not ipv6_enabled:
-                        logging.info(f"[OSPF CONFIGURE] IPv6 was enabled but now disabled - removing IPv6 OSPF configuration")
-                        try:
-                            from utils.ospf import stop_ospf_neighbor
-                            # Stop IPv6 OSPF
-                            stop_ospf_neighbor(device_id, device_name, af="IPv6")
-                            logging.info(f"[OSPF CONFIGURE] Successfully removed IPv6 OSPF configuration")
-                        except Exception as e:
-                            logging.warning(f"[OSPF CONFIGURE] Failed to remove IPv6 OSPF configuration: {e}")
-                else:
-                    logging.info(f"[OSPF CONFIGURE] Partial apply detected - skipping removal checks for unselected address families")
-                
                 # Update device with OSPF protocol and configuration
                 # Merge with existing OSPF config to preserve fields like graceful_restart
                 # that might not be explicitly updated
@@ -6972,19 +7080,10 @@ def configure_ospf():
                 # Remove the _apply_address_families flag before saving (it's only for this apply operation)
                 ospf_config_to_save = _stored_protocol_config(ospf_config)
                 
-                # If this is a partial apply, preserve the enabled flags BEFORE updating
-                # This prevents them from being overwritten by the update() call
+                # If this is a partial apply, the other family stays as it is stored
                 if is_partial_apply:
-                    preserved_ipv4_enabled = existing_ospf_config.get("ipv4_enabled", False) if existing_ospf_config else False
-                    preserved_ipv6_enabled = existing_ospf_config.get("ipv6_enabled", False) if existing_ospf_config else False
-                    
-                    # Remove enabled flags from config_to_save if they're not in the selected address families
-                    if "IPv4" not in apply_address_families:
-                        # Don't update ipv4_enabled - preserve existing value
-                        ospf_config_to_save.pop("ipv4_enabled", None)
-                    if "IPv6" not in apply_address_families:
-                        # Don't update ipv6_enabled - preserve existing value
-                        ospf_config_to_save.pop("ipv6_enabled", None)
+                    ospf_config_to_save = _ospf_config_in_scope(
+                        ospf_config_to_save, existing_ospf_config or {}, apply_address_families)
                 
                 merged_ospf_config.update(ospf_config_to_save)  # New values override existing ones
                 
@@ -7058,15 +7157,6 @@ def configure_ospf():
                         merged_ospf_config["interface"] = ospf_interface_normalized
                         logging.info(f"[OSPF CONFIGURE] Normalized interface from '{ospf_interface}' to '{ospf_interface_normalized}' before saving to database")
                 
-                # If this is a partial apply, restore the preserved enabled flags for unselected address families
-                if is_partial_apply:
-                    if "IPv4" not in apply_address_families:
-                        # Restore IPv4 enabled flag from existing config
-                        merged_ospf_config["ipv4_enabled"] = preserved_ipv4_enabled
-                    if "IPv6" not in apply_address_families:
-                        # Restore IPv6 enabled flag from existing config
-                        merged_ospf_config["ipv6_enabled"] = preserved_ipv6_enabled
-                
                 # Ensure graceful_restart fields are preserved if not explicitly set
                 if "graceful_restart_ipv4" not in ospf_config_to_save and "graceful_restart_ipv4" in existing_ospf_config:
                     merged_ospf_config["graceful_restart_ipv4"] = existing_ospf_config["graceful_restart_ipv4"]
@@ -7121,7 +7211,7 @@ def configure_ospf():
                     # Store as area_id + neighbor_type (e.g., "0.0.0.0:IPv4")
                     all_route_pools = []
                     for neighbor_type, pools in route_pools_data.items():
-                        if pools:
+                        if pools and neighbor_type in pool_families:
                             area_key = f"{area_id}:{neighbor_type}"
                             device_db.attach_route_pools_to_device(device_id, area_key, pools)
                             all_route_pools.extend(pools)
@@ -7235,7 +7325,8 @@ def configure_ospf():
                         logging.info(f"[OSPF CONFIGURE] No route pools configured - cleaning up existing routes for area {_flat_area_id}")
                         import threading
                         def _cleanup_routes():
-                            cleanup_ospf_route_advertisement(device_id, device_name, _flat_area_id)
+                            for _family in pool_families:
+                                cleanup_ospf_route_advertisement(device_id, device_name, _flat_area_id, af_type=_family)
                         threading.Thread(target=_cleanup_routes, daemon=True).start()
                     else:
                         for _apply_area, _apply_pools in _per_area.items():
@@ -7243,6 +7334,8 @@ def configure_ospf():
                             # dict format (per neighbor type).
                             if isinstance(_apply_pools, dict):
                                 for neighbor_type, route_pools in _apply_pools.items():
+                                    if neighbor_type not in pool_families:
+                                        continue  # deleted, or not part of this apply
                                     if route_pools and len(route_pools) > 0:
                                         logging.info(f"[OSPF CONFIGURE] Applying route pools for area {_apply_area}, type {neighbor_type}: {route_pools}")
                                         import threading
@@ -7261,6 +7354,8 @@ def configure_ospf():
                             elif isinstance(_apply_pools, list) and len(_apply_pools) > 0:
                                 # Legacy list format: apply as IPv4
                                 # (backward compatibility).
+                                if "IPv4" not in pool_families:
+                                    continue
                                 logging.info(f"[OSPF CONFIGURE] Applying route pools for area {_apply_area}: {_apply_pools} (old format)")
                                 import threading
                                 def _apply_routes(pools=_apply_pools, area=_apply_area):
@@ -7274,7 +7369,8 @@ def configure_ospf():
                                 logging.info(f"[OSPF CONFIGURE] No route pools for area {_apply_area} - cleaning up existing routes")
                                 import threading
                                 def _cleanup_routes(area=_apply_area):
-                                    cleanup_ospf_route_advertisement(device_id, device_name, area)
+                                    for _family in pool_families:
+                                        cleanup_ospf_route_advertisement(device_id, device_name, area, af_type=_family)
                                 threading.Thread(target=_cleanup_routes, daemon=True).start()
                 except Exception as e:
                     logging.warning(f"[OSPF CONFIGURE] Failed to apply route pool configurations: {e}")

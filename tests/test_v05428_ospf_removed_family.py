@@ -1,0 +1,231 @@
+"""v0.5.428 (F7): deleting only the IPv4 or only the IPv6 OSPF row.
+
+Apply scopes itself to the surviving family (``_apply_address_families``),
+so the server skipped every removal check and the deleted family stayed in
+FRR and in the database. The client now names it in
+``_removed_address_families``.
+"""
+from __future__ import annotations
+
+import pytest
+
+from tests._frr_ospf_model import (
+    BGP_ISIS_BLOCKS, DEVICE_ID, DEVICE_NAME, join_threads, make_rig, ui_config,
+)
+
+OTHER = {"IPv4": "IPv6", "IPv6": "IPv4"}
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    for rig in make_rig(tmp_path, monkeypatch):
+        rig.add_device()
+        rig.frr.static_blocks = BGP_ISIS_BLOCKS
+        for name, subnet in {"p4": "198.51.100.0/24", "p6": "2001:db8:9::/64"}.items():
+            rig.db.add_route_pool({"name": name, "subnet": subnet, "route_count": 2})
+        assert rig.configure(both()).status_code == 200
+        join_threads()
+        assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+        yield rig
+
+
+def both(**over):
+    return ui_config("ngt0", route_pools={"IPv4": ["p4"], "IPv6": ["p6"]}, **over)
+
+
+def flags(rig):
+    cfg = rig.row()["ospf_config"]
+    assert not [k for k in cfg if k.startswith("_")], cfg
+    return cfg["ipv4_enabled"], cfg["ipv6_enabled"]
+
+
+def assert_only(rig, family, kept_lines):
+    gone = OTHER[family]
+    assert rig.frr.ospf_lines(gone) == []
+    assert rig.frr.ospf_lines(family) == kept_lines
+    assert flags(rig) == (family == "IPv4", family == "IPv6")
+    assert not rig.row()[f"ospf_{gone.lower()}_running"]
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {f"0.0.0.0:{family}"}
+
+
+@pytest.mark.parametrize("spelling", [str, str.lower, str.upper])
+@pytest.mark.parametrize("gone", ["IPv4", "IPv6"])
+def test_apply_removes_the_deleted_family(rig, gone, spelling):
+    kept = OTHER[gone]
+    kept_lines = rig.frr.ospf_lines(kept)
+    other = [b for b in rig.frr.static_blocks]
+    # The real client restores both flags from the database.
+    config = both(_apply_address_families=[kept], _removed_address_families=[spelling(gone)])
+    for _ in range(2):  # the client sends it until it sees a 200
+        resp = rig.configure(config)
+        assert resp.status_code == 200, resp.get_json()
+        join_threads()
+        assert_only(rig, kept, kept_lines)
+    assert rig.frr.static_blocks == other
+
+
+def test_removed_wins_over_apply_and_over_an_unscoped_request(rig):
+    kept_lines = rig.frr.ospf_lines("IPv4")
+    for scope in ({}, {"_apply_address_families": ["IPv4", "IPv6"]}):
+        resp = rig.configure(both(_removed_address_families=["ipv6"], **scope))
+        assert resp.status_code == 200, resp.get_json()
+        join_threads()
+        assert_only(rig, "IPv4", kept_lines)
+
+
+def test_both_families_removed(rig):
+    resp = rig.configure(both(_apply_address_families=["IPv4"],
+                              _removed_address_families=["ipv4", "ipv6"]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.frr.ospf_lines() == []
+    assert flags(rig) == (False, False)
+    # ... and a Device Start from the database stays that way.
+    rig.srv._configure_routing_protocols(
+        DEVICE_ID, DEVICE_NAME, ospf_config=rig.row()["ospf_config"])
+    assert rig.frr.ospf_lines() == []
+
+
+def test_failed_removal_is_500_and_the_db_still_has_it(rig):
+    before = rig.row()["ospf_config"]
+    rig.frr.reject["no ipv6 ospf6 area 0.0.0.0"] = "% Configuration failed."
+    resp = rig.configure(both(_apply_address_families=["IPv4"], _removed_address_families=["ipv6"]))
+    assert resp.status_code == 500
+    assert "IPv6" in resp.get_json()["error"] and "Configuration failed" in resp.get_json()["error"]
+    assert rig.row()["ospf_config"] == before
+    assert "0.0.0.0:IPv6" in rig.db.get_device_route_pools(DEVICE_ID)
+
+
+@pytest.mark.parametrize("scope", ["IPv4", "ipv4", "IPv6", "ipv6"])
+def test_a_family_that_is_not_named_stays_as_it_is(rig, scope):
+    """The old client's partial apply. A new area for one family must not
+    reach the other one."""
+    family = "IPv" + scope[-1]
+    kept = rig.frr.ospf_lines(OTHER[family])
+    config = both(area_id="0.0.0.7", area_id_ipv4="0.0.0.7", area_id_ipv6="0.0.0.7",
+                  _apply_address_families=[scope])
+    resp = rig.configure(config)
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.frr.attached(family) == {"ngt0": "0.0.0.7"}
+    assert rig.frr.ospf_lines(OTHER[family]) == kept
+    assert flags(rig) == (True, True)
+
+
+def test_unscoped_apply_with_a_disabled_family_still_removes_it(rig):
+    kept_lines = rig.frr.ospf_lines("IPv4")
+    assert rig.configure(both(ipv6_enabled=False)).status_code == 200
+    join_threads()
+    assert rig.frr.ospf_lines("IPv6") == []
+    assert rig.frr.ospf_lines("IPv4") == kept_lines
+    assert flags(rig) == (True, False)
+
+
+def apply_device(rig, ospf_config):
+    return rig.post("/api/device/apply", {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "TG 0 - ngt0",
+        "vlan": "0", "mac": "00:11:22:33:44:55", "ipv4": "10.77.0.1", "ipv4_mask": "30",
+        "ipv6": "2001:db8:77::1", "ipv6_mask": "64", "loopback_ipv4": "192.255.0.11",
+        "protocols": ["OSPF"], "ospf_config": ospf_config})
+
+
+@pytest.mark.parametrize("gone", ["ipv4", "IPv6"])
+def test_device_apply_removes_the_deleted_family(rig, gone):
+    kept = OTHER["IPv" + gone[-1]]
+    kept_lines = rig.frr.ospf_lines(kept)
+    resp = apply_device(rig, both(_removed_address_families=[gone]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.frr.ospf_lines(OTHER[kept]) == []
+    assert rig.frr.ospf_lines(kept) == kept_lines
+    assert flags(rig) == (kept == "IPv4", kept == "IPv6")
+
+
+def test_device_apply_reports_a_failed_removal(rig):
+    before = rig.row()["ospf_config"]
+    rig.frr.reject["no ipv6 ospf6 area 0.0.0.0"] = "% Configuration failed."
+    resp = apply_device(rig, both(_removed_address_families=["ipv6"]))
+    assert resp.status_code == 500
+    assert "Configuration failed" in resp.get_json()["error"]
+    assert rig.row()["ospf_config"] == before
+
+
+def test_device_apply_keeps_the_family_it_was_not_asked_about(rig):
+    kept = rig.frr.ospf_lines("IPv6")
+    resp = apply_device(rig, both(ipv6_enabled=False, area_id_ipv4="0.0.0.3", area_id_ipv6="0.0.0.3",
+                                  _apply_address_families=["ipv4"]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.frr.attached("IPv4") == {"ngt0": "0.0.0.3"}
+    assert rig.frr.ospf_lines("IPv6") == kept
+    assert flags(rig) == (True, True)
+    assert rig.row()["ospf_config"]["area_id_ipv6"] == "0.0.0.0"
+
+
+@pytest.mark.parametrize("scope", ["IPv4", "ipv4"])
+def test_configure_stores_the_other_family_as_it_was(rig, scope):
+    """The next Start reads the database: the new area of one family must
+    not wait there for the other one."""
+    config = both(area_id="0.0.0.7", area_id_ipv4="0.0.0.7", area_id_ipv6="0.0.0.7",
+                  p2p_ipv6=True, graceful_restart_ipv6=True, _apply_address_families=[scope])
+    assert rig.configure(config).status_code == 200
+    join_threads()
+    stored = rig.row()["ospf_config"]
+    assert (stored["area_id_ipv4"], stored["area_id_ipv6"]) == ("0.0.0.7", "0.0.0.0")
+    assert not stored.get("p2p_ipv6") and not stored.get("graceful_restart_ipv6")
+    kept = rig.frr.ospf_lines("IPv6")
+    assert rig.toggle("stop", config).status_code == 200
+    assert rig.toggle("start", config).status_code == 200
+    assert rig.frr.ospf_lines("IPv6") == kept
+
+
+def test_only_the_removal_is_sent(rig):
+    kept_lines = rig.frr.ospf_lines("IPv4")
+    resp = rig.configure({"_removed_address_families": ["ipv6"]})
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert_only(rig, "IPv4", kept_lines)
+
+
+def test_dhcp_client_deleted_ipv4_is_not_forced_on_again(rig):
+    """configure turns IPv4 on for a DHCP client, whatever its flag."""
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
+    kept_lines = rig.frr.ospf_lines("IPv6")
+    resp = rig.configure(both(_removed_address_families=["ipv4"]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert_only(rig, "IPv6", kept_lines)
+
+
+def test_dhcp_client_without_a_lease_keeps_ipv4(rig):
+    """Its client sends ``ipv4_enabled: False`` until it has an address."""
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
+    before = rig.frr.ospf_lines("IPv4")
+    sent = len(rig.frr.sent())
+    assert rig.configure(both(ipv4_enabled=False)).status_code == 200
+    join_threads()
+    assert rig.frr.ospf_lines("IPv4") == before
+    assert not [line for line in rig.frr.sent()[sent:] if line.startswith("no router ospf ")]
+
+
+def test_device_apply_stores_bgp_without_the_deleted_family(rig):
+    from unittest.mock import patch
+    with patch("utils.bgp.configure_bgp_for_device", return_value=True) as bgp:
+        resp = rig.post("/api/device/apply", {
+            "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64",
+            "loopback_ipv4": "192.255.0.11", "protocols": ["BGP"],
+            "bgp_config": {
+                "bgp_asn": 65001, "ipv4_enabled": True, "ipv6_enabled": True,
+                "bgp_neighbor_ipv4": "10.77.0.2", "bgp_neighbor_ipv6": "2001:db8:77::2",
+                "route_pools": {"10.77.0.2": ["p4"], "2001:db8:77::2": ["p6"]},
+                "_removed_address_families": ["IPv6"]}})
+        assert resp.status_code == 200, resp.get_json()
+        join_threads()
+    # The FRR half is configure_bgp_for_device's: it gets the key.
+    assert bgp.call_args[0][1]["_removed_address_families"] == ["IPv6"]
+    stored = rig.row()["bgp_config"]
+    assert stored["ipv4_enabled"] is True and stored["ipv6_enabled"] is False
+    assert stored["bgp_neighbor_ipv4"] == "10.77.0.2" and not stored["bgp_neighbor_ipv6"]
+    assert stored["route_pools"] == {"10.77.0.2": ["p4"]}
+    assert "_removed_address_families" not in stored

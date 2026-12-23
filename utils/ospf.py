@@ -721,8 +721,17 @@ def _configure_ospf_neighbor_locked(
         if _peek_partial:
             ipv4_enabled = ipv4_enabled and "IPv4" in _peek_partial
             ipv6_enabled = ipv6_enabled and "IPv6" in _peek_partial
+        # Nor is a family configured again that the client just deleted.
+        _removed = ospf_families(ospf_config.get("_removed_address_families"))
+        ipv4_enabled = ipv4_enabled and "IPv4" not in _removed
+        ipv6_enabled = ipv6_enabled and "IPv6" not in _removed
         if not ipv4_enabled and not ipv6_enabled:
-            raise OspfConfigError("neither IPv4 nor IPv6 OSPF is enabled")
+            if _peek_partial:
+                raise OspfConfigError("neither IPv4 nor IPv6 OSPF is enabled")
+            # Both are off: that is no OSPF, not a failure.
+            _ospf_remove_families(container, list(_OSPF_FAMILIES))
+            OSPF_INSTANCES.pop(device_id, None)
+            return True
         
         logging.info(f"[OSPF CONFIGURE] Address families - IPv4 enabled: {ipv4_enabled}, IPv6 enabled: {ipv6_enabled}")
         
@@ -1003,6 +1012,8 @@ def _start_ospf_neighbor_locked(device_id: str, ospf_config: Dict[str, Any], dev
             config.update({f"{family.lower()}_enabled": True for family in families})
         if not _configure_ospf_neighbor_locked(device_id, config, device_name):
             return False
+        if device_id not in OSPF_INSTANCES:
+            raise OspfConfigError("neither IPv4 nor IPv6 OSPF is enabled")
         
         # Update database with OSPF status based on AF
         try:
