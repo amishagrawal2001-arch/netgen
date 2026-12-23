@@ -1677,6 +1677,36 @@ def test_delete_while_device_start_configures_bgp(rig, quiet_host, remove):
     rig.frr.assert_no_isis()
 
 
+def _no_container_yet(rig, meanwhile=lambda: None):
+    """`meanwhile` runs while the request creates it, which takes seconds."""
+    import docker.errors
+    containers = rig.mgr.client.containers
+    containers.get.side_effect = docker.errors.NotFound("no such container")
+
+    def _create(*_a, **_k):
+        meanwhile()
+        containers.get.side_effect = None
+        return containers.get.return_value.name
+
+    rig.mgr.start_frr_container.side_effect = _create
+
+
+@pytest.mark.parametrize("deleted", [True, False])
+def test_delete_while_device_start_creates_the_container(rig, quiet_host, deleted):
+    rig.add_device(protocols=["BGP", "IS-IS"], isis_config=_server_config())
+    answers = []
+    _no_container_yet(rig, lambda: deleted and answers.append(rig.cleanup().status_code))
+    with patch("time.sleep"):
+        assert _device_start(rig).status_code == 200
+    assert rig.mgr.start_frr_container.called
+    if not deleted:  # proves that this Start does configure IS-IS
+        assert ROUTER in rig.frr.routers
+        return
+    assert answers == [404]
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
 @pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
 def test_delete_right_after_device_apply(rig, quiet_host, remove):
     """The route answers at once; a thread configures IS-IS later."""
@@ -1851,6 +1881,20 @@ def test_delete_while_isis_is_applied(rig, remove, when):
     _assert_forgotten(rig, ["BGP"])
 
 
+def test_delete_while_an_apply_creates_the_container(rig):
+    """The route pools are attached after that: Start would advertise
+    them once IS-IS is added again."""
+    rig.add_device(protocols=["BGP", "IS-IS"], isis_config=_server_config())
+    _attach_pools(rig)
+    _no_container_yet(rig, lambda: rig.cleanup())
+    with patch("time.sleep"):
+        resp = rig.apply(_client_config(route_pools={"IPv4": ["P2"]}))
+    assert resp.status_code == 409
+    assert rig.db.get_device_route_pools(DEVICE_ID) == OTHER_POOLS
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_delete_while_isis_starts(rig, when):
     from utils import isis
@@ -1873,10 +1917,12 @@ def test_delete_while_isis_starts(rig, when):
     _assert_forgotten(rig, ["BGP"])
 
 
-@pytest.mark.parametrize("pools", [None, {"IPv4": ["P1"]}], ids=["no-pools", "pools"])
-def test_delete_before_the_route_pools_of_an_apply(rig, monkeypatch, pools):
-    """They follow on a thread, 2 s after Apply. FRR takes `router isis
-    CORE` there as a new instance."""
+@pytest.mark.parametrize("how, pools", [
+    ("apply", None), ("apply", {"IPv4": ["P1"]}), ("start", {"IPv4": ["P1"]}),
+], ids=["no-pools", "pools", "start"])
+def test_delete_before_the_route_pools_follow(rig, monkeypatch, how, pools):
+    """They come on a thread, 2 s after Apply or Start. FRR takes `router
+    isis CORE` there as a new instance."""
     monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k:
                         subprocess.CompletedProcess(cmd, 0, "vrf", ""))
     rig.mgr.vrf_name_for_device.return_value = VRF
@@ -1884,6 +1930,9 @@ def test_delete_before_the_route_pools_of_an_apply(rig, monkeypatch, pools):
     assert rig.db.add_route_pool({
         "name": "P1", "subnet": "198.51.100.0/24", "route_count": 2})
     config = _client_config(route_pools=pools) if pools else _client_config()
+    if how == "start":
+        rig.configure()
+        assert rig.db.attach_route_pools_to_device(DEVICE_ID, f"{NET}:IPv4", ["P1"])
     target = "configure_isis_route_advertisement" if pools else "cleanup_isis_route_advertisement"
     call = REAL_ROUTE_FUNCTIONS[target]
     done = threading.Event()
@@ -1894,7 +1943,7 @@ def test_delete_before_the_route_pools_of_an_apply(rig, monkeypatch, pools):
         done.set()
 
     with patch.object(rig.srv, target, side_effect=_deleted_first):
-        assert rig.apply(config).status_code == 200
+        assert (rig.apply(config) if how == "apply" else rig.toggle("start", config)).status_code == 200
         assert done.wait(10)
     rig.frr.assert_no_isis()
 
