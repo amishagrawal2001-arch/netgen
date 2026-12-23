@@ -39,6 +39,7 @@ _FRR_IMAGE_LOAD_TIMEOUT_SEC = 600
 # device applies and DHCP starts can all get there at the same time.
 # Re-entrant: _try_build_frr_image holds it around _build_frr_image_now.
 _FRR_IMAGE_LOCK = threading.RLock()
+_FRR_IMAGE_FAILURES = 0  # attempts of _build_frr_image_now that got no image
 
 
 # v0.5.419 (audit stream-GG4 + GG5): vtysh returns rc=0 even when
@@ -303,11 +304,18 @@ def _try_build_frr_image(client):
         return _build_frr_image_now(client, reason="no FRR image found locally")
 
 
-# Docker image label that records the SHA-256 of the Dockerfile.frr the
-# image was built from. Lets the startup self-heal detect a wheel upgrade
-# that changed the Dockerfile (e.g. v0.2.27 adding dhclient/dnsmasq) and
-# rebuild the image, instead of silently keeping the stale one.
+# Docker image labels that record what the image was built from. They let
+# the startup self-heal detect a wheel upgrade that changed the image's
+# files (e.g. v0.2.27 adding dhclient/dnsmasq) and rebuild the image,
+# instead of silently keeping the stale one.
+#
+# dockerfile_sha covers Dockerfile.frr only, so it missed fixes that were
+# made in frr.conf.template or start-frr.sh. context_sha (v0.5.428) covers
+# all files that go into the image. Same list and hash in
+# scripts/tarball/netgen-install and build-server-tarball.yml.
 _FRR_DOCKERFILE_LABEL = "netgen.dockerfile_sha"
+_FRR_CONTEXT_LABEL = "netgen.context_sha"
+_FRR_CONTEXT_FILES = ("Dockerfile.frr", "frr.conf.template", "start-frr.sh")
 
 
 def _dockerfile_sha(path):
@@ -320,9 +328,24 @@ def _dockerfile_sha(path):
         return None
 
 
+def _frr_image_labels(context_dir):
+    """The labels of an image built from `context_dir`; {} when its
+    Dockerfile.frr can't be read. context_sha is the same as
+    `sha256sum Dockerfile.frr frr.conf.template start-frr.sh | sha256sum`."""
+    import hashlib
+    shas = [_dockerfile_sha(os.path.join(context_dir, f)) for f in _FRR_CONTEXT_FILES]
+    if not shas[0]:
+        return {}
+    labels = {_FRR_DOCKERFILE_LABEL: shas[0]}
+    if all(shas):
+        listing = "".join(f"{sha}  {f}\n" for sha, f in zip(shas, _FRR_CONTEXT_FILES))
+        labels[_FRR_CONTEXT_LABEL] = hashlib.sha256(listing.encode()).hexdigest()
+    return labels
+
+
 def _find_bundled_frr_image():
     """The FRR image archive that came with the server package, as
-    {"archive": path, "archive_sha256": …, "dockerfile_sha": …}, or None
+    {"archive": path, "archive_sha256": …, "context_sha": …}, or None
     (wheel-only and legacy installs, or an unreadable description).
 
     Looked up under the install root this process runs from
@@ -345,21 +368,37 @@ def _find_bundled_frr_image():
             return {
                 "archive": archive,
                 "archive_sha256": str(meta["archive_sha256"]),
-                "dockerfile_sha": str(meta["dockerfile_sha"]),
+                "context_sha": str(meta["context_sha"]),
             }
         except Exception as e:
             logger.warning(f"[FRR IMAGE] Ignoring {archive}: its description is unusable ({e!r})")
     return None
 
 
-def _local_frr_image_sha(client):
-    """Dockerfile SHA label of the local netgen-frr:latest; None when the
-    image is absent, unlabelled or can't be read."""
+def _local_frr_image(client):
+    """The local netgen-frr:latest; None when absent or unreadable."""
     try:
-        image = client.images.get(_FRR_IMAGE_TAG)
-        return (image.labels or {}).get(_FRR_DOCKERFILE_LABEL)
+        return client.images.get(_FRR_IMAGE_TAG)
     except Exception:
         return None
+
+
+def _bundle_matches(bundle, want):
+    """Is the package's archive made of the files with the labels `want`?"""
+    return bool(bundle and bundle["context_sha"] == want.get(_FRR_CONTEXT_LABEL))
+
+
+def _frr_image_is_current(image, want, bundle):
+    """Is `image` made of the files with the labels `want`?
+
+    An image from before v0.5.428 has only the Dockerfile label. That stays
+    good enough, so an upgrade doesn't rebuild every existing image, unless
+    the package has the right image at hand (loading needs no internet)."""
+    have = image.labels or {}
+    if have.get(_FRR_CONTEXT_LABEL) and want.get(_FRR_CONTEXT_LABEL):
+        return have[_FRR_CONTEXT_LABEL] == want[_FRR_CONTEXT_LABEL]
+    return (have.get(_FRR_DOCKERFILE_LABEL) == want.get(_FRR_DOCKERFILE_LABEL)
+            and not _bundle_matches(bundle, want))
 
 
 def _no_local_frr_image(client):
@@ -406,11 +445,11 @@ def _load_bundled_frr_image(client, bundle):
                 api.timeout = max(old_timeout, _FRR_IMAGE_LOAD_TIMEOUT_SEC)
             client.images.load(f)
         image = client.images.get(_FRR_IMAGE_TAG)
-        have = (image.labels or {}).get(_FRR_DOCKERFILE_LABEL)
-        if have != bundle["dockerfile_sha"]:
+        have = (image.labels or {}).get(_FRR_CONTEXT_LABEL)
+        if have != bundle["context_sha"]:
             logger.warning(
                 f"[FRR IMAGE] {archive} loaded, but {_FRR_IMAGE_TAG} has label "
-                f"{have or 'none'} instead of {bundle['dockerfile_sha']}"
+                f"{have or 'none'} instead of {bundle['context_sha']}"
             )
             return False
         _tag_legacy_frr_image(image)
@@ -424,61 +463,88 @@ def _load_bundled_frr_image(client, bundle):
             api.timeout = old_timeout
 
 
-def _build_frr_image_now(client, reason=""):
-    """Get a netgen-frr:latest (also tagged ostg-frr:latest) that matches
-    the wheel's Dockerfile.frr:
+def _build_frr_image_now(client, reason="", refresh=False):
+    """Get a netgen-frr:latest (also tagged ostg-frr:latest):
 
       1. load the image archive that came with the server package, when it
-         was built from the same Dockerfile (seconds, no internet);
+         was made of the same files as the wheel has (seconds, no internet);
       2. otherwise build it (2–3 minutes, needs internet);
       3. if that fails and there is no FRR image at all, load the package's
          archive although it is older — better than no FRR.
 
+    Device applies and DHCP starts just need an image: they take any
+    netgen-frr:latest that is there once they hold the lock, usually
+    because another caller got it while they waited. `refresh=True` (the
+    startup stale-check) replaces an image that isn't the wheel's.
+
     Unguarded — callers decide when to invoke (lazy one-shot via
-    _try_build_frr_image, or startup stale-check via
+    _try_build_frr_image, DHCP starts, or startup stale-check via
     maybe_rebuild_frr_image). Returns the tag on success, None on failure.
     A failure leaves the local images and tags as they were.
     """
+    global _FRR_IMAGE_FAILURES
+    failures_before = _FRR_IMAGE_FAILURES
     with _FRR_IMAGE_LOCK:
-        dockerfile_path = os.path.join(_FRR_BUILD_DIR, "Dockerfile.frr")
-        deployed = _deploy_frr_assets_from_wheel(_FRR_BUILD_DIR)
-        if deployed and not os.path.isfile(dockerfile_path):
-            logger.warning(f"[FRR BUILD] {dockerfile_path} still missing after deploy")
-            deployed = False
-        sha = _dockerfile_sha(dockerfile_path) if deployed else None
+        if not refresh:
+            image = _local_frr_image(client)
+            if image is not None:
+                # The caller may be looking for the legacy tag.
+                _tag_legacy_frr_image(image)
+                return _FRR_IMAGE_TAG
+            if _FRR_IMAGE_FAILURES != failures_before:
+                # Failed for another caller while we waited. Trying again
+                # one by one would add up to minutes for the last one.
+                logger.warning("[FRR IMAGE] No FRR image: the attempt just before this one failed")
+                return None
+        tag = _load_or_build_frr_image(client, reason)
+        if not tag:
+            _FRR_IMAGE_FAILURES += 1
+        return tag
 
-        if sha and _local_frr_image_sha(client) == sha:
-            # Another thread finished the job while we waited for the lock.
+
+def _load_or_build_frr_image(client, reason):
+    """The three steps of _build_frr_image_now, which holds the lock."""
+    dockerfile_path = os.path.join(_FRR_BUILD_DIR, "Dockerfile.frr")
+    deployed = _deploy_frr_assets_from_wheel(_FRR_BUILD_DIR)
+    if deployed and not os.path.isfile(dockerfile_path):
+        logger.warning(f"[FRR BUILD] {dockerfile_path} still missing after deploy")
+        deployed = False
+    want = _frr_image_labels(_FRR_BUILD_DIR) if deployed else {}
+
+    bundle = _find_bundled_frr_image()
+    image = _local_frr_image(client)
+    if image is not None and want and _frr_image_is_current(image, want, bundle):
+        # Another thread finished the job while we waited for the lock.
+        _tag_legacy_frr_image(image)
+        return _FRR_IMAGE_TAG
+
+    if _bundle_matches(bundle, want):
+        if _load_bundled_frr_image(client, bundle):
             return _FRR_IMAGE_TAG
+        bundle = None  # tried it; don't try the same file again below
 
-        bundle = _find_bundled_frr_image()
-        if bundle and sha and bundle["dockerfile_sha"] == sha:
-            if _load_bundled_frr_image(client, bundle):
-                return _FRR_IMAGE_TAG
-            bundle = None  # tried it; don't try the same file again below
+    if deployed:
+        built = _docker_build_frr_image(client, dockerfile_path, want, reason)
+        if built:
+            return built
 
-        if deployed:
-            built = _docker_build_frr_image(client, dockerfile_path, sha, reason)
-            if built:
-                return built
-
-        if bundle and _no_local_frr_image(client):
-            logger.warning(
-                f"[FRR IMAGE] Could not build {_FRR_IMAGE_TAG} and this server has no "
-                f"FRR image. Loading the one from the server package instead, although "
-                f"it was built for another netgen version; the next server start "
-                f"with internet access rebuilds it."
-            )
-            if _load_bundled_frr_image(client, bundle):
-                return _FRR_IMAGE_TAG
-        return None
+    if bundle and _no_local_frr_image(client):
+        logger.warning(
+            f"[FRR IMAGE] Could not build {_FRR_IMAGE_TAG} and this server has no "
+            f"FRR image. Loading the one from the server package instead, although "
+            f"it was built for another netgen version; the next server start "
+            f"with internet access rebuilds it."
+        )
+        if _load_bundled_frr_image(client, bundle):
+            return _FRR_IMAGE_TAG
+    return None
 
 
-def _docker_build_frr_image(client, dockerfile_path, sha, reason=""):
+def _docker_build_frr_image(client, dockerfile_path, labels, reason=""):
     """`docker build` netgen-frr:latest (also tagged ostg-frr:latest) from
-    /opt/netgen. Stamps the image with a label recording the Dockerfile's
-    SHA so a later wheel upgrade can detect a changed Dockerfile and
-    rebuild. Returns the tag on success, None on failure.
+    /opt/netgen. Stamps the image with `labels` (_frr_image_labels) so a
+    later wheel upgrade can detect changed files and rebuild. Returns the
+    tag on success, None on failure.
 
     Uses network_mode='host' so apk inside the build container inherits
     the host's resolver — docker's default bridge DNS can't reach Alpine
@@ -492,8 +558,8 @@ def _docker_build_frr_image(client, dockerfile_path, sha, reason=""):
     try:
         # `rm=True`/`forcerm=True` clean up intermediate containers even on
         # failure. `network_mode='host'` == `docker build --network=host`.
-        # `labels` stamps the Dockerfile SHA so maybe_rebuild_frr_image()
-        # can tell when a wheel upgrade changed the Dockerfile.
+        # `labels` lets maybe_rebuild_frr_image() tell when a wheel upgrade
+        # changed the files that go into the image.
         build_kwargs = dict(
             path=_FRR_BUILD_DIR,
             dockerfile="Dockerfile.frr",
@@ -503,8 +569,8 @@ def _docker_build_frr_image(client, dockerfile_path, sha, reason=""):
             pull=False,
             network_mode="host",
         )
-        if sha:
-            build_kwargs["labels"] = {_FRR_DOCKERFILE_LABEL: sha}
+        if labels:
+            build_kwargs["labels"] = labels
         image, _logs = client.images.build(**build_kwargs)
         _tag_legacy_frr_image(image)
         logger.info(f"[FRR BUILD] Built {target_tag} successfully (id={image.short_id})")
@@ -535,11 +601,12 @@ def maybe_rebuild_frr_image(client=None):
 
     The lazy ``_try_build_frr_image`` only builds when NO FRR image
     exists. A §9a wheel-only upgrade that changes Dockerfile.frr (e.g.
-    v0.2.27 adding dhclient/dnsmasq for DHCP) leaves the OLD image in
-    place, so the change never takes effect. This function compares the
-    wheel's current Dockerfile SHA against the label baked into the
-    running image and replaces it if they differ (from the server package's
-    image archive when that one matches, else by a rebuild).
+    v0.2.27 adding dhclient/dnsmasq for DHCP), frr.conf.template or
+    start-frr.sh leaves the OLD image in place, so the change never takes
+    effect. This function compares the wheel's current files with the
+    labels baked into the running image and replaces it if they differ
+    (from the server package's image archive when that one matches, else
+    by a rebuild).
 
     MUST be called off the main/Flask thread (it blocks 2–3 min on the
     build). run_tgen_server spawns it in a daemon thread at startup, so
@@ -554,13 +621,12 @@ def maybe_rebuild_frr_image(client=None):
             logger.warning(f"[FRR REBUILD] Docker unavailable: {e}")
             return "skipped"
 
-    # Make sure the wheel's Dockerfile is on disk before hashing it. Under
+    # Make sure the wheel's files are on disk before hashing them. Under
     # the lock: a device apply may be building from the same directory.
     with _FRR_IMAGE_LOCK:
         _deploy_frr_assets_from_wheel(_FRR_BUILD_DIR)
-        dockerfile_path = os.path.join(_FRR_BUILD_DIR, "Dockerfile.frr")
-        want_sha = _dockerfile_sha(dockerfile_path)
-    if not want_sha:
+        want = _frr_image_labels(_FRR_BUILD_DIR)
+    if not want:
         logger.debug("[FRR REBUILD] No Dockerfile to hash; skipping stale-check")
         return "skipped"
 
@@ -573,19 +639,20 @@ def maybe_rebuild_frr_image(client=None):
         logger.debug("[FRR REBUILD] netgen-frr:latest absent; lazy build will handle it")
         return "missing"
 
-    have_sha = (image.labels or {}).get(_FRR_DOCKERFILE_LABEL)
-    if have_sha == want_sha:
-        logger.debug("[FRR REBUILD] FRR image matches current Dockerfile; no rebuild")
+    if _frr_image_is_current(image, want, _find_bundled_frr_image()):
+        logger.debug("[FRR REBUILD] FRR image matches the wheel's files; no rebuild")
         return "current"
 
     logger.info(
-        f"[FRR REBUILD] Dockerfile.frr changed since the running image was built "
-        f"(image label={have_sha or 'none'}, wheel={want_sha[:12]}…) — rebuilding "
+        f"[FRR REBUILD] The FRR image files changed since the running image was built "
+        f"(image {_FRR_CONTEXT_LABEL}={((image.labels or {}).get(_FRR_CONTEXT_LABEL) or 'none')[:12]}, "
+        f"wheel={want.get(_FRR_CONTEXT_LABEL, 'unknown')[:12]}) — replacing "
         f"netgen-frr:latest in the background. New FRR/DHCP containers will pick "
         f"up the change; existing containers keep running until recreated."
     )
     # Bypass the lazy one-shot guard — this is the explicit stale-rebuild.
-    tag = _build_frr_image_now(client, reason="Dockerfile.frr changed after wheel upgrade")
+    tag = _build_frr_image_now(client, reason="FRR image files changed after an upgrade",
+                               refresh=True)
     return "rebuilt" if tag else "failed"
 
 

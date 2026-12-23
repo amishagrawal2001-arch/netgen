@@ -82,9 +82,12 @@ SERVER_PORT = 5050  # legacy convention; do not change without a migration plan
 LOG_PATH = Path("/var/log/netgen-install.log")
 
 FRR_IMAGE = "netgen-frr:latest"
-# Label with the SHA-256 of the Dockerfile.frr an image was built from.
-# Keep in sync with utils/frr_docker.py: at every start the server
-# replaces an image whose label doesn't match its own Dockerfile.
+# Everything that goes into the image, and the label with the hash over it
+# (_frr_context_sha). Keep both in sync with utils/frr_docker.py: at every
+# start the server replaces an image whose label doesn't match its own files.
+FRR_CONTEXT_FILES = ("Dockerfile.frr", "frr.conf.template", "start-frr.sh")
+FRR_CONTEXT_LABEL = "netgen.context_sha"
+# Only the Dockerfile's SHA-256: what servers before v0.5.428 compare.
 FRR_DOCKERFILE_LABEL = "netgen.dockerfile_sha"
 
 # Supported OS matrix. The pre-flight gate refuses unsupported
@@ -531,9 +534,16 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _frr_context_sha(context: Path) -> str:
+    """One SHA-256 over all files that go into the FRR image, the same as
+    `sha256sum Dockerfile.frr frr.conf.template start-frr.sh | sha256sum`."""
+    listing = "".join(f"{_sha256(context / name)}  {name}\n" for name in FRR_CONTEXT_FILES)
+    return hashlib.sha256(listing.encode()).hexdigest()
+
+
 def _bundled_frr_image(install_root: Path) -> Optional[dict]:
     """The FRR image archive included in the package, as {"archive",
-    "archive_sha256", "dockerfile_sha"}. None if there is none, or its
+    "archive_sha256", "context_sha"}. None if there is none, or its
     description (written by build-server-tarball.yml) is unreadable."""
     image_dir = install_root / "share" / "netgen" / "frr-image"
     archive = image_dir / "netgen-frr-image.tar.gz"
@@ -543,17 +553,17 @@ def _bundled_frr_image(install_root: Path) -> Optional[dict]:
         meta = json.loads((image_dir / "netgen-frr-image.json").read_text(encoding="utf-8"))
         return {"archive": archive,
                 "archive_sha256": str(meta["archive_sha256"]),
-                "dockerfile_sha": str(meta["dockerfile_sha"])}
+                "context_sha": str(meta["context_sha"])}
     except Exception as exc:
         logger.warning(f"[FRR] Ignoring {archive}: its description is unusable ({exc!r})")
         return None
 
 
 def _frr_image_label() -> str:
-    """Dockerfile SHA label of the local netgen-frr:latest; "" when the
-    image is absent or unlabelled."""
+    """Context SHA label of the local netgen-frr:latest; "" when the image
+    is absent or has none (built before v0.5.428)."""
     r = _run(["docker", "image", "inspect", "--format",
-              '{{index .Config.Labels "%s"}}' % FRR_DOCKERFILE_LABEL, FRR_IMAGE],
+              '{{index .Config.Labels "%s"}}' % FRR_CONTEXT_LABEL, FRR_IMAGE],
              check=False, capture=True, timeout=60)
     return r.stdout.strip() if r.returncode == 0 else ""
 
@@ -587,7 +597,7 @@ def _load_frr_image(bundle: dict) -> bool:
         if r.returncode != 0:
             detail = " ".join((r.stderr or r.stdout or "").split())
             raise RuntimeError(detail[:300] or f"docker load rc={r.returncode}")
-        if _frr_image_label() != bundle["dockerfile_sha"]:
+        if _frr_image_label() != bundle["context_sha"]:
             raise RuntimeError(f"{FRR_IMAGE} is not the included image after the load")
         _tag_legacy_frr_image()
     except Exception as exc:
@@ -620,12 +630,12 @@ def _setup_frr_image(install_root: Path) -> bool:
             logger.warning("[FRR] Docker not available — skipping FRR image build")
         return False
     try:
-        # Current = built from this package's Dockerfile, or from the one of
-        # a newer wheel installed since (don't go back to the older image).
-        current = {bundle["dockerfile_sha"]} if bundle else set()
+        # Current = made of this package's files, or of those of a newer
+        # wheel installed since (don't go back to the older image).
+        current = {bundle["context_sha"]} if bundle else set()
         for dockerfile in (install_root / "netgen-venv" / "lib").glob(
                 "python3*/site-packages/ostg_docker/Dockerfile.frr"):
-            current.add(_sha256(dockerfile))
+            current.add(_frr_context_sha(dockerfile.parent))
         if _frr_image_label() in current:
             logger.info("[FRR] ✓ netgen-frr:latest is already up to date")
             _tag_legacy_frr_image()
@@ -679,13 +689,14 @@ def _build_frr_image(install_root: Path) -> bool:
         )
     try:
         # --network=host: apk inside the build must use the host's resolver
-        # (Docker's bridge DNS fails behind corporate DNS). The label tells
-        # the server the image is current; without it the server built the
-        # image a second time at its first start.
+        # (Docker's bridge DNS fails behind corporate DNS). The labels tell
+        # the server the image is current; without them the server built
+        # the image a second time at its first start.
         _run(
             ["docker", "build",
              "--network=host",
              "--label", f"{FRR_DOCKERFILE_LABEL}={_sha256(dockerfile)}",
+             "--label", f"{FRR_CONTEXT_LABEL}={_frr_context_sha(context)}",
              "-f", str(dockerfile),
              "-t", "netgen-frr:latest",
              str(context)],

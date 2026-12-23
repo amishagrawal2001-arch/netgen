@@ -499,10 +499,12 @@ jobs:
           CTX="$ROOT/share/netgen/ostg_docker"
           OUT="$ROOT/share/netgen/frr-image"
           DOCKERFILE_SHA=$(sha256sum "$CTX/Dockerfile.frr" | cut -d' ' -f1)
+          CONTEXT_SHA=$(cd "$CTX" && sha256sum Dockerfile.frr frr.conf.template start-frr.sh | sha256sum | cut -d' ' -f1)
 
-          # The label must equal utils/frr_docker.py's _FRR_DOCKERFILE_LABEL:
-          # the server replaces an image whose label doesn't match its own
-          # Dockerfile. --provenance/--sbom=false: attestation manifests
+          # netgen-install and utils/frr_docker.py replace an image whose
+          # context_sha label doesn't match their own files (all that goes
+          # into the image). dockerfile_sha is what servers before v0.5.428
+          # compare. --provenance/--sbom=false: attestation manifests
           # turn the image into an index that older Docker can't load.
           # The Dockerfile retries apk itself; this loop is for the
           # alpine base image pull.
@@ -512,6 +514,7 @@ jobs:
                 --platform linux/amd64 \
                 --provenance=false --sbom=false \
                 --label "netgen.dockerfile_sha=$DOCKERFILE_SHA" \
+                --label "netgen.context_sha=$CONTEXT_SHA" \
                 -t netgen-frr:latest -t ostg-frr:latest \
                 -f "$CTX/Dockerfile.frr" "$CTX"; then
               built=yes
@@ -528,7 +531,7 @@ jobs:
           mkdir -p "$OUT"
           docker save netgen-frr:latest ostg-frr:latest | gzip -n -9 > "$OUT/netgen-frr-image.tar.gz"
           # Checks the archive, then writes netgen-frr-image.json next to it.
-          python3 scripts/tarball/frr_image_archive.py write "$OUT" "$CTX/Dockerfile.frr"
+          python3 scripts/tarball/frr_image_archive.py write "$OUT" "$CTX"
           ls -la "$OUT"
 
       # ─────────────────────────────────────────────────── smoke test
@@ -926,17 +929,19 @@ jobs:
           set -euo pipefail
           ROOT="/opt/netgen-server"
           IMAGE_DIR="$ROOT/share/netgen/frr-image"
-          DOCKERFILE="$ROOT/share/netgen/ostg_docker/Dockerfile.frr"
-          python3 scripts/tarball/frr_image_archive.py check "$IMAGE_DIR" "$DOCKERFILE"
+          CTX="$ROOT/share/netgen/ostg_docker"
+          python3 scripts/tarball/frr_image_archive.py check "$IMAGE_DIR" "$CTX"
 
-          # The server compares the image label with the Dockerfile inside
-          # its own wheel. (-I: don't import ostg_docker from the checkout.)
+          # The server compares the image label with the files inside its
+          # own wheel. (-I: don't import ostg_docker from the checkout.)
           WHEEL_DIR=$("$ROOT/netgen-venv/bin/python" -I -c \
             'import os, ostg_docker; print(os.path.dirname(ostg_docker.__file__))')
-          if ! cmp "$WHEEL_DIR/Dockerfile.frr" "$DOCKERFILE"; then
-            echo "ERROR: the wheel's Dockerfile.frr differs from the package's; the server would rebuild the image"
-            exit 1
-          fi
+          for f in Dockerfile.frr frr.conf.template start-frr.sh; do
+            if ! cmp "$WHEEL_DIR/$f" "$CTX/$f"; then
+              echo "ERROR: the wheel's $f differs from the package's; the server would rebuild the image"
+              exit 1
+            fi
+          done
 
           # Remove what this runner built, layers in the build cache
           # included, so the archive is the only copy left.
@@ -949,9 +954,9 @@ jobs:
             fi
           done
           docker load -i "$IMAGE_DIR/netgen-frr-image.tar.gz"
-          WANT=$(sha256sum "$DOCKERFILE" | cut -d' ' -f1)
+          WANT=$(cd "$CTX" && sha256sum Dockerfile.frr frr.conf.template start-frr.sh | sha256sum | cut -d' ' -f1)
           for tag in netgen-frr:latest ostg-frr:latest; do
-            GOT=$(docker image inspect --format '{{index .Config.Labels "netgen.dockerfile_sha"}}' "$tag")
+            GOT=$(docker image inspect --format '{{index .Config.Labels "netgen.context_sha"}}' "$tag")
             if [ "$GOT" != "$WANT" ]; then
               echo "ERROR: $tag has label '$GOT' after the load, expected '$WANT'"
               exit 1

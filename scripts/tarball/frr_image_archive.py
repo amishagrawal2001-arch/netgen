@@ -3,14 +3,15 @@
 
 Used by .github/workflows/build-server-tarball.yml only; not shipped.
 
-  frr_image_archive.py write <image-dir> <Dockerfile.frr>
+  frr_image_archive.py write <image-dir> <ostg_docker-dir>
       Check <image-dir>/netgen-frr-image.tar.gz (`docker save | gzip`) and
       describe it in netgen-frr-image.json next to it.
-  frr_image_archive.py check <image-dir> <Dockerfile.frr>
+  frr_image_archive.py check <image-dir> <ostg_docker-dir>
       Check the archive again and that the JSON still describes it.
 
+<ostg_docker-dir> is the build context the image was made from.
 bin/netgen-install and utils/frr_docker.py read `archive_sha256` and
-`dockerfile_sha` from the JSON. Exits 1 with one ERROR line on any problem.
+`context_sha` from the JSON. Exits 1 with one ERROR line on any problem.
 """
 from __future__ import annotations
 
@@ -22,7 +23,9 @@ from pathlib import Path
 
 ARCHIVE = "netgen-frr-image.tar.gz"
 META = "netgen-frr-image.json"
-LABEL = "netgen.dockerfile_sha"
+# Everything that goes into the image; the same list and hash are in
+# bin/netgen-install and utils/frr_docker.py.
+CONTEXT_FILES = ("Dockerfile.frr", "frr.conf.template", "start-frr.sh")
 TAGS = ["netgen-frr:latest", "ostg-frr:latest"]
 ARCHITECTURE = "amd64"
 
@@ -35,10 +38,19 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def describe(archive: Path, dockerfile: Path) -> dict:
+def _context_sha(context: Path) -> str:
+    """`sha256sum Dockerfile.frr frr.conf.template start-frr.sh | sha256sum`"""
+    listing = "".join(f"{_sha256(context / name)}  {name}\n" for name in CONTEXT_FILES)
+    return hashlib.sha256(listing.encode()).hexdigest()
+
+
+def describe(archive: Path, context: Path) -> dict:
     """The JSON content for `archive`. Raises ValueError if it isn't the
-    image of `dockerfile` in a form every supported Docker can load."""
-    dockerfile_sha = _sha256(dockerfile)
+    image of `context` in a form every supported Docker can load."""
+    labels = {
+        "netgen.dockerfile_sha": _sha256(context / "Dockerfile.frr"),
+        "netgen.context_sha": _context_sha(context),
+    }
     with tarfile.open(archive, "r:gz") as tar:
         names = set(tar.getnames())
         # Docker before 25 only reads manifest.json, not the OCI index.json.
@@ -56,11 +68,13 @@ def describe(archive: Path, dockerfile: Path) -> dict:
             if config.get("architecture") != ARCHITECTURE:
                 raise ValueError(f"architecture is {config.get('architecture')}, "
                                  f"expected {ARCHITECTURE}")
-            label = ((config.get("config") or {}).get("Labels") or {}).get(LABEL)
-            if label != dockerfile_sha:
-                raise ValueError(f"label {LABEL} is {label}, expected {dockerfile_sha}")
+            found = (config.get("config") or {}).get("Labels") or {}
+            for label, value in labels.items():
+                if found.get(label) != value:
+                    raise ValueError(f"label {label} is {found.get(label)}, expected {value}")
     return {
-        "dockerfile_sha": dockerfile_sha,
+        "dockerfile_sha": labels["netgen.dockerfile_sha"],
+        "context_sha": labels["netgen.context_sha"],
         "archive_sha256": _sha256(archive),
         "image_tags": TAGS,
         "architecture": ARCHITECTURE,
@@ -71,9 +85,9 @@ def main(argv: list[str]) -> int:
     if len(argv) != 3 or argv[0] not in ("write", "check"):
         print(__doc__)
         return 2
-    image_dir, dockerfile = Path(argv[1]), Path(argv[2])
+    image_dir, context = Path(argv[1]), Path(argv[2])
     try:
-        found = describe(image_dir / ARCHIVE, dockerfile)
+        found = describe(image_dir / ARCHIVE, context)
         meta = image_dir / META
         if argv[0] == "write":
             meta.write_text(json.dumps(found, indent=2) + "\n", encoding="utf-8")

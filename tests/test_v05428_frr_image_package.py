@@ -19,6 +19,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,18 +33,29 @@ REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "build-server-tarball.yml"
 ADD_STEP = "Add the FRR Docker image to the tree"
 VERIFY_STEP = "Verify the packaged FRR image works offline"
-LABEL = "netgen.dockerfile_sha"
-DOCKERFILE_SHA = hashlib.sha256((REPO / "ostg_docker" / "Dockerfile.frr").read_bytes()).hexdigest()
+CONTEXT_FILES = ("Dockerfile.frr", "frr.conf.template", "start-frr.sh")
+
+
+def _labels(context: Path) -> dict:
+    """The labels of an image built from `context`."""
+    shas = [hashlib.sha256((context / f).read_bytes()).hexdigest() for f in CONTEXT_FILES]
+    listing = "".join(f"{sha}  {f}\n" for sha, f in zip(shas, CONTEXT_FILES))
+    return {"netgen.dockerfile_sha": shas[0],
+            "netgen.context_sha": hashlib.sha256(listing.encode()).hexdigest()}
+
+
+LABELS = _labels(REPO / "ostg_docker")
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32" or not shutil.which("bash") or not shutil.which("sha256sum"),
     reason="needs bash and sha256sum",
 )
 
-# State: {"images": {tag: label}, "calls": [argv, ...]} plus switches set
-# by the tests: fail (subcommands that exit 1), save_label, daemons.
+# State: {"images": {tag: labels}, "calls": [argv, ...]} plus switches set
+# by the tests: fail (subcommands that exit 1), late_fail (`save` that breaks
+# off after a complete archive), save_*, load_*, daemons, missing_tools.
 _FAKE_DOCKER = r'''#!@PYTHON@ -IS
-import hashlib, io, json, os, sys, tarfile
+import io, json, os, re, subprocess, sys, tarfile
 path = os.environ["FAKE_DOCKER_STATE"]
 st = json.load(open(path))
 argv = sys.argv[1:]
@@ -60,10 +72,10 @@ if cmd in st.get("fail", []):
 if cmd == "version":
     print("20.10.0")
 elif cmd == "build":
-    label = [a.split("=", 1)[1] for a in argv if a.startswith("netgen.dockerfile_sha=")]
+    labels = dict(argv[i + 1].split("=", 1) for i, a in enumerate(argv) if a == "--label")
     for i, a in enumerate(argv):
         if a == "-t":
-            st["images"][argv[i + 1]] = label[0] if label else ""
+            st["images"][argv[i + 1]] = labels
 elif cmd == "tag":
     st["images"][argv[2]] = st["images"][argv[1]]
 elif cmd == "image rm":
@@ -73,11 +85,18 @@ elif cmd == "image inspect":
     if argv[-1] not in st["images"]:
         sys.stderr.write("No such image\n")
         done(1)
-    print(st["images"][argv[-1]] if "--format" in argv else "[{}]")
+    if "--format" in argv:
+        name = re.search(r'index .Config.Labels "([^"]+)"', argv[argv.index("--format") + 1]).group(1)
+        print(st["images"][argv[-1]].get(name, ""))
+    else:
+        print("[{}]")
 elif cmd == "save":
-    label = st.get("save_label", st["images"][argv[1]])
+    if argv[1] not in st["images"]:
+        sys.stderr.write("No such image\n")
+        done(1)
+    labels = dict(st["images"][argv[1]], **st.get("save_labels", {}))
     config = json.dumps({"architecture": st.get("save_arch", "amd64"),
-                         "config": {"Labels": {"netgen.dockerfile_sha": label}}})
+                         "config": {"Labels": labels}})
     files = {"cfg.json": config, "layer.tar": "layer",
              "manifest.json": json.dumps([{"Config": "cfg.json", "RepoTags": argv[1:],
                                            "Layers": ["layer.tar"]}])}
@@ -88,12 +107,21 @@ elif cmd == "save":
             info = tarfile.TarInfo(name)
             info.size = len(text)
             tar.addfile(info, io.BytesIO(text.encode()))
+    if st.get("late_fail"):
+        sys.stderr.write("fake docker: connection lost\n")
+        done(1)
 elif cmd == "load":
     with tarfile.open(argv[argv.index("-i") + 1]) as tar:
         image = json.load(tar.extractfile("manifest.json"))[0]
-        label = json.load(tar.extractfile(image["Config"]))["config"]["Labels"]["netgen.dockerfile_sha"]
-    for t in image["RepoTags"]:
-        st["images"][t] = st.get("load_label", label)
+        labels = json.load(tar.extractfile(image["Config"]))["config"]["Labels"]
+    for t in st.get("load_tags", image["RepoTags"]):
+        st["images"][t] = dict(labels, **st.get("load_labels", {}))
+elif cmd == "run" and "--entrypoint" in argv:
+    # Run the given script with stand-ins for the tools the image has.
+    tools = [t for t in ("vtysh", "dhclient", "dnsmasq") if t not in st.get("missing_tools", [])]
+    script = "".join("%s() { echo %s ran; }\n" % (t, t) for t in tools) + argv[-1]
+    done(subprocess.call([argv[argv.index("--entrypoint") + 1], argv[-2], script],
+                         env={"PATH": "/nonexistent"}, executable="/bin/sh"))
 elif cmd == "exec":
     print(st.get("daemons", " zebra ospfd ospf6d bgpd isisd staticd"))
 done()
@@ -219,7 +247,8 @@ def test_add_step_writes_an_archive_the_package_can_use(workspace, fake_docker):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     archive = _image_dir(workspace) / "netgen-frr-image.tar.gz"
     assert json.loads((_image_dir(workspace) / "netgen-frr-image.json").read_text()) == {
-        "dockerfile_sha": DOCKERFILE_SHA,
+        "dockerfile_sha": LABELS["netgen.dockerfile_sha"],
+        "context_sha": LABELS["netgen.context_sha"],
         "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "image_tags": ["netgen-frr:latest", "ostg-frr:latest"],
         "architecture": "amd64",
@@ -231,10 +260,21 @@ def test_add_step_writes_an_archive_the_package_can_use(workspace, fake_docker):
     assert build[0][-1].endswith("share/netgen/ostg_docker")
 
 
+def test_context_sha_covers_everything_the_dockerfile_copies():
+    """The same file list is in the workflow, frr_image_archive.py,
+    netgen-install and utils/frr_docker.py. A new COPY must be added there,
+    or changes to that file don't reach servers that have an image."""
+    dockerfile = (REPO / "ostg_docker" / "Dockerfile.frr").read_text()
+    copied = re.findall(r"^\s*(?:COPY|ADD)\s+(\S+)", dockerfile, re.M)
+    assert sorted(["Dockerfile.frr", *copied]) == sorted(CONTEXT_FILES)
+
+
 @pytest.mark.parametrize("broken, message", [
     ({"fail": ["build"]}, "could not build the FRR image"),
     ({"fail": ["save"]}, "save failed"),
-    ({"save_label": "something else"}, "label"),
+    ({"late_fail": True}, "connection lost"),
+    ({"save_labels": {"netgen.dockerfile_sha": "x"}}, "label netgen.dockerfile_sha is x"),
+    ({"save_labels": {"netgen.context_sha": "x"}}, "label netgen.context_sha is x"),
     ({"save_arch": "arm64"}, "architecture is arm64"),
     ({"save_without": ["manifest.json"]}, "no manifest.json"),
     ({"save_without": ["layer.tar"]}, "are missing"),
@@ -247,6 +287,7 @@ def test_add_step_fails_the_package_build(workspace, fake_docker, broken, messag
     assert not (_image_dir(workspace) / "netgen-frr-image.json").exists()
     if broken.get("fail") == ["build"]:
         assert len(fake_docker.calls("build")) == 3  # retried first
+        assert not fake_docker.calls("save")
 
 
 def test_verify_step_uses_only_the_archive(workspace, fake_docker):
@@ -272,19 +313,25 @@ def _flip_a_byte(root):
     p.write_bytes(bytes(data))
 
 
-def _other_wheel(root):
-    p = root / "netgen-venv/lib/python3.10/site-packages/ostg_docker/Dockerfile.frr"
+def _other_wheel(root, changed="Dockerfile.frr"):
+    """A wheel whose `changed` differs; returns its image's labels."""
+    p = root / "netgen-venv/lib/python3.10/site-packages/ostg_docker" / changed
     p.write_text(p.read_text() + "# newer\n")
+    return _labels(p.parent)
 
 
 @pytest.mark.parametrize("damage, docker_state, message", [
     (_flip_a_byte, {}, "doesn't match the archive"),
     (lambda root: (root / "share/netgen/frr-image/netgen-frr-image.tar.gz").unlink(), {}, "ERROR"),
     (_other_wheel, {}, "the wheel's Dockerfile.frr differs"),
+    (lambda root: _other_wheel(root, "start-frr.sh"), {}, "the wheel's start-frr.sh differs"),
     (None, {"fail": ["image rm"]}, "image rm failed"),
     (None, {"fail": ["load"]}, "load failed"),
-    (None, {"load_label": "other"}, "after the load"),
+    (None, {"load_labels": {"netgen.context_sha": "other"}}, "after the load"),
     (None, {"fail": ["run"]}, "run failed"),
+    (None, {"missing_tools": ["vtysh"]}, ""),
+    (None, {"missing_tools": ["dhclient"]}, "dhclient"),
+    (None, {"missing_tools": ["dnsmasq"]}, "dnsmasq"),
     (None, {"daemons": " zebra bgpd staticd ospfd isisd"}, "not running in the packaged image: ospf6d"),
 ])
 def test_verify_step_fails_the_package_build(workspace, fake_docker, damage, docker_state, message):
@@ -327,7 +374,7 @@ def _warnings(caplog) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-BOTH = {"netgen-frr:latest": DOCKERFILE_SHA, "ostg-frr:latest": DOCKERFILE_SHA}
+BOTH = {"netgen-frr:latest": LABELS, "ostg-frr:latest": LABELS}
 
 
 def test_install_loads_the_included_image_and_does_not_build(installer, root, fake_docker, caplog):
@@ -339,26 +386,38 @@ def test_install_loads_the_included_image_and_does_not_build(installer, root, fa
 
 
 def test_install_keeps_an_image_that_is_already_current(installer, root, fake_docker):
-    fake_docker.set(images={"netgen-frr:latest": DOCKERFILE_SHA})
+    fake_docker.set(images={"netgen-frr:latest": LABELS})
     assert installer._setup_frr_image(root) is True
     assert not fake_docker.calls("load") and not fake_docker.calls("build")
     assert fake_docker.images == BOTH
 
 
-def test_install_replaces_an_unlabelled_or_older_image(installer, root, fake_docker):
-    for label in ("", "0" * 64):
-        fake_docker.set(images={"netgen-frr:latest": label}, calls=[])
-        assert installer._setup_frr_image(root) is True
-        assert fake_docker.images == BOTH
-        assert len(fake_docker.calls("load")) == 1
+@pytest.mark.parametrize("labels", [
+    {},
+    dict.fromkeys(LABELS, "0" * 64),
+    # Same Dockerfile, but an older start-frr.sh / frr.conf.template: built
+    # by v0.5.427 or before (no context label), and by a later version.
+    {"netgen.dockerfile_sha": LABELS["netgen.dockerfile_sha"]},
+    {**LABELS, "netgen.context_sha": "0" * 64},
+])
+def test_install_replaces_an_unlabelled_or_older_image(installer, root, fake_docker, labels):
+    fake_docker.set(images={"netgen-frr:latest": labels, "ostg-frr:latest": labels})
+    assert installer._setup_frr_image(root) is True
+    assert fake_docker.images == BOTH
+    assert len(fake_docker.calls("load")) == 1 and not fake_docker.calls("build")
 
 
-def test_reinstall_does_not_go_back_from_a_newer_wheels_image(installer, root, fake_docker):
-    """Wheel upgrade changed the Dockerfile, the server rebuilt the image,
+def test_install_sets_the_legacy_tag_itself(installer, root, fake_docker):
+    fake_docker.set(load_tags=["netgen-frr:latest"])
+    assert installer._setup_frr_image(root) is True
+    assert fake_docker.images == BOTH
+
+
+@pytest.mark.parametrize("changed", CONTEXT_FILES)
+def test_reinstall_does_not_go_back_from_a_newer_wheels_image(installer, root, fake_docker, changed):
+    """Wheel upgrade changed the image files, the server rebuilt the image,
     then netgen-install runs again: the package's image is the older one."""
-    _other_wheel(root)
-    newer = hashlib.sha256((root / "netgen-venv/lib/python3.10/site-packages"
-                            / "ostg_docker/Dockerfile.frr").read_bytes()).hexdigest()
+    newer = _other_wheel(root, changed)
     fake_docker.set(images={"netgen-frr:latest": newer})
     assert installer._setup_frr_image(root) is True
     assert not fake_docker.calls("load") and not fake_docker.calls("build")
@@ -368,7 +427,7 @@ def test_reinstall_does_not_go_back_from_a_newer_wheels_image(installer, root, f
 @pytest.mark.parametrize("damage, docker_state, reason", [
     (_flip_a_byte, {}, "checksum mismatch"),
     (None, {"fail": ["load"]}, "fake docker: load failed"),
-    (None, {"load_label": "other"}, "not the included image"),
+    (None, {"load_labels": {"netgen.context_sha": "other"}}, "not the included image"),
 ])
 def test_install_falls_back_to_a_labelled_build(installer, root, fake_docker, caplog,
                                                damage, docker_state, reason):
@@ -382,8 +441,7 @@ def test_install_falls_back_to_a_labelled_build(installer, root, fake_docker, ca
     assert len(fake_docker.calls("load")) == (0 if damage else 1)
     build, = fake_docker.calls("build")
     assert "--network=host" in build
-    assert build[build.index("--label") + 1] == f"{LABEL}={DOCKERFILE_SHA}"
-    # So the server's startup check finds it current, no second build.
+    # Labelled, so the server's startup check finds it current: no second build.
     assert fake_docker.images == BOTH
 
 
@@ -397,7 +455,7 @@ def test_install_builds_when_the_package_has_no_image(installer, root, fake_dock
 
 def test_failed_load_and_failed_build_keep_the_old_image(installer, root, fake_docker, caplog):
     _flip_a_byte(root)
-    old = {"netgen-frr:latest": "old", "ostg-frr:latest": "old"}
+    old = {"netgen-frr:latest": {"by": "hand"}, "ostg-frr:latest": {"by": "hand"}}
     fake_docker.set(images=old, fail=["build"])
     installer._setup_frr_image(root)
     assert fake_docker.images == old
@@ -443,7 +501,7 @@ def test_uninstall_purge_removes_both_image_tags(tmp_path, fake_docker, monkeypa
     loader.exec_module(mod)
     root = tmp_path / "netgen-server"
     (root / "share/netgen/frr-image").mkdir(parents=True)
-    fake_docker.set(images=dict(BOTH, **{"other:latest": "x"}))
+    fake_docker.set(images=dict(BOTH, **{"other:latest": {}}))
 
     real_path = mod.Path
     monkeypatch.setattr(mod, "_require_root", lambda: None)
@@ -452,7 +510,7 @@ def test_uninstall_purge_removes_both_image_tags(tmp_path, fake_docker, monkeypa
         str(tmp_path) + str(p) if str(p).startswith(("/usr/local/bin", "/var/log")) else p))
     monkeypatch.setattr(sys, "argv", ["netgen-uninstall", "--purge", "--install-root", str(root)])
     assert mod.main() == 0
-    assert fake_docker.images == {"other:latest": "x"}
+    assert fake_docker.images == {"other:latest": {}}
     assert not root.exists()
 
 
