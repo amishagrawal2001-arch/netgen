@@ -481,7 +481,7 @@ so step 1 covers everything — no separate download.</p>
 
 <pre>VER=$(curl -s https://api.github.com/repos/amishagrawal2001-arch/netgen/releases/latest \
        | grep -oP '"tag_name": "v\K[^"]+')
-wget https://github.com/amishagrawal2001-arch/netgen/releases/latest/download/netgen-server-${VER}.tar.gz
+wget https://github.com/amishagrawal2001-arch/netgen/releases/latest/download/netgen-server-${VER}-linux-x86_64.tar.gz
 sudo mkdir -p /opt/netgen-server &amp;&amp; \
   sudo tar -xzf netgen-server-*.tar.gz -C /opt/netgen-server --strip-components=1 &amp;&amp; \
   sudo /opt/netgen-server/bin/netgen-install</pre>
