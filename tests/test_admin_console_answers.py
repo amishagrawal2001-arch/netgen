@@ -119,6 +119,58 @@ def test_the_cleanup_job_keeps_containers_when_devices_are_unreadable(
     assert "ostg-frr-a" in docker.all
 
 
+def test_docker_that_does_not_answer_is_not_an_empty_list(server, docker):
+    docker.add("ostg-frr-a")
+    docker.down = True
+    r = get(server, "/api/admin/containers")
+    assert r.status_code == 503
+    assert "Docker is not answering" in r.get_json()["error"]
+    # Status endpoints keep their empty list, and say why it is empty.
+    d = get(server, "/api/bgp/status").get_json()
+    assert (d["docker_available"], d["docker_containers"]) == (False, [])
+    docker.down = False
+    d = get(server, "/api/bgp/status").get_json()
+    assert d["docker_available"] and len(d["docker_containers"]) == 1
+
+
+def remove(server, *names):
+    r = server.client.post("/api/admin/containers/remove",
+                           json={"names": list(names)}, headers=PAGE)
+    return r.get_json()
+
+
+def test_a_container_that_docker_kept_is_not_reported_as_removed(
+        server, docker):
+    docker.add("ostg-frr-a")
+    docker.remove_error = "removal of container is already in progress"
+    d = remove(server, "ostg-frr-a")
+    assert (d["success_count"], d["failure_count"]) == (0, 1)
+    assert "already in progress" in d["results"][0]["error"]
+
+
+def test_removal_without_docker_or_without_the_container_fails(
+        server, docker):
+    d = remove(server, "ostg-frr-gone")
+    assert d["failure_count"] == 1
+    assert "no container with this name" in d["results"][0]["error"]
+    docker.add("ostg-frr-a")
+    docker.down = True
+    d = remove(server, "ostg-frr-a")
+    assert "Connection refused" in d["results"][0]["error"]
+    assert docker.torn_down.count("_remove_vrf") == 0   # nothing was removed
+
+
+def test_only_the_chosen_container_of_a_device_goes(server, docker):
+    """A device whose DHCP mode changed has two; the other one is in use."""
+    docker.add("ostg-frr-a")
+    docker.add("dhcp-frr-a", "exited")
+    assert remove(server, "dhcp-frr-a")["success_count"] == 1
+    assert list(docker.all) == ["ostg-frr-a"]
+    assert docker.torn_down == []           # the other one still needs it
+    assert remove(server, "ostg-frr-a")["success_count"] == 1
+    assert "_remove_vrf" in docker.torn_down
+
+
 def test_a_restart_does_not_promise_that_no_device_runs(
         server, broken_db, monkeypatch):
     monkeypatch.setattr(server.srv, "device_db", broken_db)

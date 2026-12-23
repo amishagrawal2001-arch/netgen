@@ -88,7 +88,7 @@ def test_f2_uses_stop_frr_container():
     src = _read("run_tgen_server.py")
     _idx = src.index("def admin_remove_containers():")
     body = src[_idx:_idx + 3500]
-    assert "_fm.stop_frr_container(_did, None, remove=True)" in body
+    assert "_fm.stop_frr_container(_did, None, remove=True," in body
 
 
 def test_f2_whitelist_prefixes():

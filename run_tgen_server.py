@@ -15679,7 +15679,8 @@ def get_bgp_status():
         if bgp.DOCKER_FRR_AVAILABLE:
             try:
                 from utils.frr_docker import list_all_containers
-                result["docker_containers"] = list_all_containers()
+                result["docker_containers"] = []
+                result["docker_containers"] = list_all_containers(strict=True)
                 result["docker_available"] = True
             except Exception as e:
                 logging.warning(f"[BGP STATUS] Failed to get Docker status: {e}")
@@ -21310,7 +21311,15 @@ def admin_list_containers():
             list_all_containers as _list_all,
             frr_manager as _fm,
         )
-        _raw = _list_all()
+        try:
+            _raw = _list_all(strict=True)
+        except Exception:
+            # An empty list would say that there are no containers.
+            return jsonify({
+                "error": "Docker is not answering, so the containers can't "
+                         "be listed.",
+                "containers": [],
+            }), 503
         # Build a set of device_ids known to the DB so we can flag
         # orphans in one lookup instead of N.
         _db_ids = set()
@@ -21415,12 +21424,21 @@ def admin_remove_containers():
                     _did = _name_str[len(_p):]
                     break
             try:
-                _ok = _fm.stop_frr_container(_did, None, remove=True)
-                _results.append({
+                # The bool says only that the cleanup ran to its end.
+                _report = {}
+                _fm.stop_frr_container(_did, None, remove=True,
+                                       report=_report, only=_name_str)
+                _row = {
                     "name": _name_str,
                     "device_id": _did,
-                    "ok": bool(_ok),
-                })
+                    "ok": bool(_report.get("container_removed")),
+                }
+                if not _row["ok"]:
+                    _row["error"] = (
+                        f"Docker did not remove it: {_report['error']}"
+                        if _report.get("error") else
+                        "There is no container with this name any more.")
+                _results.append(_row)
             except Exception as _stop_exc:
                 logging.warning(
                     f"[ADMIN CONTAINERS] stop failed for "
@@ -21434,6 +21452,9 @@ def admin_remove_containers():
                 })
         _succ = sum(1 for r in _results if r.get("ok"))
         _fail = len(_results) - _succ
+        for _row in _results:
+            _admin_audit("container_remove", _row["name"],
+                         rc="ok" if _row["ok"] else "fail")
         return jsonify({
             "results": _results,
             "success_count": _succ,

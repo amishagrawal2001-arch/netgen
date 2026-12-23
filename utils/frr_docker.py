@@ -2635,13 +2635,26 @@ class FRRDockerManager:
             logger.warning(f"[FRR] alt lookup {_alt_name} raised: {_e}")
             return None, primary_name
 
+    def _container_named(self, name: str):
+        """The container with exactly this name, or None. Raises when
+        Docker does not answer."""
+        try:
+            return self.client.containers.get(name)
+        except docker.errors.NotFound:
+            return None
+
     def stop_frr_container(self, device_id: str, device_name: str = None, remove: bool = False,
-                           report: Optional[Dict[str, Any]] = None) -> bool:
+                           report: Optional[Dict[str, Any]] = None,
+                           only: Optional[str] = None) -> bool:
         """Stop (and optionally remove) FRR container.
 
         v0.5.428: pass a dict as `report` to learn what happened
-        (container_found / container_removed / vrf_removed). The bool
-        return is unchanged for existing callers.
+        (container_found / container_removed / vrf_removed / error). The
+        bool return is unchanged for existing callers.
+
+        `only` is the exact name of the container to take. A device can
+        have two after its DHCP mode changed, and the lookup below may
+        find the one in use instead of the one the user chose.
 
         v0.5.382 (audit FRR-W1 + W2 + W3): three coupled fixes:
         - W2: try BOTH `ostg-frr-<id>` and `dhcp-frr-<id>` when
@@ -2658,12 +2671,22 @@ class FRRDockerManager:
             # v0.5.386 (audit FRR-B4): reconnect docker client if
             # dockerd was restarted since our last successful call.
             self._ensure_client()
-            container, container_name = self._find_existing_container(
-                device_id, device_name)
+            _teardown = remove
+            if only:
+                container, container_name = self._container_named(only), only
+                # The device's other container still uses the VRF.
+                if any(self._container_named(prefix + device_id) is not None
+                       for prefix in _MANAGED_CONTAINER_PREFIXES
+                       if prefix + device_id != only):
+                    _teardown = False
+            else:
+                container, container_name = self._find_existing_container(
+                    device_id, device_name)
 
             _stopped_ok = False
             _removed_ok = False
             _vrf_ok = None
+            _error = ""
             if container is not None:
                 logger.info(f"[FRR] Stopping container {container_name}")
                 try:
@@ -2680,7 +2703,10 @@ class FRRDockerManager:
                         container.remove(force=True)
                         _removed_ok = True
                         logger.info(f"[FRR] Container {container_name} removed successfully")
+                    except docker.errors.NotFound:
+                        _removed_ok = True      # someone else was faster
                     except Exception as _remove_exc:
+                        _error = _docker_error_text(_remove_exc)
                         # v0.5.382 (W3): SWALLOW here so the VRF
                         # cleanup below still runs. Pre-fix, this
                         # raise fell through to the outer except
@@ -2695,14 +2721,14 @@ class FRRDockerManager:
             else:
                 logger.info(f"[FRR] Container {container_name} not found")
 
-            if remove:
+            if _teardown:
                 self._remove_loopback_addresses(device_id)
 
             # v0.5.382 (W3 + W1): VRF teardown + table release always
             # run on remove=True, regardless of whether container.stop
             # or container.remove succeeded. Pre-fix, a remove()
             # exception skipped this whole block.
-            if remove:
+            if _teardown:
                 try:
                     _iface = None
                     _rec = None
@@ -2749,11 +2775,14 @@ class FRRDockerManager:
                     "container_stopped": _stopped_ok,
                     "container_removed": _removed_ok,
                     "vrf_removed": _vrf_ok,
+                    "error": _error,
                 })
             return True
 
         except Exception as e:
             logger.error(f"[FRR] Failed to stop FRR container for device {device_id}: {e}")
+            if report is not None:
+                report["error"] = _docker_error_text(e)
             return False
 
 # Global instance — lazily created.
@@ -2803,17 +2832,25 @@ frr_manager = _LazyFRRManager()
 _MANAGED_CONTAINER_PREFIXES = ("ostg-frr-", "dhcp-frr-")
 
 
-def list_all_containers() -> List[Dict[str, str]]:
+def _docker_error_text(exc) -> str:
+    """Docker's own words, without the web address in front of them."""
+    text = str(getattr(exc, "explanation", None) or exc)
+    return (text.splitlines() or ["no answer"])[0][:300]
+
+
+def list_all_containers(strict: bool = False) -> List[Dict[str, str]]:
     """Enumerate every FRR container this manager owns.
 
     Returns a list of `{"name", "device_id", "status", "image"}` dicts.
     Empty list on docker errors so callers (status endpoints) can keep
-    working when docker is unreachable.
+    working when docker is unreachable. `strict` raises them instead, and
+    does not wait a minute for a Docker that hangs.
     """
     out: List[Dict[str, str]] = []
     try:
-        client = docker.from_env()
-        for c in client.containers.list(all=True):
+        client = docker.from_env(timeout=10) if strict else docker.from_env()
+        # A container that goes away while the list is read is no error.
+        for c in client.containers.list(all=True, ignore_removed=True):
             name = c.name or ""
             for pfx in _MANAGED_CONTAINER_PREFIXES:
                 if name.startswith(pfx):
@@ -2832,6 +2869,8 @@ def list_all_containers() -> List[Dict[str, str]]:
                     break
     except Exception as exc:
         logger.warning(f"[FRR] list_all_containers failed: {exc}")
+        if strict:
+            raise
     return out
 
 
