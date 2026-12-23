@@ -5,14 +5,16 @@ _admin_page.py). No server and no browser is needed.
 """
 import json
 import re
+import subprocess
 
 import pytest
 
 from tests._admin_page import (
-    card, health, page, routes, run_page, script, stream,
+    REPO, card, health, page, routes, run_page, script, stream,
 )
 
 HOSTILE = "<img src=x onerror=a()>"
+NO_PAGES = {"total": 0, "free": 0, "per_size": {"2MB": 0, "1GB": 0}}
 MGMT = card("eno1", "0000:02:00.0", "tg3", management=True,
             management_reason="Its address answers this page.")
 
@@ -89,7 +91,7 @@ def test_no_red_on_a_working_server_without_dpdk_and_rdma():
         health_answer=health(
             dpdk={"installed": False, "version": None, "ready": False},
             tx_worker={"present": False, "path": None},
-            hugepages={"total": 0, "free": 0}, iommu={"enabled": False},
+            hugepages=NO_PAGES, iommu={"enabled": False},
             vfio={"vfio_loaded": False, "vfio_pci_loaded": False},
             rdma={"perftest_installed": False, "hca_count": 0,
                   "ports_active": 0, "ports_total": 0,
@@ -138,7 +140,7 @@ def test_dpdk_ready_only_when_it_is():
 @pytest.mark.parametrize("missing", [
     {"dpdk": {"ready": None, "installed": False}},
     {"dpdk": {"ready": None}, "tx_worker": {"present": False}},
-    {"dpdk": {"ready": None}, "hugepages": {"total": 0, "free": 0}},
+    {"dpdk": {"ready": None}, "hugepages": NO_PAGES},
 ])
 def test_older_server_needs_all_three_parts_for_dpdk(missing):
     pill, cards = _dpdk(**missing)
@@ -173,9 +175,80 @@ def test_install_question_lists_what_changes_on_the_host():
     """, health_answer=health(
         dpdk={"installed": False, "ready": False}, iommu={"enabled": False}))
     for text in ("10 to 20 minutes", "package sources", "1,024 memory pages",
-                 "2 GB of 64 GB", "Turns on IOMMU", "vfio"):
+                 "2 GB of 64 GB", "IOMMU"):
         assert text in out[0]
     assert out[1] == 0
+
+
+_INSTALL_QUESTION = "await t.click('#btn-install-dpdk'); return t.question();"
+
+
+def test_install_question_does_not_promise_the_card_driver():
+    """The installer may leave vfio alone, and a card that is not from NVIDIA
+    needs it. The question says what to do then."""
+    off = health(vfio={"vfio_loaded": False, "vfio_pci_loaded": False})
+    broadcom = run_page(_INSTALL_QUESTION, cards=[card()], health_answer=off)
+    assert "Loads the card driver" not in broadcom
+    assert 'press "Load the card driver"' in broadcom
+    nvidia = run_page(_INSTALL_QUESTION, cards=[card(driver="mlx5_core")],
+                      health_answer=off)
+    assert "card driver" not in nvidia
+
+
+def test_install_question_says_when_memory_can_become_less():
+    out = run_page(_INSTALL_QUESTION, health_answer=health(hugepages={
+        "total": 8192, "free": 8192, "per_size": {"2MB": 8192, "1GB": 0}}))
+    assert "from 8,192 pages (16 GB) to 1,024 (2 GB)" in out
+    assert "lower" in out and "Sets 1,024" not in out
+
+
+def _pages(**hugepages):
+    return run_page("""
+        const row = t.text('#p-hugepages');
+        await t.type('#hp-pages', '2048'); await t.click('#btn-config-hp');
+        return [row, t.question()];
+    """, health_answer=health(hugepages=hugepages))
+
+
+def test_memory_in_pages_of_1_gb_is_counted_right():
+    """The total counts the standard page size of the server, which can be
+    1 GB. 32 GB were shown as 64 MB."""
+    row, question = _pages(total=32, free=32, per_size={"2MB": 0, "1GB": 32})
+    assert row == "32 free of 32 pages of 1 GB (32 GB)"
+    assert "32 pages of 1 GB (32 GB)" in question
+    # The server saves the bare number, and at the next start that number
+    # means pages of 1 GB.
+    assert "It stays so after a reboot" not in question
+    assert "2,048 pages of 1 GB" in question
+
+
+def test_memory_in_both_page_sizes_is_shown():
+    row, question = _pages(total=1024, free=1000,
+                           per_size={"2MB": 1024, "1GB": 4})
+    assert row == ("1,000 free of 1,024 pages (2 GB), "
+                   "and 4 pages of 1 GB (4 GB)")
+    assert "It stays so after a reboot" in question
+
+
+def test_memory_only_in_pages_of_1_gb_is_not_none():
+    row, _ = _pages(total=0, free=0, per_size={"2MB": 0, "1GB": 4})
+    assert row == "4 pages of 1 GB (4 GB)"
+
+
+def test_memory_of_an_older_server_is_still_shown():
+    row, _ = _pages(total=1024, free=1000, per_size=None)
+    assert row == "1,000 free of 1,024 pages (2 GB)"
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_memory_that_could_not_be_saved_is_said(saved):
+    out = run_page("""
+        await t.type('#hp-pages', '2048'); await t.click('#btn-config-hp');
+        await t.click('#ask-ok'); return t.toasts();
+    """, extra={"POST /api/dpdk/hugepages": {"json": {
+        "success": True, "actual_allocated": 2048, "persisted": saved}}})
+    assert "2,048 pages (4 GB) are set aside" in out[0]
+    assert ("a reboot takes it back" in out[0]) is not saved
 
 
 # ---- Network cards ----
@@ -221,6 +294,107 @@ def test_devices_that_are_no_network_card_get_no_buttons():
     """, cards=[card("idrac", "1-10.3:1.0", "unknown")])
     assert out[0] == 0
     assert "Not usable for tests" in out[1] and "idrac" in out[1]
+
+
+_NVIDIA = card(driver="mlx5_core")
+_PILLS = "t.all('#iface-table-wrap .pill').map(p => p.textContent)"
+
+
+def test_cards_follow_a_dpdk_state_that_comes_later():
+    """The health answer is often slower than the list of cards."""
+    out = run_page(f"""
+        const before = {_PILLS}; await t.advance(1000);
+        return [before, t.text('#p-dpdk'), {_PILLS}];
+    """, cards=[_NVIDIA], extra={
+        "GET /api/admin/health": {"json": health(), "delay": 500}})
+    assert out == [["Works with DPDK once it is set up"], "Ready",
+                   ["Ready for DPDK"]]
+
+
+def test_cards_follow_a_dpdk_state_that_changes():
+    out = run_page(f"""
+        const first = {_PILLS};
+        t.routes['GET /api/admin/health'].json.dpdk.ready = true;
+        await t.advance(30000);
+        return [first, {_PILLS}];
+    """, cards=[_NVIDIA], health_answer=health(dpdk={"ready": False}))
+    assert out == [["Works with DPDK once it is set up"], ["Ready for DPDK"]]
+
+
+def test_containers_follow_a_docker_state_that_comes_later():
+    """Docker down gives an empty list, which was called "none" for good when
+    the list came before the health answer."""
+    out = run_page("""
+        await t.advance(1000);
+        return [t.text('#containers-count'), t.text('#containers-table-wrap')];
+    """, extra={"GET /api/admin/health": {"delay": 500, "json": health(
+        engine={"docker_ok": False})}})
+    assert out == ["not known, Docker does not answer",
+                   "Docker does not answer, so the containers are not known."]
+
+
+_SLOT = "0000:3b:00.1"
+_KEPT = {"name": "ens2f1", "kernel_driver": "i40e"}
+
+
+@pytest.mark.parametrize("name, driver, kept, sent", [
+    # A give-back that failed half way: no name and no driver any more.
+    ("", "unknown", _KEPT, _KEPT),
+    (f"{_SLOT} (no interface)", "i40e", _KEPT, _KEPT),
+    ("ens2f1", "i40e", None, _KEPT),
+    # Too little is known, so what the server has must stay as it is.
+    ("", "unknown", None, None),
+    ("", "i40e", None, None),
+])
+def test_binding_never_wipes_what_the_card_was_called(name, driver, kept,
+                                                      sent):
+    out = run_page("""
+        await t.click('button[data-act="bind"]'); await t.click('#ask-ok');
+        return [t.posts('/api/admin/bind_history').map(c => c.body), t.posts('/api/dpdk/bind').length];
+    """, cards=[card(name, _SLOT, driver)], extra={
+        "GET /api/admin/bind_history": {"json": {
+            "history": {_SLOT: kept} if kept else {}}},
+        "POST /api/dpdk/bind": {"json": {"success": True}}})
+    assert out == [[dict(sent, pci=_SLOT)] if sent else [], 1]
+
+
+def test_give_back_names_only_cards_on_the_same_driver():
+    """tg3 is Broadcom too, but another driver: that card is not affected."""
+    out = run_page("""
+        await t.click('button[data-act="unbind"]'); return t.question();
+    """, cards=[card("", _SLOT, "vfio-pci"), MGMT, card("ens3f0")], extra={
+        "GET /api/admin/bind_history": {"json": {"history": {
+            _SLOT: {"name": "ens2f1", "kernel_driver": "bnxt_en"}}}}})
+    assert "Give ens2f1 back to Linux?" in out
+    assert "ens3f0" in out and "eno1" not in out
+
+
+# ---- Device containers ----
+
+def _containers(states, devices):
+    return run_page("""
+        return [t.all('#containers-table-wrap .pill.warn').map(p => p.textContent), t.text('#engine-rows')];
+    """, devices=devices, containers=[
+        {"name": f"ostg-frr-{i}", "device_id": str(i), "status": s,
+         "has_db_row": False} for i, s in enumerate(states)])
+
+
+def test_only_a_stopped_container_is_called_safe_to_remove():
+    other = [{"device_id": "x", "device_name": "x", "status": "Running"}]
+    pills, engine = _containers(["running", "exited", "restarting"], other)
+    assert pills == ["No matching device found", "Left over, safe to remove",
+                     "No matching device found"]
+    assert "1 left over" in engine
+
+
+@pytest.mark.parametrize("devices", [0, 1000])
+def test_no_container_is_safe_to_remove_without_the_whole_list(devices):
+    """A damaged database gives an empty list, and the list ends at 1,000.
+    Then containers of devices that exist look left over."""
+    pills, engine = _containers(["running", "exited", "paused"], [
+        {"device_id": f"x{i}", "status": "Running"} for i in range(devices)])
+    assert pills == ["No matching device found"] * 3
+    assert "left over" not in engine
 
 
 # ---- Refusals: the code decides, not the words ----
@@ -367,6 +541,166 @@ def test_lost_connection_does_not_end_the_log():
     """)
     assert out[0] == "The server does not answer. Trying again…"
     assert out[1].startswith("DPDK install is running.")
+
+
+def _rdma_run(name, result):
+    """A log of install_rdma.sh: every run starts and ends the same way."""
+    return {"json": {
+        "running": False, "return_code": 0,
+        "log_path": f"/tmp/netgen_install_rdma_{name}.log",
+        "log": "Netgen RDMA install\n" + f"{result}\n" * 40
+               + "This closing text is the same in every run.\n" * 60}}
+
+
+def test_log_of_an_earlier_run_is_not_shown_as_the_last_one():
+    out = run_page("""
+        const rdma = t.all('.log-tab').find(b => b.dataset.source === 'rdma'), seen = [];
+        for (let i = 0; i < 2; i++) { await t.click(rdma); seen.push(t.$('#log').textContent); }
+        return seen;
+    """, extra={"GET /api/admin/install_rdma/log": [
+        _rdma_run("one", "FAILED"), _rdma_run("two", "all good")]})
+    assert "FAILED" in out[0] and "all good" not in out[0]
+    assert "all good" in out[1] and "FAILED" not in out[1]
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_log_starts_again_when_another_run_took_over(running):
+    """It writes to another file, so "what is new" starts in the middle."""
+    out = _dpdk_log(r"""
+        const r = 'GET /api/admin/install_dpdk/log';
+        t.routes[r].json = {running: true, log_path: '/tmp/a', tail: 'a\n', log_size: 102};
+        await t.advance(2000);
+        t.routes[r].json = {running: RUNNING, return_code: 0, log_path: '/tmp/b', log: 'start and middle', tail: 'middle', log_size: 500};
+        await t.advance(4000);
+        return t.$('#log').textContent;
+    """.replace("RUNNING", json.dumps(running)))
+    assert out == "start and middle"
+
+
+def _installer_output(script_name):
+    """Lines as the installer writes them, by its own functions."""
+    text = (REPO / "resources/dpdk" / script_name).read_text()
+    parts = re.findall(r"^\s*[A-Z]+='\\033.*$", text, re.M) + re.findall(
+        r"^log_(?:info|warning)\(\)\s*\{.*?\}$", text, re.M | re.S)
+    out = subprocess.run(
+        ["bash", "-c", "\n".join(parts) + "\nlog_info one && log_warning two"],
+        capture_output=True, text=True, check=True).stdout
+    assert out.count("\x1b[") == 4, "the colours or functions have moved"
+    return out
+
+
+@pytest.mark.parametrize("script_name",
+                         ["install_dpdk.sh", "install_rdma.sh"])
+def test_log_has_no_colour_codes(script_name):
+    written = _installer_output(script_name)
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", written)
+    out = run_page("""
+        await t.click(t.all('.log-tab').find(b => b.dataset.source === 'rdma'));
+        return t.$('#log').textContent;
+    """, extra={"GET /api/admin/install_rdma/log": {
+        "json": {"running": False, "log": written}}})
+    assert out == plain
+    # The DPDK log comes in pieces, cut anywhere, also inside a code.
+    pieces = [written[i:i + 3] for i in range(0, len(written), 3)]
+    out = run_page("""
+        await t.advance(2000 * 80); return t.$('#log').textContent;
+    """, health_answer=health(install_running=True), extra={
+        "GET /api/admin/install_dpdk/log": [
+            {"json": {"running": True, "tail": p, "log_size": 3 * (i + 1)}}
+            for i, p in enumerate(pieces)]})
+    assert out == plain
+
+
+# ---- A server that is stuck: it neither answers nor refuses ----
+
+_STUCK = "for (const k of Object.keys(t.routes)) t.routes[k] = 'hang';"
+_STATE = """({line: t.text('#status-line'), color: t.$('#card-status').className.trim(),
+    banner: t.$('#banner-conn-lost').hidden ? '' : t.text('#banner-conn-lost')})"""
+
+
+def test_stuck_server_is_not_shown_as_ready():
+    out = run_page(f"""
+        const good = Object.assign({{}}, t.routes);
+        {_STUCK} await t.advance(75000); const stuck = {_STATE};
+        Object.assign(t.routes, good); await t.advance(35000);
+        return [stuck, {_STATE}];
+    """)
+    assert not out[0]["line"].startswith("Ready")
+    assert out[0]["color"] == "card wide"
+    assert "The server does not answer. Last answer" in out[0]["banner"]
+    assert out[1] == {"line": "Ready", "color": "card wide ok", "banner": ""}
+
+
+def test_stuck_server_does_not_collect_requests():
+    """A browser opens only a few connections to one server."""
+    out = run_page(f"""
+        let open = 0, most = 0; const real = fetch;
+        fetch = (...a) => {{ most = Math.max(most, ++open); return real(...a).finally(() => {{ open--; }}); }};
+        {_STUCK} await t.advance(300000); return most;
+    """)
+    assert 1 <= out <= 2
+
+
+def test_restart_ends_when_the_server_gets_stuck():
+    out = run_page(f"""
+        await t.click('#btn-restart-server'); await t.click('#ask-ok');
+        {_STUCK} await t.advance(130000);
+        return [t.toasts().join(), t.$('#btn-restart-server').disabled, {_STATE}.banner];
+    """, extra={"POST /api/system/restart_service": {"json": {"ok": True}}})
+    assert "The server did not come back" in out[0]
+    assert out[1] is False and out[2]
+
+
+def test_log_of_a_stuck_server_says_so():
+    out = _dpdk_log(f"""
+        {_STUCK} await t.advance(40000); const first = t.text('#install-status');
+        await t.advance(120000); return [first, t.text('#install-status')];
+    """)
+    assert out[0] == "The server does not answer. Trying again…"
+    assert out[1].startswith("The server has not answered for")
+
+
+def test_change_without_an_answer_is_not_known():
+    """The command can have worked, so the page must not call it failed."""
+    out = run_page(act("ens2f0", "down") + f"""
+        {_STUCK} await t.click('#ask-ok'); await t.advance(70000);
+        return [t.all('.toast.bad').map(x => x.textContent), t.$('button[data-key="ens2f0:down"]').disabled];
+    """, cards=[card()], extra={"POST /api/admin/iface/ens2f0/down": "hang"})
+    assert any("not known whether this was done" in x for x in out[0])
+    assert out[1] is False
+
+
+@pytest.mark.parametrize("answer", ["hang", "down"])
+def test_install_that_got_no_answer_does_not_say_starting(answer):
+    out = run_page("""
+        await t.click('#btn-install-dpdk'); await t.click('#ask-ok');
+        await t.advance(70000);
+        return [note.dpdk, t.all('.toast.bad').length];
+    """, extra={"POST /api/admin/install_dpdk": answer})
+    assert "Starting" not in out[0] and "answer" in out[0]
+    assert out[1] == 1
+
+
+def test_slow_work_on_the_server_is_not_cut_off():
+    """Installing a package can take three minutes."""
+    out = run_page("""
+        await t.click('.btn-dep-install'); await t.click('#ask-ok');
+        await t.advance(175000); return t.text('#deps-install-log');
+    """, extra={
+        "GET /api/admin/deps": {"json": {"packages": [
+            {"name": "lldpd", "criticality": "optional",
+             "installed": False}]}},
+        "POST /api/admin/deps/install": {"delay": 170000,
+                                         "json": {"success": True}}})
+    assert "lldpd is installed." in out
+
+
+def test_answer_that_breaks_off_is_no_answer():
+    out = run_page(f"""
+        t.routes['GET /api/admin/health'] = {{broken: true}};
+        await t.advance(30000); return {_STATE};
+    """)
+    assert not out["line"].startswith("Ready") and out["banner"]
 
 
 def test_reboot_needed_after_dpdk_is_a_success():

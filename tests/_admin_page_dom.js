@@ -187,7 +187,7 @@ const world = {
     setItem: (k, v) => { storage[k] = String(v); }, removeItem: (k) => { delete storage[k]; },
   },
   setTimeout: addTimer(false), setInterval: addTimer(true), clearInterval: drop, clearTimeout: drop,
-  Date: FakeDate,
+  Date: FakeDate, AbortController,
   FormData: class { constructor() { this.fields = {}; } append(k, v) { this.fields[k] = v; } set(k, v) { this.fields[k] = v; } },
   URL: { createObjectURL: () => 'blob:test', revokeObjectURL() {} },
   console: { log() {}, error(...a) { warnings.push(a.join(' ')); }, warn(...a) { warnings.push(a.join(' ')); } },
@@ -195,7 +195,8 @@ const world = {
 const ctx = vm.createContext(world);
 const PageTypeError = vm.runInContext('TypeError', ctx);
 // A route is an answer or a list of answers (the last one repeats).
-// An answer: {status, json, text, headers} or "down" for no answer at all.
+// An answer: {status, json, text, headers, delay (ms), broken (ends half way)},
+// "down" for no connection, or "hang" for a server that never answers.
 world.fetch = async (path, opts = {}) => {
   const method = opts.method || 'GET', bare = path.split('?')[0];
   let body = opts.body;
@@ -206,13 +207,20 @@ world.fetch = async (path, opts = {}) => {
   if (Array.isArray(a)) a = a.length > 1 ? a.shift() : a[0];
   if (a === undefined) a = { status: 404, json: { error: 'not found' } };
   if (a === 'down') throw new PageTypeError('Failed to fetch');
+  if (a === 'hang') {
+    return new Promise((_, fail) => {
+      if (opts.signal) opts.signal.addEventListener('abort', () => fail(opts.signal.reason));
+    });
+  }
+  if (a.delay) await new Promise(done => addTimer(false)(done, a.delay));
   if (a.token && (opts.headers || {}).Authorization !== 'Bearer ' + a.token) a = { status: 401, json: { ok: false, error: 'Missing or invalid bearer token' } };
   const status = a.status || 200;
   return {
     status, ok: status < 400,
     headers: { get: (k) => (a.headers || {})[k] || null },
-    json: async () => { if (a.json === undefined) throw new Error('no JSON'); return JSON.parse(JSON.stringify(a.json)); },
-    text: async () => a.text || '', blob: async () => ({ size: 2048 }),
+    json: async () => { if (a.broken) throw new PageTypeError('network error'); if (a.json === undefined) throw new Error('no JSON'); return JSON.parse(JSON.stringify(a.json)); },
+    text: async () => { if (a.broken) throw new PageTypeError('network error'); return a.text || (a.json === undefined ? '' : JSON.stringify(a.json)); },
+    blob: async () => ({ size: 2048 }),
   };
 };
 Object.assign(world, {

@@ -42,7 +42,8 @@ def test_hugepages_pill_is_tri_state():
             const v = t.$('#p-hugepages'), c = v.children[0];
             return [v.textContent, c ? c.className : ''];
         """, health_answer=health(hugepages=pages))
-    assert shown(total=0, free=0) == ["None", "t-warn"]
+    assert shown(total=0, free=0, per_size={"2MB": 0, "1GB": 0}) == \
+        ["None", "t-warn"]
     assert shown(total=1024, free=0) == \
         ["all in use of 1,024 pages (2 GB)", "t-warn"]
     assert shown(total=1024, free=1000) == \

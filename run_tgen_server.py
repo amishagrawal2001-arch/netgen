@@ -25840,6 +25840,32 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     let loginAsked = !!token;   // this server wanted a token at least once
 
     class SignInNeeded extends Error {}
+    class NoAnswer extends Error {}
+
+    // A stuck server neither answers nor refuses, so every call ends after a while.
+    // Seconds; longer where the server itself takes long.
+    const READ_LIMIT = 30, CHANGE_LIMIT = 60;
+    const LIMITS = {
+      '/api/dpdk/interfaces': 60, '/api/admin/containers': 60, '/api/admin/report.html': 120, '/api/admin/diag_bundle': 300,
+      '/api/dpdk/bind': 120, '/api/dpdk/unbind': 120, '/api/dpdk/hugepages': 120, '/api/dpdk/load_modules': 120, '/api/dpdk/iommu': 120,
+      '/api/admin/deps/install': 240, '/api/admin/upgrade_wheel': 1200,
+    };
+    // Reads the whole answer inside the limit: a server can also stop in the middle of one.
+    async function send(path, { limit, file, ...opts } = {}) {
+      const change = !!opts.method && opts.method !== 'GET';
+      const secs = limit || LIMITS[path.split('?')[0]] || (change ? CHANGE_LIMIT : READ_LIMIT);
+      const stop = new AbortController(), timer = setTimeout(() => stop.abort(), secs * 1000);
+      try {
+        const r = await fetch(path, { ...opts, cache: 'no-store', signal: stop.signal });
+        return { ok: r.ok, status: r.status, headers: r.headers, body: r.ok && file ? await r.blob() : await r.text() };
+      } catch (e) {
+        if (!stop.signal.aborted) throw e;
+        throw new NoAnswer(change ? `The server has not answered for ${duration(secs)}, so it is not known whether this was done. Look before you try again.`
+          : 'The server does not answer.');
+      } finally {
+        clearTimeout(timer);
+      }
+    }
 
     function showSignIn(refused) {
       loginAsked = true;
@@ -25860,7 +25886,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (sent) headers.Authorization = 'Bearer ' + sent;
       let body = opts.body;
       if (opts.json !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(opts.json); }
-      const r = await fetch(path, { method: opts.method || 'GET', headers, body, cache: 'no-store' });
+      const r = await send(path, { method: opts.method || 'GET', headers, body, limit: opts.limit, file: opts.file });
       if (r.status === 401) {
         // A late answer to a call made before signing in must not sign the user out again.
         if (sent === token) showSignIn(!!sent);
@@ -25869,7 +25895,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       return r;
     }
     async function readJson(r) {
-      try { return (await r.json()) || {}; } catch (_) { return {}; }
+      try { return JSON.parse(r.body) || {}; } catch (_) { return {}; }
     }
     // For extra data the page can live without: null when it is not there.
     async function optional(path) {
@@ -25892,7 +25918,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       await busyWhile($('btn-sign-in'), async () => {
         let r;
         try {
-          r = await fetch('/api/admin/health', { headers: { Authorization: 'Bearer ' + value }, cache: 'no-store' });
+          r = await send('/api/admin/health', { headers: { Authorization: 'Bearer ' + value } });
         } catch (_) {
           setText($('signin-error'), 'The server does not answer, or the token holds characters that cannot be sent.');
           return;
@@ -25962,16 +25988,23 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // Sends one change. When the server refuses but allows an override, asks and sends it again.
     // opts.card: name to type for the management card. opts.accepted(answer): true when the
     // user has already said yes to exactly this. opts.busyOk: button text for a running install.
+    // opts.limit: seconds to wait for the answer.
     async function change(url, body, opts = {}) {
       let extra = opts.extra || {};
       const asked = new Set();
       for (;;) {
         let r;
-        if (opts.form) {
-          for (const k of Object.keys(extra)) opts.form.set(k, String(extra[k]));
-          r = await api(url + (extra.force ? '?force=1' : ''), { method: 'POST', body: opts.form });
-        } else {
-          r = await api(url, { method: 'POST', json: Object.assign({}, body, extra) });
+        try {
+          if (opts.form) {
+            for (const k of Object.keys(extra)) opts.form.set(k, String(extra[k]));
+            r = await api(url + (extra.force ? '?force=1' : ''), { method: 'POST', body: opts.form, limit: opts.limit });
+          } else {
+            r = await api(url, { method: 'POST', json: Object.assign({}, body, extra), limit: opts.limit });
+          }
+        } catch (e) {
+          // The caller has to know, so that it does not leave "Starting…" on the page.
+          if (e instanceof SignInNeeded) throw e;
+          return { done: false, data: {}, text: problem(e) };
         }
         const data = await readJson(r);
         if (r.ok && data.success !== false && data.ok !== false) return { done: true, data };
@@ -26107,7 +26140,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     function dpdkState(d) {
       const k = d.dpdk || {}, h = d.hugepages || {};
-      const libs = !!k.installed, program = !!(d.tx_worker || {}).present, memory = (h.total || 0) > 0;
+      const libs = !!k.installed, program = !!(d.tx_worker || {}).present, m = setAside(h), memory = (m.small || m.giant || h.total || 0) > 0;
       const ready = typeof k.ready === 'boolean' ? k.ready : libs && program && memory && h.mounted !== false;
       const missing = [!libs && 'libraries', !program && 'the traffic program', !memory && 'memory'].filter(Boolean);
       const list = missing.length > 1 ? `: ${missing.slice(0, -1).join(', ')} and ${missing[missing.length - 1]} are missing`
@@ -26136,6 +26169,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         : `${lastHealthError} ${ago}${_lastHealthOkMs ? 'The values below may be old. ' : ''}Trying again…`);
       b.className = 'banner ' + (restarting ? 'info' : 'bad');
       b.hidden = false;
+      if (health) renderStatus(health);
     }
 
     async function refreshHealth() {
@@ -26165,12 +26199,18 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     // One card that cannot be drawn must not stop the others.
     function renderHealth(d) {
-      for (const draw of [renderTop, renderStatus, renderEngine, renderDisks, renderDpdk, renderRdma, renderServer, renderLastInstall, renderHardware]) {
+      for (const draw of [renderTop, renderStatus, renderEngine, renderDisks, renderDpdk, renderRdma, renderServer, renderLastInstall, renderHardware, redrawLists]) {
         try { draw(d); } catch (e) { console.warn(`Could not draw ${draw.name}:`, e); }
       }
       if (!busyText(d)) ignoreBusy = false;
       refreshButtons();
       for (const kind of runningInstalls(d)) if (!(Date.now() < pausedUntil[kind])) follow(kind);
+    }
+
+    // Two lists show a part of the health answer too. They can be older than it, or come before the first one.
+    function redrawLists(d) {
+      if (cardsDrawnFor !== null && cardsDrawnFor !== dpdkState(d).ready) drawCards();
+      if (containersDrawnFor !== null && containersDrawnFor !== dockerDown()) drawContainers();
     }
 
     function renderTop(d) {
@@ -26195,9 +26235,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
 
     function renderStatus(d) {
-      const s = statusOf(d);
-      $('card-status').className = `card wide ${s.level}`;
-      setText($('status-line'), s.text);
+      const s = statusOf(d), lost = !!lastHealthError;
+      // Old news must not look like the state of now.
+      $('card-status').className = lost ? 'card wide' : `card wide ${s.level}`;
+      setText($('status-line'), !lost ? s.text : restarting ? 'Restarting' : `Not known now. The last answer was: ${s.text}`);
       const word = { warn: 'Warning', bad: 'Fault' };
       setHtml($('status-list'), s.problems.map(p => {
         const c = CARDS[p.card];
@@ -26265,11 +26306,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setHtml($('p-txworker'), s.program ? `Installed${path ? `<br><span class="small mono">${escapeHtml(path)}</span>` : ''}`
         : s.libs ? tone('warn', 'Missing') : 'Not installed');
 
-      const now = currentPages(h);
-      setHtml($('p-hugepages'), !h.total ? (s.libs ? tone('warn', 'None') : 'None')
-        : `${h.free === 0 ? tone('warn', 'all in use') : escapeHtml(`${num(h.free)} free`)} of ${num(h.total)} pages (${escapeHtml(sizeMb(h.total * 2))})${h.mounted === false ? ', ' + tone('warn', 'not mounted') : ''}`);
+      setHtml($('p-hugepages'), !s.memory ? (s.libs ? tone('warn', 'None') : 'None')
+        : pagesHtml(h) + (h.mounted === false ? ', ' + tone('warn', 'not mounted') : ''));
       const box = $('hp-pages');
-      if (!box.dataset.edited && document.activeElement !== box) box.value = String(now || 1024);
+      if (!box.dataset.edited && document.activeElement !== box) box.value = String(setAside(h).small || 1024);
       hugepagesNote();
 
       const need = needsVfio(), other = need === false ? 'Not needed for these cards' : '';
@@ -26282,13 +26322,29 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setText($('btn-install-dpdk'), s.button);
       $('btn-install-dpdk').className = s.button === 'Rebuild DPDK' ? 'secondary' : '';
     }
-    // The setting is about 2 MB pages; the total can count another size.
-    const currentPages = (h) => Number.isFinite((h.per_size || {})['2MB']) ? h.per_size['2MB'] : (h.total || 0);
+    // Memory pages have 2 MB or 1 GB. total and free count only the standard size of the server,
+    // which can be either. giantStandard: it is 1 GB.
+    function setAside(h) {
+      const per = h.per_size || {}, total = h.total || 0, giant = per['1GB'] || 0;
+      const small = Number.isFinite(per['2MB']) ? per['2MB'] : giant && giant === total ? 0 : total;
+      return { small, giant, giantStandard: giant > 0 && giant === total && small !== total };
+    }
+    const giantText = (n) => `${plural(n, 'page')} of 1 GB (${sizeMb(n * 1024)})`;
+    function pagesHtml(h) {
+      const { small, giant, giantStandard } = setAside(h);
+      const free = h.free === 0 ? tone('warn', 'all in use') : escapeHtml(`${num(h.free)} free`);
+      const smallText = `${plural(small, 'page')}${giantStandard ? ' of 2 MB' : ''} (${sizeMb(small * 2)})`;
+      if (!h.total) return escapeHtml([small && smallText, giant && giantText(giant)].filter(Boolean).join(', and '));
+      if (giantStandard) return `${free} of ${escapeHtml(giantText(giant))}${small ? escapeHtml(`, and ${smallText}`) : ''}`;
+      // Neither size fits the total: the size of these pages is not known.
+      if (!small && !giant) return `${free} of ${escapeHtml(plural(h.total, 'page'))}`;
+      return `${free} of ${escapeHtml(smallText)}${giant ? escapeHtml(`, and ${giantText(giant)}`) : ''}`;
+    }
     const totalMemory = () => (((health || {}).system || {}).memory || {}).total_mb;
     function hugepagesNote() {
       const n = Number($('hp-pages').value), all = totalMemory();
-      const now = currentPages((health || {}).hugepages || {});
-      setText($('hp-size'), `${num(n)} pages = ${sizeMb(n * 2)}${all ? ` of ${sizeMb(all)}` : ''}. Now: ${num(now)}. 1,024 pages suit most tests.`);
+      const now = setAside((health || {}).hugepages || {});
+      setText($('hp-size'), `${num(n)} pages = ${sizeMb(n * 2)}${all ? ` of ${sizeMb(all)}` : ''}. Now: ${num(now.small)}${now.giant ? `, and ${giantText(now.giant)}` : ''}. 1,024 pages suit most tests.`);
     }
 
     function renderRdma(d) {
@@ -26368,7 +26424,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     const engineText = (s) => (s.dpdk_enable ? 'DPDK' + (s.dpdk_tx_cores > 1 ? ` ×${s.dpdk_tx_cores}` : '') : 'Scapy');
 
-    async function refreshStreams() {
+    let _streamsRead = null;   // one at a time, or a stuck server collects requests
+    const refreshStreams = () => _streamsRead || (_streamsRead = readStreams().finally(() => { _streamsRead = null; }));
+    async function readStreams() {
       let error = '';
       try { streams = await loadStreams(); } catch (e) { streams = null; error = problem(e); }
       setText($('streams-count'), streams ? `${num(streams.length)} running` : 'Not known');
@@ -26417,6 +26475,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // ---------- network cards ----------
     let _ifacesInFlight = false, _ifacesRerun = false;
     let cards = [];          // real network cards, test cards first, management last
+    let otherDevices = [];   // network devices that are not in a slot
+    let cardsDrawnFor = null;   // was DPDK ready when the cards were drawn; null: not drawn yet
     let ifaceIps = {};
     let bindHistory = {};    // what a card was called before DPDK took it
     const openDetails = new Set(), openMore = new Set();
@@ -26431,13 +26491,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const isManagement = (i) => i.management === true || (hasName(i) && addressesOf(i.name).some(isOwnAddress));
 
     const NO_DPDK_DRIVER = new Set(['tg3', 'e1000', 'e1000e', 'e100', 'r8169', 'atlantic']);
+    const DPDK_DRIVERS = ['vfio-pci', 'uio_pci_generic', 'igb_uio'];
     const linuxDriver = (i) => [i.driver, i.kernel_driver].map(x => String(x || '').toLowerCase()).find(x => x && x !== 'unknown') || '';
     const hasNoDpdkDriver = (i) => i.pmd_supported === false || NO_DPDK_DRIVER.has(linuxDriver(i));
 
     // One card -> what to show and which button it gets: 'bind', 'unbind' or none.
     function ifaceState(i, dpdkReady) {
       const driver = String(i.driver || '').toLowerCase(), status = String(i.status || '').toLowerCase();
-      if (['vfio-pci', 'uio_pci_generic', 'igb_uio'].includes(driver) || status === 'dpdk-bound' || status === 'bound') {
+      if (DPDK_DRIVERS.includes(driver) || status === 'dpdk-bound' || status === 'bound') {
         return { level: dpdkReady ? 'ok' : '', label: 'Given to DPDK', action: 'unbind' };
       }
       if (isManagement(i)) return { level: 'warn', label: 'Management - do not touch', action: null };
@@ -26475,7 +26536,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
 
     function cardRowHtml(i, idx) {
-      const s = ifaceState(i, !!health && dpdkState(health).ready), name = cardName(i), named = hasName(i), mgmt = isManagement(i);
+      const s = ifaceState(i, cardsDrawnFor), name = cardName(i), named = hasName(i), mgmt = isManagement(i);
       const link = linkOf(i), n = escapeHtml(cardLabel(i));
       const model = i.card_model || i.model || '', vendor = i.vendor && i.vendor !== 'unknown' ? i.vendor : (i.vendor_name || '');
       const drv = linuxDriver(i), fw = (i.drvinfo || {}).fw_version;
@@ -26517,7 +26578,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         const rank = (i) => isManagement(i) ? 1 : 0;
         cards = all.filter(i => i && PCI_RE.test(i.pci || ''))
           .sort((a, b) => rank(a) - rank(b) || cardLabel(a).localeCompare(cardLabel(b), 'en', { numeric: true }));
-        drawCards(all.filter(i => i && !PCI_RE.test(i.pci || '')));
+        otherDevices = all.filter(i => i && !PCI_RE.test(i.pci || ''));
+        drawCards();
         if (health) { renderDpdk(health); refreshButtons(); }   // what DPDK needs depends on the cards
       } catch (e) {
         // Keep the last table; an error must not look like "no cards".
@@ -26529,8 +26591,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    function drawCards(others) {
-      const wrap = $('iface-table-wrap');
+    function drawCards() {
+      const wrap = $('iface-table-wrap'), others = otherDevices;
+      cardsDrawnFor = !!health && dpdkState(health).ready;
       const focused = (document.activeElement && document.activeElement.dataset || {}).key;
       wrap._html = null;   // open detail rows live inside, so always draw anew
       setHtml(wrap, (!cards.length ? '<div class="empty">No network card was found.</div>'
@@ -26567,10 +26630,15 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         lines: ['Linux cannot use this card until you give it back. This stays so after a reboot.', ...lossLines(i),
                 health && !dpdkState(health).ready ? 'DPDK is not ready on this server, so nothing can use the card until it is.' : ''],
       })) return;
-      // DPDK hides the card's name and driver, so note them first.
-      try {
-        await api('/api/admin/bind_history', { method: 'POST', json: { pci: i.pci, name: hasName(i) ? i.name : '', kernel_driver: linuxDriver(i) } });
-      } catch (_) { /* the bind works without the note */ }
+      // DPDK hides the card's name and driver, so note them first. A card without a driver has
+      // lost them already: then keep the older note and never write an empty one over it.
+      const name = cardName(i), own = linuxDriver(i);
+      const driver = own && !DPDK_DRIVERS.includes(own) ? own : (bindHistory[i.pci] || {}).kernel_driver || '';
+      if (name && driver) {
+        try {
+          await api('/api/admin/bind_history', { method: 'POST', json: { pci: i.pci, name, kernel_driver: driver } });
+        } catch (_) { /* the bind works without the note */ }
+      }
       toast(`Binding ${n}. This can take half a minute.`);
       const res = await change('/api/dpdk/bind', { interface: i.name, pci: i.pci }, { card: n, typed: isManagement(i) ? n : '', accepted: told });
       report(res, `${n} is bound to DPDK.${(res.data || {}).persisted === false ? ' A reboot gives it back to Linux.' : ''}`);
@@ -26582,11 +26650,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       // The server loads this driver, so send nothing that is not a plain driver name.
       const back = /^[A-Za-z0-9_-]{1,32}$/.test(saved) && saved !== 'vfio-pci' ? saved : '';
       const told = toldStreams(streamsOn(cardName(i)).length);
-      const same = /broadcom/i.test(i.vendor || '') ? cards.filter(x => x !== i && /broadcom/i.test(x.vendor || '') && hasName(x)).map(x => x.name) : [];
+      // A driver is shared by all its cards. Two cards of one maker can have different ones.
+      const driver = (back || (/broadcom/i.test(i.vendor || '') ? 'bnxt_en' : '')).toLowerCase();
+      const same = driver ? cards.filter(x => x !== i && hasName(x) && linuxDriver(x) === driver).map(x => x.name) : [];
       if (!await ask({
         title: `Give ${n} back to Linux?`, ok: 'Give back', danger: true,
         lines: ['DPDK traffic on this card stops.', ...lossLines(i),
-                same.length ? `If the card does not come back at once, the server reloads the Broadcom driver. Then ${same.join(', ')} can lose the link and addresses too.` : ''],
+                same.length ? `If Linux cannot take the card back at once, its driver has to be loaded again or the server restarted. That also interrupts ${same.join(', ')}.`
+                  : 'If Linux cannot take the card back, the server needs a reboot.'],
       })) return;
       const res = await change('/api/dpdk/unbind', { interface: hasName(i) ? i.name : null, pci: i.pci, kernel_driver: back }, { card: n, accepted: told });
       if (res.done && res.data.reboot_needed) toast(res.data.message || 'Linux could not take the card back. The server needs a reboot.', true);
@@ -26822,13 +26893,18 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // ---------- device containers ----------
     let containers = null;      // null: not known
     let deviceNames = {};
+    let devicesKnown = false;   // the server sent its whole list of devices
+    let containersDrawnFor = null;   // was Docker down when they were drawn; null: not drawn yet
     const containerLabel = (c) => deviceNames[c.device_id] || c.device_name || c.name;
+    const dockerDown = () => ((health || {}).engine || {}).docker_ok === false;
+    // Only a stopped container without a device is safe to remove, and only when the devices are known.
+    const isLeftOver = (c) => c.has_db_row === false && devicesKnown && /^(exited|dead|created)$/i.test(c.status || '');
 
     function containerSummaryHtml(counts) {
       const list = containers || [];
       const run = counts ? counts.running : list.filter(isRunning).length, stopped = counts ? counts.stopped : list.length - run;
       if (!counts && !containers) return 'not known';
-      const left = list.filter(c => c.has_db_row === false).length;
+      const left = list.filter(isLeftOver).length;
       return `${escapeHtml(num(run))} running, ${escapeHtml(num(stopped))} stopped${left ? `, ${left} left over` : ''}${list.length ? ' <a href="#card-containers">Show</a>' : ''}`;
     }
 
@@ -26839,24 +26915,32 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         const d = await readJson(r);
         if (!r.ok) throw new Error(reason(d, r.status));
         if (d.error) throw new Error(d.error);
-        for (const x of (dev || {}).devices || []) if (x.device_id && x.device_name) deviceNames[x.device_id] = x.device_name;
+        const devices = (dev || {}).devices || [];
+        // A damaged database gives an empty list, and the list ends at 1,000. Both make containers look left over.
+        devicesKnown = devices.length > 0 && devices.length < 1000;
+        for (const x of devices) if (x.device_id && x.device_name) deviceNames[x.device_id] = x.device_name;
         containers = Array.isArray(d.containers) ? d.containers : [];
       } catch (e) {
-        containers = null;
+        containers = containersDrawnFor = null;
         setText($('containers-count'), 'not known');
         setHtml(wrap, `<div class="empty">Could not read the containers. ${escapeHtml(problem(e))}</div>`);
         updateRemoveButton();
         return;
       }
+      drawContainers();
+    }
+    function drawContainers() {
+      const wrap = $('containers-table-wrap');
+      containersDrawnFor = dockerDown();
       // Docker down gives an empty list too, so do not call that "none".
-      const down = !containers.length && ((health || {}).engine || {}).docker_ok === false;
+      const down = !containers.length && containersDrawnFor;
       setText($('containers-count'), down ? 'not known, Docker does not answer' : num(containers.length));
       const ticked = new Set([...document.querySelectorAll('.container-select:checked')].map(b => b.dataset.name));
       setHtml(wrap, !containers.length ? `<div class="empty">${down ? 'Docker does not answer, so the containers are not known.' : 'There is no device container.'}</div>`
         : `<table class="stack"><thead><tr><th><input type="checkbox" id="container-select-all" aria-label="Select all"></th><th>Device</th><th>State</th><th>Card</th><th>Container</th></tr></thead><tbody>${containers.slice(0, 500).map(c =>
           `<tr><td><input type="checkbox" class="container-select" data-name="${escapeHtml(c.name)}" aria-label="Select ${escapeHtml(containerLabel(c))}"${ticked.has(c.name) ? ' checked' : ''}></td>
           <td data-label="Device"><b>${escapeHtml(containerLabel(c))}</b></td>
-          <td data-label="State">${pillHtml(isRunning(c) ? 'ok' : '', c.status || 'not known')}${c.has_db_row === false ? ' ' + pillHtml('warn', 'Left over, safe to remove') : ''}</td>
+          <td data-label="State">${pillHtml(isRunning(c) ? 'ok' : '', c.status || 'not known')}${c.has_db_row === false ? ' ' + pillHtml('warn', isLeftOver(c) ? 'Left over, safe to remove' : 'No matching device found') : ''}</td>
           <td data-label="Card" class="mono">${escapeHtml(c.interface || 'none')}</td>
           <td data-label="Container"><span class="small mono">${escapeHtml(c.name)}</span><br><span class="small">${escapeHtml([c.image, c.vrf].filter(Boolean).join(', '))}</span></td></tr>`).join('')}</tbody></table>`);
       updateRemoveButton();
@@ -26880,7 +26964,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
                 rest.length ? 'Not running:' : '', rest.length ? some(rest) : '', 'To get a device back, apply it again from the netgen client.'],
       })) return;
       setText($('containers-remove-result'), `Removing ${plural(chosen.length, 'container')}…`);
-      const res = await change('/api/admin/containers/remove', { names: chosen.map(c => c.name) });
+      // They are stopped one after the other, each in up to half a minute.
+      const res = await change('/api/admin/containers/remove', { names: chosen.map(c => c.name) }, { limit: 60 + 30 * chosen.length });
       if (!res.done) { setText($('containers-remove-result'), res.text); return; }
       await refreshContainers();
       const results = res.data.results || [], after = containers;
@@ -27040,9 +27125,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       await busyWhile(btn, async () => {
         setText(status, `Preparing the ${what}. This can take 10 seconds…`);
         try {
-          const r = await api(path);
+          const r = await api(path, { file: true });
           if (!r.ok) throw new Error(reason(await readJson(r), r.status));
-          const blob = await r.blob();
+          const blob = r.body;
           const name = ((r.headers.get('Content-Disposition') || '').match(/filename="?([^";]+)"?/) || [])[1] || fallback;
           const a = document.createElement('a');
           a.href = URL.createObjectURL(blob);
@@ -27078,14 +27163,20 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       else pre.textContent = text;
       pre.scrollTop = follow ? pre.scrollHeight : at;
     }
-    // Two logs come as "the last 64 KB". Adds only what is new, so earlier lines stay in place.
+    // The installers colour their lines for a terminal. Here the codes are only noise,
+    // also one that is cut off at the end of the text.
+    const HALF_CODE = /\x1b(?:\[[0-?]*[ -\/]*)?$/;
+    const noColour = (text) => String(text || '').replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '').replace(HALF_CODE, '');
+    // Two logs come as "the last 64 KB". Keeps the earlier lines when the end of the old text is
+    // the start of the new one. Anything else is another run, even if both end with the same words.
     function joinLog(old, fresh) {
       if (!old || fresh.startsWith(old)) return fresh;
-      for (const n of [2000, 400, 80]) {   // the longest match is the safest one
-        const end = old.slice(-n), at = fresh.indexOf(end);
-        if (at >= 0) return old + fresh.slice(at + end.length);
+      // The first line of a shortened log can be cut in the middle.
+      const text = fresh.replace(/^\[\.\.\.log truncated[^\n]*\n[^\n]*\n/, ''), start = text.slice(0, 200);
+      for (let at = start ? old.indexOf(start) : -1; at >= 0; at = old.indexOf(start, at + 1)) {
+        if (text.startsWith(old.slice(at))) return old.slice(0, at) + text;
       }
-      return fresh;   // a new log
+      return fresh;
     }
     function keepLog(kind, text) {
       // Drop the oldest part of a very long log, but not while someone reads it.
@@ -27177,10 +27268,16 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       }
     }
     function takeLog(kind, d, f) {
-      if (d.tail === undefined) { if (d.log) keepLog(kind, joinLog(logText[kind], d.log)); return; }
-      const size = d.log_size || 0;
-      if (f.offset === 0 || size < f.offset) keepLog(kind, d.tail || '');   // first answer, or a new log
-      else if (d.tail && size > f.offset) keepLog(kind, logText[kind] + d.tail);
+      if (d.tail === undefined) { if (d.log) keepLog(kind, joinLog(logText[kind], noColour(d.log))); return; }
+      const size = d.log_size || 0, another = !!(f.path && d.log_path && f.path !== d.log_path);
+      f.path = d.log_path || f.path;
+      const first = f.offset === 0 || size < f.offset || another;   // first answer, or a new log
+      if (!first && size === f.offset) return;
+      // The tail counts from the old log's end, so take the whole text when another run has begun.
+      const piece = another ? d.log || '' : (first ? '' : f.half || '') + (d.tail || '');
+      f.half = (piece.match(HALF_CODE) || [''])[0];
+      const text = noColour(piece);
+      if (first) keepLog(kind, text); else if (text) keepLog(kind, logText[kind] + text);
       f.offset = size;
     }
     function installResult(kind, d) {
@@ -27217,7 +27314,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         const d = await readJson(r);
         if (!r.ok) throw new Error(reason(d, r.status));
         if (d.running) { follow(kind); return; }
-        if (d.log) keepLog(kind, joinLog(logText[kind], d.log));
+        if (d.log) keepLog(kind, joinLog(logText[kind], noColour(d.log)));
         const last = (health || {}).last_install || {};
         setNote(kind, logText[kind] ? `Log of the last ${INSTALLS[kind].title}.` : `No log of a ${INSTALLS[kind].title} here.${last.kind === kind && last.log_path ? ` Look in ${last.log_path} on the server.` : ''}`);
       } catch (e) {
@@ -27243,12 +27340,15 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     $('btn-install-dpdk').addEventListener('click', () => busyWhile($('btn-install-dpdk'), () => {
       const s = dpdkState(health || {}), all = totalMemory(), iommu = ((health || {}).iommu || {}).enabled;
+      const vfio = (health || {}).vfio || {}, pages = setAside((health || {}).hugepages || {}).small;
       return startInstall('dpdk', '/api/admin/install_dpdk', `${s.button} on this server?`, [
         'It takes 10 to 20 minutes and changes these things for everyone on this server:',
         ['Installs building tools and libraries from the package sources, and about 2 GB of files.',
-         `Sets 1,024 memory pages (2 GB${all ? ` of ${sizeMb(all)}` : ''}) aside for DPDK. Other programs cannot use them, also after a reboot.`,
-         iommu ? 'IOMMU is already on, so the start settings of the server should stay as they are.' : 'Turns on IOMMU in the start settings of the server. That needs a reboot later.',
-         'Loads the card driver that DPDK needs (vfio), also at every start.'],
+         pages > 1024 ? `Can lower the memory set aside for DPDK from ${num(pages)} pages (${sizeMb(pages * 2)}) to 1,024 (2 GB), also after a reboot. Look at it after the install and set it again if you need more.`
+           : `Sets 1,024 memory pages (2 GB${all ? ` of ${sizeMb(all)}` : ''}) aside for DPDK. Other programs cannot use them, also after a reboot.`,
+         iommu ? 'IOMMU is already on, so the start settings of the server should stay as they are.' : 'Can turn on IOMMU in the start settings of the server. That needs a reboot later.'],
+        needsVfio() && !(vfio.vfio_loaded && vfio.vfio_pci_loaded)
+          ? 'Cards that are not from NVIDIA also need their card driver for DPDK (vfio). If it says "Not loaded" after the install, press "Load the card driver".' : '',
         s.libs ? 'DPDK traffic that runs now can stop.' : '',
       ], s.button);
     }));
@@ -27287,7 +27387,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       let mine = {};
       try { mine = JSON.parse(store.get(UPGRADE_KEY) || '{}'); } catch (_) { /* not started from this tab */ }
       f.endedAt = f.endedAt || Date.now();
-      const h = await readJson(await fetch('/api/health', { cache: 'no-store' }));
+      const h = await readJson(await send('/api/health'));
       const pid = ((await optional('/api/admin/health') || {}).service || {}).pid;
       const v = upgradeVerdict({
         code: d.return_code, expected: mine.expected || wheelVersion(d.wheel_name), before: mine.before,
@@ -27363,19 +27463,24 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('hp-form').addEventListener('submit', (ev) => {
       ev.preventDefault();
       busyWhile($('btn-config-hp'), async () => {
-        const n = Number($('hp-pages').value), h = (health || {}).hugepages || {}, now = currentPages(h);
+        const n = Number($('hp-pages').value), h = (health || {}).hugepages || {}, { small: now, giant, giantStandard } = setAside(h);
         if (!Number.isInteger(n) || n < 64 || n > 65536) { toast('Write a whole number from 64 to 65536.', true); return; }
-        const all = totalMemory(), free = (((health || {}).system || {}).memory || {}).available_mb, inUse = Math.max(0, (h.total || 0) - (h.free || 0));
+        const all = totalMemory(), free = (((health || {}).system || {}).memory || {}).available_mb;
+        const inUse = giantStandard ? 0 : Math.max(0, (h.total || 0) - (h.free || 0));
         if (!await ask({
           title: `Set ${num(n)} pages (${sizeMb(n * 2)}) aside for DPDK?`, ok: `Set ${num(n)} pages`, danger: true,
-          lines: [`Now it is ${num(now)} (${sizeMb(now * 2)}).`,
-            `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server. It stays so after a reboot.`,
+          lines: [`Now it is ${num(now)} (${sizeMb(now * 2)}).${giant ? ` Also set aside: ${giantText(giant)}.` : ''}`,
+            `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server.${giantStandard ? '' : ' It stays so after a reboot.'}`,
+            // The server saves only the number, and the system counts that in its standard size.
+            giantStandard ? `Careful: the standard page size of this server is 1 GB. At the next start it would try to set ${num(n)} pages of 1 GB aside, which can take all of its memory. DPDK can use the pages of 1 GB that are there.` : '',
             n < inUse ? `${num(inUse)} pages are in use now. With fewer, running DPDK traffic can stop.` : '',
             free != null && (n - now) * 2 > free ? `Only ${sizeMb(free)} is free, so other programs can fail.` : ''],
         })) return;
         const res = await change('/api/dpdk/hugepages', { num_pages: n });
-        const got = (res.data || {}).actual_allocated;
-        if (res.done && got != null && got < n) toast(`Only ${num(got)} of ${num(n)} pages could be set aside. Free some memory or reboot, then try again.`, true);
+        const got = (res.data || {}).actual_allocated, unsaved = res.done && res.data.persisted === false;
+        const lost = unsaved ? ' The server could not save this, so a reboot takes it back.' : '';
+        if (res.done && got != null && got < n) toast(`Only ${num(got)} of ${num(n)} pages could be set aside. Free some memory or reboot, then try again.${lost}`, true);
+        else if (unsaved) toast(`${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.${lost}`, true);
         else report(res, `${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.`);
         if (res.done) delete $('hp-pages').dataset.edited;
         refreshHealth();
