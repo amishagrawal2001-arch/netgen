@@ -20121,11 +20121,12 @@ def dpdk_hugepages():
             }), 400
 
         _target = f"{num_pages} pages of {page_size}"
-        _too_many = _hp.why_too_many(num_pages, page_kb)
-        if _too_many:
+        _forced = _strict_true(data.get("force", False))
+        _why, _can_force = _hp.why_too_many(num_pages, page_kb) or ("", True)
+        if _why and not (_can_force and _forced):
             return _refused("hugepages", [{
-                "code": "NOT_ENOUGH_MEMORY", "error": _too_many,
-                "can_force": False}], _target)
+                "code": "NOT_ENOUGH_MEMORY", "error": _why,
+                "can_force": _can_force}], _target)
         _prev_hugepages = _hp.pages_now(page_kb) or 0
 
         # v0.5.54 (audit H5): NUMA-aware allocation. Pre-fix wrote
@@ -20425,7 +20426,7 @@ def dpdk_hugepages():
                     f"Hugepages will be lost on next reboot."
                 )
 
-            _admin_audit("hugepages", _target, rc="ok",
+            _admin_audit("hugepages", _target, rc="ok", force=_forced,
                          got=int(actual_allocated))
             _message = f"Configured {num_pages} x {page_size} hugepages"
             if actual_allocated < num_pages:
@@ -22726,10 +22727,21 @@ def dpdk_configure_iommu():
                     "message": f"Failed to update GRUB: {result.stderr}"
                 }), 500
 
-            if reboot_needed:
-                admin_status.add_reboot_reason(
-                    f"IOMMU was turned {target} in the boot settings")
+            admin_status.set_reboot_reason(
+                "IOMMU ", f"IOMMU was turned {target} in the boot settings"
+                if reboot_needed else "")
             forced = _strict_true(data.get("force", False))
+            if enable and not reboot_needed and not (
+                    admin_status.iommu_state()["enabled"]):
+                # Another reboot changes nothing, so none is started.
+                _admin_audit("iommu", target, rc="fail", force=forced)
+                why = (f"{admin_status.IOMMU_OFF_IN_BIOS} netgen can't do "
+                       f"that. The boot settings of this server are right.")
+                return jsonify({
+                    "success": False, "error": why, "message": why,
+                    "backup_file": backup_file, "cpu_vendor": cpu_vendor,
+                    "reboot_needed": False,
+                }), 200
             _admin_audit("iommu", target, rc="ok", force=forced,
                          reboot=reboot and enable)
             # Reboot if requested
@@ -23617,7 +23629,7 @@ def _local_ollama_version():
 
 def _big_deps():
     """Rows for what is not one system package: (name, criticality, purpose,
-    installed, version, note)."""
+    installed, version, note). "installed" is None when it is not known."""
     import shutil
     found, late = _ADMIN_CHECKS.run({
         "engine": (admin_status.engine_state, _ENGINE_LIMIT),
@@ -23639,11 +23651,13 @@ def _big_deps():
          docker or bool(shutil.which("docker")), engine["docker_version"],
          "" if docker else "It does not answer." if shutil.which("docker")
          else ""),
-        ("FRR image", "critical",
+        # Not critical: a server without it starts devices all the same.
+        ("FRR image", "recommended",
          "The program for BGP, OSPF, IS-IS and DHCP. It is made when the "
          "first device starts.",
          image["present"], image["created"][:10],
-         "" if docker else "Not known, because Docker does not answer."),
+         "Not known, because Docker does not answer."
+         if image["present"] is None else ""),
         ("DPDK", "optional", "Sends traffic at the full speed of the card.",
          bool(dpdk.get("installed")), dpdk.get("version") or "",
          f"DPDK {vendor['version']} from NVIDIA is in {vendor['path']}, but "
@@ -23684,7 +23698,9 @@ def api_admin_deps():
         {
             "name": name, "binary": None, "purpose": purpose,
             "criticality": criticality, "since_version": "",
-            "installed": present, "installable": False, "package": "",
+            # The desktop client reads "installed" as yes or no.
+            "installed": bool(present), "known": present is not None,
+            "installable": False, "package": "",
             "version": version, "note": note,
         }
         for name, criticality, purpose, present, version, note in _big_deps()
@@ -23910,9 +23926,12 @@ def _netgen_disks():
     """The disks that netgen needs, each one once."""
     return admin_status.disks([
         ("Program", os.path.dirname(os.path.abspath(__file__))),
+        ("Program", "/opt/netgen-server"),
         ("Data", "/var/lib/netgen-server"),
+        ("Data", "/var/lib/netgen"),
         ("Data", os.path.dirname(os.path.abspath(device_db.db_path))),
         ("Docker", admin_status.docker_root()),
+        ("Temporary files", "/tmp"),
     ])
 
 
@@ -24549,6 +24568,7 @@ def api_admin_health():
         "docker_service": services.get("docker"),
     }
     out["dpdk"]["vendor_copy"] = vendor_copy
+    out["hugepages"]["saved"] = _hugepages.saved_for_next_start()
     out["dpdk"]["ready"], out["dpdk"]["next_step"] = (
         admin_status.dpdk_next_step(out, vendor_copy))
     out["build"] = checks["build"]

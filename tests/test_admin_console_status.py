@@ -110,18 +110,66 @@ def test_iommu_off_removes_the_options_of_the_dpdk_install_too(server, grub):
 def test_no_reboot_is_asked_for_what_already_runs(server, grub):
     cpu("GenuineIntel")
     put(admin_status.PROC_CMDLINE, "ro intel_iommu=on iommu=pt\n")
+    put(f"{admin_status.SYS_IOMMU}/dmar0")
     code, answer = iommu(server, enable=True)
-    assert answer["reboot_needed"] is False
+    assert (answer["success"], answer["reboot_needed"]) == (True, False)
     assert "No reboot is needed" in answer["message"]
     assert get(server)["reboot_needed"] is False
 
 
+def test_iommu_that_the_bios_keeps_off_is_no_success(ready, grub):
+    """The options are there since the last reboot, and it is still off."""
+    cpu("GenuineIntel")
+    put(admin_status.PROC_CMDLINE, "ro intel_iommu=on iommu=pt\n")
+    code, answer = iommu(ready, enable=True, reboot=True, confirm="REBOOT",
+                         force=True)
+    assert (code, answer["success"], answer["reboot_needed"]) == (
+        200, False, False)
+    assert "BIOS" in answer["error"] and answer["message"] == answer["error"]
+    assert not ready.host.ran("reboot")     # it would change nothing
+    last = get(ready, "/api/admin/actions")["actions"][0]
+    assert (last["action"], last["rc"]) == ("iommu", "fail")
+    # Without DPDK nothing needs it. With DPDK it is a problem.
+    assert texts(get(ready), "dpdk") == []
+    ready.host.answer("pkg-config", out="23.11.0\n")
+    ready.srv._ADMIN_CHECKS = admin_status.Checks()
+    assert any("BIOS" in text for text in texts(get(ready), "dpdk"))
+
+
 def test_a_new_reboot_reason_keeps_the_old_ones(server):
     put(admin_status.REBOOT_MARKER, "# x\n#   - Hugepages need it\n")
-    admin_status.add_reboot_reason("IOMMU needs it")
-    admin_status.add_reboot_reason("IOMMU needs it")
+    admin_status.set_reboot_reason("IOMMU ", "IOMMU needs it")
+    admin_status.set_reboot_reason("IOMMU ", "IOMMU needs it")
     assert admin_status.reboot_reasons() == [
         "Hugepages need it", "IOMMU needs it"]
+
+
+@pytest.mark.parametrize("others", ["", "#   - Hugepages need it\n"])
+@pytest.mark.parametrize("asked_by", [
+    "IOMMU was turned on in the boot settings",
+    "IOMMU intel_iommu=on + iommu=pt added to GRUB",    # the DPDK install
+])
+def test_iommu_that_is_put_back_needs_no_reboot(
+        server, grub, others, asked_by):
+    """On, then off again before any reboot: nothing is left to apply."""
+    cpu("GenuineIntel")
+    put(admin_status.PROC_CMDLINE, "ro quiet\n")
+    put(admin_status.REBOOT_MARKER, f"# x\n{others}#   - {asked_by}\n")
+    assert iommu(server, enable=False)[1]["reboot_needed"] is False
+    health = get(server)
+    assert health["reboot_needed"] is bool(others)
+    assert "IOMMU" not in str(health["reboot_reasons"])
+    # And on again, once more.
+    assert iommu(server, enable=True)[1]["reboot_needed"] is True
+    assert "IOMMU was turned on" in str(get(server)["reboot_reasons"])
+
+
+def test_a_reboot_request_without_a_reason_stays(server, grub):
+    cpu("GenuineIntel")
+    put(admin_status.PROC_CMDLINE, "ro quiet\n")
+    put(admin_status.REBOOT_MARKER)
+    iommu(server, enable=False)
+    assert get(server)["reboot_needed"] is True
 
 
 @pytest.mark.parametrize("options,in_use,enabled,words", [
@@ -211,12 +259,14 @@ def test_the_table_has_what_netgen_needs_most(server, tools, monkeypatch):
     rows = table(server)
     assert {name: rows[name]["criticality"] for name in rows
             if not rows[name]["installable"]} == {
-        "Docker": "critical", "FRR image": "critical", "DPDK": "optional",
+        "Docker": "critical", "FRR image": "recommended", "DPDK": "optional",
         "RDMA tools": "optional", "Ollama": "optional"}
     # Docker is installed, but it is down.
     assert rows["Docker"]["installed"] is True
     assert rows["Docker"]["note"] == "It does not answer."
     assert "Not known" in rows["FRR image"]["note"]
+    assert (rows["FRR image"]["installed"], rows["FRR image"]["known"],
+            rows["DPDK"]["known"]) == (False, False, True)
     assert (rows["RDMA tools"]["installed"],
             rows["RDMA tools"]["version"]) == (True, "24.01")
     assert rows["Ollama"]["installed"] is False
@@ -224,6 +274,10 @@ def test_the_table_has_what_netgen_needs_most(server, tools, monkeypatch):
     rows = table(server)
     assert (rows["Docker"]["version"], rows["FRR image"]["installed"]) == (
         "28.1", True)
+    # Not there is known: no word about a Docker that does not answer.
+    monkeypatch.setattr(DockerEngine, "images_there", {})
+    row = table(server)["FRR image"]
+    assert (row["installed"], row["known"], row["note"]) == (False, True, "")
 
 
 def test_the_table_says_how_to_get_what_it_can_not_install(server, tools):
@@ -392,6 +446,44 @@ def test_docker_that_is_down_is_the_first_problem(ready, monkeypatch):
     assert health["summary"]["text"].endswith(" And 1 more.")
 
 
+@pytest.mark.parametrize("question", ["containers", "images"])
+def test_docker_that_only_tells_its_version_is_not_healthy(
+        ready, monkeypatch, question):
+    """A fault in its containers leaves the first answer working."""
+    def stuck(self, *_a, **_k):
+        raise TimeoutError("Read timed out. (read timeout=2)")
+    monkeypatch.setattr(DockerEngine, question, stuck)
+    health = get(ready)
+    engine = health["engine"]
+    assert (engine["docker_ok"], engine["docker_version"]) == (False, "28.1")
+    assert "timed out" in engine["docker_error"]
+    assert engine["frr_image"]["present"] is None       # not known
+    if question == "containers":
+        assert engine["containers"] == {"running": None, "stopped": None}
+    assert health["summary"]["level"] == "bad"
+    assert "does not answer all questions" in texts(health, "engine")[0]
+    assert "FRR image is missing" not in str(health["problems"])
+    row = {r["name"]: r for r in get(ready, "/api/admin/deps")[
+        "packages"]}["FRR image"]
+    assert row["known"] is False and "Not known" in row["note"]
+
+
+@pytest.mark.parametrize("fault", ["folder", "date"])
+def test_small_faults_of_docker_do_not_stop_devices(ready, monkeypatch, fault):
+    def stuck(self):
+        raise TimeoutError("Read timed out. (read timeout=2)")
+    if fault == "folder":
+        monkeypatch.setattr(DockerEngine, "info", stuck)
+    else:
+        monkeypatch.setattr(DockerEngine, "images_there", {
+            "netgen-frr:latest": "yesterday"})
+    health = get(ready)
+    assert health["engine"]["docker_ok"] is True
+    assert health["engine"]["containers"] == {"running": 2, "stopped": 1}
+    assert health["engine"]["frr_image"]["present"] is True
+    assert health["problems"] == []
+
+
 def test_a_missing_frr_image_is_named(ready, monkeypatch):
     monkeypatch.setattr(DockerEngine, "images_there", {})
     monkeypatch.delenv("NETGEN_FRR_IMAGE", raising=False)
@@ -498,9 +590,30 @@ def test_each_disk_is_named_once(monkeypatch, tmp_path):
     assert (data["name"], data["level"]) == ("Docker", "bad")
 
 
+@pytest.mark.parametrize("place", [
+    "/tmp", "/var/lib/netgen", "/opt/netgen-server"])
+@pytest.mark.parametrize("free_mb,total_mb,level", [
+    (0, 4096, "bad"), (900, 4096, "bad"), (500, 512, "warn")])
+def test_every_disk_that_health_calls_low_is_a_problem(
+        ready, monkeypatch, place, free_mb, total_mb, level):
+    """A full /tmp was in `issues`, while the page said "Ready"."""
+    mb, large = 1024 * 1024, shutil.disk_usage
+    monkeypatch.setattr(admin_status, "_disk_of", lambda path: (
+        (place, place) if path == place else ("/dev/sda2", "/")))
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(
+        total=total_mb * mb, free=free_mb * mb) if str(path) == place
+        else large(path))
+    health = get(ready)
+    assert any("Disk " in issue for issue in health["issues"])
+    assert [(p["level"], p["card"]) for p in health["problems"]] == [
+        (level, "disk")]
+    disk = next(d for d in health["disks"] if d["path"] == place)
+    assert (disk["free_mb"], disk["level"]) == (free_mb, level)
+
+
 @pytest.mark.parametrize("free_mb,percent,level", [
     (50000, 50, "ok"), (50000, 14.9, "warn"), (50000, 9.9, "bad"),
-    (1000, 50, "bad")])
+    (1000, 50, "bad"), (1000, 98, "warn")])     # small, but almost empty
 def test_when_a_disk_is_too_full(free_mb, percent, level):
     assert admin_status._disk_level(free_mb, percent) == level
 
@@ -530,7 +643,12 @@ def test_dpdk_is_ready_only_with_all_its_parts():
              "Set aside memory"),
             ({"hugepages": {"mounted": False, "per_size": {"2MB": 8}}},
              "not mounted"),
-            ({"hugepages": {}, "reboot_needed": True}, "Reboot the server")):
+            # A reboot helps only where the pages come back by themselves.
+            ({"hugepages": {"saved": True}, "reboot_needed": True},
+             "Reboot the server"),
+            ({"hugepages": {"saved": False}, "reboot_needed": True},
+             "Set aside memory"),
+            ({"hugepages": {"saved": True}}, "Set aside memory")):
         ready, step = dpdk(**part)
         assert ready is False and words in step
 

@@ -1,6 +1,6 @@
 """Facts about this server for the admin console.
 
-Everything here only reads, except add_reboot_reason. Paths are module
+Everything here only reads, except set_reboot_reason. Paths are module
 constants, so tests can point them at a pretend server.
 """
 import glob
@@ -128,15 +128,19 @@ def boot_options():
     return _read(PROC_CMDLINE).split()
 
 
+IOMMU_OFF_IN_BIOS = ("IOMMU is asked for at boot, but it is not on. Turn on "
+                     "VT-d or AMD-Vi in the BIOS.")
+
+
 def iommu_state():
-    """{"enabled", "details", "cmdline_excerpt"}.
+    """{"enabled", "requested", "details", "cmdline_excerpt"}.
 
     The kernel lists the IOMMUs that it uses. The boot options only say
     what was asked for: AMD servers have it on without any option, and an
     option does nothing while the BIOS has it off.
     """
     cmdline = _read(PROC_CMDLINE).strip()
-    asked = re.search(r"\b(intel|amd)_iommu=on\b", cmdline)
+    asked = bool(re.search(r"\b(intel|amd)_iommu=on\b", cmdline))
     try:
         enabled = bool(os.listdir(SYS_IOMMU))
     except OSError:
@@ -147,11 +151,10 @@ def iommu_state():
         if re.search(r"\biommu=pt\b", cmdline):
             details += " (passthrough mode)"
     elif asked:
-        details = ("IOMMU is asked for at boot, but it is not on. Turn on "
-                   "VT-d or AMD-Vi in the BIOS.")
+        details = IOMMU_OFF_IN_BIOS
     else:
         details = "IOMMU not enabled in kernel (required for vfio-pci)"
-    return {"enabled": enabled, "details": details,
+    return {"enabled": enabled, "requested": asked, "details": details,
             "cmdline_excerpt": cmdline[:200]}
 
 
@@ -165,12 +168,25 @@ def reboot_reasons():
     return None
 
 
-def add_reboot_reason(reason):
-    """Ask for a reboot. The file is in /run, so the reboot removes it."""
-    reasons = reboot_reasons() or []
-    if reason not in reasons:
+def set_reboot_reason(about, reason=""):
+    """Ask for a reboot, or with no `reason` take the request back.
+
+    Reasons that begin with `about` are replaced: only the last change
+    counts, also when the DPDK install wrote the one before it. The file
+    is in /run, so the reboot removes it.
+    """
+    old = reboot_reasons()
+    reasons = [r for r in old or [] if not r.startswith(about)]
+    if not reason and reasons == (old or []):
+        return
+    if reason:
         reasons.append(reason)
     try:
+        if not reasons:
+            for path in (REBOOT_MARKER, "/var" + REBOOT_MARKER):
+                if os.path.isfile(path):
+                    os.remove(path)
+            return
         with open(REBOOT_MARKER, "w", encoding="utf-8") as f:
             f.write("# Marker written by netgen\n"
                     "# Reboot is required for these changes to take effect:\n")
@@ -199,8 +215,11 @@ def _disk_of(path):
 
 
 def _disk_level(free_mb, free_percent):
-    if free_percent < DISK_BAD_PERCENT or free_mb < DISK_BAD_MB:
+    if free_percent < DISK_BAD_PERCENT:
         return "bad"
+    if free_mb < DISK_BAD_MB:
+        # A /tmp of 1 GB that is almost empty is small, not full.
+        return "bad" if free_percent <= 50 else "warn"
     return "warn" if free_percent < DISK_WARN_PERCENT else "ok"
 
 
@@ -291,35 +310,20 @@ def docker_root():
 
 
 def engine_state():
-    """Docker, the FRR image and netgen's containers."""
-    global _docker_root
+    """Docker, the FRR image and netgen's containers.
+
+    "docker_ok" is true only when Docker answered every question. A fault
+    in its containers can leave it telling its version and nothing else.
+    """
     out = no_engine("")
     client = None
     try:
-        from utils import frr_docker
         client = _docker_client()
         out["docker_version"] = str(client.version().get("Version") or "")
+        out["containers"] = _netgen_containers(client)
+        out["frr_image"] = _frr_image(client)
         out["docker_ok"] = True
-        # One request, however many containers there are.
-        for container in client.api.containers(all=True):
-            names = [n.lstrip("/") for n in container.get("Names") or []]
-            if any(n.startswith(frr_docker._MANAGED_CONTAINER_PREFIXES)
-                   for n in names):
-                running = container.get("State") == "running"
-                out["containers"]["running" if running else "stopped"] += 1
-        chosen = (os.environ.get("NETGEN_FRR_IMAGE")
-                  or os.environ.get("OSTG_FRR_IMAGE") or "").strip()
-        for name in ([chosen] if chosen else [
-                frr_docker._FRR_IMAGE_TAG, frr_docker._FRR_LEGACY_IMAGE_TAG]):
-            images = client.api.images(name=name)
-            if images:
-                created = images[0].get("Created")
-                out["frr_image"] = {
-                    "present": True,
-                    "created": _iso(created) if created else ""}
-                break
-        if _docker_root is None:
-            _docker_root = client.info().get("DockerRootDir")
+        _ask_docker_root(client)
     except Exception as exc:
         out["docker_error"] = (str(exc).splitlines() or ["no answer"])[0][:200]
     finally:
@@ -331,9 +335,50 @@ def engine_state():
 
 
 def no_engine(error):
+    """The answer while Docker gives none. None means "not known"."""
     return {"docker_ok": False, "docker_version": "", "docker_error": error,
-            "frr_image": {"present": False, "created": ""},
-            "containers": {"running": 0, "stopped": 0}}
+            "frr_image": {"present": None, "created": ""},
+            "containers": {"running": None, "stopped": None}}
+
+
+def _netgen_containers(client):
+    from utils import frr_docker
+    counts = {"running": 0, "stopped": 0}
+    # One request, however many containers there are.
+    for container in client.api.containers(all=True):
+        names = [n.lstrip("/") for n in container.get("Names") or []]
+        if any(n.startswith(frr_docker._MANAGED_CONTAINER_PREFIXES)
+               for n in names):
+            running = container.get("State") == "running"
+            counts["running" if running else "stopped"] += 1
+    return counts
+
+
+def _frr_image(client):
+    from utils import frr_docker
+    chosen = (os.environ.get("NETGEN_FRR_IMAGE")
+              or os.environ.get("OSTG_FRR_IMAGE") or "").strip()
+    for name in ([chosen] if chosen else [
+            frr_docker._FRR_IMAGE_TAG, frr_docker._FRR_LEGACY_IMAGE_TAG]):
+        images = client.api.images(name=name)
+        if images:
+            try:
+                created = _iso(images[0]["Created"] or None)
+            except (KeyError, TypeError, ValueError, OSError, OverflowError):
+                created = ""    # the image is there, whatever its date
+            return {"present": True, "created": created}
+    return {"present": False, "created": ""}
+
+
+def _ask_docker_root(client):
+    global _docker_root
+    if _docker_root is None:
+        try:
+            _docker_root = (client.info().get("DockerRootDir")
+                            or DEFAULT_DOCKER_ROOT)
+        except Exception as exc:
+            # Only the check of its disk needs it. Devices do not.
+            logging.info(f"[ADMIN HEALTH] folder of Docker not known: {exc}")
 
 
 # ─── DPDK ────────────────────────────────────────────────────────────
@@ -361,11 +406,12 @@ def dpdk_next_step(health, vendor_copy):
         return False, ("The netgen program for DPDK is missing. Run Install "
                        "DPDK again.")
     pages = health["hugepages"]
-    ready = bool(pages.get("mounted") and any(
-        (pages.get("per_size") or {"": pages.get("total")}).values()))
-    if ready:
+    memory = any((pages.get("per_size")
+                  or {"": pages.get("total")}).values())
+    if memory and pages.get("mounted"):
         return True, ""
-    if health.get("reboot_needed"):
+    if not memory and pages.get("saved") and health.get("reboot_needed"):
+        # Only a saved number comes back by itself at the next start.
         return False, "Reboot the server to finish the setup."
     if not pages.get("mounted"):
         return False, "Set aside memory (hugepages). It is not mounted."
@@ -421,6 +467,9 @@ def _engine_problems(engine, late):
     if late is not None and (late > 30 or not engine["docker_ok"]):
         yield ("bad" if late > 30 else "warn"), (
             "Docker does not answer. Devices may not start.")
+    elif not engine["docker_ok"] and engine["docker_version"]:
+        yield "bad", ("Docker runs, but it does not answer all questions. "
+                      "Devices may not start.")
     elif not engine["docker_ok"]:
         yield "bad", "Docker is not running or can't be reached. Devices " \
                      "can't start."
@@ -437,12 +486,17 @@ def _engine_problems(engine, late):
                            f"past hour. Devices can lose their sessions.")
 
 
-def _dpdk_problems(dpdk):
+def _dpdk_problems(health):
+    dpdk = health.get("dpdk") or {}
     if not dpdk.get("installed"):
         return
     if not dpdk.get("ready"):
         yield "warn", ("DPDK is installed but not ready. "
                        + dpdk.get("next_step", "")).strip()
+    iommu = health.get("iommu") or {}
+    if iommu.get("requested") and not iommu.get("enabled"):
+        yield "warn", (f"{IOMMU_OFF_IN_BIOS} Until then DPDK may not work "
+                       f"with cards that are not from NVIDIA.")
     if dpdk.get("version_mismatch"):
         yield "warn", (f"DPDK {dpdk.get('version')} is installed, but netgen "
                        f"is made for {dpdk.get('target_version')}. If DPDK "
@@ -486,7 +540,7 @@ def problems(health, late=None, more=()):
                                    f"({d['free_percent']:.0f} %).")
                       for d in health.get("disks") or []
                       if d["level"] != "ok")),
-            ("dpdk", _dpdk_problems(health.get("dpdk") or {})),
+            ("dpdk", _dpdk_problems(health)),
             ("rdma", _rdma_problems(health.get("rdma") or {})),
             ("server", _server_problems(health))):
         found.extend({"level": level, "text": text, "card": card}

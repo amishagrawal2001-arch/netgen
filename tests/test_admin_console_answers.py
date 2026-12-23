@@ -205,10 +205,11 @@ def pages(server, tmp_path, monkeypatch):
         def now(self, size_kb):
             return int(self.file(size_kb).read_text())
 
-        def set(self, number, size=None):
+        def set(self, number, size=None, **more):
             self.meminfo()
             return server.client.post("/api/dpdk/hugepages", json={
-                "num_pages": number, **({"page_size": size} if size else {})})
+                "num_pages": number, **more,
+                **({"page_size": size} if size else {})})
 
     pages = Pages()
     for size in (2048, GB):
@@ -272,15 +273,39 @@ def test_pages_that_leave_no_memory_are_refused(server, pages):
     assert (r.status_code, d["code"], d["can_force"]) == (
         409, "NOT_ENOUGH_MEMORY", False)
     assert "250 GB free" in d["error"]
-    assert "Set at most 237." in d["error"]     # 5 % of 256 GB stay free
+    assert "Set at most 246." in d["error"]     # 4 GB stay free
+    # More than there is stays impossible, whoever insists.
+    assert pages.set(300, "1GB", force=True).status_code == 409
     assert pages.now(GB) == 0 and not pages.tmpfiles.exists()
-    assert pages.set(237, "1GB").status_code == 200
+    assert pages.set(246, "1GB").status_code == 200
     # What is set aside already does not count as free, nor twice.
-    pages.free = 13 * GB
-    assert pages.set(237, "1GB").status_code == 200
+    pages.free = 4 * GB
+    assert pages.set(246, "1GB").status_code == 200
     assert pages.set(100, "1GB").status_code == 200
     pages.free = 1 * GB
     assert "Set at most 100." in pages.set(101, "1GB").get_json()["error"]
+
+
+def test_a_large_server_may_give_most_of_its_memory_away(server, pages):
+    """5 % of 1.5 TB is 77 GB: 64 GB of 100 free GB were refused."""
+    pages.total, pages.free = 1536 * GB, 100 * GB
+    assert pages.set(64, "1GB").status_code == 200
+
+
+def test_the_last_free_memory_can_be_had_after_a_question(server, pages):
+    pages.free = 12 * GB
+    r = pages.set(10, "1GB")
+    d = r.get_json()
+    assert (r.status_code, d["code"], d["can_force"]) == (
+        409, "NOT_ENOUGH_MEMORY", True)
+    assert "leaves only 2.0 GB free" in d["error"]
+    assert "Set at most 8." in d["error"]
+    assert pages.now(GB) == 0
+    assert pages.set(10, "1GB", force="true").status_code == 409
+    assert pages.set(10, "1GB", force=True).status_code == 200
+    assert pages.now(GB) == 10
+    last = server.client.get("/api/admin/actions").get_json()["actions"][0]
+    assert (last["action"], last["forced"]) == ("hugepages", True)
 
 
 def test_fewer_pages_than_asked_for_are_not_called_done(

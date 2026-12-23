@@ -49,8 +49,8 @@ def pages_now(size_kb):
 
 
 def _needed_by_system(total_kb):
-    """What must stay free: 5 % of the memory, at least 512 MB."""
-    return max(512 * 1024, total_kb // 20)
+    """What should stay free: 5 % of the memory, from 512 MB to 4 GB."""
+    return min(max(512 * 1024, total_kb // 20), 4 * 1024 * 1024)
 
 
 def _memory(kb):
@@ -62,23 +62,26 @@ def _memory(kb):
 
 
 def why_too_many(wanted, size_kb):
-    """Text for more pages than the free memory allows, else ""."""
+    """(text, can one go on all the same) for more pages than the free
+    memory allows, else None."""
     memory = read_meminfo()
     free, total = memory.get("MemAvailable"), memory.get("MemTotal")
     if free is None or total is None:
-        return ""
+        return None
     have = pages_now(size_kb) or 0      # these no longer count as free
     more_kb = (wanted - have) * size_kb
     usable = free - _needed_by_system(total)
     if more_kb <= 0 or more_kb <= usable:
-        return ""
+        return None
     most = have + max(0, usable) // size_kb
-    advice = (f"Set at most {most:,}." if most
-              else "Not a single page of this size fits.")
-    return (f"{wanted:,} pages of {_memory(size_kb).replace('.0', '')} need "
-            f"{_memory(more_kb)}{' more' if have else ''} memory, but the "
-            f"server has only {_memory(free)} free and needs some of it "
-            f"itself. {advice}")
+    advice = f"Set at most {most:,}." if most else "Free some memory first."
+    need = (f"{wanted:,} pages of {_memory(size_kb).replace('.0', '')} need "
+            f"{_memory(more_kb)}{' more' if have else ''} memory")
+    if more_kb > free:
+        return (f"{need}, but the server has only {_memory(free)} free. "
+                f"{advice}"), False
+    return (f"{need}. That leaves only {_memory(free - more_kb)} free for "
+            f"everything else on this server. {advice}"), True
 
 
 def _read(path):
@@ -112,6 +115,12 @@ def _saved_others():
     return {int(size): int(pages) for size, pages in re.findall(
         r"^w\s+\S*/hugepages-(\d+)kB/nr_hugepages\s.*\s(\d+)\s*$",
         _read(TMPFILES_FILE), re.M)}
+
+
+def saved_for_next_start():
+    """Does the server set pages aside by itself when it starts?"""
+    standard = _saved_standard()
+    return bool(standard and standard[0] or any(_saved_others().values()))
 
 
 def _save_others(saved):
