@@ -860,8 +860,6 @@ def test_dhcp_client_flags_are_no_choice(rig, how):
 def real_pools(rig, quiet_host, monkeypatch):
     """Route pools reach the fake FRR. FRR 8.5.2 advertises them also for
     a family that no interface runs. Returns the families it does."""
-    for name, function in REAL_ROUTE_FUNCTIONS.items():
-        monkeypatch.setattr(rig.srv, name, function)
     monkeypatch.setattr(rig.srv, "_router_vrf_suffix", lambda _d: VRF_SUFFIX)
     monkeypatch.setattr("time.sleep", lambda _s: None)
     for name, subnet in (("P1", "198.51.100.0/24"), ("P6", "2001:db8:6::/64")):
@@ -872,7 +870,9 @@ def real_pools(rig, quiet_host, monkeypatch):
         for thread in set(threading.enumerate()) - before:
             thread.join(10)
         return set(rig.frr.routers[ROUTER].get("redistribute", {}))
-    return _advertised
+    # Not monkeypatch: it is undone after the rig and would leave the mocks.
+    with patch.multiple(rig.srv, **REAL_ROUTE_FUNCTIONS):
+        yield _advertised
 
 
 POOLS = {"IPv4": ["P1"], "IPv6": ["P6"]}
