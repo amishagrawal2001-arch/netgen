@@ -724,7 +724,7 @@ def test_bgpd_down_is_an_error(rig, action):
     assert rig.status() == status
 
 
-@pytest.mark.parametrize("path", ["/api/device/bgp/stop", "/api/device/bgp/start"])
+@pytest.mark.parametrize("path", ["/api/device/bgp/stop", "/api/device/bgp/start", "/api/bgp/cleanup"])
 def test_missing_container_is_404_and_a_docker_outage_is_500(rig, path):
     cfg = config()
     assert rig.configure(cfg) == 200
@@ -768,3 +768,200 @@ def test_start_restores_pools_of_bgp_neighbors_only(rig, monkeypatch):
                         lambda _d, _n, asn, neighbor, pools, _all: seen.append((asn, neighbor, pools)))
     assert rig.start(config(bgp_asn="65010", pools={A4: ["p4"]})) == 200
     assert seen == [("65001", A4, ["p4"])]
+
+
+# ─── Delete: gone from FRR and from the database ─────────────────────
+
+DELETED_STATUS = {"bgp_established": 0, "bgp_ipv4_established": 0, "bgp_ipv6_established": 0,
+                  "bgp_ipv4_state": "Unknown", "bgp_ipv6_state": "Unknown"}
+
+
+def assert_bgp_deleted(rig):
+    row = rig.row()
+    assert rig.bgp_leftovers() == []
+    assert row["bgp_config"] == {} and "BGP" not in row["protocols"]
+    assert {k: v or 0 for k, v in rig.status().items()} == DELETED_STATUS
+    assert list(rig.db.get_device_route_pools(DEVICE_ID)) == ["0.0.0.0"]
+
+
+@pytest.mark.parametrize("cfg", [
+    config(), config(v6=""), config(v4=""),
+    config(v4=f"{A4}, {B4}", pools={A4: ["p4"], A6: ["p6"]}),
+], ids=["dual", "ipv4", "ipv6", "several-with-pools"])
+def test_delete_removes_bgp_from_frr_and_the_database(rig, cfg):
+    before, statics = rig.others(), rig.statics()
+    assert rig.configure(cfg) == 200, rig.last
+    assert "BGP" in rig.row()["protocols"]
+    rig.established("ipv4", "ipv6")
+
+    assert rig.delete() == 200, rig.last
+    assert rig.last["device_id"] == DEVICE_ID and rig.last["docker_cleanup"] is True and rig.last["message"]
+    assert_bgp_deleted(rig)
+    # OSPF and IS-IS keep running, with the pool route OSPF shares.
+    assert rig.others() == before and rig.statics() == statics
+    row = rig.row()
+    assert row["protocols"] == ["OSPF", "IS-IS"] and row["ospf_config"] and row["isis_config"]
+
+    # Again: still 200, nothing sent to FRR.
+    sent = len(rig.frr.commands)
+    assert rig.delete() == 200, rig.last
+    assert len(rig.frr.commands) == sent
+    assert_bgp_deleted(rig)
+
+
+def test_delete_right_after_pools_were_applied_again_keeps_bgpd_alive(rig):
+    cfg = config(pools={A4: ["p4"], A6: ["p6"]})
+    assert rig.configure(cfg) == 200
+    assert rig.configure(cfg) == 200
+    assert rig.delete() == 200, rig.last
+    assert rig.frr.bgpd_up
+    assert_bgp_deleted(rig)
+
+
+def test_delete_finds_the_as_number_in_frr(rig):
+    """The stored Local AS can differ from the one that runs: an Apply
+    that FRR refused was stored all the same."""
+    assert rig.configure(config()) == 200
+    rig.db.update_device(DEVICE_ID, {"bgp_config": config(bgp_asn="65010")})
+    assert rig.delete() == 200, rig.last
+    assert_bgp_deleted(rig)
+
+
+def test_delete_also_removes_the_instance_in_the_default_vrf(rig):
+    rig.frr.session(["configure terminal", "router bgp 65001", "bgp router-id 1.1.1.1", "end"])
+    assert rig.configure(config()) == 200
+    assert rig.delete() == 200, rig.last
+    assert_bgp_deleted(rig)
+
+
+def test_delete_keeps_a_bgp_route_map_another_protocol_uses(rig):
+    rig.frr.preload_others()
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200
+    rig.frr.others = rig.frr.others.replace("route-map RM-OSPF-EXPORT", "route-map RM-EXPORT-10_77_0_2")
+    assert rig.delete() == 200, rig.last
+    assert rig.bgp_leftovers() == ["ip prefix-list PL-EXPORT-10_77_0_2 seq 5 permit 172.16.0.1/32",
+                                   "ip prefix-list PL-EXPORT-10_77_0_2 seq 10 permit 172.16.0.2/32",
+                                   "ip prefix-list PL-EXPORT-10_77_0_2 seq 15 permit 172.16.0.3/32",
+                                   "route-map RM-EXPORT-10_77_0_2 permit 10"]
+    assert "172.16.0.1/32" in rig.statics()
+
+
+@pytest.mark.parametrize("how", ["rejected", "ignored", "bgpd-down"])
+def test_failed_delete_is_a_500_and_the_database_keeps_bgp(rig, how):
+    cfg = config(pools={A4: ["p4"]})
+    assert rig.configure(cfg) == 200
+    rig.established("ipv4", "ipv6")
+    before = rig.row()
+    if how == "rejected":
+        rig.frr.reject[f"no {CLAUSE}"] = "% Failed: something in FRR"
+    elif how == "ignored":
+        rig.frr.ignore.add(f"no {CLAUSE}")
+    else:
+        rig.frr.bgpd_up = False
+
+    assert rig.delete() == 500
+    assert rig.last["error"].startswith("Failed to remove BGP: ")
+    after = rig.row()
+    assert {k: after[k] for k in after if k != "updated_at"} == {k: before[k] for k in before if k != "updated_at"}
+    assert A4 in rig.db.get_device_route_pools(DEVICE_ID)
+
+    rig.frr.reject.clear(), rig.frr.ignore.clear()
+    rig.frr.bgpd_up = True
+    assert rig.delete() == 200, rig.last
+    assert_bgp_deleted(rig)
+
+
+def test_delete_when_the_database_cannot_be_updated_is_a_500(rig, monkeypatch):
+    assert rig.configure(config()) == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(rig.db, "update_device", lambda *_a, **_k: False)
+        assert rig.delete() == 500
+    assert "database" in rig.last["error"]
+    assert rig.delete() == 200
+    assert_bgp_deleted(rig)
+
+
+def test_delete_on_an_unknown_device_is_404(rig):
+    assert rig.post("/api/bgp/cleanup") == 200
+    rig.db.remove_device(DEVICE_ID)
+    assert rig.delete() == 404
+
+
+@pytest.mark.parametrize("gone", ["container-stopped", "container-missing"])
+def test_delete_without_a_running_container_forgets_bgp(rig, gone):
+    """A stopped container is recreated from the database at Device Start
+    (and a missing one too), so BGP is gone once the database forgets it."""
+    assert rig.configure(config()) == 200
+    if gone == "container-stopped":
+        rig.frr.status = "exited"
+        assert rig.delete() == 200, rig.last
+    else:
+        del rig.containers[rig.frr.name]
+        assert rig.delete() == 404
+    row = rig.row()
+    assert row["bgp_config"] == {} and "BGP" not in row["protocols"]
+
+
+def test_a_waiting_route_pool_job_does_not_bring_bgp_back(rig):
+    """Pools go into FRR from a background thread; Delete can overtake it."""
+    lock = rig.srv._bgp_device_config_lock(DEVICE_ID)
+    with lock:
+        assert rig.configure(config(pools={A4: ["p4"]}), settle=False) == 200
+        jobs = [t for t in rig.threads if t.is_alive()]
+        assert jobs, "no pool job is waiting"
+        rig.srv._bgp_note_removed(DEVICE_ID)
+        rig.frr.bgp.clear()
+    rig.settle()
+    assert rig.bgp() is None
+
+
+def test_delete_overtakes_waiting_route_pool_jobs(rig, monkeypatch):
+    """The same through the endpoint: the job starts after the delete."""
+    started, go = threading.Event(), threading.Event()
+    real = rig.srv.cleanup_bgp_route_advertisement
+
+    def slow(*args, **kwargs):
+        started.set()
+        go.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(rig.srv, "cleanup_bgp_route_advertisement", slow)
+    assert rig.configure(config(pools={A4: ["p4"], A6: ["p6"]}), settle=False) == 200
+    assert started.wait(10)   # the first job is running, the second waits
+    threading.Timer(0.2, go.set).start()
+    assert rig.delete() == 200, rig.last
+    assert_bgp_deleted(rig)
+
+
+# ─── round trip ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("v4,v6", [(A4, ""), ("", A6), (A4, A6), (f"{A4}, {B4}", A6)],
+                         ids=["ipv4", "ipv6", "dual", "several"])
+@pytest.mark.parametrize("with_pools", [False, True], ids=["plain", "pools"])
+def test_configure_stop_start_stop_delete(rig, v4, v6, with_pools):
+    pools = {n: p for n, p in ((A4, ["p4"]), (A6, ["p6"])) if n in v4 + v6} if with_pools else {}
+    cfg = config(v4=v4, v6=v6, pools=pools)
+    edited = dict(cfg, bgp_asn="65010")          # changed in the client, never applied
+    others, neighbors = rig.others(), [ip.strip() for ip in f"{v4},{v6}".split(",") if ip.strip()]
+    assert rig.configure(cfg) == 200, rig.last
+    applied = {h: sorted(ls) for h, ls in rig.blocks().items()}
+
+    for sent in (cfg, edited):
+        for _ in range(2):
+            assert rig.stop(sent, *neighbors) == 200, rig.last
+            assert rig.neighbors() == {ip: True for ip in neighbors}
+        for _ in range(2):
+            assert rig.start(sent, *neighbors) == 200, rig.last
+            assert rig.neighbors() == {ip: False for ip in neighbors}
+        assert {h: sorted(ls) for h, ls in rig.blocks().items()} == applied
+
+    assert rig.stop(cfg) == 200
+    assert rig.others() == others
+    for _ in range(2):
+        assert rig.delete() == 200, rig.last
+        assert_bgp_deleted(rig)
+        assert rig.others() == others
+    # And it can be configured again.
+    assert rig.configure(cfg) == 200, rig.last
+    assert {h: sorted(ls) for h, ls in rig.blocks().items()} == applied

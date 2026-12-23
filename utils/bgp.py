@@ -1373,6 +1373,17 @@ def bgp_config_neighbors(bgp_config: Any) -> List[str]:
             for ip in split_bgp_neighbors(config.get(f"bgp_neighbor_{af}"))]
 
 
+def bgp_config_neighbor_names(bgp_config: Any) -> List[str]:
+    """Every neighbor a BGP config mentions, spelled as the client wrote
+    it: route-pool objects in FRR and in the database are named after
+    that spelling."""
+    config = _config_dict(bgp_config)
+    names = [n.strip() for af in _BGP_FAMILIES
+             for n in re.split(r"[,;]", str(config.get(f"bgp_neighbor_{af}") or ""))]
+    pools = config.get("route_pools")
+    return list(dict.fromkeys(n for n in [*names, *(pools if isinstance(pools, dict) else ())] if n))
+
+
 def bgp_config_is_empty(bgp_config: Any) -> bool:
     """True when there is nothing in it but internal markers and empty
     values, e.g. the {"_marked_for_removal": true} a client leaves behind
@@ -1487,6 +1498,21 @@ def bgp_instance_in_frr(container, vrf_name: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _null_routes(blocks: List[tuple]) -> Dict[tuple, str]:
+    """{(ip|ipv6, prefix, vrf): `no ...` line} of the discard routes that
+    route pools add."""
+    routes = {}
+    for header, lines in blocks:
+        in_vrf = re.fullmatch(r"vrf (\S+)", header)
+        for line in ([header] if not in_vrf else [" ".join(raw.split()) for raw in lines]):
+            match = re.fullmatch(r"(ip|ipv6) route (\S+) Null0(?: vrf (\S+))?", line, re.I)
+            if match:
+                vrf = (in_vrf.group(1) if in_vrf else match.group(3)) or ""
+                routes[(match.group(1), match.group(2), vrf)] = (
+                    f"no {match.group(1)} route {match.group(2)} Null0" + (f" vrf {vrf}" if vrf else ""))
+    return routes
+
+
 def _prefix_lists(blocks: List[tuple]) -> Dict[tuple, set]:
     """{(ip|ipv6, name): the exact prefixes it permits}."""
     lists: Dict[tuple, set] = {}
@@ -1504,6 +1530,70 @@ def bgp_static_routes_of_others(running_config: str, own_list: str) -> set:
     BGP neighbor, OSPF or IS-IS redistributes their static route."""
     return {prefix for (_af, name), prefixes in _prefix_lists(_bgp_blocks(running_config)).items()
             if name != own_list for prefix in prefixes}
+
+
+def _drop_policy_lines(blocks: List[tuple], is_ours) -> List[str]:
+    """`no` lines for the route-maps and prefix-lists `is_ours(name)`
+    accepts, and for the pool routes only they redistribute. `blocks` is
+    the config without the BGP being removed; an object something in
+    there still uses stays."""
+    lines = []
+    maps = [n for n in dict.fromkeys(h.split()[1] for h, _l in blocks if h.startswith("route-map ")) if is_ours(n)]
+    users = [raw.split() for h, ls in blocks if not h.startswith("route-map ") for raw in [h, *ls]]
+    maps = [n for n in maps if not any(n in words for words in users)]
+    lines += [f"no route-map {n}" for n in maps]
+
+    lists = _prefix_lists(blocks)
+    users = [raw.split() for h, ls in blocks for raw in [h, *ls]
+             if not (h.startswith("route-map ") and h.split()[1] in maps)
+             and not re.match(r"(ip|ipv6) prefix-list ", h)]
+    gone = [key for key in lists if is_ours(key[1]) and not any(key[1] in words for words in users)]
+    lines += [f"no {af} prefix-list {name}" for af, name in gone]
+
+    kept = {(key[0], p) for key, prefixes in lists.items() if key not in gone for p in prefixes}
+    freed = {(key[0], p) for key in gone for p in lists[key]} - kept
+    lines += [line for (af, prefix, _vrf), line in _null_routes(blocks).items() if (af, prefix) in freed]
+    return lines
+
+
+def _bgp_removal_lines(running_config: str, device_id: str, vrf_name: str) -> List[str]:
+    """All it takes to remove the device's BGP; empty when it is gone.
+
+    `router bgp` goes last. FRR 8.5.2's bgpd crashes (signal 11) when a
+    route-map that was deleted and created again, as every re-apply of
+    route pools does, is deleted right after the BGP that used it."""
+    from utils.frr_docker import BGP_INBOUND_PERMIT_ALL_RM
+    instances = _device_bgp_blocks(running_config, vrf_name)
+    clauses = [inst["clause"] for inst in instances]
+
+    def _is_ours(name):
+        return bool(name in (BGP_INBOUND_PERMIT_ALL_RM, "PERMIT_ALL_EVPN")
+                    or name.startswith(f"RM_{device_id[:8]}_")   # advertise_bgp_routes
+                    or re.fullmatch(r"(RM|PL)-(EXPORT|IMPORT)(-.+)?", name))
+
+    rest = [b for b in _bgp_blocks(running_config) if b[0] not in clauses]
+    return _drop_policy_lines(rest, _is_ours) + [f"no {clause}" for clause in clauses]
+
+
+def remove_bgp_from_frr(container, device_id: str, vrf_name: str) -> List[str]:
+    """Remove the device's BGP from FRR: the `router bgp` of its VRF (and
+    of the default VRF), the route-maps, prefix-lists and pool routes
+    that belong to it. What OSPF or IS-IS uses stays. Doing it again is
+    fine. Returns the neighbors it had; BgpFrrError when it is not gone
+    afterwards."""
+    running = read_bgp_running_config(container)
+    instances = _device_bgp_blocks(running, vrf_name)
+    if not instances:
+        _require_bgpd(container)
+    lines = _bgp_removal_lines(running, device_id, vrf_name)
+    if lines:
+        apply_bgp_lines(container, lines)
+        left = _bgp_removal_lines(read_bgp_running_config(container), device_id, vrf_name)
+        if left:
+            raise BgpFrrError(f"FRR still has it after `{next(line for line in left if line.startswith('no '))}`")
+    BGP_ROUTES.pop(device_id, None)
+    BGP_INSTANCES.pop(device_id, None)
+    return [n for inst in instances for n in inst["neighbors"]]
 
 
 def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None, ipv6: str = None, device_name: str = None) -> bool:

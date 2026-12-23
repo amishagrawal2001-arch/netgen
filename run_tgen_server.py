@@ -10367,6 +10367,30 @@ def _bgp_pl_rm_names(neighbor_ip):
     }
 
 
+# v0.5.428: configure and Start put route pools into FRR from background
+# threads that first wait for the lock below. One still waiting when BGP
+# (or its neighbor) is deleted would create `router bgp` again right after
+# the delete, so it checks here whether it is out of date.
+import itertools as _bgp_itertools
+_BGP_JOB_SEQ = _bgp_itertools.count(1)
+_BGP_REMOVED: Dict = {}  # {device_id: {neighbor, or "*" for all: sequence number}}
+
+
+def _bgp_note_removed(device_id, neighbors=("*",)):
+    marks = _BGP_REMOVED.setdefault(device_id, {})
+    for neighbor in neighbors:
+        marks[neighbor] = next(_BGP_JOB_SEQ)
+
+
+def _bgp_removed_since(device_id, neighbor_ip, job_seq):
+    from utils.bgp import normalize_neighbor_ip
+    marks = _BGP_REMOVED.get(device_id) or {}
+    if max(marks.get("*", 0), marks.get(normalize_neighbor_ip(neighbor_ip), 0)) < job_seq:
+        return False
+    logging.info(f"[BGP ROUTE ADV] {neighbor_ip} of device {device_id} was removed meanwhile, skipping")
+    return True
+
+
 # v0.5.384 (audit BGP-Z2): per-device serialisation lock for the
 # BGP configure/cleanup daemon threads. Pre-fix,
 # `configure_bgp`'s `route_pools_per_neighbor.items()` loop
@@ -11678,6 +11702,10 @@ def configure_bgp():
         if not device_id or not bgp_config:
             return jsonify({"error": "Missing device_id or BGP configuration"}), 400
 
+        # The route-pool jobs below are out of date once BGP, or their
+        # neighbor, is deleted after this point.
+        _job_seq = next(_BGP_JOB_SEQ)
+
         # Import FRR Docker utilities
         from utils.frr_docker import configure_bgp_neighbor
         
@@ -12603,6 +12631,8 @@ def configure_bgp():
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_routes(neighbor_ip=current_neighbor_ip):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         cleanup_bgp_route_advertisement(
                             device_id, device_name, bgp_asn, neighbor_ip
                         )
@@ -12646,6 +12676,8 @@ def configure_bgp():
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_then_configure(neighbor_ip=current_neighbor_ip, pools=known_pools):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         try:
                             cleanup_bgp_route_advertisement(
                                 device_id, device_name, bgp_asn, neighbor_ip
@@ -12667,6 +12699,8 @@ def configure_bgp():
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_routes(neighbor_ip=current_neighbor_ip):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         cleanup_bgp_route_advertisement(
                             device_id, device_name, bgp_asn, neighbor_ip
                         )
@@ -12682,6 +12716,8 @@ def configure_bgp():
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_routes(neighbor_ip=configured_neighbor):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         cleanup_bgp_route_advertisement(
                             device_id, device_name, bgp_asn, neighbor_ip
                         )
@@ -12880,6 +12916,63 @@ def _bgp_device_container(device_id, device):
     frr_manager = FRRDockerManager()
     container = frr_manager.client.containers.get(container_name)
     return container, frr_manager.vrf_name_for_device(device_id) or "", None
+
+
+def _bgp_drop_pool_attachments(device_id, neighbors):
+    """Detach the route pools of these BGP neighbors. OSPF and IS-IS keep
+    theirs in the same table under the area id; those stay."""
+    from utils.bgp import normalize_neighbor_ip
+    gone = {normalize_neighbor_ip(n) for n in neighbors}
+    for key in list(device_db.get_device_route_pools(device_id)):
+        if normalize_neighbor_ip(key) in gone:
+            device_db.remove_device_route_pools(device_id, key)
+
+
+def _bgp_delete_from_device(device_id, device):
+    """v0.5.428: delete BGP from a device: from its FRR, then from the
+    database, so that a Device Start or a server restart does not bring it
+    back. Returns ``(json_body, http_status)``.
+
+    /api/bgp/cleanup used to call a method FRRDockerManager does not have,
+    logged that and answered 200: BGP kept running, and the database kept
+    the config. When FRR refuses, this answers 500 and the database still
+    says the device has BGP. The container and the other protocols keep
+    running. A container that is stopped or missing has no BGP: it is built
+    anew from the database, so forgetting it there is enough."""
+    from utils.bgp import BgpFrrError, bgp_config_neighbor_names, remove_bgp_from_frr
+    neighbors = bgp_config_neighbor_names(device.get("bgp_config"))
+    _bgp_note_removed(device_id)
+    with _bgp_device_config_lock(device_id):
+        container, vrf_name, err = _bgp_device_container(device_id, device)
+        if err is not None and err[1] != 404:
+            return {"error": f"Failed to remove BGP: {err[0]['error']}"}, err[1]
+        running = container is not None and container.status not in ("exited", "created", "dead")
+        if running:
+            try:
+                neighbors += remove_bgp_from_frr(container, device_id, vrf_name)
+            except BgpFrrError as exc:
+                logging.error(f"[BGP CLEANUP] {device_id}: {exc}")
+                return {"error": f"Failed to remove BGP: {exc}"}, 500
+
+        protocols = device.get("protocols") or []
+        protocols = ({k: v for k, v in protocols.items() if str(k).upper() != "BGP"}
+                     if isinstance(protocols, dict) else [p for p in protocols if str(p).upper() != "BGP"])
+        if device and not device_db.update_device(device_id, {
+            "protocols": protocols, "bgp_config": {}, "bgp_established": False,
+            "bgp_ipv4_established": False, "bgp_ipv6_established": False,
+            "bgp_ipv4_state": "Unknown", "bgp_ipv6_state": "Unknown", "last_bgp_check": None,
+        }):
+            return {"error": "Failed to remove BGP: the database could not be updated"}, 500
+        _bgp_drop_pool_attachments(device_id, neighbors)
+
+    logging.info(f"[BGP CLEANUP] BGP removed from device {device_id} (FRR running: {running})")
+    if err is not None:
+        return err
+    return {
+        "message": f"Cleaned up BGP configuration for device {device_id}",
+        "device_id": device_id,
+        "docker_cleanup": running,
+    }, 200
 
 
 def _bgp_families_of(neighbors):
@@ -13156,6 +13249,7 @@ def start_bgp():
         if not device_id or not bgp_config:
             return jsonify({"error": "Missing device_id or BGP configuration"}), 400
 
+        _job_seq = next(_BGP_JOB_SEQ)   # for the route-pool jobs below, as in configure_bgp
         device_data = device_db.get_device(device_id)
         if not device_data:
             return jsonify({"error": "Device not found in database"}), 404
@@ -13308,6 +13402,8 @@ def start_bgp():
                         # Run route advertisement configuration in background
                         def _restore_routes(neighbor_ip=neighbor_ip, pools=known_pools):
                             with _bgp_device_config_lock(device_id):
+                                if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                                    return
                                 configure_bgp_route_advertisement(
                                     device_id, device_name, bgp_asn, neighbor_ip,
                                     pools, all_pools
@@ -14764,43 +14860,13 @@ def cleanup_bgp_routes():
     
     try:
         if device_id:
-            # Clean up specific device - use Docker FRR manager
+            # Clean up specific device
             logging.info(f"[BGP CLEANUP] Starting BGP cleanup for device {device_id}")
-            
-            success = False
-            try:
-                from utils.frr_docker import FRRDockerManager
-                logging.info(f"[BGP CLEANUP] Successfully imported FRRDockerManager")
-                
-                frr_manager = FRRDockerManager()
-                logging.info(f"[BGP CLEANUP] Created FrrDockerManager instance")
-                
-                # Remove BGP neighbors from Docker container
-                success = frr_manager.remove_bgp_neighbors(device_id)
-                
-                if success:
-                    logging.info(f"Successfully removed BGP neighbors from Docker container for device {device_id}")
-                else:
-                    logging.warning(f"Failed to remove BGP neighbors from Docker container for device {device_id}")
-            except Exception as docker_e:
-                logging.error(f"[BGP CLEANUP] Docker FRR cleanup failed: {docker_e}")
-                logging.error(f"[BGP CLEANUP] Exception type: {type(docker_e)}")
-                import traceback
-                logging.error(f"[BGP CLEANUP] Traceback: {traceback.format_exc()}")
-            
-            # Also clean up system FRR routes if any
-            try:
-                from utils import bgp
-                bgp.cleanup_device_routes(device_id)
-                bgp.remove_bgp_config(device_id)
-            except Exception as bgp_e:
-                logging.warning(f"System FRR cleanup failed (expected for Docker-only setup): {bgp_e}")
-            
-            return jsonify({
-                "message": f"Cleaned up BGP configuration for device {device_id}",
-                "device_id": device_id,
-                "docker_cleanup": success
-            }), 200
+            device = device_db.get_device(device_id)
+            if not device:
+                return jsonify({"error": "Device not found"}), 404
+            body, status = _bgp_delete_from_device(device_id, device)
+            return jsonify(body), status
         else:
             # Clean up all devices - stop all FRR containers
             from utils.frr_docker import FRRDockerManager
