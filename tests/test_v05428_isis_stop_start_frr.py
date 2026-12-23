@@ -195,6 +195,9 @@ class FakeFrr:
             if w[1] not in self.routers[self._cur]["net"]:
                 self.routers[self._cur]["net"].append(w[1])
             return True, ""
+        if w[:2] == ["no", "net"] and w[2:] and w[2] in self.routers[self._cur]["net"]:
+            self.routers[self._cur]["net"].remove(w[2])
+            return True, ""
         return False, ""
 
     def _in_interface(self, line):
@@ -1159,6 +1162,76 @@ def test_isis_added_again_after_delete_has_only_the_new_values(rig):
     assert {"IS-IS", "ISIS"} & set(rig.row()["protocols"])
 
 
+# One column holds the BGP neighbors, the OSPF areas and the IS-IS area.
+OTHER_POOLS = {"10.77.0.2": ["P1"], "2001:db8::2": ["P1"], "0.0.0.0": ["P1"],
+               "0.0.0.0:IPv4": ["P1"], "0.0.0.0:IPv6": ["P6"], "0": ["P1"]}
+
+
+def _attach_pools(rig, **more):
+    for name, subnet in (("P1", "198.51.100.0/24"), ("P2", "203.0.113.0/24"), ("P6", "2001:db8:6::/64")):
+        assert rig.db.add_route_pool({"name": name, "subnet": subnet, "route_count": 2})
+    for key, pools in {**OTHER_POOLS, **more}.items():
+        assert rig.db.attach_route_pools_to_device(DEVICE_ID, key, pools)
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_delete_drops_the_route_pools_of_isis_only(rig, remove):
+    rig.add_device(protocols=["BGP", "OSPF", "IS-IS"])
+    assert rig.apply(_client_config()).status_code == 200
+    _attach_pools(rig, **{NET: ["P1"], f"{NET}:IPv4": ["P1", "P2"], f"{NET}:IPv6": ["P6"]})
+    assert getattr(rig, remove)().status_code == 200
+    assert rig.db.get_device_route_pools(DEVICE_ID) == OTHER_POOLS
+
+
+@pytest.mark.parametrize("pools, attached", [
+    (None, {}), ([], {}), ({}, {}), ({"IPv4": [], "IPv6": []}, {}),
+    ({"IPv4": ["P2"]}, {f"{NET}:IPv4": ["P2"]}),
+    ({"IPv6": ["P6"]}, {f"{NET}:IPv6": ["P6"]}),
+    (["P2"], {NET: ["P2"]}),
+], ids=repr)
+def test_apply_replaces_the_route_pools_of_isis_only(rig, pools, attached):
+    rig.add_device()
+    _attach_pools(rig, **{NET: ["P1"], f"{NET}:IPv4": ["P1"], f"{NET}:IPv6": ["P6"]})
+    config = _client_config() if pools is None else _client_config(route_pools=pools)
+    assert rig.apply(config).status_code == 200
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {**OTHER_POOLS, **attached}
+
+
+def test_route_pools_do_not_stay_under_a_former_net(rig):
+    """Start advertises whatever is attached, whichever NET it is under."""
+    rig.add_device()
+    _attach_pools(rig)
+    assert rig.apply(_client_config(route_pools={"IPv4": ["P1"]})).status_code == 200
+    new = "49.0002.1922.5500.0011.00"
+    assert rig.apply(_client_config(area_id=new)).status_code == 200
+    assert rig.db.get_device_route_pools(DEVICE_ID) == OTHER_POOLS
+
+
+def test_deleted_route_pools_stay_away_after_isis_is_added_again(rig):
+    rig.add_device()
+    _attach_pools(rig)
+    assert rig.apply(_client_config(route_pools={"IPv4": ["P2"]})).status_code == 200
+    assert rig.cleanup().status_code == 200
+    assert rig.apply(_client_config()).status_code == 200
+    with patch.object(rig.srv, "configure_isis_route_advertisement") as advertise:
+        assert rig.toggle("stop").status_code == 200
+        assert rig.toggle("start").status_code == 200
+        for _ in range(100):
+            if advertise.call_count == len(OTHER_POOLS):
+                break
+            threading.Event().wait(0.02)
+    assert NET not in [c.args[2] for c in advertise.call_args_list]
+
+
+def test_route_pools_that_cannot_be_dropped_fail_the_delete(rig, monkeypatch):
+    rig.add_device()
+    assert rig.apply(_client_config()).status_code == 200
+    _attach_pools(rig, **{f"{NET}:IPv4": ["P1"]})
+    monkeypatch.setattr(rig.db, "remove_device_route_pools", lambda *_a: False)
+    assert rig.cleanup().status_code == 500
+    assert rig.row()["isis_config"]["area_id"] == NET
+
+
 @pytest.mark.parametrize("stored, left", [
     ("BGP,IS-IS", ["BGP"]), ("BGP, isis", ["BGP"]), ('["BGP", "IS-IS"]', ["BGP"]),
     ("IS-IS", []), (["ISIS", "OSPF", "IS-IS"], ["OSPF"]), ("", []), (None, []),
@@ -1342,9 +1415,11 @@ def test_delete_while_isis_is_applied(rig, remove, when):
             assert getattr(rig, remove)().status_code == 200
         return done
 
+    _attach_pools(rig)
     with patch("utils.isis.configure_isis_neighbor", side_effect=_configure):
-        resp = rig.apply(_client_config())
+        resp = rig.apply(_client_config(route_pools={"IPv4": ["P2"]}))
     assert resp.status_code == 409
+    assert rig.db.get_device_route_pools(DEVICE_ID) == OTHER_POOLS
     assert "deleted" in resp.get_json()["error"]
     rig.frr.assert_no_isis()
     _assert_forgotten(rig, ["BGP"])

@@ -4149,7 +4149,9 @@ def configure_isis():
         ipv6 = data.get("ipv6", "")
         ipv4_mask = data.get("ipv4_mask", "24")
         ipv6_mask = data.get("ipv6_mask", "64")
-        from utils.isis import isis_removal_count, isis_unless_removed, protocol_list
+        from utils.isis import (
+            forget_isis_route_pools, isis_removal_count, isis_unless_removed, protocol_list,
+        )
         removals = isis_removal_count(device_id)
         isis_config = data.get("isis_config", {})
         
@@ -4255,32 +4257,22 @@ def configure_isis():
             route_pools_data = isis_config.get("route_pools", [])
             area_id = isis_config.get("area_id", "49.0001.0000.0000.0001.00")
             
-            # Handle both old list format and new dict format (per neighbor type)
+            # Both the old list format and the new dict format (per neighbor
+            # type), stored as "<area>:<type>", e.g. "49.0001.0000.0000.0001.00:IPv4"
             if isinstance(route_pools_data, dict):
-                # New format: route_pools = {"IPv4": [pools], "IPv6": [pools]}
-                # Store as area_id + neighbor_type (e.g., "49.0001.0000.0000.0001.00:IPv4")
-                all_route_pools = []
-                for neighbor_type, pools in route_pools_data.items():
-                    if pools:
-                        area_key = f"{area_id}:{neighbor_type}"
-                        device_db.attach_route_pools_to_device(device_id, area_key, pools)
-                        all_route_pools.extend(pools)
-                        logging.info(f"[ISIS CONFIGURE] Saved {len(pools)} route pool attachments for device {device_id}, area {area_id}, type {neighbor_type}")
-                
-                if all_route_pools:
-                    logging.info(f"[ISIS CONFIGURE] Total {len(all_route_pools)} route pool attachments saved for device {device_id}")
-                else:
-                    # Remove all attachments for this device/area
-                    device_db.remove_device_route_pools(device_id, area_id)
-                    logging.info(f"[ISIS CONFIGURE] Removed all route pool attachments for device {device_id} and area {area_id}")
-            elif isinstance(route_pools_data, list) and len(route_pools_data) > 0:
-                # Old format: route_pools = [pools]
-                device_db.attach_route_pools_to_device(device_id, area_id, route_pools_data)
-                logging.info(f"[ISIS CONFIGURE] Saved {len(route_pools_data)} route pool attachments for device {device_id} and area {area_id} (old format)")
+                pools_by_key = {f"{area_id}:{neighbor_type}": pools for neighbor_type, pools in route_pools_data.items()}
             else:
-                # No route pools configured - remove all attachments for this device/area
-                device_db.remove_device_route_pools(device_id, area_id)
-                logging.info(f"[ISIS CONFIGURE] Removed all route pool attachments for device {device_id} and area {area_id}")
+                pools_by_key = {area_id: route_pools_data} if isinstance(route_pools_data, list) else {}
+            
+            # v0.5.428: they replace all former ones: "<area>:IPv4" used
+            # to outlive an Apply without pools and came back at Start.
+            with isis_unless_removed(device_id, removals) as wanted:
+                if wanted:
+                    forget_isis_route_pools(device_db, device_id, area_id)
+                    for area_key, pools in pools_by_key.items():
+                        if pools:
+                            device_db.attach_route_pools_to_device(device_id, area_key, pools)
+                            logging.info(f"[ISIS CONFIGURE] Saved {len(pools)} route pool attachments for device {device_id}, area {area_key}")
         except Exception as e:
             logging.warning(f"[ISIS CONFIGURE] Failed to save route pool attachments: {e}")
         

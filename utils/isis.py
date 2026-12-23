@@ -389,6 +389,21 @@ _ISIS_FORGET_FAILED = ("IS-IS was stopped, but its saved configuration could not
                        "starting the device would bring it back")
 
 
+def forget_isis_route_pools(device_db: Any, device_id: str, area_id: Any = None) -> bool:
+    """v0.5.428: drop the route pools attached to a device's IS-IS.
+
+    device_route_pools keeps the BGP neighbors and OSPF areas in the same
+    column. IS-IS uses "<area>", "<area>:IPv4" and "<area>:IPv6"; a NET
+    there is IS-IS as well (one the device used before), since neither an
+    address nor an OSPF area is long enough for one."""
+    ok = True
+    for key in device_db.get_device_route_pools(device_id):
+        base = re.sub(r":IPv[46]$", "", key)
+        if base == area_id or validate_isis_net(base) is None:
+            ok = device_db.remove_device_route_pools(device_id, key) and ok
+    return ok
+
+
 def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
     """v0.5.428: drop the stored IS-IS config of a device, after a Delete.
 
@@ -403,6 +418,8 @@ def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
         return False
     if not row:
         return True     # the device was deleted meanwhile
+    if not forget_isis_route_pools(device_db, device_id, _isis_config_dict(row.get("isis_config")).get("area_id")):
+        return False
     protocols = row.get("protocols")
     update = {
         "isis_config": {},
