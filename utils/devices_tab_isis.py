@@ -12,6 +12,7 @@ from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QIcon
 import requests
 import logging
+import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.server_errors import request_error_reason, response_reason
@@ -277,9 +278,7 @@ class ISISHandler:
             return
 
         # Get current ISIS configuration
-        # protocols is a list (e.g., ["OSPF", "BGP", "ISIS"]), not a dict
-        # ISIS config is stored separately in isis_config or is_is_config
-        current_isis = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
+        current_isis = self._isis_config(device_info)
 
         # Create dialog with current ISIS configuration in edit mode
         from widgets.add_isis_dialog import AddIsisDialog
@@ -289,8 +288,12 @@ class ISISHandler:
             return
 
         new_isis_config = dialog.get_values()
+        # The edit dialog has no address families or route pools: keep them.
+        if not self._is_isis_pending_removal(device_info):
+            new_isis_config = {**current_isis, **new_isis_config}
         
         # Update the device with new ISIS configuration
+        device_info["_isis_edited"] = True      # see keep_unapplied_isis
         if isinstance(device_info["protocols"], dict):
             device_info["protocols"]["IS-IS"] = new_isis_config
         else:
@@ -324,8 +327,9 @@ class ISISHandler:
             surviving AF's adjacency too. Next Apply ISIS
             Configuration reconciles via the v0.5.200 cleanup-
             then-configure path.
-          * Last enabled AF being deleted: full removal, same
-            shape as pre-fix.
+          * Last enabled AF being deleted, both rows selected, or
+            the other AF has no address: full removal, same shape
+            as pre-fix.
         """
         selected_items = self.parent.isis_table.selectedItems()
         if not selected_items:
@@ -344,56 +348,56 @@ class ISISHandler:
         # Find the device in all_devices using safe helper
         device_info = self.parent._find_device_by_name(device_name)
 
-        if not (device_info and "protocols" in device_info
-                and "IS-IS" in device_info["protocols"]):
+        if not (device_info and self._has_isis_label(device_info)):
             QMessageBox.warning(self.parent, "No ISIS Configuration",
                                 f"No ISIS configuration found for device '{device_name}'.")
             return
 
         # Check if ISIS is already marked for removal
-        isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {}) or {}
+        isis_config = self._isis_config(device_info)
         if self._is_isis_pending_removal(device_info):
             QMessageBox.information(self.parent, "Already Marked for Removal",
-                                    f"ISIS configuration for '{device_name}' is already marked for removal. Click 'Apply ISIS Configuration' to remove it from the server.")
+                                    f"ISIS configuration for '{device_name}' is already marked for removal. Click 'Apply ISIS Configuration' to finish the removal.")
             return
 
-        # Determine current AF state — mirror the fallback in
-        # update_isis_table so behavior is consistent across
-        # legacy (no flags) and v0.5.207+ (explicit flags) configs.
-        device_ipv4 = bool(device_info.get("ipv4_address") or
-                           device_info.get("IPv4 Address") or
-                           (device_info.get("IPv4", "") or "").strip())
-        device_ipv6 = bool(device_info.get("ipv6_address") or
-                           device_info.get("IPv6 Address") or
-                           (device_info.get("IPv6", "") or "").strip())
-        ipv4_enabled = isis_config.get("ipv4_enabled")
-        if ipv4_enabled is None:
-            ipv4_enabled = device_ipv4
-        ipv6_enabled = isis_config.get("ipv6_enabled")
-        if ipv6_enabled is None:
-            ipv6_enabled = device_ipv6
-        both_enabled = bool(ipv4_enabled) and bool(ipv6_enabled)
+        # Both rows of the device selected: delete IS-IS as a whole.
+        table = self.parent.isis_table
+        if {"IPv4", "IPv6"} <= {table.item(i.row(), 2).text() for i in selected_items
+                                if table.item(i.row(), 0).text() == device_name
+                                and table.item(i.row(), 2)}:
+            protocol_type = ""
+
+        both_enabled = all(self._isis_families(device_info, isis_config))
+        other = {"IPv4": "IPv6", "IPv6": "IPv4"}.get(protocol_type, "")
+        addressed = dict(zip(("IPv4", "IPv6"), self._isis_addressed_families(device_info)))
 
         # Per-AF disable path — only when BOTH AFs are enabled
-        # and the operator clicked exactly one of the two rows.
-        if both_enabled and protocol_type in ("IPv4", "IPv6"):
+        # and the operator clicked exactly one of the two rows. Without
+        # an address the other one does not run, so it is no reason to
+        # keep IS-IS.
+        if both_enabled and addressed.get(other):
             reply = QMessageBox.question(
                 self.parent, "Confirm Deletion",
                 f"Disable {protocol_type} IS-IS for '{device_name}'?\n\n"
-                f"The other address family will keep running.\n"
-                f"Click 'Apply ISIS Configuration' after to sync.",
+                f"{other} IS-IS is kept.\n"
+                f"Click 'Apply ISIS Configuration' after to change it on the server.",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if reply != QMessageBox.Yes:
                 return
-            new_config = dict(isis_config)
-            if protocol_type == "IPv4":
-                new_config["ipv4_enabled"] = False
+            new_config = {**isis_config,
+                          "ipv4_enabled": protocol_type != "IPv4",
+                          "ipv6_enabled": protocol_type != "IPv6"}
+            # Its route pools go with it, as Detach does.
+            if isinstance(isis_config.get("route_pools"), dict):
+                new_config["route_pools"] = {**isis_config["route_pools"], protocol_type: []}
+            device_info["_isis_edited"] = True      # see keep_unapplied_isis
+            if isinstance(device_info["protocols"], dict):
+                device_info["protocols"]["IS-IS"] = new_config
             else:
-                new_config["ipv6_enabled"] = False
-            device_info["isis_config"] = new_config
-            # Backward-compat mirror (`is_is_config` is used by
-            # some legacy code paths — see line 317).
-            device_info["is_is_config"] = new_config
+                device_info["isis_config"] = new_config
+                # Backward-compat mirror (`is_is_config` is used by
+                # some legacy code paths — see line 317).
+                device_info["is_is_config"] = new_config
 
             self.update_isis_table()
             if hasattr(self.parent.main_window, "save_session"):
@@ -401,17 +405,19 @@ class ISISHandler:
 
             QMessageBox.information(
                 self.parent, f"{protocol_type} IS-IS Disabled",
-                f"{protocol_type} IS-IS for '{device_name}' has been "
-                f"disabled. Click 'Apply ISIS Configuration' to sync "
-                f"the change to the server."
+                f"{protocol_type} IS-IS for '{device_name}' is disabled in this "
+                f"client only. Click 'Apply ISIS Configuration' to disable it "
+                f"on the server."
             )
             return
 
         # Full removal path — deleting the last enabled AF, or
         # a row with no AF scope info. Same shape as pre-fix.
+        why = (f"\n\n{other} is enabled too, but the device has no {other} address, "
+               f"so no IS-IS would be left running." if both_enabled and other else "")
         reply = QMessageBox.question(
             self.parent, "Confirm Deletion",
-            f"Are you sure you want to delete ISIS configuration for '{device_name}'?",
+            f"Are you sure you want to delete ISIS configuration for '{device_name}'?{why}",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
@@ -443,13 +449,17 @@ class ISISHandler:
         else:
             logger.warning("No server URL available, marking ISIS configuration for removal locally only")
 
+        marker = {"_marked_for_removal": True}
+        if outcome in ("removed", "gone"):
+            marker["_removed_at"] = time.time()     # see keep_unapplied_isis
         if isinstance(device_info["protocols"], dict):
-            device_info["protocols"]["IS-IS"] = {"_marked_for_removal": True}
+            device_info["protocols"]["IS-IS"] = marker
         else:
-            device_info["isis_config"] = {"_marked_for_removal": True}
+            device_info["isis_config"] = marker
         # The legacy mirror still holds the deleted config: a later Add IS-IS
         # would merge it back in.
         device_info.pop("is_is_config", None)
+        device_info.pop("_isis_edited", None)
 
         self.update_isis_table()
         if hasattr(self.parent.main_window, "save_session"):
@@ -482,14 +492,160 @@ class ISISHandler:
                 f"Click 'Apply ISIS Configuration' to finish removing it from this client.")
 
 
+    # Servers before v0.5.428 store the second one, and a reload brings it.
+    ISIS_LABELS = ("IS-IS", "ISIS")
+
+    @staticmethod
+    def _has_isis_label(device):
+        protocols = device.get("protocols") or []
+        if isinstance(protocols, str):
+            protocols = [p.strip() for p in protocols.split(",")]
+        return any(label in protocols for label in ISISHandler.ISIS_LABELS)
+
+    @staticmethod
+    def _isis_removal_marker(device):
+        """What Delete left in place of this device's IS-IS config, or None."""
+        config = ISISHandler._isis_config(device)
+        marked = isinstance(config, dict) and config.get("_marked_for_removal")
+        return config if marked else None
+
     @staticmethod
     def _is_isis_pending_removal(device):
-        """True if Delete marked this device's IS-IS for removal. Old sessions
-        keep the config (and so the marker) in a protocols dict."""
+        """True if Delete marked this device's IS-IS for removal."""
+        return ISISHandler._isis_removal_marker(device) is not None
+
+    @staticmethod
+    def _isis_config(device):
+        """This device's IS-IS config, or its removal marker. Old sessions
+        keep it in a protocols dict."""
         protocols = device.get("protocols")
-        config = protocols.get("IS-IS") if isinstance(protocols, dict) else None
-        config = config or device.get("isis_config") or device.get("is_is_config")
-        return isinstance(config, dict) and bool(config.get("_marked_for_removal"))
+        if not isinstance(protocols, dict):
+            protocols = {}
+        config = (protocols.get("IS-IS") or protocols.get("ISIS") or protocols.get("isis")
+                  or device.get("isis_config"))
+        # Older versions kept a copy in is_is_config and forgot it there: on
+        # its own it is the config only while the device has IS-IS.
+        if not config and "isis_config" not in device and ISISHandler._has_isis_label(device):
+            config = device.get("is_is_config")
+        return config or {}
+
+    @staticmethod
+    def _is_dhcp_client(device):
+        mode = device.get("dhcp_mode") or (device.get("dhcp_config") or {}).get("mode")
+        return str(mode or "").lower() == "client"
+
+    @staticmethod
+    def _isis_addressed_families(device):
+        """(IPv4, IPv6): does the device have an address, or get one by DHCP?"""
+        dhcp = device.get("dhcp_config") or {}
+        client = ISISHandler._is_dhcp_client(device)
+        return tuple(
+            any(str(device.get(key) or "").strip()
+                for key in (af, f"{af} Address", f"{af.lower()}_address"))
+            or (client and bool(dhcp.get(f"{af.lower()}_enabled", af == "IPv4")))
+            for af in ("IPv4", "IPv6"))
+
+    @staticmethod
+    def _isis_families(device, config):
+        """(IPv4, IPv6): the families `config` enables. A missing flag means
+        on once the device has an address for the family."""
+        default = ISISHandler._isis_addressed_families(device)
+        if not any(default):
+            default = (True, True)      # not known here: the server decides
+        flags = [config.get(flag) for flag in ("ipv4_enabled", "ipv6_enabled")]
+        # Older versions stored this for a DHCP client added in bulk: it had
+        # no address yet. The server does not take it for "off" either.
+        if flags == [False, False] and ISISHandler._is_dhcp_client(device):
+            flags = [None, None]
+        return tuple(bool(on if flag is None else flag) for flag, on in zip(flags, default))
+
+    @staticmethod
+    def _isis_config_to_send(device):
+        """The config for a request, with the address family flags: the server
+        runs IS-IS for the families they enable. A family that only has no
+        address gets no flag: a stored False would keep it off later."""
+        config = ISISHandler._isis_config(device)
+        if not config or ISISHandler._is_isis_pending_removal(device):
+            return config
+        flags = zip(("ipv4_enabled", "ipv6_enabled"), ISISHandler._isis_families(device, config))
+        return {**config, **{flag: on for flag, on in flags if on or config.get(flag) is False}}
+
+    @staticmethod
+    def _isis_before_new_address(device, af):
+        """`device` is about to get an `af` address in the device table. If
+        it has none yet, IS-IS may be off for `af` only for that reason
+        (older versions stored it so): turn it on."""
+        config, flag = ISISHandler._isis_config(device), f"{af.lower()}_enabled"
+        has = dict(zip(("IPv4", "IPv6"), ISISHandler._isis_addressed_families(device)))
+        if config.get(flag) is False and not has[af]:
+            config[flag] = True
+
+    @staticmethod
+    def _keep_old_format_isis(device):
+        """Device Apply turns a protocols dict into a list of names: move the
+        IS-IS config, or its removal marker, out of it first."""
+        if isinstance(device.get("protocols"), dict) and ISISHandler._isis_config(device):
+            device["isis_config"] = ISISHandler._isis_config(device)
+
+    def _mark_isis_for_removal(self, device, marker=None):
+        """Mark as Delete does, on a device that may have lost the label too."""
+        protocols = self.parent._convert_protocols_to_array(device.get("protocols"))
+        device["protocols"] = [p for p in protocols if p not in self.ISIS_LABELS] + ["IS-IS"]
+        device["isis_config"] = marker or {"_marked_for_removal": True}
+        device.pop("is_is_config", None)
+        device.pop("_isis_edited", None)
+
+    def read_device_apply_answer(self, device, answer):
+        """v0.5.428: IS-IS unticked in Edit Device is removed by Device Apply.
+        When `answer` (HTTP 200) says that this failed, mark it for removal,
+        so Apply on the ISIS table can try again, and leave the message in
+        `_isis_not_removed`. No Qt: also runs on the apply workers."""
+        warnings = answer.get("warnings") if isinstance(answer, dict) else None
+        message = next((w.get("message") for w in warnings or []
+                        if isinstance(w, dict) and w.get("code") == "isis_not_removed"), None)
+        with self.parent.device_mutate_lock:
+            device.pop("_isis_unticked", None)
+            device.pop("_isis_edited", None)
+            # A config here: IS-IS was added again meanwhile.
+            if message and not self._isis_config(device):
+                self._mark_isis_for_removal(device)
+                device["_isis_not_removed"] = str(message)
+
+    @staticmethod
+    def _isis_added_again(config):
+        """A config that takes the place of a pending removal. When the server
+        refused that one, it still has the route pools: without this key it
+        would keep them."""
+        return {"route_pools": {"IPv4": [], "IPv6": []}, **config}
+
+    @staticmethod
+    def _isis_applied(device, sent):
+        """The server took `sent`. What was edited since is still pending."""
+        if ISISHandler._isis_config_to_send(device) == sent:
+            device.pop("_isis_edited", None)
+
+    def keep_unapplied_isis(self, device, row, fetched_at):
+        """v0.5.428: `row`, asked of the server at `fetched_at`, is about to
+        be merged into `device`. IS-IS that was added or edited here and not
+        applied yet stays.
+
+        So does a pending removal while the server still has the IS-IS:
+        with the config in its place, Apply would configure IS-IS. A config
+        the server has after it confirmed the removal was added since: that
+        one stays, Apply must not remove it."""
+        labels = self.parent._convert_protocols_to_array(row.get("protocols"))
+        marker = self._isis_removal_marker(device)
+        if not marker:
+            if device.get("_isis_edited") and self._isis_config(device):
+                row["isis_config"] = self._isis_config(device)
+                if not self._has_isis_label(row):
+                    row["protocols"] = labels + ["IS-IS"]
+            return
+        config = row.get("isis_config")
+        if config and fetched_at >= marker.get("_removed_at", float("inf")):
+            return
+        if config or self._has_isis_label({"protocols": labels}):
+            self._mark_isis_for_removal(row, marker)
 
     def _isis_missing_tg(self, device):
         """The "TG n" `device` is on when no server in this client has that
@@ -555,21 +711,19 @@ class ISISHandler:
                 for iface, devices in self.parent.main_window.all_devices.items():
                     for device in devices:
                         if device.get("Device Name") == device_name:
-                            isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
                             if self._is_isis_pending_removal(device):
                                 # Device is marked for ISIS removal
                                 devices_to_remove_isis.append(device)
-                            elif isis_config:
+                            elif self._isis_config(device):
                                 # Device needs ISIS configuration applied
                                 devices_to_apply_isis.append(device)
         else:
             # If no ISIS table rows are selected, process all devices with ISIS configurations
             for iface, devices in self.parent.main_window.all_devices.items():
                 for device in devices:
-                    isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
                     if self._is_isis_pending_removal(device):
                         devices_to_remove_isis.append(device)
-                    elif isis_config:
+                    elif self._isis_config(device):
                         devices_to_apply_isis.append(device)
 
         # v0.5.214: run the network-heavy apply+remove work in a
@@ -677,13 +831,8 @@ class ISISHandler:
                 device_name = device.get("Device Name", "Unknown")
                 # Resolve server URL per device based on its TG/interface selection
                 per_device_server_url = self.parent._get_server_url_from_interface(device.get("Interface", "")) or server_url
-                # Use the canonical key name for ISIS configuration
-                isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
-                # Fallback: some legacy structures may store under protocols -> ISIS
-                if not isis_config and isinstance(device.get("protocols"), dict):
-                    proto = device.get("protocols", {})
-                    isis_config = proto.get("ISIS", {}) or proto.get("isis", {})
-                
+                isis_config = self._isis_config_to_send(device)
+
                 if not device_id or not isis_config:
                     results.append(
                         f"ℹ️ {device_name}: skipped (missing "
@@ -741,6 +890,7 @@ class ISISHandler:
                     continue
 
                 if response.status_code == 200:
+                    self._isis_applied(device, isis_config)
                     logger.info(f"ISIS configuration applied to server for {device_name}")
                     results.append(
                         f"✅ {device_name}: ISIS configuration applied"
@@ -851,10 +1001,7 @@ class ISISHandler:
             per_device_server_url = self.parent._get_server_url_from_interface(
                 device.get("Interface", "")) or server_url
 
-            isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
-            if not isis_config and isinstance(device.get("protocols"), dict):
-                proto = device.get("protocols", {})
-                isis_config = proto.get("ISIS", {}) or proto.get("isis", {})
+            isis_config = self._isis_config_to_send(device)
 
             if not device_id or not isis_config:
                 results.append(
@@ -896,6 +1043,7 @@ class ISISHandler:
                 continue
 
             if response.status_code == 200:
+                self._isis_applied(device, isis_config)
                 results.append(f"✅ {device_name}: ISIS configuration applied")
                 success_count += 1
             else:
@@ -934,7 +1082,6 @@ class ISISHandler:
         for device in devices:
             device_id = device.get("device_id")
             device_name = device.get("Device Name", "Unknown")
-            isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
 
             if not device_id:
                 results.append(f"ℹ️ {device_name}: skipped (no device_id)")
@@ -951,9 +1098,12 @@ class ISISHandler:
             if device_server_url:
                 reason = None
                 try:
+                    # Always the marker: without it the server takes this
+                    # for a Stop and keeps the config. Old sessions have it
+                    # in the protocols dict, not in isis_config.
                     isis_data = {"device_id": device_id,
                                  "device_name": device_name,
-                                 "isis_config": isis_config}
+                                 "isis_config": {"_marked_for_removal": True}}
                     response = requests.post(f"{device_server_url}/api/device/isis/stop",
                                              json=isis_data, timeout=10)
                     if response.status_code == 200:
@@ -976,11 +1126,14 @@ class ISISHandler:
 
             device.pop("is_is_config", None)
             device.pop("isis_config", None)
+            device.pop("_isis_unticked", None)
+            device.pop("_isis_edited", None)
             protocols = device.get("protocols")
-            if isinstance(protocols, dict):
-                protocols.pop("IS-IS", None)
-            elif isinstance(protocols, list) and "IS-IS" in protocols:
-                protocols.remove("IS-IS")
+            for label in self.ISIS_LABELS:
+                if isinstance(protocols, dict):
+                    protocols.pop(label, None)
+                elif isinstance(protocols, list) and label in protocols:
+                    protocols.remove(label)
             results.append(done)
             success_count += 1
 
@@ -1230,15 +1383,8 @@ class ISISHandler:
                     # from the dialog; this fallback only fires
                     # for legacy configs, where inferring from
                     # device address presence matches reality.
-                    ipv4_enabled = isis_config.get("ipv4_enabled") if isis_config else None
-                    if ipv4_enabled is None:
-                        ipv4_enabled = bool(device.get("ipv4_address") or
-                                            device.get("IPv4 Address"))
-
-                    ipv6_enabled = isis_config.get("ipv6_enabled") if isis_config else None
-                    if ipv6_enabled is None:
-                        ipv6_enabled = bool(device.get("ipv6_address") or
-                                            device.get("IPv6 Address"))
+                    ipv4_enabled, ipv6_enabled = (
+                        self._isis_families(device, isis_config) if isis_config else (False, False))
                     
                     # Get device VLAN interface from ISIS config
                     device_interface = isis_config.get("interface", iface)
@@ -1389,9 +1535,6 @@ class ISISHandler:
                             self.parent.isis_table.setItem(row, 2, QTableWidgetItem("Pending Removal"))
                         else:
                             # Show separate rows for IPv4 and IPv6 if enabled
-                            ipv4_enabled = isis_config.get("ipv4_enabled", False) if isis_config else False
-                            ipv6_enabled = isis_config.get("ipv6_enabled", False) if isis_config else False
-                            
                             if ipv4_enabled or ipv6_enabled:
                                 # Show protocol type based on enabled flags
                                 if ipv4_enabled and ipv6_enabled:
@@ -1690,14 +1833,7 @@ class ISISHandler:
             device_name = device_info.get("Device Name", "")
             device_id = device_info.get("device_id", "")
             
-            # Get ISIS config - handle both isis_config and is_is_config keys, and old dict format
-            isis_config = device_info.get("isis_config", {}) or device_info.get("is_is_config", {})
-            if not isis_config:
-                # Try old format for backward compatibility
-                protocols = device_info.get("protocols", {})
-                if isinstance(protocols, dict):
-                    isis_config = protocols.get("ISIS", {}) or protocols.get("IS-IS", {}) or protocols.get("isis", {})
-            
+            isis_config = self._isis_config_to_send(device_info)
             if not isis_config:
                 return True  # No ISIS config to apply
             if self._is_isis_pending_removal(device_info):
@@ -1727,6 +1863,7 @@ class ISISHandler:
             # Make synchronous request to the configure endpoint
             response = requests.post(f"{server_url}/api/device/isis/configure", json=isis_payload, timeout=30)
             if response.status_code == 200:
+                self._isis_applied(device_info, isis_config)
                 return True
 
             # Surface the actual server error so the caller can show
@@ -1808,23 +1945,9 @@ class ISISHandler:
                 # This ensures we always have a valid config to update
                 isis_config = current_isis_config.copy()
                 
-                # Ensure we preserve ipv4_enabled and ipv6_enabled from the original config
-                # If they're not in the config, try to infer from device's IP addresses
-                # Default to True if device has IP addresses, to ensure rows are shown
-                if "ipv4_enabled" not in current_isis_config:
-                    # Try to get from device's IPv4 address
-                    if device_info.get("ipv4_address") or device_info.get("IPv4 Address"):
-                        current_isis_config["ipv4_enabled"] = True
-                    else:
-                        # Default to True if we can't determine, to ensure rows are shown
-                        current_isis_config["ipv4_enabled"] = True
-                if "ipv6_enabled" not in current_isis_config:
-                    # Try to get from device's IPv6 address
-                    if device_info.get("ipv6_address") or device_info.get("IPv6 Address"):
-                        current_isis_config["ipv6_enabled"] = True
-                    else:
-                        # Default to True if we can't determine, to ensure rows are shown
-                        current_isis_config["ipv6_enabled"] = True
+                # Ensure we preserve ipv4_enabled and ipv6_enabled from the original config.
+                # One that is not in it stays out: the table then follows the addresses.
+                missing_flags = {"ipv4_enabled", "ipv6_enabled"} - current_isis_config.keys()
                 
                 # Detect which address family is selected (IPv4 or IPv6) from the table row
                 neighbor_type_item = self.parent.isis_table.item(row, 2)  # Column 2 is "Neighbor Type"
@@ -2171,6 +2294,9 @@ class ISISHandler:
                     # Debug logs disabled
                 
                 # Debug logs disabled
+                
+                for flag in missing_flags:
+                    isis_config.pop(flag, None)
                 
                 # Update the device using the protocol update method
                 # Note: This will update both is_is_config and isis_config for backward compatibility
@@ -3016,7 +3142,7 @@ class ISISHandler:
             # never finished configuring the protocol. Periodic monitoring on
             # such devices is just noise.
             def has_real_isis_config(device):
-                if not device.get("protocols") or "IS-IS" not in device.get("protocols", []):
+                if not self._has_isis_label(device):
                     return False
                 cfg = device.get("isis_config") or device.get("is_is_config") or {}
                 if not isinstance(cfg, dict):
