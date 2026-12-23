@@ -62,14 +62,35 @@ def _interface_label(device: Dict[str, Any]) -> Optional[str]:
     return device.get("Interface") or device.get("interface")
 
 
+def _protocol(device: Dict[str, Any], *labels: str) -> Optional[Dict[str, Any]]:
+    """The config of a protocol, {} when it is missing. None when the device
+    does not have the protocol, or Apply is about to remove it.
+
+    ``protocols`` is a list, a comma-separated text, or in old sessions
+    {label: config}. v0.5.428: IS-IS has two labels, and with "ISIS" (from an
+    older server) the device was not checked."""
+    protocols = device.get("protocols") or []
+    if isinstance(protocols, str):
+        protocols = [p.strip() for p in protocols.split(",")]
+    label = next((label for label in labels if label in protocols), None)
+    if label is None:
+        return None
+    keys = {"BGP": ("bgp_config",), "OSPF": ("ospf_config",)}.get(label, ("isis_config", "is_is_config"))
+    config = next((device[key] for key in keys if device.get(key)), None)
+    if not config and isinstance(protocols, dict):
+        config = protocols[label]
+    config = config if isinstance(config, dict) else {}
+    return None if config.get("_marked_for_removal") else config
+
+
 # ──────────────────────────────────────────────────── single-device checks
 def check_bgp_has_remote_asn(device: Dict[str, Any]) -> List[Dict[str, Any]]:
     """BGP enabled but bgp_config.bgp_remote_asn is missing → no session
     will ever form. Error-level (Apply will succeed but BGP stays
     Active forever)."""
-    if "BGP" not in (device.get("protocols") or []):
+    bgp = _protocol(device, "BGP")
+    if bgp is None:
         return []
-    bgp = device.get("bgp_config") or {}
     if not bgp.get("bgp_remote_asn"):
         return [_finding(
             LEVEL_ERROR, "BGP_NO_REMOTE_ASN",
@@ -85,7 +106,7 @@ def check_bgp_has_loopback(device: Dict[str, Any]) -> List[Dict[str, Any]]:
     """BGP without a loopback IPv4 → FRR's router-id falls back to a
     transient interface address which makes routes unstable. Warning-
     level (it'll come up, just brittle)."""
-    if "BGP" not in (device.get("protocols") or []):
+    if _protocol(device, "BGP") is None:
         return []
     loopback = (device.get("Loopback IPv4") or
                 device.get("loopback_ipv4") or "")
@@ -145,11 +166,10 @@ def check_isis_has_area(device: Dict[str, Any]) -> List[Dict[str, Any]]:
     """IS-IS without ``area_id`` → ``periodic_isis_status_check``
     silently auto-stops monitoring (see ``utils/devices_tab_isis.py``
     has_real_isis_config). Surface it explicitly."""
-    if "IS-IS" not in (device.get("protocols") or []):
+    isis = _protocol(device, "IS-IS", "ISIS")
+    if isis is None:
         return []
-    isis = (device.get("isis_config") or
-            device.get("is_is_config") or {})
-    if not isinstance(isis, dict) or not isis.get("area_id"):
+    if not isis.get("area_id"):
         return [_finding(
             LEVEL_WARNING, "ISIS_NO_AREA",
             "IS-IS is enabled but isis_config.area_id is empty — the "
@@ -163,10 +183,10 @@ def check_isis_has_area(device: Dict[str, Any]) -> List[Dict[str, Any]]:
 def check_ospf_has_area(device: Dict[str, Any]) -> List[Dict[str, Any]]:
     """OSPF without an area_id usually fails silently — FRR rejects the
     config and the adjacency never forms."""
-    if "OSPF" not in (device.get("protocols") or []):
+    ospf = _protocol(device, "OSPF")
+    if ospf is None:
         return []
-    ospf = device.get("ospf_config") or {}
-    if not isinstance(ospf, dict) or not ospf.get("area_id"):
+    if not ospf.get("area_id"):
         return [_finding(
             LEVEL_WARNING, "OSPF_NO_AREA",
             "OSPF is enabled but ospf_config.area_id is empty.",
