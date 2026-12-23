@@ -943,6 +943,21 @@ def test_device_start_and_apply_advertise_the_route_pools(rig, real_pools, how):
     assert real_pools() == {"ipv4", "ipv6"}
 
 
+def test_route_pools_that_come_with_the_apply(rig, real_pools):
+    """The server only knew those of an earlier Apply of BGP: IS-IS did not
+    advertise them, and Apply said it worked."""
+    rig.add_device()
+    pool = {"name": "new", "subnet": "192.0.2.0/24", "count": 2, "first_host": "192.0.2.1",
+            "last_host": "192.0.2.2", "increment_type": "host"}
+    resp = rig.apply(_client_config("ngt0", route_pools={"IPv4": ["new", "gone"]}), all_route_pools=[pool])
+    assert resp.status_code == 200
+    assert real_pools() == {"ipv4"}
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {f"{NET}:IPv4": ["new"]}
+    assert rig.db.get_route_pool("new")["route_count"] == 2
+    warning, = resp.get_json()["warnings"]
+    assert warning["unknown_pools"] == ["gone"] and "IPv4 IS-IS" in warning["message"]
+
+
 def test_route_pools_survive_what_the_client_reads_back(rig, real_pools):
     """The row lost them at Device Start; the next Apply sent the config
     without any and detached them for good."""
@@ -1344,16 +1359,16 @@ def test_missing_device_and_container_stay_404(rig, path):
 # ─── A deleted IS-IS must not come back from the database ────────────
 #
 # Live (23 Dec): Delete cleaned FRR but the row kept isis_config, and
-# /api/device/start (Start on the Devices tab, every BGP Apply)
-# configures what the row holds.
+# /api/device/start (Start on the Devices tab) configures what the row
+# holds. (Every BGP Apply calls it too, for BGP.)
 
 
-def _device_start(rig):
+def _device_start(rig, *also):
     """What the Devices tab sends: protocols, but no configs."""
     rig.srv.device_db.update_device(DEVICE_ID, {"status": "Running"})
     return rig.post("/api/device/start", {
         "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0",
-        "vlan": "0", "ipv4": "10.77.0.1", "ipv6": "", "protocols": ["BGP", "IS-IS"]})
+        "vlan": "0", "ipv4": "10.77.0.1", "ipv6": "", "protocols": ["BGP", "IS-IS", *also]})
 
 
 def _assert_forgotten(rig, protocols):
@@ -2527,7 +2542,7 @@ def test_device_start_restores_a_stopped_isis_on_a_dhcp_client(
     with patch("time.sleep"), \
          patch("utils.bgp.configure_bgp_for_device") as bgp, \
          patch("utils.ospf.configure_ospf_neighbor", return_value=True) as ospf:
-        assert _protocol_errors(_device_start(rig)) is None
+        assert _protocol_errors(_device_start(rig, "OSPF")) is None
     assert rig.frr.isis_ifaces() == {"ngt0", "lo"} and ROUTER in rig.frr.routers
     assert rig.row()["isis_running"]
     assert not bgp.called  # no BGP on a DHCP client, and that is no error
@@ -2857,8 +2872,9 @@ def test_newer_device_apply_wins(rig, quiet_host, newer_first):
     assert _metrics(rig) == ("77", "77")
 
 
-@pytest.mark.parametrize("write", [1, 2])
-def test_isis_applied_before_device_apply_writes_the_row(rig, quiet_host, monkeypatch, write):
+# `read`: the row is read once at the start, then before each write
+@pytest.mark.parametrize("read", [1, 2, 3])
+def test_isis_applied_before_device_apply_writes_the_row(rig, quiet_host, monkeypatch, read):
     """It came in later than Device Apply, so it stays."""
     rig.add_device(protocols=["BGP", "IS-IS"])
     real, seen, answers, thread = rig.db.get_device, [], [], threading.Thread
@@ -2867,7 +2883,7 @@ def test_isis_applied_before_device_apply_writes_the_row(rig, quiet_host, monkey
         row = real(device_id, *a, **k)
         if sys._getframe(1).f_code.co_name == "apply_device":
             seen.append(1)
-            if len(seen) == write:
+            if len(seen) == read:
                 with patch.object(threading, "Thread", thread):  # _device_apply_held holds them back
                     answers.append(rig.apply(_client_config(metric="77")).status_code)
         return row
@@ -2921,7 +2937,7 @@ def test_device_start_names_bgp_and_ospf_too(rig, quiet_host, container, bgp, os
     with patch("time.sleep"), \
          patch("utils.bgp.configure_bgp_for_device", side_effect=[bgp]), \
          patch("utils.ospf.configure_ospf_neighbor", side_effect=[ospf]):
-        assert _protocol_errors(_device_start(rig)) == errors
+        assert _protocol_errors(_device_start(rig, "OSPF")) == errors
     assert ROUTER in rig.frr.routers
 
 

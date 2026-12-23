@@ -15,7 +15,8 @@ import logging
 import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.server_errors import request_error_reason, response_reason
+from utils.server_errors import (
+    answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
 
 logger = logging.getLogger(__name__)
 
@@ -580,13 +581,6 @@ class ISISHandler:
         if config.get(flag) is False and not has[af]:
             config[flag] = True
 
-    @staticmethod
-    def _keep_old_format_isis(device):
-        """Device Apply turns a protocols dict into a list of names: move the
-        IS-IS config, or its removal marker, out of it first."""
-        if isinstance(device.get("protocols"), dict) and ISISHandler._isis_config(device):
-            device["isis_config"] = ISISHandler._isis_config(device)
-
     def _mark_isis_for_removal(self, device, marker=None):
         """Mark as Delete does, on a device that may have lost the label too."""
         protocols = self.parent._convert_protocols_to_array(device.get("protocols"))
@@ -892,9 +886,8 @@ class ISISHandler:
                 if response.status_code == 200:
                     self._isis_applied(device, isis_config)
                     logger.info(f"ISIS configuration applied to server for {device_name}")
-                    results.append(
-                        f"✅ {device_name}: ISIS configuration applied"
-                    )
+                    results.append(applied_line(
+                        device_name, "ISIS configuration applied", answer_warnings(response)))
                     success_count += 1
                 else:
                     try:
@@ -1044,7 +1037,8 @@ class ISISHandler:
 
             if response.status_code == 200:
                 self._isis_applied(device, isis_config)
-                results.append(f"✅ {device_name}: ISIS configuration applied")
+                results.append(applied_line(
+                    device_name, "ISIS configuration applied", answer_warnings(response)))
                 success_count += 1
             else:
                 try:
@@ -1864,6 +1858,7 @@ class ISISHandler:
             response = requests.post(f"{server_url}/api/device/isis/configure", json=isis_payload, timeout=30)
             if response.status_code == 200:
                 self._isis_applied(device_info, isis_config)
+                keep_apply_warnings(device_info, response)
                 return True
 
             # Surface the actual server error so the caller can show

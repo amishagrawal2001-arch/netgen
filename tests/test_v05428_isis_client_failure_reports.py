@@ -19,7 +19,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import requests  # noqa: E402
 from PyQt5.QtCore import QThread, QTimer  # noqa: E402
-from PyQt5.QtWidgets import QMessageBox, QTreeWidget, QWidget  # noqa: E402
+from PyQt5.QtWidgets import QCheckBox, QMessageBox, QTreeWidget, QWidget  # noqa: E402
 
 from traffic_client.menu_actions import TrafficGenClientMenuAction  # noqa: E402
 
@@ -1567,8 +1567,7 @@ def test_stop_404_does_not_say_it_may_still_be_running(env, protocol, key, slug,
     assert "Failed" not in seen["title"] and protocol in seen["title"]
     assert "Could not" not in seen["summary"]
     assert "may still be running" not in seen["summary"]
-    where = "their" if protocol == "IS-IS" else "the selected"
-    assert f"2 of 3 device(s) not found on {where} server" in seen["summary"]
+    assert "2 of 3 device(s) not found on their server" in seen["summary"]
     assert [line[:7] for line in seen["results"]] == ["ℹ️ dev2", "ℹ️ dev3"]
     assert all("Device not found" in line for line in seen["results"])
 
@@ -1647,31 +1646,113 @@ def _toggle_isis(env, monkeypatch, starting=True):
 
 
 @pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])
-def test_toggle_isis_asks_the_server_that_runs_the_device(env, starting):
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_toggle_asks_the_server_that_runs_the_device(env, protocol, key, slug, config, starting):
     """As Apply and Delete. Its device on another server got a 404 from the
-    selected one, and its IS-IS went on running."""
-    env.add("dev1", "d1")
-    env.add("dev2", "d2", iface="TG 1 - ngt1")
+    selected one, and its protocol went on running."""
+    env.add("dev1", "d1", protocol=protocol, key=key, config=config)
+    env.add("dev2", "d2", iface="TG 1 - ngt1", protocol=protocol, key=key, config=config)
     act = "start" if starting else "stop"
     env.answer = FAIL_JSON
-    env.tab._toggle_protocol_action("IS-IS", starting=starting)
+    env.tab._toggle_protocol_action(protocol, starting=starting)
     assert env.spin(lambda: env.results)
     assert {u: b["device_id"] for u, b in env.posts} == {
-        f"{SERVER}/api/device/isis/{act}": "d1", f"{OTHER_SERVER}/api/device/isis/{act}": "d2"}
+        f"{SERVER}/api/device/{slug}/{act}": "d1", f"{OTHER_SERVER}/api/device/{slug}/{act}": "d2"}
 
 
 @pytest.mark.parametrize("alone", [False, True])
-def test_toggle_isis_names_a_device_whose_server_is_not_here(env, alone):
-    env.add("dev2", "d2", iface="TG 1 - ngt1")
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS[2:])
+def test_toggle_names_a_device_whose_server_is_not_here(env, protocol, key, slug, config, alone):
+    env.add("dev2", "d2", iface="TG 1 - ngt1", protocol=protocol, key=key, config=config)
     if not alone:
-        env.add("dev1", "d1")
+        env.add("dev1", "d1", protocol=protocol, key=key, config=config)
     _remove_server_tg1(env)
-    env.tab._toggle_protocol_action("IS-IS", starting=False)
+    env.tab._toggle_protocol_action(protocol, starting=False)
     assert env.spin(lambda: env.results)
     assert [b["device_id"] for _, b in env.posts] == ([] if alone else ["d1"])
     seen, = env.results
-    assert f"Could not stop IS-IS on 1 of {1 if alone else 2} device(s)" in seen["summary"]
+    assert f"Could not stop {protocol} on 1 of {1 if alone else 2} device(s)" in seen["summary"]
     assert seen["results"] == ["❌ dev2: its server (TG 1) is not in this client"]
+
+
+@pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS[:2])
+def test_toggle_goes_where_apply_goes_without_an_own_server(env, protocol, key, slug, config, starting):
+    """A server that was removed and added again has another number. Apply
+    used the selected server, but Stop was refused. A 404 there is not
+    "nothing to stop": the device may run on the server that is gone."""
+    env.add("dev2", "d2", iface="TG 1 - ngt1", protocol=protocol, key=key, config=config)
+    _remove_server_tg1(env)
+    env.answer = GONE
+    act = "start" if starting else "stop"
+    env.tab._toggle_protocol_action(protocol, starting=starting)
+    assert env.spin(lambda: env.results)
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/{slug}/{act}"]
+    seen, = env.results
+    assert f"Could not {act} {protocol} on 1 of 1 device(s)" in seen["summary"]
+    assert seen["results"] == [
+        "❌ dev2: not found on the selected server, and its own (TG 1) is not in this client"]
+
+
+@pytest.mark.parametrize("action", ["start", "stop"])
+def test_device_start_and_stop_ask_the_server_that_runs_the_device(env, action):
+    from widgets.devices_tab import DeviceOperationWorker
+    devices = [env.add("dev1", "d1"), env.add("dev2", "d2", iface="TG 1 - ngt1")]
+    DeviceOperationWorker(action, [(r, d["Device Name"], d) for r, d in enumerate(devices)],
+                          SERVER, env.tab).run()
+    assert {b["device_id"]: u for u, b in env.posts} == {
+        "d1": f"{SERVER}/api/device/{action}", "d2": f"{OTHER_SERVER}/api/device/{action}"}
+
+
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_device_apply_goes_to_the_server_that_runs_the_device(env, protocol, key, slug, config):
+    """It went to the selected one, where Stop no longer looks for it."""
+    device = env.add("dev2", "d2", iface="TG 1 - ngt1", protocol=protocol, key=key, config=config)
+    assert env.tab._apply_device_to_server_sync(SERVER, device)
+    assert {u for u, _ in env.posts} == {
+        f"{OTHER_SERVER}/api/device/apply", f"{OTHER_SERVER}/api/device/{slug}/configure"}
+
+
+def test_device_apply_shows_what_the_server_warned_of(env):
+    """It went to the log only, unless another device had failed."""
+    from widgets.devices_tab import MultiDeviceApplyWorker
+    good, bad, failed = (env.add(name, name) for name in ("good", "bad", "failed"))
+    bad["_apply_warnings"] = [{"message": "pool x does not exist"}, {"message": "10.0.0.2 is still stopped"}]
+    failed.update(_apply_warnings=[{"message": "not shown"}], _apply_error="refused")
+    env.tab.multi_device_apply_worker = MultiDeviceApplyWorker(
+        [(0, good), (1, bad), (2, failed)], SERVER, env.tab)
+    env.tab._on_multi_device_apply_finished(["✅ good: applied", "⚠ bad: applied"], 2, 0)
+    assert [(r["title"], r["results"]) for r in env.results] == [
+        ("Applied with Warnings", ["⚠️ bad: pool x does not exist; 10.0.0.2 is still stopped"])]
+
+
+def test_an_apply_that_works_forgets_the_error_of_the_last_one(env):
+    device = env.add("dev1", "d1", _apply_error="refused", _apply_error_details={"force_supported": True})
+    assert env.tab._apply_device_to_server_sync(SERVER, device)
+    assert "_apply_error" not in device and "_apply_error_details" not in device
+
+
+def test_the_pool_dialog_keeps_the_type_of_a_pool(env, monkeypatch):
+    """Saved without it, a pool of networks was advertised as single hosts."""
+    from widgets import add_bgp_route_dialog as dialogs
+    pools = [{"name": n, "subnet": f"10.{i}.0.0/24", "address_family": "ipv4", "count": 3,
+              "first_host": "", "last_host": "", "increment_type": t}
+             for i, (n, t) in enumerate((("net", "network"), ("hosts", "host"), ("old", "network")))]
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _response(200, {"pools": pools}))
+    monkeypatch.setattr(requests, "delete", lambda *a, **kw: _response(200, {}))
+    dialog = dialogs.ManageRoutePoolsDialog(env.mw, [], SERVER)
+    try:
+        dialog.load_pools_from_database()
+        dialog.populate_pools_table()
+        kinds = lambda: {p["name"]: p["increment_type"] for p in dialog.route_pools}
+        assert kinds() == {"net": "network", "hosts": "host", "old": "network"}
+        dialog.remove_pool_row(2)
+        assert kinds() == {"net": "network", "hosts": "host"}
+        dialog.pools_table.cellWidget(1, 0).setChecked(True)
+        dialog.delete_selected_pools()
+        assert kinds() == {"net": "network"}
+    finally:
+        dialog.deleteLater()
 
 
 @pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])

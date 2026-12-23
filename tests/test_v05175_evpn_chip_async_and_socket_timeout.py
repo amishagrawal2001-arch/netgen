@@ -83,25 +83,39 @@ def test_evpn_chip_failed_leaves_previous_count():
     assert "Leave previous count" in body
 
 
-def test_evpn_chip_constructible_without_ui_freeze():
-    """Smoke test: the chip can be constructed and refresh()
-    called against an unresolvable URL without blocking. The
-    thread starts; we don't await it."""
+def test_evpn_chip_constructible_without_ui_freeze(monkeypatch):
+    """refresh() returns while the server does not answer: the fetch runs
+    in a thread of its own.
+
+    v0.5.428: the thread ends by itself. It was killed with terminate(),
+    and one that held the GIL at that moment froze the whole test run."""
+    import threading
+    import requests
     from PyQt5.QtWidgets import QApplication
+    from widgets import evpn_active_chip
     app = QApplication.instance() or QApplication(sys.argv)
-    from widgets.evpn_active_chip import EvpnActiveChip
-    chip = EvpnActiveChip(
+    asked, answer = threading.Event(), threading.Event()
+
+    def no_answer_yet(*_a, **_kw):
+        asked.set()
+        answer.wait(10)
+        raise requests.exceptions.ConnectionError("no such host")
+
+    monkeypatch.setattr(evpn_active_chip.requests, "get", no_answer_yet)
+    chip = evpn_active_chip.EvpnActiveChip(
         lambda: "http://no-such-host.invalid:5050",
         poll_interval_ms=0,
     )
     chip.refresh()
-    # The fetch is now in-flight on a worker thread; the test
-    # exits without waiting (Qt will tear the thread down on
-    # cleanup). The point is: refresh() returned IMMEDIATELY.
-    assert chip._fetch_in_flight is not None
-    # Cleanup — stop the worker so it doesn't outlive the test.
-    chip._fetch_in_flight.terminate()
-    chip._fetch_in_flight.wait(2000)
+    thread = chip._fetch_in_flight
+    try:
+        assert thread is not None and asked.wait(5)
+        assert thread.isRunning()
+    finally:
+        answer.set()
+        assert thread.wait(5000)
+    app.processEvents()
+    assert chip._fetch_in_flight is None
     chip.deleteLater()
 
 

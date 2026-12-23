@@ -351,20 +351,20 @@ def test_b7_marker():
 
 
 def test_b8_startup_version_constant_exists():
-    src = _server_src()
-    assert "_STARTUP_NETGEN_VERSION" in src
-    # Must be captured at module load, NOT in the health handler.
-    idx = src.index("_STARTUP_NETGEN_VERSION")
-    # Should not be preceded by 'def ' on the same-ish body.
-    # Simpler check: it should appear near the top (before line
-    # ~500), which is module scope.
-    line_no = src[:idx].count("\n") + 1
-    assert line_no < 500, (
-        f"_STARTUP_NETGEN_VERSION defined at line {line_no} — "
-        f"expected module-scope (top of file). Otherwise it will "
-        f"re-read on-disk metadata every call and defeat the "
-        f"drift-detection."
-    )
+    # Must be set when the module loads, NOT in the health handler: there it
+    # would re-read the on-disk metadata and defeat the drift detection.
+    # (Was "above line 500", which any new code at the top of the file broke.)
+    import ast
+
+    def assigns(node):
+        return any(isinstance(n, ast.Assign) and any(
+            getattr(t, "id", "") == "_STARTUP_NETGEN_VERSION" for t in n.targets)
+            for n in ast.walk(node))
+
+    where = [n for n in ast.parse(_server_src()).body if assigns(n)]
+    assert where, "_STARTUP_NETGEN_VERSION is not set anywhere"
+    assert all(isinstance(n, (ast.Assign, ast.Try)) for n in where), (
+        "_STARTUP_NETGEN_VERSION is set inside a function")
 
 
 def test_b8_health_returns_running_version():

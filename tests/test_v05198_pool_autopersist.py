@@ -50,12 +50,19 @@ def test_configure_bgp_reads_all_route_pools_from_payload():
     )
 
 
+def _configure_bgp_source():
+    """v0.5.428: the loop is in a helper that OSPF and IS-IS use as well."""
+    import run_tgen_server as srv
+    src = inspect.getsource(srv.configure_bgp)
+    assert '_store_sent_route_pools(data.get("all_route_pools"), route_pools_per_neighbor)' in src
+    return src + inspect.getsource(srv._store_sent_route_pools)
+
+
 def test_configure_bgp_persists_payload_pools_to_db():
     """For each pool in `all_route_pools`, the server must call
     `device_db.add_route_pool(...)` so the DB stays in sync with
     what the client thinks the world looks like."""
-    import run_tgen_server as srv
-    src = inspect.getsource(srv.configure_bgp)
+    src = _configure_bgp_source()
     assert "device_db.add_route_pool" in src, (
         "configure_bgp doesn't persist payload pools — the auto-"
         "persist step is missing."
@@ -67,8 +74,7 @@ def test_configure_bgp_translates_client_field_names():
     expects {name, route_count, first_host_ip, last_host_ip}. The
     fix must translate — otherwise add_route_pool silently drops
     fields and every pool ends up as count=1."""
-    import run_tgen_server as srv
-    src = inspect.getsource(srv.configure_bgp)
+    src = _configure_bgp_source()
     # Both the client name AND the DB name should be looked at (so
     # a payload from an older or a batch-API source still works).
     assert 'route_count' in src
@@ -81,8 +87,7 @@ def test_configure_bgp_persist_is_idempotent():
     update_route_pool — so calling configure_bgp twice with the
     same payload must not error out. Lock in that
     add_route_pool is what we call (not INSERT-only)."""
-    import run_tgen_server as srv
-    src = inspect.getsource(srv.configure_bgp)
+    src = _configure_bgp_source()
     # We DON'T want INSERT-only path bypassing the exists check.
     assert 'add_route_pool' in src
     # And a defensive try/except around it so a bad row doesn't
@@ -96,8 +101,7 @@ def test_configure_bgp_translates_count_and_first_last_host():
     mapped into DB fields BEFORE handing to add_route_pool.
     Confirms the mapping (not just that DB field names are
     mentioned somewhere)."""
-    import run_tgen_server as srv
-    src = inspect.getsource(srv.configure_bgp)
+    src = _configure_bgp_source()
     # Look for lookups that fall back client→db field name.
     assert '_p.get("count"' in src
     assert '_p.get("first_host"' in src
