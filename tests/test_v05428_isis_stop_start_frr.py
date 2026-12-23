@@ -718,6 +718,54 @@ def test_start_with_marker_only_config_uses_stored_config(rig):
 # ─── Failure reporting and unchanged guarantees ──────────────────────
 
 
+@pytest.mark.parametrize("call", ["toggle", "cleanup"])
+def test_real_failure_is_reported_and_db_keeps_running(rig, call):
+    rig.add_device()
+    rig.configure()
+    rig.frr.reject[f"no {ROUTER}"] = "% Configuration failed.\n\nError type: generic"
+    resp = rig.toggle("stop") if call == "toggle" else rig.cleanup()
+    assert resp.status_code == 500
+    assert "% Configuration failed." in resp.get_json()["error"]
+    row = rig.row()
+    assert row["isis_running"] and row["isis_state"] != "Down"
+
+
+def test_failure_reason_does_not_leak_into_the_next_call(rig):
+    from utils import isis
+    rig.add_device()
+    rig.configure()
+    rig.frr.reject[f"no {ROUTER}"] = "% Configuration failed."
+    assert isis.stop_isis_neighbor(DEVICE_ID, DEVICE_NAME) is False
+    rig.frr.reject.clear()
+    assert isis.stop_isis_neighbor(DEVICE_ID, DEVICE_NAME) is True
+    assert isis.pop_isis_error() == ""
+
+
+def test_start_failure_names_the_reason(rig):
+    rig.add_device()
+    rig.frr.reject[f"net {NET}"] = "% Invalid NET"
+    resp = rig.toggle("start")
+    assert resp.status_code == 500
+    assert resp.get_json()["error"] == "Failed to start ISIS: % Invalid NET"
+    assert not rig.row()["isis_running"]
+
+
+def test_vrf_probe_failure_leaves_frr_and_db_alone(rig):
+    from utils import isis
+    rig.add_device()
+    rig.configure()
+    config = rig.frr.running_config()
+    del rig.frr.sessions[:]
+    with patch("utils.isis._isis_vrf_suffix",
+               side_effect=isis.IsisVrfProbeError("vrf probe timed out")):
+        for resp in (rig.toggle("stop"), rig.cleanup(), rig.toggle("start")):
+            assert resp.status_code == 500
+            assert "vrf probe timed out" in resp.get_json()["error"]
+    assert rig.frr.sessions == []
+    assert rig.frr.running_config() == config
+    assert rig.row()["isis_running"]
+
+
 def test_stop_and_start_hold_the_device_lock(rig):
     from utils import isis
     rig.add_device()

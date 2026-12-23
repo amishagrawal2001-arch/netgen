@@ -3800,7 +3800,9 @@ def device_isis_start():
             }), 200
         else:
             logging.error(f"[ISIS START] Failed to start ISIS for {device_name}")
-            return jsonify({"error": "Failed to start ISIS"}), 500
+            from utils.isis import pop_isis_error
+            reason = pop_isis_error()
+            return jsonify({"error": "Failed to start ISIS" + (f": {reason}" if reason else "")}), 500
             
     except Exception as e:
         logging.error(f"[ISIS START ERROR] Error starting ISIS: {e}")
@@ -3884,7 +3886,9 @@ def stop_isis():
             }), 200
         else:
             logging.error(f"[ISIS STOP] Failed to stop ISIS for {device_name}")
-            return jsonify({"error": "Failed to stop ISIS"}), 500
+            from utils.isis import pop_isis_error
+            reason = pop_isis_error()
+            return jsonify({"error": "Failed to stop ISIS" + (f": {reason}" if reason else "")}), 500
             
     except Exception as e:
         logging.error(f"[ISIS STOP ERROR] Error stopping ISIS: {e}")
@@ -4073,7 +4077,9 @@ def cleanup_isis():
             }), 200
         else:
             logging.error(f"[ISIS CLEANUP] Failed to clean up ISIS for device {device_id}")
-            return jsonify({"error": "Failed to clean up ISIS configuration"}), 500
+            from utils.isis import pop_isis_error
+            reason = pop_isis_error()
+            return jsonify({"error": "Failed to clean up ISIS configuration" + (f": {reason}" if reason else "")}), 500
             
     except Exception as e:
         logging.error(f"[ISIS CLEANUP ERROR] Error cleaning up ISIS: {e}")

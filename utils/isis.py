@@ -45,6 +45,31 @@ def _vtysh_output_has_error(output: str) -> bool:
     return False
 
 
+# v0.5.428: why the last start / stop on this thread returned False, so
+# a route can put it in its JSON error. The functions keep their bool
+# result; thread-local because Flask serves requests on threads.
+_ISIS_LAST_ERROR = threading.local()
+
+
+def _note_isis_error(reason: Any) -> None:
+    _ISIS_LAST_ERROR.reason = " ".join(str(reason).split())[:200]
+
+
+def pop_isis_error() -> str:
+    """Reason of the last failed start / stop on this thread, "" if none."""
+    reason = getattr(_ISIS_LAST_ERROR, "reason", "")
+    _ISIS_LAST_ERROR.reason = ""
+    return reason
+
+
+def _vtysh_first_error(output: str) -> str:
+    """The first "% ..." line of vtysh output that marks an error."""
+    for line in (output or "").splitlines():
+        if _vtysh_output_has_error(line):
+            return line.strip()
+    return ""
+
+
 # v0.5.417 (audit stream-FF8): per-device lock so concurrent
 # Apply/Start/Stop clicks on the same device don't step on each
 # other's `configure terminal` state. Mirrors v0.5.383 X1 (BGP) and
@@ -637,6 +662,7 @@ def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_
     device lock, then dispatches to `_configure_isis_neighbor_locked`.
     """
     with _isis_device_lock(device_id):
+        _note_isis_error("")
         return _configure_isis_neighbor_locked(
             device_id, isis_config, device_name=device_name, ipv4=ipv4, ipv6=ipv6,
         )
@@ -1037,6 +1063,7 @@ def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isi
         True if successful, False otherwise
     """
     with _isis_device_lock(device_id):
+        _note_isis_error("")
         return _start_isis_neighbor_locked(device_id, device_name, container_id, isis_config)
 
 
@@ -1088,6 +1115,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
                 f"({device_id}) and no VLAN column in the DB. Refusing to fall "
                 f"back to hardcoded `vlan20` (v0.5.417 FF7)."
             )
+            _note_isis_error("no usable interface configured")
             return False
 
         # Also ensure router-level config is present to match what stop removes
@@ -1101,6 +1129,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             )
         except IsisNetError as _net_exc:
             logger.error(f"[ISIS START] {_net_exc}")
+            _note_isis_error(_net_exc)
             return False
         level = isis_config.get("level", "Level-2")
         level_map = {"Level-1": "level-1-only", "Level-2": "level-2-only", "Level-1-2": "level-1-2"}
@@ -1113,6 +1142,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             _vrf_suffix = _isis_vrf_suffix(device_id)
         except IsisVrfProbeError as _vrf_exc:
             logger.error(f"[ISIS START] {_vrf_exc}")
+            _note_isis_error(_vrf_exc)
             return False
 
         # Determine address families based on device IP configuration.
@@ -1213,6 +1243,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
                 f"error markers despite rc=0; refusing to report success. "
                 f"Output:\n{stdout}"
             )
+            _note_isis_error(_vtysh_first_error(stdout))
             return False
 
         if exit_code == 0:
@@ -1239,6 +1270,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             return True
         else:
             logger.error(f"[ISIS START] Failed to start ISIS for {device_name}: exit_code={exit_code}")
+            _note_isis_error(_vtysh_first_error(stdout) or f"vtysh exit code {exit_code}")
             return False
             
     except subprocess.TimeoutExpired:
@@ -1246,6 +1278,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
         return False
     except Exception as e:
         logger.error(f"[ISIS START] Error starting ISIS for {device_name}: {e}")
+        _note_isis_error(e)
         return False
 
 def stop_isis_neighbor(device_id: str, device_name: str = None, container_id: str = None, isis_config: Dict[str, Any] = None) -> bool:
@@ -1266,6 +1299,7 @@ def stop_isis_neighbor(device_id: str, device_name: str = None, container_id: st
         True if successful, False otherwise
     """
     with _isis_device_lock(device_id):
+        _note_isis_error("")
         return _stop_isis_neighbor_locked(device_id, device_name, container_id, isis_config)
 
 
@@ -1327,6 +1361,7 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
             _vrf_suffix = _isis_vrf_suffix(device_id)
         except IsisVrfProbeError as _vrf_exc:
             logger.error(f"[ISIS STOP] {_vrf_exc}")
+            _note_isis_error(_vrf_exc)
             return False
 
         # v0.5.428: ask FRR which interfaces run IS-IS instead of
@@ -1418,6 +1453,7 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
 
         if result.exit_code != 0:
             logger.error(f"[ISIS STOP] Command failed: {_stop_output}")
+            _note_isis_error(_vtysh_first_error(_stop_output) or f"vtysh exit code {result.exit_code}")
             return False
 
         # v0.5.417 (audit stream-FF3): vtysh returns rc=0 even when
@@ -1428,6 +1464,7 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
                 f"error markers despite rc=0; refusing to report success. "
                 f"Output:\n{_stop_output}"
             )
+            _note_isis_error(_vtysh_first_error(_stop_output))
             return False
             
         # Update database with ISIS status - clear ISIS config and status
@@ -1457,6 +1494,7 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
             
     except Exception as e:
         logger.error(f"[ISIS STOP] Error stopping ISIS: {e}")
+        _note_isis_error(e)
         import traceback
         logger.error(f"[ISIS STOP] Traceback: {traceback.format_exc()}")
         return False
