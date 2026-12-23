@@ -21412,6 +21412,42 @@ def _ensure_netgen_caps_override_deployed():
         )
 
 
+def _keep_tarball_shim(new_bytes, current_bytes):
+    """Return new_bytes in the tarball's shim form when current_bytes has it.
+
+    v0.5.428. The tarball build (.github/workflows/build-server-tarball.yml)
+    writes bin/netgen-{install,upgrade,uninstall} as:
+        line 1   #!/bin/sh
+        line 2   the sh/Python shim: three double quotes, then
+                 exec" "$(dirname "$(readlink -f "$0")")/../netgen-venv/bin/python3" "$0" "$@"
+        line 3   the source's line 2 without its opening three quotes
+        line 4+  the source from its line 3 on
+    so the script runs under the bundled Python from any path. The wheel's
+    resources/tarball/netgen-upgrade is the plain source
+    (#!/usr/bin/env python3): copying it over verbatim dropped the shim,
+    so every later upgrade ran under whatever python3 was on PATH.
+
+    When current_bytes starts with the shim, rewrite new_bytes the same
+    way, keeping current_bytes' own first two lines, so the result is
+    byte-identical to a fresh tarball build of the same source and an
+    in-sync install compares equal. Otherwise (dev checkout, installs
+    without the shim, or new_bytes not laid out like the source) return
+    new_bytes unchanged. run_tgen_server.py and
+    scripts/tarball/netgen-upgrade carry identical copies of this
+    function (pinned by tests/test_v05428_upgrade_selfheal_keeps_shim.py).
+    """
+    cur = current_bytes.split(b"\n", 2)
+    if (len(cur) < 3 or cur[0] != b"#!/bin/sh"
+            or not cur[1].startswith(b'"""exec" ')):
+        return new_bytes
+    new = new_bytes.split(b"\n", 2)
+    if (len(new) < 3 or not new[0].startswith(b"#!")
+            or new[0] == b"#!/bin/sh"
+            or not new[1].startswith(b'"""')):
+        return new_bytes
+    return b"\n".join((cur[0], cur[1], new[1][3:], new[2]))
+
+
 def _ensure_netgen_upgrade_script_deployed():
     """v0.5.49: self-heal /opt/netgen-server/bin/netgen-upgrade
     from the wheel-bundled copy.
@@ -21486,7 +21522,6 @@ def _ensure_netgen_upgrade_script_deployed():
             f"copy: {e} — skipping self-heal"
         )
         return
-    bundled_sha = hashlib.sha256(bundled_bytes).hexdigest()
     existing_bytes = b""
     if os.path.isfile(dst):
         try:
@@ -21497,6 +21532,10 @@ def _ensure_netgen_upgrade_script_deployed():
                 f"[NETGEN-UPGRADE SELFHEAL] couldn't read {dst}: "
                 f"{e} — will try to replace"
             )
+    # v0.5.428: keep the tarball's sh/Python shim (bundled Python) when
+    # the installed copy has it; see _keep_tarball_shim.
+    bundled_bytes = _keep_tarball_shim(bundled_bytes, existing_bytes)
+    bundled_sha = hashlib.sha256(bundled_bytes).hexdigest()
     existing_sha = hashlib.sha256(existing_bytes).hexdigest()
     if existing_sha == bundled_sha:
         logging.debug(
