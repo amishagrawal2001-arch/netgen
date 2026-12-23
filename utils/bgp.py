@@ -1700,6 +1700,11 @@ def _drop_policy_lines(blocks: List[tuple], is_ours) -> List[str]:
 def _bgp_removal_lines(running_config: str, device_id: str, vrf_name: str) -> List[str]:
     """All it takes to remove the device's BGP; empty when it is gone.
 
+    The neighbors are shut down first. FRR closes their sessions without a
+    word on `no router bgp`; with graceful restart, which our template turns
+    on, the peer takes that for a restart and keeps our routes, for up to
+    six minutes with FRR on the other side. A shutdown ends them at once.
+
     `router bgp` goes last. FRR 8.5.2's bgpd crashes (signal 11) when a
     route-map that was deleted and created again, as every re-apply of
     route pools does, is deleted right after the BGP that used it."""
@@ -1713,7 +1718,12 @@ def _bgp_removal_lines(running_config: str, device_id: str, vrf_name: str) -> Li
                     or re.fullmatch(r"(RM|PL)-(EXPORT|IMPORT)(-.+)?", name))
 
     rest = [b for b in _bgp_blocks(running_config) if b[0] not in clauses]
-    return _drop_policy_lines(rest, _is_ours) + [f"no {clause}" for clause in clauses]
+    goodbye = []
+    for inst in instances:
+        up = [neighbor for neighbor, shut_down in inst["neighbors"].items() if not shut_down]
+        if up:
+            goodbye += [inst["clause"], *(f"neighbor {neighbor} shutdown" for neighbor in up), "exit"]
+    return goodbye + _drop_policy_lines(rest, _is_ours) + [f"no {clause}" for clause in clauses]
 
 
 def remove_bgp_from_frr(container, device_id: str, vrf_name: str) -> List[str]:

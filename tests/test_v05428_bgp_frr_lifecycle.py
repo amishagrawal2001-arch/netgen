@@ -1234,6 +1234,22 @@ def test_delete_removes_bgp_from_frr_and_the_database(rig, cfg):
     assert_bgp_deleted(rig)
 
 
+def test_delete_says_goodbye_to_the_neighbors_first(rig):
+    """`no router bgp` closes the sessions without a word. With graceful
+    restart, which the image's template turns on, the peer takes that for a
+    restart: measured on FRR 8.5.2 it kept the deleted device's routes for
+    six minutes. After a shutdown it dropped them within 2 s."""
+    assert rig.configure(config(v4=f"{A4}, {B4}", pools={A4: ["p4"]})) == 200, rig.last
+    rig.frr.session(["configure terminal", CLAUSE, f"neighbor {B4} shutdown", "end"])   # stopped by the user
+    sent = len(rig.frr.commands)
+    assert rig.delete() == 200, rig.last
+    lines = rig.frr.commands[sent:]
+    end = lines.index(f"no {CLAUSE}")
+    assert [l for l in lines if l.endswith(" shutdown")] == [f"neighbor {A4} shutdown", f"neighbor {A6} shutdown"]
+    assert max(i for i, l in enumerate(lines) if l.endswith(" shutdown")) < end
+    assert_bgp_deleted(rig)
+
+
 def test_delete_right_after_pools_were_applied_again_keeps_bgpd_alive(rig):
     cfg = config(pools={A4: ["p4"], A6: ["p6"]})
     assert rig.configure(cfg) == 200
