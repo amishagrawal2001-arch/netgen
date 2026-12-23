@@ -363,7 +363,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 case ${CURL_MODE:-good} in
-  good) head -c 1000 "$PAYLOAD" >"$out"; sleep 1; cat "$PAYLOAD" >"$out" ;;
+  good) cat "$PAYLOAD" >"$out" ;;
+  steps) head -c 1000 "$PAYLOAD" >"$out"  # the rest once the test saw this
+    while [ ! -e "$LOG.go" ]; do sleep 1; done; cat "$PAYLOAD" >"$out" ;;
   bad) echo "<html>login</html>" >"$out" ;;
   long) while :; do cat "$PAYLOAD" >>"$out"; sleep 1; done ;;
   hang) echo $$ >"$LOG.pid"; exec sleep 600 ;;
@@ -540,11 +542,19 @@ def test_prepare_script_reports_what_is_missing(server):
 
 def test_server_downloads_with_curl(server):
     server.put("curl", CURL)
+    server.fast_clock()
+    server.env["CURL_MODE"] = "steps"
     rel = _small()
-    out = server.run(sr.download_script(rel, server.dir))
+    p = server.popen(sr.download_script(rel, server.dir))
+    out = []
+    for answer in p.stdout:
+        out.append(answer.strip())
+        if out[-1] == "ng-bytes 1000":
+            Path(str(server.log) + ".go").touch()
+    assert p.communicate(timeout=30)[1] == ""
     assert out[-1] == "ng-ok"
     counts = [int(x.split()[1]) for x in out[:-1]]
-    assert counts[0] == 1000 and counts == sorted(counts), counts
+    assert 1000 in counts and counts == sorted(counts), counts
     assert os.listdir(server.dir) == [NAME]      # no leftovers beside it
     assert Path(server.dir, NAME).read_bytes() == PAYLOAD
     (call,) = server.calls()

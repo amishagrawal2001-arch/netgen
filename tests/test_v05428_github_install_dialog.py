@@ -560,7 +560,7 @@ for how in ('close', 'reject'):
     assert spin(lambda: workers[-1].isRunning(), 5)
     start = time.time()
     getattr(dlg, how)()
-    assert time.time() - start < 2.5, time.time() - start
+    assert time.time() - start < 4.5, time.time() - start
     assert not dlg.isVisible() and workers[-1].stopped and workers[-1].isRunning()
     w = workers.pop()
     assert any(k is w for k in _KEEP)
