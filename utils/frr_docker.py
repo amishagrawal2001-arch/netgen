@@ -2991,8 +2991,10 @@ def bgp_peer_prefix_info(peer: Dict) -> Dict[str, Any]:
                           route pools attached)
 
     When the summary says `peerState: "Policy"` but the direction
-    couldn't be resolved, both flags are True rather than claiming a
-    clean session.
+    wasn't resolved: if prefixes are being accepted (FRR only counts
+    accepted prefixes, so an inbound policy exists) only the outbound
+    side is flagged; otherwise both flags are True rather than
+    claiming a clean session.
     """
     info: Dict[str, Any] = {
         "prefixes_received": None,
@@ -3024,7 +3026,11 @@ def bgp_peer_prefix_info(peer: Dict) -> Dict[str, Any]:
         and not peer.get("policyDirectionKnown")
         and not (in_blocked or out_blocked)
     ):
-        in_blocked = out_blocked = True
+        _accepted = _as_int(rcd)
+        if _accepted is not None and _accepted > 0:
+            in_blocked, out_blocked = False, True
+        else:
+            in_blocked = out_blocked = True
 
     info["prefixes_received"] = _as_int(rcd)
     info["prefixes_sent"] = _as_int(snt)
@@ -3163,15 +3169,28 @@ def get_bgp_status_json(device_id: str, device_name: str = None) -> Dict:
 
         # v0.5.428: summary JSON flags ebgp-requires-policy only as
         # `peerState: "Policy"`, which means inbound OR outbound policy
-        # is missing. Resolve the direction (and pick up the accepted /
-        # sent counters) from `show bgp neighbors json`, but only when
-        # some peer actually reports Policy, so the common case costs no
-        # extra exec. Failure here is non-fatal; bgp_peer_prefix_info()
-        # then reports both directions as blocked.
-        if any(
-            str(p.get("peerState") or "").strip().lower() == "policy"
-            for p in peers.values()
-        ):
+        # is missing (whatever the session state). Outbound is left
+        # alone on purpose, so every eBGP neighbor without route pools
+        # keeps reporting Policy; querying whenever Policy shows up
+        # would add a third exec to nearly every status poll. Only
+        # resolve the direction from `show bgp neighbors json` when
+        # INBOUND blocking is actually possible: an Established peer
+        # (bgp_peer_prefix_info ignores policy otherwise) that accepted
+        # nothing (FRR only counts prefixes it accepted, so pfxRcd > 0
+        # proves an inbound policy exists and bgp_peer_prefix_info
+        # blames the outbound side). An eBGP peer whose DUT sends no
+        # routes still pays the extra exec. Failure here is non-fatal;
+        # bgp_peer_prefix_info() then reports both directions as
+        # blocked.
+        def _inbound_block_possible(p: Dict) -> bool:
+            if str(p.get("peerState") or "").strip().lower() != "policy":
+                return False
+            if str(p.get("state") or "") != "Established":
+                return False
+            rcd = p.get("pfxRcd")
+            return not (isinstance(rcd, int) and not isinstance(rcd, bool) and rcd > 0)
+
+        if any(_inbound_block_possible(p) for p in peers.values()):
             nbr_payload = _run(f"show bgp {scope} neighbors json")
             if isinstance(nbr_payload, dict):
                 nbrs = _flatten_bgp_neighbors_json(nbr_payload)

@@ -183,24 +183,91 @@ def stub_exec():
             pass
 
 
-def _summary(peer_state, pfx_rcd=5):
+def _summary(peer_state, pfx_rcd=5, state="Established"):
     return {"ipv4Unicast": {"peers": {"10.0.0.1": {
-        "state": "Established", "remoteAs": 65000, "pfxRcd": pfx_rcd, "pfxSnt": 0,
+        "state": state, "remoteAs": 65000, "pfxRcd": pfx_rcd, "pfxSnt": 0,
         "peerState": peer_state}}}}
 
 
 def test_status_json_resolves_policy_direction_from_neighbors_json(stub_exec):
+    """Established + Policy + nothing accepted: inbound blocking is
+    possible, so the direction is resolved from the neighbors JSON.
+
+    Review follow-up: this test used pfxRcd=5 and asserted the
+    neighbors query ran. After the inbound permit-all fix every
+    pool-less eBGP neighbor still reports Policy (outbound), so
+    querying whenever Policy shows up cost a third docker exec on
+    nearly every status poll. With routes accepted the inbound side
+    is provably fine and the query is skipped (see the next tests);
+    here pfxRcd=0, where the query is still needed."""
     import utils.frr_docker as fd
     neighbors = {"10.0.0.1": {"bgpState": "Established", "addressFamilyInfo": {"ipv4Unicast": {
-        "acceptedPrefixCounter": 5, "sentPrefixCounter": 0,
+        "acceptedPrefixCounter": 0, "sentPrefixCounter": 0,
         "outboundEbgpRequiresPolicy": "Outbound updates discarded due to missing policy"}}}}
     calls = stub_exec([("neighbors json", neighbors), ("ipv6 summary json", {}),
-                       ("summary json", _summary("Policy"))])
+                       ("summary json", _summary("Policy", pfx_rcd=0))])
     res = fd.get_bgp_status_json("dev1")
     assert res["status"] == "success"
     assert any("show bgp vrf vrf-dev1 neighbors json" in c for c in calls), calls
     info = fd.bgp_peer_prefix_info(res["peers"]["10.0.0.1"])
+    assert info == {"prefixes_received": 0, "prefixes_sent": 0,
+                    "policy_blocked": False, "policy_blocked_out": True}
+
+
+def test_status_json_skips_neighbors_query_when_policy_peer_accepts_routes(stub_exec):
+    """The default pool-less eBGP neighbor after the fix: inbound
+    permit-all bound, routes accepted, outbound still missing so FRR
+    says Policy. FRR only counts prefixes it accepted, so the Policy
+    flag must be the outbound side: no extra exec needed."""
+    import utils.frr_docker as fd
+    calls = stub_exec([("ipv6 summary json", {}), ("summary json", _summary("Policy", pfx_rcd=5))])
+    res = fd.get_bgp_status_json("dev1")
+    assert res["status"] == "success"
+    assert not any("neighbors json" in c for c in calls), calls
+    assert len(calls) == 2, calls
+    info = fd.bgp_peer_prefix_info(res["peers"]["10.0.0.1"])
     assert info == {"prefixes_received": 5, "prefixes_sent": 0,
+                    "policy_blocked": False, "policy_blocked_out": True}
+
+
+def test_status_json_skips_neighbors_query_for_policy_peer_not_established(stub_exec):
+    """FRR reports peerState Policy whether or not the session is up,
+    and bgp_peer_prefix_info ignores policy for a session that is not
+    Established, so a down peer must not cost an extra exec either."""
+    import utils.frr_docker as fd
+    calls = stub_exec([("ipv6 summary json", {}),
+                       ("summary json", _summary("Policy", pfx_rcd=0, state="Active"))])
+    res = fd.get_bgp_status_json("dev1")
+    assert not any("neighbors json" in c for c in calls), calls
+    info = fd.bgp_peer_prefix_info(res["peers"]["10.0.0.1"])
+    assert info == {"prefixes_received": None, "prefixes_sent": None,
+                    "policy_blocked": False, "policy_blocked_out": False}
+
+
+def test_status_json_resolved_af_without_policy_flags_is_not_blocked(stub_exec):
+    """FRR adds in/outboundEbgpRequiresPolicy only when true. When the
+    neighbors JSON resolves the AF and carries neither, the direction
+    IS known (nothing blocked) and must not fall back to flagging both
+    sides."""
+    import utils.frr_docker as fd
+    neighbors = {"10.0.0.1": {"bgpState": "Established", "addressFamilyInfo": {"ipv4Unicast": {
+        "acceptedPrefixCounter": 0, "sentPrefixCounter": 0}}}}
+    calls = stub_exec([("neighbors json", neighbors), ("ipv6 summary json", {}),
+                       ("summary json", _summary("Policy", pfx_rcd=0))])
+    res = fd.get_bgp_status_json("dev1")
+    assert any("neighbors json" in c for c in calls), calls
+    info = fd.bgp_peer_prefix_info(res["peers"]["10.0.0.1"])
+    assert info["policy_blocked"] is False and info["policy_blocked_out"] is False
+
+
+def test_prefix_info_policy_with_accepted_prefixes_blames_outbound_only():
+    """Unresolved direction (neighbors query skipped or failed) but
+    prefixes are being accepted: inbound policy exists, so only the
+    outbound side can be the Policy reason."""
+    import utils.frr_docker as fd
+    info = fd.bgp_peer_prefix_info({"state": "Established", "peerState": "Policy",
+                                    "pfxRcd": 7, "pfxSnt": 0})
+    assert info == {"prefixes_received": 7, "prefixes_sent": 0,
                     "policy_blocked": False, "policy_blocked_out": True}
 
 
