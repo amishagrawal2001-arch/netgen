@@ -16,8 +16,8 @@ import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING, ospf_status_from_row
 from utils.devices_tab_bgp import (
-    FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, config_to_send,
-    delete_protocol, failed_apply_line, families_were_removed, is_pending_removal,
+    FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, attached_pools,
+    config_to_send, delete_protocol, failed_apply_line, forget_removed, is_pending_removal,
     list_removed_families, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, show_apply_results, split_apply,
     store_protocol_config)
@@ -832,8 +832,7 @@ class OSPFHandler:
             # Make synchronous request to the configure endpoint
             response = requests.post(f"{server_url}/api/device/ospf/configure", json=ospf_payload, timeout=30)
             if response.status_code == 200:
-                families_were_removed(self.parent, device_info, "OSPF", server_url,
-                                      ospf_config.get(REMOVED_FAMILIES))
+                forget_removed(self.parent, device_info, "OSPF", server_url, ospf_config)
                 return True
 
             # Surface the actual server error (same pattern as BGP
@@ -1186,6 +1185,9 @@ class OSPFHandler:
             af = protocol_type.lower()
             new_config = dict(ospf_config)
             new_config[f"{af}_enabled"] = False
+            pools = attached_pools(new_config)
+            if protocol_type in pools:
+                new_config["route_pools"] = {**pools, protocol_type: []}
             store_protocol_config(device_info, "OSPF", list_removed_families(
                 device_info, "OSPF", new_config, [af]))
 
@@ -2322,7 +2324,8 @@ class OSPFHandler:
                     try:
                         # Prepare OSPF configuration payload
                         # (a copy: device_info is the device in all_devices itself)
-                        ospf_config = config_to_send(device_info, "OSPF")
+                        ospf_config = config_to_send(
+                            device_info, "OSPF", self.device_address_families.get(device_name, ()))
                         removed_afs = ospf_config.get(REMOVED_FAMILIES, [])
                         
                         # v0.5.428: after a family was deleted the whole config is
@@ -2450,7 +2453,7 @@ class OSPFHandler:
                             applied["devices"].append((device_info, [
                                 af for af, name in FAMILIES.items() if af not in removed_afs
                                 and name in (selected_address_families or FAMILIES.values())]))
-                            families_were_removed(tab, device_info, "OSPF", server_url, removed_afs)
+                            forget_removed(tab, device_info, "OSPF", server_url, ospf_config)
                             logger.info(f"OSPF configuration applied for {device_name}")
                         else:
                             failed(device_name, response_reason(response), removed_afs)
@@ -2637,6 +2640,12 @@ class OSPFHandler:
             pools, saved_pools = local.get("route_pools"), merged.get("route_pools")
             if isinstance(pools, dict) and name in pools and isinstance(saved_pools or {}, dict):
                 merged["route_pools"] = {**(saved_pools or {}), name: pools[name]}
+        # The server may still hold the pools of a family that is off
+        off = {name for af, name in FAMILIES.items() if merged.get(f"{af}_enabled") is False}
+        gone = (off & set(attached_pools(merged))) - set(attached_pools(local))
+        if gone:
+            merged["route_pools"] = {name: pools for name, pools in attached_pools(merged).items()
+                                     if name not in gone}
         if REMOVED_FAMILIES in local:
             merged[REMOVED_FAMILIES] = local[REMOVED_FAMILIES]
         return merged

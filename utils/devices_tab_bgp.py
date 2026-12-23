@@ -132,24 +132,70 @@ def list_removed_families(device, protocol, config, removed=()):
     return config
 
 
-def config_to_send(device, protocol):
+def attached_pools(config):
+    """The route pools attached in `config`, by neighbor IP (BGP) or by
+    "IPv4" / "IPv6" (OSPF, where an old config has a list: those of IPv4)."""
+    pools = config.get("route_pools") or {}
+    if isinstance(pools, list):
+        return {"IPv4": pools}
+    return pools if isinstance(pools, dict) else {}
+
+
+def unused_pools(device, protocol, config):
+    """The keys in attached_pools() of a BGP neighbor that is gone, or of an
+    OSPF family that is off."""
+    active = active_families(device, protocol, config)
+    if protocol == "BGP":
+        used = {ip.strip() for af in active for ip in config[f"bgp_neighbor_{af}"].split(",")}
+    elif active:
+        used = {name for af, name in FAMILIES.items() if config.get(f"{af}_enabled", True)}
+    else:
+        return []                                      # Apply takes the flags from the database
+    return [key for key in attached_pools(config) if key not in used]
+
+
+def config_to_send(device, protocol, selected=()):
     """The config of `protocol` for a configure or apply request: the real
     fields, plus the families the server still has to remove. {} when there
-    is none, or it is marked for removal."""
+    is none, or it is marked for removal. `selected`: the families ("IPv4")
+    of a partial apply."""
     config = protocol_config(device, protocol)
     real = real_config(config)
-    removed = removed_families(device, protocol, config) if real else []
+    if not real:
+        return {}
+    removed = removed_families(device, protocol, config)
+    unused = unused_pools(device, protocol, config)
+    if unused:
+        # An empty list detaches them. First, because that also takes routes away
+        # which the pools of another neighbor need. In a partial apply not those
+        # of the other family: the server may still use them.
+        everything = removed or not selected
+        real["route_pools"] = {
+            **{key: [] for key in unused
+               if everything or ("IPv6" if key == "IPv6" or ":" in key else "IPv4") in selected},
+            **{key: pools for key, pools in attached_pools(config).items() if key not in unused}}
     return {**real, REMOVED_FAMILIES: removed} if removed else real
 
 
-def families_were_removed(tab, device, protocol, server_url, sent):
-    """`server_url` answered 200 to a configure request that listed the
-    families `sent`: forget them. Only the device's own server can say so."""
-    if sent and tab.isis_handler._isis_server_url(device, server_url) == server_url:
-        config = protocol_config(device, protocol)
+def forget_removed(tab, device, protocol, server_url, sent):
+    """`server_url` answered 200 to a configure request with the config `sent`:
+    forget the families and the route pools that it removed. Only the
+    device's own server can say so."""
+    if tab.isis_handler._isis_server_url(device, server_url) != server_url:
+        return
+    config = protocol_config(device, protocol)
+    families = sent.get(REMOVED_FAMILIES, [])
+    detached = [key for key in unused_pools(device, protocol, config)
+                if attached_pools(sent).get(key) == []]
+    if families:
         config[REMOVED_FAMILIES] = [af for af in config.get(REMOVED_FAMILIES) or []
-                                    if str(af).lower() not in sent]
-        store_protocol_config(device, protocol, list_removed_families(device, protocol, config))
+                                    if str(af).lower() not in families]
+        list_removed_families(device, protocol, config)
+    if detached:
+        config["route_pools"] = {key: pools for key, pools in attached_pools(config).items()
+                                 if key not in detached}
+    if families or detached:
+        store_protocol_config(device, protocol, config)
 
 
 def protocols_to_send(device, protocols):
@@ -1276,8 +1322,7 @@ class BGPHandler:
             # Make synchronous request to the configure endpoint
             response = requests.post(f"{server_url}/api/device/bgp/configure", json=bgp_payload, timeout=30)
             if response.status_code == 200:
-                families_were_removed(self.parent, device_info, "BGP", server_url,
-                                      bgp_config.get(REMOVED_FAMILIES))
+                forget_removed(self.parent, device_info, "BGP", server_url, bgp_config)
                 # v0.5.197: server now returns non-fatal `warnings`
                 # (e.g. attached pool doesn't exist on server). Stash
                 # them on device_info so the outer apply path can
@@ -1919,6 +1964,8 @@ class BGPHandler:
                 removed = [] if bgp_config[f"bgp_neighbor_{af}"] else [af]
                 if removed:
                     bgp_config[f"{af}_enabled"] = False
+                if neighbor_ip in attached_pools(bgp_config):
+                    bgp_config["route_pools"] = {**bgp_config["route_pools"], neighbor_ip: []}
                 store_protocol_config(device_info, "BGP", list_removed_families(
                     device_info, "BGP", bgp_config, removed))
 
@@ -2281,7 +2328,8 @@ class BGPHandler:
                     removed_afs = []
                     try:
                         # Prepare BGP configuration payload
-                        bgp_config = config_to_send(device_info, "BGP")
+                        bgp_config = config_to_send(
+                            device_info, "BGP", self.device_address_families.get(device_name, ()))
                         removed_afs = bgp_config.get(REMOVED_FAMILIES, [])
                         
                         # If specific address families were selected, add flag to indicate partial apply
@@ -2322,7 +2370,7 @@ class BGPHandler:
                         if response.status_code == 200:
                             applied["success_count"] += 1
                             applied["results"].append(f"✅ {device_name}: BGP applied")
-                            families_were_removed(tab, device_info, "BGP", server_url, removed_afs)
+                            forget_removed(tab, device_info, "BGP", server_url, bgp_config)
                             logger.info(f"BGP configuration applied for {device_name}")
                             
                             # After successful BGP configuration, start the BGP service

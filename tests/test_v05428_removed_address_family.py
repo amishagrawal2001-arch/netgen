@@ -599,3 +599,135 @@ def test_ospf_apply_of_one_family_sends_its_area(env, af):
     assert sent["_apply_address_families"] == [LABEL[af]]
     assert sent[f"area_id_{af}"] == "0.0.0.9" and sent["area_id"] == "0.0.0.5"
     assert f"area_id_{OTHER[af]}" not in sent            # not part of this apply
+
+
+# ── The route pools of what was deleted go too ────────────────────
+
+POOLS = {BGP: {"10.77.0.1": ["p4"], "2001:db8::1": ["p6"]},
+         OSPF: {"IPv4": ["p4"], "IPv6": ["p6"]}}
+POOL_KEY = {BGP: {"ipv4": "10.77.0.1", "ipv6": "2001:db8::1"}, OSPF: LABEL}
+
+
+def _add_with_pools(env, p, pools=None, **config):
+    device = _add(env, p, config=dict(DUAL[p], route_pools=pools or dict(POOLS[p]), **config))
+    env.db["d-1"][p.key]["route_pools"] = dict(POOLS[p])
+    return device
+
+
+@BOTH
+@FAMILY
+@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "survivor-selected"])
+def test_the_pools_of_a_deleted_family_are_detached(env, p, af, select):
+    device = _add_with_pools(env, p)
+    gone, kept = POOL_KEY[p][af], POOL_KEY[p][OTHER[af]]
+    _delete(env, p, af)
+    for answer in (FAIL_JSON, OK):
+        env.answer = answer
+        p.apply(env, select)
+        # Empty, not left out: older servers then take the routes away
+        assert _sent(env, p)[0]["route_pools"] == {gone: [], kept: POOLS[p][kept]}
+    # From then on the server knows nothing of it
+    assert _config(p, device)["route_pools"] == {kept: POOLS[p][kept]}
+    p.apply(env)
+    assert _sent(env, p)[0]["route_pools"] == {kept: POOLS[p][kept]}
+
+
+@BOTH
+def test_adding_a_deleted_family_again_does_not_bring_its_pools_back(env, monkeypatch, p):
+    device = _add_with_pools(env, p)
+    _delete(env, p, "ipv6")
+    _add_both(env, monkeypatch, p)
+    assert not _config(p, device)["route_pools"].get(POOL_KEY[p]["ipv6"])
+    p.apply(env)
+    assert _sent(env, p)[0]["route_pools"][POOL_KEY[p]["ipv6"]] == []
+    # It is in use again, so the empty list is its real state
+    assert _config(p, device)["route_pools"][POOL_KEY[p]["ipv4"]] == ["p4"]
+
+
+@BOTH
+def test_device_apply_detaches_them_too(env, p):
+    device = _add_with_pools(env, p)
+    _delete(env, p, "ipv6")
+    assert env.tab._apply_device_to_server_sync(SERVER, device) is True
+    empty = {POOL_KEY[p]["ipv6"]: [], POOL_KEY[p]["ipv4"]: ["p4"]}
+    assert _sent(env, p, "/api/device/apply")[0]["route_pools"] == empty
+    assert _sent(env, p)[0]["route_pools"] == empty
+    assert _config(p, device)["route_pools"] == {POOL_KEY[p]["ipv4"]: ["p4"]}
+
+
+@BOTH
+def test_pools_left_by_an_older_client_are_not_attached(env, p):
+    """It kept the pools of a deleted family in the session."""
+    off = {"ipv6_enabled": False}
+    if p is BGP:
+        off["bgp_neighbor_ipv6"] = ""
+    _add_with_pools(env, p, **off)
+    env.db["d-1"][p.key].update(off)
+    p.apply(env)
+    assert _sent(env, p)[0]["route_pools"] == {POOL_KEY[p]["ipv6"]: [], POOL_KEY[p]["ipv4"]: ["p4"]}
+
+
+def test_ospf_old_format_pools_of_a_deleted_family(env):
+    """A list holds the pools of IPv4."""
+    device = _add(env, OSPF, config=dict(DUAL[OSPF], route_pools=["p4"]))
+    _delete(env, OSPF, "ipv4")
+    OSPF.apply(env)
+    assert _sent(env, OSPF)[0]["route_pools"] == {"IPv4": []}
+    assert not device["ospf_config"].get("route_pools")
+
+
+TWO = {"bgp_neighbor_ipv6": "2001:db8::1,2001:db8::9"}
+
+
+def test_bgp_the_pools_of_one_deleted_neighbor(env):
+    pools = dict(POOLS[BGP], **{"2001:db8::9": ["p9"]})
+    device = _add_with_pools(env, BGP, pools=pools, **TWO)
+    _delete(env, BGP, "ipv6")                            # its first neighbor
+    BGP.apply(env)
+    assert _sent(env, BGP)[0]["route_pools"] == dict(pools, **{"2001:db8::1": []})
+    assert device["bgp_config"]["route_pools"] == {"10.77.0.1": ["p4"], "2001:db8::9": ["p9"]}
+
+
+def test_bgp_apply_of_one_family_leaves_the_pools_of_the_other_alone(env):
+    """The deleted IPv6 neighbor still runs after an apply of IPv4: naming it
+    would make the server take its routes away."""
+    pools = dict(POOLS[BGP], **{"2001:db8::9": ["p9"]})
+    device = _add_with_pools(env, BGP, pools=pools, **TWO)
+    _delete(env, BGP, "ipv6")
+    BGP.apply(env, "dev1")                               # the first row: IPv4
+    sent, = _sent(env, BGP)
+    assert sent["_apply_address_families"] == ["ipv4"]
+    assert sent["route_pools"] == {"10.77.0.1": ["p4"], "2001:db8::9": ["p9"]}
+    BGP.apply(env)                                       # and now IPv6 as well
+    assert _sent(env, BGP)[0]["route_pools"]["2001:db8::1"] == []
+    assert "2001:db8::1" not in device["bgp_config"]["route_pools"]
+
+
+def test_bgp_the_pools_of_a_changed_neighbor_address(env):
+    """The old address is gone, like a deleted one."""
+    _add_with_pools(env, BGP)
+    BGP.rows(env)
+    env.tab.bgp_table.item(1, 3).setText("2001:db8::7")
+    BGP.apply(env)
+    assert _sent(env, BGP)[0]["route_pools"] == {"10.77.0.1": ["p4"], "2001:db8::1": []}
+
+
+def test_bgp_a_cleared_neighbor_keeps_its_pools_until_apply(env, monkeypatch):
+    """Typing it in again undoes the clearing, Apply makes it final."""
+    device = _add_with_pools(env, BGP)
+    _clear_cell(env, monkeypatch, "ipv6")
+    row = [r[2] for r in env.rows(env.tab.bgp_table)].index("IPv6")
+    env.tab.bgp_table.item(row, 3).setText("2001:db8::1")
+    assert device["bgp_config"]["route_pools"] == POOLS[BGP]
+    _clear_cell(env, monkeypatch, "ipv6")
+    BGP.apply(env)
+    assert device["bgp_config"]["route_pools"] == {"10.77.0.1": ["p4"]}
+
+
+def test_ospf_without_an_address_or_flags_keeps_its_pools(env):
+    """A DHCP device: nothing here says that a family is off."""
+    config = dict(_without_flags(OSPF, "ipv4", "ipv6"), route_pools=dict(POOLS[OSPF]))
+    _add(env, OSPF, config=config).update(IPv4="", IPv6="")
+    OSPF.apply(env)
+    sent, = _sent(env, OSPF)
+    assert sent["route_pools"] == POOLS[OSPF]
