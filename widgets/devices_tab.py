@@ -86,6 +86,9 @@ class DeviceOperationWorker(QThread):
             if self._should_stop:
                 break
             try:
+                # v0.5.428: its own server, as Device Apply
+                server_url = self.parent_tab.isis_handler._isis_server_url(
+                    device_info, self.server_url) or self.server_url
                 if self.operation_type == 'start':
                     # Start device (light start - just bring up interface)
                     self.progress.emit(device_name, "Starting...")
@@ -135,7 +138,7 @@ class DeviceOperationWorker(QThread):
                     }
                     
                     response = requests.post(
-                        f"{self.server_url}/api/device/start",
+                        f"{server_url}/api/device/start",
                         json=start_payload,
                         timeout=30
                     )
@@ -196,7 +199,7 @@ class DeviceOperationWorker(QThread):
                     }
                     
                     response = requests.post(
-                        f"{self.server_url}/api/device/stop",
+                        f"{server_url}/api/device/stop",
                         json=stop_payload,
                         timeout=30
                     )
@@ -6696,6 +6699,9 @@ class DevicesTab(QWidget):
             device_id = device_info.get("device_id", "")
             iface_label = device_info.get("Interface", "")
             iface_norm = self._normalize_iface_label(iface_label)
+            # v0.5.428: its own server, as Start, Stop and Remove. The selected
+            # one got a second copy of the device that nothing stopped.
+            server_url = self.isis_handler._isis_server_url(device_info, server_url) or server_url
             
             logger.debug(f"Starting device apply for {device_name}")
             logger.debug(f"Device info keys: {list(device_info.keys())}")
@@ -6705,7 +6711,8 @@ class DevicesTab(QWidget):
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
             # Step 1: Apply basic device configuration (interface, IP addresses, routes)
-            device_info.pop("_apply_warnings", None)    # those of the last time
+            for key in ("_apply_warnings", "_apply_error", "_apply_error_details"):
+                device_info.pop(key, None)              # those of the last time
             flatten_protocols(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
@@ -11010,6 +11017,8 @@ class DevicesTab(QWidget):
                     except Exception as _dlg_exc:
                         logger.warning(f"Could not show apply-failure dialog: {_dlg_exc}")
             
+            self._show_apply_warnings([d for _, d in worker.devices_to_apply] if worker else [])
+
             # v0.5.242 (audit U force-apply): collect devices that failed
             # with a `force_supported` server-side error (currently
             # duplicate iface+VLAN, duplicate loopback/IP). Offer a
@@ -11157,6 +11166,18 @@ class DevicesTab(QWidget):
         not remove (see ISISHandler.read_device_apply_answer)."""
         return [f"❌ {d.get('Device Name', 'Unknown')}: {d.pop('_isis_not_removed')}"
                 for d in devices if d.get("_isis_not_removed")]
+
+    def _show_apply_warnings(self, devices):
+        """What the server warned of for devices that were applied, e.g. a
+        route pool it does not know. It used to go to the log only."""
+        lines = [f"⚠️ {d.get('Device Name', 'Unknown')}: " + "; ".join(
+                     str(w.get("message", w) if isinstance(w, dict) else w) for w in d["_apply_warnings"])
+                 for d in devices if d.get("_apply_warnings") and not d.get("_apply_error")]
+        if lines:
+            dialog = MultiDeviceResultsDialog(
+                "Applied with Warnings", f"{len(lines)} device(s) were applied, with warnings:", lines, self)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.open()
 
     def _show_isis_not_removed(self, results):
         """One dialog for them. UI thread only."""
@@ -11865,15 +11886,21 @@ class DevicesTab(QWidget):
         # worker (traffic_client/main.py).
         _jobs = []
         unreachable = []
+        no_own_server = {}   # {device name: its "TG n"}
         for device_info in devices_with_protocol:
             device_name = device_info.get("Device Name", "Unknown")
             device_id = device_info.get("device_id")
             # v0.5.428: its own server, as Apply and Delete
             device_url = self.isis_handler._isis_server_url(device_info, server_url)
             if not device_url:
-                unreachable.append((device_name, "its server ("
-                                    f"{self.isis_handler._isis_missing_tg(device_info)}) is not in this client", None))
-                continue
+                missing_tg = self.isis_handler._isis_missing_tg(device_info)
+                if protocol == "IS-IS":
+                    unreachable.append((device_name, f"its server ({missing_tg}) is not in this client", None))
+                    continue
+                # A server that was removed and added again has a new number:
+                # the selected one, as for Apply.
+                device_url = server_url
+                no_own_server[device_name] = missing_tg
             payload = {
                 "device_id": device_id,
                 "device_name": device_name,
@@ -11956,6 +11983,11 @@ class DevicesTab(QWidget):
         # monitoring start/stop).
         def _on_toggle_done(success_count, total, failures,
                             _proto=protocol, _act=action, _starting=starting):
+            # Not "nothing to stop": it may run on the server that is gone.
+            failures = [(name, f"not found on the selected server, and its own ({no_own_server[name]}) "
+                               "is not in this client", None)
+                        if status == 404 and name in no_own_server else (name, reason, status)
+                        for name, reason, status in failures]
             failures, total = failures + unreachable, total + len(unreachable)
             logger.info(f"{_proto.upper()} {_act.upper()} RESULTS: {success_count}/{total} successful")
             if success_count > 0:

@@ -549,6 +549,7 @@ class ManageRoutePoolsDialog(QDialog):
                         self.pools_table.removeRow(row)
                         
                         # Rebuild pools list from table (in case row indices changed)
+                        types = self._increment_types()
                         self.route_pools = []
                         for i in range(self.pools_table.rowCount()):
                             name = self.pools_table.item(i, 1).text()
@@ -563,7 +564,8 @@ class ManageRoutePoolsDialog(QDialog):
                                 "address_family": address_family,
                                 "count": count,
                                 "first_host": first_host,
-                                "last_host": last_host
+                                "last_host": last_host,
+                                "increment_type": types.get(name, "host")
                             })
                         
                     else:
@@ -633,6 +635,7 @@ class ManageRoutePoolsDialog(QDialog):
                     failed_deletions.append(f"{pool_name}: {str(e)}")
             
             # Rebuild pools list from table
+            types = self._increment_types()
             self.route_pools = []
             for i in range(self.pools_table.rowCount()):
                 name = self.pools_table.item(i, 1).text()
@@ -647,7 +650,8 @@ class ManageRoutePoolsDialog(QDialog):
                     "address_family": address_family,
                     "count": count,
                     "first_host": first_host,
-                    "last_host": last_host
+                    "last_host": last_host,
+                    "increment_type": types.get(name, "host")
                 })
             
             # Show results
@@ -661,6 +665,11 @@ class ManageRoutePoolsDialog(QDialog):
         else:
             return  # User cancelled
     
+    def _increment_types(self):
+        """{pool: "host" or "network"}: the table has no column for it, and
+        without it a pool of networks was saved as one of hosts."""
+        return {pool["name"]: pool.get("increment_type") or "host" for pool in self.route_pools}
+
     def populate_pools_table(self):
         """Populate table with existing pools."""
         self.pools_table.setRowCount(0)
@@ -691,7 +700,8 @@ class ManageRoutePoolsDialog(QDialog):
                         'address_family': pool.get('address_family', 'ipv4'),
                         'count': pool.get('count', 0),
                         'first_host': pool.get('first_host', ''),
-                        'last_host': pool.get('last_host', '')
+                        'last_host': pool.get('last_host', ''),
+                        'increment_type': pool.get('increment_type') or 'host'
                     })
                 
                 logger.info(f"Loaded {len(self.route_pools)} pools from database")

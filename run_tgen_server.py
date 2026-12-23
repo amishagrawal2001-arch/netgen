@@ -2865,16 +2865,29 @@ def _route_pools_for_frr():
     } for pool in device_db.get_all_route_pools()]
 
 
-def _store_sent_route_pools(sent):
+def _pool_names(pools):
+    """The names in a pool list, or in a dict of them (per neighbor, area
+    or family)."""
+    if isinstance(pools, dict):
+        pools = list(pools.values())
+    if isinstance(pools, (list, tuple)):
+        return {name for entry in pools for name in _pool_names(entry)}
+    return {pools} if pools else set()
+
+
+def _store_sent_route_pools(sent, attached):
     """v0.5.198: auto-persist the route pool DEFINITIONS a configure request
     brings along (``all_route_pools``: [{name, subnet, count, first_host,
     last_host, increment_type}, ...]). Attached names the server does not know
     advertise nothing, and the client need not have saved them.
 
     v0.5.428: for OSPF and IS-IS as well, and before anything is attached:
-    the database refuses to attach a pool that it does not have."""
+    the database refuses to attach a pool that it does not have. Only the
+    ``attached`` ones: the client sends all it knows, and its older copy of a
+    pool changed what another client's devices advertise."""
+    attached = _pool_names(attached)
     for _p in sent or []:
-        if not isinstance(_p, dict) or not _p.get("name"):
+        if not isinstance(_p, dict) or not _p.get("name") or _p["name"] not in attached:
             continue
         # Translate client field names (`count`, `first_host`,
         # `last_host`) to the DB shape (`route_count`,
@@ -3014,9 +3027,20 @@ def _restore_lost_bgp_route_pools(device_id, device_name, job_seq):
         logging.warning(f"[BGP ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
 
 
-# v0.5.428: devices whose container an Apply or Start of one protocol
-# created. The others are not in it before the next Device Start or Apply.
-_CONTAINER_FOR_ONE_PROTOCOL = set()
+# v0.5.428: {device_id: protocols its container lacks}. A request for one
+# protocol created or started the container, with that one alone; the next
+# Device Start brings back the others, also when it names only one.
+_NOT_IN_CONTAINER: Dict = {}
+
+
+def _container_started_for(device_id, protocol):
+    _NOT_IN_CONTAINER[device_id] = {"BGP", "OSPF", "IS-IS"} - {protocol}
+
+
+def _user_set_protocol(device_id, protocol):
+    """Applied, started or stopped by the user: it stays like that."""
+    _NOT_IN_CONTAINER.get(device_id, set()).discard(protocol)
+
 
 # v0.5.428: the "error" of a protocol that _configure_routing_protocols left out
 _DELETED_MEANWHILE = "Skipped (deleted in the meantime)"
@@ -3041,15 +3065,18 @@ def _ospf_config_unless_stopped(device_id, config, request):
     """v0.5.428: an OSPF config for the families that were not stopped after
     `request` (ospf_request_number()), {} when none is left. For callers
     that hold the device's OSPF lock."""
-    from utils.ospf import ospf_families, ospf_families_stopped_since
+    from utils.ospf import (
+        _ospf_ipv4_forced_on, keep_ipv4_deleted, ospf_families, ospf_families_stopped_since)
     stopped = ospf_families_stopped_since(device_id, request)
     if not stopped:
         return config
     logging.info(f"[PROTOCOL CONFIG] {'/'.join(stopped)} OSPF of device {device_id} was stopped in the meantime")
     scope = ospf_families(config.get("_apply_address_families")) or ["IPv4", "IPv6"]
-    left = [f for f in scope if f not in stopped and config.get(f"{f.lower()}_enabled") is not False]
+    row = device_db.get_device(device_id) or {}
+    ipv4_forced = _ospf_ipv4_forced_on(keep_ipv4_deleted(config, row.get("ospf_config")), row)
+    left = [f for f in scope if f not in stopped
+            and (config.get(f"{f.lower()}_enabled") is not False or (f == "IPv4" and ipv4_forced))]
     return dict(config, _apply_address_families=left) if left else {}
-
 
 
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
@@ -3091,7 +3118,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         "ospf": {"success": False, "error": None},
         "isis": {"success": False, "error": None}
     }
-    _CONTAINER_FOR_ONE_PROTOCOL.discard(device_id)
+    _NOT_IN_CONTAINER.pop(device_id, None)
     bgp_config = _sent_protocol_config(bgp_config)
     ospf_config = _sent_protocol_config(ospf_config)
     isis_config = _sent_protocol_config(isis_config)
@@ -3577,8 +3604,8 @@ def start_device():
                             # v0.5.428: an Apply of BGP starts the device too, for BGP. Not
                             # the others as well: one that the user stopped came back, and
                             # OSPF withdrew the routes of its pools for some seconds.
-                            if (not container_was_stopped and device_id not in _CONTAINER_FOR_ONE_PROTOCOL
-                                    and named & {"BGP", "OSPF", "IS-IS"}):
+                            if not container_was_stopped and named & {"BGP", "OSPF", "IS-IS"}:
+                                named |= _NOT_IN_CONTAINER.get(device_id, set())
                                 if "BGP" not in named and "bgp_config" not in data:
                                     bgp_config, wanted["BGP"] = {}, False
                                 if "OSPF" not in named and "ospf_config" not in data:
@@ -3897,6 +3924,7 @@ def start_ospf():
         except Exception as e:
             logging.warning(f"[OSPF START] Failed to update device {device_id} status: {e}")
         
+        _user_set_protocol(device_id, "OSPF")
         logging.info(f"[OSPF START] Successfully started OSPF for device {device_name}")
         
         return jsonify({
@@ -3942,6 +3970,7 @@ def stop_ospf():
         # here cleared the live state of BGP and IS-IS too, and the
         # monitors only poll a device that is "Running".
         
+        _user_set_protocol(device_id, "OSPF")
         logging.info(f"[OSPF STOP] Successfully stopped OSPF for device {device_name} af={af}")
         
         return jsonify({
@@ -4151,7 +4180,7 @@ def device_isis_start():
             container_name = frr_manager.start_frr_container(device_id, device_config)
             container = frr_manager.client.containers.get(container_name)
             container_id = container_name
-            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
+            _container_started_for(device_id, "IS-IS")
             # Wait for FRR daemons to be fully initialized
             import time
             logging.info(f"[ISIS START] Waiting 5 seconds for FRR daemons to initialize...")
@@ -4227,6 +4256,7 @@ def device_isis_start():
             
             _restore_isis_route_pools(device_id, device_name, isis_config, removals, isis_request)
             
+            _user_set_protocol(device_id, "IS-IS")
             logging.info(f"[ISIS START] Successfully started ISIS for {device_name}")
             return jsonify({
                 "status": "success",
@@ -4314,6 +4344,7 @@ def stop_isis():
             if container.status != "running" and not removal:
                 logging.info(f"[ISIS STOP] Container {container_name} not running, starting it...")
                 container.start()
+                _container_started_for(device_id, "IS-IS")
         except docker.errors.NotFound:
             logging.error(f"[ISIS STOP] Container {container_name} not found")
             if removal and not remove_isis(device_db, device_id, device_name, None, isis_config):
@@ -4338,6 +4369,7 @@ def stop_isis():
                 return jsonify({"error": overtaken}), 409
         
         if success:
+            _user_set_protocol(device_id, "IS-IS")
             logging.info(f"[ISIS STOP] Successfully stopped ISIS for {device_name}")
             return jsonify({
                 "status": "success",
@@ -4675,6 +4707,7 @@ def configure_isis():
             if container.status != "running":
                 logging.info(f"[ISIS CONFIGURE] Container {container_name} exists but not running, starting it...")
                 container.start()
+                _container_started_for(device_id, "IS-IS")
         except Exception:
             logging.info(f"[ISIS CONFIGURE] Container {container_name} not found, creating it...")
             # Create container with device configuration
@@ -4698,7 +4731,7 @@ def configure_isis():
             }
             container_name = frr_manager.start_frr_container(device_id, device_config)
             container = frr_manager.client.containers.get(container_name)
-            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
+            _container_started_for(device_id, "IS-IS")
             # Wait for FRR daemons to be fully initialized
             import time
             logging.info(f"[ISIS CONFIGURE] Waiting 5 seconds for FRR daemons to initialize...")
@@ -4715,9 +4748,9 @@ def configure_isis():
         # also when IS-IS was only taken down for want of an address family
         pool_warnings = []
         try:
-            _store_sent_route_pools(data.get("all_route_pools"))
             from utils.device_database import DeviceDatabase
             route_pools_data = isis_active_route_pools(isis_config, device_row)
+            _store_sent_route_pools(data.get("all_route_pools"), route_pools_data)
             area_id = isis_config.get("area_id", "49.0001.0000.0000.0001.00")
             
             # Both the old list format and the new dict format (per neighbor
@@ -4744,6 +4777,7 @@ def configure_isis():
         
         if success:
             logging.info(f"[ISIS CONFIGURE] Successfully configured ISIS for device {device_name}")
+            _user_set_protocol(device_id, "IS-IS")
             
             # Save full ISIS config to database (merge with existing to preserve all fields)
             try:
@@ -7174,8 +7208,9 @@ def configure_ospf():
         
         # Import OSPF utilities
         from utils.ospf import (
-            configure_ospf_neighbor, keep_ipv4_deleted, ospf_families, pop_ospf_error,
-            resolve_ospf_interface)
+            _ospf_device_lock, configure_ospf_neighbor, keep_ipv4_deleted, ospf_families,
+            ospf_request_number, pop_ospf_error, resolve_ospf_interface)
+        ospf_request = ospf_request_number()
         
         # v0.5.428: address families the client deleted.
         removed_families = ospf_families(
@@ -7353,7 +7388,7 @@ def configure_ospf():
                 }), 500
 
             logging.info(f"[OSPF CONFIGURE] Successfully created FRR container: {created_container_name}")
-            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
+            _container_started_for(device_id, "OSPF")
             # Wait for FRR daemons to be fully initialized before applying configuration
             # This ensures the container is ready to accept configuration commands (like BGP does)
             import time
@@ -7510,7 +7545,8 @@ def configure_ospf():
         # Save OSPF route pool attachments to database (similar to BGP)
         pool_warnings = []
         try:
-            _store_sent_route_pools(data.get("all_route_pools"))
+            _store_sent_route_pools(
+                data.get("all_route_pools"), [ospf_config.get("route_pools"), data.get("route_pools_per_area")])
             # Check if route_pools was explicitly provided in the payload
             # CRITICAL: Only update route pools if they are explicitly provided in the payload
             # If not provided, preserve existing route pools from database to prevent accidental removal
@@ -7591,10 +7627,20 @@ def configure_ospf():
             )
         try:
             logging.info(f"[OSPF CONFIGURE] Configuring OSPF for device {device_name}")
-            success = configure_ospf_neighbor(device_id, ospf_config, device_name)
+            with _ospf_device_lock(device_id):
+                # v0.5.428: a new container takes some seconds, and a Stop in
+                # that time was undone.
+                to_run = _ospf_config_unless_stopped(device_id, ospf_config, ospf_request)
+                success = not to_run or configure_ospf_neighbor(device_id, to_run, device_name)
+            if not to_run:   # as IS-IS answers it
+                return jsonify({"error": "OSPF was stopped while this request was running. "
+                                         "The configuration is saved, Start OSPF to use it."}), 409
+            if to_run is not ospf_config:
+                pool_families = [f for f in pool_families if f in to_run["_apply_address_families"]]
             
             if success:
                 logging.info(f"[OSPF CONFIGURE] Successfully configured OSPF for device {device_name}")
+                _user_set_protocol(device_id, "OSPF")
                 
                 # After configuring OSPF, apply route pool configurations if they exist
                 try:
@@ -12139,7 +12185,7 @@ def configure_bgp():
                 }), 500
 
             logging.info(f"[BGP CONFIGURE] Successfully created FRR container: {created_container_name}")
-            _CONTAINER_FOR_ONE_PROTOCOL.add(device_id)
+            _container_started_for(device_id, "BGP")
         
         # Save device to database if it doesn't exist
         try:
@@ -12576,7 +12622,7 @@ def configure_bgp():
 
         # Save device-pool relationships to database
         apply_warnings = []
-        _store_sent_route_pools(data.get("all_route_pools"))
+        _store_sent_route_pools(data.get("all_route_pools"), route_pools_per_neighbor)
         if all_configured_neighbors and route_pools_per_neighbor:
             for neighbor, attached_pools in route_pools_per_neighbor.items():
                 if attached_pools:  # Only save if there are pools attached
@@ -12584,18 +12630,23 @@ def configure_bgp():
                     if _attach_known_route_pools(
                             device_id, neighbor, attached_pools, f"Neighbor {neighbor}", neighbor_warnings):
                         logging.info(f"[BGP CONFIGURE] Saved route pool attachments for device {device_id} and neighbor {neighbor}")
+                    elif not any(w["code"] == "route_pools_not_saved" for w in neighbor_warnings):
+                        # v0.5.428: none is known, so the routes of the former
+                        # ones are withdrawn below; Start brought them back.
+                        device_db.remove_device_route_pools(device_id, neighbor)
                     apply_warnings.extend({**warning, "neighbor": neighbor} for warning in neighbor_warnings)
                 else:
                     # No pools attached to this neighbor - remove from database
                     device_db.remove_device_route_pools(device_id, neighbor)
                     logging.info(f"[BGP CONFIGURE] Removed route pool attachments for device {device_id} and neighbor {neighbor}")
-        else:
-            # No route pools configured - remove attachments for
-            # EVERY configured neighbor (v4 + v6), not just the
-            # first-picked one (v0.5.385 audit BGP-A5).
-            for _n in all_configured_neighbors:
-                device_db.remove_device_route_pools(device_id, _n)
-                logging.info(f"[BGP CONFIGURE] Removed all route pool attachments for device {device_id} and neighbor {_n}")
+        # Every configured neighbor without an entry has none (v4 + v6, not just
+        # the first-picked one, v0.5.385 audit BGP-A5). v0.5.428: also when
+        # another one has pools.
+        from utils.bgp import normalize_neighbor_ip
+        _named = {normalize_neighbor_ip(n) for n in route_pools_per_neighbor or {}}
+        _without_pools = [n for n in all_configured_neighbors if normalize_neighbor_ip(n) not in _named]
+        _bgp_drop_pool_attachments(device_id, _without_pools)
+        logging.info(f"[BGP CONFIGURE] No route pools on device {device_id} for neighbors {_without_pools}")
         
         # Get route pools from database (now includes any that the
         # payload persisted above).

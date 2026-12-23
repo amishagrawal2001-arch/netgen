@@ -54,7 +54,7 @@ def _configure_bgp_source():
     """v0.5.428: the loop is in a helper that OSPF and IS-IS use as well."""
     import run_tgen_server as srv
     src = inspect.getsource(srv.configure_bgp)
-    assert '_store_sent_route_pools(data.get("all_route_pools"))' in src
+    assert '_store_sent_route_pools(data.get("all_route_pools"), route_pools_per_neighbor)' in src
     return src + inspect.getsource(srv._store_sent_route_pools)
 
 

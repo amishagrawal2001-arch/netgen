@@ -197,3 +197,15 @@ def test_cleanup_of_many_routes_goes_in_parts(rig):
     assert rig.cleanup().status_code == 200
     assert rig.frr.routes == [] and rig.frr.ospf_lines() == []
     assert max(len("\n".join(lines)) for lines in rig.frr.sessions) < 128 * 1024
+
+
+def test_an_apply_does_not_change_pools_it_does_not_attach(rig):
+    """The client sends all pools of its session, some of them outdated."""
+    rig.db.add_route_pool({"name": "pb", "subnet": "203.0.113.0/24", "route_count": 100,
+                           "increment_type": "network"})
+    outdated = {"name": "pb", "subnet": "203.0.113.0/24", "count": 10}
+    config = ui_config("ngt0", route_pools={"IPv4": ["po"], "IPv6": []})
+    assert rig.configure(config, all_route_pools=[outdated, dict(POOL, count=5)]).status_code == 200
+    join_threads()
+    stored = {p["pool_name"]: (p["route_count"], p["increment_type"]) for p in rig.db.get_all_route_pools()}
+    assert stored["pb"] == (100, "network") and stored["po"] == (5, "host")

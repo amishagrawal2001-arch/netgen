@@ -1902,3 +1902,40 @@ def test_configure_stop_start_stop_delete(rig, v4, v6, with_pools):
     # And it can be configured again.
     assert rig.configure(cfg) == 200, rig.last
     assert {h: sorted(ls) for h, ls in rig.blocks().items()} == applied
+
+
+# ─── found by the review of the fixes above ──────────────────────────
+
+
+def test_an_apply_of_unknown_pools_only_detaches_the_former_ones(rig):
+    """Their routes are withdrawn; the Device Start that ends each BGP Apply
+    brought them back."""
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200, rig.last
+    assert rig.pools_sent_to(A4) == P4
+    assert rig.configure(config(pools={A4: ["gone"]})) == 200, rig.last
+    assert [w["code"] for w in rig.last["warnings"]] == ["unknown_pools"]
+    assert A4 not in rig.db.get_device_route_pools(DEVICE_ID)
+    assert rig.post("/api/device/start", interface="ngt0", vlan="0", protocols=["BGP"]) == 200, rig.last
+    assert rig.pools_sent_to(A4) == []
+    assert "0.0.0.0" in rig.db.get_device_route_pools(DEVICE_ID)    # OSPF's
+
+
+def test_a_neighbor_that_route_pools_does_not_name_has_none(rig):
+    both = f"{A4}, {B4}"
+    assert rig.configure(config(v4=both, pools={A4: ["p4"], B4: ["p5"]})) == 200, rig.last
+    assert rig.configure(config(v4=both, pools={A4: ["p4"]})) == 200, rig.last
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {A4, "0.0.0.0"}
+    assert rig.post("/api/device/start", interface="ngt0", vlan="0", protocols=["BGP"]) == 200, rig.last
+    assert rig.pools_sent_to(A4) == P4 and rig.pools_sent_to(B4) == []
+
+
+def test_an_apply_stores_only_the_pools_it_attaches(rig):
+    """The client sends every pool it knows. Its older copy of one it does not
+    attach changed what other devices advertise."""
+    sent = [{"name": "p4", "subnet": "172.16.0.0/24", "count": 1},
+            {"name": "p5", "subnet": "172.30.0.0/24", "count": 9}]
+    assert rig.post("/api/device/bgp/configure", interface="ngt0", vlan="0", ipv4="10.77.0.1",
+                    ipv6="2001:db8:77::1", bgp_config=config(pools={A4: ["p4"]}), all_route_pools=sent) == 200
+    count = {p["pool_name"]: p["route_count"] for p in rig.db.get_all_route_pools()}
+    assert (count["p4"], count["p5"]) == (1, 2)
+    assert rig.pools_sent_to(A4) == P4[:1]
