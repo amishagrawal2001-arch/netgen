@@ -566,6 +566,9 @@ def rig(monkeypatch, tmp_path):
         def vrf_name_for_device(self, _device_id):
             return VRF
 
+        def ensure_vrf(self, *_a):      # it is there, see fake_run
+            pass
+
     monkeypatch.setattr(fd, "FRRDockerManager", FakeManager)
     monkeypatch.setattr(ddb, "DeviceDatabase", lambda *_a, **_k: db)
     monkeypatch.setattr(srv, "device_db", db)

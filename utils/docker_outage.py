@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
-# 15 s in all: the client gives an Apply 30 s, and the container needs some
+# Seconds. The client gives an Apply or Start 30, and the container needs some
 # of them to start.
-_PAUSES = (1, 2, 3, 4, 5)
+_PATIENCE = 15
+
+# .patience: what is left of it for the request in this thread
+_REQUEST = threading.local()
 
 _AWAY = ("connection refused", "connection reset", "remote end closed connection", "503 server error")
 
@@ -27,19 +31,35 @@ def docker_is_away(exc: BaseException) -> bool:
             or any(words in str(exc).lower() for words in _AWAY))
 
 
+def begin_request() -> None:
+    """All try_docker() of a request wait 15 s together. A Device Start asks
+    Docker three times: each waited its own 15 s, and the client had given
+    up when the reason came."""
+    _REQUEST.patience = {"left": _PATIENCE}
+
+
+def end_request(_error: Any = None) -> None:
+    _REQUEST.patience = None
+
+
 def try_docker(action: Callable[[], Any]) -> Any:
     """``action()``. Again for about 15 s while Docker is away; any other
     error, and the last one, is raised."""
-    began = time.monotonic()
-    for pause in (*_PAUSES, None):
+    patience = getattr(_REQUEST, "patience", None) or {"left": _PATIENCE}
+    pause = 0
+    while True:
+        began = time.monotonic()
         try:
             return action()
         except Exception as exc:
-            # The clock too: a call may take seconds until it fails.
-            if pause is None or not docker_is_away(exc) or time.monotonic() - began >= sum(_PAUSES):
+            # (A call may take seconds until it fails.)
+            patience["left"] -= time.monotonic() - began
+            if not docker_is_away(exc) or patience["left"] <= 0:
                 raise
-            logger.warning(f"[DOCKER] No answer, next try in {pause} s: {exc}")
-            time.sleep(pause)
+            pause = min(pause + 1, patience["left"])
+            logger.warning(f"[DOCKER] No answer, next try in {pause:g} s: {exc}")
+        patience["left"] -= pause
+        time.sleep(pause)
 
 
 def docker_reason(exc: Any) -> str:

@@ -19,6 +19,8 @@ from docker.errors import NotFound
 
 import ipaddress
 
+from utils.docker_outage import docker_reason
+
 logger = logging.getLogger(__name__)
 
 DHCLIENT_PID_DIR = "/run"
@@ -3133,13 +3135,17 @@ def _get_dhcp_container(device_id: str, mode: Optional[str] = None):
         return None
 
 
-def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
-    """Ensure a dedicated DHCP container exists and is running for the device."""
+def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None, report: Optional[Dict] = None):
+    """Ensure a dedicated DHCP container exists and is running for the device.
+
+    None when it does not; ``report["reason"]`` then says why, if known."""
+    report = {} if report is None else report
     try:
         # v0.5.420 (audit stream-HH15): HTTP timeout — see note above.
         client = docker.from_env(timeout=30)
     except Exception as docker_exc:
         logger.error("[DHCP] Failed to connect to Docker daemon: %s", docker_exc, exc_info=True)
+        report["reason"] = docker_reason(docker_exc)
         return None
     
     name = _get_dhcp_container_name(device_id, mode=mode)
@@ -3166,6 +3172,7 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
                 logger.info(f"[DHCP] Container {name} started, new status: {container.status}")
             except Exception as start_exc:
                 logger.error("[DHCP] Failed to start existing container %s: %s", name, start_exc, exc_info=True)
+                report["reason"] = docker_reason(start_exc)
                 return None
         return container
     except NotFound:
@@ -3196,6 +3203,7 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
             except Exception as build_exc:
                 logger.error("[DHCP] Auto-build failed: %s", build_exc, exc_info=True)
             if not built:
+                report["reason"] = docker_reason(f"No such image: {DHCP_DOCKER_IMAGE}")
                 logger.error(
                     "[DHCP] Image %s not found and auto-build failed. Build manually: "
                     "docker build --network=host -t netgen-frr:latest "
@@ -3219,6 +3227,7 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
                 return None
         except Exception as img_exc:
             logger.error("[DHCP] Failed to check Docker image %s: %s", DHCP_DOCKER_IMAGE, img_exc, exc_info=True)
+            report["reason"] = docker_reason(img_exc)
             return None
         
         try:
@@ -3251,15 +3260,19 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
             return container
         except docker.errors.ImageNotFound as img_not_found:
             logger.error("[DHCP] Docker image %s not found: %s", DHCP_DOCKER_IMAGE, img_not_found)
+            report["reason"] = docker_reason(img_not_found)
             return None
         except docker.errors.APIError as api_err:
             logger.error("[DHCP] Docker API error creating container %s: %s", name, api_err, exc_info=True)
+            report["reason"] = docker_reason(api_err)
             return None
         except Exception as exc:
             logger.error("[DHCP] Failed to create DHCP container for device %s: %s", device_id, exc, exc_info=True)
+            report["reason"] = docker_reason(exc)
             return None
     except Exception as exc:
         logger.error("[DHCP] Error ensuring DHCP container for device %s: %s", device_id, exc, exc_info=True)
+        report["reason"] = docker_reason(exc)
         return None
 
 
@@ -5923,6 +5936,8 @@ def _ensure_dhcp_services_locked(
     except Exception as _prev_exc:
         logger.debug("[DHCP] Mode-transition gate: prev-mode lookup failed: %s", _prev_exc)
 
+    report: Dict = {}
+
     # For server mode, always create a separate DHCP container (don't use passed container)
     # This allows DHCP server devices to have both FRR and DHCP containers
     # For client mode, use passed container if available, otherwise create one
@@ -5931,7 +5946,7 @@ def _ensure_dhcp_services_locked(
     # Server mode: always create separate DHCP container (ignore passed container)
     if mode == "server":
         logger.info(f"[DHCP] Server mode detected for device {device_id}, creating separate DHCP container")
-        managed_container = _ensure_dhcp_container(device_id, mode=mode)
+        managed_container = _ensure_dhcp_container(device_id, mode=mode, report=report)
         if managed_container is None:
             error_msg = (
                 f"Failed to create/start DHCP container for server mode device {device_id}. "
@@ -5939,7 +5954,7 @@ def _ensure_dhcp_services_locked(
                 f"3) Check server logs for detailed error messages."
             )
             logger.error(f"[DHCP] {error_msg}")
-            return {"success": False, "error": error_msg}
+            return {"success": False, "error": error_msg, "container_error": report.get("reason", "")}
         logger.info(f"[DHCP] Successfully created/retrieved DHCP container {managed_container.name} for server mode device {device_id}")
         return start_dhcp_server(
             device_db,
@@ -5955,7 +5970,7 @@ def _ensure_dhcp_services_locked(
     
     # At this point, mode must be "client" (we validated above)
     if managed_container is None:
-        managed_container = _ensure_dhcp_container(device_id, mode=mode)
+        managed_container = _ensure_dhcp_container(device_id, mode=mode, report=report)
     if managed_container is None:
         error_msg = (
             f"Failed to create/start DHCP container for client mode device {device_id}. "
@@ -5963,7 +5978,7 @@ def _ensure_dhcp_services_locked(
             f"3) Check server logs for detailed error messages."
         )
         logger.error(f"[DHCP] {error_msg}")
-        return {"success": False, "error": error_msg}
+        return {"success": False, "error": error_msg, "container_error": report.get("reason", "")}
     
     # Client mode logic
     if not force_client_restart:

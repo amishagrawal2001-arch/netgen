@@ -145,9 +145,10 @@ def test_u_server_8_elif_clear_stops_daemons():
     src = _read("run_tgen_server.py")
     body = src[src.index("def _stop_former_dhcp("):]
     body = body[:body.index("\ndef ", 10)]
-    assert body.index("stop_dhcp_services(") < body.index("_dhcp_off_fields()")
+    # With the config that the row no longer has: it names the routes to remove.
+    assert "stop_dhcp_services(_FormerDhcp(" in body
     # AND clears dhcp_last_error alongside the other lease fields.
-    fields = src[src.index("def _dhcp_off_fields("):src.index("def _stop_former_dhcp(")]
+    fields = src[src.index("def _dhcp_off_fields("):src.index("def _dhcp_left(")]
     assert '"dhcp_last_error"' in fields
 
 

@@ -1553,6 +1553,37 @@ class FRRDockerManager:
             _VRF_ERRORS[device_id] = _vrf_reason(exc)
             return None
 
+    def ensure_vrf(self, device_id: str, device_config: Dict, container: Any) -> None:
+        """v0.5.428: set the device's VRF up again when it is gone, or could
+        not be set up before. Only a new container did that, so OSPF and
+        IS-IS stayed down on "start the device again"."""
+        vlan = str(device_config.get('vlan') or '0')
+        iface_name = f"vlan{vlan}" if vlan != "0" else device_config.get('interface')
+        if not iface_name:
+            return
+        vrf_name = self._vrf_name(device_id)
+
+        def _link(name):
+            return subprocess.run(["ip", "-o", "link", "show", name],
+                                  capture_output=True, text=True, timeout=5).stdout or ""
+
+        try:
+            # (An interface that is in another device's VRF stays there.)
+            if not vrf_error(device_id) and _link(vrf_name) and " master " in _link(iface_name):
+                return
+            if not self._create_vrf(device_id, iface_name):
+                return
+            logger.info(f"[VRF] device {device_id}: {vrf_name} was missing, set up again")
+            # Without the VRF its BGP ran outside of it, and would run on
+            # next to the one that is configured now.
+            from utils.bgp import _device_bgp_blocks, apply_bgp_lines, read_bgp_running_config
+            for instance in _device_bgp_blocks(read_bgp_running_config(container), vrf_name):
+                if not instance["vrf"] and instance["neighbors"]:
+                    apply_bgp_lines(container, [
+                        instance["clause"], *(f"no neighbor {n}" for n in instance["neighbors"]), "exit"])
+        except Exception as exc:
+            logger.warning(f"[VRF] device {device_id}: could not check {vrf_name}: {exc}")
+
     def _remove_loopback_addresses(self, device_id: str) -> None:
         """v0.5.428: take a removed device's loopback addresses off the host.
 

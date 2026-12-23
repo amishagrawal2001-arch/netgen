@@ -19,7 +19,8 @@ import pytest
 from tests._frr_ospf_model import DEVICE_ID, DEVICE_NAME, V4, V6, join_threads, make_rig, ui_config
 from utils import frr_docker
 
-CREATE_VRF = frr_docker.FRRDockerManager._create_vrf    # the rig replaces the class
+REAL_MANAGER = frr_docker.FRRDockerManager              # the rig replaces the class
+CREATE_VRF, ENSURE_VRF = REAL_MANAGER._create_vrf, getattr(REAL_MANAGER, "ensure_vrf", None)
 ISIS = {"area_id": "49.0001.1922.5500.0011.00", "interface": "ngt0", "ipv4_enabled": True}
 BGP = {"bgp_asn": 65001, "bgp_remote_asn": 65002, "bgp_neighbor_ipv4": "10.77.0.2", "ipv4_enabled": True}
 STATIC, CLIENT = f"ostg-frr-{DEVICE_ID}", f"dhcp-frr-{DEVICE_ID}"
@@ -246,6 +247,129 @@ def test_a_refused_device_start_does_not_leave_it_starting(rig, vlan, interface)
     assert rig.row()["status"] == "Stopped"
 
 
+# ── The same with the real manager: how long, and who sets up the VRF ──
+
+
+@pytest.fixture
+def real(rig, clock):
+    """rig with the real FRRDockerManager and a fake docker client.
+    real.vrfs: the VRFs that were set up."""
+    client = MagicMock()
+    client.containers.get.side_effect = rig.mgr.client.containers.get.side_effect
+    client.containers.run.side_effect = AWAY
+    rig.vrfs = []
+
+    def create_vrf(_self, device_id, iface, **_kw):
+        frr_docker._VRF_ERRORS.pop(device_id, None)
+        rig.vrfs.append(iface)
+        return "vrf-x"
+
+    rig.container.stop.side_effect = lambda **_kw: setattr(rig.container, "status", "exited")
+    clock.slept = 0.0
+    with patch.object(frr_docker, "FRRDockerManager", REAL_MANAGER), \
+         patch.object(REAL_MANAGER, "_create_vrf", create_vrf), \
+         patch.object(frr_docker.docker, "from_env", return_value=client):
+        yield rig
+
+
+@pytest.mark.parametrize("away", ["containerd", "docker"])
+@pytest.mark.parametrize("how", ["start", "apply"])
+def test_a_request_waits_15_s_for_docker_in_all(real, clock, how, away):
+    """Each step waited its own: 45 s for a Start, 30 s for an Apply. The
+    client gives up after 30 s and never saw the reason. The first case is
+    what happened on 23 Dec."""
+    if away == "docker":
+        real.docker.update({STATIC: AWAY, CLIENT: AWAY})
+    elif how == "start":
+        real.container.status = "exited"
+        real.container.start.side_effect = AWAY
+    else:
+        real.docker.clear()
+    if how == "start":
+        errors = _start(real)["protocol_errors"]
+        assert errors == dict.fromkeys(("BGP", "OSPF", "IS-IS"), "Docker on the server does not answer")
+    else:
+        assert "Docker on the server does not answer" in _apply(real)[0]["container_not_started"]
+    assert 10 <= clock.slept <= 15
+
+
+def test_device_start_does_not_replace_the_container_while_docker_is_away(rig, clock):
+    rig.container.status = "exited"
+    rig.container.start.side_effect = AWAY
+    _start(rig)
+    assert not rig.mgr.start_frr_container.called
+
+
+def test_the_next_request_has_patience_again(clock):
+    from utils import docker_outage
+
+    def away():
+        raise AWAY
+
+    def slept():
+        before = clock.slept
+        with pytest.raises(docker.errors.APIError):
+            docker_outage.try_docker(away)
+        return clock.slept - before
+
+    for _request in range(2):
+        docker_outage.begin_request()
+        assert [slept(), slept()] == [15, 0]
+        docker_outage.end_request()
+    assert [slept(), slept()] == [15, 15]       # a background job is no request
+
+
+def _no_vrf_until_now():
+    frr_docker._VRF_ERRORS[DEVICE_ID] = frr_docker.NO_KERNEL_VRF
+
+
+@pytest.mark.parametrize("how", ["start", "stop-and-start", "apply"])
+def test_the_vrf_is_set_up_again(real, how):
+    """"start the device again" did not help: only a new container got a VRF.
+    And the reason was still shown after the cause was gone."""
+    _no_vrf_until_now()         # e.g. the kernel module was not loaded then
+    if how == "stop-and-start":
+        assert _stop(real).status_code == 200
+        assert real.container.status == "exited"
+    if how == "apply":
+        assert not _apply(real)[0]
+    else:
+        assert "protocol_errors" not in _start(real)
+    assert real.vrfs == ["ngt0"] and not frr_docker.vrf_error(DEVICE_ID)
+
+
+@pytest.mark.parametrize("vrf_there,master,failed_before,set_up", [
+    (True, "vrf-x", False, False),              # all is well
+    (False, "", False, True),
+    (True, "", False, True),                    # a new VLAN interface
+    (True, "vrf-other", False, False),          # not taken from another device
+    (False, "", True, True),
+], ids=["there", "no-vrf", "interface-not-in-it", "in-another", "failed-before"])
+def test_when_a_vrf_is_set_up_again(monkeypatch, vrf_there, master, failed_before, set_up):
+    links = {"vlan20": f"5: vlan20@ngt0: <UP> mtu 1500 {'master ' + master if master else ''} state UP"}
+    if vrf_there:
+        links["vrf-x"] = "7: vrf-x: <NOARP,MASTER,UP> mtu 65575 state UP"
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(
+        cmd, 0 if cmd[-1] in links else 1, links.get(cmd[-1], ""), ""))
+    monkeypatch.setattr("utils.bgp.read_bgp_running_config", lambda _container: "")
+    monkeypatch.setattr(frr_docker, "_VRF_ERRORS", {DEVICE_ID: "x"} if failed_before else {})
+    manager = MagicMock(**{"_vrf_name.return_value": "vrf-x"})
+    ENSURE_VRF(manager, DEVICE_ID, {"interface": "ngt0", "vlan": "20"}, MagicMock())
+    assert [call.args for call in manager._create_vrf.call_args_list] == ([(DEVICE_ID, "vlan20")] if set_up else [])
+
+
+def test_bgp_does_not_run_on_outside_of_the_new_vrf(monkeypatch):
+    """Without a VRF its BGP was in the default one, and would have fought
+    the BGP in the new VRF over the neighbor."""
+    sent = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "no such link"))
+    monkeypatch.setattr("utils.bgp.read_bgp_running_config", lambda _container: (
+        "router bgp 65001\n neighbor 10.77.0.2 remote-as 65002\nexit\n!\n"))
+    monkeypatch.setattr("utils.bgp.apply_bgp_lines", lambda _container, lines: sent.append(lines))
+    ENSURE_VRF(MagicMock(**{"_vrf_name.return_value": "vrf-x"}), DEVICE_ID, {"interface": "ngt0"}, MagicMock())
+    assert sent == [["router bgp 65001", "no neighbor 10.77.0.2", "exit"]]
+
+
 # ── IS-IS Start and Apply on a device that is stopped or has no container ──
 
 
@@ -349,6 +473,137 @@ def test_unticked_dhcp_is_stopped(dhcp, mode):
     assert not _apply(dhcp)[0] and len(dhcp.dhcp) == 1
 
 
+NO_PROTOCOLS = {"protocols": [], "bgp_config": {}, "ospf_config": {}, "isis_config": {}}
+
+
+@pytest.fixture
+def dhcp_client(dhcp):
+    """A DHCP client that runs OSPF, in its own container."""
+    assert dhcp.configure(ui_config("ngt0")).status_code == 200
+    container = MagicMock(status="running", exec_run=dhcp.container.exec_run)
+    container.remove.side_effect = lambda **_kw: dhcp.docker.pop(CLIENT)
+    dhcp.docker.clear()
+    dhcp.docker[CLIENT] = container
+    dhcp.db.update_device(DEVICE_ID, {
+        "dhcp_config": {"mode": "client"}, "dhcp_mode": "client", "protocols": ["OSPF", "DHCP"],
+        "bgp_config": {}, "isis_config": {}})
+    return dhcp
+
+
+@pytest.mark.parametrize("over", [NO_PROTOCOLS, {**NO_PROTOCOLS, "protocols": ["IS-IS"], "isis_config": ISIS}],
+                         ids=["nothing-left", "isis-left"])
+def test_ospf_unticked_together_with_dhcp(dhcp_client, over):
+    """The row was changed first, and with it the name of the container: OSPF
+    was looked for in one that never existed, and ran on without a warning."""
+    assert V4 in dhcp_client.frr.routers
+    assert not _apply(dhcp_client, **over)[0]
+    assert V4 not in dhcp_client.frr.routers and V6 not in dhcp_client.frr.routers
+    assert CLIENT not in dhcp_client.docker
+    assert not dhcp_client.row()["ospf_config"] and not dhcp_client.row()["dhcp_mode"]
+
+
+def test_a_container_of_a_former_dhcp_client_that_stays_is_named(dhcp_client):
+    container = dhcp_client.docker[CLIENT]
+    remove, container.remove.side_effect = container.remove.side_effect, api_error(500, "device or resource busy")
+    warnings, _ = _apply(dhcp_client, **NO_PROTOCOLS)
+    assert warnings == {"dhcp_not_stopped": (
+        "The DHCP client could not be stopped and may still be running: device or resource busy. "
+        "Apply the device again to retry.")}
+    container.remove.side_effect = remove
+    assert not _apply(dhcp_client, **NO_PROTOCOLS)[0] and not dhcp_client.docker
+
+
+@pytest.fixture
+def stuck_dhcp(dhcp, monkeypatch):
+    """A DHCP server that does not stop as long as `.stuck`. `.stops`: the
+    mode, interface and config of each try."""
+    dhcp.stops, dhcp.stuck = [], True
+    dhcp.db.update_device(DEVICE_ID, {
+        "dhcp_config": {"mode": "server", "gateway_route": ["10.9.0.0/24"]}, "dhcp_mode": "server",
+        "protocols": ["OSPF", "BGP", "IS-IS", "DHCP"]})
+
+    def stop(db, device_id, iface, mode, remove_container=False):
+        dhcp.stops.append((mode, iface, db.get_device(device_id)["dhcp_config"].get("gateway_route"), remove_container))
+        if dhcp.stuck:
+            raise AWAY
+        return {"success": True}
+
+    monkeypatch.setattr(dhcp.srv, "stop_dhcp_services", stop)
+    return dhcp
+
+
+STILL_RUNS = ("The DHCP server could not be stopped and may still be running: Docker on the server does not answer. "
+              "Apply the device again to retry.")
+TRY = ("server", "ngt0", ["10.9.0.0/24"], True)
+
+
+def test_dhcp_that_could_not_be_stopped_is_tried_again(stuck_dhcp):
+    """The row was cleared all the same, so the next Apply and Device Stop
+    said nothing and did nothing, and dnsmasq served leases for ever."""
+    assert _apply(stuck_dhcp)[0] == _apply(stuck_dhcp)[0] == {"dhcp_not_stopped": STILL_RUNS}
+    assert stuck_dhcp.stops == [TRY] * 2
+    # Off for everybody else: the DHCP monitor would start it again.
+    assert not stuck_dhcp.row()["dhcp_mode"] and not stuck_dhcp.row()["dhcp_config"]
+    stuck_dhcp.stuck = False
+    assert not _apply(stuck_dhcp)[0] and stuck_dhcp.stops == [TRY] * 3
+    assert not _apply(stuck_dhcp)[0] and len(stuck_dhcp.stops) == 3
+    assert stuck_dhcp.row()["ipv4_address"] == "10.77.0.1"
+
+
+def test_device_stop_tries_again_to_stop_former_dhcp(stuck_dhcp):
+    _stops_with(stuck_dhcp, None)
+    _apply(stuck_dhcp)
+    warning, = _stop(stuck_dhcp).get_json()["warnings"]
+    assert warning["message"] == "DHCP may still run: Docker on the server does not answer"
+    stuck_dhcp.stuck = False
+    assert "warnings" not in _stop(stuck_dhcp).get_json() and stuck_dhcp.stops == [TRY] * 3
+    assert "warnings" not in _stop(stuck_dhcp).get_json() and len(stuck_dhcp.stops) == 3
+
+
+def test_device_stop_leaves_the_address_of_a_former_dhcp_client(dhcp_client, monkeypatch):
+    """Stopping a DHCP client takes all addresses off the interface: by now
+    it has the device's own."""
+    _stops_with(dhcp_client, None)
+    left = MagicMock()
+    left.name = f"dhcp-client-{DEVICE_ID}"
+    left.remove.side_effect = api_error(500, "device or resource busy")
+    dhcp_client.mgr.client.containers.list.side_effect = lambda **_kw: [left] if left else []
+    assert "device or resource busy" in _apply(dhcp_client, **NO_PROTOCOLS)[0]["dhcp_not_stopped"]
+    monkeypatch.setattr(dhcp_client.srv, "stop_dhcp_services", lambda *_a, **_kw: pytest.fail("addresses gone"))
+    left.remove.side_effect = None
+    assert "warnings" not in _stop(dhcp_client, protocols=[]).get_json()
+    assert left.remove.call_count == 2
+
+
+def test_removing_the_device_tries_again_to_stop_former_dhcp(stuck_dhcp):
+    _apply(stuck_dhcp)
+    stuck_dhcp.stuck = False
+    assert stuck_dhcp.post("/api/device/remove", {"device_id": DEVICE_ID}).status_code == 200
+    assert stuck_dhcp.stops == [TRY] * 2
+
+
+def test_the_database_of_an_older_version_remembers_it_too(tmp_path, monkeypatch):
+    import sqlite3
+    from utils import device_database
+    from utils.device_database import DeviceDatabase
+    path = str(tmp_path / "old.db")
+    DeviceDatabase(path).add_device({"device_id": "d1", "device_name": "a", "interface": "ngt0"})
+    with sqlite3.connect(path) as conn:
+        conn.execute("ALTER TABLE devices DROP COLUMN dhcp_left")
+    monkeypatch.setattr(device_database, "_MIGRATIONS_APPLIED_FOR_PATHS", set())     # a new process
+    db = DeviceDatabase(path)
+    assert db.update_device("d1", {"dhcp_left": '{"server": {}}'})
+    assert db.get_device("d1")["dhcp_left"] == '{"server": {}}'
+
+
+def test_dhcp_that_is_switched_on_again_is_not_stopped(stuck_dhcp):
+    _apply(stuck_dhcp)
+    server = {"dhcp_config": {"mode": "server"}, "dhcp_mode": "server", "protocols": ["OSPF", "BGP", "IS-IS", "DHCP"]}
+    assert not _apply(stuck_dhcp, **server)[0]
+    assert not _apply(stuck_dhcp, **server)[0]
+    assert len(stuck_dhcp.stops) == 1 and stuck_dhcp.row()["dhcp_mode"] == "server"
+
+
 def test_a_request_without_dhcp_does_not_stop_it(dhcp):
     """A script that sends the addresses only."""
     dhcp.db.update_device(DEVICE_ID, {"dhcp_config": {"mode": "server"}, "dhcp_mode": "server"})
@@ -367,6 +622,22 @@ def test_dhcp_that_fails_is_named(dhcp, monkeypatch, how):
         assert _apply(dhcp, **CLIENT_DHCP)[0] == {"dhcp_failed": f"DHCP does not work: {reason}"}
     else:
         assert _start(dhcp, **CLIENT_DHCP)["protocol_errors"]["DHCP"] == reason
+
+
+@pytest.mark.parametrize("how", ["apply", "start"])
+@pytest.mark.parametrize("error,reason", [
+    (REFUSED, ": Docker on the server does not answer"), (NO_DOCKER, ": Docker is not running on the server"),
+    (None, "")], ids=["away", "no-docker", "exits-at-once"])
+def test_a_dhcp_container_that_does_not_start_is_named_shortly(rig, clock, how, error, reason):
+    """It was a page for the log, cut off in the middle of a sentence."""
+    client = MagicMock(**{"containers.get.return_value.status": "exited"})
+    rig.mgr.start_frr_container.side_effect = lambda *_a: None
+    with patch("utils.dhcp.docker.from_env", side_effect=error, return_value=client):
+        if how == "apply":
+            text = _apply(rig, **CLIENT_DHCP)[0]["dhcp_failed"]
+        else:
+            text = "DHCP does not work: " + _start(rig, **CLIENT_DHCP)["protocol_errors"]["DHCP"]
+    assert text == f"DHCP does not work: its DHCP container could not be started{reason}"
 
 
 def test_vxlan_that_fails_is_named(rig, monkeypatch):

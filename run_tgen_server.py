@@ -29,7 +29,7 @@ from utils.stream_database import StreamDatabase
 from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import ensure_dhcp_services, stop_dhcp_services
-from utils import vxlan as vxlan_utils
+from utils import docker_outage, vxlan as vxlan_utils
 
 
 # Initialize Flask app and CORS
@@ -696,6 +696,10 @@ def _require_bearer_token():
     if role is None:
         return jsonify({"ok": False, "error": "Missing or invalid bearer token"}), 401
     return None
+
+
+app.before_request(docker_outage.begin_request)
+app.teardown_request(docker_outage.end_request)
 
 
 # Global request/response logging to help trace API calls (including ISIS)
@@ -3129,6 +3133,8 @@ def _dhcp_error(outcome):
     if not isinstance(outcome, dict) or outcome.get("success") is not False:
         return ""
     from utils.docker_outage import docker_reason
+    if "container_error" in outcome:    # its "error" is a page for the log
+        return ": ".join(filter(None, ["its DHCP container could not be started", outcome["container_error"]]))
     if outcome.get("error"):
         return docker_reason(outcome["error"])
     failed = [f"{family}: {outcome[key]['error']}" for key, family in (("ipv4", "IPv4"), ("ipv6", "IPv6"))
@@ -3148,29 +3154,67 @@ def _dhcp_off_fields():
     return fields
 
 
-def _stop_former_dhcp(device_id, row):
-    """v0.5.428: DHCP of the device was switched off, or to the other mode:
-    stop what it ran until now, and remove its container. Apply looked for
-    that in the row it had just overwritten, so dhclient or dnsmasq ran on.
-    Returns "", or why it may still be running."""
-    from utils.docker_outage import docker_reason, try_docker
-    from utils.frr_docker import FRRDockerManager
-    mode = row["dhcp_mode"].lower()
-    vlan = str(row.get("vlan") or "0")
-    interface = row.get("actual_vlan_interface") or (
-        f"vlan{vlan}" if vlan != "0" else row.get("interface") or "")
+def _dhcp_left(row):
+    """{mode: its interface and config} of the DHCP that was switched off but
+    could not be stopped. Not in dhcp_mode or dhcp_config: the DHCP monitor
+    and Device Start would start it again, and the client show it as on."""
     try:
+        return json.loads((row or {}).get("dhcp_left") or "{}")
+    except ValueError:
+        return {}
+
+
+class _FormerDhcp:
+    """The device_db for stopping DHCP that the row no longer has: with its
+    config, which names the routes of a DHCP server. The row stays as it is."""
+
+    def __init__(self, config):
+        self.config = config
+
+    def get_device(self, device_id):
+        return {**(device_db.get_device(device_id) or {}), "dhcp_config": self.config}
+
+    def update_device(self, _device_id, _fields):
+        return True
+
+
+def _stop_former_dhcp(device_id, left, addresses=True, frr=True):
+    """v0.5.428: stop the DHCP in `left`, see _dhcp_left(), and remove its
+    container. Apply looked for it in the row it had just overwritten, so
+    dhclient or dnsmasq ran on. The row keeps what may still be running, for
+    the next try. Returns {mode: why}.
+
+    ``addresses=False``: the interface has the device's own by now, and
+    stopping a DHCP client takes them all away. ``frr``: remove the FRR
+    container of a DHCP client too, with its OSPF."""
+    from utils.docker_outage import docker_reason, try_docker
+    from utils.frr_docker import FRRDockerManager, remove_former_container
+
+    def _stop(mode, former):
         manager = try_docker(FRRDockerManager)
-        stop_dhcp_services(device_db, device_id, interface, mode, remove_container=True)
-        device_db.update_device(device_id, _dhcp_off_fields())
+        if addresses or mode != "client":
+            stop_dhcp_services(_FormerDhcp(former.get("config") or {}), device_id, former.get("interface") or "",
+                               mode, remove_container=True)
         name = f"dhcp-{mode}-{device_id}"
-        if any(container.name == name for container in manager.client.containers.list(
-                all=True, filters={"name": name})):
-            return "its container could not be removed"
-    except Exception as exc:
-        logging.error(f"[DEVICE APPLY] Stopping DHCP {mode} of {device_id} failed: {exc}")
-        return docker_reason(exc)
-    return ""
+        for container in manager.client.containers.list(all=True, filters={"name": name}):
+            if container.name == name:      # still there: the reason, or it works now
+                container.remove(force=True)
+        if mode == "client" and frr:
+            return remove_former_container(
+                manager, device_id, manager._get_container_name(device_id, None, dhcp_mode="static"))
+        return ""
+
+    errors = {}
+    for mode, former in left.items():
+        try:
+            error = _stop(mode, former)
+        except Exception as exc:
+            error = docker_reason(exc)
+        if error:
+            logging.error(f"[DHCP] Stopping the former DHCP {mode} of {device_id} failed: {error}")
+            errors[mode] = error
+    device_db.update_device(device_id, {"dhcp_left": json.dumps({mode: left[mode] for mode in errors})})
+    return errors
 
 
 def _and_list(words):
@@ -3645,6 +3689,7 @@ def start_device():
                             else:
                                 logging.info(f"[DEVICE START] Container {container_name} is already running, reconfiguring protocols with updated configs")
                             
+                            frr_manager.ensure_vrf(device_id, {"interface": iface_normalized, "vlan": vlan}, container)
                             try:
                                 interface_config = {
                                     "interface": iface_normalized,
@@ -3821,7 +3866,9 @@ def start_device():
                                 ospf_request=ospf_request
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
-                        except Exception:
+                        except Exception as exc:
+                            if docker_outage.docker_is_away(exc):
+                                raise       # it may exist, and creating one fails as well
                             logging.info(f"[DEVICE START] Container {container_name} does not exist, creating it...")
                             # Create container with device configuration
                             # CRITICAL: Use normalized interface name (not the original iface from request)
@@ -5772,15 +5819,49 @@ def apply_device():
             return jsonify({"error": error_msg}), 400
         
         apply_warnings = []
+        # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
+        # is replaced below (vtysh may not answer yet in a new one) and before
+        # the row changes: its dhcp_mode names the container.
+        isis_kept = False
+        if device_id:
+            isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
+            isis_kept = isis_kept or bool(data.get("isis_config") and not isis_config)
+            if isis_error:
+                logging.error(f"[DEVICE APPLY] IS-IS of {device_name} ({device_id}) not removed: {isis_error}")
+                apply_warnings.append({
+                    "code": "isis_not_removed",
+                    "message": f"IS-IS could not be removed and may still be running: {isis_error}"})
+        for key, label in unticked:
+            error = _drop_unticked_protocol(device_id, label)
+            if error:
+                logging.error(f"[DEVICE APPLY] {label} of {device_name} ({device_id}) not removed: {error}")
+                marked_configs[key] = label     # the row keeps it, for the next try
+                kept_protocols.append(label)
+                apply_warnings.append({
+                    "code": f"{label.lower()}_not_removed",
+                    "message": f"{label} could not be removed and may still be running: {error}"})
+
+        needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
+
         # Before the addresses: it takes those of the interface away.
         former_dhcp = str((_stored_row or {}).get("dhcp_mode") or "").lower()
+        stored_dhcp_left = _dhcp_left(_stored_row)
+        dhcp_left = {mode: former for mode, former in stored_dhcp_left.items() if mode not in (dhcp_mode, former_dhcp)}
         if former_dhcp in ("client", "server") and former_dhcp != dhcp_mode and (
                 dhcp_mode or _request_drops_protocol(data, "dhcp_config", "DHCP")):
-            error = _stop_former_dhcp(device_id, _stored_row)
-            if error:
+            _vlan = str(_stored_row.get("vlan") or "0")
+            dhcp_left[former_dhcp] = {
+                "interface": _stored_row.get("actual_vlan_interface") or (
+                    f"vlan{_vlan}" if _vlan != "0" else _stored_row.get("interface")),
+                "config": _stored_row.get("dhcp_config")}
+            device_db.update_device(device_id, _dhcp_off_fields())
+        if dhcp_left or stored_dhcp_left:
+            # (Its FRR container goes below, when the device gets another one.)
+            for mode, error in _stop_former_dhcp(device_id, dhcp_left, frr=not needs_frr_container).items():
                 apply_warnings.append({
                     "code": "dhcp_not_stopped",
-                    "message": f"The DHCP {former_dhcp} could not be stopped and may still be running: {error}"})
+                    "message": f"The DHCP {mode} could not be stopped and may still be running: {error}. "
+                               "Apply the device again to retry."})
 
         # Step 1: Create VLAN interface if needed
         if vlan and vlan != "0":
@@ -6483,30 +6564,7 @@ def apply_device():
                 logging.warning(f"[DEVICE APPLY] Error adding host route to IPv6 gateway: {e}")
                 result["ipv6_gateway_route_added"] = False
         
-        # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
-        # is replaced below (vtysh may not answer yet in a new one) and before
-        # the row is written (its dhcp_mode names the container).
-        isis_kept = False
-        if device_id:
-            isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
-            isis_kept = isis_kept or bool(data.get("isis_config") and not isis_config)
-            if isis_error:
-                logging.error(f"[DEVICE APPLY] IS-IS of {device_name} ({device_id}) not removed: {isis_error}")
-                apply_warnings.append({
-                    "code": "isis_not_removed",
-                    "message": f"IS-IS could not be removed and may still be running: {isis_error}"})
-        for key, label in unticked:
-            error = _drop_unticked_protocol(device_id, label)
-            if error:
-                logging.error(f"[DEVICE APPLY] {label} of {device_name} ({device_id}) not removed: {error}")
-                marked_configs[key] = label     # the row keeps it, for the next try
-                kept_protocols.append(label)
-                apply_warnings.append({
-                    "code": f"{label.lower()}_not_removed",
-                    "message": f"{label} could not be removed and may still be running: {error}"})
-
         # Step 6: Ensure FRR container exists (even for VXLAN-only devices) and configure loopback IPs
-        needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
         container_exists = False
         container = None
         container_name = ""
@@ -6528,6 +6586,7 @@ def apply_device():
                     if container.status == "running":
                         container_exists = True
                         logging.info(f"[DEVICE APPLY] FRR container {container_name} exists and is running, will configure loopback inside container")
+                        frr_manager.ensure_vrf(device_id, {"interface": interface_normalized, "vlan": vlan}, container)
                     else:
                         logging.info(f"[DEVICE APPLY] FRR container {container_name} exists but is not running, recreating")
                         try:
@@ -7975,6 +8034,12 @@ def stop_device():
             except Exception as dhcp_error:
                 logging.warning(f"[DHCP] Failed to stop DHCP services: {dhcp_error}")
                 result["dhcp_stop_failures"] = [f"exception: {dhcp_error}"]
+        # v0.5.428: and DHCP that a Device Apply could not stop
+        former_dhcp = {mode: former for mode, former in _dhcp_left(existing_device).items() if mode != dhcp_mode}
+        if former_dhcp:
+            errors = _stop_former_dhcp(device_id, former_dhcp, addresses=False)
+            if errors:
+                result["dhcp_stop_failures"] = [*result.get("dhcp_stop_failures", []), *errors.values()]
         
         # Stop FRR container (this stops all protocols automatically)
         from utils.docker_outage import docker_reason, try_docker
@@ -8383,6 +8448,10 @@ def remove_device():
                     or device_info.get("dhcp_mode")
                     or ""
                 ).lower()
+                # v0.5.428: and DHCP that a Device Apply could not stop
+                former_dhcp = _dhcp_left(device_info)
+                if former_dhcp:
+                    dhcp_remove_failures.extend(_stop_former_dhcp(device_id, former_dhcp).values())
                 if dhcp_mode_remove in ("client", "server") and iface_name:
                     try:
                         logging.info(f"[DHCP] Stopping DHCP {dhcp_mode_remove} before removing device {device_id}")
