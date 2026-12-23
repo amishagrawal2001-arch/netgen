@@ -1076,16 +1076,32 @@ class FRRDockerManager:
 
     def _remove_vrf(self, device_id: str, iface_name: Optional[str] = None) -> bool:
         """Detach iface from VRF (if known) and delete the VRF.
-        Safe to call when nothing exists."""
+        Safe to call when nothing exists.
+
+        v0.5.428 (srv01 device-remove id guard): returns True only when
+        `ip link del` really deleted the VRF. Pre-fix it logged
+        "removed" and returned True whatever the return code was. An
+        absent VRF is now a debug-level no-op (False); any other
+        failure logs a warning and returns False."""
         vrf_name = self._vrf_name(device_id)
         try:
             if iface_name:
                 subprocess.run(["ip", "link", "set", iface_name, "nomaster"],
                                capture_output=True, text=True)
-            subprocess.run(["ip", "link", "del", vrf_name],
-                           capture_output=True, text=True)
-            logger.info(f"[VRF] device {device_id}: removed {vrf_name}")
-            return True
+            _del = subprocess.run(["ip", "link", "del", vrf_name],
+                                  capture_output=True, text=True)
+            if _del.returncode == 0:
+                logger.info(f"[VRF] device {device_id}: removed {vrf_name}")
+                return True
+            _err = (_del.stderr or "").strip()
+            if "Cannot find device" in _err or "does not exist" in _err:
+                logger.debug(f"[VRF] device {device_id}: {vrf_name} already absent")
+                return False
+            logger.warning(
+                f"[VRF] device {device_id}: failed to delete {vrf_name} "
+                f"(rc={_del.returncode}): {_err}"
+            )
+            return False
         except Exception as exc:
             logger.warning(f"[VRF] _remove_vrf({device_id}): {exc}")
             return False
@@ -2130,8 +2146,13 @@ class FRRDockerManager:
             logger.warning(f"[FRR] alt lookup {_alt_name} raised: {_e}")
             return None, primary_name
 
-    def stop_frr_container(self, device_id: str, device_name: str = None, remove: bool = False) -> bool:
+    def stop_frr_container(self, device_id: str, device_name: str = None, remove: bool = False,
+                           report: Optional[Dict[str, Any]] = None) -> bool:
         """Stop (and optionally remove) FRR container.
+
+        v0.5.428: pass a dict as `report` to learn what happened
+        (container_found / container_removed / vrf_removed). The bool
+        return is unchanged for existing callers.
 
         v0.5.382 (audit FRR-W1 + W2 + W3): three coupled fixes:
         - W2: try BOTH `ostg-frr-<id>` and `dhcp-frr-<id>` when
@@ -2153,6 +2174,7 @@ class FRRDockerManager:
 
             _stopped_ok = False
             _removed_ok = False
+            _vrf_ok = None
             if container is not None:
                 # Loopback cleanup happens before stop/remove.
                 if remove:
@@ -2253,6 +2275,7 @@ class FRRDockerManager:
             if remove:
                 try:
                     _iface = None
+                    _rec = None
                     try:
                         from utils.device_database import DeviceDatabase
                         _rec = DeviceDatabase().get_device(device_id) if device_id else None
@@ -2261,7 +2284,21 @@ class FRRDockerManager:
                             _iface = _stored.split("@", 1)[0] if _stored else None
                     except Exception:
                         _iface = None
-                    self._remove_vrf(device_id, _iface)
+                    # v0.5.428 (srv01 device-remove id guard): the VRF
+                    # name is DERIVED (11 hex chars of the id), so an
+                    # unknown id can map onto a real device's VRF —
+                    # srv01 lost vrf-b403cccccbe to a remove for
+                    # "<real id> t2-devA". Only tear it down when this
+                    # exact device_id is known: a DB row or a container
+                    # under its exact name.
+                    if container is not None or _rec:
+                        _vrf_ok = self._remove_vrf(device_id, _iface)
+                    else:
+                        logger.info(
+                            f"[VRF] device {device_id}: no DB row and no "
+                            f"container — leaving {self._vrf_name(device_id)} "
+                            f"alone (derived name may belong to another device)"
+                        )
                 except Exception as _vrf_exc:
                     logger.warning(f"[VRF] cleanup on stop failed for {device_id}: {_vrf_exc}")
                 # v0.5.382 (W1): release the VRF table id
@@ -2275,6 +2312,14 @@ class FRRDockerManager:
                         f"{device_id}: {_rel_exc}"
                     )
 
+            if report is not None:
+                report.update({
+                    "container_found": container is not None,
+                    "container_name": container_name,
+                    "container_stopped": _stopped_ok,
+                    "container_removed": _removed_ok,
+                    "vrf_removed": _vrf_ok,
+                })
             return True
 
         except Exception as e:
@@ -2441,9 +2486,15 @@ def start_frr_container(device_id: str, device_config: Dict) -> Optional[str]:
     """Start FRR container for device."""
     return frr_manager.start_frr_container(device_id, device_config)
 
-def stop_frr_container(device_id: str, device_name: str = None, remove: bool = False) -> bool:
-    """Stop (and optionally remove) FRR container for device."""
-    return frr_manager.stop_frr_container(device_id, device_name, remove=remove)
+def stop_frr_container(device_id: str, device_name: str = None, remove: bool = False,
+                       report: Optional[Dict[str, Any]] = None) -> bool:
+    """Stop (and optionally remove) FRR container for device.
+
+    `report` (optional dict) is filled with container_found /
+    container_removed / vrf_removed — see FRRDockerManager.stop_frr_container."""
+    if report is None:
+        return frr_manager.stop_frr_container(device_id, device_name, remove=remove)
+    return frr_manager.stop_frr_container(device_id, device_name, remove=remove, report=report)
 
 def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: str = None) -> bool:
     """Configure BGP neighbor in FRR container."""

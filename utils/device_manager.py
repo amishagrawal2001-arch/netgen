@@ -532,10 +532,20 @@ class DeviceManager:
         if device_id:
             try:
                 from utils.frr_docker import frr_manager as _fm
+                _stop_rep: Dict[str, Any] = {}
                 _fm.stop_frr_container(
-                    device_id, device_name or None, remove=True
+                    device_id, device_name or None, remove=True,
+                    report=_stop_rep,
                 )
-                result.setdefault("cleanup", {})["frr_container"] = "removed"
+                # v0.5.428: say what actually happened — pre-fix this
+                # reported "removed" even when no container existed.
+                if _stop_rep.get("container_removed"):
+                    _frr_state = "removed"
+                elif _stop_rep.get("container_found") is False:
+                    _frr_state = "not_found"
+                else:
+                    _frr_state = "error"
+                result.setdefault("cleanup", {})["frr_container"] = _frr_state
             except Exception as _stop_exc:
                 logging.warning(
                     f"[FRR] stop_frr_container on protocol-remove "

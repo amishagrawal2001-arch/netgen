@@ -7508,15 +7508,48 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
     return {"deleted": deleted, "kept_reason": None}
 
 
+# v0.5.428 (srv01 device-remove id guard): accepted device_id shape for
+# /api/device/remove. The client mints uuid4 strings; tests/sims use ids
+# like "sim-bgp-0001" or "d1". Anything else (whitespace, control chars,
+# path or shell characters, absurd length) is a malformed request.
+_DEVICE_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}")
+
+
+def _device_id_format_error(device_id) -> Optional[str]:
+    """Return a human-readable reason when `device_id` is malformed,
+    or None when it is acceptable."""
+    if not isinstance(device_id, str):
+        return f"device_id must be a string, got {type(device_id).__name__}"
+    if len(device_id) > 128:
+        return f"device_id is too long ({len(device_id)} > 128 chars)"
+    if not _DEVICE_ID_RE.fullmatch(device_id):
+        return (
+            "device_id may only contain letters, digits, '.', '_', ':' "
+            f"and '-' (got {device_id!r})"
+        )
+    return None
+
+
 @app.route("/api/device/remove", methods=["POST"])
 @require_role("admin")
 def remove_device():
     data = request.get_json()
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request body must be a JSON object"}), 400
     device_id = data.get("device_id")
     device_name = data.get("device_name", "")
 
     if not device_id:
         return jsonify({"error": "Missing device_id"}), 400
+
+    # v0.5.428 (srv01 device-remove id guard): validate BEFORE any DB
+    # lookup or teardown. srv01 accepted "<real uuid> t2-devA", found no
+    # DB row, but still tore down the real device's VRF because the VRF
+    # name is derived from the first 11 hex chars of the id.
+    _id_err = _device_id_format_error(device_id)
+    if _id_err:
+        logging.warning(f"[DEVICE REMOVE] Rejected malformed device_id: {_id_err}")
+        return jsonify({"error": f"Invalid device_id: {_id_err}"}), 400
 
     # v0.5.219 (audit fix C4): threaded through to the final jsonify
     # so operators can see when stop_dhcp_services reported partial
@@ -7769,11 +7802,18 @@ def remove_device():
         # NOTE: This will automatically remove all interfaces inside the container, including bridges
         # But we clean them up explicitly above to ensure proper cleanup order
         container_removed = False
+        # v0.5.428 (srv01 device-remove id guard): stop_frr_container
+        # returns True even when no container existed, so the response
+        # used to claim container_removed=true for unknown ids. The
+        # report dict says what really happened.
+        _stop_report: Dict[str, Any] = {}
         try:
             from utils.frr_docker import stop_frr_container
-            
-            success = stop_frr_container(device_id, device_name, remove=True)
-            if success:
+
+            success = stop_frr_container(device_id, device_name, remove=True, report=_stop_report)
+            if success and _stop_report.get("container_found") is False:
+                logging.info(f"[DEVICE REMOVE] No FRR container found for {device_name} ({device_id})")
+            elif success and _stop_report.get("container_removed", True):
                 logging.info(f"[DEVICE REMOVE] FRR container stopped and removed for {device_name} ({device_id})")
                 container_removed = True
             else:
@@ -7879,12 +7919,27 @@ def remove_device():
         # MultiDeviceResultsDialog on the client can render this
         # list so an operator sees exactly which cleanup step
         # didn't complete instead of a blanket success.
+        # v0.5.428 (srv01 device-remove id guard): no DB row and no
+        # container under this exact id → nothing was there to remove.
+        # Still a 200 with status "removed" so the client (devices_tab
+        # per-row Delete, menu_actions session cleanup, Clear All)
+        # drops its stale row, but say so honestly.
+        already_absent = (
+            device_info is None
+            and _stop_report.get("container_found") is False
+        )
+        if already_absent:
+            logging.info(
+                f"[DEVICE REMOVE] {device_id} ({device_name}) was already "
+                f"absent: no DB row and no FRR container"
+            )
         _payload = {
             "status": "removed" if db_removed else "partial",
             "details": result,
             "mappings_cleaned": len(keys_to_remove),
             "container_removed": container_removed,
             "database_removed": db_removed,
+            "already_absent": already_absent,
         }
         if dhcp_remove_failures:
             _payload["dhcp_stop_failures"] = dhcp_remove_failures
