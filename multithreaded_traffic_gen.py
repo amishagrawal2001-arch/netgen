@@ -2146,6 +2146,44 @@ def generate_packets(stream_data, interface, stop_event):
             return pkt_list[:_remaining]
         return pkt_list
 
+    # v0.5.428 (streams bug 6): Seconds-mode tail overshoot fix.
+    # Pre-fix, the Generic and UEC loops slept to next_batch_time and
+    # sent with no deadline check (duration was only checked AFTER the
+    # send), so 100 pps x 30 s (batch 25 / 0.25 s) sent 121 batches =
+    # 3025. In every loop, a batch that started before the deadline was
+    # sent whole, so a duration that isn't a multiple of the interval
+    # (40 pps -> 0.625 s) overshot too. Fix, mirroring the T2 clamp:
+    # re-check the deadline after the sleep and before the send
+    # (`_duration_expired`), and cap the main stream's packets at
+    # round(pps * duration) (`_clamp_to_duration`). pps here is
+    # batch_size / interval, which is what calculate_interval derived
+    # them from. Line Rate has no pps target, so it is deadline-only.
+    # Continuous mode and max_packets are untouched.
+    _duration_budget = None
+    if (duration_mode == "Seconds" and duration_seconds
+            and str(stream_rate_type).strip().lower() != "line rate"
+            and interval > 0 and batch_size > 0):
+        _duration_budget = int(round(batch_size / interval * duration_seconds))
+    _duration_sent = 0
+
+    def _duration_expired():
+        return (duration_mode == "Seconds"
+                and time.perf_counter() - start_time >= duration_seconds)
+
+    def _clamp_to_duration(pkt_list):
+        if _duration_budget is None or not pkt_list:
+            return pkt_list
+        _remaining = _duration_budget - _duration_sent
+        if _remaining <= 0:
+            return []
+        if _remaining < len(pkt_list):
+            return pkt_list[:_remaining]
+        return pkt_list
+
+    def _count_duration_sent(n):
+        nonlocal _duration_sent
+        _duration_sent += n
+
     # ---- RoCEv2 + ibperf ----
     if l4_sel == "RoCEv2" and stream_data.get("use_ibperf", False):
         # v0.5.355 (audit rdma-ibperf-tracker-leak): pre-fix, this
@@ -2251,11 +2289,14 @@ def generate_packets(stream_data, interface, stop_event):
                 # bounded stream doesn't overshoot by up to
                 # `batch_size`. Was a post-hoc check.
                 to_send = _clamp_to_max(to_send)
+                # v0.5.428 (streams bug 6): Seconds-mode budget.
+                to_send = _clamp_to_duration(to_send)
 
                 if to_send:
                     sendp(to_send, iface=interface, verbose=False)
                     # Optimize: increment counter by batch_size instead of per-packet loop
                     stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
+                    _count_duration_sent(len(to_send))
 
                 # Increment index for next iteration (cycles through increment lists)
                 index += 1
@@ -2336,7 +2377,13 @@ def generate_packets(stream_data, interface, stop_event):
                     time.sleep(sleep_time)
                 # If we're behind schedule, don't reset - just continue immediately
                 # This maintains the correct interval spacing even if we fall behind
-            
+
+            # v0.5.428 (streams bug 6): deadline re-check after the
+            # sleep, before sending (was only checked after the send).
+            if _duration_expired():
+                stop_event.set()
+                break
+
             # Record batch start time for accurate interval calculation
             batch_start_time = time.perf_counter()
             
@@ -2379,6 +2426,8 @@ def generate_packets(stream_data, interface, stop_event):
                 # max_packets-remaining so bounded UEC streams
                 # don't overshoot.
                 to_send = _clamp_to_max(to_send)
+                # v0.5.428 (streams bug 6): Seconds-mode budget.
+                to_send = _clamp_to_duration(to_send)
 
                 # v0.5.265 (audit stream-gen F3): guard on to_send so
                 # batch_size=0 (PPS=0 sentinel) doesn't sendp an
@@ -2389,6 +2438,7 @@ def generate_packets(stream_data, interface, stop_event):
                     sendp(to_send, iface=interface, verbose=False)
                     # Optimize: increment counter by batch_size instead of per-packet loop
                     stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
+                    _count_duration_sent(len(to_send))
             except Exception as e:
                 logging.warning(f"[UEC] send failed: {e}")
 
@@ -2440,10 +2490,13 @@ def generate_packets(stream_data, interface, stop_event):
                 # max_packets-remaining so bounded ARP streams
                 # don't overshoot.
                 to_send = _clamp_to_max(to_send)
+                # v0.5.428 (streams bug 6): Seconds-mode budget.
+                to_send = _clamp_to_duration(to_send)
                 if to_send:
                     sendp(to_send, iface=interface, verbose=False)
                     # Optimize: increment counter by batch_size instead of per-packet loop
                     stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
+                    _count_duration_sent(len(to_send))
             except Exception as e:
                 logging.warning(f"[ARP] send failed: {e}")
 
@@ -2516,7 +2569,14 @@ def generate_packets(stream_data, interface, stop_event):
             # If we're behind schedule, don't reset - just continue immediately
             # This maintains the correct interval spacing even if we fall behind
             # The next_batch_time will be updated after sending to maintain spacing
-        
+
+        # v0.5.428 (streams bug 6): deadline re-check after the sleep,
+        # before sending (was only checked after the send, so the batch
+        # due exactly at the deadline went out: 3025 for 100 pps x 30 s).
+        if _duration_expired():
+            stop_event.set()
+            break
+
         # Record when this batch actually starts (after any sleep)
         batch_start_time = time.perf_counter()
         
@@ -2557,10 +2617,13 @@ def generate_packets(stream_data, interface, stop_event):
             # max_packets-remaining so bounded generic streams
             # don't overshoot by up to `batch_size` at the tail.
             to_send = _clamp_to_max(to_send)
+            # v0.5.428 (streams bug 6): Seconds-mode budget.
+            to_send = _clamp_to_duration(to_send)
             if to_send:
                 sendp(to_send, iface=interface, verbose=False)
                 # Increment counter by actual number of packets sent
                 stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
+                _count_duration_sent(len(to_send))
         except Exception as e:
             logging.warning(f"[Generic] send failed: {e}")
 
