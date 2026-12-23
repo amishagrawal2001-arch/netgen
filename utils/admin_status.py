@@ -389,21 +389,20 @@ def loaded_modules(names):
 # ─── Build ───────────────────────────────────────────────────────────
 
 def build_stamp(program_dir):
-    """{"commit", "date"} of the running program, or None.
-
-    Known for a git checkout, and for a package that pip got from git.
-    """
+    """{"commit", "date"} of the running program, or None for a package
+    without this information."""
     if os.path.exists(os.path.join(program_dir, ".git")):
         result = subprocess.run(
             ["git", "-C", program_dir, "log", "-1", "--format=%h %cI"],
             capture_output=True, text=True, timeout=2)
         commit, _, date = result.stdout.strip().partition(" ")
         return {"commit": commit, "date": date} if commit else None
-    from importlib.metadata import distribution
-    source = json.loads(distribution("ostg-trafficgen").read_text(
-        "direct_url.json") or "{}")
-    commit = (source.get("vcs_info") or {}).get("commit_id") or ""
-    return {"commit": commit[:8], "date": ""} if commit else None
+    # setup.py puts this into the package.
+    text = _read(os.path.join(program_dir, "utils", "build_stamp.json"))
+    stamp = json.loads(text) if text else {}
+    commit = str(stamp.get("commit") or "")
+    return ({"commit": commit, "date": str(stamp.get("date") or "")}
+            if commit else None)
 
 
 # ─── What is wrong ───────────────────────────────────────────────────

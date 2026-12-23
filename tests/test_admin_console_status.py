@@ -675,13 +675,27 @@ def test_a_list_of_logins_counts_as_a_login(server, monkeypatch):
 
 # ---- build ----
 
-def test_the_build_of_an_installed_package_is_known_when_pip_knows_it(
-        monkeypatch, tmp_path):
-    import importlib.metadata as metadata
-    source = {"text": '{"url": "file:///tmp/x.whl", "archive_info": {}}'}
-    monkeypatch.setattr(metadata, "distribution", lambda _n: SimpleNamespace(
-        read_text=lambda _f: source["text"]))
+@pytest.mark.parametrize("changes,commit", [("", "abc1234"),
+                                            (" M x.py", "abc1234+")])
+def test_a_package_knows_its_commit(monkeypatch, tmp_path, changes, commit):
+    """setup.py writes it down, the server reads it."""
+    import runpy
+
+    import setuptools
+    from setuptools.command.build_py import build_py
+    monkeypatch.setattr(setuptools, "setup", lambda **_k: None)
+    monkeypatch.setattr(build_py, "run", lambda self: None)
+    root = Path(__file__).resolve().parents[1]
+    command = runpy.run_path(str(root / "setup.py"))["BuildPy"].__new__(
+        runpy.run_path(str(root / "setup.py"))["BuildPy"])
+    command.build_lib = str(tmp_path)
+    git = {"log": "abc1234 2026-12-23T10:00:00-08:00\n", "status": changes}
+    command.run.__globals__["_git"] = lambda what, *_a: git[what].strip()
     assert admin_status.build_stamp(str(tmp_path)) is None
-    source["text"] = '{"vcs_info": {"commit_id": "0123456789abcdef"}}'
+    (tmp_path / "utils").mkdir()
+    command.run()
     assert admin_status.build_stamp(str(tmp_path)) == {
-        "commit": "01234567", "date": ""}
+        "commit": commit, "date": "2026-12-23T10:00:00-08:00"}
+    # Without git the package is built all the same.
+    command.run.__globals__["_git"] = None
+    command.run()
