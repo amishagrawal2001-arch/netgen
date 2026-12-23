@@ -14,7 +14,9 @@ Pins:
   * A "More options below" cue shows while form rows are hidden and
     hides once they're in view (or after clicking it).
   * At the height the dialog opens at on a normal screen (980) the
-    whole form fits: no cue, flags visible.
+    whole default form fits: no cue. (The package from GitHub is the
+    default since v0.5.428; the wheel/installer/flags rows only show for
+    "File on this computer", which is longer and scrolls, with the cue.)
   * The log box is never squeezed below its minimum (QBoxLayout treats
     a height-for-width child's height as its minimum, which clipped
     the log on short dialogs), and the log gets the spare height on
@@ -42,6 +44,11 @@ from PyQt5.QtCore import QRect, QPoint
 app = QApplication(sys.argv)
 import widgets.install_server_dialog as isd
 from widgets.install_server_dialog import InstallServerDialog
+# Showing the Fresh install tab looks up the newest release: no network here.
+from utils import server_release
+def _no_lookup(*a, **k):
+    raise server_release.GitHubUnreachable()
+server_release.fetch_latest = _no_lookup
 
 def fully_visible(dlg, w):
     # Clip the widget's rect by every ancestor up to the dialog: a
@@ -54,11 +61,13 @@ def fully_visible(dlg, w):
     return (w.isVisibleTo(dlg) and r.height() >= w.height() - 1
             and r.width() >= w.width() - 1)
 
-def open_fresh(height):
+def open_fresh(height, from_file=False):
     dlg = InstallServerDialog(default_server_url='http://x:5050')
     dlg.resize(900, height)
     dlg.show()
     dlg.tabs.setCurrentIndex(1)
+    if from_file:
+        dlg.pkg_file_rb.setChecked(True)
     for _ in range(3):
         app.processEvents()
     return dlg
@@ -79,20 +88,22 @@ def _run(body: str) -> str:
 
 def test_install_and_test_buttons_visible_at_minimum_size():
     _run(r"""
-dlg = open_fresh(780)
-assert dlg.height() == 780, dlg.height()
-assert fully_visible(dlg, dlg.ssh_btn), 'Install hidden at 900x780'
-assert fully_visible(dlg, dlg.ssh_test_btn), 'Test Connection hidden at 900x780'
-form = dlg._fresh_scroll.widget()
-assert not form.isAncestorOf(dlg.ssh_btn)
-assert not form.isAncestorOf(dlg.ssh_test_btn)
+for from_file in (False, True):
+    dlg = open_fresh(780, from_file)
+    assert dlg.height() == 780, dlg.height()
+    assert fully_visible(dlg, dlg.ssh_btn), 'Install hidden at 900x780'
+    assert fully_visible(dlg, dlg.ssh_test_btn), 'Test Connection hidden at 900x780'
+    form = dlg._fresh_scroll.widget()
+    assert not form.isAncestorOf(dlg.ssh_btn)
+    assert not form.isAncestorOf(dlg.ssh_test_btn)
+    dlg.close()
 print('OK')
 """)
 
 
 def test_more_options_cue_tracks_hidden_rows():
     _run(r"""
-dlg = open_fresh(780)
+dlg = open_fresh(780, from_file=True)
 bar = dlg._fresh_scroll.verticalScrollBar()
 assert bar.maximum() > 16, 'form unexpectedly fits at 780; cue test is moot'
 assert not fully_visible(dlg, dlg.flag_skip_dpdk_build)
@@ -128,7 +139,7 @@ def test_dialog_opening_height_fits_whole_form_without_cue():
 dlg = open_fresh(InstallServerDialog._default_height(1080))
 assert dlg.height() == 980, dlg.height()
 assert not dlg._fresh_more_hint.isVisible()
-for w in (dlg.flag_no_dpdk, dlg.flag_skip_dpdk_build, dlg.ssh_btn, dlg.ssh_test_btn):
+for w in (dlg.pkg_server_rb, dlg.pkg_client_rb, dlg.pkg_file_rb, dlg.ssh_btn, dlg.ssh_test_btn):
     assert fully_visible(dlg, w), w.text()
 print('OK')
 """)
@@ -139,7 +150,8 @@ def test_log_box_never_squeezed_and_grows_on_both_tabs():
 from PyQt5.QtWidgets import QDialogButtonBox
 logs = {}
 for h in (780, 860, 980, 1080):
-    dlg = open_fresh(h)
+    # The longest form; the shorter GitHub one is checked below.
+    dlg = open_fresh(h, from_file=True)
     box = dlg.log_view.parentWidget()
     bb = dlg.findChild(QDialogButtonBox)
     for tab in (1, 0, 1):
@@ -157,6 +169,8 @@ assert logs[(1080, 1)] > logs[(980, 1)] > logs[(860, 1)] - 1, logs
 assert logs[(780, 0)] >= logs[(780, 1)], logs
 assert logs[(980, 0)] > logs[(980, 1)], logs
 assert logs[(1080, 0)] > logs[(980, 0)] > logs[(860, 0)] > logs[(780, 0)], logs
+# The default (GitHub) form is shorter: the log gets the difference.
+assert open_fresh(980).log_view.height() > logs[(980, 1)]
 print('OK')
 """)
 
@@ -237,7 +251,7 @@ assert note('') == ''
 lo._app_version = lambda: None
 assert note('/x/ostg_trafficgen-0.5.1-py3-none-any.whl') == ''
 lo._app_version = lambda: '0.5.427'
-dlg = open_fresh(780)
+dlg = open_fresh(780, from_file=True)
 dlg.ssh_wheel.setText('/x/ostg_trafficgen-0.5.416-py3-none-any.whl')
 app.processEvents()
 assert dlg._fresh_stale_label.isVisibleTo(dlg), 'stale wheel not flagged'

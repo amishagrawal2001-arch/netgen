@@ -5,8 +5,11 @@ on a running server. Server pip-installs it and restarts itself via systemd.
 Pure HTTP; no SSH.
 
 Tab 2 — "Fresh install via SSH": SSHes (paramiko) into a bare Linux host,
-sftp-copies install_ostg_complete.py + the wheel, runs the installer as
-root, streams its output back. Covers the green-field provisioning case.
+puts the server package there, installs it as root, streams the output
+back. Covers the green-field provisioning case. The package is the newest
+GitHub release (downloaded by the server, or by this computer and copied
+over) or a file on this computer (server tarball, or the older wheel +
+install_ostg_complete.py).
 
 Both tabs use background QThreads so the UI stays responsive while long
 operations (pip install ~30 s, full install_ostg_complete.py ~15-45 min)
@@ -18,10 +21,16 @@ from __future__ import annotations
 import html as _html
 import os
 import re
+import socket
+import tempfile
+import threading
 import time
 from collections import deque
 from shlex import quote as _shquote
 from typing import Optional
+
+from utils import server_release
+from utils.qthread_keepalive import keep as _keep_thread
 
 
 # Lines we treat as errors / warnings / successes for log-pane coloring
@@ -56,7 +65,7 @@ _NOISE_RX = re.compile(
     re.IGNORECASE,
 )
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -578,8 +587,49 @@ class SshUpgradeWorker(QThread):
                 pass
 
 
+# Prints the pid of an install that is still running on the server, else
+# NONE. The installer runs as root: for a non-root login `kill -0` is
+# refused even though the process is alive, so also look in /proc.
+_RUNNING_PID_CMD = (
+    "p=$(cat /var/run/netgen-install.pid 2>/dev/null); "
+    "if [ -n \"$p\" ] && { kill -0 \"$p\" 2>/dev/null || [ -d \"/proc/$p\" ]; }; "
+    "then echo \"$p\"; else echo NONE; fi"
+)
+
+
+# Can the server reach both hosts a release download uses? Any answer
+# counts, even an error page. Prints yes or no within about 10 seconds.
+_GITHUB_CHECK_CMD = "sh -c " + _shquote("""
+see() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -s -o /dev/null --connect-timeout 4 --max-time 5 "$1"
+  else
+    wget -q --tries=1 --timeout=4 -O /dev/null "$1"
+    rc=$?; [ $rc = 0 ] || [ $rc = 8 ]
+  fi
+}
+if see https://github.com/robots.txt && see https://release-assets.githubusercontent.com/
+then echo yes; else echo no; fi
+""")
+
+
+def _read_running_pid(answer: str) -> str:
+    """_RUNNING_PID_CMD's answer: the pid, or "" when nothing runs. Only
+    the last word counts: a login shell may print something first."""
+    word = (answer.split() or [""])[-1]
+    return word if word.isdigit() else ""
+
+
+class _PackageError(Exception):
+    """str(error) is the plain reason the install could not start."""
+
+
+class _Stopped(Exception):
+    """The dialog was closed while the package was being fetched."""
+
+
 class SshInstallWorker(QThread):
-    """SSH into a bare host, copy wheel + installer, run install_ostg_complete.py."""
+    """SSH into a bare host, put the server package there, install it."""
 
     log_chunk = pyqtSignal(str)
     status = pyqtSignal(str)
@@ -604,6 +654,14 @@ class SshInstallWorker(QThread):
         # exclusive with wheel_path / installer_path; if both are
         # supplied, tarball_path wins.
         tarball_path: Optional[str] = None,
+        # v0.5.428: when set (a utils.server_release.ServerRelease), the
+        # package comes from GitHub and wheel/installer/tarball paths
+        # are unused. server_downloads=True: the server downloads it,
+        # and this computer only steps in when that doesn't work.
+        # False: this computer downloads it and copies it over; the
+        # server is never asked to contact GitHub.
+        release: Optional[server_release.ServerRelease] = None,
+        server_downloads: bool = True,
     ):
         super().__init__()
         self.host = host
@@ -621,10 +679,283 @@ class SshInstallWorker(QThread):
         # previous SshInstallWorker died (client crash / WiFi blip /
         # operator closed the window).
         self.resume_mode = bool(resume_mode)
+        self.release = release
+        self.server_downloads = bool(server_downloads)
         self._stop = False
+        # Plain reason for the failure dialog ("" = see the log lines).
+        self.failure_reason = ""
+        # True while the package is being fetched. Until it turns False,
+        # stop() cancels the install and nothing was changed on the server.
+        self.fetching = release is not None and not self.resume_mode
+        # True once the detached installer was started on the server.
+        self.spawned = False
+        self._tarball_remote_for_spawn: Optional[str] = None
+        # Private directory on the server that holds the fetched package.
+        self._package_dir: Optional[str] = None
+        # Why the server could not download it itself ("" = not tried).
+        self._server_problem = ""
 
     def stop(self) -> None:
         self._stop = True
+
+    # -- package from GitHub (v0.5.428) ----------------------------------
+
+    def _fail(self, reason: str) -> None:
+        self.failure_reason = reason
+        self.log_chunk.emit(f"[client] [ERROR] {reason}\n")
+        self.status.emit("Install failed")
+
+    def _running_pid(self, client) -> str:
+        """pid of an install still running on the server, "" if none."""
+        try:
+            _, out, _ = client.exec_command(_RUNNING_PID_CMD, timeout=10)
+            return _read_running_pid(out.read().decode(errors="replace"))
+        except Exception as e:
+            self.log_chunk.emit(f"[client] pre-flight pid check failed: {e}\n")
+            return ""
+
+    def _refuse_if_running(self, client) -> bool:
+        """True (after saying so) when an install is already running."""
+        existing = self._running_pid(client)
+        if not existing:
+            return False
+        self.failure_reason = (
+            f"An install is already running on {self.host}. "
+            f"Click Install again to follow it.")
+        self.log_chunk.emit(
+            f"[client] install already running on {self.host} (pid={existing}). "
+            f"Close this dialog and re-open it to resume monitoring.\n"
+        )
+        self.status.emit(f"Install already in progress on {self.host}")
+        return True
+
+    def _sh(self, client, script: str, on_answer=None, stoppable=True) -> list:
+        """Run a utils.server_release script on the server and return its
+        "ng-..." answers without the prefix. Reacts to stop() within a
+        fraction of a second (unless stoppable=False: a short script whose
+        answer is needed to clean up). on_answer sees each answer as it
+        arrives."""
+        try:
+            _, out, _ = client.exec_command(f"sh -c {_shquote(script)}", timeout=15)
+            channel = out.channel
+        except Exception as e:
+            raise _PackageError(f"Lost the connection to {self.host}: {e}") from e
+        answers: list = []
+        pending = b""
+        quiet_since = time.monotonic()
+        try:
+            while True:
+                if stoppable and self._stop:
+                    raise _Stopped()
+                ended = channel.exit_status_ready()
+                if channel.recv_ready() or ended:
+                    # The exit status can overtake the last output, so
+                    # after it read on until the output really ends.
+                    channel.settimeout(2.0)
+                    try:
+                        data = channel.recv(32768)
+                    except socket.timeout:
+                        data = b""
+                    if not data and ended:
+                        if channel.recv_exit_status() == -1:
+                            raise _PackageError(f"Lost the connection to {self.host}.")
+                        return answers
+                    pending += data
+                    *lines, pending = pending.split(b"\n")
+                    for raw in lines:
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if line.startswith("ng-"):
+                            answers.append(line[3:])
+                            if on_answer:
+                                on_answer(line[3:])
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since > 60:
+                    raise _PackageError(f"{self.host} stopped answering.")
+                else:
+                    time.sleep(0.05)
+        finally:
+            # For a download still running this is what ends it: its next
+            # progress line hits a closed pipe.
+            channel.close()
+
+    def _mb_progress(self, text: str):
+        """progress(done, total) callback: one status update per MB."""
+        shown = [-1]
+
+        def update(done: int, total: int) -> None:
+            if self._stop:
+                raise _Stopped()
+            mb = done // (1024 * 1024)
+            if mb != shown[0]:
+                shown[0] = mb
+                self.status.emit(
+                    f"{text}: {mb} of {server_release.megabytes(total)} MB")
+        return update
+
+    def _fetch_package(self, client) -> bool:
+        """Put the release's package, checked, into a private directory
+        on the server. False = failed or stopped, with the directory
+        removed again and nothing else changed on the server."""
+        try:
+            self._prepare_server(client)
+            if not (self.server_downloads and self._server_download(client)):
+                try:
+                    self._client_download_and_copy(client)
+                except _PackageError as e:
+                    if not self._server_problem:
+                        raise
+                    raise _PackageError(
+                        f"The server could not download the package: "
+                        f"{self._server_problem}. This computer could not "
+                        f"put it there either. {e}") from e
+            self._tarball_remote_for_spawn = f"{self._package_dir}/{self.release.name}"
+            return True
+        except _Stopped:
+            self._say_stopped()
+        except _PackageError as e:
+            self._fail(str(e))
+        except Exception as e:
+            self._fail(f"Could not get the server package ready: {e}")
+        self._remove_package_dir(client)
+        return False
+
+    def _say_stopped(self) -> None:
+        self.log_chunk.emit("[client] stopped. Nothing was installed.\n")
+        self.status.emit("Stopped. Nothing was installed.")
+
+    def _prepare_server(self, client) -> None:
+        self.status.emit("Checking the server...")
+        answers = self._sh(
+            client, server_release.prepare_script(need_sudo=self.user != "root"),
+            stoppable=False)
+        if not answers:
+            raise _PackageError(f"Could not run commands on {self.host}.")
+        found = {}
+        for a in answers:
+            key, _, value = a.partition(" ")
+            found[key] = value.strip()
+        arch = found.get("arch", "")
+        if arch and arch != "x86_64":
+            raise _PackageError(
+                f"{self.host} has a {arch} processor. The server package "
+                f"only runs on x86_64.")
+        if found.get("need") == "sudo":
+            raise _PackageError(
+                f"User {self.user} needs sudo without a password on {self.host}. "
+                f"Set that up, or log in as root.")
+        if found.get("need") == "sum":
+            raise _PackageError(
+                f"{self.host} has no sha256sum, so the package can't be checked.")
+        path = found.get("dir", "")
+        if not server_release.REMOTE_DIR_RX.fullmatch(path):
+            raise _PackageError(f"Could not create a folder in /tmp on {self.host}.")
+        self._package_dir = path
+        if self._stop:
+            raise _Stopped()
+        try:
+            free = int(found.get("free", "")) * 1024
+        except ValueError:
+            free = None  # unusual df output: let the download find out
+        if free is not None and free < self.release.size:
+            raise _PackageError(
+                f"Not enough disk space in /tmp on {self.host}: the package needs "
+                f"{server_release.megabytes(self.release.size)} MB, "
+                f"{free // (1024 * 1024)} MB is free.")
+
+    def _server_download(self, client) -> bool:
+        """Let the server download and check the package itself. False =
+        it could not, and the client should copy it over instead."""
+        rel = self.release
+        self.log_chunk.emit(f"[client] the server downloads {rel.url}\n")
+        self.status.emit(f"The server is downloading {rel.label}...")
+        progress = self._mb_progress(f"The server is downloading v{rel.version}")
+
+        def on_answer(answer: str) -> None:
+            word, _, value = answer.partition(" ")
+            if word == "bytes" and value.isdigit():
+                progress(int(value), rel.size)
+
+        answers = self._sh(
+            client, server_release.download_script(rel, self._package_dir), on_answer)
+        last = answers[-1] if answers else ""
+        if last == "ok":
+            self.log_chunk.emit("[client] package downloaded, checksum matches\n")
+            return True
+        why = server_release.server_download_problem(
+            last[len("fail "):] if last.startswith("fail ") else "")
+        self._server_problem = why
+        self.log_chunk.emit(
+            f"[client] [warn] The server could not download the package: {why}. "
+            f"This computer will download it and copy it over.\n")
+        return False
+
+    def _client_download_and_copy(self, client) -> None:
+        rel = self.release
+        fd, local = tempfile.mkstemp(prefix="netgen-server-", suffix=".tar.gz")
+        os.close(fd)
+        try:
+            self.log_chunk.emit(f"[client] this computer downloads {rel.url}\n")
+            self.status.emit(f"This computer is downloading {rel.label}...")
+            try:
+                server_release.download(
+                    rel, local,
+                    progress=self._mb_progress(
+                        f"This computer is downloading v{rel.version}"),
+                    should_stop=lambda: self._stop,
+                )
+            except server_release.DownloadStopped:
+                raise _Stopped()
+            except server_release.ServerReleaseError as e:
+                if e.detail:
+                    self.log_chunk.emit(f"[client] download: {e.detail}\n")
+                raise _PackageError(str(e)) from e
+            self._copy_and_check(client, local)
+        finally:
+            try:
+                os.unlink(local)
+            except OSError:
+                pass
+
+    def _copy_and_check(self, client, local: str) -> None:
+        rel = self.release
+        self.log_chunk.emit(
+            f"[client] copying the package to {self.host}:{self._package_dir}\n")
+        try:
+            sftp = client.open_sftp()
+            try:
+                sftp.put(local, f"{self._package_dir}/{rel.name}",
+                         callback=self._mb_progress(
+                             f"Copying v{rel.version} to the server"))
+            finally:
+                sftp.close()
+        except _Stopped:
+            raise
+        except Exception as e:
+            raise _PackageError(
+                f"Could not copy the package to {self.host}: {e}") from e
+        self.status.emit("Checking the package...")
+        answers = self._sh(
+            client, server_release.verify_script(rel, self._package_dir))
+        if answers != ["ok"]:
+            raise _PackageError(
+                f"The package was damaged on the way to {self.host}. Try again.")
+        self.log_chunk.emit("[client] package copied, checksum matches\n")
+
+    def _remove_package_dir(self, client) -> None:
+        path, self._package_dir = self._package_dir, None
+        if not path:
+            return
+        try:
+            _, out, _ = client.exec_command(
+                f"sh -c {_shquote(server_release.cleanup_script(path))}", timeout=10)
+            deadline = time.monotonic() + 5
+            while (not out.channel.exit_status_ready()
+                   and time.monotonic() < deadline):
+                time.sleep(0.05)
+        except Exception as e:
+            self.log_chunk.emit(f"[client] could not remove {path}: {e}\n")
+
+    # -- file on this computer -------------------------------------------
 
     def _sftp_makedirs(self, sftp, remote_dir: str) -> None:
         """``mkdir -p`` equivalent for SFTP — create remote_dir and any
@@ -758,6 +1089,14 @@ class SshInstallWorker(QThread):
                 f"on {self.host}\n"
             )
             self.status.emit("Resuming monitoring...")
+        elif self.release is not None:
+            if self._refuse_if_running(client) or not self._fetch_package(client):
+                self.fetching = False
+                client.close()
+                if not self._stop:
+                    self.finished_ok.emit(False)
+                return
+            remote_dir = self._package_dir
         else:
             try:
                 sftp = client.open_sftp()
@@ -902,23 +1241,12 @@ class SshInstallWorker(QThread):
         # is the precondition (the dialog already prompted the user
         # to attach instead of starting new).
         if not self.resume_mode:
-            try:
-                stdin0, stdout0, _ = client.exec_command(
-                    f"[ -f {pid_path} ] && kill -0 $(cat {pid_path}) 2>/dev/null && cat {pid_path} || echo NONE",
-                    timeout=10,
-                )
-                existing = (stdout0.read().decode().strip() or "NONE")
-                if existing != "NONE":
-                    self.log_chunk.emit(
-                        f"[client] install already running on {self.host} (pid={existing}). "
-                        f"Close this dialog and re-open it to resume monitoring.\n"
-                    )
-                    self.status.emit(f"Install already in progress on {self.host}")
-                    client.close()
-                    self.finished_ok.emit(False)
-                    return
-            except Exception as e:
-                self.log_chunk.emit(f"[client] pre-flight pid check failed: {e}\n")
+            if self._refuse_if_running(client):
+                self.fetching = False
+                self._remove_package_dir(client)
+                client.close()
+                self.finished_ok.emit(False)
+                return
 
         cmd_flags = " ".join(self.extra_flags)
         # The installer is sudo'd when not running as root. The whole
@@ -953,9 +1281,11 @@ class SshInstallWorker(QThread):
         # Legacy wheel install: python3 -u install_ostg_complete.py
         # as before. install_ostg_complete.py is unchanged — we
         # just don't invoke it for tarball installs.
-        if self.tarball_path:
+        if self.resume_mode:
+            installer_invocation = ""  # already running; nothing to spawn
+        elif self.tarball_path or self.release is not None:
             tarball_remote = self._tarball_remote_for_spawn
-            tb_name = os.path.basename(tarball_remote)
+            tb_name = _shquote(os.path.basename(tarball_remote))
             # tar's --strip-components=0 + a separate mv handles the
             # `netgen-server-<VERSION>` versioned dir-name the
             # tarball expands to. Result is always /opt/netgen-server
@@ -977,7 +1307,7 @@ class SshInstallWorker(QThread):
             # tarballs that were packed with "now" mtimes.
             installer_invocation = (
                 f"set -e; "
-                f"cd {remote_dir}; "
+                f"cd {_shquote(remote_dir)}; "
                 f"# Stage extract to a temp dir, then rename so the "
                 f"# final /opt/netgen-server appears atomic — operator "
                 f"# never sees a half-extracted tree.\n"
@@ -1005,13 +1335,18 @@ class SshInstallWorker(QThread):
         #   2. Writes its own pid to pid_path
         #   3. Runs the installer, captures exit code, writes to exit_path
         #   4. Cleans up the pid file
+        # A package fetched from GitHub is removed here, by the server,
+        # whether the install worked or not: the client may be gone by then.
         # Wrapped in `nohup sh -c '...' < /dev/null > /dev/null 2>&1 &`
         # so it survives the SSH disconnect.
+        remove_package = (
+            f"rm -rf {_shquote(self._package_dir)}; " if self._package_dir else "")
         wrapper = (
             f"rm -f {log_path} {exit_path} && "
             f"echo $$ > {pid_path} && "
             f"({installer_invocation}) >> {log_path} 2>&1; "
             f"rc=$?; "
+            f"{remove_package}"
             f"echo $rc > {exit_path}; "
             f"rm -f {pid_path}"
         )
@@ -1023,6 +1358,14 @@ class SshInstallWorker(QThread):
             spawn_cmd = f"sudo sh -c {_shquote(spawn_cmd)}"
 
         if not self.resume_mode:
+            # Last chance to stop: from here on closing the dialog no
+            # longer cancels the install (see _confirm_close).
+            self.fetching = False
+            if self._package_dir and self._stop:
+                self._say_stopped()
+                self._remove_package_dir(client)
+                client.close()
+                return
             self.status.emit("Spawning installer (detached) on server...")
             self.log_chunk.emit(
                 f"[client] spawn: {installer_invocation}\n"
@@ -1043,13 +1386,19 @@ class SshInstallWorker(QThread):
                         f"[client] spawn failed rc={launcher_rc} "
                         f"stdout={spawn_out!r} stderr={spawn_err!r}\n"
                     )
+                    self._remove_package_dir(client)
                     self.finished_ok.emit(False)
                     client.close()
                     return
+                self.spawned = True
                 if spawn_out:
                     self.log_chunk.emit(f"[client] spawned pid={spawn_out}\n")
             except Exception as e:
                 self.log_chunk.emit(f"[client] spawn exception: {e}\n")
+                # No answer doesn't mean it didn't start. If it did, it
+                # still needs the package and removes it itself.
+                if self._package_dir and not self._running_pid(client):
+                    self._remove_package_dir(client)
                 self.finished_ok.emit(False)
                 client.close()
                 return
@@ -1207,6 +1556,31 @@ class SshInstallWorker(QThread):
 # ---------------------------------------------------------------------------
 
 
+class _ReleaseLookup(QObject):
+    """Looks up the newest GitHub release off the UI thread.
+
+    A plain daemon thread on purpose: the lookup can hang for a while on
+    a dead network, and unlike a QThread it can be left behind when the
+    dialog or the whole client closes."""
+
+    done = pyqtSignal(object)  # ServerRelease | ServerReleaseError
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, name="release-lookup", daemon=True).start()
+
+    def _run(self) -> None:
+        try:
+            result = server_release.fetch_latest()
+        except server_release.ServerReleaseError as e:
+            result = e
+        except Exception as e:  # noqa: BLE001 - must always answer
+            result = server_release.BadReleaseData(repr(e))
+        try:
+            self.done.emit(result)
+        except RuntimeError:
+            pass  # Qt side already gone (client is closing)
+
+
 class InstallServerDialog(QDialog):
     """Two-tab dialog: upgrade running server (HTTP) | fresh install (SSH)."""
 
@@ -1239,6 +1613,17 @@ class InstallServerDialog(QDialog):
             pass
 
         self._worker: Optional[QThread] = None
+        # v0.5.428: newest GitHub release for the Fresh install tab.
+        # Looked up when that tab is first shown, and again on Install
+        # while there is no good result.
+        self._release: Optional[server_release.ServerRelease] = None
+        self._release_text = ""
+        self._release_recheck = False
+        self._release_lookup: Optional[_ReleaseLookup] = None  # running one
+        self._release_looked_up = False
+        # Install was clicked and waits for the lookup: worker arguments.
+        self._pending_install: Optional[dict] = None
+        self._closed = False
         # Ring buffer of recent ERROR-tagged lines from the log stream.
         # On install/upgrade failure the dialog peels these out into the
         # QMessageBox so operators don't have to scroll a 1000-line log
@@ -1273,6 +1658,7 @@ class InstallServerDialog(QDialog):
         # scrolls; Install stays visible) and the log keeps its floor.
         layout.addWidget(self.tabs, 0)
         self.tabs.currentChanged.connect(self._relayout_for_tab)
+        self.tabs.currentChanged.connect(self._lookup_on_first_view)
 
         # Shared log pane (each tab writes here)
         log_box = QGroupBox("Log")
@@ -2160,6 +2546,38 @@ class InstallServerDialog(QDialog):
         self.auth_pw_rb.toggled.connect(self._update_auth_visibility)
         self._update_auth_visibility()
 
+        # v0.5.428: where the server package comes from. The two GitHub
+        # options need nothing from the user; the file rows below only
+        # show for "File on this computer".
+        self.pkg_grp = QButtonGroup(self)
+        self.pkg_server_rb = QRadioButton(
+            "Latest release: server downloads it from GitHub")
+        self.pkg_client_rb = QRadioButton(
+            "Latest release: this computer downloads it and copies it over "
+            "(server has no internet)")
+        self.pkg_file_rb = QRadioButton("File on this computer")
+        self.pkg_server_rb.setChecked(True)
+        pkg_box = QWidget()
+        pkg_col = QVBoxLayout(pkg_box)
+        pkg_col.setContentsMargins(0, 0, 0, 0)
+        pkg_col.setSpacing(0)
+        for rb in (self.pkg_server_rb, self.pkg_client_rb, self.pkg_file_rb):
+            self.pkg_grp.addButton(rb)
+            pkg_col.addWidget(rb)
+        form.addRow("Server package:", pkg_box)
+
+        # The rows for "File on this computer" get a form of their own:
+        # hidden rows in the outer form would each leave a gap behind.
+        outer_form = form
+        self._pkg_file_box = QWidget()
+        form = QFormLayout(self._pkg_file_box)
+        form.setContentsMargins(0, 0, 0, 0)
+        form.setVerticalSpacing(outer_form.verticalSpacing())
+        form.setHorizontalSpacing(outer_form.horizontalSpacing())
+        form.setLabelAlignment(outer_form.labelAlignment())
+        form.setFieldGrowthPolicy(outer_form.fieldGrowthPolicy())
+        outer_form.addRow(self._pkg_file_box)
+
         # Wheel + installer paths
         wheel_row = QHBoxLayout()
         # v0.3.16+: auto-fill from the wheel bundled into the .dmg/.exe
@@ -2251,6 +2669,13 @@ class InstallServerDialog(QDialog):
         flags_layout.addWidget(self.flag_skip_dpdk_build)
         form.addRow(flags_box)
 
+        # Line the two forms up: same width for each one's longest label.
+        labels = (outer_form.labelForField(pkg_box), form.labelForField(wheel_row))
+        width = max(lbl.sizeHint().width() for lbl in labels)
+        for lbl in labels:
+            lbl.setMinimumWidth(width)
+            lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
         # Action row: Test connection + Install side by side. Test is a
         # 2-3 s probe that catches credential typos / wrong port / dead
         # host before kicking off a 15-min install. Pre-flight checks
@@ -2269,13 +2694,14 @@ class InstallServerDialog(QDialog):
         action_row.addWidget(self.ssh_test_btn)
         action_row.addWidget(self.ssh_btn)
         # Info — one short line next to the buttons.
-        info = QLabel(
-            "Installs to <code>/tmp/netgen_install/</code> then runs the "
-            "installer. Full installs take 15–45 min; log streams below."
-        )
+        # v0.5.428: for a package from GitHub it is the release status:
+        # here it stays in view on short screens, unlike a form row.
+        info = QLabel("")
+        info.setTextFormat(Qt.RichText)
         info.setWordWrap(True)
         info.setStyleSheet("color:#475569; font-size:11px;")
         action_row.addWidget(info, 1)
+        self._fresh_info_lbl = info
 
         # v0.5.428: the form scrolls, the actions don't. Pre-fix the
         # Test Connection / Install row was the last row INSIDE the
@@ -2310,7 +2736,94 @@ class InstallServerDialog(QDialog):
         vbar.valueChanged.connect(lambda *_: self._update_fresh_more_hint())
         page_layout.addWidget(self._fresh_more_hint, 0, Qt.AlignLeft)
         page_layout.addLayout(action_row)
+        self.pkg_grp.buttonToggled.connect(self._on_package_choice)
+        self._show_package_choice()
         return page
+
+    # v0.5.428: package from GitHub ------------------------------------------
+
+    def _on_package_choice(self, _button, checked: bool) -> None:
+        if not checked:
+            return  # each switch toggles two buttons; act once
+        self._cancel_pending_install()
+        self._show_package_choice()
+        self._relayout_for_tab()
+
+    def _show_package_choice(self) -> None:
+        """Show the rows and texts that belong to the picked option."""
+        self._pkg_file_box.setVisible(self.pkg_file_rb.isChecked())
+        self._refresh_install_mode_indicator()
+        self._refresh_info_line()
+
+    def _refresh_info_line(self) -> None:
+        """The line next to Install."""
+        if self.pkg_file_rb.isChecked():
+            text = ("Installs to <code>/tmp/netgen_install/</code> then runs the "
+                    "installer. Full installs take 15–45 min; log streams below.")
+        else:
+            text = _html.escape(self._release_text)
+            if self._release is not None:
+                stale = self._stale_artifact_note(self._release.name)
+                text += f"&nbsp; {stale}" if stale else ""
+            elif self._release_lookup is None:
+                text = f"<span style='color:#b45309;'>{text}</span>"
+        self._fresh_info_lbl.setText(text)
+
+    def _set_release(self, release, text: str) -> None:
+        self._release = release
+        self._release_text = text
+        self._refresh_info_line()
+
+    def _lookup_on_first_view(self, *_args) -> None:
+        """Look up the newest release the first time the tab is on screen
+        (never just because the dialog was built)."""
+        if (self._release_looked_up or not self.isVisible()
+                or self.tabs.currentIndex() != 1):
+            return
+        self._start_release_lookup()
+
+    def showEvent(self, e):  # noqa: N802 - Qt override
+        super().showEvent(e)
+        self._closed = False
+        self._lookup_on_first_view()
+
+    def _start_release_lookup(self) -> None:
+        if self._release_lookup is not None:
+            return  # already on its way
+        self._release_looked_up = True
+        self._release_recheck = False
+        lookup = _ReleaseLookup()
+        self._release_lookup = lookup
+        self._set_release(None, "Checking the newest release...")
+        lookup.done.connect(self._on_release_lookup_done)
+        lookup.start()
+
+    def _on_release_lookup_done(self, result) -> None:
+        self._release_lookup = None
+        ok = isinstance(result, server_release.ServerRelease)
+        self._set_release(result if ok else None,
+                          result.label if ok else str(result))
+        pending = self._pending_install
+        if pending is None:
+            return
+        self._cancel_pending_install()
+        if self._worker and self._worker.isRunning():
+            # An upgrade was started on the other tab meanwhile.
+            QMessageBox.information(self, "Busy", "An operation is already in progress.")
+        elif ok:
+            self._launch_install(release=result, **pending)
+        else:
+            if result.detail:
+                self._append_log(f"[client] release lookup: {result.detail}\n")
+            QMessageBox.warning(self, "Install not started", str(result))
+
+    def _cancel_pending_install(self) -> None:
+        if self._pending_install is None:
+            return
+        self._pending_install = None
+        self.ssh_btn.setEnabled(True)
+        self.ssh_test_btn.setEnabled(True)
+        self._set_status("Ready.")
 
     def _update_fresh_more_hint(self) -> None:
         """Show "More options below" only while form rows are hidden
@@ -2321,8 +2834,10 @@ class InstallServerDialog(QDialog):
         if scroll is None or hint is None:
             return
         bar = scroll.verticalScrollBar()
-        # > 16px: ignore the form's own bottom margin peeking out.
-        hint.setVisible(bar.maximum() - bar.value() > 16)
+        # > 16px: ignore the form's own bottom margin peeking out, and
+        # the gap in front of the file rows while they are hidden.
+        blank = 16 if self.pkg_file_rb.isChecked() else 28
+        hint.setVisible(bar.maximum() - bar.value() > blank)
 
     def _update_auth_visibility(self) -> None:
         # Hide rather than disable: setEnabled left both rows visible
@@ -2453,6 +2968,26 @@ class InstallServerDialog(QDialog):
                 return
             resume_mode = True
 
+        # v0.5.428: package from GitHub: nothing to validate here.
+        if not self.pkg_file_rb.isChecked():
+            args = dict(
+                host=host, user=user, port=port,
+                password=password, key_path=key_path,
+                server_downloads=self.pkg_server_rb.isChecked(),
+                resume_mode=resume_mode,
+            )
+            if resume_mode or (self._release and not self._release_recheck):
+                self._launch_install(release=self._release, **args)
+                return
+            # No good result yet, or GitHub could not be reached the
+            # last time: look (again), then go on.
+            self._pending_install = args
+            self.ssh_btn.setEnabled(False)
+            self.ssh_test_btn.setEnabled(False)
+            self._set_status("Checking the newest release...")
+            self._start_release_lookup()
+            return
+
         # Wheel/tarball path only needs validation when we're actually
         # going to upload it. v0.5.0 relaxation: the file picker can
         # return a .whl OR a .tar.gz; the second installer-path field
@@ -2502,18 +3037,12 @@ class InstallServerDialog(QDialog):
             else:
                 flags.append("--skip-dpdk-build")
 
-        self.log_view.clear()
-        self._recent_errors.clear()
-        self._log_carry = ""
-        self._set_status("Resuming monitoring..." if resume_mode else "Connecting...")
-        self.ssh_btn.setEnabled(False)
-
         # v0.5.0 dispatch: file picker can return a wheel OR a server
         # tarball. The same UI field carries both — wire SshInstallWorker
         # accordingly so the downstream install command branches on
         # tarball_path vs wheel_path.
         is_tarball = bool(wheel) and wheel.lower().endswith(".tar.gz")
-        self._worker = SshInstallWorker(
+        self._launch_install(
             host=host, user=user, port=port,
             password=password, key_path=key_path,
             wheel_path=("" if is_tarball else wheel),
@@ -2522,16 +3051,38 @@ class InstallServerDialog(QDialog):
             extra_flags=flags,
             resume_mode=resume_mode,
         )
+
+    def _launch_install(self, *, host, user, port, password, key_path,
+                        resume_mode, wheel_path="", installer_path="",
+                        tarball_path=None, extra_flags=(), **release_args) -> None:
+        """Start the worker. release_args (release, server_downloads) are
+        only given when the package comes from GitHub."""
+        self.log_view.clear()
+        self._recent_errors.clear()
+        self._log_carry = ""
+        self._set_status("Resuming monitoring..." if resume_mode else "Connecting...")
+        self.ssh_btn.setEnabled(False)
+        self._worker = SshInstallWorker(
+            host=host, user=user, port=port,
+            password=password, key_path=key_path,
+            wheel_path=wheel_path, installer_path=installer_path,
+            tarball_path=tarball_path,
+            extra_flags=list(extra_flags),
+            resume_mode=resume_mode,
+            **release_args,
+        )
         self._worker.log_chunk.connect(self._append_log)
         self._worker.status.connect(self._set_status)
         self._worker.finished_ok.connect(self._ssh_install_finished)
+        # It may outlive this dialog by a few seconds (see closeEvent).
+        _keep_thread(self._worker)
         self._worker.start()
 
     def _start_ssh_test(self) -> None:
         """Click handler for the Test Connection button.
 
         Runs an SSH connect against the same host+user+auth+port the
-        Install button would use, then runs four cheap pre-flight
+        Install button would use, then runs a few cheap pre-flight
         probes (Python version, sudo capability, free disk, target's
         own /api/health). Reports each as a ✓/✗ line in the log pane
         and a one-line summary in a QMessageBox. Total budget ~5 s.
@@ -2581,7 +3132,7 @@ class InstallServerDialog(QDialog):
 
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        passed, failed = [], []
+        passed, failed, notes = [], [], []
         try:
             kw = {"hostname": host, "username": user, "port": port, "timeout": 8}
             if key_path:
@@ -2679,6 +3230,32 @@ class InstallServerDialog(QDialog):
                 self._append_log(f"[test] ✓ netgen-server: {state}\n")
                 passed.append(f"netgen-server={state}")
 
+            # Probe 5 (v0.5.428): Docker. netgen-server installs and runs
+            # without it, so this is a warning, not a failure.
+            out, _ = self._test_remote(
+                client, "command -v docker >/dev/null 2>&1 && echo yes || echo no")
+            if out.strip().endswith("yes"):
+                self._append_log("[test] ✓ Docker: found\n")
+                passed.append("docker")
+            else:
+                note = "Docker not found: BGP, OSPF and IS-IS need it"
+                self._append_log(f"[test] [warn] {note}\n")
+                notes.append(note)
+
+            # Probe 6 (v0.5.428): can the server reach GitHub? Only asked
+            # when the server is meant to download the package itself.
+            if self.pkg_server_rb.isChecked():
+                out, _ = self._test_remote(client, _GITHUB_CHECK_CMD, timeout=12)
+                if out.strip().endswith("yes"):
+                    self._append_log("[test] ✓ GitHub: the server can reach it\n")
+                    passed.append("server can reach GitHub")
+                else:
+                    note = ("The server can't reach GitHub. That's fine: this "
+                            "computer will download the package and copy it over. "
+                            "Picking the second option skips the wait.")
+                    self._append_log(f"[test] ℹ {note}\n")
+                    notes.append(note)
+
         finally:
             try:
                 client.close()
@@ -2686,19 +3263,20 @@ class InstallServerDialog(QDialog):
                 pass
             self.ssh_test_btn.setEnabled(True)
 
+        noted = "\n\nGood to know:\n• " + "\n• ".join(notes) if notes else ""
         if failed:
             self._set_status(f"Test: {len(passed)} ok, {len(failed)} failed")
             QMessageBox.warning(
                 self, "Pre-flight checks failed",
                 "Some pre-flight checks failed. Install will likely fail too:"
-                "\n\n• " + "\n• ".join(failed) + "\n\nSee log for details."
+                "\n\n• " + "\n• ".join(failed) + noted + "\n\nSee log for details."
             )
         else:
             self._set_status(f"Test: all {len(passed)} checks passed")
             QMessageBox.information(
                 self, "Pre-flight OK",
                 "All pre-flight checks passed:\n\n• " + "\n• ".join(passed)
-                + "\n\nSafe to click Install."
+                + noted + "\n\nSafe to click Install."
             )
 
     def _test_remote(self, client, cmd: str, timeout: int = 6):
@@ -2733,14 +3311,8 @@ class InstallServerDialog(QDialog):
             else:
                 kw["password"] = password or ""
             client.connect(**kw)
-            _, stdout, _ = client.exec_command(
-                "[ -f /var/run/netgen-install.pid ] && "
-                "kill -0 $(cat /var/run/netgen-install.pid) 2>/dev/null && "
-                "cat /var/run/netgen-install.pid || echo NONE",
-                timeout=8,
-            )
-            out = (stdout.read().decode().strip() or "NONE")
-            return None if out == "NONE" else out
+            _, stdout, _ = client.exec_command(_RUNNING_PID_CMD, timeout=8)
+            return _read_running_pid(stdout.read().decode(errors="replace")) or None
         except Exception:
             return None
         finally:
@@ -2751,11 +3323,22 @@ class InstallServerDialog(QDialog):
 
     def _ssh_install_finished(self, ok: bool) -> None:
         self.ssh_btn.setEnabled(True)
+        if self._closed:
+            return
+        host = getattr(self._worker, "host", "")
+        reason = getattr(self._worker, "failure_reason", "")
         if ok:
+            shown = f"[{host}]" if ":" in host else host
             QMessageBox.information(
                 self, "Install complete",
-                "Server has been provisioned. Point your client at http://<host>:5050."
+                f"The server is installed at http://{shown}:5050\n\n"
+                f"To use it, add it with Server → Add TGEN Chassis."
             )
+        elif reason:
+            # The release may have been replaced meanwhile: the next
+            # Install looks it up again.
+            self._release_recheck = True
+            QMessageBox.critical(self, "Install failed", reason)
         else:
             self._show_failure_dialog(
                 "Install failed",
@@ -2993,7 +3576,9 @@ class InstallServerDialog(QDialog):
         self.popout_btn.setToolTip("Bring the detached log window to the front.")
         popout.show()
 
-    def closeEvent(self, e):
+    def _confirm_close(self) -> bool:
+        """Ask before closing while something runs, then stop it.
+        False = the user wants to stay."""
         if self._worker and self._worker.isRunning():
             # Differentiate the two worker types:
             #   • WheelUploadWorker (Tab 1): foreground HTTP request, no
@@ -3003,7 +3588,16 @@ class InstallServerDialog(QDialog):
             #     the install keeps running and can be re-attached by
             #     reopening this dialog.
             is_detached_ssh = isinstance(self._worker, SshInstallWorker)
-            if is_detached_ssh:
+            # v0.5.428: while the package is still being fetched, closing
+            # does cancel the install.
+            fetching = is_detached_ssh and self._worker.fetching
+            if fetching:
+                msg = (
+                    "The server package is still being downloaded. Closing "
+                    "now stops that, and nothing gets installed.\n\n"
+                    "Close anyway?"
+                )
+            elif is_detached_ssh:
                 msg = (
                     "The fresh install is running detached on the target — "
                     "closing this dialog will stop monitoring the log, but "
@@ -3023,8 +3617,7 @@ class InstallServerDialog(QDialog):
                 QMessageBox.Yes | QMessageBox.No,
             )
             if ret != QMessageBox.Yes:
-                e.ignore()
-                return
+                return False
             try:
                 self._worker.stop()
                 # Detached SSH installs get longer wait — the poll loop
@@ -3032,6 +3625,32 @@ class InstallServerDialog(QDialog):
                 self._worker.wait(6000 if is_detached_ssh else 2000)
             except Exception:
                 pass
+            if fetching and self._worker.spawned:
+                QMessageBox.information(
+                    self, "Install already started",
+                    "The download had just finished, so the install has "
+                    "started and goes on without this window. Re-open this "
+                    "dialog and click Install to follow it."
+                )
+        return True
+
+    def reject(self):
+        # Close button and Esc. Qt hides the dialog here without a
+        # closeEvent, so a fresh install in progress would go on unseen.
+        # (closeEvent ends up here too, with _closed already set.)
+        if (not self._closed and isinstance(self._worker, SshInstallWorker)
+                and not self._confirm_close()):
+            return
+        self._closed = True
+        self._pending_install = None
+        super().reject()
+
+    def closeEvent(self, e):
+        if not self._confirm_close():
+            e.ignore()
+            return
+        self._closed = True
+        self._pending_install = None
         # Tear down the popout if it's still open. Without this, the
         # standalone log window would stick around as a top-level
         # widget after the parent dialog is gone — confusing and would

@@ -1,0 +1,432 @@
+"""Newest netgen-server package on GitHub: look it up, download it, and the
+small shell scripts a server runs to download and check it itself.
+
+Used by the client's "Fresh install via SSH" tab. No Qt import, so it can
+be tested and reused without a display.
+
+Trust model: the package is unpacked and run as root on the server. The
+file name, address, size and sha256 come from GitHub's release API over
+verified https, and every one of them is checked against a strict pattern
+here BEFORE it can reach a shell or a download. The server only unpacks a
+file whose sha256 matches.
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import re
+from dataclasses import dataclass
+from shlex import quote as _shquote
+from typing import Callable, Optional
+from urllib.parse import urljoin, urlsplit
+
+REPO = "amishagrawal2001-arch/netgen"
+LATEST_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+DOWNLOAD_ROOT = f"https://github.com/{REPO}/releases/download"
+USER_AGENT = "netgen-client"
+
+# [0-9], not \d: \d also matches non-ASCII digits. Always fullmatch():
+# "$" would accept a trailing newline.
+_TAG_RX = re.compile(r"v?[0-9]+(?:\.[0-9]+)+")
+_NAME_RX = re.compile(r"netgen-server-([0-9]+(?:\.[0-9]+)+)-linux-x86_64\.tar\.gz")
+_DIGEST_RX = re.compile(r"sha256:([0-9a-f]{64})")
+_MAX_SIZE = 4 * 1024 ** 3
+_MAX_REDIRECTS = 5
+
+# The directory a server keeps the package in while installing. It is
+# created by mktemp on the server and later removed with rm -rf, so the
+# path the server reports back must look exactly like this.
+REMOTE_DIR_TEMPLATE = "/tmp/netgen-install.XXXXXXXXXX"
+REMOTE_DIR_RX = re.compile(r"/tmp/netgen-install\.[A-Za-z0-9]{10}")
+
+# Server-side download limits, in seconds. NO_DATA_LIMIT is what bounds
+# "a firewall silently drops everything": DNS, connect, redirect and
+# stalls all count, whatever tool the server has.
+NO_DATA_LIMIT = 15
+DOWNLOAD_LIMIT = 30 * 60
+
+
+# ───────────────────────────────────────────────────────────── errors
+
+
+class ServerReleaseError(Exception):
+    """str(error) is a short plain sentence for the user; ``detail`` is
+    the technical cause for the log."""
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
+
+
+class GitHubUnreachable(ServerReleaseError):
+    def __init__(self, detail: str = ""):
+        super().__init__(
+            "Can't reach GitHub from this computer. Check its internet "
+            "connection, or choose a file instead.", detail)
+
+
+class GitHubRateLimited(ServerReleaseError):
+    def __init__(self, detail: str = ""):
+        super().__init__(
+            "GitHub is refusing more requests from this network for now. "
+            "Try again in an hour, or choose a file instead.", detail)
+
+
+class NoServerPackage(ServerReleaseError):
+    def __init__(self, version: str):
+        super().__init__(
+            f"v{version} has no server package yet. Choose a file instead.")
+        self.version = version
+
+
+class BadReleaseData(ServerReleaseError):
+    def __init__(self, detail: str = ""):
+        super().__init__(
+            "GitHub's answer about the newest release can't be used. "
+            "Choose a file instead.", detail)
+
+
+class DownloadFailed(ServerReleaseError):
+    pass
+
+
+class DownloadStopped(ServerReleaseError):
+    def __init__(self):
+        super().__init__("Download stopped.")
+
+
+# ───────────────────────────────────────────────────────────── lookup
+
+
+@dataclass(frozen=True)
+class ServerRelease:
+    version: str    # "0.5.428"
+    name: str       # "netgen-server-0.5.428-linux-x86_64.tar.gz"
+    size: int       # bytes
+    sha256: str     # 64 lower-case hex digits
+    url: str        # https://github.com/<repo>/releases/download/<tag>/<name>
+
+    @property
+    def label(self) -> str:
+        return f"v{self.version}, {megabytes(self.size)} MB"
+
+
+def megabytes(n: int) -> int:
+    return max(1, round(n / (1024 * 1024))) if n > 0 else 0
+
+
+def parse_release(data) -> ServerRelease:
+    """Turn GitHub's JSON for one release into a ServerRelease.
+
+    Raises NoServerPackage when the release simply has none (true for
+    many releases: the package is built separately), BadReleaseData when
+    any field is not exactly what we expect.
+    """
+    if not isinstance(data, dict):
+        raise BadReleaseData("answer is not an object")
+    tag = data.get("tag_name")
+    if not isinstance(tag, str) or not _TAG_RX.fullmatch(tag):
+        raise BadReleaseData(f"unexpected tag {tag!r}")
+    assets = data.get("assets")
+    if not isinstance(assets, list) or not all(isinstance(a, dict) for a in assets):
+        raise BadReleaseData("unexpected asset list")
+
+    version = tag.lstrip("v")
+    found = [a for a in assets if _looks_like_package(a)]
+    if not found:
+        raise NoServerPackage(version)
+    if len(found) > 1:
+        raise BadReleaseData(f"{len(found)} server packages in {tag}")
+    asset = found[0]
+
+    name = asset["name"]
+    m = _NAME_RX.fullmatch(name)
+    if not m:
+        raise BadReleaseData(f"unexpected package name {name!r}")
+    if m.group(1) != version:
+        raise BadReleaseData(f"package {name!r} does not belong to {tag}")
+    url = asset.get("browser_download_url")
+    if url != f"{DOWNLOAD_ROOT}/{tag}/{name}":
+        raise BadReleaseData(f"unexpected download address {url!r}")
+    digest = asset.get("digest")
+    d = _DIGEST_RX.fullmatch(digest) if isinstance(digest, str) else None
+    if not d:
+        raise BadReleaseData(f"missing or unexpected checksum {digest!r}")
+    size = asset.get("size")
+    if type(size) is not int or not 0 < size <= _MAX_SIZE:
+        raise BadReleaseData(f"unexpected size {size!r}")
+    return ServerRelease(version=version, name=name, size=size,
+                         sha256=d.group(1), url=url)
+
+
+def _looks_like_package(asset: dict) -> bool:
+    """Looser than _NAME_RX on purpose: a package with a broken name is
+    reported as bad data, not as "no package"."""
+    name = asset.get("name")
+    if not isinstance(name, str):
+        return False
+    # GitHub lists an asset while it is still being uploaded.
+    if asset.get("state", "uploaded") != "uploaded":
+        return False
+    return (name.startswith("netgen-server-")
+            and name.endswith("-linux-x86_64.tar.gz"))
+
+
+def _no_auth(request):
+    """Passed as auth= so requests does not add a login from ~/.netrc."""
+    return request
+
+
+def fetch_latest(timeout=(5, 10)) -> ServerRelease:
+    """Look up the newest release. Blocks: call it off the UI thread."""
+    import requests
+    try:
+        r = requests.get(
+            LATEST_URL, timeout=timeout, auth=_no_auth, allow_redirects=False,
+            headers={"User-Agent": USER_AGENT,
+                     "Accept": "application/vnd.github+json"},
+        )
+    except requests.exceptions.RequestException as e:
+        raise GitHubUnreachable(str(e)) from e
+    if r.status_code in (403, 429):
+        raise GitHubRateLimited(f"HTTP {r.status_code}")
+    if r.status_code != 200:
+        raise BadReleaseData(f"HTTP {r.status_code}")
+    try:
+        data = r.json()
+    except ValueError as e:
+        raise BadReleaseData(f"not JSON: {e}") from e
+    return parse_release(data)
+
+
+# ───────────────────────────────────────────────── download to this computer
+
+
+def download(release: ServerRelease, dest: str,
+             progress: Optional[Callable[[int, int], None]] = None,
+             should_stop: Optional[Callable[[], bool]] = None,
+             timeout=(10, 15)) -> None:
+    """Download the package to ``dest`` and check its size and sha256.
+
+    Follows redirects itself so that every hop is https. ``dest`` is
+    removed when anything goes wrong or ``should_stop()`` turns true.
+    """
+    try:
+        _download(release, dest, progress, should_stop or (lambda: False), timeout)
+    except BaseException:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise
+
+
+def _download(release, dest, progress, should_stop, timeout) -> None:
+    import requests
+    response = None
+    try:
+        url = release.url
+        for _hop in range(_MAX_REDIRECTS + 1):
+            if should_stop():
+                raise DownloadStopped()
+            if urlsplit(url).scheme != "https":
+                raise DownloadFailed(
+                    "The download was sent to an address that is not secure.", url)
+            response = requests.get(
+                url, stream=True, timeout=timeout, auth=_no_auth,
+                allow_redirects=False,
+                headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+            )
+            if response.status_code not in (301, 302, 303, 307, 308):
+                break
+            url = urljoin(url, response.headers.get("Location") or "")
+            response.close()
+        else:
+            raise DownloadFailed("GitHub sent the download in circles.")
+        if response.status_code != 200:
+            raise DownloadFailed(
+                f"GitHub did not give the package (HTTP {response.status_code}).")
+
+        digest = hashlib.sha256()
+        done = 0
+        with open(dest, "wb") as f:
+            for chunk in response.iter_content(256 * 1024):
+                if should_stop():
+                    raise DownloadStopped()
+                done += len(chunk)
+                if done > release.size:
+                    break
+                f.write(chunk)
+                digest.update(chunk)
+                if progress:
+                    progress(done, release.size)
+        if done != release.size or digest.hexdigest() != release.sha256:
+            raise DownloadFailed(
+                "The downloaded package is damaged or incomplete.",
+                f"{done} of {release.size} bytes, sha256 {digest.hexdigest()}")
+    except requests.exceptions.RequestException as e:
+        if response is not None and response.status_code == 200:
+            raise DownloadFailed(
+                "The connection to GitHub was lost during the download.",
+                str(e)) from e
+        raise GitHubUnreachable(str(e)) from e
+    except OSError as e:
+        if e.errno == errno.ENOSPC:
+            raise DownloadFailed(
+                "This computer has no disk space left for the package.", str(e)) from e
+        raise DownloadFailed(
+            "This computer could not save the package.", str(e)) from e
+    finally:
+        if response is not None:
+            response.close()
+
+
+# ───────────────────────────────────────────────── scripts for the server
+#
+# POSIX sh (dash on Ubuntu). Run them as: sh -c <_shquote(script)>. They
+# answer with lines starting "ng-" so that anything a login shell prints
+# is ignored.
+
+_SUM_FN = r"""
+sum256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1"
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 <"$1"
+  else openssl dgst -sha256 <"$1"
+  fi | sed -n 's/^.*\([0-9a-f]\{64\}\).*$/\1/p'
+}
+"""
+
+
+def prepare_script(need_sudo: bool) -> str:
+    """Check the server and create the private package directory.
+
+    Answers "ng-arch <machine>", then "ng-need sudo|sum" when something
+    is missing, else "ng-dir <path>" and "ng-free <KB>".
+    """
+    sudo = ("sudo -n sh -c : >/dev/null 2>&1 || { echo 'ng-need sudo'; exit 0; }\n"
+            if need_sudo else "")
+    return (
+        'arch=$(uname -m)\n'
+        'echo "ng-arch $arch"\n'
+        '[ "$arch" = x86_64 ] || exit 0\n'
+        + sudo +
+        'command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||\n'
+        '  command -v openssl >/dev/null 2>&1 || { echo "ng-need sum"; exit 0; }\n'
+        f'd=$(mktemp -d {REMOTE_DIR_TEMPLATE}) || exit 0\n'
+        'echo "ng-dir $d"\n'
+        """echo "ng-free $(df -Pk "$d" 2>/dev/null | awk 'NR==2 {print $4}')"\n"""
+    )
+
+
+def download_script(release: ServerRelease, remote_dir: str) -> str:
+    """Download the package on the server itself and check its sha256.
+
+    Answers "ng-bytes <n>" about once a second, then "ng-ok" or
+    "ng-fail <reason> [detail]". When the client goes away the next
+    answer hits a closed pipe and the script stops the download and
+    removes the directory.
+
+    The wget branch follows redirects by hand: wget has no option that
+    keeps them on https. Proxy settings are the server's own.
+    """
+    return (
+        f"d={_shquote(remote_dir)}\n"
+        f"f={_shquote(remote_dir + '/' + release.name)}\n"
+        f"url={_shquote(release.url)}\n"
+        f"want={_shquote(release.sha256)}\n"
+        f"size={int(release.size)}\n"
+        f"idle_max={int(NO_DATA_LIMIT)}\n"
+        f"time_max={int(DOWNLOAD_LIMIT)}\n"
+        + _SUM_FN + r"""
+pid=; last=0; idle=0; secs=0
+end() {
+  if [ -n "$pid" ]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; pid=; fi
+}
+gone() { trap '' HUP INT TERM PIPE; end; rm -rf "$d"; exit 1; }
+trap gone HUP INT TERM PIPE
+say() { printf '%s\n' "$*" || gone; }
+fail() { end; rm -f "$f"; say "ng-fail $*"; exit 0; }
+run() {
+  "$@" </dev/null >"$d/out" 2>&1 &
+  pid=$!
+  echo "$pid" >"$d/pid"
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 1
+    [ -d "$d" ] || gone
+    n=0
+    if [ -f "$f" ]; then n=$(wc -c <"$f" | tr -d ' '); fi
+    say "ng-bytes $n"
+    if [ "$n" -gt "$last" ]; then last=$n; idle=0; else idle=$((idle + 1)); fi
+    secs=$((secs + 1))
+    if [ "$n" -gt "$size" ]; then fail checksum; fi
+    if [ "$idle" -ge "$idle_max" ] && kill -0 "$pid" 2>/dev/null; then fail silent; fi
+    if [ "$secs" -ge "$time_max" ]; then fail slow; fi
+  done
+  wait "$pid"
+  rc=$?
+  pid=
+  rm -f "$d/pid"
+  return "$rc"
+}
+if command -v curl >/dev/null 2>&1; then
+  run curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+    --max-time "$time_max" -o "$f" "$url" || fail curl "$rc"
+elif command -v wget >/dev/null 2>&1; then
+  hops=0
+  until run wget -q -S --tries=1 --timeout=10 --max-redirect=0 -O "$f" "$url"; do
+    next=$(sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*$/\1/p' "$d/out" | tr -d '\r' | tail -n 1)
+    [ -n "$next" ] || fail wget "$rc"
+    case $next in https://*) url=$next ;; *) fail insecure ;; esac
+    hops=$((hops + 1))
+    if [ "$hops" -gt 5 ]; then fail wget "$rc"; fi
+  done
+else
+  fail notool
+fi
+[ "$(sum256 "$f")" = "$want" ] || fail checksum
+rm -f "$d/out"
+say ng-ok
+""")
+
+
+def verify_script(release: ServerRelease, remote_dir: str) -> str:
+    """Check the copied package: answers "ng-ok" or "ng-fail checksum"."""
+    return (
+        f"f={_shquote(remote_dir + '/' + release.name)}\n"
+        f"want={_shquote(release.sha256)}\n"
+        + _SUM_FN +
+        'if [ "$(sum256 "$f")" = "$want" ]; then echo ng-ok; '
+        'else rm -f "$f"; echo "ng-fail checksum"; fi\n'
+    )
+
+
+def cleanup_script(remote_dir: str) -> str:
+    """Stop a download still running in the directory, then remove it."""
+    return (
+        f"d={_shquote(remote_dir)}\n"
+        'p=$(cat "$d/pid" 2>/dev/null)\n'
+        'if [ -n "$p" ]; then kill "$p" 2>/dev/null; fi\n'
+        'rm -rf "$d"\n'
+    )
+
+
+def server_download_problem(answer: str) -> str:
+    """"ng-fail ..." from download_script as a phrase that completes
+    "The server could not download the package: ..."."""
+    word, _, detail = answer.partition(" ")
+    if word in ("curl", "wget"):
+        # curl 5/6/7/28/35: name lookup, connect, timeout, TLS. wget 4/5:
+        # network, TLS.
+        if (word, detail) in {("curl", "5"), ("curl", "6"), ("curl", "7"),
+                              ("curl", "28"), ("curl", "35"),
+                              ("wget", "4"), ("wget", "5")}:
+            return f"it can't reach GitHub ({word} code {detail})"
+        return f"the download stopped ({word} code {detail})"
+    return {
+        "notool": "it has no curl or wget",
+        "silent": "it got no answer from GitHub",
+        "slow": "it took too long",
+        "checksum": "the file it got did not match the checksum",
+        "insecure": "it was sent to an address that is not https",
+    }.get(word, "the download stopped")

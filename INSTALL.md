@@ -13,11 +13,15 @@ If you have a Linux box you can SSH into + your operator laptop, the client can 
 2. **Launch the client** and (if prompted) activate the license — see [License activation](#license-activation)
 3. Open **Help → Install / Upgrade Server…**
 4. Switch to the **Fresh install via SSH** tab
-5. Enter the target Linux host + SSH user + key/password
-6. Click **Install**. The dialog SFTPs the bundled **wheel** (`ostg_trafficgen-<v>-py3-none-any.whl`) and the bundled `install_ostg_complete.py` to `/tmp/netgen_install/` on the host, runs the installer over SSH, and streams the live log inline
-7. When done, **Tools → Add Server** → enter the server URL → green LED = ready
+5. Enter the server's address and the SSH user + password (or key). The user must be `root` or have sudo without a password
+6. Under **Server package**, keep **Latest release: server downloads it from GitHub**. If the server has no internet access, pick **Latest release: this computer downloads it and copies it over**. If neither can reach GitHub, pick **File on this computer** and choose a `netgen-server-*.tar.gz` you got some other way
+7. Optional: click **Test Connection** to check the login, disk space and Docker first
+8. Click **Install**. The package is checked against its published checksum, installed, and the log streams in the dialog. If the server can't download the package, your computer downloads it and copies it over. You can close the dialog once the install itself is running; it carries on, and re-opening the dialog lets you follow it again
+9. When done, **Server → Add TGEN Chassis** → enter the server's address (port 5050) → green LED = ready
 
-The client bundles the wheel + installer script, so step 1 covers everything — no separate download. **For the bundled-venv tarball flow (recommended for v0.5.x), use Path B or point the "Wheel / tarball" field at a `netgen-server-*.tar.gz` you download separately.**
+Nothing else needs downloading by hand. **Docker must be installed on the server for BGP, OSPF and IS-IS**; without it the rest still works. The install builds their Docker image (`netgen-frr:latest`) from the internet, so on a server without internet access copy that image from another netgen server (`docker save` there, `docker load` here).
+
+If the dialog says the newest release has no server package yet, use **File on this computer** with a package from an earlier release, or [build one](#build-a-tarball-for-a-tag-thats-missing-one).
 
 ### Path B — Direct on the Linux server (no laptop needed)
 
@@ -116,7 +120,7 @@ Download the matching client artifact from the same GH release:
 | Windows | `Netgen-Client-<v>-windows.exe` — double-click |
 | Linux | `Netgen-Client-<v>-linux-x86_64.AppImage` — `chmod +x` and run |
 
-First launch → activate the license (see [above](#license-activation)) → **Tools → Add Server** → enter `http://<server>:5050` → Save. Green LED next to the server name means healthy. Add stream → Apply → Start.
+First launch → activate the license (see [above](#license-activation)) → **Server → Add TGEN Chassis** → enter `http://<server>:5050` → Save. Green LED next to the server name means healthy. Add stream → Apply → Start.
 
 ---
 
