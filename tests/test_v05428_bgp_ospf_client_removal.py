@@ -102,8 +102,26 @@ OSPF = Proto("OSPF", OSPF4, 3)
 BOTH = pytest.mark.parametrize("p", [BGP, OSPF], ids=repr)
 
 
+def _no_poll(*a, **kw):
+    """Not a lambda: PyQt keeps no reference to a slot's function, so it must
+    exist for as long as a timer may call it."""
+
+
 @pytest.fixture
-def env(isis_env, monkeypatch):                         # noqa: F811
+def quiet(monkeypatch):
+    """No background polls, which are not under test. They start from one-shot
+    timers that outlive the test, and its mocked requests."""
+    from utils.devices_tab_dhcp import DHCPHandler
+    from widgets.devices_tab import DevicesTab
+    from widgets.evpn_active_chip import EvpnActiveChip
+    from widgets.preflight_bar import PreflightBar
+    for cls, poll in ((DevicesTab, "_refresh_monitor_health"), (EvpnActiveChip, "refresh"),
+                      (PreflightBar, "refresh"), (DHCPHandler, "refresh_dhcp_status")):
+        monkeypatch.setattr(cls, poll, _no_poll)
+
+
+@pytest.fixture
+def env(quiet, isis_env, monkeypatch):                  # noqa: F811
     e = isis_env
     e.by_path = {}     # end of the URL -> Response | Exception; else as in isis_env
     e.db = {}          # device_id -> row the server's device DB holds
@@ -476,6 +494,8 @@ def test_adding_it_again_starts_clean(env, p, monkeypatch):
     assert (config["ipv4_enabled"], config["ipv6_enabled"]) == (False, True)
     assert "route_pools" not in config and "p2p_ipv4" not in config
     assert p.shown(env) == [("dev1", "IPv6")]
+    # The server refused the removal, so the IPv4 half still runs there.
+    assert config["_removed_address_families"] == ["ipv4"]
 
 
 def _edit_device(env, monkeypatch, p, change):

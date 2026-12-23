@@ -18,8 +18,10 @@ from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
-    BGPHandler, CONFIG_KEYS, flatten_protocols, is_pending_removal, keep_pending_removals,
-    protocol_config, protocols_to_send, real_config, say_marked_for_removal)
+    BGPHandler, CONFIG_KEYS, FAMILIES, active_families, config_to_send, flatten_protocols,
+    is_pending_removal, keep_pending_removals, list_removed_families, protocol_config,
+    protocols_to_send, real_config, removed_families, say_marked_for_removal,
+    store_protocol_config)
 from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
@@ -46,8 +48,8 @@ def protocol_configs_to_send(device):
     # v0.5.428: a removal marker is not a config. The server took it for one
     # and set the deleted protocol up again. (IS-IS: it knows the marker, and
     # leaves that IS-IS to its own Apply.)
-    return {"bgp_config": real_config(protocol_config(device, "BGP")),
-            "ospf_config": real_config(protocol_config(device, "OSPF")),
+    return {"bgp_config": config_to_send(device, "BGP"),
+            "ospf_config": config_to_send(device, "OSPF"),
             "isis_config": ISISHandler._isis_config_to_send(device)}
 
 
@@ -8654,6 +8656,14 @@ class DevicesTab(QWidget):
         # subsequent protocol RMW operations so the device's state
         # transitions atomically from the worker's POV.
         with self.device_mutate_lock:
+            # v0.5.428: the address families the server may be running now. The
+            # ones turned off in the dialog have to be removed there.
+            families_before = {}
+            for _p in ("BGP", "OSPF"):
+                _config = protocol_config(device_info, _p)
+                families_before[_p] = (set(FAMILIES) if is_pending_removal(device_info, _p)
+                                       else active_families(device_info, _p, _config)
+                                       | set(removed_families(device_info, _p, _config)))
             device_info.update({
                 "Device Name": new_name or device_name,
                 "Interface": iface,
@@ -8695,6 +8705,10 @@ class DevicesTab(QWidget):
                 # stays pending, else Apply could no longer retry it.
                 if not config_dict and label in CONFIG_KEYS and is_pending_removal(device_info, label):
                     config_dict = {"_marked_for_removal": True}
+                elif config_dict and label in families_before:
+                    list_removed_families(device_info, label, config_dict, [
+                        af for af in families_before[label]
+                        if config_dict.get(f"{af}_enabled") is False])
                 if config_dict:
                     device_info[config_key] = config_dict
                     if label not in protocols_list:
@@ -11350,6 +11364,12 @@ class DevicesTab(QWidget):
                 if device.get("Device Name") == device_name:
                     device_found = True
                     # Store protocol configuration in device data
+                    # v0.5.428: address families deleted here before. After the
+                    # whole protocol was, that is each one not added again.
+                    removed = ()
+                    if protocol in ("BGP", "OSPF"):
+                        removed = (list(FAMILIES) if is_pending_removal(device, protocol) else
+                                   removed_families(device, protocol, protocol_config(device, protocol)))
                     # Handle both list and dict formats for protocols
                     if "protocols" not in device:
                         device["protocols"] = []
@@ -11481,6 +11501,9 @@ class DevicesTab(QWidget):
                     else:
                         # If protocols is a dict (old format), store config there
                         device["protocols"][protocol] = config
+                    if removed:
+                        store_protocol_config(device, protocol, list_removed_families(
+                            device, protocol, protocol_config(device, protocol), removed))
                     
                     # print(f"[UPDATE PROTOCOL] Device {device_name} now has vxlan_config: {bool(device.get('vxlan_config'))}")
                     # if device.get('vxlan_config'):

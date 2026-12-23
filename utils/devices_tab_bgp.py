@@ -23,9 +23,13 @@ import json
 # ── Removing BGP or OSPF (used by devices_tab_ospf.py and widgets/devices_tab.py too) ──
 #
 # Delete marks the whole protocol with {"_marked_for_removal": True}: it stays
-# in the table as "Pending Removal" until the server confirmed.
+# in the table as "Pending Removal" until the server confirmed. Deleting one
+# address family turns it off and lists it in REMOVED_FAMILIES of the config
+# that is left; the list is sent until the server answered 200.
 
 CONFIG_KEYS = {"BGP": "bgp_config", "OSPF": "ospf_config", "IS-IS": "isis_config"}
+REMOVED_FAMILIES = "_removed_address_families"
+FAMILIES = {"ipv4": "IPv4", "ipv6": "IPv6"}         # key prefix in a config: name in the tables
 
 
 def protocol_config(device, protocol):
@@ -88,6 +92,55 @@ def real_config(config):
     return real if any(v not in (None, "", {}, []) for v in real.values()) else {}
 
 
+def active_families(device, protocol, config):
+    """The address families that `config` (BGP or OSPF) turns on."""
+    if not real_config(config):
+        return set()
+    if protocol == "BGP":
+        return {af for af in FAMILIES
+                if config.get(f"bgp_neighbor_{af}") and config.get(f"{af}_enabled") is not False}
+    # Same rule as the OSPF table: no flag means "the device has such an address"
+    return {af for af, name in FAMILIES.items()
+            if config.get(f"{af}_enabled", bool(device.get(name)))}
+
+
+def removed_families(device, protocol, config):
+    """The deleted families listed in `config`. One that is on again is not
+    deleted."""
+    listed = {str(af).lower() for af in config.get(REMOVED_FAMILIES) or []}
+    return sorted((listed & set(FAMILIES)) - active_families(device, protocol, config))
+
+
+def list_removed_families(device, protocol, config, removed=()):
+    """Add `removed` to the deleted families in `config`, and take off the
+    ones it turns on. Returns `config`."""
+    config[REMOVED_FAMILIES] = [*(config.get(REMOVED_FAMILIES) or []), *removed]
+    config[REMOVED_FAMILIES] = removed_families(device, protocol, config)
+    if not config[REMOVED_FAMILIES]:
+        del config[REMOVED_FAMILIES]
+    return config
+
+
+def config_to_send(device, protocol):
+    """The config of `protocol` for a configure or apply request: the real
+    fields, plus the families the server still has to remove. {} when there
+    is none, or it is marked for removal."""
+    config = protocol_config(device, protocol)
+    real = real_config(config)
+    removed = removed_families(device, protocol, config) if real else []
+    return {**real, REMOVED_FAMILIES: removed} if removed else real
+
+
+def families_were_removed(tab, device, protocol, server_url, sent):
+    """`server_url` answered 200 to a configure request that listed the
+    families `sent`: forget them. Only the device's own server can say so."""
+    if sent and tab.isis_handler._isis_server_url(device, server_url) == server_url:
+        config = protocol_config(device, protocol)
+        config[REMOVED_FAMILIES] = [af for af in config.get(REMOVED_FAMILIES) or []
+                                    if str(af).lower() not in sent]
+        store_protocol_config(device, protocol, list_removed_families(device, protocol, config))
+
+
 def protocols_to_send(device, protocols):
     """`protocols` without the ones marked for removal on `device`."""
     return [p for p in protocols if p not in CONFIG_KEYS or not is_pending_removal(device, p)]
@@ -102,8 +155,12 @@ def keep_pending_removals(device, row):
         key = CONFIG_KEYS[protocol]
         if is_pending_removal(device, protocol):
             row[key] = {"_marked_for_removal": True}
-            if "protocols" in row and protocol not in (row["protocols"] or []):
-                row["protocols"] = [*(row["protocols"] or []), protocol]
+        elif removed_families(device, protocol, protocol_config(device, protocol)):
+            row[key] = protocol_config(device, protocol)
+        else:
+            continue
+        if "protocols" in row and protocol not in (row["protocols"] or []):
+            row["protocols"] = [*(row["protocols"] or []), protocol]
     return row
 
 
@@ -277,6 +334,17 @@ def show_apply_results(tab, protocol, applied, removed):
         message = f"Failed to complete any {protocol} operations."
     from widgets.devices_tab import MultiDeviceResultsDialog
     MultiDeviceResultsDialog(title, message, lines, tab).exec_()
+
+
+def failed_apply_line(name, protocol, reason, removed):
+    """The results line of a device whose config was not applied. `removed`:
+    the deleted families it was to remove."""
+    line = f"❌ {name}: {reason}"
+    if removed:
+        families = " and ".join(FAMILIES[af] for af in removed)
+        line += (f"\nThe deleted {families} {protocol} may still be running on the server. "
+                 f"Click Apply to try again.")
+    return line
 
 
 def add_pending_removal_row(table, name, protocol, type_column):

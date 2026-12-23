@@ -1,0 +1,355 @@
+"""v0.5.428: deleting one address family of OSPF reaches the server.
+
+F7  OSPF: Delete turned the family off locally, then Apply put the database's
+    "enabled" back and sent a partial apply, so it kept running.
+
+The client now lists the family in "_removed_address_families" of the config
+until the server answered 200.
+"""
+import os
+
+import pytest
+import requests
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from tests.test_v05428_bgp_ospf_client_removal import (  # noqa: E402,F401
+    BGP, BGP4, OSPF, OSPF4, _edit_device, env, isis_env, quiet)
+from tests.test_v05428_isis_client_failure_reports import (  # noqa: E402
+    FAIL_JSON, IFACE, OK, OTHER_SERVER, PENDING_CONFIG, SERVER, _remove_server_tg1, _response, _select_device)
+
+LIST = "_removed_address_families"
+BOTH = pytest.mark.parametrize("p", [OSPF], ids=repr)
+DUAL = {BGP: dict(BGP4, ipv6_enabled=True, bgp_neighbor_ipv6="2001:db8::1",
+                  bgp_update_source_ipv6="2001:db8::2"),
+        OSPF: dict(OSPF4, ipv6_enabled=True, area_id="0.0.0.5",
+                   area_id_ipv4="0.0.0.5", area_id_ipv6="0.0.0.6")}
+FAMILY = pytest.mark.parametrize("af", ["ipv4", "ipv6"])
+LABEL = {"ipv4": "IPv4", "ipv6": "IPv6"}
+OTHER = {"ipv4": "ipv6", "ipv6": "ipv4"}
+
+
+def _add(env, p, config=None, in_db=True, **extra):
+    """A device with both families, also in the server's database."""
+    device = p.add(env, IPv6="2001:db8::2", config=config or DUAL[p], **extra)
+    if in_db:
+        env.db["d-1"] = {"protocols": [p.name], p.key: dict(DUAL[p])}
+    return device
+
+
+def _config(p, device):
+    protocols = device["protocols"]
+    return protocols[p.name] if isinstance(protocols, dict) else device[p.key]
+
+
+def _delete(env, p, af):
+    row = [t for _, t in p.shown(env)].index(LABEL[af])
+    p.delete(env, row=row)
+
+
+def _sent(env, p, path=None):
+    """The configs POSTed to `path` (default: the protocol's configure route)."""
+    return [j[p.key] for j in env.sent(path or p.configure)]
+
+
+# ── Delete records it, Apply sends it until a 200 ─────────────────
+
+@BOTH
+@FAMILY
+def test_delete_records_the_family(env, p, af):
+    device = _add(env, p)
+    _delete(env, p, af)
+    config = _config(p, device)
+    assert config[LIST] == [af]
+    assert config[f"{af}_enabled"] is False and config[f"{OTHER[af]}_enabled"] is True
+    assert env.posts == [] and env.mw.saves >= 1
+    assert p.shown(env) == [("dev1", LABEL[OTHER[af]])]
+
+
+@BOTH
+@FAMILY
+@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "survivor-selected"])
+def test_apply_sends_the_deleted_family(env, p, af, select):
+    """The database still has both families on: that must not win."""
+    device = _add(env, p)
+    _delete(env, p, af)
+    told = p.apply(env, select)
+    config, = _sent(env, p)
+    assert config[LIST] == [af]
+    assert config[f"{af}_enabled"] is False and config[f"{OTHER[af]}_enabled"] is True
+    # Servers before v0.5.428 only remove a family in a full apply.
+    assert "_apply_address_families" not in config
+    assert "❌" not in told
+
+    assert LIST not in _config(p, device)                # confirmed
+    assert _config(p, device)[f"{af}_enabled"] is False
+    assert p.shown(env) == [("dev1", LABEL[OTHER[af]])]
+    p.apply(env, select)
+    assert LIST not in _sent(env, p)[0]
+
+
+@BOTH
+@FAMILY
+@pytest.mark.parametrize("select", [None, "dev1"], ids=["nothing-selected", "survivor-selected"])
+def test_a_failed_apply_keeps_it(env, p, af, select):
+    device = _add(env, p)
+    _delete(env, p, af)
+    env.answer = FAIL_JSON
+    told = p.apply(env, select)
+    assert "❌ dev1" in told and "area-tag instance does not exist" in told
+    assert f"{LABEL[af]} {p.name} may still be running" in told
+    config = _config(p, device)
+    assert config[LIST] == [af] and config[f"{af}_enabled"] is False
+    assert p.shown(env) == [("dev1", LABEL[OTHER[af]])]
+
+    env.answer = OK
+    p.apply(env, select)
+    assert _sent(env, p)[0][LIST] == [af]
+    assert LIST not in _config(p, device)
+
+
+@BOTH
+def test_device_start_and_apply_do_not_repeat_it(env, p):
+    """Only a configure or apply request removes a family."""
+    _add(env, p)
+    _delete(env, p, "ipv6")
+    p.apply(env)
+    for payload in env.sent("/api/device/start"):
+        assert LIST not in str(payload)
+
+
+@BOTH
+def test_another_server_can_not_confirm_it(env, p):
+    """The device's own server is not in this client: the selected one gets
+    the request (as before), but its 200 says nothing about the family."""
+    device = _add(env, p, iface="TG 1 - ngt1")
+    _delete(env, p, "ipv6")
+    _remove_server_tg1(env)
+    p.apply(env)
+    assert _config(p, device)[LIST] == ["ipv6"]
+
+
+@BOTH
+def test_apply_goes_to_the_server_that_runs_the_device(env, p):
+    device = _add(env, p, iface="TG 1 - ngt1")
+    _delete(env, p, "ipv6")
+    p.apply(env)
+    assert [u for u, _ in env.posts if u.endswith(p.configure)] == [f"{OTHER_SERVER}{p.configure}"]
+    assert LIST not in _config(p, device)
+
+
+# ── Device-level Apply ────────────────────────────────────────────
+
+@BOTH
+@FAMILY
+def test_device_apply_sends_it(env, p, af):
+    """/api/device/apply configures in the background, so its 200 proves
+    nothing; the configure request after it does."""
+    device = _add(env, p)
+    _delete(env, p, af)
+    env.by_path[p.configure] = FAIL_JSON
+    assert env.tab._apply_device_to_server_sync(SERVER, device) is False
+    assert _sent(env, p, "/api/device/apply")[0][LIST] == [af]
+    assert _sent(env, p)[0][LIST] == [af]
+    assert _config(p, device)[LIST] == [af]
+
+    del env.by_path[p.configure]
+    env.posts.clear()
+    assert env.tab._apply_device_to_server_sync(SERVER, device) is True
+    assert _sent(env, p, "/api/device/apply")[0][LIST] == [af] == _sent(env, p)[0][LIST]
+    assert LIST not in _config(p, device)
+    assert _config(p, device)[f"{af}_enabled"] is False
+
+
+# ── Adding it again takes it off the list ─────────────────────────
+
+def _add_both(env, monkeypatch, p):
+    from widgets.add_bgp_dialog import AddBgpDialog
+    from widgets.add_ospf_dialog import AddOspfDialog
+
+    def ospf(dialog):
+        dialog.enable_ipv4_checkbox.setChecked(False)    # OSPF Add is additive
+        dialog.enable_ipv6_checkbox.setChecked(True)
+        return dialog.Accepted
+
+    def bgp(dialog):
+        dialog.ipv4_enabled.setChecked(True)
+        dialog.ipv6_enabled.setChecked(True)
+        dialog.bgp_neighbor_ipv4_input.setText("10.77.0.1")
+        dialog.bgp_neighbor_ipv6_input.setText("2001:db8::1")
+        return dialog.Accepted
+
+    monkeypatch.setattr(AddOspfDialog, "exec_", ospf)
+    monkeypatch.setattr(AddBgpDialog, "exec_", bgp)
+    _select_device(env, "dev1")
+    getattr(getattr(env.tab, f"{p.slug}_handler"), f"prompt_add_{p.slug}")()
+
+
+@BOTH
+def test_adding_the_family_again_takes_it_off_the_list(env, monkeypatch, p):
+    device = _add(env, p)
+    _delete(env, p, "ipv6")
+    _add_both(env, monkeypatch, p)
+    config = _config(p, device)
+    assert LIST not in config and config["ipv6_enabled"] is config["ipv4_enabled"] is True
+    assert p.shown(env) == [("dev1", "IPv4"), ("dev1", "IPv6")]
+    p.apply(env)
+    assert LIST not in _sent(env, p)[0]
+
+
+@BOTH
+def test_editing_the_family_that_is_left_keeps_it(env, monkeypatch, p):
+    from widgets.add_bgp_dialog import AddBgpDialog
+    from widgets.add_ospf_dialog import AddOspfDialog
+    for cls in (AddBgpDialog, AddOspfDialog):
+        monkeypatch.setattr(cls, "exec_", lambda d: d.Accepted)
+    device = _add(env, p)
+    _delete(env, p, "ipv6")
+    p.rows(env)
+    p.table(env).selectRow(0)
+    p.click(env, "edit")
+    assert _config(p, device)[LIST] == ["ipv6"] and p.shown(env) == [("dev1", "IPv4")]
+    p.apply(env)
+    assert _sent(env, p)[0][LIST] == ["ipv6"]
+
+
+@BOTH
+def test_edit_device_records_and_clears_it(env, monkeypatch, p):
+    device = _add(env, p)
+
+    def tick(on):
+        return lambda d: getattr(d, f"{p.slug}_toggle_ipv6").setChecked(on)
+
+    _edit_device(env, monkeypatch, p, tick(False))
+    config = _config(p, device)
+    assert config[LIST] == ["ipv6"] and config["ipv6_enabled"] is False
+
+    _edit_device(env, monkeypatch, p, lambda d: d.mtu_input.setText("9000"))
+    assert _config(p, device)[LIST] == ["ipv6"]           # an unrelated edit
+
+    def tick_again(dialog):
+        tick(True)(dialog)
+        if p is BGP:
+            dialog.bgp_neighbor_ipv6_input.setText("2001:db8::1")
+
+    _edit_device(env, monkeypatch, p, tick_again)
+    config = _config(p, device)
+    assert LIST not in config and config["ipv6_enabled"] is True
+
+
+# ── It survives a reload, and works on old sessions ───────────────
+
+@BOTH
+def test_it_survives_a_session_reload(env, p, tmp_path):
+    _add(env, p)
+    _delete(env, p, "ipv6")
+    env.mw._current_session_path = str(tmp_path / "session.json")
+    env.mw._save_session_impl()
+    env.mw.load_session(skip_servers=True)
+    env.mw.server_url = SERVER
+    device = env.mw.all_devices[IFACE][0]
+    assert _config(p, device)[LIST] == ["ipv6"]
+    p.apply(env)
+    assert _sent(env, p)[0][LIST] == ["ipv6"]
+
+
+@BOTH
+def test_old_format_device(env, p):
+    """Old sessions keep the configs in a protocols dict."""
+    device = _add(env, p)
+    device["protocols"] = {p.name: device.pop(p.key)}
+    _delete(env, p, "ipv6")
+    assert _config(p, device)[LIST] == ["ipv6"] and p.key not in device
+    p.apply(env)
+    assert _sent(env, p)[0][LIST] == ["ipv6"]
+    assert LIST not in _config(p, device) and p.shown(env) == [("dev1", "IPv4")]
+
+
+@BOTH
+def test_deleting_the_other_family_too_is_a_whole_removal(env, p):
+    device = _add(env, p)
+    _delete(env, p, "ipv6")
+    _delete(env, p, "ipv4")
+    assert [u for u, _ in env.posts] == [f"{SERVER}{p.cleanup}"]
+    assert p.pending(device)
+
+
+# ── Why OSPF Apply reads the database (kept) ──────────────────────
+
+def test_ospf_apply_of_one_family_keeps_the_other_ones_database_flag(env):
+    """Applying the IPv4 row must not turn IPv6 off in the database because
+    this client did not know it is on."""
+    config = {k: v for k, v in DUAL[OSPF].items() if k != "ipv6_enabled"}
+    _add(env, OSPF, config=config, in_db=True)
+    OSPF.rows(env)
+    OSPF.apply(env, "dev1")                              # the first row: IPv4
+    sent, = _sent(env, OSPF)
+    assert sent["_apply_address_families"] == ["IPv4"]
+    assert sent["ipv4_enabled"] is sent["ipv6_enabled"] is True and LIST not in sent
+
+
+def test_ospf_apply_of_one_family_keeps_local_changes_of_the_other(env):
+    """They are not applied yet; the reload after the Apply lost them."""
+    device = _add(env, OSPF)
+    device["ospf_config"]["area_id_ipv6"] = "0.0.0.9"
+    device["ospf_config"]["route_pools"] = {"IPv4": [], "IPv6": ["new"]}
+    env.db["d-1"]["ospf_config"]["hello_interval"] = "7"
+    OSPF.apply(env, "dev1")
+    config = device["ospf_config"]
+    assert config["area_id_ipv6"] == "0.0.0.9" and config["route_pools"]["IPv6"] == ["new"]
+    assert config["hello_interval"] == "7"               # the reload still works
+
+
+@pytest.mark.parametrize("local,merged", [
+    ({"IPv4": ["mine"], "IPv6": []}, {"IPv4": ["db"], "IPv6": []}),          # detached here
+    ({"IPv4": ["mine"]}, {"IPv4": ["db"], "IPv6": ["db"]}),                  # unknown here
+])
+def test_ospf_apply_of_one_family_and_the_pools_of_the_other(env, local, merged):
+    device = _add(env, OSPF)
+    device["ospf_config"]["route_pools"] = local
+    env.db["d-1"]["ospf_config"]["route_pools"] = {"IPv4": ["db"], "IPv6": ["db"]}
+    OSPF.apply(env, "dev1")
+    assert device["ospf_config"]["route_pools"] == merged
+
+
+@pytest.mark.parametrize("deleted", ["ipv4", "all"])
+def test_ospf_deleted_while_an_apply_runs_stays_deleted(env, deleted):
+    """The reload after the Apply brings the server's record, which still has it."""
+    device = _add(env, OSPF)
+    post = requests.post
+
+    def delete_meanwhile(url, **kw):
+        if url.endswith(OSPF.configure):
+            if deleted == "all":
+                device["ospf_config"] = dict(PENDING_CONFIG)
+            else:
+                device["ospf_config"].update({"ipv4_enabled": False, LIST: ["ipv4"]})
+        return post(url, **kw)
+
+    requests.post = delete_meanwhile
+    try:
+        OSPF.apply(env, "dev1")
+    finally:
+        requests.post = post
+    if deleted == "all":
+        assert OSPF.pending(device)
+    else:
+        assert device["ospf_config"][LIST] == ["ipv4"]
+        assert device["ospf_config"]["ipv4_enabled"] is False
+
+
+def test_ospf_failed_apply_does_not_reload_the_old_config(env):
+    device = _add(env, OSPF)
+    device["ospf_config"]["area_id_ipv4"] = "0.0.0.9"
+    env.answer = FAIL_JSON
+    OSPF.apply(env, "dev1")
+    assert device["ospf_config"]["area_id_ipv4"] == "0.0.0.9"
+
+
+def test_ospf_selection_of_an_earlier_apply_is_forgotten(env):
+    _add(env, OSPF)
+    OSPF.apply(env, "dev1")
+    assert _sent(env, OSPF)[0]["_apply_address_families"] == ["IPv4"]
+    OSPF.apply(env)
+    sent, = _sent(env, OSPF)
+    assert "_apply_address_families" not in sent and sent["area_id_ipv6"] == "0.0.0.6"
