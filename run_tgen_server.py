@@ -19944,6 +19944,7 @@ def dpdk_hugepages():
         }), 409
     try:
         import subprocess
+        from utils import hugepages as _hp
 
         data = request.get_json() or {}
         num_pages = data.get("num_pages")
@@ -19970,7 +19971,8 @@ def dpdk_hugepages():
                     f"Supported: {', '.join(_HUGEPAGE_LEAVES)}"
                 ),
             }), 400
-        hugepage_file = "/sys/kernel/mm/hugepages/" + leaf
+        page_kb = _hp.SIZES_KB[page_size]
+        hugepage_file = _hp.pages_file(page_kb)
         _hp_sysfs_leaf = leaf
 
         # v0.5.59 (audit M2 cont): validate num_pages is a non-
@@ -19985,7 +19987,7 @@ def dpdk_hugepages():
             return jsonify({
                 "error": f"num_pages must be a non-negative integer; got {data.get('num_pages')!r}",
             }), 400
-        # v0.5.70 (audit M7): upper bound. 32 GiB of 2MB pages or
+        # v0.5.70 (audit M7): upper bound. 128 GiB of 2MB pages or
         # 64 TiB of 1GB pages — well above any real workload. Pre-
         # fix `num_pages: 999999999` was accepted; the kernel
         # mostly clamps but huge ints trip surprising int-truncation
@@ -19995,9 +19997,17 @@ def dpdk_hugepages():
             return jsonify({
                 "error": (
                     f"num_pages {num_pages} exceeds maximum 65536 "
-                    f"(32 GiB of 2MB pages / 64 TiB of 1GB pages)"
+                    f"(128 GiB of 2MB pages / 64 TiB of 1GB pages)"
                 ),
             }), 400
+
+        _target = f"{num_pages} pages of {page_size}"
+        _too_many = _hp.why_too_many(num_pages, page_kb)
+        if _too_many:
+            return _refused("hugepages", [{
+                "code": "NOT_ENOUGH_MEMORY", "error": _too_many,
+                "can_force": False}], _target)
+        _prev_hugepages = _hp.pages_now(page_kb) or 0
 
         # v0.5.54 (audit H5): NUMA-aware allocation. Pre-fix wrote
         # to the global `/sys/kernel/mm/hugepages/.../nr_hugepages`
@@ -20089,15 +20099,8 @@ def dpdk_hugepages():
                 # the response while the hugepages stayed reserved
                 # but unmounted — every subsequent stream start
                 # then failed with the cryptic "no free hugepages"
-                # even though `cat nr_hugepages` said N. Zero the
-                # sysfs back to whatever it was before so the next
-                # attempt starts from a clean baseline.
-                _prev_hugepages = 0
-                try:
-                    with open(hugepage_file, "r") as _f:
-                        _prev_hugepages = int(_f.read().strip())
-                except Exception:
-                    pass
+                # even though `cat nr_hugepages` said N. Set the
+                # sysfs back to what it was before this call.
                 try:
                     subprocess.run(
                         ["mkdir", "-p", mount_point],
@@ -20228,17 +20231,18 @@ def dpdk_hugepages():
                     # actionable than a doubled-up traceback).
                     try:
                         with open(hugepage_file, "w") as _f:
-                            _f.write("0")
+                            _f.write(str(_prev_hugepages))
                         logging.warning(
                             f"[DPDK HUGEPAGES] mount failed ({mount_exc}); "
-                            f"rolled back sysfs from {num_pages} to 0 "
-                            f"(was {_prev_hugepages} before this call)"
+                            f"rolled back sysfs from {num_pages} to "
+                            f"{_prev_hugepages}"
                         )
                     except Exception as rb_exc:
                         logging.error(
                             f"[DPDK HUGEPAGES] mount failed AND rollback "
                             f"failed: mount={mount_exc} rollback={rb_exc}"
                         )
+                    _admin_audit("hugepages", _target, rc="fail")
                     return jsonify({
                         "success": False,
                         "message": (
@@ -20258,6 +20262,13 @@ def dpdk_hugepages():
                     actual_allocated = int(f.read().strip())
             except Exception:
                 pass
+            if num_pages and not actual_allocated:
+                _admin_audit("hugepages", _target, rc="fail")
+                _none = (f"Not one page of {page_size} could be set aside. "
+                         f"The free memory is in too small pieces. Try again "
+                         f"after a reboot.")
+                return jsonify({"success": False, "message": _none,
+                                "error": _none}), 500
 
             # v0.5.37: persist the allocation to /etc/sysctl.d/ so
             # systemd-sysctl reapplies it on every boot. Pre-v0.5.37
@@ -20271,41 +20282,41 @@ def dpdk_hugepages():
             # via the v0.5.34 button, Diagnostics flipped to
             # ✗ Hugepages and ✗ vfio-pci.
             #
-            # The file lives at /etc/sysctl.d/99-netgen-hugepages.conf
-            # so it loads AFTER any other sysctl-d files (the
-            # `99-` prefix). Same path used by install_dpdk.sh's
-            # standalone hugepages step.
-            persist_path = "/etc/sysctl.d/99-netgen-hugepages.conf"
+            # Pages of the standard size go to
+            # /etc/sysctl.d/99-netgen-hugepages.conf, which loads AFTER
+            # any other sysctl-d files (the `99-` prefix) and which
+            # install_dpdk.sh uses too; other sizes to a file that names
+            # the size.
+            persist_path = None
             persist_written = False
             try:
-                with open(persist_path, "w") as pf:
-                    pf.write(
-                        "# /etc/sysctl.d/99-netgen-hugepages.conf\n"
-                        "# Written by netgen-server /api/dpdk/hugepages\n"
-                        "# (v0.5.37). Lets the kernel restore the "
-                        "DPDK hugepage\n"
-                        "# allocation on reboot via systemd-sysctl.\n"
-                        f"vm.nr_hugepages = {int(actual_allocated)}\n"
-                    )
+                persist_path = _hp.keep_at_start(
+                    int(actual_allocated), page_kb)
                 persist_written = True
                 logging.info(
-                    f"[DPDK HUGEPAGES] Persisted "
-                    f"vm.nr_hugepages={actual_allocated} → "
-                    f"{persist_path}"
+                    f"[DPDK HUGEPAGES] Persisted {actual_allocated} "
+                    f"pages of {page_size} → {persist_path}"
                 )
             except Exception as pe:
                 # Best-effort. Runtime allocation already succeeded.
                 # Log loudly so operator can SSH-add the file by
                 # hand if needed.
                 logging.warning(
-                    f"[DPDK HUGEPAGES] Failed to persist to "
-                    f"{persist_path}: {pe}. Hugepages will be lost "
-                    f"on next reboot."
+                    f"[DPDK HUGEPAGES] Failed to persist: {pe}. "
+                    f"Hugepages will be lost on next reboot."
                 )
 
+            _admin_audit("hugepages", _target, rc="ok",
+                         got=int(actual_allocated))
+            _message = f"Configured {num_pages} x {page_size} hugepages"
+            if actual_allocated < num_pages:
+                _message = (
+                    f"Only {actual_allocated} of {num_pages} pages of "
+                    f"{page_size} could be set aside. The free memory is in "
+                    f"too small pieces. After a reboot more may fit.")
             return jsonify({
                 "success": True,
-                "message": f"Configured {num_pages} x {page_size} hugepages",
+                "message": _message,
                 "requested": int(num_pages),
                 "actual_allocated": int(actual_allocated),
                 "page_size": page_size,
@@ -30748,11 +30759,14 @@ def api_admin_bind_history():
         # lose each other's writes.
         with _BIND_REGISTRY_LOCK:
             history = {}
-            try:
-                with open(_ADMIN_BIND_HISTORY_PATH, "r") as _f:
-                    history = json.load(_f)
-            except Exception:
-                pass
+            for _path in (_ADMIN_BIND_HISTORY_PATH,
+                          _ADMIN_BIND_HISTORY_FALLBACK):
+                try:
+                    with open(_path, "r") as _f:
+                        history = json.load(_f)
+                    break
+                except Exception:
+                    continue
             # Cap the total registry size so a runaway client
             # can't bloat the JSON file.
             if len(history) >= 256 and pci not in history:
@@ -30763,25 +30777,34 @@ def api_admin_bind_history():
                     ),
                 }), 409
             import datetime as _dt
+            # A card that DPDK already has shows no name and a DPDK
+            # driver. That must not replace what unbind needs to give the
+            # card back.
+            _before = history.get(pci) or {}
+            if _kdrv in _DPDK_KERNEL_DRIVERS:
+                _kdrv = _before.get("kernel_driver") or ""
             history[pci] = {
-                "name": _name,
+                "name": _name or _before.get("name") or "",
                 "kernel_driver": _kdrv,
                 "bound_at": _dt.datetime.now().isoformat(),
             }
+            _saved = True
             # Atomic write inside the same locked window — pulled
             # from _save_bind_history but inline so we don't drop
             # the lock between the in-memory mutation and the
             # disk write.
             try:
-                _tmp = _ADMIN_BIND_HISTORY_PATH + ".tmp"
+                _target = _admin_bind_history_path()
+                _tmp = _target + ".tmp"
                 with open(_tmp, "w") as _f:
                     json.dump(history, _f, indent=2)
-                os.replace(_tmp, _ADMIN_BIND_HISTORY_PATH)
+                os.replace(_tmp, _target)
             except Exception as _se:
+                _saved = False
                 logging.warning(
                     f"[ADMIN BIND HISTORY] save failed: {_se}"
                 )
-        return jsonify({"recorded": True, "pci": pci, "history_size": len(history)})
+        return jsonify({"recorded": _saved, "pci": pci, "history_size": len(history)})
     # GET
     history = _load_bind_history()
     return jsonify({"history": history})

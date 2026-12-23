@@ -1,4 +1,5 @@
 """The admin console says what is true, also when something can't be read."""
+import io
 import re
 import subprocess
 from types import SimpleNamespace
@@ -177,6 +178,172 @@ def test_a_restart_does_not_promise_that_no_device_runs(
         server, broken_db, monkeypatch):
     monkeypatch.setattr(server.srv, "device_db", broken_db)
     assert server.srv._running_work()["devices"] is None
+
+
+# ---- hugepages ----
+
+GB = 1024 * 1024        # in kB
+
+
+@pytest.fixture
+def pages(server, tmp_path, monkeypatch):
+    """A pretend server with 250 GB free of 256 GB."""
+    from utils import hugepages
+
+    class Pages:
+        std, total, free = 2048, 256 * GB, 250 * GB
+        sysctl, tmpfiles = tmp_path / "sysctl.conf", tmp_path / "tmpfiles.conf"
+
+        def meminfo(self):
+            (tmp_path / "meminfo").write_text(
+                f"MemTotal: {self.total} kB\nMemAvailable: {self.free} kB\n"
+                f"Hugepagesize: {self.std} kB\n")
+
+        def file(self, size_kb):
+            return tmp_path / f"hugepages-{size_kb}kB" / "nr_hugepages"
+
+        def now(self, size_kb):
+            return int(self.file(size_kb).read_text())
+
+        def set(self, number, size=None):
+            self.meminfo()
+            return server.client.post("/api/dpdk/hugepages", json={
+                "num_pages": number, **({"page_size": size} if size else {})})
+
+    pages = Pages()
+    for size in (2048, GB):
+        pages.file(size).parent.mkdir()
+        pages.file(size).write_text("0")
+    monkeypatch.setattr(hugepages, "MEMINFO", str(tmp_path / "meminfo"))
+    monkeypatch.setattr(hugepages, "SYS_DIR", str(tmp_path))
+    monkeypatch.setattr(hugepages, "SYSCTL_FILE", str(pages.sysctl))
+    monkeypatch.setattr(hugepages, "TMPFILES_FILE", str(pages.tmpfiles))
+    server.host.answer("mountpoint")
+    pages.meminfo()
+    return pages
+
+
+def test_pages_of_the_standard_size_come_back_at_the_next_start(pages):
+    d = pages.set(1024).get_json()
+    assert (d["success"], d["actual_allocated"], d["persisted"]) == (
+        True, 1024, True)
+    assert d["persist_path"] == str(pages.sysctl)
+    assert "vm.nr_hugepages = 1024\n" in pages.sysctl.read_text()
+    assert not pages.tmpfiles.exists()
+
+
+def test_small_pages_are_not_saved_as_1gb_pages(pages):
+    """vm.nr_hugepages counts in the standard size. 1024 of 2 MB became
+    1,024 GB at the next start of a server whose standard size is 1 GB."""
+    pages.std = GB
+    d = pages.set(1024).get_json()
+    assert d["success"] and d["persist_path"] == str(pages.tmpfiles)
+    assert not pages.sysctl.exists()
+    line = pages.tmpfiles.read_text().splitlines()[-1]
+    assert line == f"w {pages.file(2048)} - - - - 1024"
+    # Pages of the other size are saved next to them.
+    assert pages.set(4, "1GB").get_json()["persist_path"] == str(pages.sysctl)
+    assert "vm.nr_hugepages = 4\n" in pages.sysctl.read_text()
+    assert pages.set(512).status_code == 200
+    assert "vm.nr_hugepages = 4\n" in pages.sysctl.read_text()
+    assert pages.tmpfiles.read_text().splitlines()[-1].endswith(" 512")
+
+
+def test_1gb_pages_on_a_server_with_2mb_pages(pages):
+    pages.sysctl.write_text("vm.nr_hugepages = 1024\n")
+    assert pages.set(8, "1GB").get_json()["persist_path"] == str(pages.tmpfiles)
+    assert pages.sysctl.read_text() == "vm.nr_hugepages = 1024\n"
+
+
+def test_the_wrong_number_of_an_older_netgen_goes(pages):
+    from utils import hugepages
+    pages.std = GB
+    pages.meminfo()
+    pages.sysctl.write_text("# Written by netgen\nvm.nr_hugepages = 1024\n")
+    assert "1,024 GB" in hugepages.why_next_start_fails()
+    assert pages.set(1024).status_code == 200
+    assert not pages.sysctl.exists()
+    assert hugepages.why_next_start_fails() == ""
+
+
+def test_pages_that_leave_no_memory_are_refused(server, pages):
+    r = pages.set(300, "1GB")
+    d = r.get_json()
+    assert (r.status_code, d["code"], d["can_force"]) == (
+        409, "NOT_ENOUGH_MEMORY", False)
+    assert "250 GB free" in d["error"]
+    assert "Set at most 237." in d["error"]     # 5 % of 256 GB stay free
+    assert pages.now(GB) == 0 and not pages.tmpfiles.exists()
+    assert pages.set(237, "1GB").status_code == 200
+    # What is set aside already does not count as free, nor twice.
+    pages.free = 13 * GB
+    assert pages.set(237, "1GB").status_code == 200
+    assert pages.set(100, "1GB").status_code == 200
+    pages.free = 1 * GB
+    assert "Set at most 100." in pages.set(101, "1GB").get_json()["error"]
+
+
+def test_fewer_pages_than_asked_for_are_not_called_done(
+        server, pages, monkeypatch):
+    """The kernel gives what it finds in one piece."""
+    real_open = open
+
+    def kernel(given):
+        def open_(path, mode="r", *a, **kw):
+            if str(path) == str(pages.file(2048)) and "w" in mode:
+                pages.file(2048).write_bytes(given.encode())
+                return io.StringIO()        # what was asked for is lost
+            return real_open(path, mode, *a, **kw)
+        return open_
+    monkeypatch.setattr("builtins.open", kernel("100"))
+    d = pages.set(1024).get_json()
+    assert d["actual_allocated"] == 100
+    assert "Only 100 of 1024" in d["message"]
+    monkeypatch.setattr("builtins.open", kernel("0"))
+    r = pages.set(1024)
+    assert r.status_code == 500 and r.get_json()["success"] is False
+
+
+def test_a_failed_mount_gives_back_only_the_new_pages(server, pages):
+    pages.file(2048).write_text("512")
+    server.host.answer("mountpoint", code=1)
+    server.host.answer("mkdir")
+
+    def fails(cmd, **_kw):
+        if "hugetlbfs" in cmd:
+            raise subprocess.CalledProcessError(32, cmd)
+        return server.host.run(cmd)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(subprocess, "run", fails)
+        patch.setattr(server.srv, "_systemd_run_available", lambda: None)
+        assert pages.set(1024).status_code == 500
+    assert pages.now(2048) == 512
+
+
+# ---- what a card was called before DPDK took it ----
+
+def test_an_empty_value_does_not_replace_what_unbind_needs(server):
+    def post(**row):
+        r = server.client.post("/api/admin/bind_history",
+                               json={"pci": "0000:2b:00.0", **row})
+        assert r.get_json()["recorded"] is True
+        history = get(server, "/api/admin/bind_history").get_json()["history"]
+        row = history["0000:2b:00.0"]
+        return row["name"], row["kernel_driver"]
+    assert post(name="ens2f0", kernel_driver="ice") == ("ens2f0", "ice")
+    assert post(name="", kernel_driver="") == ("ens2f0", "ice")
+    assert post(name="ens2f0", kernel_driver="igb_uio") == ("ens2f0", "ice")
+    assert post(name="ens9", kernel_driver="mlx5_core") == (
+        "ens9", "mlx5_core")
+
+
+def test_bind_history_keeps_what_an_unwritable_folder_put_in_tmp(server):
+    (server.state / "bind_fallback.json").write_text(
+        '{"0000:01:00.0": {"name": "eno1", "kernel_driver": "tg3"}}')
+    server.client.post("/api/admin/bind_history",
+                       json={"pci": "0000:2b:00.0", "name": "ens2f0"})
+    history = get(server, "/api/admin/bind_history").get_json()["history"]
+    assert set(history) == {"0000:01:00.0", "0000:2b:00.0"}
 
 
 # ---- the last changes ----
