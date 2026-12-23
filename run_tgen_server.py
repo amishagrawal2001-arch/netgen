@@ -14807,41 +14807,42 @@ def cleanup_ospf_routes():
         if device_id:
             # Clean up specific device - use Docker FRR manager
             logging.info(f"[OSPF CLEANUP] Starting OSPF cleanup for device {device_id}")
-            
-            success = False
-            try:
-                from utils.frr_docker import FRRDockerManager
-                logging.info(f"[OSPF CLEANUP] Successfully imported FRRDockerManager")
-                
-                frr_manager = FRRDockerManager()
-                logging.info(f"[OSPF CLEANUP] Created FrrDockerManager instance")
-                
-                # Remove OSPF configuration from Docker container
-                # Note: remove_ospf_config method doesn't exist yet, so we'll just stop the container
-                success = frr_manager.stop_frr_container(device_id)
-                
-                if success:
-                    logging.info(f"Successfully removed OSPF configuration from Docker container for device {device_id}")
-                else:
-                    logging.warning(f"Failed to remove OSPF configuration from Docker container for device {device_id}")
-            except Exception as docker_e:
-                logging.error(f"[OSPF CLEANUP] Docker FRR cleanup failed: {docker_e}")
-                logging.error(f"[OSPF CLEANUP] Exception type: {type(docker_e)}")
-                import traceback
-                logging.error(f"[OSPF CLEANUP] Traceback: {traceback.format_exc()}")
-            
-            # Also clean up system FRR routes if any
-            try:
-                from utils import ospf
-                ospf.cleanup_device_routes(device_id)
-                ospf.remove_ospf_config(device_id)
-            except Exception as ospf_e:
-                logging.warning(f"System FRR cleanup failed (expected for Docker-only setup): {ospf_e}")
-            
+            device = device_db.get_device(device_id)
+            if not device:
+                return jsonify({"error": "Device not found"}), 404
+
+            # v0.5.428: take OSPF out of the running FRR. Pre-fix this
+            # stopped the whole container, BGP and IS-IS with it, and
+            # answered 200 whatever happened.
+            from utils.ospf import pop_ospf_error, remove_ospf_config
+            _name, _container, err = _isis_device_container_name(device_id, device)
+            if err is not None and err[1] != 404:
+                return jsonify({"error": f"Failed to clean up OSPF: {err[0]['error']}"}), err[1]
+            if err is None and not remove_ospf_config(device_id):
+                return jsonify({
+                    "error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
+
+            # And out of the database, else the next Device Start or
+            # server restart configures it again.
+            _pool_keys = list(_ospf_pool_attachments(device_id))
+            if not device_db.update_device(device_id, {
+                "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
+                "ospf_config": {},
+                "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
+                "ospf_ipv4_running": False, "ospf_ipv6_running": False,
+                "ospf_ipv4_established": False, "ospf_ipv6_established": False,
+                "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
+            }):
+                return jsonify({"error": "Failed to clean up OSPF: the database was not updated"}), 500
+            for _key in _pool_keys:
+                device_db.remove_device_route_pools(device_id, _key)
+            if err is not None:
+                return jsonify(err[0]), err[1]
+
             return jsonify({
                 "message": f"Cleaned up OSPF configuration for device {device_id}",
                 "device_id": device_id,
-                "docker_cleanup": success
+                "docker_cleanup": True
             }), 200
         else:
             # Clean up all devices - stop all FRR containers

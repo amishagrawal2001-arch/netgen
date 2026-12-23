@@ -127,8 +127,9 @@ def _vtysh_first_error(output: str) -> str:
 _OSPF_FAMILIES = ("IPv4", "IPv6")
 _OSPF_ROUTER = {"IPv4": "router ospf", "IPv6": "router ospf6"}
 _OSPF_AREA = {"IPv4": "ip ospf area", "IPv6": "ipv6 ospf6 area"}
-# The route-map a route pool's ``redistribute static`` goes through.
+# What a route pool's ``redistribute static`` goes through.
 _OSPF_EXPORT_MAP = {"IPv4": "RM-OSPF-EXPORT", "IPv6": "RM-OSPF6-EXPORT"}
+_OSPF_EXPORT_LIST = {"IPv4": "ip prefix-list PL-OSPF-EXPORT", "IPv6": "ipv6 prefix-list PL-OSPF6-EXPORT"}
 
 
 def ospf_families(value: Any) -> List[str]:
@@ -254,7 +255,27 @@ def _ospf_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> Li
     return lines
 
 
-def _ospf_remove_families(container, families: List[str]) -> None:
+def _ospf_pool_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> List[str]:
+    """Lines that remove the families' route pools: the null0 routes no
+    other protocol uses, the route-map and the prefix-list."""
+    unshared = set(ospf_unshared_null_routes(blocks))
+    lines: List[str] = []
+    for family in families:
+        permits = [line for line in blocks if line.startswith(_OSPF_EXPORT_LIST[family] + " ")]
+        own = unshared & {line.split()[-1] for line in permits}
+        for header, body in blocks.items():
+            lines += [f"no {line} {header}" for line in body  # header: ``vrf X``
+                      if re.fullmatch(r"ip(?:v6)? route \S+ Null0", line) and line.split()[2] in own]
+        lines += [f"no {line}" for line in blocks
+                  if re.fullmatch(r"ip(?:v6)? route \S+ Null0", line) and line.split()[2] in own]
+        if any(line.startswith(f"route-map {_OSPF_EXPORT_MAP[family]} ") for line in blocks):
+            lines.append(f"no route-map {_OSPF_EXPORT_MAP[family]}")
+        if permits:
+            lines.append(f"no {_OSPF_EXPORT_LIST[family]}")
+    return lines
+
+
+def _ospf_remove_families(container, families: List[str], *, pools: bool = False) -> None:
     """v0.5.428: end OSPF of these families in FRR; raises unless the
     running-config then has nothing of them.
 
@@ -265,14 +286,44 @@ def _ospf_remove_families(container, families: List[str]) -> None:
     (a route pool's, for example) starts it again. What to remove is read
     from the running-config, not computed: the interface, the area and
     ``network N`` in the database may differ from what FRR has.
+
+    ``pools`` also removes what the route pools left, for a family that
+    is deleted; a Stop keeps it for the next Start.
     """
-    lines = _ospf_removal_lines(ospf_running_blocks(container), families)
-    if not lines:
-        return
-    _ospf_send(container, lines)
-    left = _ospf_removal_lines(ospf_running_blocks(container), families)
+    def remaining() -> List[str]:
+        blocks = ospf_running_blocks(container)
+        return _ospf_removal_lines(blocks, families) + (
+            _ospf_pool_removal_lines(blocks, families) if pools else [])
+
+    lines = remaining()
+    # In parts: one argument of an exec holds 128 KB, which 2000 routes
+    # exceed. The few lines that open a block are all in the first part.
+    for start in range(0, len(lines), 1000):
+        _ospf_send(container, lines[start:start + 1000])
+    left = remaining() if lines else []
     if left:
         raise OspfConfigError(f"FRR still has OSPF after: {', '.join(left)}")
+
+
+def remove_ospf_families(device_id: str, families: List[str], device_name: Optional[str] = None) -> bool:
+    """v0.5.428: delete OSPF of these families, with their route pools,
+    from the device's FRR; the database is the caller's. False, with the
+    reason in ``pop_ospf_error()``, unless FRR has nothing of them left.
+    A stopped container has none: its frr.conf is written from the
+    template at the next start."""
+    pop_ospf_error()
+    with _ospf_device_lock(device_id):
+        try:
+            container = _ospf_container(device_id, device_name)
+            if container.status in ("exited", "created", "dead"):
+                logging.info(f"[OSPF CLEANUP] Container of {device_id} is {container.status}, nothing to remove")
+            else:
+                _ospf_remove_families(container, families, pools=True)
+        except Exception as exc:
+            _note_ospf_error(exc)
+            logging.warning(f"[OSPF CLEANUP] {'/'.join(families)} not removed from {device_id}: {exc}")
+            return False
+    return True
 
 
 # v0.5.416 (audit stream-EE11): per-device lock so concurrent
@@ -1691,73 +1742,9 @@ def stop_ospf(device_id, iface):
     adjacencies while the UI reported "stopped" (same K5-class
     lie as v0.5.403 BGP T3 pre-fix). Mirror BGP's post-T3
     stop_bgp shape."""
-    with _ospf_device_lock(device_id):
-        _stop_ospf_locked(device_id, iface)
+    logging.info(f"[OSPF] Stopping OSPF on {iface} for device {device_id}")
+    return _full_ospf_teardown(device_id)
 
-
-def _stop_ospf_locked(device_id, iface):
-    _had_instance = device_id in OSPF_INSTANCES
-    if _had_instance:
-        logging.info(f"[OSPF] Stopping OSPF on {iface} for device {device_id}")
-        del OSPF_INSTANCES[device_id]
-    else:
-        logging.warning(f"[OSPF] No active OSPF found for device {device_id}")
-
-    # Fetch device_name (needed to resolve container).
-    _device_name = None
-    try:
-        from utils.device_database import DeviceDatabase
-        _dev = DeviceDatabase().get_device(device_id)
-        if _dev:
-            _device_name = _dev.get("device_name") or _dev.get("name")
-    except Exception as _de:
-        logging.debug(f"[OSPF] device lookup failed for {device_id}: {_de}")
-
-    try:
-        from utils.frr_docker import FRRDockerManager
-        _frr = FRRDockerManager()
-        _container_name = _frr._get_container_name(device_id, _device_name)
-        _container = _frr.client.containers.get(_container_name)
-    except Exception as _ce:
-        logging.warning(
-            f"[OSPF] Could not reach container for {device_id} — "
-            f"instance-dict cleared but no vtysh teardown issued: {_ce}"
-        )
-        return
-
-    try:
-        _vrf = _ospf_vrf_suffix(device_id)
-    except OspfVrfProbeError as _ve:
-        logging.error(
-            f"[OSPF] stop refused: VRF probe failure for {device_id}: {_ve}"
-        )
-        return
-
-    _cmds = [
-        "configure terminal",
-        f"no router ospf{_vrf}",
-        f"no router ospf6{_vrf}",
-        "end",
-        "write memory",
-    ]
-    _script = "\n".join(_cmds)
-    _exec = f"vtysh << 'EOF'\n{_script}\nEOF"
-    try:
-        _result = _container.exec_run(["bash", "-c", _exec])
-        _output = _result.output.decode() if _result.output else ""
-        if _result.exit_code != 0:
-            logging.error(
-                f"[OSPF] `no router ospf*` failed exit={_result.exit_code}: {_output}"
-            )
-            return
-        if _vtysh_output_has_error(_output):
-            logging.error(
-                f"[OSPF] `no router ospf*` exit 0 but error marker in output:\n{_output}"
-            )
-            return
-        logging.info(f"[OSPF] Torn down router ospf/ospf6 for {device_id}")
-    except Exception as _ee:
-        logging.error(f"[OSPF] stop exec failed for {device_id}: {_ee}")
 
 # v0.5.425 (audit stream-MM1): shared teardown that `remove_ospf_
 # config` and `cleanup_device_routes` both delegate to.
@@ -1766,114 +1753,17 @@ def _stop_ospf_locked(device_id, iface):
 # + `return True`, with no vtysh teardown. Callers
 # (`device_manager.remove_device_protocols`, `/api/ospf/cleanup`,
 # `interface-reset`) assumed FRR config was torn down with the
-# device — it wasn't. After "Remove device" the container's
-# running-config still carried `router ospf vrf X`, `router ospf6
-# vrf X`, `interface <iface>; ip ospf area <id>`, graceful-restart,
-# redistribute, router-id. On a container restart or `device_id`
-# reuse OSPF came back up with the stale config, or neighbors
-# stayed Full against a device the UI thought was gone — the
-# server-side half of yesterday's user-reported "OSPF chip stays
-# green after Clear-All" bug (today's LL1+LL2 was the client half).
+# device — it wasn't.
 #
-# This helper delegates to `_stop_ospf_locked` (which runs
-# `no router ospf{vrf}` + `no router ospf6{vrf}` + `write memory`
-# via `vtysh << EOF` inside the FRR container, under the per-device
-# lock) plus — when we can resolve the device's interface — a
-# second vtysh pass to drop the interface-level `ip ospf area` /
-# `ipv6 ospf6 area` bindings that `_stop_ospf_locked` doesn't
-# touch.
+# v0.5.428: returns whether OSPF is really gone. It used to send the
+# interface and area it had stored, so a VLAN device (stored: the base
+# port) or one in another area kept its `ip ospf area` line, and every
+# failure was only logged.
 def _full_ospf_teardown(device_id):
-    _iface = None
-    _area_v4 = None
-    _area_v6 = None
-    # Prefer cached instance (freshest). Fall back to DB-stored
-    # ospf_config / interface so we can still clean up interface-
-    # level bindings when the server restarted between apply and
-    # remove.
-    _inst = OSPF_INSTANCES.get(device_id) or {}
-    _iface = _inst.get("interface")
-    _area_v4 = _inst.get("area_id") or _inst.get("area_id_ipv4") or _inst.get("area")
-    _area_v6 = _inst.get("area_id_ipv6") or _area_v4
-    _device_name = None
-    if not _iface or not _area_v4:
-        try:
-            from utils.device_database import DeviceDatabase
-            _dev = DeviceDatabase().get_device(device_id)
-            if _dev:
-                _device_name = _dev.get("device_name") or _dev.get("name")
-                _iface = _iface or _dev.get("interface")
-                _cfg = _dev.get("ospf_config") or {}
-                if isinstance(_cfg, str):
-                    try:
-                        import json as _json
-                        _cfg = _json.loads(_cfg) if _cfg else {}
-                    except Exception:
-                        _cfg = {}
-                if isinstance(_cfg, dict):
-                    _area_v4 = _area_v4 or _cfg.get("area_id_ipv4") or _cfg.get("area_id") or "0.0.0.0"
-                    _area_v6 = _area_v6 or _cfg.get("area_id_ipv6") or _area_v4
-                    _iface = _iface or _cfg.get("interface")
-        except Exception as _de:
-            logging.debug(f"[OSPF CLEANUP] device lookup failed for {device_id}: {_de}")
-    _area_v4 = _area_v4 or "0.0.0.0"
-    _area_v6 = _area_v6 or _area_v4
-
-    # Phase 1: router-level teardown. _stop_ospf_locked owns the
-    # per-device lock + `no router ospf{vrf}` + `no router ospf6
-    # {vrf}` + `write memory` + the OSPF_INSTANCES eviction.
-    try:
-        with _ospf_device_lock(device_id):
-            _stop_ospf_locked(device_id, _iface)
-    except Exception as _se:
-        logging.warning(
-            f"[OSPF CLEANUP] router-level teardown raised for {device_id}: {_se}"
-        )
-
-    # Phase 2: interface-level teardown. Scoped to the device's
-    # own iface and best-effort — if we can't resolve the iface,
-    # or the container is gone, skip (router-level teardown
-    # already killed the adjacency).
-    if not _iface:
-        logging.info(
-            f"[OSPF CLEANUP] No iface resolved for {device_id}; "
-            f"skipping interface-level cleanup (router-level ran)"
-        )
-        return
-    try:
-        from utils.frr_docker import FRRDockerManager
-        _frr = FRRDockerManager()
-        _cn = _frr._get_container_name(device_id, _device_name)
-        _container = _frr.client.containers.get(_cn)
-        _cmds = [
-            "configure terminal",
-            f"interface {_iface}",
-            f"no ip ospf area {_area_v4}",
-            f"no ipv6 ospf6 area {_area_v6}",
-            "end",
-            "write memory",
-        ]
-        _script = "\n".join(_cmds)
-        _exec = f"vtysh << 'EOF'\n{_script}\nEOF"
-        _r = _container.exec_run(["bash", "-c", _exec])
-        _out = _r.output.decode() if _r.output else ""
-        if _r.exit_code != 0 or _vtysh_output_has_error(_out):
-            # The interface itself may already be gone (device
-            # vlan sub-iface torn down a few steps earlier in the
-            # remove flow). Logged at INFO because router-level
-            # teardown is what actually drops the adjacency.
-            logging.info(
-                f"[OSPF CLEANUP] iface-level cleanup for {device_id} on "
-                f"{_iface} returned exit={_r.exit_code} output={_out!r}; "
-                f"skipping (router-level teardown already ran)"
-            )
-        else:
-            logging.info(
-                f"[OSPF CLEANUP] iface-level cleanup done for {device_id} on {_iface}"
-            )
-    except Exception as _ie:
-        logging.debug(
-            f"[OSPF CLEANUP] iface-level cleanup skipped for {device_id}: {_ie}"
-        )
+    if not remove_ospf_families(device_id, list(_OSPF_FAMILIES)):
+        return False
+    OSPF_INSTANCES.pop(device_id, None)
+    return True
 
 
 def cleanup_device_routes(device_id):
@@ -1882,11 +1772,12 @@ def cleanup_device_routes(device_id):
     `no ip/ipv6 ospf area` via vtysh inside the FRR container. Pre-fix
     this was a stub that only popped `OSPF_INSTANCES[device_id]` and
     left FRR running (server-side half of today's OSPF-stays-up bug).
+    v0.5.428: False, with the reason in ``pop_ospf_error()``, when OSPF
+    is still there.
     """
     try:
         logging.info(f"[OSPF CLEANUP] cleanup_device_routes for device {device_id}")
-        _full_ospf_teardown(device_id)
-        return True
+        return _full_ospf_teardown(device_id)
     except Exception as e:
         logging.error(f"[OSPF CLEANUP] Failed to cleanup routes for device {device_id}: {e}")
         return False
@@ -1901,8 +1792,7 @@ def remove_ospf_config(device_id):
     """
     try:
         logging.info(f"[OSPF CLEANUP] remove_ospf_config for device {device_id}")
-        _full_ospf_teardown(device_id)
-        return True
+        return _full_ospf_teardown(device_id)
     except Exception as e:
         logging.error(f"[OSPF CLEANUP] Failed to remove OSPF config for device {device_id}: {e}")
         return False

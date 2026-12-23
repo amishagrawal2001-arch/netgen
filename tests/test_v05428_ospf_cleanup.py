@@ -1,0 +1,169 @@
+"""v0.5.428 (F2): POST /api/ospf/cleanup removes OSPF, not the device.
+
+It used to stop the device's whole FRR container ("remove_ospf_config
+method doesn't exist yet"): BGP and IS-IS went down with it, the real
+teardown then ran against a stopped container, and the answer was 200
+anyway. The database kept OSPF, so the next Device Start brought it back.
+"""
+from __future__ import annotations
+
+import docker.errors
+import pytest
+
+from tests._frr_ospf_model import (
+    BGP_ISIS_BLOCKS, DEVICE_ID, DEVICE_NAME, FakeFrr, join_threads, make_rig, ui_config,
+)
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    yield from make_rig(tmp_path, monkeypatch)
+
+
+def running(rig, **over):
+    rig.add_device()
+    rig.frr.static_blocks = BGP_ISIS_BLOCKS
+    assert rig.configure(ui_config("ngt0", **over)).status_code == 200
+    join_threads()
+    rig.db.update_device(DEVICE_ID, {
+        "ospf_ipv4_running": True, "ospf_ipv6_running": True, "ospf_established": True,
+        "ospf_ipv4_established": True, "ospf_ipv6_established": True, "ospf_state": "Established",
+        "ospf_neighbors": '[{"neighbor_id": "192.255.0.12", "type": "IPv4"}]'})
+
+
+def assert_db_without_ospf(rig):
+    row = rig.row()
+    assert row["ospf_config"] == {}
+    assert row["protocols"] == ["BGP", "IS-IS"]
+    assert not any(row[f"ospf_{k}"] for k in (
+        "ipv4_running", "ipv6_running", "established", "ipv4_established", "ipv6_established",
+        "neighbors"))
+    assert row["ospf_state"] == "Down"
+
+
+def test_cleanup_removes_only_ospf(rig):
+    running(rig)
+    other = rig.frr.other_protocols()
+    before = rig.row()
+    resp = rig.cleanup()
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.container.status == "running"
+    assert not rig.mgr.stop_frr_container.called
+    assert not rig.container.stop.called and not rig.container.restart.called
+    assert rig.frr.ospf_lines() == []
+    assert rig.frr.other_protocols() == other
+    assert rig.frr.saved == rig.frr.running_config()
+    assert_db_without_ospf(rig)
+    after = rig.row()
+    for key in ("bgp_config", "isis_config", "status", "ipv4_address", "loopback_ipv4"):
+        assert after[key] == before[key]
+
+
+def test_cleanup_keeps_the_answer_keys_and_is_repeatable(rig):
+    running(rig)
+    for _ in range(2):
+        resp = rig.cleanup()
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["device_id"] == DEVICE_ID and body["docker_cleanup"] is True
+        assert DEVICE_ID in body["message"]
+    assert_db_without_ospf(rig)
+
+
+@pytest.mark.parametrize("vlan,iface", [("20", "vlan20"), ("0", "ngt0")])
+def test_cleanup_finds_the_interface_ospf_really_runs_on(tmp_path, monkeypatch, vlan, iface):
+    for rig in make_rig(tmp_path, monkeypatch, FakeFrr(iface)):
+        rig.add_device(vlan=vlan, ospf_config=ui_config("TG 0 - ngt0"))
+        rig.frr.routers["router ospf vrf vrf-49ee7342fd0"] = ["network 10.77.0.0/30 area 0.0.0.0"]
+        rig.frr.routers["router ospf"] = ["redistribute static route-map RM-OSPF-EXPORT"]  # old phantom
+        assert rig.cleanup().status_code == 200
+        assert rig.frr.ospf_lines() == []
+
+
+def test_device_start_does_not_bring_it_back(rig):
+    """The follow-on the finding proved: Start sends no protocol config."""
+    running(rig)
+    rig.db.update_device(DEVICE_ID, {"bgp_config": {}, "isis_config": {}, "protocols": ["OSPF"]})
+    assert rig.cleanup().status_code == 200
+    resp = rig.post("/api/device/start", {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+        "ipv4": "10.77.0.1", "ipv6": "2001:db8:77::1", "protocols": []})
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.ospf_lines() == []
+
+
+def test_cleanup_forgets_ospf_pools_but_not_the_others(rig):
+    isis_key = "49.0001.1922.5500.0011.00:IPv4"
+    running(rig, route_pools={"IPv4": ["po"], "IPv6": ["po6"]})
+    for name, subnet in {"pb": "203.0.113.0/24", "po": "198.51.100.0/24",
+                         "po6": "2001:db8:9::/64"}.items():
+        rig.db.add_route_pool({"name": name, "subnet": subnet, "route_count": 2})
+    for key, pool in {"0.0.0.0:IPv4": "po", "0.0.0.0:IPv6": "po6", "0.0.0.0": "po",
+                      "10.77.0.2": "pb", isis_key: "pb"}.items():
+        assert rig.db.attach_route_pools_to_device(DEVICE_ID, key, [pool])
+    assert rig.cleanup().status_code == 200
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"10.77.0.2", isis_key}
+
+
+def test_cleanup_removes_the_pools_routes_and_keeps_bgps(rig):
+    running(rig)
+    rig.frr.session(
+        "configure terminal\n"
+        "ip route 198.51.100.1/32 null0 vrf vrf-49ee7342fd0\n"
+        "ip route 203.0.113.1/32 null0 vrf vrf-49ee7342fd0\n"   # shared with BGP
+        "ip route 203.0.113.2/32 null0 vrf vrf-49ee7342fd0\n"   # BGP only
+        "ip prefix-list PL-OSPF-EXPORT seq 5 permit 198.51.100.1/32\n"
+        "ip prefix-list PL-OSPF-EXPORT seq 6 permit 203.0.113.1/32\n"
+        "ip prefix-list PL-EXPORT-10-77-0-2 seq 5 permit 203.0.113.1/32\n"
+        "ip prefix-list PL-EXPORT-10-77-0-2 seq 6 permit 203.0.113.2/32\n"
+        "route-map RM-OSPF-EXPORT permit 10\nmatch ip address prefix-list PL-OSPF-EXPORT\nexit\nend")
+    assert rig.cleanup().status_code == 200
+    assert rig.frr.routes == ["ip route 203.0.113.1/32 Null0", "ip route 203.0.113.2/32 Null0"]
+    assert rig.frr.route_maps == {}
+    assert [p.split()[2] for p in rig.frr.prefix_lists] == ["PL-EXPORT-10-77-0-2"] * 2
+
+
+@pytest.mark.parametrize("answer", ["% Configuration failed.", ""])
+def test_failed_cleanup_is_500_and_the_db_still_has_it(rig, answer):
+    running(rig)
+    before = rig.row()
+    rig.frr.reject["no ipv6 ospf6 area 0.0.0.0"] = answer
+    resp = rig.cleanup()
+    assert resp.status_code == 500
+    assert resp.get_json()["error"].startswith("Failed to clean up OSPF: ")
+    after = rig.row()
+    assert {k: after[k] for k in after if "ospf" in k or k == "protocols"} == \
+           {k: before[k] for k in before if "ospf" in k or k == "protocols"}
+    assert rig.container.status == "running"
+
+
+def test_unknown_device_is_404(rig):
+    resp = rig.cleanup()
+    assert resp.status_code == 404 and resp.get_json()["error"]
+
+
+def test_missing_container_is_404_and_ospf_does_not_come_back(rig):
+    running(rig)
+    rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
+    resp = rig.cleanup()
+    assert resp.status_code == 404
+    assert "container" in resp.get_json()["error"].lower()
+    assert_db_without_ospf(rig)
+
+
+def test_docker_outage_is_not_already_gone(rig):
+    running(rig)
+    rig.mgr.client.containers.get.side_effect = docker.errors.APIError("daemon not reachable")
+    resp = rig.cleanup()
+    assert resp.status_code == 500
+    assert rig.row()["ospf_config"]
+
+
+def test_stopped_container_stays_stopped(rig):
+    """It gets its frr.conf from the template at the next start, without a
+    ``router ospf``: only the database can bring OSPF back."""
+    running(rig)
+    rig.container.status = "exited"
+    assert rig.cleanup().status_code == 200
+    assert rig.container.status == "exited" and not rig.container.start.called
+    assert_db_without_ospf(rig)

@@ -97,14 +97,18 @@ def test_ee3_marker_present():
     assert "v0.5.416 (audit stream-EE3)" in src
 
 
-def test_ee3_stop_ospf_issues_no_router_lines():
-    src = _read("utils/ospf.py")
-    _idx = src.index("def _stop_ospf_locked")
-    _end = src.index("def cleanup_device_routes", _idx)
-    body = src[_idx:_end]
-    assert 'f"no router ospf{_vrf}"' in body
-    assert 'f"no router ospf6{_vrf}"' in body
-    assert "write memory" in body
+def test_ee3_stop_ospf_ends_ospf_in_frr(ospf_rig):
+    """v0.5.428: was a check for the two ``no router`` strings in one
+    helper, which is gone; check the running-config instead."""
+    from utils.ospf import stop_ospf
+    rig = ospf_rig
+    rig.add_device(ospf_config=ui_config("ngt0"))
+    assert rig.configure(ui_config("ngt0")).status_code == 200
+    join_threads()
+    assert len(rig.frr.routers) == 2
+    assert stop_ospf(rig.row()["device_id"], "ngt0") is True
+    assert rig.frr.routers == {}
+    assert rig.frr.saved == rig.frr.running_config()
 
 
 # ─── EE4: split area IDs ───

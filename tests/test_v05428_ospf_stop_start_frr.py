@@ -398,7 +398,7 @@ def test_stop_also_clears_what_an_older_start_left_on_the_port(vlan_rig):
 @pytest.mark.parametrize("vlan", ["0", "20"], ids=["untagged", "vlan20"])
 @pytest.mark.parametrize("families", [["IPv4"], ["IPv6"], BOTH], ids="+".join)
 def test_round_trip(tmp_path, monkeypatch, families, vlan, pools):
-    """configure -> stop -> start -> stop -> start, BGP and IS-IS next to it."""
+    """configure -> stop -> start -> stop -> cleanup, BGP and IS-IS next to it."""
     frr = FakeFrr("vlan20" if vlan == "20" else "ngt0")
     for rig in make_rig(tmp_path, monkeypatch, frr):
         rig.add_device(vlan=vlan, loopback_ipv6="2001:db8:ff::11")
@@ -407,6 +407,7 @@ def test_round_trip(tmp_path, monkeypatch, families, vlan, pools):
         if pools:
             add_pools(rig, p4="198.51.100.0/24", p6="2001:db8:9::/64")
             config["route_pools"] = {f: [f"p{f[-1]}"] for f in families}
+        other = frr.other_protocols()
         resp = rig.configure(config, vlan=vlan)
         assert resp.status_code == 200, resp.get_json()
         join_threads()
@@ -433,4 +434,9 @@ def test_round_trip(tmp_path, monkeypatch, families, vlan, pools):
             assert resp.status_code == 200, resp.get_json()
             join_threads()
             assert frr.running_config() == up
+        assert rig.toggle("stop", config, vlan=vlan).status_code == 200
+        assert rig.cleanup().status_code == 200
+        assert frr.ospf_lines() == []
+        assert frr.other_protocols() == other
         assert frr.refusals() == []
+        assert rig.row()["ospf_config"] == {}
