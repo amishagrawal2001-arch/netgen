@@ -295,3 +295,30 @@ def test_unknown_device_without_body_ips_removes_nothing(env):
 
     assert resp.status_code == 200
     assert env.kernel.addrs["ngt0"]["v4"] == ["198.18.2.2/30"]
+
+
+def test_clear_all_removes_ips_of_row_whose_id_is_outside_the_charset(env):
+    """Review follow-up: /api/device/apply accepts any non-empty
+    device_id, so a row like "lab dev 1" can exist. The remove-side id
+    check used to 400 it, so Clear All reported failed=1 forever and
+    198.18.2.1/30 stayed on ngt0. An exact DB row must stay removable."""
+    env.setup(
+        rows=[
+            _row("lab dev 1", "lab-dev-1", "ngt0", ipv4="198.18.2.1", ipv4_mask="30"),
+            _row(DEV_B, "t2-devB", "ngt1", ipv4="198.18.2.2", ipv4_mask="30"),
+        ],
+        links=["ngt0", "ngt1"],
+        addrs={
+            "ngt0": {"v4": ["198.18.2.1/30", "10.9.9.9/24"]},
+            "ngt1": {"v4": ["198.18.2.2/30"]},
+        },
+    )
+
+    resp = _post(env.srv, "/api/devices/clear_all")
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["removed"] == 2 and body["failed"] == 0, body
+    assert env.db.rows == {}
+    assert env.kernel.addrs["ngt0"]["v4"] == ["10.9.9.9/24"]
+    assert env.kernel.addrs["ngt1"]["v4"] == []

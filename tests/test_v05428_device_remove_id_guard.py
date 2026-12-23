@@ -239,7 +239,11 @@ def test_malformed_device_id_rejected_before_any_teardown(env, monkeypatch, bad_
     assert resp.status_code == 400, resp.get_data(as_text=True)
     assert "device_id" in (resp.get_json() or {}).get("error", "")
     assert stop_calls == []
-    assert env.db.get_calls == []
+    # Review follow-up: a malformed-looking STRING id gets exactly one
+    # exact-match DB lookup (a row with that very id must stay
+    # removable, see test_malformed_looking_id_with_exact_db_row_*).
+    # No row here, so nothing else runs. Non-strings are never looked up.
+    assert env.db.get_calls == ([bad_id] if isinstance(bad_id, str) else [])
     assert env.db.removed == []
     assert env.kernel.calls == []
     assert REAL_VRF in env.kernel.links
@@ -481,3 +485,50 @@ def test_remove_device_protocols_reports_its_own_frr_stop_result(
         {"device_id": REAL_ID, "device_name": "t2-devA"}
     )
     assert result["cleanup"]["frr_container"] == want_state, result
+
+
+# ───── review follow-up: a DB row whose id is outside the charset is removable
+
+
+ODD_ID = "lab dev 1"
+
+
+def _odd_row():
+    row = _real_row()
+    row.update({"device_id": ODD_ID, "device_name": "lab-dev-1"})
+    return row
+
+
+def test_malformed_looking_id_with_exact_db_row_is_still_removable(env):
+    """/api/device/apply and /api/devices/import accept any non-empty
+    device_id, so such a row can exist. It must stay removable: the
+    request names an exact, existing device."""
+    env.setup(rows=[_real_row(), _odd_row()], containers=[REAL_CONTAINER],
+              links=[REAL_VRF, "ngt0"])
+
+    resp = _post_remove(env.srv, {"device_id": ODD_ID})
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["status"] == "removed"
+    assert body["database_removed"] is True
+    assert ODD_ID in env.db.removed
+    assert ODD_ID not in env.db.rows
+    # The other device is untouched.
+    assert REAL_ID in env.db.rows
+    assert REAL_CONTAINER in env.containers
+    assert REAL_VRF in env.kernel.links
+
+
+def test_clear_all_removes_row_with_malformed_looking_id(env):
+    """Clear All re-enters /api/device/remove per DB row; a 400 for an
+    existing row made every Clear All report failed=1 forever."""
+    env.setup(rows=[_odd_row()], containers=[], links=["ngt0"])
+
+    with env.srv.app.test_client() as client:
+        resp = client.post("/api/devices/clear_all", json={})
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["removed"] == 1 and body["failed"] == 0, body
+    assert env.db.rows == {}

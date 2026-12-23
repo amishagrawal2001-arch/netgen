@@ -7548,8 +7548,26 @@ def remove_device():
     # name is derived from the first 11 hex chars of the id.
     _id_err = _device_id_format_error(device_id)
     if _id_err:
-        logging.warning(f"[DEVICE REMOVE] Rejected malformed device_id: {_id_err}")
-        return jsonify({"error": f"Invalid device_id: {_id_err}"}), 400
+        # v0.5.428 (review follow-up): /api/device/apply and
+        # /api/devices/import accept any non-empty id, so a row with
+        # such an id can exist (and rows created before this check
+        # do). A 400 here made it undeletable — per-row Delete and
+        # Clear All failed forever and its IPs/container stayed. Let
+        # it through only when the id names an EXACT existing DB row;
+        # stop_frr_container's derived-VRF gate still applies.
+        _exact_row = None
+        if isinstance(device_id, str):
+            try:
+                _exact_row = device_db.get_device(device_id)
+            except Exception:
+                _exact_row = None
+        if not _exact_row:
+            logging.warning(f"[DEVICE REMOVE] Rejected malformed device_id: {_id_err}")
+            return jsonify({"error": f"Invalid device_id: {_id_err}"}), 400
+        logging.warning(
+            f"[DEVICE REMOVE] device_id {device_id!r} is outside the accepted "
+            f"format ({_id_err}) but names an existing DB row; removing it"
+        )
 
     # v0.5.219 (audit fix C4): threaded through to the final jsonify
     # so operators can see when stop_dhcp_services reported partial
