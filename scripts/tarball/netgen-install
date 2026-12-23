@@ -17,6 +17,9 @@ Options:
   --dpdk-only      netgen is already installed: only install DPDK (again).
                    Nothing else is touched. Exit code 0 only if DPDK can be
                    used afterwards.
+                   If the connection to the server drops meanwhile, the install
+                   goes on; /var/log/netgen-install.log shows how it ended.
+                   To stop it, press Ctrl+C.
   --install-root <path>
                    Where the package was unpacked, if this script runs from
                    somewhere else.
@@ -57,6 +60,7 @@ What this script does, in order:
 The last lines of the output are for programs, one per part:
   NETGEN-RESULT server=ok|failed
   NETGEN-RESULT dpdk=ok|failed|skipped|no-internet  reason=<a sentence or nothing>
+With "ok" a reason names a card of this server that DPDK can't use yet.
 
 What this script does NOT do:
 
@@ -132,13 +136,33 @@ def _stdout_is_file(path: Path) -> bool:
         return False
 
 
+class _Console(logging.StreamHandler):
+    """The terminal, or what the output is piped into. During a long install
+    over SSH it can go away; the install and the log file must go on."""
+
+    def handleError(self, record):
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handleError(record)
+            return
+        # Programs that we start write there too, and would fail.
+        try:
+            both = os.path.sameopenfile(1, 2)
+        except OSError:
+            both = False
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        for fd in (1, 2) if both else (1,):
+            os.dup2(nowhere, fd)
+        os.close(nowhere)
+        logger.info("The connection to the terminal is gone. The installation goes on.")
+
+
 def _setup_logging() -> None:
     """Mirror logs to both stdout AND /var/log/netgen-install.log so
     operators can read along live AND we have a postmortem record."""
     logger.setLevel(logging.INFO)
     fmt = logging.Formatter("[%(levelname)s] %(message)s")
     # stdout
-    sh = logging.StreamHandler(sys.stdout)
+    sh = _Console(sys.stdout)
     sh.setFormatter(fmt)
     logger.addHandler(sh)
     # file
@@ -1094,12 +1118,12 @@ def _drop_unusable_sender(install_root: Path) -> None:
 # The prefix of a line of install_dpdk.sh, and how loud it is in our log.
 _DPDK_LINE_LEVELS = (("[INFO] ", logging.INFO, ""), ("[✓] ", logging.INFO, "✓ "),
                      ("[!] ", logging.WARNING, ""), ("[✗] ", logging.ERROR, ""))
-_DPDK_RESULT_RE = re.compile(r"^DPDK-RESULT (ok|failed|no-internet) reason=(.*)$")
+_DPDK_RESULT_RE = re.compile(r"^DPDK-RESULT (ok|failed|no-internet|skipped) reason=(.*)$")
 
 
 def _run_dpdk_script(install_root: Path, args: list[str], limit_s: float) -> Tuple[str, str]:
     """Run install_dpdk.sh, show its output line by line and return how it
-    ended: (ok | failed | no-internet, reason)."""
+    ended: (ok | failed | no-internet | skipped, reason)."""
     script = _dpdk_script(install_root)
     # Our own Python settings must not reach meson and the other system tools.
     env = {k: v for k, v in os.environ.items()
@@ -1185,6 +1209,7 @@ def _install_dpdk(install_root: Path) -> Tuple[str, str]:
     logger.info("=" * 60)
     logger.info("Installing DPDK. This takes 10-40 minutes. netgen can be used meanwhile.")
     logger.info(f"Complete output: {DPDK_LOG_PATH}")
+    logger.info(f"If the connection drops, it goes on. {LOG_PATH} shows how it ended.")
     logger.info("=" * 60)
     _take_newer_dpdk_files(install_root)
     state, reason = _run_dpdk_script(install_root, ["--auto"], DPDK_TIME_LIMIT_S)
@@ -1195,7 +1220,8 @@ def _install_dpdk(install_root: Path) -> Tuple[str, str]:
         if not _verify_running() or not _server_sees_dpdk():
             return "failed", "DPDK is installed, but the netgen server doesn't find it."
     if state != "ok":
-        logger.info("netgen itself works without DPDK. To try DPDK again: sudo netgen-install --dpdk-only")
+        logger.info("netgen itself works without DPDK. To try DPDK again (10-40 minutes): "
+                    "sudo netgen-install --dpdk-only")
     return state, reason
 
 
@@ -1250,6 +1276,8 @@ def main() -> int:
     results = {"server": "failed", "dpdk": "skipped", "reason": ""}
     # So that a stop still gives the results and ends a running DPDK build.
     old_handler = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # Started by hand over SSH, a dropped connection is no reason to stop halfway.
+    old_hangup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
     try:
         return _main(argv, results)
     except KeyboardInterrupt:
@@ -1261,6 +1289,7 @@ def main() -> int:
     finally:
         signal.signal(signal.SIGTERM, old_handler)
         _log_results(results)
+        signal.signal(signal.SIGHUP, old_hangup)
 
 
 def _main(argv: list[str], results: dict) -> int:

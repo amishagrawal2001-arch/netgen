@@ -228,6 +228,18 @@ def test_a_script_that_ends_without_a_word(install):
     assert install.results[1].startswith("dpdk=failed  reason=The DPDK installation ended with code 1")
 
 
+def test_a_card_that_dpdk_can_not_use_is_named_with_ok(install):
+    install.dpdk("echo 'DPDK-RESULT ok reason=Set up RDMA first.'")
+    assert install("--dpdk-only") == 0
+    assert install.results[1] == "dpdk=ok  reason=Set up RDMA first."
+
+
+def test_only_the_packages_is_not_a_success(install):
+    install.dpdk("echo 'DPDK-RESULT skipped reason=DPDK was not built, as asked.'; exit 4")
+    assert install("--dpdk-only") == 1
+    assert install.results[1] == "dpdk=skipped  reason=DPDK was not built, as asked."
+
+
 def test_ok_needs_exit_code_0(install):
     install.dpdk(OK + "; exit 5")
     install("--with-dpdk")
@@ -391,6 +403,47 @@ def test_a_stopped_installer_ends_the_dpdk_build_and_says_so(install, tmp_path):
     assert proc.returncode == 143
     assert out.splitlines()[-1] == "[INFO] NETGEN-RESULT dpdk=failed  reason=It was stopped."
     assert not alive(int(pid.read_text()))
+
+
+@pytest.mark.parametrize("output", ["pipe", "terminal"])
+def test_a_dropped_connection_does_not_end_the_install(install, tmp_path, output):
+    """'sudo netgen-install --dpdk-only' typed over SSH takes up to 40 minutes.
+    When the connection dropped, both logs ended in the middle of a step."""
+    import fcntl
+    import pty
+    import termios
+    started, go = tmp_path / "started", tmp_path / "go"
+    install.dpdk(f"""echo 'Setting up package 1'; touch "{started}"
+while [ ! -e "{go}" ]; do sleep 0.05; done
+for i in 2 3 4 5; do echo "Setting up package $i"; sleep 0.05; done; {OK}""")
+    ours, theirs = pty.openpty() if output == "terminal" else os.pipe()
+    proc = subprocess.Popen(
+        program(install, tmp_path), stdin=subprocess.DEVNULL, stdout=theirs, stderr=theirs,
+        start_new_session=True,
+        # As in a login: the kernel sends the signal when the terminal goes away.
+        preexec_fn=(lambda: fcntl.ioctl(1, termios.TIOCSCTTY, 0)) if output == "terminal" else None)
+    os.close(theirs)
+    try:
+        for _ in range(400):
+            if started.exists():
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        os.close(ours)
+        if output == "pipe":
+            os.killpg(proc.pid, signal.SIGHUP)
+        time.sleep(0.5)
+        go.touch()
+        assert proc.wait(timeout=60) == 0
+    finally:
+        go.touch()
+        proc.kill()
+    log = (tmp_path / "install.log").read_text(encoding="utf-8")
+    assert "Setting up package 5" in log
+    assert log.rstrip().endswith("NETGEN-RESULT dpdk=ok  reason=")
+    assert "The connection to the terminal is gone. The installation goes on." in log
+    full = (tmp_path / "dpdk.log").read_text(encoding="utf-8")
+    assert full.rstrip().endswith("DPDK-RESULT ok reason=")
 
 
 def test_help_says_what_the_script_does(install, capsys, monkeypatch):
