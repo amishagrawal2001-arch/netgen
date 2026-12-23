@@ -25576,8 +25576,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     <section class="card wide" id="support-card" tabindex="-1">
       <div class="card-head"><h2>Support files</h2></div>
       <p class="note">
-        Contain host names, IP addresses, hardware details and logs. Login tokens are removed
-        from the log. Share them only with support.
+        Contain host names, IP addresses, hardware details, logs and the service settings. A
+        login token can be in the settings, so share them only with support.
       </p>
       <div class="actions">
         <button type="button" id="btn-diag-bundle" class="secondary">Download diagnostics</button>

@@ -620,3 +620,11 @@ def test_missing_tool_is_named_and_can_be_installed():
     assert out[1] == {"name": "lldpd"}
     assert "Could not install lldpd." in out[2]
     assert "E: no route to host" in out[2]
+
+
+def test_support_files_are_not_called_safe_to_share():
+    """The service settings are packed as they are, and a login token can be
+    set there. Only the log is cleaned."""
+    text = run_page("return t.text('#support-card')")
+    assert "Safe to share" not in text
+    assert "A login token can be in the settings" in text
