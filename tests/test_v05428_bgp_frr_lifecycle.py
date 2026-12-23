@@ -429,6 +429,11 @@ class Rig:
         return self.post(f"/api/device/bgp/{action}", interface="ngt0", vlan="0", protocols=["BGP"],
                          ipv4="10.77.0.1", ipv6="2001:db8:77::1", bgp=dict(cfg), **extra)
 
+    def device_apply(self, cfg):
+        return self.post("/api/device/apply", interface="TG 0 - ngt0", vlan="0", protocols=["BGP"],
+                         ipv4="10.77.0.1", ipv6="2001:db8:77::1", ipv4_mask="24", ipv6_mask="64",
+                         loopback_ipv4="192.255.0.11", bgp_config=dict(cfg))
+
     def delete(self):
         return self.post("/api/bgp/cleanup")
 
@@ -1364,6 +1369,38 @@ def test_failed_family_delete_is_a_500_and_the_database_keeps_it(rig, how):
     assert A6 in rig.last["error"] or "something in FRR" in rig.last["error"]
     assert rig.row()["bgp_config"] == before
     assert A6 in rig.db.get_device_route_pools(DEVICE_ID)
+
+
+@pytest.mark.parametrize("how", ["rejected", "ignored"])
+def test_device_apply_says_why_frr_kept_the_family(rig, how):
+    """Its 500 said "see the server log"."""
+    assert rig.configure(config(pools={A4: ["p4"], A6: ["p6"]})) == 200
+    before = rig.row()["bgp_config"]
+    if how == "rejected":
+        rig.frr.reject[f"no neighbor {A6}"] = "% Failed: something in FRR"
+    else:
+        rig.frr.ignore.add(f"no neighbor {A6}")
+    cfg = config(v6="", pools={A4: ["p4"]}, _removed_address_families=["ipv6"])
+    assert rig.device_apply(cfg) == 500
+    assert rig.last["error"].startswith("Failed to remove IPv6 BGP: ")
+    assert A6 in rig.last["error"] or "something in FRR" in rig.last["error"]
+    assert rig.row()["bgp_config"] == before and A6 in rig.db.get_device_route_pools(DEVICE_ID)
+
+    rig.frr.reject.clear()
+    rig.frr.ignore.clear()
+    assert rig.device_apply(cfg) == 200, rig.last
+    assert rig.neighbors() == {A4: False} and leftovers_of(rig, A6) == []
+    assert rig.row()["bgp_config"]["ipv6_enabled"] is False
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", A4}
+
+
+def test_device_apply_without_a_family_left_removes_bgp(rig):
+    others = rig.others()
+    assert rig.configure(config(pools={A4: ["p4"], A6: ["p6"]})) == 200
+    cfg = config(v4="", v6="", _removed_address_families=["ipv4", "ipv6"])
+    assert rig.device_apply(cfg) == 200, rig.last
+    assert_bgp_deleted(rig)
+    assert rig.others() == others
 
 
 def test_deleting_the_last_family_removes_bgp(rig):

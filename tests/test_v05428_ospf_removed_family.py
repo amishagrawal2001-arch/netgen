@@ -14,6 +14,7 @@ import pytest
 from tests._frr_ospf_model import (
     BGP_ISIS_BLOCKS, DEVICE_ID, DEVICE_NAME, join_threads, make_rig, ui_config,
 )
+from utils.bgp import BgpFrrError
 
 OTHER = {"IPv4": "IPv6", "IPv6": "IPv4"}
 
@@ -332,13 +333,14 @@ BGP = {
 
 @pytest.fixture
 def bgp_rig(rig):
-    """``rig.bgp``: the configs configure_bgp_for_device gets. It removes the
-    families the key names from FRR, and answers False when FRR refuses."""
+    """``rig.bgp``: the configs configure_bgp_for_device gets; ``rig.removed``
+    and ``rig.deleted``: a family / all of BGP taken out of FRR."""
     rig.db.update_device(DEVICE_ID, {"bgp_config": BGP})
     for key, pool in {"10.77.0.2": "p4", "2001:db8:77::2": "p6"}.items():
         rig.db.attach_route_pools_to_device(DEVICE_ID, key, [pool])
-    with patch("utils.bgp.configure_bgp_for_device", return_value=True) as bgp:
-        rig.bgp = bgp
+    with patch("utils.bgp.configure_bgp_for_device", return_value=True) as rig.bgp, \
+         patch("utils.bgp.remove_bgp_families_from_frr", return_value=[]) as rig.removed, \
+         patch("utils.bgp.remove_bgp_from_frr", return_value=[]) as rig.deleted:
         yield rig
         join_threads()
 
@@ -355,10 +357,11 @@ def test_device_apply_stores_bgp_without_the_deleted_family(bgp_rig):
     resp = apply_bgp(rig, dict(BGP, _removed_address_families=["IPv6"]))
     assert resp.status_code == 200, resp.get_json()
     join_threads()
-    # Before the answer: only the removal. After it: what is left.
-    removal, rest = (call[0][1] for call in rig.bgp.call_args_list)
-    assert removal["_removed_address_families"] == ["ipv6"]
-    assert not removal["bgp_neighbor_ipv4"] and removal["bgp_neighbor_ipv6"] == "2001:db8:77::2"
+    # Before the answer: the removal. After it: what is left.
+    (_frr, _vrf, families, names), = (call[0] for call in rig.removed.call_args_list)
+    assert families == ["ipv6"] and set(names) == {"2001:db8:77::2"}
+    (_, rest), = (call[0][:2] for call in rig.bgp.call_args_list)
+    assert not rig.deleted.called
     stored = rig.row()["bgp_config"]
     assert rest == stored
     assert stored["ipv4_enabled"] is True and stored["ipv6_enabled"] is False
@@ -374,13 +377,13 @@ def test_device_apply_reports_a_failed_bgp_removal(bgp_rig):
     longer names the family, so nobody tried again."""
     rig = bgp_rig
     before, pools = rig.row(), rig.db.get_device_route_pools(DEVICE_ID)
-    rig.bgp.return_value = False
+    rig.removed.side_effect = BgpFrrError("% BGP: something in FRR")
     resp = apply_bgp(rig, dict(BGP, _removed_address_families=["ipv6"]))
     assert resp.status_code == 500
-    assert resp.get_json()["error"].startswith("Failed to remove IPv6 BGP: ")
+    assert resp.get_json()["error"] == "Failed to remove IPv6 BGP: % BGP: something in FRR"
     assert rig.row()["bgp_config"] == before["bgp_config"]
     assert rig.db.get_device_route_pools(DEVICE_ID) == pools
-    assert len(rig.bgp.call_args_list) == 1
+    assert not rig.bgp.called and not rig.deleted.called
 
 
 @pytest.mark.parametrize("dhcp", [{}, {"dhcp_config": {"mode": "client"}}])
@@ -389,7 +392,7 @@ def test_device_apply_with_only_a_bgp_removal(bgp_rig, dhcp):
     resp = apply_bgp(rig, {"_removed_address_families": ["ipv6"]}, **dhcp)
     assert resp.status_code == 200, resp.get_json()
     join_threads()
-    assert [call[0][1]["_removed_address_families"] for call in rig.bgp.call_args_list] == [["ipv6"]]
+    assert [call[0][2] for call in rig.removed.call_args_list] == [["ipv6"]] and not rig.bgp.called
     stored = rig.row()["bgp_config"]
     if dhcp:  # which has no BGP at all
         assert stored == {}
@@ -403,7 +406,8 @@ def test_device_apply_with_every_bgp_family_removed(bgp_rig):
     resp = apply_bgp(rig, dict(BGP, _removed_address_families=["ipv4", "ipv6"]))
     assert resp.status_code == 200, resp.get_json()
     join_threads()
-    assert [call[0][1]["_removed_address_families"] for call in rig.bgp.call_args_list] == [["ipv4", "ipv6"]]
+    assert [call[0][2] for call in rig.removed.call_args_list] == [["ipv4", "ipv6"]]
+    assert rig.deleted.call_count == 1 and not rig.bgp.called
     assert rig.row()["bgp_config"] == {} and "BGP" not in rig.row()["protocols"]
 
 
@@ -416,13 +420,14 @@ def test_bgp_removal_without_a_running_container(bgp_rig, gone):
         rig.container.status = "exited"
     else:
         rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
-    assert rig.srv._remove_bgp_families(DEVICE_ID, DEVICE_NAME, BGP, ["IPv6"]) is None
-    assert not rig.bgp.called
+    assert rig.srv._bgp_delete_families(DEVICE_ID, ["ipv6"], BGP) is None
+    assert not rig.removed.called
     assert rig.row()["bgp_config"]["ipv6_enabled"] is False
 
 
 def test_docker_outage_is_a_failed_bgp_removal(bgp_rig):
     rig = bgp_rig
     rig.mgr.client.containers.get.side_effect = RuntimeError("daemon not reachable")
-    assert "daemon not reachable" in rig.srv._remove_bgp_families(DEVICE_ID, DEVICE_NAME, BGP, ["IPv6"])
+    body, status = rig.srv._bgp_delete_families(DEVICE_ID, ["ipv6"], BGP)
+    assert status == 500 and "daemon not reachable" in body["error"]
     assert rig.row()["bgp_config"] == BGP
