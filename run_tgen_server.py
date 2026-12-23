@@ -3803,7 +3803,7 @@ def device_isis_start():
                             def _restore_routes(area_id=area_id, af_type=neighbor_type, pools=attached_pools):
                                 configure_isis_route_advertisement(
                                     device_id, device_name, area_id, 
-                                    pools, all_pools, af_type=af_type
+                                    pools, all_pools, af_type=af_type, removals=removals
                                 )
                             import threading
                             threading.Thread(target=_restore_routes, daemon=True).start()
@@ -4516,7 +4516,7 @@ def configure_isis():
                             def _apply_routes(af_type=neighbor_type, pools=route_pools.copy()):
                                 configure_isis_route_advertisement(
                                     device_id, device_name, area_id, 
-                                    pools, all_pools, af_type=af_type
+                                    pools, all_pools, af_type=af_type, removals=removals
                                 )
                             threading.Thread(target=_apply_routes, daemon=True).start()
                         else:
@@ -4524,7 +4524,7 @@ def configure_isis():
                             import threading
                             # Use default parameter to capture value at function definition time (avoid closure issues)
                             def _cleanup_routes(af_type=neighbor_type):
-                                cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=af_type)
+                                cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=af_type, removals=removals)
                             threading.Thread(target=_cleanup_routes, daemon=True).start()
                 elif isinstance(route_pools_data, list) and len(route_pools_data) > 0:
                     # Old format: apply as IPv4 (backward compatibility)
@@ -4533,7 +4533,7 @@ def configure_isis():
                     def _apply_routes():
                         configure_isis_route_advertisement(
                             device_id, device_name, area_id, 
-                            route_pools_data, all_pools, af_type="IPv4"
+                            route_pools_data, all_pools, af_type="IPv4", removals=removals
                         )
                     threading.Thread(target=_apply_routes, daemon=True).start()
                 else:
@@ -4541,7 +4541,7 @@ def configure_isis():
                     logging.info(f"[ISIS CONFIGURE] No route pools configured - cleaning up existing routes for area {area_id}")
                     import threading
                     def _cleanup_routes():
-                        cleanup_isis_route_advertisement(device_id, device_name, area_id)
+                        cleanup_isis_route_advertisement(device_id, device_name, area_id, removals=removals)
                     threading.Thread(target=_cleanup_routes, daemon=True).start()
             except Exception as e:
                 logging.warning(f"[ISIS CONFIGURE] Failed to apply route pool configurations: {e}")
@@ -11057,8 +11057,12 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         return False
 
 
-def configure_isis_route_advertisement(device_id, device_name, area_id, route_pools, all_pools, af_type="IPv4"):
-    """Configure ISIS route advertisement by creating static routes and redistributing them."""
+def configure_isis_route_advertisement(device_id, device_name, area_id, route_pools, all_pools, af_type="IPv4",
+                                       removals=None):
+    """Configure ISIS route advertisement by creating static routes and redistributing them.
+
+    removals: isis_removal_count() of the request that started this. IS-IS
+    deleted since then: `router isis CORE` below would create it again."""
     try:
         from utils.frr_docker import FRRDockerManager
 
@@ -11203,7 +11207,12 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
         logging.info(f"[ISIS ROUTE ADV] Executing ISIS route advertisement commands using here document")
         
-        result = container.exec_run(["bash", "-c", exec_cmd])
+        from utils.isis import isis_unless_removed
+        with isis_unless_removed(device_id, removals) as wanted:
+            result = container.exec_run(["bash", "-c", exec_cmd]) if wanted else None
+        if result is None:
+            logging.info(f"[ISIS ROUTE ADV] Skipping {device_name}: IS-IS was deleted meanwhile")
+            return False
         logging.info(f"[ISIS ROUTE ADV] Command exit code: {result.exit_code}")
         
         if result.exit_code != 0:
@@ -11221,8 +11230,10 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         return False
 
 
-def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=None):
-    """Clean up ISIS route advertisement by removing static routes, prefix-lists, and route-maps."""
+def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=None, removals=None):
+    """Clean up ISIS route advertisement by removing static routes, prefix-lists, and route-maps.
+
+    removals: as in configure_isis_route_advertisement."""
     try:
         from utils.frr_docker import FRRDockerManager
         
@@ -11303,17 +11314,20 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
         # (which has no interfaces). Post-fix cleanup targets
         # the same instance the configure path uses.
         _vrf_suffix_c = _router_vrf_suffix(device_id)
-        cleanup_commands.append(f"router isis CORE{_vrf_suffix_c}")
+        router_commands = [f"router isis CORE{_vrf_suffix_c}"]
 
         # Remove AF-specific redistribution based on af_type
         if not is_ipv6_only:
-            cleanup_commands.append(" no redistribute ipv4 static level-2 route-map RM-ISIS-EXPORT")
+            router_commands.append(" no redistribute ipv4 static level-2 route-map RM-ISIS-EXPORT")
         if not is_ipv4_only:
-            cleanup_commands.append(" no redistribute ipv6 static level-2 route-map RM-ISIS6-EXPORT")
+            router_commands.append(" no redistribute ipv6 static level-2 route-map RM-ISIS6-EXPORT")
         
-        cleanup_commands.append("exit")
+        router_commands.append("exit")
         
-        if cleanup_commands:
+        from utils.isis import isis_unless_removed
+        with isis_unless_removed(device_id, removals) as wanted:
+            if wanted:
+                cleanup_commands.extend(router_commands)
             config_commands = "\n".join(cleanup_commands)
             exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
             logging.info(f"[ISIS ROUTE CLEANUP] Executing cleanup commands")

@@ -361,11 +361,16 @@ def _server_config(interface="ngt0", **over):
     return _client_config(interface, **over)
 
 
+REAL_ROUTE_FUNCTIONS = {}  # the rig replaces these
+
+
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
     import run_tgen_server as srv
     from utils.device_database import DeviceDatabase
 
+    for name in ("configure_isis_route_advertisement", "cleanup_isis_route_advertisement"):
+        REAL_ROUTE_FUNCTIONS.setdefault(name, getattr(srv, name))
     frr = FakeFrr()
     db = DeviceDatabase(str(tmp_path / "devices.db"))
     container = MagicMock()
@@ -390,6 +395,7 @@ def rig(tmp_path, monkeypatch):
     with patch.object(srv, "device_db", db), \
          patch.object(srv, "isis_monitor"), \
          patch.object(srv, "cleanup_isis_route_advertisement"), \
+         patch.object(srv, "configure_isis_route_advertisement"), \
          patch("utils.frr_docker.FRRDockerManager", return_value=mgr), \
          patch("utils.device_database.DeviceDatabase", return_value=db), \
          patch("utils.isis._isis_vrf_suffix", return_value=VRF_SUFFIX):
@@ -1237,6 +1243,55 @@ def test_delete_while_isis_starts(rig, when):
     assert resp.status_code == 409
     rig.frr.assert_no_isis()
     _assert_forgotten(rig, ["BGP"])
+
+
+@pytest.mark.parametrize("pools", [None, {"IPv4": ["P1"]}], ids=["no-pools", "pools"])
+def test_delete_before_the_route_pools_of_an_apply(rig, monkeypatch, pools):
+    """They follow on a thread, 2 s after Apply. FRR takes `router isis
+    CORE` there as a new instance."""
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k:
+                        subprocess.CompletedProcess(cmd, 0, "vrf", ""))
+    rig.mgr.vrf_name_for_device.return_value = VRF
+    rig.add_device()
+    assert rig.db.add_route_pool({
+        "name": "P1", "subnet": "198.51.100.0/24", "route_count": 2})
+    config = _client_config(route_pools=pools) if pools else _client_config()
+    target = "configure_isis_route_advertisement" if pools else "cleanup_isis_route_advertisement"
+    call = REAL_ROUTE_FUNCTIONS[target]
+    done = threading.Event()
+
+    def _deleted_first(*args, **kwargs):
+        with patch("time.sleep", side_effect=lambda _s: rig.cleanup()):
+            call(*args, **kwargs)
+        done.set()
+
+    with patch.object(rig.srv, target, side_effect=_deleted_first):
+        assert rig.apply(config).status_code == 200
+        assert done.wait(10)
+    rig.frr.assert_no_isis()
+
+
+@pytest.mark.parametrize("target", ["configure_isis_route_advertisement", "cleanup_isis_route_advertisement"])
+def test_route_pools_wait_for_a_delete_in_progress(rig, monkeypatch, target):
+    from utils import isis
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k:
+                        subprocess.CompletedProcess(cmd, 0, "vrf", ""))
+    rig.mgr.vrf_name_for_device.return_value = VRF
+    rig.add_device()
+    pool = {"name": "P1", "subnet": "198.51.100.0/24", "count": 2,
+            "first_host": "198.51.100.1", "last_host": "198.51.100.2"}
+    args = (["P1"], [pool]) if target.startswith("configure") else ()
+    removals = isis.isis_removal_count(DEVICE_ID)
+    with patch("time.sleep"):
+        with isis._isis_device_lock(DEVICE_ID):  # as remove_isis does
+            routes = threading.Thread(target=REAL_ROUTE_FUNCTIONS[target], daemon=True,
+                                      args=(DEVICE_ID, DEVICE_NAME, NET, *args), kwargs={"removals": removals})
+            routes.start()
+            routes.join(0.5)
+            isis._ISIS_REMOVALS[DEVICE_ID] = removals + 1
+        routes.join(10)
+    assert not routes.is_alive()
+    rig.frr.assert_no_isis()
 
 
 def test_isis_added_again_beats_an_older_device_start(rig, quiet_host):
