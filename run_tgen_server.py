@@ -34,6 +34,7 @@ from utils import vxlan as vxlan_utils
 from utils import admin_status
 from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
+from utils import own_calls
 from utils.other_sites import other_site as _other_site
 
 
@@ -511,7 +512,6 @@ def _bgp_router_clause(asn, device_id=None):
 #
 # Set the token on the server side via systemd EnvironmentFile or a
 # launch-script export. The client picks it up the same way.
-_AUTH_TOKEN = os.environ.get("NETGEN_AUTH_TOKEN", "").strip()
 _AUTH_EXEMPT_PREFIXES = ("/admin", "/api/health")
 
 # v0.5.370 (audit health-version-drift-lie): snapshot the on-disk
@@ -559,44 +559,73 @@ except Exception:
 #    @require_role("operator")
 #    def devices_import(): ...
 #
-# Annotated endpoints are the ONLY ones that get role-checked. Older
-# unannotated routes keep their pre-existing behaviour (token-required
-# when token is set, but no role discrimination). This is a deliberate
-# choice so the migration can be incremental — each PR can role-gate
-# a handful of routes without touching the rest.
+# Every route that changes something needs a role, and a test fails when a
+# new one has none. Routes that only read may leave it out: with a login
+# set they need a token, whatever its role.
 
 _ROLE_RANK = {"viewer": 0, "operator": 1, "admin": 2}
 
 
-def _load_token_map():
-    """Build the {token: role} mapping from env. The single-token case
-    collapses to {token: 'admin'} so legacy and multi-token paths share
-    a single lookup at request time."""
-    multi = os.environ.get("NETGEN_AUTH_TOKENS_JSON", "").strip()
-    if multi:
-        try:
-            parsed = json.loads(multi)
-            # Validate roles + normalise
-            cleaned = {}
-            for tok, role in parsed.items():
-                tok = str(tok).strip()
-                role = str(role).strip().lower()
-                if tok and role in _ROLE_RANK:
-                    cleaned[tok] = role
-                else:
-                    logging.warning(
-                        f"[AUTH] Dropping invalid token mapping (role={role!r} "
-                        f"not in {sorted(_ROLE_RANK)})"
-                    )
-            return cleaned
-        except Exception as exc:
-            logging.warning(f"[AUTH] NETGEN_AUTH_TOKENS_JSON parse failed: {exc}")
-    if _AUTH_TOKEN:
-        return {_AUTH_TOKEN: "admin"}
-    return {}
+def _token_fault(token):
+    """What is wrong with a token from the settings, or None."""
+    if not token:
+        return "is empty"
+    # systemd does not run commands or fill in names in Environment=, so
+    # everybody who has read the same guide would know this token.
+    if token.startswith(("$(", "${", "`")):
+        return "is a command that was not run, not a token"
+    return None
 
 
-_AUTH_TOKEN_MAP = _load_token_map()
+def _read_token_list(text):
+    """({token: role}, faults) of NETGEN_AUTH_TOKENS_JSON. The faults say
+    nothing of what is in the list: it may hold a token in the wrong place."""
+    name = "NETGEN_AUTH_TOKENS_JSON"
+    try:
+        listed = json.loads(text)
+    except ValueError as exc:
+        return {}, [f"{name} can't be read ({exc})"]
+    if not isinstance(listed, dict) or not listed:
+        return {}, [f"{name} is not a list of tokens with their roles"]
+    logins, faults = {}, []
+    for token, role in listed.items():
+        token, role = token.strip(), str(role).strip().lower()
+        fault = _token_fault(token)
+        if fault:
+            faults.append(f"a token in {name} {fault}")
+        elif role not in _ROLE_RANK:
+            faults.append(f"a role in {name} is not admin, operator or viewer")
+        else:
+            logins[token] = role
+    return logins, faults
+
+
+def _load_token_map(env=os.environ):
+    """({token: role}, faults) from the environment. A single token has
+    the admin role."""
+    logins, faults = {}, []
+    single, listed = (env.get(name) for name in
+                      ("NETGEN_AUTH_TOKEN", "NETGEN_AUTH_TOKENS_JSON"))
+    if listed is not None:
+        logins, faults = _read_token_list(listed.strip())
+    if single is not None and not logins:
+        fault = _token_fault(single.strip())
+        if fault:
+            faults.append(f"NETGEN_AUTH_TOKEN {fault}")
+        else:
+            logins = {single.strip(): "admin"}
+    return logins, faults
+
+
+_AUTH_TOKEN_MAP, _AUTH_FAULTS = _load_token_map()     # logged further down
+
+# Why nobody can sign in although a login was asked for. The server then
+# refuses its API instead of being open to everybody.
+_AUTH_PROBLEM = "" if _AUTH_TOKEN_MAP else "; ".join(_AUTH_FAULTS)
+
+
+def _login_needed():
+    return bool(_AUTH_TOKEN_MAP or _AUTH_PROBLEM)
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -626,17 +655,21 @@ def _role_for_request():
          at all (legacy zero-friction mode — back-compat with 0.2.0)
        - None when auth is on but the token is missing/wrong
     """
-    if not _AUTH_TOKEN_MAP:
+    if not _login_needed():
         return "admin"   # auth disabled → everyone is admin
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         return None
     presented = auth[len("Bearer "):].strip()
+    if own_calls.is_own(presented, request.remote_addr):
+        return own_calls.ROLE
     # Constant-time compare against every known token. With <10 tokens
-    # the cost is negligible and avoids dict-lookup timing leaks.
+    # the cost is negligible and avoids dict-lookup timing leaks. As bytes,
+    # because it takes text only when that is plain ASCII.
     import hmac as _hmac
+    presented = presented.encode("utf-8", "replace")
     for tok, role in _AUTH_TOKEN_MAP.items():
-        if _hmac.compare_digest(presented, tok):
+        if _hmac.compare_digest(presented, tok.encode("utf-8", "replace")):
             return role
     return None
 
@@ -670,6 +703,7 @@ def require_role(required: str):
                 }), 403
             return fn(*args, **kwargs)
 
+        _wrapped.required_role = required
         return _wrapped
 
     return _decorator
@@ -718,9 +752,9 @@ def _require_bearer_token():
 
     No-op when both NETGEN_AUTH_TOKEN and NETGEN_AUTH_TOKENS_JSON are
     unset (default), so this is fully backward-compatible until an
-    operator opts in. CORS preflight (OPTIONS) is always allowed.
+    operator opts in. OPTIONS is always allowed: it changes nothing.
     """
-    if not _AUTH_TOKEN_MAP:
+    if not _login_needed():
         return None
     if request.method == "OPTIONS":
         return None
@@ -730,6 +764,14 @@ def _require_bearer_token():
     if any(path.startswith(p) for p in _AUTH_EXEMPT_PREFIXES):
         return None
     role = _role_for_request()
+    if role is None and _AUTH_PROBLEM:
+        # Not 401: asking for a token again would not help.
+        return jsonify({
+            "ok": False,
+            "error": f"Nobody can sign in to this server: {_AUTH_PROBLEM}. "
+                     f"Correct the setting on the server and restart netgen.",
+            "code": "LOGIN_SETTINGS",
+        }), 503
     if role is None:
         return jsonify({"ok": False, "error": "Missing or invalid bearer token"}), 401
     return None
@@ -807,10 +849,12 @@ def validate_subnet(subnet_str):
 # on 5050 for a while, so every monitor request looped to a
 # connection refused (visible in the server log as repeated
 # "BGP MONITOR Request error ... [Errno 111] Connection refused").
-# Resolve from NETGEN_SERVER_PORT env var with a 5050 default; the
-# user can override if they actually run on a different port.
+# Resolve from NETGEN_SERVER_PORT env var with a 5050 default; main()
+# corrects it to the port that the server listens on.
+# The address and not "localhost": that can mean ::1, where this server
+# does not listen, so another program there would get the login.
 _SELF_PORT = int(os.environ.get("NETGEN_SERVER_PORT") or "5050")
-_SELF_URL = f"http://localhost:{_SELF_PORT}"
+_SELF_URL = f"http://127.0.0.1:{_SELF_PORT}"
 
 # Initialize BGP status monitor
 bgp_monitor = BGPStatusManager(device_db, server_url=_SELF_URL)
@@ -825,6 +869,17 @@ isis_monitor = ISISMonitor(device_db)
 
 # Initialize ARP status monitor
 arp_monitor = ARPStatusMonitor(device_db, server_url=_SELF_URL)
+
+
+def _call_self_on(port):
+    """Let the server's own calls go to the port that it listens on. On
+    another one they would tell their login to whatever program is there."""
+    global _SELF_PORT, _SELF_URL
+    _SELF_PORT, _SELF_URL = port, f"http://127.0.0.1:{port}"
+    for monitor in (bgp_monitor.monitor, ospf_monitor.monitor, arp_monitor):
+        if monitor is not None:
+            monitor.server_url = _SELF_URL
+
 
 # Initialize DHCP client monitor
 from utils.dhcp_monitor import DHCPClientMonitor
@@ -1495,6 +1550,11 @@ def _with_timezone(stamp):
 log_level = os.environ.get('OSTG_LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(level=getattr(logging, log_level, logging.INFO), format='%(asctime)s - %(levelname)s - %(message)s')
 logging.info(f"[SERVER] Starting OSTG server with log level: {log_level}")
+for _fault in _AUTH_FAULTS:
+    logging.error(f"[AUTH] The login settings are wrong: {_fault}.")
+if _AUTH_PROBLEM:
+    logging.error("[AUTH] Nobody can sign in. Correct the setting and "
+                  "restart netgen; until then only /api/health answers.")
 
 
 @app.route("/api/ping", methods=["GET"])
@@ -1512,9 +1572,8 @@ def api_health():
     Returns:
         status         — always "ok" when the route fires (the process
                          is alive enough to handle a request)
-        auth_required  — informational; True when NETGEN_AUTH_TOKEN is
-                         set so /api/health probes survive even with
-                         auth on
+        auth_required  — informational; True when a token or a token
+                         list is set, also when that setting is wrong
         version        — API contract version; bumped on backwards-
                          incompatible response-shape changes (still 1)
         netgen_version — the actual ostg-trafficgen package version on
@@ -1539,7 +1598,7 @@ def api_health():
         pass
     return jsonify({
         "status": "ok",
-        "auth_required": bool(_AUTH_TOKEN_MAP),
+        "auth_required": _login_needed(),
         "version": 1,
         "netgen_version": netgen_version,
         "running_version": _STARTUP_NETGEN_VERSION,
@@ -9704,6 +9763,7 @@ def restart_dhcp_service():
 
 
 @app.route("/api/device/dhcp/server/pool", methods=["POST"])
+@require_role("operator")
 def update_dhcp_server_pool():
     """Attach or replace a DHCP pool for an existing DHCP server device."""
     try:
@@ -9943,6 +10003,7 @@ def update_dhcp_server_pool():
 
 
 @app.route("/api/device/dhcp/server/attach_pools", methods=["POST"])
+@require_role("operator")
 def attach_dhcp_pools_to_server():
     """Attach named DHCP pools from the database to a DHCP server device."""
     try:
@@ -10422,6 +10483,7 @@ def _arp_vrf_prefix(device_id):
 
 
 @app.route("/api/device/arp/check", methods=["POST"])
+@require_role("viewer")
 def check_arp_resolution():
     """Check ARP resolution for a given IP address."""
     data = request.get_json()
@@ -10526,6 +10588,7 @@ def check_arp_resolution():
 
 
 @app.route("/api/device/arp/check/batch", methods=["POST"])
+@require_role("viewer")
 def check_arp_resolution_batch():
     """Check ARP resolution for multiple IP addresses in a single request (batching optimization).
 
@@ -10607,6 +10670,7 @@ def check_arp_resolution_batch():
 
 
 @app.route("/api/device/ping", methods=["POST"])
+@require_role("operator")
 def ping_device():
     """Ping a given IP address (IPv4 or IPv6) from the server.
 
@@ -10686,6 +10750,7 @@ def ping_device():
 
 
 @app.route("/api/device/check", methods=["POST"])
+@require_role("viewer")
 def check_device_interface():
     """Check existing IP configuration on an interface."""
     data = request.get_json()
@@ -10931,6 +10996,7 @@ def send_arp_request_internal(data):
         return {"error": str(e)}
 
 @app.route("/api/device/arp/request", methods=["POST"])
+@require_role("operator")
 def send_arp_request():
     """Send proactive ARP request to populate ARP table."""
     data = request.get_json()
@@ -13411,6 +13477,7 @@ def configure_bgp():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/device/vxlan/remove", methods=["POST"])
+@require_role("operator")
 def remove_vxlan_tunnel():
     """Remove a single VXLAN tunnel from a device."""
     data = request.get_json()
@@ -14274,6 +14341,7 @@ def debug_mapping():
     }), 200
 
 @app.route("/api/debug/populate_mapping", methods=["POST"])
+@require_role("admin")   # says which addresses a cleanup may remove
 def populate_mapping():
     """Debug endpoint to manually populate device-to-IP mapping for existing IPs."""
     data = request.get_json()
@@ -14435,6 +14503,7 @@ def cleanup_device_interface():
 
 
 @app.route("/api/interface/reset", methods=["POST"])
+@require_role("admin")   # removes devices, as /api/device/remove does
 def reset_interface_with_vlans():
     """Reset a physical interface and all its associated VLAN interfaces.
 
@@ -15202,6 +15271,7 @@ def get_bgp_routes():
 
 
 @app.route("/api/bgp/routes/generate", methods=["POST"])
+@require_role("operator")
 def generate_bgp_test_routes():
     """Generate and advertise test BGP routes for a device."""
     data = request.get_json()
@@ -15508,6 +15578,7 @@ def get_device_bgp_status(device_id):
         }), 500
 
 @app.route("/api/bgp/status/batch", methods=["POST"])
+@require_role("viewer")
 def get_device_bgp_status_batch():
     """Get BGP status for multiple devices in a single request (batching optimization)."""
     data = request.get_json()
@@ -16693,7 +16764,6 @@ def import_devices():
         # local Flask server — avoids duplicating the apply pipeline
         # but adds an HTTP hop. For typical batches this is fine.
         import requests as _requests
-        self_url = f"http://127.0.0.1:{int(os.environ.get('NETGEN_SERVER_PORT', '5050'))}"
 
         for entry in devices:
             if not isinstance(entry, dict):
@@ -16708,8 +16778,9 @@ def import_devices():
             apply_payload.setdefault("ipv6", entry.get("ipv6_address", ""))
             try:
                 r = _requests.post(
-                    f"{self_url}/api/device/apply",
+                    f"{_SELF_URL}/api/device/apply",
                     json=apply_payload,
+                    headers=own_calls.login(),
                     timeout=60,
                 )
                 if r.status_code == 200:
@@ -16800,6 +16871,7 @@ except Exception as _bp_err:
 
 
 @app.route("/api/device/database/backup", methods=["POST"])
+@require_role("operator")
 def backup_database():
     """Create a backup of the database."""
     try:
@@ -16814,6 +16886,7 @@ def backup_database():
 
 
 @app.route("/api/device/database/restore", methods=["POST"])
+@require_role("admin")
 def restore_database():
     """Restore database from backup."""
     try:
@@ -16828,6 +16901,7 @@ def restore_database():
 
 
 @app.route("/api/device/database/cleanup", methods=["POST"])
+@require_role("admin")
 def cleanup_database():
     """Clean up old data from database."""
     try:
@@ -16844,6 +16918,7 @@ def cleanup_database():
 
 
 @app.route("/api/bgp/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_bgp_monitoring():
     """Start BGP status monitoring."""
     try:
@@ -16855,6 +16930,7 @@ def start_bgp_monitoring():
 
 
 @app.route("/api/bgp/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_bgp_monitoring():
     """Stop BGP status monitoring."""
     try:
@@ -17029,6 +17105,7 @@ def force_bgp_check():
 
 
 @app.route("/api/bgp/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_bgp_monitor_config():
     """Update BGP monitoring configuration."""
     try:
@@ -17046,6 +17123,7 @@ def update_bgp_monitor_config():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/ospf/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_ospf_monitoring():
     """Start OSPF status monitoring."""
     try:
@@ -17057,6 +17135,7 @@ def start_ospf_monitoring():
 
 
 @app.route("/api/ospf/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_ospf_monitoring():
     """Stop OSPF status monitoring."""
     try:
@@ -17108,6 +17187,7 @@ def force_isis_check():
 
 
 @app.route("/api/ospf/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_ospf_monitor_config():
     """Update OSPF monitoring configuration."""
     try:
@@ -17294,6 +17374,7 @@ def delete_ospf_route_pool(pool_name):
 # ===== ARP MONITORING ENDPOINTS =====
 
 @app.route("/api/arp/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_arp_monitor():
     """Start ARP status monitoring."""
     try:
@@ -17304,6 +17385,7 @@ def start_arp_monitor():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/arp/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_arp_monitor():
     """Stop ARP status monitoring."""
     try:
@@ -17352,6 +17434,7 @@ def force_dhcp_check():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/arp/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_arp_monitor_config():
     """Update ARP monitoring configuration."""
     try:
@@ -18536,6 +18619,7 @@ def get_dhcp_pools():
 
 
 @app.route("/api/dhcp/pools", methods=["POST"])
+@require_role("operator")
 def create_dhcp_pool():
     """Create a new DHCP pool definition."""
     try:
@@ -18618,6 +18702,7 @@ def get_dhcp_pool(pool_name):
 
 
 @app.route("/api/dhcp/pools/<pool_name>", methods=["PUT"])
+@require_role("operator")
 def update_dhcp_pool_endpoint(pool_name):
     """Update an existing DHCP pool definition."""
     try:
@@ -18650,6 +18735,7 @@ def update_dhcp_pool_endpoint(pool_name):
 
 
 @app.route("/api/dhcp/pools/<pool_name>", methods=["DELETE"])
+@require_role("operator")
 def delete_dhcp_pool(pool_name):
     """Delete a DHCP pool definition."""
     try:
@@ -21446,25 +21532,58 @@ _RE_AUTH_HEADER = re.compile(
     r"(Authorization['\":\s]+)['\"]?Bearer\s+[^'\",\s]+",
     re.IGNORECASE,
 )
+# Everything to the end of the line goes, and the lines it continues on: a
+# list of tokens has quotes and spaces inside.
 _RE_AUTH_TOKEN_ENV = re.compile(
-    r"(NETGEN_AUTH_TOKEN[S]?(?:_JSON)?\s*=\s*)['\"]?[^'\"\s]+",
+    r"(NETGEN_AUTH_TOKENS?(?:_JSON)?\s*=)(?:[^\n]*\\\n)*[^\n]*",
     re.IGNORECASE,
 )
+# name=value, name: value and "name": "value", for names that say secret.
+_RE_NAMED_SECRET = re.compile(
+    r"((?:token|secret|password|passwd|passphrase|api[_-]?key"
+    r"|private[_-]?key|access[_-]?key)s?\\?[\"']?\s*[=:]\s*)"
+    r"(\\\"[^\"\\]*\\\"|\"(?:[^\"\\]|\\.)*\"|'[^'\n]*'"
+    # true, null and numbers in JSON say nothing
+    r"|(?!(?:true|false|null|[\d.]+)\s*[,}\]])(?:[^\s\"'\\]|\\.)+)",
+    re.IGNORECASE,
+)
+_RE_URL_PASSWORD = re.compile(r"(://[^/\s:@]+:)[^/\s@]+@")
+_RE_KNOWN_KEYS = re.compile(
+    r"\b(?:sk-[\w-]{16,}|gh[a-z]_\w{20,}|github_pat_\w{20,})")
+
+
+def _known_secrets():
+    """The secrets this server was started with. Very short ones are left
+    to the patterns: replacing "admin" everywhere would spoil the text."""
+    known = list(_AUTH_TOKEN_MAP) + [os.environ.get("OPENAI_API_KEY") or ""]
+    return sorted((s for s in known if len(s) >= 8), key=len, reverse=True)
+
+
+def _hidden_value(found):
+    """The name stays, and the quotes, so that JSON is still JSON."""
+    name, value = found.groups()
+    quote = next((q for q in ('\\"', '"', "'") if value.startswith(q)), "")
+    return f"{name}{quote}[REDACTED]{quote}"
 
 
 def _redact_journal_secrets(text):
-    """Strip auth tokens out of journal text. Best-effort; the
-    first time an unknown shape leaks we add another regex.
-    Idempotent — safe to apply twice."""
+    """`text` without passwords, keys and login tokens. Safe to apply twice.
+    Text that cannot be cleaned is left out, never passed on as it is."""
     if not text:
         return text
     try:
+        text = own_calls.hide(text)
+        for secret in _known_secrets():
+            text = text.replace(secret, "[REDACTED]")
         text = _RE_BEARER_TOKEN.sub(r"\1[REDACTED]", text)
         text = _RE_AUTH_HEADER.sub(r"\1Bearer [REDACTED]", text)
         text = _RE_AUTH_TOKEN_ENV.sub(r"\1[REDACTED]", text)
-        return text
-    except Exception:
-        return text
+        text = _RE_NAMED_SECRET.sub(_hidden_value, text)
+        text = _RE_URL_PASSWORD.sub(r"\1[REDACTED]@", text)
+        return _RE_KNOWN_KEYS.sub("[REDACTED]", text)
+    except Exception as e:
+        logging.warning("[REDACT] could not clean a text: %s", e)
+        return "[left out: the secrets in this text could not be removed]"
 
 
 # The level is in the text: everything that netgen prints has the same
@@ -21753,7 +21872,7 @@ def admin_diag_bundle():
         (filtered to network-relevant lines)
       - netgen: pip-show + netgen-upgrade head
 
-    The journal is passed through _redact_journal_secrets()
+    Every file is passed through _redact_journal_secrets()
     before inclusion. Returned as a tar.gz with a filename
     that includes the hostname + UTC timestamp so operators
     don't accidentally overwrite a previous capture.
@@ -24373,7 +24492,7 @@ def api_admin_health():
     out["dpdk"]["ready"], out["dpdk"]["next_step"] = (
         admin_status.dpdk_next_step(out, vendor_copy))
     out["build"] = checks["build"]
-    out["auth_required"] = bool(_AUTH_TOKEN_MAP)
+    out["auth_required"] = _login_needed()
     if checks["memory"]:
         not_read.append(("bad", "dpdk", checks["memory"]))
     out["problems"] = admin_status.problems(out, late, not_read)
@@ -24486,6 +24605,7 @@ def api_rdma_probe():
 
 
 @app.route("/api/rdma/test_ifaces/validate", methods=["POST"])
+@require_role("viewer")
 def api_rdma_test_ifaces_validate():
     """Validate operator-proposed (iface, CIDR) entries WITHOUT
     applying. Returns the same shape `apply` would refuse —
@@ -24509,6 +24629,7 @@ def api_rdma_test_ifaces_validate():
 
 
 @app.route("/api/rdma/test_ifaces/configure", methods=["POST"])
+@require_role("operator")
 def api_rdma_test_ifaces_configure():
     """Apply runtime test IPs. Always validates first; refuses
     apply on any error-severity issue. On success returns the
@@ -24543,6 +24664,7 @@ def api_rdma_test_ifaces_configure():
 
 
 @app.route("/api/rdma/test_ifaces/cleanup", methods=["POST"])
+@require_role("operator")
 def api_rdma_test_ifaces_cleanup():
     """Undo a configure. `state_id` cleans one record; omit it to
     clean ALL netgen-applied test IPs (operator-triggered
@@ -31070,7 +31192,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     import uuid as _uuid
     import requests as _req
 
-    base_url = "http://127.0.0.1:5050"
+    base_url = _SELF_URL
     attempts = []
     lo_pps = 0
     hi_pps = max(int(link_pps), 1)
@@ -31169,7 +31291,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         try:
             _req.post(f"{base_url}/api/traffic/start",
                       json={"streams": {f"Port:{tx_iface}": [stream_data]}},
-                      timeout=10)
+                      headers=own_calls.login(), timeout=10)
         except Exception as e:
             logging.warning(f"[RFC 2544] start failed: {e}")
 
@@ -31204,7 +31326,7 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             _req.post(f"{base_url}/api/traffic/stop",
                       json={"streams": [{"interface": tx_iface,
                                           "stream_id": stream_id}]},
-                      timeout=15)
+                      headers=own_calls.login(), timeout=15)
         except Exception as e:
             logging.warning(f"[RFC 2544] stop failed: {e}")
         tx_window_end = _t.monotonic()
@@ -31221,7 +31343,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         def _read_stats_once():
             try:
                 _r = _req.get(f"{base_url}/api/streams/stats",
-                              params={"status": "all"}, timeout=10)
+                              params={"status": "all"},
+                              headers=own_calls.login(), timeout=10)
                 _streams = _r.json().get("active_streams", []) if _r.ok else []
                 _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
                 if _ours is None:
@@ -31540,6 +31663,7 @@ def rfc2544_start():
 
 
 @app.route("/api/rfc2544/stop", methods=["POST"])
+@require_role("operator")
 def rfc2544_stop():
     """Cooperatively cancel a running RFC 2544 test.
 
@@ -31564,8 +31688,9 @@ def rfc2544_stop():
     if was_running and sid and iface:
         try:
             _req.post(
-                "http://127.0.0.1:5050/api/traffic/stop",
+                f"{_SELF_URL}/api/traffic/stop",
                 json={"streams": [{"interface": iface, "stream_id": sid}]},
+                headers=own_calls.login(),
                 timeout=5,
             )
         except Exception as e:
@@ -31919,6 +32044,7 @@ def latency_stats():
 
 
 @app.route("/api/latency/stop", methods=["POST"])
+@require_role("operator")
 def latency_stop():
     """Stop the latency sampler for an interface (or all if no iface)."""
     data = request.get_json(silent=True) or {}
@@ -32300,7 +32426,8 @@ def main(argv=None):
     parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "5050")))
     args = parser.parse_args(argv)
-    
+    _call_self_on(args.port)
+
     # Orphan tx_worker sweep on startup. If the previous netgen-server
     # was SIGKILL'd (or this host rebooted into a fresh process while
     # tx_worker was still alive), the launcher's atexit/finally block
@@ -33083,6 +33210,7 @@ def main(argv=None):
     
     # External Device Management API Endpoints
     @app.route("/api/device/add-external", methods=["POST"])
+    @require_role("operator")
     def add_external_device():
         """Add external network device"""
         try:

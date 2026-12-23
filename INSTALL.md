@@ -163,19 +163,18 @@ rm -rf ~/.config/netgen-client
 
 ## Auth (optional)
 
-By default the server is open. To require a bearer token:
+By default the server is open. To require a token, run this on the server:
 
 ```bash
-# In /etc/systemd/system/netgen-server.service.d/auth.conf
-[Service]
-Environment=NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)
-```
-
-```bash
+DROPIN=/etc/systemd/system/netgen-server.service.d
+sudo mkdir -p /etc/netgen $DROPIN
+sudo install -m 600 /dev/null /etc/netgen/auth.env          # only root can read it
+echo "NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)" | sudo tee /etc/netgen/auth.env
+printf '[Service]\nEnvironmentFile=/etc/netgen/auth.env\n' | sudo tee $DROPIN/auth.conf
 sudo systemctl daemon-reload && sudo systemctl restart netgen-server
 ```
 
-Then clients pass `Authorization: Bearer <token>` headers. Per-endpoint role gating (admin / operator / viewer) is wired in via `@require_role`.
+The fourth line prints the token. Set the same `NETGEN_AUTH_TOKEN` on the computer where you start the client; other callers send the header `Authorization: Bearer <token>`. Do not write `$(...)` into the systemd file itself: systemd does not run it. For several people with different rights (viewer / operator / admin), see "Per-role tokens" in `API_GUIDE.md`. If the setting has a mistake, the server refuses all calls and `sudo journalctl -u netgen-server` says what is wrong.
 
 ---
 

@@ -99,7 +99,9 @@ The GUI client and `netgen-cli` auto-inject the bearer header when `NETGEN_AUTH_
 {"ok": false, "error": "insufficient role: this endpoint requires 'operator'"}
 ```
 
-Older unannotated endpoints (everything pre-0.2.1) still gate on token presence but don't role-check yet. Migration is incremental; see CHANGELOG for which endpoints currently enforce roles.
+Every endpoint that changes something has a role. Reading needs any valid token. These need **admin**, because they remove things or act on the whole server: removing or cleaning up devices, resetting an interface, turning a card on or off, binding cards to DPDK, hugepages, installs and upgrades, restart, reboot, and restoring or cleaning the device database.
+
+**A setting with a mistake** (unreadable JSON, an unknown role, an empty token, or `$(...)` that nobody ran) does not open the server. If no usable token is left, every call except `/api/health` returns HTTP 503 with `"code": "LOGIN_SETTINGS"` until the setting is corrected and the server is restarted.
 
 ---
 

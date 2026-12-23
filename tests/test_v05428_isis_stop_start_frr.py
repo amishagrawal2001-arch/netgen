@@ -2392,7 +2392,8 @@ def test_import_of_a_device_without_isis(rig, quiet_host, refused):
         rig.frr.reject[f"no {ROUTER}"] = "% Unknown command: no router isis CORE"
     device = json.loads(json.dumps(dict(rig.row(), protocols=["BGP"], isis_config={}), default=str))
 
-    def _local_post(url, json=None, timeout=None):
+    def _local_post(url, json=None, headers=None, timeout=None):
+        assert headers["Authorization"], "refused once the server has a login"
         resp = rig.post(url[url.index("/api/"):], json)
         return MagicMock(status_code=resp.status_code, text=resp.get_data(as_text=True), json=resp.get_json)
 

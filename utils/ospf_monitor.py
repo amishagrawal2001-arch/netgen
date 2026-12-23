@@ -14,6 +14,8 @@ from typing import Dict, List, Optional, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import queue
 
+from utils import own_calls
+
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -242,7 +244,7 @@ class OSPFStatusMonitor:
             # Make API call to get OSPF status
             url = f"{self.server_url}/api/ospf/status/{device_id}"
             logger.info(f"[OSPF MONITOR] Making API call to: {url}")
-            response = requests.get(url, timeout=10)
+            response = requests.get(url, headers=own_calls.login(), timeout=10)
             
             logger.info(f"[OSPF MONITOR] API response status: {response.status_code}")
             

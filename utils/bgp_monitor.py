@@ -13,6 +13,8 @@ from typing import Dict, List, Optional, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import queue
 
+from utils import own_calls
+
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -215,6 +217,7 @@ class BGPStatusMonitor:
             # Call the server's BGP status API
             response = requests.get(
                 f"{self.server_url}/api/bgp/status/{device_id}",
+                headers=own_calls.login(),
                 timeout=10
             )
 
