@@ -1518,6 +1518,12 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
         if stdout:
             logger.debug(f"[ISIS START] vtysh output:\n{stdout}")
 
+        # v0.5.428: as in configure; vtysh exits 0 here as well
+        if "isisd is not running" in stdout.lower():
+            logger.error(f"[ISIS START] Unable to start ISIS for {device_name}: isisd is not running")
+            _note_isis_error("isisd is not running")
+            return False
+
         # v0.5.417 (audit stream-FF3): vtysh returns rc=0 even when
         # it rejects individual lines; scan output for `%` markers.
         if exit_code == 0 and _vtysh_output_has_error(stdout):

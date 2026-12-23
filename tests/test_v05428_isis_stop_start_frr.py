@@ -2401,6 +2401,7 @@ def test_device_start_creates_the_container_and_restores_isis(rig, quiet_host, m
 
 def _slow_isisd(container, seconds):
     """start-frr.sh starts isisd last, seconds after the container.
+    Until then a show fails, but vtysh exits 0 after a whole session.
     Returns the clock and the time.sleep that drives it."""
     clock = {"now": 0, "isisd_up": 0}
     start, run = container.start.side_effect, container.exec_run.side_effect
@@ -2411,7 +2412,7 @@ def _slow_isisd(container, seconds):
 
     def _exec(cmd, *_a, **_kw):
         if clock["now"] < clock["isisd_up"] and re.search("(show|router) isis", str(cmd)):
-            return _ExecResult(1, b"isisd is not running")
+            return _ExecResult(0 if "EOF" in str(cmd) else 1, b"isisd is not running")
         return run(cmd)
 
     container.start.side_effect = _start
@@ -2492,24 +2493,38 @@ WAITING = pytest.mark.parametrize("waiting", ["device-start", "device-apply"])
 
 
 @WAITING
+@pytest.mark.parametrize("when", [6, 8], ids=["isisd-down", "isisd-up"])
 @pytest.mark.parametrize("request_, status, left", [
     (lambda rig: rig.apply(_client_config(metric="77")), 200, ("77", "77")),
     (lambda rig: rig.toggle("stop"), 200, ("", "10")),
     (lambda rig: rig.toggle("start", _client_config(metric="77")), 200, ("77", "10")),
     (lambda rig: rig.apply(_client_config(metric="77", ipv4_enabled=False)), 500, ("", "77")),
 ], ids=["apply", "stop", "start", "apply-without-family"])
-def test_isis_changed_while_an_older_config_waits_for_isisd(rig, quiet_host, waiting, request_, status, left):
+def test_isis_changed_while_an_older_config_waits_for_isisd(rig, quiet_host, waiting, when, request_, status, left):
     """It answered 200, and seconds later the old config was back."""
-    resp = _wait_for_isisd_and(rig, waiting, 8, lambda: request_(rig))
+    resp = _wait_for_isisd_and(rig, waiting, when, lambda: request_(rig))
     assert resp.status_code == status, resp.get_json()
     assert _metrics(rig) == left
 
 
 @WAITING
 def test_failed_request_does_not_stop_a_waiting_config(rig, quiet_host, waiting):
-    resp = _wait_for_isisd_and(rig, waiting, 6, lambda: rig.toggle("stop"))
+    """Start used to answer 200 while isisd was down."""
+    resp = _wait_for_isisd_and(rig, waiting, 5, lambda: rig.toggle("start", _client_config(metric="77")), isisd_up=11)
     assert resp.status_code == 500
+    assert resp.get_json()["error"] == "Failed to start ISIS: isisd is not running"
     assert _metrics(rig) == ("10", "10")
+
+
+def test_start_without_isisd_fails_in_time(rig):
+    """The client gives a Start 10 s."""
+    rig.add_device()
+    clock, sleep = _slow_isisd(rig.mgr.client.containers.get.return_value, 0)
+    clock["isisd_up"] = 999
+    with patch("time.sleep", side_effect=sleep):
+        assert rig.toggle("start").status_code == 500
+    assert clock["now"] < 8
+    assert not rig.row()["isis_running"]
 
 
 def test_isis_applied_before_isisd_of_a_starting_device_is_up(rig, quiet_host):

@@ -3748,6 +3748,11 @@ def device_isis_start():
             logging.info(f"[ISIS START] Waiting 5 seconds for FRR daemons to initialize...")
             time.sleep(5)
         
+        # v0.5.428: Device Start may still be busy with this device. Not
+        # longer: the client gives a Start 10 s.
+        from utils.isis import wait_for_isisd
+        wait_for_isisd(device_id, device_name, attempts=5)
+        
         # Start ISIS: if still minimal config, use full configure to ensure router/interface lines
         if not isis_config or not isis_config.get("area_id") or not isis_config.get("system_id"):
             from utils.isis import configure_isis_neighbor
