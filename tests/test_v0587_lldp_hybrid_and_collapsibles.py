@@ -50,6 +50,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import health, page, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -145,61 +147,34 @@ def test_lldp_parser_extracts_juniper_neighbor_from_real_srv06_shape():
 
 
 def test_admin_html_uses_details_collapse_for_three_sections():
-    src = _src()
-    # Three <details class="collapse"> blocks inside System Info card.
-    sys_idx = src.find('id="card-system-info"')
-    end_idx = src.find('</div>', sys_idx + 5000)
-    block = src[sys_idx:end_idx + 6]
-    assert block.count('<details class="collapse"') >= 3, (
-        "Not all three System Info sub-sections are collapsible"
-    )
-    # Host hardware open by default.
-    assert '<details class="collapse" open>' in block
-    # Each has a summary with a meta hint.
-    assert 'p-sys-summary' in block
-    assert 'p-sys-disks-meta' in block
-    assert 'p-sys-blockdev-meta' in block
+    """Long lists are in sections that start closed."""
+    html = page()
+    for section in ("card-system-info", "card-mounts", "card-blockdev"):
+        assert f'<details class="collapse" id="{section}">' in html
 
 
 def test_collapse_css_styles_defined():
-    src = _src()
-    # Custom chevron + hover + open-rotated styles.
-    assert 'details.collapse' in src
-    assert '::-webkit-details-marker { display: none' in src, (
-        "Native disclosure triangle still showing — looks unpolished"
-    )
-    # Rotating chevron.
-    assert "rotate(90deg)" in src
-    assert "::before" in src
+    """The browser's own triangle shows that a section opens."""
+    html = page()
+    assert "details.collapse > summary { cursor: pointer;" in html
+    assert "::-webkit-details-marker" not in html
 
 
 def test_admin_js_populates_summary_meta():
-    src = _src()
-    # CPU + RAM + distro fragments in the host-hardware summary.
-    assert "p-sys-summary" in src
-    assert "cores_logical" in src
-    assert "GiB RAM" in src
-    # Mount + device counts.
-    assert "p-sys-disks-meta" in src
-    assert "mount${" in src or "mount`" in src or "mounts" in src
-    assert "p-sys-blockdev-meta" in src
-    assert "disk${" in src or "device${" in src
+    """A closed section already tells the most important part."""
+    out = run_page("""
+        return [t.text('#p-sys-summary'), t.text('#p-sys-disks-meta'), t.text('#p-sys-blockdev-meta')];
+    """, health_answer=health(disk={
+        "mounts": [{"mountpoint": "/", "device": "/dev/sda1", "fstype": "ext4",
+                    "total_mb": 1000, "free_mb": 500, "used_pct": 50}],
+        "block_devices": [
+            {"name": "sda", "parent": None, "type": "disk", "size_bytes": 1},
+            {"name": "sda1", "parent": "sda", "type": "part",
+             "size_bytes": 1}]}))
+    assert out == ["96 cores, 64 GB memory, Ubuntu 24.04", "1", "1 drive"]
 
 
 # ─── Professional polish ───
-
-
-def test_card_h2_has_subtle_divider():
-    src = _src()
-    css_m = re.search(
-        r"\.card h2 \{[^}]+\}",
-        src,
-    )
-    assert css_m
-    css = css_m.group(0)
-    assert "border-bottom" in css, (
-        "Card h2 no longer has the subtle bottom border (polish lost)"
-    )
 
 
 def test_pyproject_version_at_least_0587():

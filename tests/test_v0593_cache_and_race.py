@@ -35,6 +35,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
+_OPEN_TWICE = """
+    const n = () => t.calls.filter(c => c.path.endsWith('/details')).length;
+    const toggle = () => t.click('button[data-act="details"]');
+    await toggle(); await toggle();
+"""
+_DETAILS = {"GET /api/admin/iface/ens2f0/details": {"json": {"sections": {}}}}
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -145,31 +154,22 @@ def test_iface_up_down_reset_call_cache_invalidate():
 
 
 def test_iface_details_cache_has_ttl():
-    src = _src()
-    assert "_IFACE_DETAILS_TTL_MS" in src, (
-        "JS details cache has no TTL — stale forever once "
-        "opened"
-    )
-    # Default TTL must be a small positive number.
-    m = re.search(r"_IFACE_DETAILS_TTL_MS\s*=\s*(\d+)", src)
-    assert m
-    ttl = int(m.group(1))
-    assert 5000 <= ttl <= 60000, (
-        f"TTL {ttl}ms is too short or too long"
-    )
+    """Details are kept for some seconds, not for ever."""
+    out = run_page(_OPEN_TWICE + """
+        await t.advance(5000); await toggle(); const soon = n(); await toggle();
+        await t.advance(60000); await toggle(); return [soon, n()];
+    """, cards=[card()], extra=_DETAILS)
+    assert out == [1, 2]
 
 
 def test_iface_details_cache_invalidated_after_lifecycle():
-    src = _src()
-    assert "_invalidateIfaceDetails" in src
-    # Called from the success path of ifaceLifecycle.
-    idx = src.find("async function ifaceLifecycle(")
-    assert idx > 0
-    body = src[idx:idx + 3000]
-    assert "_invalidateIfaceDetails(iface.name)" in body, (
-        "Lifecycle handler doesn't invalidate the drawer "
-        "cache — stale data shown on re-open"
-    )
+    """After a reset the details are read again at once."""
+    out = run_page(_OPEN_TWICE + """
+        await t.click('button[data-act="reset"]'); await t.click('#ask-ok');
+        await toggle(); return n();
+    """, cards=[card()], extra={**_DETAILS, "POST /api/admin/iface/ens2f0/reset": {
+        "json": {"success": True}}})
+    assert out == 2
 
 
 # ─── M5: upgrade state lock ───

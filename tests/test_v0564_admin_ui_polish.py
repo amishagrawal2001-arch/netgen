@@ -26,128 +26,73 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 
-_SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
+from tests._admin_page import card, health, run_page
 
-
-def _src() -> str:
-    return _SERVER.read_text()
+_NO_VFIO = {"vfio": {"vfio_loaded": False, "vfio_pci_loaded": False},
+            "iommu": {"enabled": False}}
 
 
 def test_hugepages_pill_is_tri_state():
-    """The hugepages color must distinguish three states:
-    total=0 → bad; free=0 (with total>0) → warn; otherwise → ink."""
-    src = _src()
-    # The set-color expression must reference both `total === 0`
-    # AND `free === 0`.
-    m = re.search(
-        r"p-hugepages[\s\S]{0,80}?style\.color\s*=\s*\([\s\S]+?\);",
-        src,
-    )
-    assert m, "p-hugepages color expression not located"
-    expr = m.group(0)
-    assert "total === 0" in expr, (
-        "Tri-state missing total === 0 branch"
-    )
-    assert "free === 0" in expr, (
-        "Tri-state missing free === 0 branch — exhausted state "
-        "is invisible"
-    )
-    assert "var(--warn)" in expr, (
-        "Free-exhausted branch doesn't use var(--warn) — operator "
-        "can't visually distinguish from healthy"
-    )
+    """No pages, all pages taken and pages free look different. "All in
+    use" is what a leaked DPDK process looks like."""
+    def shown(**pages):
+        return run_page("""
+            const v = t.$('#p-hugepages'), c = v.children[0];
+            return [v.textContent, c ? c.className : ''];
+        """, health_answer=health(hugepages=pages))
+    assert shown(total=0, free=0, per_size={"2MB": 0, "1GB": 0}) == \
+        ["None", "t-warn"]
+    assert shown(total=1024, free=0) == \
+        ["all in use of 1,024 pages (2 GB)", "t-warn"]
+    assert shown(total=1024, free=1000) == \
+        ["1,000 free of 1,024 pages (2 GB)", ""]
 
 
 def test_toast_fail_helper_includes_output_and_stderr():
-    """The shared error-toast helper must fall through to
-    `output` and `stderr` when message+error are missing."""
-    src = _src()
-    m = re.search(
-        r"function toastFailDetailed\([\s\S]+?\}\n",
-        src,
-    )
-    assert m, "toastFailDetailed helper not defined"
-    body = m.group(0)
+    """Some endpoints put the real reason in `output` or `stderr`; it must
+    reach the operator."""
     for field in ("message", "error", "output", "stderr"):
-        assert f"d?.{field}" in body or f"d.{field}" in body, (
-            f"toastFailDetailed doesn't surface .{field}"
-        )
+        out = run_page("""
+            await t.click('#btn-load-modules'); return t.toasts();
+        """, health_answer=health(**_NO_VFIO), cards=[card()], extra={
+            "POST /api/dpdk/load_modules": {
+                "status": 500, "json": {"success": False,
+                                        field: "modprobe says no"}}})
+        assert "modprobe says no" in out[0], field
 
 
-def test_with_button_busy_helper_defined():
-    src = _src()
-    assert "function withButtonBusy(" in src, (
-        "withButtonBusy helper not defined"
-    )
+def test_button_comes_back_after_an_error():
+    """An answer that never comes, or is not JSON, must not leave the
+    button off."""
+    for answer in ("down", {"status": 500, "text": "<h1>Error</h1>"}):
+        out = run_page("""
+            await t.click('#btn-load-modules');
+            return [t.$('#btn-load-modules').disabled, t.toasts().length];
+        """, health_answer=health(**_NO_VFIO), cards=[card()], extra={
+            "POST /api/dpdk/load_modules": answer})
+        assert out == [False, 1]
 
 
-def test_with_button_busy_uses_finally_to_reset():
-    """The helper must re-enable the button in `finally` — a
-    thrown exception can't be allowed to leave the button stuck.
-    Match the helper body broadly enough to include the finally
-    branch (which sits after a try block that has its own
-    closing brace)."""
-    src = _src()
-    # The helper is short (~6 lines). Take 400 chars after the
-    # signature.
-    idx = src.find("function withButtonBusy(")
-    assert idx >= 0
-    body = src[idx:idx + 400]
-    assert "finally" in body, (
-        "withButtonBusy doesn't reset disabled in finally"
-    )
-    assert "disabled = false" in body, (
-        "withButtonBusy doesn't reset disabled at all"
-    )
-
-
-def _handler_body(src: str, btn_id: str) -> str:
-    """Locate a button click handler and capture ~1500 chars so
-    the full handler body (with nested withButtonBusy callback)
-    is included. Bracket-counting regex is overkill here."""
-    needle = f"$('{btn_id}').addEventListener("
-    idx = src.find(needle)
-    assert idx >= 0, f"{btn_id} handler not located"
-    return src[idx:idx + 1500]
-
-
-def test_load_modules_handler_uses_button_busy():
-    src = _src()
-    body = _handler_body(src, "btn-load-modules")
-    assert "withButtonBusy" in body, (
-        "btn-load-modules click handler doesn't wrap in "
-        "withButtonBusy — triple-clicks still race"
-    )
-
-
-def test_config_iommu_handler_uses_button_busy():
-    src = _src()
-    body = _handler_body(src, "btn-config-iommu")
-    assert "withButtonBusy" in body, (
-        "btn-config-iommu handler not button-busy guarded"
-    )
-
-
-def test_config_hp_handler_uses_button_busy():
-    src = _src()
-    body = _handler_body(src, "btn-config-hp")
-    assert "withButtonBusy" in body, (
-        "btn-config-hp handler not button-busy guarded"
-    )
-
-
-def test_handlers_use_toast_fail_detailed():
-    """All three button handlers must call toastFailDetailed on
-    failure (instead of the bare `'Failed: ' + d.message ||
-    d.error` form)."""
-    src = _src()
-    for btn in ("btn-load-modules", "btn-config-iommu", "btn-config-hp"):
-        body = _handler_body(src, btn)
-        assert "toastFailDetailed" in body, (
-            f"{btn} handler doesn't use toastFailDetailed — error "
-            f"details still get lost"
-        )
+@pytest.mark.parametrize("button, path, asks", [
+    ("btn-load-modules", "/api/dpdk/load_modules", False),
+    ("btn-config-iommu", "/api/dpdk/iommu", True),
+    ("btn-config-hp", "/api/dpdk/hugepages", True),
+])
+def test_second_click_does_not_start_it_twice(button, path, asks):
+    """The button is off while its request runs, so a triple click sends
+    one request."""
+    out = run_page("""
+        const b = t.$('#%s');
+        for (let i = 0; i < 3; i++) if (!b.disabled) b.click();
+        await t.settle();
+        if (%s) await t.click('#ask-ok');
+        return t.posts('%s').length;
+    """ % (button, "true" if asks else "false", path),
+        health_answer=health(**_NO_VFIO), cards=[card()], extra={
+            f"POST {path}": {"json": {"success": True}}})
+    assert out == 1
 
 
 def test_pyproject_version_at_least_0564():

@@ -23,6 +23,8 @@ from unittest import mock
 
 import pytest
 
+from tests._admin_page import card, run_page
+
 
 _SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
 _STREAM_DIALOG = Path(__file__).resolve().parents[1] / "widgets" / "stream_dialog.py"
@@ -228,16 +230,25 @@ def test_stream_dialog_restores_rx_engine_on_load():
 # ─── Admin console drawer button ───
 
 
-def test_admin_drawer_has_rx_worker_buttons(server):
-    """The Live counters tile in the iface drawer must include
-    a Start rx_worker button — the third deliverable."""
-    src = Path(_SERVER).read_text()
-    # Buttons rendered in the drawer HTML
-    assert "Start rx_worker" in src
-    # JS wires them to the endpoints
-    assert "wireRxWorkerButtons" in src
-    assert "/api/admin/dpdk/rx/start" in src
-    assert "/api/admin/dpdk/rx/stop" in src
+def test_admin_drawer_has_rx_worker_buttons():
+    """The details of a card can start and stop a DPDK receive counter —
+    the third deliverable."""
+    out = run_page("""
+        await t.click('button[data-act="details"]');
+        await t.click('.rxw-start');
+        const running = [t.$('.rxw-start').hidden, t.$('.rxw-stop').hidden];
+        await t.click('.rxw-stop');
+        return {running, start: t.posts('/api/admin/dpdk/rx/start')[0].body,
+                stop: t.posts('/api/admin/dpdk/rx/stop')[0].body};
+    """, cards=[card()], extra={
+        "GET /api/admin/iface/ens2f0/details": {"json": {"sections": {}}},
+        "GET /api/admin/iface/ens2f0/counters": {"json": {"ts_ns": 1}},
+        "POST /api/admin/dpdk/rx/start": {"json": {"status": "started"}},
+        "POST /api/admin/dpdk/rx/stop": {"json": {"status": "stopped"}}})
+    assert out["running"] == [True, False]
+    assert out["start"] == {"stream_id": "iface-rxw-ens2f0",
+                            "pci_bdf": "0000:3b:00.0", "duration_s": 60}
+    assert out["stop"] == {"stream_id": "iface-rxw-ens2f0"}
 
 
 def test_admin_drawer_resolves_pci_bdf_from_counters(server):

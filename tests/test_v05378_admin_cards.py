@@ -25,6 +25,8 @@ import re
 import sys
 from pathlib import Path
 
+from tests._admin_page import health, run_page
+
 _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
@@ -39,25 +41,6 @@ def _read(rel: str) -> str:
 
 def test_server_ast_parses():
     ast.parse(_read("run_tgen_server.py"))
-
-
-# ─── Marker presence ───
-
-
-def test_marker_cache_flush():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.378 (audit admin-cache-flush-card)" in src
-
-
-def test_marker_journal():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.378 (audit admin-journal-card)" in src
-
-
-def test_marker_log_source():
-    src = _read("run_tgen_server.py")
-    # HTML site + JS helper + 3 install-start hookups
-    assert src.count("v0.5.378 (audit admin-log-source-header)") >= 4
 
 
 # ─── G1: Cache Flush card ───
@@ -77,13 +60,14 @@ def test_g1_html_elements_present():
 
 
 def test_g1_click_handler_posts_to_endpoint():
-    src = _read("run_tgen_server.py")
-    _start = src.index("v0.5.378 (audit admin-cache-flush-card): Cache Flush handler")
-    body = src[_start:_start + 3000]
-    assert "/api/admin/caches/flush" in body
-    assert "method: 'POST'" in body
-    # Iterates each checked kind (not just one bulk 'all' call).
-    assert "for (const _k of _kinds)" in body
+    """One POST for each ticked kind, not one for everything."""
+    out = run_page("""
+        await t.click('#cache-which-lldp'); await t.click('#btn-cache-flush');
+        return {kinds: t.posts('/api/admin/caches/flush').map(c => c.body.which),
+                says: t.text('#cache-flush-result')};
+    """, extra={"POST /api/admin/caches/flush": {"json": {"ok": True}}})
+    assert out["kinds"] == ["ethtool", "drvinfo", "iface_details"]
+    assert out["says"].startswith("Done.")
 
 
 def test_g1_endpoint_still_admin_gated():
@@ -108,65 +92,64 @@ def test_g2_html_elements_present():
         assert f'id="{_id}"' in src
 
 
+_JOURNAL = ["Dec 24 srv netgen: INFO fine", "Dec 24 srv netgen: INFO fine 2",
+            "Dec 24 srv netgen: INFO fine 3", "Dec 24 srv netgen: ERROR broken"]
+
+
 def test_g2_loader_function_fetches_endpoint():
-    src = _read("run_tgen_server.py")
-    _start = src.index("v0.5.378 (audit admin-journal-card): Journal viewer")
-    body = src[_start:_start + 3000]
-    assert "async function _loadJournal()" in body
-    assert "/api/admin/journal?lines=" in body
-    # Filter chip actually filters.
-    assert "/\\bWARNING\\b|\\bERROR\\b|\\bCRITICAL\\b|\\bSEVERE\\b/" in body \
-        or "WARNING" in body
+    """Asks the server for warnings and errors of the last day. A server
+    that ignores the filter must not make old problems look like none."""
+    out = run_page("""
+        await t.open('#card-journal');
+        return {asked: t.calls.map(c => c.path).filter(p => p.includes('journal')),
+                text: t.$('#journal-view').textContent, note: t.text('#journal-note')};
+    """, extra={"GET /api/admin/journal": {"json": {"lines": _JOURNAL}}})
+    assert out["asked"] == [
+        "/api/admin/journal?lines=500&level=warning&since_hours=24"]
+    assert out["text"] == "Dec 24 srv netgen: ERROR broken"
+    assert "Only the newest 500 lines were searched" in out["note"]
 
 
-def test_g2_auto_loads_once_on_dom_ready():
-    """Auto-load on first render so operators see journal content
-    without clicking Refresh."""
-    src = _read("run_tgen_server.py")
-    _start = src.index("v0.5.378 (audit admin-journal-card): Journal viewer")
-    body = src[_start:_start + 3500]
-    assert "_journalLoadedOnce" in body
-    assert "DOMContentLoaded" in body
+def test_g2_all_lines_on_request():
+    out = run_page("""
+        await t.open('#card-journal'); await t.click('#journal-only-warn');
+        return {asked: t.calls[t.calls.length - 1].path,
+                text: t.$('#journal-view').textContent};
+    """, extra={"GET /api/admin/journal": {"json": {"lines": _JOURNAL}}})
+    assert out["asked"] == "/api/admin/journal?lines=200"
+    assert out["text"] == "\n".join(_JOURNAL)
+
+
+def test_g2_loads_when_the_section_is_opened():
+    """The log is in a closed section. Opening it shows the lines without
+    pressing Refresh; before that nothing is read."""
+    out = run_page("""
+        const n = () => t.calls.filter(c => c.path.includes('journal')).length;
+        const before = n(); await t.open('#card-journal'); return [before, n()];
+    """, extra={"GET /api/admin/journal": {"json": {"lines": []}}})
+    assert out == [0, 1]
 
 
 # ─── G3: Log-source label ───
 
 
-def test_g3_html_source_span_present():
-    src = _read("run_tgen_server.py")
-    assert 'id="log-source"' in src
-
-
-def test_g3_set_log_source_helper_defined():
-    src = _read("run_tgen_server.py")
-    assert "function _setLogSource(source)" in src
-    assert "window._setLogSource = _setLogSource" in src
-
-
-def test_g3_all_three_install_paths_call_set_log_source():
-    """DPDK / RDMA / Upgrade Wheel install-start handlers must
-    each call window._setLogSource() so the label updates when
-    their buffer takes over the shared <pre>."""
-    src = _read("run_tgen_server.py")
-    # 3 install-start CALL sites: DPDK / RDMA / Upgrade Wheel.
-    # (The export `window._setLogSource = _setLogSource` doesn't
-    # match `window._setLogSource(` — separate.)
-    _count = src.count("window._setLogSource(")
-    assert _count >= 3, (
-        f"Expected ≥3 window._setLogSource call sites "
-        f"(DPDK + RDMA + Upgrade install-start); got {_count}"
-    )
-
-
-def test_g3_set_log_source_labels_are_distinct():
-    """Each install path must label the buffer with a distinct
-    string so the operator can distinguish DPDK vs RDMA vs
-    Upgrade."""
-    src = _read("run_tgen_server.py")
-    for _label in ("'DPDK install'", "'RDMA install'", "'Upgrade wheel'"):
-        assert f"window._setLogSource({_label})" in src, (
-            f"Log-source hookup missing label: {_label}"
-        )
+def test_g3_all_three_installs_name_the_log_they_show():
+    """DPDK, RDMA and upgrade share one log. While one runs the page shows
+    its log and says whose it is."""
+    for flag, kind, title in (("install_running", "dpdk", "DPDK install"),
+                              ("rdma_install_running", "rdma", "RDMA install"),
+                              ("upgrade_running", "upgrade", "Upgrade")):
+        path = {"dpdk": "install_dpdk", "rdma": "install_rdma",
+                "upgrade": "upgrade_wheel"}[kind]
+        out = run_page("""
+            return {on: t.all('.log-tab').filter(b => b.getAttribute('aria-pressed') === 'true').map(b => b.dataset.source),
+                    says: t.text('#install-status'), log: t.$('#log').textContent};
+        """, health_answer=health(**{flag: True}), extra={
+            f"GET /api/admin/{path}/log": {
+                "json": {"running": True, "log": f"log of {kind}"}}})
+        assert out["on"] == [kind]
+        assert out["says"].startswith(f"{title} is running.")
+        assert out["log"] == f"log of {kind}"
 
 
 # ─── version guard ───
@@ -182,12 +165,6 @@ def test_pyproject_version_at_least_0578():
 
 
 # ─── regression guards ───
-
-
-def test_v0374_upgrade_wheel_card_intact():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.374 (audit admin-upgrade-wheel-card)" in src
-    assert 'id="btn-upgrade-wheel"' in src
 
 
 def test_v0374_restart_server_button_intact():

@@ -28,94 +28,49 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, page, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
-_SERVER = _REPO / "run_tgen_server.py"
-
-
-def _src() -> str:
-    return _SERVER.read_text()
-
-
-def _lifecycle_block() -> str:
-    src = _src()
-    idx = src.find("let lifecycleBtn = ''")
-    assert idx > 0, "lifecycleBtn block not found"
-    return src[idx:idx + 3000]
 
 
 def test_all_lifecycle_buttons_have_type_button():
-    """Every Up/Down/Reset button in the lifecycleBtn template
-    must have `type="button"` to prevent default submit behavior."""
-    block = _lifecycle_block()
-    # Count <button> tags in the lifecycle template.
-    button_tags = re.findall(r"<button\s+([^>]+)>", block)
-    # Filter to just lifecycle ones (have data-iface-action).
-    lifecycle = [b for b in button_tags if "data-iface-action" in b]
-    assert len(lifecycle) >= 3, (
-        f"Expected ≥3 lifecycle buttons, found {len(lifecycle)}"
-    )
-    for attrs in lifecycle:
-        assert 'type="button"' in attrs, (
-            f"Lifecycle button missing type=\"button\": {attrs[:80]}"
-        )
+    """Every button that does not send a form has `type="button"`, so a
+    click never reloads the page."""
+    out = run_page("""
+        return t.all('button').map(b => [b.getAttribute('type'), b.closest('form') !== null, b.textContent.trim()]);
+    """, cards=[card()])
+    assert len(out) > 20
+    for kind, in_form, text in out:
+        assert kind == "button" or (kind == "submit" and in_form), text
 
 
-def test_no_duplicate_style_attribute_in_lifecycle_template():
-    """v0.5.88 emitted `style="..." disabled style="..."` —
-    HTML5 parser drops the second style attr silently. Disabled
-    buttons looked normal. Anti-regression for that pattern."""
-    block = _lifecycle_block()
-    # Look at the literal template (between the backticks).
-    m = re.search(r'lifecycleBtn = `([\s\S]+?)`;', block)
-    assert m, "Couldn't extract lifecycleBtn template literal"
-    tmpl = m.group(1)
-    # No <button ...style="..." ... style="..."> patterns. We
-    # interpolate the dim/base style into a SINGLE style attr.
-    for line in tmpl.split("\n"):
-        if "<button" not in line:
-            continue
-        # Count quoted style="..." occurrences on the line.
-        # Should be 0 or 1.
-        n_style = line.count('style="')
-        assert n_style <= 1, (
-            f"Duplicate style attr on button line: {line.strip()}"
-        )
+def test_no_duplicate_attribute_on_a_button():
+    """v0.5.88 emitted `style="..." disabled style="..."`: browsers drop
+    the second one silently."""
+    tags = re.findall(r"<button\s[^>]*>", run_page(
+        "return t.$('#iface-table-wrap').innerHTML",
+        cards=[card(link="up"), card("ens2f1", "0000:3b:00.1", link="down")]))
+    assert len(tags) >= 10
+    for tag in tags:
+        names = re.findall(r'\s([\w-]+)(?==")', tag)
+        assert len(names) == len(set(names)), tag
 
 
-def test_click_handler_calls_preventdefault():
-    """The Up/Down/Reset click handler must call
-    ev.preventDefault() + ev.stopPropagation() defensively."""
-    src = _src()
-    # Anchor on the unique closest('button[data-iface-action]')
-    # selector in the new handler; back up to find the
-    # enclosing addEventListener.
-    needle = "closest('button[data-iface-action]')"
-    pos = src.find(needle)
-    assert pos > 0, "iface-action handler selector not found"
-    # Walk backwards to the addEventListener('click' opener.
-    start = src.rfind("document.addEventListener('click'", 0, pos)
-    assert start > 0
-    # Forward-scan for the matching closing `});`.
-    end = src.find("});", pos)
-    assert end > 0
-    body = src[start:end + 3]
-    assert "ev.preventDefault()" in body, (
-        "Handler doesn't call ev.preventDefault()"
-    )
-    assert "ev.stopPropagation()" in body, (
-        "Handler doesn't call ev.stopPropagation()"
-    )
+def test_forms_do_not_reload_the_page():
+    """The three forms stop the browser from sending them itself."""
+    out = run_page("""
+        return ['signin', 'hp-form', 'ip-modal-form'].map(i => t.$('#' + i).dispatch('submit').defaultPrevented);
+    """)
+    assert out == [True, True, True]
 
 
 def test_dim_style_uses_cursor_not_allowed():
-    """When a button is disabled (e.g. Up button on already-up
-    iface), the dim style should include cursor: not-allowed
-    so the UX matches the disabled state."""
-    block = _lifecycle_block()
-    assert "cursor: not-allowed" in block, (
-        "Disabled lifecycle button doesn't show not-allowed cursor"
-    )
+    """A button that is off looks off, the red one included."""
+    css = page()
+    rule = re.search(r"button:disabled \{([^}]*)\}", css).group(1)
+    assert "cursor: not-allowed" in rule
+    assert "button.danger.solid:enabled {" in css
 
 
 def test_pyproject_version_at_least_0590():

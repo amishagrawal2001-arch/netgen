@@ -50,6 +50,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
+_BIND = """
+    await t.click('button[data-act="bind"]'); await t.click('#ask-ok');
+"""
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -136,89 +142,56 @@ def test_dpdk_bind_force_true_bypasses_no_pmd_guard():
 
 
 def test_client_no_pmd_set_matches_server():
+    """The page hides Bind for the same drivers the server refuses."""
     src = _src()
-    # The JS NO_PMD set should mirror the server-side set.
-    m = re.search(
-        r"const NO_PMD = new Set\(\[([\s\S]+?)\]\);",
-        src,
-    )
-    assert m
-    js_set = m.group(1)
-    for drv in ("tg3", "e1000", "e1000e", "r8169"):
-        assert f"'{drv}'" in js_set, (
-            f"JS NO_PMD set missing {drv}"
-        )
+    start = src.index("_NO_PMD_DRIVERS = {")
+    server = re.findall(r'^    "(\w+)"', src[start:src.index("}", start)], re.M)
+    assert "tg3" in server
+    assert sorted(run_page("return [...NO_DPDK_DRIVER]")) == sorted(server)
 
 
-def test_client_renders_disabled_button_for_no_pmd():
-    src = _src()
-    # The renderer must mark the button `disabled` and use a
-    # different label when noPmd=true. Pre-fix v0.5.47 only
-    # tooltipped — the button stayed clickable.
-    assert "Bind (no PMD)" in src, (
-        "Disabled-bind button label not found"
-    )
-    # The disabled attr must be present in the noPmd branch.
-    m = re.search(
-        r"if\s+\(s\.noPmd\)\s*\{[\s\S]{0,300}?disabled",
-        src,
-    )
-    assert m, (
-        "Bind button isn't disabled in the noPmd branch"
-    )
-
-
-def test_client_state_carries_no_pmd_flag():
-    src = _src()
-    # The ifaceState helper must surface noPmd on the returned
-    # state object (not just hint).
-    assert "noPmd: noPmd" in src, (
-        "ifaceState() doesn't surface the noPmd flag"
-    )
+def test_client_renders_no_bind_button_for_no_pmd():
+    """By driver name, and also when the server says it itself."""
+    for row in (card(driver="tg3"), card(pmd_supported=False)):
+        out = run_page("""
+            return [t.all('button[data-act="bind"]').length, t.text('#iface-table-wrap tbody tr')];
+        """, cards=[row])
+        assert out[0] == 0
+        assert "Cannot be used with DPDK." in out[1]
 
 
 # ───────── Client-side fetch hardening ─────────
 
 
-def test_bind_interface_has_try_catch():
-    """The bindInterface fetch must be wrapped in try/catch so
-    network errors surface as a toast instead of looking like a
-    silent hang."""
-    src = _src()
-    idx = src.find("async function bindInterface(")
-    assert idx >= 0
-    body = src[idx:idx + 3500]
-    # try/catch around the fetch.
-    assert re.search(
-        r"try\s*\{\s*\n\s*r\s*=\s*await\s+fetch\(\s*['\"]/api/dpdk/bind['\"]",
-        body,
-    ), "bindInterface fetch isn't wrapped in try"
-    assert "catch (e)" in body, "bindInterface has no catch clause"
+def test_bind_interface_tells_a_lost_connection():
+    """A network error is shown, and does not look like a silent hang."""
+    out = run_page(_BIND + "return t.toasts().join(' ');", cards=[card()],
+                   extra={"POST /api/dpdk/bind": "down"})
+    assert "The server does not answer." in out
 
 
 def test_bind_interface_immediate_progress_toast():
-    """Operator should see "Binding <iface>…" toast on click,
-    so the 5-30s subprocess wait isn't perceived as a hang."""
-    src = _src()
-    idx = src.find("async function bindInterface(")
-    body = src[idx:idx + 3500]
-    assert re.search(
-        r"toast\(`Binding\s+\$\{iface\.name",
-        body,
-    ), "No immediate `Binding <iface>` toast"
+    """A bind takes 5 to 30 s, so the page says at once that it runs."""
+    out = run_page(_BIND + "return t.toasts()[0];", cards=[card()],
+                   extra={"POST /api/dpdk/bind": {"json": {"success": True}}})
+    assert out.startswith("Binding ens2f0.")
 
 
 def test_bind_interface_handles_no_pmd_409():
-    """When server returns 409 + code=NO_PMD, the client must
-    show a tailored confirm dialog with force=true override —
-    not the generic 'unknown error' toast."""
-    src = _src()
-    idx = src.find("async function bindInterface(")
-    body = src[idx:idx + 3500]
-    assert re.search(
-        r"r\.status\s*===\s*409\s*&&\s*data\.code\s*===\s*['\"]NO_PMD['\"]",
-        body,
-    ), "bindInterface doesn't special-case the NO_PMD 409"
+    """The server says no because DPDK has no driver: the page asks, and
+    only then sends force."""
+    refusal = {"status": 409, "json": {
+        "success": False, "code": "NO_PMD", "can_force": True,
+        "error": "DPDK does not support tg3. Use force=true to override."}}
+    out = run_page(_BIND + """
+        const q = t.question(), sent = t.posts('/api/dpdk/bind').length;
+        await t.click('#ask-ok');
+        return {q, sent, last: t.posts('/api/dpdk/bind').pop().body.force};
+    """, cards=[card()], extra={"POST /api/dpdk/bind": [
+        refusal, {"json": {"success": True}}]})
+    assert out["q"].startswith("DPDK cannot use this card")
+    assert "force=true" not in out["q"]
+    assert out["sent"] == 1 and out["last"] is True
 
 
 # ───────── Version ─────────

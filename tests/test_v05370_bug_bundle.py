@@ -78,42 +78,6 @@ def test_netgen_upgrade_ast_parses():
     ast.parse(_upgrade_src())
 
 
-# ─── B1: loadHealth typo ───
-
-
-def test_b1_loadhealth_typo_fixed():
-    """Pre-fix: `if (typeof loadHealth === 'function') loadHealth();`
-    at the RDMA install completion path. `loadHealth` doesn't
-    exist (real name is `refreshHealth`) so the typeof guard
-    swallowed the error and the RDMA card silently stayed
-    stale. Post-fix must call `refreshHealth`."""
-    src = _server_src()
-    # Locate _pollRdmaLog through to its click handler.
-    start = src.index("async function _pollRdmaLog")
-    end = src.index("if ($('btn-install-rdma'))", start)
-    body = src[start:end]
-    # Strip JS/Python comment lines so a comment REFERENCING
-    # `loadHealth()` for context doesn't trip us — the actual
-    # call must be gone but the historical note is fine.
-    non_comment = "\n".join(
-        _l for _l in body.splitlines()
-        if not _l.lstrip().startswith("//")
-        and not _l.lstrip().startswith("#")
-    )
-    assert "loadHealth()" not in non_comment, (
-        "v0.5.367 loadHealth() typo not cleaned up in _pollRdmaLog"
-    )
-    # The corrected call must be there.
-    assert "refreshHealth()" in body, (
-        "_pollRdmaLog doesn't call refreshHealth after Install"
-    )
-
-
-def test_b1_marker():
-    assert "v0.5.370 (audit rdma-card-no-refresh-after-install)" \
-        in _server_src()
-
-
 # ─── B2: SEC — restart/reboot role gate ───
 
 
@@ -432,16 +396,6 @@ def test_v0368_upgrade_wheel_restart_marker_intact():
     branch."""
     src = _server_src()
     assert "v0.5.368 (audit upgrade-wheel-legacy-no-restart)" in src
-
-
-def test_v0367_rdma_install_button_still_wired():
-    """v0.5.367 button + click handler must survive since
-    v0.5.370 touched the same _pollRdmaLog function."""
-    src = _server_src()
-    assert 'id="btn-install-rdma"' in src
-    assert "_pollRdmaLog" in src
-    # Regression guard: click handler still exists.
-    assert "btn-install-rdma').addEventListener" in src
 
 
 def test_v093_rdma_install_toctou_fix_still_intact():

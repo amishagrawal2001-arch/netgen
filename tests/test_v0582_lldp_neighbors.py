@@ -41,6 +41,18 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
+_NEIGHBOR = {"sys_name": "leaf-1", "chassis_id": "aa:bb", "port_id": "513",
+             "port_descr": "et-0/0/29:1", "mgmt_ips": ["192.0.2.5"]}
+
+
+def _connected_to(**row):
+    return run_page("""
+        return [t.all('#iface-table-wrap th').map(h => h.textContent),
+                t.text('td[data-label="Connected to"]')];
+    """, cards=[card(**row)])
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -177,37 +189,27 @@ def test_iface_response_includes_lldp_neighbor():
 
 
 def test_iface_table_header_has_lldp_column():
-    src = _src()
-    assert "<th>LLDP neighbor</th>" in src, (
-        "Iface table thead missing LLDP neighbor column"
-    )
+    assert "Connected to" in _connected_to()[0]
 
 
 def test_iface_table_row_renders_lldp_cell():
-    src = _src()
-    # The row template uses ${lldpCell}.
-    assert "${lldpCell}" in src
-    # And the builder reads i.lldp_neighbor.
-    assert "i.lldp_neighbor" in src or "const lldp = i.lldp_neighbor" in src
+    """Switch, port and management address, whatever the server calls the
+    field."""
+    want = "leaf-1et-0/0/29:1, 192.0.2.5"
+    assert _connected_to(lldp_neighbor=_NEIGHBOR)[1] == want
+    assert _connected_to(lldp=_NEIGHBOR)[1] == want
 
 
 def test_lldp_cell_fallback_when_no_neighbor():
-    src = _src()
-    # The muted fallback should mention No LLDP / not running.
-    idx = src.find("No LLDP neighbor seen on this port")
-    assert idx > 0, (
-        "No fallback text for ifaces with no LLDP neighbor"
-    )
+    """"Looked and saw nobody" is not the same as "did not look"."""
+    assert _connected_to(lldp_neighbor=None)[1] == "nobody seen"
+    assert _connected_to()[1] == "not known"
 
 
-def test_lldp_cell_tooltip_includes_chassis_and_port():
-    src = _src()
-    idx = src.find("const lldp = i.lldp_neighbor")
-    assert idx > 0
-    body = src[idx:idx + 2500]
-    assert "Switch:" in body or "sys_name" in body
-    assert "Port:" in body or "port_id" in body
-    assert "Mgmt IP" in body, "Tooltip doesn't include management IP"
+def test_lldp_cell_falls_back_to_chassis_and_port_id():
+    """A switch without a name or port text is still told apart."""
+    assert _connected_to(lldp_neighbor={
+        "chassis_id": "aa:bb", "port_id": "513"})[1] == "aa:bb513"
 
 
 # ─── Version ───

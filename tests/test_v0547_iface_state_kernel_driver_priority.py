@@ -32,179 +32,76 @@ v0.5.47 reorders the checks:
      Bind action (NOT unbind — can't unbind nothing)
 
 Plus a no-PMD warning hint for tg3/e1000/e100 chips that don't
-have a stock DPDK PMD. The Bind-to-DPDK button still renders
-(operator may have a custom PMD or know something we don't), but
-the tooltip warns that vfio-pci bind will succeed without DPDK
-apps actually being able to use the NIC.
+have a stock DPDK PMD: the row says that DPDK cannot use them, and there is
+no Bind button. The server still takes a forced bind for people with
+their own DPDK build.
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
-
-_SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
-
-
-def _iface_state_body() -> str:
-    src = _SERVER.read_text()
-    m = re.search(
-        r"function ifaceState\(iface\)[\s\S]+?\n    \}\n",
-        src,
-    )
-    assert m, "ifaceState() body not located in admin HTML JS"
-    return m.group(0)
+from tests._admin_page import card, run_page
 
 
-def _action_btn_block() -> str:
-    """The JS that renders the action button cell."""
-    src = _SERVER.read_text()
-    m = re.search(
-        r"let actionBtn = '';\s*\n\s+if \(s\.action === 'bind'\)"
-        r"[\s\S]+?else if \(s\.hint\)[\s\S]+?\}\n",
-        src,
-    )
-    assert m, "action-btn rendering block not located"
-    return m.group(0)
+def _state(row):
+    return run_page(f"return ifaceState({json.dumps(row)}, true)")
 
 
 def test_kernel_driven_nic_gets_bind_action_not_unbind():
-    """A kernel-driven NIC (tg3, bnxt_en, e1000e, ixgbe, i40e, ...)
-    must route to the `action: 'bind'` branch, NOT `action:
-    'unbind'`. Pre-fix the operator's Broadcom tg3 NICs showed
-    Unbind buttons; clicking them would have detached the NIC
-    from its kernel driver and broken the interface."""
-    body = _iface_state_body()
-    # Locate the kernel-driver-effective branch.
-    m = re.search(
-        r"effectiveKDriver\s*=[\s\S]+?if\s*\(effectiveKDriver[\s\S]+?action:\s*['\"]bind['\"]",
-        body,
-    )
-    assert m, (
-        "No `effectiveKDriver` branch returning `action: 'bind'`. "
-        "Kernel-driven NICs still tripping the dangerous "
-        "`action: 'unbind'` branch."
-    )
+    """A card with a Linux driver gets Bind, never Unbind. Pre-fix the
+    operator's Broadcom cards showed Unbind buttons; clicking them would
+    have detached the card from its driver and broken the interface."""
+    for driver in ("bnxt_en", "ixgbe", "i40e", "ice"):
+        assert _state(card(driver=driver))["action"] == "bind", driver
 
 
 def test_unbound_status_no_longer_routes_to_unbind():
-    """The legacy `if (status === 'unbound' ...)` branch returning
-    `action: 'unbind'` must be GONE. Either dropped entirely or
-    changed to `action: 'bind'`. `status === 'unbound'` from
-    /api/dpdk/interfaces just means "not DPDK-bound" — it does
-    not mean "no driver at all"."""
-    body = _iface_state_body()
-    # Pattern: status === 'unbound' followed by action: 'unbind'
-    # within close proximity (same return object).
-    bad = re.search(
-        r"status\s*===\s*['\"]unbound['\"][\s\S]{0,200}?"
-        r"action:\s*['\"]unbind['\"]",
-        body,
-    )
-    assert not bad, (
-        "Legacy `status === 'unbound' → action: 'unbind'` branch "
-        "still present. Kernel-driven NICs would still get the "
-        "dangerous Unbind button."
-    )
+    """`status: "unbound"` only means "not with DPDK", so it never leads to
+    Unbind."""
+    for driver in ("bnxt_en", "tg3", "mlx5_core", "unknown", None):
+        got = _state(card(driver=driver, status="unbound"))
+        assert got["action"] != "unbind", driver
 
 
-def test_kernel_driver_branch_runs_before_unbound_status_check():
-    """The kernel-driver check must come BEFORE any `status ===
-    'unbound'` check, because /api/dpdk/interfaces marks
-    kernel-bound NICs as status='unbound'. Look for the actual
-    statements (`const effectiveKDriver` and `if (status ===`)
-    rather than the bare strings — those appear in the comments
-    too and would make the ordering test ambiguous."""
-    body = _iface_state_body()
-    kdrv_idx = body.find("const effectiveKDriver")
-    # The actual if-statement, not the comment mention.
-    unbound_idx = body.find("if (status === 'unbound')")
-    assert kdrv_idx >= 0, "`const effectiveKDriver` assignment missing"
-    if unbound_idx >= 0:
-        assert kdrv_idx < unbound_idx, (
-            "`const effectiveKDriver` runs AFTER the `if (status "
-            "=== 'unbound')` check. Kernel-driven NICs would "
-            "still hit the unbound branch first."
-        )
+def test_kernel_driver_wins_over_unbound_status():
+    """The server also reports cards with a Linux driver as "unbound". They
+    are in use by Linux, not without a driver."""
+    assert _state(card())["label"] == "In use by Linux"
+    only_kernel = card(driver="unknown", kernel_driver="bnxt_en")
+    assert _state(only_kernel)["label"] == "In use by Linux"
 
 
 def test_truly_unbound_gets_bind_not_unbind():
-    """The remaining `status === 'unbound'` branch (for NICs with
-    no driver at all) must return `action: 'bind'`, not `'unbind'`.
-    You can't unbind a NIC that isn't bound to anything."""
-    body = _iface_state_body()
-    # Find the truly-unbound branch.
-    m = re.search(
-        r"status\s*===\s*['\"]unbound['\"][\s\S]{0,250}?"
-        r"action:\s*['\"](\w+)['\"]",
-        body,
-    )
-    if m:  # branch may have been dropped entirely
-        action = m.group(1)
-        assert action == "bind", (
-            f"Truly-unbound branch action is `{action}` — should "
-            f"be `bind`. Can't unbind a NIC with no driver attached."
-        )
+    """You can't unbind a card that has no driver at all."""
+    got = _state(card(name="N/A", driver="unknown", kernel_driver=None))
+    assert (got["label"], got["action"]) == ("No driver", "bind")
 
 
-def test_no_pmd_warning_for_tg3_and_friends():
-    """tg3 / e1000 / e100 NICs have no stock-DPDK PMD. The Bind
-    button should still render (operator may have a custom PMD),
-    but the hint must warn so the operator sees it BEFORE
-    clicking."""
-    body = _iface_state_body()
-    # NO_PMD set must include tg3 at minimum. NB: use `*?` not
-    # `+?` for the wildcard — the first char after `[` is the
-    # opening quote of 'tg3', so `+?` would eat it and leave no
-    # way for the quote class to match.
-    assert re.search(
-        r"NO_PMD\s*=\s*new\s+Set\(\[\s*['\"]tg3['\"]",
-        body,
-    ), (
-        "No NO_PMD set including tg3. tg3 NICs would Bind to "
-        "vfio-pci with no warning, and the DPDK app wouldn't be "
-        "able to use them — operator wastes a debugging cycle."
-    )
-    # The hint text must mention `DPDK PMD`.
-    assert "DPDK PMD" in body, (
-        "NO_PMD hint doesn't mention 'DPDK PMD' — operator gets "
-        "an opaque warning instead of a clear technical reason."
-    )
+def test_no_dpdk_driver_is_said_before_any_click():
+    """DPDK has no driver for tg3 / e1000 cards. The row says so, and there
+    is no Bind button to try."""
+    for driver in ("tg3", "e1000", "e100"):
+        got = _state(card(driver=driver))
+        assert got["note"] == "Cannot be used with DPDK.", driver
+        assert got["action"] is None, driver
 
 
-def test_bind_button_renders_hint_as_tooltip():
-    """When `s.action === 'bind'` AND `s.hint` is set (no-PMD
-    case), the button must include a `title=` tooltip so the
-    hint surfaces on hover."""
-    block = _action_btn_block()
-    # Pattern: in the 'bind' branch, hint is interpolated as a
-    # title attribute.
-    m = re.search(
-        r"s\.action\s*===\s*['\"]bind['\"][\s\S]+?"
-        r"(s\.hint|title)[\s\S]+?title=",
-        block,
-    )
-    assert m, (
-        "Bind-to-DPDK button doesn't render `s.hint` as a "
-        "tooltip — tg3 PMD warning would never surface."
-    )
+def test_note_is_shown_in_the_row():
+    """The reason is plain text in the row, not a tooltip: a phone has no
+    hover."""
+    out = run_page("return t.text('#iface-table-wrap tbody tr')",
+                   cards=[card(driver="tg3")])
+    assert "Cannot be used with DPDK." in out
 
 
 def test_unbind_button_still_renders_for_vfio_pci_nics():
-    """Regression guard: an actual DPDK-bound NIC (vfio-pci) must
-    still get the Unbind button. The fix is about kernel-driven
-    NICs; legitimately DPDK-bound NICs still need to be
-    unbindable."""
-    body = _iface_state_body()
-    m = re.search(
-        r"driver\s*===\s*['\"]vfio-pci['\"][\s\S]+?"
-        r"action:\s*['\"]unbind['\"]",
-        body,
-    )
-    assert m, (
-        "vfio-pci branch no longer returns `action: 'unbind'` — "
-        "v0.5.47 fix over-corrected and broke legitimate unbind."
-    )
+    """A card that DPDK has can still be given back."""
+    out = run_page("return t.all('button[data-act]').map(b => b.dataset.act)",
+                   cards=[card(name="N/A (no interface)", driver="vfio-pci",
+                               status="dpdk-bound")])
+    assert out == ["unbind"]
 
 
 def test_pyproject_version_at_least_0547():

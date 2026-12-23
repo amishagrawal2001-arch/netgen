@@ -27,6 +27,8 @@ if str(REPO) not in sys.path:
 
 from utils.admin_report import build_admin_report_html
 
+from tests._admin_page import run_page
+
 
 # ───── builder fixtures ──────────────────────────────────────────
 
@@ -309,22 +311,16 @@ def test_report_route_fetches_expected_apis():
     assert "/api/streams/orphans" in body
 
 
-def test_admin_page_has_export_report_button():
-    src = (REPO / "run_tgen_server.py").read_text()
-    # Button is in the diagnostics card next to the existing
-    # Export Diagnostics button.
-    assert 'id="btn-export-report"' in src
-    assert "📄 Export Report" in src
-
-
-def test_admin_page_has_export_report_click_handler():
-    src = (REPO / "run_tgen_server.py").read_text()
-    assert "btn-export-report" in src
-    handler_idx = src.find("$('btn-export-report').addEventListener")
-    assert handler_idx > 0
-    handler_body = src[handler_idx:handler_idx + 2000]
-    assert "/api/admin/report.html" in handler_body
-    # Must use the standard download-blob pattern so the operator
-    # actually gets a file in their Downloads dir.
-    assert "URL.createObjectURL" in handler_body
-    assert "a.download" in handler_body
+def test_admin_page_report_button_downloads_the_report():
+    """The operator gets a file, with the name the server gave it, and is
+    told what is in it before sharing it."""
+    out = run_page("""
+        await t.click('#btn-export-report');
+        return {files: t.downloads, note: t.text('#support-card'),
+                got: t.calls.some(c => c.path === '/api/admin/report.html')};
+    """, extra={"GET /api/admin/report.html": {
+        "text": "<html>", "headers": {
+            "Content-Disposition": 'attachment; filename="srv-report.html"'}}})
+    assert out["got"] and out["files"] == ["srv-report.html"]
+    assert "Downloaded srv-report.html" in out["note"]
+    assert "IP addresses" in out["note"]

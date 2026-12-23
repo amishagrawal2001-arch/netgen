@@ -136,22 +136,6 @@ def test_accelerators_response_caps_at_256():
     assert '"cap"' in src, "Response missing `cap` field"
 
 
-def test_accelerators_js_differentiates_empty_vs_error():
-    src = _src()
-    idx = src.find("async function refreshAccelerators(")
-    assert idx > 0
-    body = src[idx:idx + 2500]
-    # The empty-list path now SHOWS the card with a message.
-    assert "No DPDK accelerators detected" in body, (
-        "Accelerators empty-state doesn't surface a message"
-    )
-    # The fetch-error path uses console.warn so operator can
-    # debug if needed.
-    assert "console.warn" in body, (
-        "Accelerators fetch error path doesn't log to console"
-    )
-
-
 # ─── Version ───
 
 

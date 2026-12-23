@@ -30,6 +30,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -103,21 +105,21 @@ def test_link_info_returns_operstate_field():
 
 
 def test_admin_js_renders_link_up_when_carrier_null_speed_present():
-    """The fix: if Mellanox sysfs left carrier=null but ethtool
-    fallback gave us a speed, JS still shows '↑ X Gb/s'."""
-    src = _src()
-    # The condition for the "link up" branch is now:
-    #   link.carrier === true || (link.carrier == null && _hasSpeed)
-    assert re.search(
-        r"link\.carrier\s*===\s*true\s*\|\|\s*\(link\.carrier\s*==\s*null\s*&&\s*_hasSpeed\)",
-        src,
-    ), "Link cell still treats carrier=null+speed-present as not-up"
+    """If Mellanox sysfs left carrier=null but the ethtool fallback gave us
+    a speed, the link is up."""
+    out = run_page("return linkOf({name: 'e', link: {carrier: null, speed_mbps: 200000}})")
+    assert out == {"state": "up", "speed": 200000}
 
 
 def test_admin_js_handles_operstate_unknown_branch():
-    src = _src()
-    assert "link.operstate === 'unknown'" in src
-    assert "link state unknown" in src or "operstate=unknown" in src
+    """Unknown is not down. "Turn on" and "Turn off" both stay usable."""
+    out = run_page("""
+        return [t.text('td[data-label="State"]'),
+                t.$('button[data-act="up"]').disabled, t.$('button[data-act="down"]').disabled];
+    """, cards=[card(link={"carrier": None, "speed_mbps": None,
+                           "operstate": "unknown"})])
+    assert "Link state unknown" in out[0]
+    assert out[1:] == [False, False]
 
 
 # ─── System info in /api/admin/health ───

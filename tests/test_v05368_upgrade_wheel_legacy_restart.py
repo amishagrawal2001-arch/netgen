@@ -146,12 +146,5 @@ def test_v0_5_23_systemd_run_wrap_still_intact():
     assert "netgen-upgrade-runner" in body
 
 
-def test_v0_5_367_admin_rdma_install_button_still_intact():
-    """Regression guard so the v0.5.368 fix didn't accidentally
-    revert v0.5.367 (both edits touch run_tgen_server.py)."""
-    src = _src()
-    assert "v0.5.367 (audit admin-rdma-install-button)" in src
-
-
 def test_ast_parses():
     ast.parse(_src())
