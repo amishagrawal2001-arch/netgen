@@ -22,6 +22,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -453,3 +454,87 @@ def test_uninstall_purge_removes_both_image_tags(tmp_path, fake_docker, monkeypa
     assert mod.main() == 0
     assert fake_docker.images == {"other:latest": "x"}
     assert not root.exists()
+
+
+# ── netgen-install: apt steps on a server without internet ─────────
+
+
+@pytest.fixture
+def fake_apt(tmp_path, monkeypatch, installer):
+    """apt-get / dpkg-query / systemctl stand-ins; PATH has nothing else
+    but /bin and /usr/bin's shell tools behind them."""
+    bin_dir = tmp_path / "aptbin"
+    bin_dir.mkdir()
+    log = tmp_path / "apt.log"
+
+    def tool(name, body):
+        p = bin_dir / name
+        p.write_text(f"#!/bin/sh\n{body}\n")
+        p.chmod(0o755)
+
+    tool("dpkg-query", "exit 1")
+    tool("systemctl", "echo active")
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}/bin{os.pathsep}/usr/bin")
+    monkeypatch.setattr(installer, "Path",
+                        lambda p, _real=Path: _real(str(tmp_path) + str(p)))
+
+    class Apt:
+        conf = tmp_path / "etc/lldpd.d/netgen-server.conf"
+
+        def __init__(self):
+            self.tool = tool
+
+        def script(self, body):
+            tool("apt-get", f'echo "$@" >> "{log}"\n{body}')
+
+        @property
+        def calls(self):
+            return log.read_text().splitlines() if log.exists() else []
+
+    return Apt()
+
+
+def test_unreachable_mirror_is_given_up_once(installer, fake_apt, monkeypatch, caplog):
+    fake_apt.script("exec sleep 60")
+    monkeypatch.setattr(installer, "APT_DOWNLOAD_TIMEOUT_S", 3)
+    t0 = time.monotonic()
+    installer._setup_lldpd()
+    installer._setup_arping()
+    assert time.monotonic() - t0 < 15
+    assert len(fake_apt.calls) == 1  # arping doesn't wait for it again
+    warnings = _warnings(caplog)
+    assert len(warnings) == 2 and "no answer from the package mirror" in warnings[0]
+
+
+def test_failing_or_missing_apt_does_not_stop_the_install(installer, fake_apt, caplog):
+    fake_apt.script("echo 'E: Failed to fetch' >&2; exit 100")
+    installer._setup_lldpd()
+    installer._setup_arping()
+    assert len(fake_apt.calls) == 2 and all("--download-only" in c for c in fake_apt.calls)
+    assert "E: Failed to fetch" in _warnings(caplog)[0]
+    assert not fake_apt.conf.exists()
+
+
+def test_missing_apt_get_does_not_stop_the_install(installer, monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    installer._setup_lldpd()
+    installer._setup_arping()
+    assert len(_warnings(caplog)) == 2
+
+
+def test_download_then_install(installer, fake_apt):
+    """Only the download is time-limited; the install step can't fetch."""
+    fake_apt.script("exit 0")
+    installer._setup_lldpd()
+    first, second = fake_apt.calls
+    assert "--download-only" in first and first.endswith(" lldpd")
+    assert "--no-download" in second and second.endswith(" lldpd")
+    assert fake_apt.conf.exists()
+
+
+def test_installed_package_needs_no_apt(installer, fake_apt):
+    fake_apt.script("exit 100")
+    fake_apt.tool("dpkg-query", "printf 'install ok installed'")
+    installer._setup_lldpd()
+    assert fake_apt.calls == []
+    assert fake_apt.conf.exists()  # still configured

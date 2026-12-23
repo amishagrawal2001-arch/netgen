@@ -71,7 +71,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 # ─────────────────────────────────────────────────── constants
 
@@ -128,7 +128,8 @@ def _setup_logging() -> None:
 
 def _run(cmd: list[str], *, check: bool = True,
          capture: bool = False,
-         timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+         timeout: Optional[float] = None,
+         env: Optional[dict] = None) -> subprocess.CompletedProcess:
     """Thin wrapper that logs the command before running. Lets the
     operator see what's about to happen instead of mysterious
     silence. Raises subprocess.TimeoutExpired after `timeout` seconds."""
@@ -139,6 +140,7 @@ def _run(cmd: list[str], *, check: bool = True,
         capture_output=capture,
         text=capture,
         timeout=timeout,
+        env=env,
     )
 
 
@@ -344,6 +346,57 @@ def _preflight(install_root: Path, *, force: bool) -> None:
 
 # ─────────────────────────────────────────────────── apt packages
 
+APT_DOWNLOAD_TIMEOUT_S = 120
+_apt_unreachable = False  # set once a download timed out; skip the rest
+
+
+def _apt_install(package: str) -> Tuple[bool, str]:
+    """apt-get install one package. Returns (ok, reason when not ok).
+    Never raises, and gives up after APT_DOWNLOAD_TIMEOUT_S when the
+    package mirror doesn't answer (server without internet access).
+
+    Download and install are separate steps because only the download may
+    be killed: killing dpkg halfway leaves a broken package behind. The
+    limit is needed when DNS servers are configured but don't answer: apt
+    then waits on every single file (over 6 minutes for lldpd alone).
+    """
+    global _apt_unreachable
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    install = ["apt-get", "install", "-y", "-o", "APT::Sandbox::User=root"]
+    try:
+        # Already there: don't let apt look for a newer version online.
+        have = _run(["dpkg-query", "-W", "-f", "${Status}", package],
+                    check=False, capture=True, timeout=30)
+        if have.returncode == 0 and have.stdout.strip().endswith(" ok installed"):
+            return True, ""
+        if _apt_unreachable:
+            return False, "the package mirror did not answer earlier"
+        logger.info(f"  (needs a package mirror; gives up after "
+                    f"{APT_DOWNLOAD_TIMEOUT_S} s without one)")
+        try:
+            res = _run(
+                install + ["-o", "Acquire::Retries=1",
+                           "-o", "Acquire::http::Timeout=10",
+                           "-o", "Acquire::https::Timeout=10",
+                           "--download-only", package],
+                check=False, capture=True, env=env,
+                timeout=APT_DOWNLOAD_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired:
+            _apt_unreachable = True
+            return False, (f"no answer from the package mirror within "
+                           f"{APT_DOWNLOAD_TIMEOUT_S} s")
+        if res.returncode == 0:
+            res = _run(install + ["--no-download", package],
+                       check=False, capture=True, env=env)
+        if res.returncode == 0:
+            return True, ""
+        detail = " ".join((res.stderr or res.stdout or "").split())
+        return False, f"rc={res.returncode}: {detail[:300]}"
+    except Exception as exc:  # e.g. no apt-get / dpkg-query on this OS
+        return False, str(exc)
+
+
 def _setup_lldpd() -> None:
     """v0.5.82: install + enable lldpd so the admin console can show
     LLDP neighbors per network interface.
@@ -366,21 +419,15 @@ def _setup_lldpd() -> None:
     """
     logger.info("[LLDP] Installing lldpd + enabling system-wide LLDP discovery")
 
-    # Install package (idempotent — apt skips if already present).
-    apt_res = _run(
-        ["apt-get", "install", "-y", "-o", "APT::Sandbox::User=root",
-         "lldpd"],
-        check=False, capture=True,
-    )
-    if apt_res.returncode != 0:
+    # Install package (idempotent — skipped if already present).
+    ok, why = _apt_install("lldpd")
+    if not ok:
         logger.warning(
-            f"[LLDP] apt-get install lldpd failed (rc={apt_res.returncode}). "
+            f"[LLDP] apt-get install lldpd failed ({why}). "
             f"Skipping LLDP setup — admin console will show '(no LLDP)' per "
             f"iface row. Manual install: `apt install lldpd && systemctl "
             f"enable --now lldpd`."
         )
-        if apt_res.stderr:
-            logger.warning(f"[LLDP] apt stderr: {apt_res.stderr.strip()[:500]}")
         return
 
     # Configure: receive AND send LLDP, advertise system info on all
@@ -446,22 +493,16 @@ def _setup_arping() -> None:
     """
     logger.info("[ARPING] Installing iputils-arping "
                 "(ARP monitor arp-warm primitive, v0.5.278 fix)")
-    apt_res = _run(
-        ["apt-get", "install", "-y", "-o", "APT::Sandbox::User=root",
-         "iputils-arping"],
-        check=False, capture=True,
-    )
-    if apt_res.returncode != 0:
+    ok, why = _apt_install("iputils-arping")
+    if not ok:
         logger.warning(
             f"[ARPING] apt-get install iputils-arping failed "
-            f"(rc={apt_res.returncode}). ARP monitor will fall back "
+            f"({why}). ARP monitor will fall back "
             f"to ping-warm; a gateway that BGP/OSPF/ISIS hasn't "
             f"populated in the VRF's routing table may show orange "
             f"on the Devices tab. Manual install: "
             f"`apt install iputils-arping`."
         )
-        if apt_res.stderr:
-            logger.warning(f"[ARPING] apt stderr: {apt_res.stderr.strip()[:500]}")
         return
     # No systemd service — arping is invoked on-demand by
     # run_tgen_server.py's ARP endpoint. Verify presence.
