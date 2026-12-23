@@ -1122,9 +1122,10 @@ def test_stop_start_and_delete_on_a_dhcp_client(rig):
     del rig.containers[rig.frr.name]
     rig.frr.name = f"dhcp-frr-{DEVICE_ID}"
     rig.containers[rig.frr.name] = rig.frr
-    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client", "ipv4_address": "10.77.0.1/24"})
     cfg = config(pools={A4: ["p4"], A6: ["p6"]})
     assert rig.configure(cfg) == 200, rig.last
+    # The lease: address and mask in one.
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client", "ipv4_address": "10.77.0.1/24"})
     before = {h: sorted(ls) for h, ls in rig.blocks().items()}
     assert rig.stop(cfg) == 200 and rig.neighbors() == {A4: True, A6: True}
     assert rig.start(cfg) == 200 and rig.neighbors() == {A4: False, A6: False}

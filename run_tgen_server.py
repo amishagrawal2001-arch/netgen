@@ -13098,17 +13098,8 @@ def _bgp_reapply_for_start(device_id, device_data, instance, client_config, miss
 
     # The device's IPs come from the database: the container runs
     # `--net=host`, so its own interfaces say nothing about the device.
-    def _with_mask(address, mask, default):
-        address = (address or "").strip()
-        return address if not address or "/" in address else f"{address}/{str(mask or default).strip()}"
-
     logging.info(f"[BGP START] {missing} not in FRR, re-applying the BGP configuration")
-    if not configure_bgp_for_device(
-        device_id, config,
-        _with_mask(device_data.get("ipv4_address"), device_data.get("ipv4_mask"), "24"),
-        _with_mask(device_data.get("ipv6_address"), device_data.get("ipv6_mask"), "64"),
-        device_data.get("device_name"),
-    ):
+    if not configure_bgp_for_device(device_id, config, device_name=device_data.get("device_name")):
         raise BgpFrrError("FRR did not take the BGP configuration")
 
 

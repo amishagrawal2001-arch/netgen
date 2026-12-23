@@ -1836,8 +1836,6 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # First, try to get loopback IPv4/IPv6 and interface IPv4/IPv6 from database
         loopback_ipv4 = None
         loopback_ipv6 = None
-        device_ipv4 = None
-        device_ipv6 = None
         device_data = None
         try:
             from utils.device_database import DeviceDatabase
@@ -1851,16 +1849,15 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                 if loopback_ipv6 and loopback_ipv6.strip():
                     loopback_ipv6 = loopback_ipv6.strip().split('/')[0]
                 # Also get interface IPv4/IPv6 from database if not provided
+                # (v0.5.428: a DHCP client's has its mask already)
+                def _with_mask(address, mask):
+                    address = (address or '').strip()
+                    return address if not address or '/' in address else f"{address}/{str(mask).strip()}"
+
                 if not ipv4:
-                    device_ipv4 = device_data.get('ipv4_address', '')
-                    if device_ipv4:
-                        device_ipv4_mask = device_data.get('ipv4_mask', '24')
-                        ipv4 = f"{device_ipv4}/{device_ipv4_mask}" if device_ipv4_mask else device_ipv4
+                    ipv4 = _with_mask(device_data.get('ipv4_address'), device_data.get('ipv4_mask') or '24')
                 if not ipv6:
-                    device_ipv6 = device_data.get('ipv6_address', '')
-                    if device_ipv6:
-                        device_ipv6_mask = device_data.get('ipv6_mask', '64')
-                        ipv6 = f"{device_ipv6}/{device_ipv6_mask}" if device_ipv6_mask else device_ipv6
+                    ipv6 = _with_mask(device_data.get('ipv6_address'), device_data.get('ipv6_mask') or '64')
         except Exception as e:
             logging.warning(f"[BGP] Could not retrieve device data from database: {e}")
         

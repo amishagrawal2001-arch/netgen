@@ -396,6 +396,22 @@ def test_start_ipv4_of_a_dhcp_client_without_a_lease(rig):
     assert rig.frr.attached("IPv4") and not rig.frr.attached("IPv6")
 
 
+def test_dhcp_client_whose_address_carries_its_mask(rig):
+    """The lease is stored as "10.77.0.9/30". The mask was added to it once
+    more, the "network" line of Start was refused, and Stop failed on it."""
+    rig.add_device(ipv4_address="10.77.0.9/30", loopback_ipv4="")
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
+    assert rig.configure(only(*BOTH, interface="ngt0"), ipv4="10.77.0.9/30").status_code == 200
+    assert rig.row()["ipv4_address"] == "10.77.0.9/30"
+    for af in (None, "ipv4"):
+        for action, runs in (("stop", False), ("start", True)):
+            resp = rig.toggle(action, af=af, ipv4="10.77.0.9/30")
+            assert resp.status_code == 200, resp.get_json()
+            assert bool(rig.frr.attached("IPv4")) is runs
+    assert rig.cleanup().status_code == 200
+    assert rig.frr.ospf_lines("IPv4") == rig.frr.ospf_lines("IPv6") == []
+
+
 def test_start_ipv6_of_a_dhcp_client_leaves_ipv4_down(rig):
     rig.add_device(dhcp_mode="client", ipv4_address="", ospf_config=ui_config("ngt0"))
     rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
