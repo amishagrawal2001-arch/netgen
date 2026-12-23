@@ -893,14 +893,27 @@ def test_isis_config_or_stored():
     assert pick(given, row) == given
 
 
-def test_start_with_marker_only_config_uses_stored_config(rig):
+def test_start_without_config_uses_stored_config(rig):
     """Timers included, not just area / system id / level."""
     rig.add_device()
     rig.configure(hello_interval="5", metric="77")
     configured = rig.frr.isis_state()
     assert rig.toggle("stop").status_code == 200
-    assert rig.toggle("start", {"_marked_for_removal": True}).status_code == 200
+    assert rig.toggle("start", {}).status_code == 200
     assert rig.frr.isis_state() == configured
+
+
+@pytest.mark.parametrize("deleted", [False, True], ids=["delete-failed", "deleted"])
+def test_start_with_the_removal_marker_is_refused(rig, deleted):
+    """Start IS-IS sends rows that are pending removal, too. It brought
+    the stored config back, or asked for a NET when there was none."""
+    rig.add_device()
+    rig.configure()
+    assert (rig.cleanup() if deleted else rig.toggle("stop")).status_code == 200
+    resp = rig.toggle("start", {"_marked_for_removal": True})
+    assert resp.status_code == 409
+    assert resp.get_json()["error"] == "IS-IS is marked for removal"
+    rig.frr.assert_no_isis()
 
 
 # ─── S5: configure picks the interface by the same rule ──────────────

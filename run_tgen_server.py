@@ -3629,7 +3629,11 @@ def device_isis_start():
         # configure and the enforcement step below. The client sends
         # its UI label in isis_config ("TG 0 - ngt0"), which vtysh
         # rejects as an unknown command.
-        from utils.isis import isis_config_or_stored, resolve_isis_interface
+        from utils.isis import (
+            is_isis_removal_request, isis_config_or_stored, resolve_isis_interface,
+        )
+        if is_isis_removal_request(isis_config):
+            return jsonify({"error": "IS-IS is marked for removal"}), 409
         isis_config = isis_config_or_stored(isis_config, device)
         isis_config["interface"] = resolve_isis_interface(
             isis_config, device, data.get("interface"))
