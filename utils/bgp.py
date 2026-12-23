@@ -9,6 +9,8 @@ import time
 import shutil
 from typing import Dict, List, Any, Optional
 
+from utils.isis import _isis_config_dict as _config_dict   # decodes any stored protocol config
+
 BGP_INSTANCES = {}
 BGP_ROUTES = {}  # Store advertised routes per device
 
@@ -1343,6 +1345,10 @@ class BgpFrrError(RuntimeError):
     into a JSON error."""
 
 
+_BGP_HEADER_RE = re.compile(r"router bgp (\d+(?:\.\d+)?)(?: vrf (\S+))?")
+_BGP_FAMILIES = ("ipv4", "ipv6")
+
+
 def normalize_neighbor_ip(value: Any) -> str:
     """A neighbor as FRR prints it (IPv6 lower-case and compressed)."""
     text = str(value or "").strip()
@@ -1357,6 +1363,22 @@ def split_bgp_neighbors(value: Any) -> List[str]:
     order, without duplicates."""
     parts = value if isinstance(value, (list, tuple, set)) else re.split(r"[,;]", str(value or ""))
     return list(dict.fromkeys(ip for ip in (normalize_neighbor_ip(p) for p in parts) if ip))
+
+
+def bgp_config_neighbors(bgp_config: Any) -> List[str]:
+    """Neighbors of a BGP config, without those of a family that is
+    switched off (`ipvX_enabled` false)."""
+    config = _config_dict(bgp_config)
+    return [ip for af in _BGP_FAMILIES if config.get(f"{af}_enabled") is not False
+            for ip in split_bgp_neighbors(config.get(f"bgp_neighbor_{af}"))]
+
+
+def bgp_config_is_empty(bgp_config: Any) -> bool:
+    """True when there is nothing in it but internal markers and empty
+    values, e.g. the {"_marked_for_removal": true} a client leaves behind
+    after a Delete. That is no config and must never be stored."""
+    return all(str(k).startswith("_") or v in (None, "", [], {})
+               for k, v in _config_dict(bgp_config).items())
 
 
 def _exec_output(result) -> str:
@@ -1398,6 +1420,17 @@ def read_bgp_running_config(container) -> str:
     return output
 
 
+def apply_bgp_lines(container, lines: List[str]) -> None:
+    """Send config-node lines to vtysh; BgpFrrError if FRR rejects one."""
+    commands = "\n".join(["configure terminal", *lines, "end", "write"])
+    logging.info(f"[BGP] Sending to FRR: {commands}")
+    exit_code, output = _exec_in_frr(container, ["bash", "-c", f"vtysh << 'EOF'\n{commands}\nEOF"], 15.0)
+    error = _vtysh_first_error(output)
+    if exit_code != 0 or error:
+        logging.error(f"[BGP] FRR rejected the change (rc={exit_code}): {output[:1500]}")
+        raise BgpFrrError(error or f"vtysh exit code {exit_code}")
+
+
 def _bgp_blocks(running_config: str) -> List[tuple]:
     """Top-level blocks of a running config as (header, [lines])."""
     blocks: List[tuple] = []
@@ -1410,6 +1443,48 @@ def _bgp_blocks(running_config: str) -> List[tuple]:
         elif raw.strip() not in ("exit", "exit-vrf", "end"):
             blocks.append((" ".join(raw.split()), []))
     return blocks
+
+
+def _device_bgp_blocks(running_config: str, vrf_name: str) -> List[Dict[str, Any]]:
+    """The device's BGP instances, its VRF's one first. The default VRF
+    also has one: the image's template creates it, without neighbors."""
+    found = []
+    for header, lines in _bgp_blocks(running_config):
+        match = _BGP_HEADER_RE.fullmatch(header)
+        if not match or (match.group(2) or "") not in ("", vrf_name or ""):
+            continue
+        neighbors: Dict[str, bool] = {}   # {neighbor: shut down?}
+        for raw in lines:
+            words = raw.split()
+            if words[0] != "neighbor" or len(words) < 3:
+                continue
+            if words[2] == "remote-as":
+                neighbors.setdefault(words[1], False)
+            elif words[2] == "shutdown":
+                neighbors[words[1]] = True
+        found.append({"clause": header, "asn": match.group(1), "vrf": match.group(2) or "",
+                      "neighbors": neighbors, "lines": lines})
+    return sorted(found, key=lambda inst: not inst["vrf"])
+
+
+def _require_bgpd(container) -> None:
+    """With bgpd down the running config simply has no BGP in it."""
+    if "bgpd is not running" in _exec_in_frr(container, "vtysh -c 'show bgp summary'", 8.0)[1]:
+        raise BgpFrrError("bgpd is not running in the device's container")
+
+
+def bgp_instance_in_frr(container, vrf_name: str) -> Optional[Dict[str, Any]]:
+    """The BGP instance the device peers with: {clause, asn, vrf,
+    neighbors: {ip: shut down?}}. It is the one in the device's VRF; the
+    default VRF's only counts when it has neighbors or the device has no
+    VRF. None when FRR runs no BGP for the device."""
+    instances = _device_bgp_blocks(read_bgp_running_config(container), vrf_name)
+    for inst in instances:
+        if inst["vrf"] or inst["neighbors"] or not vrf_name:
+            return inst
+    if not instances:
+        _require_bgpd(container)
+    return None
 
 
 def _prefix_lists(blocks: List[tuple]) -> Dict[tuple, set]:

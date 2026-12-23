@@ -577,3 +577,194 @@ def test_several_neighbors_keep_their_own_pool_routes(rig):
     assert f"neighbor {A4} route-map RM-EXPORT-10_77_0_2 out" in rig.bgp()
     assert "redistribute static route-map RM-EXPORT-10_77_0_2" in rig.bgp()
     assert rig.others() == others
+
+
+# ─── Stop / Start: every configured neighbor, whatever its state ─────
+
+
+@pytest.mark.parametrize("state", ["Active", "Connect", "Idle", "Unknown", "Established"])
+def test_stop_shuts_a_neighbor_down_in_any_session_state(rig, state):
+    cfg = config(v6="")
+    assert rig.configure(cfg) == 200, rig.last
+    rig.db.update_device(DEVICE_ID, {"bgp_ipv4_state": state, "bgp_ipv4_established": state == "Established"})
+
+    assert rig.stop(cfg, A4) == 200, rig.last
+    assert rig.neighbors() == {A4: True}
+    assert rig.last["status"] == "stopped" and rig.last["neighbor_ips"] == [A4]
+    assert rig.status()["bgp_ipv4_state"] == "Idle"
+
+    # Only now it is "already stopped".
+    assert rig.stop(cfg, A4) == 200
+    assert rig.last["status"] == "already_stopped"
+
+    assert rig.start(cfg, A4) == 200, rig.last
+    assert rig.neighbors() == {A4: False}
+    assert rig.last["status"] == "started" and rig.last["neighbor_ips"] == [A4]
+
+
+def test_stop_ignores_a_database_that_says_down_while_frr_is_up(rig):
+    """The other way round too: Start must not believe "established"."""
+    cfg = config()
+    assert rig.configure(cfg) == 200
+    rig.frr.session(["configure terminal", CLAUSE, f"neighbor {A4} shutdown", "end"])
+    rig.established("ipv4", "ipv6")
+
+    assert rig.start(cfg, A4, A6) == 200, rig.last
+    assert rig.neighbors() == {A4: False, A6: False}
+    assert rig.last["neighbor_ips"] == [A4]
+
+
+def test_stop_without_a_selection_stops_all_neighbors(rig):
+    cfg = config(v4=f"{A4}, {B4}")
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.stop(cfg) == 200
+    assert rig.neighbors() == {A4: True, B4: True, A6: True}
+    assert rig.start(cfg) == 200
+    assert rig.neighbors() == {A4: False, B4: False, A6: False}
+
+
+def test_stop_one_of_several_neighbors(rig):
+    cfg = config(v4=f"{A4},{B4}")
+    assert rig.configure(cfg) == 200, rig.last
+    rig.established("ipv4", "ipv6")
+
+    assert rig.stop(cfg, B4) == 200
+    assert rig.neighbors() == {A4: False, B4: True, A6: False}
+    # The other IPv4 session is still up, so IPv4 is not Idle.
+    assert rig.status()["bgp_ipv4_state"] == "Established"
+
+    assert rig.stop(cfg, A4, B4) == 200
+    assert rig.last["neighbor_ips"] == [A4]
+    assert rig.neighbors() == {A4: True, B4: True, A6: False}
+    assert rig.status()["bgp_ipv4_state"] == "Idle"
+    assert rig.status()["bgp_ipv6_state"] == "Established"
+
+
+def test_ipv6_neighbor_in_another_spelling_is_the_same_neighbor(rig):
+    cfg = config(v4="")
+    assert rig.configure(cfg) == 200
+    assert rig.stop(cfg, "2001:DB8:77:0::2") == 200, rig.last
+    assert rig.neighbors() == {A6: True}
+
+
+def test_stop_and_start_leave_everything_else_alone(rig):
+    cfg = config(pools={A4: ["p4"]})
+    assert rig.configure(cfg) == 200
+    before, others = rig.blocks(), rig.others()
+    assert rig.stop(cfg, A4) == 200
+    changed = {h: ls for h, ls in rig.blocks().items() if before.get(h) != ls}
+    assert set(changed) == {CLAUSE}
+    assert [l for l in changed[CLAUSE] if l not in before[CLAUSE]] == [f"neighbor {A4} shutdown"]
+    assert rig.start(cfg, A4) == 200
+    assert {h: sorted(ls) for h, ls in rig.blocks().items()} == {h: sorted(ls) for h, ls in before.items()}
+    assert rig.others() == others
+
+
+# ─── Stop / Start: only what FRR accepted ────────────────────────────
+
+
+def test_stop_and_start_use_the_as_number_frr_runs(rig):
+    assert rig.configure(config()) == 200
+    rig.established("ipv4", "ipv6")
+    edited = config(bgp_asn="65010")   # changed in the client, not applied
+    assert rig.stop(edited, A4, A6) == 200, rig.last
+    assert rig.neighbors() == {A4: True, A6: True}
+    assert rig.start(edited, A4, A6) == 200, rig.last
+    assert rig.neighbors() == {A4: False, A6: False}
+    assert not [h for h in rig.blocks() if "65010" in h]
+
+
+@pytest.mark.parametrize("action,line,state", [
+    ("stop", f"neighbor {A4} shutdown", "Established"),
+    ("start", f"no neighbor {A4} shutdown", "Idle"),
+])
+@pytest.mark.parametrize("how", ["rejected", "ignored"])
+def test_what_frr_did_not_do_is_a_500_and_not_in_the_database(rig, action, line, state, how):
+    cfg = config(v6="")
+    assert rig.configure(cfg) == 200
+    if action == "start":
+        assert rig.stop(cfg, A4) == 200
+    rig.db.update_device(DEVICE_ID, {"bgp_ipv4_state": state, "bgp_ipv4_established": state == "Established"})
+    before = rig.row()
+    if how == "rejected":
+        rig.frr.reject[line] = "% Failed: something in FRR"
+    else:
+        rig.frr.ignore.add(line)
+
+    assert rig._toggle(action, cfg, [A4]) == 500
+    assert rig.last["error"].startswith(f"Failed to {action} BGP: ")
+    if how == "rejected":
+        assert "% Failed: something in FRR" in rig.last["error"]
+    after = rig.row()
+    assert {k: after[k] for k in after if k != "updated_at"} == {k: before[k] for k in before if k != "updated_at"}
+
+
+@pytest.mark.parametrize("action", ["stop", "start"])
+def test_a_neighbor_that_was_never_applied_is_an_error(rig, action):
+    assert rig.configure(config(v6="")) == 200
+    before = rig.frr.running_config()
+    assert rig._toggle(action, config(v4=f"{A4},{B4}", v6=""), [A4, B4]) == 500
+    assert B4 in rig.last["error"]
+    assert rig.frr.running_config() == before
+
+
+@pytest.mark.parametrize("action", ["stop", "start"])
+def test_bgpd_down_is_an_error(rig, action):
+    cfg = config()
+    assert rig.configure(cfg) == 200
+    rig.frr.bgpd_up = False
+    status = rig.status()
+    assert rig._toggle(action, cfg, [A4]) == 500
+    assert "bgpd is not running" in rig.last["error"]
+    assert rig.status() == status
+
+    rig.frr.status = "exited"
+    assert rig._toggle(action, cfg, [A4]) == 500
+    assert rig.last["error"] == f"Failed to {action} BGP: no access to FRR: container is not running"
+    assert rig.status() == status
+
+
+@pytest.mark.parametrize("path", ["/api/device/bgp/stop", "/api/device/bgp/start"])
+def test_missing_container_is_404_and_a_docker_outage_is_500(rig, path):
+    cfg = config()
+    assert rig.configure(cfg) == 200
+    rig.containers[rig.frr.name] = RuntimeError("Error while fetching server API version")
+    assert rig.post(path, bgp=cfg) == 500
+    assert "BGP" in rig.row()["protocols"]
+    del rig.containers[rig.frr.name]
+    assert rig.post(path, bgp=cfg) == 404
+
+
+def test_the_template_instance_in_the_default_vrf_is_not_the_devices_bgp(rig):
+    """The FRR image starts with `router bgp N` in the default VRF."""
+    rig.frr.session(["configure terminal", "router bgp 64999", "bgp router-id 1.1.1.1", "end"])
+    assert rig.stop(config(), A4) == 500
+    assert "not configured" in rig.last["error"]
+    rig.frr.session(["configure terminal", "no router bgp 64999", "router bgp 65001", "end"])
+    assert rig.configure(config()) == 200
+    assert rig.stop(config(), A4, A6) == 200, rig.last
+    assert rig.neighbors() == {A4: True, A6: True}
+
+
+def test_start_puts_back_bgp_that_frr_lost(rig):
+    """A recreated container has none; Start re-applies the stored config
+    with all its neighbors and pools, as it did before."""
+    cfg = config(v4=f"{A4},{B4}", pools={A4: ["p4"]})
+    assert rig.configure(cfg) == 200, rig.last
+    before = {h: sorted(ls) for h, ls in rig.blocks().items()}
+    rig.frr.bgp.clear()
+    assert rig.start(cfg, A4) == 200, rig.last
+    assert {h: sorted(ls) for h, ls in rig.blocks().items()} == before
+
+
+def test_start_restores_pools_of_bgp_neighbors_only(rig, monkeypatch):
+    """device_route_pools is shared: OSPF and IS-IS keep theirs under the
+    area id. Start took "0.0.0.0" for a BGP neighbor."""
+    cfg = config(pools={A4: ["p4"]})
+    assert rig.configure(cfg) == 200
+    assert rig.stop(cfg) == 200
+    seen = []
+    monkeypatch.setattr(rig.srv, "configure_bgp_route_advertisement",
+                        lambda _d, _n, asn, neighbor, pools, _all: seen.append((asn, neighbor, pools)))
+    assert rig.start(config(bgp_asn="65010", pools={A4: ["p4"]})) == 200
+    assert seen == [("65001", A4, ["p4"])]

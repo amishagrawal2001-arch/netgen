@@ -528,25 +528,6 @@ def _bgp_router_clause(asn, device_id=None):
     return f"router bgp {asn}"
 
 
-def _bgp_clear_prefix(device_id=None):
-    """Return the `clear ip bgp` prefix scoped to the device's VRF when
-    one exists, else the default-VRF form."""
-    try:
-        if device_id:
-            from utils.frr_docker import FRRDockerManager
-            vrf_name = FRRDockerManager().vrf_name_for_device(device_id)
-            if vrf_name:
-                check = subprocess.run(
-                    ["ip", "-o", "link", "show", vrf_name],
-                    capture_output=True, text=True, timeout=2,
-                )
-                if check.returncode == 0 and (check.stdout or "").strip():
-                    return f"clear ip bgp vrf {vrf_name}"
-    except Exception:
-        pass
-    return "clear ip bgp"
-
-
 # =============================================================================
 # Optional bearer-token auth (audit MED #8)
 # =============================================================================
@@ -12885,6 +12866,26 @@ def remove_vxlan_tunnel():
         logging.error(f"[VXLAN REMOVE ERROR] Traceback: {traceback.format_exc()}")
         return jsonify({"error": str(e)}), 500
 
+def _bgp_device_container(device_id, device):
+    """v0.5.428: the device's FRR container for BGP Stop / Start / Delete.
+
+    Returns ``(container, vrf_name, None)``, or ``(None, "", (json_body,
+    http_status))`` as _isis_device_container_name does: 404 when the
+    container does not exist, 500 when Docker itself failed. Stop and
+    Start answered 404 for both, and the client reads 404 as "gone"."""
+    from utils.frr_docker import FRRDockerManager
+    _name, container_name, err = _isis_device_container_name(device_id, device)
+    if err is not None:
+        return None, "", err
+    frr_manager = FRRDockerManager()
+    container = frr_manager.client.containers.get(container_name)
+    return container, frr_manager.vrf_name_for_device(device_id) or "", None
+
+
+def _bgp_families_of(neighbors):
+    return sorted({"IPv6" if ":" in ip else "IPv4" for ip in neighbors})
+
+
 @app.route("/api/device/bgp/stop", methods=["POST"])
 @require_role("operator")
 def stop_bgp():
@@ -12904,175 +12905,72 @@ def stop_bgp():
         if not device_id or not bgp_config:
             return jsonify({"error": "Missing device_id or BGP configuration"}), 400
 
-        # Check current BGP status from database
+        device_data = device_db.get_device(device_id)
+        if not device_data:
+            return jsonify({"error": "Device not found in database"}), 404
+
+        container, vrf_name, err = _bgp_device_container(device_id, device_data)
+        if err is not None:
+            logging.error(f"[BGP STOP] {err[0]['error']}")
+            return jsonify(err[0]), err[1]
+
+        # v0.5.428: what to stop, and under which AS number, is read from
+        # FRR. The database's "established" flags left a neighbor in
+        # Active / Connect running and called it "already stopped"; the
+        # client's Local AS may be edited but not applied. See the helpers
+        # in utils/bgp.py for the checks behind the 200.
+        from utils.bgp import BgpFrrError, apply_bgp_lines, bgp_instance_in_frr, split_bgp_neighbors
         try:
-            device_data = device_db.get_device(device_id)
-            if not device_data:
-                return jsonify({"error": "Device not found in database"}), 404
-            
-            # Get current BGP status from database
-            bgp_ipv4_established = device_data.get('bgp_ipv4_established', False)
-            bgp_ipv6_established = device_data.get('bgp_ipv6_established', False)
-            bgp_ipv4_state = device_data.get('bgp_ipv4_state', 'Unknown')
-            bgp_ipv6_state = device_data.get('bgp_ipv6_state', 'Unknown')
-            
-            logging.info(f"[BGP STOP] Current database status - IPv4: {bgp_ipv4_state} (established: {bgp_ipv4_established}), IPv6: {bgp_ipv6_state} (established: {bgp_ipv6_established})")
-            
-        except Exception as e:
-            logging.warning(f"[BGP STOP] Could not get device status from database: {e}")
-            # Continue anyway, but log the issue
+            instance = bgp_instance_in_frr(container, vrf_name)
+            running = instance["neighbors"] if instance else {}
+            # Without a selection: every neighbor the device has.
+            targets = split_bgp_neighbors(data.get("selected_neighbors")) or list(running)
+            missing = [ip for ip in targets if ip not in running]
+            if missing or not targets:
+                raise BgpFrrError(f"{', '.join(missing) or 'BGP'} is not configured on the device")
 
-        # Import FRR Docker utilities
-        from utils.frr_docker import FRRDockerManager
-        
-        frr_manager = FRRDockerManager()
-        container_name = frr_manager._get_container_name(device_id, device_name)
-        
-        try:
-            container = frr_manager.client.containers.get(container_name)
-        except Exception as e:
-            logging.error(f"[BGP STOP] Container not found: {container_name} - {e}")
-            return jsonify({"error": f"Container not found: {container_name}"}), 404
+            to_stop = [ip for ip in targets if not running[ip]]
+            if not to_stop:
+                return jsonify({
+                    "status": "already_stopped",
+                    "device_id": device_id,
+                    "device_name": device_name,
+                    "message": "All BGP neighbors are already stopped"
+                }), 200
 
-        # Get BGP configuration details
-        bgp_asn = bgp_config.get("bgp_asn", 65001)
-        neighbor_ipv4 = bgp_config.get("bgp_neighbor_ipv4", "")
-        neighbor_ipv6 = bgp_config.get("bgp_neighbor_ipv6", "")
-        
-        if not neighbor_ipv4 and not neighbor_ipv6:
-            return jsonify({"error": "No BGP neighbor IP configured"}), 400
+            apply_bgp_lines(container, [
+                instance["clause"], *(f"neighbor {ip} shutdown" for ip in to_stop), "exit"])
+            running = (bgp_instance_in_frr(container, vrf_name) or {}).get("neighbors", {})
+            still_up = [ip for ip in to_stop if not running.get(ip, True)]
+            if still_up:
+                raise BgpFrrError(f"{', '.join(still_up)} is not shut down in FRR")
+        except BgpFrrError as exc:
+            logging.error(f"[BGP STOP] {device_name}: {exc}")
+            return jsonify({"error": f"Failed to stop BGP: {exc}"}), 500
 
-        # Check if specific neighbors were selected in the UI
-        selected_neighbors = request.json.get("selected_neighbors", [])
-        logging.info(f"[BGP STOP] Selected neighbors from UI: {selected_neighbors}")
-        logging.info(f"[BGP STOP] selected_neighbors type: {type(selected_neighbors)}, length: {len(selected_neighbors) if selected_neighbors else 'None'}")
-        
-        # Determine which neighbors need to be stopped based on database status and UI selection
-        neighbors_to_stop = []
-        
-        # If specific neighbors were selected, only stop those
-        if selected_neighbors:
-            logging.info(f"[BGP STOP] Processing specific neighbor selection")
-            for neighbor_ip in selected_neighbors:
-                is_ipv6 = ':' in neighbor_ip
-                if is_ipv6 and neighbor_ipv6 and neighbor_ip == neighbor_ipv6 and bgp_ipv6_established:
-                    neighbors_to_stop.append(("IPv6", neighbor_ipv6))
-                    logging.info(f"[BGP STOP] Selected IPv6 neighbor {neighbor_ipv6} needs to be stopped (current state: {bgp_ipv6_state})")
-                elif not is_ipv6 and neighbor_ipv4 and neighbor_ip == neighbor_ipv4 and bgp_ipv4_established:
-                    neighbors_to_stop.append(("IPv4", neighbor_ipv4))
-                    logging.info(f"[BGP STOP] Selected IPv4 neighbor {neighbor_ipv4} needs to be stopped (current state: {bgp_ipv4_state})")
-                else:
-                    logging.info(f"[BGP STOP] Selected neighbor {neighbor_ip} is not established or doesn't match configured neighbors")
-        else:
-            # No specific selection - stop all established neighbors (original behavior)
-            logging.info(f"[BGP STOP] No specific neighbors selected, using original behavior (stop all)")
-            if neighbor_ipv4 and bgp_ipv4_established:
-                neighbors_to_stop.append(("IPv4", neighbor_ipv4))
-                logging.info(f"[BGP STOP] IPv4 neighbor {neighbor_ipv4} needs to be stopped (current state: {bgp_ipv4_state})")
-            elif neighbor_ipv4 and not bgp_ipv4_established:
-                logging.info(f"[BGP STOP] IPv4 neighbor {neighbor_ipv4} is already stopped, skipping")
-                
-            if neighbor_ipv6 and bgp_ipv6_established:
-                neighbors_to_stop.append(("IPv6", neighbor_ipv6))
-                logging.info(f"[BGP STOP] IPv6 neighbor {neighbor_ipv6} needs to be stopped (current state: {bgp_ipv6_state})")
-            elif neighbor_ipv6 and not bgp_ipv6_established:
-                logging.info(f"[BGP STOP] IPv6 neighbor {neighbor_ipv6} is already stopped, skipping")
-        
-        if not neighbors_to_stop:
-            return jsonify({
-                "status": "already_stopped",
-                "device_id": device_id,
-                "device_name": device_name,
-                "message": "All BGP neighbors are already stopped"
-            }), 200
+        logging.info(f"[BGP STOP] Successfully shut down BGP neighbors {to_stop} for {device_name}")
 
-        # Execute shutdown commands using here document approach (fixed syntax).
-        # `router bgp <asn>` is scoped to the device's VRF — see
-        # _bgp_router_clause. Without this, shutdown commands were
-        # applied to the empty default-VRF instance and the actual
-        # session in `router bgp <asn> vrf vrf-<id>` stayed up.
-        logging.info(f"[BGP STOP] Executing BGP shutdown commands")
-        commands = [
-            "configure terminal",
-            _bgp_router_clause(bgp_asn, device_id),
-        ]
-
-        # Only add shutdown commands for neighbors that need to be stopped
-        for neighbor_type, neighbor_ip in neighbors_to_stop:
-            commands.append(f"neighbor {neighbor_ip} shutdown")
-            logging.info(f"[BGP STOP] Adding shutdown command for {neighbor_type} neighbor {neighbor_ip}")
-            
-        commands.extend([
-            "end",
-            "write"
-        ])
-        
-        # Use here document approach with proper syntax
-        config_commands = "\n".join(commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-        logging.info(f"[BGP STOP] Executing: {exec_cmd}")
-        result = container.exec_run(["bash", "-c", exec_cmd])
-        
-        if result.exit_code != 0:
-            error_msg = result.output.decode() if result.output else "Unknown error"
-            logging.error(f"[BGP STOP] Failed to execute shutdown commands: {error_msg}")
-            return jsonify({"error": f"Failed to execute shutdown commands: {error_msg}"}), 500
-        
-        # All commands succeeded
-        stopped_neighbor_ips = [neighbor_ip for _, neighbor_ip in neighbors_to_stop]
-        logging.info(f"[BGP STOP] Successfully shut down BGP neighbors {stopped_neighbor_ips} for {device_name}")
-        
-        # Clear BGP sessions to ensure shutdown takes effect. `clear ip
-        # bgp` also needs the VRF qualifier when the session lives in
-        # a per-device VRF — otherwise vtysh clears the wrong instance
-        # and the session sticks until the next 30s keepalive expires.
-        clear_prefix = _bgp_clear_prefix(device_id)
-        for neighbor_type, neighbor_ip in neighbors_to_stop:
-            clear_result = container.exec_run(["vtysh", "-c", f"{clear_prefix} {neighbor_ip}"])
-            if clear_result.exit_code == 0:
-                logging.info(f"[BGP STOP] Cleared BGP session with {neighbor_type} neighbor {neighbor_ip}")
-            else:
-                logging.warning(f"[BGP STOP] Failed to clear BGP session: {clear_result.output.decode()}")
-        
-        # Update BGP status in database after successful stop
-        try:
-            update_data = {}
-            
-            # Update IPv4 status if IPv4 neighbor was stopped
-            if neighbor_ipv4 and any(neighbor_type == "IPv4" for neighbor_type, _ in neighbors_to_stop):
-                update_data.update({
-                    'bgp_ipv4_established': False,
-                    'bgp_ipv4_state': 'Idle',
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP STOP] Updated IPv4 BGP status to Idle in database (manual override)")
-            
-            # Update IPv6 status if IPv6 neighbor was stopped
-            if neighbor_ipv6 and any(neighbor_type == "IPv6" for neighbor_type, _ in neighbors_to_stop):
-                update_data.update({
-                    'bgp_ipv6_established': False,
-                    'bgp_ipv6_state': 'Idle',
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP STOP] Updated IPv6 BGP status to Idle in database (manual override)")
-            
-            if update_data:
-                device_db.update_device(device_id, update_data)
-                logging.info(f"[BGP STOP] Successfully updated BGP status in database for device {device_name}")
-        except Exception as e:
-            logging.warning(f"[BGP STOP] Failed to update BGP status in database: {e}")
+        # Update BGP status in database after successful stop. A family is
+        # Idle when all its neighbors are down; else the BGP monitor knows
+        # better how the remaining sessions are.
+        update_data = {}
+        for family in _bgp_families_of(to_stop):
+            if all(down for ip, down in running.items() if _bgp_families_of([ip]) == [family]):
+                update_data[f"bgp_{family.lower()}_established"] = False
+                update_data[f"bgp_{family.lower()}_state"] = "Idle"
+        if all(running.values()):
+            update_data["bgp_established"] = False
+        if update_data:
+            update_data["last_bgp_check"] = datetime.now(timezone.utc).isoformat()
+            device_db.update_device(device_id, update_data)
         
         return jsonify({
             "status": "stopped",
             "device_id": device_id,
             "device_name": device_name,
-            "neighbor_ips": stopped_neighbor_ips,
-            "neighbors_stopped": [{"type": neighbor_type, "ip": neighbor_ip} for neighbor_type, neighbor_ip in neighbors_to_stop],
-            "message": f"BGP neighbors {stopped_neighbor_ips} shut down successfully"
+            "neighbor_ips": to_stop,
+            "neighbors_stopped": [{"type": _bgp_families_of([ip])[0], "ip": ip} for ip in to_stop],
+            "message": f"BGP neighbors {to_stop} shut down successfully"
         }), 200
             
     except Exception as e:
@@ -13205,6 +13103,40 @@ def _bgp_bind_inbound_for_established(container, bgp_asn, device_id, neighbor_ip
         return []
 
 
+def _bgp_reapply_for_start(device_id, device_data, instance, client_config, missing):
+    """v0.5.428: Start for neighbors FRR does not have (a recreated
+    container starts without BGP): put the stored config back, or the
+    client's when the server has none. BgpFrrError if `missing` is not in
+    it; adding a neighbor that was never applied is Apply's job."""
+    from utils.bgp import (
+        BgpFrrError, bgp_config_neighbors, bgp_config_is_empty, configure_bgp_for_device,
+    )
+    from utils.isis import _isis_config_dict
+    stored = _isis_config_dict(device_data.get("bgp_config"))
+    config = _isis_config_dict(client_config) if bgp_config_is_empty(stored) else stored
+    config = {k: v for k, v in config.items() if not str(k).startswith("_")}
+    unknown = [ip for ip in missing if ip not in bgp_config_neighbors(config)]
+    if unknown:
+        raise BgpFrrError(f"{', '.join(unknown)} is not configured on the device, apply BGP first")
+    if instance:
+        config["bgp_asn"] = instance["asn"]
+
+    # The device's IPs come from the database: the container runs
+    # `--net=host`, so its own interfaces say nothing about the device.
+    def _with_mask(address, mask, default):
+        address = (address or "").strip()
+        return address if not address or "/" in address else f"{address}/{str(mask or default).strip()}"
+
+    logging.info(f"[BGP START] {missing} not in FRR, re-applying the BGP configuration")
+    if not configure_bgp_for_device(
+        device_id, config,
+        _with_mask(device_data.get("ipv4_address"), device_data.get("ipv4_mask"), "24"),
+        _with_mask(device_data.get("ipv6_address"), device_data.get("ipv6_mask"), "64"),
+        device_data.get("device_name"),
+    ):
+        raise BgpFrrError("FRR did not take the BGP configuration")
+
+
 @app.route("/api/device/bgp/start", methods=["POST"])
 @require_role("operator")
 def start_bgp():
@@ -13224,292 +13156,119 @@ def start_bgp():
         if not device_id or not bgp_config:
             return jsonify({"error": "Missing device_id or BGP configuration"}), 400
 
-        # Check current BGP status from database
-        try:
-            device_data = device_db.get_device(device_id)
-            if not device_data:
-                return jsonify({"error": "Device not found in database"}), 404
-            
-            # Get current BGP status from database
-            bgp_ipv4_established = device_data.get('bgp_ipv4_established', False)
-            bgp_ipv6_established = device_data.get('bgp_ipv6_established', False)
-            bgp_ipv4_state = device_data.get('bgp_ipv4_state', 'Unknown')
-            bgp_ipv6_state = device_data.get('bgp_ipv6_state', 'Unknown')
-            
-            logging.info(f"[BGP START] Current database status - IPv4: {bgp_ipv4_state} (established: {bgp_ipv4_established}), IPv6: {bgp_ipv6_state} (established: {bgp_ipv6_established})")
-            
-        except Exception as e:
-            logging.warning(f"[BGP START] Could not get device status from database: {e}")
-            # Continue anyway, but log the issue
+        device_data = device_db.get_device(device_id)
+        if not device_data:
+            return jsonify({"error": "Device not found in database"}), 404
 
-        # Import FRR Docker utilities
-        from utils.frr_docker import FRRDockerManager
-        
-        frr_manager = FRRDockerManager()
-        container_name = frr_manager._get_container_name(device_id, device_name)
-        
-        try:
-            container = frr_manager.client.containers.get(container_name)
-        except Exception as e:
-            logging.error(f"[BGP START] Container not found: {container_name} - {e}")
-            return jsonify({"error": f"Container not found: {container_name}"}), 404
+        container, vrf_name, err = _bgp_device_container(device_id, device_data)
+        if err is not None:
+            logging.error(f"[BGP START] {err[0]['error']}")
+            return jsonify(err[0]), err[1]
 
-        # Get BGP configuration details
-        bgp_asn = bgp_config.get("bgp_asn", 65001)
-        neighbor_ipv4 = bgp_config.get("bgp_neighbor_ipv4", "")
-        neighbor_ipv6 = bgp_config.get("bgp_neighbor_ipv6", "")
-        
-        if not neighbor_ipv4 and not neighbor_ipv6:
-            return jsonify({"error": "No BGP neighbor IP configured"}), 400
-
-        # Check if specific neighbors were selected in the UI
-        selected_neighbors = request.json.get("selected_neighbors", [])
-        logging.info(f"[BGP START] Selected neighbors from UI: {selected_neighbors}")
-        
-        # Determine which neighbors need to be started based on database status and UI selection
-        neighbors_to_start = []
-        
-        # If specific neighbors were selected, only start those
-        if selected_neighbors:
-            for neighbor_ip in selected_neighbors:
-                is_ipv6 = ':' in neighbor_ip
-                if is_ipv6 and neighbor_ipv6 and neighbor_ip == neighbor_ipv6 and not bgp_ipv6_established:
-                    neighbors_to_start.append(("IPv6", neighbor_ipv6))
-                    logging.info(f"[BGP START] Selected IPv6 neighbor {neighbor_ipv6} needs to be started (current state: {bgp_ipv6_state})")
-                elif not is_ipv6 and neighbor_ipv4 and neighbor_ip == neighbor_ipv4 and not bgp_ipv4_established:
-                    neighbors_to_start.append(("IPv4", neighbor_ipv4))
-                    logging.info(f"[BGP START] Selected IPv4 neighbor {neighbor_ipv4} needs to be started (current state: {bgp_ipv4_state})")
-                else:
-                    logging.info(f"[BGP START] Selected neighbor {neighbor_ip} is already established or doesn't match configured neighbors")
-        else:
-            # No specific selection - start all non-established neighbors (original behavior)
-            if neighbor_ipv4 and not bgp_ipv4_established:
-                neighbors_to_start.append(("IPv4", neighbor_ipv4))
-                logging.info(f"[BGP START] IPv4 neighbor {neighbor_ipv4} needs to be started (current state: {bgp_ipv4_state})")
-            elif neighbor_ipv4 and bgp_ipv4_established:
-                logging.info(f"[BGP START] IPv4 neighbor {neighbor_ipv4} is already established, skipping")
-                
-            if neighbor_ipv6 and not bgp_ipv6_established:
-                neighbors_to_start.append(("IPv6", neighbor_ipv6))
-                logging.info(f"[BGP START] IPv6 neighbor {neighbor_ipv6} needs to be started (current state: {bgp_ipv6_state})")
-            elif neighbor_ipv6 and bgp_ipv6_established:
-                logging.info(f"[BGP START] IPv6 neighbor {neighbor_ipv6} is already established, skipping")
-
-        # v0.5.428: neighbors in scope that are NOT restarted below (DB
-        # says established) still get the inbound permit-all if they
-        # lack one — an Established eBGP session showing "(Policy)" is
-        # the case this fix exists for. See
-        # _bgp_bind_inbound_for_established.
-        _started_ips = {ip for _, ip in neighbors_to_start}
-        if selected_neighbors:
-            _in_scope = [ip for ip in selected_neighbors
-                         if ip and ip in (neighbor_ipv4, neighbor_ipv6)]
-        else:
-            _in_scope = [ip for ip in (neighbor_ipv4, neighbor_ipv6) if ip]
-        _bgp_bind_inbound_for_established(
-            container, bgp_asn, device_id,
-            [ip for ip in dict.fromkeys(_in_scope) if ip not in _started_ips],
+        from utils.bgp import (
+            BgpFrrError, apply_bgp_lines, bgp_config_neighbors, bgp_instance_in_frr, split_bgp_neighbors,
         )
-
-        if not neighbors_to_start:
-            return jsonify({
-                "status": "already_started",
-                "device_id": device_id,
-                "device_name": device_name,
-                "message": "All BGP neighbors are already established"
-            }), 200
-
-        # Check if address family configuration is missing and needs to be reapplied
-        logging.info(f"[BGP START] Checking BGP configuration completeness for device {device_name}")
-        
-        # Get current BGP configuration
-        config_result = container.exec_run(["vtysh", "-c", "show running-config"])
-        if config_result.exit_code == 0:
-            current_config = config_result.output.decode('utf-8')
-            
-            # Check if IPv6 address family is missing
-            needs_ipv6_af = neighbor_ipv6 and "address-family ipv6 unicast" not in current_config
-            needs_ipv4_af = neighbor_ipv4 and "address-family ipv4 unicast" not in current_config
-            
-            if needs_ipv6_af or needs_ipv4_af:
-                logging.info(f"[BGP START] Missing address family configuration detected. Reapplying complete BGP config.")
-                
-                # Reapply complete BGP configuration using the FRR manager
-                from utils.frr_docker import FRRDockerManager
-                frr_manager = FRRDockerManager()
-
-                # Get device IPs. Previously this exec'd `ip addr show
-                # eth0` inside the container — but the container runs
-                # `--net=host` so eth0 is the host's loopback alias,
-                # NOT the device's iface. The IPs we want are the
-                # ones already stored in the device DB.
-                #
-                # Also: the old IPv6 regex hardcoded `2001:db8::\d+/\d+`,
-                # which only matched the default doc subnet and missed
-                # anything user-configured (e.g. `2001:db8:1::2/64`).
-                # Reading from the DB sidesteps the regex entirely.
-                ipv4 = ""
-                ipv6 = ""
-                try:
-                    _dev = device_db.get_device(device_id) if device_id else None
-                    if _dev:
-                        _v4 = (_dev.get("ipv4_address") or "").strip()
-                        _v4m = str(_dev.get("ipv4_mask") or "24").strip()
-                        _v6 = (_dev.get("ipv6_address") or "").strip()
-                        _v6m = str(_dev.get("ipv6_mask") or "64").strip()
-                        if _v4:
-                            ipv4 = _v4 if "/" in _v4 else f"{_v4}/{_v4m}"
-                        if _v6:
-                            ipv6 = _v6 if "/" in _v6 else f"{_v6}/{_v6m}"
-                except Exception as _ip_exc:
-                    logging.warning(
-                        f"[BGP START] Could not read device IPs from DB: {_ip_exc}"
-                    )
-                
-                # Reapply BGP configuration
-                from utils.bgp import configure_bgp_for_device
-                # Extract device_id from container_name
-                device_id = container_name.replace(f"{frr_manager.container_prefix}-", "")
-                # CRITICAL: device_name_from_container should be extracted from database using device_id
-                # since container names only contain device_id, not device_name
-                # Try to get device_name from database, fallback to None
-                device_name_from_container = None
-                try:
-                    # Do NOT do `device_db = DeviceDatabase()` here —
-                    # `device_db` is already the module-level singleton,
-                    # and adding a local rebind makes Python treat
-                    # `device_db` as function-local everywhere in
-                    # start_bgp(). My earlier DB-sourced IP read up in
-                    # this same function would then fail with
-                    # "cannot access local variable 'device_db' where
-                    # it is not associated with a value" because the
-                    # rebind line below sits after the read in source
-                    # order but in a different conditional branch.
-                    device_data = device_db.get_device(device_id) if device_id else None
-                    if device_data:
-                        device_name_from_container = device_data.get('device_name')
-                except Exception as e:
-                    logging.debug(f"[BGP START] Could not retrieve device_name from database: {e}")
-                success = configure_bgp_for_device(device_id, bgp_config, ipv4, ipv6, device_name_from_container)
-                if success:
-                    logging.info(f"[BGP START] Successfully reapplied complete BGP configuration")
-                else:
-                    logging.warning(f"[BGP START] Failed to reapply complete BGP configuration")
-            else:
-                logging.info(f"[BGP START] BGP configuration is complete, proceeding with standard start")
-
-        # Build vtysh commands to remove shutdown from BGP neighbors that need to be started.
-        # v0.5.428: also (re)bind the inbound permit-all in each started
-        # neighbor's AF. Neighbors configured before this release have
-        # no inbound policy, so under FRR's ebgp-requires-policy an eBGP
-        # peer discards every route it receives; binding it here lets
-        # Start heal them without a full re-apply (established ones
-        # were handled above by _bgp_bind_inbound_for_established).
-        # Neighbors with route pools get RM-IMPORT-<slug> back from the
-        # restore thread below (both accept everything). Outbound is
-        # untouched.
         from utils.frr_docker import (
             bgp_inbound_permit_all_rm_lines,
             bgp_inbound_permit_all_neighbor_line,
             bgp_inbound_permit_all_afs,
         )
-        # Scope the `router bgp` block to the device's VRF so we edit
-        # the instance that's actually peering (the default-VRF block
-        # is a phantom from the image init — see _bgp_router_clause).
-        commands = [
-            "configure terminal",
-            *bgp_inbound_permit_all_rm_lines(),
-            _bgp_router_clause(bgp_asn, device_id),
-        ]
-
-        # Only add no shutdown commands for neighbors that need to be started
-        for neighbor_type, neighbor_ip in neighbors_to_start:
-            commands.append(f"no neighbor {neighbor_ip} shutdown")
-            logging.info(f"[BGP START] Adding no shutdown command for {neighbor_type} neighbor {neighbor_ip}")
-
-        for neighbor_type, neighbor_ip in neighbors_to_start:
-            # Own AF, plus ipv4 unicast for an IPv6 neighbor (see
-            # bgp_inbound_permit_all_afs).
-            for _afi in bgp_inbound_permit_all_afs(neighbor_ip):
-                commands.extend([
-                    f" address-family {_afi} unicast",
-                    f"  {bgp_inbound_permit_all_neighbor_line(neighbor_ip)}",
-                    " exit-address-family",
-                ])
-
-        commands.extend([
-            "end",
-            "write"
-        ])
-        
-        # Use here document approach with proper syntax
-        config_commands = "\n".join(commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-        logging.info(f"[BGP START] Executing: {exec_cmd}")
-        result = container.exec_run(["bash", "-c", exec_cmd])
-        
-        if result.exit_code != 0:
-            error_msg = result.output.decode() if result.output else "Unknown error"
-            logging.error(f"[BGP START] Failed to execute start commands: {error_msg}")
-            return jsonify({"error": f"Failed to execute start commands: {error_msg}"}), 500
-        
-        # All commands succeeded
-        started_neighbor_ips = [neighbor_ip for _, neighbor_ip in neighbors_to_start]
-        logging.info(f"[BGP START] Successfully removed shutdown from BGP neighbors {started_neighbor_ips} for {device_name}")
-        
-        # Update BGP status in database after successful start
         try:
-            update_data = {}
-            
-            # Update IPv4 status if IPv4 neighbor was started
-            if neighbor_ipv4 and any(neighbor_type == "IPv4" for neighbor_type, _ in neighbors_to_start):
-                update_data.update({
-                    'bgp_ipv4_established': True,  # Will be updated by monitor when actually established
-                    'bgp_ipv4_state': 'Connect',  # Initial state after removing shutdown
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP START] Updated IPv4 BGP status to Connect in database (manual override)")
-            
-            # Update IPv6 status if IPv6 neighbor was started
-            if neighbor_ipv6 and any(neighbor_type == "IPv6" for neighbor_type, _ in neighbors_to_start):
-                update_data.update({
-                    'bgp_ipv6_established': True,  # Will be updated by monitor when actually established
-                    'bgp_ipv6_state': 'Connect',  # Initial state after removing shutdown
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP START] Updated IPv6 BGP status to Connect in database (manual override)")
-            
-            if update_data:
-                device_db.update_device(device_id, update_data)
-                logging.info(f"[BGP START] Successfully updated BGP status in database for device {device_name}")
-        except Exception as e:
-            logging.warning(f"[BGP START] Failed to update BGP status in database: {e}")
-        
-        # Clear BGP sessions to ensure start takes effect
-        for neighbor_type, neighbor_ip in neighbors_to_start:
-            if ":" in neighbor_ip:  # IPv6
-                clear_result = container.exec_run(["vtysh", "-c", f"clear ip bgp {neighbor_ip}"])
-            else:  # IPv4
-                clear_result = container.exec_run(["vtysh", "-c", f"clear ip bgp {neighbor_ip}"])
-                
-            if clear_result.exit_code == 0:
-                logging.info(f"[BGP START] Cleared BGP session with {neighbor_type} neighbor {neighbor_ip}")
-            else:
-                logging.warning(f"[BGP START] Failed to clear BGP session: {clear_result.output.decode()}")
-        
+            # v0.5.428: like Stop, this goes by what FRR runs.
+            instance = bgp_instance_in_frr(container, vrf_name)
+            running = instance["neighbors"] if instance else {}
+            # Without a selection: every neighbor the device has or, if
+            # FRR lost it, should have.
+            targets = split_bgp_neighbors(data.get("selected_neighbors")) or list(dict.fromkeys(
+                [*running, *(bgp_config_neighbors(device_data.get("bgp_config"))
+                             or bgp_config_neighbors(bgp_config))]))
+            if not targets:
+                raise BgpFrrError("no BGP neighbor is configured on the device")
+
+            reapplied = [ip for ip in targets if ip not in running]
+            if reapplied:
+                _bgp_reapply_for_start(device_id, device_data, instance, bgp_config, reapplied)
+                instance = bgp_instance_in_frr(container, vrf_name)
+                running = instance["neighbors"] if instance else {}
+                missing = [ip for ip in targets if ip not in running]
+                if missing:
+                    raise BgpFrrError(f"FRR does not have {', '.join(missing)}")
+
+            # Shut down in FRR, or not known to be up: a neighbor that is
+            # up is not touched, whatever the database says about it.
+            to_start = [ip for ip in targets if running[ip]
+                        or not device_data.get(f"bgp_{_bgp_families_of([ip])[0].lower()}_established")]
+
+            # Neighbors in scope that are NOT started below still get the
+            # inbound permit-all if they lack one: an Established eBGP
+            # session showing "(Policy)" is the case that exists for. See
+            # _bgp_bind_inbound_for_established.
+            _bgp_bind_inbound_for_established(
+                container, instance["asn"], device_id, [ip for ip in targets if ip not in to_start])
+
+            if not to_start:
+                return jsonify({
+                    "status": "already_started",
+                    "device_id": device_id,
+                    "device_name": device_name,
+                    "message": "All BGP neighbors are already established"
+                }), 200
+
+            # Also (re)bind the inbound permit-all in each started
+            # neighbor's AFs (own AF, plus ipv4 unicast for an IPv6 one, see
+            # bgp_inbound_permit_all_afs). Neighbors configured before
+            # v0.5.428 have no inbound policy, so under FRR's
+            # ebgp-requires-policy an eBGP peer discards every route it
+            # receives. One with route pools gets RM-IMPORT-<slug> back from
+            # the restore thread below (both accept everything). Outbound is
+            # untouched.
+            lines = [*bgp_inbound_permit_all_rm_lines(), instance["clause"],
+                     *(f"no neighbor {ip} shutdown" for ip in to_start)]
+            for ip in to_start:
+                for _afi in bgp_inbound_permit_all_afs(ip):
+                    lines.extend([
+                        f"address-family {_afi} unicast",
+                        bgp_inbound_permit_all_neighbor_line(ip),
+                        "exit-address-family",
+                    ])
+            apply_bgp_lines(container, [*lines, "exit"])
+            running = (bgp_instance_in_frr(container, vrf_name) or {}).get("neighbors", {})
+            still_down = [ip for ip in to_start if running.get(ip, True)]
+            if still_down:
+                raise BgpFrrError(f"{', '.join(still_down)} is still shut down in FRR")
+        except BgpFrrError as exc:
+            logging.error(f"[BGP START] {device_name}: {exc}")
+            return jsonify({"error": f"Failed to start BGP: {exc}"}), 500
+
+        logging.info(f"[BGP START] Successfully removed shutdown from BGP neighbors {to_start} for {device_name}")
+
+        # Update BGP status in database after successful start. The session
+        # still has to come up; the BGP monitor reports that.
+        update_data = {}
+        for family in _bgp_families_of(to_start):
+            if not device_data.get(f"bgp_{family.lower()}_established"):
+                update_data[f"bgp_{family.lower()}_state"] = "Connect"
+        if update_data:
+            update_data["last_bgp_check"] = datetime.now(timezone.utc).isoformat()
+            device_db.update_device(device_id, update_data)
+
         # After starting BGP, restore route pool configurations if they exist
         try:
-            # Get route pool attachments from database
-            device_route_pools = device_db.get_device_route_pools(device_id)
+            # Get route pool attachments from database. v0.5.428: OSPF and
+            # IS-IS keep theirs in the same table (under the area id), so
+            # take those of the neighbors started here only, or of all BGP
+            # neighbors when the whole config was put back.
+            _restore_for = set(running) if reapplied else set(to_start)
+            device_route_pools = {
+                neighbor: pools for neighbor, pools in device_db.get_device_route_pools(device_id).items()
+                if set(split_bgp_neighbors(neighbor)) & _restore_for
+            }
             if device_route_pools:
                 logging.info(f"[BGP START] Found route pool attachments for {len(device_route_pools)} neighbors, restoring them")
                 
                 # device_route_pools is already a Dict[str, List[str]] (neighbor_ip -> pool_names)
                 route_pools_per_neighbor = device_route_pools
+                bgp_asn = instance["asn"]
                 
                 # Get all available route pools
                 all_pools_db = device_db.get_all_route_pools()
@@ -13548,10 +13307,11 @@ def start_bgp():
                         logging.info(f"[BGP START] Restoring route pools for neighbor {neighbor_ip}: {known_pools}")
                         # Run route advertisement configuration in background
                         def _restore_routes(neighbor_ip=neighbor_ip, pools=known_pools):
-                            configure_bgp_route_advertisement(
-                                device_id, device_name, bgp_asn, neighbor_ip,
-                                pools, all_pools
-                            )
+                            with _bgp_device_config_lock(device_id):
+                                configure_bgp_route_advertisement(
+                                    device_id, device_name, bgp_asn, neighbor_ip,
+                                    pools, all_pools
+                                )
                         import threading
                         threading.Thread(target=_restore_routes, daemon=True).start()
             else:
@@ -13563,9 +13323,9 @@ def start_bgp():
             "status": "started",
             "device_id": device_id,
             "device_name": device_name,
-            "neighbor_ips": started_neighbor_ips,
-            "neighbors_started": [{"type": neighbor_type, "ip": neighbor_ip} for neighbor_type, neighbor_ip in neighbors_to_start],
-            "message": f"BGP neighbors {started_neighbor_ips} started successfully"
+            "neighbor_ips": to_start,
+            "neighbors_started": [{"type": _bgp_families_of([ip])[0], "ip": ip} for ip in to_start],
+            "message": f"BGP neighbors {to_start} started successfully"
         }), 200
             
     except Exception as e:
