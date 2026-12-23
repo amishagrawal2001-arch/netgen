@@ -48,6 +48,13 @@ def configured(rig, *families, **over):
     return rig.frr.running_config()
 
 
+def apply_body(ospf_config, **over):
+    return dict({
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+        "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64",
+        "loopback_ipv4": "192.255.0.11", "protocols": ["OSPF"], "ospf_config": ospf_config}, **over)
+
+
 def add_pools(rig, **pools):
     for name, subnet in pools.items():
         assert rig.db.add_route_pool({
@@ -144,6 +151,30 @@ def test_configure_with_ui_label(rig, label):
     assert rig.frr.attached("IPv4") == rig.frr.attached("IPv6") == {"ngt0": "0.0.0.0"}
     assert rig.frr.refusals() == []
     assert rig.row()["ospf_config"]["interface"] == "ngt0"
+
+
+@pytest.mark.parametrize("label", LABELS)
+def test_device_apply_with_ui_label(rig, label):
+    """Device Apply passes and stores the label as it is."""
+    rig.add_device()
+    resp = rig.post("/api/device/apply", apply_body(ui_config(label)))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    before = rig.frr.running_config()
+    assert rig.frr.attached("IPv4") == rig.frr.attached("IPv6") == {"ngt0": "0.0.0.0"}
+    assert rig.toggle("stop").status_code == 200
+    assert rig.frr.ospf_lines() == []
+    assert rig.toggle("start").status_code == 200
+    assert rig.frr.running_config() == before
+    assert set(rig.frr.ifaces) == {"lo", "ngt0"} and rig.frr.refusals() == []
+
+
+def test_p2p_can_be_turned_off(rig):
+    configured(rig, p2p_ipv4=True, p2p_ipv6=True)
+    assert "ip ospf network point-to-point" in rig.frr.ifaces["ngt0"]
+    assert rig.configure(ui_config("ngt0", p2p_ipv4=False, p2p_ipv6=False)).status_code == 200
+    assert not [l for l in rig.frr.ifaces["ngt0"] if l.endswith("network point-to-point")
+                and not l.startswith("no ")]
 
 
 def test_configure_of_a_device_not_in_the_db_yet(rig):
@@ -389,6 +420,34 @@ def test_stop_also_clears_what_an_older_start_left_on_the_port(vlan_rig):
     rig.frr.ifaces["ngt0"] = ["ipv6 ospf6 area 0.0.0.0"]
     assert rig.toggle("stop", ui_config(None), vlan="20").status_code == 200
     assert rig.frr.ospf_lines() == []
+
+
+@pytest.mark.parametrize("stale", ["vlan20", "vlan20-ngt0", "vlan20@ngt0"])
+def test_untagged_device_leaves_its_old_vlan(vlan_rig, stale):
+    """Bulk Edit sets VLAN 0 and leaves ``ospf_config.interface`` alone."""
+    rig = vlan_rig
+    assert rig.configure(ui_config(stale), vlan="20").status_code == 200
+    join_threads()
+    assert rig.frr.attached("IPv4") == {"vlan20": "0.0.0.0"}
+    rig.frr.ifaces["ngt0"] = ["description Uplink-interface"]
+    resp = rig.post("/api/device/apply", apply_body(ui_config(stale)))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    before = rig.frr.running_config()
+    assert rig.frr.attached("IPv4") == rig.frr.attached("IPv6") == {"ngt0": "0.0.0.0"}
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start").status_code == 200
+    assert rig.frr.running_config() == before
+    assert rig.configure(ui_config(stale)).status_code == 200
+    assert rig.row()["ospf_config"]["interface"] == "ngt0"
+
+
+def test_untagged_device_on_a_port_that_is_a_vlan_interface(vlan_rig):
+    """The host's own vlan20, picked as the port."""
+    rig = vlan_rig
+    rig.db.update_device(DEVICE_ID, {"vlan": "0", "interface": "vlan20"})
+    assert rig.configure(ui_config("vlan20"), interface="TG 0 - vlan20").status_code == 200
+    assert rig.frr.attached("IPv4") == {"vlan20": "0.0.0.0"}
 
 
 # ─── Round trip ──────────────────────────────────────────────────────

@@ -5,7 +5,8 @@ import subprocess
 import threading
 from typing import Any, Dict, List, Optional
 
-from utils.isis import isis_config_or_stored, resolve_isis_interface
+from utils.isis import (
+    _isis_config_dict, isis_config_or_stored, normalize_isis_interface, resolve_isis_interface)
 
 
 def container_exec_with_timeout(container, cmd, timeout_sec: float = 5.0):
@@ -144,11 +145,16 @@ def resolve_ospf_interface(ospf_config: Any, device_data: Any, request_interface
                            *, use_stored: bool = True) -> str:
     """v0.5.428: the interface OSPF runs on, by the same rule as IS-IS
     (see ``resolve_isis_interface``): ``vlan<N>`` for a tagged device,
-    else the normalised port. Never a UI label, never ``vlan0``."""
+    else the normalised port. Never a UI label, never ``vlan0``, and for an
+    untagged device not the VLAN interface its config still names: Bulk
+    Edit changes the device's VLAN only."""
     row = dict(device_data or {})
     row["isis_config"] = row.get("ospf_config")
+    config = _isis_config_dict(ospf_config)
+    if re.match(r"vlan\d+(-|$)", normalize_isis_interface(config.get("interface"))):
+        config = dict(config, interface=None)
     return resolve_isis_interface(
-        ospf_config, row, request_interface, use_stored=use_stored)
+        config, row, request_interface, use_stored=use_stored)
 
 
 def _ospf_container(device_id: str, device_name: Optional[str]):
