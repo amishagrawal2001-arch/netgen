@@ -743,6 +743,100 @@ def test_toggle_success_stays_silent(env, monkeypatch, protocol, key, slug, conf
     assert env.results == [] and env.boxes == []
 
 
+# ── Start leaves out an IS-IS that is pending removal ─────────────
+
+def _toggle_isis(env, monkeypatch, starting=True):
+    """Click Start / Stop IS-IS; returns the devices the server was asked for."""
+    refreshed = _refreshes(env, monkeypatch)
+    env.posts.clear()
+    env.results.clear()
+    env.tab._toggle_protocol_action("IS-IS", starting=starting)
+    env.spin(lambda: refreshed or (env.results and not env.posts))
+    assert env.boxes == []
+    act = "start" if starting else "stop"
+    assert {u for u, _ in env.posts} <= {f"{SERVER}/api/device/isis/{act}"}
+    return [body["device_id"] for _, body in env.posts]
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+def test_start_does_not_start_a_deleted_isis(env, monkeypatch, old_format):
+    """The server could not be reached during Delete: Start ran the stored
+    config again and reported success. After a Delete that worked, it asked
+    for a NET for the IS-IS that had just been deleted."""
+    device = env.add()
+    if old_format:
+        _old_format(device, device["isis_config"])
+    env.answer = REFUSED
+    _delete_selected(env)
+    env.boxes.clear()
+    env.answer = OK
+
+    assert _toggle_isis(env, monkeypatch) == []
+    seen, = env.results
+    assert seen["title"] == "IS-IS Marked for Removal"
+    assert seen["summary"] == (
+        "1 device(s) not started: IS-IS is marked for removal there. "
+        "Click 'Apply ISIS Configuration' to finish the removal.")
+    assert seen["results"] == ["ℹ️ isisB: marked for removal, not started"]
+    # What it says is true: Apply finishes it.
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device)
+
+
+def test_start_starts_the_others_and_names_the_ones_left_out(env, monkeypatch):
+    env.add("dev1", "d1")
+    env.add("dev2", "d2", config=PENDING_CONFIG)
+    env.add("dev3", "d3")
+    assert _toggle_isis(env, monkeypatch) == ["d1", "d3"]
+    seen, = env.results
+    assert seen["title"] == "IS-IS Marked for Removal"
+    assert "Could not start" not in seen["summary"]
+    assert seen["results"] == ["ℹ️ dev2: marked for removal, not started"]
+
+    env.answers["d3"] = FAIL_JSON
+    assert _toggle_isis(env, monkeypatch) == ["d1", "d3"]
+    seen, = env.results
+    assert seen["title"] == "IS-IS Start Failed"
+    assert "Could not start IS-IS on 1 of 2 device(s)" in seen["summary"]
+    assert "Apply ISIS Configuration" in seen["summary"]
+    failed, left_out = seen["results"]
+    assert failed.startswith("❌ dev3") and left_out.startswith("ℹ️ dev2")
+
+
+def test_stop_may_still_be_sent_for_a_pending_removal(env, monkeypatch):
+    env.add(config=PENDING_CONFIG)
+    assert _toggle_isis(env, monkeypatch, starting=False) == ["d-b"]
+    assert env.posts[0][1]["isis_config"] == PENDING_CONFIG
+    assert env.results == []
+
+
+# The server's answers when another client deleted the IS-IS meanwhile.
+START_REFUSED = _response(409, {"error": "IS-IS is marked for removal"})
+REMOVED_MEANWHILE = _response(409, {"error": "IS-IS was removed while it was being applied"})
+
+
+def test_start_409_shows_the_reason(env, monkeypatch):
+    env.add()
+    env.answer = START_REFUSED
+    _toggle_isis(env, monkeypatch)
+    seen, = env.results
+    assert seen["title"] == "IS-IS Start Failed"
+    assert seen["results"] == ["❌ isisB: IS-IS is marked for removal"]
+
+
+def test_configure_409_shows_the_reason(env):
+    device = env.add()
+    env.answer = REMOVED_MEANWHILE
+    seen = _apply(env)
+    assert seen["title"] == "ISIS Configuration Failed"
+    line, = seen["results"]
+    assert line.startswith("❌ isisB")
+    assert "IS-IS was removed while it was being applied" in line
+    # Device Apply configures IS-IS through the same endpoint.
+    assert env.tab._apply_isis_to_server_sync(SERVER, device) is False
+    assert "IS-IS was removed while it was being applied" in device["_apply_error"]
+
+
 def test_failed_bgp_stop_dialog_does_not_hold_up_the_refresh(env, monkeypatch):
     """Real dialog, left open: the row must still leave the interim "Stopping"
     state, although the server is unreachable."""
