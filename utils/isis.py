@@ -45,7 +45,7 @@ def _vtysh_output_has_error(output: str) -> bool:
     return False
 
 
-# v0.5.428: why the last start / stop on this thread returned False, so
+# v0.5.428: why the last configure / start / stop on this thread failed, so
 # a route can put it in its JSON error. The functions keep their bool
 # result; thread-local because Flask serves requests on threads.
 _ISIS_LAST_ERROR = threading.local()
@@ -56,7 +56,7 @@ def _note_isis_error(reason: Any) -> None:
 
 
 def pop_isis_error() -> str:
-    """Reason of the last failed start / stop on this thread, "" if none."""
+    """Reason of the last failed call on this thread, "" if none."""
     reason = getattr(_ISIS_LAST_ERROR, "reason", "")
     _ISIS_LAST_ERROR.reason = ""
     return reason
@@ -689,6 +689,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             )
         except IsisNetError as _net_exc:
             logging.error(f"[ISIS CONFIGURE] {_net_exc}")
+            _note_isis_error(_net_exc)
             return False
 
         # v0.5.417 (audit stream-FF2): probe VRF early so a
@@ -698,6 +699,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             _vrf_suffix = _isis_vrf_suffix(device_id)
         except IsisVrfProbeError as _vrf_exc:
             logging.error(f"[ISIS CONFIGURE] {_vrf_exc}")
+            _note_isis_error(_vrf_exc)
             return False
         
         frr_manager = FRRDockerManager()
@@ -982,6 +984,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         result = exec_run_with_timeout(["bash", "-c", exec_cmd], timeout_sec=30)
         if not result:
             logging.error(f"[ISIS CONFIGURE] Command timed out or failed (no result) - container may not be ready or command took too long")
+            _note_isis_error("vtysh timed out")
             return False
         
         logging.info(f"[ISIS CONFIGURE] Command exit code: {result.exit_code}")
@@ -993,10 +996,12 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             logging.debug(f"[ISIS CONFIGURE] vtysh output:\n{_out}")
             if "isisd is not running" in _out.lower():
                 logging.error(f"[ISIS CONFIGURE] Unable to configure ISIS because isisd daemon is not running")
+                _note_isis_error("isisd is not running")
                 return False
         
         if result.exit_code != 0:
-            logging.error(f"[ISIS CONFIGURE] Command failed: {result.output.decode()}")
+            logging.error(f"[ISIS CONFIGURE] Command failed: {_out}")
+            _note_isis_error(_vtysh_first_error(_out) or f"vtysh exit code {result.exit_code}")
             return False
         # v0.5.417 (audit stream-FF3): vtysh returns rc=0 even when
         # commands are rejected — scan output for `%` markers.
@@ -1005,6 +1010,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
                 f"[ISIS CONFIGURE] vtysh output contained error markers "
                 f"despite rc=0; refusing to report success. Output:\n{_out}"
             )
+            _note_isis_error(_vtysh_first_error(_out))
             return False
         logging.info(f"[ISIS CONFIGURE] ✅ ISIS configuration successful")
         
@@ -1044,6 +1050,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         
     except Exception as e:
         logging.error(f"[ISIS CONFIGURE] Error configuring ISIS: {e}")
+        _note_isis_error(e)
         return False
 
 def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isis_config: Dict[str, Any]) -> bool:

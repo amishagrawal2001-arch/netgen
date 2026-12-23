@@ -4519,7 +4519,9 @@ def configure_isis():
             }), 200
         else:
             logging.error(f"[ISIS CONFIGURE] Failed to configure ISIS for device {device_name}")
-            return jsonify({"error": "Failed to configure ISIS"}), 500
+            from utils.isis import pop_isis_error
+            reason = pop_isis_error()
+            return jsonify({"error": "Failed to configure ISIS" + (f": {reason}" if reason else "")}), 500
             
     except Exception as e:
         logging.error(f"[ISIS CONFIGURE ERROR] Error configuring ISIS: {e}")

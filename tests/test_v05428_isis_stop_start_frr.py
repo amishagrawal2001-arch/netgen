@@ -301,7 +301,21 @@ class Rig:
         with self.srv.app.test_client() as client:
             return client.post(path, json=body)
 
-    # The three requests the client really sends.
+    # The four requests the client really sends.
+
+    def apply(self, isis_config, **over):
+        """Apply IS-IS: devices_tab_isis._apply_isis_network. The
+        top-level ``interface`` is the UI label here."""
+        body = {
+            "device_id": DEVICE_ID, "device_name": DEVICE_NAME,
+            "interface": "TG 0 - ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv6": "",
+            "ipv4_gateway": "", "ipv6_gateway": "",
+            "isis_config": isis_config,
+            "route_pools_per_area": {}, "all_route_pools": [],
+        }
+        body.update(over)
+        return self.post("/api/device/isis/configure", body)
 
     def toggle(self, action, isis_config=None, **over):
         """Start/Stop button: widgets/devices_tab.py builds this dict;
@@ -368,6 +382,8 @@ def rig(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", _host_run)
     with patch.object(srv, "device_db", db), \
+         patch.object(srv, "isis_monitor"), \
+         patch.object(srv, "cleanup_isis_route_advertisement"), \
          patch("utils.frr_docker.FRRDockerManager", return_value=mgr), \
          patch("utils.device_database.DeviceDatabase", return_value=db), \
          patch("utils.isis._isis_vrf_suffix", return_value=VRF_SUFFIX):
@@ -748,6 +764,60 @@ def test_start_failure_names_the_reason(rig):
     assert resp.status_code == 500
     assert resp.get_json()["error"] == "Failed to start ISIS: % Invalid NET"
     assert not rig.row()["isis_running"]
+
+
+# Without a NET / System ID the start route runs configure instead.
+_NO_SYSID = {"interface": "ngt0", "level": "Level-2", "area_id": NET}
+
+
+def test_start_without_net_names_the_reason(rig):
+    rig.add_device()
+    resp = rig.toggle("start", {"interface": "ngt0", "level": "Level-2"})
+    assert resp.status_code == 500
+    assert resp.get_json()["error"].startswith("Failed to start ISIS: ISIS NET is empty")
+    assert rig.frr.sessions == []
+
+
+@pytest.mark.parametrize("output,want", [
+    (_ExecResult(0, b"% Invalid NET"), "% Invalid NET"),
+    (_ExecResult(0, b"isisd is not running"), "isisd is not running"),
+    (_ExecResult(1, b"% Unknown command: x"), "% Unknown command: x"),
+    (_ExecResult(3, b""), "vtysh exit code 3"),
+    (None, "timed out"),
+    (RuntimeError("docker gone"), "docker gone"),
+], ids=["marker", "no-isisd", "rc+marker", "rc", "timeout", "raises"])
+@pytest.mark.parametrize("call", ["start", "apply"])
+def test_configure_failure_names_the_reason(rig, call, output, want):
+    rig.add_device()
+    container = rig.mgr.client.containers.get.return_value
+
+    def _exec(cmd, *_a, **_kw):
+        if "configure terminal" not in str(cmd):
+            return rig.frr.exec_run(cmd)
+        if isinstance(output, Exception):
+            raise output
+        return output  # None: what the timeout wrapper gives back
+
+    container.exec_run.side_effect = _exec
+    resp = rig.toggle("start", dict(_NO_SYSID)) if call == "start" else rig.apply(dict(_NO_SYSID))
+    assert resp.status_code == 500
+    error = resp.get_json()["error"]
+    assert error.startswith("Failed to start ISIS: " if call == "start"
+                            else "Failed to configure ISIS: ")
+    assert want in error
+    assert not rig.row()["isis_running"]
+
+
+@pytest.mark.parametrize("call", ["start", "apply"])
+def test_configure_vrf_probe_failure_names_the_reason(rig, call):
+    from utils import isis
+    rig.add_device()
+    with patch("utils.isis._isis_vrf_suffix",
+               side_effect=isis.IsisVrfProbeError("vrf probe timed out")):
+        resp = rig.toggle("start", dict(_NO_SYSID)) if call == "start" else rig.apply(dict(_NO_SYSID))
+    assert resp.status_code == 500
+    assert "vrf probe timed out" in resp.get_json()["error"]
+    assert rig.frr.sessions == []
 
 
 def test_vrf_probe_failure_leaves_frr_and_db_alone(rig):
