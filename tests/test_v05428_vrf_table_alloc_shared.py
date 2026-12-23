@@ -63,12 +63,20 @@ def alloc(monkeypatch, tmp_path):
         images=types.SimpleNamespace(get=lambda n: None),
     )
     monkeypatch.setattr(fd.docker, "from_env", lambda *a, **k: client)
+    # Deterministic kernel view: no VRFs unless a test adds some to
+    # `kernel` ({table_id: ifname}). Without this, a Linux host's real
+    # VRFs would leak into the allocator under test, and on macOS (no
+    # `ip`) the kernel view is None, which makes prune skip on purpose.
+    kernel = {}
+    if hasattr(fd, "_read_kernel_vrf_tables"):
+        monkeypatch.setattr(fd, "_read_kernel_vrf_tables", lambda: dict(kernel))
 
     def read_file():
         return json.loads(state.read_text()) if state.exists() else {}
 
     return types.SimpleNamespace(
         fd=fd, state=state, new=lambda: fd.FRRDockerManager(), read_file=read_file,
+        kernel=kernel,
     )
 
 
@@ -292,3 +300,115 @@ def test_failed_persist_keeps_memory_ahead_of_stale_file(alloc, monkeypatch):
 
     assert t2 != t1, f"{k1} and {k2} both got table {t1}"
     assert alloc.read_file() == {k1: t1, k2: t2}
+
+
+# ─────────────── v0.5.428 integration review: table ids follow the kernel
+
+
+def test_prune_keeps_entry_whose_table_is_bound_to_a_live_vrf(alloc):
+    alloc.state.write_text(json.dumps({"live": 1001, "orphan": 1002, "gone": 1003}))
+    alloc.kernel[1002] = "vrf-orphan00000"
+
+    assert alloc.fd.prune_vrf_table_allocations({"live"}) == ["gone"]
+    assert alloc.read_file() == {"live": 1001, "orphan": 1002}
+
+
+def test_prune_skips_without_a_kernel_view(alloc, monkeypatch):
+    alloc.state.write_text(json.dumps({"live": 1001, "dead": 1002}))
+    before = alloc.state.stat().st_mtime_ns
+    monkeypatch.setattr(alloc.fd, "_read_kernel_vrf_tables", lambda: None)
+
+    assert alloc.fd.prune_vrf_table_allocations({"live"}) == []
+    assert alloc.read_file() == {"live": 1001, "dead": 1002}
+    assert alloc.state.stat().st_mtime_ns == before
+
+
+def test_release_keeps_table_while_its_vrf_exists(alloc):
+    m = alloc.new()
+    tid = m._vrf_table("dev-a")
+    alloc.kernel[tid] = m._vrf_name("dev-a")
+
+    m._release_vrf_table("dev-a")
+    assert alloc.read_file() == {"dev-a": tid}
+
+    del alloc.kernel[tid]                      # VRF finally deleted
+    m._release_vrf_table("dev-a")
+    assert alloc.read_file() == {}
+
+
+def test_release_without_kernel_view_still_releases(alloc, monkeypatch):
+    m = alloc.new()
+    m._vrf_table("dev-a")
+    monkeypatch.setattr(alloc.fd, "_read_kernel_vrf_tables", lambda: None)
+    m._release_vrf_table("dev-a")
+    assert alloc.read_file() == {}
+
+
+def test_allocate_skips_table_bound_to_unmapped_kernel_vrf(alloc):
+    initial = _hash_initial(alloc.fd, "dev-new")
+    alloc.kernel[initial] = "vrf-someorphan0"   # orphan the map forgot
+
+    tid = alloc.new()._vrf_table("dev-new")
+
+    assert tid != initial
+    assert tid not in alloc.kernel
+
+
+def test_allocate_adopts_the_devices_own_existing_vrf_table(alloc):
+    m = alloc.new()
+    alloc.kernel[2081] = m._vrf_name("dev-x")   # map lost, VRF survived
+
+    assert m._vrf_table("dev-x") == 2081
+    assert alloc.read_file() == {"dev-x": 2081}
+
+
+def test_adopt_never_takes_a_table_mapped_to_another_device(alloc):
+    alloc.state.write_text(json.dumps({"dev-y": 2081}))
+    m = alloc.new()
+    alloc.kernel[2081] = m._vrf_name("dev-x")   # stale same-name VRF on y's table
+
+    tid = m._vrf_table("dev-x")
+
+    assert tid != 2081
+    assert alloc.read_file()["dev-y"] == 2081
+
+
+IP_VRF_JSON = json.dumps([
+    {"ifindex": 41, "ifname": "vrf-b403cccccbe", "flags": ["NOARP", "MASTER", "UP"],
+     "linkinfo": {"info_kind": "vrf", "info_data": {"table": 3982}}},
+    {"ifindex": 42, "ifname": "vrf-5716eeca7dd",
+     "linkinfo": {"info_kind": "vrf", "info_data": {"table": 2081}}},
+    {"ifindex": 43, "ifname": "weird", "linkinfo": {"info_kind": "vrf"}},
+])
+
+
+@pytest.mark.parametrize("result, expected", [
+    ((0, IP_VRF_JSON), {3982: "vrf-b403cccccbe", 2081: "vrf-5716eeca7dd"}),
+    ((0, "[]"), {}),
+    ((0, ""), {}),
+    ((1, ""), None),
+    ((0, "not json"), None),
+    ((0, "{}"), None),
+])
+def test_read_kernel_vrf_tables_parses_ip_json(monkeypatch, result, expected):
+    fd = importlib.import_module("utils.frr_docker")
+    rc, out = result
+    seen = []
+
+    def fake_run(argv, *a, **k):
+        seen.append(list(argv))
+        return types.SimpleNamespace(returncode=rc, stdout=out, stderr="")
+
+    monkeypatch.setattr(fd.subprocess, "run", fake_run)
+    assert fd._read_kernel_vrf_tables() == expected
+    assert seen == [["ip", "-d", "-j", "link", "show", "type", "vrf"]]
+
+
+def test_read_kernel_vrf_tables_none_when_ip_missing(monkeypatch):
+    fd = importlib.import_module("utils.frr_docker")
+
+    def boom(*a, **k):
+        raise FileNotFoundError("ip")
+
+    monkeypatch.setattr(fd.subprocess, "run", boom)
+    assert fd._read_kernel_vrf_tables() is None

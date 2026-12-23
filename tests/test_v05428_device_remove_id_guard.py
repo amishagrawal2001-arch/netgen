@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import json
 import os
 import subprocess
 import sys
@@ -81,9 +82,10 @@ class FakeDB:
 class FakeKernel:
     """Records `ip ...` argv and models link existence."""
 
-    def __init__(self, links=(), del_errors=None):
+    def __init__(self, links=(), del_errors=None, vrf_tables=None):
         self.links = set(links)
         self.del_errors = dict(del_errors or {})
+        self.vrf_tables = dict(vrf_tables or {})  # {vrf ifname: table id}
         self.calls = []
 
     def run(self, argv, *args, **kwargs):
@@ -100,6 +102,12 @@ class FakeKernel:
                 rc, err = 1, f'Cannot find device "{name}"'
         elif argv[:3] == ["ip", "link", "show"]:
             rc = 0 if argv[3] in self.links else 1
+        elif argv == ["ip", "-d", "-j", "link", "show", "type", "vrf"]:
+            out = json.dumps([
+                {"ifname": n, "linkinfo": {"info_kind": "vrf", "info_data": {"table": t}}}
+                for n, t in self.vrf_tables.items() if n in self.links
+            ])
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
         if kwargs.get("check") and rc:
             raise subprocess.CalledProcessError(rc, argv, "", err)
         return subprocess.CompletedProcess(argv, rc, stdout="", stderr=err)
@@ -169,9 +177,9 @@ def env(monkeypatch, tmp_path):
 
     ns = types.SimpleNamespace(srv=srv, fd=fd)
 
-    def setup(rows=(), containers=(), links=(), del_errors=None):
+    def setup(rows=(), containers=(), links=(), del_errors=None, vrf_tables=None):
         ns.db = FakeDB(rows)
-        ns.kernel = FakeKernel(links, del_errors)
+        ns.kernel = FakeKernel(links, del_errors, vrf_tables)
         client, registry = _fake_docker_client(fd, containers)
         ns.containers = registry
         ns.all_containers = dict(registry)
@@ -532,3 +540,52 @@ def test_clear_all_removes_row_with_malformed_looking_id(env):
     body = resp.get_json()
     assert body["removed"] == 1 and body["failed"] == 0, body
     assert env.db.rows == {}
+
+
+# ─────────────── v0.5.428 integration review: table ids follow the kernel
+
+
+def _seed_vrf_map(env, mapping):
+    path = env.fd.FRRDockerManager._resolve_vrf_state_path(None)
+    Path(path).write_text(json.dumps(mapping))
+    return path
+
+
+def test_orphan_vrf_left_by_id_guard_keeps_its_table_allocated(env):
+    """Integration-review scenario: the DB row and container are gone
+    but vrf-<id> still exists on table T. The id guard (rightly) leaves
+    the VRF alone; the table id must then stay allocated, or the next
+    device can be given T and share routes with the orphan."""
+    env.setup(rows=[], containers=[], links=[REAL_VRF, "ngt0"],
+              vrf_tables={REAL_VRF: 3982})
+    path = _seed_vrf_map(env, {REAL_ID: 3982})
+
+    resp = _post_remove(env.srv, {"device_id": REAL_ID, "device_name": "t2-devA"})
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert REAL_VRF in env.kernel.links          # guard left the VRF
+    assert json.loads(Path(path).read_text()) == {REAL_ID: 3982}
+
+
+def test_normal_remove_still_releases_the_table(env):
+    env.setup(rows=[_real_row()], containers=[REAL_CONTAINER],
+              links=[REAL_VRF, "ngt0"], vrf_tables={REAL_VRF: 3982})
+    path = _seed_vrf_map(env, {REAL_ID: 3982, "other": 2081})
+
+    resp = _post_remove(env.srv, {"device_id": REAL_ID, "device_name": "t2-devA"})
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert REAL_VRF not in env.kernel.links
+    assert json.loads(Path(path).read_text()) == {"other": 2081}
+
+
+def test_failed_vrf_delete_keeps_the_table(env):
+    env.setup(rows=[_real_row()], containers=[REAL_CONTAINER],
+              links=[REAL_VRF, "ngt0"], vrf_tables={REAL_VRF: 3982},
+              del_errors={REAL_VRF: (2, "RTNETLINK answers: Operation not permitted")})
+    path = _seed_vrf_map(env, {REAL_ID: 3982})
+
+    _post_remove(env.srv, {"device_id": REAL_ID, "device_name": "t2-devA"})
+
+    assert REAL_VRF in env.kernel.links
+    assert json.loads(Path(path).read_text()) == {REAL_ID: 3982}

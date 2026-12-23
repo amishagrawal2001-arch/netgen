@@ -737,7 +737,21 @@ class FRRDockerManager:
         _live = {str(_d) for _d in (live_device_ids or ()) if _d}
         with self._vrf_alloc_lock:
             self._load_vrf_allocations()
-            _dead = sorted(_k for _k in self._vrf_allocated if _k not in _live)
+            # v0.5.428 (integration review): an id whose table is still
+            # bound to a live kernel VRF (orphan of a purged DB row) is
+            # kept, or a later device could share that table. Without a
+            # kernel view, skip the prune: a stale entry only wastes a
+            # slot, a wrongly freed one can merge two devices' routes.
+            _kernel = self._kernel_vrf_tables()
+            if _kernel is None:
+                logger.info(
+                    "[VRF ALLOC] prune skipped — could not read kernel VRFs"
+                )
+                return []
+            _dead = sorted(
+                _k for _k, _tid in self._vrf_allocated.items()
+                if _k not in _live and _tid not in _kernel
+            )
             if _dead:
                 for _k in _dead:
                     del self._vrf_allocated[_k]
@@ -884,6 +898,18 @@ class FRRDockerManager:
         short = str(device_id).replace("-", "")[:11] or "default"
         return f"vrf-{short}"
 
+    def _kernel_vrf_tables(self) -> Optional[Dict[int, str]]:
+        """{table_id: vrf_ifname} for every VRF in the kernel, or None
+        when the kernel can't be read (no `ip`, non-Linux, bad output).
+
+        v0.5.428 (integration review): the table-id map is only an
+        optimisation; the kernel is the source of truth. Prune, release
+        and allocate consult this so a table id still bound to a live
+        VRF (an orphan whose DB row or container is gone, or a VRF the
+        id guard deliberately left alone) is never freed or handed to a
+        second device — two VRFs on one table share routes."""
+        return _read_kernel_vrf_tables()
+
     def _vrf_table(self, device_id: str) -> int:
         """Per-device routing-table id in [1000..3999].
 
@@ -913,6 +939,23 @@ class FRRDockerManager:
             _initial = self._VRF_TABLE_RANGE_LO + (int(_h, 16) % _range_size)
 
             _in_use = set(self._vrf_allocated.values())
+            # v0.5.428: tables bound to live kernel VRFs are in use too,
+            # even when the map has forgotten them (pruned, file lost).
+            # If this device's own VRF already exists, adopt its table
+            # so the map matches the kernel again.
+            _kernel = self._kernel_vrf_tables() or {}
+            _own_vrf = self._vrf_name(_key)
+            for _ktid, _kname in _kernel.items():
+                if (_kname == _own_vrf and _ktid not in _in_use
+                        and self._VRF_TABLE_RANGE_LO <= _ktid <= self._VRF_TABLE_RANGE_HI):
+                    self._vrf_allocated[_key] = _ktid
+                    self._persist_vrf_allocations()
+                    logger.info(
+                        f"[VRF ALLOC] device_id={_key[:12]}… adopted "
+                        f"table {_ktid} from existing {_own_vrf}"
+                    )
+                    return _ktid
+            _in_use |= set(_kernel)
             _candidate = _initial
             for _step in range(_range_size):
                 _tid = self._VRF_TABLE_RANGE_LO + \
@@ -952,6 +995,18 @@ class FRRDockerManager:
         with self._vrf_alloc_lock:
             self._load_vrf_allocations()
             if _key in self._vrf_allocated:
+                # v0.5.428 (integration review): the id guard can now
+                # leave a VRF in place, and `ip link del` can fail. A
+                # table still bound to a live VRF stays allocated, or
+                # the next device would be given the same table.
+                _tid = self._vrf_allocated[_key]
+                _kernel = self._kernel_vrf_tables()
+                if _kernel is not None and _tid in _kernel:
+                    logger.info(
+                        f"[VRF ALLOC] device_id={_key[:12]}… keeping "
+                        f"table {_tid}: {_kernel[_tid]} still exists"
+                    )
+                    return
                 del self._vrf_allocated[_key]
                 self._persist_vrf_allocations()
 
@@ -2642,6 +2697,38 @@ def cleanup_all_containers() -> int:
 def start_frr_container(device_id: str, device_config: Dict) -> Optional[str]:
     """Start FRR container for device."""
     return frr_manager.start_frr_container(device_id, device_config)
+
+def _read_kernel_vrf_tables() -> Optional[Dict[int, str]]:
+    """Parse `ip -d -j link show type vrf` into {table_id: ifname}.
+    None when it can't be read; {} when the kernel has no VRFs."""
+    import json as _json
+    try:
+        _out = subprocess.run(
+            ["ip", "-d", "-j", "link", "show", "type", "vrf"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    if getattr(_out, "returncode", 1) != 0:
+        return None
+    try:
+        _links = _json.loads((_out.stdout or "").strip() or "[]")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(_links, list):
+        return None
+    _tables: Dict[int, str] = {}
+    for _link in _links:
+        if not isinstance(_link, dict):
+            continue
+        _info = (_link.get("linkinfo") or {}).get("info_data") or {}
+        try:
+            _tid = int(_info.get("table"))
+        except (TypeError, ValueError):
+            continue
+        _tables[_tid] = str(_link.get("ifname") or "")
+    return _tables
+
 
 def prune_vrf_table_allocations(live_device_ids) -> List[str]:
     """v0.5.428 (srv01 VRF table-id leak): drop vrf_table_map entries
