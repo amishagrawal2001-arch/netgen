@@ -21,7 +21,8 @@ from utils.devices_tab_bgp import (
     list_removed_families, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, show_apply_results, split_apply,
     store_protocol_config)
-from utils.server_errors import request_error_reason, response_reason
+from utils.server_errors import (
+    answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
 
 logger = logging.getLogger(__name__)
 
@@ -833,6 +834,7 @@ class OSPFHandler:
             response = requests.post(f"{server_url}/api/device/ospf/configure", json=ospf_payload, timeout=30)
             if response.status_code == 200:
                 forget_removed(self.parent, device_info, "OSPF", server_url, ospf_config)
+                keep_apply_warnings(device_info, response)
                 return True
 
             # Surface the actual server error (same pattern as BGP
@@ -2449,7 +2451,8 @@ class OSPFHandler:
                         
                         if response.status_code == 200:
                             applied["success_count"] += 1
-                            applied["results"].append(f"✅ {device_name}: OSPF applied")
+                            applied["results"].append(
+                                applied_line(device_name, "OSPF applied", answer_warnings(response)))
                             applied["devices"].append((device_info, [
                                 af for af, name in FAMILIES.items() if af not in removed_afs
                                 and name in (selected_address_families or FAMILIES.values())]))
