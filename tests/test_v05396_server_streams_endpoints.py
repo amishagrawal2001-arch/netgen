@@ -126,18 +126,25 @@ def test_m3_marker_present():
 
 
 def test_m3_counter_trust_in_else_branch():
+    """UPDATED in v0.5.428 (streams bug 1). M3 used to flip a DB
+    'Stopped' row to 'Running' when the stream was in stream_tracker OR
+    tx_count/rx_count > 0. The counters are cumulative (stop_stream
+    keeps them), so every finished stream that ever sent a packet read
+    'Running' forever and logged a WARNING per poll. Only the tracker
+    half of M3 survives (the /api/traffic/restart stream_id-reuse
+    case); behaviour is covered in
+    tests/test_v05428_stream_stats_status.py."""
     src = _read("run_tgen_server.py")
     _idx = src.index("v0.5.396 (audit streams M3)")
-    body = src[_idx:_idx + 3500]
-    # The condition: db_status != Running AND (tracker OR counts advancing)
-    assert 'db_status != "Running"' in body
-    assert "is_actually_running" in body
-    assert "tx_count_now > 0" in body
-    assert "rx_count_now > 0" in body
-    # Overrides to Running when drift detected
+    body = src[_idx:_idx + 6000]
+    # The tracker half: live in tracker + DB not Running -> Running
+    assert "if is_actually_running:" in body
+    assert 'if db_status != "Running":' in body
     assert 'actual_status = "Running"' in body
-    # Logs drift
     assert "DB drift" in body
+    # The cumulative-counter half is gone
+    assert "tx_count_now > 0" not in body
+    assert "rx_count_now > 0" not in body
 
 
 # ─── M4: /api/traffic/stop mass-stop removed ───

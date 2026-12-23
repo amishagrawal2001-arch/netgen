@@ -240,6 +240,19 @@ class StreamTracker:
                     return s
         return None
 
+    # v0.5.428 (streams bug 1): snapshot of every tracked
+    # (interface, stream_id) pair. /api/streams/stats uses tracker
+    # membership as its liveness signal; get_stream_stats() de-dups by
+    # stream_id alone, so a stream_id tracked on two interfaces would
+    # expose only one of its pairs there.
+    def active_keys(self):
+        with self.lock:
+            return {
+                (s.get("interface"), s.get("stream_id"))
+                for s in self.active_streams
+                if s.get("interface") and s.get("stream_id")
+            }
+
     # v0.5.397 (audit stream-gen N1): atomic check-and-add. Pre-fix,
     # generate_packets did `existing = find_stream_by_id(...)` then
     # (with the lock released) `add_stream(...)` — same M2-shape

@@ -1205,6 +1205,33 @@ def load_session():
     except FileNotFoundError:
         return jsonify({"error": "No session file found.", "file": session_file}), 404
 
+# v0.5.428 (streams bug 1): rate-limit for the /api/streams/stats
+# DB-vs-tracker drift WARNINGs. Keyed by (interface, stream_id); the
+# value is the drift kind last logged. A WARNING is emitted only when
+# the kind changes, and the entry is dropped once DB and tracker agree
+# again, so a later drift logs afresh. Pre-fix, every poll (RFC2544
+# polls status=all every 250 ms) logged one WARNING per drifting
+# stream.
+_STATS_DRIFT_LOGGED = {}
+_STATS_DRIFT_LOCK = threading.Lock()
+_STATS_DRIFT_MAX = 4096
+
+
+def _stats_drift_warn_once(key, kind, message):
+    with _STATS_DRIFT_LOCK:
+        if _STATS_DRIFT_LOGGED.get(key) == kind:
+            return
+        if len(_STATS_DRIFT_LOGGED) >= _STATS_DRIFT_MAX:
+            _STATS_DRIFT_LOGGED.clear()
+        _STATS_DRIFT_LOGGED[key] = kind
+    logging.warning(message)
+
+
+def _stats_drift_clear(key):
+    with _STATS_DRIFT_LOCK:
+        _STATS_DRIFT_LOGGED.pop(key, None)
+
+
 @app.route("/api/streams/stats", methods=["GET"])
 @require_role("viewer")  # v0.5.396 (audit streams M5): reveals per-stream DPDK engine, tx_cores, hw_imissed/ierrors, tx/rx counters
 def stream_stats():
@@ -1258,19 +1285,20 @@ def stream_stats():
                         continue
             if recent_streams:
                 logging.info(f"[STATS] No running streams found, but found {len(recent_streams)} recently stopped stream(s) (likely from server restart)")
-                # Return recently stopped streams with status="Stopped" so client can display them
+                # Return recently stopped streams with status="Stopped" so client can display them.
+                # v0.5.428 (streams bug 1): the status block below now
+                # keeps them "Stopped" (pre-fix, M3 flipped every one
+                # with tx_count > 0 to "Running"). Only a row whose
+                # (interface, stream_id) is live in stream_tracker
+                # (/api/traffic/restart reuse) reads "Running".
                 streams = recent_streams
-        
-        # Get actually running streams from stream_tracker to verify database status
+
+        # Get actually running streams from stream_tracker to verify database status.
+        # v0.5.428 (streams bug 1): every tracked (interface, stream_id)
+        # pair via active_keys(); get_stream_stats() de-dups by
+        # stream_id and would hide the second interface of a shared sid.
         try:
-            active_tracker_streams = stream_tracker.get_stream_stats()
-            # Create a set of (interface, stream_id) tuples for quick lookup
-            tracker_stream_keys = set()
-            for ts in active_tracker_streams:
-                iface = ts.get("interface")
-                sid = ts.get("stream_id")
-                if iface and sid:
-                    tracker_stream_keys.add((iface, sid))
+            tracker_stream_keys = stream_tracker.active_keys()
         except Exception as e:
             logging.debug(f"[STATS] Error getting stream_tracker stats: {e}")
             tracker_stream_keys = set()
@@ -1342,97 +1370,66 @@ def stream_stats():
             is_actually_running = False
             if interface and stream_id:
                 is_actually_running = (interface, stream_id) in tracker_stream_keys
-            
-            # If database says "Running" but stream_tracker doesn't have it, mark as "Stopped"
-            # v0.5.393 (audit streams J1): before downgrading Running→Stopped
-            # solely because the in-process tracker index is missing this
-            # (interface, stream_id) pair, look at the packet counters. The
-            # tracker is a hint about which stop_events / Futures we know
-            # about; the tx_worker subprocess is what actually puts frames
-            # on the wire. If tx_count or rx_count is > 0 (i.e. tx_worker
-            # is provably alive and pushing packets), the correct label is
-            # "Running" — the tracker entry has drifted (server restart
-            # repopulate window, or race between register_stream landing in
-            # DB and add_stream landing in tracker). Downgrading to Stopped
-            # in that window paints a live stream red in the client, which
-            # the operator then sees while Traffic Statistics is showing
-            # advancing counters (this exact bug: user reported "clicked
-            # start stream, status shows red however traffic stats
-            # updating"). Log the drift so we can trace root cause without
-            # lying to the UI.
-            tx_count_now = int(stream.get("tx_count", 0) or 0)
-            rx_count_now = int(stream.get("rx_count", 0) or 0)
-            if db_status == "Running" and not is_actually_running:
-                if tx_count_now > 0 or rx_count_now > 0:
-                    logging.warning(
-                        f"[STATS] Stream '{stream.get('stream_name')}' "
-                        f"(id={stream_id}) on {interface} missing from "
-                        f"stream_tracker but tx_count={tx_count_now}, "
-                        f"rx_count={rx_count_now} — trusting counters "
-                        f"and keeping status='Running' (tracker drift)"
-                    )
-                    actual_status = "Running"
-                    tx_rate = stream.get("tx_rate", 0.0)
-                    rx_rate = stream.get("rx_rate", 0.0)
-                else:
-                    logging.warning(f"[STATS] Stream '{stream.get('stream_name')}' (id={stream_id}) on {interface} marked as 'Running' in database but not in stream_tracker - correcting to 'Stopped'")
-                    actual_status = "Stopped"
-                    # Also zero out rates since stream is not actually running
-                    tx_rate = 0.0
-                    rx_rate = 0.0
-            elif db_status == "Running" and is_actually_running:
-                # Stream is actually running - use database rates (they're updated by background thread)
+
+            # History: v0.5.393 (audit streams J1) kept DB-"Running"
+            # rows missing from the tracker "Running" when tx/rx_count
+            # > 0; v0.5.396 (audit streams M3) did the same for
+            # DB-"Stopped" rows. The counters are CUMULATIVE
+            # (stop_stream keeps them), so every finished stream read
+            # "Running" at 0 pps forever, with a WARNING per poll.
+            #
+            # v0.5.428 (streams bug 1): liveness == tracker membership.
+            # DB rows are only written by /api/traffic/start after
+            # launch_single_stream tracked (interface, stream_id); the
+            # pair stays tracked while the Scapy thread / DPDK
+            # tx_worker (single or multi) runs, and restart re-launches
+            # through launch_single_stream. DB counters only advance
+            # while tracked (poll thread), so they add no liveness.
+            # Client-side J2 still covers "red while counters advance".
+            # Drift WARNINGs: once per stream per drift kind.
+            _drift_key = (interface, stream_id)
+            if is_actually_running:
                 actual_status = "Running"
                 tx_rate = stream.get("tx_rate", 0.0)
                 rx_rate = stream.get("rx_rate", 0.0)
-            else:
-                # v0.5.396 (audit streams M3): J1 MIRROR. Pre-fix,
-                # this branch trusted `db_status` unconditionally,
-                # so `db_status="Stopped"` was reported even when
-                # the tracker had the stream OR tx_count was
-                # advancing. That misfires in two known scenarios:
-                #   1. /api/traffic/restart at :1753 reuses a
-                #      stream_id and adds a fresh tracker entry
-                #      via launch_single_stream but never calls
-                #      stream_db.register_stream, so if the
-                #      previous stop wrote status='Stopped' the DB
-                #      stays Stopped forever — client renders a
-                #      live stream red-with-zero-rates (the exact
-                #      J1 complaint in reverse).
-                #   2. Any code path that updates the tracker
-                #      without pushing to DB in the same
-                #      transaction.
-                # Same shape as J1: trust the counters. If DB says
-                # Stopped but the stream is actually running (in
-                # tracker OR tx_count/rx_count advancing), flip
-                # actual_status to Running + log the drift so we
-                # can trace root cause.
-                if db_status != "Running" and (
-                    is_actually_running
-                    or tx_count_now > 0
-                    or rx_count_now > 0
-                ):
-                    logging.warning(
+                if db_status != "Running":
+                    # M3 case: restart reused the stream_id without
+                    # re-registering, so the DB can still say Stopped.
+                    _stats_drift_warn_once(
+                        _drift_key, f"tracked-db-{db_status}",
                         f"[STATS] Stream '{stream.get('stream_name')}' "
                         f"(id={stream_id}) on {interface} DB says "
-                        f"'{db_status}' but tracker={is_actually_running}, "
-                        f"tx_count={tx_count_now}, rx_count={rx_count_now} "
-                        f"— trusting counters/tracker and reporting "
-                        f"status='Running' (DB drift)"
+                        f"'{db_status}' but it is live in stream_tracker "
+                        f"— reporting status='Running' (DB drift)"
                     )
-                    actual_status = "Running"
+                else:
+                    _stats_drift_clear(_drift_key)
+            elif db_status == "Running":
+                # DB says Running but the stream is not live: the window
+                # between on_stream_stopped and the poll thread's
+                # reconcile, or a dead poll thread. Correct to Stopped.
+                _stats_drift_warn_once(
+                    _drift_key, "untracked-db-Running",
+                    f"[STATS] Stream '{stream.get('stream_name')}' "
+                    f"(id={stream_id}) on {interface} marked as 'Running' "
+                    f"in database but not in stream_tracker - "
+                    f"correcting to 'Stopped'"
+                )
+                actual_status = "Stopped"
+                # Also zero out rates since stream is not actually running
+                tx_rate = 0.0
+                rx_rate = 0.0
+            else:
+                # Stream is genuinely stopped OR status is unknown
+                _stats_drift_clear(_drift_key)
+                actual_status = db_status
+                # Zero out rates for stopped streams
+                if actual_status == "Stopped":
+                    tx_rate = 0.0
+                    rx_rate = 0.0
+                else:
                     tx_rate = stream.get("tx_rate", 0.0)
                     rx_rate = stream.get("rx_rate", 0.0)
-                else:
-                    # Stream is genuinely stopped OR status is unknown
-                    actual_status = db_status
-                    # Zero out rates for stopped streams
-                    if actual_status == "Stopped":
-                        tx_rate = 0.0
-                        rx_rate = 0.0
-                    else:
-                        tx_rate = stream.get("tx_rate", 0.0)
-                        rx_rate = stream.get("rx_rate", 0.0)
             
             active_streams.append({
                 "stream_id": stream_id,
