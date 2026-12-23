@@ -429,10 +429,11 @@ class Rig:
         return self.post(f"/api/device/bgp/{action}", interface="ngt0", vlan="0", protocols=["BGP"],
                          ipv4="10.77.0.1", ipv6="2001:db8:77::1", bgp=dict(cfg), **extra)
 
-    def device_apply(self, cfg):
-        return self.post("/api/device/apply", interface="TG 0 - ngt0", vlan="0", protocols=["BGP"],
-                         ipv4="10.77.0.1", ipv6="2001:db8:77::1", ipv4_mask="24", ipv6_mask="64",
-                         loopback_ipv4="192.255.0.11", bgp_config=dict(cfg))
+    def device_apply(self, cfg, **extra):
+        return self.post("/api/device/apply", **{**dict(
+            interface="TG 0 - ngt0", vlan="0", protocols=["BGP"],
+            ipv4="10.77.0.1", ipv6="2001:db8:77::1", ipv4_mask="24", ipv6_mask="64",
+            loopback_ipv4="192.255.0.11", bgp_config=dict(cfg)), **extra})
 
     def delete(self):
         return self.post("/api/bgp/cleanup")
@@ -1248,6 +1249,26 @@ def test_failed_delete_is_a_500_and_the_database_keeps_bgp(rig, how):
     rig.frr.bgpd_up = True
     assert rig.delete() == 200, rig.last
     assert_bgp_deleted(rig)
+
+
+@pytest.mark.parametrize("extra", [{"pending_removals": ["BGP"]}, {}], ids=["pending", "unticked"])
+def test_device_apply_after_a_failed_delete_does_not_block_the_next_one(rig, extra):
+    """Whatever Device Apply made of the row, Delete goes by what FRR runs."""
+    others = rig.others()
+    assert rig.configure(config(v4=f"{A4}, {B4}", pools={A4: ["p4"], A6: ["p6"]})) == 200
+    rig.frr.ignore.add(f"no {CLAUSE}")
+    rig.frr.ignore.update(f"no neighbor {n}" for n in (A4, B4, A6))
+    assert rig.delete() == 500
+    assert rig.device_apply({}, protocols=["OSPF"], **extra) == 200, rig.last
+    assert rig.neighbors()                       # still running,
+    assert bool(rig.row()["bgp_config"]) is bool(extra)
+    assert ("BGP" in rig.row()["protocols"]) is bool(extra)
+    assert rig.delete() == 500                   # and Delete still says so
+
+    rig.frr.ignore.clear()
+    assert rig.delete() == 200, rig.last
+    assert_bgp_deleted(rig)
+    assert rig.others() == others
 
 
 def test_delete_when_the_database_cannot_be_updated_is_a_500(rig, monkeypatch):

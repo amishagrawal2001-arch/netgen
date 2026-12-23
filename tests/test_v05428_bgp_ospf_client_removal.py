@@ -558,6 +558,9 @@ def test_unticking_it_in_edit_device_still_drops_it(env, p, monkeypatch):
     assert _edit_device(env, monkeypatch, p, lambda d: getattr(
         d, f"{p.slug}_enable_checkbox").setChecked(False))
     assert p.gone(device)
+    assert env.tab._apply_device_to_server_sync(SERVER, device) is True
+    payload, = env.sent("/api/device/apply")
+    assert payload[p.key] == {} and "pending_removals" not in payload
 
 
 # ── The marker is never sent as a config (F3) ─────────────────────
@@ -571,6 +574,11 @@ def _as_sent(p):
     """What stands for a pending removal in /api/device/apply. The server
     knows the marker of IS-IS and leaves that IS-IS to its own Apply."""
     return PENDING_CONFIG if p is ISIS else {}
+
+
+def _named(p):
+    """{} is also what a protocol unticked in Edit Device looks like."""
+    return None if p is ISIS else [p.name]
 
 
 def _no_marker(value):
@@ -589,6 +597,7 @@ def test_device_apply_does_not_send_the_marker(env, p, old_format):
     payload, = env.sent("/api/device/apply")
     assert _urls(env) == [f"{SERVER}/api/device/apply"]  # and it is not configured
     assert payload.pop(p.key) == _as_sent(p) and _no_marker(payload)
+    assert payload.get("pending_removals") == _named(p)
     assert payload["protocols"] == [p.other]
     assert p.pending(device) and p.name in device["protocols"]
 
@@ -606,6 +615,7 @@ def test_background_device_apply_does_not_send_the_marker(env, p):
     assert len(payloads) == 2
     for payload in payloads:
         assert payload.pop(p.key) == _as_sent(p) and _no_marker(payload)
+        assert payload.get("pending_removals") == _named(p)
         assert payload["protocols"] == [p.other]
     assert p.pending(device)
 

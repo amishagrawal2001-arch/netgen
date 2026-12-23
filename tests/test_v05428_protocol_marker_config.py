@@ -86,6 +86,25 @@ def test_device_apply_keeps_what_the_marker_did_not_remove(rig, protocol, marker
     assert rig.row()[f"{protocol}_config"] == {} and LABEL[protocol] not in rig.row()["protocols"]
 
 
+@pytest.mark.parametrize("protocol", ["bgp", "ospf"])
+@pytest.mark.parametrize("pending", [True, False], ids=["pending", "unticked"])
+def test_device_apply_tells_a_pending_removal_from_an_untick(rig, protocol, pending):
+    """The client sends {} for both: servers before v0.5.428 took the marker
+    for a config."""
+    rig.add_device(protocols=["OSPF", "BGP", "IS-IS"], **{f"{p}_config": STORED[p] for p in PROTOCOLS})
+    others = [p for p in PROTOCOLS if p != protocol]
+    body = dict(apply_body(**{f"{p}_config": STORED[p] for p in others}, **{f"{protocol}_config": {}}),
+                protocols=[LABEL[p] for p in others])
+    if pending:
+        body["pending_removals"] = [LABEL[protocol]]
+    resp = rig.post("/api/device/apply", body)
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert not rig.called[protocol].called
+    assert rig.row()[f"{protocol}_config"] == (STORED[protocol] if pending else {})
+    assert (LABEL[protocol] in rig.row()["protocols"]) is pending
+
+
 def test_device_apply_of_a_dhcp_client_still_drops_bgp(rig):
     rig.add_device(bgp_config=STORED["bgp"])
     resp = rig.post("/api/device/apply", apply_body(

@@ -5199,10 +5199,13 @@ def apply_device():
         # v0.5.428: a removal marker is no order to forget the stored config.
         # The client holds one while a cleanup has failed: FRR still runs the
         # protocol, and only a cleanup that worked takes it off the database.
+        # The client names it in pending_removals: older servers take the
+        # marker for a config, and {} alone is a protocol that was unticked.
         # (IS-IS: drop_unticked_isis below.)
+        pending_removals = data.get("pending_removals") or []
         marked_configs = {
             key: label for key, label in (("bgp_config", "BGP"), ("ospf_config", "OSPF"))
-            if data.get(key) and not _sent_protocol_config(data[key])
+            if (data.get(key) or label in pending_removals) and not _sent_protocol_config(data.get(key))
             and not (key == "bgp_config" and dhcp_mode == "client")}
         kept_protocols = [
             p for key, label in marked_configs.items() if (_stored_row or {}).get(key)

@@ -47,9 +47,13 @@ def protocol_configs_to_send(device):
     # v0.5.428: a removal marker is not a config. The server took it for one
     # and set the deleted protocol up again. (IS-IS: it knows the marker, and
     # leaves that IS-IS to its own Apply.)
-    return {"bgp_config": config_to_send(device, "BGP"),
-            "ospf_config": config_to_send(device, "OSPF"),
-            "isis_config": ISISHandler._isis_config_to_send(device)}
+    # The other two are named, or their {} would mean "unticked" and the server
+    # would forget a protocol that FRR still runs.
+    configs = {"bgp_config": config_to_send(device, "BGP"),
+               "ospf_config": config_to_send(device, "OSPF"),
+               "isis_config": ISISHandler._isis_config_to_send(device)}
+    pending = [protocol for protocol in ("BGP", "OSPF") if is_pending_removal(device, protocol)]
+    return {**configs, "pending_removals": pending} if pending else configs
 
 
 class DeviceOperationWorker(QThread):
