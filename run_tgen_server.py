@@ -11959,317 +11959,56 @@ def configure_bgp():
                     except Exception:
                         existing_bgp_config = {}
                 
-                # Check if IPv4 was previously enabled but now disabled - need to remove IPv4 neighbors
-                existing_ipv4_enabled = existing_bgp_config.get("ipv4_enabled", False)
-                existing_ipv4_neighbor = existing_bgp_config.get("bgp_neighbor_ipv4", "")
-                
-                # Remove IPv4 neighbors from FRR if IPv4 was enabled but now disabled
-                # Skip removal check during partial apply if IPv4 is not in selected families
-                if not is_partial_apply or "ipv4" in apply_address_families:
-                    if existing_ipv4_enabled and existing_ipv4_neighbor and not ipv4_enabled:
-                        logging.info(f"[BGP CONFIGURE] IPv4 was enabled but now disabled - removing IPv4 neighbors {existing_ipv4_neighbor}")
-                        try:
-                            # Remove IPv4 neighbors using FRR commands (handle comma-separated list)
-                            container_name = frr_manager._get_container_name(device_id, device_name)
-                            container = frr_manager.client.containers.get(container_name)
-                            
-                            bgp_asn = bgp_config.get("bgp_asn", existing_bgp_config.get("bgp_asn", 65000))
-                            
-                            # Split comma-separated neighbor list
-                            ipv4_neighbors = [n.strip() for n in existing_ipv4_neighbor.split(",") if n.strip()]
-                            
-                            # Build commands to remove all IPv4 neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv4 unicast",
-                            ]
-                            
-                            # Deactivate each IPv4 neighbor
-                            for neighbor_ip in ipv4_neighbors:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv4_neighbors:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute using here document
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP CONFIGURE] Successfully removed IPv4 neighbors: {ipv4_neighbors}")
-                                # Update BGP status in database to reflect IPv4 removal
-                                try:
-                                    device_db.update_device(device_id, {
-                                        'bgp_ipv4_established': False,
-                                        'bgp_ipv4_state': 'Idle',
-                                        'last_bgp_check': datetime.now(timezone.utc).isoformat()
-                                    })
-                                    logging.info(f"[BGP CONFIGURE] Updated IPv4 BGP status to Idle in database")
-                                except Exception as db_e:
-                                    logging.warning(f"[BGP CONFIGURE] Failed to update IPv4 BGP status in database: {db_e}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP CONFIGURE] Failed to remove IPv4 neighbors {ipv4_neighbors}: {output_str}")
-                        except Exception as e:
-                            logging.warning(f"[BGP CONFIGURE] Failed to remove IPv4 neighbors: {e}")
-                
-                # Check if IPv6 was previously enabled but now disabled - need to remove IPv6 neighbors
-                existing_ipv6_enabled = existing_bgp_config.get("ipv6_enabled", False)
-                existing_ipv6_neighbor = existing_bgp_config.get("bgp_neighbor_ipv6", "")
-                
-                # Remove IPv6 neighbors from FRR if IPv6 was enabled but now disabled
-                # Skip removal check during partial apply if IPv6 is not in selected families
-                if not is_partial_apply or "ipv6" in apply_address_families:
-                    if existing_ipv6_enabled and existing_ipv6_neighbor and not ipv6_enabled:
-                        logging.info(f"[BGP CONFIGURE] IPv6 was enabled but now disabled - removing IPv6 neighbors {existing_ipv6_neighbor}")
-                        try:
-                            # Remove IPv6 neighbors using FRR commands (handle comma-separated list)
-                            container_name = frr_manager._get_container_name(device_id, device_name)
-                            container = frr_manager.client.containers.get(container_name)
-                            
-                            bgp_asn = bgp_config.get("bgp_asn", existing_bgp_config.get("bgp_asn", 65000))
-                            
-                            # Split comma-separated neighbor list
-                            ipv6_neighbors = [n.strip() for n in existing_ipv6_neighbor.split(",") if n.strip()]
-                            
-                            # Build commands to remove all IPv6 neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv6 unicast",
-                            ]
-                            
-                            # Deactivate each IPv6 neighbor
-                            for neighbor_ip in ipv6_neighbors:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv6_neighbors:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute using here document
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP CONFIGURE] Successfully removed IPv6 neighbors: {ipv6_neighbors}")
-                                # Update BGP status in database to reflect IPv6 removal
-                                try:
-                                    device_db.update_device(device_id, {
-                                        'bgp_ipv6_established': False,
-                                        'bgp_ipv6_state': 'Idle',
-                                        'last_bgp_check': datetime.now(timezone.utc).isoformat()
-                                    })
-                                    logging.info(f"[BGP CONFIGURE] Updated IPv6 BGP status to Idle in database")
-                                except Exception as db_e:
-                                    logging.warning(f"[BGP CONFIGURE] Failed to update IPv6 BGP status in database: {db_e}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP CONFIGURE] Failed to remove IPv6 neighbors {ipv6_neighbors}: {output_str}")
-                        except Exception as e:
-                            logging.warning(f"[BGP CONFIGURE] Failed to remove IPv6 neighbors: {e}")
-                
-                # DIFF LOGIC: Compare old vs new neighbors and handle changes
-                # This handles cases where individual neighbors are edited (IP changed, removed, etc.)
-                try:
-                    container_name = frr_manager._get_container_name(device_id, device_name)
-                    container = frr_manager.client.containers.get(container_name)
-                    bgp_asn = bgp_config.get("bgp_asn", existing_bgp_config.get("bgp_asn", 65000))
-                    
-                    # Parse old and new neighbor lists
-                    old_ipv4_neighbors_str = existing_bgp_config.get("bgp_neighbor_ipv4", "")
-                    new_ipv4_neighbors_str = bgp_config.get("bgp_neighbor_ipv4", "")
-                    old_ipv6_neighbors_str = existing_bgp_config.get("bgp_neighbor_ipv6", "")
-                    new_ipv6_neighbors_str = bgp_config.get("bgp_neighbor_ipv6", "")
-                    
-                    old_ipv4_list = [n.strip() for n in old_ipv4_neighbors_str.split(",") if n.strip()] if old_ipv4_neighbors_str else []
-                    new_ipv4_list = [n.strip() for n in new_ipv4_neighbors_str.split(",") if n.strip()] if new_ipv4_neighbors_str else []
-                    old_ipv6_list = [n.strip() for n in old_ipv6_neighbors_str.split(",") if n.strip()] if old_ipv6_neighbors_str else []
-                    new_ipv6_list = [n.strip() for n in new_ipv6_neighbors_str.split(",") if n.strip()] if new_ipv6_neighbors_str else []
-                    
-                    # v0.5.201: partial-apply must not touch neighbors
-                    # in an address family the client didn't select.
-                    # Pre-fix, a v6-only apply's payload didn't carry
-                    # `bgp_neighbor_ipv4`, so new_ipv4_list=[], the
-                    # diff computed "remove all existing v4 neighbors",
-                    # and the operator's live v4 BGP session got wiped
-                    # from FRR. Skip the ipv4 diff entirely when the
-                    # partial-apply flag says v4 is out of scope.
-                    if is_partial_apply and "ipv4" not in apply_address_families:
-                        logging.info(
-                            f"[BGP DIFF] Skipping IPv4 diff — partial apply "
-                            f"scope is {apply_address_families}"
-                        )
-                        ipv4_to_remove = []
-                        ipv4_to_add = []
-                        ipv4_to_check = []
-                    # Only process diff if IPv4 is still enabled (not already handled above)
-                    elif ipv4_enabled and (old_ipv4_list or new_ipv4_list):
-                        # Find neighbors to remove (in old but not in new)
-                        ipv4_to_remove = [n for n in old_ipv4_list if n not in new_ipv4_list]
-                        
-                        # Find neighbors to add (in new but not in old)
-                        ipv4_to_add = [n for n in new_ipv4_list if n not in old_ipv4_list]
-                        
-                        # Find neighbors that might need updates (in both, but config might have changed)
-                        ipv4_to_check = [n for n in old_ipv4_list if n in new_ipv4_list]
-                        
-                        if ipv4_to_remove:
-                            logging.info(f"[BGP DIFF] Removing IPv4 neighbors that are no longer in config: {ipv4_to_remove}")
-                            # Build commands to remove these neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv4 unicast",
-                            ]
-                            
-                            # Deactivate each neighbor
-                            for neighbor_ip in ipv4_to_remove:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv4_to_remove:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute removal
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP DIFF] Successfully removed IPv4 neighbors: {ipv4_to_remove}")
-                                # Clean up route pools for removed neighbors
-                                route_pools = bgp_config.get("route_pools", {})
-                                for removed_neighbor in ipv4_to_remove:
-                                    if removed_neighbor in route_pools:
-                                        del route_pools[removed_neighbor]
-                                        device_db.remove_device_route_pools(device_id, removed_neighbor)
-                                        logging.info(f"[BGP DIFF] Removed route pools for deleted neighbor {removed_neighbor}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP DIFF] Failed to remove IPv4 neighbors {ipv4_to_remove}: {output_str}")
-                        
-                        # Log neighbors that need checking (they'll be updated by configure_bgp_neighbor below)
-                        if ipv4_to_check:
-                            logging.info(f"[BGP DIFF] IPv4 neighbors to check/update: {ipv4_to_check}")
-                        
-                        if ipv4_to_add:
-                            logging.info(f"[BGP DIFF] New IPv4 neighbors to add: {ipv4_to_add}")
-                    
-                    # v0.5.201: symmetric guard for the v6 diff — same
-                    # bug in the other direction (a v4-only apply's
-                    # payload didn't carry `bgp_neighbor_ipv6`, so the
-                    # diff would wipe existing v6 neighbors).
-                    if is_partial_apply and "ipv6" not in apply_address_families:
-                        logging.info(
-                            f"[BGP DIFF] Skipping IPv6 diff — partial apply "
-                            f"scope is {apply_address_families}"
-                        )
-                        ipv6_to_remove = []
-                        ipv6_to_add = []
-                        ipv6_to_check = []
-                    # Only process diff if IPv6 is still enabled (not already handled above)
-                    elif ipv6_enabled and (old_ipv6_list or new_ipv6_list):
-                        # Find neighbors to remove (in old but not in new)
-                        ipv6_to_remove = [n for n in old_ipv6_list if n not in new_ipv6_list]
-                        
-                        # Find neighbors to add (in new but not in old)
-                        ipv6_to_add = [n for n in new_ipv6_list if n not in old_ipv6_list]
-                        
-                        # Find neighbors that might need updates (in both, but config might have changed)
-                        ipv6_to_check = [n for n in old_ipv6_list if n in new_ipv6_list]
-                        
-                        if ipv6_to_remove:
-                            logging.info(f"[BGP DIFF] Removing IPv6 neighbors that are no longer in config: {ipv6_to_remove}")
-                            # Build commands to remove these neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv6 unicast",
-                            ]
-                            
-                            # Deactivate each neighbor
-                            for neighbor_ip in ipv6_to_remove:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv6_to_remove:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute removal
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP DIFF] Successfully removed IPv6 neighbors: {ipv6_to_remove}")
-                                # Clean up route pools for removed neighbors
-                                route_pools = bgp_config.get("route_pools", {})
-                                for removed_neighbor in ipv6_to_remove:
-                                    if removed_neighbor in route_pools:
-                                        del route_pools[removed_neighbor]
-                                        device_db.remove_device_route_pools(device_id, removed_neighbor)
-                                        logging.info(f"[BGP DIFF] Removed route pools for deleted neighbor {removed_neighbor}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP DIFF] Failed to remove IPv6 neighbors {ipv6_to_remove}: {output_str}")
-                        
-                        # Log neighbors that need checking (they'll be updated by configure_bgp_neighbor below)
-                        if ipv6_to_check:
-                            logging.info(f"[BGP DIFF] IPv6 neighbors to check/update: {ipv6_to_check}")
-                        
-                        if ipv6_to_add:
-                            logging.info(f"[BGP DIFF] New IPv6 neighbors to add: {ipv6_to_add}")
-                
-                except Exception as e:
-                    logging.warning(f"[BGP DIFF] Error processing neighbor diff: {e}")
-                    import traceback
-                    logging.warning(traceback.format_exc())
-                
+                # DIFF LOGIC: neighbors this Apply no longer has (IP changed,
+                # taken off the list, address family switched off)
+                def _neighbor_list(config, family):
+                    return [n.strip() for n in re.split(r"[,;]", str(config.get(f"bgp_neighbor_{family}") or ""))
+                            if n.strip()]
+
+                old_ipv4_list = _neighbor_list(existing_bgp_config, "ipv4")
+                new_ipv4_list = _neighbor_list(bgp_config, "ipv4")
+                old_ipv6_list = _neighbor_list(existing_bgp_config, "ipv6")
+                new_ipv6_list = _neighbor_list(bgp_config, "ipv6")
+
+                # v0.5.201: partial-apply must not touch neighbors
+                # in an address family the client didn't select.
+                # Pre-fix, a v6-only apply's payload didn't carry
+                # `bgp_neighbor_ipv4`, so new_ipv4_list=[], the
+                # diff computed "remove all existing v4 neighbors",
+                # and the operator's live v4 BGP session got wiped
+                # from FRR. Skip the ipv4 diff entirely when the
+                # partial-apply flag says v4 is out of scope.
+                if is_partial_apply and "ipv4" not in apply_address_families:
+                    logging.info(
+                        f"[BGP DIFF] Skipping IPv4 diff — partial apply "
+                        f"scope is {apply_address_families}"
+                    )
+                    ipv4_to_remove = []
+                else:
+                    ipv4_to_remove = [n for n in old_ipv4_list if n not in new_ipv4_list]
+
+                # v0.5.201: symmetric guard for the v6 diff — same
+                # bug in the other direction (a v4-only apply's
+                # payload didn't carry `bgp_neighbor_ipv6`, so the
+                # diff would wipe existing v6 neighbors).
+                if is_partial_apply and "ipv6" not in apply_address_families:
+                    logging.info(
+                        f"[BGP DIFF] Skipping IPv6 diff — partial apply "
+                        f"scope is {apply_address_families}"
+                    )
+                    ipv6_to_remove = []
+                else:
+                    ipv6_to_remove = [n for n in old_ipv6_list if n not in new_ipv6_list]
+
+                if ipv4_to_remove or ipv6_to_remove:
+                    logging.info(f"[BGP DIFF] Removing neighbors that are no longer in config: "
+                                 f"{ipv4_to_remove + ipv6_to_remove}")
+                    err = _bgp_drop_neighbors(
+                        device_id, existing_device, ipv4_to_remove + ipv6_to_remove, new_ipv4_list + new_ipv6_list,
+                        in_frr=container is not None)   # None: it was created just now
+                    if err is not None:
+                        return jsonify(err[0]), err[1]
+
                 # Update device with BGP protocol and configuration
                 update_data = {}
                 
@@ -13089,6 +12828,41 @@ def _bgp_delete_families(device_id, families, bgp_config):
             return {"error": f"Failed to remove {what} BGP: the database could not be updated"}, 500
         _bgp_drop_pool_attachments(device_id, names)
     logging.info(f"[BGP CONFIGURE] {what} BGP removed from device {device_id}")
+    return None
+
+
+def _bgp_drop_neighbors(device_id, device, names, kept, in_frr=True):
+    """v0.5.428: remove the neighbors an Apply no longer has, with their
+    route pools, from FRR and from the pool attachments. `no neighbor X`
+    alone left the prefix-list, the static routes and `redistribute
+    static` behind, and the other neighbors were sent those routes.
+    Returns None, or ``(json_body, http_status)`` when FRR refused; the
+    database then still has them."""
+    from utils.bgp import BgpFrrError, remove_bgp_neighbors_from_frr, split_bgp_neighbors
+    # `names` are as the client wrote them: one that only changed its
+    # spelling stays a neighbor, but its pool objects get other names.
+    kept = split_bgp_neighbors(kept)
+    gone = [n for n in split_bgp_neighbors(names) if n not in kept]
+    _bgp_note_removed(device_id, gone)
+    with _bgp_device_config_lock(device_id):
+        if in_frr:
+            container, vrf_name, err = _bgp_device_container(device_id, device)
+            what = f"Failed to remove BGP neighbor {', '.join(gone or names)}"
+            if err is not None:
+                return {"error": f"{what}: {err[0]['error']}"}, err[1]
+            try:
+                remove_bgp_neighbors_from_frr(container, vrf_name, gone, names)
+            except BgpFrrError as exc:
+                logging.error(f"[BGP CONFIGURE] {device_id}: {exc}")
+                return {"error": f"{what}: {exc}"}, 500
+        for name in names:
+            device_db.remove_device_route_pools(device_id, name)
+    # An address family without a neighbor has no session.
+    update = {}
+    for family in {f.lower() for f in _bgp_families_of(gone)} - {f.lower() for f in _bgp_families_of(kept)}:
+        update.update({f"bgp_{family}_established": False, f"bgp_{family}_state": "Idle"})
+    if update:
+        device_db.update_device(device_id, {**update, "last_bgp_check": datetime.now(timezone.utc).isoformat()})
     return None
 
 

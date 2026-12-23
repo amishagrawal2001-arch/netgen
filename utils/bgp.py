@@ -1781,6 +1781,12 @@ def remove_bgp_families_from_frr(container, vrf_name: str, families: List[str],
                              [s for s in spellings if _neighbor_family(str(s)) in families], families)
 
 
+def remove_bgp_neighbors_from_frr(container, vrf_name: str, neighbors: Any, spellings: Any = ()) -> List[str]:
+    """Remove these neighbors; see _remove_neighbors."""
+    gone = set(split_bgp_neighbors(neighbors))
+    return _remove_neighbors(container, vrf_name, gone.__contains__, spellings)
+
+
 def _neighbors_with_inbound_map(container, vrf_name: str) -> set:
     """{(ipv4|ipv6, neighbor)} that have an inbound route-map in FRR.
     Empty when the running config cannot be read."""

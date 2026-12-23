@@ -667,6 +667,14 @@ def test_every_neighbor_gets_its_own_pools(rig, pools, sent):
     assert rig.bgp_leftovers() == [] and rig.others() == others
 
 
+def test_an_ipv4_pool_on_an_ipv6_neighbor(rig):
+    cfg = config(pools={A4: ["p4"], A6: ["p5", "p6"]})
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.pools_sent_to(A4) == P4 and rig.pools_sent_to(A6) == sorted(P5 + P6)
+    assert rig.configure(config(v6="", pools={A4: ["p4"]})) == 200, rig.last
+    assert rig.pools_sent_to(A4) == P4 and rig.statics() == sorted({*P4, *OSPF_ROUTES})
+
+
 def test_start_repairs_a_redistribute_line_of_one_neighbor(rig):
     """What an older server left behind: only one neighbor's pools in BGP."""
     cfg = config(v4=f"{A4},{B4}", v6="", pools={A4: ["p4"], B4: ["p5"]})
@@ -689,10 +697,130 @@ def test_deleting_the_neighbor_the_redistribute_line_names_keeps_the_others_pool
     assert rig.neighbors() == {A4: False} and rig.pools_sent_to(A4) == P4
 
 
+# ─── a neighbor that was replaced or taken off the list ──────────────
+
+
 def leftovers_of(rig, neighbor):
     slug = re.sub("[.:]", "_", neighbor)
     return [l for h, ls in rig.blocks().items() for l in [h, *ls]
             if re.search(rf"-{slug}\b", l) or f"neighbor {neighbor} " in f"{l} "]
+
+
+@pytest.mark.parametrize("pools", [{}, {A4: ["p4"]}], ids=["pools-dropped", "pools-still-sent"])
+def test_a_replaced_neighbor_takes_its_pools_along(rig, pools):
+    """`no neighbor X` left its prefix-list, static routes and
+    `redistribute static` in FRR: the new neighbor got all its routes. The
+    client keeps route_pools under the old address."""
+    others = rig.others()
+    assert rig.configure(config(v6="", pools={A4: ["p4"]}, **IBGP)) == 200, rig.last
+    assert rig.pools_sent_to(A4) == P4
+    for _ in range(2):
+        assert rig.configure(config(v4=B4, v6="", pools=pools, **IBGP)) == 200, rig.last
+        assert rig.neighbors() == {B4: False}
+        assert rig.pools_sent_to(B4) == []
+        assert leftovers_of(rig, A4) == []
+        assert not [l for l in rig.bgp() if l.startswith("redistribute")]
+        assert rig.statics() == sorted(OSPF_ROUTES)
+        assert rig.others() == others
+        assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0"}
+        assert rig.row()["bgp_config"]["route_pools"] == {}
+
+
+def test_a_neighbor_taken_off_the_list_takes_its_pools_along(rig):
+    others = rig.others()
+    pools = {A4: ["p4"], B4: ["p5"], A6: ["p6"]}
+    assert rig.configure(config(v4=f"{A4},{B4}", pools=pools, **IBGP)) == 200, rig.last
+    assert rig.configure(config(v4=B4, pools=pools, **IBGP)) == 200, rig.last
+    assert rig.neighbors() == {B4: False, A6: False}
+    assert leftovers_of(rig, A4) == [] and rig.others() == others
+    assert rig.pools_sent_to(B4) == P5
+    assert set(P6) <= set(rig.pools_sent_to(A6))
+    assert not {"172.16.0.1/32", "172.16.0.2/32"} & set(rig.statics())
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", B4, A6}
+
+    # An IPv6 neighbor the same way, by a client that only blanks it.
+    assert rig.configure(config(v4=B4, v6="", pools=pools, **IBGP)) == 200, rig.last
+    assert rig.neighbors() == {B4: False}
+    assert leftovers_of(rig, A6) == [] and rig.others() == others
+    assert not set(P6) & set(rig.statics())
+    assert rig.pools_sent_to(B4) == P5
+    assert rig.status()["bgp_ipv6_state"] == "Idle"
+
+
+def test_a_neighbor_in_another_spelling_is_not_dropped(rig):
+    others, other = rig.others(), "2001:DB8:77:0::2"
+    assert rig.configure(config(v4="", v6=other, pools={other: ["p6"]})) == 200, rig.last
+    assert rig.pools_sent_to(A6) == P6
+    assert rig.configure(config(v4="", pools={A6: ["p6"]})) == 200, rig.last
+    assert rig.neighbors() == {A6: False} and rig.pools_sent_to(A6) == P6
+    assert not [h for h in rig.blocks() if "2001_DB8" in h] and rig.others() == others
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", A6}
+
+
+def test_what_an_older_server_left_of_a_dropped_neighbor_is_not_advertised(rig):
+    """It removed the neighbor and nothing else."""
+    assert rig.configure(config(v6="", pools={A4: ["p4"]}, **IBGP)) == 200
+    rig.frr.session(["configure terminal", CLAUSE, f"no neighbor {A4}", "end"])
+    rig.db.update_device(DEVICE_ID, {"bgp_config": config(v4=B4, v6="", **IBGP)})
+    assert rig.configure(config(v4=B4, v6="", **IBGP)) == 200, rig.last
+    assert rig.pools_sent_to(B4) == [] and rig.statics() == sorted(OSPF_ROUTES)
+    assert not [l for l in rig.bgp() if l.startswith("redistribute")]
+
+
+def test_a_replaced_neighbor_in_a_container_that_was_created_anew(rig, monkeypatch):
+    """There is nothing to remove from it, and its bgpd may still start."""
+    import time
+    import utils.frr_docker as fd
+    assert rig.configure(config(v6="", pools={A4: ["p4"]})) == 200
+    del rig.containers[rig.frr.name]
+    rig.frr = FakeFrr()
+    rig.frr.bgpd_up = False
+
+    def start(_manager, _device_id, _config):
+        rig.containers[rig.frr.name] = rig.frr
+        return rig.frr.name
+
+    monkeypatch.setattr(fd.FRRDockerManager, "start_frr_container", start, raising=False)
+    monkeypatch.setattr(time, "sleep", lambda *_a: setattr(rig.frr, "bgpd_up", True))
+    assert rig.configure(config(v4=B4, v6="")) == 200, rig.last
+    assert rig.neighbors() == {B4: False}
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0"}
+
+
+@pytest.mark.parametrize("how", ["rejected", "ignored"])
+def test_a_neighbor_frr_does_not_drop_is_a_500_and_stays_in_the_database(rig, how):
+    assert rig.configure(config(v6="", pools={A4: ["p4"]})) == 200
+    before, line = rig.row()["bgp_config"], f"no neighbor {A4}"
+    if how == "rejected":
+        rig.frr.reject[line] = "% Failed: something in FRR"
+    else:
+        rig.frr.ignore.add(line)
+    assert rig.configure(config(v4=B4, v6="")) == 500
+    assert rig.last["error"].startswith(f"Failed to remove BGP neighbor {A4}: ")
+    assert rig.row()["bgp_config"] == before
+    assert A4 in rig.db.get_device_route_pools(DEVICE_ID)
+
+    rig.frr.reject.clear(), rig.frr.ignore.clear()
+    assert rig.configure(config(v4=B4, v6="")) == 200, rig.last
+    assert rig.neighbors() == {B4: False} and leftovers_of(rig, A4) == []
+
+
+def test_a_waiting_route_pool_job_does_not_bring_a_dropped_neighbors_pools_back(rig, monkeypatch):
+    """The Apply that drops the neighbor overtakes the pool jobs of the one before."""
+    request, go, lock = threading.current_thread(), threading.Event(), rig.srv._bgp_device_config_lock
+
+    def jobs_come_late(device_id):
+        if threading.current_thread() is not request:
+            go.wait(10)
+        return lock(device_id)
+
+    monkeypatch.setattr(rig.srv, "_bgp_device_config_lock", jobs_come_late)
+    pools = {A4: ["p4"], B4: ["p5"]}
+    assert rig.configure(config(v4=f"{A4},{B4}", v6="", pools=pools), settle=False) == 200
+    assert rig.configure(config(v6="", pools=pools), settle=False) == 200, rig.last
+    go.set()
+    rig.settle()
+    assert leftovers_of(rig, B4) == [] and rig.pools_sent_to(A4) == P4
 
 
 # ─── more routes than one command can hold ───────────────────────────
