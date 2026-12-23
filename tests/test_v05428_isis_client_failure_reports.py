@@ -745,14 +745,74 @@ def test_vxlan_apply_does_not_bring_unticked_isis_back(env, monkeypatch, no_late
     assert [r[2] for r in env.isis_rows()] == ["Pending Removal"]
 
 
-def test_vxlan_apply_still_fills_in_isis_that_is_only_on_the_server(env, monkeypatch, no_late_refresh):
-    device = env.add(config={}, protocols=[], vxlan_config=dict(VXLAN))
-    _serve_rows(monkeypatch, SERVER_ROW)
+def _apply_vxlan(env, device):
+    """Apply on the VXLAN table; returns what it sent."""
     env.posts.clear()
     assert env.tab._apply_device_to_server(SERVER, device)
     assert env.spin(lambda: not hasattr(env.tab, "db_worker"))
     body, = [j for u, j in env.posts if u == APPLY]
+    return body
+
+
+@pytest.mark.parametrize("back", ["edit", "add", "reload"])
+def test_vxlan_apply_keeps_isis_that_came_back_after_an_untick(
+        env, monkeypatch, no_late_refresh, back):
+    """The untick was remembered, and VXLAN Apply took the label off a
+    running IS-IS: no row in the table, so no way left to stop it."""
+    device = env.add()
+    _untick(env, monkeypatch)
+    if back == "edit":
+        _edit_device(env, monkeypatch, lambda d: d.isis_enable_checkbox.setChecked(True))
+        assert "_isis_unticked" not in device
+    elif back == "add":
+        env.tab._update_device_protocol("isisB", "IS-IS", dict(ADDED_IPV4))
+    else:
+        device.pop("_needs_apply")             # Apply on the OSPF table does this
+        _reload(env, monkeypatch, SERVER_ROW)
+    config = dict(device["isis_config"])
+    device["vxlan_config"] = dict(VXLAN)
+    _serve_rows(monkeypatch, SERVER_ROW)
+    body = _apply_vxlan(env, device)
+    assert {"IS-IS", "ISIS"} & set(body["protocols"]) and body["isis_config"] == config
+    assert device["isis_config"] == config and env.isis_rows()
+
+
+def test_another_edit_does_not_forget_the_untick(env, monkeypatch, no_late_refresh):
+    device = env.add()
+    _untick(env, monkeypatch)
+    assert not _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    device["vxlan_config"] = dict(VXLAN)
+    _serve_rows(monkeypatch, SERVER_ROW)
+    _apply_vxlan(env, device)
+    assert _sent_without_isis(env)
+
+
+def test_removing_isis_added_after_an_untick_leaves_nothing(env, monkeypatch):
+    """Else VXLAN Apply would remove an IS-IS that another client adds."""
+    device = env.add()
+    _untick(env, monkeypatch)
+    env.tab._update_device_protocol("isisB", "IS-IS", dict(ADDED_IPV4))
+    _delete_selected(env)
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert _gone_locally(device) and not [k for k in device if "isis" in k]
+
+
+def test_vxlan_apply_still_fills_in_isis_that_is_only_on_the_server(env, monkeypatch, no_late_refresh):
+    device = env.add(config={}, protocols=[], vxlan_config=dict(VXLAN))
+    _serve_rows(monkeypatch, SERVER_ROW)
+    body = _apply_vxlan(env, device)
     assert body["isis_config"] == ADDED_IPV4 and "ISIS" in body["protocols"]
+
+
+def _reload(env, monkeypatch, *rows):
+    """F5, or an event from the server, while it has `rows`."""
+    env.mw.server_interfaces[1]["online"] = False
+    _serve_rows(monkeypatch, *rows)
+    monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
+    # A nested event loop would delete the tabs of earlier tests here. The
+    # reload also waits for its fetch thread.
+    monkeypatch.setattr("PyQt5.QtCore.QEventLoop", MagicMock)
+    env.tab.reload_devices_from_server()
 
 
 @pytest.mark.parametrize("row,pending", [
@@ -764,13 +824,7 @@ def test_reload_keeps_a_removal_the_server_has_yet_to_do(env, monkeypatch, row, 
     """The server announces each Device Apply, and the client reloads. With
     the stored config in place of the marker, Apply would configure IS-IS."""
     device = env.add(config=PENDING_CONFIG)
-    env.mw.server_interfaces[1]["online"] = False
-    _serve_rows(monkeypatch, row)
-    monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
-    # A nested event loop would delete the tabs of earlier tests here. The
-    # reload also waits for its fetch thread.
-    monkeypatch.setattr("PyQt5.QtCore.QEventLoop", MagicMock)
-    env.tab.reload_devices_from_server()
+    _reload(env, monkeypatch, row)
     assert device["Status"] == "Running" and device["interface"] == "ngt1"   # it was merged
     assert _marked(device) is pending
     assert ("IS-IS" in device["protocols"]) is pending

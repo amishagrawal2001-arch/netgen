@@ -1068,6 +1068,7 @@ class ISISHandler:
 
             device.pop("is_is_config", None)
             device.pop("isis_config", None)
+            device.pop("_isis_unticked", None)
             protocols = device.get("protocols")
             if isinstance(protocols, dict):
                 protocols.pop("IS-IS", None)

@@ -6496,8 +6496,10 @@ class DevicesTab(QWidget):
                         existing_protocols = self._convert_protocols_to_array(device_info.get("protocols", []))
                         protocols_list = existing_protocols or db_protocols
                         # v0.5.428: IS-IS unticked in Edit Device is not
-                        # missing here: the row's would undo that.
-                        isis_unticked = device_info.get("_isis_unticked")
+                        # missing here: the row's would undo that. With a
+                        # config, IS-IS came back since.
+                        isis_unticked = device_info.get("_isis_unticked") and not (
+                            device_info.get("isis_config") or device_info.get("is_is_config"))
                         if isis_unticked:
                             protocols_list = [p for p in protocols_list if p not in ("IS-IS", "ISIS")]
 
@@ -8697,6 +8699,8 @@ class DevicesTab(QWidget):
             if not isis_config and ISISHandler._is_isis_pending_removal(device_info):
                 isis_config = {"_marked_for_removal": True}
             had_isis = bool(device_info.get("isis_config") or device_info.get("is_is_config"))
+            if isis_config:
+                device_info.pop("_isis_unticked", None)
 
             def _isis_extra_cleanup():
                 # v0.5.428: Add IS-IS mirrors the config and the server
