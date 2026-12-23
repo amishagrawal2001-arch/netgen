@@ -206,17 +206,23 @@ def test_isis_cleanup_404_when_container_really_missing():
     exec_mock.assert_not_called()
 
 
-def test_isis_cleanup_404_when_device_missing():
+@pytest.mark.parametrize("container", [False, True], ids=["no-container", "container"])
+def test_isis_cleanup_404_when_device_missing(container):
+    """A container without a row (Apply IS-IS makes one) may run IS-IS."""
     import run_tgen_server as srv
 
-    mgr = _frr_manager()
+    mgr = _frr_manager(missing=not container)
+    exec_run = mgr.client.containers.get.return_value.exec_run
+    exec_run.return_value = MagicMock(exit_code=0, output=b"")
     with patch.object(srv, "device_db") as db, \
          patch("utils.frr_docker.FRRDockerManager", return_value=mgr), \
-         patch("utils.isis._stop_isis_neighbor_locked", return_value=True) as stop_mock:
+         patch("utils.device_database.DeviceDatabase"), \
+         patch("utils.isis._isis_vrf_suffix", return_value=""), \
+         patch("utils.frr_docker._exec_run_with_timeout", return_value=None):
         db.get_device.return_value = None
         with srv.app.test_client() as client:
             resp = client.post("/api/isis/cleanup", json={"device_id": "nope"})
 
     assert resp.status_code == 404
     assert resp.get_json()["error"] == "Device not found"
-    stop_mock.assert_not_called()
+    assert ("no router isis CORE" in str(exec_run.call_args_list)) is container

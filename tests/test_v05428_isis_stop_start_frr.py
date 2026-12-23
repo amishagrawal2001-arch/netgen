@@ -1647,6 +1647,110 @@ def test_device_apply_without_delete_configures_isis(rig, quiet_host):
     assert rig.row()["isis_config"]["area_id"] == NET
 
 
+def _assert_added_without_isis(rig):
+    rig.frr.assert_no_isis()
+    row = rig.row()
+    assert row["isis_config"] == {} and not row["isis_running"]
+    assert row["protocols"] == ["BGP"]
+    assert row["bgp_config"]["bgp_asn"] == "65001"
+
+
+def _delete_before_the_row_is_added(rig, monkeypatch, remove, write=1):
+    """Sends the Delete when the apply route has just found no row and
+    is about to add it. write=2: its first try to add one failed."""
+    real_get, real_add, answers, adds = rig.db.get_device, rig.db.add_device, [], []
+
+    def _get(device_id, *a, **k):
+        row = real_get(device_id, *a, **k)
+        if (sys._getframe(1).f_code.co_name == "apply_device" and row is None
+                and len(adds) == write - 1 and not answers):
+            answers.append(getattr(rig, remove)().status_code)
+        return row
+
+    def _add(data):
+        adds.append(1)
+        return len(adds) == write and real_add(data)
+
+    monkeypatch.setattr(rig.db, "get_device", _get)
+    monkeypatch.setattr(rig.db, "add_device", _add)
+    return answers
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+@pytest.mark.parametrize("write", [1, 2])
+def test_delete_during_the_first_device_apply(rig, quiet_host, monkeypatch, remove, write):
+    """The row comes late in that request. The client takes the 404 for
+    "already gone", so it has to be true."""
+    answers = _delete_before_the_row_is_added(rig, monkeypatch, remove, write)
+    _device_apply_held(rig)()
+    assert answers == [404]
+    _assert_added_without_isis(rig)
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+@pytest.mark.parametrize("state, answer", [
+    ("no-container", 404), ("no-docker", 404), ("frr-not-up", 500)])
+def test_delete_while_the_first_device_apply_makes_the_container(
+        rig, quiet_host, monkeypatch, remove, state, answer):
+    import docker.errors
+    container = rig.mgr.client.containers.get.return_value
+    send = getattr(rig, remove)
+
+    def _delete():
+        with monkeypatch.context() as m:
+            if state == "frr-not-up":
+                m.setattr(container.exec_run, "side_effect", lambda *_a, **_k: _ExecResult(
+                    1, b"Exiting: failed to connect to any daemons."))
+            else:
+                m.setattr(rig.mgr.client.containers, "get", MagicMock(
+                    side_effect=docker.errors.NotFound("no") if state == "no-container"
+                    else RuntimeError("docker is down")))
+            return send()
+
+    monkeypatch.setattr(rig, remove, _delete)
+    answers = _delete_before_the_row_is_added(rig, monkeypatch, remove)
+    _device_apply_held(rig)()
+    assert answers == [answer]
+    _assert_added_without_isis(rig)
+
+
+def test_first_device_apply_without_delete_configures_isis(rig, quiet_host):
+    _device_apply_held(rig)()
+    assert ROUTER in rig.frr.routers
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert rig.row()["protocols"] == ["BGP", "IS-IS"]
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+@pytest.mark.parametrize("when", ["during", "after"])
+def test_delete_of_an_isis_applied_without_a_row(rig, remove, when):
+    """Apply IS-IS on a device that was never applied adds no row."""
+    from utils import isis
+    real, answers = isis.configure_isis_neighbor, []
+
+    def _configure(*args, **kwargs):
+        if when == "during":
+            answers.append(getattr(rig, remove)().status_code)
+        return real(*args, **kwargs)
+
+    with patch("utils.isis.configure_isis_neighbor", side_effect=_configure):
+        resp = rig.apply(_client_config())
+    if when == "during":
+        assert resp.status_code == 409
+    else:
+        assert resp.status_code == 200 and ROUTER in rig.frr.routers
+        answers.append(getattr(rig, remove)().status_code)
+    assert answers == [404]
+    rig.frr.assert_no_isis()
+
+
+def test_plain_stop_without_a_row_is_no_removal(rig):
+    from utils import isis
+    before = isis.isis_removal_count(DEVICE_ID)
+    assert rig.toggle("stop").status_code == 404
+    assert isis.isis_removal_count(DEVICE_ID) == before
+
+
 @pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
 @pytest.mark.parametrize("when", ["before", "after"])
 def test_delete_while_isis_is_applied(rig, remove, when):

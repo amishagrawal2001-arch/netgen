@@ -108,6 +108,12 @@ def isis_removal_count(device_id: Optional[str]) -> int:
     return _ISIS_REMOVALS.get(device_id or "", 0)
 
 
+def note_isis_removed(device_id: str) -> None:
+    """Count a Delete that has no device row to clear."""
+    with _isis_device_lock(device_id):
+        _ISIS_REMOVALS[device_id] = isis_removal_count(device_id) + 1
+
+
 @contextmanager
 def isis_unless_removed(device_id: Optional[str], removals: Optional[int]):
     """Hold the device's IS-IS lock; yields False when IS-IS was deleted

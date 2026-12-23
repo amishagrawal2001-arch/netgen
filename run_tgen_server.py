@@ -3862,10 +3862,6 @@ def stop_isis():
             logging.error(f"[ISIS STOP] Failed to get device from database: {e}")
             raise
         
-        if not device:
-            logging.error(f"[ISIS STOP] Device {device_id} not found in database")
-            return jsonify({"error": "Device not found"}), 404
-        
         # Get ISIS config from device if not provided. v0.5.428: Apply
         # after a Delete sends only {"_marked_for_removal": true}, which
         # is not a config either.
@@ -3876,6 +3872,13 @@ def stop_isis():
         # Apply on a deleted IS-IS: the stored config goes too. A plain
         # Stop keeps it for the next Start.
         removal = is_isis_removal_request(isis_config)
+        
+        if not device:
+            logging.error(f"[ISIS STOP] Device {device_id} not found in database")
+            if removal:
+                return _remove_isis_without_row(device_id, device_name, "Failed to stop ISIS")
+            return jsonify({"error": "Device not found"}), 404
+        
         isis_config = isis_config_or_stored(isis_config, device)
         
         logging.info(f"[ISIS STOP] ISIS config from request or device: {isis_config}")
@@ -3942,6 +3945,22 @@ def _isis_failure(what):
     from utils.isis import pop_isis_error
     reason = pop_isis_error()
     return jsonify({"error": what + (f": {reason}" if reason else "")}), 500
+
+def _remove_isis_without_row(device_id, device_name, failure):
+    """v0.5.428: Delete on a device the database does not know. Its first
+    Device Apply may still run with the config in hand, and adds the row
+    late; or Apply IS-IS configured the container without a row. The
+    client drops its IS-IS on the 404, so neither may keep it."""
+    from utils.isis import note_isis_removed, remove_isis
+    note_isis_removed(device_id)  # also when FRR is not up yet
+    try:
+        err = _isis_device_container_name(device_id, {"device_name": device_name})[2]
+    except Exception as exc:
+        err = ({"error": str(exc)}, 500)
+    if err is None or err[1] == 404:
+        if not remove_isis(device_db, device_id, device_name):
+            return _isis_failure(failure)
+    return jsonify({"error": "Device not found"}), 404
 
 def _isis_device_container_name(device_id, device):
     """v0.5.428: resolve a device's FRR container for the IS-IS
@@ -4102,7 +4121,7 @@ def cleanup_isis():
         device = device_db.get_device(device_id, strict=True)
         
         if not device:
-            return jsonify({"error": "Device not found"}), 404
+            return _remove_isis_without_row(device_id, None, "Failed to clean up ISIS configuration")
 
         # v0.5.428: derive the container from the device id (the
         # `container_id` column is never populated).
@@ -6122,16 +6141,16 @@ def apply_device():
                     # CRITICAL: Store actual VLAN interface name if unique-named interface was created
                     "actual_vlan_interface": result.get("actual_vlan_interface", ""),
                 }
-                if not existing_device:
-                    logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
-                    device_db.add_device(device_data)
-                else:
-                    logging.info(f"[DEVICE APPLY] Updating device {device_id} in database with VXLAN config")
-                    # v0.5.428: IS-IS deleted since this request came
-                    # in: its copy of the config must not go back.
-                    with isis_unless_removed(device_id, isis_removals) as isis_wanted:
-                        if not isis_wanted:
-                            keep_stored_isis(device_data, device_db.get_device(device_id))
+                # v0.5.428: IS-IS deleted since this request came in: its
+                # copy of the config must not go into the row.
+                with isis_unless_removed(device_id, isis_removals) as isis_wanted:
+                    if not isis_wanted:
+                        keep_stored_isis(device_data, device_db.get_device(device_id))
+                    if not existing_device:
+                        logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
+                        device_db.add_device(device_data)
+                    else:
+                        logging.info(f"[DEVICE APPLY] Updating device {device_id} in database with VXLAN config")
                         device_db.update_device(device_id, device_data)
         except Exception as db_exc:
             logging.warning(f"[DEVICE DB] Failed to save device {device_id} to database before protocol config: {db_exc}")
@@ -6273,7 +6292,11 @@ def apply_device():
                         "vxlan_updated_at": datetime.now(timezone.utc).isoformat(),
                     }
                     
-                    if device_db.add_device(device_data):
+                    with isis_unless_removed(device_id, isis_removals) as isis_wanted:
+                        if not isis_wanted:
+                            keep_stored_isis(device_data, device_db.get_device(device_id))
+                        added = device_db.add_device(device_data)
+                    if added:
                         logging.info(f"[DEVICE APPLY] Successfully added device {device_name} to database")
                     else:
                         logging.warning(f"[DEVICE APPLY] Failed to add device {device_name} to database")
