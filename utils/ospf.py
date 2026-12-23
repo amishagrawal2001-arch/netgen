@@ -148,6 +148,19 @@ def resolve_ospf_interface(ospf_config: Any, device_data: Any, request_interface
         ospf_config, row, request_interface, use_stored=use_stored)
 
 
+def _ospf_container(device_id: str, device_name: Optional[str]):
+    """The device's FRR container, or OspfConfigError when there is none."""
+    import docker.errors
+    from utils.frr_docker import FRRDockerManager
+
+    manager = FRRDockerManager()
+    name = manager._get_container_name(device_id, device_name)
+    try:
+        return manager.client.containers.get(name)
+    except docker.errors.NotFound as exc:
+        raise OspfConfigError(f"Device container not found: {name}") from exc
+
+
 def _ospf_exec(container, cmd, timeout_sec: float, what: str) -> str:
     """Output of a command in the device's container, or OspfConfigError."""
     try:
@@ -210,6 +223,38 @@ def _ospf_send(container, lines: List[str]) -> None:
     if _vtysh_output_has_error(output):
         logging.error(f"[OSPF] FRR refused a line:\n{output}")
         raise OspfConfigError(f"FRR refused the configuration: {_vtysh_first_error(output)}")
+
+
+def _ospf_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> List[str]:
+    """Lines that take the families out of a running-config, [] when
+    nothing is left of them."""
+    lines: List[str] = []
+    for family in families:
+        lines += [f"no {router}" for router in _ospf_routers(blocks, family)]
+        for header, area in _ospf_interface_areas(blocks, family).items():
+            lines += [header, f" no {area}", "exit"]
+    return lines
+
+
+def _ospf_remove_families(container, families: List[str]) -> None:
+    """v0.5.428: end OSPF of these families in FRR; raises unless the
+    running-config then has nothing of them.
+
+    ``shutdown`` under ``router ospf`` / ``router ospf6``, sent until
+    now, does not exist in FRR 8.5.2. Without the router block the peer
+    loses the routes at once and the adjacency at its dead interval; the
+    interface's area line has to go too, else the next ``router ospf``
+    (a route pool's, for example) starts it again. What to remove is read
+    from the running-config, not computed: the interface, the area and
+    ``network N`` in the database may differ from what FRR has.
+    """
+    lines = _ospf_removal_lines(_ospf_running_blocks(container), families)
+    if not lines:
+        return
+    _ospf_send(container, lines)
+    left = _ospf_removal_lines(_ospf_running_blocks(container), families)
+    if left:
+        raise OspfConfigError(f"FRR still has OSPF after: {', '.join(left)}")
 
 
 # v0.5.416 (audit stream-EE11): per-device lock so concurrent
@@ -1088,205 +1133,38 @@ def _start_ospf_neighbor_locked(device_id: str, ospf_config: Dict[str, Any], dev
         return False
 
 def stop_ospf_neighbor(device_id: str, device_name: str = None, af: str = None) -> bool:
-    """Stop OSPF for a device by removing network configuration."""
+    """Stop OSPF (one family with ``af``) and record it in the database.
+    False, with the reason in ``pop_ospf_error()``, when FRR still runs it."""
     # v0.5.416 (audit stream-EE11): per-device lock — parity with
     # v0.5.383 X1 for BGP/FRR. Concurrent Apply/Stop clicks on the
     # same device previously stepped on each other's vtysh
     # configure-terminal state, mangling config. See also
     # configure_ospf_neighbor and start_ospf_neighbor which take
     # the same lock.
+    pop_ospf_error()
     with _ospf_device_lock(device_id):
         return _stop_ospf_neighbor_locked(device_id, device_name, af)
 
 
 def _stop_ospf_neighbor_locked(device_id: str, device_name: str = None, af: str = None) -> bool:
     try:
-        from utils.frr_docker import FRRDockerManager
-
         logging.info(f"[OSPF STOP] Stopping OSPF for device {device_name} ({device_id}) af={af}")
+        container = _ospf_container(device_id, device_name)
 
-        frr_manager = FRRDockerManager()
-        container_name = frr_manager._get_container_name(device_id, device_name)
-        container = frr_manager.client.containers.get(container_name)
-
-        # Get device IP addresses from database to calculate correct network
         from utils.device_database import DeviceDatabase
         device_db = DeviceDatabase()
         device_data = device_db.get_device(device_id)
 
-        # v0.5.416 (audit stream-EE5): NEVER fall back to a
-        # hardcoded network. Pre-fix, if the DB read hiccuped or
-        # the device's ipv4_address was empty, `stop_ospf_neighbor`
-        # sent `no network 192.168.0.0/24 area N` — which vtysh
-        # silently no-ops when the real config was `10.0.0.0/8`,
-        # so the network stayed advertised while the DB flipped
-        # to Down (same class as v0.5.396 M3, DB lies about live
-        # state). Fail fast instead.
-        ipv4_network = None
-        if device_data and device_data.get("ipv4_address"):
-            try:
-                import ipaddress
-                ipv4_addr = device_data["ipv4_address"]
-                ipv4_mask = device_data.get("ipv4_mask", "24")
-                network = ipaddress.IPv4Network(f"{ipv4_addr}/{ipv4_mask}", strict=False)
-                ipv4_network = str(network)
-            except Exception as e:
-                logging.error(
-                    f"[OSPF STOP] Failed to calculate IPv4 network for "
-                    f"{device_id}: {e}. Refusing to send stop with a "
-                    f"guessed network (would silently no-op vtysh)."
-                )
-                # Signal caller: we CANNOT reliably stop the IPv4 side.
-                # Leave ipv4_network=None; the per-AF branches below
-                # skip the IPv4 removal in that case.
-                ipv4_network = None
-        elif device_data is None:
-            logging.error(
-                f"[OSPF STOP] device_data is None for {device_id} — "
-                f"cannot determine network; IPv4 stop will be skipped."
-            )
-        # Else: no ipv4_address configured on this device → nothing
-        # to remove on the IPv4 side. Not an error.
-
-        # v0.5.416 (audit stream-EE14): tolerate ospf_config stored
-        # as JSON string (some legacy rows) — mirror BGP's
-        # _resolve_bgp_context handling.
-        _raw_cfg = device_data.get("ospf_config", {}) if device_data else {}
-        if isinstance(_raw_cfg, str):
-            try:
-                import json as _json_ee14
-                _raw_cfg = _json_ee14.loads(_raw_cfg)
-            except Exception as _je:
-                logging.warning(
-                    f"[OSPF STOP] ospf_config was a str but failed to "
-                    f"parse as JSON for {device_id}: {_je}; treating as empty"
-                )
-                _raw_cfg = {}
-        ospf_config = _raw_cfg if isinstance(_raw_cfg, dict) else {}
-        # v0.5.416 (audit stream-EE4): read the split area IDs so
-        # per-AF stops target the actual configured area. Pre-fix
-        # only `area_id` was read; when configure had written
-        # `area_id_ipv6=2` while `area_id=0` (default), Stop-IPv6
-        # issued `no ipv6 ospf6 area 0.0.0.0` which vtysh silently
-        # no-oped → adjacency stayed Full while UI said stopped.
-        area_id = ospf_config.get("area_id", "0.0.0.0")
-        area_id_ipv4 = (
-            ospf_config.get("area_id_ipv4")
-            or ospf_config.get("area_id")
-            or "0.0.0.0"
-        )
-        area_id_ipv6 = (
-            ospf_config.get("area_id_ipv6")
-            or ospf_config.get("area_id")
-            or "0.0.0.0"
-        )
-        ipv4_enabled = ospf_config.get("ipv4_enabled", True)
-        ipv6_enabled = ospf_config.get("ipv6_enabled", False)
-        # CRITICAL: Validate interface name - do not fall back to 'eth0'
-        interface = ospf_config.get("interface") or (device_data.get("interface") if device_data else "")
-        if not interface:
-            logging.error(f"[OSPF START] Interface name is required for device {device_id}")
-            interface = ""  # Will cause vtysh commands to fail, but better than silently using wrong interface
-        
-        logging.info(f"[OSPF STOP] Config: af={af}, area_id={area_id}, interface={interface}, ipv4_enabled={ipv4_enabled}, ipv6_enabled={ipv6_enabled}")
-        
-        # Build OSPF stop commands
-        vtysh_commands = [
-            "configure terminal",
-        ]
-
-        # Normalize AF input
-        af_norm = (af or "").strip().lower() if isinstance(af, str) else None
-
-        # IPv4-only stop: remove network statements, avoid global shutdown
-        # v0.5.416 (audit stream-EE4): use area_id_ipv4 not the
-        # generic area_id.
-        if af_norm in ("ipv4",):
-            vtysh_commands.append(f"router ospf{_ospf_vrf_suffix(device_id)}")
-            if ipv4_enabled and ipv4_network:
-                vtysh_commands.append(f" no network {ipv4_network} area {area_id_ipv4}")
-                logging.info(f"[OSPF STOP] (IPv4) Removing network: {ipv4_network} area {area_id_ipv4}")
-            vtysh_commands.append("exit")
-
-        # IPv6-only stop: remove interface area binding only
-        # v0.5.416 (audit stream-EE4): use area_id_ipv6 not the
-        # generic area_id — this was the highest-severity OSPF-
-        # specific bug the audit found.
-        elif af_norm in ("ipv6",):
-            # Always try to remove IPv6 interface binding if af=ipv6 is specified,
-            # regardless of ipv6_enabled flag (in case config is out of sync)
-            vtysh_commands.extend([
-                f"interface {interface}",
-                f" no ipv6 ospf6 area {area_id_ipv6}",
-                "exit",
-            ])
-            logging.info(f"[OSPF STOP] (IPv6) Removing interface {interface} area {area_id_ipv6} binding")
-
-        # Stop both (legacy behavior)
-        # v0.5.416 (audit stream-EE8): indentation bug fix. Pre-fix
-        # `if ipv4_enabled` was at the 8-space (sibling of `else:`),
-        # not nested inside it, so the IPv4 block emitted at
-        # top-level configure-terminal context (silently ignored
-        # today, but every one becomes a hard failure once EE2's
-        # error scanner lands). Worse: `if ipv6_enabled` was
-        # nested inside the ipv4 block, so a device with
-        # `ipv4_enabled=False, ipv6_enabled=True` skipped the
-        # ospf6 shutdown entirely — IPv6 OSPF never got stopped.
-        else:
-            # IPv4
-            vtysh_commands.append(f"router ospf{_ospf_vrf_suffix(device_id)}")
-            if ipv4_enabled and ipv4_network:
-                vtysh_commands.append(f" no network {ipv4_network} area {area_id_ipv4}")
-                logging.info(f"[OSPF STOP] Removing network: {ipv4_network} area {area_id_ipv4}")
-            # Full shutdown when stopping both — apply regardless
-            # of ipv4_enabled so the shutdown lands.
-            vtysh_commands.extend([" shutdown", "exit"])
-
-            # IPv6 — now at the correct outer indent, so it fires
-            # even when ipv4_enabled is False.
-            if ipv6_enabled:
-                vtysh_commands.extend([
-                    f"router ospf6{_ospf_vrf_suffix(device_id)}",
-                    " shutdown",
-                    "exit",
-                    f"interface {interface}",
-                    f" no ipv6 ospf6 area {area_id_ipv6}",
-                    "exit"
-                ])
-        
-        # v0.5.416 (audit stream-EE7): persist the change with
-        # `end` + `write memory` so a container restart doesn't
-        # re-load OSPF from a stale frr.conf. Pre-fix stop_ospf_
-        # neighbor left running-config diverged from startup-
-        # config → restart brought OSPF back up, contradicting
-        # operator intent + UI state.
-        vtysh_commands.append("end")
-        vtysh_commands.append("write memory")
-
-        # Execute commands
-        config_commands = "\n".join(vtysh_commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-
-        logging.info(f"[OSPF STOP] Executing commands for {device_name} (af={af}):\n{config_commands}")
-        result = container.exec_run(["bash", "-c", exec_cmd])
-
-        output = result.output.decode() if result.output else ""
-        # v0.5.416 (audit stream-EE2): also scan output for vtysh
-        # `%` error markers. Pre-fix `exit_code != 0` was the only
-        # signal; vtysh exits 0 on `% Unknown command` / `%
-        # Malformed` / `% Configuration failed`, so silent
-        # rejections were logged as success.
-        if result.exit_code != 0:
-            logging.error(f"[OSPF STOP] Command failed with exit code {result.exit_code}: {output}")
-            return False
-        if _vtysh_output_has_error(output):
-            logging.error(
-                f"[OSPF STOP] vtysh returned exit 0 but output "
-                f"contains error marker(s):\n{output}"
-            )
-            return False
-        else:
-            logging.info(f"[OSPF STOP] Commands executed successfully. Output: {output}")
+        # v0.5.428: this used to build the lines from the database, and
+        # earlier audits corrected them one by one: a guessed network
+        # (v0.5.416 (audit stream-EE5)), the other family's area
+        # (v0.5.416 (audit stream-EE4)), IPv6 skipped when IPv4 was off
+        # (v0.5.416 (audit stream-EE8)), no `write memory`
+        # (v0.5.416 (audit stream-EE7)). Taking them from the
+        # running-config covers all of these.
+        families = ospf_families(af) or list(_OSPF_FAMILIES)
+        af_norm = families[0].lower() if len(families) == 1 else None
+        _ospf_remove_families(container, families)
         
         # Update instance status
         if device_id in OSPF_INSTANCES:
@@ -1361,32 +1239,6 @@ def _stop_ospf_neighbor_locked(device_id: str, device_name: str = None, af: str 
                 logging.info(f"[OSPF STOP] Updated OSPF (IPv4+IPv6) status to Down for {device_name}, cleared all neighbors")
             
             device_db.update_device(device_id, update_data)
-            
-            # Immediately verify OSPF status from FRR to ensure database reflects actual state
-            # This helps catch cases where FRR might still show neighbors for a brief moment
-            import time
-            time.sleep(0.5)  # Brief pause for FRR to process the stop command
-            try:
-                actual_status = get_ospf_status(device_id)
-                if actual_status:
-                    # If actual status shows no neighbors or OSPF not running, ensure database is correct
-                    actual_neighbors = actual_status.get('neighbors', [])
-                    actual_ipv4_established = actual_status.get('ospf_ipv4_established', False)
-                    actual_ipv6_established = actual_status.get('ospf_ipv6_established', False)
-                    
-                    # Update with actual status if different from what we set
-                    if af_norm == "ipv4" and not actual_ipv4_established:
-                        # Confirm IPv4 is actually down
-                        logging.info(f"[OSPF STOP] Verified IPv4 OSPF is down in FRR")
-                    elif af_norm == "ipv6" and not actual_ipv6_established:
-                        # Confirm IPv6 is actually down
-                        logging.info(f"[OSPF STOP] Verified IPv6 OSPF is down in FRR")
-                    elif not af_norm and len(actual_neighbors) == 0:
-                        # Both are down, confirm
-                        logging.info(f"[OSPF STOP] Verified OSPF is down in FRR (no neighbors)")
-            except Exception as e:
-                logging.debug(f"[OSPF STOP] Could not verify FRR status immediately: {e}")
-                
         except Exception as e:
             logging.warning(f"[OSPF STOP] Failed to update OSPF status in database: {e}")
         
@@ -1394,6 +1246,7 @@ def _stop_ospf_neighbor_locked(device_id: str, device_name: str = None, af: str 
         return True
         
     except Exception as e:
+        _note_ospf_error(e)
         logging.error(f"[OSPF STOP] Error stopping OSPF: {e}")
         return False
 

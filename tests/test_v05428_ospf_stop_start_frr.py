@@ -169,3 +169,94 @@ def test_configure_failure_names_the_reason(rig):
     resp = rig.configure(ui_config())
     assert resp.status_code == 500
     assert "Malformed area" in resp.get_json()["error"]
+
+
+# ─── F8: Stop ────────────────────────────────────────────────────────
+
+
+def test_stop_button_ends_both_families(rig):
+    configured(rig)
+    other = rig.frr.other_protocols()
+    rig.db.update_device(DEVICE_ID, {"bgp_established": True})
+    resp = rig.toggle("stop")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.ospf_lines() == []
+    assert rig.frr.other_protocols() == other
+    assert rig.frr.saved == rig.frr.running_config()
+    row = rig.row()
+    assert not row["ospf_ipv4_running"] and not row["ospf_ipv6_running"]
+    assert row["ospf_state"] == "Down"
+    # Stopping OSPF does not stop the device: BGP and IS-IS still run, and
+    # the monitors only poll a device that is "Running".
+    assert row["status"] == "Running" and row["bgp_established"]
+    assert row["ospf_config"]["ipv4_enabled"] and row["ospf_config"]["ipv6_enabled"]
+
+
+@pytest.mark.parametrize("form", ["network", "mixed"])
+def test_stop_ends_the_network_form_too(rig, form):
+    rig.add_device(ospf_config=ui_config("ngt0"))
+    rig.frr.routers[V4] = ["network 10.77.0.0/30 area 0.0.0.0", "network 10.99.0.0/24 area 0.0.0.3"]
+    if form == "network":
+        rig.frr.ifaces["ngt0"].remove("ip ospf area 0.0.0.0")
+    resp = rig.toggle("stop", af="ipv4")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.ospf_lines("IPv4") == []
+
+
+@pytest.mark.parametrize("af", ["ipv4", "ipv6", "IPv4", "IPv6"])
+def test_one_family_stops_alone(rig, af):
+    family = "IPv" + af[-1]
+    other = next(f for f in BOTH if f != family)
+    configured(rig)
+    other_lines = rig.frr.ospf_lines(other)
+    for _ in range(2):  # repeatable
+        resp = rig.toggle("stop", af=af)
+        assert resp.status_code == 200, resp.get_json()
+        assert rig.frr.ospf_lines(family) == []
+        assert rig.frr.ospf_lines(other) == other_lines
+    assert not rig.row()[f"ospf_{family.lower()}_running"]
+    assert rig.frr.refusals() == []
+
+
+def _status(rig):
+    row = rig.row()
+    return {k: v for k, v in row.items() if "ospf" in k or k == "status"}
+
+
+@pytest.mark.parametrize("line,answer", [
+    (f"no {V4}", "% Configuration failed."),
+    ("no ip ospf area 0.0.0.0", "% Unknown command"),
+    ("no ip ospf area 0.0.0.0", ""),  # accepted, but nothing happened
+])
+def test_failed_stop_reports_why_and_leaves_the_db_alone(rig, line, answer):
+    configured(rig)
+    rig.db.update_device(DEVICE_ID, {"ospf_ipv4_running": True, "ospf_state": "Established"})
+    db_before = _status(rig)
+    rig.frr.reject[line] = answer
+    resp = rig.toggle("stop")
+    assert resp.status_code == 500
+    reason = resp.get_json()["error"]
+    assert reason.startswith("Failed to stop OSPF: ") and len(reason) < 250
+    assert _status(rig) == db_before
+
+
+@pytest.mark.parametrize("action", ["stop"])
+@pytest.mark.parametrize("result", [ExecResult(1, b""), ExecResult(0, b"docker noise"), OSError("gone")])
+def test_unreadable_running_config_is_not_success(rig, action, result):
+    configured(rig)
+    db_before = _status(rig)
+    rig.frr.running_config_result = result
+    resp = rig.toggle(action)
+    assert resp.status_code == 500
+    assert "running-config" in resp.get_json()["error"]
+    assert _status(rig) == db_before
+
+
+@pytest.mark.parametrize("action", ["stop"])
+def test_missing_container_is_a_reason(rig, action):
+    import docker.errors
+    rig.add_device(ospf_config=ui_config("ngt0"))
+    rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
+    resp = rig.toggle(action)
+    assert resp.status_code == 500
+    assert "container" in resp.get_json()["error"]

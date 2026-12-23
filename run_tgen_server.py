@@ -3565,19 +3565,17 @@ def stop_ospf():
         logging.info(f"[OSPF STOP] Stopping OSPF for device {device_name} af={af}")
         
         # Stop OSPF
-        from utils.ospf import stop_ospf_neighbor
+        from utils.ospf import pop_ospf_error, stop_ospf_neighbor
         success = stop_ospf_neighbor(device_id, device_name, af)
         
         if not success:
             logging.error(f"[OSPF STOP] Failed to stop OSPF for device {device_name}")
-            return jsonify({"error": "Failed to stop OSPF"}), 500
+            return jsonify({
+                "error": f"Failed to stop OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
         
-        # Update device status in database
-        try:
-            device_db.update_device_status(device_id, "Stopped")
-            logging.info(f"[OSPF STOP] Updated device {device_id} status to Stopped")
-        except Exception as e:
-            logging.warning(f"[OSPF STOP] Failed to update device {device_id} status: {e}")
+        # v0.5.428: the device itself keeps running. Marking it "Stopped"
+        # here cleared the live state of BGP and IS-IS too, and the
+        # monitors only poll a device that is "Running".
         
         logging.info(f"[OSPF STOP] Successfully stopped OSPF for device {device_name} af={af}")
         
