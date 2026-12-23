@@ -2493,6 +2493,25 @@ def test_isis_deleted_during_device_start_is_no_error(rig, quiet_host, fails):
     rig.frr.assert_no_isis()
 
 
+@pytest.mark.parametrize("client_now", [True, False], ids=["dhcp-client", "static-again"])
+def test_server_start_corrects_the_isis_status_of_a_dhcp_client(rig, monkeypatch, client_now):
+    """The one check at server start; the loop skips a stopped device.
+    A dhcp-frr container of a device that is static again is ignored."""
+    from utils import frr_docker, isis_monitor
+    container = _dhcp_client(rig, monkeypatch)
+    if not client_now:
+        rig.db.update_device(DEVICE_ID, {"dhcp_mode": "", "dhcp_config": {}})
+    container.status = "exited"
+    rig.db.update_device(DEVICE_ID, {
+        "status": "Stopped", "isis_running": True, "isis_established": True, "isis_state": "Up"})
+    rig.mgr.client.containers.list.return_value = [container]
+    monkeypatch.setattr(frr_docker, "frr_manager", rig.mgr)
+    monitor = isis_monitor.ISISMonitor.__new__(isis_monitor.ISISMonitor)
+    monitor.device_db = rig.db
+    monitor.check_existing_containers()
+    assert rig.row()["isis_state"] == ("Down" if client_now else "Up")
+
+
 # ─── The shared normaliser ───────────────────────────────────────────
 
 

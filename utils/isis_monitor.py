@@ -551,15 +551,15 @@ class ISISMonitor:
             # so the per-tick benefit is smaller, but keeping the
             # imports consistent avoids re-introducing the
             # per-call pattern in future edits.
-            from .frr_docker import frr_manager
+            from .frr_docker import frr_manager, _CONTAINER_NAME_PREFIXES, _strip_container_prefix
             import docker.errors
 
             logger.info("[ISIS MONITOR] Checking existing FRR containers")
 
             all_containers = frr_manager.client.containers.list(all=True)
             
-            # Filter for OSTG FRR containers
-            frr_containers = [c for c in all_containers if c.name.startswith('ostg-frr-')]
+            # Filter for OSTG FRR containers (v0.5.428: a DHCP client's is dhcp-frr-*)
+            frr_containers = [c for c in all_containers if c.name.startswith(_CONTAINER_NAME_PREFIXES)]
             
             if not frr_containers:
                 logger.info("[ISIS MONITOR] No existing FRR containers found")
@@ -578,10 +578,9 @@ class ISISMonitor:
                 try:
                     container_name = container.name
                     
-                    # Extract device_id from container name (format: ostg-frr-{device_id})
-                    # The container name format is: ostg-frr-{device_id}
-                    if container_name.startswith('ostg-frr-'):
-                        container_id_part = container_name.replace('ostg-frr-', '')
+                    # Extract device_id from container name (format: {prefix}{device_id})
+                    if container_name.startswith(_CONTAINER_NAME_PREFIXES):
+                        container_id_part = _strip_container_prefix(container_name)
                         
                         # Try to match with device_id from database
                         # The container name should match exactly or start with device_id
@@ -607,6 +606,10 @@ class ISISMonitor:
                         
                         if not matched_device or not matched_device_id:
                             logger.debug(f"[ISIS MONITOR] Container {container_name} (extracted ID: {container_id_part}) does not match any device in database")
+                            continue
+                        # v0.5.428: left over from before DHCP was switched
+                        # on or off; it says nothing about the device now.
+                        if container_name != frr_manager._get_container_name(matched_device_id):
                             continue
                         
                         device_id = matched_device_id
