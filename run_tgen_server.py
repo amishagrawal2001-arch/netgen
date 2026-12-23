@@ -7873,6 +7873,22 @@ def remove_device():
                     _proto_payload[_k] = _v
         result = DeviceManager.remove_device_protocols(_proto_payload)
 
+        # v0.5.428 (review follow-up): remove_device_protocols calls
+        # stop_frr_container a second time, AFTER we already removed
+        # the container above, so its own cleanup.frr_container said
+        # "not_found" on every real remove while container_removed was
+        # true. Report this request's first stop unless the second call
+        # itself removed a container.
+        if isinstance(result, dict):
+            _cleanup = result.setdefault("cleanup", {})
+            if _cleanup.get("frr_container") != "removed":
+                if _stop_report.get("container_removed"):
+                    _cleanup["frr_container"] = "removed"
+                elif _stop_report.get("container_found") is False:
+                    _cleanup["frr_container"] = "not_found"
+                else:
+                    _cleanup["frr_container"] = "error"
+
         # Clean up OSPF configuration from server if device has OSPF
         if device_info:
             try:

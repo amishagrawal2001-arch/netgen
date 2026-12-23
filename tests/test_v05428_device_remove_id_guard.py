@@ -418,3 +418,66 @@ def test_devices_tab_treats_already_absent_response_as_success(env, monkeypatch,
         "t2-devA",
     )
     assert warnings == []
+
+
+# ─────────────── review follow-up: details.cleanup.frr_container is truthful
+
+
+@pytest.mark.parametrize(
+    "rows, containers, device_id, want_state, want_removed",
+    [
+        # DB row + container: this request removed the container.
+        ([_real_row()], [REAL_CONTAINER], REAL_ID, "removed", True),
+        # Orphan container, no DB row: still removed by this request.
+        ([], [REAL_CONTAINER], REAL_ID, "removed", True),
+        # DB row, no container: nothing to remove.
+        ([_real_row()], [], REAL_ID, "not_found", False),
+        # Nothing at all (already absent).
+        ([], [], REAL_ID, "not_found", False),
+    ],
+    ids=["row+container", "orphan-container", "row-only", "absent"],
+)
+def test_details_cleanup_frr_container_agrees_with_container_removed(
+    env, rows, containers, device_id, want_state, want_removed
+):
+    """remove_device stops the container BEFORE remove_device_protocols
+    calls stop_frr_container a second time, so that second call never
+    finds it. details.cleanup.frr_container used to come from the second
+    call and said 'not_found' on every real remove, contradicting the
+    top-level container_removed=true."""
+    env.setup(rows=rows, containers=containers, links=[REAL_VRF, "ngt0"])
+
+    resp = _post_remove(env.srv, {"device_id": device_id, "device_name": "t2-devA"})
+
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["container_removed"] is want_removed
+    assert body["details"]["cleanup"]["frr_container"] == want_state, body
+
+
+@pytest.mark.parametrize(
+    "containers, stop_raises, want_state",
+    [
+        ([REAL_CONTAINER], False, "removed"),
+        ([], False, "not_found"),
+        ([REAL_CONTAINER], True, "error"),
+    ],
+    ids=["container", "no-container", "stop-raises"],
+)
+def test_remove_device_protocols_reports_its_own_frr_stop_result(
+    env, monkeypatch, containers, stop_raises, want_state
+):
+    """Unit level: remove_device_protocols reports what ITS
+    stop_frr_container call did (pre-fix it always said 'removed')."""
+    env.setup(rows=[_real_row()], containers=containers, links=[REAL_VRF])
+    from utils.device_manager import DeviceManager
+
+    if stop_raises:
+        def _boom(*a, **k):
+            raise RuntimeError("docker gone")
+        monkeypatch.setattr(env.fd._LazyFRRManager._real, "stop_frr_container", _boom)
+
+    result = DeviceManager.remove_device_protocols(
+        {"device_id": REAL_ID, "device_name": "t2-devA"}
+    )
+    assert result["cleanup"]["frr_container"] == want_state, result
