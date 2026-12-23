@@ -106,7 +106,8 @@ def test_netgen_install_wires_netgen_compat_into_main():
     """The /opt/netgen compat helper must actually be CALLED from
     main(). Define-without-wire-up is a common refactor error."""
     src = _NETGEN_INSTALL.read_text()
-    m = re.search(r"def main\(\)[\s\S]+?(?=^def |\Z)", src, re.MULTILINE)
+    # main() only adds the result lines around _main(), which has the steps.
+    m = re.search(r"def _main\([\s\S]+?(?=^def |\Z)", src, re.MULTILINE)
     body = m.group(0)
     assert "_create_netgen_compat_symlink" in body, (
         "main() doesn't call _create_netgen_compat_symlink. Helper "

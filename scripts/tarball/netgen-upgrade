@@ -381,7 +381,7 @@ def _rebuild_tx_worker(install_root: Path, venv_py: Path) -> None:
             f"[TX_WORKER] build deps missing: {', '.join(missing)}. "
             f"Skipping tx_worker rebuild — the binary at "
             f"/usr/local/bin/tx_worker may be stale. Run "
-            f"`sudo bash {install_root}/resources/dpdk/install_dpdk.sh` "
+            f"`sudo bash {src_dir.parent}/install_dpdk.sh` "
             f"to install build deps + rebuild."
         )
         return
