@@ -674,6 +674,18 @@ def test_start_404_is_a_failure(env):
     assert seen["results"] == ["❌ isisB: Device not found"]
 
 
+@pytest.mark.parametrize("outcome", [REFUSED, GONE], ids=["refused", "404"])
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_toggle_refreshes_the_table_when_every_device_failed(
+        env, monkeypatch, protocol, key, slug, config, outcome):
+    env.add(protocol=protocol, key=key, config=config)
+    env.answer = outcome
+    refreshed = _refreshes(env, monkeypatch)
+    env.tab._toggle_protocol_action(protocol, starting=False)
+    assert env.spin(lambda: refreshed, timeout=3.0), "failed Stop never refreshed the table"
+    assert refreshed == [slug]
+
+
 def test_toggle_long_reason_is_capped(env):
     env.add()
     env.answer = _response(500, {"error": "y" * 5000})
@@ -696,9 +708,16 @@ def test_failed_bgp_stop_dialog_does_not_hold_up_the_refresh(env, monkeypatch):
     state, although the server is unreachable."""
     from widgets import devices_tab as dt
     monkeypatch.setattr(dt, "MultiDeviceResultsDialog", env.real_results_dialog)
+    # exec_() would hold up the caller (and hang this test): fail instead.
+    held_up = []
+    monkeypatch.setattr(env.real_results_dialog, "exec_",
+                        lambda self: held_up.append(True))
     env.add("dev1", "d1", protocol="BGP", key="bgp_config",
             config={"bgp_asn": "65001", "bgp_neighbor_ipv4": "10.77.0.1"})
     env.tab.update_bgp_table()
+    # Let the fetch that render started land first: landing later, it would
+    # clear "Stopping" whether or not the failed Stop asks for a refresh.
+    assert env.spin(lambda: not env.tab.device_db_snapshot.is_fetching())
     env.answer = REFUSED
 
     def status():
@@ -710,7 +729,8 @@ def test_failed_bgp_stop_dialog_does_not_hold_up_the_refresh(env, monkeypatch):
     def dialogs():
         return [d for d in env.tab.findChildren(env.real_results_dialog) if d.isVisible()]
 
-    assert env.spin(dialogs), "no dialog"
+    assert env.spin(lambda: dialogs() or held_up), "no dialog"
+    assert not held_up, "the dialog blocks the caller"
     dialog, = dialogs()
     assert env.spin(lambda: status() != "BGP Stopping"), "row stuck on Stopping"
     assert dialogs() == [dialog]                        # still open meanwhile
