@@ -1,6 +1,8 @@
 #bgp.py#
+import ipaddress
 import json
 import logging
+import re
 import subprocess
 import random
 import time
@@ -1325,6 +1327,110 @@ def generate_bgp_test_routes(device_id: str, route_count: int = 10,
     return advertise_bgp_routes(device_id, route_config)
 
 
+# ─── v0.5.428: the BGP a device's FRR really runs ─────────────────────
+#
+# Stop, Start and Delete used to act on what the client sent and on the
+# status flags in the database: a neighbor that was configured but not
+# Established was never shut down, a Local AS edited but not applied
+# produced a `router bgp` line FRR refuses, and vtysh's exit code (always
+# 0) was taken as success. The helpers below read `show running-config`,
+# change what is there with the AS number FRR runs, fail on any rejected
+# line and read the config again before they report success.
+
+
+class BgpFrrError(RuntimeError):
+    """FRR did not take a BGP change. str() is a short reason that can go
+    into a JSON error."""
+
+
+def normalize_neighbor_ip(value: Any) -> str:
+    """A neighbor as FRR prints it (IPv6 lower-case and compressed)."""
+    text = str(value or "").strip()
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text
+
+
+def split_bgp_neighbors(value: Any) -> List[str]:
+    """Neighbors of a `bgp_neighbor_ipvX` field ("a, b", or a list), in
+    order, without duplicates."""
+    parts = value if isinstance(value, (list, tuple, set)) else re.split(r"[,;]", str(value or ""))
+    return list(dict.fromkeys(ip for ip in (normalize_neighbor_ip(p) for p in parts) if ip))
+
+
+def _exec_output(result) -> str:
+    output = getattr(result, "output", "")
+    return output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output or "")
+
+
+def _exec_in_frr(container, command, timeout_sec: float):
+    """Run a command in the container; BgpFrrError if that fails, e.g.
+    because the container is stopped. Returns (exit code, output)."""
+    from utils.frr_docker import _exec_run_with_timeout
+    try:
+        result = _exec_run_with_timeout(container, command, timeout_sec=timeout_sec)
+    except Exception as exc:
+        raise BgpFrrError(f"no access to FRR: {' '.join(str(exc).split())[:160]}") from exc
+    if result is None:
+        raise BgpFrrError("FRR did not answer")
+    return result.exit_code, _exec_output(result)
+
+
+def _vtysh_first_error(output: str) -> str:
+    """First line with which FRR rejected a command, "" if none. Two of
+    them have no `%`: the AS mismatch, after which every line runs in the
+    wrong node, and a bgpd that died on the way."""
+    for line in (output or "").splitlines():
+        if (_vtysh_output_has_error(line) or line.strip().startswith("BGP is already running")
+                or re.search(r"error reading from bgpd|connecting to bgpd\.*failed", line)):
+            return " ".join(line.split())[:160]
+    return ""
+
+
+def read_bgp_running_config(container) -> str:
+    """`show running-config` of the container; BgpFrrError if unreadable."""
+    exit_code, output = _exec_in_frr(container, ["vtysh", "-c", "show running-config"], 8.0)
+    if exit_code != 0 or not re.search(
+        r"(?m)^(Current configuration:|frr version |interface |router )", output,
+    ):
+        raise BgpFrrError(_vtysh_first_error(output) or "could not read the FRR running config")
+    return output
+
+
+def _bgp_blocks(running_config: str) -> List[tuple]:
+    """Top-level blocks of a running config as (header, [lines])."""
+    blocks: List[tuple] = []
+    for raw in (running_config or "").splitlines():
+        if not raw.strip() or raw.strip() == "!":
+            continue
+        if raw[:1].isspace():
+            if blocks:
+                blocks[-1][1].append(raw)
+        elif raw.strip() not in ("exit", "exit-vrf", "end"):
+            blocks.append((" ".join(raw.split()), []))
+    return blocks
+
+
+def _prefix_lists(blocks: List[tuple]) -> Dict[tuple, set]:
+    """{(ip|ipv6, name): the exact prefixes it permits}."""
+    lists: Dict[tuple, set] = {}
+    for header, _lines in blocks:
+        match = re.fullmatch(r"(ip|ipv6) prefix-list (\S+) seq \d+ (permit|deny) (.+)", header)
+        if match:
+            prefixes = lists.setdefault((match.group(1), match.group(2)), set())
+            if match.group(3) == "permit":
+                prefixes.add(match.group(4))
+    return lists
+
+
+def bgp_static_routes_of_others(running_config: str, own_list: str) -> set:
+    """Prefixes that a prefix-list other than `own_list` permits: another
+    BGP neighbor, OSPF or IS-IS redistributes their static route."""
+    return {prefix for (_af, name), prefixes in _prefix_lists(_bgp_blocks(running_config)).items()
+            if name != own_list for prefix in prefixes}
+
+
 def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None, ipv6: str = None, device_name: str = None) -> bool:
     """
     Configure BGP for a device in FRR container.
@@ -1480,8 +1586,13 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Note: Interface IP addresses (IPv4/IPv6) are configured via frr.conf.template
         # when the container is created, not via vtysh commands here
         
-        # Configure IPv4 BGP if enabled
-        neighbor_ipv4 = bgp_config.get('bgp_neighbor_ipv4')
+        # Configure IPv4 BGP if enabled.
+        # v0.5.428: the field may hold several neighbors ("a,b"). FRR takes
+        # one address per line; the whole list in one line was rejected
+        # ("% Create the peer-group or interface first") and with it the
+        # configure request.
+        neighbors_ipv4 = split_bgp_neighbors(bgp_config.get('bgp_neighbor_ipv4'))
+        neighbor_ipv4 = ", ".join(neighbors_ipv4)
         # Check use_loopback_ip flag FIRST - if True, ignore bgp_update_source_ipv4 from config
         use_loopback_ip = bgp_config.get('use_loopback_ip', False)
         logging.info(f"[BGP] use_loopback_ip={use_loopback_ip}, loopback_ipv4={loopback_ipv4}, bgp_update_source_ipv4={bgp_config.get('bgp_update_source_ipv4')}")
@@ -1509,14 +1620,16 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         
         if neighbor_ipv4 and update_source_ipv4:
             logging.info(f"[BGP] Configuring IPv4 BGP neighbor {neighbor_ipv4} with update-source {update_source_ipv4}")
-            vtysh_commands.extend([
-                f"neighbor {neighbor_ipv4} remote-as {neighbor_as}",
-                f"neighbor {neighbor_ipv4} update-source {update_source_ipv4}",
-                f"neighbor {neighbor_ipv4} timers {keepalive} {hold_time}",
-            ])
+            for _nbr in neighbors_ipv4:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} remote-as {neighbor_as}",
+                    f"neighbor {_nbr} update-source {update_source_ipv4}",
+                    f"neighbor {_nbr} timers {keepalive} {hold_time}",
+                ])
         
         # Configure IPv6 BGP if enabled
-        neighbor_ipv6 = bgp_config.get('bgp_neighbor_ipv6')
+        neighbors_ipv6 = split_bgp_neighbors(bgp_config.get('bgp_neighbor_ipv6'))
+        neighbor_ipv6 = ", ".join(neighbors_ipv6)
         # Check use_loopback_ip flag FIRST - if True, ignore bgp_update_source_ipv6 from config
         # (use_loopback_ip already retrieved above)
         
@@ -1543,11 +1656,12 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         
         if neighbor_ipv6 and update_source_ipv6:
             logging.info(f"[BGP] Configuring IPv6 BGP neighbor {neighbor_ipv6} with update-source {update_source_ipv6}")
-            vtysh_commands.extend([
-                f"neighbor {neighbor_ipv6} remote-as {neighbor_as}",
-                f"neighbor {neighbor_ipv6} update-source {update_source_ipv6}",
-                f"neighbor {neighbor_ipv6} timers {keepalive} {hold_time}",
-            ])
+            for _nbr in neighbors_ipv6:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} remote-as {neighbor_as}",
+                    f"neighbor {_nbr} update-source {update_source_ipv6}",
+                    f"neighbor {_nbr} timers {keepalive} {hold_time}",
+                ])
         
         # Check if any BGP neighbors were configured
         if not neighbor_ipv4 and not neighbor_ipv6:
@@ -1557,17 +1671,18 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Configure IPv4 address family if IPv4 neighbor exists
         if neighbor_ipv4:
             logging.info(f"[BGP] Configuring IPv4 address family for neighbor {neighbor_ipv4}")
-            vtysh_commands.extend([
-                "address-family ipv4 unicast",
-                f"neighbor {neighbor_ipv4} activate",
-                # v0.5.428: inbound policy (route-pool configure swaps
-                # in RM-IMPORT-<slug>; outbound untouched).
-                bgp_inbound_permit_all_neighbor_line(neighbor_ipv4),
-            ])
+            vtysh_commands.append("address-family ipv4 unicast")
+            for _nbr in neighbors_ipv4:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} activate",
+                    # v0.5.428: inbound policy (route-pool configure swaps
+                    # in RM-IMPORT-<slug>; outbound untouched).
+                    bgp_inbound_permit_all_neighbor_line(_nbr),
+                ])
 
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
             if is_ibgp:
-                vtysh_commands.append(f"neighbor {neighbor_ipv4} next-hop-self")
+                vtysh_commands.extend(f"neighbor {_nbr} next-hop-self" for _nbr in neighbors_ipv4)
                 logging.info(f"[BGP iBGP] Added next-hop-self for IPv4 neighbor {neighbor_ipv4}")
             
             # Add network advertisement if IPv4 network is available
@@ -1589,16 +1704,17 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Configure IPv6 address family if IPv6 neighbor exists
         if neighbor_ipv6:
             logging.info(f"[BGP] Configuring IPv6 address family for neighbor {neighbor_ipv6}")
-            vtysh_commands.extend([
-                "address-family ipv6 unicast",
-                f"neighbor {neighbor_ipv6} activate",
-                # v0.5.428: inbound policy — see the IPv4 block above.
-                bgp_inbound_permit_all_neighbor_line(neighbor_ipv6),
-            ])
+            vtysh_commands.append("address-family ipv6 unicast")
+            for _nbr in neighbors_ipv6:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} activate",
+                    # v0.5.428: inbound policy — see the IPv4 block above.
+                    bgp_inbound_permit_all_neighbor_line(_nbr),
+                ])
 
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
             if is_ibgp:
-                vtysh_commands.append(f"neighbor {neighbor_ipv6} next-hop-self")
+                vtysh_commands.extend(f"neighbor {_nbr} next-hop-self" for _nbr in neighbors_ipv6)
                 logging.info(f"[BGP iBGP] Added next-hop-self for IPv6 neighbor {neighbor_ipv6}")
             
             # Add network advertisement if IPv6 network is available
@@ -1624,7 +1740,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             # route discarded. Activation (and so outbound) is unchanged.
             vtysh_commands.extend([
                 "address-family ipv4 unicast",
-                bgp_inbound_permit_all_neighbor_line(neighbor_ipv6),
+                *(bgp_inbound_permit_all_neighbor_line(_nbr) for _nbr in neighbors_ipv6),
                 "exit-address-family",
             ])
 
@@ -1720,26 +1836,26 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                         logging.warning(f"[BGP EVPN] Could not add route-targets: {rt_exc}")
                     
                     # Activate EVPN on IPv4 neighbor (if exists)
-                    if neighbor_ipv4:
+                    for _nbr in neighbors_ipv4:
                         evpn_commands.extend([
-                            f"neighbor {neighbor_ipv4} activate",
-                            f"neighbor {neighbor_ipv4} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
-                            f"neighbor {neighbor_ipv4} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
+                            f"neighbor {_nbr} activate",
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
                             # Note: By default, FRR uses router-id (VTEP IP) as next-hop for EVPN routes, which is CORRECT
                             # For iBGP, this is especially important as it ensures the VTEP IP is used as next-hop
                         ])
-                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv4 neighbor {neighbor_ipv4} with route-map (in/out)")
+                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv4 neighbor {_nbr} with route-map (in/out)")
                     
                     # Activate EVPN on IPv6 neighbor (if exists)
-                    if neighbor_ipv6:
+                    for _nbr in neighbors_ipv6:
                         evpn_commands.extend([
-                            f"neighbor {neighbor_ipv6} activate",
-                            f"neighbor {neighbor_ipv6} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
-                            f"neighbor {neighbor_ipv6} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
+                            f"neighbor {_nbr} activate",
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
                             # Note: By default, FRR uses router-id (VTEP IP) as next-hop for EVPN routes, which is CORRECT
                             # For iBGP, this is especially important as it ensures the VTEP IP is used as next-hop
                         ])
-                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv6 neighbor {neighbor_ipv6} with route-map (in/out)")
+                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv6 neighbor {_nbr} with route-map (in/out)")
                     
                     evpn_commands.append("exit-address-family")
                     

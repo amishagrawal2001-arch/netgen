@@ -1,0 +1,579 @@
+"""v0.5.428: BGP Stop / Start / Delete against real FRR 8.5 rules.
+
+Seen live on FRR 8.5.2:
+
+  B1  /api/bgp/cleanup called a method that does not exist, swallowed
+      the exception and answered 200: BGP kept running in FRR and the
+      database kept the config, so the next Device Start brought it back.
+  B2  Deleting one address family never reached FRR: the client applies
+      the other one with ``_apply_address_families``, and the family that
+      is out of scope is deliberately left alone.
+  B3  Stop picked neighbors by the database's "established" flags. A
+      neighbor in Active / Connect was reported "already stopped" and
+      kept trying; a "10.0.0.2,10.0.0.3" list never matched at all.
+  B4  Stop and Start used the client's Local AS. When it was edited but
+      not applied, FRR answers ``BGP is already running; AS is 65001``
+      and rejects the lines after it, with exit code 0: HTTP 200, Idle in
+      the database, session still up.
+
+  B5  A "10.0.0.2, 10.0.0.3" list was sent to FRR as one neighbor, so
+      configuring it was a 500. The route-pool cleanup for a neighbor
+      without pools took the static routes of the other neighbor and of
+      OSPF away.
+
+The fake container below models the FRR rules these bugs depend on (each
+one was checked on FRR 8.5.2), so the tests look at the resulting running
+config and not at command strings. The database is a real one.
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import shlex
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+os.environ.setdefault(
+    "NETGEN_DB_PATH",
+    str(Path(tempfile.gettempdir()) / f"netgen_v05428_bgp_life_{os.getpid()}.db"),
+)
+
+DEVICE_ID = "49ee7342-fd01-4a51-9d3f-000000000001"
+VRF = "vrf-49ee7342fd0"
+CLAUSE = f"router bgp 65001 vrf {VRF}"
+A4, B4 = "10.77.0.2", "10.77.0.3"
+A6 = "2001:db8:77::2"
+
+# What OSPF and IS-IS have in the same FRR. 172.16.0.3 is in a pool that
+# BGP and OSPF share, 172.20.0.1 belongs to OSPF alone.
+OTHERS = f"""\
+interface ngt0
+ ip router isis CORE
+ ipv6 ospf6 area 0.0.0.0
+exit
+!
+router ospf vrf {VRF}
+ ospf router-id 192.255.0.11
+ redistribute static route-map RM-OSPF-EXPORT
+ network 10.77.0.0/24 area 0.0.0.0
+exit
+!
+router ospf6 vrf {VRF}
+ ospf6 router-id 192.255.0.11
+exit
+!
+router isis CORE vrf {VRF}
+ is-type level-2-only
+ net 49.0001.1922.5500.0011.00
+exit
+!
+"""
+OSPF_ROUTES = ("172.16.0.3/32", "172.20.0.1/32")
+
+
+# ─── FRR model ───────────────────────────────────────────────────────
+
+
+class FakeFrr:
+    """bgpd / staticd / filter config as vtysh of FRR 8.5.2 handles it:
+
+    * exit code 0 whatever happens; a rejected line prints ``% ...``.
+    * ``router bgp B`` while AS A runs prints ``BGP is already running;
+      AS is A`` (no ``%``) and does not enter the node, so the lines
+      after it are unknown commands.
+    * ``neighbor X ...`` needs ``neighbor X remote-as`` first, also for
+      the ``no`` forms; ``no neighbor X`` alone is silent. X is one
+      address, never a list.
+    * an IPv6 neighbor is active in ipv4 unicast too.
+    * ``no router bgp`` of an instance that is not there, ``no ip route``
+      of a missing route and ``no network`` of a missing network are
+      errors; ``no route-map`` / ``no prefix-list`` are silent.
+    * bgpd crashes (signal 11) when a route-map that was deleted and
+      created again while BGP used it, as each re-apply of route pools
+      does, is deleted after the `router bgp` that used it. Real FRR
+      forgives that some seconds later; the model does not.
+    * with bgpd down the running config has no BGP in it, ``show bgp``
+      says so and config lines for it are swallowed.
+    """
+
+    name = "ostg-frr-" + DEVICE_ID
+
+    def __init__(self):
+        self.status = "running"
+        self.bgpd_up = True
+        self.bgp = {}            # vrf -> instance
+        self.route_maps = {}     # name -> {seq: [lines]}
+        self.prefix_lists = {}   # (af, name) -> {seq: rule}
+        self.statics = []        # (af, prefix, vrf)
+        self.others = ""
+        self._stale = {"deleted": set(), "recreated": set(), "dangling": set()}   # route-maps
+        self.reject = {}         # command -> output instead of running it
+        self.ignore = set()      # commands FRR accepts and does nothing for
+        self.commands = []       # every config line sent
+        self._lock = threading.Lock()
+
+    # -- container API --
+
+    def exec_run(self, cmd, *_a, **_kw):
+        if self.status != "running":
+            raise RuntimeError("container is not running")
+        args = shlex.split(cmd) if isinstance(cmd, str) else list(cmd)
+        with self._lock:
+            if args[:2] == ["bash", "-c"]:
+                script = re.search(r"<< 'EOF'\n(.*)\nEOF", args[2], re.S).group(1)
+                return self._result(self.session(script.splitlines()))
+            lines = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-c"]
+            if lines[0].startswith("show running-config"):
+                return self._result(self.running_config())
+            if lines[0].startswith("show "):
+                return self._result("" if self.bgpd_up else "bgpd is not running\n",
+                                    0 if self.bgpd_up else 1)
+            return self._result(self.session(lines))
+
+    @staticmethod
+    def _result(output, code=0):
+        return SimpleNamespace(exit_code=code, output=output.encode())
+
+    # -- vtysh --
+
+    def session(self, lines):
+        self._node, self._inst, self._family, self._entry = "exec", None, None, None
+        out = []
+        for line in filter(None, (raw.strip() for raw in lines)):
+            out.append(f"frr# {line}")
+            self.commands.append(line)
+            if line in self.ignore:
+                continue
+            res = self.reject[line] if line in self.reject else self._run(line)
+            if res:
+                out.append(res)
+        return "\n".join(out) + "\n"
+
+    def _run(self, line):
+        if line in ("end", "configure terminal"):
+            self._node = "exec" if line == "end" else "config"
+            return None
+        if line.startswith("write"):
+            return "[OK]"
+        if line.startswith("clear "):
+            m = re.match(r"clear (?:ip )?bgp(?: vrf (\S+))?", line)
+            return None if (m.group(1) or "") in self.bgp else "No BGP process is configured"
+        if line == "exit":
+            self._node = {"af": "router"}.get(self._node, "exec" if self._node == "config" else "config")
+            return None
+        # A command the node does not know is tried in its parents.
+        while True:
+            res = getattr(self, f"_in_{self._node}")(line)
+            if res is not NotImplemented:
+                return res
+            if self._node in ("config", "exec"):
+                return f"% Unknown command: {line}"
+            self._node = {"af": "router"}.get(self._node, "config")
+
+    def _in_exec(self, _line):
+        return NotImplemented
+
+    def _in_config(self, line):
+        m = re.fullmatch(r"(no )?router bgp (\d+)(?: vrf (\S+))?", line)
+        if m:
+            vrf = m.group(3) or ""
+            inst = self.bgp.get(vrf)
+            if not self.bgpd_up:
+                self._node = "config" if m.group(1) else "deaf"
+            elif m.group(1):
+                if not inst or inst["asn"] != m.group(2):
+                    return "% Can't find BGP instance"
+                self._stale["dangling"] |= {n for n in self._stale["recreated"] if self._uses(inst, n)}
+                del self.bgp[vrf]
+            elif inst and inst["asn"] != m.group(2):
+                return f"BGP is already running; AS is {inst['asn']}"
+            else:
+                self._inst = self.bgp.setdefault(vrf, {
+                    "asn": m.group(2), "lines": [], "nbr": {},
+                    "af": {f: {"networks": [], "redistribute": None, "nbr": {}} for f in ("ipv4", "ipv6")}})
+                self._node = "router"
+            return None
+        m = re.fullmatch(r"route-map (\S+) permit (\d+)", line)
+        if m:
+            if m.group(1) in self._stale["deleted"]:
+                self._stale["deleted"].remove(m.group(1))
+                self._stale["recreated"].add(m.group(1))
+            self._entry = self.route_maps.setdefault(m.group(1), {}).setdefault(m.group(2), [])
+            self._node = "routemap"
+            return None
+        m = re.fullmatch(r"no route-map (\S+)(?: permit \d+)?", line)
+        if m:
+            self.route_maps.pop(m.group(1), None)
+            if m.group(1) in self._stale["dangling"]:
+                self.bgpd_up = False
+                self.bgp.clear()
+                return ("vtysh: error reading from bgpd: No error information (0)"
+                        "Warning: closing connection to bgpd because of an I/O error!")
+            if any(self._uses(inst, m.group(1)) for inst in self.bgp.values()):
+                self._stale["deleted"].add(m.group(1))
+            self._stale["recreated"].discard(m.group(1))
+            return None
+        m = re.fullmatch(r"(ip|ipv6) prefix-list (\S+) seq (\d+) (permit .+)", line)
+        if m:
+            self.prefix_lists.setdefault((m.group(1), m.group(2)), {})[int(m.group(3))] = m.group(4)
+            return None
+        m = re.fullmatch(r"no (ip|ipv6) prefix-list (\S+)", line)
+        if m:
+            self.prefix_lists.pop((m.group(1), m.group(2)), None)
+            return None
+        m = re.fullmatch(r"(no )?(ip|ipv6) route (\S+) null0(?: vrf (\S+))?", line, re.I)
+        if m:
+            key = (m.group(2), m.group(3), m.group(4) or "")
+            if not m.group(1):
+                self.statics += [key] if key not in self.statics else []
+            elif key in self.statics:
+                self.statics.remove(key)
+            else:
+                return "% Refusing to remove a non-existent route"
+            return None
+        return NotImplemented
+
+    @staticmethod
+    def _uses(inst, route_map):
+        return any(route_map in str(what).split() for af in inst["af"].values()
+                   for what in [af["redistribute"], *(w for opts in af["nbr"].values() for w in opts.values())])
+
+    def _in_routemap(self, line):
+        if line.startswith(("match ", "set ")):
+            if line not in self._entry:
+                self._entry.append(line)
+            return None
+        return NotImplemented
+
+    def _in_deaf(self, line):
+        return None if re.match(r"(no )?(neighbor|bgp|address-family|exit-address|network|redist)", line) \
+            else NotImplemented
+
+    def _in_router(self, line):
+        inst = self._inst
+        if re.match(r"(no )?bgp ", line):
+            if line not in inst["lines"]:
+                inst["lines"].append(line)
+            return None
+        m = re.fullmatch(r"address-family (ipv4|ipv6) unicast", line)
+        if m:
+            self._node, self._family = "af", m.group(1)
+            return None
+        m = re.fullmatch(r"(no )?neighbor (\S+)(?: (.+))?", line)
+        if not m:
+            return NotImplemented
+        no, ip, what = m.groups()
+        if no and not what:
+            inst["nbr"].pop(ip, None)
+            for af in inst["af"].values():
+                af["nbr"].pop(ip, None)
+            return None
+        verb, _, value = (what or "").partition(" ")
+        if verb not in ("remote-as", "update-source", "timers", "shutdown"):
+            return NotImplemented
+        if verb == "remote-as" and not no:
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                return "% Create the peer-group or interface first"
+            inst["nbr"].setdefault(ip, {})["remote-as"] = value
+            return None
+        if ip not in inst["nbr"]:
+            return "% Specify remote-as or peer-group commands first"
+        if no:
+            inst["nbr"][ip].pop(verb, None)
+        else:
+            inst["nbr"][ip][verb] = value
+        return None
+
+    def _af_neighbor(self, no, ip, what):
+        if ip not in self._inst["nbr"]:
+            return "% Specify remote-as or peer-group commands first"
+        opts = self._inst["af"][self._family]["nbr"].setdefault(ip, {})
+        words = what.split()
+        key = words[-1] if words[0] == "route-map" else words[0]
+        if no:
+            opts.pop(key, None)
+        else:
+            opts[key] = what
+        return None
+
+    def _in_af(self, line):
+        af = self._inst["af"][self._family]
+        if line == "exit-address-family":
+            self._node = "router"
+            return None
+        m = re.fullmatch(r"(no )?neighbor (\S+) (activate|next-hop-self|route-map \S+ (?:in|out))", line)
+        if m:
+            return self._af_neighbor(*m.groups())
+        m = re.fullmatch(r"(no )?network (\S+)", line)
+        if m:
+            net = str(ipaddress.ip_network(m.group(2), strict=False))
+            if not m.group(1):
+                af["networks"] += [net] if net not in af["networks"] else []
+            elif net in af["networks"]:
+                af["networks"].remove(net)
+            else:
+                return "% Can't find static route specified"
+            return None
+        m = re.fullmatch(r"(no )?redistribute static(?: route-map \S+)?", line)
+        if m:
+            af["redistribute"] = None if m.group(1) else line
+            return None
+        return NotImplemented
+
+    # -- show running-config --
+
+    def running_config(self):
+        out = ["Building configuration...", "", "Current configuration:", "!",
+               "frr version 8.5.2", "frr defaults traditional", "!"]
+        for af, prefix, vrf in self.statics:
+            if not vrf:
+                out += [f"{af} route {prefix} Null0"]
+        vrf_routes = [s for s in self.statics if s[2]]
+        if vrf_routes:
+            out += [f"vrf {VRF}", *(f" {af} route {p} Null0" for af, p, _v in vrf_routes), "exit-vrf", "!"]
+        body = self.others.split("router ospf vrf", 1)
+        out += body[0].splitlines()
+        for vrf, inst in (self.bgp.items() if self.bgpd_up else ()):
+            out.append(f"router bgp {inst['asn']}" + (f" vrf {vrf}" if vrf else ""))
+            out += [f" {line}" for line in inst["lines"]]
+            for ip, opts in inst["nbr"].items():
+                out += [f" neighbor {ip} {k}{' ' + v if v else ''}" for k, v in opts.items()]
+            for name, af in inst["af"].items():
+                lines = [f"  network {n}" for n in af["networks"]]
+                lines += [f"  {af['redistribute']}"] if af["redistribute"] else []
+                lines += [f"  neighbor {ip} {what}" for ip, opts in af["nbr"].items()
+                          for key, what in opts.items() if (name, key) != ("ipv4", "activate")]
+                if lines:
+                    out += [" !", f" address-family {name} unicast", *lines, " exit-address-family"]
+            out += ["exit", "!"]
+        out += ("router ospf vrf" + body[1]).splitlines() if len(body) > 1 else []
+        for (af, name), rules in self.prefix_lists.items():
+            out += [f"{af} prefix-list {name} seq {seq} {rule}" for seq, rule in sorted(rules.items())]
+        out.append("!")
+        for name, entries in self.route_maps.items():
+            for seq, lines in entries.items():
+                out += [f"route-map {name} permit {seq}", *(f" {line}" for line in lines), "exit", "!"]
+        return "\n".join(out + ["end", ""])
+
+    # -- setup --
+
+    def preload_others(self):
+        self.others = OTHERS
+        self.route_maps["RM-OSPF-EXPORT"] = {"10": ["match ip address prefix-list PL-OSPF-EXPORT"]}
+        self.prefix_lists[("ip", "PL-OSPF-EXPORT")] = {
+            100 + 5 * i: f"permit {p}" for i, p in enumerate(OSPF_ROUTES)}
+        self.statics += [("ip", p, VRF) for p in OSPF_ROUTES]
+
+
+# ─── rig: Flask app + real database + that FRR ───────────────────────
+
+
+class Rig:
+    def __init__(self, srv, db, frr, containers, threads):
+        self.srv, self.db, self.frr = srv, db, frr
+        self.containers, self.threads = containers, threads
+        self.last = None
+
+    def post(self, path, settle=True, **body):
+        with self.srv.app.test_client() as client:
+            resp = client.post(path, json={"device_id": DEVICE_ID, "device_name": "bgpA", **body})
+        if settle:
+            self.settle()
+        self.last = resp.get_json()
+        return resp.status_code
+
+    def settle(self):
+        """Wait for the background route-pool jobs."""
+        while self.threads:
+            self.threads.pop().join(timeout=20)
+
+    # The payloads of the client's buttons.
+    def configure(self, cfg, settle=True):
+        return self.post("/api/device/bgp/configure", settle=settle, interface="TG 0 - ngt0", vlan="0",
+                         ipv4="10.77.0.1", ipv6="2001:db8:77::1", ipv4_mask="24", ipv6_mask="64",
+                         bgp_config=dict(cfg))
+
+    def stop(self, cfg, *selected):
+        return self._toggle("stop", cfg, selected)
+
+    def start(self, cfg, *selected):
+        return self._toggle("start", cfg, selected)
+
+    def _toggle(self, action, cfg, selected):
+        extra = {"selected_neighbors": list(selected)} if selected else {}
+        return self.post(f"/api/device/bgp/{action}", interface="ngt0", vlan="0", protocols=["BGP"],
+                         ipv4="10.77.0.1", ipv6="2001:db8:77::1", bgp=dict(cfg), **extra)
+
+    def delete(self):
+        return self.post("/api/bgp/cleanup")
+
+    # What FRR runs.
+    def blocks(self):
+        out, block = {}, None
+        for raw in self.frr.running_config().splitlines():
+            if raw.strip() == "!":
+                continue
+            if raw[:1].isspace():
+                out[block].append(" ".join(raw.split()))
+            elif raw.strip() not in ("", "exit", "end", "exit-vrf"):
+                block = raw.strip()
+                out.setdefault(block, [])
+        return out
+
+    def bgp(self, clause=CLAUSE):
+        return self.blocks().get(clause)
+
+    def neighbors(self):
+        """{neighbor: shut down?}"""
+        lines = self.bgp() or []
+        return {l.split()[1]: f"neighbor {l.split()[1]} shutdown" in lines
+                for l in lines if re.match(r"neighbor \S+ remote-as ", l)}
+
+    def statics(self):
+        return sorted(l.split()[2] for l in self.blocks().get(f"vrf {VRF}", []) if " route " in f" {l}")
+
+    def others(self):
+        """Everything OSPF and IS-IS need."""
+        keep = ("interface ngt0", "router ospf", "router isis", "route-map RM-OSPF", "ip prefix-list PL-OSPF")
+        return ({h: ls for h, ls in self.blocks().items() if h.startswith(keep)},
+                [r for r in self.statics() if r in OSPF_ROUTES])
+
+    def bgp_leftovers(self):
+        return [h for h in self.blocks()
+                if h.startswith("router bgp") or re.match(r"(route-map|ip prefix-list|ipv6 prefix-list) "
+                                                          r"(?!RM-OSPF|PL-OSPF)", h)]
+
+    # What the database says.
+    def row(self):
+        return self.db.get_device(DEVICE_ID)
+
+    def status(self):
+        row = self.row()
+        return {k: row[k] for k in ("bgp_established", "bgp_ipv4_established", "bgp_ipv6_established",
+                                    "bgp_ipv4_state", "bgp_ipv6_state")}
+
+    def established(self, *families):
+        self.db.update_device(DEVICE_ID, {"bgp_established": True, **{
+            k: v for f in families for k, v in ((f"bgp_{f}_established", True), (f"bgp_{f}_state", "Established"))}})
+
+
+@pytest.fixture
+def rig(monkeypatch, tmp_path):
+    import time as _time
+    import utils.device_database as ddb
+    import utils.frr_docker as fd
+    import run_tgen_server as srv
+
+    db = ddb.DeviceDatabase(str(tmp_path / "devices.db"))
+    db.add_device({"device_id": DEVICE_ID, "device_name": "bgpA", "interface": "ngt0", "vlan": "0",
+                   "ipv4_address": "10.77.0.1", "ipv4_mask": "24",
+                   "ipv6_address": "2001:db8:77::1", "ipv6_mask": "64",
+                   "loopback_ipv4": "192.255.0.11", "protocols": ["OSPF", "IS-IS"],
+                   "ospf_config": {"area_id": "0.0.0.0", "ipv4_enabled": True},
+                   "isis_config": {"area_id": "49.0001"}, "status": "Running"})
+    for name, subnet, count in (("p4", "172.16.0.0/24", 3), ("p6", "2001:db8:100::/64", 2),
+                                ("p-ospf", "172.20.0.0/24", 1)):
+        db.add_route_pool({"name": name, "subnet": subnet, "route_count": count, "increment_type": "host"})
+    db.attach_route_pools_to_device(DEVICE_ID, "0.0.0.0", ["p-ospf"])   # OSPF's, keyed by area
+
+    frr = FakeFrr()
+    frr.preload_others()
+    containers = {frr.name: frr}
+
+    def get(name):
+        if name not in containers:
+            # Looked up at call time: other modules swap sys.modules["docker"].
+            import docker.errors
+            raise docker.errors.NotFound(f"No such container: {name}")
+        if isinstance(containers[name], Exception):
+            raise containers[name]
+        return containers[name]
+
+    client = SimpleNamespace(containers=SimpleNamespace(get=get))
+
+    class FakeManager:
+        container_prefix = "ostg-frr"
+
+        def __init__(self, *_a, **_k):
+            self.client = client
+
+        def _get_container_name(self, device_id, device_name=None, dhcp_mode=None):
+            return f"ostg-frr-{device_id}"
+
+        def vrf_name_for_device(self, _device_id):
+            return VRF
+
+    monkeypatch.setattr(fd, "FRRDockerManager", FakeManager)
+    monkeypatch.setattr(ddb, "DeviceDatabase", lambda *_a, **_k: db)
+    monkeypatch.setattr(srv, "device_db", db)
+    monkeypatch.setattr(_time, "sleep", lambda *_a, **_k: None)
+
+    def fake_run(cmd, *_a, **_k):   # `ip link show <vrf>`: the VRF is there
+        return SimpleNamespace(returncode=0, stdout=f"7: {VRF}: <NOARP,MASTER,UP>\n", stderr="")
+
+    monkeypatch.setattr(srv.subprocess, "run", fake_run)
+
+    threads = []
+
+    real_start = threading.Thread.start
+
+    def recording_start(thread):
+        """Remember the server's route-pool jobs (not other tests' threads)."""
+        ours = getattr(getattr(thread, "_target", None), "__module__", "") == srv.__name__
+        real_start(thread)
+        if ours:
+            threads.append(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", recording_start)
+
+    # The lazy frr_manager proxy: shadow what the BGP helpers read.
+    shadow = {"client": client, "_ensure_client": lambda *_a, **_k: None,
+              "_get_container_name": lambda *_a, **_k: frr.name,
+              "vrf_name_for_device": lambda *_a, **_k: VRF}
+    for key, value in shadow.items():
+        setattr(fd.frr_manager, key, value)
+    rig = Rig(srv, db, frr, containers, threads)
+    yield rig
+    rig.settle()
+    for key in shadow:
+        try:
+            delattr(fd.frr_manager, key)
+        except AttributeError:
+            pass
+
+
+def config(v4=A4, v6=A6, pools=None, **extra):
+    return {"bgp_asn": "65001", "bgp_remote_asn": "65000", "mode": "eBGP", "bgp_mode": "eBGP",
+            "bgp_keepalive": "30", "bgp_hold_time": "90",
+            "ipv4_enabled": bool(v4), "ipv6_enabled": bool(v6),
+            "bgp_neighbor_ipv4": v4, "bgp_neighbor_ipv6": v6,
+            "bgp_update_source_ipv4": "10.77.0.1" if v4 else "",
+            "bgp_update_source_ipv6": "2001:db8:77::1" if v6 else "",
+            "route_pools": pools or {}, **extra}
+
+
+# ─── several neighbors of one address family ─────────────────────────
+
+
+def test_several_neighbors_keep_their_own_pool_routes(rig):
+    """The cleanup for a neighbor without pools removed the static routes
+    of every pool the server knows: the other neighbor's, and OSPF's."""
+    others = rig.others()
+    assert rig.configure(config(v4=f"{A4},{B4}", pools={A4: ["p4"]})) == 200, rig.last
+    assert [r for r in rig.statics() if r.startswith("172.16.")] == [
+        "172.16.0.1/32", "172.16.0.2/32", "172.16.0.3/32"]
+    assert f"neighbor {A4} route-map RM-EXPORT-10_77_0_2 out" in rig.bgp()
+    assert "redistribute static route-map RM-EXPORT-10_77_0_2" in rig.bgp()
+    assert rig.others() == others

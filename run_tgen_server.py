@@ -11173,6 +11173,25 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         from utils.device_database import DeviceDatabase
         all_pools_db = device_db.get_all_route_pools()
 
+        # v0.5.428: but not the ones another BGP neighbor, OSPF or IS-IS
+        # still redistributes: with two neighbors, the cleanup for the one
+        # without pools took the other one's routes away. The same goes for
+        # `redistribute static`: there is one per address family, and FRR
+        # drops it whatever route-map the `no` form names.
+        _routes_of_others = set()
+        _redistributes = None
+        try:
+            from utils.bgp import bgp_static_routes_of_others, read_bgp_running_config
+            _running = read_bgp_running_config(container)
+            _routes_of_others = bgp_static_routes_of_others(_running, _rm["pl_export"])
+            _redistributes = {line.strip() for line in _running.splitlines()}
+        except Exception as _others_exc:
+            logging.warning(f"[BGP ROUTE CLEANUP] Could not read which pool routes are in use: {_others_exc}")
+
+        def _no_redistribute(route_map):
+            line = f"redistribute static route-map {route_map}"
+            return [f"  no {line}"] if _redistributes is None or line in _redistributes else []
+
         # Remove static routes for all pools (both IPv4 and IPv6, or filtered by af_type)
         for pool in all_pools_db:
             pool_name = pool["pool_name"]
@@ -11193,6 +11212,8 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
 
                 # Add removal commands for each generated route (only for the specified AF)
                 for route in generated_routes:
+                    if str(route) in _routes_of_others:
+                        continue
                     if network.version == 6 and not is_ipv4_only:
                         cleanup_commands.append(f"no ipv6 route {route} null0{_vrf_route_suffix}")
                     elif network.version == 4 and not is_ipv6_only:
@@ -11245,7 +11266,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         if not is_ipv6_only:
             cleanup_commands.extend([
                 " address-family ipv4 unicast",
-                f"  no redistribute static route-map {_rm['rm_export']}",
+                *_no_redistribute(_rm['rm_export']),
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import']} in",
                 # Every neighbor is enabled in ipv4 unicast (an IPv6 one
@@ -11257,7 +11278,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         if not is_ipv4_only:
             cleanup_commands.extend([
                 " address-family ipv6 unicast",
-                f"  no redistribute static route-map {_rm['rm_export_v6']}",
+                *_no_redistribute(_rm['rm_export_v6']),
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export_v6']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import_v6']} in",
             ])
@@ -12672,13 +12693,8 @@ def configure_bgp():
                 threading.Thread(target=_cleanup_routes, daemon=True).start()
 
         # Also handle cleanup for neighbors that are configured but have no route pools
-        configured_neighbors = []
-        if bgp_config.get("bgp_neighbor_ipv4", "").strip():
-            configured_neighbors.append(bgp_config.get("bgp_neighbor_ipv4", "").strip())
-        if bgp_config.get("bgp_neighbor_ipv6", "").strip():
-            configured_neighbors.append(bgp_config.get("bgp_neighbor_ipv6", "").strip())
-
-        for configured_neighbor in configured_neighbors:
+        # (v0.5.428: one by one, the fields may hold a comma-separated list)
+        for configured_neighbor in all_configured_neighbors:
             if configured_neighbor not in route_pools_per_neighbor:
                 logging.info(f"[BGP ROUTE DEBUG] No route pools attached to configured neighbor {configured_neighbor} - cleaning up existing route advertisement")
                 # Run cleanup in background to avoid blocking.
