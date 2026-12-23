@@ -38,6 +38,7 @@ _MAX_REDIRECTS = 5
 # created by mktemp on the server and later removed with rm -rf, so the
 # path the server reports back must look exactly like this.
 REMOTE_DIR_TEMPLATE = "/tmp/netgen-install.XXXXXXXXXX"
+REMOTE_DIR_GLOB = "netgen-install.??????????"
 REMOTE_DIR_RX = re.compile(r"/tmp/netgen-install\.[A-Za-z0-9]{10}")
 
 # Server-side download limits, in seconds. NO_DATA_LIMIT is what bounds
@@ -45,6 +46,16 @@ REMOTE_DIR_RX = re.compile(r"/tmp/netgen-install\.[A-Za-z0-9]{10}")
 # stalls all count, whatever tool the server has.
 NO_DATA_LIMIT = 15
 DOWNLOAD_LIMIT = 30 * 60
+
+# A package directory of the same login user that is older than this, in
+# minutes, was left behind by an attempt that lost its connection.
+LEFTOVER_AGE = 60
+
+# Unpacked, a package is about 3.3 times its download size (0.5.427: 199
+# MB and 657 MB). Less space than AT_LEAST times is clearly too little;
+# the user is told ABOUT.
+UNPACKED_AT_LEAST = 2.5
+UNPACKED_ABOUT = 3.5
 
 
 # ───────────────────────────────────────────────────────────── errors
@@ -244,6 +255,8 @@ def _download(release, dest, progress, should_stop, timeout) -> None:
             response.close()
         else:
             raise DownloadFailed("GitHub sent the download in circles.")
+        if should_stop():
+            raise DownloadStopped()  # the caller may have removed dest by now
         if response.status_code != 200:
             raise DownloadFailed(
                 f"GitHub did not give the package (HTTP {response.status_code}).")
@@ -302,7 +315,13 @@ def prepare_script(need_sudo: bool) -> str:
     """Check the server and create the private package directory.
 
     Answers "ng-arch <machine>", then "ng-need sudo|sum" when something
-    is missing, else "ng-dir <path>" and "ng-free <KB>".
+    is missing, else "ng-dir <path>" and the free space as "ng-free <KB>
+    <mount point>" for the directory and "ng-opt <KB> <mount point>" for
+    /opt.
+
+    First removes this user's old package directories, which an attempt
+    that lost its connection leaves behind. Only call it while no install
+    is running: that one still needs its own.
     """
     sudo = ("sudo -n sh -c : >/dev/null 2>&1 || { echo 'ng-need sudo'; exit 0; }\n"
             if need_sudo else "")
@@ -313,9 +332,20 @@ def prepare_script(need_sudo: bool) -> str:
         + sudo +
         'command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||\n'
         '  command -v openssl >/dev/null 2>&1 || { echo "ng-need sum"; exit 0; }\n'
+        # "/tmp/": find does not enter /tmp itself where that is a symlink.
+        f"find /tmp/ -maxdepth 1 -type d -name {_shquote(REMOTE_DIR_GLOB)} \\\n"
+        f'  -user "$(id -u)" -mmin +{int(LEFTOVER_AGE)} -exec rm -rf {{}} + 2>/dev/null\n'
         f'd=$(mktemp -d {REMOTE_DIR_TEMPLATE}) || exit 0\n'
         'echo "ng-dir $d"\n'
-        """echo "ng-free $(df -Pk "$d" 2>/dev/null | awk 'NR==2 {print $4}')"\n"""
+        # printf: some awks print large numbers as 2.1e+09.
+        """space() { df -Pk "$1" 2>/dev/null |\n"""
+        """  awk -v more="$2" 'NR==2 && $4 ~ /^[0-9]+$/ {printf "%.0f %s\\n", $4 + more, $6}'; }\n"""
+        'echo "ng-free $(space "$d" 0)"\n'
+        # An unpack that failed earlier may still fill /opt. The install
+        # removes it before it unpacks again, so that space counts as free.
+        "old=$(du -sk /opt/netgen-server.new 2>/dev/null | awk '{print $1}')\n"
+        '[ -d /opt ] && o=/opt || o=/\n'
+        'echo "ng-opt $(space "$o" "${old:-0}")"\n'
     )
 
 

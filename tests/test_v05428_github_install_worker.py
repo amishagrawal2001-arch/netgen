@@ -41,7 +41,7 @@ NAME = f"netgen-server-{VERSION}-linux-x86_64.tar.gz"
 URL = f"https://github.com/amishagrawal2001-arch/netgen/releases/download/v{VERSION}/{NAME}"
 STORE = "https://release-assets.githubusercontent.com/x?sig=1"
 TOOLS = ["cat", "rm", "sleep", "mktemp", "wc", "tr", "sed", "tail", "df", "awk", "head",
-         "mkdir", "mv", "nohup", "gzip", "dirname"]
+         "mkdir", "mv", "nohup", "gzip", "dirname", "find", "id", "du"]
 
 
 def _package(rc=0) -> bytes:
@@ -144,12 +144,18 @@ class Sftp:
     def mkdir(self, path):
         os.mkdir(self.server.here(path))
 
+    def get_channel(self):
+        return self.server.sftp_channel
+
     def put(self, local, remote, callback=None):
         self.server.copied.append(remote)
         data = Path(local).read_bytes()
         with open(self.server.here(remote), "wb") as f:
             for i in range(0, len(data), 32768):
                 f.write(data[i:i + 32768])
+                f.flush()
+                if self.server.on_copy:
+                    self.server.on_copy()
                 if callback:
                     callback(min(i + 32768, len(data)), len(data))
         if self.server.damage_copies:
@@ -183,6 +189,10 @@ class Server:
         (root / "payload").write_bytes(payload)
         self.commands, self.copied, self.dirs = [], [], []
         self.damage_copies = False
+        self.on_copy = None         # called after each piece of a copy
+        self.sftp_channel = SimpleNamespace(out_window_size=0, in_buffer=b"")
+        self.lost = False           # the SSH connection is gone
+        self.hung_up = threading.Event()
         self.closed = 0
 
     def put(self, name, text):
@@ -209,11 +219,18 @@ class Server:
 
     def connect(self, **kw):
         self.login = kw
+        self.lost = False
+        self.hung_up.clear()
+
+    def get_transport(self):
+        return SimpleNamespace(is_active=lambda: not self.lost)
 
     def open_sftp(self):
         return Sftp(self)
 
     def exec_command(self, cmd, timeout=None):
+        if self.lost:
+            raise paramiko.SSHException("SSH session not active")
         self.commands.append(cmd)
         proc = subprocess.Popen(
             [str(self.bin / "sh"), "-c", self.here(cmd)], cwd=self.root,
@@ -222,7 +239,8 @@ class Server:
         channel = Channel(proc)
         if "mktemp" in cmd:
             proc.wait(timeout=20)
-            time.sleep(0.05)
+            while not channel._eof:
+                time.sleep(0.005)
             m = re.search(rb"ng-dir (\S+)", channel._buf)
             if m and os.path.isdir(m.group(1)) and m.group(1) != b"/home/lab":
                 self.dirs.append((m.group(1).decode(), os.stat(m.group(1)).st_mode & 0o777))
@@ -230,6 +248,8 @@ class Server:
 
     def close(self):
         self.closed += 1
+        self.lost = True
+        self.hung_up.set()
 
     # what the tests look at
     @property
@@ -296,14 +316,19 @@ def lab(tmp_path, monkeypatch):
     monkeypatch.setattr(isd, "time", SimpleNamespace(
         time=time.time, monotonic=time.monotonic,
         sleep=lambda s: real_sleep(min(s, 0.02))))
-    # One-second ticks of the server's download loop, made short.
-    server.put("sleep", f"#!/bin/sh\n[ $1 = 1 ] && set -- 0.02\nexec {shutil.which('sleep')} $1\n")
+    # One-second ticks of the server's download loop, made short. Not
+    # shorter: 15 ticks without data mean "silent", and on a busy machine
+    # it can take a while until the fake curl even runs.
+    server.put("sleep", f"#!/bin/sh\n[ $1 = 1 ] && set -- 0.1\nexec {shutil.which('sleep')} $1\n")
+    monkeypatch.setattr(isd, "_LEFT_BEHIND", {})
 
     def make(release=None, user="root", **kw):
         args = dict(host="lab-1", user=user, password="x", key_path=None,
                     wheel_path="", installer_path="", extra_flags=[],
                     release=release or _release(payload))
         args.update(kw)
+        if release is False:  # a file on this computer
+            del args["release"]
         w = isd.SshInstallWorker(**args)
         got = SimpleNamespace(log="", status=[], ok=[], worker=w)
         # Direct: there is no event loop here to deliver queued signals.
@@ -475,7 +500,8 @@ def test_unsuitable_server_is_refused_before_any_download(lab, prepare, user, wo
     assert got.ok == [False] and lab.server.untouched()
     assert words in got.worker.failure_reason
     assert lab.server.curl_calls() == [] and lab.web.calls == []
-    assert not any("rm -rf" in c for c in lab.server.commands)
+    # No directory was made (or it is not one of ours): nothing to remove.
+    assert not any('rm -rf "$d"' in c for c in lab.server.commands)
 
 
 def test_full_disk_is_refused_before_any_download(lab):
@@ -504,6 +530,21 @@ def test_running_install_is_not_disturbed(lab):
     assert lab.server.dirs == [] and lab.server.curl_calls() == []
 
 
+@pytest.mark.parametrize("user", ["root", "lab"])
+def test_install_started_by_someone_else_during_the_download(lab, user):
+    """Seen by the second check, right before the install would start."""
+    got = lab.make(user=user)
+    got.worker.log_chunk.connect(
+        lambda t: (lab.root / "run/netgen-install.pid").write_text(str(os.getpid()))
+        if "checksum matches" in t else None, Qt.DirectConnection)
+    got.worker.run()
+    assert "checksum matches" in got.log
+    assert got.ok == [False] and lab.server.untouched()
+    assert "already running on lab-1" in got.worker.failure_reason
+    assert not got.worker.spawned
+    _no_package_left(lab)
+
+
 def test_running_install_is_seen_without_root():
     """kill -0 on root's process is refused for other users."""
     script = isd._RUNNING_PID_CMD.replace("/var/run/netgen-install.pid", "pid")
@@ -526,10 +567,218 @@ def test_running_install_is_seen_without_root():
         assert ask("kill() { return 1; }; ") == "4242"
 
 
+# ──────────────────────────────────────── disk space, servers without sudo
+
+
+def _df(tmp_kb, opt_kb, tmp_mount="/tmp", opt_mount="/opt"):
+    return ("#!/bin/sh\necho Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+            "[ \"$1\" = -Pk ] || exit 9\n"
+            f"case $2 in /opt|/) echo x 9 9 {opt_kb} 9% {opt_mount} ;; "
+            f"*) echo x 9 9 {tmp_kb} 9% {tmp_mount} ;; esac\n")
+
+
+def test_too_little_space_in_opt_is_refused_before_any_download(lab):
+    """The package is ~300 KB here, so ~750 KB are needed for its files."""
+    lab.server.put("df", _df(9000, 600))
+    got = lab.run()
+    assert got.ok == [False] and lab.server.untouched()
+    assert got.worker.failure_reason.startswith(
+        "Not enough disk space in /opt on lab-1: the install needs about 1 MB, 0 MB is free.")
+    assert lab.server.curl_calls() == [] and lab.web.calls == []
+    _no_package_left(lab)
+    # One disk holds both: the package itself counts as well.
+    lab.server.put("df", _df(900, 900))
+    assert lab.run().ok == [True]
+    lab.server.put("df", _df(900, 900, "/", "/"))
+    got = lab.run()
+    assert got.ok == [False] and "Not enough disk space in /opt" in got.worker.failure_reason
+
+
+def test_space_messages_for_a_real_package(lab):
+    """0.5.427: 199 MB to download, 657 MB unpacked. The number shown is
+    enough for that; only clearly too little space is refused."""
+    size = 199019699
+    rel = sr.ServerRelease(version=VERSION, name=NAME, size=size, sha256="a" * 64, url=URL)
+    w = lab.make(release=rel).worker
+
+    def refused(tmp_mb, opt_mb, tmp_mount="/tmp", opt_mount="/"):
+        try:
+            w._check_space({"free": f"{tmp_mb * 1024} {tmp_mount}",
+                            "opt": f"{opt_mb * 1024} {opt_mount}"})
+        except isd._PackageError as e:
+            return str(e)
+    assert refused(190, 660) is None and refused(190, 500) is None
+    assert refused(189, 5000) == ("Not enough disk space in /tmp on lab-1: "
+                                  "the package needs 190 MB, 189 MB is free.")
+    assert refused(5000, 400) == ("Not enough disk space in /opt on lab-1: "
+                                  "the install needs about 664 MB, 400 MB is free.")
+    assert refused(600, 600, "/", "/") == (
+        "Not enough disk space in /opt on lab-1: "
+        "the install needs about 854 MB, 600 MB is free.")
+
+
+def test_files_of_an_earlier_failed_unpack_count_as_free(lab):
+    """They are removed before the next unpack; refusing would mean
+    nobody ever does."""
+    old = lab.root / "opt/netgen-server.new"
+    old.mkdir()
+    (old / "big").write_bytes(b"x" * 900_000)
+    lab.server.put("df", _df(9000, 0))
+    got = lab.run()
+    assert got.ok == [True], got.log
+    assert lab.server.installed and not old.exists()
+
+
+@pytest.mark.parametrize("answer", ["", "echo what; echo is this", "exit 1"])
+def test_strange_df_is_no_reason_to_refuse(lab, answer):
+    lab.server.put("df", f"#!/bin/sh\n{answer}\n")
+    assert lab.run().ok == [True]
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_failed_unpack_leaves_nothing_in_opt(lab, from_file):
+    """Disk full while unpacking: the old install stays, the half
+    unpacked new one goes."""
+    server = lab.root / "opt/netgen-server"
+    server.mkdir()
+    (server / "old").write_text("still here")
+    lab.server.put("tar", '#!/bin/sh\nfor d; do :; done\nhead -c 5000 /dev/zero >"$d/part"\n'
+                          'echo "tar: No space left on device" >&2\nexit 2\n')
+    got = lab.run(**_file_mode(lab)) if from_file else lab.run()
+    assert got.ok == [False] and "installer exit rc=2" in got.log
+    assert "No space left on device" in got.log
+    assert os.listdir(lab.root / "opt") == ["netgen-server"]
+    assert (server / "old").read_text() == "still here"
+
+
+def _file_mode(lab):
+    pkg = lab.root / NAME
+    pkg.write_bytes((lab.root / "payload").read_bytes())
+    return dict(release=False, tarball_path=str(pkg))
+
+
+@pytest.mark.parametrize("from_file", [False, True])
+def test_root_login_on_a_server_without_sudo(lab, from_file):
+    lab.server.remove("sudo")
+    got = lab.run(**_file_mode(lab)) if from_file else lab.run()
+    assert got.ok == [True], got.log
+    assert lab.server.installed
+    assert "args:" in (lab.root / "opt/netgen-server/installed").read_text()
+
+
+# ──────────────────────────────────────── the connection breaks or hangs
+
+
+def _lose_connection(lab):
+    """The SSH connection breaks in the middle of the copy, once."""
+    def lose():
+        lab.server.on_copy = None
+        lab.server.lost = True
+        raise EOFError()  # paramiko's, without a text
+    lab.server.on_copy = lose
+
+
+@pytest.mark.parametrize("again", ["server", "this computer", "file"])
+def test_package_left_by_a_lost_connection_goes_with_the_next_try(lab, again):
+    _lose_connection(lab)
+    got = lab.run(server_downloads=False)
+    assert got.ok == [False] and lab.server.untouched()
+    assert got.worker.failure_reason == (
+        "Could not copy the package to lab-1: the connection was lost.")
+    ((left, _mode),) = lab.server.dirs
+    assert os.path.exists(f"{left}/{NAME}")
+    assert f"could not remove {left} on lab-1" in got.log
+    # It fills /tmp: with it, the next try would be refused.
+    lab.server.put("df", _df(9000, 9000).replace(
+        "\ncase", f"\n[ -d {left} ] && {{ echo x 9 9 1 9% /tmp; exit; }}\ncase"))
+    if again == "file":
+        got = lab.run(**_file_mode(lab))
+    else:
+        got = lab.run(server_downloads=again == "server")
+    assert got.ok == [True], got.log
+    assert lab.server.installed
+    assert not os.path.exists(left)
+    assert isd._LEFT_BEHIND == {("lab-1", 22, "root"): set()}
+
+
+def test_left_package_is_not_touched_for_another_server_or_a_running_install(lab):
+    _lose_connection(lab)
+    lab.run(server_downloads=False)
+    ((left, _mode),) = lab.server.dirs
+    assert lab.run(host="lab-2").ok == [True]
+    assert lab.run(user="lab").ok == [True]
+    assert os.path.exists(left)
+    # The running install may be the one that uses it.
+    (lab.root / "run/netgen-install.pid").write_text(str(os.getpid()))
+    for args in ({}, _file_mode(lab)):
+        got = lab.run(**args)
+        assert got.ok == [False] and "already running" in got.worker.failure_reason
+        assert os.path.exists(left)
+
+
+def test_no_answer_to_the_start_command(lab):
+    """It may have started and need the package: leave that alone, but
+    remember it."""
+    real, started = lab.server.exec_command, []
+
+    def exec_command(cmd, timeout=None):
+        if "nohup" in cmd:
+            started.append(cmd)
+        # Not even "is it running?" is answered then.
+        if started and "rm -rf" not in cmd.replace(started[0], ""):
+            raise socket.timeout()
+        return real(cmd, timeout)
+    lab.server.exec_command = exec_command
+    got = lab.run()
+    assert got.ok == [False] and "spawn exception: TimeoutError()" in got.log
+    ((left, _mode),) = lab.server.dirs
+    assert os.path.exists(left)
+    assert isd._LEFT_BEHIND == {("lab-1", 22, "root"): {left}}
+
+
+def _hang(lab):
+    """The link goes silent in the middle of the copy: put() blocks until
+    somebody closes the connection."""
+    def block():
+        assert lab.server.hung_up.wait(30), "nobody closed the connection"
+        raise EOFError()
+    lab.server.on_copy = block
+
+
+def test_silent_connection_ends_the_copy(lab, monkeypatch):
+    monkeypatch.setattr(isd, "COPY_SILENT_LIMIT", 0.5)
+    _hang(lab)
+    got = lab.run(server_downloads=False)
+    assert got.ok == [False] and lab.server.untouched()
+    assert got.worker.failure_reason == (
+        "Could not copy the package to lab-1: the connection went silent.")
+    assert isd._LEFT_BEHIND == {("lab-1", 22, "root"): {lab.server.dirs[0][0]}}
+    assert os.listdir(lab.client_tmp) == []
+
+
+def test_slow_connection_does_not_end_the_copy(lab, monkeypatch):
+    """No progress report for longer than the limit, because some MB are
+    still on their way, but the server keeps receiving."""
+    monkeypatch.setattr(isd, "COPY_SILENT_LIMIT", 0.5)
+
+    def slow():
+        lab.server.on_copy = None
+        for i in range(12):
+            time.sleep(0.1)
+            if i % 2:
+                lab.server.sftp_channel.out_window_size += 1
+            else:
+                lab.server.sftp_channel.in_buffer += b"x"
+    lab.server.on_copy = slow
+    got = lab.run(server_downloads=False)
+    assert got.ok == [True], got.log
+    assert isd.COPY_SILENT_LIMIT < 1.2
+
+
 # ───────────────────────────────────────────────────────────── stopping
 
 
-def _run_until(lab, got, reached, then=None):
+def _run_until(lab, got, reached, removed=True):
     """Run the worker on a thread, stop it once reached() is true."""
     t = threading.Thread(target=got.worker.run)
     t.start()
@@ -542,12 +791,13 @@ def _run_until(lab, got, reached, then=None):
     asked = time.time()
     t.join(timeout=10)
     assert not t.is_alive()
-    assert time.time() - asked < 5  # the dialog waits 6 s
+    assert time.time() - asked < 5
     assert lab.server.untouched(), got.log
     assert got.ok == []             # the dialog is closed: no message box
     assert got.status[-1] == "Stopped. Nothing was installed."
-    assert lab.server.closed == 1
-    _no_package_left(lab)
+    if removed:
+        assert lab.server.closed == 1
+        _no_package_left(lab)
 
 
 def test_stop_while_the_server_downloads(lab):
@@ -577,6 +827,64 @@ def test_stop_while_this_computer_downloads(lab):
     assert lab.server.copied == []
 
 
+@pytest.mark.parametrize("where", ["connecting", "downloading"])
+def test_stop_while_this_computers_download_hangs(lab, monkeypatch, where):
+    """No data and no error: requests notices after 15 s. Closing the
+    client right after the dialog must not leave the package anywhere."""
+    release = threading.Event()
+    hanging = threading.Event()
+
+    def hang():
+        hanging.set()
+        release.wait(20)
+    if where == "downloading":
+        lab.web.on_chunk = hang
+    else:
+        real = lab.web.get
+        monkeypatch.setattr(requests, "get", lambda url, **k: (hang(), real(url, **k))[1])
+    got = lab.make(server_downloads=False)
+    asked = time.time()
+    _run_until(lab, got, hanging.is_set)
+    assert time.time() - asked < 4
+    # The download's own thread ends later. It must not bring the file back.
+    release.set()
+    for t in threading.enumerate():
+        if t.name == "package-download":
+            t.join(10)
+    assert os.listdir(lab.client_tmp) == []
+
+
+def test_stop_while_the_copy_hangs(lab, monkeypatch):
+    monkeypatch.setattr(isd, "COPY_SILENT_LIMIT_CLOSED", 0.5)
+    _hang(lab)
+    got = lab.make(server_downloads=False)
+    _run_until(lab, got, lambda: lab.server.copied, removed=False)
+    # Nothing can be removed now; the next install does it.
+    assert isd._LEFT_BEHIND == {("lab-1", 22, "root"): {lab.server.dirs[0][0]}}
+    assert os.listdir(lab.client_tmp) == []
+
+
+def test_stop_before_the_server_was_touched(lab):
+    got = lab.make()
+    got.worker.stop()
+    got.worker.run()
+    assert lab.server.untouched() and lab.server.dirs == []
+    assert got.ok == [] and got.status[-1] == "Stopped. Nothing was installed."
+
+
+def test_stop_while_watching_the_log_is_quick(lab, monkeypatch):
+    """Between two looks at the log it waits up to 5 s, in short steps."""
+    (lab.root / "log/netgen-install.log").write_text("[INFO] halfway there\n")
+    naps = []
+    monkeypatch.setattr(isd.time, "sleep", lambda s: (naps.append(s), time.sleep(0.001)))
+    got = lab.make(resume_mode=True)
+    got.worker.log_chunk.connect(
+        lambda t: got.worker.stop() if "halfway" in t else None, Qt.DirectConnection)
+    got.worker.run()
+    assert "monitoring stopped" in got.log and got.ok == []
+    assert sum(naps) <= 0.2, naps
+
+
 def test_stop_while_copying(lab):
     real_put = Sftp.put
 
@@ -586,7 +894,8 @@ def test_stop_while_copying(lab):
             callback(done, total)
         real_put(self, local, remote, cb)
     lab.server.open_sftp = lambda: SimpleNamespace(
-        put=lambda *a, **k: slow_put(Sftp(lab.server), *a, **k), close=lambda: None)
+        put=lambda *a, **k: slow_put(Sftp(lab.server), *a, **k), close=lambda: None,
+        get_channel=lambda: lab.server.sftp_channel)
     got = lab.make(server_downloads=False)
     _run_until(lab, got, lambda: any(s.startswith("Copying") for s in got.status))
 
@@ -660,10 +969,7 @@ def test_file_on_this_computer_works_as_before(lab):
     (a second browser download) no longer breaks the command."""
     pkg = lab.root / "netgen-server-0.5.428-linux-x86_64 (1).tar.gz"
     pkg.write_bytes((lab.root / "payload").read_bytes())
-    got = lab.make(tarball_path=str(pkg))
-    got.worker.release = None
-    got.worker.fetching = False
-    got.worker.run()
+    got = lab.run(release=False, tarball_path=str(pkg))
     assert got.ok == [True], got.log
     assert lab.server.installed
     assert lab.server.copied == [f"/tmp/netgen_install/{pkg.name}"]

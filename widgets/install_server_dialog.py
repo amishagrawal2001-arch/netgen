@@ -628,6 +628,18 @@ class _Stopped(Exception):
     """The dialog was closed while the package was being fetched."""
 
 
+# Package directories that could not be removed because the connection was
+# gone: (host, port, user) -> paths. The next install with that login
+# removes them, else they could fill the server's /tmp. (After a restart
+# of the client, server_release.LEFTOVER_AGE applies.)
+_LEFT_BEHIND: dict = {}
+
+# The copy to the server is given up when nothing arrives there for this
+# many seconds, and sooner once the dialog is closed.
+COPY_SILENT_LIMIT = 30
+COPY_SILENT_LIMIT_CLOSED = 5
+
+
 class SshInstallWorker(QThread):
     """SSH into a bare host, put the server package there, install it."""
 
@@ -692,6 +704,8 @@ class SshInstallWorker(QThread):
         self._tarball_remote_for_spawn: Optional[str] = None
         # Private directory on the server that holds the fetched package.
         self._package_dir: Optional[str] = None
+        # True once the connection was given up during the copy.
+        self._cut_off = False
         # Why the server could not download it itself ("" = not tried).
         self._server_problem = ""
 
@@ -705,14 +719,15 @@ class SshInstallWorker(QThread):
         self.log_chunk.emit(f"[client] [ERROR] {reason}\n")
         self.status.emit("Install failed")
 
-    def _running_pid(self, client) -> str:
-        """pid of an install still running on the server, "" if none."""
+    def _running_pid(self, client) -> Optional[str]:
+        """pid of an install still running on the server, "" if none,
+        None if the server gave no answer."""
         try:
             _, out, _ = client.exec_command(_RUNNING_PID_CMD, timeout=10)
             return _read_running_pid(out.read().decode(errors="replace"))
         except Exception as e:
             self.log_chunk.emit(f"[client] pre-flight pid check failed: {e}\n")
-            return ""
+            return None
 
     def _refuse_if_running(self, client) -> bool:
         """True (after saying so) when an install is already running."""
@@ -739,7 +754,8 @@ class SshInstallWorker(QThread):
             _, out, _ = client.exec_command(f"sh -c {_shquote(script)}", timeout=15)
             channel = out.channel
         except Exception as e:
-            raise _PackageError(f"Lost the connection to {self.host}: {e}") from e
+            why = f": {e}" if str(e) else "."
+            raise _PackageError(f"Lost the connection to {self.host}{why}") from e
         answers: list = []
         pending = b""
         quiet_since = time.monotonic()
@@ -815,7 +831,7 @@ class SshInstallWorker(QThread):
         except _PackageError as e:
             self._fail(str(e))
         except Exception as e:
-            self._fail(f"Could not get the server package ready: {e}")
+            self._fail(f"Could not get the server package ready: {str(e) or repr(e)}")
         self._remove_package_dir(client)
         return False
 
@@ -824,6 +840,8 @@ class SshInstallWorker(QThread):
         self.status.emit("Stopped. Nothing was installed.")
 
     def _prepare_server(self, client) -> None:
+        if self._stop:
+            raise _Stopped()
         self.status.emit("Checking the server...")
         answers = self._sh(
             client, server_release.prepare_script(need_sudo=self.user != "root"),
@@ -852,15 +870,30 @@ class SshInstallWorker(QThread):
         self._package_dir = path
         if self._stop:
             raise _Stopped()
-        try:
-            free = int(found.get("free", "")) * 1024
-        except ValueError:
-            free = None  # unusual df output: let the download find out
-        if free is not None and free < self.release.size:
-            raise _PackageError(
-                f"Not enough disk space in /tmp on {self.host}: the package needs "
-                f"{server_release.megabytes(self.release.size)} MB, "
-                f"{free // (1024 * 1024)} MB is free.")
+        self._check_space(found)
+
+    def _check_space(self, found: dict) -> None:
+        """Room for the package in /tmp, and for the unpacked files in
+        /opt. An answer that makes no sense is no reason to refuse."""
+        def space(key: str):
+            free, _, mount = found.get(key, "").partition(" ")
+            return (int(free) * 1024 if free.isdigit() else float("inf")), mount
+
+        in_tmp, tmp_mount = space("free")
+        in_opt, opt_mount = space("opt")
+        package = self.release.size
+        # On one disk, the package is still there while it is unpacked.
+        both = package if tmp_mount and tmp_mount == opt_mount else 0
+        for place, free, least, what, needs in (
+                ("/tmp", in_tmp, package, "the package needs", package),
+                ("/opt", in_opt, package * server_release.UNPACKED_AT_LEAST + both,
+                 "the install needs about",
+                 package * server_release.UNPACKED_ABOUT + both)):
+            if free < least:
+                raise _PackageError(
+                    f"Not enough disk space in {place} on {self.host}: {what} "
+                    f"{server_release.megabytes(needs)} MB, "
+                    f"{free // (1024 * 1024)} MB is free.")
 
     def _server_download(self, client) -> bool:
         """Let the server download and check the package itself. False =
@@ -897,12 +930,7 @@ class SshInstallWorker(QThread):
             self.log_chunk.emit(f"[client] this computer downloads {rel.url}\n")
             self.status.emit(f"This computer is downloading {rel.label}...")
             try:
-                server_release.download(
-                    rel, local,
-                    progress=self._mb_progress(
-                        f"This computer is downloading v{rel.version}"),
-                    should_stop=lambda: self._stop,
-                )
+                self._download_here(local)
             except server_release.DownloadStopped:
                 raise _Stopped()
             except server_release.ServerReleaseError as e:
@@ -916,23 +944,51 @@ class SshInstallWorker(QThread):
             except OSError:
                 pass
 
+    def _download_here(self, local: str) -> None:
+        """Download to ``local`` on a helper thread. A connection that
+        hangs answers nothing for up to 15 s; stop() must not wait for
+        that, so the helper is then left to end by itself."""
+        rel, done, result = self.release, [0], []
+
+        def work() -> None:
+            try:
+                server_release.download(
+                    rel, local, should_stop=lambda: self._stop,
+                    progress=lambda n, _total: done.__setitem__(0, n))
+                result.append(None)
+            except BaseException as e:  # noqa: BLE001 - raised again below
+                result.append(e)
+
+        show = self._mb_progress(f"This computer is downloading v{rel.version}")
+        helper = threading.Thread(target=work, name="package-download", daemon=True)
+        helper.start()
+        while helper.is_alive():
+            helper.join(0.1)
+            show(done[0], rel.size)  # raises _Stopped
+        if result[0] is not None:
+            raise result[0]
+
     def _copy_and_check(self, client, local: str) -> None:
         rel = self.release
         self.log_chunk.emit(
             f"[client] copying the package to {self.host}:{self._package_dir}\n")
         try:
-            sftp = client.open_sftp()
-            try:
-                sftp.put(local, f"{self._package_dir}/{rel.name}",
-                         callback=self._mb_progress(
-                             f"Copying v{rel.version} to the server"))
-            finally:
-                sftp.close()
+            self._copy(client, local)
         except _Stopped:
             raise
         except Exception as e:
+            if self._stop:
+                raise _Stopped() from e
+            transport = client.get_transport()
+            if self._cut_off:
+                why = "the connection went silent"
+            elif transport is None or not transport.is_active() or not str(e):
+                why = "the connection was lost"
+            else:
+                why = str(e)
+            self.log_chunk.emit(f"[client] copy: {e!r}\n")
             raise _PackageError(
-                f"Could not copy the package to {self.host}: {e}") from e
+                f"Could not copy the package to {self.host}: {why}.") from e
         self.status.emit("Checking the package...")
         answers = self._sh(
             client, server_release.verify_script(rel, self._package_dir))
@@ -941,19 +997,86 @@ class SshInstallWorker(QThread):
                 f"The package was damaged on the way to {self.host}. Try again.")
         self.log_chunk.emit("[client] package copied, checksum matches\n")
 
+    def _copy(self, client, local: str) -> None:
+        """SFTP the package over. paramiko waits forever on a connection
+        that went silent, so a second thread watches and closes it."""
+        rel = self.release
+        show = self._mb_progress(f"Copying v{rel.version} to the server")
+        copied, channel, ended = [0], [None], threading.Event()
+
+        def on_progress(done: int, total: int) -> None:
+            copied[0] = done
+            show(done, total)
+
+        def state():
+            # Data handed over does not mean data on the way: paramiko and
+            # the system buffer some MB. The server's window and answers
+            # move as long as it really receives something.
+            c = channel[0]
+            return copied[0], c and (c.out_window_size, len(c.in_buffer))
+
+        def watch() -> None:
+            seen, since = state(), time.monotonic()
+            while not ended.wait(0.2):
+                now = state()
+                if now != seen:
+                    seen, since = now, time.monotonic()
+                limit = COPY_SILENT_LIMIT_CLOSED if self._stop else COPY_SILENT_LIMIT
+                if time.monotonic() - since > limit:
+                    self._cut_off = True
+                    client.close()
+                    return
+
+        threading.Thread(target=watch, name="package-copy-watch", daemon=True).start()
+        try:
+            sftp = client.open_sftp()
+            channel[0] = sftp.get_channel()
+            try:
+                sftp.put(local, f"{self._package_dir}/{rel.name}", callback=on_progress)
+            finally:
+                sftp.close()
+        finally:
+            ended.set()
+
     def _remove_package_dir(self, client) -> None:
         path, self._package_dir = self._package_dir, None
-        if not path:
-            return
+        if path:
+            self._remove_dir(client, path)
+
+    def _remove_dir(self, client, path: str) -> None:
+        """Remove a package directory, or remember it for the next time."""
         try:
+            if self._cut_off:
+                raise ConnectionError("the connection is closed")
             _, out, _ = client.exec_command(
                 f"sh -c {_shquote(server_release.cleanup_script(path))}", timeout=10)
             deadline = time.monotonic() + 5
             while (not out.channel.exit_status_ready()
                    and time.monotonic() < deadline):
                 time.sleep(0.05)
+            if (out.channel.exit_status_ready()
+                    and out.channel.recv_exit_status() == 0):
+                self._left_behind().discard(path)
+                return
+            why = "no answer"
         except Exception as e:
-            self.log_chunk.emit(f"[client] could not remove {path}: {e}\n")
+            why = str(e) or "the connection was lost"
+        self._leave_dir(path, why)
+
+    def _left_behind(self) -> set:
+        return _LEFT_BEHIND.setdefault((self.host, self.port, self.user), set())
+
+    def _leave_dir(self, path: str, why: str) -> None:
+        self._left_behind().add(path)
+        self.log_chunk.emit(
+            f"[client] could not remove {path} on {self.host}: {why}. "
+            f"The next install from here removes it.\n")
+
+    def _clear_left_behind(self, client) -> None:
+        # An install that is running may be using one of them.
+        if self._left_behind() and self._running_pid(client) == "":
+            for path in sorted(self._left_behind()):
+                self._remove_dir(client, path)
 
     # -- file on this computer -------------------------------------------
 
@@ -1090,7 +1213,10 @@ class SshInstallWorker(QThread):
             )
             self.status.emit("Resuming monitoring...")
         elif self.release is not None:
-            if self._refuse_if_running(client) or not self._fetch_package(client):
+            refused = self._refuse_if_running(client)
+            if not refused:
+                self._clear_left_behind(client)
+            if refused or not self._fetch_package(client):
                 self.fetching = False
                 client.close()
                 if not self._stop:
@@ -1098,6 +1224,7 @@ class SshInstallWorker(QThread):
                 return
             remote_dir = self._package_dir
         else:
+            self._clear_left_behind(client)
             try:
                 sftp = client.open_sftp()
             except Exception as e:
@@ -1305,15 +1432,22 @@ class SshInstallWorker(QThread):
             # off. This client-side flag is belt-and-braces: protects
             # operators using a v0.5.8+ client to install OLDER
             # tarballs that were packed with "now" mtimes.
+            #
+            # v0.5.428: this already runs as root. A minimal server where
+            # you log in as root may have no sudo: run the commands
+            # without it. And when unpacking fails (disk full), don't
+            # leave the partial tree behind.
             installer_invocation = (
                 f"set -e; "
+                f"command -v sudo >/dev/null 2>&1 || sudo() {{ \"$@\"; }}; "
                 f"cd {_shquote(remote_dir)}; "
                 f"# Stage extract to a temp dir, then rename so the "
                 f"# final /opt/netgen-server appears atomic — operator "
                 f"# never sees a half-extracted tree.\n"
                 f"sudo rm -rf /opt/netgen-server.new; "
                 f"sudo mkdir -p /opt/netgen-server.new; "
-                f"sudo tar --warning=no-timestamp --strip-components=1 -xzf {tb_name} -C /opt/netgen-server.new; "
+                f"sudo tar --warning=no-timestamp --strip-components=1 -xzf {tb_name} -C /opt/netgen-server.new || "
+                f"{{ rc=$?; sudo rm -rf /opt/netgen-server.new; exit $rc; }}; "
                 f"# Back up any prior install (v0.4.x system install OR "
                 f"# previous v0.5.x tarball); the netgen-install script "
                 f"# below will write a fresh systemd unit anyway.\n"
@@ -1394,11 +1528,15 @@ class SshInstallWorker(QThread):
                 if spawn_out:
                     self.log_chunk.emit(f"[client] spawned pid={spawn_out}\n")
             except Exception as e:
-                self.log_chunk.emit(f"[client] spawn exception: {e}\n")
+                self.log_chunk.emit(f"[client] spawn exception: {str(e) or repr(e)}\n")
                 # No answer doesn't mean it didn't start. If it did, it
                 # still needs the package and removes it itself.
-                if self._package_dir and not self._running_pid(client):
-                    self._remove_package_dir(client)
+                if self._package_dir:
+                    running = self._running_pid(client)
+                    if running == "":
+                        self._remove_package_dir(client)
+                    elif running is None:
+                        self._leave_dir(self._package_dir, "no answer")
                 self.finished_ok.emit(False)
                 client.close()
                 return
@@ -1534,8 +1672,12 @@ class SshInstallWorker(QThread):
                 # restart during apt, network blip). Log but keep polling.
                 self.log_chunk.emit(f"[client] poll error: {e} (retrying)\n")
             # Adaptive backoff: poll fast (1s) while output is flowing,
-            # slow down to 5s when idle to reduce SSH churn.
-            time.sleep(1 if idle_polls < 3 else 5)
+            # slow down to 5s when idle to reduce SSH churn. In short
+            # steps, so that closing the dialog doesn't wait for it.
+            for _ in range(10 if idle_polls < 3 else 50):
+                if self._stop:
+                    break
+                time.sleep(0.1)
         else:
             # User stopped — the install keeps running on the target.
             # Don't emit finished_ok(False) here; emit a neutral status.
@@ -1623,6 +1765,10 @@ class InstallServerDialog(QDialog):
         self._release_looked_up = False
         # Install was clicked and waits for the lookup: worker arguments.
         self._pending_install: Optional[dict] = None
+        # Closing: (worker that was told to stop, was it still fetching).
+        self._stopping: Optional[tuple] = None
+        # Test Connection waits for its last answers: results so far.
+        self._pending_test: Optional[dict] = None
         self._closed = False
         # Ring buffer of recent ERROR-tagged lines from the log stream.
         # On install/upgrade failure the dialog peels these out into the

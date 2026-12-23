@@ -321,6 +321,18 @@ def test_download_never_leaves_https(web, tmp_path):
         sr.download(rel, str(tmp_path / "pkg"))
 
 
+def test_download_stopped_while_connecting_writes_no_file(web, tmp_path, monkeypatch):
+    """The caller removes the file as soon as it asked to stop, so it
+    must not be created again after that."""
+    rel = _small()
+    web[0][rel.url] = Answer(chunks=_chunks())
+    asked, opened = iter([False, True, True]), []
+    monkeypatch.setattr(sr, "open", lambda *a: opened.append(a) or open(*a), raising=False)
+    with pytest.raises(sr.DownloadStopped):
+        sr.download(rel, str(tmp_path / "pkg"), should_stop=lambda: next(asked))
+    assert len(web[1]) == 1 and opened == []
+
+
 def test_download_stops_when_asked(web, tmp_path):
     rel = _small()
     store = Answer(chunks=_chunks(n=1000))
@@ -342,7 +354,7 @@ def test_download_stops_when_asked(web, tmp_path):
 
 SHELLS = [s for s in ("/bin/dash", "/bin/bash") if os.path.exists(s)] or ["/bin/sh"]
 TOOLS = ["cat", "rm", "sleep", "mktemp", "wc", "tr", "sed", "tail", "df", "awk",
-         "chmod", "head"]
+         "chmod", "head", "find", "id", "du"]
 
 CURL = r"""#!/bin/sh
 echo "curl $*" >>"$LOG"
@@ -406,9 +418,10 @@ class Server:
         p.chmod(0o755)
 
     def fast_clock(self):
-        """Make the scripts' one-second ticks short."""
+        """Make the scripts' one-second ticks short. 15 of them without
+        data mean "silent": leave a busy machine time to run the fake curl."""
         (self.bin / "sleep").unlink()
-        self.put("sleep", f"#!/bin/sh\n[ $1 = 1 ] && set -- 0.02\nexec {shutil.which('sleep')} $1\n")
+        self.put("sleep", f"#!/bin/sh\n[ $1 = 1 ] && set -- 0.1\nexec {shutil.which('sleep')} $1\n")
 
     def popen(self, script):
         return subprocess.Popen(
@@ -435,7 +448,7 @@ def server(request, tmp_path):
 def _hung_pid(server):
     """pid of the fake curl that is hanging."""
     f = Path(str(server.log) + ".pid")
-    end = time.time() + 10
+    end = time.time() + 30
     while time.time() < end and not (f.exists() and f.read_text().strip()):
         time.sleep(0.02)
     return int(f.read_text())
@@ -465,9 +478,54 @@ def test_prepare_script_makes_a_private_directory(server):
     try:
         assert sr.REMOTE_DIR_RX.fullmatch(path)
         assert os.stat(path).st_mode & 0o777 == 0o700
-        assert int(out[2].split()[1]) > 0
+        word, kb, mount = out[2].split()
+        assert word == "ng-free" and int(kb) > 0 and mount.startswith("/")
+        word, kb, mount = out[3].split()
+        assert word == "ng-opt" and int(kb) > 0 and mount.startswith("/")
+        assert len(out) == 4
     finally:
         os.rmdir(path)
+
+
+def test_prepare_script_removes_only_this_users_old_directories(server):
+    """What an attempt with a lost connection left behind, if the client
+    that knew about it is gone. A parallel attempt is younger."""
+    def made(age_minutes):
+        d = tempfile.mkdtemp(prefix="netgen-install.", dir="/tmp")
+        # mktemp's ten random characters; Python makes eight.
+        path = f"{d}xx"
+        os.rename(d, path)
+        Path(path, NAME).write_text("x")
+        t = time.time() - 60 * age_minutes
+        os.utime(path, (t, t))
+        return path
+
+    old, young, target = made(sr.LEFTOVER_AGE + 2), made(sr.LEFTOVER_AGE - 2), made(0)
+    other = tempfile.mkdtemp(prefix="netgen-install.keep-this-one.", dir="/tmp")
+    os.utime(other, (0, 0))
+    link = young[:-2] + "yy"
+    os.symlink(target, link)
+    os.utime(link, (0, 0), follow_symlinks=False)
+    paths = [young, target, other]
+    try:
+        # Another user's: the owner check says no.
+        real_id = shutil.which("id")
+        (server.bin / "id").unlink()
+        server.put("id", "#!/bin/sh\necho 54321\n")
+        paths.append(server.run(sr.prepare_script(need_sudo=False))[1].split()[1])
+        assert os.path.exists(old)
+        server.put("id", f'#!/bin/sh\nexec {real_id} "$@"\n')
+        paths.append(server.run(sr.prepare_script(need_sudo=False))[1].split()[1])
+        assert not os.path.exists(old)
+        assert os.path.exists(f"{young}/{NAME}") and os.path.exists(f"{target}/{NAME}")
+        assert os.path.exists(other) and os.path.islink(link)
+        # No find on the server: no harm.
+        (server.bin / "find").unlink()
+        paths.append(server.run(sr.prepare_script(need_sudo=False))[1].split()[1])
+    finally:
+        os.unlink(link)
+        for p in paths + [old]:
+            shutil.rmtree(p, ignore_errors=True)
 
 
 def test_prepare_script_reports_what_is_missing(server):
@@ -566,7 +624,7 @@ def test_download_ends_when_the_client_goes_away(server):
     assert p.stdout.readline().startswith("ng-bytes")
     pid = _hung_pid(server)
     p.stdout.close()
-    p.wait(timeout=10)
+    p.wait(timeout=30)
     p.stderr.close()
     assert _gone_soon(lambda: _alive(pid)), "curl left running"
     assert not os.path.exists(server.dir)
@@ -580,7 +638,7 @@ def test_cleanup_stops_a_running_download(server):
     assert p.stdout.readline().startswith("ng-bytes")
     pid = _hung_pid(server)
     assert server.run(sr.cleanup_script(server.dir)) == []
-    p.communicate(timeout=10)
+    p.communicate(timeout=30)
     assert _gone_soon(lambda: _alive(pid)), "curl left running"
     assert not os.path.exists(server.dir)
     assert server.run(sr.cleanup_script(server.dir)) == []  # fine twice
