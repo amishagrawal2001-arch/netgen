@@ -421,6 +421,12 @@ class SshUpgradeWorker(QThread):
 
     def run(self) -> None:
         try:
+            self._upgrade()
+        finally:
+            self.password = None  # as in SshInstallWorker.run()
+
+    def _upgrade(self) -> None:
+        try:
             import paramiko
         except Exception as e:
             self.log_chunk.emit(f"[ssh-upgrade] [ERROR] paramiko import failed: {e}\n")

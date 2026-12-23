@@ -456,3 +456,38 @@ def test_refused_logins_count_only_in_a_row(lab, monkeypatch):  # noqa: F811
     lab.server.connect = connect
     got = _follow(lab, lambda n, cmd: setattr(lab.server, "lost", len(tries) == 1 and n > 3))
     assert got.ok == [True] and len(tries) == len(trouble), got.log
+
+
+@pytest.mark.parametrize("how", ["done", "refused", "no file"])
+def test_the_upgrade_forgets_the_password_too(monkeypatch, tmp_path, how):
+    """It logs in once. The window kept the worker, and with it the password
+    from a field that says "not stored", until the next upgrade."""
+    wheel, used, ended = tmp_path / "a.whl", [], []
+    if how != "no file":
+        wheel.write_bytes(b"x")
+
+    class Channel:
+        def set_combine_stderr(self, _on): pass
+        def recv_exit_status(self): return 0
+
+    class Client:
+        def set_missing_host_key_policy(self, _policy): pass
+
+        def connect(self, **kw):
+            used.append(kw["password"])
+            if how == "refused":
+                raise paramiko.AuthenticationException("Authentication failed.")
+
+        def open_sftp(self):
+            return SimpleNamespace(put=lambda *_a: None, close=lambda: None)
+
+        def exec_command(self, _cmd, **_kw):
+            return None, SimpleNamespace(readline=lambda: "", channel=Channel()), None
+
+        def close(self): pass
+    monkeypatch.setattr(paramiko, "SSHClient", Client)
+    worker = isd.SshUpgradeWorker("lab-1", "root", "secret", None, str(wheel))
+    worker.finished_ok.connect(ended.append, Qt.DirectConnection)
+    worker.run()
+    assert used == ["secret"] and ended == [how == "done"]
+    assert worker.password is None
