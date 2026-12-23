@@ -160,7 +160,20 @@ def resolve_ospf_interface(ospf_config: Any, device_data: Any, request_interface
 def _ospf_ipv4_forced_on(config: Dict[str, Any], device_data: Any) -> bool:
     """Whether IPv4 OSPF is on whatever its flag says: a DHCP client's is
     off for as long as it has no lease."""
-    return ((device_data or {}).get("dhcp_mode") or "").lower() == "client"
+    return (((device_data or {}).get("dhcp_mode") or "").lower() == "client"
+            and not config.get("ipv4_deleted"))
+
+
+def keep_ipv4_deleted(config: Dict[str, Any], stored: Any) -> Dict[str, Any]:
+    """v0.5.428: a copy of an OSPF config in which IPv4 stays deleted if it
+    is in ``stored``. ``ipv4_deleted`` in the stored config tells that from
+    the flag a DHCP client has off while it waits for its lease; a config
+    that turns IPv4 on ends it."""
+    config = dict(config)
+    if config.get("ipv4_deleted") or _isis_config_dict(stored).get("ipv4_deleted"):
+        enabled = bool(config.get("ipv4_enabled"))
+        config.update(ipv4_enabled=enabled, ipv4_deleted=not enabled)
+    return config
 
 
 def _ospf_container(device_id: str, device_name: Optional[str]):
@@ -705,6 +718,7 @@ def _configure_ospf_neighbor_locked(
         dhcp_mode = ""
         if device_data:
             dhcp_mode = (device_data.get("dhcp_mode") or "").lower()
+        ospf_config = keep_ipv4_deleted(ospf_config, (device_data or {}).get("ospf_config"))
         
         # Default to True for ipv4_enabled if IPv4 address exists, otherwise use config value
         ipv4_enabled = ospf_config.get("ipv4_enabled")

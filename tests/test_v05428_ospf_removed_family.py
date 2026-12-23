@@ -208,6 +208,85 @@ def test_dhcp_client_without_a_lease_keeps_ipv4(rig):
     assert not [line for line in rig.frr.sent()[sent:] if line.startswith("no router ospf ")]
 
 
+@pytest.fixture
+def dhcp_rig(rig):
+    """A DHCP client whose IPv4 OSPF was just deleted, by the client's own
+    Apply: the next requests no longer name the family."""
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
+    resp = rig.configure(both(
+        _apply_address_families=["IPv6"], _removed_address_families=["ipv4"]))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.frr.ospf_lines("IPv4") == [] and flags(rig) == (False, True)
+    return rig
+
+
+def _stop_start(rig):
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start").status_code == 200
+
+
+def _device_start(rig, **sent):
+    resp = rig.post("/api/device/start", {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+        "protocols": ["OSPF"], "dhcp_mode": "client", "dhcp_config": {"mode": "client"}, **sent})
+    assert resp.status_code == 200, resp.get_json()
+
+
+def _device_apply(rig, **sent):
+    resp = rig.post("/api/device/apply", {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+        "protocols": ["OSPF", "DHCP"], "dhcp_config": {"mode": "client"},
+        "ospf_config": both(ipv4_enabled=False, **sent)})
+    assert resp.status_code == 200, resp.get_json()
+
+
+LATER = {
+    "stop+start": _stop_start,
+    "device start": _device_start,
+    "device start, client's copy": lambda rig: _device_start(rig, ospf_config=both(ipv4_enabled=False)),
+    "device apply": _device_apply,
+    "ospf apply": lambda rig: rig.configure(both(ipv4_enabled=False)),
+    "ipv6 apply": lambda rig: rig.configure(both(_apply_address_families=["IPv6"])),
+}
+
+
+@pytest.mark.parametrize("later", LATER)
+def test_dhcp_client_deleted_ipv4_stays_deleted(dhcp_rig, later):
+    """Its IPv4 flag is also off while it has no lease, and is then forced
+    on: the database has to tell the two apart."""
+    for _ in range(2):
+        LATER[later](dhcp_rig)
+        join_threads()
+        assert dhcp_rig.frr.ospf_lines("IPv4") == []
+        assert dhcp_rig.frr.attached("IPv6") and flags(dhcp_rig) == (False, True)
+
+
+def test_dhcp_client_gets_ipv4_back_when_it_is_added_again(dhcp_rig):
+    rig = dhcp_rig
+    # With what the client read back from the database after the delete.
+    assert rig.configure(dict(rig.row()["ospf_config"], ipv4_enabled=True)).status_code == 200
+    join_threads()
+    assert rig.frr.attached("IPv4")
+    # And from then on "off" means "no lease yet" again.
+    assert rig.configure(both(ipv4_enabled=False)).status_code == 200
+    join_threads()
+    _stop_start(rig)
+    assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+
+
+def test_ipv4_turned_off_on_a_static_device_is_not_a_delete(rig):
+    """No address, no IPv4 OSPF. When the device becomes a DHCP client, it
+    gets both, as before."""
+    assert rig.configure(both(ipv4_enabled=False)).status_code == 200
+    join_threads()
+    assert rig.frr.ospf_lines("IPv4") == []
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
+    assert rig.configure(both(ipv4_enabled=False)).status_code == 200
+    join_threads()
+    assert rig.frr.attached("IPv4")
+
+
 def test_device_apply_stores_bgp_without_the_deleted_family(rig):
     from unittest.mock import patch
     with patch("utils.bgp.configure_bgp_for_device", return_value=True) as bgp:

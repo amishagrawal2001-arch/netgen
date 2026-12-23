@@ -350,11 +350,11 @@ def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
     return found
 
 
-def _remove_ospf_families(device_id, families):
-    """v0.5.428: delete OSPF address families of a device, first from its
-    FRR, then from the database. Returns None, or the short reason it
+def _remove_ospf_families(device_id, families, deleted=()):
+    """v0.5.428: take OSPF address families off a device, first in its
+    FRR, then in the database. Returns None, or the short reason it
     failed; the database is then unchanged. The rest of the stored config
-    stays."""
+    stays. ``deleted``: the ones the user deleted, see _ospf_config_without."""
     from utils.ospf import pop_ospf_error, remove_ospf_families
     device = device_db.get_device(device_id)
     _name, _container, err = _isis_device_container_name(device_id, device or {})
@@ -368,7 +368,7 @@ def _remove_ospf_families(device_id, families):
     pool_keys = list(_ospf_pool_attachments(device_id, families))
     updates = {}
     if device.get("ospf_config"):
-        updates["ospf_config"] = _ospf_config_without(device["ospf_config"], families)
+        updates["ospf_config"] = _ospf_config_without(device["ospf_config"], families, deleted)
     for family in families:
         updates[f"ospf_{family.lower()}_running"] = False
         updates[f"ospf_{family.lower()}_established"] = False
@@ -379,9 +379,13 @@ def _remove_ospf_families(device_id, families):
     return None
 
 
-def _ospf_config_without(config, families):
-    """v0.5.428: a copy of an OSPF config with these families off."""
+def _ospf_config_without(config, families, deleted=()):
+    """v0.5.428: a copy of an OSPF config with these families off. A
+    deleted IPv4 is noted, see keep_ipv4_deleted; one that is only turned
+    off is not."""
     config = dict(config, **{f"{family.lower()}_enabled": False for family in families})
+    if "IPv4" in deleted:
+        config["ipv4_deleted"] = True
     if isinstance(config.get("route_pools"), dict):
         config["route_pools"] = {
             family: pools for family, pools in config["route_pools"].items() if family not in families}
@@ -396,7 +400,8 @@ def _ospf_config_in_scope(sent, stored, scope):
         if family in scope:
             continue
         fam = family.lower()
-        was = {f"{fam}_enabled": stored.get(f"{fam}_enabled", False)}
+        was = {f"{fam}_enabled": stored.get(f"{fam}_enabled", False),
+               f"{fam}_deleted": stored.get(f"{fam}_deleted")}
         for key in ("area_id", "graceful_restart", "p2p"):
             was[f"{key}_{fam}"] = stored.get(f"{key}_{fam}", stored.get(key))
         for key, value in was.items():
@@ -4895,7 +4900,7 @@ def apply_device():
         from utils.isis import is_isis_removal_request
         isis_config = {} if is_isis_removal_request(data.get("isis_config")) else _sent_protocol_config(
             data.get("isis_config"))
-        from utils.ospf import ospf_families
+        from utils.ospf import keep_ipv4_deleted, ospf_families
         _ospf_raw = data.get("ospf_config") if isinstance(data.get("ospf_config"), dict) else {}
         ospf_removed = ospf_families(_ospf_raw.get("_removed_address_families"))
         ospf_scope = ospf_families(ospf_config.get("_apply_address_families"))
@@ -5135,14 +5140,16 @@ def apply_device():
         # v0.5.428: an OSPF address family the client deleted. Here and
         # not in the background: the client names it until it gets a 200.
         if ospf_removed:
-            _reason = _remove_ospf_families(device_id, ospf_removed)
+            _reason = _remove_ospf_families(device_id, ospf_removed, ospf_removed)
             if _reason:
                 return jsonify({
                     "error": f"Failed to remove {' and '.join(ospf_removed)} OSPF: {_reason}"}), 500
             if ospf_config:
-                ospf_config = _ospf_config_without(ospf_config, ospf_removed)
+                ospf_config = _ospf_config_without(ospf_config, ospf_removed, ospf_removed)
         # What the database keeps of the three configs.
         _stored_row = device_db.get_device(device_id) if device_id else None
+        if ospf_config:
+            ospf_config = keep_ipv4_deleted(ospf_config, (_stored_row or {}).get("ospf_config"))
         stored_bgp_config = _bgp_config_without_removed(bgp_config)
         stored_isis_config = _stored_protocol_config(isis_config)
         stored_ospf_config = _stored_protocol_config(ospf_config)
@@ -6854,7 +6861,8 @@ def configure_ospf():
         
         # Import OSPF utilities
         from utils.ospf import (
-            configure_ospf_neighbor, ospf_families, pop_ospf_error, resolve_ospf_interface)
+            configure_ospf_neighbor, keep_ipv4_deleted, ospf_families, pop_ospf_error,
+            resolve_ospf_interface)
         
         # v0.5.428: address families the client deleted.
         removed_families = ospf_families(
@@ -6866,7 +6874,7 @@ def configure_ospf():
         # v0.5.428: the client sends its label ("TG 0 - ngt0"). Resolve it
         # once, by the rule Start and Stop use, for FRR and the database.
         _row = device_db.get_device(device_id) or {"vlan": data.get("vlan"), "interface": interface}
-        ospf_config = dict(ospf_config)
+        ospf_config = keep_ipv4_deleted(ospf_config, _row.get("ospf_config"))
         ospf_config["interface"] = resolve_ospf_interface(ospf_config, _row, interface, use_stored=False)
         if not ospf_config["interface"]:
             return jsonify({"error": f"Failed to configure OSPF: no usable interface (got {interface!r})"}), 500
@@ -6897,6 +6905,7 @@ def configure_ospf():
         # names the family in ``_removed_address_families``: its Apply is
         # scoped to the family that is left, and used to skip every
         # removal check.
+        deleted_families = list(removed_families)
         if has_config and not is_partial_apply and _row.get("ospf_config"):
             # A DHCP client's IPv4 flag is off while it has no lease, and
             # configure_ospf_neighbor turns it on again.
@@ -6907,11 +6916,11 @@ def configure_ospf():
                 and _row["ospf_config"].get(f"{family.lower()}_enabled")]
         if removed_families:
             logging.info(f"[OSPF CONFIGURE] Removing {removed_families} OSPF from {device_name}")
-            reason = _remove_ospf_families(device_id, removed_families)
+            reason = _remove_ospf_families(device_id, removed_families, deleted_families)
             if reason:
                 return jsonify({
                     "error": f"Failed to remove {' and '.join(removed_families)} OSPF: {reason}"}), 500
-            ospf_config = _ospf_config_without(ospf_config, removed_families)
+            ospf_config = _ospf_config_without(ospf_config, removed_families, deleted_families)
             ipv4_enabled = ipv4_enabled and "IPv4" not in removed_families
             ipv6_enabled = ipv6_enabled and "IPv6" not in removed_families
             if not has_config or not (ipv4_enabled or ipv6_enabled):
