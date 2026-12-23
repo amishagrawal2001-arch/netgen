@@ -58,7 +58,10 @@ class FrrSim:
     mirror FRR: `neighbor X route-map Y in` replaces any existing
     inbound map; `no neighbor X route-map <any> in` removes it
     whatever its name; neighbor commands at `router bgp` level apply
-    to ipv4 unicast."""
+    to ipv4 unicast; and, as with FRR's default `bgp default
+    ipv4-unicast` (on under `frr defaults traditional`), `neighbor X
+    remote-as Y` also activates X in ipv4 unicast, whatever X's
+    family."""
 
     def __init__(self):
         self.route_maps = {}        # name -> list of entries {"action", "matches"}
@@ -66,6 +69,9 @@ class FrrSim:
         self.activated = set()      # (nbr, af)
         self.inbound = {}           # (nbr, af) -> route-map name
         self.outbound = {}          # (nbr, af) -> route-map name
+        self.neighbors = {}         # nbr -> remote-as
+        self.router_line = None     # last `router bgp ...` line entered
+        self.default_ipv4_unicast = True
         self.global_lines = []      # every config line seen (for grep-style checks)
 
     def apply(self, lines, file_mode=False):
@@ -101,6 +107,7 @@ class FrrSim:
                 continue
             if node in ("config", "route-map", "af", "router") and line.startswith("router bgp"):
                 node, af = "router", "ipv4"
+                self.router_line = line
                 continue
             m = re.match(r"address-family (ipv4|ipv6) unicast$", line)
             if m and node in ("router", "af"):
@@ -133,8 +140,17 @@ class FrrSim:
                     (m.group(3), m.group(4).strip()))
                 node = "config"
                 continue
+            if node == "router" and line == "no bgp default ipv4-unicast":
+                self.default_ipv4_unicast = False
+                continue
             if node in ("router", "af"):
                 key_af = af or "ipv4"
+                m = re.match(r"neighbor (\S+) remote-as (\S+)$", line)
+                if m and node == "router":
+                    if m.group(1) not in self.neighbors and self.default_ipv4_unicast:
+                        self.activated.add((m.group(1), "ipv4"))
+                    self.neighbors[m.group(1)] = m.group(2)
+                    continue
                 m = re.match(r"(no )?neighbor (\S+) route-map (\S+) (in|out)$", line)
                 if m:
                     table = self.inbound if m.group(4) == "in" else self.outbound
@@ -331,6 +347,14 @@ def _assert_inbound_policy(sim, pairs):
         )
 
 
+def _assert_every_activated_af_has_inbound_policy(sim):
+    """Every (neighbor, AF) FRR has enabled — including ipv4 unicast
+    for an IPv6 neighbor, which `bgp default ipv4-unicast` activates
+    implicitly — must carry a permit-all inbound policy."""
+    assert sim.activated, "no neighbor was activated at all"
+    _assert_inbound_policy(sim, sorted(sim.activated))
+
+
 # ─── neighbor-config generators ──────────────────────────────────────
 
 
@@ -347,6 +371,26 @@ def test_configure_bgp_for_device_attaches_inbound_policy_per_af(env):
     assert env.sim.outbound == {}
 
 
+def _inbound_binds_per_af(batch):
+    """{(neighbor, af): count} of `neighbor X route-map Y in` lines in a
+    vtysh batch, tracking the address-family each one lands in."""
+    counts = {}
+    af = "ipv4"
+    for raw in batch:
+        line = raw.strip()
+        m = re.match(r"address-family (ipv4|ipv6) unicast$", line)
+        if m:
+            af = m.group(1)
+            continue
+        if line in ("exit-address-family",) or line.startswith("router bgp"):
+            af = "ipv4"
+            continue
+        m = re.match(r"neighbor (\S+) route-map \S+ in$", line)
+        if m:
+            counts[(m.group(1), af)] = counts.get((m.group(1), af), 0) + 1
+    return counts
+
+
 def test_configure_bgp_for_device_reapply_is_idempotent(env):
     for _ in range(2):
         env.ubgp.configure_bgp_for_device("dev1", dict(BGP_CFG), "10.0.0.2/24",
@@ -356,9 +400,13 @@ def test_configure_bgp_for_device_reapply_is_idempotent(env):
         rm_defs = [c for c in batch if re.match(r"\s*route-map \S+ permit 10$", c)
                    and "EVPN" not in c]
         assert len(rm_defs) == 1, f"permit-all route-map defined {len(rm_defs)}x: {rm_defs}"
-        for nbr in (V4_NBR, V6_NBR):
-            ins = [c for c in batch if re.match(rf"\s*neighbor {re.escape(nbr)} route-map \S+ in$", c)]
-            assert len(ins) == 1, f"{nbr}: {ins}"
+        # One inbound bind per (neighbor, AF) — never a duplicate line
+        # in the same AF. (An IPv6 neighbor is bound in ipv4 unicast
+        # too, where `bgp default ipv4-unicast` activates it.)
+        counts = _inbound_binds_per_af(batch)
+        assert counts.get((V4_NBR, "ipv4")) == 1, counts
+        assert counts.get((V6_NBR, "ipv6")) == 1, counts
+        assert all(n == 1 for n in counts.values()), counts
     _assert_inbound_policy(env.sim, [(V4_NBR, "ipv4"), (V6_NBR, "ipv6")])
 
 
@@ -449,6 +497,88 @@ def test_bgp_start_heals_neighbor_without_inbound_policy(env):
         })
     assert resp.status_code == 200, resp.get_data(as_text=True)
     _assert_inbound_policy(env.sim, [(V4_NBR, "ipv4"), (V6_NBR, "ipv6")])
+    assert env.sim.outbound == {}
+
+
+# ─── IPv6 neighbor auto-activated in ipv4 unicast ────────────────────
+#
+# Review follow-up: with FRR's default `bgp default ipv4-unicast`,
+# `neighbor <v6> remote-as X` at router level ALSO activates the IPv6
+# neighbor in ipv4 unicast. Binding the permit-all only in the
+# neighbor's own family left that AF with no inbound policy, so a DUT
+# that negotiates IPv4 unicast on the IPv6 session had every IPv4
+# route it sent discarded. Fix: bind it in ipv4 unicast too (inbound
+# only — activation, and so outbound, is left exactly as before).
+
+BGP_CFG_V6_ONLY = {k: v for k, v in BGP_CFG.items()
+                   if k not in ("bgp_neighbor_ipv4", "bgp_update_source_ipv4")}
+
+
+def test_configure_bgp_for_device_v6_only_binds_inbound_in_auto_activated_ipv4(env):
+    ok = env.ubgp.configure_bgp_for_device("dev1", dict(BGP_CFG_V6_ONLY), None,
+                                           "2001:db8::2/64", "d1")
+    assert ok is True
+    assert (V6_NBR, "ipv4") in env.sim.activated   # FRR's implicit activation
+    _assert_every_activated_af_has_inbound_policy(env.sim)
+    assert env.sim.outbound == {}
+    # Activation itself is unchanged: no `no neighbor X activate`.
+    assert not any(l.startswith("no neighbor") and l.endswith("activate")
+                   for l in env.sim.global_lines)
+
+
+def test_configure_bgp_for_device_dual_stack_covers_every_activated_af(env):
+    env.ubgp.configure_bgp_for_device("dev1", dict(BGP_CFG), "10.0.0.2/24",
+                                      "2001:db8::2/64", "d1")
+    assert (V6_NBR, "ipv4") in env.sim.activated
+    _assert_every_activated_af_has_inbound_policy(env.sim)
+    assert env.sim.outbound == {}
+
+
+def test_configure_bgp_neighbor_v6_binds_inbound_in_auto_activated_ipv4(env):
+    ok = env.fd.configure_bgp_neighbor("dev1", {
+        "neighbor_ip": V6_NBR, "neighbor_as": 65000, "local_as": 65001,
+        "update_source": "2001:db8::2", "protocol": "ipv6",
+    }, "d1")
+    assert ok is True
+    assert (V6_NBR, "ipv4") in env.sim.activated
+    _assert_every_activated_af_has_inbound_policy(env.sim)
+    assert env.sim.outbound == {}
+
+
+def test_pool_detach_on_v6_neighbor_keeps_every_activated_af_covered(env):
+    srv = env.srv
+    env.ubgp.configure_bgp_for_device("dev1", dict(BGP_CFG), "10.0.0.2/24",
+                                      "2001:db8::2/64", "d1")
+    srv.cleanup_bgp_route_advertisement("dev1", "d1", 65001, V6_NBR)
+    assert srv.configure_bgp_route_advertisement("dev1", "d1", 65001, V6_NBR, ["p6"], ALL_POOLS)
+    srv.cleanup_bgp_route_advertisement("dev1", "d1", 65001, V6_NBR)
+    _assert_every_activated_af_has_inbound_policy(env.sim)
+    # An explicit IPv4 cleanup on the IPv6 neighbor (af_type is a
+    # public parameter) must also leave ipv4 unicast covered.
+    srv.cleanup_bgp_route_advertisement("dev1", "d1", 65001, V6_NBR, af_type="both")
+    _assert_every_activated_af_has_inbound_policy(env.sim)
+    assert env.sim.outbound == {}
+
+
+def test_bgp_start_binds_inbound_in_auto_activated_ipv4_for_v6_neighbor(env):
+    srv = env.srv
+    env.container.running_config = (
+        "router bgp 65001\n address-family ipv4 unicast\n exit-address-family\n"
+        " address-family ipv6 unicast\n exit-address-family\n"
+    )
+    env.sim.apply(["configure terminal", "router bgp 65001",
+                   f"neighbor {V6_NBR} remote-as 65000",
+                   "address-family ipv6 unicast", f"neighbor {V6_NBR} activate", "exit-address-family",
+                   "end"])
+    assert (V6_NBR, "ipv4") in env.sim.activated
+
+    with srv.app.test_client() as client:
+        resp = client.post("/api/device/bgp/start", json={
+            "device_id": "dev1", "device_name": "d1", "bgp_config": dict(BGP_CFG_V6_ONLY),
+        })
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json()["status"] == "started"
+    _assert_every_activated_af_has_inbound_policy(env.sim)
     assert env.sim.outbound == {}
 
 

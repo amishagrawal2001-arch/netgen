@@ -98,6 +98,22 @@ def bgp_inbound_permit_all_neighbor_line(neighbor_ip: str) -> str:
     return f"neighbor {neighbor_ip} route-map {BGP_INBOUND_PERMIT_ALL_RM} in"
 
 
+def bgp_inbound_permit_all_afs(neighbor_ip: str) -> List[str]:
+    """Unicast AFs ("ipv4" / "ipv6") a neighbor needs the inbound
+    permit-all in.
+
+    Its own family, plus ipv4 unicast for an IPv6 neighbor: with FRR's
+    default `bgp default ipv4-unicast` (on under `frr defaults
+    traditional`), `neighbor <v6> remote-as X` at router level also
+    activates the IPv6 neighbor in ipv4 unicast. Binding only ipv6
+    left that AF with no inbound policy, so a DUT negotiating IPv4
+    unicast on the IPv6 session had every IPv4 route discarded. The
+    activation itself is left alone (deactivating would change what
+    is negotiated and advertised); binding an inbound map in an AF
+    that turns out not to be activated is a no-op in FRR."""
+    return ["ipv6", "ipv4"] if ":" in (neighbor_ip or "") else ["ipv4"]
+
+
 # v0.5.419 (audit stream-GG2): container_name → device_id strip
 # helper. Pre-fix, `configure_bgp_neighbor` and friends only
 # stripped the `ostg-frr-` prefix, so DHCP-client devices
@@ -2819,7 +2835,14 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
                 "address-family ipv6 unicast",
                 f"neighbor {neighbor_ip} activate",
                 bgp_inbound_permit_all_neighbor_line(neighbor_ip),
-                "exit-address-family"
+                "exit-address-family",
+                # `bgp default ipv4-unicast` also activated this IPv6
+                # neighbor in ipv4 unicast (see
+                # bgp_inbound_permit_all_afs); give that AF the same
+                # inbound policy. Activation is left as is.
+                "address-family ipv4 unicast",
+                bgp_inbound_permit_all_neighbor_line(neighbor_ip),
+                "exit-address-family",
             ])
         else:
             # IPv4 address family

@@ -1614,9 +1614,20 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                     logging.info(f"[BGP] Advertising IPv6 network {network}")
                 except Exception as e:
                     logging.warning(f"[BGP] Failed to calculate IPv6 network for {ipv6}: {e}")
-            
+
             vtysh_commands.append("exit-address-family")
-        
+
+            # v0.5.428: `neighbor <v6> remote-as` above also activated the
+            # IPv6 neighbor in ipv4 unicast (FRR's default `bgp default
+            # ipv4-unicast`). Give that AF the inbound permit-all too, or a
+            # DUT negotiating IPv4 unicast on this session has every IPv4
+            # route discarded. Activation (and so outbound) is unchanged.
+            vtysh_commands.extend([
+                "address-family ipv4 unicast",
+                bgp_inbound_permit_all_neighbor_line(neighbor_ipv6),
+                "exit-address-family",
+            ])
+
         # Configure BGP EVPN if VXLAN is enabled
         # Reuse vxlan_config from earlier iBGP detection if available
         if vxlan_config:
