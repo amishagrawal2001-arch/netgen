@@ -1,218 +1,245 @@
-"""Pre-bind safety checks for `/api/dpdk/bind`.
+"""Which network cards must not be taken away from the operator.
 
-Binding a NIC to ``vfio-pci`` takes it out of the kernel — the
-interface disappears from ``ip link``, no routes go over it, no SSH
-session that lands on it survives. We've seen operators bind the
-*management* interface by mistake and lock themselves out of the
-server (1-2× per quarter). Cheap pre-flight to catch the obvious
-ones:
+Binding a card to DPDK, switching it off, resetting it or removing its
+address cuts everybody off when that card carries the management network.
+Operators have locked themselves out of a server this way more than once.
 
-  * **Management interface** — the iface carrying the default route,
-    or the iface the operator's SSH session arrived on.
-  * **Active stream** — any stream in the tracker emitting traffic
-    through this iface is going to fail mid-test if the iface
-    disappears.
+A card is protected when
 
-Pure-function so unit-testable. The server passes in the candidate
-iface name plus pre-built snapshots of:
+  * the server's default route (IPv4 or IPv6) goes over it,
+  * the connection this request came in on goes over it, or
+  * an SSH session that started the server goes over it,
 
-  * ``default_route_iface`` — name of the iface that ``ip route show
-    default`` resolves to (or None if not detected).
-  * ``ssh_client_iface`` — name of the iface SSH_CLIENT IP routes
-    back over (or None if no SSH context).
-  * ``active_stream_ifaces`` — set / list of iface names with at
-    least one active stream.
+and also when one of these runs over a VLAN, bond or bridge that sits on
+top of the card.
 
-Returns ``None`` if safe; a short refusal-reason string otherwise.
-The endpoint takes that reason, returns HTTP 409 with it, and the
-GUI shows it with a "Bind anyway" escape hatch.
+The functions here only answer the question. The endpoints refuse with
+HTTP 409; when the check itself does not work they refuse as well
+(``SafetyCheckError``), because "could not tell" is not "safe".
 """
 
 from __future__ import annotations
 
+import ipaddress
 import os
-from typing import Iterable, List, Optional, Set
+from typing import Dict, Iterable, List, Optional, Set
+
+SYS_NET = "/sys/class/net"
+SYS_PCI = "/sys/bus/pci/devices"
+IF_INET6 = "/proc/net/if_inet6"
+
+
+class SafetyCheckError(Exception):
+    """The check could not be done, so nobody knows if the card is safe."""
+
+
+def _default_run(cmd):
+    import subprocess
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+
+
+def _ip(args: List[str], run=None) -> str:
+    """Output of an ``ip`` command. Raises when it could not be read."""
+    cmd = ["ip", *args]
+    try:
+        result = (run or _default_run)(cmd)
+    except Exception as exc:
+        raise SafetyCheckError(f"'{' '.join(cmd)}' failed: {exc}") from exc
+    if getattr(result, "returncode", 0):
+        detail = (getattr(result, "stderr", "") or "").strip()
+        raise SafetyCheckError(
+            f"'{' '.join(cmd)}' failed: {detail or 'no details'}")
+    return getattr(result, "stdout", "") or ""
+
+
+def _devs(text: str) -> List[str]:
+    """Every name that follows ``dev``: a route over two cards has two."""
+    words = text.split()
+    return [words[i + 1].split("@", 1)[0]
+            for i, word in enumerate(words[:-1]) if word == "dev"]
 
 
 def _resolve_underlying_ifaces(iface: str) -> Set[str]:
-    """v0.5.253 (audit DPDK-6): return the set of physical interfaces
-    that ``iface`` sits on top of, PLUS ``iface`` itself.
+    """``iface`` plus every interface it runs on, down to the cards.
 
-    Handles VLAN sub-interfaces (``eno1.100`` → ``{"eno1.100", "eno1"}``)
-    and bond masters (``bond0`` with slaves ``eno1``/``eno2`` →
-    ``{"bond0", "eno1", "eno2"}``), and bridge masters. Best-effort:
-    on read failure returns ``{iface}`` alone.
-
-    Pre-fix, ``check_bind_safe`` did plain string equality between the
-    candidate iface and ``default_route_iface`` / ``ssh_client_iface``.
-    Management on ``eno1.100`` with candidate ``eno1`` slipped through
-    — the operator's ``eno1`` bind then killed the VLAN child and
-    booted them off the box.
+    ``br0`` on ``bond0.100`` on ``eno1`` + ``eno2`` gives all of them.
+    Parts that cannot be read are left out.
     """
     out: Set[str] = {iface}
-    if not iface:
-        return out
-    base = "/sys/class/net"
-    # VLAN sub-interface: /sys/class/net/<if>/proc/net/vlan/<if> exists;
-    # more reliably, /proc/net/vlan/<if> exists with "Device: <parent>".
+    todo = [iface] if iface else []
+    while todo:
+        for lower in _direct_lower_ifaces(todo.pop()):
+            if lower not in out:
+                out.add(lower)
+                todo.append(lower)
+    return out
+
+
+def _direct_lower_ifaces(iface: str) -> Set[str]:
+    out: Set[str] = set()
+    # VLAN: /proc/net/vlan/<name> holds "Device: <parent>".
     try:
         vlan_path = f"/proc/net/vlan/{iface}"
         if os.path.exists(vlan_path):
             with open(vlan_path, "r") as f:
                 for line in f:
                     if line.strip().startswith("Device:"):
-                        parent = line.split(":", 1)[1].strip()
-                        if parent:
-                            out.add(parent)
+                        out.add(line.split(":", 1)[1].strip())
                         break
     except Exception:
         pass
-    # Bond master: /sys/class/net/<bond>/bonding/slaves lists slaves.
     try:
-        slaves_path = f"{base}/{iface}/bonding/slaves"
+        slaves_path = f"{SYS_NET}/{iface}/bonding/slaves"
         if os.path.exists(slaves_path):
             with open(slaves_path, "r") as f:
-                for s in f.read().split():
-                    if s:
-                        out.add(s)
+                out.update(f.read().split())
     except Exception:
         pass
-    # Bridge master: /sys/class/net/<br>/brif/* are the bridge ports.
     try:
-        brif_dir = f"{base}/{iface}/brif"
+        brif_dir = f"{SYS_NET}/{iface}/brif"
         if os.path.isdir(brif_dir):
-            for e in os.listdir(brif_dir):
-                if e:
-                    out.add(e)
+            out.update(os.listdir(brif_dir))
     except Exception:
         pass
-    # Every other lower_* link (macvlan, team, veth stack…).
+    # Every other stacked device (macvlan, team, VRF ...).
     try:
-        for e in os.listdir(f"{base}/{iface}"):
-            if e.startswith("lower_"):
-                out.add(e[len("lower_"):])
+        for entry in os.listdir(f"{SYS_NET}/{iface}"):
+            if entry.startswith("lower_"):
+                out.add(entry[len("lower_"):])
     except Exception:
         pass
+    out.discard("")
     return out
 
 
-def check_bind_safe(
-    iface: str,
-    *,
-    default_route_iface: Optional[str] = None,
-    ssh_client_iface: Optional[str] = None,
-    active_stream_ifaces: Optional[Iterable[str]] = None,
-) -> Optional[str]:
-    """Return None if it's safe to bind ``iface`` to vfio-pci, or a
-    short refusal-reason string explaining why not.
+def ifaces_for_pci(pci: Optional[str]) -> Set[str]:
+    """Names the kernel gives the card at this PCI address.
 
-    Pure: takes pre-collected snapshots, returns a string. The server
-    builds the snapshots and calls this; the unit tests can exercise
-    every combo without touching ``ip route`` or the stream tracker.
+    Empty when the card has none, for example because DPDK owns it.
     """
-    if not iface:
-        return None  # nothing to check
-    iface = str(iface).strip()
-    if not iface:
-        return None
-
-    # v0.5.253 (audit DPDK-6): resolve the mgmt/SSH ifaces to their
-    # underlying physical devices before the equality check. Binding
-    # the *parent* of a VLAN/bond/bridge disables every child that
-    # sits on top of it — same lockout risk as binding the child.
-    def _mgmt_hits(mgmt: str) -> bool:
-        mgmt = str(mgmt).strip()
-        if not mgmt:
-            return False
-        if mgmt == iface:
-            return True
-        # mgmt could sit on top of iface (mgmt=eno1.100, iface=eno1).
-        return iface in _resolve_underlying_ifaces(mgmt)
-
-    if default_route_iface and _mgmt_hits(default_route_iface):
-        return (
-            f"'{iface}' carries the default route — binding it to "
-            f"vfio-pci would drop all kernel networking on this host "
-            f"(including the route the GUI is using to talk to it). "
-            f"Bind a different NIC, or use Bind anyway if you really "
-            f"mean it and have console access."
-        )
-
-    if ssh_client_iface and _mgmt_hits(ssh_client_iface):
-        return (
-            f"'{iface}' is the interface your SSH session is connected "
-            f"over — binding it would kill the connection. Bind from "
-            f"console, or use Bind anyway."
-        )
-
-    # Active stream — explicit set lookup so duplicates don't break us.
-    if active_stream_ifaces:
-        active = {str(s).strip() for s in active_stream_ifaces if s}
-        if iface in active:
-            return (
-                f"'{iface}' has an active traffic stream running on it. "
-                f"Stop the stream first, or use Bind anyway to take it "
-                f"down mid-flight."
-            )
-
-    return None
-
-
-def collect_default_route_iface(run=None) -> Optional[str]:
-    """Best-effort: parse ``ip route show default`` for the device.
-
-    Injectable `run` callable so the server-side wiring can mock it in
-    tests. Real callers pass ``subprocess.run`` (with capture_output,
-    text, timeout) and we extract the ``dev <iface>`` field.
-    """
-    if run is None:
-        import subprocess as _sp
-        run = lambda cmd: _sp.run(cmd, capture_output=True, text=True,
-                                  timeout=5)
+    if not pci:
+        return set()
     try:
-        result = run(["ip", "-o", "route", "show", "default"])
-    except Exception:
+        return set(os.listdir(f"{SYS_PCI}/{pci}/net"))
+    except FileNotFoundError:
+        return set()
+    except OSError as exc:
+        raise SafetyCheckError(
+            f"the interface name of {pci} could not be read: {exc}") from exc
+
+
+def collect_default_route_ifaces(run=None) -> Set[str]:
+    """Interfaces of every default route, IPv4 and IPv6."""
+    out = set(_devs(_ip(["-o", "route", "show", "default"], run)))
+    # Without IPv6 in the kernel the second command fails, and there is
+    # nothing to protect.
+    if os.path.exists(IF_INET6):
+        out |= set(_devs(_ip(["-6", "-o", "route", "show", "default"], run)))
+    return out
+
+
+def _clean_address(address: Optional[str]) -> str:
+    """'::ffff:10.0.0.1' and 'fe80::1%eno1' as plain addresses."""
+    text = str(address or "").strip().split("%", 1)[0]
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError:
+        return ""
+    mapped = getattr(parsed, "ipv4_mapped", None)
+    return str(mapped or parsed)
+
+
+def collect_route_iface(address: Optional[str], run=None) -> Optional[str]:
+    """Interface over which packets to ``address`` leave.
+
+    None for an address on this server: that caller uses no card.
+    """
+    text = str(address or "").strip()
+    if "%" in text:  # a link-local address names its interface itself
+        return text.split("%", 1)[1] or None
+    text = _clean_address(text)
+    if not text or ipaddress.ip_address(text).is_loopback:
         return None
-    out = getattr(result, "stdout", "") or ""
-    # Sample: "default via 10.0.0.1 dev eno1 proto static metric 100"
-    parts = out.split()
-    if "dev" in parts:
-        i = parts.index("dev")
-        if i + 1 < len(parts):
-            return parts[i + 1]
+    devs = _devs(_ip(["-o", "route", "get", text], run))
+    if not devs:
+        raise SafetyCheckError(f"no route to {text} was found")
+    return None if devs[0] == "lo" else devs[0]
+
+
+def collect_address_iface(address: Optional[str], run=None) -> Optional[str]:
+    """Interface that carries ``address``, one of this server's own."""
+    text = _clean_address(address)
+    if not text or ipaddress.ip_address(text).is_loopback:
+        return None
+    for line in _ip(["-o", "addr", "show"], run).splitlines():
+        words = line.split()
+        if len(words) < 4 or words[2] not in ("inet", "inet6"):
+            continue
+        if _clean_address(words[3].split("/", 1)[0]) == text:
+            name = words[1].split("@", 1)[0]
+            return None if name == "lo" else name
     return None
 
 
 def collect_ssh_client_iface(ssh_client_env: Optional[str],
                              run=None) -> Optional[str]:
-    """Resolve the iface that SSH_CLIENT's source IP routes back over.
-
-    ``ssh_client_env`` is the raw ``$SSH_CLIENT`` value (usually
-    ``"<src_ip> <src_port> <dst_port>"``). Returns the iface name or
-    None if SSH wasn't used / the resolution failed.
-    """
-    if not ssh_client_env:
-        return None
-    # ``"   ".split()`` returns ``[]`` so guard before indexing — a
-    # whitespace-only SSH_CLIENT shouldn't crash the bind path.
-    parts = str(ssh_client_env).split()
+    """Interface of the SSH session in ``$SSH_CLIENT``, if there is one."""
+    parts = str(ssh_client_env or "").split()
     if not parts:
         return None
-    src_ip = parts[0]
-    if not src_ip:
-        return None
-    if run is None:
-        import subprocess as _sp
-        run = lambda cmd: _sp.run(cmd, capture_output=True, text=True,
-                                  timeout=5)
+    return collect_route_iface(parts[0], run)
+
+
+DEFAULT_ROUTE = "the server's default route goes over it"
+THIS_CONNECTION = "you are connected to the server through it"
+SSH_SESSION = "an SSH session goes over it"
+
+
+def collect_management_ifaces(
+    *,
+    remote_addr: Optional[str] = None,
+    local_addr: Optional[str] = None,
+    ssh_client_env: Optional[str] = None,
+    run=None,
+) -> Dict[str, str]:
+    """``{interface: why it is protected}``, cards under VLANs included.
+
+    ``remote_addr`` is the caller of this request, ``local_addr`` the
+    address of this server it connected to. Raises ``SafetyCheckError``
+    when one of the questions cannot be answered.
+    """
+    tops: Dict[str, str] = {}
+
+    here = collect_address_iface(local_addr, run) if local_addr else None
+    if here:
+        tops[here] = THIS_CONNECTION
     try:
-        result = run(["ip", "-o", "route", "get", src_ip])
-    except Exception:
-        return None
-    out = getattr(result, "stdout", "") or ""
-    parts = out.split()
-    if "dev" in parts:
-        i = parts.index("dev")
-        if i + 1 < len(parts):
-            return parts[i + 1]
+        back = collect_route_iface(remote_addr, run)
+        if back:
+            tops.setdefault(back, THIS_CONNECTION)
+    except SafetyCheckError:
+        # The own address already told which card it is.
+        if not here:
+            raise
+    ssh = collect_ssh_client_iface(ssh_client_env, run)
+    if ssh:
+        tops.setdefault(ssh, SSH_SESSION)
+    for iface in sorted(collect_default_route_ifaces(run)):
+        tops.setdefault(iface, DEFAULT_ROUTE)
+    tops.pop("lo", None)
+
+    out = dict(tops)
+    for top, why in tops.items():
+        for lower in sorted(_resolve_underlying_ifaces(top) - {top}):
+            out.setdefault(lower, f"{top} runs on it, and {why}")
+    return out
+
+
+def protected_iface(names: Iterable[str],
+                    management: Dict[str, str]) -> Optional[str]:
+    """The first of ``names`` that is protected, or None."""
+    for name in names:
+        name = str(name or "").strip().split("@", 1)[0]
+        if name and name in management:
+            return name
     return None

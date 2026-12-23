@@ -86,11 +86,13 @@ def test_install_dpdk_and_install_rdma_mutually_exclude():
         r"def api_admin_install_rdma\(\)[\s\S]+?(?=\n@app\.route|\ndef [a-z_])",
         src,
     ).group(0)
-    assert "_ADMIN_INSTALL_RDMA_STATE" in dpdk_body, (
+    # Both ask one helper; what it answers is checked in
+    # tests/test_admin_console_guards.py.
+    assert '_install_refusal("dpdk", force)' in dpdk_body, (
         "install_dpdk doesn't check RDMA state — parallel runs "
         "wedge on dpkg lock"
     )
-    assert "_ADMIN_INSTALL_STATE" in rdma_body, (
+    assert '_install_refusal("rdma", force)' in rdma_body, (
         "install_rdma doesn't check DPDK state — same issue"
     )
 
@@ -107,12 +109,12 @@ def test_install_handlers_support_force_kill():
         assert "force" in body, (
             f"{func} doesn't accept a force flag"
         )
-        assert re.search(
-            r"proc\.terminate\(\)",
-            body,
-        ), (
-            f"{func} doesn't SIGTERM the previous process on force=1"
-        )
+    # The shared helper stops the unit too: ending systemd-run alone
+    # left the install itself running.
+    stop = re.search(
+        r"def _stop_install\([\s\S]+?(?=\ndef [a-z_])", src).group(0)
+    assert "proc.terminate()" in stop
+    assert '"systemctl", "stop"' in stop
 
 
 def test_install_dpdk_prunes_old_logs():

@@ -89,11 +89,13 @@ def test_iface_action_safety_check_defined():
         src,
     )
     body = m.group(0)
-    # Reads default-route + ssh-client iface.
-    assert "collect_default_route_iface" in body
-    assert "collect_ssh_client_iface" in body
-    # And checks active-stream conflicts.
-    assert "stream_tracker.get_stream_stats" in body
+    # Streams only; the management card has its own check, which force
+    # alone does not skip. tests/test_admin_console_guards.py runs both.
+    assert "_card_streams_refusal(" in body
+    assert "stream_tracker.get_stream_stats" in src
+    refusals = re.search(
+        r"def _iface_refusals[\s\S]+?(?=\n# )", src).group(0)
+    assert "_management_card_refusal(" in refusals
     # Up is harmless — skipped.
     assert 'action == "up"' in body
 
@@ -108,8 +110,7 @@ def test_down_endpoint_supports_force_override():
     assert "_strict_true" in body, (
         "down endpoint not parsing force boolean strictly"
     )
-    assert '"IFACE_DOWN_UNSAFE"' in body
-    assert '"can_force": True' in body
+    assert '_iface_refusals(iface, "down", body, "IFACE_DOWN_UNSAFE")' in body
 
 
 def test_reset_endpoint_uses_down_sleep_up_sequence():

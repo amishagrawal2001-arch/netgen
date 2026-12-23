@@ -261,22 +261,28 @@ def test_check_bind_safe_refuses_physical_parent_of_vlan_mgmt(tmp_path, monkeypa
     monkeypatch.setattr(_mod.os.path, "exists", _fake_exists)
     import builtins
     monkeypatch.setattr(builtins, "open", _fake_open)
-    reason = _mod.check_bind_safe(
-        "eno1", default_route_iface="eno1.100"
-    )
-    assert reason is not None
-    assert "default route" in reason
+    cards = _management_cards(_mod, "eno1.100")
+    assert _mod.protected_iface(["eno1"], cards) == "eno1"
+    assert "default route" in cards["eno1"]
+
+
+def _management_cards(_mod, default_route_card):
+    from types import SimpleNamespace
+    return _mod.collect_management_ifaces(run=lambda cmd: SimpleNamespace(
+        returncode=0,
+        stdout=f"default via 10.0.0.1 dev {default_route_card}\n"))
 
 
 def test_check_bind_safe_still_matches_exact_iface():
-    from utils.dpdk_bind_safety import check_bind_safe
-    reason = check_bind_safe("eno1", default_route_iface="eno1")
-    assert reason is not None
+    from utils import dpdk_bind_safety as _mod
+    cards = _management_cards(_mod, "eno1")
+    assert _mod.protected_iface(["eno1"], cards) == "eno1"
 
 
 def test_check_bind_safe_returns_none_for_unrelated():
-    from utils.dpdk_bind_safety import check_bind_safe
-    assert check_bind_safe("eth99", default_route_iface="eno1") is None
+    from utils import dpdk_bind_safety as _mod
+    cards = _management_cards(_mod, "eno1")
+    assert _mod.protected_iface(["eth99"], cards) is None
 
 
 # --- DPDK-7: orphan regex widened to non-UUID ----------------------

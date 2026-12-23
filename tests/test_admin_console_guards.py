@@ -1,0 +1,532 @@
+"""Things on the admin console that can cut people off or stop tests.
+
+The management card is refused by bind, unbind, down, reset and address
+removal however the request names it, and also when the check itself does
+not work. Restart, reboot and upgrade say what they stop.
+"""
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import zipfile
+
+import pytest
+
+from tests.admin_console_host import PAGE, saved_binds, server  # noqa: F401
+from utils.dpdk_bind_safety import (
+    SafetyCheckError, collect_management_ifaces, protected_iface,
+)
+
+CALLER = {"REMOTE_ADDR": "10.9.9.9"}
+
+
+def post(server, path, body=None, **kw):
+    kw.setdefault("environ_base", CALLER)
+    return server.client.post(path, json=body or {}, **kw)
+
+
+# ---- which cards are protected ----
+
+def test_default_routes_of_both_families_are_protected(server):
+    server.host.default4 = (
+        "default proto static metric 100 \\\tnexthop via 10.0.0.1 dev eno1 "
+        "weight 1 \\\tnexthop via 10.1.0.1 dev eno2 weight 1\n")
+    server.host.default6 = "default via fe80::1 dev ens9 proto ra\n"
+    cards = collect_management_ifaces()
+    assert set(cards) == {"eno1", "eno2", "ens9"}
+
+
+def test_the_card_of_this_connection_is_protected(server):
+    server.host.routes["192.0.2.7"] = "ens2f0"
+    assert "ens2f0" in collect_management_ifaces(remote_addr="192.0.2.7")
+    # The address the caller connected to answers it without a route.
+    assert "ens2f0" in collect_management_ifaces(
+        remote_addr="198.51.100.1", local_addr="::ffff:10.0.0.6")
+
+
+def test_a_caller_on_the_server_itself_protects_no_card(server):
+    server.host.default4 = ""
+    assert collect_management_ifaces(remote_addr="127.0.0.1",
+                                     local_addr="127.0.0.1") == {}
+
+
+def test_cards_below_vlan_bond_and_bridge_are_protected(server):
+    server.host.card("eno2", "0000:01:00.1", "tg3")
+    server.host.on_top("bond0", "eno1", "eno2")
+    server.host.on_top("bond0.100", "bond0")
+    server.host.on_top("br0", "bond0.100")
+    server.host.default4 = "default via 10.0.0.1 dev br0\n"
+    cards = collect_management_ifaces()
+    assert {"br0", "bond0.100", "bond0", "eno1", "eno2"} <= set(cards)
+    assert "br0 runs on it" in cards["eno2"]
+    assert protected_iface(["ens2f0"], cards) is None
+
+
+def test_a_check_that_fails_raises(server):
+    server.host.ip_broken = True
+    with pytest.raises(SafetyCheckError):
+        collect_management_ifaces()
+
+
+# ---- every way to take the management card away ----
+
+TAKE_AWAY = [
+    ("/api/dpdk/bind", {"interface": "eno1"}),
+    ("/api/dpdk/bind", {"pci": "0000:01:00.0"}),
+    ("/api/dpdk/bind", {"interface": "ens2f0", "pci": "0000:01:00.0"}),
+    ("/api/dpdk/unbind", {"pci": "0000:01:00.0"}),
+    ("/api/admin/iface/eno1/down", {}),
+    ("/api/admin/iface/eno1/reset", {}),
+    ("/api/interfaces/eno1/admin", {"state": "down"}),
+    ("/api/interface/reset", {"interface": "TG 0 - Port: eno1"}),
+    ("/api/admin/interface_ip", {"iface": "eno1", "action": "remove",
+                                 "address": "10.0.0.5", "prefix_len": 24}),
+]
+
+
+@pytest.fixture
+def sys_class_net(monkeypatch):
+    """/api/interfaces/<name>/admin looks the card up in /sys itself."""
+    real = os.path.isdir
+    monkeypatch.setattr(os.path, "isdir", lambda p: (
+        True if str(p).startswith("/sys/class/net/") else real(p)))
+
+
+def changed_something(server):
+    return [c for c in server.host.commands
+            if server.script in c or c[:3] == ["ip", "link", "set"]
+            or c[:3] in (["ip", "addr", "del"], ["ip", "addr", "flush"])]
+
+
+@pytest.mark.parametrize("path,body", TAKE_AWAY)
+def test_management_card_needs_its_name_typed(server, sys_class_net,
+                                              path, body):
+    for extra in ({}, {"force": True}, {"force": True, "confirm": "ens2f0"},
+                  {"confirm": "eno1"}):
+        r = post(server, path, {**body, **extra})
+        answer = r.get_json()
+        assert r.status_code == 409, (extra, answer)
+        assert answer["code"] == "MANAGEMENT_CARD"
+        assert answer["can_force"] is True
+        assert answer["type_to_confirm"] == "eno1"
+        assert "management card" in answer["error"]
+    assert changed_something(server) == []
+
+
+@pytest.mark.parametrize("path,body", TAKE_AWAY)
+def test_a_failed_check_refuses(server, sys_class_net, path, body):
+    server.host.ip_broken = True
+    body = {k: (v.replace("eno1", "ens2f0") if isinstance(v, str) else v)
+            for k, v in body.items()}
+    r = post(server, path.replace("eno1", "ens2f0"), {**body, "force": True})
+    assert r.status_code == 409
+    assert r.get_json()["code"] == "MANAGEMENT_CARD"
+    assert "could not check" in r.get_json()["error"]
+    assert changed_something(server) == []
+
+
+def test_typing_the_name_goes_on(server, sys_class_net):
+    server.host.answer("ip", "link", "set")
+    server.host.answer("ip", "addr", "del")
+    typed = {"force": True, "confirm": "eno1"}
+    assert post(server, "/api/admin/iface/eno1/down", typed).status_code == 200
+    assert post(server, "/api/interfaces/eno1/admin",
+                {"state": "down", **typed}).status_code == 200
+    r = post(server, "/api/admin/interface_ip", {
+        "iface": "eno1", "action": "remove", "address": "10.0.0.5",
+        "prefix_len": 24, **typed})
+    assert r.status_code == 200
+
+
+def test_test_cards_work_without_force(server, sys_class_net):
+    server.host.answer("ip", "link", "set")
+    server.host.answer("ip", "addr", "del")
+    assert post(server, "/api/dpdk/bind",
+                {"interface": "ens2f0"}).status_code == 200
+    assert post(server, "/api/admin/iface/ens2f0/down").status_code == 200
+    assert post(server, "/api/interfaces/ens2f0/admin",
+                {"state": "down"}).status_code == 200
+    r = post(server, "/api/admin/interface_ip", {
+        "iface": "ens2f0", "action": "remove", "address": "10.0.0.6",
+        "prefix_len": 24})
+    assert r.status_code == 200
+
+
+def test_switching_the_management_card_on_is_never_refused(
+        server, sys_class_net):
+    server.host.answer("ip", "link", "set")
+    assert post(server, "/api/interfaces/eno1/admin",
+                {"state": "up"}).status_code == 200
+
+
+# ---- bind ----
+
+@pytest.fixture
+def drivers(server, monkeypatch):
+    real = os.readlink
+
+    def readlink(path, *a, **k):
+        m = re.match(r"/sys/bus/pci/devices/([^/]+)/driver$", str(path))
+        if m:
+            return "/x/" + (server.host.pci / m[1] / "driver-name").read_text()
+        return real(path, *a, **k)
+    monkeypatch.setattr(os, "readlink", readlink)
+
+
+def test_a_forced_bind_of_the_management_card_is_not_saved(server, drivers):
+    typed = {"interface": "eno1", "force": True, "confirm": "eno1"}
+    r = post(server, "/api/dpdk/bind", typed)
+    assert r.status_code == 200
+    assert r.get_json()["persisted"] is False
+    assert "reboot gives it back" in r.get_json()["message"]
+    assert saved_binds(server) == []
+    # Unbind still knows which driver to give it back to.
+    post(server, "/api/dpdk/unbind", {"pci": "0000:01:00.0", **typed})
+    assert server.host.commands[-1][-2:] == ["--kernel-driver", "tg3"]
+
+
+def test_an_older_saved_bind_of_the_management_card_goes(server, drivers):
+    server.srv._dpdk_persist_bind("0000:01:00.0", "vfio-pci", "eno1")
+    post(server, "/api/dpdk/bind",
+         {"interface": "eno1", "force": True, "confirm": "eno1"})
+    assert saved_binds(server) == []
+
+
+def test_a_normal_bind_is_saved_with_its_driver(server, drivers):
+    r = post(server, "/api/dpdk/bind", {"interface": "ens2f0"})
+    assert r.get_json()["persisted"] is True
+    assert saved_binds(server)[0]["original_driver"] == "ice"
+
+
+def test_forcing_past_no_driver_does_not_skip_the_management_check(
+        server, drivers):
+    r = post(server, "/api/dpdk/bind", {"interface": "eno1"})
+    # Both reasons are in the text, so none comes as a surprise later.
+    assert r.get_json()["code"] == "MANAGEMENT_CARD"
+    assert "does not support" in r.get_json()["error"]
+    r = post(server, "/api/dpdk/bind", {"interface": "eno1", "force": True})
+    assert r.status_code == 409
+
+
+def test_bind_with_a_running_stream_keeps_the_code_clients_know(server):
+    server.streams.rows = [{"stream_id": "a", "interface": "ens2f0"}]
+    r = post(server, "/api/dpdk/bind", {"interface": "ens2f0"})
+    assert (r.status_code, r.get_json()["code"]) == (409, "BIND_UNSAFE")
+    assert r.get_json()["streams"] == 1
+    r = post(server, "/api/dpdk/bind", {"interface": "ens2f0", "force": True})
+    assert r.status_code == 200
+
+
+# ---- unbind ----
+
+def bound(server, name="ens2f0", pci="0000:2b:00.0"):
+    """DPDK owns the card: Linux has no name for it, only our record."""
+    server.srv._dpdk_persist_bind(pci, "vfio-pci", name, "ice")
+    (server.host.pci / pci / "net" / name).rmdir()
+    (server.host.pci / pci / "net").rmdir()
+
+
+def test_unbind_refuses_while_streams_use_the_card(server):
+    bound(server)
+    server.streams.rows = [
+        {"stream_id": "a", "interface": "ens2f0"},
+        {"stream_id": "b", "interface": "x", "rx_interface": "ens2f0"}]
+    r = post(server, "/api/dpdk/unbind", {"pci": "0000:2b:00.0"})
+    answer = r.get_json()
+    assert (r.status_code, answer["code"]) == (409, "STREAMS_RUNNING")
+    assert answer["streams"] == 2 and "Stop them first" in answer["error"]
+    r = post(server, "/api/dpdk/unbind",
+             {"pci": "0000:2b:00.0", "force": True})
+    assert r.status_code == 200
+
+
+def test_unbind_sees_traffic_workers_by_pci_address(server, monkeypatch):
+    from types import SimpleNamespace
+    from utils import dpdk_orphans
+    monkeypatch.setattr(dpdk_orphans, "find_dpdk_workers", lambda **_k: [
+        SimpleNamespace(bdf="0000:2b:00.0", stream_id="s", pid=9)])
+    r = post(server, "/api/dpdk/unbind", {"pci": "0000:2b:00.0"})
+    assert r.get_json()["code"] == "STREAMS_RUNNING"
+
+
+@pytest.mark.parametrize("name", ["bnxt_en; reboot", "--force", "a b", "../x"])
+def test_unbind_passes_only_plain_driver_names(server, name):
+    bound(server)
+    r = post(server, "/api/dpdk/unbind",
+             {"pci": "0000:2b:00.0", "kernel_driver": name})
+    assert r.status_code == 200
+    assert server.host.commands[-1][-1] == "ice"
+
+
+def test_unbind_says_when_linux_did_not_get_the_card_back(server):
+    server.host.answer(
+        server.script, "unbind",
+        out="Could not return this card. A server reboot is needed.")
+    r = post(server, "/api/dpdk/unbind", {"pci": "0000:2b:00.0"})
+    assert r.get_json()["success"] is True       # released clients read this
+    assert r.get_json()["reboot_needed"] is True
+    assert "server reboot" in r.get_json()["message"]
+
+
+# ---- the bind script must not drop other cards ----
+
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                      "resources", "dpdk", "dpdk_bind.sh")
+
+
+def reload_driver(tmp_path, cards, force="0"):
+    """Run reload_kernel_driver with rmmod and modprobe replaced."""
+    folder = tmp_path / "bus/pci/drivers/bnxt_en"
+    folder.mkdir(parents=True)
+    for card in cards:
+        (folder / card).mkdir()
+    with open(SCRIPT) as f:
+        text = f.read()
+    functions = "\n".join(
+        re.search(rf"^{name}\(\) \{{\n.*?^\}}", text, re.S | re.M)[0]
+        for name in ("other_cards_on_driver", "reload_kernel_driver"))
+    return subprocess.run(
+        ["bash", "-c", f"""set -euo pipefail
+        log_warning() {{ echo "WARN $*"; }}
+        rmmod() {{ echo "rmmod $*"; }}
+        modprobe() {{ echo "modprobe $*"; }}
+        sleep() {{ :; }}
+        {functions}
+        reload_kernel_driver bnxt_en 0000:8a:00.0 {force} || echo skipped"""],
+        capture_output=True, text=True, timeout=20,
+        env={**os.environ, "NETGEN_SYSFS": str(tmp_path)}).stdout
+
+
+def test_driver_is_not_reloaded_while_other_cards_use_it(tmp_path):
+    out = reload_driver(tmp_path, ["0000:8a:00.1"])
+    assert "rmmod" not in out and "skipped" in out
+    assert "0000:8a:00.1" in out
+
+
+def test_driver_reload_for_the_only_card_or_with_force(tmp_path):
+    out = reload_driver(tmp_path / "a", ["0000:8a:00.0"])
+    assert "rmmod bnxt_en" in out and "modprobe bnxt_en" in out
+    out = reload_driver(tmp_path / "b", ["0000:8a:00.1"], force="1")
+    assert "rmmod bnxt_en" in out
+
+
+def test_the_script_unloads_a_driver_only_through_that_check():
+    with open(SCRIPT) as f:
+        lines = [x.strip() for x in f if x.strip().startswith("rmmod")]
+    assert lines == ['rmmod "$driver" 2>/dev/null || true']
+
+
+# ---- restart, reboot, upgrade ----
+
+STOPPING = ["/api/system/restart_service", "/api/system/reboot"]
+
+
+@pytest.mark.parametrize("path", STOPPING)
+def test_the_page_is_told_what_a_restart_stops(server, path):
+    server.streams.rows = [{"stream_id": str(i)} for i in range(4)]
+    server.host.devices = [{}] * 12
+    r = post(server, path, headers=PAGE)
+    answer = r.get_json()
+    assert (r.status_code, answer["code"]) == (409, "STREAMS_RUNNING")
+    assert (answer["streams"], answer["devices"]) == (4, 12)
+    assert "4 running streams" in answer["error"]
+    assert "12 running devices" in answer["error"]
+    assert not server.host.commands
+    assert post(server, path, {"force": True},
+                headers=PAGE).status_code == 200
+
+
+@pytest.mark.parametrize("path", STOPPING)
+def test_the_desktop_client_gets_its_answer_and_the_numbers(server, path):
+    server.streams.rows = [{"stream_id": "a"}]
+    r = post(server, path, {"delay_s": 5})
+    assert r.status_code == 200
+    assert r.get_json()["ok"] is True and r.get_json()["delay_s"] == 5
+    assert r.get_json()["streams"] == 1
+
+
+@pytest.mark.parametrize("path", STOPPING)
+def test_nothing_running_needs_no_question(server, path):
+    assert post(server, path, headers=PAGE).status_code == 200
+
+
+def install_running(server, kind="dpdk"):
+    from types import SimpleNamespace
+    server.srv._job_states()[kind].update(
+        process=SimpleNamespace(poll=lambda: None), log_path="/x/log",
+        started_at="2026-12-23T19:40:00")
+
+
+@pytest.mark.parametrize("path,body", [
+    *((p, {}) for p in STOPPING),
+    ("/api/dpdk/bind", {"interface": "ens2f0"}),
+    ("/api/dpdk/unbind", {"pci": "0000:2b:00.0"}),
+])
+def test_an_install_blocks_what_would_break_it(server, path, body):
+    install_running(server)
+    r = post(server, path, body)
+    answer = r.get_json()
+    assert (r.status_code, answer["code"]) == (409, "BUSY")
+    assert answer["error"].startswith("The DPDK install is running.")
+    assert not server.host.ran(server.script)
+    assert post(server, path, {**body, "force": True}).status_code == 200
+
+
+def test_only_one_install_at_a_time(server):
+    install_running(server, "rdma")
+    r = post(server, "/api/admin/install_dpdk", {"force": True})
+    assert (r.status_code, r.get_json()["code"]) == (409, "BUSY")
+    assert r.get_json()["rdma_log_path"] == "/x/log"
+    r = post(server, "/api/admin/install_rdma")
+    assert "already running" in r.get_json()["error"]
+    assert r.get_json()["log_path"] == "/x/log"
+
+
+# ---- installs and upgrades: what the server knows about them ----
+
+def test_an_unknown_unit_is_not_a_success(server):
+    # systemd answers 0 for a unit it has forgotten.
+    server.host.answer("systemctl", "is-active", code=3, out="inactive\n")
+    server.host.answer("systemctl", "show",
+                       out="ExecMainStatus=0\nLoadState=not-found\n")
+    assert server.srv._systemd_unit_state("x.service") == (False, None)
+    server.host.answer("systemctl", "show",
+                       out="ExecMainStatus=3\nLoadState=loaded\n")
+    assert server.srv._systemd_unit_state("x.service") == (False, 3)
+
+
+def test_an_upgrade_counts_as_running_while_its_unit_runs(server):
+    from types import SimpleNamespace
+    # The launcher itself ends at once.
+    server.srv._ADMIN_UPGRADE_STATE.update(
+        process=SimpleNamespace(poll=lambda: 0), systemd_unit="u.service",
+        started_at="2026-12-23T19:40:00")
+    server.host.answer("systemctl", "is-active", out="active\n")
+    assert server.srv._busy()["kind"] == "upgrade"
+    r = server.client.post("/api/admin/upgrade_wheel", data={
+        "wheel": (io.BytesIO(b"x"), "ostg_trafficgen-1-py3-none-any.whl")})
+    assert (r.status_code, r.get_json()["code"]) == (409, "BUSY")
+
+
+@pytest.mark.parametrize("log,code", [
+    ("Successfully installed ostg-trafficgen-1\n"
+     "[INFO] netgen-server upgrade complete.\n", 0),
+    ("Successfully installed ostg-trafficgen-1\n"
+     "[ERROR] Post-upgrade import check failed:\n", 1),
+    ("Successfully installed ostg-trafficgen-1\n", 0),
+    ("still going\n", None),
+])
+def test_upgrade_result_from_its_log(server, tmp_path, log, code):
+    path = tmp_path / "log"
+    path.write_text(log)
+    assert server.srv._infer_upgrade_rc_from_log(str(path)) == code
+
+
+def test_a_finished_install_is_known_after_a_server_restart(
+        server, tmp_path):
+    srv = server.srv
+    log = tmp_path / "log"
+    log.write_text("  Step 5: Building DPDK\nninja: failed\n")
+    code = tmp_path / "code"
+    srv._install_started("dpdk", None, str(log), "netgen-x.service",
+                         str(code))
+    for state in srv._job_states().values():        # the new process
+        state.update({k: None for k in state})
+    srv._install_state_load()
+    server.host.answer("systemctl", "is-active", out="active\n")
+    assert srv._busy()["text"] == "The DPDK install is running."
+    assert srv._last_install() is None
+
+    code.write_text("1\n")
+    server.host.answer("systemctl", "is-active", out="inactive\n")
+    server.host.answer("systemctl", "show",
+                       out="ExecMainStatus=0\nLoadState=not-found\n")
+    assert srv._busy()["kind"] == ""
+    last = srv._last_install()
+    assert (last["kind"], last["ok"]) == ("dpdk", False)
+    assert "failed at step 5 (Building DPDK)" in last["text"]
+    assert last["log_path"] == str(log)
+    answer = server.client.get("/api/admin/install_dpdk/log").get_json()
+    assert (answer["running"], answer["return_code"]) == (False, 1)
+
+
+def test_a_dpdk_install_that_needs_a_reboot_worked(server):
+    server.srv._ADMIN_INSTALL_STATE.update(
+        started_at="2026-12-23T19:40:00", finished_at="2026-12-23T19:58:00",
+        return_code=75)
+    last = server.srv._last_install()
+    assert last["ok"] is True and "reboot is needed" in last["text"]
+    assert last["started"].startswith("2026-12-23T19:40:00")
+
+
+def test_the_exit_code_is_kept_for_later(tmp_path):
+    import run_tgen_server as srv       # without the pretend host: runs sh
+    path = str(tmp_path / "code")
+    r = subprocess.run(srv._keep_exit_code(["sh", "-c", "exit 7"], path))
+    assert r.returncode == 7
+    assert srv._read_exit_code(path) == 7
+
+
+def test_a_restarted_server_remembers_who_restarts_it(server):
+    """Without the mode it took a finished tarball upgrade for a plain
+    one and restarted a second time."""
+    srv = server.srv
+    srv._ADMIN_UPGRADE_STATE["upgrade_mode"] = "tarball:netgen-upgrade"
+    srv._admin_upgrade_persist()
+    srv._ADMIN_UPGRADE_STATE["upgrade_mode"] = None
+    srv._admin_upgrade_load()
+    assert srv._ADMIN_UPGRADE_STATE["upgrade_mode"] == "tarball:netgen-upgrade"
+
+
+# ---- upload ----
+
+def wheel():
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as z:
+        z.writestr("ostg_trafficgen-1.dist-info/METADATA",
+                   "Name: ostg-trafficgen\n")
+    data.seek(0)
+    return data
+
+
+def upload(server, **kw):
+    return server.client.post(
+        "/api/admin/upgrade_wheel", environ_base=CALLER, data={
+            "wheel": (wheel(), "ostg_trafficgen-1-py3-none-any.whl"),
+            **kw.pop("form", {})}, **kw)
+
+
+def test_uploads_go_to_a_private_new_folder(server, monkeypatch):
+    folders = []
+    for _ in range(2):
+        server.srv._ADMIN_UPGRADE_STATE.update(process=None,
+                                               systemd_unit=None)
+        r = upload(server)
+        assert r.status_code == 200, r.get_json()
+        assert len(r.get_json()["sha256"]) == 64
+        path = server.srv._ADMIN_UPGRADE_STATE["wheel_path"]
+        folders.append(os.path.dirname(path))
+        assert os.path.isfile(path)
+        assert stat.S_IMODE(os.stat(folders[-1]).st_mode) == 0o700
+    base = server.srv._UPGRADE_UPLOAD_DIR
+    assert stat.S_IMODE(os.stat(base).st_mode) == 0o700
+    assert folders[0] != folders[1]
+    assert os.listdir(base) == [os.path.basename(folders[1])]
+    assert not server.srv._UPGRADE_UPLOAD_DIR.startswith("/tmp/netgen")
+
+
+def test_upload_from_the_page_asks_before_it_stops_streams(server):
+    server.streams.rows = [{"stream_id": "a"}]
+    r = upload(server, headers=PAGE)
+    assert (r.status_code, r.get_json()["code"]) == (409, "STREAMS_RUNNING")
+    assert upload(server, headers=PAGE,
+                  form={"force": "true"}).status_code == 200
+
+
+def test_upload_from_the_desktop_client_works_as_before(server):
+    server.streams.rows = [{"stream_id": "a"}]
+    r = upload(server)
+    assert r.status_code == 200 and r.get_json()["ok"] is True
+    assert r.get_json()["streams"] == 1

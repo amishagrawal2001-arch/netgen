@@ -180,7 +180,7 @@ def test_install_dpdk_holds_lock_around_spawn():
     )
     # Inside the lock, re-check the state.
     assert re.search(
-        r"with _ADMIN_INSTALL_LOCK:\s*\n[\s\S]{0,500}?_ADMIN_INSTALL_STATE\.get\([\"']process[\"']\)",
+        r"with _ADMIN_INSTALL_LOCK:\s*\n\s*refused = _install_refusal\(\"dpdk\", False\)",
         body,
     ), "Lock doesn't wrap a re-check of _ADMIN_INSTALL_STATE"
     # Popen is INSIDE the lock context.
@@ -191,7 +191,7 @@ def test_install_dpdk_holds_lock_around_spawn():
     # State set is INSIDE the lock context (must precede the
     # final `return jsonify(...)` AND be after the Popen).
     assert re.search(
-        r'with _ADMIN_INSTALL_LOCK:[\s\S]{0,2000}?_ADMIN_INSTALL_STATE\[[\"\']process[\"\']\]\s*=\s*new_proc',
+        r'with _ADMIN_INSTALL_LOCK:[\s\S]{0,2000}?\n            _install_started\("dpdk", new_proc',
         body,
     ), "_ADMIN_INSTALL_STATE['process'] assignment not under lock"
 

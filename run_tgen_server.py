@@ -863,6 +863,514 @@ def _is_safe_iface_name(name) -> bool:
         return False
     return bool(_IFACE_NAME_RE.match(name))
 
+
+# ---- Checks before something that can cut people off or stop tests ----
+#
+# Every refusal is a 409 with "error" (a sentence for the operator),
+# "code", "can_force" and "type_to_confirm". Sending "force": true goes on.
+# For the management card that is not enough: "confirm" must hold the
+# card's name too, so a client that always forces cannot cut people off.
+
+_RE_PCI_ADDRESS = re.compile(
+    r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+# Drivers that hand a card to DPDK; never the one to give it back to.
+_DPDK_KERNEL_DRIVERS = {None, "", "vfio-pci", "igb_uio", "uio_pci_generic"}
+
+_CARD_ACTIONS = {
+    "bind": "Binding it to DPDK",
+    "unbind": "Unbinding it",
+    "down": "Turning it off",
+    "reset": "Resetting it",
+    "address": "Removing this address",
+}
+
+
+def _this_connection():
+    """(caller's address, this server's address) of the current request."""
+    try:
+        local = request.environ["werkzeug.socket"].getsockname()[0]
+    except Exception:
+        local = None
+    return request.remote_addr, local
+
+
+def _management_ifaces():
+    """{interface: why it is protected}. Raises when it can't be told."""
+    from utils.dpdk_bind_safety import collect_management_ifaces
+    remote, local = _this_connection()
+    return collect_management_ifaces(
+        remote_addr=remote, local_addr=local,
+        ssh_client_env=os.environ.get("SSH_CLIENT"),
+    )
+
+
+def _management_card_refusal(action, interface=None, pci=None):
+    """Why `action` must not touch this card, or None.
+
+    Looks the card up by name and by PCI address, because a request may
+    carry only one of them. A check that does not work counts as a no.
+    """
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_for_pci, protected_iface,
+    )
+    doing = _CARD_ACTIONS[action]
+    name = str(interface or "").strip().split("@", 1)[0]
+    if not pci and name and _is_safe_iface_name(name):
+        pci = _get_pci_from_interface(name)
+    try:
+        names = [name] + sorted(ifaces_for_pci(pci))
+        management = _management_ifaces()
+    except SafetyCheckError as exc:
+        card = name or pci or ""
+        logging.warning(f"[CARD CHECK] {action} of {card} refused: {exc}")
+        return {
+            "error": (
+                f"The server could not check whether {card} is its "
+                f"management card. {doing} can cut you off from the server."
+            ),
+            "code": "MANAGEMENT_CARD", "can_force": True,
+            "type_to_confirm": card, "interface": card,
+        }
+    hit = protected_iface(names, management)
+    if not hit:
+        return None
+    return {
+        "error": (
+            f"{hit} is the management card: {management[hit]}. {doing} cuts "
+            f"you off until someone works at the server itself."
+        ),
+        "code": "MANAGEMENT_CARD", "can_force": True,
+        "type_to_confirm": hit, "interface": hit,
+    }
+
+
+def _confirmed(refusal, body):
+    """Did the caller force this and, where needed, type the card name?"""
+    if not _strict_true(body.get("force", False)):
+        return False
+    typed = refusal.get("type_to_confirm") or ""
+    return not typed or str(body.get("confirm") or "").strip() == typed
+
+
+def _refused(action, refusals, target=None):
+    """409 with the first refusal; the text names all of them, so nobody
+    forces past a second danger without having read it."""
+    first = dict(refusals[0])
+    first["error"] = " ".join(r["error"] for r in refusals)
+    first.setdefault("can_force", True)
+    first.setdefault("type_to_confirm", "")
+    _admin_audit(action, target, rc="refused", code=first["code"])
+    return jsonify({"ok": False, "success": False, **first}), 409
+
+
+def _count(number, one, many=None):
+    return f"{number} {one if number == 1 else (many or one + 's')}"
+
+
+def _streams_on_card(names, pci=None):
+    """Ids of the streams that send or receive on a card.
+
+    A card that DPDK owns has no kernel name, so its traffic workers are
+    also looked up by PCI address. Raises when the list can't be read.
+    """
+    names = {str(n).strip() for n in names if n}
+    ids = set()
+    for row in stream_tracker.get_stream_stats() or []:
+        cards = {str(row.get(k) or "").split(" - ")[-1].split(":")[-1].strip()
+                 for k in ("interface", "rx_interface")}
+        cards |= {row.get("interface"), row.get("rx_interface")}
+        if names & cards:
+            ids.add(row.get("stream_id"))
+    if pci:
+        from utils.dpdk_orphans import find_dpdk_workers
+        for worker in find_dpdk_workers():
+            if worker.bdf == pci:
+                ids.add(worker.stream_id or f"process {worker.pid}")
+    return ids
+
+
+def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
+    """Refusal while streams use the card, or None."""
+    names = [n for n in names if n]
+    card = names[0] if names else pci
+    try:
+        running = _streams_on_card(names, pci)
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] streams on {card} not readable: {exc}")
+        return {
+            "error": (f"The server could not check whether streams are "
+                      f"running on {card}."),
+            "code": code, "can_force": True, "interface": card,
+        }
+    if not running:
+        return None
+    return {
+        "error": (f"{_count(len(running), 'stream is', 'streams are')} "
+                  f"running on {card}. Stop {'it' if len(running) == 1 else 'them'} "
+                  f"first."),
+        "code": code, "can_force": True, "interface": card,
+        "streams": len(running),
+    }
+
+
+def _card_names(pci):
+    """Kernel names of the card at a PCI address; [] when it has none."""
+    from utils.dpdk_bind_safety import SafetyCheckError, ifaces_for_pci
+    try:
+        return sorted(ifaces_for_pci(pci))
+    except SafetyCheckError:
+        return []
+
+
+def _remember_kernel_driver(pci, name, driver):
+    """Keep the driver a card had, so unbind can give it back even when
+    the bind itself is not saved."""
+    if not (pci and driver):
+        return
+    try:
+        history = _load_bind_history()
+        if (history.get(pci) or {}).get("kernel_driver"):
+            return
+        history[pci] = {"name": name or "", "kernel_driver": driver,
+                        "bound_at": datetime.now().isoformat()}
+        _save_bind_history(history)
+    except Exception as exc:
+        logging.warning(f"[DPDK BIND] driver of {pci} not saved: {exc}")
+
+
+def _names_of_bound_card(pci):
+    """Names a card had before DPDK took it, from the two bind records."""
+    names = []
+    try:
+        with open(_DPDK_BIND_REGISTRY) as f:
+            for bind in (json.load(f) or {}).get("binds") or []:
+                if bind.get("pci") == pci:
+                    names.append(bind.get("iface_name"))
+    except Exception:
+        pass
+    try:
+        names.append((_load_bind_history().get(pci) or {}).get("name"))
+    except Exception:
+        pass
+    return [n for n in names if n]
+
+
+def _called_from_page():
+    """True for the admin page. Browsers name the page a request comes
+    from; the desktop client and scripts do not."""
+    headers = request.headers
+    return bool(headers.get("Origin") or headers.get("Sec-Fetch-Site"))
+
+
+def _running_work():
+    """{"streams": n, "devices": n}; None where it could not be read."""
+    out = {"streams": None, "devices": None}
+    try:
+        out["streams"] = len(stream_tracker.get_stream_stats() or [])
+    except Exception as exc:
+        logging.warning(f"[RUNNING] streams not readable: {exc}")
+    try:
+        out["devices"] = len(device_db.get_all_devices(
+            status_filter="Running", limit=None))
+    except Exception as exc:
+        logging.warning(f"[RUNNING] devices not readable: {exc}")
+    return out
+
+
+def _running_work_refusal(work, device_text):
+    """Refusal for something that stops every stream, or None."""
+    streams, devices = work["streams"], work["devices"]
+    if streams == 0 and devices == 0:
+        return None
+    parts = []
+    if streams is None:
+        parts.append("The server could not check whether streams are running.")
+    elif streams:
+        parts.append(
+            f"This stops {_count(streams, 'running stream')}. "
+            f"{'It does' if streams == 1 else 'They do'} not start again "
+            f"by {'itself' if streams == 1 else 'themselves'}.")
+    if devices:
+        parts.append(f"{_count(devices, 'running device')} {device_text}.")
+    if not parts:
+        return None
+    return {"error": " ".join(parts), "code": "STREAMS_RUNNING",
+            "can_force": True, **work}
+
+
+def _refuse_stop(action, body, work, device_text):
+    """409 answer when a restart, reboot or upgrade should wait, or None.
+
+    An install that would break stops every caller. Running streams and
+    devices stop only the admin page: the desktop client asks its user
+    first and cannot send force, so it gets the numbers in the answer.
+    """
+    if _strict_true(body.get("force", False)):
+        return None
+    refusals = [_busy_refusal()]
+    if _called_from_page():
+        refusals.append(_running_work_refusal(work, device_text))
+    refusals = [r for r in refusals if r]
+    return _refused(action, refusals) if refusals else None
+
+
+# ---- One install or upgrade at a time ----
+
+_JOB_NAMES = {
+    "dpdk": "DPDK install",
+    "rdma": "RDMA install",
+    "upgrade": "netgen upgrade",
+}
+
+
+def _busy(*kinds):
+    """The install or upgrade that runs now: {"kind", "text", "since"}.
+
+    All three are "" when nothing runs. `kinds` limits what is looked at.
+    """
+    for kind in kinds or _JOB_NAMES:
+        state = _job_states()[kind]
+        if _job_result(kind)[0]:
+            return {"kind": kind,
+                    "text": f"The {_JOB_NAMES[kind]} is running.",
+                    "since": _with_timezone(state.get("started_at"))}
+    return {"kind": "", "text": "", "since": ""}
+
+
+def _busy_refusal(*kinds, can_force=True):
+    """Refusal while an install or upgrade runs, or None."""
+    busy = _busy(*kinds)
+    if not busy["kind"]:
+        return None
+    return {"error": f"{busy['text']} Wait until it has finished.",
+            "code": "BUSY", "can_force": can_force, "busy": busy}
+
+
+def _job_states():
+    return {"dpdk": _ADMIN_INSTALL_STATE,
+            "rdma": _ADMIN_INSTALL_RDMA_STATE,
+            "upgrade": _ADMIN_UPGRADE_STATE}
+
+
+def _job_result(kind):
+    """(running, exit code) of an install or upgrade; the code is None
+    while it runs and when nobody knows it.
+
+    The systemd unit is what counts once there is no process to ask: the
+    upgrade always runs detached, and an install outlives a server restart.
+    """
+    state = _job_states()[kind]
+    if state.get("finished_at") and state.get("return_code") is not None:
+        return False, state["return_code"]
+    proc, unit = state.get("process"), state.get("systemd_unit")
+    if unit and (kind == "upgrade" or proc is None):
+        running, code = _systemd_unit_state(unit)
+        if not running and code is None:
+            code = (_infer_upgrade_rc_from_log(state.get("log_path") or "")
+                    if kind == "upgrade" else
+                    _read_exit_code(state.get("exit_code_path")))
+        return running, code
+    if proc is None:
+        return False, None
+    code = proc.poll()
+    return code is None, code
+
+
+def _install_result(kind):
+    """Like _job_result for a DPDK or RDMA install; notes its end once."""
+    state = _job_states()[kind]
+    running, code = _job_result(kind)
+    if state.get("started_at") and not running and \
+            not state.get("finished_at"):
+        state["finished_at"] = (_log_end_time(state.get("log_path"))
+                                or datetime.now().isoformat())
+        state["return_code"] = code
+        _install_state_save()
+    return running, code
+
+
+def _log_end_time(log_path):
+    """When the last line was written, as an ISO time, or None."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(log_path)).isoformat()
+    except (OSError, TypeError):
+        return None
+
+
+def _keep_exit_code(cmd, path):
+    """`cmd`, with its exit code written to `path`.
+
+    systemd forgets a finished install, and a server that was restarted
+    meanwhile has no process to ask.
+    """
+    return ["sh", "-c", '"$@"; code=$?; echo "$code" > "$0"; exit "$code"',
+            path, *cmd]
+
+
+def _read_exit_code(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _install_state_save():
+    """Keep the last DPDK and RDMA install across a server restart."""
+    data = {kind: {k: v for k, v in _job_states()[kind].items()
+                   if k != "process"} for kind in ("dpdk", "rdma")}
+    try:
+        os.makedirs(os.path.dirname(_ADMIN_INSTALL_STATE_FILE), exist_ok=True)
+        tmp = _ADMIN_INSTALL_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, _ADMIN_INSTALL_STATE_FILE)
+    except Exception as exc:
+        logging.debug(f"[INSTALL STATE] not saved: {exc}")
+
+
+def _install_state_load():
+    try:
+        with open(_ADMIN_INSTALL_STATE_FILE) as f:
+            data = json.load(f)
+        for kind in ("dpdk", "rdma"):
+            state = _job_states()[kind]
+            for key, value in (data.get(kind) or {}).items():
+                if key in state and key != "process":
+                    state[key] = value
+    except Exception:
+        pass
+
+
+def _install_started(kind, proc, log_path, unit, exit_code_path):
+    """Record a new install; the caller holds _ADMIN_INSTALL_LOCK."""
+    _job_states()[kind].update({
+        "process": proc, "log_path": log_path, "systemd_unit": unit,
+        "exit_code_path": exit_code_path,
+        "started_at": datetime.now().isoformat(),
+        "finished_at": None, "return_code": None,
+    })
+    _install_state_save()
+    _admin_audit(f"install_{kind}", rc="ok")
+
+
+def _stop_install(kind):
+    """End a running install. Ending systemd-run alone leaves the unit,
+    and with it the install, running."""
+    state = _job_states()[kind]
+    if state.get("systemd_unit"):
+        try:
+            subprocess.run(["systemctl", "stop", state["systemd_unit"]],
+                           capture_output=True, timeout=30)
+        except Exception as exc:
+            logging.warning(f"[INSTALL] unit not stopped: {exc}")
+    proc = state.get("process")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    logging.warning(f"[INSTALL] stopped the running {_JOB_NAMES[kind]}")
+
+
+def _install_refusal(kind, force):
+    """409 answer when an install of `kind` can't start now, or None.
+
+    With force a running install of the same kind is stopped. Another
+    kind is never pushed aside: both wait for the same package lock.
+    The caller holds _ADMIN_INSTALL_LOCK.
+    """
+    others = [k for k in _JOB_NAMES if k != kind]
+    refusal = _busy_refusal(*others, can_force=False)
+    if refusal:
+        # Released clients read the other install's log from this field.
+        other = refusal["busy"]["kind"]
+        refusal[f"{other}_log_path"] = _job_states()[other].get("log_path")
+        return _refused(f"install_{kind}", [refusal])
+    refusal = _busy_refusal(kind)
+    if not refusal:
+        return None
+    if force:
+        _stop_install(kind)
+        return None
+    refusal["error"] = (f"The {_JOB_NAMES[kind]} is already running. Wait "
+                        f"until it has finished.")
+    refusal["log_path"] = _job_states()[kind].get("log_path")
+    return _refused(f"install_{kind}", [refusal])
+
+
+def _last_install():
+    """The install or upgrade that ended last, or None."""
+    done = []
+    for kind, state in _job_states().items():
+        if not state.get("started_at"):
+            continue
+        running, code = (_job_result(kind) if kind == "upgrade"
+                         else _install_result(kind))
+        if running:
+            continue
+        ended = state.get("finished_at") or _log_end_time(
+            state.get("log_path")) or state["started_at"]
+        done.append((ended, kind, code, state))
+    if not done:
+        return None
+    ended, kind, code, state = max(done, key=lambda d: d[0])
+    return {
+        "kind": kind,
+        "started": _with_timezone(state["started_at"]),
+        "ended": _with_timezone(ended),
+        "ok": None if code is None else code in _JOB_OK_CODES[kind],
+        "text": _job_text(kind, code, state),
+        "log_path": state.get("log_path"),
+    }
+
+
+# install_dpdk.sh ends with 75 when it worked but needs a reboot.
+_JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "upgrade": (0,)}
+
+
+def _job_text(kind, code, state):
+    name = _JOB_NAMES[kind]
+    name = name[0].upper() + name[1:]
+    if kind == "upgrade":
+        parts = str(state.get("wheel_name") or "").split("-")
+        if len(parts) > 1:
+            name += f" to {parts[1]}"
+    if code is None:
+        return f"{name} ended, but its result is not known. See the log."
+    if code == 75 and kind == "dpdk":
+        return f"{name} finished. A reboot is needed."
+    if code in _JOB_OK_CODES[kind]:
+        return f"{name} finished."
+    step = None
+    if kind == "dpdk":
+        try:
+            with open(state.get("log_path"), "rb") as f:
+                step = _parse_install_phase(
+                    f.read().decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+    if step:
+        return (f"{name} failed at step {step['current_step']} "
+                f"({step['step_name']}). See the log.")
+    return f"{name} failed. See the log."
+
+
+def _with_timezone(stamp):
+    """An ISO time of this server, with its time zone. "" when unknown."""
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromisoformat(stamp).astimezone().isoformat(
+            timespec="seconds")
+    except (TypeError, ValueError):
+        return ""
+
+
 # Set up logging
 log_level = os.environ.get('OSTG_LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(level=getattr(logging, log_level, logging.INFO), format='%(asctime)s - %(levelname)s - %(message)s')
@@ -13808,8 +14316,11 @@ def cleanup_device_interface():
 
 @app.route("/api/interface/reset", methods=["POST"])
 def reset_interface_with_vlans():
-    """Reset a physical interface and all its associated VLAN interfaces."""
-    data = request.get_json()
+    """Reset a physical interface and all its associated VLAN interfaces.
+
+    Answers 409 for the management card unless "force" is true and
+    "confirm" holds its name."""
+    data = request.get_json(silent=True) or {}
     interface = data.get("interface")
     remove_vlans = data.get("remove_vlans", True)  # Default to True - remove VLAN interfaces
     cleanup_physical = data.get("cleanup_physical", True)  # Default to True - cleanup physical interface IPs
@@ -13830,6 +14341,14 @@ def reset_interface_with_vlans():
         if parts:
             base_interface = parts[-1]
         
+        # Reset removes every address of the card, so the management card
+        # needs its name typed; force alone is not enough.
+        management = _management_card_refusal("reset", base_interface)
+        if management and not _confirmed(management, data):
+            return _refused("interface_reset", [management], base_interface)
+        _admin_audit("interface_reset", base_interface, rc="ok",
+                     force=_strict_true(data.get("force", False)))
+
         logging.info(f"[INTERFACE RESET] Resetting interface '{base_interface}' (normalized from '{interface}')")
         logging.info(f"[INTERFACE RESET] Looking for VLANs associated with base interface: {base_interface}")
         
@@ -18831,7 +19350,12 @@ def _dpdk_unpersist_bind(pci):
 @app.route("/api/dpdk/bind", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1): bind can disconnect the management NIC
 def dpdk_bind():
-    """Bind an interface to DPDK."""
+    """Bind an interface to DPDK.
+
+    Answers 409 when the card is the management card, when DPDK cannot
+    use it, while an install runs or while streams use it. "force": true
+    goes on; the management card also needs its name in "confirm".
+    """
     try:
         import subprocess
         import os
@@ -18864,92 +19388,48 @@ def dpdk_bind():
         if not pci and interface:
             pci = _get_pci_from_interface(interface)
 
-        # v0.5.75: refuse bind when the current kernel driver has no
-        # matching DPDK PMD. tg3 (BCM5719/5720/5717), e1000, e1000e,
-        # r8169 etc. — vfio-pci will mechanically claim the device
-        # but DPDK apps can't use it. Pre-fix the operator clicked
-        # Bind on a tg3 card, watched the screen "hang" for the 30s
-        # subprocess.run window, then saw the card still not enabled
-        # for DPDK. ens10f3 (BCM5719) is the canonical bite. The
-        # operator can still force the bind with force=true — they
-        # may have a custom DPDK build with an out-of-tree PMD.
-        if not force and interface:
-            _drv = None
-            if pci:
-                try:
-                    # /sys/bus/pci/devices/<bdf>/driver is a symlink
-                    # to the driver module dir; basename = driver name.
-                    _drv = os.path.basename(
-                        os.readlink(f"/sys/bus/pci/devices/{pci}/driver")
-                    )
-                except Exception:
-                    pass
-            # v0.5.80: use the module-scope _NO_PMD_DRIVERS set
-            # (formerly duplicated inline here).
-            if _drv and _drv.lower() in _NO_PMD_DRIVERS:
-                logging.warning(
-                    f"[DPDK BIND] refused bind of '{interface}' on "
-                    f"{pci}: kernel driver '{_drv}' has no DPDK PMD"
+        # The management card comes first and is checked even with force:
+        # forcing past another warning must not skip it.
+        management = _management_card_refusal("bind", interface, pci)
+        refusals = []
+        if management and not _confirmed(management, data):
+            refusals.append(management)
+
+        kernel_drv = None
+        if pci:
+            try:
+                kernel_drv = os.path.basename(
+                    os.readlink(f"/sys/bus/pci/devices/{pci}/driver")
                 )
-                return jsonify({
+            except Exception:
+                pass
+
+        # v0.5.75: tg3, e1000, r8169 ... have no DPDK driver: vfio-pci
+        # takes the card, but no DPDK program can use it. Force stays
+        # possible for people with their own DPDK build.
+        if not force and interface:
+            if kernel_drv and kernel_drv.lower() in _NO_PMD_DRIVERS:
+                refusals.append({
                     "error": (
-                        f"{_drv}-driven NIC has no DPDK PMD in stock "
-                        f"DPDK. vfio-pci will claim it but DPDK apps "
-                        f"won't recognise the device. Use force=true "
-                        f"to override (for out-of-tree PMDs)."
+                        f"{interface} uses the {kernel_drv} driver, which "
+                        f"DPDK does not support. DPDK programs could not "
+                        f"use the card."
                     ),
                     "code": "NO_PMD",
                     "interface": interface,
-                    "driver": _drv,
+                    "driver": kernel_drv,
                     "can_force": True,
-                }), 409
+                })
+        if not force:
+            # BIND_UNSAFE is the code released clients offer force for.
+            refusals += filter(None, [
+                _busy_refusal(),
+                _card_streams_refusal(
+                    [interface, *_card_names(pci)], pci, code="BIND_UNSAFE"),
+            ])
+        if refusals:
+            return _refused("bind", refusals, interface or pci)
 
-        # v0.2.76: pre-flight safety guard. Binding the management
-        # interface locks the operator out of the host; binding a NIC
-        # with an active stream kills the test mid-flight. Refuse with
-        # 409 unless force=true (the GUI offers a "Bind anyway" button
-        # that re-posts with force=true after the operator acknowledges).
-        if interface and not force:
-            try:
-                from utils.dpdk_bind_safety import (
-                    check_bind_safe,
-                    collect_default_route_iface,
-                    collect_ssh_client_iface,
-                )
-                default_iface = collect_default_route_iface()
-                ssh_iface = collect_ssh_client_iface(
-                    os.environ.get("SSH_CLIENT")
-                )
-                active_ifaces = set()
-                try:
-                    for s in stream_tracker.get_stream_stats() or []:
-                        iface_val = s.get("interface")
-                        if iface_val:
-                            active_ifaces.add(iface_val)
-                except Exception:
-                    pass
-                refusal = check_bind_safe(
-                    interface,
-                    default_route_iface=default_iface,
-                    ssh_client_iface=ssh_iface,
-                    active_stream_ifaces=active_ifaces,
-                )
-                if refusal:
-                    logging.warning(
-                        f"[DPDK BIND] refused bind of '{interface}': {refusal}"
-                    )
-                    return jsonify({
-                        "error": refusal,
-                        "code": "BIND_UNSAFE",
-                        "interface": interface,
-                        "can_force": True,
-                    }), 409
-            except Exception as _e:
-                # Safety check failure is itself non-fatal — log and
-                # proceed (don't lock out a user because we couldn't
-                # parse `ip route`).
-                logging.debug(f"[DPDK BIND] safety check skipped: {_e}")
-        
         dpdk_bind_script = _resolve_dpdk_bind_script()
         if not os.path.exists(dpdk_bind_script):
             return jsonify({"error": "dpdk_bind.sh not found"}), 404
@@ -18999,17 +19479,38 @@ def dpdk_bind():
                 _orig_drv = (_hist.get(pci) or {}).get("kernel_driver")
             except Exception:
                 pass
-            persisted = _dpdk_persist_bind(
-                pci, "vfio-pci", interface or "",
-                original_driver=_orig_drv,
-            )
+            if not _orig_drv and kernel_drv not in _DPDK_KERNEL_DRIVERS:
+                _orig_drv = kernel_drv
+            if management:
+                # A reboot must give the management card back, so this
+                # bind is not saved, and an older saved one goes too.
+                _remember_kernel_driver(pci, interface, _orig_drv)
+                _dpdk_unpersist_bind(pci)
+                persisted = False
+            else:
+                persisted = _dpdk_persist_bind(
+                    pci, "vfio-pci", interface or "",
+                    original_driver=_orig_drv,
+                )
+            _admin_audit("bind", interface or pci, force=force, rc="ok",
+                         pci=pci)
+            if management:
+                return jsonify({
+                    "success": True,
+                    "message": ("Interface bound. This is the management "
+                                "card, so a reboot gives it back."),
+                    "output": result.stdout,
+                    "persisted": False,
+                }), 200
             return jsonify({
                 "success": True,
-                "message": f"Interface {'bound' if result.returncode == 0 else 'binding attempted'}",
+                "message": "Interface bound",
                 "output": result.stdout,
                 "persisted": persisted,
             }), 200
         else:
+            _admin_audit("bind", interface or pci, force=force, rc="failed",
+                         pci=pci)
             return jsonify({
                 "success": False,
                 "message": result.stderr or "Binding failed",
@@ -19024,7 +19525,11 @@ def dpdk_bind():
 @app.route("/api/dpdk/unbind", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1)
 def dpdk_unbind():
-    """Unbind an interface from DPDK."""
+    """Unbind an interface from DPDK.
+
+    Answers 409 while streams use the card, while an install runs, or
+    when the card is in use by Linux and is the management card.
+    """
     try:
         import subprocess
         import os
@@ -19054,6 +19559,29 @@ def dpdk_unbind():
 
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
+
+        # The name ends up in modprobe and rmmod, so only a plain driver
+        # name is passed on; anything else is looked up below instead.
+        if kernel_driver and not re.match(
+                r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$", str(kernel_driver)):
+            logging.warning(
+                f"[DPDK UNBIND] ignoring driver name {kernel_driver!r}")
+            kernel_driver = ""
+
+        force = _strict_true(data.get("force", False))
+        refusals = []
+        management = _management_card_refusal("unbind", interface, pci)
+        if management and not _confirmed(management, data):
+            refusals.append(management)
+        if not force:
+            refusals += filter(None, [
+                _busy_refusal(),
+                _card_streams_refusal(
+                    [interface, *_card_names(pci),
+                     *_names_of_bound_card(pci)], pci),
+            ])
+        if refusals:
+            return _refused("unbind", refusals, interface or pci)
 
         # v0.5.53 (audit H3): when the request body didn't include
         # kernel_driver (typical — admin UI doesn't always send it),
@@ -19140,12 +19668,23 @@ def dpdk_unbind():
             # unbound.
             if pci:
                 _dpdk_unpersist_bind(pci)
+            _admin_audit("unbind", interface or pci, force=force, rc="ok",
+                         pci=pci)
+            # The card can be free of DPDK and still have no driver.
+            reboot_needed = "a server reboot is needed" in output_lower
             return jsonify({
                 "success": True,
-                "message": "Interface unbound from DPDK successfully",
+                "message": (
+                    "DPDK no longer uses the card, but Linux could not take "
+                    "it back. A server reboot is needed."
+                    if reboot_needed else
+                    "Interface unbound from DPDK successfully"),
+                "reboot_needed": reboot_needed,
                 "output": result.stdout
             }), 200
         else:
+            _admin_audit("unbind", interface or pci, force=force,
+                         rc="failed", pci=pci)
             return jsonify({
                 "success": False,
                 "message": result.stderr or "Unbinding failed",
@@ -21878,11 +22417,15 @@ def dpdk_configure_iommu():
 
 _ADMIN_INSTALL_STATE = {
     "process": None,     # subprocess.Popen of the running install (None when idle)
+    "systemd_unit": None,    # the install's own unit; outlives this process
+    "exit_code_path": None,  # file the install leaves its exit code in
     "log_path": None,    # path to the captured install log
     "started_at": None,  # ISO timestamp
     "finished_at": None,
     "return_code": None,
 }
+
+_ADMIN_INSTALL_STATE_FILE = "/var/lib/netgen-server/install-state.json"
 
 # v0.5.77 (audit endpoint #1): mutex around the check-then-spawn
 # of install_dpdk.sh / install_rdma.sh / wheel upgrade. Pre-fix
@@ -24009,44 +24552,11 @@ def api_admin_install_dpdk():
         or (request.get_json(silent=True) or {}).get("force") is True
     )
     with _ADMIN_INSTALL_LOCK:
-        proc = _ADMIN_INSTALL_STATE.get("process")
-        if proc and proc.poll() is None:
-            if force:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                logging.warning(
-                    "[ADMIN INSTALL DPDK] force-killed previous "
-                    "install process (was wedged?)"
-                )
-            else:
-                return jsonify({
-                    "error": "DPDK install is already running",
-                    "log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-                    "hint": "pass ?force=1 to terminate the wedged install",
-                }), 409
-
-        # v0.5.71 (audit M3): mutual exclusion with install_rdma.
-        # Both invoke apt-get install which contends on dpkg lock;
-        # parallel runs block each other for minutes and the
-        # progress UI looks frozen. Now inside the same lock so
-        # the check is coherent with the RDMA spawn site (also
-        # gated by _ADMIN_INSTALL_LOCK in v0.5.93+).
-        rdma_proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        if rdma_proc and rdma_proc.poll() is None:
-            return jsonify({
-                "error": (
-                    "RDMA install is in progress; both install paths "
-                    "contend on the dpkg lock. Wait for RDMA to "
-                    "finish, then retry."
-                ),
-                "rdma_log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-            }), 409
+        # One at a time, RDMA and the netgen upgrade included: they all
+        # wait for the same package lock (v0.5.71).
+        refused = _install_refusal("dpdk", force)
+        if refused:
+            return refused
 
     # v0.5.71 (audit M5): prune /tmp install logs older than 7
     # days. Pre-fix one log file per install accumulated forever
@@ -24162,6 +24672,10 @@ def api_admin_install_dpdk():
         # use --wait (server stays alive during install, no need
         # for detached state tracking).
         cmd = ["bash", script, "--auto"]
+        unit_name = None
+        exit_code_path = _exit_code_path("dpdk")
+        if exit_code_path:
+            cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
         if systemd_run:
             # v0.5.370 (audit systemd-run-unit-name-collision):
@@ -24189,25 +24703,16 @@ def api_admin_install_dpdk():
         # this point, both spawned — second overwrote first's
         # state dict, orphaning the first process.
         with _ADMIN_INSTALL_LOCK:
-            _proc_now = _ADMIN_INSTALL_STATE.get("process")
-            if _proc_now and _proc_now.poll() is None:
-                return jsonify({
-                    "error": (
-                        "another install began while we were "
-                        "preparing this one"
-                    ),
-                    "log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-                }), 409
+            refused = _install_refusal("dpdk", False)
+            if refused:
+                return refused
             new_proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh, stderr=subprocess.STDOUT,
                 env=env, start_new_session=True,
             )
-            _ADMIN_INSTALL_STATE["process"] = new_proc
-            _ADMIN_INSTALL_STATE["log_path"] = log_path
-            _ADMIN_INSTALL_STATE["started_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_STATE["finished_at"] = None
-            _ADMIN_INSTALL_STATE["return_code"] = None
+            _install_started("dpdk", new_proc, log_path, unit_name,
+                             exit_code_path)
     except Exception as e:
         return jsonify({"error": f"Failed to launch install: {e}"}), 500
 
@@ -24342,15 +24847,7 @@ def api_admin_install_dpdk_log():
             "log_size": 0, "phase": None,
         })
 
-    proc = _ADMIN_INSTALL_STATE.get("process")
-    running = bool(proc and proc.poll() is None)
-    return_code = None
-    if proc is not None and not running:
-        return_code = proc.poll()
-        if _ADMIN_INSTALL_STATE.get("finished_at") is None:
-            import datetime as _dt
-            _ADMIN_INSTALL_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_STATE["return_code"] = return_code
+    running, return_code = _install_result("dpdk")
 
     # Incremental fetch: ?offset=N returns just the new bytes.
     try:
@@ -24582,7 +25079,9 @@ def _admin_upgrade_load():
         for k in (
             "log_path", "wheel_path", "wheel_name", "started_at",
             "finished_at", "return_code", "restart_scheduled",
-            "systemd_unit",
+            # Without the mode, the restarted server took a finished
+            # tarball upgrade for a plain one and restarted once more.
+            "systemd_unit", "upgrade_mode",
         ):
             if k in data:
                 _ADMIN_UPGRADE_STATE[k] = data[k]
@@ -24644,6 +25143,12 @@ def _infer_upgrade_rc_from_log(log_path: str) -> Optional[int]:
             _tail = f.read().decode("utf-8", errors="replace")
     except Exception:
         return None
+    # netgen-upgrade says so itself when all its steps worked. pip's own
+    # success line comes before steps that can still fail.
+    if "netgen-server upgrade complete." in _tail:
+        return 0
+    if re.search(r"^\[ERROR\] ", _tail, re.MULTILINE):
+        return 1
     if "Successfully installed ostg-trafficgen" in _tail or \
        "Successfully installed ostg_trafficgen" in _tail or \
        "[upgrade] verify: ok" in _tail:
@@ -24682,20 +25187,55 @@ def _systemd_unit_state(unit: str):
         return (False, None)
     if is_active in ("active", "activating", "reloading"):
         return (True, None)
-    # Unit has exited (inactive / failed / collected). Pull
-    # ExecMainStatus for the actual rc. After --collect the unit
-    # is gone — that's still "not running" with unknown rc.
+    # The unit has ended. systemd forgets it at once (--collect) and then
+    # answers ExecMainStatus=0 for the unknown name, which is no result.
     try:
-        rc_str = subprocess.run(
-            ["systemctl", "show", unit, "--property=ExecMainStatus"],
+        shown = subprocess.run(
+            ["systemctl", "show", unit, "--property=ExecMainStatus",
+             "--property=LoadState"],
             capture_output=True, text=True, timeout=4,
-        ).stdout.strip()
-        if "=" in rc_str:
-            rc = int(rc_str.split("=", 1)[1])
-            return (False, rc)
+        ).stdout
+        props = dict(line.split("=", 1) for line in shown.splitlines()
+                     if "=" in line)
+        if props.get("LoadState") == "not-found":
+            return (False, None)
+        if "ExecMainStatus" in props:
+            return (False, int(props["ExecMainStatus"]))
     except Exception:
         pass
     return (False, None)
+
+
+_UPGRADE_UPLOAD_DIR = "/var/lib/netgen-server/upgrade"
+
+
+def _new_upgrade_dir():
+    """A new private folder for one uploaded package; old ones go."""
+    import shutil
+    import tempfile
+    try:
+        os.makedirs(_UPGRADE_UPLOAD_DIR, mode=0o700, exist_ok=True)
+        os.chmod(_UPGRADE_UPLOAD_DIR, 0o700)
+        for old in os.listdir(_UPGRADE_UPLOAD_DIR):
+            shutil.rmtree(os.path.join(_UPGRADE_UPLOAD_DIR, old),
+                          ignore_errors=True)
+        return tempfile.mkdtemp(dir=_UPGRADE_UPLOAD_DIR)
+    except OSError:
+        # Not running as root. mkdtemp makes a private folder here too.
+        return tempfile.mkdtemp(prefix="netgen_upgrade_")
+
+
+def _exit_code_path(kind):
+    """File for the exit code of an install, or None if it can't be kept."""
+    folder = os.path.dirname(_ADMIN_INSTALL_STATE_FILE)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"install-{kind}.exit-code")
+        if os.path.exists(path):
+            os.unlink(path)
+        return path
+    except OSError:
+        return None
 
 
 def _allowed_wheel_name(name: str) -> bool:
@@ -24723,11 +25263,17 @@ def _allowed_wheel_name(name: str) -> bool:
 
 _ADMIN_INSTALL_RDMA_STATE = {
     "process": None,
+    "systemd_unit": None,
+    "exit_code_path": None,
     "log_path": None,
     "started_at": None,
     "finished_at": None,
     "return_code": None,
 }
+
+
+# Both install states exist from here on; bring back the last results.
+_install_state_load()
 
 
 @app.route("/api/admin/install_rdma", methods=["POST"])
@@ -24756,38 +25302,9 @@ def api_admin_install_rdma():
         or (request.get_json(silent=True) or {}).get("force") is True
     )
     with _ADMIN_INSTALL_LOCK:
-        proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        if proc and proc.poll() is None:
-            if force:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                logging.warning(
-                    "[ADMIN INSTALL RDMA] force-killed previous install"
-                )
-            else:
-                return jsonify({
-                    "error": "RDMA install is already running",
-                    "log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-                    "hint": "pass ?force=1 to terminate the wedged install",
-                }), 409
-
-        # Mutual exclusion with install_dpdk (dpkg-lock contention).
-        dpdk_proc = _ADMIN_INSTALL_STATE.get("process")
-        if dpdk_proc and dpdk_proc.poll() is None:
-            return jsonify({
-                "error": (
-                    "DPDK install is in progress; both install paths "
-                    "contend on the dpkg lock. Wait for DPDK to "
-                    "finish, then retry."
-                ),
-                "dpdk_log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-            }), 409
+        refused = _install_refusal("rdma", force)
+        if refused:
+            return refused
 
     # Same self-heal pattern as install_dpdk — wheel is the canonical
     # source for resources/dpdk/install_rdma.sh.
@@ -24827,6 +25344,10 @@ def api_admin_install_rdma():
         # systemd-run --wait --pipe --collect so install_rdma.sh
         # runs in a fresh transient unit with vanilla defaults.
         cmd = ["bash", script, "--auto"]
+        unit_name = None
+        exit_code_path = _exit_code_path("rdma")
+        if exit_code_path:
+            cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
         if systemd_run:
             # v0.5.370 (audit systemd-run-unit-name-collision):
@@ -24857,26 +25378,17 @@ def api_admin_install_rdma():
             # lock-protected check then blocked on log_fh.open
             # could be racing another POST through. Re-verify
             # that no install is now running before spawning.
-            _existing = _ADMIN_INSTALL_RDMA_STATE.get("process")
-            if _existing and _existing.poll() is None and not force:
-                try:
-                    log_fh.close()
-                except Exception:
-                    pass
-                return jsonify({
-                    "error": "RDMA install is already running",
-                    "log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-                }), 409
+            refused = _install_refusal("rdma", False)
+            if refused:
+                log_fh.close()
+                return refused
             new_proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh, stderr=subprocess.STDOUT,
                 env=env, start_new_session=True,
             )
-            _ADMIN_INSTALL_RDMA_STATE["process"] = new_proc
-            _ADMIN_INSTALL_RDMA_STATE["log_path"] = log_path
-            _ADMIN_INSTALL_RDMA_STATE["started_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_RDMA_STATE["finished_at"] = None
-            _ADMIN_INSTALL_RDMA_STATE["return_code"] = None
+            _install_started("rdma", new_proc, log_path, unit_name,
+                             exit_code_path)
     except Exception as e:
         return jsonify({"error": f"Failed to launch RDMA install: {e}"}), 500
 
@@ -24904,15 +25416,7 @@ def api_admin_install_rdma_log():
             "running": False, "log": "", "log_path": None, "log_size": 0,
         })
 
-    proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-    running = bool(proc and proc.poll() is None)
-    return_code = None
-    if proc is not None and not running:
-        return_code = proc.poll()
-        if _ADMIN_INSTALL_RDMA_STATE.get("finished_at") is None:
-            import datetime as _dt
-            _ADMIN_INSTALL_RDMA_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_RDMA_STATE["return_code"] = return_code
+    running, return_code = _install_result("rdma")
 
     # Read entire log — install_rdma logs are tiny (a few KB).
     log_size = 0
@@ -24951,13 +25455,24 @@ def api_admin_upgrade_wheel():
     # window. The Popen and state mutation further down also
     # re-acquire it. Same pattern as install_dpdk's mutex.
     with _ADMIN_UPGRADE_LOCK:
-        proc = _ADMIN_UPGRADE_STATE.get("process")
-        if proc is not None and proc.poll() is None:
-            return jsonify({
-                "ok": False,
-                "error": "Upgrade already in progress",
-                "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-            }), 409
+        # Force does not push a running upgrade aside: two at once leave
+        # a half installed server.
+        busy = _busy_refusal("upgrade", can_force=False)
+        if busy:
+            busy["error"] = "Upgrade already in progress"
+            busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
+            return _refused("upgrade", [busy])
+    work = _running_work()
+    options = {"force": (request.form.get("force") or
+                         request.args.get("force") or "").lower()
+               in ("1", "true")}
+    refused = _refuse_stop(
+        "upgrade", options, work,
+        "shows no new status until the server is back"
+        if work["devices"] == 1 else
+        "show no new status until the server is back")
+    if refused:
+        return refused
 
     if "wheel" not in request.files:
         return jsonify({"ok": False, "error": "Missing 'wheel' file field"}), 400
@@ -24989,8 +25504,9 @@ def api_admin_upgrade_wheel():
 
     # Persist the wheel to a stable path before kicking pip — pip needs a
     # filesystem path, not a Werkzeug file stream.
-    wheel_dir = "/tmp/netgen_upgrade"
-    os.makedirs(wheel_dir, exist_ok=True)
+    # The folder is private and new each time: in a shared one another
+    # user could swap the file between the check and the install.
+    wheel_dir = _new_upgrade_dir()
     wheel_path = os.path.join(wheel_dir, safe_name)
     f.save(wheel_path)
 
@@ -25027,6 +25543,10 @@ def api_admin_upgrade_wheel():
             "ok": False,
             "error": f"Wheel content validation failed: {_ze}",
         }), 400
+
+    import hashlib as _hashlib
+    with open(wheel_path, "rb") as _wf:
+        wheel_sha256 = _hashlib.sha256(_wf.read()).hexdigest()
 
     log_path = "/var/log/netgen-upgrade.log"
     try:
@@ -25142,18 +25662,16 @@ def api_admin_upgrade_wheel():
     # update so a concurrent POST can't slip between our
     # original check and this point.
     with _ADMIN_UPGRADE_LOCK:
-        # Defense-in-depth re-check.
-        _existing = _ADMIN_UPGRADE_STATE.get("process")
-        if _existing is not None and _existing.poll() is None:
+        # Another upload may have started an upgrade meanwhile.
+        busy = _busy_refusal("upgrade", can_force=False)
+        if busy:
             try:
                 log_fh.close()
             except Exception:
                 pass
-            return jsonify({
-                "ok": False,
-                "error": "Upgrade already in progress",
-                "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-            }), 409
+            busy["error"] = "Upgrade already in progress"
+            busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
+            return _refused("upgrade", [busy])
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -25183,9 +25701,13 @@ def api_admin_upgrade_wheel():
             "upgrade_mode": upgrade_mode,
         })
         _admin_upgrade_persist()
+    _admin_audit("upgrade", safe_name, rc="ok", sha256=wheel_sha256,
+                 force=options["force"], **work)
 
     return jsonify({
         "ok": True,
+        "sha256": wheel_sha256,
+        **work,
         "pid": proc.pid,
         "log_path": log_path,
         "wheel_name": f.filename,
@@ -28787,64 +29309,31 @@ def api_admin_interface_ips():
 
 
 def _iface_action_safety_check(iface, action):
-    """v0.5.88: refuse iface up/down/reset on the management NIC
-    OR an iface with active streams unless force=true.
+    """Why streams speak against this action: (reason, 409) or (None, 0).
 
-    Returns (refusal_str, status_code) when unsafe, else (None, 0).
-    The check shape mirrors the v0.2.76 bind-safety guard so the
-    GUI's force=true confirm dialog pattern can be reused.
-
-    Down + reset are the destructive operations — up is harmless
-    so we skip the check for it (only flagged for symmetry in
-    case a future operator wants up-time UX consistency).
+    The management card is a separate check (_management_card_refusal),
+    because force alone must not skip that one. "up" harms nothing.
     """
     if action == "up":
         return None, 0
-    try:
-        from utils.dpdk_bind_safety import (
-            collect_default_route_iface,
-            collect_ssh_client_iface,
-        )
-        default_iface = collect_default_route_iface()
-        ssh_iface = collect_ssh_client_iface(
-            os.environ.get("SSH_CLIENT")
-        )
-        if iface in (default_iface, ssh_iface):
-            return (
-                f"{iface} carries the default route or this SSH "
-                f"session. {action} would disconnect the management "
-                f"plane. Use force=true to override."
-            ), 409
-        # v0.5.95 (audit H4): pre-fix this was `except Exception:
-        # pass`. If the stream-tracker is broken (transient state
-        # corruption, unrelated import-time failure), the safety
-        # check silently reported "no active streams" and allowed
-        # a down on a NIC with running streams. Fail SAFE — refuse
-        # the action and tell the operator to use force=true.
-        try:
-            _streams = stream_tracker.get_stream_stats() or []
-        except Exception as _se:
-            logging.warning(
-                f"[IFACE-SAFETY] stream-tracker query failed: "
-                f"{_se}; refusing {action} without force"
-            )
-            return (
-                f"stream tracker unavailable, can't verify "
-                f"{iface} is idle. Use force=true to override."
-            ), 503
-        for s in _streams:
-            if s.get("interface") == iface:
-                return (
-                    f"{iface} has an active stream. {action} "
-                    f"would disrupt the test. Use force=true "
-                    f"to override."
-                ), 409
-    except Exception as _e:
-        # Safety check failure is itself non-fatal — log and
-        # proceed (don't lock out a user because we couldn't
-        # parse `ip route`).
-        logging.debug(f"[IFACE-SAFETY] check skipped: {_e}")
-    return None, 0
+    refusal = _card_streams_refusal([iface])
+    if not refusal:
+        return None, 0
+    return refusal["error"], 409
+
+
+def _iface_refusals(iface, action, body, code):
+    """Everything that speaks against `action` on this card right now."""
+    refusals = []
+    management = _management_card_refusal(action, iface)
+    if management and not _confirmed(management, body):
+        refusals.append(management)
+    if not _strict_true(body.get("force", False)):
+        reason, _status = _iface_action_safety_check(iface, action)
+        if reason:
+            refusals.append({"error": reason, "code": code,
+                             "can_force": True, "interface": iface})
+    return refusals
 
 
 # v0.5.97 (audit H11/M9): per-iface lock for lifecycle actions.
@@ -28990,26 +29479,18 @@ def api_admin_iface_up(iface):
 def api_admin_iface_down(iface):
     """v0.5.88: bring an iface down via `ip link set <n> down`.
 
-    Refuses with 409 + can_force=true when the iface carries the
-    default route, the SSH session, or has an active stream.
-    Body `{"force": true}` overrides.
+    Refuses with 409 on the management card and while streams use the
+    card. `{"force": true}` overrides; the management card also needs
+    its name in `confirm`.
     """
     if not _RE_IFACE_NAME.match(iface or ""):
         _admin_audit("iface_down", iface, rc="invalid_name")
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
-    if not force:
-        refusal, code = _iface_action_safety_check(iface, "down")
-        if refusal:
-            _admin_audit("iface_down", iface, force=False,
-                         rc="refused_unsafe")
-            return jsonify({
-                "error": refusal,
-                "code": "IFACE_DOWN_UNSAFE",
-                "interface": iface,
-                "can_force": True,
-            }), code
+    refusals = _iface_refusals(iface, "down", body, "IFACE_DOWN_UNSAFE")
+    if refusals:
+        return _refused("iface_down", refusals, iface)
     # v0.5.97 (audit H11/M9): per-iface lock — see iface_up.
     _lock = _iface_lifecycle_lock(iface)
     if not _lock.acquire(blocking=False):
@@ -29044,8 +29525,7 @@ def api_admin_iface_reset(iface):
     """v0.5.88: cycle an iface — `ip link set <n> down`, brief
     sleep so the kernel sees the carrier change, then `up`.
 
-    Same safety guard as `down`: refuses on management iface or
-    active stream unless force=true. Useful for clearing stuck
+    Same safety guard as `down`. Useful for clearing stuck
     link states, re-negotiating speed, etc.
     """
     if not _RE_IFACE_NAME.match(iface or ""):
@@ -29053,17 +29533,9 @@ def api_admin_iface_reset(iface):
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
-    if not force:
-        refusal, code = _iface_action_safety_check(iface, "reset")
-        if refusal:
-            _admin_audit("iface_reset", iface, force=False,
-                         rc="refused_unsafe")
-            return jsonify({
-                "error": refusal,
-                "code": "IFACE_RESET_UNSAFE",
-                "interface": iface,
-                "can_force": True,
-            }), code
+    refusals = _iface_refusals(iface, "reset", body, "IFACE_RESET_UNSAFE")
+    if refusals:
+        return _refused("iface_reset", refusals, iface)
     # v0.5.97 (audit H11/M9): per-iface lock around the entire
     # down→sleep→up sequence — pre-fix two concurrent resets
     # could interleave (one's down, the other's up). Hold the
@@ -29863,6 +30335,11 @@ def api_admin_interface_ip():
     if any(c in address for c in (";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\r", "\t")):
         return jsonify({"error": "invalid characters in address"}), 400
 
+    if action == "remove":
+        management = _management_card_refusal("address", iface)
+        if management and not _confirmed(management, data):
+            return _refused("address_remove", [management], iface)
+
     cmd = ["ip", "addr", "add" if action == "add" else "del", f"{address}/{prefix}", "dev", iface]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
@@ -29874,6 +30351,9 @@ def api_admin_interface_ip():
             "cmd": " ".join(cmd),
             "rc": result.returncode,
         }), 500
+    _admin_audit(f"address_{action}", iface, rc="ok",
+                 address=f"{address}/{prefix}",
+                 force=_strict_true(data.get("force", False)))
     return jsonify({
         "success": True, "iface": iface, "action": action,
         "address": f"{address}/{prefix}",
@@ -31096,6 +31576,10 @@ def interface_admin(iface):
                 "ok": False,
                 "error": "state must be 'up' or 'down'",
             }), 400
+        if state == "down":
+            management = _management_card_refusal("down", iface)
+            if management and not _confirmed(management, data):
+                return _refused("iface_down", [management], iface)
         # Step 3 — apply via `ip link set`.
         #
         # v0.5.38: dropped the `--` end-of-options separator. iproute2
@@ -31122,6 +31606,8 @@ def interface_admin(iface):
                 "ok": False,
                 "error": (r.stderr or r.stdout or "ip link set failed").strip(),
             }), 500
+        _admin_audit(f"iface_{state}", iface, rc="ok",
+                     force=_strict_true(data.get("force", False)))
         # Step 4 — read the kernel's view back so the client can
         # show the operator what actually happened (not just what
         # was asked).
@@ -31184,6 +31670,14 @@ def system_restart_service():
             delay_s = max(1, min(30, int(data.get("delay_s", 2))))
         except (TypeError, ValueError):
             delay_s = 2
+        work = _running_work()
+        refused = _refuse_stop(
+            "restart", data, work,
+            "shows no new status until the server is back"
+            if work["devices"] == 1 else
+            "show no new status until the server is back")
+        if refused:
+            return refused
         # Try the canonical netgen-server unit first; fall back to
         # the legacy ostg-server unit so unmigrated hosts work too.
         # The shell does the existence check at restart time so
@@ -31205,11 +31699,14 @@ def system_restart_service():
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
+        _admin_audit("restart", force=_strict_true(data.get("force", False)),
+                     rc="ok", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "unit": "netgen-server (fallback: ostg-server)",
             "hostname": socket.gethostname(),
+            **work,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM RESTART] failed to schedule: {exc}")
@@ -31267,6 +31764,12 @@ def system_reboot():
             delay_s = max(1, min(60, int(data.get("delay_s", 5))))
         except (TypeError, ValueError):
             delay_s = 5
+        work = _running_work()
+        refused = _refuse_stop(
+            "reboot", data, work,
+            "goes down" if work["devices"] == 1 else "go down")
+        if refused:
+            return refused
         # Single-shot detached subprocess. Mirrors the
         # /api/dpdk/iommu reboot pattern (same file, line ~14146).
         # `systemctl reboot` first; if not available (e.g. some
@@ -31280,11 +31783,14 @@ def system_reboot():
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
+        _admin_audit("reboot", force=_strict_true(data.get("force", False)),
+                     rc="ok", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "reboot_at_unix": int(_t.time()) + delay_s,
             "hostname": socket.gethostname(),
+            **work,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM REBOOT] failed to schedule: {exc}")
