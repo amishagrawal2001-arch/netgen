@@ -3490,12 +3490,13 @@ def start_ospf():
         logging.info(f"[OSPF START] Starting OSPF for device {device_name} (af={af})")
         
         # Start OSPF
-        from utils.ospf import ospf_families, start_ospf_neighbor
+        from utils.ospf import ospf_families, pop_ospf_error, start_ospf_neighbor
         success = start_ospf_neighbor(device_id, ospf_config, device_name, af=af)
         
         if not success:
             logging.error(f"[OSPF START] Failed to start OSPF for device {device_name}")
-            return jsonify({"error": "Failed to start OSPF"}), 500
+            return jsonify({
+                "error": f"Failed to start OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
         
         # After starting OSPF, restore route pool configurations if they exist
         try:

@@ -115,16 +115,15 @@ def test_ee4_marker_present():
     assert src.count("v0.5.416 (audit stream-EE4)") >= 2
 
 
-def test_ee4_start_reads_split_area_ids():
-    src = _read("utils/ospf.py")
-    _idx = src.index("def _start_ospf_neighbor_locked")
-    _end = src.index("def stop_ospf_neighbor", _idx)
-    body = src[_idx:_end]
-    assert "area_id_ipv4 = (" in body
-    assert "area_id_ipv6 = (" in body
-    # Per-AF branches use the correct id.
-    assert 'area {area_id_ipv4}' in body
-    assert 'area {area_id_ipv6}' in body
+def test_ee4_start_puts_each_family_in_its_own_area(ospf_rig):
+    """v0.5.428: Start uses the configure code now, so check the result
+    instead of the variable names."""
+    rig = ospf_rig
+    config = ui_config("ngt0", area_id_ipv4="0.0.0.1", area_id_ipv6="0.0.0.2")
+    rig.add_device(ospf_config=config)
+    for af, family, area in (("ipv6", "IPv6", "0.0.0.2"), ("ipv4", "IPv4", "0.0.0.1")):
+        assert rig.toggle("start", config, af=af).status_code == 200
+        assert rig.frr.attached(family) == {"ngt0": area}
 
 
 def test_ee4_stop_ends_each_family_in_its_own_area(ospf_rig):
@@ -180,13 +179,12 @@ def test_ee7_marker_present():
     assert src.count("v0.5.416 (audit stream-EE7)") >= 2
 
 
-def test_ee7_start_writes_memory():
-    src = _read("utils/ospf.py")
-    _idx = src.index("def _start_ospf_neighbor_locked")
-    _end = src.index("def stop_ospf_neighbor", _idx)
-    body = src[_idx:_end]
-    assert 'vtysh_commands.append("end")' in body
-    assert 'vtysh_commands.append("write memory")' in body
+def test_ee7_start_writes_memory(ospf_rig):
+    rig = ospf_rig
+    rig.add_device(ospf_config=ui_config("ngt0"))
+    assert rig.toggle("start").status_code == 200
+    assert "router ospf vrf" in rig.frr.saved
+    assert rig.frr.saved == rig.frr.running_config()
 
 
 def test_ee7_stop_writes_memory(ospf_rig):
@@ -229,12 +227,14 @@ def test_ee9_marker_present():
     assert "v0.5.416 (audit stream-EE9)" in src
 
 
-def test_ee9_start_ipv6_enters_router_ospf6_and_no_shutdown():
-    src = _read("utils/ospf.py")
-    _idx = src.index("v0.5.416 (audit stream-EE9)")
-    body = src[_idx:_idx + 1500]
-    assert 'f"router ospf6{_ospf_vrf_suffix(device_id)}"' in body
-    assert '" no shutdown"' in body
+def test_ee9_start_ipv6_runs_router_ospf6(ospf_rig):
+    """v0.5.428: asserted that ``no shutdown`` is sent. FRR 8.5.2 answers
+    "% Unknown command" to it, which is why Start always failed."""
+    rig = ospf_rig
+    rig.add_device(ospf_config=ui_config("ngt0"))
+    assert rig.toggle("start", af="ipv6").status_code == 200
+    assert "router ospf6 vrf vrf-49ee7342fd0" in rig.frr.routers
+    assert not [line for line in rig.frr.sent() if "shutdown" in line]
 
 
 # ─── EE11: per-device lock ───

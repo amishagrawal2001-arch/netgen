@@ -204,17 +204,32 @@ def test_stop_ends_the_network_form_too(rig, form):
 
 
 @pytest.mark.parametrize("af", ["ipv4", "ipv6", "IPv4", "IPv6"])
-def test_one_family_stops_alone(rig, af):
+def test_one_family_stops_and_starts_alone(rig, af):
     family = "IPv" + af[-1]
     other = next(f for f in BOTH if f != family)
-    configured(rig)
+    before = configured(rig)
     other_lines = rig.frr.ospf_lines(other)
-    for _ in range(2):  # repeatable
-        resp = rig.toggle("stop", af=af)
-        assert resp.status_code == 200, resp.get_json()
-        assert rig.frr.ospf_lines(family) == []
-        assert rig.frr.ospf_lines(other) == other_lines
-    assert not rig.row()[f"ospf_{family.lower()}_running"]
+    resp = rig.toggle("stop", af=af)
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.ospf_lines(family) == []
+    assert rig.frr.ospf_lines(other) == other_lines
+    row = rig.row()
+    assert not row[f"ospf_{family.lower()}_running"]
+    resp = rig.toggle("start", af=af)
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.running_config() == before
+    assert rig.row()[f"ospf_{family.lower()}_running"]
+
+
+def test_stop_and_start_are_repeatable(rig):
+    before = configured(rig)
+    for _ in range(2):
+        assert rig.toggle("stop").status_code == 200
+        assert rig.frr.ospf_lines() == []
+    for _ in range(2):
+        assert rig.toggle("start").status_code == 200
+        join_threads()
+        assert rig.frr.running_config() == before
     assert rig.frr.refusals() == []
 
 
@@ -240,7 +255,7 @@ def test_failed_stop_reports_why_and_leaves_the_db_alone(rig, line, answer):
     assert _status(rig) == db_before
 
 
-@pytest.mark.parametrize("action", ["stop"])
+@pytest.mark.parametrize("action", ["stop", "start"])
 @pytest.mark.parametrize("result", [ExecResult(1, b""), ExecResult(0, b"docker noise"), OSError("gone")])
 def test_unreadable_running_config_is_not_success(rig, action, result):
     configured(rig)
@@ -252,7 +267,7 @@ def test_unreadable_running_config_is_not_success(rig, action, result):
     assert _status(rig) == db_before
 
 
-@pytest.mark.parametrize("action", ["stop"])
+@pytest.mark.parametrize("action", ["stop", "start"])
 def test_missing_container_is_a_reason(rig, action):
     import docker.errors
     rig.add_device(ospf_config=ui_config("ngt0"))
@@ -260,3 +275,162 @@ def test_missing_container_is_a_reason(rig, action):
     resp = rig.toggle(action)
     assert resp.status_code == 500
     assert "container" in resp.get_json()["error"]
+
+
+# ─── F4 / F5: Start ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("label", LABELS)
+def test_start_button_with_ui_label(rig, label):
+    before = configured(rig)
+    assert rig.toggle("stop").status_code == 200
+    resp = rig.toggle("start", ui_config(label))
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    assert rig.frr.running_config() == before
+    row = rig.row()
+    assert row["ospf_ipv4_running"] and row["ospf_ipv6_running"]
+    assert not row["ospf_established"], "no neighbour yet"
+
+
+FULL = dict(
+    area_id="0.0.0.0", area_id_ipv4="0.0.0.1", area_id_ipv6="0.0.0.2", hello_interval="5",
+    dead_interval="20", graceful_restart_ipv4=True, graceful_restart_ipv6=True,
+    p2p_ipv4=True, p2p_ipv6=True)
+
+
+@pytest.mark.parametrize("sent", [
+    {}, None, {"_marked_for_removal": True}, {"interface": "TG 0 - ngt0"},
+    # what an older client still shows: the stored config is what runs
+    dict(ui_config(), area_id_ipv4="0.0.0.0", hello_interval="10"),
+])
+def test_start_restores_every_setting(rig, sent):
+    before = configured(rig, **FULL)
+    for line in ("ip ospf area 0.0.0.1", "ipv6 ospf6 area 0.0.0.2", "ip ospf hello-interval 5",
+                 "ipv6 ospf6 dead-interval 20", "ip ospf network point-to-point",
+                 "ipv6 ospf6 network point-to-point", "graceful-restart",
+                 "ospf router-id 192.255.0.11", "ospf6 router-id 192.255.0.11"):
+        assert f" {line}\n" in before, line
+    assert rig.toggle("stop").status_code == 200
+    resp = rig.post("/api/device/ospf/start", {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "ospf_config": sent})
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.running_config() == before
+
+
+def test_start_after_a_container_restart(rig):
+    """The container's frr.conf is written from the template again."""
+    before = configured(rig, **FULL)
+    fresh = FakeFrr()
+    rig.frr.ifaces, rig.frr.routers = fresh.ifaces, {}
+    resp = rig.toggle("start")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.running_config() == before
+
+
+def test_start_only_starts_the_enabled_family(rig):
+    before = configured(rig, "IPv4")
+    assert V6 not in rig.frr.routers
+    assert rig.toggle("stop", only("IPv4")).status_code == 200
+    # An older client's flag must not add a family that is not configured.
+    assert rig.toggle("start", ui_config()).status_code == 200
+    assert rig.frr.running_config() == before
+
+
+def test_start_ipv6_of_a_dhcp_client_leaves_ipv4_down(rig):
+    rig.add_device(dhcp_mode="client", ipv4_address="", ospf_config=ui_config("ngt0"))
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client"})
+    resp = rig.toggle("start", af="ipv6")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.attached("IPv6") and not rig.frr.attached("IPv4")
+
+
+def test_failed_start_reports_why_and_leaves_the_db_alone(rig):
+    configured(rig)
+    assert rig.toggle("stop").status_code == 200
+    db_before = _status(rig)
+    rig.frr.reject["ipv6 ospf6 area 0.0.0.0"] = ""  # silently ignored
+    resp = rig.toggle("start")
+    assert resp.status_code == 500
+    assert resp.get_json()["error"].startswith("Failed to start OSPF: ")
+    assert _status(rig) == db_before
+
+
+# ─── F12: VLAN device ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def vlan_rig(tmp_path, monkeypatch):
+    for rig in make_rig(tmp_path, monkeypatch, FakeFrr("vlan20")):
+        rig.add_device(vlan="20")
+        rig.frr.static_blocks = BGP_ISIS_BLOCKS
+        yield rig
+
+
+@pytest.mark.parametrize("label", [None, "TG 0 - ngt0", "vlan20"])
+def test_vlan_device_runs_on_the_vlan_interface(vlan_rig, label):
+    rig = vlan_rig
+    resp = rig.configure(ui_config(label), vlan="20")
+    assert resp.status_code == 200, resp.get_json()
+    join_threads()
+    before = rig.frr.running_config()
+    assert rig.frr.attached("IPv4") == rig.frr.attached("IPv6") == {"vlan20": "0.0.0.0"}
+    resp = rig.toggle("stop", ui_config(label), vlan="20")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.ospf_lines() == []
+    assert rig.toggle("start", ui_config(label), vlan="20").status_code == 200
+    assert rig.frr.running_config() == before
+    assert set(rig.frr.ifaces) == {"lo", "vlan20"}
+
+
+def test_stop_also_clears_what_an_older_start_left_on_the_port(vlan_rig):
+    rig = vlan_rig
+    assert rig.configure(ui_config(None), vlan="20").status_code == 200
+    rig.frr.ifaces["ngt0"] = ["ipv6 ospf6 area 0.0.0.0"]
+    assert rig.toggle("stop", ui_config(None), vlan="20").status_code == 200
+    assert rig.frr.ospf_lines() == []
+
+
+# ─── Round trip ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("pools", [False, True], ids=["nopools", "pools"])
+@pytest.mark.parametrize("vlan", ["0", "20"], ids=["untagged", "vlan20"])
+@pytest.mark.parametrize("families", [["IPv4"], ["IPv6"], BOTH], ids="+".join)
+def test_round_trip(tmp_path, monkeypatch, families, vlan, pools):
+    """configure -> stop -> start -> stop -> start, BGP and IS-IS next to it."""
+    frr = FakeFrr("vlan20" if vlan == "20" else "ngt0")
+    for rig in make_rig(tmp_path, monkeypatch, frr):
+        rig.add_device(vlan=vlan, loopback_ipv6="2001:db8:ff::11")
+        frr.static_blocks = BGP_ISIS_BLOCKS
+        config = only(*families, interface="TG 0 - ngt0" if vlan == "0" else None, **FULL)
+        if pools:
+            add_pools(rig, p4="198.51.100.0/24", p6="2001:db8:9::/64")
+            config["route_pools"] = {f: [f"p{f[-1]}"] for f in families}
+        resp = rig.configure(config, vlan=vlan)
+        assert resp.status_code == 200, resp.get_json()
+        join_threads()
+        up = frr.running_config()
+        for family in BOTH:
+            assert bool(frr.attached(family)) == (family in families)
+        if pools:
+            assert up.count("redistribute static route-map") == len(families)
+
+        # What is neither OSPF nor a pool's route: must never change.
+        pool_line = re.compile(r"vrf |exit|!| ip(v6)? route |ip(v6)? prefix-list |route-map | match ")
+
+        def rest():
+            return [l for l in frr.other_protocols().splitlines() if not pool_line.match(l)]
+
+        kept = rest()
+        for _ in range(2):
+            resp = rig.toggle("stop", config, vlan=vlan)
+            assert resp.status_code == 200, resp.get_json()
+            assert not any(frr.attached(f) for f in BOTH)
+            assert frr.ospf_lines(*families) == []
+            assert rest() == kept
+            resp = rig.toggle("start", config, vlan=vlan)
+            assert resp.status_code == 200, resp.get_json()
+            join_threads()
+            assert frr.running_config() == up
+        assert frr.refusals() == []
