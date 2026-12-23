@@ -1332,6 +1332,24 @@ class FRRDockerManager:
         with self._start_locks_meta:
             return self._start_locks[device_id]
 
+    def _address_and_mask(self, device_id: str, device_config: Dict, family: str):
+        """The device's address and prefix length for `family` (ipv4 / ipv6).
+
+        v0.5.428: most callers pass the bare address. It was taken for a /24,
+        so FRR put a second address, x/24, next to the device's own x/30.
+        """
+        address, _, mask = str(device_config[family]).strip().partition('/')
+        mask = mask or device_config.get(f'{family}_mask')
+        if not mask and device_id:
+            try:
+                from utils.device_database import DeviceDatabase
+                row = DeviceDatabase().get_device(device_id) or {}
+                if str(row.get(f'{family}_address') or '').split('/')[0] == address:
+                    mask = row.get(f'{family}_mask')
+            except Exception as exc:
+                logger.warning(f"[FRR] No stored {family} mask for {device_id}: {exc}")
+        return address, str(mask or {'ipv4': '24', 'ipv6': '64'}[family])
+
     def start_frr_container(self, device_id: str, device_config: Dict) -> Optional[str]:
         """Start FRR container on host networking.
 
@@ -1482,11 +1500,8 @@ class FRRDockerManager:
             ipv6 = device_config.get('ipv6', '')
             
             # Extract IPv4 address and mask
-            if ipv4 and '/' in ipv4:
-                ipv4_addr, ipv4_mask = ipv4.split('/', 1)
-            elif ipv4:
-                ipv4_addr = ipv4
-                ipv4_mask = '24'
+            if ipv4:
+                ipv4_addr, ipv4_mask = self._address_and_mask(device_id, device_config, 'ipv4')
             else:
                 # v0.5.307 (audit v6-only-dhcp-server-leak, actual
                 # root cause of the v0.5.306 "same problem" report):
@@ -1553,11 +1568,7 @@ class FRRDockerManager:
             ipv6_addr = ''
             ipv6_mask = ''
             if ipv6:
-                if '/' in ipv6:
-                    ipv6_addr, ipv6_mask = ipv6.split('/', 1)
-                else:
-                    ipv6_addr = ipv6
-                    ipv6_mask = '64'
+                ipv6_addr, ipv6_mask = self._address_and_mask(device_id, device_config, 'ipv6')
             
             # Get loopback IPs from device_config or database
             loopback_ipv4 = device_config.get('loopback_ipv4', '')
@@ -1737,11 +1748,8 @@ class FRRDockerManager:
             ipv6 = device_config.get('ipv6', '') if device_config else ''
             
             # Extract IPv4 address and mask
-            if ipv4 and '/' in ipv4:
-                ipv4_addr, ipv4_mask = ipv4.split('/', 1)
-            elif ipv4:
-                ipv4_addr = ipv4
-                ipv4_mask = '24'
+            if ipv4:
+                ipv4_addr, ipv4_mask = self._address_and_mask(device_id, device_config, 'ipv4')
             else:
                 # v0.5.307 (audit v6-only-dhcp-server-leak, actual
                 # root cause of the v0.5.306 "same problem" report):
@@ -1808,11 +1816,7 @@ class FRRDockerManager:
             ipv6_addr = ''
             ipv6_mask = ''
             if ipv6:
-                if '/' in ipv6:
-                    ipv6_addr, ipv6_mask = ipv6.split('/', 1)
-                else:
-                    ipv6_addr = ipv6
-                    ipv6_mask = '64'
+                ipv6_addr, ipv6_mask = self._address_and_mask(device_id, device_config, 'ipv6')
             
             # Get loopback IPs
             loopback_ipv4 = device_config.get('loopback_ipv4', '') if device_config else ''
