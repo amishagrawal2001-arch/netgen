@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import health, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -163,34 +165,12 @@ def test_health_issues_list_flags_zero_active_ports():
     )
 
 
-def test_admin_html_includes_rdma_card():
-    src = _src()
-    # The card has a heading "RDMA Stack". v0.5.367 (audit
-    # admin-rdma-install-button) moved the heading into a flex
-    # container with an Install button — the tag now has a
-    # `style="margin: 0;"` attribute for alignment. Accept either
-    # the bare v0.5.74 form or the v0.5.367 flex form.
-    assert (
-        "<h2>RDMA Stack</h2>" in src
-        or '<h2 style="margin: 0;">RDMA Stack</h2>' in src
-    ), "Admin HTML doesn't include an RDMA Stack card"
-    # And surfaces the four state elements.
-    for elem_id in ("p-rdma-perftest", "p-rdma-mods",
-                     "p-rdma-hca-count", "p-rdma-ports"):
-        assert f'id="{elem_id}"' in src, (
-            f"Admin RDMA card missing element {elem_id}"
-        )
-
-
 def test_admin_js_renders_rdma_card_from_health_response():
-    src = _src()
-    assert "d.rdma" in src, (
-        "Admin JS doesn't reference d.rdma from the health response"
-    )
-    assert "rdma.perftest_installed" in src
-    assert "rdma.modules_loaded" in src
-    assert "rdma.hca_count" in src
-    assert "rdma.ports_active" in src
+    out = run_page("return t.text('#card-rdma')", health_answer=health(
+        rdma={"hca_count": 1, "ports_active": 0, "ports_total": 2}))
+    for text in ("1 card, 0 of 2 ports active", "Test toolsInstalled",
+                 "All loaded", "No active port"):
+        assert text in out
 
 
 def test_pyproject_version_at_least_0574():

@@ -24,6 +24,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -190,44 +192,45 @@ def test_details_endpoint_returns_drvinfo_and_sections():
 
 
 def test_iface_row_renders_flash_and_details_buttons():
-    src = _src()
-    assert 'data-iface-action="flash"' in src
-    assert 'data-iface-action="details"' in src
-    # And the existing up/down/reset stay alongside.
-    assert 'data-iface-action="up"' in src
-    assert 'data-iface-action="down"' in src
-    assert 'data-iface-action="reset"' in src
+    out = run_page("return t.all('button[data-act]').map(b => b.dataset.act)",
+                   cards=[card()])
+    assert {"flash", "details", "up", "down", "reset"} <= set(out)
 
 
-def test_fw_badge_rendered_inline_in_kernel_driver_cell():
-    src = _src()
-    assert "fwBadge" in src
-    assert "i.drvinfo && i.drvinfo.fw_version" in src
-    # The badge appears in the kdrv cell.
-    assert "${escapeHtml(kdrv)}${fwBadge}" in src
+def test_firmware_is_shown_next_to_the_driver():
+    out = run_page("return t.text('td[data-label=\"State\"]')",
+                   cards=[card(drvinfo={"fw_version": "28.43"})])
+    assert "Driver bnxt_en, firmware 28.43" in out
 
 
-def test_details_drawer_handler_defined():
-    src = _src()
-    assert "ifaceDetailsToggle" in src
-    # Lazy-fetches + caches per iface.
-    assert "_ifaceDetailsCache" in src
-    # Uses GET /api/admin/iface/<name>/details
-    assert "/details" in src
-    # Renders one <details> per section.
-    assert "Link settings (ethtool)" in src
-    assert "Driver info (ethtool -i)" in src
-    assert "Driver statistics (ethtool -S)" in src
+def test_details_show_link_driver_and_counters():
+    """Opens on the first click, closes on the second, and does not ask the
+    server again right away."""
+    out = run_page("""
+        const b = t.$('button[data-act="details"]'); await t.click(b);
+        const text = t.text('.details-row'); await t.click(b);
+        const rows = t.all('.details-row').length; await t.click(b);
+        return {text, rows, asked: t.calls.filter(c => c.path.endsWith('/details')).length};
+    """, cards=[card()], extra={
+        "GET /api/admin/iface/ens2f0/details": {"json": {"sections": {
+            "link": {"stdout": "Speed: 100G"}, "drvinfo": {"stdout": "bnxt"},
+            "stats": {"stdout": "rx: 1"}}}}})
+    for text in ("Link settings", "Speed: 100G", "Driver", "Driver counters"):
+        assert text in out["text"]
+    assert out["rows"] == 0 and out["asked"] == 1
 
 
 def test_flash_branch_handles_failure_with_toast():
-    src = _src()
-    idx = src.find("if (realAction === 'flash')")
-    assert idx > 0
-    body = src[idx:idx + 1500]
-    assert "Flashing" in body and "LED" in body
-    # Catches network errors.
-    assert ".catch(" in body
+    """Not every card has a light, and the page says when it fails."""
+    path = "POST /api/admin/iface/ens2f0/flash"
+    test = "await t.click('button[data-act=\"flash\"]'); return t.toasts().join();"
+    assert "blinks for 5 seconds" in run_page(
+        test, cards=[card()], extra={path: {"json": {"success": True}}})
+    assert "not supported" in run_page(
+        test, cards=[card()],
+        extra={path: {"status": 500, "json": {"error": "not supported"}}})
+    assert "does not answer" in run_page(
+        test, cards=[card()], extra={path: "down"})
 
 
 # ─── Version ───

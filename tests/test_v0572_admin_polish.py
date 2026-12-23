@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, health, run_page
+
 
 _SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
 
@@ -70,64 +72,57 @@ def test_module_loaded_uses_two_clause_builtin_check():
     )
 
 
-def test_per_row_bind_handler_uses_toast_fail_detailed():
-    src = _src()
-    # The per-row handler is in the JS. Look for the click handler
-    # context around 'Bind failed' or the toastFailDetailed call.
-    # Pre-fix had `toast('Bind failed: ...')`; fix replaces with
-    # toastFailDetailed(data, r.status).
-    assert "Bind failed" not in src or src.count("Bind failed") < src.count("toastFailDetailed"), (
-        "Bind handler still uses bare `Bind failed:` toast — "
-        "stderr lost"
-    )
+def test_per_row_bind_shows_the_real_reason():
+    """The output of the failed bind reaches the operator."""
+    out = run_page("""
+        await t.click('button[data-act="bind"]'); await t.click('#ask-ok');
+        return t.toasts().join(' ');
+    """, cards=[card()], extra={"POST /api/dpdk/bind": {
+        "status": 500, "json": {"success": False, "stderr": "no IOMMU"}}})
+    assert "no IOMMU" in out
 
 
-def test_per_row_unbind_handler_uses_toast_fail_detailed():
-    src = _src()
-    assert "Unbind failed" not in src or src.count("Unbind failed") < src.count("toastFailDetailed"), (
-        "Unbind handler still uses bare `Unbind failed:` toast"
-    )
+def test_per_row_unbind_shows_the_real_reason():
+    out = run_page("""
+        await t.click('button[data-act="unbind"]'); await t.click('#ask-ok');
+        return t.toasts().join(' ');
+    """, cards=[card(name="N/A", driver="vfio-pci", status="dpdk-bound")],
+        extra={"POST /api/dpdk/unbind": {
+            "status": 500, "json": {"success": False, "output": "busy"}}})
+    assert "busy" in out
 
 
-def test_btn_refresh_uses_with_button_busy():
-    src = _src()
-    # Find the btn-refresh handler and ensure it's wrapped.
-    idx = src.find("$('btn-refresh').addEventListener(")
-    assert idx >= 0
-    body = src[idx:idx + 400]
-    assert "withButtonBusy" in body, (
-        "btn-refresh handler doesn't wrap in withButtonBusy — "
-        "triple-clicks still race"
-    )
+def test_btn_refresh_reads_once_per_click():
+    """The button is off while it reads, so a triple click reads once."""
+    out = run_page("""
+        const n = () => t.calls.filter(c => c.path === '/api/dpdk/interfaces').length;
+        const before = n(), b = t.$('#btn-refresh');
+        b.click(); const off = b.disabled; b.click(); b.click();
+        await t.settle(); return [off, n() - before, b.disabled];
+    """)
+    assert out == [True, 1, False]
 
 
 def test_document_title_includes_hostname():
-    src = _src()
-    assert re.search(
-        r"document\.title\s*=\s*`Netgen admin\s*—\s*\$\{d\.hostname\}`",
-        src,
-    ), (
-        "document.title isn't updated to include hostname — "
-        "multi-tab operators can't distinguish servers"
-    )
+    """People keep one tab per server open."""
+    assert run_page("return document.title",
+                    health_answer=health(hostname="srv-7")) == "netgen: srv-7"
 
 
-def test_danger_button_has_glyph_and_aria_label():
-    src = _src()
-    # Find the Configure IOMMU button line.
-    m = re.search(
-        r'<button[^>]*id="btn-config-iommu"[^>]*>([^<]+)</button>',
-        src,
-    )
-    assert m, "btn-config-iommu element not found"
-    btn_html = m.group(0)
-    assert "aria-label" in btn_html, (
-        "Configure IOMMU button missing aria-label"
-    )
-    # Warning glyph in the visible text.
-    assert "⚠" in m.group(1), (
-        "Configure IOMMU button missing visible warning glyph"
-    )
+def test_iommu_button_says_that_it_needs_a_reboot():
+    """The button changes the start settings and never reboots by itself;
+    its label and the question say so."""
+    out = run_page("""
+        const label = t.text('#btn-config-iommu');
+        await t.click('#btn-config-iommu'); const q = t.question();
+        await t.click('#ask-ok');
+        return {label, q, body: t.posts('/api/dpdk/iommu')[0].body};
+    """, cards=[card()], health_answer=health(iommu={"enabled": False}),
+        extra={"POST /api/dpdk/iommu": {"json": {"success": True}}})
+    assert "needs a reboot later" in out["label"]
+    assert "this button does not reboot" in out["q"]
+    assert out["body"] == {"enable": True, "reboot": False,
+                           "cpu_vendor": "intel"}
 
 
 def test_pyproject_version_at_least_0572():

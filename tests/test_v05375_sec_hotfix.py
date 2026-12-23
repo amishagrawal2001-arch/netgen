@@ -341,11 +341,6 @@ def test_pyproject_version_at_least_0575():
 # ─── regression guards ───
 
 
-def test_v0374_admin_upgrade_wheel_card_intact():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.374 (audit admin-upgrade-wheel-card)" in src
-
-
 def test_v0370_health_running_version_intact():
     src = _read("run_tgen_server.py")
     m = re.search(

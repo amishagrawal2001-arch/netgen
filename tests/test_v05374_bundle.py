@@ -13,9 +13,24 @@ in the deferred queue for v0.5.375+.
 from __future__ import annotations
 
 import ast
+import json
 import re
 import sys
 from pathlib import Path
+
+from tests._admin_page import health, run_page
+
+_WHEEL = "ostg_trafficgen-1.3.0-py3-none-any.whl"
+_UPGRADE = """
+    t.$('#upgrade-wheel-file').files = [{name: '%s', size: 30 * 1048576}];
+    await t.click('#btn-upgrade-wheel');
+""" % _WHEEL
+
+
+def _upgrade(test, log, **answers):
+    return run_page(_UPGRADE + test, extra={
+        "POST /api/admin/upgrade_wheel": {"json": {"ok": True}},
+        "GET /api/admin/upgrade_wheel/log": log}, **answers)
 
 _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
@@ -134,53 +149,40 @@ def test_e2_all_6_numeric_columns_use_helper():
 # ─── E3: Upgrade Wheel card ───
 
 
-def test_e3_marker_present():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.374 (audit admin-upgrade-wheel-card)" in src
-
-
-def test_e3_html_elements_present():
-    src = _read("run_tgen_server.py")
-    for _id in ("btn-upgrade-wheel", "upgrade-wheel-file",
-                "p-upgrade-state", "p-upgrade-started",
-                "p-upgrade-wheel-name", "p-upgrade-restart",
-                "upgrade-progress"):
-        assert f'id="{_id}"' in src, (
-            f"Upgrade Wheel card missing element {_id}"
-        )
+def test_e3_card_shows_the_upgrade():
+    """The card has a file box and a button, and shows how the upgrade goes."""
+    out = _upgrade("""
+        await t.click('#ask-ok');
+        return {state: t.text('#upgrade-state'), log: t.$('#log').textContent};
+    """, {"json": {"running": True, "started_at": "2026-12-24T10:00:00Z",
+                   "log": "pip"}})
+    assert out == {"state": "Upgrade is running. Started 24 Dec 10:00 UTC.",
+                   "log": "pip"}
 
 
 def test_e3_click_handler_uploads_multipart():
-    """The click handler must build a FormData with a `wheel`
-    field and POST to /api/admin/upgrade_wheel (multipart)."""
-    src = _read("run_tgen_server.py")
-    m = re.search(
-        r"btn-upgrade-wheel'\)\.addEventListener[\s\S]+?_upgradePollTimer = setInterval",
-        src,
-    )
-    assert m
-    body = m.group(0)
-    assert "new FormData()" in body
-    assert "_fd.append('wheel'" in body
-    assert "/api/admin/upgrade_wheel" in body
-    # Confirm dialog before upload (destructive action).
-    assert "if (!confirm(" in body
+    """Asks first, then uploads the file in the form field `wheel`."""
+    out = _upgrade("""
+        const q = t.question(), before = t.posts('/api/admin/upgrade_wheel').length;
+        await t.click('#ask-ok');
+        return {q, before, body: t.posts('/api/admin/upgrade_wheel')[0].body};
+    """, {"json": {"running": True}})
+    assert out["q"].startswith("Upgrade netgen from 1.2.3 to 1.3.0?")
+    assert out["before"] == 0
+    assert out["body"]["wheel"]["name"] == _WHEEL
 
 
-def test_e3_poll_function_defined():
-    """The polling function must call /api/admin/upgrade_wheel/log
-    every 2 s and update the UI's log + status elements."""
-    src = _read("run_tgen_server.py")
-    assert "async function _pollUpgradeLog()" in src
-    m = re.search(
-        r"async function _pollUpgradeLog\(\)[\s\S]{0,3000}?^\s{4}\}",
-        src,
-        re.MULTILINE,
-    )
-    assert m
-    body = m.group(0)
-    assert "/api/admin/upgrade_wheel/log" in body
-    assert "_stopUpgradePoll" in body
+def test_e3_log_is_followed_until_the_upgrade_has_ended():
+    """The page reads the upgrade log every 2 s and stops at the end."""
+    out = _upgrade("""
+        await t.click('#ask-ok');
+        const n = () => t.calls.filter(c => c.path === '/api/admin/upgrade_wheel/log').length;
+        const a = n(); await t.advance(4000); const b = n();
+        t.routes['GET /api/admin/upgrade_wheel/log'] = {json: {running: false, return_code: 1, log: 'x'}};
+        await t.advance(2000); const c = n(); await t.advance(10000);
+        return [b - a, c - b, n() - c];
+    """, {"json": {"running": True, "log": "pip"}})
+    assert out == [2, 1, 0]
 
 
 # ─── E4: Restart Server + running-version ───
@@ -218,34 +220,36 @@ def test_e4_admin_health_exposes_running_version():
 
 
 def test_e4_click_handler_posts_and_polls_health():
-    """The button handler must POST /api/system/restart_service
-    and poll /api/health until the server comes back up."""
-    src = _read("run_tgen_server.py")
-    m = re.search(
-        r"btn-restart-server'\)\.addEventListener[\s\S]{0,3000}?const _reconnect",
-        src,
-    )
-    assert m
-    body = m.group(0)
-    assert "/api/system/restart_service" in body
-    assert "if (!confirm(" in body
-    # Post-restart /api/health probe loop.
-    _tail = src[m.end():m.end() + 1500]
-    assert "/api/health" in _tail
+    """The button asks, restarts, and waits until a new process answers: the
+    old one still answers for a moment."""
+    out = run_page("""
+        await t.click('#btn-restart-server');
+        const q = t.question(), before = t.posts('/api/system/restart_service').length;
+        await t.click('#ask-ok');
+        await t.advance(2000); const early = t.toasts().join();
+        t.routes['GET /api/admin/health'] = 'down'; await t.advance(4000);
+        const gone = t.text('#banner-conn-lost');
+        const h = JSON.parse('%s'); h.service.pid = 101;
+        t.routes['GET /api/admin/health'] = {json: h}; await t.advance(2000);
+        return {q, before, early, gone, end: t.toasts().join(),
+                off: t.$('#btn-restart-server').disabled};
+    """ % json.dumps(health()), extra={
+        "POST /api/system/restart_service": {"json": {"ok": True}}})
+    assert out["q"].startswith("Restart netgen?") and out["before"] == 0
+    assert "runs again" not in out["early"]
+    assert "is restarting" in out["gone"]
+    assert "netgen runs again" in out["end"] and out["off"] is False
 
 
 def test_e4_running_version_drift_amber():
-    """The JS render for the Running version row must go amber
-    when installed != running (v0.5.370 B8 restart_pending
-    signal)."""
-    src = _read("run_tgen_server.py")
-    m = re.search(
-        r"p-svc-running-ver[\s\S]{0,1500}?var\(--warn\)",
-        src,
-    )
-    assert m, (
-        "Running version row doesn't switch to warn color on drift"
-    )
+    """Installed and running version differ: the page says so in amber."""
+    out = run_page("""
+        return {row: t.$('#p-svc-running-ver .t-warn').textContent,
+                pill: t.$('#p-svc-state').className, top: t.text('#status-line')};
+    """, health_answer=health(netgen_version="1.3.0", problems=None,
+                              netgen_restart_pending=True))
+    assert out == {"row": "1.3.0 is installed. Restart netgen to use it.",
+                   "pill": "pill warn", "top": "Ready, with warnings"}
 
 
 # ─── version guard ───
@@ -290,11 +294,3 @@ def test_v0370_b8_health_running_version_still_there():
     )
     body = m.group(0)
     assert '"running_version"' in body
-
-
-def test_v0367_rdma_install_button_intact():
-    """v0.5.367 RDMA install button + handler must survive since
-    v0.5.374 touched the same block."""
-    src = _read("run_tgen_server.py")
-    assert 'id="btn-install-rdma"' in src
-    assert "_pollRdmaLog" in src

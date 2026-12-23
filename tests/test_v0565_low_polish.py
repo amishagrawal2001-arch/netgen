@@ -26,6 +26,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, page, run_page
+
 
 _SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
 
@@ -52,70 +54,45 @@ def test_interface_ips_operstate_lowercase():
 
 
 def test_refresh_health_setinterval_checks_visibility():
-    """The setInterval callback must guard with
-    document.visibilityState === 'visible'."""
-    src = _src()
-    m = re.search(
-        r"setInterval\(\(\)\s*=>\s*\{[\s\S]{0,200}?refreshHealth",
-        src,
-    )
-    assert m, "setInterval(refreshHealth, ...) wrap with arrow not located"
-    body = m.group(0)
-    assert "visibilityState" in body, (
-        "Polling doesn't check document.visibilityState — burns "
-        "battery on backgrounded tabs"
-    )
+    """A hidden tab does not keep asking the server."""
+    count = "t.calls.filter(c => c.path === '/api/admin/health').length"
+    out = run_page(f"""
+        const a = {count}; await t.advance(35000); const b = {count};
+        document.visibilityState = 'hidden'; await t.advance(120000);
+        return [b - a, {count} - b];
+    """)
+    assert out == [1, 0]
 
 
 def test_visibilitychange_resumes_immediately():
-    """When the tab becomes visible again, refreshHealth should
-    fire immediately instead of waiting up to 30s for the next
-    interval tick."""
-    src = _src()
-    assert re.search(
-        r"addEventListener\([\"']visibilitychange[\"'][\s\S]{0,200}?refreshHealth",
-        src,
-    ), (
-        "No visibilitychange listener — operator switching back "
-        "to admin tab waits up to 30s for stale data to refresh"
-    )
+    """Coming back to the tab shows fresh values at once."""
+    count = "t.calls.filter(c => c.path === '/api/admin/health').length"
+    out = run_page(f"""
+        const a = {count};
+        for (const fn of document.listeners.visibilitychange) fn();
+        await t.settle(); return {count} - a;
+    """)
+    assert out == 1
 
 
 def test_iface_table_wrapped_in_overflow_div():
-    """The iface table must sit inside a `<div
-    style="overflow-x:auto">` so narrow viewports don't squeeze
-    columns."""
-    src = _src()
-    assert re.search(
-        r'overflow-x:auto[\s\S]{0,100}?<table class="iface"',
-        src,
-    ), (
-        "Iface table not wrapped in overflow-x:auto — narrow "
-        "viewports lose the action column"
-    )
+    """A narrow window scrolls the table, and a phone shows each card as a
+    block, so the buttons are never cut off."""
+    assert run_page("return t.$('#iface-table-wrap table').parent.className",
+                    cards=[card()]) == "scroll"
+    css = page()
+    assert ".scroll { overflow-x: auto; }" in css
+    phone = css[css.index("@media (max-width: 760px)"):]
+    assert "table.stack thead { display: none; }" in phone
 
 
-def test_pill_label_includes_glyph_prefix():
-    """The pill rendering must prefix `✓`, `✗`, or `!` based on
-    pillClass so color-blind operators can distinguish states."""
-    src = _src()
-    # Match the glyph mapping directly — substring check is
-    # simpler than a regex with mixed quote escapes here.
-    assert "ok:'✓ '" in src and "bad:'✗ '" in src, (
-        "Pill rendering doesn't include glyph prefix — pure-"
-        "color distinction breaks for deuteranopic operators"
-    )
-
-
-def test_pill_includes_aria_label():
-    """The pill must have an aria-label so screen readers get
-    the state description, not just the visual."""
-    src = _src()
-    # Match the pill template literal with aria-label attribute.
-    assert re.search(
-        r'<span class="pill[^"]*"[^>]+aria-label=',
-        src,
-    ), "Pill missing aria-label attribute"
+def test_every_pill_says_its_state_in_words():
+    """Colour alone is lost on colour-blind people and screen readers, so
+    each pill has text."""
+    out = run_page("return t.all('.pill').map(p => p.textContent.trim())",
+                   cards=[card()])
+    assert len(out) >= 6
+    assert all(len(text) > 1 for text in out), out
 
 
 def test_pyproject_version_at_least_0565():

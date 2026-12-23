@@ -41,6 +41,8 @@ from unittest import mock
 
 import pytest
 
+from tests._admin_page import card, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -90,18 +92,34 @@ def test_full_dump_returns_structured_section():
 
 
 def test_drawer_handles_structured_sections():
-    src = _src()
-    idx = src.find("async function ifaceDetailsToggle(")
-    assert idx > 0
-    # v0.5.105: the drawer body grew (Live counters tile + RX-drop
-    # surfacing). Widen the window so the test sees the entire
-    # function, not a truncated slice.
-    body = src[idx:idx + 12000]
-    # JS reads either {stdout, error} or backward-compat raw string.
-    assert "_sec.stdout" in body
-    assert "_sec.error" in body
-    # Error sections render with a different color hint.
-    assert "var(--bad)" in body or "color: #b91c1c" in body or "muted" in body
+    """A part of the details that failed says why; the others are shown."""
+    out = run_page("""
+        await t.click('button[data-act="details"]'); return t.text('.details-row');
+    """, cards=[card()], extra={
+        "GET /api/admin/iface/ens2f0/details": {"json": {"sections": {
+            "link": {"stdout": "Speed: 100G", "error": None},
+            "ring": {"stdout": "", "error": "timed out"},
+            "stats": "plain text of older servers"}}}})
+    for text in ("Speed: 100G", "Buffers timed out",
+                 "plain text of older servers"):
+        assert text in out
+
+
+def test_half_done_reset_points_at_the_button_that_helps():
+    """The card is off now. The page names the button that turns it on and
+    opens the menu it is in."""
+    out = run_page("""
+        await t.click('button[data-act="reset"]'); await t.click('#ask-ok');
+        const says = t.toasts().pop(); await t.advance(700);
+        return [says, t.$('details[data-more="ens2f0"]').open];
+    """, cards=[card()], extra={"POST /api/admin/iface/ens2f0/reset": {
+        "status": 500, "json": {
+            "code": "IFACE_RESET_HALF_DONE", "recoverable_via": "iface_up",
+            "error": "ens2f0 is now down but `up` failed: x. Click the "
+                     "\u2191 button in the row to retry."}}})
+    assert 'Press "Turn on" under "More".' in out[0]
+    assert "Click the" not in out[0]
+    assert out[1] is True
 
 
 def test_reset_failure_points_at_up_button():

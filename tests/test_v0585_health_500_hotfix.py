@@ -34,6 +34,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -64,17 +66,15 @@ def test_disk_warning_loop_skips_non_dict_entries():
     assert "if not _info:" not in body or "isinstance" in body
 
 
-def test_system_info_card_is_first_in_grid():
-    """Operator: 'move the system info on the top'. The System
-    Info card must appear before DPDK Runtime in the grid."""
-    src = _src()
-    sys_idx = src.find('id="card-system-info"')
-    dpdk_idx = src.find('<h2>DPDK Runtime</h2>')
-    assert sys_idx > 0 and dpdk_idx > 0
-    assert sys_idx < dpdk_idx, (
-        "System Info card no longer appears before DPDK Runtime — "
-        "operator-requested order broken"
-    )
+def test_page_starts_with_the_state_and_ends_with_hardware():
+    """What is wrong comes first, then what runs, then the cards. Hardware
+    is looked up rarely, so it is in a closed section near the end."""
+    html = page()
+    order = [html.index(f'id="{i}"') for i in (
+        "card-status", "card-streams", "card-engine", "card-disks",
+        "card-nics", "card-dpdk", "card-server", "card-log",
+        "card-system-info")]
+    assert order == sorted(order)
 
 
 def test_system_info_card_appears_only_once():

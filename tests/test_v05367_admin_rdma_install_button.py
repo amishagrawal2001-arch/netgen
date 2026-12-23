@@ -29,6 +29,17 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from tests._admin_page import health, page, run_page
+
+_RDMA_MISSING = {"rdma": {"perftest_installed": False}}
+_RDMA_LOG = "GET /api/admin/install_rdma/log"
+
+
+def _rdma_install(test, log):
+    return run_page(test, health_answer=health(**_RDMA_MISSING), extra={
+        "POST /api/admin/install_rdma": {"json": {"success": True}},
+        _RDMA_LOG: log})
+
 _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
@@ -38,107 +49,100 @@ def _src():
     return (_REPO / "run_tgen_server.py").read_text()
 
 
-def test_marker_present():
-    src = _src()
-    assert "v0.5.367 (audit admin-rdma-install-button)" in src
-
-
 # --- HTML: button exists on the RDMA card ---
 
 
 def test_rdma_card_has_install_button_hidden_by_default():
-    """The button must live inside the RDMA Stack card AND start
-    with `hidden` so a healthy host doesn't advertise a re-run."""
-    src = _src()
-    _rdma_card_idx = src.index("<h2 style=\"margin: 0;\">RDMA Stack</h2>")
-    # Bounded window covers the card body.
-    body = src[_rdma_card_idx:_rdma_card_idx + 2000]
-    assert '<button id="btn-install-rdma"' in body
-    assert 'hidden>' in body, (
-        "the install button must start hidden — reveal is driven "
-        "by loadHealth when modules are missing"
-    )
+    """The button starts hidden, so a healthy host never shows it, not even
+    while the page loads."""
+    assert '<button type="button" id="btn-install-rdma" data-change hidden>' \
+        in page()
+    assert run_page("return t.$('#btn-install-rdma').hidden") is True
 
 
 # --- JS: reveal / hide logic follows RDMA health ---
 
 
 def test_reveal_gated_on_perftest_and_modules_loaded():
-    """The reveal expression checks BOTH `perftest_installed` AND
-    every module in `mods` — a partial install (perftest present,
-    modules missing) must still show the button."""
-    src = _src()
-    marker_idx = src.index("v0.5.367 (audit admin-rdma-install-button): reveal the")
-    body = src[marker_idx:marker_idx + 2000]
-    assert "rdma.perftest_installed" in body
-    # Explicit every-module check.
-    assert "modKeys.every(k => mods[k])" in body
-    # The hidden flag flips based on healthy state.
-    assert "_btnRdmaInstall.hidden = _rdmaHealthy" in body
+    """Shown when the tools are missing, and also after half an install:
+    tools there, a kernel module not loaded."""
+    show = "return [t.$('#btn-install-rdma').hidden, t.text('#btn-install-rdma')]"
+    assert run_page(show, health_answer=health(**_RDMA_MISSING)) == \
+        [False, "Install RDMA tools"]
+    partial = health(rdma={"modules_loaded": {"ib_uverbs": True,
+                                              "rdma_cm": False}})
+    assert run_page(show, health_answer=partial) == \
+        [False, "Repair RDMA tools"]
 
 
 # --- JS: click handler wires POST + polling ---
 
 
 def test_click_handler_posts_install_rdma():
-    """Click handler must POST to /api/admin/install_rdma AND
-    disable the button while the install is in flight (so double-
-    click doesn't kick two installs)."""
-    src = _src()
-    marker_idx = src.index("v0.5.367 (audit admin-rdma-install-button): wire the new")
-    body = src[marker_idx:marker_idx + 5000]
-    assert "fetch('/api/admin/install_rdma', { method: 'POST' })" in body
-    assert "$('btn-install-rdma').disabled = true" in body
+    """One POST, and the button is off while the install runs."""
+    out = _rdma_install("""
+        await t.click('#btn-install-rdma'); await t.click('#ask-ok');
+        return {posts: t.posts('/api/admin/install_rdma').length,
+                off: t.$('#btn-install-rdma').disabled};
+    """, {"json": {"running": True, "log": "one"}})
+    assert out == {"posts": 1, "off": True}
 
 
 def test_click_handler_polls_log_at_2s_intervals():
-    """Polling must use setInterval(2000) — the existing
-    /api/admin/install_rdma/log endpoint returns the full log in
-    each response (no offset), so 2s is a reasonable cadence for
-    a 1-3 minute install."""
-    src = _src()
-    marker_idx = src.index("v0.5.367 (audit admin-rdma-install-button): wire the new")
-    body = src[marker_idx:marker_idx + 5000]
-    assert "setInterval(_pollRdmaLog, 2000)" in body
+    out = _rdma_install("""
+        await t.click('#btn-install-rdma'); await t.click('#ask-ok');
+        const n = () => t.calls.filter(c => c.path === '/api/admin/install_rdma/log').length;
+        const first = n(); await t.advance(6000); return n() - first;
+    """, {"json": {"running": True, "log": "one"}})
+    assert out == 3
 
 
 def test_click_handler_stops_poll_on_completion():
-    """When the log endpoint reports `running: false`, the poll
-    must stop — otherwise the timer keeps firing forever."""
-    src = _src()
-    marker_idx = src.index("v0.5.367 (audit admin-rdma-install-button): wire the new")
-    body = src[marker_idx:marker_idx + 5000]
-    assert "if (!d.running)" in body
-    assert "_stopRdmaPoll()" in body
+    """When the server says the install has ended, the page stops asking."""
+    out = _rdma_install("""
+        await t.click('#btn-install-rdma'); await t.click('#ask-ok');
+        await t.advance(4000);
+        const n = () => t.calls.filter(c => c.path === '/api/admin/install_rdma/log').length;
+        const last = n(); await t.advance(20000);
+        return {more: n() - last, says: t.text('#install-status'),
+                off: t.$('#btn-install-rdma').disabled};
+    """, [{"json": {"running": True, "log": "one"}},
+          {"json": {"running": False, "return_code": 0, "log": "one two"}}])
+    assert out == {"more": 0, "says": "RDMA install finished.", "off": False}
 
 
 def test_click_handler_reruns_loadHealth_on_completion():
-    """After install completes the RDMA card must re-render so its
-    Install button hides itself. Cheapest way: call the existing
-    `loadHealth()` which repaints every card."""
-    src = _src()
-    marker_idx = src.index("v0.5.367 (audit admin-rdma-install-button): wire the new")
-    body = src[marker_idx:marker_idx + 5000]
-    assert "loadHealth()" in body
+    """After the install the RDMA card shows the new state by itself."""
+    out = _rdma_install("""
+        await t.click('#btn-install-rdma'); await t.click('#ask-ok');
+        t.routes['GET /api/admin/health'].json.rdma.perftest_installed = true;
+        t.routes['GET /api/admin/install_rdma/log'] = {json: {running: false, return_code: 0, log: 'x'}};
+        await t.advance(2000);
+        return [t.$('#btn-install-rdma').hidden, t.text('#p-rdma')];
+    """, {"json": {"running": True, "log": "one"}})
+    assert out == [True, "Ready"]
 
 
 def test_click_handler_confirms_before_install():
-    """A `confirm(...)` dialog fires before the POST — the install
-    isn't destructive but it takes 1-3 minutes and pulls in apt
-    packages; operator should acknowledge."""
-    src = _src()
-    marker_idx = src.index("v0.5.367 (audit admin-rdma-install-button): wire the new")
-    body = src[marker_idx:marker_idx + 5000]
-    assert "confirm(" in body
+    """The question lists what changes on the host; Cancel sends nothing."""
+    out = _rdma_install("""
+        await t.click('#btn-install-rdma'); const q = t.question();
+        await t.click('#ask-cancel');
+        return {q, posts: t.posts('/api/admin/install_rdma').length};
+    """, {"json": {"running": False}})
+    assert out["posts"] == 0
+    for text in ("1 to 3 minutes", "perftest", "kernel modules", "opensm",
+                 "OFED"):
+        assert text in out["q"]
 
 
 def test_click_handler_shares_log_pane_with_dpdk_install():
-    """Log must stream into the existing `<pre id=\"log\">` element
-    the DPDK installer uses — one Install Log card, not two."""
-    src = _src()
-    marker_idx = src.index("v0.5.367 (audit admin-rdma-install-button): wire the new")
-    body = src[marker_idx:marker_idx + 5000]
-    assert "$('log')" in body
+    """One install log card, not two."""
+    out = _rdma_install("""
+        await t.click('#btn-install-rdma'); await t.click('#ask-ok');
+        return t.$('#log').textContent;
+    """, {"json": {"running": True, "log": "line one"}})
+    assert out == "line one"
 
 
 # --- Regression guards ---
@@ -157,14 +161,13 @@ def test_install_rdma_log_endpoint_still_defined():
 
 
 def test_v0_5_74_rdma_card_state_render_still_intact():
-    """The pre-existing state-render code (pill for perftest,
-    modules, HCA count, ports) must still be there — v0.5.367
-    added a button beside it, not replaced anything."""
-    src = _src()
-    assert "p-rdma-perftest" in src
-    assert "p-rdma-mods" in src
-    assert "p-rdma-hca-count" in src
-    assert "p-rdma-ports" in src
+    """Tools, modules, cards and ports are still shown beside the button."""
+    out = run_page("return t.text('#card-rdma')", health_answer=health(
+        rdma={"modules_loaded": {"ib_uverbs": True, "rdma_cm": False},
+              "hca_count": 2, "ports_active": 1, "ports_total": 2}))
+    assert "2 cards, 1 of 2 ports active" in out
+    assert "Test toolsInstalled" in out
+    assert "Not loaded: rdma_cm" in out
 
 
 def test_ast_parses():

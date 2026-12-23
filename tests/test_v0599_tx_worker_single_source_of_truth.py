@@ -32,6 +32,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import health, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -115,15 +117,16 @@ def test_all_fallback_lists_include_usr_local_bin():
 
 
 def test_dpdk_runtime_tile_surfaces_resolver_path():
-    src = _src()
-    assert "txw-path-hint" in src, (
-        "DPDK Runtime tile doesn't render the resolver path inline"
-    )
-    # And on failure, points at install_dpdk.sh / TX_WORKER_BIN.
-    assert "not on any resolver path" in src, (
-        "Missing failure-state hint that the binary isn't on the "
-        "resolver path"
-    )
-    assert "TX_WORKER_BIN" in src, (
-        "Missing env-override pointer in the operator-facing hint"
-    )
+    """The card shows which traffic program is used. With DPDK installed
+    but no program, it is not ready, and the page offers the repair."""
+    test = """
+        return [t.text('#p-dpdk'), t.text('#p-txworker'), t.text('#btn-install-dpdk'), t.text('#dpdk-line')];
+    """
+    good = run_page(test)
+    assert good[:3] == ["Ready",
+                        "Installed/opt/netgen-server/bin/tx_worker",
+                        "Rebuild DPDK"]
+    bad = run_page(test, health_answer=health(
+        tx_worker={"present": False, "path": None}, dpdk={"ready": False}))
+    assert bad[:3] == ["Not finished", "Missing", "Repair DPDK"]
+    assert "the traffic program is missing" in bad[3]
