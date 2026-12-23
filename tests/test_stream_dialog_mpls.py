@@ -19,6 +19,21 @@ the other GUI tests use.
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _dialog_is_finished(qapp, monkeypatch):
+    """The dialog finishes its layout with timers of 0 ms. Left waiting, they
+    ran in a later test file, when the dialog was gone, and PyQt ends the
+    whole test run on an error there. So run them while the dialog exists."""
+    from widgets.stream_dialog import AddStreamDialog
+    build = AddStreamDialog.__init__
+
+    def build_and_finish(self, *args, **kwargs):
+        build(self, *args, **kwargs)
+        qapp.processEvents()
+
+    monkeypatch.setattr(AddStreamDialog, "__init__", build_and_finish)
+
+
 def _open_stream_dialog(qapp, monkeypatch):
     """Build the AddStreamDialog with QMessageBox silenced. Returns
     (parent, dlg). The dialog's __init__ is complex; if it ever needs
