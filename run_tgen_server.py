@@ -286,6 +286,32 @@ def _router_vrf_suffix(device_id=None):
     return ""
 
 
+def _sent_protocol_config(raw):
+    """v0.5.428: the BGP / OSPF / IS-IS config of a request, ``{}`` when
+    it is none.
+
+    After a Delete the client holds ``{"_marked_for_removal": True}``. That
+    is truthy, so Apply and Device Start configured the deleted protocol
+    again, with every default, and stored the marker. Underscore keys are
+    for one request, and a config needs a value in some other key.
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    if not isinstance(raw, dict):
+        return {}
+    filled = any(value not in (None, "", [], {}) for value in _stored_protocol_config(raw).values())
+    return dict(raw) if filled else {}
+
+
+def _stored_protocol_config(config):
+    """v0.5.428: a protocol config as the database keeps it: without the
+    underscore keys."""
+    return {key: value for key, value in config.items() if not str(key).startswith("_")}
+
+
 def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
     """v0.5.428: the device's route pool attachments that belong to
     OSPF, as ``{key: (area, family, pool names)}``.
@@ -2755,13 +2781,16 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         "ospf": {"success": False, "error": None},
         "isis": {"success": False, "error": None}
     }
+    bgp_config = _sent_protocol_config(bgp_config)
+    ospf_config = _sent_protocol_config(ospf_config)
+    isis_config = _sent_protocol_config(isis_config)
     
     # Normalize IP addresses (strip CIDR notation if present)
     ipv4_for_config = ipv4.split("/")[0] if ipv4 and "/" in ipv4 else ipv4
     ipv6_for_config = ipv6.split("/")[0] if ipv6 and "/" in ipv6 else ipv6
     
     # Configure BGP if enabled
-    if bgp_config and isinstance(bgp_config, dict) and len(bgp_config) > 0:
+    if bgp_config:
         if dhcp_mode == "client":
             logging.info(f"[PROTOCOL CONFIG] Skipping BGP configuration because device is in DHCP client mode")
             results["bgp"]["success"] = False
@@ -2784,12 +2813,12 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         logging.debug(f"[PROTOCOL CONFIG] BGP config is empty or invalid, skipping BGP configuration")
     
     # Configure OSPF if enabled
-    if ospf_config and isinstance(ospf_config, dict) and len(ospf_config) > 0:
+    if ospf_config:
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring OSPF for device {device_name}")
-            from utils.ospf import configure_ospf_neighbor
+            from utils.ospf import configure_ospf_neighbor, pop_ospf_error
             if not configure_ospf_neighbor(device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config):
-                raise RuntimeError("see the server log")
+                raise RuntimeError(pop_ospf_error() or "see the server log")
             results["ospf"]["success"] = True
             logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
         except Exception as ospf_exc:
@@ -2799,7 +2828,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         logging.debug(f"[PROTOCOL CONFIG] OSPF config is empty or invalid, skipping OSPF configuration")
     
     # Configure ISIS if enabled
-    if isis_config and isinstance(isis_config, dict) and len(isis_config) > 0:
+    if isis_config:
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring ISIS for device {device_name}")
             from utils.isis import configure_isis_neighbor, pop_isis_error, wait_for_isisd
@@ -2825,6 +2854,11 @@ def start_device():
     logging.info(f"Start Device Data: {data}")
     if not data:
         return jsonify({"error": "Missing device configuration"}), 400
+    # v0.5.428: no config sent means the stored one, and a removal marker
+    # or an empty dict is no config.
+    _no_config = [key for key in ("bgp_config", "ospf_config", "isis_config")
+                  if not _sent_protocol_config(data.get(key))]
+    data = {key: value for key, value in data.items() if key not in _no_config}
 
     try:
         logging.info(f"[DEVICE START] Function entry - starting device processing")
@@ -4763,7 +4797,7 @@ def apply_device():
             if vxlan_config and "VXLAN" not in protocols:
                 protocols.append("VXLAN")
 
-        bgp_config = data.get("bgp_config", {})
+        bgp_config = _sent_protocol_config(data.get("bgp_config"))
         dhcp_mode = (dhcp_config.get("mode") or "").lower() if isinstance(dhcp_config, dict) else ""
         if dhcp_mode == "client":
             logging.info(f"[DEVICE APPLY] DHCP client mode detected for device {device_id}; ignoring static IPv4/IPv6 values and BGP configuration")
@@ -4775,13 +4809,12 @@ def apply_device():
             ipv6_gateway = ""
             protocols = [p for p in protocols if p in ("OSPF", "IS-IS", "ISIS", "DHCP")]
             bgp_config = {}
-        ospf_config = data.get("ospf_config", {})
-        isis_config = data.get("isis_config", {})
+        ospf_config = _sent_protocol_config(data.get("ospf_config"))
         # v0.5.428: a deleted IS-IS waiting for its own Apply is no
         # config: neither run it nor store the marker as one.
         from utils.isis import is_isis_removal_request
-        if is_isis_removal_request(isis_config):
-            isis_config = {}
+        isis_config = {} if is_isis_removal_request(data.get("isis_config")) else _sent_protocol_config(
+            data.get("isis_config"))
         
         logging.info(f"[DEVICE APPLY] ID={device_id} Name='{device_name}' Interface='{interface}' VLAN={vlan}")
         logging.info(f"[DEVICE APPLY] IPv4={ipv4}/{ipv4_mask} IPv6={ipv6}/{ipv6_mask}")
@@ -6100,6 +6133,10 @@ def apply_device():
                 logging.error(f"[DEVICE APPLY] VXLAN setup failed for {device_id}: {vxlan_exc}", exc_info=True)
                 result["vxlan_error"] = vxlan_error
         
+        stored_bgp_config = _stored_protocol_config(bgp_config)
+        stored_ospf_config = _stored_protocol_config(ospf_config)
+        stored_isis_config = _stored_protocol_config(isis_config)
+        
         # CRITICAL: Save/update device in database BEFORE starting protocol config thread
         # so that BGP EVPN can read VXLAN config from the database
         try:
@@ -6120,9 +6157,9 @@ def apply_device():
                     "loopback_ipv6": loopback_ipv6,
                     "status": "Running",
                     "protocols": protocols,
-                    "bgp_config": bgp_config,
-                    "ospf_config": ospf_config,
-                    "isis_config": isis_config,
+                    "bgp_config": stored_bgp_config,
+                    "ospf_config": stored_ospf_config,
+                    "isis_config": stored_isis_config,
                     "dhcp_config": dhcp_config,
                     "dhcp_mode": dhcp_config.get("mode") if isinstance(dhcp_config, dict) else "",
                     "vxlan_config": vxlan_config,
@@ -6274,9 +6311,9 @@ def apply_device():
                         "loopback_ipv6": loopback_ipv6,
                         "status": "Running",
                         "protocols": protocols,
-                        "bgp_config": bgp_config,
-                        "ospf_config": ospf_config,
-                        "isis_config": isis_config,
+                        "bgp_config": stored_bgp_config,
+                        "ospf_config": stored_ospf_config,
+                        "isis_config": stored_isis_config,
                         "dhcp_config": dhcp_config,
                         "dhcp_mode": dhcp_config.get("mode") if isinstance(dhcp_config, dict) else "",
                         "vxlan_config": vxlan_config,
@@ -6383,7 +6420,7 @@ def apply_device():
                     
                     # Update protocol configs if provided
                     if bgp_config:
-                        update_data["bgp_config"] = bgp_config
+                        update_data["bgp_config"] = stored_bgp_config
                         logging.info(f"[DEVICE APPLY] Updating BGP config for device {device_name}")
                     if ospf_config:
                         # Merge with existing OSPF config to preserve fields like graceful_restart
@@ -6397,7 +6434,7 @@ def apply_device():
                                 existing_ospf_config = {}
                         
                         merged_ospf_config = existing_ospf_config.copy() if existing_ospf_config else {}
-                        merged_ospf_config.update(ospf_config)  # New values override existing ones
+                        merged_ospf_config.update(stored_ospf_config)  # New values override existing ones
                         # Ensure graceful_restart fields are preserved if not explicitly set
                         if "graceful_restart_ipv4" not in ospf_config and "graceful_restart_ipv4" in existing_ospf_config:
                             merged_ospf_config["graceful_restart_ipv4"] = existing_ospf_config["graceful_restart_ipv4"]
@@ -6410,7 +6447,7 @@ def apply_device():
                         update_data["ospf_config"] = merged_ospf_config
                         logging.info(f"[DEVICE APPLY] Updating OSPF config for device {device_name} (graceful_restart: {merged_ospf_config.get('graceful_restart', False)})")
                     if isis_config:
-                        update_data["isis_config"] = isis_config
+                        update_data["isis_config"] = stored_isis_config
                         logging.info(f"[DEVICE APPLY] Updating ISIS config for device {device_name}")
                     if dhcp_config:
                         update_data["dhcp_config"] = dhcp_config
@@ -6715,7 +6752,7 @@ def configure_ospf():
         # Handle both 'ospf_config' and 'ospf' field names for backward compatibility
         ospf_config = data.get("ospf_config", data.get("ospf", {}))
         
-        if not device_id or not ospf_config:
+        if not device_id or not _sent_protocol_config(ospf_config):
             return jsonify({"error": "Missing device_id or OSPF configuration"}), 400
 
         # Import OSPF utilities
@@ -6873,7 +6910,7 @@ def configure_ospf():
                     "ipv4_gateway": data.get("ipv4_gateway", ""),
                     "ipv6_gateway": data.get("ipv6_gateway", ""),
                     "protocols": ["OSPF"],  # Add OSPF protocol to the device
-                    "ospf_config": ospf_config,  # Save OSPF configuration
+                    "ospf_config": _stored_protocol_config(ospf_config),  # Save OSPF configuration
                     "status": "Running",
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "updated_at": datetime.now(timezone.utc).isoformat()
@@ -6933,8 +6970,7 @@ def configure_ospf():
                 merged_ospf_config = existing_ospf_config.copy() if existing_ospf_config else {}
                 
                 # Remove the _apply_address_families flag before saving (it's only for this apply operation)
-                ospf_config_to_save = ospf_config.copy()
-                ospf_config_to_save.pop("_apply_address_families", None)
+                ospf_config_to_save = _stored_protocol_config(ospf_config)
                 
                 # If this is a partial apply, preserve the enabled flags BEFORE updating
                 # This prevents them from being overwritten by the update() call
