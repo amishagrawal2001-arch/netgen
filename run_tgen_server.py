@@ -4262,7 +4262,7 @@ def configure_isis():
             isis_config, device_row, interface, use_stored=False)
 
         # Import ISIS utilities
-        from utils.isis import configure_isis_neighbor
+        from utils.isis import configure_isis_neighbor, wait_for_isisd
         
         # Configure ISIS neighbor using FRR Docker
         logging.info(f"ISIS Config Debug: {isis_config}")
@@ -4437,6 +4437,9 @@ def configure_isis():
             logging.warning(f"[ISIS CONFIGURE] Error checking for existing IPv6 ISIS removal: {e}")
         
         # Configure ISIS neighbor
+        # v0.5.428: the container may just have been started, here or by a
+        # Device Start that is still busy
+        wait_for_isisd(device_id, device_name)
         success = configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4, ipv6=ipv6, removals=removals)
         
         if success:

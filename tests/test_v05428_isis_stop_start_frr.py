@@ -2466,22 +2466,22 @@ def _at(clock, sleep, when, request):
     return _sleep, answers
 
 
-def _wait_for_isisd_and(rig, waiting, when, request):
-    """isisd is up at 8; Device Start / Device Apply waits for it with
-    metric 10 since 5 / 1. Returns the answer to `request`."""
+def _wait_for_isisd_and(rig, waiting, when, request, isisd_up=8):
+    """Device Start / Device Apply waits for isisd with metric 10, since
+    5 / 1. Returns the answer to `request`."""
     rig.add_device(protocols=["BGP", "IS-IS"], ipv6_address="2001:db8::1")
     rig.configure()
     if waiting == "device-start":
-        clock, sleep = _slow_isisd(_stop_container(rig), 8)
+        clock, sleep = _slow_isisd(_stop_container(rig), isisd_up)
         sleep, answers = _at(clock, sleep, when, request)
         with patch("time.sleep", side_effect=sleep):
             assert _protocol_errors(_device_start(rig)) is None
     else:
         run_background = _device_apply_held(rig)
-        clock, sleep = _slow_isisd(rig.mgr.client.containers.get.return_value, 8)
+        clock, sleep = _slow_isisd(rig.mgr.client.containers.get.return_value, isisd_up)
         rig.frr.interfaces.clear()
         rig.frr.routers.clear()
-        clock["isisd_up"] = 8
+        clock["isisd_up"] = isisd_up
         sleep, answers = _at(clock, sleep, when, request)
         run_background(sleep)
     assert len(answers) == 1
@@ -2510,6 +2510,34 @@ def test_failed_request_does_not_stop_a_waiting_config(rig, quiet_host, waiting)
     resp = _wait_for_isisd_and(rig, waiting, 6, lambda: rig.toggle("stop"))
     assert resp.status_code == 500
     assert _metrics(rig) == ("10", "10")
+
+
+def test_isis_applied_before_isisd_of_a_starting_device_is_up(rig, quiet_host):
+    """Apply gave up after 4 s; it used to queue behind Device Start."""
+    resp = _wait_for_isisd_and(rig, "device-start", 5, lambda: rig.apply(_client_config(metric="77")), isisd_up=11)
+    assert resp.status_code == 200, resp.get_json()
+    assert _metrics(rig) == ("77", "77")
+
+
+def test_isis_applied_to_a_stopped_device(rig):
+    rig.add_device()
+    rig.configure()
+    _clock, sleep = _slow_isisd(_stop_container(rig), 12)
+    with patch("time.sleep", side_effect=sleep):
+        resp = rig.apply(_client_config(metric="77"))
+    assert resp.status_code == 200, resp.get_json()
+    assert _metrics(rig) == ("77", "77")
+
+
+def test_isis_applied_without_isisd_fails_in_time(rig):
+    """The client gives an Apply 30 s."""
+    rig.add_device()
+    clock, sleep = _slow_isisd(_stop_container(rig), 999)
+    with patch("time.sleep", side_effect=sleep):
+        resp = rig.apply(_client_config())
+    assert resp.status_code == 500
+    assert "isisd is not running" in resp.get_json()["error"]
+    assert clock["now"] < 20
 
 
 @pytest.mark.parametrize("newer_first", [False, True])

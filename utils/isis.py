@@ -974,8 +974,9 @@ def wait_for_isisd(device_id: str, device_name: str = None, attempts: int = 10) 
 
     start-frr.sh starts isisd last, some 10 s after the container. Device
     Start waits 5 s and configure 4 s more, so IS-IS alone on a stopped
-    device was never restored. Not for configure itself: it holds the
-    lock and runs in web requests. Reports nothing; configure does."""
+    device was never restored. Not inside configure: it holds the lock,
+    and a Stop or Delete would wait as well. Reports nothing; configure
+    does."""
     import time
     from utils.frr_docker import FRRDockerManager, _exec_run_with_timeout
     try:
