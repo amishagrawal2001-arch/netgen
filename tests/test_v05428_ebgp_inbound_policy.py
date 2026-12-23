@@ -198,6 +198,38 @@ class FrrSim:
         name = self.inbound.get((nbr, af))
         return bool(name) and self.rm_permits_all(name, af)
 
+    def render_running_config(self):
+        """`show running-config` for the BGP bits the simulator tracks,
+        in FRR's layout (AF-specific neighbor lines inside the
+        address-family blocks, both unicast blocks always printed)."""
+        out = []
+        for name, entries in self.route_maps.items():
+            for seq, e in sorted(entries.items()):
+                out.append(f"route-map {name} {e['action']} {seq}")
+                out.extend(f" {m}" for m in e["matches"])
+                out.append("exit")
+                out.append("!")
+        if self.router_line:
+            out.append(self.router_line)
+            for nbr, ras in self.neighbors.items():
+                out.append(f" neighbor {nbr} remote-as {ras}")
+            out.append(" !")
+            for af in ("ipv4", "ipv6"):
+                out.append(f" address-family {af} unicast")
+                for (nbr, a) in sorted(self.activated):
+                    if a == af and not (af == "ipv4" and self.default_ipv4_unicast):
+                        out.append(f"  neighbor {nbr} activate")
+                for (nbr, a), rm in sorted(self.inbound.items()):
+                    if a == af:
+                        out.append(f"  neighbor {nbr} route-map {rm} in")
+                for (nbr, a), rm in sorted(self.outbound.items()):
+                    if a == af:
+                        out.append(f"  neighbor {nbr} route-map {rm} out")
+                out.append(" exit-address-family")
+            out.append("exit")
+            out.append("!")
+        return "\n".join(out) + "\n"
+
 
 def _lines_from_exec(cmd):
     """Turn whatever a generator handed to exec_run into vtysh lines."""
@@ -229,7 +261,8 @@ class FakeContainer:
         self.calls.append(cmd)
         flat = cmd if isinstance(cmd, str) else " ".join(map(str, cmd))
         if "show running-config" in flat:
-            return SimpleNamespace(exit_code=0, output=self.running_config.encode())
+            rc = self.running_config() if callable(self.running_config) else self.running_config
+            return SimpleNamespace(exit_code=0, output=rc.encode())
         if "show bgp summary" in flat:
             return SimpleNamespace(exit_code=0, output=b"")
         self.sim.apply(_lines_from_exec(cmd))
@@ -498,6 +531,160 @@ def test_bgp_start_heals_neighbor_without_inbound_policy(env):
     assert resp.status_code == 200, resp.get_data(as_text=True)
     _assert_inbound_policy(env.sim, [(V4_NBR, "ipv4"), (V6_NBR, "ipv6")])
     assert env.sim.outbound == {}
+
+
+# Review follow-up: the bind above only ran for neighbors in
+# `neighbors_to_start`, which leaves out every neighbor the DB already
+# marks established. srv01 was exactly that: an Established eBGP
+# session with (Policy) in PfxRcd, so Start returned `already_started`
+# without touching the container and kept discarding every route.
+
+
+def _pre_fix_neighbors(sim):
+    """Neighbors as an older release left them: activated, no inbound
+    policy at all."""
+    sim.apply(["configure terminal", "router bgp 65001",
+               f"neighbor {V4_NBR} remote-as 65000", f"neighbor {V6_NBR} remote-as 65000",
+               "address-family ipv4 unicast", f"neighbor {V4_NBR} activate", "exit-address-family",
+               "address-family ipv6 unicast", f"neighbor {V6_NBR} activate", "exit-address-family",
+               "end"])
+
+
+def _heredoc_batches(container):
+    return [_lines_from_exec(c) for c in container.calls
+            if isinstance(c, list) and c[:2] == ["bash", "-c"]]
+
+
+def _start(srv, **extra):
+    with srv.app.test_client() as client:
+        return client.post("/api/device/bgp/start", json={
+            "device_id": "dev1", "device_name": "d1", "bgp_config": dict(BGP_CFG), **extra,
+        })
+
+
+def test_bgp_start_heals_established_neighbor_showing_policy(env):
+    srv = env.srv
+    env.db.device.update({"bgp_ipv4_established": True, "bgp_ipv6_established": True})
+    env.container.running_config = env.sim.render_running_config
+    _pre_fix_neighbors(env.sim)
+    assert not env.sim.inbound_ok(V4_NBR, "ipv4")
+
+    resp = _start(srv)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    assert resp.get_json()["status"] == "already_started"   # contract unchanged
+    _assert_every_activated_af_has_inbound_policy(env.sim)
+    assert env.sim.outbound == {}
+    # Established sessions are not disturbed: no shutdown toggle, no
+    # clear, no DB status rewrite.
+    flat = [c if isinstance(c, str) else " ".join(map(str, c)) for c in env.container.calls]
+    assert not any("shutdown" in f or "clear " in f for f in flat), flat
+    assert env.db.updates == []
+
+
+def test_bgp_start_heal_keeps_pool_import_map_and_is_idempotent(env):
+    """An established neighbor that already has an inbound map (route
+    pools → RM-IMPORT-<slug>) is left alone; a second Start sends no
+    config at all."""
+    srv = env.srv
+    env.db.device.update({"bgp_ipv4_established": True, "bgp_ipv6_established": True})
+    env.container.running_config = env.sim.render_running_config
+    _pre_fix_neighbors(env.sim)
+    env.sim.apply(["configure terminal",
+                   "ip prefix-list PL-IMPORT-x seq 5 permit 0.0.0.0/0 le 32",
+                   "route-map RM-IMPORT-x permit 10", " match ip address prefix-list PL-IMPORT-x",
+                   "exit", "router bgp 65001", "address-family ipv4 unicast",
+                   f"neighbor {V4_NBR} route-map RM-IMPORT-x in", "exit-address-family", "end"])
+
+    assert _start(srv).status_code == 200
+    assert env.sim.inbound[(V4_NBR, "ipv4")] == "RM-IMPORT-x"
+    _assert_every_activated_af_has_inbound_policy(env.sim)
+    first = _heredoc_batches(env.container)
+    assert len(first) == 1
+    assert not any(V4_NBR in l for l in first[0]), first[0]
+
+    assert _start(srv).status_code == 200
+    assert len(_heredoc_batches(env.container)) == 1, "re-Start re-sent config"
+
+
+def test_bgp_start_heals_established_neighbor_alongside_started_one(env):
+    srv = env.srv
+    env.db.device.update({"bgp_ipv4_established": True, "bgp_ipv6_established": False})
+    env.container.running_config = env.sim.render_running_config
+    _pre_fix_neighbors(env.sim)
+
+    resp = _start(srv)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    assert body["status"] == "started"
+    assert body["neighbor_ips"] == [V6_NBR]        # V4 is not restarted …
+    _assert_every_activated_af_has_inbound_policy(env.sim)   # … but is healed
+    assert not any(f"no neighbor {V4_NBR} shutdown" in l
+                   for b in _heredoc_batches(env.container) for l in b)
+
+
+FRR_RUNNING_CONFIG = """\
+frr version 8.5
+frr defaults traditional
+!
+route-map RM-IMPORT-10_0_0_1 permit 10
+ match ip address prefix-list PL-IMPORT-10_0_0_1
+exit
+!
+router bgp 65001
+ bgp router-id 1.1.1.1
+ neighbor 10.0.0.1 remote-as 65000
+exit
+!
+router bgp 65001 vrf vrf-dev1
+ bgp router-id 1.1.1.1
+ neighbor 10.0.0.1 remote-as 65000
+ neighbor 2001:db8::1 remote-as 65000
+ neighbor 10.0.0.7 remote-as 65000
+ !
+ address-family ipv4 unicast
+  network 10.0.0.0/24
+  neighbor 10.0.0.7 route-map RM-IMPORT-10_0_0_7 in
+ exit-address-family
+ !
+ address-family ipv6 unicast
+  neighbor 2001:db8::1 activate
+  neighbor 2001:db8::1 route-map NETGEN-IMPORT-ALL in
+ exit-address-family
+ !
+ address-family l2vpn evpn
+  neighbor 10.0.0.1 activate
+  neighbor 10.0.0.1 route-map PERMIT_ALL_EVPN in
+ exit-address-family
+exit
+!
+"""
+
+
+def test_inbound_policy_gaps_reads_only_the_device_vrf_block():
+    import run_tgen_server as srv
+    gaps = srv._bgp_inbound_policy_gaps(
+        FRR_RUNNING_CONFIG, "router bgp 65001 vrf vrf-dev1",
+        ["10.0.0.1", "2001:db8::1", "10.0.0.7", "10.0.0.99"])
+    # 10.0.0.1: only an EVPN inbound map → ipv4 unicast still missing.
+    # 2001:db8::1: ipv6 bound, implicit ipv4 activation not.
+    # 10.0.0.7: has a pool import map → left alone.
+    # 10.0.0.99: not defined in this block → nothing to heal.
+    assert gaps == [("10.0.0.1", "ipv4"), ("2001:db8::1", "ipv4")]
+    # The default-VRF phantom block is a different instance.
+    assert srv._bgp_inbound_policy_gaps(
+        FRR_RUNNING_CONFIG, "router bgp 65001", ["10.0.0.1", "2001:db8::1"]
+    ) == [("10.0.0.1", "ipv4")]
+
+
+def test_bgp_start_heal_respects_selected_neighbors(env):
+    srv = env.srv
+    env.db.device.update({"bgp_ipv4_established": True, "bgp_ipv6_established": True})
+    env.container.running_config = env.sim.render_running_config
+    _pre_fix_neighbors(env.sim)
+
+    assert _start(srv, selected_neighbors=[V4_NBR]).status_code == 200
+    assert env.sim.inbound_ok(V4_NBR, "ipv4")
+    assert (V6_NBR, "ipv6") not in env.sim.inbound
 
 
 # ─── IPv6 neighbor auto-activated in ipv4 unicast ────────────────────

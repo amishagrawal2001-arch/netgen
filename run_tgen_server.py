@@ -12686,6 +12686,132 @@ def stop_bgp():
         logging.error(f"[BGP STOP ERROR] {e}")
         return jsonify({"error": str(e)}), 500
 
+def _bgp_inbound_policy_gaps(running_config, router_clause, neighbor_ips):
+    """v0.5.428: (neighbor, af) pairs that still need the inbound
+    permit-all, read from FRR `show running-config`.
+
+    Only the `router bgp` block whose header equals `router_clause`
+    (the device's VRF instance) is read. A neighbor in `neighbor_ips`
+    counts only if that block defines it (`neighbor X remote-as`);
+    for each AF in bgp_inbound_permit_all_afs(X) that has no
+    `neighbor X route-map <any> in` line, (X, af) is returned. A
+    neighbor that already has an inbound map (e.g. RM-IMPORT-<slug>
+    from route pools) is therefore left alone.
+    """
+    from utils.frr_docker import bgp_inbound_permit_all_afs
+
+    target = " ".join((router_clause or "").split())
+    in_block = False
+    af = None
+    defined = set()
+    have = set()
+    for raw in (running_config or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if not raw[:1].isspace():
+            # Column-0 line: a new top-level block, or the block's
+            # closing `exit` / `!`.
+            in_block = " ".join(line.split()) == target
+            af = "ipv4" if in_block else None
+            continue
+        if not in_block:
+            continue
+        m = re.match(r"address-family (\S+)(?: (\S+))?$", line)
+        if m:
+            af = m.group(1) if (m.group(1) in ("ipv4", "ipv6")
+                                and m.group(2) == "unicast") else None
+            continue
+        if line == "exit-address-family":
+            af = "ipv4"
+            continue
+        m = re.match(r"neighbor (\S+) remote-as \S+", line)
+        if m:
+            defined.add(m.group(1))
+            continue
+        m = re.match(r"neighbor (\S+) route-map \S+ in$", line)
+        if m and af:
+            have.add((m.group(1), af))
+
+    gaps = []
+    for nbr in neighbor_ips:
+        if nbr not in defined:
+            continue
+        for _af in bgp_inbound_permit_all_afs(nbr):
+            if (nbr, _af) not in have:
+                gaps.append((nbr, _af))
+    return gaps
+
+
+def _bgp_bind_inbound_for_established(container, bgp_asn, device_id, neighbor_ips):
+    """v0.5.428: give neighbors Start does NOT restart (the DB already
+    marks them established) the inbound permit-all they are missing.
+
+    Pre-fix, /api/device/bgp/start bound it only for the neighbors it
+    restarted, and returned `already_started` without touching the
+    container when every neighbor was established. That is exactly
+    srv01's state: an Established eBGP session with "(Policy)" in
+    PfxRcd, configured by an older release with no inbound policy, so
+    FRR kept discarding every route the DUT sent.
+
+    Reads the running config and binds only the missing (neighbor, AF)
+    pairs, so neighbors with RM-IMPORT-<slug> keep it and a repeat
+    Start sends nothing. No shutdown toggle or clear: changing an
+    inbound route-map makes FRR re-request the peer's routes on its
+    own. Best effort: returns the pairs bound, never raises.
+    """
+    if not neighbor_ips:
+        return []
+    try:
+        from utils.frr_docker import (
+            _exec_run_with_timeout,
+            bgp_inbound_permit_all_rm_lines,
+            bgp_inbound_permit_all_neighbor_line,
+        )
+        router_clause = _bgp_router_clause(bgp_asn, device_id)
+        res = _exec_run_with_timeout(
+            container, ["vtysh", "-c", "show running-config"], timeout_sec=5.0
+        )
+        if res is None or res.exit_code != 0:
+            logging.warning(
+                f"[BGP START] Could not read running-config to check inbound "
+                f"policy of established neighbors {neighbor_ips}"
+            )
+            return []
+        running = (
+            res.output.decode("utf-8", errors="replace")
+            if isinstance(res.output, bytes) else str(res.output or "")
+        )
+        gaps = _bgp_inbound_policy_gaps(running, router_clause, neighbor_ips)
+        if not gaps:
+            return []
+
+        commands = ["configure terminal", *bgp_inbound_permit_all_rm_lines(), router_clause]
+        for nbr, afi in gaps:
+            commands.extend([
+                f" address-family {afi} unicast",
+                f"  {bgp_inbound_permit_all_neighbor_line(nbr)}",
+                " exit-address-family",
+            ])
+        commands.extend(["end", "write"])
+        exec_cmd = "vtysh << 'EOF'\n" + "\n".join(commands) + "\nEOF"
+        res = _exec_run_with_timeout(container, ["bash", "-c", exec_cmd], timeout_sec=10.0)
+        if res is None or res.exit_code != 0:
+            logging.warning(
+                f"[BGP START] Binding inbound permit-all for established "
+                f"neighbors failed: {gaps}"
+            )
+            return []
+        logging.info(
+            f"[BGP START] Bound inbound permit-all for established neighbors "
+            f"(no inbound policy, FRR was discarding their routes): {gaps}"
+        )
+        return gaps
+    except Exception as exc:
+        logging.warning(f"[BGP START] Inbound policy heal for established neighbors failed: {exc}")
+        return []
+
+
 @app.route("/api/device/bgp/start", methods=["POST"])
 @require_role("operator")
 def start_bgp():
@@ -12775,7 +12901,23 @@ def start_bgp():
                 logging.info(f"[BGP START] IPv6 neighbor {neighbor_ipv6} needs to be started (current state: {bgp_ipv6_state})")
             elif neighbor_ipv6 and bgp_ipv6_established:
                 logging.info(f"[BGP START] IPv6 neighbor {neighbor_ipv6} is already established, skipping")
-        
+
+        # v0.5.428: neighbors in scope that are NOT restarted below (DB
+        # says established) still get the inbound permit-all if they
+        # lack one — an Established eBGP session showing "(Policy)" is
+        # the case this fix exists for. See
+        # _bgp_bind_inbound_for_established.
+        _started_ips = {ip for _, ip in neighbors_to_start}
+        if selected_neighbors:
+            _in_scope = [ip for ip in selected_neighbors
+                         if ip and ip in (neighbor_ipv4, neighbor_ipv6)]
+        else:
+            _in_scope = [ip for ip in (neighbor_ipv4, neighbor_ipv6) if ip]
+        _bgp_bind_inbound_for_established(
+            container, bgp_asn, device_id,
+            [ip for ip in dict.fromkeys(_in_scope) if ip not in _started_ips],
+        )
+
         if not neighbors_to_start:
             return jsonify({
                 "status": "already_started",
@@ -12868,9 +13010,11 @@ def start_bgp():
         # neighbor's AF. Neighbors configured before this release have
         # no inbound policy, so under FRR's ebgp-requires-policy an eBGP
         # peer discards every route it receives; binding it here lets
-        # Start heal them without a full re-apply. Neighbors with route
-        # pools get RM-IMPORT-<slug> back from the restore thread below
-        # (both accept everything). Outbound is untouched.
+        # Start heal them without a full re-apply (established ones
+        # were handled above by _bgp_bind_inbound_for_established).
+        # Neighbors with route pools get RM-IMPORT-<slug> back from the
+        # restore thread below (both accept everything). Outbound is
+        # untouched.
         from utils.frr_docker import (
             bgp_inbound_permit_all_rm_lines,
             bgp_inbound_permit_all_neighbor_line,
