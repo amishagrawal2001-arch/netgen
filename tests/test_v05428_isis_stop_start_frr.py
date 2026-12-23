@@ -943,6 +943,21 @@ def test_device_start_and_apply_advertise_the_route_pools(rig, real_pools, how):
     assert real_pools() == {"ipv4", "ipv6"}
 
 
+def test_route_pools_that_come_with_the_apply(rig, real_pools):
+    """The server only knew those of an earlier Apply of BGP: IS-IS did not
+    advertise them, and Apply said it worked."""
+    rig.add_device()
+    pool = {"name": "new", "subnet": "192.0.2.0/24", "count": 2, "first_host": "192.0.2.1",
+            "last_host": "192.0.2.2", "increment_type": "host"}
+    resp = rig.apply(_client_config("ngt0", route_pools={"IPv4": ["new", "gone"]}), all_route_pools=[pool])
+    assert resp.status_code == 200
+    assert real_pools() == {"ipv4"}
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {f"{NET}:IPv4": ["new"]}
+    assert rig.db.get_route_pool("new")["route_count"] == 2
+    warning, = resp.get_json()["warnings"]
+    assert warning["unknown_pools"] == ["gone"] and "IPv4 IS-IS" in warning["message"]
+
+
 def test_route_pools_survive_what_the_client_reads_back(rig, real_pools):
     """The row lost them at Device Start; the next Apply sent the config
     without any and detached them for good."""

@@ -2864,6 +2864,69 @@ def _route_pools_for_frr():
     } for pool in device_db.get_all_route_pools()]
 
 
+def _store_sent_route_pools(sent):
+    """v0.5.198: auto-persist the route pool DEFINITIONS a configure request
+    brings along (``all_route_pools``: [{name, subnet, count, first_host,
+    last_host, increment_type}, ...]). Attached names the server does not know
+    advertise nothing, and the client need not have saved them.
+
+    v0.5.428: for OSPF and IS-IS as well, and before anything is attached:
+    the database refuses to attach a pool that it does not have."""
+    for _p in sent or []:
+        if not isinstance(_p, dict) or not _p.get("name"):
+            continue
+        # Translate client field names (`count`, `first_host`,
+        # `last_host`) to the DB shape (`route_count`,
+        # `first_host_ip`, `last_host_ip`). add_route_pool
+        # detects an existing name and delegates to update,
+        # so this is safe to run every Apply.
+        _pool_data = {
+            "name": _p["name"],
+            "subnet": _p.get("subnet", ""),
+            "route_count": _p.get("count", _p.get("route_count", 1)),
+            "first_host_ip": _p.get("first_host", _p.get("first_host_ip", "")),
+            "last_host_ip": _p.get("last_host", _p.get("last_host_ip", "")),
+            "increment_type": _p.get("increment_type", "host"),
+        }
+        try:
+            device_db.add_route_pool(_pool_data)
+        except Exception as _pool_exc:
+            logging.warning(
+                f"[ROUTE POOLS] Failed to auto-persist pool "
+                f"'{_p.get('name')}' from payload: {_pool_exc}"
+            )
+
+
+def _attach_known_route_pools(device_id, key, pools, what, warnings):
+    """v0.5.428: remember the route pools of a BGP neighbor (``key``: its
+    address) or of an OSPF or IS-IS area, for the next Start. One unknown
+    name, and the database would attach none of them. False when none was
+    attached; the former ones then stay. Adds to the ``warnings`` of the
+    answer, about ``what``: "Neighbor 10.0.0.2"."""
+    known_names = {pool["pool_name"] for pool in device_db.get_all_route_pools()}
+    known = [name for name in pools if name in known_names]
+    unknown = [name for name in pools if name not in known_names]
+    saved = bool(known) and device_db.attach_route_pools_to_device(device_id, key, known)
+    found = []
+    if unknown:
+        found.append({
+            "code": "unknown_pools",
+            "unknown_pools": unknown,
+            "message": (f"{what}: attached pool(s) {unknown} do not exist on the server. Save them in "
+                        f"Tools → BGP → Manage Route Pools, then apply again."),
+        })
+    if known and not saved:
+        found.append({
+            "code": "route_pools_not_saved",
+            "message": (f"{what}: the server could not save its route pools. They are gone after the next "
+                        f"Stop and Start of the device."),
+        })
+    for warning in found:
+        logging.warning(f"[ROUTE POOLS] Device {device_id}: {warning['message']}")
+    warnings.extend(found)
+    return saved
+
+
 def _restore_ospf_route_pools(device_id, device_name, families=("IPv4", "IPv6")):
     """v0.5.428: advertise the attached route pools again, in the background,
     after a Start of OSPF or of the device.
@@ -4591,7 +4654,9 @@ def configure_isis():
         
         # Save ISIS route pool attachments to database (similar to BGP and OSPF),
         # also when IS-IS was only taken down for want of an address family
+        pool_warnings = []
         try:
+            _store_sent_route_pools(data.get("all_route_pools"))
             from utils.device_database import DeviceDatabase
             route_pools_data = isis_active_route_pools(isis_config, device_row)
             area_id = isis_config.get("area_id", "49.0001.0000.0000.0001.00")
@@ -4611,8 +4676,10 @@ def configure_isis():
                     forget_isis_route_pools(device_db, device_id, area_id)
                     for area_key, pools in pools_by_key.items():
                         if pools:
-                            device_db.attach_route_pools_to_device(device_id, area_key, pools)
-                            logging.info(f"[ISIS CONFIGURE] Saved {len(pools)} route pool attachments for device {device_id}, area {area_key}")
+                            _family = "IPv6" if area_key.endswith(":IPv6") else "IPv4"
+                            if _attach_known_route_pools(
+                                    device_id, area_key, pools, f"{_family} IS-IS", pool_warnings):
+                                logging.info(f"[ISIS CONFIGURE] Saved route pool attachments for device {device_id}, area {area_key}")
         except Exception as e:
             logging.warning(f"[ISIS CONFIGURE] Failed to save route pool attachments: {e}")
         
@@ -4771,7 +4838,8 @@ def configure_isis():
                 "status": "success",
                 "message": f"ISIS configured successfully for {device_name}",
                 "device_id": device_id,
-                "device_name": device_name
+                "device_name": device_name,
+                "warnings": pool_warnings   # as in the BGP configure answer
             }), 200
         else:
             logging.error(f"[ISIS CONFIGURE] Failed to configure ISIS for device {device_name}")
@@ -7371,7 +7439,9 @@ def configure_ospf():
             logging.warning(f"[OSPF CONFIGURE] Error checking/adding device to database: {e}")
         
         # Save OSPF route pool attachments to database (similar to BGP)
+        pool_warnings = []
         try:
+            _store_sent_route_pools(data.get("all_route_pools"))
             # Check if route_pools was explicitly provided in the payload
             # CRITICAL: Only update route pools if they are explicitly provided in the payload
             # If not provided, preserve existing route pools from database to prevent accidental removal
@@ -7413,8 +7483,8 @@ def configure_ospf():
                 # area. Detached pools stayed under ``<area>:IPv4`` (only the
                 # bare area was removed), and Start advertised them again.
                 for family, (area_key, pools) in pools_sent.items():
-                    if pools and not device_db.attach_route_pools_to_device(device_id, area_key, pools):
-                        logging.warning(f"[OSPF CONFIGURE] {family} route pools {pools} not attached to device {device_id}")
+                    if pools and not _attach_known_route_pools(
+                            device_id, area_key, pools, f"{family} OSPF", pool_warnings):
                         continue
                     for old_key in old_pool_keys[family]:
                         if not pools or old_key != area_key:
@@ -7576,7 +7646,8 @@ def configure_ospf():
                     "message": f"OSPF configured successfully for device {device_name}",
                     "device_id": device_id,
                     "device_name": device_name,
-                    "ospf_config": ospf_config
+                    "ospf_config": ospf_config,
+                    "warnings": pool_warnings   # as in the BGP configure answer
                 }), 200
             else:
                 logging.error(f"[OSPF CONFIGURE] Failed to configure OSPF for device {device_name}")
@@ -12434,11 +12505,16 @@ def configure_bgp():
         bgp_asn = bgp_config.get("bgp_asn", "65000")
 
         # Save device-pool relationships to database
+        apply_warnings = []
+        _store_sent_route_pools(data.get("all_route_pools"))
         if all_configured_neighbors and route_pools_per_neighbor:
             for neighbor, attached_pools in route_pools_per_neighbor.items():
                 if attached_pools:  # Only save if there are pools attached
-                    device_db.attach_route_pools_to_device(device_id, neighbor, attached_pools)
-                    logging.info(f"[BGP CONFIGURE] Saved {len(attached_pools)} route pool attachments for device {device_id} and neighbor {neighbor}")
+                    neighbor_warnings = []
+                    if _attach_known_route_pools(
+                            device_id, neighbor, attached_pools, f"Neighbor {neighbor}", neighbor_warnings):
+                        logging.info(f"[BGP CONFIGURE] Saved route pool attachments for device {device_id} and neighbor {neighbor}")
+                    apply_warnings.extend({**warning, "neighbor": neighbor} for warning in neighbor_warnings)
                 else:
                     # No pools attached to this neighbor - remove from database
                     device_db.remove_device_route_pools(device_id, neighbor)
@@ -12451,50 +12527,8 @@ def configure_bgp():
                 device_db.remove_device_route_pools(device_id, _n)
                 logging.info(f"[BGP CONFIGURE] Removed all route pool attachments for device {device_id} and neighbor {_n}")
         
-        # v0.5.198: auto-persist any route pool DEFINITIONS the
-        # client sent in the request body. The Add-Device / Edit-BGP
-        # dialog already includes `all_route_pools: [{name, subnet,
-        # count, first_host, last_host, increment_type}, ...]` in
-        # the payload — pre-fix the server only read pools from the
-        # DB, so a workflow that skipped a separate "Save to
-        # Database" step silently ended up with attached names that
-        # referenced no pool → zero prefix-lists → zero advertised
-        # routes. v0.5.197 surfaced this via a WARNING; v0.5.198
-        # closes the loop by persisting whatever the client sent so
-        # the client-side Save step becomes optional. Operator
-        # report on san-hp-srv06 2026-08-23.
-        payload_pools = data.get("all_route_pools") or []
-        if payload_pools:
-            for _p in payload_pools:
-                if not isinstance(_p, dict) or not _p.get("name"):
-                    continue
-                # Translate client field names (`count`, `first_host`,
-                # `last_host`) to the DB shape (`route_count`,
-                # `first_host_ip`, `last_host_ip`). add_route_pool
-                # detects an existing name and delegates to update,
-                # so this is safe to run every Apply.
-                _pool_data = {
-                    "name": _p["name"],
-                    "subnet": _p.get("subnet", ""),
-                    "route_count": _p.get("count", _p.get("route_count", 1)),
-                    "first_host_ip": _p.get("first_host", _p.get("first_host_ip", "")),
-                    "last_host_ip": _p.get("last_host", _p.get("last_host_ip", "")),
-                    "increment_type": _p.get("increment_type", "host"),
-                }
-                try:
-                    device_db.add_route_pool(_pool_data)
-                except Exception as _pool_exc:
-                    logging.warning(
-                        f"[BGP CONFIGURE] Failed to auto-persist pool "
-                        f"'{_p.get('name')}' from payload: {_pool_exc}"
-                    )
-            logging.info(
-                f"[BGP CONFIGURE] Auto-persisted {len(payload_pools)} "
-                f"route pool definition(s) from request payload."
-            )
-
         # Get route pools from database (now includes any that the
-        # payload just persisted above).
+        # payload persisted above).
         all_pools_db = device_db.get_all_route_pools()
         all_pools = []
         for pool in all_pools_db:
@@ -12519,8 +12553,8 @@ def configure_bgp():
         # vs unknown, warn loudly on the unknown set, advertise the
         # known subset (partial success beats silent no-op), and
         # collect a `warnings` payload so the client can toast.
+        # (v0.5.428: _attach_known_route_pools warns.)
         known_pool_names = {p["name"] for p in all_pools}
-        apply_warnings = []
 
         # Process ALL neighbors that have route pools attached
         for current_neighbor_ip, attached_pools in route_pools_per_neighbor.items():
@@ -12541,23 +12575,7 @@ def configure_bgp():
                 threading.Thread(target=_cleanup_routes, daemon=True).start()
                 continue
 
-            unknown_pools = [n for n in attached_pools if n not in known_pool_names]
             known_pools = [n for n in attached_pools if n in known_pool_names]
-
-            if unknown_pools:
-                warning_msg = (
-                    f"Neighbor {current_neighbor_ip}: attached pool(s) "
-                    f"{unknown_pools} do not exist on the server. Save "
-                    f"them in Tools → BGP → Manage Route Pools before "
-                    f"applying BGP, then re-apply."
-                )
-                logging.warning(f"[BGP CONFIGURE] {warning_msg}")
-                apply_warnings.append({
-                    "code": "unknown_pools",
-                    "neighbor": current_neighbor_ip,
-                    "unknown_pools": unknown_pools,
-                    "message": warning_msg,
-                })
 
             if known_pools:
                 logging.info(f"[BGP CONFIGURE] Configuring route advertisement for neighbor {current_neighbor_ip} with {len(known_pools)} known pool(s)")

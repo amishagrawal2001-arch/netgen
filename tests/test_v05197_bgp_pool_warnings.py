@@ -78,12 +78,14 @@ def test_configure_bgp_splits_pools_into_known_and_unknown():
     import run_tgen_server as srv
     src = inspect.getsource(srv.configure_bgp)
     assert "known_pool_names" in src
-    assert "unknown_pools" in src
     assert "apply_warnings" in src
+    # v0.5.428: OSPF and IS-IS warn too, the helper is shared.
+    assert "_attach_known_route_pools" in src
+    src += inspect.getsource(srv._attach_known_route_pools)
     # And the warning entry carries the fields the client parses.
     assert '"code": "unknown_pools"' in src
     assert '"unknown_pools":' in src
-    assert '"neighbor":' in src
+    assert '"neighbor": neighbor' in src
 
 
 def test_configure_bgp_response_includes_warnings():

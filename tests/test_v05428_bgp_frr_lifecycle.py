@@ -1460,6 +1460,38 @@ def test_device_start_brings_the_route_pools_back(rig, monkeypatch):
     assert calls == []
 
 
+def sent_pool(name, subnet, count):
+    """As the client sends the ones of its Manage Route Pools dialog."""
+    net = ipaddress.ip_network(subnet)
+    return {"name": name, "subnet": subnet, "count": count, "increment_type": "host",
+            "first_host": str(net[1]), "last_host": str(net[count])}
+
+
+def test_route_pools_that_come_with_the_apply_are_attached(rig):
+    """A server that did not know them: BGP announced their routes, but the
+    attachment came first and was refused, so Device Start lost them."""
+    cfg = config(pools={A4: ["n4", "gone"], A6: ["n6"]})
+    pools = [sent_pool("n4", "172.31.0.0/24", 2), sent_pool("n6", "2001:db8:200::/64", 1)]
+    assert rig.post("/api/device/bgp/configure", interface="ngt0", vlan="0", ipv4="10.77.0.1",
+                    ipv6="2001:db8:77::1", bgp_config=cfg, all_route_pools=pools) == 200, rig.last
+    warning, = rig.last["warnings"]
+    assert (warning["code"], warning["neighbor"], warning["unknown_pools"]) == ("unknown_pools", A4, ["gone"])
+    before = {n: rig.pools_sent_to(n) for n in (A4, A6)}
+    assert before[A4] == ["172.31.0.1/32", "172.31.0.2/32"] and "2001:db8:200::1/128" in before[A6]
+    attached = rig.db.get_device_route_pools(DEVICE_ID)
+    assert (attached[A4], attached[A6]) == (["n4"], ["n6"])
+    rig.frr.bgp.clear(), rig.frr.route_maps.clear(), rig.frr.prefix_lists.clear(), rig.frr.statics.clear()
+    assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
+    assert {n: rig.pools_sent_to(n) for n in before} == before
+
+
+def test_apply_says_when_the_attachment_was_not_saved(rig, monkeypatch):
+    monkeypatch.setattr(rig.db, "attach_route_pools_to_device", lambda *_a: False)
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200, rig.last
+    warning, = rig.last["warnings"]
+    assert warning["code"] == "route_pools_not_saved" and A4 in warning["message"]
+
+
 @pytest.mark.parametrize("now", [["p5"], []])
 def test_route_pools_changed_while_device_start_restores_them(rig, now):
     assert rig.configure(config(pools={A4: ["p4"]})) == 200, rig.last
