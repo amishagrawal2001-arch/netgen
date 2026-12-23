@@ -33,6 +33,8 @@ class Host:
         self.default6 = ""
         self.routes = {"10.9.9.9": "eno1"}   # caller's address -> card
         self.addresses = {"10.0.0.5/24": "eno1", "10.0.0.6/24": "ens2f0"}
+        self.other_names = {"enp1s0f0": "eno1",    # what `ip a` calls altname
+                            "enp43s0f0": "ens2f0"}
         self.ip_broken = False
         self.answers = []       # (predicate, returncode, stdout)
         self.net = tmp_path / "net"
@@ -77,6 +79,13 @@ class Host:
                 return SimpleNamespace(returncode=2, stdout="",
                                        stderr="Network is unreachable")
             out = f"{cmd[-1]} via 10.0.0.1 dev {card} src 10.0.0.5 uid 0\n"
+        elif text.startswith("ip -o link show dev "):
+            name = self.other_names.get(cmd[-1], cmd[-1])
+            if not (self.net / name).is_dir():
+                return SimpleNamespace(
+                    returncode=1, stdout="",
+                    stderr=f'Device "{cmd[-1]}" does not exist.\n')
+            out = f"2: {name}: <BROADCAST,UP> mtu 1500 qdisc mq state UP\n"
         elif text == "ip -o addr show":
             out = "".join(f"2: {card}    inet {addr} brd x scope global\n"
                           for addr, card in self.addresses.items())
@@ -120,6 +129,12 @@ def server(monkeypatch, tmp_path):
     streams = Streams()
     monkeypatch.setattr(subprocess, "run", host.run)
     monkeypatch.setattr(subprocess, "Popen", host.popen)
+
+    def killpg(pid, sig):
+        """The process ids here are invented; never signal a real one."""
+        host.commands.append(["killpg", str(pid), str(int(sig))])
+        raise ProcessLookupError
+    monkeypatch.setattr(os, "killpg", killpg)
     monkeypatch.delenv("SSH_CLIENT", raising=False)
     monkeypatch.setattr(dpdk_bind_safety, "SYS_NET", str(host.net))
     monkeypatch.setattr(dpdk_bind_safety, "SYS_PCI", str(host.pci))
@@ -151,7 +166,9 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "_ensure_dpdk_rebind_unit_installed",
                         lambda: True)
     for kind in ("_ADMIN_INSTALL_STATE", "_ADMIN_INSTALL_RDMA_STATE",
-                 "_ADMIN_UPGRADE_STATE"):
+                 "_ADMIN_UPGRADE_STATE", "_ADMIN_PACKAGE_STATE"):
+        if not hasattr(srv, kind):
+            continue
         saved = dict(getattr(srv, kind))
         monkeypatch.setattr(srv, kind, {k: None for k in saved})
 

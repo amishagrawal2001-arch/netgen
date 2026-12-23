@@ -234,19 +234,20 @@ def test_b5_log_rc_inference_helper_exists():
 def test_b5_completion_branch_uses_log_fallback():
     """When systemd_unit is set AND `_systemd_unit_state`
     returns (False, None), the completion branch must fall
-    back to log-body inspection."""
+    back to log-body inspection. It asks _job_result, which does."""
     src = _server_src()
     fn_pos = src.index("def api_admin_upgrade_wheel_log(")
     end_pos = src.index("\n@app.route", fn_pos + 1)
-    body = src[fn_pos:end_pos]
+    assert '_job_result("upgrade")' in src[fn_pos:end_pos]
+    fn_pos = src.index("def _upgrade_unit_result(")
+    body = src[fn_pos:src.index("\ndef ", fn_pos + 1)]
     assert "_infer_upgrade_rc_from_log" in body, (
-        "api_admin_upgrade_wheel_log doesn't call "
-        "_infer_upgrade_rc_from_log — legacy+detached path "
-        "still hits v0.5.368 lie"
+        "the result of an upgrade is not read from its log — "
+        "legacy+detached path still hits v0.5.368 lie"
     )
-    # And the fallback must be gated on the exact reap-unknown
-    # condition (return_code is None + not running).
-    assert "return_code is None" in body
+    # And only when systemd itself has no answer.
+    assert body.index("if running or code is not None:") < \
+        body.index("_infer_upgrade_rc_from_log")
 
 
 def test_b5_marker():

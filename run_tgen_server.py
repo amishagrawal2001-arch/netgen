@@ -1,5 +1,7 @@
 ## here is the server side code for a traffic generator app ##
-from flask import Flask, request, jsonify, send_file
+from flask import (
+    Flask, after_this_request, jsonify, request, send_file,
+)
 from flask_cors import CORS
 from scapy.all import Ether, Dot1Q, IP, IPv6, TCP, UDP, ICMP, ARP, Raw, sendp, wrpcap, sendpfast, rdpcap, sniff
 from concurrent.futures import ThreadPoolExecutor
@@ -905,21 +907,34 @@ def _management_ifaces():
     )
 
 
+def _main_card_name(name):
+    """The kernel's own name of a card that a request may call by another
+    one. When it can't be told, `name`: the card check then refuses."""
+    from utils.dpdk_bind_safety import SafetyCheckError, main_name
+    try:
+        return main_name(name) or name
+    except SafetyCheckError:
+        return name
+
+
 def _management_card_refusal(action, interface=None, pci=None):
     """Why `action` must not touch this card, or None.
 
-    Looks the card up by name and by PCI address, because a request may
-    carry only one of them. A check that does not work counts as a no.
+    Any name of the card counts, not only the kernel's own. Bind and
+    unbind take the whole device, so every port at its PCI address counts
+    there too; the other actions touch one port only. A check that does
+    not work counts as a no.
     """
     from utils.dpdk_bind_safety import (
-        SafetyCheckError, ifaces_for_pci, protected_iface,
+        SafetyCheckError, ifaces_for_pci, main_name, protected_iface,
     )
     doing = _CARD_ACTIONS[action]
     name = str(interface or "").strip().split("@", 1)[0]
-    if not pci and name and _is_safe_iface_name(name):
-        pci = _get_pci_from_interface(name)
     try:
-        names = [name] + sorted(ifaces_for_pci(pci))
+        names = [main_name(name) or name]
+        if action in ("bind", "unbind"):
+            names += sorted(ifaces_for_pci(
+                pci or _get_pci_from_interface(names[0])))
         management = _management_ifaces()
     except SafetyCheckError as exc:
         card = name or pci or ""
@@ -969,14 +984,17 @@ def _count(number, one, many=None):
 
 
 def _streams_on_card(names, pci=None):
-    """Ids of the streams that send or receive on a card.
+    """(stream ids, processes) that send or receive on a card.
 
-    A card that DPDK owns has no kernel name, so its traffic workers are
-    also looked up by PCI address. Raises when the list can't be read.
+    A card that DPDK owns has no kernel name, so its traffic programs are
+    also looked up by PCI address. The processes are programs left over
+    from a stream that is not in the stream list any more. Raises when
+    the list can't be read.
     """
     names = {str(n).strip() for n in names if n}
-    ids = set()
+    ids, known, leftover = set(), set(), []
     for row in stream_tracker.get_stream_stats() or []:
+        known.add(row.get("stream_id"))
         cards = {str(row.get(k) or "").split(" - ")[-1].split(":")[-1].strip()
                  for k in ("interface", "rx_interface")}
         cards |= {row.get("interface"), row.get("rx_interface")}
@@ -985,9 +1003,13 @@ def _streams_on_card(names, pci=None):
     if pci:
         from utils.dpdk_orphans import find_dpdk_workers
         for worker in find_dpdk_workers():
-            if worker.bdf == pci:
-                ids.add(worker.stream_id or f"process {worker.pid}")
-    return ids
+            if worker.bdf != pci:
+                continue
+            if worker.stream_id and worker.stream_id in known:
+                ids.add(worker.stream_id)
+            else:
+                leftover.append(worker.pid)
+    return ids, sorted(leftover)
 
 
 def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
@@ -995,7 +1017,7 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
     names = [n for n in names if n]
     card = names[0] if names else pci
     try:
-        running = _streams_on_card(names, pci)
+        running, leftover = _streams_on_card(names, pci)
     except Exception as exc:
         logging.warning(f"[CARD CHECK] streams on {card} not readable: {exc}")
         return {
@@ -1003,14 +1025,27 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
                       f"running on {card}."),
             "code": code, "can_force": True, "interface": card,
         }
-    if not running:
+    if not running and not leftover:
         return None
+    parts = []
+    if running:
+        parts.append(
+            f"{_count(len(running), 'stream is', 'streams are')} "
+            f"running on {card}. Stop {'it' if len(running) == 1 else 'them'} "
+            f"first.")
+    if leftover:
+        one = len(leftover) == 1
+        pids = " ".join(str(pid) for pid in leftover)
+        parts.append(
+            f"{_count(len(leftover), 'traffic program')} of an earlier "
+            f"stream still {'uses' if one else 'use'} {card}. The stream "
+            f"list does not show {'it' if one else 'them'}. End "
+            f"{'it' if one else 'them'} with \"orphan\" at the bottom of the "
+            f"desktop client, or on the server with: sudo kill -9 {pids}")
     return {
-        "error": (f"{_count(len(running), 'stream is', 'streams are')} "
-                  f"running on {card}. Stop {'it' if len(running) == 1 else 'them'} "
-                  f"first."),
+        "error": " ".join(parts),
         "code": code, "can_force": True, "interface": card,
-        "streams": len(running),
+        "streams": len(running), "leftover_processes": leftover,
     }
 
 
@@ -1099,19 +1134,20 @@ def _running_work_refusal(work, device_text):
             "can_force": True, **work}
 
 
-def _refuse_stop(action, body, work, device_text):
+def _refuse_stop(action, body, work, device_text, every_caller=False):
     """409 answer when a restart, reboot or upgrade should wait, or None.
 
-    An install that would break stops every caller. Running streams and
-    devices stop only the admin page: the desktop client asks its user
-    first and cannot send force, so it gets the numbers in the answer.
+    By default only the admin page is asked to wait. The desktop client
+    asks its user first and cannot send force: refusing it would leave no
+    way to restart a server whose install hangs. It goes on and finds what
+    was running in the answer.
     """
     if _strict_true(body.get("force", False)):
         return None
-    refusals = [_busy_refusal()]
-    if _called_from_page():
-        refusals.append(_running_work_refusal(work, device_text))
-    refusals = [r for r in refusals if r]
+    if not every_caller and not _called_from_page():
+        return None
+    refusals = [r for r in (_busy_refusal(),
+                            _running_work_refusal(work, device_text)) if r]
     return _refused(action, refusals) if refusals else None
 
 
@@ -1120,8 +1156,13 @@ def _refuse_stop(action, body, work, device_text):
 _JOB_NAMES = {
     "dpdk": "DPDK install",
     "rdma": "RDMA install",
+    "package": "package install",
     "upgrade": "netgen upgrade",
 }
+
+# systemd-run answers before the unit of an upgrade can be asked about.
+# For this many seconds an unknown unit means "just started".
+_UPGRADE_START_SECONDS = 10
 
 
 def _busy(*kinds):
@@ -1150,6 +1191,7 @@ def _busy_refusal(*kinds, can_force=True):
 def _job_states():
     return {"dpdk": _ADMIN_INSTALL_STATE,
             "rdma": _ADMIN_INSTALL_RDMA_STATE,
+            "package": _ADMIN_PACKAGE_STATE,
             "upgrade": _ADMIN_UPGRADE_STATE}
 
 
@@ -1161,20 +1203,49 @@ def _job_result(kind):
     upgrade always runs detached, and an install outlives a server restart.
     """
     state = _job_states()[kind]
+    if kind == "package":
+        # Runs inside its request, which clears this when it ends.
+        return state.get("started_at") is not None, None
     if state.get("finished_at") and state.get("return_code") is not None:
         return False, state["return_code"]
     proc, unit = state.get("process"), state.get("systemd_unit")
-    if unit and (kind == "upgrade" or proc is None):
+    if unit and kind == "upgrade":
+        return _upgrade_unit_result(state, proc, unit)
+    if unit and proc is None:
         running, code = _systemd_unit_state(unit)
         if not running and code is None:
-            code = (_infer_upgrade_rc_from_log(state.get("log_path") or "")
-                    if kind == "upgrade" else
-                    _read_exit_code(state.get("exit_code_path")))
+            code = _read_exit_code(state.get("exit_code_path"))
         return running, code
     if proc is None:
         return False, None
     code = proc.poll()
     return code is None, code
+
+
+def _upgrade_unit_result(state, proc, unit):
+    """_job_result for an upgrade in its own unit; `proc` is systemd-run,
+    which only starts it."""
+    launcher = proc.poll() if proc is not None else 0
+    if launcher is None:
+        return True, None
+    running, code = _systemd_unit_state(unit)
+    if running or code is not None:
+        return running, code
+    # systemd does not know the unit: it has ended and is forgotten, it
+    # never started, or it is not there yet.
+    code = _infer_upgrade_rc_from_log(state.get("log_path") or "")
+    if code is None and launcher:
+        code = launcher
+    return code is None and _just_started(state), code
+
+
+def _just_started(state):
+    try:
+        started = datetime.fromisoformat(state.get("started_at"))
+        age = (datetime.now() - started).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age < _UPGRADE_START_SECONDS
 
 
 def _install_result(kind):
@@ -1267,15 +1338,28 @@ def _stop_install(kind):
             logging.warning(f"[INSTALL] unit not stopped: {exc}")
     proc = state.get("process")
     if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        _stop_process_group(proc)
     logging.warning(f"[INSTALL] stopped the running {_JOB_NAMES[kind]}")
+
+
+def _stop_process_group(proc, wait=5.0):
+    """End a process and everything it started. It leads its own group
+    (start_new_session); ending only the leader leaves the install script
+    and its apt-get running."""
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            return      # nobody is left
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            proc.poll()     # collects the leader, which would count as alive
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
 
 
 def _install_refusal(kind, force):
@@ -1290,7 +1374,9 @@ def _install_refusal(kind, force):
     if refusal:
         # Released clients read the other install's log from this field.
         other = refusal["busy"]["kind"]
-        refusal[f"{other}_log_path"] = _job_states()[other].get("log_path")
+        log_path = _job_states()[other].get("log_path")
+        if log_path:
+            refusal[f"{other}_log_path"] = log_path
         return _refused(f"install_{kind}", [refusal])
     refusal = _busy_refusal(kind)
     if not refusal:
@@ -1308,7 +1394,7 @@ def _last_install():
     """The install or upgrade that ended last, or None."""
     done = []
     for kind, state in _job_states().items():
-        if not state.get("started_at"):
+        if kind == "package" or not state.get("started_at"):
             continue
         running, code = (_job_result(kind) if kind == "upgrade"
                          else _install_result(kind))
@@ -2424,7 +2510,7 @@ def api_streams_orphans_reap():
         logging.exception("[orphans] cannot import dpdk_orphans")
         return jsonify({"error": str(_imp_exc)}), 500
     try:
-        _worker_pids = {int(w.get("pid")) for w in (find_dpdk_workers() or []) if w.get("pid")}
+        _worker_pids = {w.pid for w in find_dpdk_workers()}
     except Exception:
         _worker_pids = set()
     _out_of_scope = [p for p in pids if p not in _worker_pids]
@@ -14343,6 +14429,7 @@ def reset_interface_with_vlans():
         
         # Reset removes every address of the card, so the management card
         # needs its name typed; force alone is not enough.
+        base_interface = _main_card_name(base_interface)
         management = _management_card_refusal("reset", base_interface)
         if management and not _confirmed(management, data):
             return _refused("interface_reset", [management], base_interface)
@@ -19573,13 +19660,13 @@ def dpdk_unbind():
         management = _management_card_refusal("unbind", interface, pci)
         if management and not _confirmed(management, data):
             refusals.append(management)
+        streams = _card_streams_refusal(
+            [interface, *_card_names(pci), *_names_of_bound_card(pci)], pci)
         if not force:
+            # The desktop client has already asked whether the traffic may
+            # stop, and it cannot send force: it gets the number instead.
             refusals += filter(None, [
-                _busy_refusal(),
-                _card_streams_refusal(
-                    [interface, *_card_names(pci),
-                     *_names_of_bound_card(pci)], pci),
-            ])
+                _busy_refusal(), streams if _called_from_page() else None])
         if refusals:
             return _refused("unbind", refusals, interface or pci)
 
@@ -19680,6 +19767,7 @@ def dpdk_unbind():
                     if reboot_needed else
                     "Interface unbound from DPDK successfully"),
                 "reboot_needed": reboot_needed,
+                "streams": (streams or {"streams": 0}).get("streams"),
                 "output": result.stdout
             }), 200
         else:
@@ -22236,7 +22324,17 @@ def dpdk_configure_iommu():
                     "the same JSON body. Refusing to reboot."
                 ),
             }), 400
-        
+        if reboot and enable:
+            # Before anything is written. Every caller is asked: no
+            # released client can start this reboot, so none is locked out.
+            work = _running_work()
+            refused = _refuse_stop(
+                "reboot", data, work,
+                "goes down" if work["devices"] == 1 else "go down",
+                every_caller=True)
+            if refused:
+                return refused
+
         grub_file = "/etc/default/grub"
         
         # Check if GRUB file exists
@@ -22424,6 +22522,10 @@ _ADMIN_INSTALL_STATE = {
     "finished_at": None,
     "return_code": None,
 }
+
+# The package that the dependency table installs right now. Only in memory:
+# apt-get ends with this process.
+_ADMIN_PACKAGE_STATE = {"name": None, "started_at": None}
 
 _ADMIN_INSTALL_STATE_FILE = "/var/lib/netgen-server/install-state.json"
 
@@ -22868,6 +22970,40 @@ def _ensure_netgen_upgrade_script_deployed():
         )
 
 
+def _ensure_dpdk_bind_script_current():
+    """Replace the deployed dpdk_bind.sh by the one of this version.
+
+    A package upgrade does not touch /opt/netgen, so bind and unbind went
+    on with the script of the version that last installed DPDK. Only this
+    file is replaced: next to it lie the programs built on this host. A
+    host without the script gets it with the DPDK install.
+    """
+    deployed = _resolve_dpdk_bind_script()
+    if not os.path.isfile(deployed):
+        return
+    try:
+        import resources.dpdk as package
+        source = os.path.join(
+            os.path.dirname(os.path.abspath(package.__file__)),
+            "dpdk_bind.sh")
+        with open(source, "rb") as f:
+            new = f.read()
+        with open(deployed, "rb") as f:
+            if f.read() == new:
+                return
+        # A running script reads on in the old file.
+        tmp = f"{deployed}.new"
+        with open(tmp, "wb") as f:
+            f.write(new)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, deployed)
+        logging.info(f"[DPDK BIND] updated {deployed}")
+    except Exception as exc:
+        logging.warning(
+            f"[DPDK BIND] {deployed} is still the one of an older version, "
+            f"it could not be replaced: {exc}")
+
+
 def _ensure_dpdk_tree_deployed():
     """Sync /opt/netgen/resources/dpdk/ from the wheel's pip-install
     location. Always overwrites — wheel is the canonical source.
@@ -23232,6 +23368,14 @@ def api_admin_deps_install():
             "installed": True,
             "message": f"{name} already installed",
         })
+    # apt-get is a child of this service: a restart would stop it half
+    # way, and it holds the lock that the other installs need.
+    with _ADMIN_INSTALL_LOCK:
+        busy = _busy_refusal(can_force=False)
+        if busy:
+            return _refused("install_package", [busy], name)
+        _ADMIN_PACKAGE_STATE.update(
+            name=name, started_at=datetime.now().isoformat())
     try:
         res = subprocess.run(
             [
@@ -23277,6 +23421,8 @@ def api_admin_deps_install():
             "installed": False,
             "error": str(exc),
         }), 500
+    finally:
+        _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
 
 
 @app.route("/api/admin/health", methods=["GET"])
@@ -23542,35 +23688,12 @@ def api_admin_health():
     # in-flight (the v0.5.22 srv06 wedge ancestor) — operator
     # might queue a destructive action against a half-upgraded
     # site-packages tree.
-    proc = _ADMIN_INSTALL_STATE.get("process")
-    out["install_running"] = bool(proc and proc.poll() is None)
+    # The same answer that bind and restart go by: an install goes on in
+    # its own unit when this server restarts and has no process to ask.
+    out["install_running"] = _job_result("dpdk")[0]
     out["install_log_path"] = _ADMIN_INSTALL_STATE.get("log_path")
-
-    try:
-        _rdma_proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        out["rdma_install_running"] = bool(
-            _rdma_proc and _rdma_proc.poll() is None
-        )
-    except Exception:
-        out["rdma_install_running"] = False
-
-    try:
-        _upg_proc = _ADMIN_UPGRADE_STATE.get("process")
-        # Match api_admin_upgrade_wheel_log: even after proc
-        # exits, the detached systemd unit may still be running.
-        # Use the per-unit state probe if we have a unit name.
-        _unit = _ADMIN_UPGRADE_STATE.get("systemd_unit")
-        _upg_running = bool(_upg_proc and _upg_proc.poll() is None)
-        if _unit and not _upg_running:
-            try:
-                _upg_running = (
-                    _systemd_unit_state(_unit).get("active") is True
-                )
-            except Exception:
-                pass
-        out["upgrade_running"] = _upg_running
-    except Exception:
-        out["upgrade_running"] = False
+    out["rdma_install_running"] = _job_result("rdma")[0]
+    out["upgrade_running"] = _job_result("upgrade")[0]
 
     # v0.5.69 (audit H1): surface the reboot-required marker that
     # /api/dpdk/status has read since v0.5.51. Pre-fix an operator
@@ -25208,21 +25331,47 @@ def _systemd_unit_state(unit: str):
 
 _UPGRADE_UPLOAD_DIR = "/var/lib/netgen-server/upgrade"
 
+# Folders of the uploads that are being received or checked right now.
+_UPGRADE_UPLOADS = set()
+
 
 def _new_upgrade_dir():
-    """A new private folder for one uploaded package; old ones go."""
-    import shutil
+    """A new private folder for one uploaded package.
+
+    Older folders stay: a running upgrade may install from one of them.
+    """
     import tempfile
+    # Under the lock: an upgrade that starts now must not find the folder
+    # before it is on the list.
+    with _ADMIN_UPGRADE_LOCK:
+        try:
+            os.makedirs(_UPGRADE_UPLOAD_DIR, mode=0o700, exist_ok=True)
+            os.chmod(_UPGRADE_UPLOAD_DIR, 0o700)
+            folder = tempfile.mkdtemp(dir=_UPGRADE_UPLOAD_DIR)
+        except OSError:
+            # Not running as root. mkdtemp makes a private folder here too.
+            folder = tempfile.mkdtemp(prefix="netgen_upgrade_")
+        _UPGRADE_UPLOADS.add(folder)
+    return folder
+
+
+def _delete_folder(path):
+    import shutil
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _delete_old_upgrades(keep):
+    """Delete the packages of earlier upgrades. The caller holds
+    _ADMIN_UPGRADE_LOCK and has just started the upgrade in `keep`, so no
+    other one is running."""
     try:
-        os.makedirs(_UPGRADE_UPLOAD_DIR, mode=0o700, exist_ok=True)
-        os.chmod(_UPGRADE_UPLOAD_DIR, 0o700)
-        for old in os.listdir(_UPGRADE_UPLOAD_DIR):
-            shutil.rmtree(os.path.join(_UPGRADE_UPLOAD_DIR, old),
-                          ignore_errors=True)
-        return tempfile.mkdtemp(dir=_UPGRADE_UPLOAD_DIR)
+        names = os.listdir(_UPGRADE_UPLOAD_DIR)
     except OSError:
-        # Not running as root. mkdtemp makes a private folder here too.
-        return tempfile.mkdtemp(prefix="netgen_upgrade_")
+        return
+    for name in names:
+        folder = os.path.join(_UPGRADE_UPLOAD_DIR, name)
+        if folder != keep and folder not in _UPGRADE_UPLOADS:
+            _delete_folder(folder)
 
 
 def _exit_code_path(kind):
@@ -25462,7 +25611,7 @@ def api_admin_upgrade_wheel():
             busy["error"] = "Upgrade already in progress"
             busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
             return _refused("upgrade", [busy])
-    work = _running_work()
+    work, other_job = _running_work(), _busy()
     options = {"force": (request.form.get("force") or
                          request.args.get("force") or "").lower()
                in ("1", "true")}
@@ -25508,6 +25657,15 @@ def api_admin_upgrade_wheel():
     # user could swap the file between the check and the install.
     wheel_dir = _new_upgrade_dir()
     wheel_path = os.path.join(wheel_dir, safe_name)
+
+    @after_this_request
+    def _upload_done(response):
+        _UPGRADE_UPLOADS.discard(wheel_dir)
+        if _ADMIN_UPGRADE_STATE.get("wheel_path") != wheel_path:
+            # Refused or not a netgen package: nobody installs from here.
+            _delete_folder(wheel_dir)
+        return response
+
     f.save(wheel_path)
 
     # v0.5.68 (audit C4): cheap zipfile sanity check + project-
@@ -25548,13 +25706,13 @@ def api_admin_upgrade_wheel():
     with open(wheel_path, "rb") as _wf:
         wheel_sha256 = _hashlib.sha256(_wf.read()).hexdigest()
 
+    # Emptied further down, once it is sure that no upgrade writes to it.
     log_path = "/var/log/netgen-upgrade.log"
     try:
-        log_fh = open(log_path, "wb", buffering=0)
+        open(log_path, "ab").close()
     except PermissionError:
         # Fallback when /var/log isn't writable (non-root run, container, ...)
         log_path = os.path.join(wheel_dir, "upgrade.log")
-        log_fh = open(log_path, "wb", buffering=0)
 
     # v0.5.6: prefer the v0.5.0+ tarball's bundled netgen-upgrade
     # script if it exists — it runs pip inside the bundled venv,
@@ -25650,14 +25808,6 @@ def api_admin_upgrade_wheel():
         ] + cmd
         upgrade_mode = upgrade_mode + "+detached"
 
-    log_fh.write(f"[upgrade] {_dt.datetime.now().isoformat()} cmd: {' '.join(cmd)}\n".encode())
-    log_fh.write(f"[upgrade] wheel: {wheel_path} ({os.path.getsize(wheel_path)} bytes)\n".encode())
-    log_fh.write(f"[upgrade] mode: {upgrade_mode}\n".encode())
-    log_fh.write(f"[upgrade] python: {sys.executable}\n".encode())
-    if systemd_unit:
-        log_fh.write(f"[upgrade] systemd_unit: {systemd_unit}\n".encode())
-    log_fh.flush()
-
     # v0.5.93 (audit M5): re-take the lock for Popen + state
     # update so a concurrent POST can't slip between our
     # original check and this point.
@@ -25665,13 +25815,16 @@ def api_admin_upgrade_wheel():
         # Another upload may have started an upgrade meanwhile.
         busy = _busy_refusal("upgrade", can_force=False)
         if busy:
-            try:
-                log_fh.close()
-            except Exception:
-                pass
             busy["error"] = "Upgrade already in progress"
             busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
             return _refused("upgrade", [busy])
+        log_fh = open(log_path, "wb", buffering=0)
+        log_fh.write(f"[upgrade] {_dt.datetime.now().isoformat()} cmd: {' '.join(cmd)}\n".encode())
+        log_fh.write(f"[upgrade] wheel: {wheel_path} ({os.path.getsize(wheel_path)} bytes)\n".encode())
+        log_fh.write(f"[upgrade] mode: {upgrade_mode}\n".encode())
+        log_fh.write(f"[upgrade] python: {sys.executable}\n".encode())
+        if systemd_unit:
+            log_fh.write(f"[upgrade] systemd_unit: {systemd_unit}\n".encode())
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -25701,13 +25854,16 @@ def api_admin_upgrade_wheel():
             "upgrade_mode": upgrade_mode,
         })
         _admin_upgrade_persist()
+        _delete_old_upgrades(keep=wheel_dir)
     _admin_audit("upgrade", safe_name, rc="ok", sha256=wheel_sha256,
-                 force=options["force"], **work)
+                 force=options["force"], busy=other_job["kind"] or "-",
+                 **work)
 
     return jsonify({
         "ok": True,
         "sha256": wheel_sha256,
         **work,
+        "busy": other_job,
         "pid": proc.pid,
         "log_path": log_path,
         "wheel_name": f.filename,
@@ -25735,33 +25891,11 @@ def api_admin_upgrade_wheel_log():
     if not log_path or not os.path.isfile(log_path):
         return jsonify({"running": False, "log": "", "log_path": None})
 
-    # v0.5.23: when the upgrade was spawned via systemd-run, track
-    # status via systemctl (the Popen handle reflects only
-    # systemd-run's dispatcher exit, not the actual pip process).
-    # When systemd_unit is None we fall back to proc.poll() — both
-    # the legacy code path and the not-as-root code path land here.
+    # The same answer that a second upload goes by. An upgrade that was
+    # just started counts as running, so nothing below marks it as ended.
     systemd_unit = _ADMIN_UPGRADE_STATE.get("systemd_unit")
     proc = _ADMIN_UPGRADE_STATE.get("process")
-    if systemd_unit:
-        running, return_code = _systemd_unit_state(systemd_unit)
-        # v0.5.370 (audit upgrade-wheel-legacy-detached-restart):
-        # `systemd-run --no-block --collect` reaps the unit as
-        # soon as it exits, so ExecMainStatus is gone by the
-        # time we poll — `_systemd_unit_state` returns
-        # (False, None). Pre-fix the v0.5.368 restart branch then
-        # never fired (`return_code == 0` was False on None),
-        # and the legacy+detached path reproduced the exact
-        # v0.5.368 lie. Fall back to a log-body inspection —
-        # pip's "Successfully installed" line is definitive.
-        if not running and return_code is None:
-            _log_rc = _infer_upgrade_rc_from_log(log_path)
-            if _log_rc is not None:
-                return_code = _log_rc
-    else:
-        running = bool(proc and proc.poll() is None)
-        return_code = None
-        if proc is not None and not running:
-            return_code = proc.poll()
+    running, return_code = _job_result("upgrade")
 
     if not running and _ADMIN_UPGRADE_STATE.get("finished_at") is None:
         # Only stamp finished_at once we genuinely have a tracked
@@ -29488,6 +29622,7 @@ def api_admin_iface_down(iface):
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
+    iface = _main_card_name(iface)
     refusals = _iface_refusals(iface, "down", body, "IFACE_DOWN_UNSAFE")
     if refusals:
         return _refused("iface_down", refusals, iface)
@@ -29533,6 +29668,7 @@ def api_admin_iface_reset(iface):
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
+    iface = _main_card_name(iface)
     refusals = _iface_refusals(iface, "reset", body, "IFACE_RESET_UNSAFE")
     if refusals:
         return _refused("iface_reset", refusals, iface)
@@ -30336,6 +30472,7 @@ def api_admin_interface_ip():
         return jsonify({"error": "invalid characters in address"}), 400
 
     if action == "remove":
+        iface = _main_card_name(iface)
         management = _management_card_refusal("address", iface)
         if management and not _confirmed(management, data):
             return _refused("address_remove", [management], iface)
@@ -31670,7 +31807,7 @@ def system_restart_service():
             delay_s = max(1, min(30, int(data.get("delay_s", 2))))
         except (TypeError, ValueError):
             delay_s = 2
-        work = _running_work()
+        work, busy = _running_work(), _busy()
         refused = _refuse_stop(
             "restart", data, work,
             "shows no new status until the server is back"
@@ -31700,13 +31837,14 @@ def system_restart_service():
             close_fds=True,
         )
         _admin_audit("restart", force=_strict_true(data.get("force", False)),
-                     rc="ok", **work)
+                     rc="ok", busy=busy["kind"] or "-", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "unit": "netgen-server (fallback: ostg-server)",
             "hostname": socket.gethostname(),
             **work,
+            "busy": busy,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM RESTART] failed to schedule: {exc}")
@@ -31764,7 +31902,7 @@ def system_reboot():
             delay_s = max(1, min(60, int(data.get("delay_s", 5))))
         except (TypeError, ValueError):
             delay_s = 5
-        work = _running_work()
+        work, busy = _running_work(), _busy()
         refused = _refuse_stop(
             "reboot", data, work,
             "goes down" if work["devices"] == 1 else "go down")
@@ -31784,13 +31922,14 @@ def system_reboot():
             close_fds=True,
         )
         _admin_audit("reboot", force=_strict_true(data.get("force", False)),
-                     rc="ok", **work)
+                     rc="ok", busy=busy["kind"] or "-", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "reboot_at_unix": int(_t.time()) + delay_s,
             "hostname": socket.gethostname(),
             **work,
+            "busy": busy,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM REBOOT] failed to schedule: {exc}")
@@ -31959,6 +32098,9 @@ def main(argv=None):
         logging.warning(
             f"[NETGEN-UPGRADE SELFHEAL] Unexpected error: {e}"
         )
+
+    # Bind and unbind run a script that a package upgrade does not touch.
+    _ensure_dpdk_bind_script_current()
 
     # v0.5.56 (audit H8): self-heal the systemd caps drop-in so
     # existing tarball installs get the expanded capability set

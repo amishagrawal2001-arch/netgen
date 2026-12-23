@@ -30,7 +30,14 @@ IF_INET6 = "/proc/net/if_inet6"
 
 
 class SafetyCheckError(Exception):
-    """The check could not be done, so nobody knows if the card is safe."""
+    """The check could not be done, so nobody knows if the card is safe.
+
+    ``detail`` is what the failed command said.
+    """
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
 
 
 def _default_run(cmd):
@@ -48,8 +55,30 @@ def _ip(args: List[str], run=None) -> str:
     if getattr(result, "returncode", 0):
         detail = (getattr(result, "stderr", "") or "").strip()
         raise SafetyCheckError(
-            f"'{' '.join(cmd)}' failed: {detail or 'no details'}")
+            f"'{' '.join(cmd)}' failed: {detail or 'no details'}", detail)
     return getattr(result, "stdout", "") or ""
+
+
+def main_name(name: Optional[str], run=None) -> Optional[str]:
+    """The kernel's own name of a card, or None when there is no such card.
+
+    A card can have more names: ``enp1s0f0`` for ``eno1``, and ``ip`` even
+    takes ``if2`` for the second one. So ``ip`` itself is asked which card
+    it would touch. Raises when it does not answer.
+    """
+    name = str(name or "").strip().split("@", 1)[0]
+    if not name:
+        return None
+    try:
+        words = _ip(["-o", "link", "show", "dev", name], run).split()
+    except SafetyCheckError as exc:
+        if "does not exist" in exc.detail or \
+                "Cannot find device" in exc.detail:
+            return None
+        raise
+    if len(words) < 2:
+        raise SafetyCheckError(f"'ip' did not say which card {name} is")
+    return words[1].rstrip(":").split("@", 1)[0]
 
 
 def _devs(text: str) -> List[str]:

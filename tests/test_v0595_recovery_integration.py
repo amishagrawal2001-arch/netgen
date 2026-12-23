@@ -141,7 +141,8 @@ def client(tmp_path_factory):
     spec.loader.exec_module(server)
     server.app.config["TESTING"] = True
     # The management card check runs `ip`; it has its own tests.
-    server._management_ifaces = lambda: {}
+    server._management_card_refusal = lambda *_a, **_k: None
+    server._main_card_name = lambda name: name
     return server.app.test_client(), server
 
 

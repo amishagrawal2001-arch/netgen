@@ -193,6 +193,13 @@ def test_upgrade_endpoint_records_systemd_unit_in_state():
     )
 
 
+def _function(name: str) -> str:
+    m = re.search(rf"\ndef {name}\([\s\S]+?(?=\n\n\ndef |\n\n\n#)",
+                  _SERVER.read_text())
+    assert m, f"{name} not found"
+    return m.group(0)
+
+
 # ─────────────────── 2. status via systemctl, not proc.poll ─────────
 
 
@@ -200,9 +207,13 @@ def test_log_endpoint_uses_systemctl_when_unit_set():
     """When _ADMIN_UPGRADE_STATE has systemd_unit, the log endpoint
     must use systemctl to compute (running, return_code) instead of
     proc.poll() — Popen tracks systemd-run's dispatcher exit, not
-    the unit lifecycle."""
+    the unit lifecycle. The log endpoint and the check for a second
+    upload share _job_result; what it answers is tested in
+    test_admin_console_guards.py."""
     body = _log_endpoint_body()
-    assert "_systemd_unit_state(" in body or "systemctl is-active" in body, (
+    assert '_job_result("upgrade")' in body
+    assert "_upgrade_unit_result(" in _function("_job_result")
+    assert "_systemd_unit_state(" in _function("_upgrade_unit_result"), (
         "Log endpoint still relies on proc.poll() — would report "
         "the upgrade as done immediately (systemd-run --no-block "
         "exits in milliseconds)."
@@ -385,7 +396,6 @@ def test_legacy_path_unchanged_when_systemd_run_unavailable():
     behavior: spawn pip directly + use proc.poll() + server-side
     restart trigger."""
     body = _upgrade_endpoint_body()
-    log_body = _log_endpoint_body()
     # Endpoint: systemd_unit defaults to None when systemd-run not
     # available.
     assert "systemd_unit = None" in body, (
@@ -394,7 +404,8 @@ def test_legacy_path_unchanged_when_systemd_run_unavailable():
     )
     # Log endpoint: when systemd_unit is None, MUST fall back to
     # proc.poll() (else legacy install hosts break entirely).
-    assert "proc.poll()" in log_body, (
+    assert '_job_result("upgrade")' in _log_endpoint_body()
+    assert "proc.poll()" in _function("_job_result"), (
         "Log endpoint dropped the proc.poll() fallback — legacy "
         "install hosts can no longer track upgrade progress."
     )

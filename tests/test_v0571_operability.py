@@ -113,7 +113,8 @@ def test_install_handlers_support_force_kill():
     # left the install itself running.
     stop = re.search(
         r"def _stop_install\([\s\S]+?(?=\ndef [a-z_])", src).group(0)
-    assert "proc.terminate()" in stop
+    assert "_stop_process_group(proc)" in stop
+    assert "os.killpg(proc.pid" in src
     assert '"systemctl", "stop"' in stop
 
 
