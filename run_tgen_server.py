@@ -320,6 +320,19 @@ def _bgp_config_left(config, families):
     return left if bgp_config_neighbors(left) else {}
 
 
+def _bgp_config_unless_removed(device_id, config, job_seq):
+    """v0.5.428: a BGP config without the neighbors deleted since `job_seq`
+    (see _bgp_note_removed), {} when none is left."""
+    from utils.bgp import bgp_config_neighbors
+    left = dict(config)
+    for family in ("ipv4", "ipv6"):
+        names = [n.strip() for n in re.split(r"[,;]", str(config.get(f"bgp_neighbor_{family}") or "")) if n.strip()]
+        kept = [n for n in names if not _bgp_removed_since(device_id, n, job_seq)]
+        if kept != names:
+            left.update({f"bgp_neighbor_{family}": ",".join(kept), f"{family}_enabled": bool(kept)})
+    return left if left == config or bgp_config_neighbors(left) else {}
+
+
 def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
     """v0.5.428: the device's route pool attachments that belong to
     OSPF, as ``{key: (area, family, pool names)}``.
@@ -2839,9 +2852,14 @@ def _restore_isis_route_pools(device_id, device_name, isis_config, removals, req
         logging.warning(f"[ISIS ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
 
 
+# v0.5.428: the "error" of a protocol that _configure_routing_protocols left out
+_DELETED_MEANWHILE = "Skipped (deleted in the meantime)"
+
+
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
                                    ipv4=None, ipv6=None, ipv4_mask=None, ipv6_mask=None, dhcp_mode=None,
-                                   isis_removals=None, isis_request=None, isis_restore=False, ospf_stored=False):
+                                   isis_removals=None, isis_request=None, isis_restore=False, ospf_stored=False,
+                                   bgp_job_seq=None):
     """
     Unified helper function to configure all routing protocols.
     This is the SINGLE SOURCE OF TRUTH for protocol configuration.
@@ -2864,6 +2882,8 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         isis_restore: isis_config is the row's, not one the request brought
         ospf_stored: ospf_config is in the database since the request: what
             was deleted there in the meantime is not configured (v0.5.428)
+        bgp_job_seq: a _BGP_JOB_SEQ number from before bgp_config was read (optional);
+            BGP neighbors deleted since then are not configured
     
     Returns:
         dict with success status for each protocol
@@ -2893,11 +2913,18 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
                 from utils.bgp import configure_bgp_for_device
                 ipv4_full = f"{ipv4}/{ipv4_mask}" if ipv4 and ipv4_mask else ipv4
                 ipv6_full = f"{ipv6}/{ipv6_mask}" if ipv6 and ipv6_mask else ipv6
-                # v0.5.428: these three answer False when FRR refused.
-                if not configure_bgp_for_device(device_id, bgp_config, ipv4_full, ipv6_full, device_name):
-                    raise RuntimeError("see the server log")
-                results["bgp"]["success"] = True
-                logging.info(f"[PROTOCOL CONFIG] ✅ BGP configured successfully for device {device_name}")
+                with _bgp_device_config_lock(device_id):
+                    if bgp_job_seq is not None:
+                        bgp_config = _bgp_config_unless_removed(device_id, bgp_config, bgp_job_seq)
+                    # v0.5.428: these three answer False when FRR refused.
+                    if bgp_config and not configure_bgp_for_device(
+                            device_id, bgp_config, ipv4_full, ipv6_full, device_name):
+                        raise RuntimeError("see the server log")
+                if bgp_config:
+                    results["bgp"]["success"] = True
+                    logging.info(f"[PROTOCOL CONFIG] ✅ BGP configured successfully for device {device_name}")
+                else:
+                    results["bgp"]["error"] = _DELETED_MEANWHILE
             except Exception as bgp_exc:
                 results["bgp"]["error"] = str(bgp_exc)
                 logging.error(f"[PROTOCOL CONFIG] Failed to configure BGP for device {device_name}: {bgp_exc}", exc_info=True)
@@ -2919,7 +2946,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
                 results["ospf"]["success"] = True
                 logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
             else:
-                results["ospf"]["error"] = "Skipped (deleted in the meantime)"
+                results["ospf"]["error"] = _DELETED_MEANWHILE
         except Exception as ospf_exc:
             results["ospf"]["error"] = str(ospf_exc)
             logging.error(f"[PROTOCOL CONFIG] Failed to configure OSPF for device {device_name}: {ospf_exc}", exc_info=True)
@@ -2969,6 +2996,7 @@ def start_device():
         from utils.isis import is_isis_removal_request, isis_removal_count, isis_request_number
         isis_removals = isis_removal_count(device_id)
         isis_request = isis_request_number(device_id)
+        _job_seq = next(_BGP_JOB_SEQ)   # the same for BGP
         iface = data.get("interface", "")
         # Handle both lowercase and uppercase field names for backward compatibility
         ipv4 = data.get("ipv4") or data.get("IPv4")
@@ -3407,7 +3435,9 @@ def start_device():
                                 dhcp_mode="client" if dhcp_client else dhcp_mode,
                                 isis_removals=isis_removals,
                                 isis_request=isis_request,
-                                isis_restore=not data.get("isis_config")
+                                isis_restore=not data.get("isis_config"),
+                                ospf_stored="ospf_config" not in data,
+                                bgp_job_seq=_job_seq
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                         except Exception:
@@ -3554,7 +3584,9 @@ def start_device():
                                     dhcp_mode=dhcp_mode,
                                     isis_removals=isis_removals,
                                     isis_request=isis_request,
-                                    isis_restore=not data.get("isis_config")
+                                    isis_restore=not data.get("isis_config"),
+                                    ospf_stored="ospf_config" not in data,
+                                    bgp_job_seq=_job_seq
                                 )
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
@@ -3567,13 +3599,13 @@ def start_device():
             restore_error = str(e) or type(e).__name__
 
         # v0.5.428: the device runs, so this stays a 200; name the
-        # protocols that do not. IS-IS deleted meanwhile is not wanted.
+        # protocols that do not. One deleted meanwhile is not wanted.
         if isis_removal_count(device_id) != isis_removals:
             wanted["IS-IS"] = False
         protocol_errors = {}
         for protocol, has_config in wanted.items():
             error = protocol_results.get(protocol.lower().replace("-", ""), {}).get("error") or restore_error
-            if has_config and error:
+            if has_config and error and error != _DELETED_MEANWHILE:
                 protocol_errors[protocol] = error
         if protocol_errors:
             logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
@@ -4744,6 +4776,7 @@ def apply_device():
         )
         isis_removals = isis_removal_count(device_id)
         isis_request = isis_request_number(device_id)
+        _job_seq = next(_BGP_JOB_SEQ)   # the same for BGP
         device_name = data.get("device_name", "")
         interface = data.get("interface", "")
         vlan = data.get("vlan", "0")
@@ -6343,9 +6376,19 @@ def apply_device():
                         logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
                         device_saved = device_db.add_device(device_data)
                     else:
+                        # The same for BGP and OSPF.
+                        if bgp_config:
+                            device_data["bgp_config"] = _bgp_config_unless_removed(
+                                device_id, stored_bgp_config, _job_seq)
+                        if ospf_config and existing_device.get("ospf_config") != (_stored_row or {}).get("ospf_config"):
+                            device_data["ospf_config"] = _ospf_config_unless_deleted(device_id, stored_ospf_config)
+                        gone = [label for label, sent, key in (
+                            ("BGP", bgp_config, "bgp_config"), ("OSPF", ospf_config, "ospf_config"))
+                            if sent and not device_data[key]]
                         for key in marked_configs:
                             del device_data[key]
-                        device_data["protocols"] = device_data["protocols"] + kept_protocols
+                        device_data["protocols"] = [
+                            p for p in device_data["protocols"] if p not in gone] + kept_protocols
                         logging.info(f"[DEVICE APPLY] Updating device {device_id} in database with VXLAN config")
                         device_saved = device_db.update_device(device_id, device_data)
         except Exception as db_exc:
@@ -6399,7 +6442,8 @@ def apply_device():
                         dhcp_mode=dhcp_mode,
                         isis_removals=isis_removals,
                         isis_request=isis_request,
-                        ospf_stored=device_saved
+                        ospf_stored=device_saved,
+                        bgp_job_seq=_job_seq
                     )
                     logging.info(f"[DEVICE APPLY] Protocol configuration results: {protocol_results}")
                     
@@ -6585,10 +6629,12 @@ def apply_device():
                         logging.info(f"[DEVICE APPLY] Storing actual VLAN interface name '{actual_vlan_iface}' in database for OSPF/ISIS configuration")
                     
                     # Update protocol configs if provided
-                    if bgp_config:
+                    # v0.5.428: BGP, OSPF and the labels not once more. They are in
+                    # the row since above, unless they were deleted in the meantime.
+                    if bgp_config and not device_saved:
                         update_data["bgp_config"] = stored_bgp_config
                         logging.info(f"[DEVICE APPLY] Updating BGP config for device {device_name}")
-                    if ospf_config:
+                    if ospf_config and not device_saved:
                         # Merge with existing OSPF config to preserve fields like graceful_restart
                         existing_device = device_db.get_device(device_id)
                         existing_ospf_config = existing_device.get("ospf_config", {}) if existing_device else {}
@@ -6720,7 +6766,7 @@ def apply_device():
                         )
                     
                     # Update protocols list if provided
-                    if protocols:
+                    if protocols and not device_saved:
                         update_data["protocols"] = protocols + kept_protocols
                         logging.info(f"[DEVICE APPLY] Updating protocols list for device {device_name}: {protocols}")
                     

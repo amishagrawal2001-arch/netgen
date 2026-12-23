@@ -7,6 +7,7 @@ anyway. The database kept OSPF, so the next Device Start brought it back.
 """
 from __future__ import annotations
 
+import sys
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -208,6 +209,36 @@ def test_family_removal_right_after_a_device_apply(late_apply, gone, kept):
     assert rig.configure({"_removed_address_families": [gone]}).status_code == 200
     rig.go()
     assert rig.frr.attached(kept) and rig.frr.ospf_lines("IPv" + gone[-1]) == []
+
+
+@pytest.mark.parametrize("request_, before", [
+    ("apply", "utils.isis.drop_unticked_isis"),                 # the row is not written yet
+    ("apply", "run_tgen_server.device_db.update_device_status"),    # written once
+    ("start", "run_tgen_server._configure_routing_protocols")])
+def test_cleanup_in_the_middle_of_a_device_apply_or_start(rig, request_, before):
+    """Both held a copy of the config, and set the deleted OSPF up again."""
+    running(rig)
+    body = {"device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64"}
+    if request_ == "apply":
+        body.update(loopback_ipv4="192.255.0.11", protocols=["OSPF", "IS-IS"], ospf_config=ui_config("ngt0"))
+    owner, name = before.rsplit(".", 1)
+    owner = rig.db if owner.endswith("device_db") else sys.modules[owner]
+    real, answers = getattr(owner, name), []
+
+    def deleted_first(*args, **kwargs):
+        if not answers and (name != "update_device_status" or args[1] == "Running"):
+            answers.append(rig.cleanup().status_code)
+        return real(*args, **kwargs)
+
+    with patch.object(owner, name, deleted_first), \
+         patch("utils.bgp.configure_bgp_for_device", return_value=True):
+        resp = rig.post(f"/api/device/{request_}", body)
+        join_threads()
+    assert resp.status_code == 200 and answers == [200]
+    assert "OSPF" not in resp.get_json().get("details", {}).get("protocol_errors", {})
+    assert rig.frr.ospf_lines() == []
+    assert rig.row()["ospf_config"] == {} and "OSPF" not in rig.row()["protocols"]
 
 
 def test_device_apply_alone_still_configures_ospf(late_apply):

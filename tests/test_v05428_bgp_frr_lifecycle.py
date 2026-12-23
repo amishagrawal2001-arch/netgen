@@ -1310,6 +1310,51 @@ def test_delete_without_a_running_container_forgets_bgp(rig, gone):
     assert row["bgp_config"] == {} and "BGP" not in row["protocols"]
 
 
+@pytest.mark.parametrize("request_, before", [
+    ("apply", "utils.isis.drop_unticked_isis"),                 # the row is not written yet
+    ("apply", "run_tgen_server.device_db.update_device_status"),    # written once
+    ("apply", "run_tgen_server._configure_routing_protocols"),  # 1 to 10 s after the 200
+    ("start", "run_tgen_server._configure_routing_protocols")])
+@pytest.mark.parametrize("what", ["bgp", "neighbor", "family"])
+def test_a_delete_in_the_middle_of_a_device_apply_or_start(rig, monkeypatch, request_, before, what):
+    """Both held a copy of the config, and set up again what was deleted."""
+    cfg = config(v4=f"{A4}, {B4}", pools={A4: ["p4"]})
+    assert rig.configure(cfg) == 200, rig.last
+    others = rig.others()
+    owner, name = before.rsplit(".", 1)
+    owner = rig.db if owner.endswith("device_db") else sys.modules[owner]
+    real, answers = getattr(owner, name), []
+
+    def deleted_first(*args, **kwargs):
+        if not answers and (name != "update_device_status" or args[1] == "Running"):
+            with rig.srv.app.test_client() as client:
+                left = dict(cfg, bgp_neighbor_ipv4=A4) if what == "neighbor" else dict(
+                    cfg, bgp_neighbor_ipv6="", ipv6_enabled=False, _removed_address_families=["ipv6"])
+                answers.append(client.post(
+                    "/api/bgp/cleanup" if what == "bgp" else "/api/device/bgp/configure",
+                    json={"device_id": DEVICE_ID, "device_name": "bgpA", "interface": "ngt0", "vlan": "0",
+                          "ipv4": "10.77.0.1", "ipv6": "2001:db8:77::1", "bgp_config": left}).status_code)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, deleted_first)
+    if request_ == "apply":
+        assert rig.device_apply(cfg, protocols=["BGP", "OSPF"]) == 200, rig.last
+    else:
+        assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
+        assert "BGP" not in rig.last["details"].get("protocol_errors", {})
+    assert answers == [200]
+    row = rig.row()
+    if what == "bgp":
+        assert rig.bgp_leftovers() == [] and row["bgp_config"] == {} and "BGP" not in row["protocols"]
+    else:
+        gone, left = (B4, {A4, A6}) if what == "neighbor" else (A6, {A4, B4})
+        assert set(rig.neighbors()) == left and leftovers_of(rig, gone) == []
+        assert gone not in (row["bgp_config"]["bgp_neighbor_ipv4"] + row["bgp_config"]["bgp_neighbor_ipv6"])
+        assert "BGP" in row["protocols"]
+    if request_ == "start":
+        assert rig.others() == others
+
+
 def test_a_waiting_route_pool_job_does_not_bring_bgp_back(rig):
     """Pools go into FRR from a background thread; Delete can overtake it."""
     lock = rig.srv._bgp_device_config_lock(DEVICE_ID)
