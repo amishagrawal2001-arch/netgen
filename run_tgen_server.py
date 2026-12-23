@@ -6953,6 +6953,10 @@ def configure_ospf():
         pool_families = [
             family for family in (apply_address_families or ["IPv4", "IPv6"])
             if family not in removed_families]
+        # Read here: a row in the old format is known by the stored area,
+        # which is about to change.
+        old_pool_keys = {
+            family: list(_ospf_pool_attachments(device_id, (family,))) for family in pool_families}
         
         logging.info(f"IPv4 OSPF enabled: {ipv4_enabled}, IPv6 OSPF enabled: {ipv6_enabled}")
         
@@ -7233,32 +7237,30 @@ def configure_ospf():
             
             # Only update route pools if they were explicitly provided in the payload
             if route_pools_provided:
-                # Handle both old list format and new dict format (per neighbor type)
-                if isinstance(route_pools_data, dict):
+                # {family: (attachment key, pools)}
+                if route_pools_data and isinstance(route_pools_data, dict):
                     # New format: route_pools = {"IPv4": [pools], "IPv6": [pools]}
                     # Store as area_id + neighbor_type (e.g., "0.0.0.0:IPv4")
-                    all_route_pools = []
-                    for neighbor_type, pools in route_pools_data.items():
-                        if pools and neighbor_type in pool_families:
-                            area_key = f"{area_id}:{neighbor_type}"
-                            device_db.attach_route_pools_to_device(device_id, area_key, pools)
-                            all_route_pools.extend(pools)
-                            logging.info(f"[OSPF CONFIGURE] Saved {len(pools)} route pool attachments for device {device_id}, area {area_id}, type {neighbor_type}")
-                    
-                    if all_route_pools:
-                        logging.info(f"[OSPF CONFIGURE] Total {len(all_route_pools)} route pool attachments saved for device {device_id}")
-                    else:
-                        # Explicitly provided empty dict - remove all attachments for this device/area
-                        device_db.remove_device_route_pools(device_id, area_id)
-                        logging.info(f"[OSPF CONFIGURE] Removed all route pool attachments for device {device_id} and area {area_id} (explicitly empty)")
-                elif isinstance(route_pools_data, list) and len(route_pools_data) > 0:
-                    # Old format: route_pools = [pools]
-                    device_db.attach_route_pools_to_device(device_id, area_id, route_pools_data)
-                    logging.info(f"[OSPF CONFIGURE] Saved {len(route_pools_data)} route pool attachments for device {device_id} and area {area_id} (old format)")
+                    pools_sent = {
+                        family: (f"{area_id}:{family}", pools)
+                        for family, pools in route_pools_data.items() if family in pool_families}
+                elif route_pools_data:
+                    # Old format: route_pools = [pools], IPv4's
+                    pools_sent = {"IPv4": (area_id, route_pools_data)} if "IPv4" in pool_families else {}
                 else:
-                    # Explicitly provided empty list or empty dict - remove all attachments for this device/area
-                    device_db.remove_device_route_pools(device_id, area_id)
-                    logging.info(f"[OSPF CONFIGURE] Removed all route pool attachments for device {device_id} and area {area_id} (explicitly empty)")
+                    # Explicitly provided empty list or empty dict - remove all attachments
+                    pools_sent = {family: ("", []) for family in pool_families}
+                # v0.5.428: they replace what the family had, also on another
+                # area. Detached pools stayed under ``<area>:IPv4`` (only the
+                # bare area was removed), and Start advertised them again.
+                for family, (area_key, pools) in pools_sent.items():
+                    if pools and not device_db.attach_route_pools_to_device(device_id, area_key, pools):
+                        logging.warning(f"[OSPF CONFIGURE] {family} route pools {pools} not attached to device {device_id}")
+                        continue
+                    for old_key in old_pool_keys[family]:
+                        if not pools or old_key != area_key:
+                            device_db.remove_device_route_pools(device_id, old_key)
+                    logging.info(f"[OSPF CONFIGURE] {family} route pools of device {device_id}: {pools or 'none'}")
             else:
                 # Route pools not provided - preserve existing attachments from database
                 logging.info(f"[OSPF CONFIGURE] Route pools not provided in payload, preserving existing attachments for device {device_id} and area {area_id}")

@@ -100,3 +100,79 @@ def test_start_restores_only_ospfs_own_pools(rig, monkeypatch):
         assert rig.toggle("start", af=af).status_code == 200
         join_threads()
         assert sorted(calls) == expected
+
+
+def test_start_does_not_bring_back_detached_pools(rig):
+    pools = {"IPv4": ["po"], "IPv6": ["po6"]}
+    assert rig.configure(ui_config("ngt0", route_pools=pools)).status_code == 200
+    join_threads()
+    assert len(rig.frr.routes) == 4
+    # an old-format row of the area, and one of BGP's
+    rig.db.attach_route_pools_to_device(DEVICE_ID, "0.0.0.0", ["po"])
+    rig.db.attach_route_pools_to_device(DEVICE_ID, "10.77.0.2", ["pb"])
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": [], "IPv6": []})).status_code == 200
+    join_threads()
+    assert rig.frr.routes == []
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {"10.77.0.2": ["pb"]}
+    before = rig.frr.running_config()
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start").status_code == 200
+    join_threads()
+    assert rig.frr.running_config() == before
+
+
+@pytest.mark.parametrize("empty", [{}, []])
+def test_detach_with_an_empty_value(rig, empty):
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": ["po"], "IPv6": ["po6"]})).status_code == 200
+    join_threads()
+    assert rig.configure(ui_config("ngt0", route_pools=empty)).status_code == 200
+    join_threads()
+    assert rig.frr.routes == [] and rig.db.get_device_route_pools(DEVICE_ID) == {}
+
+
+def test_detach_is_only_for_the_family_in_scope(rig):
+    pools = {"IPv4": ["po"], "IPv6": ["po6"]}
+    assert rig.configure(ui_config("ngt0", route_pools=pools)).status_code == 200
+    join_threads()
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": [], "IPv6": []},
+                                   _apply_address_families=["IPv4"])).status_code == 200
+    join_threads()
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {"0.0.0.0:IPv6": ["po6"]}
+    assert [r.split()[0] for r in rig.frr.routes] == ["ipv6", "ipv6"]
+
+
+def test_area_change_leaves_no_pools_on_the_old_area(rig):
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": ["po"], "IPv6": ["po6"]})).status_code == 200
+    rig.db.attach_route_pools_to_device(DEVICE_ID, "0.0.0.0", ["po"])
+    join_threads()
+    area = dict.fromkeys(("area_id", "area_id_ipv4", "area_id_ipv6"), "0.0.0.7")
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": ["pb"], "IPv6": []}, **area)).status_code == 200
+    join_threads()
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {"0.0.0.7:IPv4": ["pb"]}
+    before = rig.frr.running_config()
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start").status_code == 200
+    join_threads()
+    assert rig.frr.running_config() == before
+
+
+def test_an_unknown_pool_does_not_detach_the_others(rig):
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": ["po"]})).status_code == 200
+    join_threads()
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": ["nope"]}, area_id="0.0.0.7",
+                                   area_id_ipv4="0.0.0.7")).status_code == 200
+    join_threads()
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {"0.0.0.0:IPv4": ["po"]}
+
+
+def test_cleanup_of_many_routes_goes_in_parts(rig):
+    """The kernel takes no single argument above 128 KB."""
+    for name, subnet in {"m4": "198.18.0.0/16", "m6": "2001:db8:aaaa::/64"}.items():
+        rig.db.add_route_pool({"name": name, "subnet": subnet, "route_count": 1500})
+    assert rig.configure(ui_config("ngt0", route_pools={"IPv4": ["m4"], "IPv6": ["m6"]})).status_code == 200
+    join_threads()
+    assert len(rig.frr.routes) == 3000
+    del rig.frr.sessions[:]
+    assert rig.cleanup().status_code == 200
+    assert rig.frr.routes == [] and rig.frr.ospf_lines() == []
+    assert max(len("\n".join(lines)) for lines in rig.frr.sessions) < 128 * 1024
