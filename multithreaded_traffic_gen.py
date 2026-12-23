@@ -2184,6 +2184,23 @@ def generate_packets(stream_data, interface, stop_event):
         nonlocal _duration_sent
         _duration_sent += n
 
+    # v0.5.428 (streams bug 6, review follow-up): the Generic and UEC
+    # loops schedule the next batch one interval after the previous
+    # batch actually STARTED, so every late sleep wake-up pushes the
+    # rest of the schedule back. With the deadline check before the
+    # send, once that lateness adds up to more than one interval the
+    # last batch due before the deadline starts after it and is dropped
+    # (1000 pps x 600 s with 100 us late wakes sent 599800). In a
+    # Seconds run with a pps budget, keep a fixed schedule from
+    # start_time instead (batch k due at start_time + k * interval),
+    # as RoCEv2 and ARP already do; the deadline check and the budget
+    # cap still bound the run. Continuous / max_packets / Line Rate
+    # keep their relative spacing (no catch-up burst after a stall).
+    def _next_batch_due(prev_due, batch_start):
+        if _duration_budget is not None:
+            return prev_due + interval
+        return batch_start + interval
+
     # ---- RoCEv2 + ibperf ----
     if l4_sel == "RoCEv2" and stream_data.get("use_ibperf", False):
         # v0.5.355 (audit rdma-ibperf-tracker-leak): pre-fix, this
@@ -2448,7 +2465,7 @@ def generate_packets(stream_data, interface, stop_event):
             # Update next_batch_time for the next batch (after sending this one)
             # The interval is the time between batch starts, so we add it to the time when this batch started
             if interval > 0:
-                next_batch_time = batch_start_time + interval
+                next_batch_time = _next_batch_due(next_batch_time, batch_start_time)
             
             if duration_mode == "Seconds" and time.perf_counter() - start_time >= duration_seconds:
                 stop_event.set()
@@ -2635,7 +2652,7 @@ def generate_packets(stream_data, interface, stop_event):
         if interval > 0:
             batch_end_time = time.perf_counter()
             batch_duration = batch_end_time - batch_start_time
-            next_batch_time = batch_start_time + interval
+            next_batch_time = _next_batch_due(next_batch_time, batch_start_time)
             
             # Log timing info for debugging (only occasionally to avoid spam)
             if index % (batch_size * 10) == 0:  # Log every 10 batches

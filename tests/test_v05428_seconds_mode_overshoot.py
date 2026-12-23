@@ -32,8 +32,13 @@ mtg = pytest.importorskip("multithreaded_traffic_gen")
 
 
 class _FakeClock:
-    def __init__(self, start=1000.0):
+    """Fake ``time`` module. ``late`` makes every sleep wake that many
+    seconds after it was asked to (a real kernel never wakes early and
+    often wakes a little late)."""
+
+    def __init__(self, start=1000.0, late=0.0):
         self.t = float(start)
+        self.late = float(late)
 
     def perf_counter(self):
         return self.t
@@ -46,7 +51,7 @@ class _FakeClock:
 
     def sleep(self, dt):
         if dt and dt > 0:
-            self.t += dt
+            self.t += dt + self.late
 
 
 class _FakePkt:
@@ -97,14 +102,17 @@ def _stream(engine, *, pps=None, seconds=None, max_packets=0,
     return sd
 
 
-def _run(monkeypatch, stream_data, *, send_cost=0.0, max_calls=200_000):
-    clock = _FakeClock()
+def _run(monkeypatch, stream_data, *, send_cost=0.0, max_calls=200_000,
+         late=0.0, send_times=None):
+    clock = _FakeClock(late=late)
     sizes = []
     stop_event = threading.Event()
 
     def _fake_sendp(pkts, iface=None, verbose=False):
         sizes.append(len(pkts))
-        clock.t += send_cost
+        if send_times is not None:
+            send_times.append(clock.t)
+        clock.t += send_cost(len(sizes)) if callable(send_cost) else send_cost
         if len(sizes) > max_calls:  # runaway guard, never hit when correct
             stop_event.set()
 
@@ -174,6 +182,53 @@ def test_send_cost_does_not_reintroduce_overshoot(monkeypatch):
     sizes = _run(monkeypatch, _stream("generic", pps=100, seconds=30),
                  send_cost=0.002)
     assert sum(sizes) == 3000
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("pps,seconds,late,expected", [
+    # 100 pps (batch 25 / 0.25 s), each sleep 5 ms late. Scheduling
+    # from the previous batch's start drifts 5 ms per batch, so batch
+    # 118 starts after the 30 s deadline: 2950 instead of 3000.
+    (100, 30, 0.005, 3000),
+    # 1000 pps (batch 200 / 0.2 s), 1 ms late per wake for 60 s.
+    (1000, 60, 0.001, 60000),
+    # 1000 pps, a modest 100 us wake-up delay over 10 minutes.
+    (1000, 600, 0.0001, 600000),
+], ids=["100pps-30s-5ms", "1000pps-60s-1ms", "1000pps-600s-100us"])
+def test_late_sleep_wakeups_do_not_drop_the_last_batch(
+        monkeypatch, engine, pps, seconds, late, expected):
+    """Reviewer defect (v0.5.428 bug 6 follow-up): the Generic and UEC
+    loops set next_batch_time = batch_start_time + interval, so every
+    late wake-up pushed the whole remaining schedule back. With the
+    deadline check before the send, once the accumulated lateness
+    passed one interval the last batch due before the deadline started
+    after it and was dropped. Seconds mode now keeps a fixed schedule
+    from start_time (as RoCEv2 and ARP already did), so the count is
+    exact whatever the sleep lateness."""
+    sizes = _run(monkeypatch, _stream(engine, pps=pps, seconds=seconds),
+                 late=late)
+    assert sum(sizes) == expected, (sum(sizes), len(sizes))
+
+
+@pytest.mark.parametrize("engine", ["generic", "uec"])
+def test_continuous_mode_keeps_relative_spacing_after_a_stall(
+        monkeypatch, engine):
+    """Continuous mode is unchanged: after one slow send the next batch
+    is spaced a full interval after the slow batch started (no catch-up
+    burst). Only duration-bounded pps runs use the fixed schedule."""
+    send_times = []
+
+    def _cost(n):
+        return 1.0 if n == 3 else 0.0  # third batch stalls for 1 s
+
+    sizes = _run(monkeypatch,
+                 _stream(engine, pps=100, seconds=None, max_packets=250),
+                 send_cost=_cost, send_times=send_times)
+    assert sum(sizes) == 250
+    gaps = [b - a for a, b in zip(send_times, send_times[1:])]
+    # interval is 0.25 s; the stalled batch's gap is 1.0 s, every other
+    # gap is one interval -- none is shorter (no burst to catch up).
+    assert min(gaps) == pytest.approx(0.25), gaps
 
 
 # ─── unchanged semantics ───
