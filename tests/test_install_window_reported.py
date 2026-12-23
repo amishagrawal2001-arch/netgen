@@ -190,5 +190,5 @@ dlg = open_window(); fill(dlg)
 dlg.ssh_btn.click()
 until(lambda: any('http://lab-1:5050' in s for s in said), 40)
 end = said[-1]
-assert 'DPDK: not installed' in end and 'Setup DPDK' in end, end
+assert 'DPDK: not ready, because no compiler.' in end and 'Setup DPDK' in end, end
 """ % (_INSTALLER + "# --with-dpdk\n"), _SERVER)
