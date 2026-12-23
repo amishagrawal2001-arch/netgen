@@ -376,7 +376,7 @@ end() {
 gone() { trap '' HUP INT TERM PIPE; end; rm -rf "$d"; exit 1; }
 trap gone HUP INT TERM PIPE
 say() { printf '%s\n' "$*" || gone; }
-fail() { end; rm -f "$f"; say "ng-fail $*"; exit 0; }
+fail() { end; rm -f "$f" "$d/pid"; say "ng-fail $*"; exit 0; }
 run() {
   "$@" </dev/null >"$d/out" 2>&1 &
   pid=$!
@@ -432,11 +432,18 @@ def verify_script(release: ServerRelease, remote_dir: str) -> str:
 
 
 def cleanup_script(remote_dir: str) -> str:
-    """Stop a download still running in the directory, then remove it."""
+    """Stop a download still running in the directory, then remove it.
+
+    The directory may be hours old and its process number in use by
+    something else by now, so only a command line that names the
+    directory (its name is random) is stopped."""
     return (
         f"d={_shquote(remote_dir)}\n"
         'p=$(cat "$d/pid" 2>/dev/null)\n'
-        'if [ -n "$p" ]; then kill "$p" 2>/dev/null; fi\n'
+        'if [ -n "$p" ]; then\n'
+        '  args=$({ ps -o args= -p "$p" || tr "\\0" " " <"/proc/$p/cmdline"; } 2>/dev/null)\n'
+        '  case "$args" in *"$d"*) kill "$p" 2>/dev/null ;; esac\n'
+        'fi\n'
         'rm -rf "$d"\n'
     )
 

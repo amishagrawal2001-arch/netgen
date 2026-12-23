@@ -492,8 +492,13 @@ def test_prepare_script_makes_a_private_directory(server):
 def test_prepare_script_removes_only_this_users_old_directories(server):
     """What an attempt with a lost connection left behind, if the client
     that knew about it is gone. A parallel attempt is younger."""
+    # Its own folder: test runs side by side would clear each other's /tmp.
+    tmp = tempfile.mkdtemp()
+    script = sr.prepare_script(need_sudo=False).replace("find /tmp/ ", f"find {tmp}/ ")
+    assert f"find {tmp}/ " in script
+
     def made(age_minutes):
-        d = tempfile.mkdtemp(prefix="netgen-install.", dir="/tmp")
+        d = tempfile.mkdtemp(prefix="netgen-install.", dir=tmp)
         # mktemp's ten random characters; Python makes eight.
         path = f"{d}xx"
         os.rename(d, path)
@@ -503,7 +508,7 @@ def test_prepare_script_removes_only_this_users_old_directories(server):
         return path
 
     old, young, target = made(sr.LEFTOVER_AGE + 2), made(sr.LEFTOVER_AGE - 2), made(0)
-    other = tempfile.mkdtemp(prefix="netgen-install.keep-this-one.", dir="/tmp")
+    other = tempfile.mkdtemp(prefix="netgen-install.keep-this-one.", dir=tmp)
     os.utime(other, (0, 0))
     link = young[:-2] + "yy"
     os.symlink(target, link)
@@ -514,19 +519,19 @@ def test_prepare_script_removes_only_this_users_old_directories(server):
         real_id = shutil.which("id")
         (server.bin / "id").unlink()
         server.put("id", "#!/bin/sh\necho 54321\n")
-        paths.append(server.run(sr.prepare_script(need_sudo=False))[1].split()[1])
+        paths.append(server.run(script)[1].split()[1])
         assert os.path.exists(old)
         server.put("id", f'#!/bin/sh\nexec {real_id} "$@"\n')
-        paths.append(server.run(sr.prepare_script(need_sudo=False))[1].split()[1])
+        paths.append(server.run(script)[1].split()[1])
         assert not os.path.exists(old)
         assert os.path.exists(f"{young}/{NAME}") and os.path.exists(f"{target}/{NAME}")
         assert os.path.exists(other) and os.path.islink(link)
         # No find on the server: no harm.
         (server.bin / "find").unlink()
-        paths.append(server.run(sr.prepare_script(need_sudo=False))[1].split()[1])
+        paths.append(server.run(script)[1].split()[1])
     finally:
         os.unlink(link)
-        for p in paths + [old]:
+        for p in paths + [old, tmp]:
             shutil.rmtree(p, ignore_errors=True)
 
 
@@ -642,6 +647,7 @@ def test_download_ends_when_the_client_goes_away(server):
 
 def test_cleanup_stops_a_running_download(server):
     server.put("curl", CURL)
+    (server.bin / "ps").symlink_to(shutil.which("ps"))
     server.fast_clock()
     server.env["CURL_MODE"] = "hang"
     p = server.popen(sr.download_script(_small(), server.dir))
@@ -652,6 +658,28 @@ def test_cleanup_stops_a_running_download(server):
     assert _gone_soon(lambda: _alive(pid)), "curl left running"
     assert not os.path.exists(server.dir)
     assert server.run(sr.cleanup_script(server.dir)) == []  # fine twice
+
+
+def test_cleanup_leaves_an_unrelated_process_alone(server):
+    """A leftover directory can be hours old, its process number reused."""
+    other = subprocess.Popen(["sleep", "60"])
+    try:
+        Path(server.dir, "pid").write_text(f"{other.pid}\n")
+        assert server.run(sr.cleanup_script(server.dir)) == []
+        assert not os.path.exists(server.dir)
+        time.sleep(0.3)
+        assert other.poll() is None, "stopped a process that is not the download"
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_failed_download_leaves_no_process_number(server):
+    server.put("curl", CURL)
+    server.fast_clock()
+    server.env["CURL_MODE"] = "hang"
+    assert server.run(sr.download_script(_small(), server.dir))[-1].startswith("ng-fail")
+    assert not os.path.exists(os.path.join(server.dir, "pid"))
 
 
 @pytest.mark.parametrize("tool", ["sha256sum", "shasum", "openssl"])
