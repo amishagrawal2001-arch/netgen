@@ -503,10 +503,15 @@ class ISISHandler:
                 or device.get("isis_config") or device.get("is_is_config") or {})
 
     @staticmethod
+    def _is_dhcp_client(device):
+        mode = device.get("dhcp_mode") or (device.get("dhcp_config") or {}).get("mode")
+        return str(mode or "").lower() == "client"
+
+    @staticmethod
     def _isis_addressed_families(device):
         """(IPv4, IPv6): does the device have an address, or get one by DHCP?"""
         dhcp = device.get("dhcp_config") or {}
-        client = str(device.get("dhcp_mode") or dhcp.get("mode") or "").lower() == "client"
+        client = ISISHandler._is_dhcp_client(device)
         return tuple(
             any(str(device.get(key) or "").strip()
                 for key in (af, f"{af} Address", f"{af.lower()}_address"))
@@ -515,24 +520,28 @@ class ISISHandler:
 
     @staticmethod
     def _isis_families(device, config):
-        """(IPv4, IPv6): the families `config` enables. Old sessions have no
-        flags: there it is each family the device has an address for."""
+        """(IPv4, IPv6): the families `config` enables. A missing flag means
+        on once the device has an address for the family."""
         default = ISISHandler._isis_addressed_families(device)
         if not any(default):
             default = (True, True)      # not known here: the server decides
-        return tuple(
-            bool(on if config.get(flag) is None else config[flag])
-            for flag, on in zip(("ipv4_enabled", "ipv6_enabled"), default))
+        flags = [config.get(flag) for flag in ("ipv4_enabled", "ipv6_enabled")]
+        # Older versions stored this for a DHCP client added in bulk: it had
+        # no address yet. The server does not take it for "off" either.
+        if flags == [False, False] and ISISHandler._is_dhcp_client(device):
+            flags = [None, None]
+        return tuple(bool(on if flag is None else flag) for flag, on in zip(flags, default))
 
     @staticmethod
     def _isis_config_to_send(device):
-        """The config for a request, always with both address family flags:
-        the server runs IS-IS for the families they enable."""
+        """The config for a request, with the address family flags: the server
+        runs IS-IS for the families they enable. A family that only has no
+        address gets no flag: a stored False would keep it off later."""
         config = ISISHandler._isis_config(device)
         if not config or ISISHandler._is_isis_pending_removal(device):
             return config
-        ipv4, ipv6 = ISISHandler._isis_families(device, config)
-        return {**config, "ipv4_enabled": ipv4, "ipv6_enabled": ipv6}
+        flags = zip(("ipv4_enabled", "ipv6_enabled"), ISISHandler._isis_families(device, config))
+        return {**config, **{flag: on for flag, on in flags if on or config.get(flag) is False}}
 
     @staticmethod
     def _keep_old_format_isis(device):
@@ -1833,10 +1842,9 @@ class ISISHandler:
                 # This ensures we always have a valid config to update
                 isis_config = current_isis_config.copy()
                 
-                # Ensure we preserve ipv4_enabled and ipv6_enabled from the original config
-                # If they're not in the config, infer them as the table does
-                (current_isis_config["ipv4_enabled"],
-                 current_isis_config["ipv6_enabled"]) = self._isis_families(device_info, current_isis_config)
+                # Ensure we preserve ipv4_enabled and ipv6_enabled from the original config.
+                # One that is not in it stays out: the table then follows the addresses.
+                missing_flags = {"ipv4_enabled", "ipv6_enabled"} - current_isis_config.keys()
                 
                 # Detect which address family is selected (IPv4 or IPv6) from the table row
                 neighbor_type_item = self.parent.isis_table.item(row, 2)  # Column 2 is "Neighbor Type"
@@ -2183,6 +2191,9 @@ class ISISHandler:
                     # Debug logs disabled
                 
                 # Debug logs disabled
+                
+                for flag in missing_flags:
+                    isis_config.pop(flag, None)
                 
                 # Update the device using the protocol update method
                 # Note: This will update both is_is_config and isis_config for backward compatibility

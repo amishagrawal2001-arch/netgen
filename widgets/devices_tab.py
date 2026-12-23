@@ -7533,10 +7533,12 @@ class DevicesTab(QWidget):
                     # Update IPv4/IPv6 enabled flags based on incremented addresses.
                     # v0.5.428: the server follows them, so a family unticked in
                     # the dialog stays off, and a DHCP client, which has no
-                    # address yet, keeps what was ticked.
+                    # address yet, keeps what was ticked. Ticked without an
+                    # address: no flag. False would keep it off once it gets one.
                     if not (dhcp_config and (dhcp_config.get("mode") or "client").lower() == "client"):
                         for _flag, _addr in (("ipv4_enabled", current_ipv4), ("ipv6_enabled", current_ipv6)):
-                            incremented_isis_config[_flag] = bool(_addr) and isis_config.get(_flag, True)
+                            if not _addr and incremented_isis_config.get(_flag):
+                                del incremented_isis_config[_flag]
                     
                     # Initialize protocols as list and isis_config as separate field
                     # (Canonical key is isis_config; legacy is_is_config no longer
@@ -8461,6 +8463,17 @@ class DevicesTab(QWidget):
                     _isis_v4, _isis_v6 = ISISHandler._isis_families(device_info, existing_isis)
                     dialog.isis_toggle_ipv4.setChecked(_isis_v4)
                     dialog.isis_toggle_ipv6.setChecked(_isis_v6)
+                    # A family may be off only because it has no address:
+                    # tick it when it gets one in this dialog.
+                    _has_v4, _has_v6 = ISISHandler._isis_addressed_families(device_info)
+                    if not _has_v4:
+                        dialog.ipv4_checkbox.toggled.connect(
+                            lambda on: on and dialog.isis_toggle_ipv4.setChecked(True))
+                        dialog.dhcp_mode_combo.currentTextChanged.connect(
+                            lambda mode: mode == "Client" and dialog.isis_toggle_ipv4.setChecked(True))
+                    if not _has_v6:
+                        dialog.ipv6_checkbox.toggled.connect(
+                            lambda on: on and dialog.isis_toggle_ipv6.setChecked(True))
 
             # Refresh the dialog's protocol dropdown + visibility now
             # that the enable-checkboxes reflect actual state.

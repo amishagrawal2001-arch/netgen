@@ -618,9 +618,14 @@ def test_applying_the_device_does_not_configure_a_pending_removal(env):
 #
 # The server runs IS-IS for the families the config enables, so every
 # request must carry ipv4_enabled and ipv6_enabled as the table shows them.
+# No flag means "on once it has an address"; False is only for "switched off".
 
 NET_ONLY = {"area_id": "49.0001.1922.5500.0012.00", "system_id": "1922.5500.0012"}
 BOTH = dict(NET_ONLY, ipv4_enabled=True, ipv6_enabled=True)
+# Add several, older versions: False for each family without an address.
+OLD_BULK_IPV4 = dict(NET_ONLY, ipv4_enabled=True, ipv6_enabled=False)
+OLD_BULK_IPV6 = dict(NET_ONLY, ipv4_enabled=False, ipv6_enabled=True)
+OLD_BULK_DHCP = dict(NET_ONLY, ipv4_enabled=False, ipv6_enabled=False)
 
 
 def _flags(config):
@@ -653,6 +658,7 @@ def _delete_rows(env, *families):
 
 
 DHCP_CLIENT = {"mode": "client", "ipv4_enabled": True, "ipv6_enabled": False}
+V6 = "2001:db8::2"
 
 
 @pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
@@ -661,13 +667,15 @@ DHCP_CLIENT = {"mode": "client", "ipv4_enabled": True, "ipv6_enabled": False}
     pytest.param(dict(BOTH, ipv6_enabled=False), {"IPv6": "2001:db8::2"}, (True, False),
                  id="ipv4-only"),
     pytest.param(NET_ONLY, {"IPv6": "2001:db8::2"}, (True, True), id="no-flags-dual-stack"),
-    pytest.param(NET_ONLY, {}, (True, False), id="no-flags-ipv4"),
-    pytest.param(NET_ONLY, {"IPv4": "", "IPv6": "2001:db8::2"}, (False, True), id="no-flags-ipv6"),
+    pytest.param(NET_ONLY, {}, (True, None), id="no-flags-ipv4"),
+    pytest.param(NET_ONLY, {"IPv4": "", "IPv6": "2001:db8::2"}, (None, True), id="no-flags-ipv6"),
     pytest.param(NET_ONLY, {"IPv4": "", "dhcp_mode": "client", "dhcp_config": DHCP_CLIENT},
-                 (True, False), id="no-flags-dhcp-client"),
+                 (True, None), id="no-flags-dhcp-client"),
+    pytest.param(OLD_BULK_DHCP, {"IPv4": "", "dhcp_mode": "client", "dhcp_config": DHCP_CLIENT},
+                 (True, False), id="old-bulk-dhcp-client"),
     pytest.param(NET_ONLY, {"IPv4": ""}, (True, True), id="no-flags-no-address"),
 ])
-def test_every_request_carries_both_family_flags(env, monkeypatch, config, extra,
+def test_every_request_carries_the_family_flags(env, monkeypatch, config, extra,
                                                  expected, old_format):
     device = env.add(config=config, **extra)
     if old_format:
@@ -722,11 +730,15 @@ def _edit_hello(env, value):
     env.tab.isis_table.item(0, 9).setText(value)
 
 
-def test_inline_edit_of_an_old_config_adds_only_the_family_it_runs(env):
+def test_inline_edit_of_an_old_config_switches_no_family_off(env):
     device = env.add(config=NET_ONLY)
     _edit_hello(env, "7")
     assert device["isis_config"]["hello_interval"] == "7"
-    assert _flags(device["isis_config"]) == (True, False)
+    assert _families(env) == ["IPv4"]
+    device["IPv6"] = V6
+    assert _families(env) == ["IPv4", "IPv6"]
+    _apply(env)
+    assert _flags(env.posts[0][1]["isis_config"]) == (True, True)
 
 
 FORMATS = [
@@ -864,6 +876,84 @@ def test_editing_the_device_does_not_bring_a_deleted_family_back(env, monkeypatc
     assert _flags(device["isis_config"]) == (True, False) and _families(env) == ["IPv4"]
 
 
+def _give(ipv4=None, ipv6=None, dhcp_client=None):
+    """Edit Device: set the addresses; "" takes one away."""
+    def change(dialog):
+        if dhcp_client is not None:
+            dialog.dhcp_enable_checkbox.setChecked(dhcp_client)
+        if dhcp_client:
+            dialog.dhcp_mode_combo.setCurrentText("Client")
+        for af, value in (("ipv4", ipv4), ("ipv6", ipv6)):
+            if value is not None:
+                getattr(dialog, f"{af}_checkbox").setChecked(bool(value))
+                getattr(dialog, f"{af}_input").setText(value)
+    return change
+
+
+def _runs(env, device):
+    """Apply; the families the server then runs: with an address, not off."""
+    _apply(env)
+    (_, body), = env.posts
+    ipv4, ipv6 = _flags(body["isis_config"])
+    return [af for af, flag, address in (
+        ("IPv4", ipv4, device["IPv4"] or device.get("dhcp_mode") == "client"),
+        ("IPv6", ipv6, device["IPv6"])) if address and flag is not False]
+
+
+OLD_DHCP_DEVICE = {"IPv4": "", "dhcp_mode": "client", "dhcp_config": DHCP_CLIENT,
+                   "protocols": ["IS-IS", "DHCP"]}
+IPV6_DEVICE = {"IPv4": "", "IPv6": V6}
+
+
+@pytest.mark.parametrize("with_bgp", [False, True], ids=["isis", "isis-and-bgp"])
+@pytest.mark.parametrize("config,extra,change,runs", [
+    pytest.param(NET_ONLY, {}, _give(ipv6=V6), ["IPv4", "IPv6"], id="no-flags-add-ipv6"),
+    pytest.param(OLD_BULK_IPV4, {}, _give(ipv6=V6), ["IPv4", "IPv6"], id="bulk-add-ipv6"),
+    pytest.param(NET_ONLY, {}, _give("", V6), ["IPv6"], id="no-flags-ipv4-to-ipv6"),
+    pytest.param(OLD_BULK_IPV4, {}, _give("", V6), ["IPv6"], id="bulk-ipv4-to-ipv6"),
+    pytest.param(OLD_BULK_IPV6, IPV6_DEVICE, _give("10.1.1.2"), ["IPv4", "IPv6"],
+                 id="bulk-add-ipv4"),
+    pytest.param(OLD_BULK_IPV6, IPV6_DEVICE, _give(dhcp_client=True), ["IPv4"],
+                 id="bulk-ipv6-to-dhcp"),
+    pytest.param(OLD_BULK_DHCP, OLD_DHCP_DEVICE, _give("10.1.1.2", dhcp_client=False), ["IPv4"],
+                 id="bulk-dhcp-to-static"),
+])
+def test_a_family_runs_isis_once_edit_device_gives_it_an_address(
+        env, monkeypatch, config, extra, change, runs, with_bgp):
+    """It was off, or taken for off, only because it had no address. With BGP
+    on, the dialog does not even show the IS-IS family boxes."""
+    device = env.add(config=config, **extra)
+    if with_bgp:
+        device["protocols"] = ["BGP"] + device["protocols"]
+        device["bgp_config"] = {"bgp_asn": "65000", "bgp_remote_asn": "65001",
+                                "bgp_neighbor_ipv4": "10.77.0.1", "ipv4_enabled": True}
+    _edit_device(env, monkeypatch, change)
+    assert _runs(env, device) == runs
+
+
+def test_a_family_unticked_while_it_gets_its_address_stays_off(env, monkeypatch):
+    device = env.add(config=OLD_BULK_IPV4)
+    _edit_device(env, monkeypatch, lambda d: (_give(ipv6=V6)(d),
+                                              d.isis_toggle_ipv6.setChecked(False)))
+    assert _families(env) == _runs(env, device) == ["IPv4"]
+
+
+def test_a_new_address_does_not_bring_a_deleted_family_back(env, monkeypatch):
+    device = env.add(IPv6=V6, config=BOTH)
+    _delete_rows(env, "IPv6")
+    _edit_device(env, monkeypatch, _give(ipv6="2001:db8::3"))
+    assert device["IPv6"] == "2001:db8::3"
+    assert _families(env) == _runs(env, device) == ["IPv4"]
+
+
+def test_editing_an_ipv4_device_does_not_bring_the_ipv6_row_back(env, monkeypatch):
+    """Add IS-IS ticks both, so an IPv4-only device has an IPv6 row too."""
+    env.add(config=BOTH)
+    _delete_rows(env, "IPv6")
+    _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    assert _families(env) == ["IPv4"]
+
+
 def test_inline_edit_does_not_bring_an_unticked_family_back(env, monkeypatch):
     """Edit Device updates isis_config only. The inline edit then merged into
     the older is_is_config, where IPv6 was still on."""
@@ -876,15 +966,19 @@ def test_inline_edit_does_not_bring_an_unticked_family_back(env, monkeypatch):
     assert _flags(device["isis_config"]) == (True, False)
 
 
-@pytest.mark.parametrize("change,expected", [
-    pytest.param(lambda d: None, (True, True), id="both"),
-    pytest.param(lambda d: d.isis_toggle_ipv6.setChecked(False), (True, False), id="ipv6-unticked"),
-    pytest.param(lambda d: d.ipv6_checkbox.setChecked(False), (True, False), id="no-ipv6-address"),
+@pytest.mark.parametrize("change,expected,shown", [
+    pytest.param(lambda d: None, (True, True), ["IPv4", "IPv6"], id="both"),
+    pytest.param(lambda d: d.isis_toggle_ipv6.setChecked(False), (True, False), ["IPv4"],
+                 id="ipv6-unticked"),
+    pytest.param(lambda d: d.ipv6_checkbox.setChecked(False), (True, None), ["IPv4"],
+                 id="no-ipv6-address"),
     pytest.param(lambda d: (d.dhcp_enable_checkbox.setChecked(True),
                             d.dhcp_mode_combo.setCurrentText("Client"),
-                            d.isis_toggle_ipv6.setChecked(False)), (True, False), id="dhcp-client"),
+                            d.isis_toggle_ipv6.setChecked(False)), (True, False), ["IPv4"],
+                 id="dhcp-client"),
 ])
-def test_adding_several_devices_sets_the_ticked_families(env, monkeypatch, change, expected):
+def test_adding_several_devices_sets_the_ticked_families(env, monkeypatch, change, expected,
+                                                         shown):
     from PyQt5.QtWidgets import QTreeWidgetItem
     from widgets import devices_tab as dt
 
@@ -905,6 +999,7 @@ def test_adding_several_devices_sets_the_ticked_families(env, monkeypatch, chang
     devices = [d for lst in env.mw.all_devices.values() for d in lst]
     assert len(devices) == 2, env.boxes
     assert [_flags(d["isis_config"]) for d in devices] == [expected] * 2
+    assert _families(env) == shown * 2
 
 
 # ── C3: Start / Stop failures reach the user ──────────────────────
