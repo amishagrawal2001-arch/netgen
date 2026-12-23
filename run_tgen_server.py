@@ -2,7 +2,6 @@
 from flask import (
     Flask, after_this_request, jsonify, request, send_file,
 )
-from flask_cors import CORS
 from scapy.all import Ether, Dot1Q, IP, IPv6, TCP, UDP, ICMP, ARP, Raw, sendp, wrpcap, sendpfast, rdpcap, sniff
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
@@ -35,9 +34,9 @@ from utils import vxlan as vxlan_utils
 from utils import admin_status
 from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
+from utils.other_sites import other_site as _other_site
 
 
-# Initialize Flask app and CORS
 app = Flask(__name__)
 # v0.5.68 (audit C4): cap request body size at 200 MB. Real
 # wheels are <30 MB; admin bind_history POSTs are <16 KB. With
@@ -676,6 +675,39 @@ def require_role(required: str):
     return _decorator
 
 
+# These change something although they are read requests.
+_CHANGING_GETS = {"/api/streams/save", "/api/streams/load",
+                  "/api/admin/upgrade_wheel/log"}
+
+
+def _changes_something():
+    """Can the current request change anything on this server?"""
+    return (request.method not in ("GET", "HEAD", "OPTIONS")
+            or request.path in _CHANGING_GETS)
+
+
+@app.before_request
+def _refuse_other_sites():
+    """A website that somebody has open must not control this server
+    through the browser."""
+    if not _changes_something():
+        return None
+    page = _other_site(request.headers)
+    if page is None:
+        return None
+    logging.warning(
+        f"[OTHER SITE] refused {request.method} {request.path} from "
+        f"{request.remote_addr}: sent by {page[:200]}, this server was called "
+        f"{request.headers.get('Host')}. A proxy in front of this server "
+        f"must pass on the name and port that the browser used.")
+    return jsonify({
+        "ok": False,
+        "error": "This was sent by another website and was not done. Use "
+                 "the admin page at this server's own address.",
+        "code": "OTHER_SITE",
+    }), 403
+
+
 @app.before_request
 def _require_bearer_token():
     """Reject API requests with no/wrong bearer token, when auth is on.
@@ -724,7 +756,6 @@ def _log_response_info(response):
     except Exception:
         pass
     return response
-CORS(app)
 
 # Initialize device database
 device_db = DeviceDatabase()
@@ -30863,7 +30894,10 @@ def api_admin_bind_history():
 def admin_portal():
     """Serve the single-page admin portal."""
     from flask import Response
-    return Response(_ADMIN_HTML, mimetype="text/html")
+    # Not inside another website's page, which could lay its own buttons
+    # over the ones here.
+    return Response(_ADMIN_HTML, mimetype="text/html",
+                    headers={"X-Frame-Options": "DENY"})
 @app.route("/api/dpdk/recommend", methods=["GET"])
 def dpdk_recommend_tx_cores():
     """
