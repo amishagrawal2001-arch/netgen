@@ -61,8 +61,45 @@ from PyQt5.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
-    QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
+
+
+class _FitScrollArea(QScrollArea):
+    """v0.5.428: scroll area whose height hint is the whole form's while
+    its tab is showing, and its minimum while hidden.
+
+    Qt's own QScrollArea hint stops at ~24 text lines, and a hidden
+    tab's hint still sizes the shared QTabWidget. With the dialog's
+    tabs taking only their hint (log takes the rest), this lets the
+    Fresh install form get exactly the height it needs while it is
+    showing, and the Upgrade tab hand that height to the log."""
+
+    def sizeHint(self):  # noqa: N802 - Qt override
+        hint = super().sizeHint()
+        form = self.widget()
+        if form is None:
+            return hint
+        if self.isVisibleTo(self.window()):
+            hint.setHeight(form.sizeHint().height() + 2 * self.frameWidth())
+        else:
+            hint.setHeight(self.minimumSizeHint().height())
+        return hint
+
+
+class _DialogTabWidget(QTabWidget):
+    """v0.5.428: tab widget that doesn't report height-for-width.
+
+    QBoxLayout treats a height-for-width child's height as its
+    *minimum*. The Fresh install page has a word-wrapped footer label,
+    so the tabs would demand the whole form's height as a minimum and,
+    on a short dialog, squeeze the log box below its floor (clipping
+    its bottom). Pages still wrap their own labels; at the dialog's
+    900px minimum width their size hints already cover what those
+    labels need."""
+
+    def hasHeightForWidth(self):  # noqa: N802 - Qt override
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -1188,6 +1225,18 @@ class InstallServerDialog(QDialog):
         # picker + buttons) consume ~340px; the remaining ~440px
         # comfortably shows ~36 lines at 11px monospace.
         self.setMinimumSize(900, 780)
+        # v0.5.428: open taller when the screen has room, so the whole
+        # Fresh install form (flags included) fits without scrolling.
+        # The minimum stays 900x780 for small screens; there the form
+        # scrolls, but Install stays visible (fixed footer) and a
+        # "More options below" cue shows that more is hidden.
+        try:
+            from PyQt5.QtWidgets import QApplication as _QApp
+            _scr = (self.screen() if hasattr(self, "screen") else None) or _QApp.primaryScreen()
+            _avail = _scr.availableGeometry().height() if _scr else 0
+            self.resize(900, self._default_height(_avail))
+        except Exception:
+            pass
 
         self._worker: Optional[QThread] = None
         # Ring buffer of recent ERROR-tagged lines from the log stream.
@@ -1213,11 +1262,17 @@ class InstallServerDialog(QDialog):
         intro.setWordWrap(True)
         layout.addWidget(intro)
 
-        self.tabs = QTabWidget()
+        self.tabs = _DialogTabWidget()
         self.tabs.addTab(self._build_upgrade_tab(default_server_url, default_auth_token),
                          "Upgrade running server")
         self.tabs.addTab(self._build_fresh_install_tab(), "Fresh install via SSH")
-        layout.addWidget(self.tabs, 1)
+        # v0.5.428: the tabs take the height their current page asks
+        # for (the whole Fresh install form, see _FitScrollArea) and
+        # the log takes every pixel beyond that, so the log grows with
+        # the dialog. On a short dialog the form shrinks first (it
+        # scrolls; Install stays visible) and the log keeps its floor.
+        layout.addWidget(self.tabs, 0)
+        self.tabs.currentChanged.connect(self._relayout_for_tab)
 
         # Shared log pane (each tab writes here)
         log_box = QGroupBox("Log")
@@ -1319,6 +1374,25 @@ class InstallServerDialog(QDialog):
     # one is active. If the operator is mid-install (the busy flag
     # has disabled both buttons), this is a no-op — same behaviour
     # as clicking the disabled button itself.
+    @staticmethod
+    def _default_height(available_height: int) -> int:
+        """v0.5.428: opening height for a screen with this much usable
+        height: 980 when it fits (whole Fresh install form plus a log
+        taller than its floor), never below the 780 minimum."""
+        return max(780, min(980, int(available_height or 0) - 40))
+
+    def _relayout_for_tab(self, _index=None) -> None:
+        """v0.5.428: re-ask the tab pages for their height hints (see
+        _FitScrollArea) after a tab switch or a form row appearing, so
+        the space between the form and the log is shared again."""
+        w = getattr(self, "_fresh_scroll", None)
+        while w is not None:
+            w.updateGeometry()
+            if w is self.tabs:
+                break
+            w = w.parentWidget()
+        self.tabs.updateGeometry()
+
     def _on_ctrl_return(self):
         try:
             current = self.tabs.currentIndex()
@@ -1331,7 +1405,8 @@ class InstallServerDialog(QDialog):
         else:
             # Fresh-install tab.
             btn = (getattr(self, "fresh_install_btn", None)
-                   or getattr(self, "install_btn", None))
+                   or getattr(self, "install_btn", None)
+                   or getattr(self, "ssh_btn", None))
         try:
             if btn is not None and btn.isEnabled():
                 btn.click()
@@ -1609,8 +1684,9 @@ class InstallServerDialog(QDialog):
             the scheme://host:port URL it already has (no extra work
             — addItem text IS the URL).
           • full_url=False (Fresh Install tab): strip back to just the
-            hostname (combobox display might include " — label"), and
-            bump the port spinbox to the chassis's stored port.
+            hostname (combobox display might include " — label"). The
+            SSH port is left alone: the stored "port" is the server's
+            HTTP port (v0.5.428), not SSH.
         """
         if index <= 0:
             return
@@ -1624,9 +1700,40 @@ class InstallServerDialog(QDialog):
             combo.setEditText(f"{scheme}://{address}:{port}")
         else:
             combo.setEditText(address)
-            # Bump the port spinbox if we have one on this tab
-            if hasattr(self, "ssh_port"):
-                self.ssh_port.setValue(port)
+            # v0.5.428: chassis history stores the netgen-server HTTP
+            # port (5050), not the SSH port. Copying it here made the
+            # fresh install SSH to port 5050. Only an explicit ssh_port
+            # in the entry changes the SSH port field.
+            ssh_port = entry.get("ssh_port")
+            if ssh_port and hasattr(self, "ssh_port"):
+                try:
+                    self.ssh_port.setValue(int(ssh_port))
+                except (TypeError, ValueError):
+                    pass
+
+    @staticmethod
+    def _stale_artifact_note(path: str) -> str:
+        """v0.5.428: "⚠ v0.5.416 is older than this client (v0.5.427)"
+        when the picked wheel/tarball predates the running client, else
+        "". The Wheel field auto-fills from the newest file in dist/,
+        which on a dev tree can be many releases behind."""
+        import re as _re
+        m = _re.search(r"-(\d+(?:\.\d+)+)(?:-|\.tar\.gz$)", os.path.basename(path or ""))
+        if not m:
+            return ""
+        try:
+            from utils.license_online import _app_version
+            client = _app_version()
+        except Exception:
+            client = None
+        if not client:
+            return ""
+        def _key(v):
+            return tuple(int(x) for x in _re.findall(r"\d+", v)[:4])
+        if _key(m.group(1)) >= _key(client):
+            return ""
+        return (f"<b style='color:#b45309;'>⚠ v{m.group(1)} is older than "
+                f"this client (v{client})</b>")
 
     def _refresh_install_mode_indicator(self) -> None:
         """v0.5.1 (#2 + #4): update the install-mode label AND
@@ -1659,6 +1766,13 @@ class InstallServerDialog(QDialog):
             self._fresh_install_mode_label.setText(
                 "<i style='color:#6b7280;'>Pick a wheel or tarball above.</i>"
             )
+        stale = self._stale_artifact_note(path) if (is_wheel or is_tarball) else ""
+        if hasattr(self, "_fresh_stale_label"):
+            if self._fresh_stale_label.isHidden() == bool(stale):
+                self._fresh_stale_label.setVisible(bool(stale))
+                if hasattr(self, "_fresh_scroll"):
+                    self._relayout_for_tab()
+            self._fresh_stale_label.setText(stale)
         # #4: hide / disable the installer-path field when a tarball
         # is selected — it doesn't apply. We don't fully HIDE so
         # the dialog layout doesn't jump; setEnabled(False) greys
@@ -1954,8 +2068,7 @@ class InstallServerDialog(QDialog):
         # at 900px width). The scroll area only kicks in when the
         # form's sizeHint exceeds the tab; at the design width the
         # form fills naturally and no scrollbar shows.
-        from PyQt5.QtWidgets import QScrollArea
-        scroll = QScrollArea()
+        scroll = _FitScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(scroll.NoFrame)
         w = QWidget()
@@ -2003,7 +2116,7 @@ class InstallServerDialog(QDialog):
         host_row.addWidget(self.ssh_host, 1)
         host_row.addWidget(QLabel("user:"))
         host_row.addWidget(self.ssh_user)
-        host_row.addWidget(QLabel("port:"))
+        host_row.addWidget(QLabel("SSH port:"))
         host_row.addWidget(self.ssh_port)
         form.addRow("Host:", host_row)
 
@@ -2083,6 +2196,13 @@ class InstallServerDialog(QDialog):
         )
         self._fresh_install_mode_label.setTextFormat(Qt.RichText)
         form.addRow("", self._fresh_install_mode_label)
+        # v0.5.428: own short row (hidden unless relevant) for "the
+        # picked wheel/tarball is older than this client". Kept off the
+        # mode label so that line never wraps or widens the form.
+        self._fresh_stale_label = QLabel("")
+        self._fresh_stale_label.setTextFormat(Qt.RichText)
+        self._fresh_stale_label.setVisible(False)
+        form.addRow("", self._fresh_stale_label)
 
         installer_row = QHBoxLayout()
         self.ssh_installer = QLineEdit(self._guess_installer_path())
@@ -2131,16 +2251,6 @@ class InstallServerDialog(QDialog):
         flags_layout.addWidget(self.flag_skip_dpdk_build)
         form.addRow(flags_box)
 
-        # Info — one short line instead of the 3-sentence paragraph
-        # that pushed the action buttons off-screen at the bottom.
-        info = QLabel(
-            "Installs to <code>/tmp/netgen_install/</code> then runs the "
-            "installer. Full installs take 15–45 min; log streams below."
-        )
-        info.setWordWrap(True)
-        info.setStyleSheet("color:#475569; font-size:11px;")
-        form.addRow(info)
-
         # Action row: Test connection + Install side by side. Test is a
         # 2-3 s probe that catches credential typos / wrong port / dead
         # host before kicking off a 15-min install. Pre-flight checks
@@ -2158,11 +2268,61 @@ class InstallServerDialog(QDialog):
         self.ssh_btn.clicked.connect(self._start_ssh_install)
         action_row.addWidget(self.ssh_test_btn)
         action_row.addWidget(self.ssh_btn)
-        action_row.addStretch(1)
-        form.addRow("", action_row)
+        # Info — one short line next to the buttons.
+        info = QLabel(
+            "Installs to <code>/tmp/netgen_install/</code> then runs the "
+            "installer. Full installs take 15–45 min; log streams below."
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#475569; font-size:11px;")
+        action_row.addWidget(info, 1)
 
-        # v0.5.185: return the scroll area, not the raw form widget.
-        return scroll
+        # v0.5.428: the form scrolls, the actions don't. Pre-fix the
+        # Test Connection / Install row was the last row INSIDE the
+        # scroll area: at the default size it sat below the fold, and
+        # macOS hides scroll bars until you scroll, so operators could
+        # not find Install at all. Now the tab is
+        #   [ scrollable form            ]
+        #   [ More options below ↓       ]  (only while rows are hidden)
+        #   [ Test Connection | Install  ]  (always visible)
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(4)
+        page_layout.addWidget(scroll, 1)
+        self._fresh_scroll = scroll
+        self._fresh_more_hint = QPushButton("More options below ↓")
+        self._fresh_more_hint.setFlat(True)
+        self._fresh_more_hint.setCursor(Qt.PointingHandCursor)
+        self._fresh_more_hint.setToolTip("Scroll to the rest of the install options")
+        self._fresh_more_hint.setStyleSheet(
+            "QPushButton{color:#1d4ed8; font-size:11px; text-align:left; padding:0 4px;}"
+        )
+        # Keep the cue's row reserved while hidden: otherwise showing it
+        # shrinks the form's viewport, which itself creates overflow.
+        _sp = self._fresh_more_hint.sizePolicy()
+        _sp.setRetainSizeWhenHidden(True)
+        self._fresh_more_hint.setSizePolicy(_sp)
+        self._fresh_more_hint.setVisible(False)
+        vbar = scroll.verticalScrollBar()
+        self._fresh_more_hint.clicked.connect(lambda: vbar.setValue(vbar.maximum()))
+        vbar.rangeChanged.connect(lambda *_: self._update_fresh_more_hint())
+        vbar.valueChanged.connect(lambda *_: self._update_fresh_more_hint())
+        page_layout.addWidget(self._fresh_more_hint, 0, Qt.AlignLeft)
+        page_layout.addLayout(action_row)
+        return page
+
+    def _update_fresh_more_hint(self) -> None:
+        """Show "More options below" only while form rows are hidden
+        below the fold (the scroll bar itself is invisible on macOS
+        until the operator scrolls)."""
+        scroll = getattr(self, "_fresh_scroll", None)
+        hint = getattr(self, "_fresh_more_hint", None)
+        if scroll is None or hint is None:
+            return
+        bar = scroll.verticalScrollBar()
+        # > 16px: ignore the form's own bottom margin peeking out.
+        hint.setVisible(bar.maximum() - bar.value() > 16)
 
     def _update_auth_visibility(self) -> None:
         # Hide rather than disable: setEnabled left both rows visible

@@ -66,13 +66,19 @@ def test_fresh_install_tab_wrapped_in_scrollarea():
     src = (REPO / "widgets" / "install_server_dialog.py").read_text()
     body = src.split("def _build_fresh_install_tab", 1)[1]
     body = body.split("\n    def ", 1)[0]
-    assert "QScrollArea" in body, \
+    # v0.5.428: a QScrollArea subclass (_FitScrollArea); the live test
+    # below checks isinstance(..., QScrollArea).
+    assert "ScrollArea()" in body, \
         "Fresh install tab is not wrapped in a QScrollArea"
     assert "setWidgetResizable(True)" in body, \
         "scroll area must be widget-resizable"
-    # Return statement must return the scroll area, not the raw form.
-    assert "return scroll" in body, \
-        "Fresh install tab must return the scroll area"
+    # v0.5.428: the tab is a page = [scroll area holding the form] +
+    # [fixed Test Connection / Install row]. The scroll area must be
+    # added to that page, and the page returned (not the raw form).
+    assert "page_layout.addWidget(scroll, 1)" in body, \
+        "scroll area must be the stretching part of the Fresh install page"
+    assert "return page" in body, \
+        "Fresh install tab must return the page that holds the scroll area"
 
 
 # ── live widget check (subprocess) ─────────────────────────────────
@@ -93,8 +99,11 @@ app = QApplication(sys.argv)
 from widgets.install_server_dialog import InstallServerDialog
 dlg = InstallServerDialog(default_server_url='http://x:5050')
 dlg.tabs.setCurrentIndex(1)
-scroll = dlg.tabs.currentWidget()
-assert isinstance(scroll, QScrollArea), 'not QScrollArea'
+page = dlg.tabs.currentWidget()
+scrolls = page.findChildren(QScrollArea)
+assert len(scrolls) == 1, scrolls
+scroll = scrolls[0]
+assert scroll is dlg._fresh_scroll
 assert scroll.widgetResizable() is True
 form_w = scroll.widget()
 layout = form_w.layout()
@@ -105,6 +114,10 @@ boxes = [g for g in form_w.findChildren(QGroupBox) if 'flags' in g.title()]
 assert boxes, 'flags QGroupBox missing'
 assert dlg.ssh_test_btn.sizeHint().height() > 0
 assert dlg.ssh_btn.sizeHint().height() > 0
+# v0.5.428: the action buttons live outside the scroll area.
+assert not form_w.isAncestorOf(dlg.ssh_btn), 'Install is inside the scroll area'
+assert not form_w.isAncestorOf(dlg.ssh_test_btn), 'Test Connection is inside the scroll area'
+assert page.isAncestorOf(dlg.ssh_btn)
 print('OK')
 """ % str(REPO)
     proc = subprocess.run(
