@@ -58,14 +58,15 @@ def test_dpdk_apt_update_uses_exit_code_via_pipeline_with_pipefail():
         s,
     )
     body = loop.group(0)
-    # The `if apt-get update ... | tail | sed ...; then` pattern.
-    assert re.search(
-        r"if\s+apt-get\s+update[\s\S]+?tail[\s\S]+?sed[\s\S]+?;\s*then",
-        body,
-    ), (
-        "Retry loop doesn't use `if apt-get update ... | tail | "
-        "sed ...; then` (pipefail-propagated rc check)."
+    # `if apt_run "apt-get update ..."; then`: apt_run gives back the exit
+    # code of apt through its own pipe into the log.
+    assert re.search(r'if\s+apt_run\s+"apt-get\s+update[^\n]+;\s*then', body), (
+        "Retry loop doesn't decide by the exit code of apt-get update."
     )
+    runner = re.search(r"^apt_run\(\) \{[\s\S]+?^\}", s, re.MULTILINE).group(0)
+    assert re.search(r'eval "\$cmd"[^\n]+\| tee[^\n]+\) \|\| rc=\$\?', runner)
+    assert 'return "$rc"' in runner
+    assert re.search(r"^set -\w*o pipefail|^set -\w+ pipefail|set -o pipefail", s, re.MULTILINE)
 
 
 def test_rdma_apt_install_tees_to_log_file():

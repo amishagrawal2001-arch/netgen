@@ -144,7 +144,9 @@ def test_all_bare_exits_are_pre_flight_or_user_consent():
     ]
     # Expected sites (rough count — help exit 0, root exit 1,
     # distro exit 1, 3 user-consent exit 1's, unknown-arg exit 1):
-    # about 6 to 8 total.
+    # about 6 to 8 total. "exit 4" is no failure: only the packages were
+    # asked for (--skip-build).
+    exit_lines = [e for e in exit_lines if e[1] != "exit 4"]
     assert 6 <= len(exit_lines) <= 10, (
         f"Unexpected bare exit count: {len(exit_lines)} — "
         f"either lost a structural check or added a new "
@@ -238,16 +240,12 @@ def test_git_binary_auto_installed_if_missing():
     """Pre-fix: `command -v git || exit 1` — no auto-install. Now
     the script tries apt-get install git before failing."""
     src = _src()
-    # Locate the git check.
-    m = re.search(
-        r'command -v git[\s\S]{0,800}?fi',
-        src,
-    )
+    m = re.search(r'if ! command -v git[\s\S]{0,800}?\n    fi\n', src)
     assert m
-    body = m.group(0)
-    assert "apt-get install" in body and "git" in body, (
+    assert re.search(r'install_packages "git\b', m.group(0)), (
         "git binary not auto-installed when missing"
     )
+    assert re.search(r'^apt_common="[^"]*apt-get install', src, re.MULTILINE)
 
 
 # ─── hugepages sysfs guard ───
@@ -279,9 +277,12 @@ def test_hugepages_reports_partial_allocation():
     # verify, not the pre-check.
     write_pos = src.index("echo \"$pages\" > /sys/kernel/mm/hugepages")
     tail = src[write_pos:write_pos + 3000]
+    # no_hugepages sets "failed" and keeps the reason for the end.
+    helper = src[src.index("no_hugepages() {"):]
+    assert "_netgen_dpdk_set hugepages_configured failed" in helper[:helper.index("\n}")]
     for _state in ("_netgen_dpdk_set hugepages_configured ok",
                    "_netgen_dpdk_set hugepages_configured partial",
-                   "_netgen_dpdk_set hugepages_configured failed"):
+                   "no_hugepages "):
         assert _state in tail, (
             f"Hugepages verify block missing state flag: {_state}"
         )
@@ -322,17 +323,15 @@ def test_trap_handler_installed():
 
 
 def test_trap_handler_reports_status():
-    """The trap function itself must iterate the status array
-    and emit each key=value so the log stream has actionable
-    detail when the script is killed."""
+    """A stopped script must still print the state of every part. The signal
+    handler ends the script, and the exit handler prints the summary, which
+    goes through the status array."""
     src = _src()
-    m = re.search(
-        r"_netgen_dpdk_trap\(\)\s*\{[\s\S]+?\n\}\n",
-        src,
-    )
-    assert m
-    body = m.group(0)
-    assert "NETGEN_DPDK_STATUS" in body
+    m = re.search(r"_netgen_dpdk_trap\(\)\s*\{[\s\S]+?\n\}\n", src)
+    assert m and re.search(r'^    exit "\$code"$', m.group(0), re.MULTILINE)
+    m = re.search(r"_netgen_dpdk_on_exit\(\)\s*\{[\s\S]+?\n\}\n", src)
+    assert m and "step_summary" in m.group(0)
+    assert "trap '_netgen_dpdk_on_exit' EXIT" in src
 
 
 # ─── final summary ───

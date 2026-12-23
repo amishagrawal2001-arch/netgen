@@ -125,18 +125,16 @@ def test_step_4_runs_apt_in_auto_mode_without_prompt():
     )
 
 
-def test_step_4_invokes_apt_install_unconditionally():
-    """The apt install must run regardless of check result. Match
-    the eval of $deps_install_cmd (the actual apt invocation)
-    coming after the (now-diagnostic) check."""
+def test_step_4_does_not_ask_the_check_what_to_install():
+    """The apt install must not depend on check_dpdk_dependencies, which knows
+    only a few names. The step works out what is missing package by package
+    and installs that (see test_install_dpdk_unattended.py,
+    test_only_missing_packages_are_installed)."""
     body = _step_install_deps_body()
-    # The body must reference deps_install_cmd OR umask + eval which
-    # is the apt-running line. Pre-v0.5.29 those happened ONLY in
-    # the "missing deps" branch; now they must happen always.
-    assert "deps_install_cmd" in body, (
-        "step_install_dependencies body doesn't reference "
-        "deps_install_cmd — the apt invocation is gone or moved."
-    )
+    assert 'wanted="$deps_required $deps_optional"' in body
+    loop = re.search(r"for pkg in \$wanted; do([\s\S]+?)done", body)
+    assert loop and 'have_dep "$pkg"' in loop.group(1)
+    assert body.index("for pkg in $wanted") < body.index('install_packages "$missing"')
 
 
 # ────────────────── check_dpdk_dependencies pyelftools probe ─────────

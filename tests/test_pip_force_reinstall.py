@@ -24,8 +24,9 @@ This test pins both invocations so the trap can't reopen."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
-_INSTALLER = "/Users/surajsharma/dev/netgen/install_ostg_complete.py"
+_INSTALLER = str(Path(__file__).resolve().parents[1] / "install_ostg_complete.py")
 
 
 def _src():

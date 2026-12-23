@@ -149,8 +149,8 @@ def test_netgen_install_wires_compat_symlink_into_main():
     CALLED from main(). Just defining it without wiring it up is
     a common refactor error."""
     src = _NETGEN_INSTALL.read_text()
-    # Find main() body.
-    m = re.search(r"def main\(\)[\s\S]+?(?=^def |\Z)", src, re.MULTILINE)
+    # main() only adds the result lines around _main(), which has the steps.
+    m = re.search(r"def _main\([\s\S]+?(?=^def |\Z)", src, re.MULTILINE)
     assert m, "main() not found"
     body = m.group(0)
     assert "_create_ostg_compat_symlink" in body, (

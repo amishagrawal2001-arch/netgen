@@ -123,11 +123,11 @@ def test_deps_pass_threads_the_pep668_flag():
 
 def test_ai_deps_pass_threads_the_pep668_flag():
     """install_ai_dependencies loops over a packages list with
-    plain `pip3 install {package}`. Pre-fix this would fail per
+    `pip3 install "{package}"`. Pre-fix this would fail per
     package on Noble; post-fix it threads the flag."""
     src = _INSTALLER.read_text()
     assert re.search(
-        r"pip3 install \{pep668\}\{package\}",
+        r'pip3 install \{pep668\}"\{package\}"',
         src,
     ), (
         "AI-deps loop missing {pep668} thread — AI features would "

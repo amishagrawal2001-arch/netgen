@@ -95,14 +95,15 @@ def main() -> int:
             _run(["docker", "image", "rm", "-f", "netgen-frr:latest", "ostg-frr:latest"])
             # Best effort; the user might not have built it.
 
-        # 3b. Install log.
-        log_path = Path("/var/log/netgen-install.log")
-        if log_path.exists():
-            try:
-                log_path.unlink()
-                logger.info(f"[LOG] ✓ Removed {log_path}")
-            except Exception as exc:
-                logger.warning(f"[LOG] Failed to remove {log_path}: {exc}")
+        # 3b. Install logs.
+        for name in ("netgen-install.log", "netgen-install-dpdk.log"):
+            log_path = Path(f"/var/log/{name}")
+            if log_path.exists():
+                try:
+                    log_path.unlink()
+                    logger.info(f"[LOG] ✓ Removed {log_path}")
+                except Exception as exc:
+                    logger.warning(f"[LOG] Failed to remove {log_path}: {exc}")
 
         # 3c. The install tree itself. Be defensive about /opt/netgen-server
         # specifically — if the operator passed --install-root pointing at

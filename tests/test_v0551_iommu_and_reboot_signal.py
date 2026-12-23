@@ -208,12 +208,12 @@ def test_step_summary_exits_75_when_reboot_required():
     )
 
 
-def test_hugepages_step_applies_sysctl_system():
-    """The hugepages step writes to /etc/sysctl.d, but pre-fix
-    never ran `sysctl --system` — so the running kernel kept the
-    old value until reboot. The fix must apply it now."""
+def test_hugepages_step_applies_them_now():
+    """The hugepages step writes to /etc/sysctl.d, but at first the running
+    kernel kept the old value until reboot. The step sets the number itself.
+    It doesn't run `sysctl --system`: that would also apply every other
+    setting on the host that somebody has not activated yet."""
     s = _shell()
-    # Locate the hugepages step.
     hp = re.search(
         r"step_configure_hugepages\(\)[\s\S]+?^\}",
         s,
@@ -221,11 +221,8 @@ def test_hugepages_step_applies_sysctl_system():
     )
     assert hp
     body = hp.group(0)
-    assert re.search(r"sysctl\s+--system", body), (
-        "step_configure_hugepages doesn't call `sysctl --system` "
-        "after writing /etc/sysctl.d/... — reboot required to "
-        "see the new nr_hugepages."
-    )
+    assert re.search(r'echo "\$pages" >', body)
+    assert not re.search(r"^\s*[^#\n]*sysctl\s+--system", body, re.MULTILINE)
 
 
 def test_dpdk_status_exposes_reboot_needed_field():
