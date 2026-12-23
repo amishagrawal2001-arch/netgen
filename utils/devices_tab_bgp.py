@@ -25,13 +25,18 @@ import json
 # Delete marks the whole protocol with {"_marked_for_removal": True}: it stays
 # in the table as "Pending Removal" until the server confirmed.
 
+CONFIG_KEYS = {"BGP": "bgp_config", "OSPF": "ospf_config", "IS-IS": "isis_config"}
+
 
 def protocol_config(device, protocol):
-    """The "BGP" or "OSPF" config of `device`, {} if it has none. Old sessions
-    keep it in a protocols dict."""
-    protocols = device.get("protocols")
-    config = protocols.get(protocol) if isinstance(protocols, dict) else None
-    config = config or device.get(f"{protocol.lower()}_config")
+    """The config of `protocol` (see CONFIG_KEYS) on `device`, {} if it has
+    none. Old sessions keep it in a protocols dict."""
+    if protocol == "IS-IS":
+        from utils.devices_tab_isis import ISISHandler
+        config = ISISHandler._isis_config(device)
+    else:
+        protocols = device.get("protocols")
+        config = (protocols.get(protocol) if isinstance(protocols, dict) else None) or device.get(CONFIG_KEYS[protocol])
     if isinstance(config, str):
         try:
             config = json.loads(config)
@@ -44,12 +49,24 @@ def store_protocol_config(device, protocol, config):
     if isinstance(device.get("protocols"), dict):
         device["protocols"][protocol] = config
     else:
-        device[f"{protocol.lower()}_config"] = config
+        device[CONFIG_KEYS[protocol]] = config
+
+
+def flatten_protocols(device):
+    """Turn an old protocols dict into the list used today, without losing
+    the configs (and removal markers) in it."""
+    protocols = device.get("protocols")
+    if isinstance(protocols, dict):
+        for protocol, key in CONFIG_KEYS.items():
+            config = protocol_config(device, protocol)
+            if config:
+                device[key] = config
+        device["protocols"] = sorted(protocols)
 
 
 def drop_protocol(device, protocol):
     """Forget `protocol` on `device`, its label included."""
-    device.pop(f"{protocol.lower()}_config", None)
+    device.pop(CONFIG_KEYS[protocol], None)
     protocols = device.get("protocols")
     if isinstance(protocols, dict):
         protocols.pop(protocol, None)
@@ -69,6 +86,25 @@ def real_config(config):
         return {}
     real = {k: v for k, v in config.items() if not str(k).startswith("_")}
     return real if any(v not in (None, "", {}, []) for v in real.values()) else {}
+
+
+def protocols_to_send(device, protocols):
+    """`protocols` without the ones marked for removal on `device`."""
+    return [p for p in protocols if p not in CONFIG_KEYS or not is_pending_removal(device, p)]
+
+
+def keep_pending_removals(device, row):
+    """What to take over from `row`, the server's record of `device`. A
+    removal of BGP or OSPF the server has not confirmed yet is kept. (IS-IS:
+    ISISHandler.keep_pending_removal.)"""
+    row = dict(row)
+    for protocol in ("BGP", "OSPF"):
+        key = CONFIG_KEYS[protocol]
+        if is_pending_removal(device, protocol):
+            row[key] = {"_marked_for_removal": True}
+            if "protocols" in row and protocol not in (row["protocols"] or []):
+                row["protocols"] = [*(row["protocols"] or []), protocol]
+    return row
 
 
 def _still_configured(server_url, protocol, device_id):

@@ -580,13 +580,6 @@ class ISISHandler:
         if config.get(flag) is False and not has[af]:
             config[flag] = True
 
-    @staticmethod
-    def _keep_old_format_isis(device):
-        """Device Apply turns a protocols dict into a list of names: move the
-        IS-IS config, or its removal marker, out of it first."""
-        if isinstance(device.get("protocols"), dict) and ISISHandler._isis_config(device):
-            device["isis_config"] = ISISHandler._isis_config(device)
-
     def _mark_isis_for_removal(self, device, marker=None):
         """Mark as Delete does, on a device that may have lost the label too."""
         protocols = self.parent._convert_protocols_to_array(device.get("protocols"))
