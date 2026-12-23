@@ -8265,6 +8265,8 @@ class DevicesTab(QWidget):
             isis_on = (
                 ("ISIS" in protocols_set or "IS-IS" in protocols_set)
                 and bool(existing_isis)
+                # v0.5.428: the removal marker is truthy, but no config.
+                and not ISISHandler._is_isis_pending_removal(device_info)
             )
             dhcp_on = ("DHCP" in protocols_set) and bool(existing_dhcp)
 
@@ -8653,6 +8655,10 @@ class DevicesTab(QWidget):
 
             _set_protocol("OSPF", ospf_config, "ospf_config")
             _set_protocol("BGP",  bgp_config,  "bgp_config")
+            # v0.5.428: a pending IS-IS removal opens unticked. Left that way
+            # it stays pending, else Apply could no longer retry it.
+            if not isis_config and ISISHandler._is_isis_pending_removal(device_info):
+                isis_config = {"_marked_for_removal": True}
             _set_protocol("IS-IS", isis_config, "isis_config")
 
             def _dhcp_extra_cleanup():

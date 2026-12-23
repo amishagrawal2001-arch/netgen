@@ -412,6 +412,65 @@ def test_adding_isis_again_cancels_the_pending_removal(env):
     assert [r[2] for r in env.isis_rows()] == ["IPv4"]
 
 
+def _select_device(env, name="isisB"):
+    env.tab.update_device_table(env.mw.all_devices)
+    table = env.tab.devices_table
+    col = env.tab.COL["Device Name"]
+    names = [table.item(r, col).text() for r in range(table.rowCount())]
+    table.selectRow(names.index(name))
+
+
+def _edit_device(env, monkeypatch, change):
+    """Edit Device through its real dialog: `change` edits it, then Save.
+    Returns whether it opened with IS-IS ticked."""
+    from widgets import devices_tab as dt
+    opened = []
+
+    def accept(dialog):
+        opened.append(dialog.isis_enable_checkbox.isChecked())
+        change(dialog)
+        return dialog.Accepted
+
+    monkeypatch.setattr(dt.AddDeviceDialog, "exec_", accept)
+    for proto in ("bgp", "ospf", "isis"):      # background probes, not under test
+        monkeypatch.setattr(getattr(env.tab, f"{proto}_handler"),
+                            f"refresh_{proto}_status", lambda: None)
+    _select_device(env)
+    env.tab.prompt_edit_device()
+    assert env.boxes[-1][1] == "Device Updated"
+    return opened[0]
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+def test_editing_the_device_keeps_the_pending_removal(env, monkeypatch, old_format):
+    """The marker is a truthy config: Edit Device opened with IS-IS ticked,
+    and saving, say, a new MTU put a default IS-IS config in its place."""
+    device = env.add()
+    if old_format:
+        device["protocols"] = {"IS-IS": device.pop("isis_config")}
+    env.answer = FAIL_JSON
+    _delete_selected(env)
+    _apply(env)
+
+    ticked = _edit_device(env, monkeypatch, lambda d: d.mtu_input.setText("9000"))
+    assert not ticked
+    assert device["MTU"] == "9000"
+    assert device["isis_config"] == PENDING_CONFIG and device["protocols"] == ["IS-IS"]
+    assert [r[2] for r in env.isis_rows()] == ["Pending Removal"]
+
+    env.answer = OK
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    assert [u for u, _ in env.posts] == [f"{SERVER}/api/device/isis/stop"]
+    assert _gone_locally(device)
+
+
+def test_unticking_isis_in_edit_device_still_drops_it(env, monkeypatch):
+    device = env.add()
+    assert _edit_device(env, monkeypatch,
+                        lambda d: d.isis_enable_checkbox.setChecked(False))
+    assert "isis_config" not in device and device["protocols"] == []
+
+
 def test_applying_the_device_does_not_configure_a_pending_removal(env):
     """The marker has no NET: configure would answer 400 and fail the whole
     device start."""
