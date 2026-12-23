@@ -527,7 +527,7 @@ def test_protocol_start_stop_rerenders_from_a_post_write_fetch():
     ("widgets/devices_tab.py", "_on_device_operation_finished", None),
     ("widgets/devices_tab.py", "_on_device_apply_finished", None),
     ("widgets/devices_tab.py", "_on_multi_device_apply_finished", None),
-    ("widgets/devices_tab.py", "apply_vxlan_configurations", "refresh_vxlan_table"),
+    ("widgets/devices_tab.py", "_on_vxlan_apply_finished", "refresh_vxlan_table"),
     ("utils/devices_tab_vxlan.py", "delete_selected_vxlan_tunnels", "refresh_vxlan_table"),
 ])
 def test_server_write_completions_invalidate_before_rendering(rel, name, render):

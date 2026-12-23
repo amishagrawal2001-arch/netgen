@@ -272,7 +272,7 @@ def test_source_delete_reads_af_column():
     'delete v6 nukes v4' bug."""
     src = (REPO / "utils" / "devices_tab_ospf.py").read_text()
     tail = src.split("def prompt_delete_ospf", 1)[1][:6000]
-    assert re.search(r"item\(row,\s*3\)", tail), \
+    assert "selected_families(self.parent.ospf_table, 3)" in tail, \
         "prompt_delete_ospf no longer reads column 3 for the AF"
     assert "both_enabled" in tail, \
         "per-AF disable branch missing from prompt_delete_ospf"

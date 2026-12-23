@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
 
 from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
 from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal, QThread
-import os, json,logging,requests,ipaddress,uuid,copy,time
+import contextlib, os, json,logging,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -25,7 +25,10 @@ from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
-from utils.server_errors import protocol_errors, request_error_reason, response_reason
+from utils.pending_apply import apply_begins, apply_ended
+from utils.server_errors import (
+    answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
+)
 from .add_device_dialog import AddDeviceDialog
 # Audit MED #7: removed `from .unified_add_device_dialog import
 # UnifiedAddDeviceDialog`. The class was imported here but never
@@ -85,6 +88,9 @@ class DeviceOperationWorker(QThread):
         for row, device_name, device_info in self.devices_data:
             if self._should_stop:
                 break
+            former_status = device_info.get("Status")
+            if former_status in ("Starting", "Stopping"):
+                former_status = "Stopped"
             try:
                 # v0.5.428: its own server, as Device Apply
                 server_url = self.parent_tab.isis_handler._isis_server_url(
@@ -140,7 +146,7 @@ class DeviceOperationWorker(QThread):
                     response = requests.post(
                         f"{server_url}/api/device/start",
                         json=start_payload,
-                        timeout=30
+                        timeout=(10, 60)
                     )
                     
                     if response.status_code == 200:
@@ -158,8 +164,9 @@ class DeviceOperationWorker(QThread):
                             results.append(f"✅ {device_name}: Started successfully")
                         successful_count += 1
                     else:
-                        results.append(f"❌ {device_name}: Server error {response.status_code}")
+                        results.append(f"❌ {device_name}: Not started: {response_reason(response)}")
                         failed_count += 1
+                        self._put_back(row, device_info, former_status)
                         
                 elif self.operation_type == 'stop':
                     # Stop device
@@ -201,7 +208,7 @@ class DeviceOperationWorker(QThread):
                     response = requests.post(
                         f"{server_url}/api/device/stop",
                         json=stop_payload,
-                        timeout=30
+                        timeout=(10, 60)
                     )
                     
                     if response.status_code == 200:
@@ -210,19 +217,31 @@ class DeviceOperationWorker(QThread):
                         # Signal UI update
                         self.device_status_updated.emit(row, "Stopped", "Device Stopped")
                         
-                        results.append(f"✅ {device_name}: Stopped successfully")
+                        problems = answer_warnings(response)
+                        results.append(applied_line(device_name, "Stopped", problems) if problems
+                                       else f"✅ {device_name}: Stopped successfully")
                         successful_count += 1
                     else:
-                        results.append(f"❌ {device_name}: Server error {response.status_code}")
+                        results.append(f"❌ {device_name}: Not stopped: {response_reason(response)}")
                         failed_count += 1
+                        self._put_back(row, device_info, former_status)
                         
             except Exception as e:
-                results.append(f"❌ {device_name}: Error - {str(e)}")
+                done = "started" if self.operation_type == "start" else "stopped"
+                results.append(f"❌ {device_name}: Not {done}: {request_error_reason(e)}")
                 failed_count += 1
+                # (After a timeout the server may still do it: the poll asks.)
+                if not isinstance(e, requests.exceptions.Timeout):
+                    self._put_back(row, device_info, former_status)
                 logging.error(f"[DEVICE OPERATION ERROR] {device_name}: {e}")
         
         # Emit final results
         self.finished.emit(results, successful_count, failed_count)
+
+    def _put_back(self, row, device_info, status):
+        """v0.5.428: it failed: the row said "Starting" or "Stopping" for good."""
+        device_info["Status"] = status or "Stopped"
+        self.device_status_updated.emit(row, device_info["Status"], f"Device {device_info['Status']}")
 
 
 class ArpOperationWorker(QThread):
@@ -409,8 +428,7 @@ class DatabaseQueryWorker(QThread):
             return
             
         try:
-            # Reduced timeout for faster failure detection
-            response = requests.post(f"{server_url}/api/device/apply", json=payload, timeout=15)
+            response = requests.post(f"{server_url}/api/device/apply", json=payload, timeout=(10, 60))
             
             if response.status_code == 200:
                 result_data = {
@@ -420,13 +438,12 @@ class DatabaseQueryWorker(QThread):
                 }
                 self.query_result.emit(self.operation_type, result_data)
             else:
-                error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
-                self.query_error.emit(self.operation_type, f"Device apply failed for {device_name}: {error_msg}")
+                self.query_error.emit(
+                    self.operation_type, f"Device apply failed for {device_name}: {response_reason(response)}")
                 
-        except requests.exceptions.Timeout:
-            self.query_error.emit(self.operation_type, f"Device apply timeout for {device_name}")
         except Exception as e:
-            self.query_error.emit(self.operation_type, f"Device apply error for {device_name}: {str(e)}")
+            self.query_error.emit(
+                self.operation_type, f"Device apply failed for {device_name}: {request_error_reason(e)}")
 
 
 class MultiDeviceApplyWorker(QThread):
@@ -458,28 +475,32 @@ class MultiDeviceApplyWorker(QThread):
             """Process a single device's apply operation."""
             row, device_info = row_device_tuple
             device_name = device_info.get("Device Name", "Unknown")
+            # device_mutate_lock serializes this with any concurrent
+            # Edit / Remove on the same device dict in the main thread —
+            # audit MED #9.
+            lock = getattr(self.parent_tab, "device_mutate_lock", None) or contextlib.nullcontext()
+            success = False
             
             try:
                 self.progress.emit(device_name, "Applying...")
                 
                 # Apply device to server
-                success = self.parent_tab._apply_device_to_server_sync(self.server_url, device_info)
+                with lock:
+                    apply_begins(device_info)
+                try:
+                    success = self.parent_tab._apply_device_to_server_sync(self.server_url, device_info)
+                finally:
+                    with lock:
+                        changed = apply_ended(device_info, success)
                 
                 if success:
-                    # Mark device as applied. device_mutate_lock
-                    # serializes this with any concurrent Edit / Remove
-                    # on the same device dict in the main thread —
-                    # audit MED #9.
-                    lock = getattr(self.parent_tab, "device_mutate_lock", None)
-                    if lock is not None:
-                        with lock:
-                            device_info["_is_new"] = False
-                            device_info["_needs_apply"] = False
-                            device_info["Status"] = "Running"
-                    else:
+                    # Mark device as applied.
+                    with lock:
                         device_info["_is_new"] = False
-                        device_info["_needs_apply"] = False
                         device_info["Status"] = "Running"
+                    if changed:
+                        device_info.setdefault("_apply_warnings", []).append({
+                            "message": "it was changed while it was being applied, apply it again"})
 
                     # Protocol configuration is now handled in _apply_device_to_server_sync
                     # No need for duplicate calls here
@@ -565,8 +586,7 @@ class MultiDeviceApplyWorker(QThread):
             return
             
         try:
-            # Reduced timeout for faster failure detection
-            response = requests.post(f"{server_url}/api/device/apply", json=payload, timeout=15)
+            response = requests.post(f"{server_url}/api/device/apply", json=payload, timeout=(10, 60))
             
             if response.status_code == 200:
                 result_data = {
@@ -576,13 +596,12 @@ class MultiDeviceApplyWorker(QThread):
                 }
                 self.query_result.emit(self.operation_type, result_data)
             else:
-                error_msg = f"HTTP {response.status_code}: {response.text[:200]}"
-                self.query_error.emit(self.operation_type, f"Device apply failed for {device_name}: {error_msg}")
+                self.query_error.emit(
+                    self.operation_type, f"Device apply failed for {device_name}: {response_reason(response)}")
                 
-        except requests.exceptions.Timeout:
-            self.query_error.emit(self.operation_type, f"Device apply timeout for {device_name}")
         except Exception as e:
-            self.query_error.emit(self.operation_type, f"Device apply error for {device_name}: {str(e)}")
+            self.query_error.emit(
+                self.operation_type, f"Device apply failed for {device_name}: {request_error_reason(e)}")
     
     def _handle_database_query(self):
         """Handle database query operation in background."""
@@ -3016,53 +3035,32 @@ class DevicesTab(QWidget):
         if reply != QMessageBox.Yes:
             return
         
-        # Apply VXLAN configuration for each device
-        success_count = 0
-        failed_count = 0
-        failed_devices = []
-        
-        for device in devices_to_apply:
-            device_name = device.get("Device Name", "Unknown")
-            try:
-                # Ensure VXLAN is in protocols list
-                protocols = self._convert_protocols_to_array(device.get("protocols", []))
-                if "VXLAN" not in protocols:
-                    protocols.append("VXLAN")
-                
-                # Apply device configuration to server
-                result = self._apply_device_to_server(server_url, device)
-                if result:
-                    success_count += 1
-                    logging.info(f"[VXLAN APPLY] Successfully applied VXLAN configuration for {device_name}")
-                else:
-                    failed_count += 1
-                    failed_devices.append(device_name)
-                    logging.error(f"[VXLAN APPLY] Failed to apply VXLAN configuration for {device_name}")
-            except Exception as e:
-                failed_count += 1
-                failed_devices.append(device_name)
-                logging.error(f"[VXLAN APPLY] Exception applying VXLAN configuration for {device_name}: {e}")
-        
-        # v0.2.93: use MultiDeviceResultsDialog for per-device results —
-        # matches BGP / OSPF / ISIS apply UX. The previous
-        # QMessageBox.information just gave a count + comma-separated
-        # name list; the dialog shows each device's outcome on its own
-        # colour-coded line, which scales when there are more than a
-        # handful of devices.
-        failed_set = set(failed_devices)
-        results = []
-        for device in devices_to_apply:
-            name = device.get("Device Name", "Unknown")
-            if name in failed_set:
-                results.append(
-                    f"❌ {name}: VXLAN configuration failed "
-                    f"(check server logs)"
-                )
-            else:
-                results.append(
-                    f"✅ {name}: VXLAN configuration applied"
-                )
+        for running in ("multi_device_apply_worker", "_vxlan_apply_worker"):
+            worker = getattr(self, running, None)
+            if worker and not worker.isFinished():
+                QMessageBox.information(self, "Apply Still Running",
+                                        "Another Apply is still running. Try again when it is done.")
+                return
 
+        # v0.5.428: this said "applied" for each device as soon as its request
+        # was on the way. The server's answer decides, as in Device Apply.
+        self._vxlan_apply_worker = MultiDeviceApplyWorker(
+            [(-1, device) for device in devices_to_apply], server_url, self)
+        self._vxlan_apply_worker.finished.connect(self._on_vxlan_apply_finished)
+        self._show_apply_progress(len(devices_to_apply))
+        self._vxlan_apply_worker.device_applied.connect(self._on_multi_device_applied)
+        self._vxlan_apply_worker.start()
+
+    def _on_vxlan_apply_finished(self, results, success_count, failed_count):
+        """The server has answered for each device of a VXLAN Apply."""
+        self._hide_apply_progress()
+        # The lines have it already.
+        self._take_isis_not_removed(
+            [device for _, device in self._vxlan_apply_worker.devices_to_apply])
+        # v0.2.93: use MultiDeviceResultsDialog for per-device results —
+        # matches BGP / OSPF / ISIS apply UX: each device's outcome on its
+        # own colour-coded line, which scales when there are more than a
+        # handful of devices.
         try:
             summary = (
                 f"Applied VXLAN configuration: "
@@ -3072,6 +3070,8 @@ class DevicesTab(QWidget):
                 "VXLAN Configuration Applied"
                 if failed_count == 0
                 else "VXLAN Configuration Partially Applied"
+                if success_count
+                else "VXLAN Configuration Not Applied"
             )
             MultiDeviceResultsDialog(title, summary, results, self).exec_()
         except Exception as dlg_exc:
@@ -3092,9 +3092,12 @@ class DevicesTab(QWidget):
                     self, "VXLAN Configuration Partially Applied",
                     f"Applied to {success_count} device(s).\n"
                     f"Failed for {failed_count} device(s):\n"
-                    + ", ".join(failed_devices)
+                    + "\n".join(line for line in results if line.startswith("❌"))
                 )
         
+        if success_count and hasattr(self.main_window, "save_session"):
+            self.main_window.save_session()
+
         # Refresh VXLAN table and device table (re-fetching the rows just written)
         self.device_db_snapshot.invalidate()
         if hasattr(self, "vxlan_handler") and self.vxlan_handler:
@@ -3471,15 +3474,24 @@ class DevicesTab(QWidget):
                     self.stop_isis_monitoring()
         
         # Clear the operation type flag
+        operation = getattr(self, '_current_operation_type', None)
         if hasattr(self, '_current_operation_type'):
             delattr(self, '_current_operation_type')
         
-        incomplete = [result for result in results if result.startswith("⚠️")]
-        if incomplete:
+        # v0.5.428: a failure was only written to the log.
+        problems = [result for result in results if not result.startswith("✅")]
+        if problems:
+            what, done = ("Stop", "stopped") if operation == "stop" else ("Start", "started")
+            incomplete = [result for result in problems if result.startswith("⚠️")]
+            lines = []
+            if failed_count:
+                lines.append(f"{failed_count} device(s) could not be {done}.")
+            if incomplete:
+                lines.append(f"{len(incomplete)} device(s) {done}, but not " + (
+                    "with all their protocols." if done == "started" else "completely."))
             dialog = MultiDeviceResultsDialog(
-                "Device Start Incomplete",
-                f"{len(incomplete)} device(s) started, but not with all their protocols.",
-                incomplete, self)
+                f"Device {what} {'Incomplete' if successful_count else 'Failed'}",
+                " ".join(lines), problems, self)
             dialog.setAttribute(Qt.WA_DeleteOnClose)
             dialog.open()
     
@@ -3568,6 +3580,19 @@ class DevicesTab(QWidget):
             worker.start()
         except Exception as e:
             logger.error(f"Error refreshing device table: {e}")
+
+    def refresh_stopped_devices(self):
+        """v0.5.428: Apply and Start of a protocol start a stopped device on
+        the server. Its row went on saying "Stopped": the poll asks only for
+        the ones that run."""
+        rows = []
+        for row in range(self.devices_table.rowCount()):
+            item = self.devices_table.item(row, self.COL["Device Name"])
+            device = self.get_device_info_by_name(item.text()) if item else None
+            if device and device.get("Status") != "Running" and device.get("protocols"):
+                rows.append(row)
+        if rows:
+            self._refresh_device_table_from_database(rows)
 
     def _apply_device_status_row(self, row, device_id, device_data):
         """Main-thread slot: apply status + ARP colors for one device row
@@ -6491,6 +6516,8 @@ class DevicesTab(QWidget):
             logger.debug(f"OSPF config: {device_info.get('ospf_config', {})}")
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
+            for key in ("_apply_warnings", "_apply_error", "_apply_error_details"):
+                device_info.pop(key, None)              # those of the last time
             flatten_protocols(device_info)
             
             # If device has an ID, fetch complete device data from database
@@ -6514,9 +6541,10 @@ class DevicesTab(QWidget):
                         if isis_unticked:
                             protocols_list = [p for p in protocols_list if p not in ("IS-IS", "ISIS")]
 
-                        if not device_info.get("bgp_config"):
+                        # Nor are BGP and OSPF, without their label.
+                        if not device_info.get("bgp_config") and "BGP" in protocols_list:
                             device_info["bgp_config"] = db_device_data.get("bgp_config", {})
-                        if not device_info.get("ospf_config"):
+                        if not device_info.get("ospf_config") and "OSPF" in protocols_list:
                             device_info["ospf_config"] = db_device_data.get("ospf_config", {})
                         if not device_info.get("isis_config") and not isis_unticked:
                             device_info["isis_config"] = db_device_data.get("isis_config", {}) or db_device_data.get("is_is_config", {})
@@ -6538,11 +6566,13 @@ class DevicesTab(QWidget):
 
                         existing_dhcp_config = self._normalize_dhcp_config(device_info.get("dhcp_config"))
                         db_dhcp_config = self._normalize_dhcp_config(db_device_data.get("dhcp_config"))
-                        device_info["dhcp_config"] = self._merge_dhcp_configs(
-                            db_dhcp_config, existing_dhcp_config
-                        )
-
-                        device_info["dhcp_mode"] = (device_info.get("dhcp_mode") or db_device_data.get("dhcp_mode") or "").lower()
+                        # Nor DHCP, as above.
+                        if existing_dhcp_config or "DHCP" in protocols_list:
+                            device_info["dhcp_config"] = self._merge_dhcp_configs(
+                                db_dhcp_config, existing_dhcp_config
+                            )
+                            device_info["dhcp_mode"] = (
+                                device_info.get("dhcp_mode") or db_device_data.get("dhcp_mode") or "").lower()
 
                         if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
                             protocols_list.append("DHCP")
@@ -6649,6 +6679,7 @@ class DevicesTab(QWidget):
                 "device_name": device_name,
                 "interface": iface_norm,
                 "vlan": device_info.get("VLAN", "0"),
+                "mac": device_info.get("MAC Address", ""),
                 "ipv4": device_info.get("IPv4", ""),
                 "ipv6": device_info.get("IPv6", ""),
                 "ipv4_mask": device_info.get("ipv4_mask", "24"),
@@ -6751,6 +6782,7 @@ class DevicesTab(QWidget):
                 "device_name": device_name,
                 "interface": iface_norm,
                 "vlan": device_info.get("VLAN", "0"),
+                "mac": device_info.get("MAC Address", ""),
                 "mtu": device_info.get("MTU", "1500"),  # MTU field, default to 1500
                 "ipv4": device_info.get("IPv4", ""),
                 "ipv6": device_info.get("IPv6", ""),
@@ -6776,7 +6808,8 @@ class DevicesTab(QWidget):
 
             # Apply basic device configuration
             logger.debug(f"Calling /api/device/apply with payload: {basic_payload}")
-            response = requests.post(f"{server_url}/api/device/apply", json=basic_payload, timeout=30)
+            # Longer than the server waits for a Docker that restarts.
+            response = requests.post(f"{server_url}/api/device/apply", json=basic_payload, timeout=(10, 60))
             if response.status_code != 200:
                 error_msg = f"HTTP {response.status_code}"
                 error_details = {}
@@ -6872,13 +6905,17 @@ class DevicesTab(QWidget):
             else:
                 logger.debug(f"ISIS not configured - protocols: {protocols}, isis_config: {isis_config}")
 
+            # Each of these starts the container if Device Apply could not.
+            if bgp_config or ospf_config or isis_config:
+                device_info["_apply_warnings"] = [
+                    w for w in device_info.get("_apply_warnings", []) if w.get("code") != "container_not_started"]
             return True
 
         except Exception as e:
             logger.error(f"Exception in sync device apply for '{device_name}': {e}")
             # Surface the exception text so the worker's "Unknown error"
             # message becomes something actionable.
-            device_info["_apply_error"] = f"Exception: {e}"
+            device_info["_apply_error"] = request_error_reason(e)
             return False
     
     def _apply_bgp_to_server_sync(self, server_url, device_info):
@@ -10723,6 +10760,7 @@ class DevicesTab(QWidget):
             if device:
                 self.isis_handler.read_device_apply_answer(device, result_data.get("response"))
                 self._show_isis_not_removed(self._take_isis_not_removed([device]))
+                self._show_apply_warnings([device])
 
             if hasattr(self, "dhcp_handler") and self.dhcp_handler:
                 QTimer.singleShot(200, self.dhcp_handler.refresh_dhcp_status)
@@ -11285,6 +11323,7 @@ class DevicesTab(QWidget):
             "arp_operation_worker",
             "individual_arp_worker",
             "multi_device_apply_worker",
+            "_vxlan_apply_worker",
             "multi_device_operation_worker",
         ]
         for attr in worker_attrs:
@@ -11965,7 +12004,9 @@ class DevicesTab(QWidget):
                 _failures = []
                 for _j in self._jobs:
                     try:
-                        _r = requests.post(_j["url"], json=_j["payload"], timeout=10)
+                        # v0.5.428: 10 s to connect, more to answer: a Start
+                        # may have to create the container first.
+                        _r = requests.post(_j["url"], json=_j["payload"], timeout=(10, 60))
                         if _r.status_code == 200:
                             _ok += 1
                             logging.info(f"[{self._proto} {self._act.upper()}] Success: {_j['device_name']}")
@@ -12021,6 +12062,9 @@ class DevicesTab(QWidget):
                 _QT.singleShot(1000, lambda: (_snap.refresh_after_write("isis", self.update_isis_table)
                                               if hasattr(self, "update_isis_table") else None,
                                               logger.info(f"Refreshing ISIS table after {_act} operation")))
+
+            if _starting and success_count > 0:
+                self.refresh_stopped_devices()
 
             # Last: the refresh above is already queued (it also clears a
             # failed BGP stop's interim "Stopping" paint).

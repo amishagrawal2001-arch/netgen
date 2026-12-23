@@ -1928,6 +1928,9 @@ def test_device_start_without_protocol_errors_stays_silent(env, answer):
     assert env.results == []
 
 
-def test_failed_device_start_is_no_incomplete_one(env):
-    lines, _devices = _start_devices(env, FAIL_JSON)
-    assert lines == ["❌ dev0: Server error 500"] and env.results == []
+def test_failed_device_start_says_why(env):
+    lines, (device,) = _start_devices(env, FAIL_JSON)
+    assert lines == [f"❌ dev0: Not started: {FAIL_JSON.json()['error']}"]
+    seen, = env.results
+    assert seen["title"] == "Device Start Failed" and seen["results"] == lines
+    assert device["Status"] == "Stopped"        # it stayed "Starting"

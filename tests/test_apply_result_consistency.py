@@ -112,7 +112,7 @@ def test_results_dialog_accepts_empty_results(qapp):
     ("utils/devices_tab_isis.py",
      "def _remove_isis_from_devices"),
     ("widgets/devices_tab.py",
-     "def apply_vxlan_configurations"),
+     "def _on_vxlan_apply_finished"),
 ])
 def test_apply_path_imports_multi_device_results_dialog(
     source_file, context_marker,
@@ -155,16 +155,7 @@ def test_isis_apply_collects_per_device_results():
     assert "❌" in body
 
 
-def test_vxlan_apply_collects_per_device_results():
-    src = (REPO / "widgets" / "devices_tab.py").read_text()
-    m = re.search(
-        r"def apply_vxlan_configurations.*?(?=^\s*def |\Z)",
-        src, flags=re.DOTALL | re.MULTILINE,
-    )
-    body = m.group(0)
-    assert "results = []" in body
-    assert "✅" in body
-    assert "❌" in body
+# (The per-device results of a VXLAN Apply: test_v05428_apply_tells_the_truth_client.py)
 
 
 def test_vxlan_apply_has_dialog_failure_fallback():
@@ -173,7 +164,7 @@ def test_vxlan_apply_has_dialog_failure_fallback():
     that the fallback exists."""
     src = (REPO / "widgets" / "devices_tab.py").read_text()
     m = re.search(
-        r"def apply_vxlan_configurations.*?(?=^\s*def |\Z)",
+        r"def _on_vxlan_apply_finished.*?(?=^\s*def |\Z)",
         src, flags=re.DOTALL | re.MULTILINE,
     )
     body = m.group(0)

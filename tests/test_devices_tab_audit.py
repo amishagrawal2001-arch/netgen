@@ -135,7 +135,8 @@ def test_context_menu_handler_disables_paste_without_clipboard():
     ("apply_bgp_configurations", "widgets/devices_tab.py"),
     ("apply_ospf_configurations", "widgets/devices_tab.py"),
     ("apply_isis_configurations", "widgets/devices_tab.py"),
-    ("apply_vxlan_configurations", "widgets/devices_tab.py"),
+    # v0.5.428: when the server has answered, not when it was asked
+    ("_on_vxlan_apply_finished", "widgets/devices_tab.py"),
     ("apply_dhcp_pools", "utils/devices_tab_dhcp.py"),
 ])
 def test_every_apply_path_kicks_preflight(apply_method, host_file):
@@ -147,14 +148,14 @@ def test_every_apply_path_kicks_preflight(apply_method, host_file):
     eliminate."""
     src = (REPO / host_file).read_text()
     m = re.search(
-        rf"def {apply_method}\(self\).*?(?=^\s*def |\Z)",
+        rf"def {apply_method}\(self[^)]*\).*?(?=^\s*def |\Z)",
         src, flags=re.DOTALL | re.MULTILINE,
     )
     assert m is not None, f"{apply_method} not found in {host_file}"
     # Some methods have multiple defs in different files; we want at
     # least the LAST one to call kick_refresh.
     bodies = re.findall(
-        rf"def {apply_method}\(self\).*?(?=^\s*def |\Z)",
+        rf"def {apply_method}\(self[^)]*\).*?(?=^\s*def |\Z)",
         src, flags=re.DOTALL | re.MULTILINE,
     )
     assert any("kick_refresh" in b for b in bodies), (
