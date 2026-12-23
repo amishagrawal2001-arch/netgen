@@ -2927,6 +2927,89 @@ def get_bgp_status(device_id: str, device_name: str = None) -> Dict:
             "container_name": "unknown"
         }
 
+def _flatten_bgp_neighbors_json(payload: Dict) -> Dict[str, Dict]:
+    """Return {peer_ip: neighbor_obj} from `show bgp ... neighbors json`,
+    which is keyed by peer at top level for one VRF and wrapped as
+    {vrf_name: {peer_ip: {...}, "vrfName": ..., "vrfId": ...}} for
+    `vrf all`. Non-peer keys (vrfName / vrfId) are skipped."""
+    def _is_peer(obj) -> bool:
+        return isinstance(obj, dict) and (
+            "addressFamilyInfo" in obj or "bgpState" in obj
+        )
+
+    out: Dict[str, Dict] = {}
+    if not isinstance(payload, dict):
+        return out
+    for key, val in payload.items():
+        if _is_peer(val):
+            out[key] = val
+        elif isinstance(val, dict):
+            for k2, v2 in val.items():
+                if _is_peer(v2):
+                    out[k2] = v2
+    return out
+
+
+def bgp_peer_prefix_info(peer: Dict) -> Dict[str, Any]:
+    """v0.5.428: per-neighbor prefix counts + ebgp-requires-policy
+    state for /api/bgp/status, from one peer entry of
+    get_bgp_status_json()["peers"].
+
+    Returns:
+      prefixes_received   int accepted prefixes (pfxRcd /
+                          acceptedPrefixCounter); None unless Established
+      prefixes_sent       int advertised prefixes (pfxSnt /
+                          sentPrefixCounter); None unless Established
+      policy_blocked      True when FRR discards inbound UPDATEs for lack
+                          of an inbound policy ("(Policy)" in PfxRcd)
+      policy_blocked_out  True when FRR withholds outbound UPDATEs for
+                          lack of an outbound policy ("(Policy)" in
+                          PfxSnt; expected for an eBGP neighbor with no
+                          route pools attached)
+
+    When the summary says `peerState: "Policy"` but the direction
+    couldn't be resolved, both flags are True rather than claiming a
+    clean session.
+    """
+    info: Dict[str, Any] = {
+        "prefixes_received": None,
+        "prefixes_sent": None,
+        "policy_blocked": False,
+        "policy_blocked_out": False,
+    }
+    if not isinstance(peer, dict) or str(peer.get("state") or "") != "Established":
+        return info
+
+    def _as_int(v):
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, str) and v.strip().isdigit():
+            return int(v.strip())
+        return None
+
+    def _is_policy_marker(v) -> bool:
+        return isinstance(v, str) and "policy" in v.lower()
+
+    rcd = peer.get("pfxRcd", peer.get("acceptedPrefixCounter"))
+    snt = peer.get("pfxSnt", peer.get("sentPrefixCounter"))
+    in_blocked = bool(peer.get("inboundEbgpRequiresPolicy")) or _is_policy_marker(rcd)
+    out_blocked = bool(peer.get("outboundEbgpRequiresPolicy")) or _is_policy_marker(snt)
+    if (
+        str(peer.get("peerState") or "").strip().lower() == "policy"
+        and not peer.get("policyDirectionKnown")
+        and not (in_blocked or out_blocked)
+    ):
+        in_blocked = out_blocked = True
+
+    info["prefixes_received"] = _as_int(rcd)
+    info["prefixes_sent"] = _as_int(snt)
+    info["policy_blocked"] = in_blocked
+    info["policy_blocked_out"] = out_blocked
+    return info
+
+
 def get_bgp_status_json(device_id: str, device_name: str = None) -> Dict:
     """Get BGP status as structured JSON from FRR.
 
@@ -3054,6 +3137,35 @@ def get_bgp_status_json(device_id: str, device_name: str = None) -> Dict:
 
         _collect(v4, "ipv4Unicast", "ipv4")
         _collect(v6, "ipv6Unicast", "ipv6")
+
+        # v0.5.428: summary JSON flags ebgp-requires-policy only as
+        # `peerState: "Policy"`, which means inbound OR outbound policy
+        # is missing. Resolve the direction (and pick up the accepted /
+        # sent counters) from `show bgp neighbors json`, but only when
+        # some peer actually reports Policy, so the common case costs no
+        # extra exec. Failure here is non-fatal; bgp_peer_prefix_info()
+        # then reports both directions as blocked.
+        if any(
+            str(p.get("peerState") or "").strip().lower() == "policy"
+            for p in peers.values()
+        ):
+            nbr_payload = _run(f"show bgp {scope} neighbors json")
+            if isinstance(nbr_payload, dict):
+                nbrs = _flatten_bgp_neighbors_json(nbr_payload)
+                for peer_ip, entry in peers.items():
+                    info = nbrs.get(peer_ip)
+                    if not isinstance(info, dict):
+                        continue
+                    afi_key = "ipv6Unicast" if entry.get("family") == "ipv6" else "ipv4Unicast"
+                    af = (info.get("addressFamilyInfo") or {}).get(afi_key)
+                    if not isinstance(af, dict):
+                        continue
+                    entry["policyDirectionKnown"] = True
+                    for k in ("acceptedPrefixCounter", "sentPrefixCounter",
+                              "inboundEbgpRequiresPolicy",
+                              "outboundEbgpRequiresPolicy"):
+                        if k in af:
+                            entry[k] = af[k]
 
         return {
             "status": "success",

@@ -14141,6 +14141,7 @@ def get_device_bgp_status(device_id):
     try:
         from utils.frr_docker import (
             get_bgp_status, get_bgp_neighbors, get_bgp_status_json,
+            bgp_peer_prefix_info,
         )
 
         # Use the device_id directly as the device name for container lookup
@@ -14169,6 +14170,12 @@ def get_device_bgp_status(device_id):
                         or peer.get("uptime")
                         or "never"
                     ),
+                    # v0.5.428: prefixes_received / prefixes_sent /
+                    # policy_blocked / policy_blocked_out. An
+                    # Established eBGP session with no inbound policy
+                    # discards every route it receives; pre-fix it was
+                    # indistinguishable from a healthy one here.
+                    **bgp_peer_prefix_info(peer),
                 })
 
             bgp_established = any(
@@ -14309,13 +14316,24 @@ def get_device_bgp_status(device_id):
                         state = "Established"
                         logging.info(f"[BGP STATUS FIX] Setting state to Established for {neighbor_ip} based on uptime {uptime}")
                     
+                    # v0.5.428: same prefix-count / policy keys as the
+                    # JSON path. State/PfxRcd (parts[9]) and PfxSnt
+                    # (parts[10]) hold a count, or "(Policy)" when FRR's
+                    # ebgp-requires-policy is discarding that direction.
+                    _rcd_tok = parts[9] if len(parts) > 9 else ""
+                    _snt_tok = parts[10] if len(parts) > 10 else ""
+                    _is_up = state == "Established"
                     neighbors_data.append({
                         'neighbor_ip': neighbor_ip,
                         'neighbor_as': neighbor_as,
                         'state': state,
-                        'uptime': uptime
+                        'uptime': uptime,
+                        'prefixes_received': int(_rcd_tok) if _is_up and _rcd_tok.isdigit() else None,
+                        'prefixes_sent': int(_snt_tok) if _is_up and _snt_tok.isdigit() else None,
+                        'policy_blocked': _is_up and _rcd_tok == "(Policy)",
+                        'policy_blocked_out': _is_up and _snt_tok == "(Policy)",
                     })
-        
+
         # Calculate BGP established status
         bgp_established = False
         bgp_ipv4_established = False
