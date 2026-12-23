@@ -289,9 +289,9 @@ class Rig:
             DEVICE_ID, config, DEVICE_NAME,
             ipv4=row["ipv4_address"], ipv6=row["ipv6_address"]) is True
         # Lines other features own; IS-IS stop must keep them.
-        self.frr.interfaces["interface ngt0"]["extra"] = [
-            "description Uplink-interface", "ip ospf area 0.0.0.0",
-        ] if "interface ngt0" in self.frr.interfaces else []
+        for name, iface in self.frr.interfaces.items():
+            if name != "interface lo":
+                iface["extra"] = ["description Uplink-interface", "ip ospf area 0.0.0.0"]
         self.frr.static_blocks = [
             [f"router bgp 65001 vrf {VRF}", " neighbor 10.77.0.2 remote-as 65002"],
             [f"router ospf vrf {VRF}", " ospf router-id 192.255.0.11"],
@@ -425,3 +425,144 @@ def test_stop_of_v4_v6_device_succeeds(rig):
     assert resp.status_code == 200, resp.get_json()
     rig.frr.assert_no_isis()
     _assert_db_stopped(rig)
+
+
+# ─── S2: UI labels never reach vtysh ─────────────────────────────────
+
+LABELS = ["ngt0", "TG 0 - ngt0", "TG 0 - Port: ngt0", "Port: ngt0", "- ngt0",
+          '"TG 0 - ngt0",']
+
+
+@pytest.mark.parametrize("label", LABELS)
+def test_stop_button_with_ui_label(rig, label):
+    """Live C: Stop answered 500 and removed nothing."""
+    rig.add_device(loopback_ipv4="")
+    rig.configure()
+    resp = rig.toggle("stop", _client_config(label))
+    assert resp.status_code == 200, resp.get_json()
+    rig.frr.assert_no_isis()
+    _assert_db_stopped(rig)
+
+
+@pytest.mark.parametrize("label", LABELS)
+def test_start_button_with_ui_label(rig, label):
+    rig.add_device(loopback_ipv4="")
+    rig.configure()
+    configured = rig.frr.isis_state()
+    rig.frr.session("configure terminal\ninterface ngt0\nno ip router isis CORE\nexit\n"
+                    f"no {ROUTER}\nend")
+    rig.frr.assert_no_isis()
+    resp = rig.toggle("start", _client_config(label))
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.isis_state() == configured
+    assert rig.row()["isis_running"]
+
+
+BAD_NAMES = ["", "   ", "TG 0", "TG 0 - ", "Port:", "eth0;reboot", "$(id)", "a`b`",
+             "waytoolonginterface0", "eth/0", "vlan0", None, 7]
+
+
+@pytest.mark.parametrize("bad", BAD_NAMES)
+def test_unusable_interface_falls_back_and_is_never_sent(rig, bad):
+    """Request config unusable -> interface from the DB config."""
+    rig.add_device(loopback_ipv4="")
+    rig.configure()
+    configured = rig.frr.isis_state()
+    del rig.frr.sessions[:]
+    # Fallback path of stop as well: running-config not readable.
+    rig.frr.running_config_result = _ExecResult(1, b"")
+    assert rig.toggle("stop", _client_config(bad), interface="").status_code == 200
+    rig.frr.assert_no_isis()
+    assert rig.toggle("start", _client_config(bad), interface="").status_code == 200
+    assert rig.frr.isis_state() == configured
+    heads = {l for l in _all_lines(rig.frr) if l.startswith("interface")}
+    assert heads - {"interface lo"} == {"interface ngt0"}
+
+
+def test_start_falls_back_to_request_interface(rig):
+    """No interface in either config: the client's top-level one."""
+    rig.add_device(interface="TG 0", isis_config={}, loopback_ipv4="")
+    resp = rig.toggle("start", _client_config(""), interface="TG 0 - ngt7")
+    assert resp.status_code == 200, resp.get_json()
+    assert rig.frr.isis_ifaces() == {"ngt7"}
+
+
+def test_stop_falls_back_to_request_interface(rig):
+    """Same when the running-config is not readable."""
+    rig.add_device(interface="TG 0", loopback_ipv4="")
+    rig.configure(interface="ngt7")
+    rig.db.update_device(DEVICE_ID, {"isis_config": {}})
+    rig.frr.running_config_result = _ExecResult(1, b"")
+    resp = rig.toggle("stop", _client_config(""), interface="TG 0 - ngt7")
+    assert resp.status_code == 200, resp.get_json()
+    rig.frr.assert_no_isis()
+
+
+def test_start_falls_back_to_device_interface(rig):
+    rig.add_device(interface="TG 0 - Port: ngt5", loopback_ipv4="")
+    from utils import isis
+    assert isis.start_isis_neighbor(DEVICE_ID, DEVICE_NAME, None, _client_config("")) is True
+    assert rig.frr.isis_ifaces() == {"ngt5"}
+
+
+def test_start_without_any_usable_interface_fails_loudly(rig):
+    rig.add_device(interface="TG 0")
+    resp = rig.toggle("start", _client_config("TG 0"), interface="")
+    assert resp.status_code == 500
+    assert "interface" in resp.get_json()["error"]
+    rig.frr.assert_no_isis()
+    assert not rig.row()["isis_running"]
+
+
+@pytest.mark.parametrize("vlan", ["0", 0, "", None])
+def test_untagged_device_never_gets_vlan0(rig, vlan):
+    rig.add_device(vlan=vlan)
+    rig.configure()
+    rig.frr.running_config_result = _ExecResult(1, b"")
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start").status_code == 200
+    assert not [l for l in _all_lines(rig.frr) if "vlan0" in l]
+
+
+def test_untagged_vlan_as_string_from_db_layer(rig):
+    """The column is INTEGER, but guard against a "0" string row too."""
+    from utils import isis
+    rig.add_device(loopback_ipv4="")
+    rig.configure()
+    row = dict(rig.row(), vlan="0")
+    with patch.object(rig.db, "get_device", return_value=row):
+        assert rig.toggle("start", _client_config("")).status_code == 200
+        rig.frr.running_config_result = _ExecResult(1, b"")
+        assert isis.stop_isis_neighbor(DEVICE_ID, DEVICE_NAME) is True
+    assert not [l for l in _all_lines(rig.frr) if "vlan0" in l]
+    rig.frr.assert_no_isis()
+
+
+def test_tagged_device_start_uses_vlan_interface_only(rig):
+    """Same rule as configure: with a VLAN, IS-IS runs on vlan<N>. The
+    port in the UI label is the parent and may carry other devices."""
+    rig.add_device(vlan="20", loopback_ipv4="")
+    rig.configure(interface="vlan20")
+    configured = rig.frr.isis_state()
+    assert rig.frr.isis_ifaces() == {"vlan20"}
+    assert rig.toggle("stop", vlan="20").status_code == 200
+    rig.frr.assert_no_isis()
+    assert rig.toggle("start", vlan="20").status_code == 200
+    assert rig.frr.isis_state() == configured
+
+
+# ─── The shared normaliser ───────────────────────────────────────────
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("ngt0", "ngt0"), ("TG 0 - ngt0", "ngt0"), ("TG 0 - Port: ens4np0", "ens4np0"),
+    ("Port: x1", "x1"), ("- ens4np0", "ens4np0"), (" - ens4np0", "ens4np0"),
+    ('"TG 1 - ens2f0np0",', "ens2f0np0"), ("vlan20", "vlan20"),
+    ("vlan20@ens4np0", "vlan20"), ("ens4np0.100", "ens4np0.100"),
+    ("TG 0", ""), ("", ""), (None, ""), ("Port:", ""), ("vlan0", ""),
+    ("a" * 16, ""), ("a" * 15, "a" * 15), ("e;rm", ""), ("e$x", ""), ("e/x", ""),
+    ("e'x", ""), ("..", ""),
+])
+def test_normalize_isis_interface(raw, want):
+    from utils.isis import normalize_isis_interface
+    assert normalize_isis_interface(raw) == want

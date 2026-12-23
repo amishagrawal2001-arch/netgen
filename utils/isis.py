@@ -247,6 +247,85 @@ def _isis_stale_net_lines(old_nets: Any, new_net: str) -> List[str]:
     return out
 
 
+# A name vtysh takes as one `interface <name>` token and Linux accepts
+# (IFNAMSIZ leaves 15 characters).
+_ISIS_IFNAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:@-]{0,14}")
+
+
+def normalize_isis_interface(value: Any) -> str:
+    """v0.5.428: Linux interface name out of a UI label, or "".
+
+    Same rules as ``normalize_iface`` in /api/device/isis/configure
+    ("TG 0 - ngt0", "TG 0 - Port: ens4np0" and "Port: x" give the last
+    part), plus the ``vlan20@parent`` form `ip link` prints. Returns ""
+    for anything that is not a plausible interface name, so a label can
+    never reach vtysh: `interface TG 0 - ngt0` is an unknown command
+    there and every following line then runs in the wrong context.
+    ``vlan0`` is not a name either, it is a mangled "untagged".
+    """
+    name = str(value or "").strip().strip('"').rstrip(",").strip('"')
+    if " - " in name:
+        name = name.split(" - ", 1)[-1].strip()
+    if ":" in name:
+        name = name.rsplit(":", 1)[-1].strip()
+    parts = name.split()
+    name = parts[-1].split("@", 1)[0] if parts else ""
+    if not _ISIS_IFNAME_RE.fullmatch(name) or not re.search("[A-Za-z]", name):
+        return ""
+    return "" if name == "vlan0" else name
+
+
+def _isis_vlan_interface(device_data: Any) -> str:
+    """v0.5.428: the device's VLAN interface, "" when untagged. The
+    `vlan` column is INTEGER, but rows also reach us with "0", "" or
+    None; none of them may become ``vlan0``."""
+    if not device_data:
+        return ""
+    try:
+        vlan = int(str(device_data.get("vlan") or 0).strip() or 0)
+    except ValueError:
+        return ""
+    if vlan <= 0:
+        return ""
+    return normalize_isis_interface(device_data.get("actual_vlan_interface")) or f"vlan{vlan}"
+
+
+def _isis_config_dict(raw: Any) -> Dict[str, Any]:
+    """isis_config as a dict; it may be a (double-encoded) JSON string."""
+    for _ in range(2):
+        if not isinstance(raw, str):
+            break
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface: Any = None) -> str:
+    """v0.5.428: the interface IS-IS runs on, by the rule configure
+    uses: ``vlan<N>`` for a tagged device (the port in the label is only
+    its parent), else the configured interface. When the given config
+    has no usable one, try the stored config, the request's top-level
+    ``interface`` and the device's own. "" when nothing is usable."""
+    vlan_if = _isis_vlan_interface(device_data)
+    if vlan_if:
+        return vlan_if
+    device_data = device_data or {}
+    for source, raw in (
+        ("isis_config", _isis_config_dict(isis_config).get("interface")),
+        ("stored isis_config", _isis_config_dict(device_data.get("isis_config")).get("interface")),
+        ("request", request_interface),
+        ("device", device_data.get("interface")),
+    ):
+        name = normalize_isis_interface(raw)
+        if name:
+            return name
+        if raw:
+            logger.warning(f"[ISIS] Skipping {source} interface {raw!r}: not an interface name")
+    return ""
+
+
 def _isis_interface_timer_lines(
     isis_config: Dict[str, Any],
     *,
@@ -948,21 +1027,21 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
         container_name = frr_manager._get_container_name(device_id, device_name)
         container = frr_manager.client.containers.get(container_name)
 
-        # Determine interfaces to bring up ISIS on (configured interface + device VLAN)
-        interfaces_to_enable = []
-        configured_interface = isis_config.get("interface")
-        if configured_interface:
-            interfaces_to_enable.append(configured_interface)
+        # Determine the interface to bring up ISIS on.
+        # v0.5.428: normalised (the client sends its UI label, e.g.
+        # "TG 0 - ngt0") and picked by configure's rule. Pre-fix a
+        # tagged device got the configured interface AND vlan<N>; with
+        # the label resolved, that would enable IS-IS on the shared
+        # parent port as well.
+        device_data = None
         try:
             from utils.device_database import DeviceDatabase
             device_db = DeviceDatabase()
             device_data = device_db.get_device(device_id)
-            if device_data and device_data.get('vlan'):
-                vlan_if = f"vlan{device_data.get('vlan')}"
-                if vlan_if and vlan_if not in interfaces_to_enable:
-                    interfaces_to_enable.append(vlan_if)
-        except Exception:
-            pass
+        except Exception as _db_exc:
+            logger.warning(f"[ISIS START] device lookup for the interface failed: {_db_exc}")
+        _start_iface = resolve_isis_interface(isis_config, device_data)
+        interfaces_to_enable = [_start_iface] if _start_iface else []
         # v0.5.417 (audit stream-FF7): NEVER fall back to hardcoded
         # `vlan20`. Pre-fix this was the sole "start something" path
         # when the device had no configured interface and no VLAN
@@ -1245,12 +1324,14 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
         try:
             device_db = DeviceDatabase()
             device_data = device_db.get_device(device_id)
-            if interface:
-                interfaces_to_clean.append(interface)
-            if device_data and device_data.get('vlan'):
-                vlan_if = f"vlan{device_data.get('vlan')}"
-                if vlan_if not in interfaces_to_clean:
-                    interfaces_to_clean.append(vlan_if)
+            # v0.5.428: never the UI label, never `vlan0`.
+            _configured = normalize_isis_interface(interface)
+            for _name in (
+                _configured,
+                resolve_isis_interface(isis_config, device_data),
+            ):
+                if _name and _name not in interfaces_to_clean:
+                    interfaces_to_clean.append(_name)
         except Exception as _iface_exc:
             logger.warning(f"[ISIS STOP] iface enumeration failed: {_iface_exc}")
 

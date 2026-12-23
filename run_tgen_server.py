@@ -3612,27 +3612,17 @@ def device_isis_start():
         if not device:
             return jsonify({"error": "Device not found"}), 404
         
-        # Ensure interface present in isis_config; derive from VLAN when missing
-        if isinstance(isis_config, str):
-            import json as _json
-            try:
-                isis_config = _json.loads(isis_config)
-            except Exception:
-                isis_config = {}
-        if device and not isis_config.get("interface"):
-            vlan = device.get("vlan")
-            if vlan and str(vlan).isdigit():
-                isis_config["interface"] = f"vlan{vlan}"
-            elif isinstance(data.get("interface"), str) and data.get("interface").startswith("vlan"):
-                # CRITICAL: Normalize interface name before storing (remove "- " or " - " prefixes)
-                interface_raw = data.get("interface")
-                if interface_raw:
-                    interface_raw = interface_raw.strip()
-                    if interface_raw.startswith("- "):
-                        interface_raw = interface_raw[2:].strip()
-                    elif interface_raw.startswith(" - "):
-                        interface_raw = interface_raw[3:].strip()
-                isis_config["interface"] = interface_raw if interface_raw else ""
+        # v0.5.428: resolve the real interface once, for start,
+        # configure and the enforcement step below. The client sends
+        # its UI label in isis_config ("TG 0 - ngt0"), which vtysh
+        # rejects as an unknown command.
+        from utils.isis import _isis_config_dict, resolve_isis_interface
+        isis_config = _isis_config_dict(isis_config)
+        isis_config["interface"] = resolve_isis_interface(
+            isis_config, device, data.get("interface"))
+        if not isis_config["interface"]:
+            logging.error(f"[ISIS START] No usable interface for device {device_name} ({device_id})")
+            return jsonify({"error": "Failed to start ISIS: no usable interface configured"}), 500
 
         # If NET (area_id) or system_id missing, try to hydrate from DB-stored config
         try:
@@ -3719,12 +3709,8 @@ def device_isis_start():
         # Force-add interface lines if missing after a Stop
         if success:
             try:
-                # Determine interface to enforce
-                iface = None
-                if isinstance(isis_config, dict):
-                    iface = isis_config.get("interface")
-                if not iface and device and device.get("vlan") and str(device.get("vlan")).isdigit():
-                    iface = f"vlan{device.get('vlan')}"
+                # Determine interface to enforce (resolved above)
+                iface = isis_config.get("interface")
 
                 if iface:
                     # Determine which address families are configured
@@ -3750,14 +3736,18 @@ def device_isis_start():
                         "EOF"
                     ])
                     here = "\n".join(here_lines)
-                    # Use container name; docker exec accepts name
-                    import subprocess
-                    cmd = ["bash", "-lc", f"docker exec {container_id} bash -lc \"{here}\""]
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-                    if proc.returncode == 0:
+                    # v0.5.428: exec in the container directly instead
+                    # of nesting the here-doc in two host shells.
+                    from utils.frr_docker import _exec_run_with_timeout
+                    from utils.isis import _vtysh_output_has_error
+                    res = _exec_run_with_timeout(container, ["bash", "-c", here], timeout_sec=20)
+                    out = res.output if res is not None else "timed out"
+                    if isinstance(out, (bytes, bytearray)):
+                        out = out.decode("utf-8", "replace")
+                    if res is not None and res.exit_code == 0 and not _vtysh_output_has_error(out):
                         logging.info(f"[ISIS START] Ensured interface ISIS lines present on {iface}")
                     else:
-                        logging.warning(f"[ISIS START] Failed to enforce interface lines on {iface}: {proc.stderr}")
+                        logging.warning(f"[ISIS START] Failed to enforce interface lines on {iface}: {out}")
             except Exception as e:
                 logging.warning(f"[ISIS START] Interface enforcement step failed: {e}")
         
@@ -3853,6 +3843,14 @@ def stop_isis():
             isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
         
         logging.info(f"[ISIS STOP] ISIS config from request or device: {isis_config}")
+
+        # v0.5.428: no usable interface name in the config -> stored
+        # config, then the request's top-level `interface`.
+        from utils.isis import _isis_config_dict, normalize_isis_interface, resolve_isis_interface
+        isis_config = _isis_config_dict(isis_config)
+        if not normalize_isis_interface(isis_config.get("interface")):
+            isis_config = dict(isis_config, interface=resolve_isis_interface(
+                isis_config, device, data.get("interface")))
         
         # Ensure FRR container exists - use FRRDockerManager
         from utils.frr_docker import FRRDockerManager
