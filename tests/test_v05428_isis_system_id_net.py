@@ -241,7 +241,7 @@ def test_configure_route_composes_net_and_keeps_db_consistent():
 
     seen = {}
 
-    def _fake_configure(device_id, isis_config, device_name=None, ipv4=None, ipv6=None, removals=None):
+    def _fake_configure(device_id, isis_config, device_name=None, ipv4=None, ipv6=None, removals=None, request=None):
         seen["isis_config"] = dict(isis_config)
         return True
 
@@ -274,7 +274,7 @@ def test_configure_route_full_net_untouched():
 
     seen = {}
 
-    def _fake_configure(device_id, isis_config, device_name=None, ipv4=None, ipv6=None, removals=None):
+    def _fake_configure(device_id, isis_config, device_name=None, ipv4=None, ipv6=None, removals=None, request=None):
         seen["isis_config"] = dict(isis_config)
         return True
 

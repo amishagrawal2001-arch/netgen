@@ -122,13 +122,26 @@ def isis_unless_removed(device_id: Optional[str], removals: Optional[int]):
         yield removals is None or isis_removal_count(device_id) == removals
 
 
-# v0.5.428: Device Start and Device Apply wait for isisd without the lock,
-# with a config they took before. An Apply, Stop or Start of IS-IS that got
-# through meanwhile is newer and has to stay. So requests are numbered when
-# they take their config; one that is older than the last that got through
-# is skipped.
-_ISIS_REQUESTS: Dict[str, int] = {}         # last number given out
-_ISIS_REQUESTS_DONE: Dict[str, int] = {}    # highest that got through
+# v0.5.428: a request may take seconds before it gets to IS-IS: it waits
+# for isisd or creates the container, without the lock. One that came in
+# later and got through meanwhile has to stay. So requests are numbered
+# when they come in, and one that a later one overtook is skipped:
+#   config   Apply: by a later config or Stop. Not by a Start, which
+#            brings none for the row.
+#   start    as config
+#   stop     by a later config or Start
+#   restore  Device Start with the row's config: by all three, and by any
+#            config since it came in ("config_at")
+#   row      storing the config of an Apply: by a later config only
+_ISIS_REQUESTS: Dict[str, int] = {}     # last number given out
+_ISIS_REQUESTS_DONE: Dict[Tuple[str, str], int] = {}    # last that got through, by kind
+_ISIS_OVERTAKEN_BY = {
+    "config": ("config", "stop"),
+    "start": ("config", "stop"),
+    "stop": ("config", "start"),
+    "restore": ("config_at", "stop", "start"),
+    "row": ("config",),
+}
 
 _ISIS_NO_FAMILY = "IS-IS was stopped, no address family is left: "
 
@@ -140,15 +153,20 @@ def isis_request_number(device_id: Optional[str]) -> int:
     return number
 
 
-def isis_request_outdated(device_id: Optional[str], request: Optional[int]) -> bool:
-    return request is not None and request < _ISIS_REQUESTS_DONE.get(device_id or "", 0)
+def isis_request_outdated(device_id: Optional[str], request: Optional[int], kind: str = "config") -> bool:
+    """Did a later request that counts for this ``kind`` get through?"""
+    return request is not None and any(
+        request < _ISIS_REQUESTS_DONE.get((device_id or "", by), 0) for by in _ISIS_OVERTAKEN_BY[kind])
 
 
-def _isis_request_done(device_id: Optional[str], ok: bool, request: Optional[int] = None) -> bool:
+def _isis_request_done(device_id: Optional[str], ok: bool, request: Optional[int], kind: str) -> bool:
     """Under the lock, with the result of the request; returns it. An
     Apply that leaves no address family is an error, but it got through."""
     if ok or getattr(_ISIS_LAST_ERROR, "reason", "").startswith(_ISIS_NO_FAMILY):
-        _ISIS_REQUESTS_DONE[device_id or ""] = request or isis_request_number(device_id)
+        device_id = device_id or ""
+        _ISIS_REQUESTS_DONE[device_id, kind] = request or isis_request_number(device_id)
+        if kind == "config":
+            _ISIS_REQUESTS_DONE[device_id, "config_at"] = isis_request_number(device_id)
     return ok
 
 
@@ -438,19 +456,47 @@ ISIS_STATUS_DOWN = {
 }
 
 
-def forget_isis_route_pools(device_db: Any, device_id: str, area_id: Any = None) -> bool:
-    """v0.5.428: drop the route pools attached to a device's IS-IS.
+def _isis_route_pool_keys(device_db: Any, device_id: str, area_id: Any = None) -> Dict[str, List[str]]:
+    """v0.5.428: the route pools attached to a device's IS-IS, by key.
 
     device_route_pools keeps the BGP neighbors and OSPF areas in the same
     column. IS-IS uses "<area>", "<area>:IPv4" and "<area>:IPv6"; a NET
     there is IS-IS as well (one the device used before), since neither an
     address nor an OSPF area is long enough for one."""
-    ok = True
-    for key in device_db.get_device_route_pools(device_id):
+    found = {}
+    for key, names in device_db.get_device_route_pools(device_id).items():
         base = re.sub(r":IPv[46]$", "", key)
         if base == area_id or validate_isis_net(base) is None:
-            ok = device_db.remove_device_route_pools(device_id, key) and ok
+            found[key] = names
+    return found
+
+
+def forget_isis_route_pools(device_db: Any, device_id: str, area_id: Any = None) -> bool:
+    """v0.5.428: drop the route pools attached to a device's IS-IS."""
+    ok = True
+    for key in _isis_route_pool_keys(device_db, device_id, area_id):
+        ok = device_db.remove_device_route_pools(device_id, key) and ok
     return ok
+
+
+def attached_isis_route_pools(device_db: Any, device_id: str, area_id: Any = None) -> Dict[str, List[str]]:
+    """v0.5.428: the same as a config has them, {"IPv4": [..], "IPv6":
+    [..]}; {} when there are none. The key without a family is IPv4."""
+    pools: Dict[str, List[str]] = {}
+    for key, names in _isis_route_pool_keys(device_db, device_id, area_id).items():
+        known = pools.setdefault("IPv6" if key.endswith(":IPv6") else "IPv4", [])
+        known.extend(name for name in names if name not in known)
+    return {af: names for af, names in pools.items() if names}
+
+
+def with_attached_route_pools(device_db: Any, device_id: str, isis_config: Dict[str, Any]) -> Dict[str, Any]:
+    """v0.5.428: the config, with the attached route pools when it says
+    nothing about any. Older servers stored it without them; the client
+    reads that back and sends it. Detach sends empty lists."""
+    if "route_pools" in isis_config:
+        return isis_config
+    pools = attached_isis_route_pools(device_db, device_id, isis_config.get("area_id"))
+    return {**isis_config, "route_pools": pools} if pools else isis_config
 
 
 def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
@@ -627,6 +673,11 @@ def _is_dhcp_client(device_data: Any) -> bool:
     return str((device_data or {}).get("dhcp_mode") or "").lower() == "client"
 
 
+def _is_dhcpv6_client(device_data: Any) -> bool:
+    return (_is_dhcp_client(device_data)
+            and bool(_isis_config_dict(device_data.get("dhcp_config")).get("ipv6_enabled")))
+
+
 def _isis_families_off(isis_config: Dict[str, Any], device_data: Any) -> List[str]:
     """v0.5.428: the families ("ip", "ipv6") the operator switched off:
     Delete on one of the two rows in the IS-IS tab sets ``ipv4_enabled``
@@ -644,12 +695,13 @@ def isis_families(isis_config: Dict[str, Any], device_data: Any,
                   ipv4: Optional[str] = None, ipv6: Optional[str] = None) -> Tuple[bool, bool]:
     """v0.5.428: (IPv4, IPv6): does IS-IS run on that family? One rule
     for configure, start and the start route: it has an address (a DHCP
-    client gets its IPv4 one later) and is not switched off."""
+    client gets it later; Device Apply clears it) and is not switched
+    off. FRR takes the line without one."""
     row = device_data or {}
     off = _isis_families_off(isis_config, row)
     return (
         bool((ipv4 or "").strip() or row.get("ipv4_address") or _is_dhcp_client(row)) and "ip" not in off,
-        bool((ipv6 or "").strip() or row.get("ipv6_address")) and "ipv6" not in off,
+        bool((ipv6 or "").strip() or row.get("ipv6_address") or _is_dhcpv6_client(row)) and "ipv6" not in off,
     )
 
 
@@ -991,7 +1043,7 @@ def wait_for_isisd(device_id: str, device_name: str = None, attempts: int = 10) 
         logger.debug(f"[ISIS] Could not wait for isisd of {device_name} ({device_id}): {e}")
 
 
-def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None, removals: int = None, request: int = None) -> bool:
+def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None, removals: int = None, request: int = None, restore: bool = False) -> bool:
     """Configure ISIS for a device in FRR container.
 
     v0.5.417 (audit stream-FF8): public wrapper acquires the per-
@@ -1001,18 +1053,20 @@ def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_
     ``isis_config`` was read. IS-IS deleted since then: nothing is
     configured or saved, and that is no failure. The same when a later
     request than ``request`` (isis_request_number()) got through.
+    ``restore``: isis_config is the row's, not one the request brought.
     """
     with isis_unless_removed(device_id, removals) as wanted:
         _note_isis_error("")
         if not wanted:
             logger.info(f"[ISIS CONFIGURE] Skipping {device_name} ({device_id}): IS-IS was deleted meanwhile")
             return True
-        if isis_request_outdated(device_id, request):
+        if isis_request_outdated(device_id, request, "restore" if restore else "config"):
             logger.info(f"[ISIS CONFIGURE] Skipping {device_name} ({device_id}): a later request changed IS-IS meanwhile")
             return True
-        return _isis_request_done(device_id, _configure_isis_neighbor_locked(
+        ok = _configure_isis_neighbor_locked(
             device_id, isis_config, device_name=device_name, ipv4=ipv4, ipv6=ipv6,
-        ), request)
+        )
+        return ok if restore else _isis_request_done(device_id, ok, request, "config")
 
 
 def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None) -> bool:
@@ -1053,6 +1107,8 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         container_name = frr_manager._get_container_name(device_id, device_name)
         logger.info(f"[ISIS CONFIGURE] Using container {container_name} for device {device_name} ({device_id})")
         container = frr_manager.client.containers.get(container_name)
+        _stop_isis_in_former_container(frr_manager, device_id, device_name)
+        _note_isis_error("")
         
         # Wait for container to be ready and daemons to start
         # Optimized to match BGP performance: fewer retries, faster timeout
@@ -1172,6 +1228,11 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             'metric': metric,
             **{k: isis_config[k] for k in ("ipv4_enabled", "ipv6_enabled") if k in isis_config},
         }
+        # The client takes the row's config over, so a list that is
+        # missing here would be missing in its next Apply.
+        _with_pools = with_attached_route_pools(device_db, device_id, isis_config)
+        if "route_pools" in _with_pools:
+            saved_isis_config['route_pools'] = _with_pools["route_pools"]
         
         # Determine address families based on configured IPs (from the
         # database if not provided) and the config's per-family flags
@@ -1328,7 +1389,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         _note_isis_error(e)
         return False
 
-def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isis_config: Dict[str, Any], removals: int = None) -> bool:
+def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isis_config: Dict[str, Any], removals: int = None, request: int = None, restore: bool = False) -> bool:
     """
     Start ISIS on a device.
 
@@ -1340,7 +1401,7 @@ def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isi
         device_name: Device name
         container_id: Docker container ID
         isis_config: ISIS configuration
-        removals: as in configure_isis_neighbor
+        removals, request, restore: as in configure_isis_neighbor
 
     Returns:
         True if successful, False otherwise
@@ -1350,8 +1411,11 @@ def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isi
         if not wanted:
             logger.info(f"[ISIS START] Skipping {device_name} ({device_id}): IS-IS was deleted meanwhile")
             return True
+        if isis_request_outdated(device_id, request, "restore" if restore else "start"):
+            logger.info(f"[ISIS START] Skipping {device_name} ({device_id}): a later request changed IS-IS meanwhile")
+            return True
         return _isis_request_done(device_id, _start_isis_neighbor_locked(
-            device_id, device_name, container_id, isis_config))
+            device_id, device_name, container_id, isis_config), request, "start")
 
 
 def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: str, isis_config: Dict[str, Any]) -> bool:
@@ -1374,6 +1438,8 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
         frr_manager = FRRDockerManager()
         container_name = frr_manager._get_container_name(device_id, device_name)
         container = frr_manager.client.containers.get(container_name)
+        _stop_isis_in_former_container(frr_manager, device_id, device_name)
+        _note_isis_error("")
 
         # Determine the interface to bring up ISIS on.
         # v0.5.428: normalised (the client sends its UI label, e.g.
@@ -1573,7 +1639,51 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
 _CONTAINER_NOT_RUNNING = ("created", "restarting", "removing", "exited", "dead")
 
 
-def stop_isis_neighbor(device_id: str, device_name: str = None, container_id: str = None, isis_config: Dict[str, Any] = None) -> bool:
+def _stop_isis_in_former_container(frr_manager: Any, device_id: str, device_name: Optional[str]) -> bool:
+    """v0.5.428: a device has another container as a DHCP client. The old
+    one goes on running when that is switched on or off, with IS-IS on the
+    same interface under the same NET. Take IS-IS out there. False, with
+    the reason noted, when it may still be running."""
+    current = frr_manager._get_container_name(device_id, device_name)
+    names = [frr_manager._get_container_name(device_id, device_name, dhcp_mode=mode)
+             for mode in ("client", "static")]
+    former = next((name for name in names if name != current), None)
+    if former is None:
+        return True
+    try:
+        container = frr_manager.client.containers.get(former)
+    except docker.errors.NotFound:
+        return True
+    if container.status in _CONTAINER_NOT_RUNNING:
+        return True
+    try:
+        from utils.frr_docker import _exec_run_with_timeout
+        result = _exec_run_with_timeout(container, "vtysh -c 'show running-config'", timeout_sec=5)
+        headers = _isis_running_interfaces(result.output) if result is not None and result.exit_code == 0 else None
+        if headers is None:
+            raise RuntimeError("running config not readable")
+        config = result.output.decode() if isinstance(result.output, bytes) else str(result.output)
+        routers = [line.strip() for line in config.splitlines() if re.match(r"router isis CORE( vrf \S+)?\s*$", line)]
+        if not headers and not routers:
+            return True
+        logger.info(f"[ISIS STOP] Taking IS-IS out of {former}, which {device_name} ({device_id}) no longer uses")
+        lines = ["configure terminal"]
+        for header in headers:
+            lines += [header, "no ip router isis CORE", "no ipv6 router isis CORE", "exit"]
+        lines += [f"no {router}" for router in routers] + ["end", "write memory"]
+        script = "\n".join(lines)
+        result = container.exec_run(["bash", "-c", f"vtysh << 'EOF'\n{script}\nEOF"])
+        output = result.output.decode() if isinstance(result.output, bytes) else str(result.output)
+        if result.exit_code != 0 or _vtysh_output_has_error(output):
+            raise RuntimeError(_vtysh_first_error(output) or f"vtysh exit code {result.exit_code}")
+    except Exception as exc:
+        logger.error(f"[ISIS STOP] Could not take IS-IS out of {former}: {exc}")
+        _note_isis_error(f"{former}: {exc}")
+        return False
+    return True
+
+
+def stop_isis_neighbor(device_id: str, device_name: str = None, container_id: str = None, isis_config: Dict[str, Any] = None, request: int = None) -> bool:
     """
     Stop ISIS on a device by removing ISIS configuration.
     Uses FRRDockerManager for consistency with configure_isis_neighbor.
@@ -1586,14 +1696,18 @@ def stop_isis_neighbor(device_id: str, device_name: str = None, container_id: st
         device_name: Device name (optional, will be looked up if not provided)
         container_id: Docker container ID (optional, for backward compatibility)
         isis_config: ISIS configuration (optional)
+        request: as in configure_isis_neighbor (optional)
 
     Returns:
         True if successful, False otherwise
     """
     with _isis_device_lock(device_id):
         _note_isis_error("")
+        if isis_request_outdated(device_id, request, "stop"):
+            logger.info(f"[ISIS STOP] Skipping {device_name} ({device_id}): a later request changed IS-IS meanwhile")
+            return True
         return _isis_request_done(device_id, _stop_isis_neighbor_locked(
-            device_id, device_name, container_id, isis_config))
+            device_id, device_name, container_id, isis_config), request, "stop")
 
 
 def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, container_id: str = None, isis_config: Dict[str, Any] = None) -> bool:
@@ -1607,6 +1721,7 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
         logger.info(f"[ISIS STOP] Stopping ISIS for device {device_name} ({device_id})")
         
         frr_manager = FRRDockerManager()
+        former_stopped = _stop_isis_in_former_container(frr_manager, device_id, device_name)
         container_name = frr_manager._get_container_name(device_id, device_name)
         
         # Try to get container - if not found, skip ISIS cleanup and just update database
@@ -1640,7 +1755,7 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
                 logger.info(f"[ISIS STOP] Updated ISIS status in database (no running container)")
             except Exception as db_error:
                 logger.warning(f"[ISIS STOP] Failed to update database: {db_error}")
-            return True  # No running container, consider ISIS cleanup complete
+            return former_stopped  # No running container, consider ISIS cleanup complete
         
         # v0.5.428: a config without usable keys (missing, or only the
         # client's removal marker) means "use the stored one".
@@ -1793,7 +1908,7 @@ def _stop_isis_neighbor_locked(device_id: str, device_name: str = None, containe
             logger.warning(f"[ISIS STOP] Failed to update ISIS status in database: {e}")
         
         logger.info(f"[ISIS STOP] ✅ Successfully stopped ISIS for {device_name}")
-        return True
+        return former_stopped
             
     except Exception as e:
         logger.error(f"[ISIS STOP] Error stopping ISIS: {e}")

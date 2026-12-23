@@ -2667,9 +2667,46 @@ def stop_traffic():
 
 
 
+def _restore_isis_route_pools(device_id, device_name, isis_config, removals, request):
+    """v0.5.428: advertise the route pools attached to a device's IS-IS
+    again, in the background, after a Start of IS-IS or of the device.
+
+    removals, request: as in configure_isis_neighbor. A later request
+    sees to its route pools itself."""
+    try:
+        from utils.isis import attached_isis_route_pools, isis_active_route_pools, isis_request_outdated
+        if isis_request_outdated(device_id, request):
+            return
+        area_id = isis_config.get("area_id")
+        # Without those of a family switched off since they were attached
+        attached = isis_active_route_pools(
+            {**isis_config, "route_pools": attached_isis_route_pools(device_db, device_id, area_id)},
+            device_db.get_device(device_id))
+        if not any(attached.values()):
+            logging.info(f"[ISIS ROUTE ADV] No route pools to restore for device {device_id}")
+            return
+        all_pools = [{
+            "name": pool["pool_name"],
+            "subnet": pool["subnet"],
+            "count": pool["route_count"],
+            "first_host": pool["first_host_ip"],
+            "last_host": pool["last_host_ip"],
+            "increment_type": pool.get("increment_type", "host"),
+        } for pool in device_db.get_all_route_pools()]
+        for af_type, pools in attached.items():
+            if pools and all_pools:
+                logging.info(f"[ISIS ROUTE ADV] Restoring route pools for area {area_id}, type {af_type}: {pools}")
+                threading.Thread(
+                    target=configure_isis_route_advertisement, daemon=True,
+                    args=(device_id, device_name, area_id, pools, all_pools),
+                    kwargs={"af_type": af_type, "removals": removals, "request": request}).start()
+    except Exception as e:
+        logging.warning(f"[ISIS ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
+
+
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
                                    ipv4=None, ipv6=None, ipv4_mask=None, ipv6_mask=None, dhcp_mode=None,
-                                   isis_removals=None, isis_request=None):
+                                   isis_removals=None, isis_request=None, isis_restore=False):
     """
     Unified helper function to configure all routing protocols.
     This is the SINGLE SOURCE OF TRUTH for protocol configuration.
@@ -2687,8 +2724,9 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         dhcp_mode: DHCP mode (optional, "client" will skip BGP)
         isis_removals: isis_removal_count() from before isis_config was read (optional);
             IS-IS deleted since then is skipped
-        isis_request: isis_request_number() from before isis_config was read (optional);
-            IS-IS is skipped when a later request changed it meanwhile
+        isis_request: isis_request_number() from when the request came in (optional);
+            IS-IS is skipped when a later one changed it meanwhile
+        isis_restore: isis_config is the row's, not one the request brought
     
     Returns:
         dict with success status for each protocol
@@ -2748,9 +2786,10 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
             from utils.isis import configure_isis_neighbor, pop_isis_error, wait_for_isisd
             wait_for_isisd(device_id, device_name)
             if not configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config,
-                                           removals=isis_removals, request=isis_request):
+                                           removals=isis_removals, request=isis_request, restore=isis_restore):
                 raise RuntimeError(pop_isis_error() or "see the server log")
             results["isis"]["success"] = True
+            _restore_isis_route_pools(device_id, device_name, isis_config, isis_removals, isis_request)
             logging.info(f"[PROTOCOL CONFIG] ✅ ISIS configured successfully for device {device_name}")
         except Exception as isis_exc:
             results["isis"]["error"] = str(isis_exc)
@@ -2777,6 +2816,7 @@ def start_device():
         # and a Delete may come in while BGP / OSPF still run.
         from utils.isis import is_isis_removal_request, isis_removal_count, isis_request_number
         isis_removals = isis_removal_count(device_id)
+        isis_request = isis_request_number(device_id)
         iface = data.get("interface", "")
         # Handle both lowercase and uppercase field names for backward compatibility
         ipv4 = data.get("ipv4") or data.get("IPv4")
@@ -2878,7 +2918,7 @@ def start_device():
         if dhcp_config and "DHCP" not in protocols:
             protocols.append("DHCP")
         if dhcp_mode == "client":
-            protocols = [p for p in protocols if p in ("OSPF", "ISIS", "DHCP")]
+            protocols = [p for p in protocols if p in ("OSPF", "IS-IS", "ISIS", "DHCP")]
         
         if device_id and dhcp_mode:
             try:
@@ -2992,7 +3032,6 @@ def start_device():
         wanted, protocol_results, restore_error = {}, {}, ""
         try:
             if device_id:
-                isis_request = isis_request_number(device_id)
                 device_data = device_db.get_device(device_id)
                 if device_data:
                     # Check if device has any protocols configured
@@ -3215,7 +3254,8 @@ def start_device():
                                 ipv6_mask=ipv6_mask_for_config,
                                 dhcp_mode="client" if dhcp_client else dhcp_mode,
                                 isis_removals=isis_removals,
-                                isis_request=isis_request
+                                isis_request=isis_request,
+                                isis_restore=not data.get("isis_config")
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                         except Exception:
@@ -3361,7 +3401,8 @@ def start_device():
                                     ipv6_mask=ipv6_mask_for_config,
                                     dhcp_mode=dhcp_mode,
                                     isis_removals=isis_removals,
-                                    isis_request=isis_request
+                                    isis_request=isis_request,
+                                    isis_restore=not data.get("isis_config")
                                 )
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
@@ -3648,8 +3689,12 @@ def device_isis_start():
         
         logging.info(f"[ISIS START] Starting ISIS for device {device_name} (ID: {device_id})")
         
-        from utils.isis import isis_removal_count, isis_unless_removed
+        from utils.isis import (
+            isis_removal_count, isis_request_number, isis_request_outdated, isis_unless_removed,
+        )
         removals = isis_removal_count(device_id)
+        isis_request = isis_request_number(device_id)
+        isis_restore = not isis_config
         
         # Get device from database
         from utils.device_database import DeviceDatabase
@@ -3756,10 +3801,10 @@ def device_isis_start():
         # Start ISIS: if still minimal config, use full configure to ensure router/interface lines
         if not isis_config or not isis_config.get("area_id") or not isis_config.get("system_id"):
             from utils.isis import configure_isis_neighbor
-            success = configure_isis_neighbor(device_id, isis_config, device_name, ipv4=device.get("ipv4_address", ""), ipv6=device.get("ipv6_address", ""), removals=removals)
+            success = configure_isis_neighbor(device_id, isis_config, device_name, ipv4=device.get("ipv4_address", ""), ipv6=device.get("ipv6_address", ""), removals=removals, request=isis_request, restore=isis_restore)
         else:
             from utils.isis import start_isis_neighbor
-            success = start_isis_neighbor(device_id, device_name, container_id, isis_config, removals=removals)
+            success = start_isis_neighbor(device_id, device_name, container_id, isis_config, removals=removals, request=isis_request, restore=isis_restore)
 
         # Force-add interface lines if missing after a Stop
         if success:
@@ -3790,9 +3835,10 @@ def device_isis_start():
                     from utils.frr_docker import _exec_run_with_timeout
                     from utils.isis import _vtysh_output_has_error
                     with isis_unless_removed(device_id, removals) as wanted:
+                        wanted = wanted and not isis_request_outdated(device_id, isis_request, "restore" if isis_restore else "start")
                         res = _exec_run_with_timeout(
                             container, ["bash", "-c", here], timeout_sec=20) if wanted else None
-                    out = res.output if res is not None else ("timed out" if wanted else "IS-IS was deleted")
+                    out = res.output if res is not None else ("timed out" if wanted else "IS-IS was deleted, stopped or changed")
                     if isinstance(out, (bytes, bytearray)):
                         out = out.decode("utf-8", "replace")
                     if res is not None and res.exit_code == 0 and not _vtysh_output_has_error(out):
@@ -3809,57 +3855,13 @@ def device_isis_start():
             except Exception as e:
                 logging.warning(f"[ISIS START] Failed to store the ISIS config of device {device_id}: {e}")
         
-        if success and isis_removal_count(device_id) != removals:
-            logging.info(f"[ISIS START] {_ISIS_DELETED_MEANWHILE} (device {device_id})")
-            return jsonify({"error": _ISIS_DELETED_MEANWHILE}), 409
-        
-        # Restore route pool configurations if they exist
         if success:
-            try:
-                from utils.isis import isis_family_is_off
-                route_pools_per_area = device_db.get_device_route_pools(device_id)
-                if route_pools_per_area:
-                    # Get all route pools
-                    all_pools_db = device_db.get_all_route_pools()
-                    all_pools = []
-                    for pool in all_pools_db:
-                        all_pools.append({
-                            "name": pool["pool_name"],
-                            "subnet": pool["subnet"],
-                            "count": pool["route_count"],
-                            "first_host": pool["first_host_ip"],
-                            "last_host": pool["last_host_ip"],
-                            "increment_type": pool.get("increment_type", "host")
-                        })
-                    
-                    # Restore route pool configurations for each area
-                    for area_key, attached_pools in route_pools_per_area.items():
-                        if attached_pools and all_pools:
-                            # Parse area_key: could be "area_id" (old format) or "area_id:neighbor_type" (new format)
-                            if ":" in area_key:
-                                area_id, neighbor_type = area_key.split(":", 1)
-                            else:
-                                area_id = area_key
-                                neighbor_type = "IPv4"  # Default to IPv4 for backward compatibility
-                            
-                            # v0.5.428: switched off after they were attached
-                            if isis_family_is_off(neighbor_type, isis_config, device):
-                                logging.info(f"[ISIS START] {neighbor_type} is switched off for ISIS, not restoring the route pools of {area_key}")
-                                continue
-                            
-                            logging.info(f"[ISIS START] Restoring route pools for area {area_id}, type {neighbor_type}: {attached_pools}")
-                            # Run route advertisement configuration in background
-                            def _restore_routes(area_id=area_id, af_type=neighbor_type, pools=attached_pools):
-                                configure_isis_route_advertisement(
-                                    device_id, device_name, area_id, 
-                                    pools, all_pools, af_type=af_type, removals=removals
-                                )
-                            import threading
-                            threading.Thread(target=_restore_routes, daemon=True).start()
-                else:
-                    logging.info(f"[ISIS START] No route pool attachments found for device {device_id}")
-            except Exception as e:
-                logging.warning(f"[ISIS START] Failed to restore route pool configurations: {e}")
+            overtaken = _isis_overtaken(device_id, removals, isis_request, "start")
+            if overtaken:
+                logging.info(f"[ISIS START] {overtaken} (device {device_id})")
+                return jsonify({"error": overtaken}), 409
+            
+            _restore_isis_route_pools(device_id, device_name, isis_config, removals, isis_request)
             
             logging.info(f"[ISIS START] Successfully started ISIS for {device_name}")
             return jsonify({
@@ -3893,6 +3895,9 @@ def stop_isis():
             return jsonify({"error": "Missing device_id"}), 400
         
         logging.info(f"[ISIS STOP] Stopping ISIS for device {device_name} (ID: {device_id})")
+        from utils.isis import isis_removal_count, isis_request_number
+        removals = isis_removal_count(device_id)
+        isis_request = isis_request_number(device_id)
         
         # Get device from database
         try:
@@ -3962,7 +3967,11 @@ def stop_isis():
         if removal:
             success = remove_isis(device_db, device_id, device_name, None, isis_config)
         else:
-            success = stop_isis_neighbor(device_id, device_name, None, isis_config)
+            success = stop_isis_neighbor(device_id, device_name, None, isis_config, request=isis_request)
+            overtaken = _isis_overtaken(device_id, removals, isis_request, "stop") if success else ""
+            if overtaken == _ISIS_CHANGED_MEANWHILE:
+                logging.info(f"[ISIS STOP] {overtaken} (device {device_id})")
+                return jsonify({"error": overtaken}), 409
         
         if success:
             logging.info(f"[ISIS STOP] Successfully stopped ISIS for {device_name}")
@@ -3983,6 +3992,14 @@ def stop_isis():
         return jsonify({"error": str(e)}), 500
 
 _ISIS_DELETED_MEANWHILE = "IS-IS was deleted while this request was running; it was not brought back"
+_ISIS_CHANGED_MEANWHILE = "A later IS-IS request for this device got through while this one was running; the later one counts"
+
+def _isis_overtaken(device_id, removals, request, kind="config"):
+    """v0.5.428: why an IS-IS request that did not fail has no effect, or ""."""
+    from utils.isis import isis_removal_count, isis_request_outdated
+    if isis_removal_count(device_id) != removals:
+        return _ISIS_DELETED_MEANWHILE
+    return _ISIS_CHANGED_MEANWHILE if isis_request_outdated(device_id, request, kind) else ""
 
 def _isis_failure(what):
     """500 with the reason utils.isis noted for this thread, if any."""
@@ -4218,9 +4235,11 @@ def configure_isis():
         ipv4_mask = data.get("ipv4_mask", "24")
         ipv6_mask = data.get("ipv6_mask", "64")
         from utils.isis import (
-            forget_isis_route_pools, isis_removal_count, isis_unless_removed, protocol_list,
+            forget_isis_route_pools, isis_removal_count, isis_request_number, isis_request_outdated,
+            isis_unless_removed, protocol_list, with_attached_route_pools,
         )
         removals = isis_removal_count(device_id)
+        isis_request = isis_request_number(device_id)
         isis_config = data.get("isis_config", {})
         
         if not device_id or not isis_config:
@@ -4247,6 +4266,7 @@ def configure_isis():
             return jsonify({"error": str(_net_exc)}), 400
         isis_config["area_id"] = _resolved_net
         isis_config["system_id"] = system_id_from_net(_resolved_net)
+        isis_config = with_attached_route_pools(device_db, device_id, isis_config)
 
         # CRITICAL: Normalize interface name from UI label format
         def normalize_iface(iface_str):
@@ -4274,7 +4294,7 @@ def configure_isis():
             isis_config, device_row, interface, use_stored=False)
 
         # Import ISIS utilities
-        from utils.isis import configure_isis_neighbor, wait_for_isisd
+        from utils.isis import _ISIS_NO_FAMILY, configure_isis_neighbor, pop_isis_error, wait_for_isisd
         
         # Configure ISIS neighbor using FRR Docker
         logging.info(f"ISIS Config Debug: {isis_config}")
@@ -4319,7 +4339,15 @@ def configure_isis():
             logging.info(f"[ISIS CONFIGURE] Waiting 5 seconds for FRR daemons to initialize...")
             time.sleep(5)
         
-        # Save ISIS route pool attachments to database (similar to BGP and OSPF)
+        # Configure ISIS neighbor
+        # v0.5.428: the container may just have been started, here or by a
+        # Device Start that is still busy
+        wait_for_isisd(device_id, device_name)
+        success = configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4, ipv6=ipv6, removals=removals, request=isis_request)
+        reason = "" if success else pop_isis_error()
+        
+        # Save ISIS route pool attachments to database (similar to BGP and OSPF),
+        # also when IS-IS was only taken down for want of an address family
         try:
             from utils.device_database import DeviceDatabase
             route_pools_data = isis_active_route_pools(isis_config, device_row)
@@ -4335,7 +4363,8 @@ def configure_isis():
             # v0.5.428: they replace all former ones: "<area>:IPv4" used
             # to outlive an Apply without pools and came back at Start.
             with isis_unless_removed(device_id, removals) as wanted:
-                if wanted:
+                if (wanted and (success or reason.startswith(_ISIS_NO_FAMILY))
+                        and not isis_request_outdated(device_id, isis_request, "row")):
                     forget_isis_route_pools(device_db, device_id, area_id)
                     for area_key, pools in pools_by_key.items():
                         if pools:
@@ -4343,116 +4372,6 @@ def configure_isis():
                             logging.info(f"[ISIS CONFIGURE] Saved {len(pools)} route pool attachments for device {device_id}, area {area_key}")
         except Exception as e:
             logging.warning(f"[ISIS CONFIGURE] Failed to save route pool attachments: {e}")
-        
-        # Check if IPv4 was previously configured but now disabled - need to remove IPv4 ISIS
-        try:
-            existing_device = device_db.get_device(device_id)
-            if existing_device:
-                existing_ipv4 = existing_device.get("ipv4_address", "")
-                # If IPv4 was previously configured but now empty, remove IPv4 ISIS
-                if existing_ipv4 and not ipv4:
-                    logging.info(f"[ISIS CONFIGURE] IPv4 was configured but now disabled - removing IPv4 ISIS configuration")
-                    try:
-                        from utils.frr_docker import FRRDockerManager
-                        frr_manager = FRRDockerManager()
-                        container_name = frr_manager._get_container_name(device_id, device_name)
-                        container = frr_manager.client.containers.get(container_name)
-                        
-                        # Get interface from config. Never fall back to
-                        # "eth0" — in --net=host containers that points
-                        # at the host's loopback alias, not the device's
-                        # iface, so any "no ip router isis CORE" issued
-                        # against it would silently miss the real
-                        # configured interface. If we can't determine
-                        # the iface we'll skip the per-iface cleanup
-                        # below (router-level cleanup is enough).
-                        isis_interface = isis_config.get("interface") or existing_device.get("interface") or ""
-                        # If VLAN is configured, use VLAN interface
-                        vlan = data.get("vlan", existing_device.get("vlan", "0"))
-                        if vlan and vlan != "0":
-                            isis_interface = f"vlan{vlan}"
-                        
-                        # Remove IPv4 ISIS from interface
-                        remove_commands = [
-                            "configure terminal",
-                            f"interface {isis_interface}",
-                            " no ip router isis CORE",
-                            "exit",
-                            "exit",
-                            "write"
-                        ]
-                        
-                        config_commands = "\n".join(remove_commands)
-                        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                        result = container.exec_run(["bash", "-c", exec_cmd])
-                        
-                        if result.exit_code == 0:
-                            logging.info(f"[ISIS CONFIGURE] Successfully removed IPv4 ISIS configuration from interface {isis_interface}")
-                        else:
-                            output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                            logging.warning(f"[ISIS CONFIGURE] Failed to remove IPv4 ISIS configuration: {output_str}")
-                    except Exception as e:
-                        logging.warning(f"[ISIS CONFIGURE] Failed to remove IPv4 ISIS configuration: {e}")
-        except Exception as e:
-            logging.warning(f"[ISIS CONFIGURE] Error checking for existing IPv4 ISIS removal: {e}")
-        
-        # Check if IPv6 was previously configured but now disabled - need to remove IPv6 ISIS
-        try:
-            existing_device = device_db.get_device(device_id)
-            if existing_device:
-                existing_ipv6 = existing_device.get("ipv6_address", "")
-                # If IPv6 was previously configured but now empty, remove IPv6 ISIS
-                if existing_ipv6 and not ipv6:
-                    logging.info(f"[ISIS CONFIGURE] IPv6 was configured but now disabled - removing IPv6 ISIS configuration")
-                    try:
-                        from utils.frr_docker import FRRDockerManager
-                        frr_manager = FRRDockerManager()
-                        container_name = frr_manager._get_container_name(device_id, device_name)
-                        container = frr_manager.client.containers.get(container_name)
-                        
-                        # Get interface from config. Never fall back to
-                        # "eth0" — in --net=host containers that points
-                        # at the host's loopback alias, not the device's
-                        # iface, so any "no ip router isis CORE" issued
-                        # against it would silently miss the real
-                        # configured interface. If we can't determine
-                        # the iface we'll skip the per-iface cleanup
-                        # below (router-level cleanup is enough).
-                        isis_interface = isis_config.get("interface") or existing_device.get("interface") or ""
-                        # If VLAN is configured, use VLAN interface
-                        vlan = data.get("vlan", existing_device.get("vlan", "0"))
-                        if vlan and vlan != "0":
-                            isis_interface = f"vlan{vlan}"
-                        
-                        # Remove IPv6 ISIS from interface
-                        remove_commands = [
-                            "configure terminal",
-                            f"interface {isis_interface}",
-                            " no ipv6 router isis CORE",
-                            "exit",
-                            "exit",
-                            "write"
-                        ]
-                        
-                        config_commands = "\n".join(remove_commands)
-                        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                        result = container.exec_run(["bash", "-c", exec_cmd])
-                        
-                        if result.exit_code == 0:
-                            logging.info(f"[ISIS CONFIGURE] Successfully removed IPv6 ISIS configuration from interface {isis_interface}")
-                        else:
-                            output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                            logging.warning(f"[ISIS CONFIGURE] Failed to remove IPv6 ISIS configuration: {output_str}")
-                    except Exception as e:
-                        logging.warning(f"[ISIS CONFIGURE] Failed to remove IPv6 ISIS configuration: {e}")
-        except Exception as e:
-            logging.warning(f"[ISIS CONFIGURE] Error checking for existing IPv6 ISIS removal: {e}")
-        
-        # Configure ISIS neighbor
-        # v0.5.428: the container may just have been started, here or by a
-        # Device Start that is still busy
-        wait_for_isisd(device_id, device_name)
-        success = configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4, ipv6=ipv6, removals=removals)
         
         if success:
             logging.info(f"[ISIS CONFIGURE] Successfully configured ISIS for device {device_name}")
@@ -4518,10 +4437,10 @@ def configure_isis():
                     
                     existing_protocols = protocol_list(existing_device.get("protocols"))
                     if "ISIS" not in existing_protocols and "IS-IS" not in existing_protocols:
-                        existing_protocols.append("ISIS")
+                        existing_protocols.append("IS-IS")
                     
                     with isis_unless_removed(device_id, removals) as wanted:
-                        if wanted:
+                        if wanted and not isis_request_outdated(device_id, isis_request, "row"):
                             device_db.update_device(device_id, {
                                 "protocols": existing_protocols,
                                 "isis_config": merged_isis_config,
@@ -4533,9 +4452,10 @@ def configure_isis():
                 import traceback
                 logging.warning(traceback.format_exc())
             
-            if isis_removal_count(device_id) != removals:
-                logging.info(f"[ISIS CONFIGURE] {_ISIS_DELETED_MEANWHILE} (device {device_id})")
-                return jsonify({"error": _ISIS_DELETED_MEANWHILE}), 409
+            overtaken = _isis_overtaken(device_id, removals, isis_request)
+            if overtaken:
+                logging.info(f"[ISIS CONFIGURE] {overtaken} (device {device_id})")
+                return jsonify({"error": overtaken}), 409
             
             # Trigger ISIS status check after configuration
             try:
@@ -4574,7 +4494,7 @@ def configure_isis():
                             def _apply_routes(af_type=neighbor_type, pools=route_pools.copy()):
                                 configure_isis_route_advertisement(
                                     device_id, device_name, area_id, 
-                                    pools, all_pools, af_type=af_type, removals=removals
+                                    pools, all_pools, af_type=af_type, removals=removals, request=isis_request
                                 )
                             threading.Thread(target=_apply_routes, daemon=True).start()
                         else:
@@ -4582,7 +4502,7 @@ def configure_isis():
                             import threading
                             # Use default parameter to capture value at function definition time (avoid closure issues)
                             def _cleanup_routes(af_type=neighbor_type):
-                                cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=af_type, removals=removals)
+                                cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=af_type, removals=removals, request=isis_request)
                             threading.Thread(target=_cleanup_routes, daemon=True).start()
                 elif isinstance(route_pools_data, list) and len(route_pools_data) > 0:
                     # Old format: apply as IPv4 (backward compatibility)
@@ -4591,7 +4511,7 @@ def configure_isis():
                     def _apply_routes():
                         configure_isis_route_advertisement(
                             device_id, device_name, area_id, 
-                            route_pools_data, all_pools, af_type="IPv4", removals=removals
+                            route_pools_data, all_pools, af_type="IPv4", removals=removals, request=isis_request
                         )
                     threading.Thread(target=_apply_routes, daemon=True).start()
                 else:
@@ -4599,7 +4519,7 @@ def configure_isis():
                     logging.info(f"[ISIS CONFIGURE] No route pools configured - cleaning up existing routes for area {area_id}")
                     import threading
                     def _cleanup_routes():
-                        cleanup_isis_route_advertisement(device_id, device_name, area_id, removals=removals)
+                        cleanup_isis_route_advertisement(device_id, device_name, area_id, removals=removals, request=isis_request)
                     threading.Thread(target=_cleanup_routes, daemon=True).start()
             except Exception as e:
                 logging.warning(f"[ISIS CONFIGURE] Failed to apply route pool configurations: {e}")
@@ -4612,8 +4532,6 @@ def configure_isis():
             }), 200
         else:
             logging.error(f"[ISIS CONFIGURE] Failed to configure ISIS for device {device_name}")
-            from utils.isis import pop_isis_error
-            reason = pop_isis_error()
             return jsonify({"error": "Failed to configure ISIS" + (f": {reason}" if reason else "")}), 500
             
     except Exception as e:
@@ -4680,6 +4598,7 @@ def apply_device():
             isis_unless_removed, keep_stored_isis,
         )
         isis_removals = isis_removal_count(device_id)
+        isis_request = isis_request_number(device_id)
         device_name = data.get("device_name", "")
         interface = data.get("interface", "")
         vlan = data.get("vlan", "0")
@@ -4842,7 +4761,7 @@ def apply_device():
             ipv6_mask = ""
             ipv4_gateway = ""
             ipv6_gateway = ""
-            protocols = [p for p in protocols if p in ("OSPF", "ISIS", "DHCP")]
+            protocols = [p for p in protocols if p in ("OSPF", "IS-IS", "ISIS", "DHCP")]
             bgp_config = {}
         ospf_config = data.get("ospf_config", {})
         isis_config = data.get("isis_config", {})
@@ -6203,10 +6122,11 @@ def apply_device():
                     # CRITICAL: Store actual VLAN interface name if unique-named interface was created
                     "actual_vlan_interface": result.get("actual_vlan_interface", ""),
                 }
-                # v0.5.428: IS-IS deleted since this request came in: its
-                # copy of the config must not go into the row.
+                # v0.5.428: IS-IS deleted or applied since this request came
+                # in: its copy of the config must not go into the row.
                 with isis_unless_removed(device_id, isis_removals) as isis_wanted:
-                    if isis_kept or not isis_wanted:
+                    if (isis_kept or not isis_wanted
+                            or existing_device and isis_request_outdated(device_id, isis_request, "row")):
                         keep_stored_isis(device_data, device_db.get_device(device_id))
                     if not existing_device:
                         logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
@@ -6216,9 +6136,6 @@ def apply_device():
                         device_db.update_device(device_id, device_data)
         except Exception as db_exc:
             logging.warning(f"[DEVICE DB] Failed to save device {device_id} to database before protocol config: {db_exc}")
-        # v0.5.428: after the row is written; what changes IS-IS from here
-        # on is newer than isis_config and must survive the thread below.
-        isis_request = isis_request_number(device_id)
         
         # Configure routing protocols if container exists and configs are provided
         # Use unified helper function to ensure consistency across all code paths
@@ -6597,7 +6514,7 @@ def apply_device():
                         update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
                         with isis_unless_removed(device_id, isis_removals) as isis_wanted:
                             if (isis_kept or not isis_wanted
-                                    or isis_request_outdated(device_id, isis_request)):
+                                    or isis_request_outdated(device_id, isis_request, "row")):
                                 keep_stored_isis(update_data, device_db.get_device(device_id))
                             device_db.update_device(device_id, update_data)
                         logging.info(f"[DEVICE APPLY] Updated device {device_name} in database with: {list(update_data.keys())}")
@@ -11140,11 +11057,12 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
 
 
 def configure_isis_route_advertisement(device_id, device_name, area_id, route_pools, all_pools, af_type="IPv4",
-                                       removals=None):
+                                       removals=None, request=None):
     """Configure ISIS route advertisement by creating static routes and redistributing them.
 
-    removals: isis_removal_count() of the request that started this. IS-IS
-    deleted since then: `router isis CORE` below would create it again."""
+    removals, request: isis_removal_count() and isis_request_number() of the
+    request that started this. IS-IS deleted, stopped or changed since then:
+    `router isis CORE` below would create it again, with former route pools."""
     try:
         from utils.frr_docker import FRRDockerManager
 
@@ -11289,11 +11207,12 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
         logging.info(f"[ISIS ROUTE ADV] Executing ISIS route advertisement commands using here document")
         
-        from utils.isis import isis_unless_removed
+        from utils.isis import isis_request_outdated, isis_unless_removed
         with isis_unless_removed(device_id, removals) as wanted:
+            wanted = wanted and not isis_request_outdated(device_id, request)
             result = container.exec_run(["bash", "-c", exec_cmd]) if wanted else None
         if result is None:
-            logging.info(f"[ISIS ROUTE ADV] Skipping {device_name}: IS-IS was deleted meanwhile")
+            logging.info(f"[ISIS ROUTE ADV] Skipping {device_name}: IS-IS was deleted, stopped or changed meanwhile")
             return False
         logging.info(f"[ISIS ROUTE ADV] Command exit code: {result.exit_code}")
         
@@ -11312,10 +11231,10 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         return False
 
 
-def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=None, removals=None):
+def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=None, removals=None, request=None):
     """Clean up ISIS route advertisement by removing static routes, prefix-lists, and route-maps.
 
-    removals: as in configure_isis_route_advertisement."""
+    removals, request: as in configure_isis_route_advertisement."""
     try:
         from utils.frr_docker import FRRDockerManager
         
@@ -11406,9 +11325,12 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
         
         router_commands.append("exit")
         
-        from utils.isis import isis_unless_removed
+        from utils.isis import isis_request_outdated, isis_unless_removed
         with isis_unless_removed(device_id, removals) as wanted:
-            if wanted:
+            if wanted and isis_request_outdated(device_id, request, "row"):
+                logging.info(f"[ISIS ROUTE CLEANUP] Skipping {device_name}: a later request has its own route pools")
+                return False
+            if wanted and not isis_request_outdated(device_id, request):
                 cleanup_commands.extend(router_commands)
             config_commands = "\n".join(cleanup_commands)
             exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
