@@ -1159,6 +1159,25 @@ def test_isis_added_again_after_delete_has_only_the_new_values(rig):
     assert {"IS-IS", "ISIS"} & set(rig.row()["protocols"])
 
 
+@pytest.mark.parametrize("stored, left", [
+    ("BGP,IS-IS", ["BGP"]), ("BGP, isis", ["BGP"]), ('["BGP", "IS-IS"]', ["BGP"]),
+    ("IS-IS", []), (["ISIS", "OSPF", "IS-IS"], ["OSPF"]), ("", []), (None, []),
+    ({"BGP": {"asn": 1}, "IS-IS": {}}, {"BGP": {"asn": 1}}),
+], ids=repr)
+def test_delete_drops_the_label_of_any_protocols_format(rig, stored, left):
+    rig.add_device()
+    rig.configure()
+    assert rig.db.update_device(DEVICE_ID, {"protocols": stored})
+    assert rig.cleanup().status_code == 200
+    assert rig.row()["protocols"] == left
+
+
+def test_apply_keeps_the_other_labels_of_a_protocols_string(rig):
+    rig.add_device(protocols="BGP,OSPF")
+    assert rig.apply(_client_config()).status_code == 200
+    assert rig.row()["protocols"] == ["BGP", "OSPF", "ISIS"]
+
+
 @pytest.mark.parametrize("request_", ["cleanup", "remove_marked", "stop"])
 def test_failed_database_read_is_no_404(rig, monkeypatch, request_):
     """The client takes 404 as "already gone" and drops its IS-IS."""

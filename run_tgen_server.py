@@ -4149,7 +4149,7 @@ def configure_isis():
         ipv6 = data.get("ipv6", "")
         ipv4_mask = data.get("ipv4_mask", "24")
         ipv6_mask = data.get("ipv6_mask", "64")
-        from utils.isis import isis_removal_count, isis_unless_removed
+        from utils.isis import isis_removal_count, isis_unless_removed, protocol_list
         removals = isis_removal_count(device_id)
         isis_config = data.get("isis_config", {})
         
@@ -4453,14 +4453,7 @@ def configure_isis():
                     if "metric" in isis_config:
                         merged_isis_config["metric"] = isis_config["metric"]
                     
-                    existing_protocols = existing_device.get("protocols", [])
-                    if isinstance(existing_protocols, str):
-                        try:
-                            existing_protocols = json.loads(existing_protocols)
-                        except Exception:
-                            existing_protocols = []
-                    if not isinstance(existing_protocols, list):
-                        existing_protocols = []
+                    existing_protocols = protocol_list(existing_device.get("protocols"))
                     if "ISIS" not in existing_protocols and "IS-IS" not in existing_protocols:
                         existing_protocols.append("ISIS")
                     

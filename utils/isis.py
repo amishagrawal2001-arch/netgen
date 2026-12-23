@@ -370,6 +370,21 @@ def _is_isis_label(protocol: Any) -> bool:
     return str(protocol).upper() in ("ISIS", "IS-IS")
 
 
+def protocol_list(raw: Any) -> List[str]:
+    """v0.5.428: the protocols of a device row as a list. Older rows may
+    hold a (double-encoded) JSON string or "BGP,IS-IS"."""
+    for _ in range(2):
+        if not isinstance(raw, str):
+            break
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = raw.split(",")
+    if not isinstance(raw, (list, tuple, dict)):
+        return []
+    return [str(p).strip() for p in raw if str(p).strip()]
+
+
 _ISIS_FORGET_FAILED = ("IS-IS was stopped, but its saved configuration could not be deleted; "
                        "starting the device would bring it back")
 
@@ -388,17 +403,17 @@ def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
         return False
     if not row:
         return True     # the device was deleted meanwhile
-    protocols = row.get("protocols") or []
+    protocols = row.get("protocols")
     update = {
         "isis_config": {},
         "isis_running": False, "isis_established": False, "isis_state": "Down",
         "isis_neighbors": None, "isis_areas": None, "isis_system_id": None,
         "isis_net": None, "isis_uptime": None,
     }
-    if isinstance(protocols, list):
-        update["protocols"] = [p for p in protocols if not _is_isis_label(p)]
-    elif isinstance(protocols, dict):
+    if isinstance(protocols, dict):
         update["protocols"] = {k: v for k, v in protocols.items() if not _is_isis_label(k)}
+    else:
+        update["protocols"] = [p for p in protocol_list(protocols) if not _is_isis_label(p)]
     return bool(device_db.update_device(device_id, update))
 
 
@@ -424,9 +439,9 @@ def remove_isis(device_db: Any, device_id: str, device_name: str = None,
 def keep_stored_isis(update: Dict[str, Any], row: Any) -> None:
     """v0.5.428: make a row update leave IS-IS as the row has it now."""
     update.pop("isis_config", None)
-    if isinstance(update.get("protocols"), list):
-        stored = (row or {}).get("protocols") or []
-        update["protocols"] = ([p for p in update["protocols"] if not _is_isis_label(p)]
+    if "protocols" in update:
+        stored = protocol_list((row or {}).get("protocols"))
+        update["protocols"] = ([p for p in protocol_list(update["protocols"]) if not _is_isis_label(p)]
                                + [p for p in stored if _is_isis_label(p)])
 
 
