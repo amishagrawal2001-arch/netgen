@@ -27,6 +27,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1156,6 +1157,54 @@ def test_isis_added_again_after_delete_has_only_the_new_values(rig):
     assert rig.apply(config).status_code == 200
     assert rig.row()["isis_config"].get("metric") != "77"
     assert {"IS-IS", "ISIS"} & set(rig.row()["protocols"])
+
+
+@pytest.mark.parametrize("request_", ["cleanup", "remove_marked", "stop"])
+def test_failed_database_read_is_no_404(rig, monkeypatch, request_):
+    """The client takes 404 as "already gone" and drops its IS-IS."""
+    rig.add_device()
+    rig.configure()
+    send = getattr(rig, request_, None) or (lambda: rig.toggle(request_))
+
+    def _locked(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", _locked)
+        resp = send()
+    assert resp.status_code == 500
+    assert "database is locked" in resp.get_json()["error"]
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert ROUTER in rig.frr.routers
+
+
+@pytest.mark.parametrize("request_", ["cleanup", "remove_marked", "stop"])
+def test_missing_row_is_a_404(rig, request_):
+    rig.add_device()
+    assert rig.db.remove_device(DEVICE_ID)
+    send = getattr(rig, request_, None) or (lambda: rig.toggle(request_))
+    assert send().status_code == 404
+
+
+def test_row_unreadable_after_frr_was_cleaned(rig, monkeypatch):
+    """Not "deleted": the config is still there for Device Start."""
+    rig.add_device()
+    rig.configure()
+    real, reads = sqlite3.connect, []
+
+    def _connect(*args, **kwargs):
+        if not rig.frr.routers:
+            reads.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(sqlite3, "connect", _connect)
+        resp = rig.cleanup()
+    assert reads
+    assert resp.status_code == 500
+    assert "saved configuration could not be deleted" in resp.get_json()["error"]
+    assert rig.row()["isis_config"]["area_id"] == NET
 
 
 # ─── Delete while another request still holds the config ─────────────

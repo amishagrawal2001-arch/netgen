@@ -3849,7 +3849,9 @@ def stop_isis():
         try:
             from utils.device_database import DeviceDatabase
             logging.info(f"[ISIS STOP] DeviceDatabase initialized")
-            device = device_db.get_device(device_id)
+            # v0.5.428: the client takes 404 as "already gone"; a failed
+            # read is not that (strict).
+            device = device_db.get_device(device_id, strict=True)
             logging.info(f"[ISIS STOP] Got device from database: {device is not None}")
         except Exception as e:
             logging.error(f"[ISIS STOP] Failed to get device from database: {e}")
@@ -4090,9 +4092,9 @@ def cleanup_isis():
         
         logging.info(f"[ISIS CLEANUP] Cleaning up ISIS configuration for device {device_id}")
         
-        # Get device from database
+        # Get device from database (strict: as in stop_isis)
         from utils.device_database import DeviceDatabase
-        device = device_db.get_device(device_id)
+        device = device_db.get_device(device_id, strict=True)
         
         if not device:
             return jsonify({"error": "Device not found"}), 404

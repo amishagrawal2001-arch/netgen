@@ -381,10 +381,13 @@ def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
     /api/device/start (Start on the Devices tab, and every BGP Apply)
     configures whatever the row holds: the deleted IS-IS came back.
     Stop keeps the config on purpose; Start needs it. False when the row
-    could not be updated."""
-    row = device_db.get_device(device_id)
+    could not be read or updated."""
+    try:
+        row = device_db.get_device(device_id, strict=True)
+    except Exception:
+        return False
     if not row:
-        return False    # get_device answers None on a DB error too
+        return True     # the device was deleted meanwhile
     protocols = row.get("protocols") or []
     update = {
         "isis_config": {},
