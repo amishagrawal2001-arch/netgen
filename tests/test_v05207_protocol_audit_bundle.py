@@ -357,7 +357,7 @@ def test_source_bgp_delete_reads_neighbor_columns():
 def test_source_isis_delete_reads_af_column():
     src = (REPO / "utils" / "devices_tab_isis.py").read_text()
     tail = src.split("def prompt_delete_isis", 1)[1][:6000]
-    assert re.search(r"item\(row,\s*2\)", tail), \
+    assert "selected_families(self.parent.isis_table, 2)" in tail, \
         "prompt_delete_isis no longer reads column 2 (Neighbor Type)"
     assert "both_enabled" in tail, \
         "per-AF disable branch missing from prompt_delete_isis"

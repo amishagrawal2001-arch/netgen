@@ -335,6 +335,7 @@ class DeviceDatabase:
                     dhcp_lease_ip6 TEXT,
                     dhcp_lease_prefix6 TEXT,
                     dhcp_lease_gateway6 TEXT,
+                    dhcp_left TEXT,  -- JSON: DHCP that is switched off but could not be stopped
                     dhcp_manual_override BOOLEAN DEFAULT FALSE,
                     dhcp_manual_override_time TIMESTAMP,
                     dhcp_last_error TEXT,
@@ -962,6 +963,12 @@ class DeviceDatabase:
                 conn.execute("ALTER TABLE devices ADD COLUMN dhcp_last_error TEXT")
                 conn.commit()
 
+            # v0.5.428: DHCP that is switched off but could not be stopped
+            if 'dhcp_left' not in columns_now:
+                logger.info("[DEVICE DB] Adding dhcp_left column to devices table")
+                conn.execute("ALTER TABLE devices ADD COLUMN dhcp_left TEXT")
+                conn.commit()
+
             # v0.5.302 (IPv6 DHCP client): add v6 lease surface for
             # existing DBs. New installs pick these up from the
             # CREATE TABLE above; older DBs need per-column ADDs so
@@ -1380,6 +1387,7 @@ class DeviceDatabase:
                     'last_isis_check': 'last_isis_check',
                     'isis_manual_override': 'isis_manual_override',
                     'isis_manual_override_time': 'isis_manual_override_time',
+                    'dhcp_left': 'dhcp_left',
                     # v0.5.217 (audit fix G): DHCP manual-override flag.
                     'dhcp_manual_override': 'dhcp_manual_override',
                     'dhcp_manual_override_time': 'dhcp_manual_override_time',

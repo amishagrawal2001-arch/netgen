@@ -15,7 +15,7 @@ import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.server_errors import (
-    answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason)
+    answer_warnings, applied_line, keep_apply_warnings, protocol_errors, request_error_reason, response_reason)
 logger = logging.getLogger(__name__)
 import ipaddress
 import json
@@ -265,9 +265,64 @@ def ask_server_to_remove(server_url, protocol, device_id, timeout):
     return "removed", ""
 
 
-def delete_protocol(tab, protocol, device, update_table):
+class _DeleteNotes:
+    """Stands in for QMessageBox while several rows are deleted: the user has
+    agreed once, and gets one list in the end."""
+
+    def __init__(self):
+        self.lines = []
+
+    def question(self, *_args):
+        return QMessageBox.Yes
+
+    def information(self, _parent, title, text):
+        # Only marked: the server was not asked.
+        mark = "⚠️ " if title.endswith("Marked for Removal") else "✅ "
+        self.lines.append(mark + " ".join(text.split()))
+
+    def warning(self, _parent, _title, text):
+        self.lines.append("❌ " + " ".join(text.split()))
+
+
+def selected_families(table, family_column):
+    """[(device name, "IPv4" / "IPv6")] of the selected rows, in their order.
+    With both rows of a device: "", all of it. So is a blank cell, of an
+    older session or while the table is built: nothing is left behind."""
+    families = {}
+    for row in sorted({item.row() for item in table.selectedItems()}):
+        family = table.item(row, family_column)
+        families.setdefault(table.item(row, 0).text(), set()).add(family.text() if family else "")
+    return [(name, "" if len(found) > 1 else found.pop()) for name, found in families.items()]
+
+
+def delete_rows(tab, protocol, targets, delete_one):
+    """v0.5.428: Delete took the first selected row only and said nothing of
+    the others. ``delete_one(*target, box)`` for each: (device name, address
+    family or "" for all of it, ...)."""
+    targets = list(dict.fromkeys(targets))
+    if len(targets) == 1:
+        delete_one(*targets[0], QMessageBox)
+        return
+    shown = "\n".join("• " + " ".join(filter(None, target)) for target in targets[:15])
+    if len(targets) > 15:
+        shown += f"\n… and {len(targets) - 15} more"
+    if QMessageBox.question(
+            tab, "Confirm Deletion", f"Delete {protocol} of these {len(targets)}?\n\n{shown}",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+        return
+    notes = _DeleteNotes()
+    for target in targets:
+        delete_one(*target, notes)
+    from widgets.devices_tab import MultiDeviceResultsDialog
+    failed = sum(line.startswith("❌") for line in notes.lines)
+    summary = f"{len(targets) - failed} of {len(targets)} done." if failed else f"All {len(targets)} done."
+    MultiDeviceResultsDialog(f"Delete {protocol}", summary, notes.lines, tab).exec_()
+
+
+def delete_protocol(tab, protocol, device, update_table, box=None):
     """Delete all of `protocol`, once the user agreed: ask the server that runs
     the device, mark it for removal here, and say what happened."""
+    box = box or QMessageBox
     name = device.get("Device Name", "")
     outcome, reason = "local", ""
     server_url = tab.isis_handler._isis_server_url(device, tab.get_server_url(silent=True))
@@ -281,7 +336,7 @@ def delete_protocol(tab, protocol, device, update_table):
 
     apply = f"'Apply {protocol} Configuration'"
     if outcome == "failed":
-        QMessageBox.warning(
+        box.warning(
             tab, f"{protocol} Not Removed from Server",
             f"Could not remove {protocol} for '{name}' from the server:\n{reason}\n\n"
             f"{protocol} may still be running there. It is marked for removal: "
@@ -293,14 +348,14 @@ def delete_protocol(tab, protocol, device, update_table):
                          f"still be running there. {apply} will remove it from this client only.")
         else:
             next_step = f"Select a server and click {apply} to remove it there."
-        QMessageBox.information(
+        box.information(
             tab, f"{protocol} Configuration Marked for Removal",
             f"{protocol} for '{name}' is only marked for removal in this client; "
             f"the server was not contacted.\n\n{next_step}")
     else:
         done = ("was removed from the server" if outcome == "removed"
                 else "is already gone from the server")
-        QMessageBox.information(
+        box.information(
             tab, f"{protocol} Configuration Removed from Server",
             f"{protocol} for '{name}' {done}.\n\n"
             f"Click {apply} to finish removing it from this client.")
@@ -364,6 +419,8 @@ def split_apply(tab, table, protocol, type_column):
 def show_apply_results(tab, protocol, applied, removed):
     """One dialog for an Apply. Both arguments are shaped like the result of
     remove_protocol_from_devices()."""
+    if applied["success_count"]:
+        tab.refresh_stopped_devices()
     done = applied["success_count"] + removed["success_count"]
     failed = applied["failed_count"] + removed["failed_count"]
     lines = applied["results"] + removed["results"]
@@ -418,9 +475,9 @@ def add_pending_removal_row(table, name, protocol, type_column):
         table.setItem(row, column, item)
 
 
-def say_already_marked(tab, protocol, name):
+def say_already_marked(tab, protocol, name, box=None):
     """Delete was clicked on a "Pending Removal" row."""
-    QMessageBox.information(
+    (box or QMessageBox).information(
         tab, "Already Marked for Removal",
         f"{protocol} for '{name}' is already marked for removal. Click 'Apply {protocol} "
         f"Configuration' to finish removing it.")
@@ -1321,24 +1378,15 @@ class BGPHandler:
             }
             
             # Make synchronous request to the configure endpoint
-            response = requests.post(f"{server_url}/api/device/bgp/configure", json=bgp_payload, timeout=30)
+            response = requests.post(f"{server_url}/api/device/bgp/configure", json=bgp_payload, timeout=(10, 60))
             if response.status_code == 200:
                 forget_removed(self.parent, device_info, "BGP", server_url, bgp_config)
                 # v0.5.197: server now returns non-fatal `warnings`
                 # (e.g. attached pool doesn't exist on server). Stash
                 # them on device_info so the outer apply path can
                 # surface a toast — same pattern as _apply_error.
-                try:
-                    body = response.json() or {}
-                    warnings = body.get("warnings") or []
-                    if warnings:
-                        device_info["_apply_warnings"] = warnings
-                        logger.warning(
-                            f"[BGP APPLY] {device_name} configure returned "
-                            f"{len(warnings)} warning(s): {warnings}"
-                        )
-                except Exception:
-                    pass
+                # (v0.5.428: added to those of the Device Apply before it.)
+                keep_apply_warnings(device_info, response)
                 return True
 
             # Surface the actual server error so the caller can show
@@ -1370,7 +1418,7 @@ class BGPHandler:
 
         except Exception as e:
             logger.error(f"Exception in sync BGP apply for '{device_name}': {e}")
-            device_info["_apply_error"] = f"BGP configure exception: {e}"
+            device_info["_apply_error"] = f"BGP configure: {request_error_reason(e)}"
             return False
     
 
@@ -1885,25 +1933,27 @@ class BGPHandler:
             QMessageBox.warning(self.parent, "No Selection", "Please select a BGP configuration to delete.")
             return
 
-        row = selected_items[0].row()
-        device_name = self.parent.bgp_table.item(row, 0).text()  # Device column
-        # Column 2 = Neighbor Type, Column 3 = Neighbor IP.
+        # Column 0 = Device, 2 = Neighbor Type, 3 = Neighbor IP.
         # See `bgp_headers` at line 41 of this file.
-        neighbor_type_item = self.parent.bgp_table.item(row, 2)
-        neighbor_ip_item = self.parent.bgp_table.item(row, 3)
-        neighbor_type = neighbor_type_item.text().strip() if neighbor_type_item else ""
-        neighbor_ip = neighbor_ip_item.text().strip() if neighbor_ip_item else ""
+        table, targets = self.parent.bgp_table, []
+        for row in sorted({item.row() for item in selected_items}):
+            targets.append(tuple(
+                item.text().strip() if item else ""
+                for item in (table.item(row, 0), table.item(row, 2), table.item(row, 3))))
+        delete_rows(self.parent, "BGP", targets, self._delete_bgp)
 
+    def _delete_bgp(self, device_name, neighbor_type, neighbor_ip, box):
+        """Delete one neighbor, or all of BGP with the last one."""
         # Find the device in all_devices using safe helper
         device_info = self.parent._find_device_by_name(device_name)
 
         if device_info and is_pending_removal(device_info, "BGP"):
-            say_already_marked(self.parent, "BGP", device_name)
+            say_already_marked(self.parent, "BGP", device_name, box)
             return
         if not (device_info and "protocols" in device_info
                 and "BGP" in device_info["protocols"]):
-            QMessageBox.warning(self.parent, "No BGP Configuration",
-                                f"No BGP configuration found for device '{device_name}'.")
+            box.warning(self.parent, "No BGP Configuration",
+                        f"No BGP configuration found for device '{device_name}'.")
             return
 
         # Extract current bgp_config in a format-agnostic way
@@ -1944,7 +1994,7 @@ class BGPHandler:
 
             if new_ipv4 or new_ipv6:
                 # At least one peer survives → per-neighbor path.
-                reply = QMessageBox.question(
+                reply = box.question(
                     self.parent, "Confirm Deletion",
                     f"Remove {neighbor_type} BGP neighbor {neighbor_ip} "
                     f"from '{device_name}'?\n\n"
@@ -1974,7 +2024,7 @@ class BGPHandler:
                 if hasattr(self.parent.main_window, "save_session"):
                     self.parent.main_window.save_session()
 
-                QMessageBox.information(
+                box.information(
                     self.parent, "BGP Neighbor Removed",
                     f"{neighbor_type} BGP neighbor {neighbor_ip} "
                     f"removed from '{device_name}'. Click 'Apply BGP "
@@ -1985,14 +2035,14 @@ class BGPHandler:
             # to full-device removal below.
 
         # Full removal path — original semantics.
-        reply = QMessageBox.question(
+        reply = box.question(
             self.parent, "Confirm Deletion",
             f"Are you sure you want to delete BGP configuration for '{device_name}'?",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
 
-        delete_protocol(self.parent, "BGP", device_info, self.parent.update_bgp_table)
+        delete_protocol(self.parent, "BGP", device_info, self.parent.update_bgp_table, box)
 
 
     def on_bgp_table_cell_changed(self, row, column):
@@ -2341,7 +2391,7 @@ class BGPHandler:
                         response = requests.post(
                             f"{server_url}/api/device/bgp/configure",
                             json=payload,
-                            timeout=30,
+                            timeout=(10, 60),
                         )
                         
                         if response.status_code == 200:
@@ -2370,7 +2420,7 @@ class BGPHandler:
                                 start_response = requests.post(
                                     f"{server_url}/api/device/start",
                                     json=start_payload,
-                                    timeout=30,
+                                    timeout=(10, 60),
                                 )
                                 
                                 missing = protocol_errors(start_response)

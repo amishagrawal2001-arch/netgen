@@ -279,7 +279,7 @@ def test_kick_refresh_custom_attr():
     "apply_bgp_configurations",
     "apply_ospf_configurations",
     "apply_isis_configurations",
-    "apply_vxlan_configurations",
+    "_on_vxlan_apply_finished",     # v0.5.428: when the server has answered
 ])
 def test_protocol_apply_paths_call_kick_refresh(apply_method):
     """Each protocol-specific apply method in widgets/devices_tab.py
@@ -293,7 +293,7 @@ def test_protocol_apply_paths_call_kick_refresh(apply_method):
     # Find the relevant method block — match the def, then the body
     # up to the next `    def ` at the same indent.
     pat = re.compile(
-        rf"    def {apply_method}\(self\)[^\n]*\n"
+        rf"    def {apply_method}\(self[^)]*\)[^\n]*\n"
         r"(?P<body>(?:        .*\n|        \n|\n)*?)"
         r"    def ",
         re.MULTILINE,

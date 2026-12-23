@@ -139,10 +139,17 @@ def test_u_server_7_pool_endpoint_validates_input():
 # --- U server-8: elif-clear branch actually stops daemons -----------------
 
 def test_u_server_8_elif_clear_stops_daemons():
+    """v0.5.428: moved from the elif-branch, which ran after the row was
+    overwritten and so stopped nothing, to _stop_former_dhcp. That it is
+    called: tests/test_v05428_apply_tells_the_truth.py."""
     src = _read("run_tgen_server.py")
-    assert 'v0.5.229 (audit U server-8): actually STOP' in src
+    body = src[src.index("def _stop_former_dhcp("):]
+    body = body[:body.index("\ndef ", 10)]
+    # With the config that the row no longer has: it names the routes to remove.
+    assert "stop_dhcp_services(_FormerDhcp(" in body
     # AND clears dhcp_last_error alongside the other lease fields.
-    assert 'update_data["dhcp_last_error"] = ""' in src
+    fields = src[src.index("def _dhcp_off_fields("):src.index("def _dhcp_left(")]
+    assert '"dhcp_last_error"' in fields
 
 
 # --- U monitor-2: dhcp_last_error cleared on Server Running --------------

@@ -2215,12 +2215,11 @@ def test_apply_with_the_removal_marker_does_not_remove(rig, quiet_host):
 
 @pytest.mark.parametrize("missing", [False, True], ids=["exited", "missing"])
 def test_unticked_isis_without_a_running_container(rig, quiet_host, missing):
-    import docker
     rig.add_device(protocols=["BGP", "IS-IS"])
     rig.configure()
     _stop_container(rig)
     if missing:
-        rig.mgr.client.containers.get.side_effect = docker.errors.NotFound("no such container")
+        _no_container_yet(rig)
     assert "warnings" not in _untick(rig)
     _assert_forgotten(rig, ["BGP"])
     rig.mgr.client.containers.get.side_effect = None
@@ -2333,9 +2332,11 @@ def test_unticked_isis_that_cannot_be_removed(rig, quiet_host, monkeypatch, fail
                             False if data.get("isis_config") == {} else real_update(d, data))
     answer = _untick(rig, ipv4="10.77.0.5")
     assert answer["status"] == "applied"
-    warning, = answer["warnings"]
+    warning, *others = answer["warnings"]
     assert warning["code"] == "isis_not_removed"
     assert "may still be running" in warning["message"] and reason in warning["message"]
+    # Without Docker its container does not start either.
+    assert [w["code"] for w in others] == (["container_not_started"] if failure == "docker" else [])
     row = real_get(DEVICE_ID)
     assert row["isis_config"]["area_id"] == NET and row["protocols"] == ["BGP", "IS-IS"]
     assert row["ipv4_address"] == "10.77.0.5"

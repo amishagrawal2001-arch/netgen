@@ -134,9 +134,11 @@ def test_client_bgp_apply_captures_warnings():
     must stash them on device_info['_apply_warnings'] so the outer
     apply path picks them up."""
     src = (REPO / "utils/devices_tab_bgp.py").read_text()
-    # Must READ warnings from response.json() and STASH on device_info.
-    assert 'body.get("warnings")' in src or "body.get('warnings')" in src
-    assert '_apply_warnings' in src
+    # keep_apply_warnings reads them from the answer and adds them to
+    # device_info['_apply_warnings'], see tests/test_v05428_apply_tells_the_truth_client.py
+    body = src[src.index("def _apply_bgp_to_server_sync"):]
+    body = body[:body.index("\n    def ", 10)]
+    assert "keep_apply_warnings(device_info, response)" in body
 
 
 def test_client_devices_tab_surfaces_warnings():
