@@ -3062,3 +3062,70 @@ def get_bgp_neighbors(device_id: str, device_name: str = None) -> Dict:
             "output": str(e),
             "container_name": "unknown"
         }
+
+
+def get_bgp_routes(device_id: str, device_name: str = None) -> Dict:
+    """Get the device's BGP RIB (IPv4 + IPv6 unicast) from its FRR
+    container.
+
+    v0.5.428: `/api/device/frr/routes/<id>` has always imported this
+    name, but it was never defined, so the endpoint returned HTTP 500
+    ("cannot import name 'get_bgp_routes'") on every call. Same shape
+    and safety rails as get_bgp_neighbors: VRF-scoped query, 10 s
+    timeout per exec, and `%`-error-marker scan so a rejected query
+    is reported as an error instead of an empty table.
+
+    Returns {"status", "container_name", "ipv4", "ipv6", "output"},
+    where "output" is the two AF tables concatenated.
+    """
+    try:
+        frr_manager._ensure_client()
+        container_name = frr_manager._get_container_name(device_id, device_name)
+        container = frr_manager.client.containers.get(container_name)
+
+        scope = _bgp_vtysh_scope(device_id)
+        tables: Dict[str, str] = {}
+        for afi in ("ipv4", "ipv6"):
+            result = _exec_run_with_timeout(
+                container, f"vtysh -c 'show bgp {scope} {afi} unicast'",
+                timeout_sec=10.0,
+            )
+            if result is None:
+                return {
+                    "status": "error",
+                    "error": f"vtysh show bgp {afi} unicast exceeded 10s timeout",
+                    "container_name": container_name,
+                }
+            output_str = (
+                result.output.decode("utf-8", errors="replace")
+                if isinstance(result.output, bytes) else str(result.output)
+            )
+            if result.exit_code != 0:
+                return {
+                    "status": "error",
+                    "output": output_str,
+                    "container_name": container_name,
+                }
+            if _vtysh_output_has_error(output_str):
+                return {
+                    "status": "error",
+                    "error": f"vtysh output contained error markers: {output_str}",
+                    "container_name": container_name,
+                }
+            tables[afi] = output_str
+
+        return {
+            "status": "success",
+            "container_name": container_name,
+            "ipv4": tables["ipv4"],
+            "ipv6": tables["ipv6"],
+            "output": "\n".join(t for t in (tables["ipv4"], tables["ipv6"]) if t),
+        }
+
+    except Exception as e:
+        logger.error(f"[FRR] Failed to get BGP routes for device {device_id}: {e}")
+        return {
+            "status": "error",
+            "output": str(e),
+            "container_name": "unknown"
+        }

@@ -13025,11 +13025,23 @@ def get_device_frr_neighbors(device_id):
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/device/frr/routes/<device_id>", methods=["GET"])
+@require_role("viewer")
 def get_device_frr_routes(device_id):
-    """Get FRR BGP routes for a specific device."""
+    """Get FRR BGP routes (IPv4 + IPv6 unicast RIB) for a device.
+
+    v0.5.428: pre-fix this imported a `get_bgp_routes` that
+    utils/frr_docker.py never defined, so every call was a 500. Now
+    backed by utils.frr_docker.get_bgp_routes (VRF-scoped `show bgp
+    ... unicast`), gated at viewer like the other read-only
+    device-state endpoints, and 404s for a device that isn't in the
+    database instead of exec'ing into a non-existent container.
+    """
     try:
+        if not device_db.get_device(device_id):
+            return jsonify({"error": "Device not found"}), 404
+
         from utils.frr_docker import get_bgp_routes
-        
+
         routes = get_bgp_routes(device_id)
         
         return jsonify({
