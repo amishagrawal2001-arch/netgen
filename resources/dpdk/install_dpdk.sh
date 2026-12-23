@@ -13,9 +13,11 @@
 # is left to do is listed at the end.
 #
 # The last line of the output always says how it ended:
-#   DPDK-RESULT ok|failed|no-internet reason=<one sentence>
-# Exit code: 0 DPDK is ready to use, 3 no internet, 75 ready after a reboot
-# (only when run by hand), anything else: DPDK is not ready.
+#   DPDK-RESULT ok|failed|no-internet|skipped reason=<one sentence>
+# "ok" can have a reason too: a card of this server that DPDK can't use yet.
+# Exit code: 0 DPDK is ready to use, 3 no internet, 4 only the packages were
+# installed (--skip-build), 75 ready after a reboot (only when run by hand),
+# anything else: DPDK is not ready.
 # =============================================================================
 
 set -euo pipefail
@@ -59,6 +61,7 @@ _netgen_dpdk_set() {
 # How it ended, for the last line of the output.
 RESULT_STATE="failed"
 FAIL_REASON=""
+OK_NOTE=""            # DPDK works, but not with every card of this server
 INSTALLING=0          # 1 once the work starts: --help needs no result line
 SUMMARY_DONE=0
 CURRENT_STEP="the start"
@@ -99,7 +102,7 @@ _netgen_dpdk_on_exit() {
     [[ $INSTALLING -eq 1 ]] || exit "$rc"
     if [[ $rc -eq 0 || $rc -eq 75 ]]; then
         RESULT_STATE="ok"
-        FAIL_REASON=""
+        FAIL_REASON="$OK_NOTE"
     else
         [[ "$RESULT_STATE" == "ok" ]] && RESULT_STATE="failed"
         if [[ -z "$FAIL_REASON" ]]; then
@@ -138,7 +141,13 @@ WORKERS_ONLY=0
 MULTIARCH="$(uname -m)-linux-gnu"
 # pkg-config folder of the DPDK in use; empty while there is none.
 DPDK_PC=""
+# 1 when a program needs no build: it was just built, or the one that is here fits.
 TX_WORKER_DONE=0
+RX_WORKER_DONE=0
+# Ours, on a server where somebody else's DPDK has the usual place.
+OWN_DPDK_PREFIX="/opt/netgen-dpdk"
+# From what the programs and the DPDK in /usr/local were made.
+STAMP_DIR=/usr/local/share/netgen
 APT_LOG=/tmp/dpdk_deps_install.log
 
 # Helper functions
@@ -251,13 +260,13 @@ prompt_input() {
 
 # ─── what is on this server ──────────────────────────────────────────────────
 
-# pkg-config folders of every DPDK found here, the usual place first.
-# /opt/mellanox/dpdk is the one that comes with NVIDIA DOCA.
+# pkg-config folders of every DPDK found here: netgen's own first, then the
+# usual places. /opt/mellanox/dpdk is the one that comes with NVIDIA DOCA.
 dpdk_pc_dirs() {
     local d
-    for d in "/usr/local/lib/$MULTIARCH" /usr/local/lib /usr/local/lib64 \
+    for d in "$OWN_DPDK_PREFIX/lib/$MULTIARCH" "$OWN_DPDK_PREFIX/lib64" \
+             "/usr/local/lib/$MULTIARCH" /usr/local/lib /usr/local/lib64 \
              "/usr/lib/$MULTIARCH" /usr/lib64 \
-             "/opt/netgen-dpdk/lib/$MULTIARCH" /opt/netgen-dpdk/lib64 \
              "/opt/mellanox/dpdk/lib/$MULTIARCH" /opt/mellanox/dpdk/lib64; do
         if [[ -f "$d/pkgconfig/libdpdk.pc" ]]; then
             echo "$d/pkgconfig"
@@ -275,6 +284,22 @@ dpdk_version() {
     sed -n 's/^Version: *//p' "$1/libdpdk.pc" 2>/dev/null || true
 }
 
+# A DPDK that somebody else put into a usual place. Ours is known there by the
+# note that the build leaves, or it is a link of ours to one in /opt.
+other_dpdk_here() {
+    local d pc
+    while IFS= read -r d; do
+        pc="$d/libdpdk.pc"
+        case "$d" in /opt/*) continue ;; esac
+        case "$(readlink "$pc" || true)" in /opt/netgen-dpdk/*|/opt/mellanox/dpdk/*) continue ;; esac
+        if [[ "$(cksum < "$pc")" == "$(cat "$STAMP_DIR/dpdk.installed" 2>/dev/null || true)" ]]; then
+            continue
+        fi
+        return 0
+    done < <(dpdk_pc_dirs)
+    return 1
+}
+
 # Can this DPDK drive an NVIDIA/Mellanox card?
 dpdk_has_mlx5() {
     local libdir f
@@ -285,10 +310,12 @@ dpdk_has_mlx5() {
     return 1
 }
 
+# An Ethernet card. One in InfiniBand mode (class 0x0207) is no port for netgen.
 mellanox_card_present() {
-    local f
-    for f in /sys/bus/pci/devices/*/vendor; do
-        if [[ -r "$f" && "$(cat "$f")" == "0x15b3" ]]; then return 0; fi
+    local dev
+    for dev in /sys/bus/pci/devices/*; do
+        [[ -r "$dev/vendor" && -r "$dev/class" ]] || continue
+        if [[ "$(cat "$dev/vendor")" == "0x15b3" && "$(cat "$dev/class")" == 0x0200* ]]; then return 0; fi
     done
     return 1
 }
@@ -309,6 +336,24 @@ vfio_card_present() {
 # Files that a DPDK build needs to include the driver for NVIDIA/Mellanox cards.
 mlx5_build_files_present() {
     [[ -f /usr/include/infiniband/mlx5dv.h ]]
+}
+
+# Building takes 10-40 minutes. Without the RDMA files the result can't drive an
+# NVIDIA/Mellanox card, and all of it has to be done again after 'Setup RDMA'.
+# So say it before the build. A person who wants it for other cards can go on.
+check_rdma_before_build() {
+    if [[ -n "$DPDK_PC" || "$SKIP_BUILD" == "1" ]]; then return 0; fi
+    if ! mellanox_card_present || mlx5_build_files_present; then return 0; fi
+    log_info "This server has an NVIDIA/Mellanox card. DPDK can only use it when it is built after RDMA was set up."
+    if [[ "$AUTO_MODE" != "1" ]] \
+            && [[ $(prompt_yes_no "Build DPDK now, only for the other cards of this server?" n) == "y" ]]; then
+        return 0
+    fi
+    fail failed "RDMA has to be set up first, or DPDK can't use the NVIDIA/Mellanox card of this server. Run 'Setup RDMA' in the client, then install DPDK."
+    if vfio_card_present; then
+        log_info "To build DPDK only for the other cards, run this without --auto: sudo bash $SCRIPT_DIR/install_dpdk.sh"
+    fi
+    return 1
 }
 
 # Sets DPDK_PC to the DPDK to use, or to nothing when one must be built.
@@ -488,6 +533,10 @@ source_reachable() {
 # Is there anything to download, and can it be downloaded?
 check_internet() {
     local missing
+    if [[ $TX_WORKER_DONE -eq 1 ]]; then
+        log_success "DPDK and netgen's sender are already here: no download needed"
+        return 0
+    fi
     missing="$(missing_essentials)"
     if [[ -n "$missing" ]]; then
         log_info "Packages to download: $missing"
@@ -513,14 +562,17 @@ check_internet() {
 
 # ─── packages ────────────────────────────────────────────────────────────────
 
-# Seconds to wait for another program that is installing packages.
+# Seconds to wait for another program that is installing packages, for the whole
+# run and not for every command again.
 APT_LOCK_WAIT=600
-APT_LOCKED=0
+APT_WAITED=0
+APT_LOCKED=0          # 1 when the last apt command gave up waiting
 
 # Runs an apt command and shows its output. On a fresh server the automatic
 # updates often hold the package lock for some minutes: wait, but not forever.
 apt_run() {
-    local cmd="$1" part rc start=$SECONDS
+    local cmd="$1" part rc start=$SECONDS before=$APT_WAITED
+    APT_LOCKED=0
     part="$(mktemp)"
     while :; do
         rc=0
@@ -532,11 +584,12 @@ apt_run() {
                 -e 'Unable to lock' -e 'is locked by another process' "$part" >/dev/null; then
             break
         fi
-        if [[ $((SECONDS - start)) -ge $APT_LOCK_WAIT ]]; then
+        APT_WAITED=$((before + SECONDS - start))
+        if [[ $APT_WAITED -ge $APT_LOCK_WAIT ]]; then
             APT_LOCKED=1
             break
         fi
-        log_info "Another program is installing packages on this server. Waiting for it to finish ($((SECONDS - start)) of at most $APT_LOCK_WAIT seconds)..."
+        log_info "Another program is installing packages on this server. Waiting for it to finish ($APT_WAITED of at most $APT_LOCK_WAIT seconds)..."
         sleep 10
         : > "$part"
     done
@@ -564,6 +617,10 @@ apt_refresh() {
         fi
     done
     if [[ $APT_UPDATE_SUCCESS -eq 1 ]]; then return 0; fi
+    if [[ $APT_LOCKED -eq 1 ]]; then
+        log_info "Another program still holds the package lists. Going on with the lists that are here."
+        return 0
+    fi
     # Often one unrelated package source is broken. The others still work.
     log_info "Not every package source of this server answered. Going on with the lists that are here."
     if grep -c -E 'NO_PUBKEY|no longer signed|404 +Not Found' "$APT_LOG" >/dev/null 2>&1; then
@@ -683,10 +740,21 @@ step_preflight() {
     elif [[ "$REBUILD" == "1" ]]; then
         log_info "DPDK will be built again, as asked"
     elif [[ -n "$(dpdk_pc_dirs)" ]]; then
-        log_info "The DPDK on this server can't drive its NVIDIA/Mellanox card. It will be built again."
+        log_info "The DPDK on this server can't drive its NVIDIA/Mellanox card. One that can has to be built."
     else
         log_info "DPDK is not installed yet"
     fi
+
+    # Programs that fit are used as they are: on a server without build tools or
+    # internet nothing is missing then. pkg-config is how the server finds DPDK.
+    if [[ -n "$DPDK_PC" ]] && command -v pkg-config >/dev/null 2>&1; then
+        if worker_is_current tx_worker; then
+            log_success "netgen's DPDK sender is up to date and starts"
+            TX_WORKER_DONE=1
+        fi
+        if worker_is_current rx_worker; then RX_WORKER_DONE=1; fi
+    fi
+    check_rdma_before_build
 
     # The build needs about 2 GB. /opt and /usr/local can be separate disks.
     local path avail low_space=0
@@ -729,6 +797,11 @@ step_detect_dpdk_source() {
 
     if [[ -n "$DPDK_PC" ]]; then
         log_info "Not needed: the DPDK that is already installed is used"
+        _netgen_dpdk_set source_ready not_needed
+        return 0
+    fi
+    if [[ "$SKIP_BUILD" == "1" ]]; then
+        log_info "Not needed: DPDK is not built this time (--skip-build)"
         _netgen_dpdk_set source_ready not_needed
         return 0
     fi
@@ -930,6 +1003,11 @@ deps_optional="libbpf-dev libxdp-dev"
 step_install_dependencies() {
     log_step "Step 4: Installing Build Dependencies"
 
+    if [[ $TX_WORKER_DONE -eq 1 && $RX_WORKER_DONE -eq 1 ]]; then
+        log_info "Not needed: nothing has to be built"
+        _netgen_dpdk_set deps_ready not_needed
+        return 0
+    fi
     # Only a report. What is missing is worked out package by package below:
     # the few names it checks are not everything the build needs.
     check_dpdk_dependencies || true
@@ -937,7 +1015,7 @@ step_install_dependencies() {
     if [[ "$AUTO_MODE" != "1" ]]; then
         if [[ $(prompt_yes_no "Run apt install for DPDK build dependencies?") != "y" ]]; then
             log_warning "Skipping dependency installation"
-            if [[ -n "$(missing_essentials)" ]] \
+            if [[ $TX_WORKER_DONE -eq 0 && -n "$(missing_essentials)" ]] \
                     && [[ $(prompt_yes_no "Packages are missing: $(missing_essentials). Continue anyway? (may fail later)" n) != "y" ]]; then
                 fail failed "The build packages were not installed, as you asked."
                 exit 1
@@ -985,6 +1063,10 @@ step_install_dependencies() {
     missing="$(missing_essentials)"
     if [[ -n "$missing" ]]; then
         _netgen_dpdk_set deps_ready degraded
+        if [[ $TX_WORKER_DONE -eq 1 ]]; then
+            log_info "Still missing: $missing. Only netgen's DPDK receiver would need them."
+            return 0
+        fi
         fail failed "$(why_missing "$missing")"
         return 1
     fi
@@ -1026,10 +1108,14 @@ step_build_dpdk() {
         return 0
     fi
 
-    # Beside NVIDIA's DPDK, ours gets a folder of its own: in /usr/local its
-    # libraries could be loaded by DOCA programs instead of the right ones.
+    # Beside somebody else's DPDK, ours gets a folder of its own. In /usr/local
+    # it would replace one that is there, and one in /usr/lib or NVIDIA's DOCA
+    # would no longer be the one that other programs find.
     local prefix="/usr/local"
-    if [[ -d /opt/mellanox/dpdk ]]; then prefix="/opt/netgen-dpdk"; fi
+    if [[ -d "$OWN_DPDK_PREFIX" || -d /opt/mellanox/dpdk ]] || other_dpdk_here; then
+        prefix="$OWN_DPDK_PREFIX"
+        log_info "netgen's DPDK goes into a folder of its own: $prefix. Another DPDK on this server is not changed."
+    fi
 
     # Drivers we always disable on x86_64:
     #   net/mana         — Microsoft Azure card; needs libibverbs symbols that
@@ -1071,10 +1157,10 @@ step_build_dpdk() {
     fi
 
     log_info "Installing DPDK to $prefix..."
-    # A link of ours to another DPDK must not be written through.
+    # A link of ours whose DPDK is gone must not be written through.
     local f
     for f in libdpdk.pc libdpdk-libs.pc; do
-        if [[ -L "/usr/local/lib/$MULTIARCH/pkgconfig/$f" ]]; then
+        if [[ "$prefix" == "/usr/local" && -L "/usr/local/lib/$MULTIARCH/pkgconfig/$f" ]]; then
             rm -f "/usr/local/lib/$MULTIARCH/pkgconfig/$f"
         fi
     done
@@ -1092,6 +1178,11 @@ step_build_dpdk() {
     if [[ -z "$DPDK_PC" ]]; then
         fail failed "DPDK was installed to $prefix, but its files were not found there."
         return 1
+    fi
+    if [[ "$prefix" == "/usr/local" ]]; then
+        # So that a later run knows it as ours and may replace it.
+        { mkdir -p "$STAMP_DIR" && cksum < "$DPDK_PC/libdpdk.pc" > "$STAMP_DIR/dpdk.installed"; } \
+            || log_info "Could not store in $STAMP_DIR that this DPDK is netgen's"
     fi
     ldconfig || true
     log_success "DPDK built and installed successfully"
@@ -1154,10 +1245,10 @@ build_worker() {
 }
 WORKER_PROBLEM=""
 
-# From which source a worker was built, to see later whether it is up to date.
-STAMP_DIR=/usr/local/share/netgen
+# From which source and with which DPDK a worker was built, to see later
+# whether it is up to date.
 worker_source_id() {
-    cksum < "$SCRIPT_DIR/$1/$1.c" 2>/dev/null || true
+    echo "$(cksum < "$SCRIPT_DIR/$1/$1.c" 2>/dev/null || true) with DPDK $(dpdk_version "$DPDK_PC") in $(dpdk_libdir "$DPDK_PC")"
 }
 worker_is_current() {
     [[ -x "/usr/local/bin/$1" && -f "$STAMP_DIR/$1.source" ]] \
@@ -1168,17 +1259,17 @@ remember_worker_source() {
     { mkdir -p "$STAMP_DIR" && worker_source_id "$1" > "$STAMP_DIR/$1.source"; } 2>/dev/null || true
 }
 
-# The server and netgen-upgrade ask pkg-config for DPDK in its usual places. A
-# DPDK somewhere else gets a link there; one that is already there is kept.
+# pkg-config only looks into the usual places. A DPDK in /opt gets a link there,
+# unless somebody else's DPDK is there: other programs must go on finding that
+# one, and the server also looks into $OWN_DPDK_PREFIX.
 make_dpdk_visible() {
     local dir="/usr/local/lib/$MULTIARCH/pkgconfig" f
     case "$DPDK_PC" in /usr/local/*|/usr/lib*) return 0 ;; esac
+    if other_dpdk_here; then return 0; fi
     mkdir -p "$dir" || return 0
     for f in libdpdk.pc libdpdk-libs.pc; do
         [[ -f "$DPDK_PC/$f" ]] || continue
-        if [[ -L "$dir/$f" || ! -e "$dir/$f" ]]; then
-            ln -sfn "$DPDK_PC/$f" "$dir/$f" || true
-        fi
+        ln -sfn "$DPDK_PC/$f" "$dir/$f" || true
     done
     log_info "The DPDK in $(dpdk_libdir "$DPDK_PC") is now also found by the netgen server"
 }
@@ -1206,6 +1297,7 @@ step_build_tx_worker() {
     # The admin console also looks into these folders. The script can run from
     # a git checkout, so link the program there. -ef: the same file already.
     local _txw="$SCRIPT_DIR/tx_worker/build/tx_worker" canon
+    if [[ ! -x "$_txw" ]]; then return 0; fi     # not built this time
     for canon in /opt/netgen/resources/dpdk/tx_worker/build \
                  /opt/OSTG/resources/dpdk/tx_worker/build; do
         if [[ -d "$(dirname "$canon")" && ! "$_txw" -ef "$canon/tx_worker" ]]; then
@@ -1220,6 +1312,11 @@ step_build_tx_worker() {
 step_build_rx_worker() {
     log_step "Step 6.5: Building rx_worker Application"
 
+    if [[ $RX_WORKER_DONE -eq 1 ]]; then
+        log_info "Already built"
+        _netgen_dpdk_set rx_worker_built ok
+        return 0
+    fi
     if build_worker rx_worker; then
         remember_worker_source rx_worker
         _netgen_dpdk_set rx_worker_built ok
@@ -1230,21 +1327,59 @@ step_build_rx_worker() {
     _netgen_dpdk_set rx_worker_built failed
 }
 
-# The highest number of hugepages that another file of this server asks for.
+# The number of hugepages that a settings file asks for, 0 for none.
+hugepages_in_file() {
+    local n=""
+    if [[ -r "$1" ]]; then
+        n="$(sed -n -e 's/^[[:space:]]*vm[./]nr_hugepages[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+                    -e 's/^w .*hugepages-2048kB.nr_hugepages .* \([0-9][0-9]*\)$/\1/p' "$1" | tail -1)"
+    fi
+    echo "${n:-0}"
+}
+
+# The highest number that another file of this server asks for.
 hugepages_set_elsewhere() {
     local f n max=0
     for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf; do
-        [[ -r "$f" && "$f" != "$1" ]] || continue
-        n="$(sed -n 's/^[[:space:]]*vm[./]nr_hugepages[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$f" | tail -1)"
-        if [[ -n "$n" && $n -gt $max ]]; then max=$n; fi
+        [[ "$f" != "$1" ]] || continue
+        n="$(hugepages_in_file "$f")"
+        if [[ $n -gt $max ]]; then max=$n; fi
     done
     echo "$max"
+}
+
+# The number of 2 MB pages in the boot settings: "hugepages=N", which counts
+# pages of the size named before it, else of the usual size ($1, in KB). N can
+# also be one number per memory node: "0:512,1:512".
+hugepages_at_boot() {
+    local size="$1" word n=0
+    local words=()
+    { read -r -a words < /proc/cmdline; } 2>/dev/null || true
+    for word in ${words[@]+"${words[@]}"}; do
+        case "$word" in
+            hugepagesz=2[Mm]|hugepagesz=2048[Kk]) size=2048 ;;
+            hugepagesz=*) size=other ;;
+            hugepages=*)
+                if [[ "$size" == "2048" ]]; then
+                    n="$(echo "${word#hugepages=}" | tr ',' '\n' | awk -F: '{ sum += $NF } END { print sum + 0 }')"
+                fi ;;
+        esac
+    done
+    echo "$n"
 }
 
 read_number() {
     local n
     n="$(cat "$1" 2>/dev/null || true)"
     if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; else echo 0; fi
+}
+
+# Why DPDK can't send for want of hugepages; empty when it can.
+HUGEPAGES_PROBLEM=""
+no_hugepages() {
+    log_warning "$1"
+    HUGEPAGES_PROBLEM="$1"
+    _netgen_dpdk_set hugepages_configured failed
 }
 
 # Step 7: Configure hugepages
@@ -1254,12 +1389,12 @@ step_configure_hugepages() {
     local sysctl_conf="/etc/sysctl.d/99-netgen-hugepages.conf"
     local tmpfiles_conf="/etc/tmpfiles.d/netgen-hugepages.conf"
     if [[ ! -e /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages ]]; then
-        log_warning "The kernel of this server has no 2 MB hugepages"
-        add_todo "DPDK needs hugepages, and the kernel of this server offers no 2 MB ones."
-        _netgen_dpdk_set hugepages_configured failed
+        no_hugepages "DPDK needs hugepages, and the kernel of this server offers no 2 MB ones."
         return 0
     fi
 
+    # netgen's sender needs 64 of them (128 MB) at least.
+    local minimum=64
     local current giant default_kb available_mb
     current="$(read_number /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages)"
     giant="$(read_number /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages)"
@@ -1275,8 +1410,10 @@ step_configure_hugepages() {
 
     # 2 GB is enough for normal use. Reserved memory is lost for everything else
     # on the server, so take at most a quarter of what is free now.
-    local pages=1024 limit=$(((available_mb + current * 2) / 8))
+    local pages=1024 limit=$(((available_mb + current * 2) / 8)) keep
     if [[ $pages -gt $limit ]]; then pages=$limit; fi
+    # What is asked for at every start of the server.
+    keep=$pages
 
     if [[ "$AUTO_MODE" != "1" ]]; then
         log_info "This server has $current hugepages of 2 MB"
@@ -1287,15 +1424,16 @@ step_configure_hugepages() {
             input="$(prompt_input "Enter number of 2MB hugepages" "$pages")"
         done
         pages="$input"
-    elif [[ $pages -lt 64 && $current -lt 64 ]]; then
-        log_warning "This server has too little free memory for hugepages ($available_mb MB free)"
-        add_todo "DPDK needs hugepages, but only $available_mb MB of memory are free. Free some memory, then set them in the admin console (Hugepages)."
-        _netgen_dpdk_set hugepages_configured failed
+        keep="$input"
+    elif [[ $pages -lt $minimum && $current -lt $minimum ]]; then
+        no_hugepages "DPDK needs hugepages, but only $available_mb MB of memory are free. Free some memory, then set them in the admin console (Hugepages)."
         return 0
     elif [[ $current -ge $pages ]]; then
-        # Somebody set up more, for something else: never make it less.
+        # Somebody set up more, for something else: never make it less now. But
+        # don't take that memory at every start: it can be for one test only.
         log_success "Enough hugepages are already set up: $current of 2 MB"
         pages=$current
+        if [[ $keep -lt $minimum ]]; then keep=$minimum; fi
     fi
 
     if [[ $current -ne $pages ]]; then
@@ -1307,48 +1445,58 @@ step_configure_hugepages() {
         set -e
         current="$(read_number /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages)"
     fi
-    if [[ $current -ge $pages ]]; then
+    if [[ $current -ge $minimum && $current -ge $pages ]]; then
         log_success "Hugepages configured: $current pages of 2 MB"
         _netgen_dpdk_set hugepages_configured ok
-    elif [[ $current -gt 0 ]]; then
+    elif [[ $current -ge $minimum ]]; then
         log_warning "Only $current of $pages hugepages could be set up: the free memory is in too small pieces"
         add_todo "Only $current of $pages hugepages could be set up. After the next restart of the server all of them are there."
         _netgen_dpdk_set hugepages_configured partial
+    elif [[ $pages -lt $minimum ]]; then     # typed in by hand
+        no_hugepages "DPDK can't send with $pages hugepages of 2 MB: it needs $minimum at least."
     else
-        log_warning "No hugepages could be set up: the free memory is in too small pieces"
-        add_todo "DPDK can't send yet: no hugepages could be set up. After the next restart of the server they are there."
-        _netgen_dpdk_set hugepages_configured failed
+        no_hugepages "Only $current of $pages hugepages could be set up, because the free memory is in too small pieces, so DPDK can't send yet. Restart the server: at its next start they are set up."
     fi
 
-    # Keep them after a restart. Another file can ask for more: files are read
-    # in the order of their names and the last one wins, so ours must not
-    # lower that.
+    # Keep them after a restart. Another place can ask for more: files are read
+    # after the boot settings and in the order of their names, and the last one
+    # wins, so ours must not lower that. Neither a number that somebody set in
+    # the admin console: it is in our file.
     if [[ -n "$default_kb" && "$default_kb" != "2048" ]]; then
         # vm.nr_hugepages counts pages of the default size. Where that is 1 GB,
         # 1024 of them would take all the memory.
         rm -f "$sysctl_conf"
+        local n
+        n="$(hugepages_at_boot "$default_kb")"
+        if [[ $n -gt $keep ]]; then keep=$n; fi
+        n="$(hugepages_in_file "$tmpfiles_conf")"
+        if [[ "$AUTO_MODE" == "1" && $n -gt $keep ]]; then keep=$n; fi
         if mkdir -p /etc/tmpfiles.d && printf '%s\n%s\n' \
                 "# Written by Netgen install_dpdk.sh: hugepages of 2 MB for DPDK." \
-                "w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages - - - - $pages" \
+                "w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages - - - - $keep" \
                 > "$tmpfiles_conf"; then
             log_success "Hugepages persisted: $tmpfiles_conf"
         fi
         return 0
     fi
-    local elsewhere
+    local elsewhere at_boot own
     elsewhere="$(hugepages_set_elsewhere "$sysctl_conf")"
-    if [[ $elsewhere -ge $pages && ! -e "$sysctl_conf" ]]; then
-        log_info "Another file of this server already asks for $elsewhere hugepages at every start"
+    at_boot="$(hugepages_at_boot 2048)"
+    if [[ $at_boot -gt $elsewhere ]]; then elsewhere=$at_boot; fi
+    if [[ $elsewhere -ge $keep && ! -e "$sysctl_conf" ]]; then
+        log_info "The settings of this server already ask for $elsewhere hugepages at every start"
         return 0
     fi
-    if [[ $elsewhere -gt $pages ]]; then pages=$elsewhere; fi
+    own="$(hugepages_in_file "$sysctl_conf")"
+    if [[ "$AUTO_MODE" == "1" && $own -gt $keep ]]; then keep=$own; fi
+    if [[ $elsewhere -gt $keep ]]; then keep=$elsewhere; fi
     if mkdir -p /etc/sysctl.d && cat > "$sysctl_conf" <<EOT
 # Written by Netgen install_dpdk.sh: hugepages of 2 MB for DPDK, set at every
 # start of the server.
-vm.nr_hugepages = $pages
+vm.nr_hugepages = $keep
 EOT
     then
-        log_success "Hugepages persisted: $sysctl_conf"
+        log_success "Hugepages persisted: $sysctl_conf ($keep at every start)"
     else
         log_warning "Could not write $sysctl_conf: the hugepages are gone after a restart"
     fi
@@ -1390,8 +1538,14 @@ iommu_active() {
     return 1
 }
 
+iommu_left_off() {
+    log_info "IOMMU is off. The boot settings of this server are not changed."
+    _netgen_dpdk_set iommu_configured off
+    add_todo "IOMMU is off. Only Intel and Broadcom cards need it for DPDK; NVIDIA/Mellanox cards work without it. Switch it on in the admin console (Configure IOMMU). It needs a reboot."
+}
+
 # v0.5.51: Intel and Broadcom cards are handed to DPDK through vfio-pci, and
-# that needs the IOMMU. When run by hand, switch it on in the boot settings.
+# that needs the IOMMU. A person can have it switched on in the boot settings.
 step_configure_iommu() {
     log_step "Step 7b: Configuring IOMMU (kernel cmdline)"
 
@@ -1403,9 +1557,7 @@ step_configure_iommu() {
     if [[ "$AUTO_MODE" == "1" ]]; then
         # The boot settings are not changed without a person who agrees: a
         # mistake there keeps the server from starting, and it needs a reboot.
-        log_info "IOMMU is off. The boot settings of this server are not changed."
-        _netgen_dpdk_set iommu_configured off
-        add_todo "IOMMU is off. Only Intel and Broadcom cards need it for DPDK; NVIDIA/Mellanox cards work without it. Switch it on in the admin console (Configure IOMMU). It needs a reboot."
+        iommu_left_off
         return 0
     fi
 
@@ -1460,6 +1612,12 @@ step_configure_iommu() {
         log_warning "GRUB already has IOMMU params; reboot required to activate"
         netgen_mark_reboot_required "IOMMU enabled in GRUB but not yet active"
         _netgen_dpdk_set iommu_configured pending_reboot
+        return 0
+    fi
+
+    log_info "The IOMMU is off. Intel and Broadcom cards need it for DPDK; NVIDIA/Mellanox cards don't."
+    if [[ $(prompt_yes_no "Change the boot settings of this server to switch it on ($grub_file)? It needs a reboot." n) != "y" ]]; then
+        iommu_left_off
         return 0
     fi
 
@@ -1817,8 +1975,8 @@ check_dpdk_usable() {
         USABLE_PROBLEM="netgen's DPDK sender doesn't find its DPDK libraries."
         return 1
     fi
-    # Without PKG_CONFIG_PATH: that is how the server asks.
-    if ! env -u PKG_CONFIG_PATH pkg-config --exists libdpdk; then
+    # Only with netgen's own folder: that is how the server asks.
+    if ! PKG_CONFIG_PATH="$OWN_DPDK_PREFIX/lib/$MULTIARCH/pkgconfig" pkg-config --exists libdpdk; then
         USABLE_PROBLEM="DPDK was installed, but pkg-config doesn't find it, so the netgen server wouldn't either."
         return 1
     fi
@@ -1838,9 +1996,22 @@ step_verification() {
         fail failed "$USABLE_PROBLEM"
         return 1
     fi
-    log_success "DPDK $(dpdk_version "$DPDK_PC") works and netgen's sender starts"
+    log_success "DPDK $(dpdk_version "$DPDK_PC") is installed and netgen's sender starts"
+    # Starting is not sending: that needs hugepages and a card with a driver.
+    if [[ -n "$HUGEPAGES_PROBLEM" ]]; then
+        fail failed "$HUGEPAGES_PROBLEM"
+        return 1
+    fi
     if mellanox_card_present && ! dpdk_has_mlx5 "$DPDK_PC"; then
-        add_todo "This server has an NVIDIA/Mellanox card, and DPDK can't use it yet. Set up RDMA first (install_rdma.sh, or 'Setup RDMA' in the client), then install DPDK again."
+        OK_NOTE="DPDK can't use the NVIDIA/Mellanox card of this server yet. Set up RDMA first (install_rdma.sh, or 'Setup RDMA' in the client), then install DPDK again."
+        if mlx5_build_files_present; then
+            OK_NOTE="DPDK can't use the NVIDIA/Mellanox card of this server: it was built without the driver for it. The output of the build shows why."
+        fi
+        if ! vfio_card_present; then
+            fail failed "$OK_NOTE"
+            return 1
+        fi
+        add_todo "$OK_NOTE"
     fi
     # The long report is for a person who set things up by hand.
     if [[ "$AUTO_MODE" != "1" ]]; then
@@ -1854,6 +2025,8 @@ step_summary() {
     # part, never a fixed "success".
     if [[ "$RESULT_STATE" == "ok" ]]; then
         log_step "DPDK Is Ready"
+    elif [[ "$RESULT_STATE" == "skipped" ]]; then
+        log_step "DPDK Was Not Built"
     else
         log_step "DPDK Is Not Ready"
     fi
@@ -1868,12 +2041,14 @@ step_summary() {
         esac
     done
     echo ""
-    if [[ "$RESULT_STATE" != "ok" ]]; then
+    if [[ "$RESULT_STATE" == "skipped" ]]; then
+        log_info "$FAIL_REASON"
+    elif [[ "$RESULT_STATE" != "ok" ]]; then
         log_error "DPDK is not ready: $FAIL_REASON"
         log_info "netgen itself is not affected: it goes on sending without DPDK."
-        return 0
-    fi
-    if [[ $_overall_ok -eq 1 ]]; then
+    elif [[ -n "$OK_NOTE" ]]; then
+        log_success "DPDK is installed, but not for every card of this server (see below)"
+    elif [[ $_overall_ok -eq 1 ]]; then
         log_success "DPDK installation completed successfully"
     else
         log_success "DPDK is installed, but not every part of it (see above)"
@@ -1895,8 +2070,10 @@ step_summary() {
             echo "  - $line"
         done
         echo "Reboot with: sudo systemctl reboot"
-        SUMMARY_DONE=1
-        exit 75
+        if [[ "$RESULT_STATE" == "ok" ]]; then
+            SUMMARY_DONE=1
+            exit 75
+        fi
     fi
 }
 
@@ -1943,7 +2120,7 @@ usage() {
     echo "                      software of the server are left alone"
     echo "  --rebuild           Build DPDK again even if one is already installed"
     echo "  --workers-only      Only build netgen's tx_worker and rx_worker again"
-    echo "  --skip-build        Skip DPDK build step"
+    echo "  --skip-build        Only install the packages that DPDK needs (exit code 4)"
     echo "  --dpdk-dir DIR      Specify DPDK source directory"
     echo "  --help, -h          Show this help"
 }
@@ -2012,18 +2189,29 @@ main() {
     step_detect_dpdk_source
     step_install_dependencies
     # A DPDK that was here before must prove that netgen can use it.
-    if [[ -n "$DPDK_PC" ]]; then
+    if [[ -n "$DPDK_PC" && $TX_WORKER_DONE -eq 0 ]]; then
         if build_worker tx_worker; then
             TX_WORKER_DONE=1
         else
             log_info "netgen can't use the DPDK that is already here: $WORKER_PROBLEM."
             log_info "It is left as it is, and netgen gets a DPDK of its own."
             DPDK_PC=""
+            RX_WORKER_DONE=0
+            check_rdma_before_build
             step_detect_dpdk_source
             step_install_dependencies
         fi
     fi
     step_build_dpdk
+    if [[ -z "$DPDK_PC" ]]; then
+        # Only when it was asked for, so it is no failure.
+        RESULT_STATE="skipped"
+        FAIL_REASON="DPDK itself was not built, as asked."
+        if [[ -z "$(missing_essentials)" ]]; then
+            FAIL_REASON="The packages that DPDK needs are installed. $FAIL_REASON"
+        fi
+        exit 4
+    fi
     step_build_tx_worker
     # rx_worker is optional: a failure there doesn't stop the rest.
     step_build_rx_worker

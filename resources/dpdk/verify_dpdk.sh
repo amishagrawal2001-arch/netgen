@@ -11,6 +11,8 @@ echo ""
 
 # 1. Check DPDK library installation
 echo "1. DPDK Library Status:"
+# Beside another DPDK on this server, netgen's own is in this folder.
+export PKG_CONFIG_PATH="/opt/netgen-dpdk/lib/$(uname -m)-linux-gnu/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 if pkg-config --exists libdpdk 2>/dev/null; then
     DPDK_VERSION=$(pkg-config --modversion libdpdk)
     echo "   ✅ DPDK library found: version $DPDK_VERSION"

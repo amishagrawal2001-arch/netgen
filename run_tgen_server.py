@@ -18198,10 +18198,12 @@ def dpdk_status():
         
         # Check for DPDK libraries
         try:
+            from utils.dpdk_tx_worker import pkg_config_env
             result = subprocess.run(
                 ["pkg-config", "--exists", "libdpdk"],
                 capture_output=True,
-                timeout=5
+                timeout=5,
+                env=pkg_config_env(),
             )
             dpdk_installed = result.returncode == 0
         except Exception:
@@ -18247,7 +18249,7 @@ def dpdk_status():
         try:
             r = subprocess.run(
                 ["pkg-config", "--modversion", "libdpdk"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, env=pkg_config_env(),
             )
             if r.returncode == 0:
                 dpdk_version = r.stdout.strip() or None
@@ -19172,10 +19174,12 @@ def dpdk_verify():
         
         # Check DPDK libraries
         try:
+            from utils.dpdk_tx_worker import pkg_config_env
             result = subprocess.run(
                 ["pkg-config", "--exists", "libdpdk"],
                 capture_output=True,
-                timeout=5
+                timeout=5,
+                env=pkg_config_env(),
             )
             dpdk_libraries = result.returncode == 0
             if dpdk_libraries:
@@ -19183,7 +19187,8 @@ def dpdk_verify():
                     ["pkg-config", "--modversion", "libdpdk"],
                     capture_output=True,
                     text=True,
-                    timeout=5
+                    timeout=5,
+                    env=pkg_config_env(),
                 )
                 if version_result.returncode == 0:
                     messages.append(f"DPDK version: {version_result.stdout.strip()}")
@@ -22790,9 +22795,10 @@ def api_admin_health():
     }
     # DPDK libs presence
     try:
+        from utils.dpdk_tx_worker import pkg_config_env
         result = subprocess.run(
             ["pkg-config", "--modversion", "libdpdk"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, timeout=5, env=pkg_config_env(),
         )
         if result.returncode == 0:
             out["dpdk"] = {"installed": True, "version": (result.stdout or "").strip()}
