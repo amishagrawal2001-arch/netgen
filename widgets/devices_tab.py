@@ -11734,9 +11734,7 @@ class DevicesTab(QWidget):
         `left_out`: devices Start skipped, `protocol` is pending removal there.
 
         A 404 to a Stop means the server has no such device or container:
-        nothing is left running there, so it is listed apart. It is still
-        shown, because the device may be on another server: BGP and OSPF ask
-        the selected one."""
+        nothing is left running there, so it is listed apart."""
         missing = [f for f in failures if action == "stop" and f[2] == 404]
         failed = [f for f in failures if f not in missing]
         title = f"{protocol} {action.capitalize()} Failed"
@@ -11749,8 +11747,7 @@ class DevicesTab(QWidget):
         else:
             title = f"{protocol} Marked for Removal"
         if missing:
-            where = "their" if protocol == "IS-IS" else "the selected"
-            summary.append(f"{len(missing)} of {total} device(s) not found on {where} "
+            summary.append(f"{len(missing)} of {total} device(s) not found on their "
                            f"server, so there was nothing to stop.")
         if left_out:
             summary.append(f"{len(left_out)} device(s) not started: {protocol} is marked for removal "
@@ -11871,14 +11868,12 @@ class DevicesTab(QWidget):
         for device_info in devices_with_protocol:
             device_name = device_info.get("Device Name", "Unknown")
             device_id = device_info.get("device_id")
-            device_url = server_url
-            if protocol == "IS-IS":
-                # v0.5.428: its own server, as Apply and Delete
-                device_url = self.isis_handler._isis_server_url(device_info, server_url)
-                if not device_url:
-                    unreachable.append((device_name, "its server ("
-                                        f"{self.isis_handler._isis_missing_tg(device_info)}) is not in this client", None))
-                    continue
+            # v0.5.428: its own server, as Apply and Delete
+            device_url = self.isis_handler._isis_server_url(device_info, server_url)
+            if not device_url:
+                unreachable.append((device_name, "its server ("
+                                    f"{self.isis_handler._isis_missing_tg(device_info)}) is not in this client", None))
+                continue
             payload = {
                 "device_id": device_id,
                 "device_name": device_name,
@@ -11902,23 +11897,23 @@ class DevicesTab(QWidget):
                 payload["selected_neighbors"] = neighbors
 
             if protocol == "BGP" and action == "stop":
-                url = f"{server_url}/api/device/bgp/stop"
+                url = f"{device_url}/api/device/bgp/stop"
                 # Interim "Stopping" paint happens on the UI thread
                 # BEFORE the worker fires so the operator sees
                 # immediate feedback on a slow / unreachable server.
                 self._set_bgp_interim_stopping_state(device_name, payload.get("selected_neighbors", []))
             elif protocol == "BGP" and action == "start":
-                url = f"{server_url}/api/device/bgp/start"
+                url = f"{device_url}/api/device/bgp/start"
             elif protocol == "OSPF" and action == "stop":
-                url = f"{server_url}/api/device/ospf/stop"
+                url = f"{device_url}/api/device/ospf/stop"
             elif protocol == "OSPF" and action == "start":
-                url = f"{server_url}/api/device/ospf/start"
+                url = f"{device_url}/api/device/ospf/start"
             elif protocol == "IS-IS" and action == "stop":
                 url = f"{device_url}/api/device/isis/stop"
             elif protocol == "IS-IS" and action == "start":
                 url = f"{device_url}/api/device/isis/start"
             else:
-                url = f"{server_url}/api/device/{action}"
+                url = f"{device_url}/api/device/{action}"
 
             _jobs.append({"url": url, "payload": payload, "device_name": device_name})
 

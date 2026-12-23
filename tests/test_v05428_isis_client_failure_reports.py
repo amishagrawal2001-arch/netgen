@@ -1567,8 +1567,7 @@ def test_stop_404_does_not_say_it_may_still_be_running(env, protocol, key, slug,
     assert "Failed" not in seen["title"] and protocol in seen["title"]
     assert "Could not" not in seen["summary"]
     assert "may still be running" not in seen["summary"]
-    where = "their" if protocol == "IS-IS" else "the selected"
-    assert f"2 of 3 device(s) not found on {where} server" in seen["summary"]
+    assert "2 of 3 device(s) not found on their server" in seen["summary"]
     assert [line[:7] for line in seen["results"]] == ["ℹ️ dev2", "ℹ️ dev3"]
     assert all("Device not found" in line for line in seen["results"])
 
@@ -1647,30 +1646,32 @@ def _toggle_isis(env, monkeypatch, starting=True):
 
 
 @pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])
-def test_toggle_isis_asks_the_server_that_runs_the_device(env, starting):
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_toggle_asks_the_server_that_runs_the_device(env, protocol, key, slug, config, starting):
     """As Apply and Delete. Its device on another server got a 404 from the
-    selected one, and its IS-IS went on running."""
-    env.add("dev1", "d1")
-    env.add("dev2", "d2", iface="TG 1 - ngt1")
+    selected one, and its protocol went on running."""
+    env.add("dev1", "d1", protocol=protocol, key=key, config=config)
+    env.add("dev2", "d2", iface="TG 1 - ngt1", protocol=protocol, key=key, config=config)
     act = "start" if starting else "stop"
     env.answer = FAIL_JSON
-    env.tab._toggle_protocol_action("IS-IS", starting=starting)
+    env.tab._toggle_protocol_action(protocol, starting=starting)
     assert env.spin(lambda: env.results)
     assert {u: b["device_id"] for u, b in env.posts} == {
-        f"{SERVER}/api/device/isis/{act}": "d1", f"{OTHER_SERVER}/api/device/isis/{act}": "d2"}
+        f"{SERVER}/api/device/{slug}/{act}": "d1", f"{OTHER_SERVER}/api/device/{slug}/{act}": "d2"}
 
 
 @pytest.mark.parametrize("alone", [False, True])
-def test_toggle_isis_names_a_device_whose_server_is_not_here(env, alone):
-    env.add("dev2", "d2", iface="TG 1 - ngt1")
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_toggle_names_a_device_whose_server_is_not_here(env, protocol, key, slug, config, alone):
+    env.add("dev2", "d2", iface="TG 1 - ngt1", protocol=protocol, key=key, config=config)
     if not alone:
-        env.add("dev1", "d1")
+        env.add("dev1", "d1", protocol=protocol, key=key, config=config)
     _remove_server_tg1(env)
-    env.tab._toggle_protocol_action("IS-IS", starting=False)
+    env.tab._toggle_protocol_action(protocol, starting=False)
     assert env.spin(lambda: env.results)
     assert [b["device_id"] for _, b in env.posts] == ([] if alone else ["d1"])
     seen, = env.results
-    assert f"Could not stop IS-IS on 1 of {1 if alone else 2} device(s)" in seen["summary"]
+    assert f"Could not stop {protocol} on 1 of {1 if alone else 2} device(s)" in seen["summary"]
     assert seen["results"] == ["❌ dev2: its server (TG 1) is not in this client"]
 
 
