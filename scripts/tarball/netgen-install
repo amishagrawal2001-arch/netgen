@@ -187,6 +187,26 @@ def _resolve_install_root(argv: list[str]) -> Path:
 # ─────────────────────────────────────────────────── pre-flight
 
 
+VRF_MODULE_HINT = (
+    "This kernel has no VRF module. BGP, OSPF and IS-IS need it. "
+    "On Ubuntu: apt install linux-modules-extra-{kernel}"
+)
+
+
+def _vrf_module_missing() -> bool:
+    """v0.5.428: True only when modprobe says so; a dry run, so nothing
+    is loaded, and a module built into the kernel counts as present."""
+    if os.path.isdir("/sys/module/vrf"):
+        return False
+    modprobe = shutil.which("modprobe") or shutil.which("modprobe", path="/sbin:/usr/sbin")
+    if not modprobe:
+        return False
+    try:
+        return _run([modprobe, "-n", "vrf"], check=False, capture=True, timeout=30).returncode != 0
+    except Exception:
+        return False
+
+
 def _preflight(install_root: Path, *, force: bool) -> None:
     """Refuse to install if a hard prereq is missing. Each check
     has a CONCRETE remediation message — never a generic "something
@@ -309,6 +329,11 @@ def _preflight(install_root: Path, *, force: bool) -> None:
             "disabled until Docker is installed "
             "(https://docs.docker.com/engine/install/)."
         )
+
+    # 5b. The VRF kernel module (warning only): every BGP / OSPF / IS-IS
+    # device gets its own VRF. Ubuntu cloud images leave the module out.
+    if _vrf_module_missing():
+        logger.warning(f"  - {VRF_MODULE_HINT.format(kernel=os.uname().release)}")
 
     # 6. The bundled venv's Python must actually run.
     venv_py = install_root / "netgen-venv" / "bin" / "python"

@@ -599,6 +599,14 @@ _RUNNING_PID_CMD = (
 
 # Can the server reach both hosts a release download uses? Any answer
 # counts, even an error page. Prints yes or no within about 10 seconds.
+# v0.5.428: "no-vrf <kernel>" when the kernel has no VRF module, as on
+# Ubuntu cloud images. modprobe -n loads nothing and knows built-in ones.
+_VRF_PROBE = "sh -c " + _shquote(
+    'PATH="$PATH:/sbin:/usr/sbin"; '
+    'if [ -d /sys/module/vrf ] || ! command -v modprobe >/dev/null 2>&1 '
+    '|| modprobe -n vrf >/dev/null 2>&1; '
+    'then echo ok; else echo "no-vrf $(uname -r)"; fi')
+
 _GITHUB_CHECK_CMD = "sh -c " + _shquote("""
 see() {
   if command -v curl >/dev/null 2>&1; then
@@ -3431,6 +3439,16 @@ class InstallServerDialog(QDialog):
                 passed.append("docker")
             else:
                 note = "Docker not found: BGP, OSPF and IS-IS need it"
+                self._append_log(f"[test] [warn] {note}\n")
+                notes.append(note)
+
+            # Probe 5b (v0.5.428): the VRF kernel module, a warning too.
+            out, _ = self._test_remote(client, _VRF_PROBE)
+            missing, _, kernel = out.strip().partition(" ")
+            kernel = re.sub(r"[^\w.+-]", "", kernel)
+            if missing == "no-vrf":
+                note = ("The server's kernel has no VRF module: BGP, OSPF and IS-IS need it. "
+                        f"On Ubuntu: sudo apt install linux-modules-extra-{kernel}")
                 self._append_log(f"[test] [warn] {note}\n")
                 notes.append(note)
 

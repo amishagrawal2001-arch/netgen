@@ -479,6 +479,21 @@ def test_install_without_docker_says_the_image_is_included(installer, root, fake
     assert not fake_docker.calls("load") and not fake_docker.calls("build")
 
 
+@pytest.mark.parametrize("script,missing", [("exit 0", False), ("exit 1", True), (None, False)])
+def test_kernel_without_the_vrf_module_is_noticed(installer, tmp_path, monkeypatch, script, missing):
+    """Ubuntu cloud images leave it out; without modprobe nobody knows."""
+    found = None
+    if script:
+        found = tmp_path / "modprobe"
+        found.write_text(f"#!/bin/sh\n[ \"$*\" = \"-n vrf\" ] || exit 9\n{script}\n")
+        found.chmod(0o755)
+    monkeypatch.setattr(installer.os.path, "isdir", lambda p: False)
+    monkeypatch.setattr(installer.shutil, "which", lambda name, path=None: found and str(found))
+    assert installer._vrf_module_missing() is missing
+    monkeypatch.setattr(installer.os.path, "isdir", lambda p: p == "/sys/module/vrf")
+    assert installer._vrf_module_missing() is False
+
+
 def test_main_sets_the_image_up_before_starting_the_server(installer, root, fake_docker, monkeypatch):
     order = []
     monkeypatch.setattr(sys, "argv", ["netgen-install", "--install-root", str(root)])

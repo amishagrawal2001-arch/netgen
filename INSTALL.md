@@ -19,7 +19,7 @@ If you have a Linux box you can SSH into + your operator laptop, the client can 
 8. Click **Install**. The package is checked against its published checksum, installed, and the log streams in the dialog. If the server can't download the package, your computer downloads it and copies it over. You can close the dialog once the install itself is running; it carries on, and re-opening the dialog lets you follow it again
 9. When done, **Server → Add TGEN Chassis** → enter the server's address (port 5050) → green LED = ready
 
-Nothing else needs downloading by hand. **Docker must be installed on the server for BGP, OSPF and IS-IS**; without it the rest still works. The install builds their Docker image (`netgen-frr:latest`) from the internet, so on a server without internet access copy that image from another netgen server (`docker save` there, `docker load` here).
+Nothing else needs downloading by hand. **Docker must be installed on the server for BGP, OSPF, IS-IS and DHCP**; without it the rest still works. The package includes the Docker image they run in, so they need no internet access, and you can install Docker later without running the install again. They also need the kernel's VRF module, which some Ubuntu cloud images leave out (`sudo apt install linux-modules-extra-$(uname -r)`). On a server without internet access the install warns that lldpd and iputils-arping could not be installed and goes on, which can take up to 4 minutes; LLDP neighbours stay empty until you install lldpd, and DPDK and the RDMA tools need a separate install.
 
 If the dialog says the newest release has no server package yet, use **File on this computer** with a package from an earlier release, or [build one](#build-a-tarball-for-a-tag-thats-missing-one).
 

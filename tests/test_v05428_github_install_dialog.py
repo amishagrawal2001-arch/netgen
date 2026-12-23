@@ -10,9 +10,13 @@ macOS + Python 3.14). GitHub, SSH and message boxes are all faked.
 """
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -595,6 +599,7 @@ class Ssh:
         sent.append(cmd)
         for word, text in (('python3', 'Python 3.10.12'), ('df ', '50'),
                            ('systemctl', 'inactive'), ('docker', says['docker']),
+                           ('modprobe', says.get('vrf', 'ok')),
                            ('github', says['github'])):
             if word in cmd:
                 if word == 'github':
@@ -618,6 +623,40 @@ def test(option, docker='yes', github='yes', dlg=None):
     boxes.clear()
     return kind, text, dlg.log_view.toPlainText(), any('github' in c for c in sent)
 """
+
+
+def test_test_connection_reports_a_kernel_without_vrf():
+    _run(_TEST_SSH + r"""
+kind, text, log, asked = test('pkg_server_rb')
+assert 'VRF' not in text + log
+says['vrf'] = 'no-vrf 6.8.0-155-generic\n'
+kind, text, log, asked = test('pkg_server_rb')
+assert kind == 'information' and 'Safe to click Install' in text, 'a warning, not a failure'
+for t in (text, log):
+    assert 'no VRF module: BGP, OSPF and IS-IS need it' in t
+    assert 'sudo apt install linux-modules-extra-6.8.0-155-generic' in t
+print('OK')
+""")
+
+
+@pytest.mark.parametrize("modprobe,want", [
+    ("exit 0", "ok"), ("exit 1", "no-vrf"), (None, "ok")])
+def test_vrf_probe_runs_in_a_plain_shell(tmp_path, modprobe, want):
+    """The real command, with the server's modprobe replaced."""
+    from widgets.install_server_dialog import _VRF_PROBE
+    if os.path.isdir("/sys/module/vrf"):
+        pytest.skip("this machine has VRF loaded")
+    for tool in ("sh", "uname"):
+        os.symlink(shutil.which(tool), tmp_path / tool)
+    if modprobe:
+        (tmp_path / "modprobe").write_text(f"#!/bin/sh\n{modprobe}\n")
+        (tmp_path / "modprobe").chmod(0o755)
+    elif shutil.which("modprobe", path="/sbin:/usr/sbin"):
+        pytest.skip("this machine has a modprobe")
+    out = subprocess.run(_VRF_PROBE, shell=True, capture_output=True, text=True,
+                         env={"PATH": str(tmp_path)}).stdout.split()
+    assert out[0] == want
+    assert len(out) == (2 if want == "no-vrf" else 1)
 
 
 def test_test_connection_reports_docker_and_github():
