@@ -94,6 +94,12 @@ def test_evpn_chip_constructible_without_ui_freeze(monkeypatch):
     from PyQt5.QtWidgets import QApplication
     from widgets import evpn_active_chip
     app = QApplication.instance() or QApplication(sys.argv)
+    # Dialogs of earlier test files can leave timers behind. The dialogs are
+    # gone, and PyQt ends the whole test run on an error in a timer, unless
+    # there is an excepthook. So let them run out here first.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "excepthook", lambda *_error: None)
+        app.processEvents()
     asked, answer = threading.Event(), threading.Event()
 
     def no_answer_yet(*_a, **_kw):
