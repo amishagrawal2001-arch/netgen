@@ -5177,6 +5177,16 @@ def apply_device():
             bgp_config = _bgp_left if bgp_config else {}
         # What the database keeps of the three configs.
         _stored_row = device_db.get_device(device_id) if device_id else None
+        # v0.5.428: neighbors the device no longer has. FRR kept them, and
+        # once the row is written no later Apply knows about them either.
+        if bgp_config and (_stored_row or {}).get("bgp_config"):
+            from utils.bgp import bgp_config_neighbor_names
+            _kept = bgp_config_neighbor_names(dict(bgp_config, route_pools=None))
+            _dropped = [n for n in bgp_config_neighbor_names(dict(_stored_row["bgp_config"], route_pools=None))
+                        if n not in _kept]
+            _err = _bgp_drop_neighbors(device_id, _stored_row, _dropped, _kept) if _dropped else None
+            if _err is not None:
+                return jsonify(_err[0]), _err[1]
         if ospf_config:
             ospf_config = _ospf_config_without_family_timers(
                 keep_ipv4_deleted(ospf_config, (_stored_row or {}).get("ospf_config")))
@@ -12796,13 +12806,15 @@ def _bgp_drop_neighbors(device_id, device, names, kept, in_frr=True):
         if in_frr:
             container, vrf_name, err = _bgp_device_container(device_id, device)
             what = f"Failed to remove BGP neighbor {', '.join(gone or names)}"
-            if err is not None:
+            if err is not None and err[1] != 404:
                 return {"error": f"{what}: {err[0]['error']}"}, err[1]
-            try:
-                remove_bgp_neighbors_from_frr(container, vrf_name, gone, names)
-            except BgpFrrError as exc:
-                logging.error(f"[BGP CONFIGURE] {device_id}: {exc}")
-                return {"error": f"{what}: {exc}"}, 500
+            # (A stopped or missing container is built anew, without them.)
+            if container is not None and container.status not in ("exited", "created", "dead"):
+                try:
+                    remove_bgp_neighbors_from_frr(container, vrf_name, gone, names)
+                except BgpFrrError as exc:
+                    logging.error(f"[BGP CONFIGURE] {device_id}: {exc}")
+                    return {"error": f"{what}: {exc}"}, 500
         for name in names:
             device_db.remove_device_route_pools(device_id, name)
     # An address family without a neighbor has no session.

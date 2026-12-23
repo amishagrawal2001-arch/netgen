@@ -752,6 +752,42 @@ def test_a_neighbor_taken_off_the_list_takes_its_pools_along(rig):
     assert rig.status()["bgp_ipv6_state"] == "Idle"
 
 
+@pytest.mark.parametrize("left", [A4, "10.77.0.9"], ids=["taken-off", "replaced"])
+def test_device_apply_drops_a_neighbor_too(rig, left):
+    """It wrote the row and left the neighbor in FRR, where no later Apply
+    found it: they compare with the row."""
+    both = f"{A4}, {B4}" if left == A4 else B4
+    assert rig.configure(config(v4=both, pools={B4: ["p5"], A6: ["p6"]})) == 200, rig.last
+    others, cfg = rig.others(), config(v4=left, pools={A6: ["p6"]})
+
+    rig.frr.reject[f"no neighbor {B4}"] = "% Failed: something in FRR"
+    assert rig.device_apply(cfg) == 500
+    assert B4 in rig.last["error"] and "something in FRR" in rig.last["error"]
+    assert rig.row()["bgp_config"]["bgp_neighbor_ipv4"] == both
+    rig.frr.reject.clear()
+
+    for apply in (rig.device_apply, rig.configure):
+        assert apply(cfg) == 200, rig.last
+        assert rig.neighbors() == {left: False, A6: False}
+        assert leftovers_of(rig, B4) == [] and rig.others() == others
+        assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", A6}
+        assert rig.row()["bgp_config"]["bgp_neighbor_ipv4"] == left
+
+
+@pytest.mark.parametrize("gone", ["stopped", "missing"])
+def test_device_apply_drops_a_neighbor_without_a_running_container(rig, gone):
+    """The container is built anew from the row."""
+    assert rig.configure(config(v4=f"{A4}, {B4}", pools={B4: ["p5"]})) == 200, rig.last
+    if gone == "stopped":
+        rig.frr.status = "exited"
+    else:
+        del rig.containers[rig.frr.name]
+    rig.device_apply(config(v4=A4))
+    assert "Failed to remove" not in str(rig.last)
+    assert B4 not in rig.db.get_device_route_pools(DEVICE_ID)
+    assert rig.row()["bgp_config"]["bgp_neighbor_ipv4"] == A4
+
+
 def test_a_neighbor_in_another_spelling_is_not_dropped(rig):
     others, other = rig.others(), "2001:DB8:77:0::2"
     assert rig.configure(config(v4="", v6=other, pools={other: ["p6"]})) == 200, rig.last
