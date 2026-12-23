@@ -1509,7 +1509,8 @@ class DeviceDatabase:
             return None
     
     def get_all_devices(self, status_filter: Optional[str] = None,
-                        limit: int = 1000) -> List[Dict[str, Any]]:
+                        limit: int = 1000,
+                        strict: bool = False) -> List[Dict[str, Any]]:
         """
         Get all devices, optionally filtered by status.
 
@@ -1527,6 +1528,8 @@ class DeviceDatabase:
                 the load. Default 1000; callers that legitimately need
                 everything (admin exports) can pass None or a bigger
                 value.
+            strict: raise when the database can't be read. Without it
+                the answer is [], which looks like "no devices".
 
         Returns:
             List of device dictionaries
@@ -1576,6 +1579,8 @@ class DeviceDatabase:
                 
         except Exception as e:
             logger.error(f"[DEVICE DB] Failed to get all devices: {e}")
+            if strict:
+                raise
             return []
     
     def get_devices_by_interface(self, interface: str, include_vlans: bool = True) -> List[Dict[str, Any]]:

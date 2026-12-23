@@ -2867,7 +2867,8 @@ def cleanup_all_containers() -> int:
             from utils.device_database import DeviceDatabase
             known_device_ids = {
                 str(d.get("device_id"))
-                for d in (DeviceDatabase().get_all_devices() or [])
+                for d in DeviceDatabase().get_all_devices(
+                    limit=None, strict=True)
                 if d.get("device_id")
             }
         except Exception as db_exc:

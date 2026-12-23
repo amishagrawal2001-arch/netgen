@@ -63,7 +63,7 @@ def test_f1_db_ids_precomputed_not_per_row_query():
     _idx = src.index("def admin_list_containers():")
     body = src[_idx:_idx + 3500]
     assert "_db_ids = set()" in body
-    assert "for _d in device_db.get_all_devices():" in body
+    assert "for _d in device_db.get_all_devices(" in body
 
 
 # ─── F2: remove endpoint ───

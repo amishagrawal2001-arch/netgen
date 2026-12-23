@@ -1107,7 +1107,7 @@ def _running_work():
         logging.warning(f"[RUNNING] streams not readable: {exc}")
     try:
         out["devices"] = len(device_db.get_all_devices(
-            status_filter="Running", limit=None))
+            status_filter="Running", limit=None, strict=True))
     except Exception as exc:
         logging.warning(f"[RUNNING] devices not readable: {exc}")
     return out
@@ -21315,13 +21315,15 @@ def admin_list_containers():
         # orphans in one lookup instead of N.
         _db_ids = set()
         try:
-            for _d in device_db.get_all_devices():
+            for _d in device_db.get_all_devices(limit=None, strict=True):
                 if isinstance(_d, dict):
                     _did = _d.get("device_id") or _d.get("Device ID")
                     if _did:
                         _db_ids.add(str(_did))
+            _db_read = True
         except Exception as _db_exc:
-            logging.debug(f"[ADMIN CONTAINERS] DB device-id fetch: {_db_exc}")
+            _db_read = False
+            logging.warning(f"[ADMIN CONTAINERS] DB device-id fetch: {_db_exc}")
 
         _out = []
         for _row in _raw:
@@ -21350,7 +21352,9 @@ def admin_list_containers():
                 **_row,
                 "vrf": _vrf,
                 "interface": _iface,
-                "has_db_row": _did in _db_ids,
+                # None: the device list could not be read. False would call
+                # a running device "left over, safe to remove".
+                "has_db_row": (_did in _db_ids) if _db_read else None,
             })
         return jsonify({
             "containers": _out,
