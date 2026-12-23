@@ -97,6 +97,7 @@ class FakeFrr:
         self.reject = {}       # command -> output (FRR refusing a line)
         self.running_config_result = None  # override: _ExecResult or Exception
         self.on_session = None
+        self.on_isis_dropped = lambda header: None  # its adjacency resets
         self.netns_backend = False
         self._lock = threading.Lock()
 
@@ -221,6 +222,7 @@ class FakeFrr:
                 iface["isis"]["af"].discard(w[1])
                 if not iface["isis"]["af"]:
                     iface["isis"] = None
+                    self.on_isis_dropped(self._cur)
             return True, ""
         if w[0] == "isis" or w[:2] == ["no", "isis"]:
             if iface["isis"] is None:
@@ -291,10 +293,16 @@ class Rig:
         row.update(over)
         assert self.db.add_device(row)
 
+    def families(self):
+        """The flags Add Device sets, from the device's addresses."""
+        row = self.row() or {}
+        return {"ipv4_enabled": bool(row.get("ipv4_address")),
+                "ipv6_enabled": bool(row.get("ipv6_address"))}
+
     def configure(self, **cfg):
         from utils import isis
         row = self.row()
-        config = _server_config(**cfg)
+        config = _server_config(**{**self.families(), **cfg})
         assert isis.configure_isis_neighbor(
             DEVICE_ID, config, DEVICE_NAME,
             ipv4=row["ipv4_address"], ipv6=row["ipv6_address"]) is True
@@ -335,7 +343,7 @@ class Rig:
             "interface": "ngt0", "mac": "00:11:22:33:44:55", "vlan": "0",
             "ipv4": "10.77.0.1", "ipv6": "", "protocols": ["IS-IS"],
             "ipv4_mask": "30", "ipv6_mask": "64",
-            "isis_config": _client_config() if isis_config is None else isis_config,
+            "isis_config": _client_config(**self.families()) if isis_config is None else isis_config,
         }
         body.update(over)
         return self.post(f"/api/device/isis/{action}", body)
@@ -669,7 +677,7 @@ def test_start_does_not_touch_lo_without_loopback_ip(rig):
     rig.add_device(loopback_ipv4="")
     assert rig.toggle("start").status_code == 200
     assert rig.frr.isis_ifaces() == {"ngt0"}
-    assert "interface lo" not in rig.frr.interfaces
+    assert not rig.frr.interfaces.get("interface lo", {}).get("addr")
 
 
 # start_isis_neighbor and the start route's enforcement step both write
@@ -682,7 +690,8 @@ def test_start_alone_configures_the_interface(rig):
     rig.configure()
     configured = rig.frr.isis_state()
     assert isis.stop_isis_neighbor(DEVICE_ID, DEVICE_NAME) is True
-    assert isis.start_isis_neighbor(DEVICE_ID, DEVICE_NAME, None, _client_config()) is True
+    assert isis.start_isis_neighbor(
+        DEVICE_ID, DEVICE_NAME, None, _client_config(**rig.families())) is True
     assert rig.frr.isis_state() == configured
 
 
@@ -720,6 +729,122 @@ def test_round_trip_configure_stop_start_stop(rig, device):
     assert rig.toggle("stop").status_code == 200
     rig.frr.assert_no_isis()
     _assert_db_stopped(rig)
+
+
+# ─── One address family switched off ─────────────────────────────────
+#
+# Delete on one of the two rows of a dual-stack device sets its flag to
+# False in the client; the next Apply, Start or Device Start sends or
+# reads that.
+
+DUAL = {"ipv6_address": "2001:db8::1", "loopback_ipv6": "2001:db8:ff::11"}
+OFF = {"ip": "ipv4_enabled", "ipv6": "ipv6_enabled"}
+
+
+def _families(rig):
+    return {h.split()[1]: i["isis"]["af"] for h, i in rig.frr.interfaces.items() if i["isis"]}
+
+
+def _use_by(rig, how, config):
+    """Bring `config` to the server by one of the four ways."""
+    if how == "apply":
+        return rig.apply(config, ipv6="2001:db8::1")
+    if how == "start":
+        return rig.toggle("start", config, ipv6="2001:db8::1")
+    assert rig.db.update_device(DEVICE_ID, {"isis_config": config})
+    return rig.toggle("start", {}) if how == "start-from-row" else _device_start(rig)
+
+
+@pytest.mark.parametrize("off", ["ip", "ipv6"])
+@pytest.mark.parametrize("how", ["apply", "start", "start-from-row", "device-start"])
+def test_family_switched_off_leaves_interface_and_lo(rig, quiet_host, how, off):
+    rig.add_device(**DUAL)
+    rig.configure()
+    assert _families(rig) == {"ngt0": {"ip", "ipv6"}, "lo": {"ip", "ipv6"}}
+    dropped = []
+    rig.frr.on_isis_dropped = dropped.append
+    resp = _use_by(rig, how, _client_config("ngt0", ipv4_enabled=True, ipv6_enabled=True) | {OFF[off]: False})
+    assert resp.status_code == 200, resp.get_json()
+    left = {"ip", "ipv6"} - {off}
+    assert _families(rig) == {"ngt0": left, "lo": left}
+    assert rig.frr.interfaces["interface ngt0"]["isis"]["leaves"]["network"] == "point-to-point"
+    # The loopback addresses are the device's, not IS-IS's.
+    assert len(rig.frr.interfaces["interface lo"]["addr"]) == 2
+    assert not dropped, "the adjacency of the other family was reset"
+    if how != "start":  # Start does not replace a stored config
+        assert rig.row()["isis_config"][OFF[off]] is False
+
+
+@pytest.mark.parametrize("how", ["apply", "start", "start-from-row", "device-start"])
+def test_family_change_never_empties_the_interface(rig, quiet_host, how):
+    """From IPv4 only to IPv6 only: the new one has to come first."""
+    rig.add_device(**DUAL)
+    rig.configure(ipv6_enabled=False)
+    dropped = []
+    rig.frr.on_isis_dropped = dropped.append
+    resp = _use_by(rig, how, _client_config("ngt0", ipv4_enabled=False, ipv6_enabled=True))
+    assert resp.status_code == 200, resp.get_json()
+    assert _families(rig) == {"ngt0": {"ipv6"}, "lo": {"ipv6"}}
+    assert not dropped
+
+
+@pytest.mark.parametrize("off", ["ip", "ipv6"])
+def test_family_off_survives_stop_and_start(rig, quiet_host, off):
+    rig.add_device(**DUAL)
+    config = _client_config("ngt0", ipv4_enabled=True, ipv6_enabled=True) | {OFF[off]: False}
+    assert rig.apply(config, ipv6="2001:db8::1").status_code == 200
+    applied = rig.frr.isis_state()
+    assert rig.toggle("stop", config).status_code == 200
+    assert _device_start(rig).status_code == 200
+    assert rig.frr.isis_state() == applied
+
+
+@pytest.mark.parametrize("how", ["apply", "start", "start-from-row", "device-start"])
+def test_absent_family_flags_mean_enabled(rig, quiet_host, how):
+    rig.add_device(**DUAL)
+    config = _client_config("ngt0")
+    del config["ipv4_enabled"], config["ipv6_enabled"]
+    assert _use_by(rig, how, config).status_code == 200
+    assert _families(rig) == {"ngt0": {"ip", "ipv6"}, "lo": {"ip", "ipv6"}}
+
+
+@pytest.mark.parametrize("flags, device, reason", [
+    ({"ipv4_enabled": False, "ipv6_enabled": False}, DUAL, "IPv6 is switched off"),
+    # Add IS-IS ticks both; the operator then deleted the only family
+    # that has an address.
+    ({"ipv4_enabled": False, "ipv6_enabled": True}, {}, "IPv6 has no address"),
+])
+@pytest.mark.parametrize("how", ["apply", "start"])
+def test_no_family_left_takes_isis_out(rig, how, flags, device, reason):
+    """FRR would keep the router and reject the interface lines."""
+    rig.add_device(**device)
+    rig.configure()
+    config = _client_config("ngt0", **flags)
+    resp = rig.apply(config) if how == "apply" else rig.toggle("start", config)
+    assert resp.status_code == 500
+    assert "IPv4 is switched off" in resp.get_json()["error"]
+    assert reason in resp.get_json()["error"]
+    rig.frr.assert_no_isis()
+    _assert_db_stopped(rig)
+
+
+def test_no_family_left_stays_out_after_device_start(rig, quiet_host):
+    rig.add_device(**DUAL)
+    rig.configure()
+    assert rig.apply(_client_config("ngt0", ipv4_enabled=False, ipv6_enabled=False)).status_code == 500
+    assert _device_start(rig).status_code == 200
+    rig.frr.assert_no_isis()
+
+
+@pytest.mark.parametrize("how", ["apply", "start"])
+def test_dhcp_client_flags_are_no_choice(rig, how):
+    """Add Device sets the flags from the static addresses; a DHCP
+    client has none, and both are False."""
+    rig.add_device(ipv4_address="", loopback_ipv4="", dhcp_mode="client")
+    config = _client_config("ngt0", ipv4_enabled=False, ipv6_enabled=False)
+    resp = rig.apply(config, ipv4="") if how == "apply" else rig.toggle("start", config, ipv4="")
+    assert resp.status_code == 200, resp.get_json()
+    assert _families(rig) == {"ngt0": {"ip"}}
 
 
 # ─── S4: a marker-only config is a missing config ────────────────────

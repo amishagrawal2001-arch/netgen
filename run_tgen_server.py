@@ -3726,10 +3726,6 @@ def device_isis_start():
                 iface = isis_config.get("interface")
 
                 if iface:
-                    # Determine which address families are configured
-                    enable_ipv4 = bool(device and device.get('ipv4_address'))
-                    enable_ipv6 = bool(device and device.get('ipv6_address'))
-                    
                     logging.info(f"[ISIS START] Verifying interface lines on {iface} for {device_name}")
                     # Build idempotent here-doc to ensure lines exist
                     here_lines = [
@@ -3737,10 +3733,8 @@ def device_isis_start():
                         "configure terminal",
                         f"interface {iface}",
                     ]
-                    if enable_ipv4:
-                        here_lines.append(" ip router isis CORE")
-                    if enable_ipv6:
-                        here_lines.append(" ipv6 router isis CORE")
+                    from utils.isis import isis_families, isis_family_lines
+                    here_lines += isis_family_lines(isis_config, device, *isis_families(isis_config, device))
                     here_lines.extend([
                         " isis network point-to-point",
                         "exit",

@@ -10,7 +10,7 @@ import re
 import threading
 import subprocess
 from contextlib import contextmanager
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 from datetime import datetime, timezone
 
 from utils.isis_net import validate_isis_net
@@ -529,19 +529,76 @@ def _isis_running_interfaces(running_config: Any) -> Optional[List[str]]:
     return headers
 
 
-def _isis_loopback_lines(device_data: Any) -> List[str]:
-    """v0.5.428: vtysh lines that put IS-IS on ``lo``, [] when the
-    device has no loopback IP. Shared by configure and start: stop takes
-    IS-IS off ``lo``, so start has to put it back."""
+def _is_dhcp_client(device_data: Any) -> bool:
+    return str((device_data or {}).get("dhcp_mode") or "").lower() == "client"
+
+
+def _isis_families_off(isis_config: Dict[str, Any], device_data: Any) -> List[str]:
+    """v0.5.428: the families ("ip", "ipv6") the operator switched off:
+    Delete on one of the two rows in the IS-IS tab sets ``ipv4_enabled``
+    or ``ipv6_enabled`` to False. An absent flag means on.
+
+    Add Device sets the flags from the static addresses. A DHCP client
+    has none, so both are False there without anyone switching IS-IS
+    off; they count as absent."""
+    off = [af for af, flag in (("ip", "ipv4_enabled"), ("ipv6", "ipv6_enabled"))
+           if isis_config.get(flag) is False]
+    return [] if len(off) == 2 and _is_dhcp_client(device_data) else off
+
+
+def isis_families(isis_config: Dict[str, Any], device_data: Any,
+                  ipv4: Optional[str] = None, ipv6: Optional[str] = None) -> Tuple[bool, bool]:
+    """v0.5.428: (IPv4, IPv6): does IS-IS run on that family? One rule
+    for configure, start and the start route: it has an address (a DHCP
+    client gets its IPv4 one later) and is not switched off."""
+    row = device_data or {}
+    off = _isis_families_off(isis_config, row)
+    return (
+        bool((ipv4 or "").strip() or row.get("ipv4_address") or _is_dhcp_client(row)) and "ip" not in off,
+        bool((ipv6 or "").strip() or row.get("ipv6_address")) and "ipv6" not in off,
+    )
+
+
+def isis_family_lines(isis_config: Dict[str, Any], device_data: Any,
+                      enable_ipv4: bool, enable_ipv6: bool) -> List[str]:
+    """v0.5.428: the ``ip`` / ``ipv6 router isis`` lines of an interface.
+    The ``no`` ones come last: FRR drops the interface's isis block with
+    its last family, which resets the adjacency of the other one."""
+    lines = [f" {af} router isis CORE" for af, on in (("ip", enable_ipv4), ("ipv6", enable_ipv6)) if on]
+    return lines + [f" no {af} router isis CORE" for af in _isis_families_off(isis_config, device_data)]
+
+
+def _stop_isis_without_family(device_id: str, device_name: str, isis_config: Dict[str, Any],
+                              device_data: Any) -> None:
+    """v0.5.428: no family is left. FRR would take the router and reject
+    the interface lines, so take IS-IS out instead and note why."""
+    if not device_data:
+        _note_isis_error("could not read the device's addresses")
+        return
+    off = _isis_families_off(isis_config, device_data)
+    if _stop_isis_neighbor_locked(device_id, device_name, None, isis_config):
+        _note_isis_error("IS-IS was stopped, no address family is left: " + ", ".join(
+            f"{name} " + ("is switched off for IS-IS" if af in off else "has no address")
+            for af, name in (("ip", "IPv4"), ("ipv6", "IPv6"))))
+
+
+def _isis_loopback_lines(isis_config: Dict[str, Any], device_data: Any) -> List[str]:
+    """v0.5.428: vtysh lines that put IS-IS on ``lo``, for the loopback
+    IPs the device has, and take a family off that is switched off; []
+    when there is nothing to do. Shared by configure and start: stop
+    takes IS-IS off ``lo``, so start has to put it back."""
     if not device_data:
         return []
     ipv4 = str(device_data.get("loopback_ipv4") or "").strip().split("/")[0]
     ipv6 = str(device_data.get("loopback_ipv6") or "").strip().split("/")[0]
+    off = _isis_families_off(isis_config, device_data)
     lines: List[str] = []
     if ipv4:
-        lines += [f" ip address {ipv4}/32", " ip router isis CORE"]
+        lines.append(f" ip address {ipv4}/32")
     if ipv6:
-        lines += [f" ipv6 address {ipv6}/128", " ipv6 router isis CORE"]
+        lines.append(f" ipv6 address {ipv6}/128")
+    lines += isis_family_lines(isis_config, device_data,
+                               bool(ipv4) and "ip" not in off, bool(ipv6) and "ipv6" not in off)
     return ["interface lo", *lines, "exit"] if lines else []
 
 
@@ -955,15 +1012,26 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             _note_isis_error("no usable interface configured")
             return False
         
-        # Determine address families based on configured IPs
-        enable_ipv4 = bool(ipv4 and ipv4.strip())
-        enable_ipv6 = bool(ipv6 and ipv6.strip())
+        # The actual config values used (with defaults applied), not the original input
+        saved_isis_config = {
+            'interface': interface,
+            'area_id': area_id,
+            'system_id': system_id,
+            'level': level,
+            'hello_interval': hello_interval,
+            'hello_multiplier': hello_multiplier,
+            'metric': metric,
+            **{k: isis_config[k] for k in ("ipv4_enabled", "ipv6_enabled") if k in isis_config},
+        }
         
-        # If IPs not provided, get from database
-        if not enable_ipv4 and device_data:
-            enable_ipv4 = bool(device_data.get("ipv4_address"))
-        if not enable_ipv6 and device_data:
-            enable_ipv6 = bool(device_data.get("ipv6_address"))
+        # Determine address families based on configured IPs (from the
+        # database if not provided) and the config's per-family flags
+        enable_ipv4, enable_ipv6 = isis_families(isis_config, device_data, ipv4, ipv6)
+        if not (enable_ipv4 or enable_ipv6) and _isis_families_off(isis_config, device_data):
+            _stop_isis_without_family(device_id, device_name, isis_config, device_data)
+            if device_data:
+                device_db.update_device(device_id, {'isis_config': saved_isis_config})
+            return False
         
         # Build ISIS configuration commands (configure router first, then interfaces)
         # Note: Global router-id is configured in frr_docker.py when container is created
@@ -1014,10 +1082,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         ]
 
         # Add IPv4 or IPv6 ISIS routing based on configured addresses
-        if enable_ipv4:
-            vtysh_commands.append(f" ip router isis CORE")
-        if enable_ipv6:
-            vtysh_commands.append(f" ipv6 router isis CORE")
+        vtysh_commands.extend(isis_family_lines(isis_config, device_data, enable_ipv4, enable_ipv6))
 
         vtysh_commands.append(f" isis network point-to-point")
         # v0.5.417 (audit stream-FF1): emit the per-interface timer
@@ -1029,7 +1094,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         
         # Add the loopback to ISIS if the device has loopback IPs (by
         # its loopback IPs, not the main interface's)
-        _loopback_lines = _isis_loopback_lines(device_data)
+        _loopback_lines = _isis_loopback_lines(isis_config, device_data)
         logging.info(f"[ISIS CONFIGURE] Loopback lines for {device_name}: {_loopback_lines or 'none (no loopback IP)'}")
         vtysh_commands.extend(_loopback_lines)
         
@@ -1089,16 +1154,6 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             from utils.device_database import DeviceDatabase
             from datetime import datetime, timezone
             device_db = DeviceDatabase()
-            # Save the actual config values used (with defaults applied), not the original input
-            saved_isis_config = {
-                'interface': interface,
-                'area_id': area_id,
-                'system_id': system_id,
-                'level': level,
-                'hello_interval': hello_interval,
-                'hello_multiplier': hello_multiplier,
-                'metric': metric
-            }
             update_data = {
                 'isis_config': saved_isis_config,  # Save actual ISIS configuration values used
                 'isis_running': True,
@@ -1243,13 +1298,7 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             from utils.device_database import DeviceDatabase
             device_db = DeviceDatabase()
             device_data = device_db.get_device(device_id)
-            dhcp_mode = ""
-            if device_data:
-                dhcp_mode = (device_data.get("dhcp_mode") or "").lower()
-            enable_ipv4 = bool(device_data and device_data.get('ipv4_address'))
-            enable_ipv6 = bool(device_data and device_data.get('ipv6_address'))
-            if dhcp_mode == "client":
-                enable_ipv4 = True
+            enable_ipv4, enable_ipv6 = isis_families(isis_config, device_data)
         except Exception as _db_exc:
             logger.warning(
                 "[ISIS START] v0.5.362 device_db read failed for %s: %s "
@@ -1267,6 +1316,10 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
             else:
                 enable_ipv4 = True
                 enable_ipv6 = False
+
+        if not (enable_ipv4 or enable_ipv6) and _isis_families_off(isis_config, device_data):
+            _stop_isis_without_family(device_id, device_name, isis_config, device_data)
+            return False
 
         # Ensure router process first, then enable interface (some FRR builds require router before interface attach)
         # Note: Global router-id is configured in frr_docker.py when container is created
@@ -1290,17 +1343,14 @@ def _start_isis_neighbor_locked(device_id: str, device_name: str, container_id: 
         for iface in interfaces_to_enable:
             vtysh_commands.append(f"interface {iface}")
             # Add IPv4 or IPv6 based on configured addresses
-            if enable_ipv4:
-                vtysh_commands.append(" ip router isis CORE")
-            if enable_ipv6:
-                vtysh_commands.append(" ipv6 router isis CORE")
+            vtysh_commands.extend(isis_family_lines(isis_config, device_data, enable_ipv4, enable_ipv6))
             vtysh_commands.append(" isis network point-to-point")
             # v0.5.417 (audit stream-FF1): per-interface timer +
             # metric lines that used to be silently dropped.
             vtysh_commands.extend(_isis_interface_timer_lines(isis_config))
             vtysh_commands.append("exit")
         # v0.5.428: stop takes IS-IS off lo; keep advertising it.
-        vtysh_commands.extend(_isis_loopback_lines(device_data))
+        vtysh_commands.extend(_isis_loopback_lines(isis_config, device_data))
         # Remove None entries from optional lines
         vtysh_commands = [c for c in vtysh_commands if c]
         vtysh_commands.extend(["end", "write"])
