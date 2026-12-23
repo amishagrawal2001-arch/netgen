@@ -279,7 +279,10 @@ def ready(server, monkeypatch):
     server.host.answer("pkg-config", code=1)
     server.host.answer("dpkg-query", code=1)
     server.host.answer("lsblk", out='{"blockdevices": []}')
-    server.host.answer("git", out="abc1234 2026-12-23T10:00:00-08:00\n")
+    monkeypatch.setattr(server.srv, "__file__", str(
+        server.host.root / "program" / "run_tgen_server.py"))
+    put(server.host.root / "program" / "utils" / "build_stamp.json",
+        '{"commit": "abc1234", "date": "2026-12-23T10:00:00-08:00"}')
     server.disk = {"free": 50}
     monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(
         total=100 * 1024**3, free=server.disk["free"] * 1024**3))
@@ -674,6 +677,15 @@ def test_a_list_of_logins_counts_as_a_login(server, monkeypatch):
 
 
 # ---- build ----
+
+def test_a_checkout_knows_its_commit(server, tmp_path):
+    (tmp_path / ".git").write_text("")
+    server.host.answer("git", out="abc1234 2026-12-23T10:00:00-08:00\n")
+    assert admin_status.build_stamp(str(tmp_path)) == {
+        "commit": "abc1234", "date": "2026-12-23T10:00:00-08:00"}
+    server.host.answer("git", code=128)     # git refuses another's folder
+    assert admin_status.build_stamp(str(tmp_path)) is None
+
 
 @pytest.mark.parametrize("changes,commit", [("", "abc1234"),
                                             (" M x.py", "abc1234+")])
