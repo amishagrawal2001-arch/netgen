@@ -464,6 +464,29 @@ def test_old_format_device_can_be_deleted_and_retried(env):
     assert _gone_locally(device)
 
 
+def _old_format(device, config):
+    """An old session: `protocols` is a dict that holds the configs."""
+    device.pop("isis_config", None)
+    device["protocols"] = {"IS-IS": dict(config)}
+
+
+@pytest.mark.parametrize("old_format", [False, True], ids=["list", "protocols-dict"])
+def test_apply_always_asks_for_a_removal_not_a_stop(env, old_format):
+    """Without the marker the server takes /isis/stop for a plain Stop: it
+    keeps the stored config, and Device Start brings IS-IS back."""
+    device = env.add()
+    if old_format:
+        _old_format(device, device["isis_config"])
+    env.answer = REFUSED
+    _delete_selected(env)
+    env.answer = OK
+    assert _apply(env)["title"] == "ISIS Configuration Removed"
+    (url, body), = env.posts
+    assert url == f"{SERVER}/api/device/isis/stop"
+    assert body["isis_config"] == PENDING_CONFIG
+    assert _gone_locally(device)
+
+
 def test_adding_isis_again_cancels_the_pending_removal(env):
     device = env.add(config=PENDING_CONFIG)
     env.tab._update_device_protocol("isisB", "IS-IS", {

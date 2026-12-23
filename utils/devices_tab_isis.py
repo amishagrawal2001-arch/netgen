@@ -934,7 +934,6 @@ class ISISHandler:
         for device in devices:
             device_id = device.get("device_id")
             device_name = device.get("Device Name", "Unknown")
-            isis_config = device.get("isis_config", {}) or device.get("is_is_config", {})
 
             if not device_id:
                 results.append(f"ℹ️ {device_name}: skipped (no device_id)")
@@ -951,9 +950,12 @@ class ISISHandler:
             if device_server_url:
                 reason = None
                 try:
+                    # Always the marker: without it the server takes this
+                    # for a Stop and keeps the config. Old sessions have it
+                    # in the protocols dict, not in isis_config.
                     isis_data = {"device_id": device_id,
                                  "device_name": device_name,
-                                 "isis_config": isis_config}
+                                 "isis_config": {"_marked_for_removal": True}}
                     response = requests.post(f"{device_server_url}/api/device/isis/stop",
                                              json=isis_data, timeout=10)
                     if response.status_code == 200:
