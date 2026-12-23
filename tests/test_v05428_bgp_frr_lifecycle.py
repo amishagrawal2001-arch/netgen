@@ -629,6 +629,42 @@ def test_several_neighbors_keep_their_own_pool_routes(rig):
     assert rig.others() == others
 
 
+# ─── more routes than one command can hold ───────────────────────────
+
+
+def big_config(rig, *counts):
+    neighbors = [f"10.77.0.{i}" for i in range(2, 2 + len(counts))]
+    for i, count in enumerate(counts):
+        rig.db.add_route_pool({"name": f"big{i}", "subnet": f"172.{21 + i}.0.0/16", "route_count": count,
+                               "increment_type": "host"})
+    return neighbors, config(v4=",".join(neighbors), v6="", pools={n: [f"big{i}"] for i, n in enumerate(neighbors)})
+
+
+def test_delete_with_thousands_of_pool_routes(rig):
+    """Linux limits one argument to 128 KiB, about 2,400 `no ip route`
+    lines. With more on the device, Delete was a 500 on every try."""
+    before = rig.frr.running_config()
+    assert rig.configure(big_config(rig, 1000, 1000, 1000)[1]) == 200, rig.last
+    assert len(rig.statics()) == 3000 + len(OSPF_ROUTES)
+    assert rig.delete() == 200, rig.last
+    assert_bgp_deleted(rig)
+    assert rig.frr.running_config() == before
+
+
+def test_long_command_lists_are_split_between_config_commands():
+    from utils.bgp import vtysh_scripts
+    block = ["route-map X permit 10", " match ip address prefix-list Y", "router bgp 65001",
+             *(f"neighbor 10.0.{i}.1 shutdown" for i in range(120)), "exit"]
+    routes = [f"no ip route 10.1.{i >> 8}.{i & 255}/32 null0" for i in range(2990)]
+    commands = ["configure terminal", *routes[:150], *block, *routes[150:], "no router bgp 65001", "end", "write"]
+    parts = [s.removeprefix("vtysh << 'EOF'\n").removesuffix("\nEOF").split("\n") for s in vtysh_scripts(commands)]
+    assert len(parts) > 5 and max(len("\n".join(p)) for p in parts) < 64 * 1024
+    assert all(p[0] == "configure terminal" for p in parts)
+    assert ["configure terminal"] + [line for p in parts for line in p[1:]] == commands
+    assert [p for p in parts if block[0] in p] == [p for p in parts if block[-1] in p]
+    assert len(vtysh_scripts(commands[:200])) == 1
+
+
 # ─── Stop / Start: every configured neighbor, whatever its state ─────
 
 

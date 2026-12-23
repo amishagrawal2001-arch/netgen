@@ -1458,15 +1458,32 @@ def read_bgp_running_config(container) -> str:
     return output
 
 
+_CONFIG_NODE_RE = re.compile(r"(no )?(ip|ipv6) (route|prefix-list) |no (route-map|router bgp) ")
+
+
+def vtysh_scripts(commands: List[str]) -> List[str]:
+    """`commands` ("configure terminal" first) as scripts for `bash -c`.
+    Linux takes at most 128 KiB in one argument, about 2,400 routes of a
+    pool, so a long list is split, between commands of the config node.
+    200 lines also stay below the exec timeout on a slow host (35 ms per
+    line seen)."""
+    parts: List[List[str]] = [[]]
+    for line in commands:
+        if len(parts[-1]) >= 200 and _CONFIG_NODE_RE.match(line):
+            parts.append(["configure terminal"])
+        parts[-1].append(line)
+    return ["vtysh << 'EOF'\n" + "\n".join(part) + "\nEOF" for part in parts]
+
+
 def apply_bgp_lines(container, lines: List[str]) -> None:
     """Send config-node lines to vtysh; BgpFrrError if FRR rejects one."""
-    commands = "\n".join(["configure terminal", *lines, "end", "write"])
-    logging.info(f"[BGP] Sending to FRR: {commands}")
-    exit_code, output = _exec_in_frr(container, ["bash", "-c", f"vtysh << 'EOF'\n{commands}\nEOF"], 15.0)
-    error = _vtysh_first_error(output)
-    if exit_code != 0 or error:
-        logging.error(f"[BGP] FRR rejected the change (rc={exit_code}): {output[:1500]}")
-        raise BgpFrrError(error or f"vtysh exit code {exit_code}")
+    for script in vtysh_scripts(["configure terminal", *lines, "end", "write"]):
+        logging.info(f"[BGP] Sending to FRR: {script}")
+        exit_code, output = _exec_in_frr(container, ["bash", "-c", script], 15.0)
+        error = _vtysh_first_error(output)
+        if exit_code != 0 or error:
+            logging.error(f"[BGP] FRR rejected the change (rc={exit_code}): {output[:1500]}")
+            raise BgpFrrError(error or f"vtysh exit code {exit_code}")
 
 
 def _bgp_blocks(running_config: str) -> List[tuple]:

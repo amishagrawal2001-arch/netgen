@@ -10727,11 +10727,14 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         logging.info(f"[BGP ROUTE ADV] Commands to execute: {vtysh_commands}")
         
         # Use vtysh with here document to execute all commands at once
-        config_commands = "\n".join(vtysh_commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
+        # (in several, if there are too many for one)
         logging.info(f"[BGP ROUTE ADV] Executing BGP route advertisement commands using here document")
         
-        result = container.exec_run(["bash", "-c", exec_cmd])
+        from utils.bgp import vtysh_scripts
+        for exec_cmd in vtysh_scripts(vtysh_commands):
+            result = container.exec_run(["bash", "-c", exec_cmd])
+            if result.exit_code != 0:
+                break
         logging.info(f"[BGP ROUTE ADV] Command exit code: {result.exit_code}")
         
         if result.exit_code != 0:
@@ -11308,11 +11311,12 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         # already uses (works reliably): pipe the commands into
         # `vtysh << EOF ... EOF` via `bash -c` so vtysh reads each
         # command from stdin one line at a time.
-        config_commands = "\n".join(cleanup_commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-
         logging.info(f"[BGP ROUTE CLEANUP] Executing BGP route cleanup commands using here document")
-        result = container.exec_run(["bash", "-c", exec_cmd])
+        from utils.bgp import vtysh_scripts
+        for exec_cmd in vtysh_scripts(cleanup_commands):
+            result = container.exec_run(["bash", "-c", exec_cmd])
+            if result.exit_code != 0:
+                break
 
         if result.exit_code == 0:
             logging.info(f"[BGP ROUTE CLEANUP] Command exit code: {result.exit_code}")
