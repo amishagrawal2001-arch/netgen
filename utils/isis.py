@@ -934,6 +934,32 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
             "uptime": None
         }
 
+# v0.5.428: was "show isis", which FRR rejects as incomplete: a running
+# isisd never counted as ready, and every configure waited in vain.
+_ISISD_PROBE = "vtysh -c 'show isis summary'"
+
+
+def wait_for_isisd(device_id: str, device_name: str = None, attempts: int = 10) -> None:
+    """v0.5.428: wait until isisd answers, for about ``attempts`` seconds.
+
+    start-frr.sh starts isisd last, some 10 s after the container. Device
+    Start waits 5 s and configure 4 s more, so IS-IS alone on a stopped
+    device was never restored. Not for configure itself: it holds the
+    lock and runs in web requests. Reports nothing; configure does."""
+    import time
+    from utils.frr_docker import FRRDockerManager, _exec_run_with_timeout
+    try:
+        frr_manager = FRRDockerManager()
+        container = frr_manager.client.containers.get(frr_manager._get_container_name(device_id, device_name))
+        for _ in range(attempts):
+            result = _exec_run_with_timeout(container, _ISISD_PROBE, timeout_sec=3)
+            if result is None or result.exit_code == 0:
+                return
+            time.sleep(1)
+    except Exception as e:
+        logger.debug(f"[ISIS] Could not wait for isisd of {device_name} ({device_id}): {e}")
+
+
 def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None, removals: int = None) -> bool:
     """Configure ISIS for a device in FRR container.
 
@@ -1037,7 +1063,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
             try:
                 # Check if isisd is ready by running an ISIS-specific command (like BGP does)
                 # This ensures isisd is actually ready to accept configuration commands
-                check_result = exec_run_with_timeout("vtysh -c 'show isis'", timeout_sec=3)
+                check_result = exec_run_with_timeout(_ISISD_PROBE, timeout_sec=3)
                 check_output = check_result.output.decode('utf-8') if isinstance(check_result.output, bytes) else str(check_result.output) if check_result else ""
                 output_lower = check_output.lower() if check_output else ""
 

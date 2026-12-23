@@ -2740,7 +2740,8 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
     if isis_config and isinstance(isis_config, dict) and len(isis_config) > 0:
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring ISIS for device {device_name}")
-            from utils.isis import configure_isis_neighbor, pop_isis_error
+            from utils.isis import configure_isis_neighbor, pop_isis_error, wait_for_isisd
+            wait_for_isisd(device_id, device_name)
             if not configure_isis_neighbor(device_id, isis_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config,
                                            removals=isis_removals):
                 raise RuntimeError(pop_isis_error() or "see the server log")

@@ -116,6 +116,8 @@ class FakeFrr:
             if override is not None:
                 return override
             return _ExecResult(0, self.running_config().encode())
+        if text.endswith("show isis'"):
+            return _ExecResult(1, b"% Command incomplete: show isis")
         return _ExecResult(0, b"")
 
     # -- vtysh ---------------------------------------------------------
@@ -2395,6 +2397,59 @@ def test_device_start_creates_the_container_and_restores_isis(rig, quiet_host, m
         rig.mgr.start_frr_container.side_effect = _create
         assert _protocol_errors(_device_start(rig)) is None
     assert ROUTER in rig.frr.routers and not bgp.called
+
+
+def _slow_isisd(container, seconds):
+    """start-frr.sh starts isisd last, seconds after the container.
+    Returns the clock and the time.sleep that drives it."""
+    clock = {"now": 0, "isisd_up": 0}
+    start, run = container.start.side_effect, container.exec_run.side_effect
+
+    def _start():
+        start()
+        clock["isisd_up"] = clock["now"] + seconds
+
+    def _exec(cmd, *_a, **_kw):
+        if clock["now"] < clock["isisd_up"] and re.search("(show|router) isis", str(cmd)):
+            return _ExecResult(1, b"isisd is not running")
+        return run(cmd)
+
+    container.start.side_effect = _start
+    container.exec_run.side_effect = _exec
+    return clock, lambda s: clock.update(now=clock["now"] + s)
+
+
+@pytest.mark.parametrize("dhcp_client", [False, True])
+def test_device_start_waits_for_isisd_of_a_stopped_device(rig, quiet_host, monkeypatch, dhcp_client):
+    """Live, FRR 8.5.2: isisd was up 10.7 s after `docker start`, and
+    Device Start gave up after 9.7 s when IS-IS is the only protocol."""
+    if dhcp_client:
+        _dhcp_client(rig, monkeypatch)
+    else:
+        rig.add_device()
+    rig.configure()
+    _clock, sleep = _slow_isisd(_stop_container(rig), 12)
+    with patch("time.sleep", side_effect=sleep):
+        assert _protocol_errors(_device_start(rig)) is None
+    assert ROUTER in rig.frr.routers
+
+
+def test_device_start_does_not_wait_forever_for_isisd(rig, quiet_host):
+    """The client gives a Device Start 30 s."""
+    rig.add_device()
+    rig.configure()
+    clock, sleep = _slow_isisd(_stop_container(rig), 999)
+    with patch("time.sleep", side_effect=sleep):
+        assert _protocol_errors(_device_start(rig)) == {"IS-IS": "isisd is not running"}
+    assert clock["now"] < 20
+
+
+def test_configure_does_not_wait_for_a_running_isisd(rig):
+    """`show isis` is no complete command: isisd never looked ready."""
+    rig.add_device()
+    with patch("time.sleep") as sleep:
+        rig.configure()
+    assert not sleep.called
 
 
 def test_device_start_names_a_protocol_it_could_not_restore(rig, quiet_host):
