@@ -2356,8 +2356,9 @@ class OSPFHandler:
                             # Always include common fields - CRITICAL: Always include ipv4_enabled and ipv6_enabled
                             # to preserve the other address family's enabled status
                             # Also include route_pools to preserve route pool attachments when editing config
+                            # v0.5.428: and the area. Without it the server configured 0.0.0.0.
                             common_fields = ["router_id", "hello_interval", "dead_interval", "interface", 
-                                           "graceful_restart", "route_pools"]
+                                           "graceful_restart", "route_pools", "area_id"]
                             for field in common_fields:
                                 if field in ospf_config:
                                     filtered_ospf_config[field] = ospf_config[field]
@@ -2380,11 +2381,15 @@ class OSPFHandler:
                             # Include address-family-specific fields only for selected families
                             if "IPv4" in selected_address_families:
                                 # Include IPv4-specific fields
+                                if "area_id_ipv4" in ospf_config:
+                                    filtered_ospf_config["area_id_ipv4"] = ospf_config["area_id_ipv4"]
                                 if "graceful_restart_ipv4" in ospf_config:
                                     filtered_ospf_config["graceful_restart_ipv4"] = ospf_config["graceful_restart_ipv4"]
                             
                             if "IPv6" in selected_address_families:
                                 # Include IPv6-specific fields
+                                if "area_id_ipv6" in ospf_config:
+                                    filtered_ospf_config["area_id_ipv6"] = ospf_config["area_id_ipv6"]
                                 if "graceful_restart_ipv6" in ospf_config:
                                     filtered_ospf_config["graceful_restart_ipv6"] = ospf_config["graceful_restart_ipv6"]
                             

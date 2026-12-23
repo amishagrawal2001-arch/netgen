@@ -39,6 +39,11 @@ def _add(env, p, config=None, in_db=True, **extra):
     return device
 
 
+def _without_flags(p, *afs):
+    """The config as older clients wrote it: no ipv4_enabled / ipv6_enabled."""
+    return {k: v for k, v in DUAL[p].items() if k not in {f"{af}_enabled" for af in afs}}
+
+
 def _config(p, device):
     protocols = device["protocols"]
     return protocols[p.name] if isinstance(protocols, dict) else device[p.key]
@@ -388,3 +393,22 @@ def test_bgp_partial_apply_is_unchanged_without_a_deleted_family(env):
     BGP.apply(env, "dev1")
     sent, = _sent(env, BGP)
     assert sent["_apply_address_families"] == ["ipv4"] and LIST not in sent
+
+
+# ── OSPF: a partial apply sends the area ──────────────────────────
+
+@FAMILY
+def test_ospf_apply_of_one_family_sends_its_area(env, af):
+    """Without it the server configured area 0.0.0.0, and the reload brought
+    the old area back."""
+    device = _add(env, OSPF)
+    device["ospf_config"][f"area_id_{af}"] = "0.0.0.9"
+    rows = OSPF.rows(env)
+    env.tab.ospf_table.clearSelection()
+    env.tab.ospf_table.selectRow([r[3] for r in rows].index(LABEL[af]))
+    OSPF.click(env, "apply")
+    assert env.spin(lambda: env.boxes)
+    sent, = _sent(env, OSPF)
+    assert sent["_apply_address_families"] == [LABEL[af]]
+    assert sent[f"area_id_{af}"] == "0.0.0.9" and sent["area_id"] == "0.0.0.5"
+    assert f"area_id_{OTHER[af]}" not in sent            # not part of this apply
