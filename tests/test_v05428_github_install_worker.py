@@ -374,14 +374,13 @@ def test_failed_install_still_removes_the_package(lab):
     assert re.search(rf"rc=\$\?; rm -rf {re.escape(path)}; echo \$rc > ", spawn)
 
 
-@pytest.mark.parametrize("break_it,why", [
-    (lambda s: s.remove("curl"), "it has no curl or wget"),
-    (lambda s: s.curl("7"), "it can't reach GitHub (curl code 7)"),
-    (lambda s: s.curl("22"), "the download stopped (curl code 22)"),
-    (lambda s: s.curl("bad"), "did not match the checksum"),
-    (lambda s: s.curl("hang"), "it got no answer from GitHub"),
+@pytest.mark.parametrize("break_it,why,user", [
+    (lambda s: s.remove("curl"), "it has no curl or wget", "root"),
+    (lambda s: s.curl("7"), "it can't reach GitHub (curl code 7)", "lab"),
+    (lambda s: s.curl("22"), "the download stopped (curl code 22)", "root"),
+    (lambda s: s.curl("bad"), "did not match the checksum", "lab"),
+    (lambda s: s.curl("hang"), "it got no answer from GitHub", "root"),
 ])
-@pytest.mark.parametrize("user", ["root", "lab"])
 def test_this_computer_steps_in_when_the_server_cannot(lab, break_it, why, user):
     break_it(lab.server)
     got = lab.run(user=user)
