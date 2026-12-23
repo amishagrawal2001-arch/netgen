@@ -14,7 +14,8 @@ import requests
 import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.server_errors import protocol_errors, request_error_reason, response_reason
+from utils.server_errors import (
+    answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason)
 logger = logging.getLogger(__name__)
 import ipaddress
 import json
@@ -2345,7 +2346,7 @@ class BGPHandler:
                         
                         if response.status_code == 200:
                             applied["success_count"] += 1
-                            result = f"✅ {device_name}: BGP applied"
+                            problems = answer_warnings(response)
                             forget_removed(tab, device_info, "BGP", server_url, bgp_config)
                             logger.info(f"BGP configuration applied for {device_name}")
                             
@@ -2375,13 +2376,14 @@ class BGPHandler:
                                 missing = protocol_errors(start_response)
                                 if start_response.status_code != 200:
                                     reason = response_reason(start_response)
-                                    result = f"⚠️ {device_name}: BGP applied, but Start failed: {reason}"
+                                    problems.append(f"Start failed: {reason}")
                                 elif missing:
-                                    result = f"⚠️ {device_name}: BGP applied, but the device runs without " + "; ".join(
-                                        f"{protocol} ({reason})" for protocol, reason in missing.items())
+                                    problems.append("the device runs without " + "; ".join(
+                                        f"{protocol} ({reason})" for protocol, reason in missing.items()))
                             except Exception as start_error:
                                 reason = request_error_reason(start_error)
-                                result = f"⚠️ {device_name}: BGP applied, but Start failed: {reason}"
+                                problems.append(f"Start failed: {reason}")
+                            result = applied_line(device_name, "BGP applied", problems)
                             applied["results"].append(result)
                             logger.info(f"BGP Apply: {result}")
                                 

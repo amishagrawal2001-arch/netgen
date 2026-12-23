@@ -152,12 +152,36 @@ def test_device_start_treats_the_marker_as_not_sent(rig, new_container):
         rig.mgr.client.containers.get.side_effect = (
             lambda *_a: (_ for _ in ()).throw(gone.pop()) if gone else rig.container)
         rig.mgr.start_frr_container.return_value = f"ostg-frr-{DEVICE_ID}"
-    resp = rig.post("/api/device/start", dict(START, **{
+    resp = rig.post("/api/device/start", dict(START, protocols=[], **{
         f"{p}_config": {"_marked_for_removal": True} for p in PROTOCOLS}))
     assert resp.status_code == 200, resp.get_json()
     assert not rig.called["ospf"].called
     assert rig.called["bgp"].call_args[0][1]["bgp_asn"] == 65001
     assert rig.called["isis"].call_args[0][1] == {"area_id": "49.0001.1922.5500.0011.00"}
+
+
+@pytest.mark.parametrize("named,running,configured", [
+    (["BGP"], True, ["bgp"]), (["ISIS", "DHCP"], True, ["isis"]), (["BGP", "OSPF", "IS-IS"], True, PROTOCOLS),
+    (["DHCP"], True, PROTOCOLS), ([], True, PROTOCOLS), (["BGP"], False, PROTOCOLS)])
+def test_device_start_leaves_protocols_alone_that_it_does_not_name(rig, named, running, configured):
+    """Every Apply of BGP starts the device, for BGP alone. OSPF and IS-IS
+    ran again after a Stop, and OSPF withdrew its pool routes for seconds.
+    A container that was down has none of them."""
+    rig.add_device(ospf_config=STORED["ospf"])
+    rig.container.status = "running" if running else "exited"
+    rig.container.start.side_effect = lambda: setattr(rig.container, "status", "running")
+    for p in PROTOCOLS:
+        rig.called[p].return_value = False
+    resp = rig.post("/api/device/start", dict(START, protocols=named))
+    assert resp.status_code == 200, resp.get_json()
+    assert [p for p in PROTOCOLS if rig.called[p].called] == list(configured)
+    assert sorted(resp.get_json()["details"]["protocol_errors"]) == sorted(LABEL[p] for p in configured)
+
+
+def test_device_start_uses_a_config_it_is_sent(rig):
+    rig.add_device()
+    assert rig.post("/api/device/start", dict(START, ospf_config=STORED["ospf"])).status_code == 200
+    assert rig.called["ospf"].called and not rig.called["isis"].called
 
 
 @pytest.mark.parametrize("marker", MARKERS)

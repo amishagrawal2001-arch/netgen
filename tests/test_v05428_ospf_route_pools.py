@@ -102,6 +102,27 @@ def test_start_restores_only_ospfs_own_pools(rig, monkeypatch):
         assert sorted(calls) == expected
 
 
+def test_pools_that_come_with_the_apply(rig):
+    """The server only knew those of an earlier Apply of BGP: OSPF did not
+    advertise them, and Apply said it worked."""
+    pools = [dict(POOL, name="new4", subnet="192.0.2.0/24"), dict(POOL, name="new6", subnet="2001:db8:a::/64")]
+    config = ui_config("ngt0", route_pools={"IPv4": ["new4", "gone"], "IPv6": ["new6"]})
+    resp = rig.configure(config, all_route_pools=pools)
+    assert resp.status_code == 200
+    join_threads()
+    assert sorted(rig.frr.routes) == [
+        "ip route 192.0.2.1/32 Null0", "ip route 192.0.2.2/32 Null0",
+        "ipv6 route 2001:db8:a::1/128 Null0", "ipv6 route 2001:db8:a::2/128 Null0"]
+    assert rig.db.get_device_route_pools(DEVICE_ID) == {"0.0.0.0:IPv4": ["new4"], "0.0.0.0:IPv6": ["new6"]}
+    warning, = resp.get_json()["warnings"]
+    assert warning["unknown_pools"] == ["gone"] and "IPv4 OSPF" in warning["message"]
+    before = rig.frr.running_config()
+    assert rig.toggle("stop").status_code == 200
+    assert rig.toggle("start").status_code == 200
+    join_threads()
+    assert rig.frr.running_config() == before
+
+
 def test_start_does_not_bring_back_detached_pools(rig):
     pools = {"IPv4": ["po"], "IPv6": ["po6"]}
     assert rig.configure(ui_config("ngt0", route_pools=pools)).status_code == 200

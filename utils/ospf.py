@@ -1,9 +1,10 @@
+import itertools
 import json
 import logging
 import re
 import subprocess
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from utils.isis import (
     _isis_config_dict, isis_config_or_stored, normalize_isis_interface, resolve_isis_interface)
@@ -241,14 +242,18 @@ def _ospf_interface_areas(blocks: Dict[str, List[str]], family: str) -> Dict[str
     }
 
 
-def ospf_unshared_null_routes(blocks: Dict[str, List[str]]) -> List[str]:
-    """v0.5.428: prefixes of the null0 routes that only OSPF route pools
-    can be using. BGP and IS-IS advertise their pools from the same
-    routes; their prefix-lists name the ones they need."""
+_OSPF_EXPORT_LISTS = ("PL-OSPF-EXPORT", "PL-OSPF6-EXPORT")
+
+
+def unshared_null_routes(blocks: Dict[str, List[str]], own_lists: Tuple[str, ...] = _OSPF_EXPORT_LISTS) -> List[str]:
+    """v0.5.428: prefixes of the null0 routes that only the route pools of
+    the protocol with ``own_lists`` can be using. BGP, OSPF and IS-IS
+    advertise their pools from the same routes; their prefix-lists name
+    the ones they need."""
     routes, shared = [], set()
     for header, lines in blocks.items():
         permit = re.fullmatch(r"ip(?:v6)? prefix-list (\S+) seq \d+ permit (\S+)", header)
-        if permit and permit[1] not in ("PL-OSPF-EXPORT", "PL-OSPF6-EXPORT"):
+        if permit and permit[1] not in own_lists:
             shared.add(permit[2])
         for line in [header, *lines]:  # under ``vrf X``, or at the top
             route = re.fullmatch(r"ip(?:v6)? route (\S+) Null0", line)
@@ -283,7 +288,7 @@ def _ospf_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> Li
 def _ospf_pool_removal_lines(blocks: Dict[str, List[str]], families: List[str]) -> List[str]:
     """Lines that remove the families' route pools: the null0 routes no
     other protocol uses, the route-map and the prefix-list."""
-    unshared = set(ospf_unshared_null_routes(blocks))
+    unshared = set(unshared_null_routes(blocks))
     lines: List[str] = []
     for family in families:
         permits = [line for line in blocks if line.startswith(_OSPF_EXPORT_LIST[family] + " ")]
@@ -380,6 +385,24 @@ def _ospf_device_lock(device_id: Optional[str]):
             _lk = _threading_ee11.RLock()
             _OSPF_DEVICE_LOCKS[device_id] = _lk
     return _lk
+
+
+# v0.5.428: a Device Apply or Start that came in before a Stop, but gets to
+# OSPF after it, does not start OSPF again. {(device, family): number}
+_OSPF_REQUESTS = itertools.count(1)
+_OSPF_STOPS: Dict[Tuple[str, str], int] = {}
+
+
+def ospf_request_number() -> int:
+    return next(_OSPF_REQUESTS)
+
+
+def ospf_families_stopped_since(device_id: str, request: Optional[int]) -> List[str]:
+    """The families stopped after ``request`` (ospf_request_number()). For
+    callers that hold the device's lock."""
+    if request is None:
+        return []
+    return [f for f in _OSPF_FAMILIES if _OSPF_STOPS.get((device_id, f), 0) > request]
 
 
 def _ospf_vrf_suffix(device_id: Optional[str]) -> str:
@@ -1009,7 +1032,10 @@ def start_ospf_neighbor(device_id: str, ospf_config: Dict[str, Any], device_name
     # v0.5.416 (audit stream-EE11): per-device lock.
     pop_ospf_error()
     with _ospf_device_lock(device_id):
-        return _start_ospf_neighbor_locked(device_id, ospf_config, device_name, af)
+        ok = _start_ospf_neighbor_locked(device_id, ospf_config, device_name, af)
+        for family in (ospf_families(af) or _OSPF_FAMILIES) if ok else ():
+            _OSPF_STOPS.pop((device_id, family), None)
+        return ok
 
 
 def _start_ospf_neighbor_locked(device_id: str, ospf_config: Dict[str, Any], device_name: str = None, af: str = None) -> bool:
@@ -1139,7 +1165,10 @@ def stop_ospf_neighbor(device_id: str, device_name: str = None, af: str = None) 
     # the same lock.
     pop_ospf_error()
     with _ospf_device_lock(device_id):
-        return _stop_ospf_neighbor_locked(device_id, device_name, af)
+        ok = _stop_ospf_neighbor_locked(device_id, device_name, af)
+        for family in (ospf_families(af) or _OSPF_FAMILIES) if ok else ():
+            _OSPF_STOPS[device_id, family] = ospf_request_number()
+        return ok
 
 
 def _stop_ospf_neighbor_locked(device_id: str, device_name: str = None, af: str = None) -> bool:

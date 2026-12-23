@@ -816,6 +816,29 @@ def test_device_apply_drops_a_neighbor_without_a_running_container(rig, gone):
     assert rig.row()["bgp_config"]["bgp_neighbor_ipv4"] == A4
 
 
+@pytest.mark.parametrize("before", ["static", "client"])
+def test_device_apply_of_a_dhcp_client_leaves_its_bgp_to_the_bgp_apply(rig, monkeypatch, before):
+    """It runs no BGP itself, there is no lease yet, and wrote {} over the
+    config. BGP Apply, which follows, did not find the deleted neighbor."""
+    monkeypatch.setattr(rig.srv, "ensure_dhcp_services", lambda *_a, **_k: {"success": True})
+    rig.db.update_device(DEVICE_ID, {"dhcp_mode": "client" if before == "client" else ""})
+    assert rig.configure(config(v4=f"{A4},{B4}", v6="", pools={A4: ["p4"], B4: ["p5"]})) == 200, rig.last
+    others, cfg = rig.others(), config(v4=B4, v6="", pools={B4: ["p5"]})
+    dhcp = {"dhcp_config": {"mode": "client"}, "protocols": ["BGP", "DHCP"], "ipv4": "", "ipv6": ""}
+    for _ in range(2):
+        assert rig.device_apply(cfg, **dhcp) == 200, rig.last
+        assert "BGP" in rig.row()["protocols"] and rig.row()["bgp_config"]
+        assert B4 in rig.neighbors()
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.neighbors() == {B4: False} and leftovers_of(rig, A4) == [] and rig.others() == others
+    assert rig.pools_sent_to(B4) == P5
+    assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0", B4}
+    assert rig.row()["bgp_config"]["bgp_neighbor_ipv4"] == B4
+    # Unticked in Edit Device: as with any other device.
+    assert rig.device_apply({}, **dict(dhcp, protocols=["DHCP"])) == 200, rig.last
+    assert rig.row()["bgp_config"] == {} and "BGP" not in rig.row()["protocols"]
+
+
 def test_a_neighbor_in_another_spelling_is_not_dropped(rig):
     others, other = rig.others(), "2001:DB8:77:0::2"
     assert rig.configure(config(v4="", v6=other, pools={other: ["p6"]})) == 200, rig.last
@@ -854,6 +877,26 @@ def test_a_replaced_neighbor_in_a_container_that_was_created_anew(rig, monkeypat
     assert rig.configure(config(v4=B4, v6="")) == 200, rig.last
     assert rig.neighbors() == {B4: False}
     assert set(rig.db.get_device_route_pools(DEVICE_ID)) == {"0.0.0.0"}
+
+
+def test_start_after_an_apply_that_created_the_container_restores_the_others(rig, monkeypatch):
+    """BGP Apply on a stopped device: it runs, with BGP alone in it. The
+    Device Start that follows names BGP, but OSPF and IS-IS are to run too."""
+    import utils.frr_docker as fd
+    import utils.isis
+    import utils.ospf
+    calls = []
+    monkeypatch.setattr(utils.ospf, "configure_ospf_neighbor", lambda *_a, **_k: calls.append("OSPF") or True)
+    monkeypatch.setattr(utils.isis, "configure_isis_neighbor", lambda *_a, **_k: calls.append("IS-IS") or True)
+    del rig.containers[rig.frr.name]
+    monkeypatch.setattr(fd.FRRDockerManager, "start_frr_container", lambda *_a: rig.containers.setdefault(
+        rig.frr.name, rig.frr) and rig.frr.name, raising=False)
+    assert rig.configure(config()) == 200, rig.last
+    assert calls == []
+    for restored in (["OSPF", "IS-IS"], []):
+        del calls[:]
+        assert rig.post("/api/device/start", interface="ngt0", vlan="0", protocols=["BGP"]) == 200, rig.last
+        assert calls == restored
 
 
 @pytest.mark.parametrize("how", ["rejected", "ignored"])
@@ -981,6 +1024,20 @@ def test_stop_without_a_selection_stops_all_neighbors(rig):
     assert rig.neighbors() == {A4: True, B4: True, A6: True}
     assert rig.start(cfg) == 200
     assert rig.neighbors() == {A4: False, B4: False, A6: False}
+
+
+def test_apply_says_that_a_stopped_neighbor_stays_stopped(rig):
+    cfg = config(v4=f"{A4}, {B4}")
+    assert rig.configure(cfg) == 200 and rig.last["warnings"] == []
+    assert rig.stop(cfg, B4) == 200
+    assert rig.configure(cfg) == 200, rig.last
+    assert rig.neighbors() == {A4: False, B4: True, A6: False}
+    warning, = rig.last["warnings"]
+    assert (warning["code"], warning["neighbor"]) == ("neighbor_stopped", B4) and B4 in warning["message"]
+    # Only what was applied.
+    assert rig.configure(dict(cfg, _apply_address_families=["ipv6"])) == 200 and rig.last["warnings"] == []
+    assert rig.start(cfg) == 200
+    assert rig.configure(cfg) == 200 and rig.last["warnings"] == []
 
 
 def test_stop_of_a_bgp_that_waits_for_its_removal(rig):
@@ -1152,6 +1209,17 @@ def test_start_puts_back_bgp_that_frr_lost(rig):
     assert {h: sorted(ls) for h, ls in rig.blocks().items()} == before
 
 
+@pytest.mark.parametrize("selected", [(), (A4,)])
+def test_start_does_not_bring_a_deleted_bgp_back(rig, selected):
+    """Of a client that did not see the Delete. It ran in FRR, and the
+    database had no BGP: no Stop at the next Device Stop, no monitoring."""
+    cfg = config(pools={A4: ["p4"]})
+    assert rig.configure(cfg) == 200 and rig.delete() == 200, rig.last
+    assert rig.start(cfg, *selected) == 500
+    assert "apply BGP first" in rig.last["error"]
+    assert_bgp_deleted(rig)
+
+
 def test_stop_start_and_delete_on_a_dhcp_client(rig):
     """Its container is dhcp-frr-<id>. Start cut only "ostg-frr-" off that
     name and took the rest for the device id."""
@@ -1180,6 +1248,33 @@ def test_a_dhcp_client_peers_from_its_lease(rig):
     sources = [line for lines in rig.blocks().values() for line in lines if "update-source" in line]
     assert sorted(line.split()[1:] for line in sources) == [
         [A4, "update-source", "10.77.0.1"], [B4, "update-source", "10.77.0.1"]]
+
+
+@pytest.mark.parametrize("family", [None, "IPv4", "IPv6"])
+def test_isis_without_pools_keeps_the_routes_of_the_others(rig, family):
+    """Every Apply of IS-IS without route pools removed the null0 routes
+    of all known pools, so BGP and OSPF advertised theirs no longer."""
+    assert rig.configure(config(pools={A4: ["p4"], A6: ["p6"]})) == 200
+    bgp, others, statics = rig.bgp(), rig.others(), rig.statics()
+    rig.db.add_route_pool({"name": "p-isis", "subnet": "172.21.0.0/24", "route_count": 1})
+    rig.frr.session([
+        "configure terminal", f"ip route 172.21.0.1/32 null0 vrf {VRF}",
+        "ip prefix-list PL-ISIS-EXPORT seq 5 permit 172.21.0.1/32",
+        "ip prefix-list PL-ISIS-EXPORT seq 10 permit 172.16.0.1/32"])   # BGP's too
+    assert rig.srv.cleanup_isis_route_advertisement(DEVICE_ID, "bgpA", "49.0001", af_type=family)
+    assert rig.statics() == sorted(statics + (["172.21.0.1/32"] if family == "IPv6" else []))
+    assert rig.bgp() == bgp and rig.others() == others
+    assert rig.pools_sent_to(A4) == P4 and rig.pools_sent_to(A6) == P6
+    assert any("PL-ISIS-EXPORT" in h for h in rig.blocks()) == (family == "IPv6")
+
+
+def test_isis_route_cleanup_without_a_running_config_removes_no_routes(rig, monkeypatch):
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200
+    statics = rig.statics()
+    with monkeypatch.context() as patched:
+        patched.setattr(rig.frr, "running_config", lambda: "")
+        rig.srv.cleanup_isis_route_advertisement(DEVICE_ID, "bgpA", "49.0001")
+    assert rig.statics() == statics
 
 
 def test_start_restores_pools_of_bgp_neighbors_only(rig, monkeypatch):
@@ -1408,6 +1503,50 @@ def test_a_delete_in_the_middle_of_a_device_apply_or_start(rig, monkeypatch, req
         assert rig.others() == others
 
 
+@pytest.mark.parametrize("request_, before", [
+    ("apply", "run_tgen_server._configure_routing_protocols"),
+    ("apply", "utils.bgp.configure_bgp_for_device"),
+    ("start", "utils.bgp.configure_bgp_for_device")])
+def test_stop_while_bgp_is_still_being_applied_says_so(rig, monkeypatch, request_, before):
+    """Device Apply answers before BGP is in FRR. Stop said that it is not
+    configured on the device, and it ran a second later."""
+    cfg, errors = config(), []
+    owner, name = before.rsplit(".", 1)
+    real = getattr(sys.modules[owner], name)
+    if request_ == "start":
+        assert rig.configure(cfg) == 200, rig.last
+        rig.frr.bgp.clear()
+
+    def stop(*selected):
+        with rig.srv.app.test_client() as client:
+            resp = client.post("/api/device/bgp/stop", json={
+                "device_id": DEVICE_ID, "device_name": "bgpA", "selected_neighbors": list(selected)})
+            errors.append((resp.status_code, resp.get_json()["error"]))
+
+    def stopped_first(*args, **kwargs):
+        stop(), stop(A4)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sys.modules[owner], name, stopped_first)
+    if request_ == "apply":
+        assert rig.device_apply(cfg) == 200, rig.last
+    else:
+        assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
+    assert [status for status, _ in errors] == [500, 500]
+    assert all("still being applied" in e and "try again" in e for _, e in errors), errors
+    assert rig.neighbors() == {A4: False, A6: False}
+    # It is there now.
+    assert rig.stop(cfg) == 200, rig.last
+    assert rig.neighbors() == {A4: True, A6: True}
+    assert rig.stop(cfg, B4) == 500 and "is not configured on the device" in rig.last["error"]
+
+
+def test_stop_does_not_blame_an_apply_that_failed(rig, monkeypatch):
+    monkeypatch.setattr(rig.srv, "_configure_routing_protocols", lambda **_k: 1 / 0)
+    assert rig.device_apply(config()) == 200, rig.last
+    assert rig.stop(config()) == 500 and "is not configured on the device" in rig.last["error"]
+
+
 def test_device_start_brings_the_route_pools_back(rig, monkeypatch):
     """The container starts from its template. FRR peered again after Device
     Stop and Start, but no longer announced the routes of the pools."""
@@ -1424,6 +1563,38 @@ def test_device_start_brings_the_route_pools_back(rig, monkeypatch):
     monkeypatch.setattr(rig.srv, "configure_bgp_route_advertisement", lambda *a, **k: calls.append(a))
     assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
     assert calls == []
+
+
+def sent_pool(name, subnet, count):
+    """As the client sends the ones of its Manage Route Pools dialog."""
+    net = ipaddress.ip_network(subnet)
+    return {"name": name, "subnet": subnet, "count": count, "increment_type": "host",
+            "first_host": str(net[1]), "last_host": str(net[count])}
+
+
+def test_route_pools_that_come_with_the_apply_are_attached(rig):
+    """A server that did not know them: BGP announced their routes, but the
+    attachment came first and was refused, so Device Start lost them."""
+    cfg = config(pools={A4: ["n4", "gone"], A6: ["n6"]})
+    pools = [sent_pool("n4", "172.31.0.0/24", 2), sent_pool("n6", "2001:db8:200::/64", 1)]
+    assert rig.post("/api/device/bgp/configure", interface="ngt0", vlan="0", ipv4="10.77.0.1",
+                    ipv6="2001:db8:77::1", bgp_config=cfg, all_route_pools=pools) == 200, rig.last
+    warning, = rig.last["warnings"]
+    assert (warning["code"], warning["neighbor"], warning["unknown_pools"]) == ("unknown_pools", A4, ["gone"])
+    before = {n: rig.pools_sent_to(n) for n in (A4, A6)}
+    assert before[A4] == ["172.31.0.1/32", "172.31.0.2/32"] and "2001:db8:200::1/128" in before[A6]
+    attached = rig.db.get_device_route_pools(DEVICE_ID)
+    assert (attached[A4], attached[A6]) == (["n4"], ["n6"])
+    rig.frr.bgp.clear(), rig.frr.route_maps.clear(), rig.frr.prefix_lists.clear(), rig.frr.statics.clear()
+    assert rig.post("/api/device/start", interface="ngt0", vlan="0") == 200, rig.last
+    assert {n: rig.pools_sent_to(n) for n in before} == before
+
+
+def test_apply_says_when_the_attachment_was_not_saved(rig, monkeypatch):
+    monkeypatch.setattr(rig.db, "attach_route_pools_to_device", lambda *_a: False)
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200, rig.last
+    warning, = rig.last["warnings"]
+    assert warning["code"] == "route_pools_not_saved" and A4 in warning["message"]
 
 
 @pytest.mark.parametrize("now", [["p5"], []])

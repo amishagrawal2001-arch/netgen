@@ -241,6 +241,67 @@ def test_cleanup_in_the_middle_of_a_device_apply_or_start(rig, request_, before)
     assert rig.row()["ospf_config"] == {} and "OSPF" not in rig.row()["protocols"]
 
 
+def toggle(rig, action, af=None):
+    body = {"device_id": DEVICE_ID, "device_name": DEVICE_NAME, "ospf_config": ui_config("ngt0")}
+    resp = rig.post(f"/api/device/ospf/{action}", dict(body, af=af) if af else body)
+    assert resp.status_code == 200, resp.get_json()
+
+
+@pytest.mark.parametrize("af,stays", [(None, []), ("IPv4", ["IPv6"]), ("IPv6", ["IPv4"])])
+def test_stop_right_after_a_device_apply(late_apply, af, stays):
+    """It answered 200, and OSPF ran again a second later."""
+    rig = late_apply
+    toggle(rig, "stop", af)
+    rig.go()
+    assert [f for f in ("IPv4", "IPv6") if rig.frr.ospf_lines(f)] == stays
+    row = rig.row()
+    assert [f for f in ("IPv4", "IPv6") if row[f"ospf_{f.lower()}_running"]] == stays
+    assert row["ospf_config"]["ipv4_enabled"] and row["ospf_config"]["ipv6_enabled"]
+
+
+def test_start_after_that_stop_counts(late_apply):
+    rig = late_apply
+    toggle(rig, "stop")
+    toggle(rig, "start")
+    rig.frr.routers.clear()
+    rig.go()
+    assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+
+
+def test_a_failed_stop_does_not_hold_up_the_device_apply(late_apply):
+    rig = late_apply
+    rig.frr.reject["no ipv6 ospf6 area 0.0.0.0"] = "% Configuration failed."
+    assert rig.post("/api/device/ospf/stop", {"device_id": DEVICE_ID}).status_code == 500
+    rig.frr.reject.clear()
+    rig.frr.routers.clear()
+    rig.go()
+    assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+
+
+def test_stop_in_the_middle_of_a_device_start(rig):
+    running(rig)
+    body = {"device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+            "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "ipv6_mask": "64"}
+    real = rig.srv._configure_routing_protocols
+
+    def stopped_first(*args, **kwargs):
+        toggle(rig, "stop")
+        return real(*args, **kwargs)
+
+    with patch.object(rig.srv, "_configure_routing_protocols", stopped_first), \
+         patch("utils.bgp.configure_bgp_for_device", return_value=True):
+        resp = rig.post("/api/device/start", body)
+        join_threads()
+    assert resp.status_code == 200
+    assert "OSPF" not in resp.get_json().get("details", {}).get("protocol_errors", {})
+    assert rig.frr.ospf_lines() == []
+    # The next one is after the Stop, and starts it again.
+    with patch("utils.bgp.configure_bgp_for_device", return_value=True):
+        assert rig.post("/api/device/start", body).status_code == 200
+        join_threads()
+    assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+
+
 def test_device_apply_alone_still_configures_ospf(late_apply):
     rig = late_apply
     rig.frr.routers.clear()

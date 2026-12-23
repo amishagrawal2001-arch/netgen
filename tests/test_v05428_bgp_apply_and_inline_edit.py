@@ -11,7 +11,8 @@
 import pytest
 import requests
 
-from tests.test_v05428_bgp_ospf_client_removal import BGP, BGP4, env, isis_env, quiet  # noqa: F401
+from tests.test_v05428_bgp_ospf_client_removal import (  # noqa: F401
+    BGP, BGP4, ISIS, OSPF, OSPF4, env, isis_env, quiet)
 from tests.test_v05428_isis_client_failure_reports import _response
 
 START = "/api/device/start"
@@ -49,6 +50,38 @@ def test_apply_that_started_everything_is_a_success(env, answer):   # noqa: F811
     env.by_path[START] = answer
     BGP.apply(env)
     assert [b[1] for b in env.boxes] == ["BGP Applied Successfully"] and env.results == []
+
+
+WARNED = _response(200, {"status": "configured", "warnings": [
+    {"code": "unknown_pools", "message": "IPv4: attached pool(s) ['p9'] do not exist on the server."}]})
+
+
+@pytest.mark.parametrize("p", [BGP, OSPF, ISIS], ids=repr)
+def test_apply_shows_what_the_server_warns_of(env, p):              # noqa: F811
+    p.add(env)
+    env.by_path[p.configure] = WARNED
+    if p is ISIS:
+        env.tab.update_isis_table()
+        env.tab.isis_table.selectRow(0)
+        env.tab.apply_isis_button.click()
+        assert env.spin(lambda: env.boxes or env.results)
+        told = env.told()
+    else:
+        told = p.apply(env)
+    assert "⚠️ dev1: " in told and "applied, but IPv4: attached pool(s) ['p9'] do not exist" in told
+    assert "✅" not in told and "❌" not in told and "uccessfully" not in told
+
+
+def test_device_apply_shows_the_warnings_of_every_protocol(env):    # noqa: F811
+    device = BGP.add(env, protocols=["BGP", "OSPF", "IS-IS"], ospf_config=dict(OSPF4),
+                     isis_config=dict(ISIS.config))
+    for p in (BGP, OSPF, ISIS):
+        env.by_path[p.configure] = WARNED
+    assert env.tab._apply_device_to_server_sync("http://srv", device)
+    assert len(device["_apply_warnings"]) == 3
+    env.by_path.clear()
+    assert env.tab._apply_device_to_server_sync("http://srv", device)
+    assert not device.get("_apply_warnings")               # nor those of the last time
 
 
 def test_start_after_apply_leaves_the_config_to_the_server(env):    # noqa: F811
