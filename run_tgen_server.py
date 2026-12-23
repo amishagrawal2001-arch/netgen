@@ -19009,12 +19009,9 @@ def dpdk_status():
 
 @app.route("/api/dpdk/interfaces", methods=["GET"])
 def dpdk_interfaces():
-    """Get available interfaces for DPDK operations."""
+    """The network cards of this server. A card looks the same whether the
+    DPDK tools or the kernel's own files found it."""
     try:
-        import subprocess
-        import os
-        import glob
-        
         interfaces = []
         
         # Method 1: Try dpdk-devbind.py directly (most reliable)
@@ -19068,28 +19065,7 @@ def dpdk_interfaces():
             if interfaces:
                 logging.info(f"[DPDK INTERFACES] Found {len(interfaces)} interfaces via /sys filesystem")
         
-        # Method 4: Fallback to ip link (minimal info)
-        if not interfaces:
-            try:
-                result = subprocess.run(
-                    ["ip", "link", "show"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                if result.returncode == 0:
-                    interfaces = _parse_ip_link_output(result.stdout)
-                    # Enhance with PCI info from /sys
-                    for iface in interfaces:
-                        pci = _get_pci_from_interface(iface["name"])
-                        if pci:
-                            iface["pci"] = pci
-                            iface["driver"] = _get_driver_from_pci(pci) or "unknown"
-                            iface["vendor"] = _get_vendor_from_pci(pci) or "unknown"
-            except Exception as e:
-                logging.debug(f"[DPDK INTERFACES] Failed to get system interfaces: {e}")
-        
-        return jsonify({"interfaces": interfaces}), 200
+        return jsonify({"interfaces": _mark_cards(interfaces)}), 200
         
     except Exception as e:
         logging.error(f"[DPDK INTERFACES] Error: {e}")
@@ -20396,182 +20372,127 @@ def _parse_dpdk_devbind_status(output):
                     else:
                         driver = "unknown"
                 
-                # Determine status: bound to DPDK driver, kernel driver, or unbound
-                is_bound_to_dpdk = driver in ["vfio-pci", "uio_pci_generic"]
-                is_bound_to_kernel = driver and driver != "unknown" and not is_bound_to_dpdk
-                is_unbound = not driver or driver == "unknown" or driver == ""
-                
-                # Extract kernel driver from unused_drivers for unbound devices
-                kernel_driver = None
-                # For unbound devices (not bound to DPDK), extract kernel driver from unused list
-                if is_unbound and unused_drivers:
-                    # For unbound devices, find the kernel driver (not a DPDK driver)
-                    dpdk_drivers = ["vfio-pci", "uio_pci_generic", "igb_uio"]
-                    for unused_drv in unused_drivers:
-                        if unused_drv not in dpdk_drivers:
-                            kernel_driver = unused_drv
-                            break
-                elif is_bound_to_kernel:
-                    # For kernel-bound devices, the driver itself is the kernel driver
-                    kernel_driver = driver
-                
-                # Include interface even if no interface name (for DPDK-bound devices)
-                # Use PCI address as display name if no interface name
-                display_name = iface if iface else f"{pci} (no interface)"
-                
-                # Determine status string
-                if is_bound_to_dpdk:
-                    status_str = "dpdk-bound"
-                elif is_bound_to_kernel:
-                    status_str = "kernel-bound"
-                else:
-                    status_str = "unbound"
-                
-                # v0.5.76: PCI base-class filter. Operator on srv06
-                # saw 16 ioatdma DMA-engine rows in the iface table
-                # because dpdk-devbind's "Other DMA devices" header
-                # didn't match our network-section regex → state
-                # leaked from the prior network section. Real fix is
-                # the sysfs class read: PCI base-class 0x02 =
-                # Network controller (0x0200 Ethernet, 0x0207 IB);
-                # anything else gets routed to the accelerator
-                # list. Per-device sysfs read is ~20 µs.
-                _cls = _detect_pci_class(pci)
-                _drv_lc = (driver or "").lower()
-                _kdrv_lc = (kernel_driver or "").lower()
-                _accel_drv = _drv_lc if _drv_lc in _DPDK_ACCELERATOR_CLASSES else (
-                    _kdrv_lc if _kdrv_lc in _DPDK_ACCELERATOR_CLASSES else None
-                )
-                # v0.5.78 (audit LOW endpoint #8): tighten from
-                # `startswith("02")` to whitelist Ethernet (0200) +
-                # InfiniBand (0207) only. Pre-fix class 0280 ("Other
-                # network controller" — sometimes onboard management
-                # controllers) leaked through. NICs the operator
-                # actually traffic-generates with are always 0200/0207.
-                _is_network = _cls and _cls[:4] in ("0200", "0207")
-                if _accel_drv or (_cls and not _is_network):
-                    # Route to accelerators bucket. We don't have a
-                    # local var for it here in the parser (the func
-                    # only returns NICs); the accelerator list is
-                    # rebuilt in /api/dpdk/accelerators directly via
-                    # the parallel scan. Just skip silently — the
-                    # endpoint surfaces them.
-                    continue
-                interfaces.append({
-                    "name": display_name,
-                    "pci": pci,
-                    "driver": driver or "unknown",
-                    "vendor": vendor or "unknown",
-                    "status": status_str,
-                    "kernel_driver": kernel_driver or "",
-                    "has_interface": iface is not None,  # Track if interface name exists
-                    # v0.5.73: marketing model (ConnectX-7, Thor 2,
-                    # Pollara 400, etc.). None when the device ID
-                    # isn't in our database OR sysfs entry missing
-                    # (vfio-bound + sysfs hidden). Front-end falls
-                    # back to vendor.
-                    "card_model": _detect_nic_model(pci),
-                    "pci_class": _cls,  # v0.5.76: surface for transparency
-                    # v0.5.91 (Diagnostics+ID): driver + firmware
-                    # version from `ethtool -i`. Operator on srv06:
-                    # "show driver/fw version column". Empty dict
-                    # on rows with no kernel netdev (vfio-bound).
-                    "drvinfo": _ethtool_drvinfo(iface) if iface else {},
-                    # v0.5.77: link status (carrier + speed + duplex).
-                    # Operator on srv06: "also show the link status of
-                    # interface on admin console". Sysfs read; None on
-                    # vfio-bound rows where the kernel netdev is gone.
-                    "link": _get_link_info(iface) if iface else {
-                        "carrier": None, "speed_mbps": None, "duplex": None,
-                    },
-                    # v0.5.80 (audit LOW endpoint #12): preemptively
-                    # flag drivers with no DPDK PMD so the GUI can
-                    # disable the Bind button without round-tripping.
-                    # Mirrors the v0.5.75 /api/dpdk/bind 409 guard.
-                    "pmd_supported": (
-                        (driver or "").lower() not in _NO_PMD_DRIVERS
-                        and (kernel_driver or "").lower() not in _NO_PMD_DRIVERS
-                    ),
-                    # v0.5.82: operator-requested LLDP neighbor
-                    # ("admin console should see the lldp neighbor in
-                    # the network interface table"). None when lldpd
-                    # isn't installed/running OR no neighbor on this
-                    # port. Cached 30s; lldpcli runs at most ~once
-                    # per refresh cycle.
-                    "lldp_neighbor": _get_lldp_neighbor(iface) if iface else None,
-                })
-    
+                # An unbound card: the first driver that is not for DPDK is
+                # the one to give it back to.
+                kernel_driver = next(
+                    (d for d in unused_drivers
+                     if d not in _DPDK_KERNEL_DRIVERS), "")
+                row = _card_row(pci, iface, driver, kernel_driver, vendor)
+                if row:
+                    interfaces.append(row)
+
     return interfaces
 
 
-def _parse_ip_link_output(output):
-    """Parse ip link show output to get basic interface info."""
-    interfaces = []
-    lines = output.split('\n')
-    
-    for line in lines:
-        line = line.strip()
-        if ':' in line and not line.startswith(' '):
-            # Extract interface name
-            parts = line.split(':')
-            if len(parts) >= 2:
-                iface_name = parts[1].strip().split()[0]
-                # Skip loopback and virtual interfaces
-                if iface_name.startswith('lo') or iface_name.startswith('docker') or iface_name.startswith('veth'):
-                    continue
-                interfaces.append({
-                    "name": iface_name,
-                    "pci": "N/A",
-                    "driver": "unknown",
-                    "vendor": "unknown",
-                    "status": "unknown",
-                    "kernel_driver": ""
-                })
-    
-    return interfaces
+def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
+    """One row of /api/dpdk/interfaces, the same however the card was found.
+    None for what is not a network card.
+
+    `iface` is None for a card without a kernel name, for example because
+    DPDK owns it. `kernel_driver` counts only for an unbound card.
+    """
+    driver = driver or "unknown"
+    if driver == "unknown":
+        status = "unbound"
+    elif driver in _DPDK_KERNEL_DRIVERS:
+        status, kernel_driver = "dpdk-bound", ""
+    else:
+        status, kernel_driver = "kernel-bound", driver
+    drivers = {driver.lower(), kernel_driver.lower()}
+    # The tools also list DMA engines and the like among the network cards.
+    # Test cards are always Ethernet (0200) or InfiniBand (0207); 0280 can
+    # be an onboard management controller.
+    _cls = _detect_pci_class(pci)
+    _is_network = _cls and _cls[:4] in ("0200", "0207")
+    if drivers & set(_DPDK_ACCELERATOR_CLASSES) or (_cls and not _is_network):
+        return None
+    row = {
+        "name": iface if iface else f"{pci} (no interface)",
+        "pci": pci,
+        "driver": driver,
+        "vendor": vendor or _get_vendor_from_pci(pci) or "unknown",
+        "status": status,
+        "kernel_driver": kernel_driver,
+        "has_interface": iface is not None,
+        # None when the model is not in our list; the vendor is shown then.
+        "card_model": _detect_nic_model(pci),
+        "pci_class": _cls,
+        # Driver and firmware version; {} without a kernel name.
+        "drvinfo": _ethtool_drvinfo(iface) if iface else {},
+        "link": _get_link_info(iface) if iface else {
+            "carrier": None, "speed_mbps": None, "duplex": None,
+        },
+        # False for cards that DPDK has no driver for, so that Bind can be
+        # off before anyone tries. /api/dpdk/bind refuses them too.
+        "pmd_supported": not drivers & _NO_PMD_DRIVERS,
+        # None without lldpd or without a neighbor on this port.
+        "lldp_neighbor": _get_lldp_neighbor(iface) if iface else None,
+    }
+    row.update(model=row["card_model"], link_state=_link_state(row["link"]),
+               speed_mbps=row["link"].get("speed_mbps"))
+    return row
+
+
+def _link_state(link):
+    """"up", "down" or "unknown" from what _get_link_info read."""
+    if link.get("carrier") is not None:
+        return "up" if link["carrier"] else "down"
+    state = link.get("operstate")
+    return state if state in ("up", "down") else "unknown"
+
+
+_SYS_PCI_DEVICES = "/sys/bus/pci/devices"
 
 
 def _get_interfaces_from_sys():
-    """Get interface information from /sys filesystem."""
-    import os
+    """The network cards without any DPDK tool, also those that DPDK owns
+    and that have no kernel name."""
     import glob
-    
     interfaces = []
-    
-    # Find all network interfaces in /sys/class/net
-    net_dir = "/sys/class/net"
-    if not os.path.exists(net_dir):
+    try:
+        addresses = sorted(os.listdir(_SYS_PCI_DEVICES))
+    except OSError:
         return interfaces
-    
-    for iface_name in os.listdir(net_dir):
-        # Skip loopback and virtual interfaces
-        if iface_name.startswith('lo') or iface_name.startswith('docker') or iface_name.startswith('veth'):
+    for pci in addresses:
+        if (_detect_pci_class(pci) or "")[:4] not in ("0200", "0207"):
             continue
-        
-        # Get PCI address from /sys/class/net/<iface>/device
-        device_link = os.path.join(net_dir, iface_name, "device")
-        if os.path.exists(device_link):
-            pci = os.path.basename(os.readlink(device_link))
-            
-            # Get driver
-            driver = _get_driver_from_pci(pci)
-            
-            # Get vendor
-            vendor = _get_vendor_from_pci(pci)
-            
-            # Determine status
-            status = "bound" if driver in ["vfio-pci", "uio_pci_generic"] else "unbound"
-            
-            interfaces.append({
-                "name": iface_name,
-                "pci": pci,
-                "driver": driver or "unknown",
-                "vendor": vendor or "unknown",
-                "status": status,
-                "kernel_driver": driver if driver not in ["vfio-pci", "uio_pci_generic"] else ""
-            })
-    
+        base = f"{_SYS_PCI_DEVICES}/{pci}"
+        names = []
+        # The card of a virtual machine has its name one folder below.
+        for folder in (f"{base}/net", *glob.glob(f"{base}/virtio*/net")):
+            try:
+                names += os.listdir(folder)
+            except OSError:
+                pass
+        for name in sorted(names) or [None]:
+            row = _card_row(pci, name, _get_driver_from_pci(pci))
+            if row:
+                interfaces.append(row)
     return interfaces
+
+
+def _mark_cards(rows):
+    """Say which cards are for tests and which one keeps the server
+    reachable, by the same rule that bind and unbind go by."""
+    from utils.dpdk_bind_safety import ifaces_for_pci, protected_iface
+    try:
+        management, unknown = _management_ifaces(), ""
+    except Exception as exc:
+        logging.warning(f"[DPDK INTERFACES] management card unknown: {exc}")
+        management = {}
+        unknown = ("The server could not check whether this is its "
+                   "management card.")
+    for row in rows:
+        names = [row["name"]] if row["has_interface"] else []
+        try:
+            names += sorted(ifaces_for_pci(row["pci"]))
+        except Exception:
+            pass
+        hit = protected_iface(names, management)
+        row["management"] = bool(hit)
+        row["management_reason"] = management[hit] if hit else unknown
+        row["usable"] = bool(row["pmd_supported"] and not hit)
+    return rows
 
 
 def _get_pci_from_interface(iface_name):
@@ -20601,41 +20522,48 @@ def _get_driver_from_pci(pci):
     """Get driver name from PCI address."""
     import os
     
-    driver_link = f"/sys/bus/pci/devices/{pci}/driver"
+    driver_link = f"{_SYS_PCI_DEVICES}/{pci}/driver"
     if os.path.exists(driver_link):
         return os.path.basename(os.readlink(driver_link))
     return None
 
 
-def _get_vendor_from_pci(pci):
-    """Get vendor name from PCI address using lspci."""
-    import subprocess
-    
+def _vendor_id(pci):
+    """The vendor number of a card, like "15b3", or None."""
     try:
-        result = subprocess.run(
-            ["lspci", "-n", "-s", pci],
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            parts = result.stdout.strip().split()
-            if len(parts) >= 3:
-                vendor_id = parts[2].split(':')[0]
-                vendor_map = {
-                    "15b3": "NVIDIA/Mellanox",
-                    "14e4": "Broadcom",
-                    "8086": "Intel",
-                    "1022": "AMD",
-                    "1023": "AMD",
-                    "1002": "AMD",
-                    "1dd8": "AMD/Pensando",
-                }
-                return vendor_map.get(vendor_id, f"Unknown ({vendor_id})")
-    except Exception:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/vendor") as f:
+            return f.read().strip().lower().removeprefix("0x") or None
+    except OSError:
         pass
-
+    result = subprocess.run(
+        ["lspci", "-n", "-s", pci],
+        capture_output=True,
+        text=True,
+        timeout=5
+    )
+    parts = (result.stdout or "").split()
+    if result.returncode == 0 and len(parts) >= 3:
+        return parts[2].split(':')[0]
     return None
+
+
+def _get_vendor_from_pci(pci):
+    """Get vendor name from PCI address."""
+    try:
+        vendor_id = _vendor_id(pci)
+    except Exception:
+        return None
+    if not vendor_id:
+        return None
+    return {
+        "15b3": "NVIDIA/Mellanox",
+        "14e4": "Broadcom",
+        "8086": "Intel",
+        "1022": "AMD",
+        "1023": "AMD",
+        "1002": "AMD",
+        "1dd8": "AMD/Pensando",
+    }.get(vendor_id, f"Unknown ({vendor_id})")
 
 
 # v0.5.73: NIC model database. Operator on srv06 asked the admin
@@ -20730,9 +20658,9 @@ def _detect_nic_model(pci):
     if not pci:
         return None
     try:
-        with open(f"/sys/bus/pci/devices/{pci}/vendor") as _vf:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/vendor") as _vf:
             vendor = _vf.read().strip().lower().removeprefix("0x")
-        with open(f"/sys/bus/pci/devices/{pci}/device") as _df:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/device") as _df:
             device = _df.read().strip().lower().removeprefix("0x")
     except Exception:
         return None
@@ -20761,7 +20689,7 @@ def _detect_pci_class(pci):
     if not pci:
         return None
     try:
-        with open(f"/sys/bus/pci/devices/{pci}/class") as _cf:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/class") as _cf:
             return _cf.read().strip().lower().removeprefix("0x")
     except Exception:
         return None

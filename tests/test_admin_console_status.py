@@ -542,6 +542,127 @@ def test_dpdk_that_is_installed_but_not_ready_is_a_problem(ready):
         "DPDK is installed but not ready.")
 
 
+# ---- network cards ----
+
+DEVBIND = """
+Network devices using DPDK-compatible driver
+============================================
+0000:2c:00.0 'Ethernet Controller E810-C 1593' drv=vfio-pci unused=ice
+
+Network devices using kernel driver
+===================================
+0000:01:00.0 'NetXtreme BCM5720 165f' if=eno1 drv=tg3 unused=vfio-pci *Active*
+0000:2b:00.0 'Ethernet Controller E810-C 1593' if=ens2f0 drv=ice unused=vfio-pci
+0000:3b:00.0 'MT2910 Family [ConnectX-7] 1021' if=ens3np0 drv=mlx5_core unused=
+
+Other DMA devices
+=================
+0000:00:04.0 'Sky Lake-E CBDMA Registers 2021' unused=ioatdma,vfio-pci
+"""
+
+
+@pytest.fixture
+def cards(server, monkeypatch):
+    """Four cards, one of them owned by DPDK, a DMA engine, and the USB
+    network port of the server's own management."""
+    pci = server.host.pci
+    server.host.card("ens3np0", "0000:3b:00.0", "mlx5_core")
+    (pci / "0000:2c:00.0").mkdir()
+    (pci / "0000:00:04.0").mkdir()
+    server.host.on_top("idrac")
+    for address, kind, vendor, device, driver in (
+            ("0000:01:00.0", "020000", "14e4", "165f", "tg3"),
+            ("0000:2b:00.0", "020000", "8086", "1593", "ice"),
+            ("0000:2c:00.0", "020000", "8086", "1593", "vfio-pci"),
+            ("0000:3b:00.0", "020700", "15b3", "1021", "mlx5_core"),
+            ("0000:00:04.0", "088000", "8086", "2021", "ioatdma")):
+        (pci / address / "class").write_text(f"0x{kind}\n")
+        (pci / address / "vendor").write_text(f"0x{vendor}\n")
+        (pci / address / "device").write_text(f"0x{device}\n")
+        (server.host.root / "drivers" / driver).mkdir(parents=True,
+                                                      exist_ok=True)
+        (pci / address / "driver").symlink_to(
+            server.host.root / "drivers" / driver)
+    # The first port of a card names its virtual cards; those are not its own.
+    (pci / "0000:2b:00.0" / "virtfn0").symlink_to(pci / "0000:01:00.0")
+    links = {"eno1": (True, 1000), "ens2f0": (False, None),
+             "ens3np0": (None, None)}
+    srv = server.srv
+    monkeypatch.setattr(srv, "_SYS_PCI_DEVICES", str(pci), raising=False)
+    monkeypatch.setattr(srv, "_get_link_info", lambda name: {
+        "carrier": links[name][0], "speed_mbps": links[name][1],
+        "duplex": None, "operstate": "down"})
+    monkeypatch.setattr(srv, "_ethtool_drvinfo",
+                        lambda name: {"fw_version": f"fw of {name}"})
+    monkeypatch.setattr(srv, "_get_lldp_neighbor",
+                        lambda name: {"port_id": f"at {name}"})
+    return server
+
+
+def rows(server):
+    return {row["pci"]: row for row in get(
+        server, "/api/dpdk/interfaces")["interfaces"]}
+
+
+def test_a_card_looks_the_same_with_and_without_the_dpdk_tools(cards):
+    without = rows(cards)
+    cards.host.answer(cards.script, out=DEVBIND)
+    assert rows(cards) == without
+    assert sorted(without) == ["0000:01:00.0", "0000:2b:00.0",
+                               "0000:2c:00.0", "0000:3b:00.0"]
+    card = without["0000:2b:00.0"]
+    assert (card["name"], card["driver"], card["status"], card["vendor"],
+            card["model"]) == ("ens2f0", "ice", "kernel-bound", "Intel",
+                               "E810-XXVDA4")
+    assert card["drvinfo"] == {"fw_version": "fw of ens2f0"}
+    assert card["lldp_neighbor"] == {"port_id": "at ens2f0"}
+    # A card that DPDK owns is in the list too, without a name.
+    card = without["0000:2c:00.0"]
+    assert (card["has_interface"], card["status"], card["kernel_driver"],
+            card["link_state"], card["usable"]) == (
+        False, "dpdk-bound", "", "unknown", True)
+
+
+def test_each_card_says_whether_it_is_for_tests(cards):
+    found = rows(cards)
+    card = found["0000:01:00.0"]
+    assert (card["management"], card["usable"]) == (True, False)
+    assert "default route" in card["management_reason"]
+    for pci in ("0000:2b:00.0", "0000:3b:00.0"):
+        assert (found[pci]["management"], found[pci]["management_reason"],
+                found[pci]["usable"]) == (False, "", True)
+    # The same rule as the bind that follows.
+    r = cards.client.post("/api/dpdk/bind", json={"interface": "eno1"})
+    assert r.get_json()["code"] == "MANAGEMENT_CARD"
+    cards.host.default4 = cards.host.default4.replace("eno1", "ens2f0")
+    assert rows(cards)["0000:2b:00.0"]["management"] is True
+
+
+def test_cards_are_listed_when_the_management_card_is_not_known(cards):
+    cards.host.ip_broken = True
+    card = rows(cards)["0000:2b:00.0"]
+    assert card["management"] is False
+    assert "could not check" in card["management_reason"]
+
+
+def test_the_link_of_a_card(cards):
+    found = rows(cards)
+    assert [(found[p]["link_state"], found[p]["speed_mbps"]) for p in (
+        "0000:01:00.0", "0000:2b:00.0", "0000:3b:00.0")] == [
+        ("up", 1000), ("down", None), ("down", None)]
+    assert isinstance(found["0000:01:00.0"]["link"], dict)
+    state = cards.srv._link_state
+    assert state({"carrier": None, "operstate": "unknown"}) == "unknown"
+    assert state({}) == "unknown"
+
+
+def test_the_card_of_a_virtual_machine_has_its_name(cards):
+    net = cards.host.pci / "0000:3b:00.0" / "virtio0" / "net" / "ens3np0"
+    net.mkdir(parents=True)
+    (cards.host.pci / "0000:3b:00.0" / "net" / "ens3np0").rmdir()
+    assert rows(cards)["0000:3b:00.0"]["name"] == "ens3np0"
+
+
 # ---- login ----
 
 def test_a_list_of_logins_counts_as_a_login(server, monkeypatch):
