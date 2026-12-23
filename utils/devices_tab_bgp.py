@@ -1221,13 +1221,7 @@ class BGPHandler:
             device_name = device_info.get("Device Name", "")
             device_id = device_info.get("device_id", "")
             
-            # Get BGP config - handle both old dict format and new separate config format
-            bgp_config = device_info.get("bgp_config", {})
-            if not bgp_config:
-                # Try old format for backward compatibility
-                protocols = device_info.get("protocols", {})
-                if isinstance(protocols, dict):
-                    bgp_config = protocols.get("BGP", {})
+            bgp_config = config_to_send(device_info, "BGP")
             
             if not bgp_config:
                 return True  # No BGP config to apply
@@ -1271,6 +1265,8 @@ class BGPHandler:
             # Make synchronous request to the configure endpoint
             response = requests.post(f"{server_url}/api/device/bgp/configure", json=bgp_payload, timeout=30)
             if response.status_code == 200:
+                families_were_removed(self.parent, device_info, "BGP", server_url,
+                                      bgp_config.get(REMOVED_FAMILIES))
                 # v0.5.197: server now returns non-fatal `warnings`
                 # (e.g. attached pool doesn't exist on server). Stash
                 # them on device_info so the outer apply path can
@@ -1918,19 +1914,16 @@ class BGPHandler:
                 bgp_config["bgp_neighbor_ipv6"] = ",".join(new_ipv6)
                 # If the AF lost its last peer, flip its enable
                 # flag off so the table + apply pipeline treat
-                # the AF as retired.
-                if neighbor_type == "IPv4" and not new_ipv4 and \
-                        "ipv4_enabled" in bgp_config:
-                    bgp_config["ipv4_enabled"] = False
-                if neighbor_type == "IPv6" and not new_ipv6 and \
-                        "ipv6_enabled" in bgp_config:
-                    bgp_config["ipv6_enabled"] = False
-                # Persist back through whichever layout the
-                # protocols field uses.
-                if isinstance(device_info["protocols"], dict):
-                    device_info["protocols"]["BGP"] = bgp_config
-                else:
-                    device_info["bgp_config"] = bgp_config
+                # the AF as retired. v0.5.428: also when it had no
+                # flag (the server takes that as on), and list it
+                # for the server: with a row of the other AF selected,
+                # Apply told the server to leave this one alone.
+                af = neighbor_type.lower()
+                removed = [] if bgp_config[f"bgp_neighbor_{af}"] else [af]
+                if removed:
+                    bgp_config[f"{af}_enabled"] = False
+                store_protocol_config(device_info, "BGP", list_removed_families(
+                    device_info, "BGP", bgp_config, removed))
 
                 self.parent.update_bgp_table()
                 if hasattr(self.parent.main_window, "save_session"):
@@ -2261,9 +2254,10 @@ class BGPHandler:
             def run(self):
                 """Run BGP apply operations in background thread."""
                 applied = {"results": [], "success_count": 0, "failed_count": 0}
+                tab = self.parent_handler.parent
 
-                def failed(device_name, reason):
-                    applied["results"].append(f"❌ {device_name}: {reason}")
+                def failed(device_name, reason, removed=()):
+                    applied["results"].append(failed_apply_line(device_name, "BGP", reason, removed))
                     applied["failed_count"] += 1
                     logger.error(f"Failed to apply BGP for {device_name}: {reason}")
         
@@ -2276,12 +2270,19 @@ class BGPHandler:
                         failed(device_name, "missing device ID")
                         continue
                     
+                    # Its own server: another one can not confirm a removal
+                    server_url = (tab.isis_handler._isis_server_url(device_info, self.server_url)
+                                  or self.server_url)
+                    removed_afs = []
                     try:
                         # Prepare BGP configuration payload
-                        bgp_config = real_config(protocol_config(device_info, "BGP"))
+                        bgp_config = config_to_send(device_info, "BGP")
+                        removed_afs = bgp_config.get(REMOVED_FAMILIES, [])
                         
                         # If specific address families were selected, add flag to indicate partial apply
-                        if device_name in self.device_address_families:
+                        # v0.5.428: not after a family was deleted. Servers before v0.5.428
+                        # took a partial apply as "leave the deleted family alone".
+                        if device_name in self.device_address_families and not removed_afs:
                             selected_families = self.device_address_families[device_name]
                             # Convert to list format expected by server
                             apply_families = []
@@ -2303,12 +2304,12 @@ class BGPHandler:
                             "ipv6": device_info.get("IPv6", ""),
                             "gateway": device_info.get("Gateway", ""),  # Include gateway for static route
                             "bgp_config": bgp_config,
-                            "all_route_pools": getattr(self.parent_handler.parent.main_window, 'bgp_route_pools', []),  # Include all route pools for generation
+                            "all_route_pools": getattr(tab.main_window, 'bgp_route_pools', []),  # Include all route pools for generation
                         }
                         
                         # Send BGP configuration to server
                         response = requests.post(
-                            f"{self.server_url}/api/device/bgp/configure",
+                            f"{server_url}/api/device/bgp/configure",
                             json=payload,
                             timeout=30,
                         )
@@ -2316,6 +2317,7 @@ class BGPHandler:
                         if response.status_code == 200:
                             applied["success_count"] += 1
                             applied["results"].append(f"✅ {device_name}: BGP applied")
+                            families_were_removed(tab, device_info, "BGP", server_url, removed_afs)
                             logger.info(f"BGP configuration applied for {device_name}")
                             
                             # After successful BGP configuration, start the BGP service
@@ -2331,11 +2333,12 @@ class BGPHandler:
                                     "protocols": ["BGP"],
                                     "ipv4_mask": device_info.get("ipv4_mask", "24"),
                                     "ipv6_mask": device_info.get("ipv6_mask", "64"),
-                                    "bgp_config": bgp_config,
+                                    "bgp_config": {k: v for k, v in bgp_config.items()
+                                                   if k != REMOVED_FAMILIES},
                                 }
                                 
                                 start_response = requests.post(
-                                    f"{self.server_url}/api/device/start",
+                                    f"{server_url}/api/device/start",
                                     json=start_payload,
                                     timeout=30,
                                 )
@@ -2349,13 +2352,13 @@ class BGPHandler:
                                 logger.error(f"BGP configured but failed to start service for {device_name}: {start_error}")
                                 
                         else:
-                            failed(device_name, response_reason(response))
+                            failed(device_name, response_reason(response), removed_afs)
                             
                     except Exception as e:
-                        failed(device_name, request_error_reason(e))
+                        failed(device_name, request_error_reason(e), removed_afs)
 
                 removed = remove_protocol_from_devices(
-                    self.parent_handler.parent, "BGP", self.devices_to_remove_bgp, self.server_url)
+                    tab, "BGP", self.devices_to_remove_bgp, self.server_url)
                 
                 # Emit results when done
                 self.finished.emit({"applied": applied, "removed": removed})

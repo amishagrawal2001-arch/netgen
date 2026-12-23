@@ -8460,7 +8460,8 @@ class DevicesTab(QWidget):
                     )
                 if hasattr(dialog, "bgp_toggle_ipv6"):
                     dialog.bgp_toggle_ipv6.setChecked(
-                        bool(existing_bgp.get("ipv6_enabled", False))
+                        bool(existing_bgp.get("ipv6_enabled", "ipv6" in active_families(
+                            device_info, "BGP", existing_bgp)))
                     )
 
             # Pre-fill OSPF fields similarly.
@@ -8475,7 +8476,8 @@ class DevicesTab(QWidget):
                     )
                 if hasattr(dialog, "ospf_toggle_ipv6"):
                     dialog.ospf_toggle_ipv6.setChecked(
-                        bool(existing_ospf.get("ipv6_enabled", False))
+                        bool(existing_ospf.get("ipv6_enabled", "ipv6" in active_families(
+                            device_info, "OSPF", existing_ospf)))
                     )
 
             # Pre-fill ISIS fields similarly.

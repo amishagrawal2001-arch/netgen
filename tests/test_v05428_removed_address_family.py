@@ -1,7 +1,9 @@
-"""v0.5.428: deleting one address family of OSPF reaches the server.
+"""v0.5.428: deleting one address family of BGP or OSPF reaches the server.
 
 F7  OSPF: Delete turned the family off locally, then Apply put the database's
     "enabled" back and sent a partial apply, so it kept running.
+F9  BGP: with a surviving neighbor selected, Apply was partial as well, and
+    the server configured the deleted family again.
 
 The client now lists the family in "_removed_address_families" of the config
 until the server answered 200.
@@ -14,12 +16,12 @@ import requests
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from tests.test_v05428_bgp_ospf_client_removal import (  # noqa: E402,F401
-    BGP, BGP4, OSPF, OSPF4, _edit_device, env, isis_env, quiet)
+    BGP, BGP4, BOTH, OSPF, OSPF4, _edit_device, env, isis_env, quiet)
 from tests.test_v05428_isis_client_failure_reports import (  # noqa: E402
-    FAIL_JSON, IFACE, OK, OTHER_SERVER, PENDING_CONFIG, SERVER, _remove_server_tg1, _response, _select_device)
+    FAIL_JSON, IFACE, OK, OTHER_SERVER, PENDING_CONFIG, SERVER, _remove_server_tg1,
+    _select_device)
 
 LIST = "_removed_address_families"
-BOTH = pytest.mark.parametrize("p", [OSPF], ids=repr)
 DUAL = {BGP: dict(BGP4, ipv6_enabled=True, bgp_neighbor_ipv6="2001:db8::1",
                   bgp_update_source_ipv6="2001:db8::2"),
         OSPF: dict(OSPF4, ipv6_enabled=True, area_id="0.0.0.5",
@@ -215,7 +217,8 @@ def test_editing_the_family_that_is_left_keeps_it(env, monkeypatch, p):
 
 @BOTH
 def test_edit_device_records_and_clears_it(env, monkeypatch, p):
-    device = _add(env, p)
+    # Edit Device takes the gateway as the BGP neighbor
+    device = _add(env, p, **{"IPv6 Gateway": "2001:db8::1"})
 
     def tick(on):
         return lambda d: getattr(d, f"{p.slug}_toggle_ipv6").setChecked(on)
@@ -227,14 +230,20 @@ def test_edit_device_records_and_clears_it(env, monkeypatch, p):
     _edit_device(env, monkeypatch, p, lambda d: d.mtu_input.setText("9000"))
     assert _config(p, device)[LIST] == ["ipv6"]           # an unrelated edit
 
-    def tick_again(dialog):
-        tick(True)(dialog)
-        if p is BGP:
-            dialog.bgp_neighbor_ipv6_input.setText("2001:db8::1")
-
-    _edit_device(env, monkeypatch, p, tick_again)
+    _edit_device(env, monkeypatch, p, tick(True))
     config = _config(p, device)
     assert LIST not in config and config["ipv6_enabled"] is True
+
+
+@BOTH
+def test_edit_device_does_not_delete_a_family_without_a_flag(env, monkeypatch, p):
+    """Older configs have no ipv6_enabled although IPv6 is on. An unrelated
+    edit must not turn it off."""
+    config = {k: v for k, v in DUAL[p].items() if k != "ipv6_enabled"}
+    device = _add(env, p, config=config, **{"IPv6 Gateway": "2001:db8::1"})
+    _edit_device(env, monkeypatch, p, lambda d: d.mtu_input.setText("9000"))
+    assert LIST not in _config(p, device)
+    assert _config(p, device)["ipv6_enabled"] is True
 
 
 # ── It survives a reload, and works on old sessions ───────────────
@@ -353,3 +362,29 @@ def test_ospf_selection_of_an_earlier_apply_is_forgotten(env):
     OSPF.apply(env)
     sent, = _sent(env, OSPF)
     assert "_apply_address_families" not in sent and sent["area_id_ipv6"] == "0.0.0.6"
+
+
+# ── BGP: only the last neighbor of a family removes the family ────
+
+def test_bgp_one_of_several_neighbors_is_not_a_removed_family(env):
+    device = _add(env, BGP, config=dict(DUAL[BGP], bgp_neighbor_ipv6="2001:db8::1,2001:db8::9"))
+    _delete(env, BGP, "ipv6")
+    config = device["bgp_config"]
+    assert config["bgp_neighbor_ipv6"] == "2001:db8::9"
+    assert LIST not in config and config["ipv6_enabled"] is True
+
+
+def test_bgp_family_without_a_flag(env):
+    """Older configs have no ipv6_enabled: the server takes that as on."""
+    config = {k: v for k, v in DUAL[BGP].items() if k != "ipv6_enabled"}
+    device = _add(env, BGP, config=config)
+    _delete(env, BGP, "ipv6")
+    assert device["bgp_config"]["ipv6_enabled"] is False
+    assert device["bgp_config"][LIST] == ["ipv6"]
+
+
+def test_bgp_partial_apply_is_unchanged_without_a_deleted_family(env):
+    _add(env, BGP)
+    BGP.apply(env, "dev1")
+    sent, = _sent(env, BGP)
+    assert sent["_apply_address_families"] == ["ipv4"] and LIST not in sent
