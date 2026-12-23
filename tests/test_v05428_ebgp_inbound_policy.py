@@ -512,10 +512,9 @@ def test_bgp_start_heals_neighbor_without_inbound_policy(env):
     inbound policy; /api/device/bgp/start must attach one so they
     recover without a full re-apply."""
     srv = env.srv
-    env.container.running_config = (
-        "router bgp 65001\n address-family ipv4 unicast\n exit-address-family\n"
-        " address-family ipv6 unicast\n exit-address-family\n"
-    )
+    # Start goes by the neighbors in FRR's running config, so it has to
+    # show them (it used to be a `router bgp` without any neighbor).
+    env.container.running_config = env.sim.render_running_config
     # Pre-fix state: neighbors activated, no inbound policy.
     env.sim.apply(["configure terminal", "router bgp 65001",
                    f"neighbor {V4_NBR} remote-as 65000", f"neighbor {V6_NBR} remote-as 65000",
@@ -749,10 +748,9 @@ def test_pool_detach_on_v6_neighbor_keeps_every_activated_af_covered(env):
 
 def test_bgp_start_binds_inbound_in_auto_activated_ipv4_for_v6_neighbor(env):
     srv = env.srv
-    env.container.running_config = (
-        "router bgp 65001\n address-family ipv4 unicast\n exit-address-family\n"
-        " address-family ipv6 unicast\n exit-address-family\n"
-    )
+    # Start goes by the neighbors in FRR's running config, so it has to
+    # show them (it used to be a `router bgp` without any neighbor).
+    env.container.running_config = env.sim.render_running_config
     env.sim.apply(["configure terminal", "router bgp 65001",
                    f"neighbor {V6_NBR} remote-as 65000",
                    "address-family ipv6 unicast", f"neighbor {V6_NBR} activate", "exit-address-family",

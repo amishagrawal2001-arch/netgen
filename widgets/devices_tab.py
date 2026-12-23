@@ -17,7 +17,10 @@ import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from utils.qicon_loader import qicon,r_icon
-from utils.devices_tab_bgp import BGPHandler
+from utils.devices_tab_bgp import (
+    BGPHandler, CONFIG_KEYS, active_families, config_to_send, families_on_server,
+    flatten_protocols, is_pending_removal, keep_pending_removals, list_removed_families,
+    protocol_config, protocols_to_send, real_config, say_marked_for_removal)
 from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
@@ -37,6 +40,20 @@ from .add_vxlan_dialog import AddVxlanDialog
 from .add_bgp_route_dialog import ManageRoutePoolsDialog, AttachRoutePoolsDialog
 
 logger = logging.getLogger(__name__)
+
+
+def protocol_configs_to_send(device):
+    """The protocol configs of an /api/device/apply request."""
+    # v0.5.428: a removal marker is not a config. The server took it for one
+    # and set the deleted protocol up again. (IS-IS: it knows the marker, and
+    # leaves that IS-IS to its own Apply.)
+    # The other two are named, or their {} would mean "unticked" and the server
+    # would forget a protocol that FRR still runs.
+    configs = {"bgp_config": config_to_send(device, "BGP"),
+               "ospf_config": config_to_send(device, "OSPF"),
+               "isis_config": ISISHandler._isis_config_to_send(device)}
+    pending = [protocol for protocol in ("BGP", "OSPF") if is_pending_removal(device, protocol)]
+    return {**configs, "pending_removals": pending} if pending else configs
 
 
 class DeviceOperationWorker(QThread):
@@ -104,6 +121,8 @@ class DeviceOperationWorker(QThread):
                         legacy = device_info.get("Protocols")
                         if isinstance(legacy, str) and legacy:
                             protocols = [p.strip() for p in legacy.split(",") if p.strip()]
+                    # A protocol that was deleted here must not be started again
+                    protocols = protocols_to_send(device_info, protocols)
                     
                     start_payload = {
                         "device_id": device_id,
@@ -3136,6 +3155,9 @@ class DevicesTab(QWidget):
         is_ipv6 = protocol_type == "IPv6"
 
         device_info = self._find_device_by_name(device_name)
+        if device_info and is_pending_removal(device_info, "BGP"):
+            say_marked_for_removal(self, "BGP", device_name)
+            return
         if not device_info or "BGP" not in device_info.get("protocols", []):
             QMessageBox.warning(self, "No BGP Configuration", f"No BGP configuration found for device '{device_name}'.")
             return
@@ -3145,7 +3167,7 @@ class DevicesTab(QWidget):
         gateway_ipv4 = device_info.get("IPv4 Gateway", "")
         gateway_ipv6 = device_info.get("IPv6 Gateway", "")
 
-        current_bgp = device_info.get("bgp_config", {})
+        current_bgp = protocol_config(device_info, "BGP")
 
         dialog = AddBgpDialog(
             self,
@@ -3199,66 +3221,16 @@ class DevicesTab(QWidget):
         if "route_pools" in current_bgp:
             merged_config["route_pools"] = current_bgp["route_pools"]
 
-        device_info["bgp_config"] = merged_config
         self._update_device_protocol(device_name, "BGP", merged_config)
         self.update_bgp_table()
         if hasattr(self.main_window, "save_session"):
             self.main_window.save_session()
 
     def prompt_delete_bgp(self):
-        """Delete BGP configuration for selected device(s)."""
-        selected_items = self.bgp_table.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a BGP configuration to delete.")
-            return
-
-        row = selected_items[0].row()
-        device_name = self.bgp_table.item(row, 0).text()
-
-        if (
-            QMessageBox.question(
-                self,
-                "Confirm Deletion",
-                f"Are you sure you want to delete BGP configuration for '{device_name}'?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            != QMessageBox.Yes
-        ):
-            return
-
-        device_info = self._find_device_by_name(device_name)
-        if not device_info or "BGP" not in device_info.get("protocols", []):
-            QMessageBox.warning(self, "No BGP Configuration", f"No BGP configuration found for device '{device_name}'.")
-            return
-
-        device_id = device_info.get("device_id")
-        if device_id:
-            server_url = self.get_server_url()
-            if server_url:
-                try:
-                    response = requests.post(
-                        f"{server_url}/api/bgp/cleanup",
-                        json={"device_id": device_id},
-                        timeout=10,
-                    )
-                    if response.status_code == 200:
-                        logger.info(f"✅ BGP configuration removed from server for {device_name}")
-                    else:
-                        error_msg = response.json().get("error", "Unknown error")
-                        logger.error(f"⚠️ Server BGP cleanup failed for {device_name}: {error_msg}")
-                except requests.exceptions.RequestException as exc:
-                    logger.error(f"⚠️ Network error removing BGP from server for {device_name}: {exc}")
-
-        device_info["bgp_config"] = {"_marked_for_removal": True}
-        self.update_bgp_table()
-        if hasattr(self.main_window, "save_session"):
-            self.main_window.save_session()
-        QMessageBox.information(
-            self,
-            "BGP Configuration Marked for Removal",
-            f"BGP configuration for '{device_name}' has been marked for removal. Click 'Apply BGP' to remove it from the server.",
-        )
+        """Delete the selected BGP neighbor, or BGP when it is the last one."""
+        # v0.5.428: this was an older copy that always deleted every neighbor
+        # and hid a failed cleanup from the user.
+        self.bgp_handler.prompt_delete_bgp()
     def prompt_attach_route_pools(self):
         """Attach route pools to the selected BGP neighbors."""
         selected_items = self.bgp_table.selectedItems()
@@ -4593,7 +4565,7 @@ class DevicesTab(QWidget):
                         if existing.get("_needs_apply") or existing.get("_is_new"):
                             continue  # Preserve user's pending edit
                         row = {
-                            k: v for k, v in dev.items()
+                            k: v for k, v in keep_pending_removals(existing, dev).items()
                             if not k.startswith("_")
                         }
                         self.isis_handler.keep_unapplied_isis(existing, row, fetched_at)
@@ -6466,13 +6438,11 @@ class DevicesTab(QWidget):
                     "ipv6_address": device_info.get("IPv6", ""),
                     "mac_address": device_info.get("MAC Address", ""),
                     # Handle protocols - convert string/list to array if needed
-                    "protocols": self._convert_protocols_to_array(
+                    "protocols": protocols_to_send(device_info, self._convert_protocols_to_array(
                         device_info.get("protocols") or device_info.get("Protocols", "")
-                    ),
+                    )),
                     "protocol_data": device_info.get("protocol_data", {}),
-                    "bgp_config": device_info.get("bgp_config", {}),
-                    "ospf_config": device_info.get("ospf_config", {}),
-                    "isis_config": ISISHandler._isis_config_to_send(device_info),
+                    **protocol_configs_to_send(device_info),
                     "dhcp_config": device_info.get("dhcp_config", {}),
                     "dhcp_mode": device_info.get("dhcp_mode", ""),
                     "vxlan_config": device_info.get("vxlan_config", {}),
@@ -6518,7 +6488,8 @@ class DevicesTab(QWidget):
             logger.debug(f"OSPF config: {device_info.get('ospf_config', {})}")
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
-            ISISHandler._keep_old_format_isis(device_info)
+            flatten_protocols(device_info)
+            
             # If device has an ID, fetch complete device data from database
             if device_id:
                 try:
@@ -6586,7 +6557,6 @@ class DevicesTab(QWidget):
                     logger.debug(f"Error fetching device data from database: {e}")
             
             # Prepare payload for background worker
-            isis_config = ISISHandler._isis_config_to_send(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
                 protocols_list.append("DHCP")
@@ -6684,10 +6654,8 @@ class DevicesTab(QWidget):
                 "ipv6_gateway": device_info.get("IPv6 Gateway", ""),
                 "loopback_ipv4": device_info.get("Loopback IPv4", ""),
                 "loopback_ipv6": device_info.get("Loopback IPv6", ""),
-                "protocols": self._convert_protocols_to_array(protocols_list),
-                "bgp_config": device_info.get("bgp_config", {}),
-                "ospf_config": device_info.get("ospf_config", {}),
-                "isis_config": isis_config,
+                "protocols": protocols_to_send(device_info, protocols_list),
+                **protocol_configs_to_send(device_info),
                 "dhcp_config": device_info.get("dhcp_config", {}),
                 "dhcp_mode": device_info.get("dhcp_mode", ""),
                 "protocol_data": device_info.get("protocol_data", {}),
@@ -6737,8 +6705,7 @@ class DevicesTab(QWidget):
             logger.debug(f"ISIS config: {device_info.get('isis_config', {})} or {device_info.get('is_is_config', {})}")
             
             # Step 1: Apply basic device configuration (interface, IP addresses, routes)
-            ISISHandler._keep_old_format_isis(device_info)
-            isis_config = ISISHandler._isis_config_to_send(device_info)
+            flatten_protocols(device_info)
             protocols_list = self._convert_protocols_to_array(device_info.get("protocols", []))
             if device_info.get("dhcp_config") and "DHCP" not in protocols_list:
                 protocols_list.append("DHCP")
@@ -6785,10 +6752,8 @@ class DevicesTab(QWidget):
                 "ipv6_gateway": device_info.get("IPv6 Gateway", ""),
                 "loopback_ipv4": device_info.get("Loopback IPv4", ""),
                 "loopback_ipv6": device_info.get("Loopback IPv6", ""),
-                "protocols": self._convert_protocols_to_array(protocols_list),
-                "bgp_config": device_info.get("bgp_config", {}),
-                "ospf_config": device_info.get("ospf_config", {}),
-                "isis_config": isis_config,
+                "protocols": protocols_to_send(device_info, protocols_list),
+                **protocol_configs_to_send(device_info),
                 "dhcp_config": device_info.get("dhcp_config", {}),
                 "dhcp_mode": device_info.get("dhcp_mode", ""),
                 "protocol_data": device_info.get("protocol_data", {}),
@@ -6838,7 +6803,7 @@ class DevicesTab(QWidget):
 
             # Step 2: Configure BGP if enabled
             protocols = device_info.get("protocols", [])
-            bgp_config = device_info.get("bgp_config", {})
+            bgp_config = basic_payload["bgp_config"]
 
             # Promoted these from debug → info so the user can see in
             # the log exactly which protocols the device claims to
@@ -6868,7 +6833,7 @@ class DevicesTab(QWidget):
                 logger.debug(f"BGP not configured - protocols: {protocols}, bgp_config: {bgp_config}")
 
             # Step 3: Configure OSPF if enabled
-            ospf_config = device_info.get("ospf_config", {})
+            ospf_config = basic_payload["ospf_config"]
 
             logger.debug(f"Checking OSPF - protocols: {protocols}, ospf_config: {ospf_config}")
             if "OSPF" in protocols and ospf_config:
@@ -8232,11 +8197,11 @@ class DevicesTab(QWidget):
         dict. Edit Device works on a list and one key per protocol."""
         protocols = device.get("protocols")
         if isinstance(protocols, dict):
-            ISISHandler._keep_old_format_isis(device)
-            for name in ("BGP", "OSPF", "DHCP", "VXLAN"):
+            for name in ("DHCP", "VXLAN"):
                 if protocols.get(name) and not device.get(f"{name.lower()}_config"):
                     device[f"{name.lower()}_config"] = protocols[name]
-        if not isinstance(protocols, list):
+            flatten_protocols(device)
+        elif not isinstance(protocols, list):
             device["protocols"] = self._convert_protocols_to_array(protocols)
 
     def get_device_info_by_name(self, device_name):
@@ -8326,9 +8291,10 @@ class DevicesTab(QWidget):
                 protocols = list(protocols.keys())
             protocols_set = {str(p).upper() for p in protocols}
 
-            existing_bgp  = device_info.get("bgp_config")  or {}
-            existing_ospf = device_info.get("ospf_config") or {}
-            existing_isis = ISISHandler._isis_config(device_info)
+            # v0.5.428: a removal marker is no config, so a protocol that is
+            # pending removal opens unticked.
+            existing_bgp, existing_ospf, existing_isis = (
+                real_config(protocol_config(device_info, p)) for p in ("BGP", "OSPF", "IS-IS"))
             existing_dhcp = device_info.get("dhcp_config") or {}
 
             bgp_on  = ("BGP"  in protocols_set) and bool(existing_bgp)
@@ -8339,8 +8305,6 @@ class DevicesTab(QWidget):
                 ("ISIS" in protocols_set or "IS-IS" in protocols_set
                  or bool(device_info.get("isis_config")))
                 and bool(existing_isis)
-                # v0.5.428: the removal marker is truthy, but no config.
-                and not ISISHandler._is_isis_pending_removal(device_info)
             )
             dhcp_on = ("DHCP" in protocols_set) and bool(existing_dhcp)
 
@@ -8498,7 +8462,8 @@ class DevicesTab(QWidget):
                     )
                 if hasattr(dialog, "bgp_toggle_ipv6"):
                     dialog.bgp_toggle_ipv6.setChecked(
-                        bool(existing_bgp.get("ipv6_enabled", False))
+                        bool(existing_bgp.get("ipv6_enabled", "ipv6" in active_families(
+                            device_info, "BGP", existing_bgp)))
                     )
 
             # Pre-fill OSPF fields similarly.
@@ -8513,7 +8478,8 @@ class DevicesTab(QWidget):
                     )
                 if hasattr(dialog, "ospf_toggle_ipv6"):
                     dialog.ospf_toggle_ipv6.setChecked(
-                        bool(existing_ospf.get("ipv6_enabled", False))
+                        bool(existing_ospf.get("ipv6_enabled", "ipv6" in active_families(
+                            device_info, "OSPF", existing_ospf)))
                     )
 
             # Pre-fill ISIS fields similarly.
@@ -8694,6 +8660,9 @@ class DevicesTab(QWidget):
         # subsequent protocol RMW operations so the device's state
         # transitions atomically from the worker's POV.
         with self.device_mutate_lock:
+            # v0.5.428: the address families the server may be running now. The
+            # ones turned off in the dialog have to be removed there.
+            families_before = {_p: families_on_server(device_info, _p) for _p in ("BGP", "OSPF")}
             device_info.update({
                 "Device Name": new_name or device_name,
                 "Interface": iface,
@@ -8727,9 +8696,16 @@ class DevicesTab(QWidget):
             # ABSENCE of a config as the user explicitly disabling
             # the protocol and prune both the config dict and the
             # protocols list entry.
+            flatten_protocols(device_info)
             protocols_list = device_info.setdefault("protocols", [])
 
             def _set_protocol(label, config_dict, config_key, extra_cleanup=None):
+                # v0.5.428: a pending removal opens unticked. Left that way it
+                # stays pending, else Apply could no longer retry it.
+                if not config_dict and label in CONFIG_KEYS and is_pending_removal(device_info, label):
+                    config_dict = {"_marked_for_removal": True}
+                elif config_dict and label in families_before:
+                    list_removed_families(device_info, label, config_dict, families_before[label])
                 if config_dict:
                     device_info[config_key] = config_dict
                     if label not in protocols_list:
@@ -11385,6 +11361,11 @@ class DevicesTab(QWidget):
                 if device.get("Device Name") == device_name:
                     device_found = True
                     # Store protocol configuration in device data
+                    flatten_protocols(device)
+                    # v0.5.428: the server has to remove the address families
+                    # that `config` takes away
+                    families_before = (families_on_server(device, protocol)
+                                       if protocol in ("BGP", "OSPF") else ())
                     # Handle both list and dict formats for protocols
                     if "protocols" not in device:
                         device["protocols"] = []
@@ -11408,13 +11389,14 @@ class DevicesTab(QWidget):
                         if protocol in ["IS-IS", "ISIS"]:
                             # The mirror can be older: only isis_config is always updated.
                             existing_config = device.get("isis_config") or device.get(config_key) or {}
-                            # v0.5.428: IS-IS was deleted here and the server
-                            # refused it. Adding it again cancels the removal
-                            # and starts clean: nothing deleted is merged in.
-                            if ISISHandler._is_isis_pending_removal(device):
-                                existing_config = {}
                         else:
                             existing_config = device.get(config_key, {})
+                        # v0.5.428: it was deleted here and the server refused
+                        # that. Adding it again cancels the removal and starts
+                        # clean: nothing deleted is merged in.
+                        label = "IS-IS" if protocol == "ISIS" else protocol
+                        if label in CONFIG_KEYS and is_pending_removal(device, label):
+                            existing_config = {}
                         if existing_config:
                             # Merge: new values override existing, but preserve missing fields
                             merged_config = existing_config.copy()
@@ -11499,6 +11481,12 @@ class DevicesTab(QWidget):
                                     merged_config["ipv4_enabled"] = True
                                 if existing_config.get("ipv6_enabled"):
                                     merged_config["ipv6_enabled"] = True
+                                # v0.5.428: older configs have no flags.
+                                # One that is on stays without, or Apply
+                                # would turn it off on the server.
+                                for af in active_families(device, "OSPF", existing_config):
+                                    if not merged_config.get(f"{af}_enabled"):
+                                        merged_config.pop(f"{af}_enabled", None)
                             device[config_key] = merged_config
                             # For ISIS, also update isis_config for backward compatibility
                             if protocol in ["IS-IS", "ISIS"]:
@@ -11512,9 +11500,9 @@ class DevicesTab(QWidget):
                             # For ISIS, also update isis_config for backward compatibility
                             if protocol in ["IS-IS", "ISIS"]:
                                 device["isis_config"] = config
-                    else:
-                        # If protocols is a dict (old format), store config there
-                        device["protocols"][protocol] = config
+                    if families_before:
+                        list_removed_families(device, protocol, protocol_config(device, protocol),
+                                              families_before)
                     
                     # print(f"[UPDATE PROTOCOL] Device {device_name} now has vxlan_config: {bool(device.get('vxlan_config'))}")
                     # if device.get('vxlan_config'):
@@ -11742,7 +11730,7 @@ class DevicesTab(QWidget):
     def _show_toggle_failures(self, protocol, action, failures, total, left_out=()):
         """One dialog listing each device a protocol Start / Stop failed on.
         UI thread only. open(), not exec_(): the caller is not held up.
-        `left_out`: devices Start skipped, their IS-IS is pending removal.
+        `left_out`: devices Start skipped, `protocol` is pending removal there.
 
         A 404 to a Stop means the server has no such device or container:
         nothing is left running there, so it is listed apart. It is still
@@ -11765,7 +11753,8 @@ class DevicesTab(QWidget):
                            f"server, so there was nothing to stop.")
         if left_out:
             summary.append(f"{len(left_out)} device(s) not started: {protocol} is marked for removal "
-                           f"there. Click 'Apply ISIS Configuration' to finish the removal.")
+                           f"there. Click 'Apply {protocol.replace('-', '')} Configuration' to finish "
+                           f"the removal.")
         dialog = MultiDeviceResultsDialog(
             title, "\n".join(summary),
             [f"❌ {name}: {reason}" for name, reason, _ in failed]
@@ -11857,11 +11846,12 @@ class DevicesTab(QWidget):
 
         action = "start" if starting else "stop"
 
-        # v0.5.428: Start would bring a deleted IS-IS back, or fail on a
-        # config that is only the removal marker. Stop may still be sent.
+        # v0.5.428: Start would bring a deleted protocol back, or fail on a
+        # config that is only the removal marker. Stop may still be sent: it
+        # may be running there.
         left_out = []
-        if protocol == "IS-IS" and starting:
-            pending = [d for d in devices_with_protocol if ISISHandler._is_isis_pending_removal(d)]
+        if protocol in CONFIG_KEYS and starting:
+            pending = [d for d in devices_with_protocol if is_pending_removal(d, protocol)]
             left_out = [d.get("Device Name", "Unknown") for d in pending]
             devices_with_protocol = [d for d in devices_with_protocol if d not in pending]
             if not devices_with_protocol:
@@ -11900,20 +11890,15 @@ class DevicesTab(QWidget):
                 "ipv4_mask": device_info.get("ipv4_mask", "24"),
                 "ipv6_mask": device_info.get("ipv6_mask", "64"),
             }
-            if protocol == "BGP" and "protocols" in device_info and "BGP" in device_info["protocols"]:
-                if isinstance(device_info["protocols"], dict):
-                    payload["bgp"] = device_info["protocols"]["BGP"]
-                else:
-                    payload["bgp"] = device_info.get("bgp_config", {})
-                if device_name in selected_bgp_neighbors:
-                    payload["selected_neighbors"] = list(selected_bgp_neighbors[device_name])
-            elif protocol == "OSPF" and "protocols" in device_info and "OSPF" in device_info["protocols"]:
-                if isinstance(device_info["protocols"], dict):
-                    payload["ospf_config"] = device_info["protocols"]["OSPF"]
-                else:
-                    payload["ospf_config"] = device_info.get("ospf_config", {})
-            elif protocol == "IS-IS":
+            if protocol == "IS-IS":
                 payload["isis_config"] = ISISHandler._isis_config_to_send(device_info)
+            elif protocol in CONFIG_KEYS:
+                payload["bgp" if protocol == "BGP" else CONFIG_KEYS[protocol]] = real_config(
+                    protocol_config(device_info, protocol))
+            # A "Pending Removal" row has no neighbor
+            neighbors = [n for n in selected_bgp_neighbors.get(device_name, ()) if n]
+            if neighbors:
+                payload["selected_neighbors"] = neighbors
 
             if protocol == "BGP" and action == "stop":
                 url = f"{server_url}/api/device/bgp/stop"

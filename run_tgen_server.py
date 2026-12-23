@@ -286,6 +286,173 @@ def _router_vrf_suffix(device_id=None):
     return ""
 
 
+def _sent_protocol_config(raw):
+    """v0.5.428: the BGP / OSPF / IS-IS config of a request, ``{}`` when
+    it is none.
+
+    After a Delete the client holds ``{"_marked_for_removal": True}``. That
+    is truthy, so Apply and Device Start configured the deleted protocol
+    again, with every default, and stored the marker. Underscore keys are
+    for one request, and a config needs a value in some other key.
+    """
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    if not isinstance(raw, dict):
+        return {}
+    filled = any(value not in (None, "", [], {}) for value in _stored_protocol_config(raw).values())
+    return dict(raw) if filled else {}
+
+
+def _stored_protocol_config(config):
+    """v0.5.428: a protocol config as the database keeps it: without the
+    underscore keys."""
+    return {key: value for key, value in config.items() if not str(key).startswith("_")}
+
+
+def _bgp_config_left(config, families):
+    """v0.5.428: a BGP config without these address families, {} when no
+    neighbor is left: that is no BGP, not a ``router bgp`` without one."""
+    from utils.bgp import bgp_config_neighbors, bgp_config_without_families
+    left = _stored_protocol_config(bgp_config_without_families(config, families))
+    return left if bgp_config_neighbors(left) else {}
+
+
+def _bgp_config_unless_removed(device_id, config, job_seq):
+    """v0.5.428: a BGP config without the neighbors deleted since `job_seq`
+    (see _bgp_note_removed), {} when none is left."""
+    from utils.bgp import bgp_config_neighbors
+    left = dict(config)
+    for family in ("ipv4", "ipv6"):
+        names = [n.strip() for n in re.split(r"[,;]", str(config.get(f"bgp_neighbor_{family}") or "")) if n.strip()]
+        kept = [n for n in names if not _bgp_removed_since(device_id, n, job_seq)]
+        if kept != names:
+            left.update({f"bgp_neighbor_{family}": ",".join(kept), f"{family}_enabled": bool(kept)})
+    return left if left == config or bgp_config_neighbors(left) else {}
+
+
+def _ospf_pool_attachments(device_id, families=("IPv4", "IPv6")):
+    """v0.5.428: the device's route pool attachments that belong to
+    OSPF, as ``{key: (area, family, pool names)}``.
+
+    ``device_route_pools`` keeps those of all protocols under one key: a
+    neighbour IP for BGP, a NET for IS-IS, and for OSPF ``<area>:IPv4`` /
+    ``<area>:IPv6``, or the bare area for IPv4 (old format).
+    """
+    config = (device_db.get_device(device_id) or {}).get("ospf_config") or {}
+    areas = [str(config[k]) for k in ("area_id", "area_id_ipv4") if config.get(k)]
+    found = {}
+    for key, pools in (device_db.get_device_route_pools(device_id) or {}).items():
+        typed = re.fullmatch(r"(\d+(?:\.\d+){3}|\d+):(IPv4|IPv6)", key)
+        area, family = typed.groups() if typed else (key, "IPv4")
+        if (typed or key in areas) and family in families:
+            found[key] = (area, family, pools)
+    return found
+
+
+def _remove_ospf_families(device_id, families, deleted=()):
+    """v0.5.428: take OSPF address families off a device, first in its
+    FRR, then in the database. Returns None, or the short reason it
+    failed; the database is then unchanged. The rest of the stored config
+    stays. ``deleted``: the ones the user deleted, see _ospf_config_without."""
+    from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_families
+    # Until the database knows, see _ospf_config_unless_deleted.
+    with _ospf_device_lock(device_id):
+        device = device_db.get_device(device_id)
+        _name, _container, err = _isis_device_container_name(device_id, device or {})
+        if err is not None and err[1] != 404:
+            return err[0]["error"]
+        # No container, no OSPF.
+        if err is None and not remove_ospf_families(device_id, families):
+            return pop_ospf_error() or "see the server log"
+        if not device:
+            return None
+        pool_keys = list(_ospf_pool_attachments(device_id, families))
+        updates = {}
+        if device.get("ospf_config"):
+            updates["ospf_config"] = _ospf_config_without(device["ospf_config"], families, deleted)
+        for family in families:
+            updates[f"ospf_{family.lower()}_running"] = False
+            updates[f"ospf_{family.lower()}_established"] = False
+        if not device_db.update_device(device_id, updates):
+            return "the database was not updated"
+        for key in pool_keys:
+            device_db.remove_device_route_pools(device_id, key)
+        return None
+
+
+def _ospf_config_unless_deleted(device_id, config):
+    """v0.5.428: an OSPF config that was stored, without the families
+    deleted since then; {} when none is left. For callers that hold the
+    device's OSPF lock: a delete has it until the database knows."""
+    from utils.ospf import ospf_families
+    stored = (device_db.get_device(device_id) or {}).get("ospf_config")
+    scope = ospf_families(config.get("_apply_address_families")) or ["IPv4", "IPv6"]
+    deleted = [family for family in scope if not stored or (
+        config.get(f"{family.lower()}_enabled") is not False
+        and stored.get(f"{family.lower()}_enabled") is False)]
+    if not deleted:
+        return config
+    logging.info(f"[PROTOCOL CONFIG] {'/'.join(deleted)} OSPF of device {device_id} was deleted in the meantime")
+    return {} if deleted == scope else _ospf_config_without(config, deleted)
+
+
+def _ospf_config_without(config, families, deleted=()):
+    """v0.5.428: a copy of an OSPF config with these families off. A
+    deleted IPv4 is noted, see keep_ipv4_deleted; one that is only turned
+    off is not."""
+    config = dict(config, **{f"{family.lower()}_enabled": False for family in families})
+    if "IPv4" in deleted:
+        config["ipv4_deleted"] = True
+    if isinstance(config.get("route_pools"), dict):
+        config["route_pools"] = {
+            family: pools for family, pools in config["route_pools"].items() if family not in families}
+    return config
+
+
+# Both address families share these in the client. _ospf_config_in_scope
+# stores ``<key>_ipv4`` / ``<key>_ipv6`` when a family runs with another value.
+_OSPF_TIMERS = {"hello_interval": "10", "dead_interval": "40"}
+
+
+def _ospf_config_without_family_timers(config):
+    """v0.5.428: a copy of an OSPF config without the families' own timers.
+    The client reads those from the database and sends them back, but shows
+    and changes only the shared ones."""
+    own = [f"{timer}_{af}" for timer in _OSPF_TIMERS for af in ("ipv4", "ipv6")]
+    return {key: value for key, value in config.items() if key not in own}
+
+
+def _ospf_config_in_scope(sent, stored, scope):
+    """v0.5.428: the OSPF config to store after a partial apply: what was
+    sent, but the family that is not in ``scope`` as it is stored."""
+    config = dict(sent)
+    for family in ("IPv4", "IPv6"):
+        if family in scope:
+            continue
+        fam = family.lower()
+        was = {f"{fam}_enabled": stored.get(f"{fam}_enabled", False),
+               f"{fam}_deleted": stored.get(f"{fam}_deleted")}
+        for key in ("area_id", "graceful_restart", "p2p"):
+            was[f"{key}_{fam}"] = stored.get(f"{key}_{fam}", stored.get(key))
+        for key, value in was.items():
+            config.pop(key, None)
+            if value is not None:
+                config[key] = value
+        for key, default in _OSPF_TIMERS.items():
+            value = stored.get(f"{key}_{fam}") or stored.get(key) or default
+            if str(value) != str(config.get(key) or default):
+                config[f"{key}_{fam}"] = value
+        if isinstance(config.get("route_pools"), dict):
+            pools = {f: p for f, p in config["route_pools"].items() if f != family}
+            if isinstance(stored.get("route_pools"), dict) and family in stored["route_pools"]:
+                pools[family] = stored["route_pools"][family]
+            config["route_pools"] = pools
+    return config
+
+
 def _bgp_router_clause(asn, device_id=None):
     """Return the right `router bgp <asn>` line for vtysh based on
     whether the device is wired into a per-device Linux VRF.
@@ -316,25 +483,6 @@ def _bgp_router_clause(asn, device_id=None):
     except Exception as exc:
         logging.debug(f"[BGP] router-clause VRF lookup failed for {device_id}: {exc}")
     return f"router bgp {asn}"
-
-
-def _bgp_clear_prefix(device_id=None):
-    """Return the `clear ip bgp` prefix scoped to the device's VRF when
-    one exists, else the default-VRF form."""
-    try:
-        if device_id:
-            from utils.frr_docker import FRRDockerManager
-            vrf_name = FRRDockerManager().vrf_name_for_device(device_id)
-            if vrf_name:
-                check = subprocess.run(
-                    ["ip", "-o", "link", "show", vrf_name],
-                    capture_output=True, text=True, timeout=2,
-                )
-                if check.returncode == 0 and (check.stdout or "").strip():
-                    return f"clear ip bgp vrf {vrf_name}"
-    except Exception:
-        pass
-    return "clear ip bgp"
 
 
 # =============================================================================
@@ -2704,9 +2852,112 @@ def _restore_isis_route_pools(device_id, device_name, isis_config, removals, req
         logging.warning(f"[ISIS ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
 
 
+def _route_pools_for_frr():
+    """All route pools of the database, as configure_*_route_advertisement wants them."""
+    return [{
+        "name": pool["pool_name"],
+        "subnet": pool["subnet"],
+        "count": pool["route_count"],
+        "first_host": pool["first_host_ip"],
+        "last_host": pool["last_host_ip"],
+        "increment_type": pool.get("increment_type", "host"),
+    } for pool in device_db.get_all_route_pools()]
+
+
+def _restore_ospf_route_pools(device_id, device_name, families=("IPv4", "IPv6")):
+    """v0.5.428: advertise the attached route pools again, in the background,
+    after a Start of OSPF or of the device.
+
+    Only OSPF's own, of the families just started. Pre-fix the pools of BGP
+    neighbours and IS-IS were advertised in OSPF as well."""
+    try:
+        attached = [a for a in _ospf_pool_attachments(device_id, families).values() if a[2]]
+        all_pools = _route_pools_for_frr() if attached else []
+        if not all_pools:
+            logging.info(f"[OSPF ROUTE ADV] No route pools to restore for device {device_id}")
+            return
+        for area_id, af_type, pools in attached:
+            logging.info(f"[OSPF ROUTE ADV] Restoring route pools for area {area_id}, type {af_type}: {pools}")
+            threading.Thread(
+                target=configure_ospf_route_advertisement, daemon=True,
+                args=(device_id, device_name, area_id, pools, all_pools), kwargs={"af_type": af_type}).start()
+    except Exception as e:
+        logging.warning(f"[OSPF ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
+
+
+def _restore_bgp_route_pools(device_id, device_name, bgp_asn, neighbors, job_seq):
+    """v0.5.428: advertise the attached route pools of these neighbors again,
+    in the background, after a Start of BGP or of the device.
+
+    job_seq: a _BGP_JOB_SEQ number; not for neighbors deleted since then."""
+    from utils.bgp import split_bgp_neighbors
+    try:
+        # OSPF and IS-IS keep theirs in the same table (under the area id)
+        attached = {
+            neighbor: pools for neighbor, pools in device_db.get_device_route_pools(device_id).items()
+            if pools and set(split_bgp_neighbors(neighbor)) & set(neighbors)
+        }
+        if not attached:
+            logging.info(f"[BGP ROUTE ADV] No route pools to restore for device {device_id}")
+            return
+        all_pools = _route_pools_for_frr()
+        # v0.5.197: split attached into known / unknown so a
+        # stale attachment (pool since deleted, or attach
+        # committed without saving the pool) doesn't silently
+        # skip everything. Advertise the known subset; log a
+        # WARNING for the unknown one(s).
+        known_pool_names = {p["name"] for p in all_pools}
+        for neighbor_ip, attached_pools in attached.items():
+            known_pools = [n for n in attached_pools if n in known_pool_names]
+            unknown_pools = [n for n in attached_pools if n not in known_pool_names]
+            if unknown_pools:
+                logging.warning(
+                    f"[BGP ROUTE ADV] Neighbor {neighbor_ip}: attached "
+                    f"pool(s) {unknown_pools} do not exist on the "
+                    f"server — skipping. Re-create them via Manage "
+                    f"Route Pools and re-apply BGP."
+                )
+            if not known_pools:
+                continue
+            logging.info(f"[BGP START] Restoring route pools for neighbor {neighbor_ip}: {known_pools}")
+
+            def _restore_routes(neighbor_ip=neighbor_ip):
+                with _bgp_device_config_lock(device_id):
+                    # Read again: an Apply may have changed them meanwhile
+                    pools = [n for n in device_db.get_device_route_pools(device_id).get(neighbor_ip) or ()
+                             if n in known_pool_names]
+                    if pools and not _bgp_removed_since(device_id, neighbor_ip, job_seq):
+                        configure_bgp_route_advertisement(
+                            device_id, device_name, bgp_asn, neighbor_ip, pools, all_pools)
+            threading.Thread(target=_restore_routes, daemon=True).start()
+    except Exception as e:
+        logging.warning(f"[BGP ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
+
+
+def _restore_lost_bgp_route_pools(device_id, device_name, job_seq):
+    """For Device Start: only the neighbors without a pool in FRR. An Apply
+    of BGP starts the device too, and does its route pools itself."""
+    from utils.bgp import bgp_instance_in_frr, read_bgp_running_config
+    try:
+        container, vrf_name, err = _bgp_device_container(device_id, device_db.get_device(device_id))
+        instance = bgp_instance_in_frr(container, vrf_name) if err is None else None
+        if instance:
+            running = read_bgp_running_config(container)
+            lost = [n for n in instance["neighbors"]
+                    if not re.search(rf"^route-map {_bgp_pl_rm_names(n)['rm_export']} ", running, re.M)]
+            _restore_bgp_route_pools(device_id, device_name, instance["asn"], lost, job_seq)
+    except Exception as e:
+        logging.warning(f"[BGP ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
+
+
+# v0.5.428: the "error" of a protocol that _configure_routing_protocols left out
+_DELETED_MEANWHILE = "Skipped (deleted in the meantime)"
+
+
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
                                    ipv4=None, ipv6=None, ipv4_mask=None, ipv6_mask=None, dhcp_mode=None,
-                                   isis_removals=None, isis_request=None, isis_restore=False):
+                                   isis_removals=None, isis_request=None, isis_restore=False, ospf_stored=False,
+                                   bgp_job_seq=None):
     """
     Unified helper function to configure all routing protocols.
     This is the SINGLE SOURCE OF TRUTH for protocol configuration.
@@ -2727,6 +2978,10 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         isis_request: isis_request_number() from when the request came in (optional);
             IS-IS is skipped when a later one changed it meanwhile
         isis_restore: isis_config is the row's, not one the request brought
+        ospf_stored: ospf_config is in the database since the request: what
+            was deleted there in the meantime is not configured (v0.5.428)
+        bgp_job_seq: a _BGP_JOB_SEQ number from before bgp_config was read (optional);
+            BGP neighbors deleted since then are not configured
     
     Returns:
         dict with success status for each protocol
@@ -2736,13 +2991,16 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         "ospf": {"success": False, "error": None},
         "isis": {"success": False, "error": None}
     }
+    bgp_config = _sent_protocol_config(bgp_config)
+    ospf_config = _sent_protocol_config(ospf_config)
+    isis_config = _sent_protocol_config(isis_config)
     
     # Normalize IP addresses (strip CIDR notation if present)
     ipv4_for_config = ipv4.split("/")[0] if ipv4 and "/" in ipv4 else ipv4
     ipv6_for_config = ipv6.split("/")[0] if ipv6 and "/" in ipv6 else ipv6
     
     # Configure BGP if enabled
-    if bgp_config and isinstance(bgp_config, dict) and len(bgp_config) > 0:
+    if bgp_config:
         if dhcp_mode == "client":
             logging.info(f"[PROTOCOL CONFIG] Skipping BGP configuration because device is in DHCP client mode")
             results["bgp"]["success"] = False
@@ -2753,11 +3011,18 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
                 from utils.bgp import configure_bgp_for_device
                 ipv4_full = f"{ipv4}/{ipv4_mask}" if ipv4 and ipv4_mask else ipv4
                 ipv6_full = f"{ipv6}/{ipv6_mask}" if ipv6 and ipv6_mask else ipv6
-                # v0.5.428: these three answer False when FRR refused.
-                if not configure_bgp_for_device(device_id, bgp_config, ipv4_full, ipv6_full, device_name):
-                    raise RuntimeError("see the server log")
-                results["bgp"]["success"] = True
-                logging.info(f"[PROTOCOL CONFIG] ✅ BGP configured successfully for device {device_name}")
+                with _bgp_device_config_lock(device_id):
+                    if bgp_job_seq is not None:
+                        bgp_config = _bgp_config_unless_removed(device_id, bgp_config, bgp_job_seq)
+                    # v0.5.428: these three answer False when FRR refused.
+                    if bgp_config and not configure_bgp_for_device(
+                            device_id, bgp_config, ipv4_full, ipv6_full, device_name):
+                        raise RuntimeError("see the server log")
+                if bgp_config:
+                    results["bgp"]["success"] = True
+                    logging.info(f"[PROTOCOL CONFIG] ✅ BGP configured successfully for device {device_name}")
+                else:
+                    results["bgp"]["error"] = _DELETED_MEANWHILE
             except Exception as bgp_exc:
                 results["bgp"]["error"] = str(bgp_exc)
                 logging.error(f"[PROTOCOL CONFIG] Failed to configure BGP for device {device_name}: {bgp_exc}", exc_info=True)
@@ -2765,14 +3030,21 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         logging.debug(f"[PROTOCOL CONFIG] BGP config is empty or invalid, skipping BGP configuration")
     
     # Configure OSPF if enabled
-    if ospf_config and isinstance(ospf_config, dict) and len(ospf_config) > 0:
+    if ospf_config:
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring OSPF for device {device_name}")
-            from utils.ospf import configure_ospf_neighbor
-            if not configure_ospf_neighbor(device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config):
-                raise RuntimeError("see the server log")
-            results["ospf"]["success"] = True
-            logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
+            from utils.ospf import _ospf_device_lock, configure_ospf_neighbor, pop_ospf_error
+            with _ospf_device_lock(device_id):
+                if ospf_stored:
+                    ospf_config = _ospf_config_unless_deleted(device_id, ospf_config)
+                if ospf_config and not configure_ospf_neighbor(
+                        device_id, ospf_config, device_name, ipv4=ipv4_for_config, ipv6=ipv6_for_config):
+                    raise RuntimeError(pop_ospf_error() or "see the server log")
+            if ospf_config:
+                results["ospf"]["success"] = True
+                logging.info(f"[PROTOCOL CONFIG] ✅ OSPF configured successfully for device {device_name}")
+            else:
+                results["ospf"]["error"] = _DELETED_MEANWHILE
         except Exception as ospf_exc:
             results["ospf"]["error"] = str(ospf_exc)
             logging.error(f"[PROTOCOL CONFIG] Failed to configure OSPF for device {device_name}: {ospf_exc}", exc_info=True)
@@ -2780,7 +3052,7 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
         logging.debug(f"[PROTOCOL CONFIG] OSPF config is empty or invalid, skipping OSPF configuration")
     
     # Configure ISIS if enabled
-    if isis_config and isinstance(isis_config, dict) and len(isis_config) > 0:
+    if isis_config:
         try:
             logging.info(f"[PROTOCOL CONFIG] Configuring ISIS for device {device_name}")
             from utils.isis import configure_isis_neighbor, pop_isis_error, wait_for_isisd
@@ -2806,6 +3078,11 @@ def start_device():
     logging.info(f"Start Device Data: {data}")
     if not data:
         return jsonify({"error": "Missing device configuration"}), 400
+    # v0.5.428: no config sent means the stored one, and a removal marker
+    # or an empty dict is no config.
+    _no_config = [key for key in ("bgp_config", "ospf_config", "isis_config")
+                  if not _sent_protocol_config(data.get(key))]
+    data = {key: value for key, value in data.items() if key not in _no_config}
 
     try:
         logging.info(f"[DEVICE START] Function entry - starting device processing")
@@ -2817,6 +3094,7 @@ def start_device():
         from utils.isis import is_isis_removal_request, isis_removal_count, isis_request_number
         isis_removals = isis_removal_count(device_id)
         isis_request = isis_request_number(device_id)
+        _job_seq = next(_BGP_JOB_SEQ)   # the same for BGP
         iface = data.get("interface", "")
         # Handle both lowercase and uppercase field names for backward compatibility
         ipv4 = data.get("ipv4") or data.get("IPv4")
@@ -3255,7 +3533,9 @@ def start_device():
                                 dhcp_mode="client" if dhcp_client else dhcp_mode,
                                 isis_removals=isis_removals,
                                 isis_request=isis_request,
-                                isis_restore=not data.get("isis_config")
+                                isis_restore=not data.get("isis_config"),
+                                ospf_stored="ospf_config" not in data,
+                                bgp_job_seq=_job_seq
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                         except Exception:
@@ -3402,7 +3682,9 @@ def start_device():
                                     dhcp_mode=dhcp_mode,
                                     isis_removals=isis_removals,
                                     isis_request=isis_request,
-                                    isis_restore=not data.get("isis_config")
+                                    isis_restore=not data.get("isis_config"),
+                                    ospf_stored="ospf_config" not in data,
+                                    bgp_job_seq=_job_seq
                                 )
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
@@ -3415,17 +3697,23 @@ def start_device():
             restore_error = str(e) or type(e).__name__
 
         # v0.5.428: the device runs, so this stays a 200; name the
-        # protocols that do not. IS-IS deleted meanwhile is not wanted.
+        # protocols that do not. One deleted meanwhile is not wanted.
         if isis_removal_count(device_id) != isis_removals:
             wanted["IS-IS"] = False
         protocol_errors = {}
         for protocol, has_config in wanted.items():
             error = protocol_results.get(protocol.lower().replace("-", ""), {}).get("error") or restore_error
-            if has_config and error:
+            if has_config and error and error != _DELETED_MEANWHILE:
                 protocol_errors[protocol] = error
         if protocol_errors:
             logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
             result["protocol_errors"] = protocol_errors
+        # The container forgets the route pools when it stops. (Those of IS-IS:
+        # see _configure_routing_protocols.)
+        if protocol_results.get("ospf", {}).get("success"):
+            _restore_ospf_route_pools(device_id, device_name)
+        if protocol_results.get("bgp", {}).get("success"):
+            _restore_lost_bgp_route_pools(device_id, device_name, _job_seq)
 
         def _trigger_monitor_async(label: str, check_fn):
             def _runner():
@@ -3471,59 +3759,16 @@ def start_ospf():
         logging.info(f"[OSPF START] Starting OSPF for device {device_name} (af={af})")
         
         # Start OSPF
-        from utils.ospf import start_ospf_neighbor
+        from utils.ospf import ospf_families, pop_ospf_error, start_ospf_neighbor
         success = start_ospf_neighbor(device_id, ospf_config, device_name, af=af)
         
         if not success:
             logging.error(f"[OSPF START] Failed to start OSPF for device {device_name}")
-            return jsonify({"error": "Failed to start OSPF"}), 500
+            return jsonify({
+                "error": f"Failed to start OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
         
         # After starting OSPF, restore route pool configurations if they exist
-        try:
-            # Get route pool attachments from database
-            device_route_pools = device_db.get_device_route_pools(device_id)
-            if device_route_pools:
-                logging.info(f"[OSPF START] Found route pool attachments for {len(device_route_pools)} areas, restoring them")
-                
-                # device_route_pools is a Dict[str, List[str]] (area_id -> pool_names)
-                route_pools_per_area = device_route_pools
-                
-                # Get all available route pools
-                all_pools_db = device_db.get_all_route_pools()
-                all_pools = []
-                for pool in all_pools_db:
-                    all_pools.append({
-                        "name": pool["pool_name"],
-                        "subnet": pool["subnet"],
-                        "count": pool["route_count"],
-                        "first_host": pool["first_host_ip"],
-                        "last_host": pool["last_host_ip"],
-                        "increment_type": pool.get("increment_type", "host")
-                    })
-                
-                # Restore route pool configurations for each area
-                for area_key, attached_pools in route_pools_per_area.items():
-                    if attached_pools and all_pools:
-                        # Parse area_key: could be "area_id" (old format) or "area_id:neighbor_type" (new format)
-                        if ":" in area_key:
-                            area_id, neighbor_type = area_key.split(":", 1)
-                        else:
-                            area_id = area_key
-                            neighbor_type = "IPv4"  # Default to IPv4 for backward compatibility
-                        
-                        logging.info(f"[OSPF START] Restoring route pools for area {area_id}, type {neighbor_type}: {attached_pools}")
-                        # Run route advertisement configuration in background
-                        def _restore_routes(area_id=area_id, af_type=neighbor_type, pools=attached_pools):
-                            configure_ospf_route_advertisement(
-                                device_id, device_name, area_id, 
-                                pools, all_pools, af_type=af_type
-                            )
-                        import threading
-                        threading.Thread(target=_restore_routes, daemon=True).start()
-            else:
-                logging.info(f"[OSPF START] No route pool attachments found for device {device_id}")
-        except Exception as e:
-            logging.warning(f"[OSPF START] Failed to restore route pool configurations: {e}")
+        _restore_ospf_route_pools(device_id, device_name, ospf_families(af) or ("IPv4", "IPv6"))
         
         # Update device status in database
         try:
@@ -3565,19 +3810,17 @@ def stop_ospf():
         logging.info(f"[OSPF STOP] Stopping OSPF for device {device_name} af={af}")
         
         # Stop OSPF
-        from utils.ospf import stop_ospf_neighbor
+        from utils.ospf import pop_ospf_error, stop_ospf_neighbor
         success = stop_ospf_neighbor(device_id, device_name, af)
         
         if not success:
             logging.error(f"[OSPF STOP] Failed to stop OSPF for device {device_name}")
-            return jsonify({"error": "Failed to stop OSPF"}), 500
+            return jsonify({
+                "error": f"Failed to stop OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
         
-        # Update device status in database
-        try:
-            device_db.update_device_status(device_id, "Stopped")
-            logging.info(f"[OSPF STOP] Updated device {device_id} status to Stopped")
-        except Exception as e:
-            logging.warning(f"[OSPF STOP] Failed to update device {device_id} status: {e}")
+        # v0.5.428: the device itself keeps running. Marking it "Stopped"
+        # here cleared the live state of BGP and IS-IS too, and the
+        # monitors only poll a device that is "Running".
         
         logging.info(f"[OSPF STOP] Successfully stopped OSPF for device {device_name} af={af}")
         
@@ -4599,6 +4842,7 @@ def apply_device():
         )
         isis_removals = isis_removal_count(device_id)
         isis_request = isis_request_number(device_id)
+        _job_seq = next(_BGP_JOB_SEQ)   # the same for BGP
         device_name = data.get("device_name", "")
         interface = data.get("interface", "")
         vlan = data.get("vlan", "0")
@@ -4751,7 +4995,7 @@ def apply_device():
             if vxlan_config and "VXLAN" not in protocols:
                 protocols.append("VXLAN")
 
-        bgp_config = data.get("bgp_config", {})
+        bgp_config = _sent_protocol_config(data.get("bgp_config"))
         dhcp_mode = (dhcp_config.get("mode") or "").lower() if isinstance(dhcp_config, dict) else ""
         if dhcp_mode == "client":
             logging.info(f"[DEVICE APPLY] DHCP client mode detected for device {device_id}; ignoring static IPv4/IPv6 values and BGP configuration")
@@ -4763,13 +5007,18 @@ def apply_device():
             ipv6_gateway = ""
             protocols = [p for p in protocols if p in ("OSPF", "IS-IS", "ISIS", "DHCP")]
             bgp_config = {}
-        ospf_config = data.get("ospf_config", {})
-        isis_config = data.get("isis_config", {})
+        ospf_config = _sent_protocol_config(data.get("ospf_config"))
         # v0.5.428: a deleted IS-IS waiting for its own Apply is no
         # config: neither run it nor store the marker as one.
         from utils.isis import is_isis_removal_request
-        if is_isis_removal_request(isis_config):
-            isis_config = {}
+        isis_config = {} if is_isis_removal_request(data.get("isis_config")) else _sent_protocol_config(
+            data.get("isis_config"))
+        from utils.ospf import keep_ipv4_deleted, ospf_families
+        _ospf_raw = data.get("ospf_config") if isinstance(data.get("ospf_config"), dict) else {}
+        ospf_removed = ospf_families(_ospf_raw.get("_removed_address_families"))
+        from utils.bgp import bgp_removed_families
+        bgp_removed = bgp_removed_families(data.get("bgp_config"))
+        ospf_scope = ospf_families(ospf_config.get("_apply_address_families"))
         
         logging.info(f"[DEVICE APPLY] ID={device_id} Name='{device_name}' Interface='{interface}' VLAN={vlan}")
         logging.info(f"[DEVICE APPLY] IPv4={ipv4}/{ipv4_mask} IPv6={ipv6}/{ipv6_mask}")
@@ -5002,6 +5251,65 @@ def apply_device():
             # apply on a DB lookup hiccup.
             logging.warning(f"[DEVICE APPLY] duplicate-address gate skipped: {_dup_exc}")
         # ----------------------------------------------------------------
+
+        # v0.5.428: address families the client deleted. Here and not in
+        # the background: the client names them until it gets a 200.
+        if ospf_removed:
+            _reason = _remove_ospf_families(device_id, ospf_removed, ospf_removed)
+            if _reason:
+                return jsonify({
+                    "error": f"Failed to remove {' and '.join(ospf_removed)} OSPF: {_reason}"}), 500
+            if ospf_config:
+                ospf_config = _ospf_config_without(ospf_config, ospf_removed, ospf_removed)
+        if bgp_removed:
+            _bgp_left = _bgp_config_left(
+                bgp_config or (device_db.get_device(device_id) or {}).get("bgp_config"), bgp_removed)
+            _err = _bgp_delete_families(device_id, bgp_removed, bgp_config)
+            if _err is None and not _bgp_left:
+                # No address family left: that is a delete of BGP.
+                _err = _bgp_delete_from_device(device_id, device_db.get_device(device_id) or {})
+                if _err[1] in (200, 404):   # 404: the container is gone, and BGP with it
+                    _err = None
+                protocols = [p for p in protocols if p != "BGP"]
+            if _err is not None:
+                return jsonify(_err[0]), _err[1]
+            bgp_config = _bgp_left if bgp_config else {}
+        # What the database keeps of the three configs.
+        _stored_row = device_db.get_device(device_id) if device_id else None
+        # v0.5.428: neighbors the device no longer has. FRR kept them, and
+        # once the row is written no later Apply knows about them either.
+        if bgp_config and (_stored_row or {}).get("bgp_config"):
+            from utils.bgp import bgp_config_neighbor_names
+            _kept = bgp_config_neighbor_names(dict(bgp_config, route_pools=None))
+            _dropped = [n for n in bgp_config_neighbor_names(dict(_stored_row["bgp_config"], route_pools=None))
+                        if n not in _kept]
+            _err = _bgp_drop_neighbors(device_id, _stored_row, _dropped, _kept) if _dropped else None
+            if _err is not None:
+                return jsonify(_err[0]), _err[1]
+        if ospf_config:
+            ospf_config = _ospf_config_without_family_timers(
+                keep_ipv4_deleted(ospf_config, (_stored_row or {}).get("ospf_config")))
+        stored_bgp_config = _stored_protocol_config(bgp_config)
+        stored_isis_config = _stored_protocol_config(isis_config)
+        stored_ospf_config = _stored_protocol_config(ospf_config)
+        if ospf_scope:
+            stored_ospf_config = _ospf_config_in_scope(
+                stored_ospf_config, (_stored_row or {}).get("ospf_config") or {}, ospf_scope)
+        # v0.5.428: a removal marker is no order to forget the stored config.
+        # The client holds one while a cleanup has failed: FRR still runs the
+        # protocol, and only a cleanup that worked takes it off the database.
+        # The client names it in pending_removals: older servers take the
+        # marker for a config, and {} alone is a protocol that was unticked.
+        # (IS-IS: drop_unticked_isis below.)
+        pending_removals = data.get("pending_removals") or []
+        marked_configs = {
+            key: label for key, label in (("bgp_config", "BGP"), ("ospf_config", "OSPF"))
+            if (data.get(key) or label in pending_removals) and not _sent_protocol_config(data.get(key))
+            and not (key == "bgp_config" and dhcp_mode == "client")}
+        kept_protocols = [
+            p for key, label in marked_configs.items() if (_stored_row or {}).get(key)
+            for p in _stored_row.get("protocols") or []
+            if str(p).upper() == label and p not in protocols]
 
         result = {
             "device_id": device_id,
@@ -5831,6 +6139,7 @@ def apply_device():
         isis_kept, apply_warnings = False, []
         if device_id:
             isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
+            isis_kept = isis_kept or bool(data.get("isis_config") and not isis_config)
             if isis_error:
                 logging.error(f"[DEVICE APPLY] IS-IS of {device_name} ({device_id}) not removed: {isis_error}")
                 apply_warnings.append({
@@ -6090,6 +6399,7 @@ def apply_device():
         
         # CRITICAL: Save/update device in database BEFORE starting protocol config thread
         # so that BGP EVPN can read VXLAN config from the database
+        device_saved = False
         try:
             if device_id:
                 existing_device = device_db.get_device(device_id)
@@ -6108,9 +6418,9 @@ def apply_device():
                     "loopback_ipv6": loopback_ipv6,
                     "status": "Running",
                     "protocols": protocols,
-                    "bgp_config": bgp_config,
-                    "ospf_config": ospf_config,
-                    "isis_config": isis_config,
+                    "bgp_config": stored_bgp_config,
+                    "ospf_config": stored_ospf_config,
+                    "isis_config": stored_isis_config,
                     "dhcp_config": dhcp_config,
                     "dhcp_mode": dhcp_config.get("mode") if isinstance(dhcp_config, dict) else "",
                     "vxlan_config": vxlan_config,
@@ -6130,10 +6440,23 @@ def apply_device():
                         keep_stored_isis(device_data, device_db.get_device(device_id))
                     if not existing_device:
                         logging.info(f"[DEVICE APPLY] Device {device_id} not found in database, adding it")
-                        device_db.add_device(device_data)
+                        device_saved = device_db.add_device(device_data)
                     else:
+                        # The same for BGP and OSPF.
+                        if bgp_config:
+                            device_data["bgp_config"] = _bgp_config_unless_removed(
+                                device_id, stored_bgp_config, _job_seq)
+                        if ospf_config and existing_device.get("ospf_config") != (_stored_row or {}).get("ospf_config"):
+                            device_data["ospf_config"] = _ospf_config_unless_deleted(device_id, stored_ospf_config)
+                        gone = [label for label, sent, key in (
+                            ("BGP", bgp_config, "bgp_config"), ("OSPF", ospf_config, "ospf_config"))
+                            if sent and not device_data[key]]
+                        for key in marked_configs:
+                            del device_data[key]
+                        device_data["protocols"] = [
+                            p for p in device_data["protocols"] if p not in gone] + kept_protocols
                         logging.info(f"[DEVICE APPLY] Updating device {device_id} in database with VXLAN config")
-                        device_db.update_device(device_id, device_data)
+                        device_saved = device_db.update_device(device_id, device_data)
         except Exception as db_exc:
             logging.warning(f"[DEVICE DB] Failed to save device {device_id} to database before protocol config: {db_exc}")
         
@@ -6184,7 +6507,9 @@ def apply_device():
                         ipv6_mask=ipv6_mask,
                         dhcp_mode=dhcp_mode,
                         isis_removals=isis_removals,
-                        isis_request=isis_request
+                        isis_request=isis_request,
+                        ospf_stored=device_saved,
+                        bgp_job_seq=_job_seq
                     )
                     logging.info(f"[DEVICE APPLY] Protocol configuration results: {protocol_results}")
                     
@@ -6262,9 +6587,9 @@ def apply_device():
                         "loopback_ipv6": loopback_ipv6,
                         "status": "Running",
                         "protocols": protocols,
-                        "bgp_config": bgp_config,
-                        "ospf_config": ospf_config,
-                        "isis_config": isis_config,
+                        "bgp_config": stored_bgp_config,
+                        "ospf_config": stored_ospf_config,
+                        "isis_config": stored_isis_config,
                         "dhcp_config": dhcp_config,
                         "dhcp_mode": dhcp_config.get("mode") if isinstance(dhcp_config, dict) else "",
                         "vxlan_config": vxlan_config,
@@ -6370,10 +6695,12 @@ def apply_device():
                         logging.info(f"[DEVICE APPLY] Storing actual VLAN interface name '{actual_vlan_iface}' in database for OSPF/ISIS configuration")
                     
                     # Update protocol configs if provided
-                    if bgp_config:
-                        update_data["bgp_config"] = bgp_config
+                    # v0.5.428: BGP, OSPF and the labels not once more. They are in
+                    # the row since above, unless they were deleted in the meantime.
+                    if bgp_config and not device_saved:
+                        update_data["bgp_config"] = stored_bgp_config
                         logging.info(f"[DEVICE APPLY] Updating BGP config for device {device_name}")
-                    if ospf_config:
+                    if ospf_config and not device_saved:
                         # Merge with existing OSPF config to preserve fields like graceful_restart
                         existing_device = device_db.get_device(device_id)
                         existing_ospf_config = existing_device.get("ospf_config", {}) if existing_device else {}
@@ -6384,8 +6711,8 @@ def apply_device():
                             except Exception:
                                 existing_ospf_config = {}
                         
-                        merged_ospf_config = existing_ospf_config.copy() if existing_ospf_config else {}
-                        merged_ospf_config.update(ospf_config)  # New values override existing ones
+                        merged_ospf_config = _ospf_config_without_family_timers(existing_ospf_config or {})
+                        merged_ospf_config.update(stored_ospf_config)  # New values override existing ones
                         # Ensure graceful_restart fields are preserved if not explicitly set
                         if "graceful_restart_ipv4" not in ospf_config and "graceful_restart_ipv4" in existing_ospf_config:
                             merged_ospf_config["graceful_restart_ipv4"] = existing_ospf_config["graceful_restart_ipv4"]
@@ -6398,7 +6725,7 @@ def apply_device():
                         update_data["ospf_config"] = merged_ospf_config
                         logging.info(f"[DEVICE APPLY] Updating OSPF config for device {device_name} (graceful_restart: {merged_ospf_config.get('graceful_restart', False)})")
                     if isis_config:
-                        update_data["isis_config"] = isis_config
+                        update_data["isis_config"] = stored_isis_config
                         logging.info(f"[DEVICE APPLY] Updating ISIS config for device {device_name}")
                     if dhcp_config:
                         update_data["dhcp_config"] = dhcp_config
@@ -6505,8 +6832,8 @@ def apply_device():
                         )
                     
                     # Update protocols list if provided
-                    if protocols:
-                        update_data["protocols"] = protocols
+                    if protocols and not device_saved:
+                        update_data["protocols"] = protocols + kept_protocols
                         logging.info(f"[DEVICE APPLY] Updating protocols list for device {device_name}: {protocols}")
                     
                     # Update database if there are changes
@@ -6703,11 +7030,26 @@ def configure_ospf():
         # Handle both 'ospf_config' and 'ospf' field names for backward compatibility
         ospf_config = data.get("ospf_config", data.get("ospf", {}))
         
-        if not device_id or not ospf_config:
-            return jsonify({"error": "Missing device_id or OSPF configuration"}), 400
-
         # Import OSPF utilities
-        from utils.ospf import configure_ospf_neighbor
+        from utils.ospf import (
+            configure_ospf_neighbor, keep_ipv4_deleted, ospf_families, pop_ospf_error,
+            resolve_ospf_interface)
+        
+        # v0.5.428: address families the client deleted.
+        removed_families = ospf_families(
+            ospf_config.get("_removed_address_families")) if isinstance(ospf_config, dict) else []
+        has_config = bool(_sent_protocol_config(ospf_config))
+        if not device_id or not (has_config or removed_families):
+            return jsonify({"error": "Missing device_id or OSPF configuration"}), 400
+        
+        # v0.5.428: the client sends its label ("TG 0 - ngt0"). Resolve it
+        # once, by the rule Start and Stop use, for FRR and the database.
+        _row = device_db.get_device(device_id) or {"vlan": data.get("vlan"), "interface": interface}
+        ospf_config = _ospf_config_without_family_timers(
+            keep_ipv4_deleted(ospf_config, _row.get("ospf_config")))
+        ospf_config["interface"] = resolve_ospf_interface(ospf_config, _row, interface, use_stored=False)
+        if not ospf_config["interface"]:
+            return jsonify({"error": f"Failed to configure OSPF: no usable interface (got {interface!r})"}), 500
         
         # Configure OSPF neighbor using FRR Docker
         logging.info(f"OSPF Config Debug: {ospf_config}")
@@ -6716,7 +7058,8 @@ def configure_ospf():
         
         # Check if specific address families are selected for this apply operation
         # This allows applying only selected address families without affecting others
-        apply_address_families = ospf_config.get("_apply_address_families", [])
+        # v0.5.428: in any letter case; the comparisons below need "IPv4"
+        apply_address_families = ospf_families(ospf_config.get("_apply_address_families"))
         is_partial_apply = bool(apply_address_families)
         
         # Check if IPv4 and/or IPv6 OSPF is enabled
@@ -6728,6 +7071,45 @@ def configure_ospf():
             ipv4_enabled = ipv4_enabled and "IPv4" in apply_address_families
             ipv6_enabled = ipv6_enabled and "IPv6" in apply_address_families
             logging.info(f"[OSPF CONFIGURE] Partial apply: only configuring {apply_address_families}")
+        
+        # v0.5.428: take out what was deleted, by name or (full apply) by
+        # its flag, before anything is stored or configured. The client
+        # names the family in ``_removed_address_families``: its Apply is
+        # scoped to the family that is left, and used to skip every
+        # removal check.
+        deleted_families = list(removed_families)
+        if has_config and not is_partial_apply and _row.get("ospf_config"):
+            # A DHCP client's IPv4 flag is off while it has no lease, and
+            # configure_ospf_neighbor turns it on again.
+            _dhcp_client = (_row.get("dhcp_mode") or "").lower() == "client"
+            removed_families += [
+                family for family, enabled in (("IPv4", ipv4_enabled or _dhcp_client), ("IPv6", ipv6_enabled))
+                if not enabled and family not in removed_families
+                and _row["ospf_config"].get(f"{family.lower()}_enabled")]
+        if removed_families:
+            logging.info(f"[OSPF CONFIGURE] Removing {removed_families} OSPF from {device_name}")
+            reason = _remove_ospf_families(device_id, removed_families, deleted_families)
+            if reason:
+                return jsonify({
+                    "error": f"Failed to remove {' and '.join(removed_families)} OSPF: {reason}"}), 500
+            ospf_config = _ospf_config_without(ospf_config, removed_families, deleted_families)
+            ipv4_enabled = ipv4_enabled and "IPv4" not in removed_families
+            ipv6_enabled = ipv6_enabled and "IPv6" not in removed_families
+            if not has_config or not (ipv4_enabled or ipv6_enabled):
+                return jsonify({
+                    "status": "success",
+                    "message": f"Removed {' and '.join(removed_families)} OSPF from device {device_name}",
+                    "device_id": device_id,
+                    "device_name": device_name,
+                    "ospf_config": ospf_config
+                }), 200
+        pool_families = [
+            family for family in (apply_address_families or ["IPv4", "IPv6"])
+            if family not in removed_families]
+        # Read here: a row in the old format is known by the stored area,
+        # which is about to change.
+        old_pool_keys = {
+            family: list(_ospf_pool_attachments(device_id, (family,))) for family in pool_families}
         
         logging.info(f"IPv4 OSPF enabled: {ipv4_enabled}, IPv6 OSPF enabled: {ipv6_enabled}")
         
@@ -6853,7 +7235,7 @@ def configure_ospf():
                     "ipv4_gateway": data.get("ipv4_gateway", ""),
                     "ipv6_gateway": data.get("ipv6_gateway", ""),
                     "protocols": ["OSPF"],  # Add OSPF protocol to the device
-                    "ospf_config": ospf_config,  # Save OSPF configuration
+                    "ospf_config": _stored_protocol_config(ospf_config),  # Save OSPF configuration
                     "status": "Running",
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "updated_at": datetime.now(timezone.utc).isoformat()
@@ -6866,7 +7248,6 @@ def configure_ospf():
             else:
                 logging.info(f"[OSPF CONFIGURE] Device {device_id} already exists in database")
                 
-                # IMPORTANT: Check for IPv6 removal BEFORE updating database
                 # Get existing OSPF config before it's overwritten
                 existing_ospf_config = existing_device.get("ospf_config", {})
                 if isinstance(existing_ospf_config, str):
@@ -6876,59 +7257,18 @@ def configure_ospf():
                     except Exception:
                         existing_ospf_config = {}
                 
-                # Only check for removal if this is NOT a partial apply (all address families are being updated)
-                # If this is a partial apply, don't remove configurations for unselected address families
-                if not is_partial_apply:
-                    # Check if IPv4 was previously enabled but now disabled - remove IPv4 OSPF
-                    existing_ipv4_enabled = existing_ospf_config.get("ipv4_enabled", False)
-                    
-                    if existing_ipv4_enabled and not ipv4_enabled:
-                        logging.info(f"[OSPF CONFIGURE] IPv4 was enabled but now disabled - removing IPv4 OSPF configuration")
-                        try:
-                            from utils.ospf import stop_ospf_neighbor
-                            # Stop IPv4 OSPF
-                            stop_ospf_neighbor(device_id, device_name, af="IPv4")
-                            logging.info(f"[OSPF CONFIGURE] Successfully removed IPv4 OSPF configuration")
-                        except Exception as e:
-                            logging.warning(f"[OSPF CONFIGURE] Failed to remove IPv4 OSPF configuration: {e}")
-                    
-                    # Check if IPv6 was previously enabled but now disabled - remove IPv6 OSPF
-                    existing_ipv6_enabled = existing_ospf_config.get("ipv6_enabled", False)
-                    
-                    if existing_ipv6_enabled and not ipv6_enabled:
-                        logging.info(f"[OSPF CONFIGURE] IPv6 was enabled but now disabled - removing IPv6 OSPF configuration")
-                        try:
-                            from utils.ospf import stop_ospf_neighbor
-                            # Stop IPv6 OSPF
-                            stop_ospf_neighbor(device_id, device_name, af="IPv6")
-                            logging.info(f"[OSPF CONFIGURE] Successfully removed IPv6 OSPF configuration")
-                        except Exception as e:
-                            logging.warning(f"[OSPF CONFIGURE] Failed to remove IPv6 OSPF configuration: {e}")
-                else:
-                    logging.info(f"[OSPF CONFIGURE] Partial apply detected - skipping removal checks for unselected address families")
-                
                 # Update device with OSPF protocol and configuration
                 # Merge with existing OSPF config to preserve fields like graceful_restart
                 # that might not be explicitly updated
-                merged_ospf_config = existing_ospf_config.copy() if existing_ospf_config else {}
+                merged_ospf_config = _ospf_config_without_family_timers(existing_ospf_config or {})
                 
                 # Remove the _apply_address_families flag before saving (it's only for this apply operation)
-                ospf_config_to_save = ospf_config.copy()
-                ospf_config_to_save.pop("_apply_address_families", None)
+                ospf_config_to_save = _stored_protocol_config(ospf_config)
                 
-                # If this is a partial apply, preserve the enabled flags BEFORE updating
-                # This prevents them from being overwritten by the update() call
+                # If this is a partial apply, the other family stays as it is stored
                 if is_partial_apply:
-                    preserved_ipv4_enabled = existing_ospf_config.get("ipv4_enabled", False) if existing_ospf_config else False
-                    preserved_ipv6_enabled = existing_ospf_config.get("ipv6_enabled", False) if existing_ospf_config else False
-                    
-                    # Remove enabled flags from config_to_save if they're not in the selected address families
-                    if "IPv4" not in apply_address_families:
-                        # Don't update ipv4_enabled - preserve existing value
-                        ospf_config_to_save.pop("ipv4_enabled", None)
-                    if "IPv6" not in apply_address_families:
-                        # Don't update ipv6_enabled - preserve existing value
-                        ospf_config_to_save.pop("ipv6_enabled", None)
+                    ospf_config_to_save = _ospf_config_in_scope(
+                        ospf_config_to_save, existing_ospf_config or {}, apply_address_families)
                 
                 merged_ospf_config.update(ospf_config_to_save)  # New values override existing ones
                 
@@ -7002,15 +7342,6 @@ def configure_ospf():
                         merged_ospf_config["interface"] = ospf_interface_normalized
                         logging.info(f"[OSPF CONFIGURE] Normalized interface from '{ospf_interface}' to '{ospf_interface_normalized}' before saving to database")
                 
-                # If this is a partial apply, restore the preserved enabled flags for unselected address families
-                if is_partial_apply:
-                    if "IPv4" not in apply_address_families:
-                        # Restore IPv4 enabled flag from existing config
-                        merged_ospf_config["ipv4_enabled"] = preserved_ipv4_enabled
-                    if "IPv6" not in apply_address_families:
-                        # Restore IPv6 enabled flag from existing config
-                        merged_ospf_config["ipv6_enabled"] = preserved_ipv6_enabled
-                
                 # Ensure graceful_restart fields are preserved if not explicitly set
                 if "graceful_restart_ipv4" not in ospf_config_to_save and "graceful_restart_ipv4" in existing_ospf_config:
                     merged_ospf_config["graceful_restart_ipv4"] = existing_ospf_config["graceful_restart_ipv4"]
@@ -7059,32 +7390,30 @@ def configure_ospf():
             
             # Only update route pools if they were explicitly provided in the payload
             if route_pools_provided:
-                # Handle both old list format and new dict format (per neighbor type)
-                if isinstance(route_pools_data, dict):
+                # {family: (attachment key, pools)}
+                if route_pools_data and isinstance(route_pools_data, dict):
                     # New format: route_pools = {"IPv4": [pools], "IPv6": [pools]}
                     # Store as area_id + neighbor_type (e.g., "0.0.0.0:IPv4")
-                    all_route_pools = []
-                    for neighbor_type, pools in route_pools_data.items():
-                        if pools:
-                            area_key = f"{area_id}:{neighbor_type}"
-                            device_db.attach_route_pools_to_device(device_id, area_key, pools)
-                            all_route_pools.extend(pools)
-                            logging.info(f"[OSPF CONFIGURE] Saved {len(pools)} route pool attachments for device {device_id}, area {area_id}, type {neighbor_type}")
-                    
-                    if all_route_pools:
-                        logging.info(f"[OSPF CONFIGURE] Total {len(all_route_pools)} route pool attachments saved for device {device_id}")
-                    else:
-                        # Explicitly provided empty dict - remove all attachments for this device/area
-                        device_db.remove_device_route_pools(device_id, area_id)
-                        logging.info(f"[OSPF CONFIGURE] Removed all route pool attachments for device {device_id} and area {area_id} (explicitly empty)")
-                elif isinstance(route_pools_data, list) and len(route_pools_data) > 0:
-                    # Old format: route_pools = [pools]
-                    device_db.attach_route_pools_to_device(device_id, area_id, route_pools_data)
-                    logging.info(f"[OSPF CONFIGURE] Saved {len(route_pools_data)} route pool attachments for device {device_id} and area {area_id} (old format)")
+                    pools_sent = {
+                        family: (f"{area_id}:{family}", pools)
+                        for family, pools in route_pools_data.items() if family in pool_families}
+                elif route_pools_data:
+                    # Old format: route_pools = [pools], IPv4's
+                    pools_sent = {"IPv4": (area_id, route_pools_data)} if "IPv4" in pool_families else {}
                 else:
-                    # Explicitly provided empty list or empty dict - remove all attachments for this device/area
-                    device_db.remove_device_route_pools(device_id, area_id)
-                    logging.info(f"[OSPF CONFIGURE] Removed all route pool attachments for device {device_id} and area {area_id} (explicitly empty)")
+                    # Explicitly provided empty list or empty dict - remove all attachments
+                    pools_sent = {family: ("", []) for family in pool_families}
+                # v0.5.428: they replace what the family had, also on another
+                # area. Detached pools stayed under ``<area>:IPv4`` (only the
+                # bare area was removed), and Start advertised them again.
+                for family, (area_key, pools) in pools_sent.items():
+                    if pools and not device_db.attach_route_pools_to_device(device_id, area_key, pools):
+                        logging.warning(f"[OSPF CONFIGURE] {family} route pools {pools} not attached to device {device_id}")
+                        continue
+                    for old_key in old_pool_keys[family]:
+                        if not pools or old_key != area_key:
+                            device_db.remove_device_route_pools(device_id, old_key)
+                    logging.info(f"[OSPF CONFIGURE] {family} route pools of device {device_id}: {pools or 'none'}")
             else:
                 # Route pools not provided - preserve existing attachments from database
                 logging.info(f"[OSPF CONFIGURE] Route pools not provided in payload, preserving existing attachments for device {device_id} and area {area_id}")
@@ -7179,7 +7508,8 @@ def configure_ospf():
                         logging.info(f"[OSPF CONFIGURE] No route pools configured - cleaning up existing routes for area {_flat_area_id}")
                         import threading
                         def _cleanup_routes():
-                            cleanup_ospf_route_advertisement(device_id, device_name, _flat_area_id)
+                            for _family in pool_families:
+                                cleanup_ospf_route_advertisement(device_id, device_name, _flat_area_id, af_type=_family)
                         threading.Thread(target=_cleanup_routes, daemon=True).start()
                     else:
                         for _apply_area, _apply_pools in _per_area.items():
@@ -7187,6 +7517,8 @@ def configure_ospf():
                             # dict format (per neighbor type).
                             if isinstance(_apply_pools, dict):
                                 for neighbor_type, route_pools in _apply_pools.items():
+                                    if neighbor_type not in pool_families:
+                                        continue  # deleted, or not part of this apply
                                     if route_pools and len(route_pools) > 0:
                                         logging.info(f"[OSPF CONFIGURE] Applying route pools for area {_apply_area}, type {neighbor_type}: {route_pools}")
                                         import threading
@@ -7205,6 +7537,8 @@ def configure_ospf():
                             elif isinstance(_apply_pools, list) and len(_apply_pools) > 0:
                                 # Legacy list format: apply as IPv4
                                 # (backward compatibility).
+                                if "IPv4" not in pool_families:
+                                    continue
                                 logging.info(f"[OSPF CONFIGURE] Applying route pools for area {_apply_area}: {_apply_pools} (old format)")
                                 import threading
                                 def _apply_routes(pools=_apply_pools, area=_apply_area):
@@ -7218,7 +7552,8 @@ def configure_ospf():
                                 logging.info(f"[OSPF CONFIGURE] No route pools for area {_apply_area} - cleaning up existing routes")
                                 import threading
                                 def _cleanup_routes(area=_apply_area):
-                                    cleanup_ospf_route_advertisement(device_id, device_name, area)
+                                    for _family in pool_families:
+                                        cleanup_ospf_route_advertisement(device_id, device_name, area, af_type=_family)
                                 threading.Thread(target=_cleanup_routes, daemon=True).start()
                 except Exception as e:
                     logging.warning(f"[OSPF CONFIGURE] Failed to apply route pool configurations: {e}")
@@ -7239,7 +7574,8 @@ def configure_ospf():
                 }), 200
             else:
                 logging.error(f"[OSPF CONFIGURE] Failed to configure OSPF for device {device_name}")
-                return jsonify({"error": "Failed to configure OSPF"}), 500
+                return jsonify({
+                    "error": f"Failed to configure OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
                 
         except Exception as e:
             logging.error(f"[OSPF CONFIGURE] Error configuring OSPF for device {device_name}: {e}")
@@ -10104,6 +10440,30 @@ def _bgp_pl_rm_names(neighbor_ip):
     }
 
 
+# v0.5.428: configure and Start put route pools into FRR from background
+# threads that first wait for the lock below. One still waiting when BGP
+# (or its neighbor) is deleted would create `router bgp` again right after
+# the delete, so it checks here whether it is out of date.
+import itertools as _bgp_itertools
+_BGP_JOB_SEQ = _bgp_itertools.count(1)
+_BGP_REMOVED: Dict = {}  # {device_id: {neighbor, or "*" for all: sequence number}}
+
+
+def _bgp_note_removed(device_id, neighbors=("*",)):
+    marks = _BGP_REMOVED.setdefault(device_id, {})
+    for neighbor in neighbors:
+        marks[neighbor] = next(_BGP_JOB_SEQ)
+
+
+def _bgp_removed_since(device_id, neighbor_ip, job_seq):
+    from utils.bgp import normalize_neighbor_ip
+    marks = _BGP_REMOVED.get(device_id) or {}
+    if max(marks.get("*", 0), marks.get(normalize_neighbor_ip(neighbor_ip), 0)) < job_seq:
+        return False
+    logging.info(f"[BGP ROUTE ADV] {neighbor_ip} of device {device_id} was removed meanwhile, skipping")
+    return True
+
+
 # v0.5.384 (audit BGP-Z2): per-device serialisation lock for the
 # BGP configure/cleanup daemon threads. Pre-fix,
 # `configure_bgp`'s `route_pools_per_neighbor.items()` loop
@@ -10278,43 +10638,33 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         # only the 20 that matched PL-EXPORT should have been. The
         # catch-all is dropped; implicit deny handles non-matching
         # routes correctly.
-        vtysh_commands.extend([
-            f"no route-map {_rm['rm_export']}",
-            f"route-map {_rm['rm_export']} permit 10",
-            f" match ip address prefix-list {_rm['pl_export']}",
-            f"route-map {_rm['rm_import']} permit 10",
-            f" match ip address prefix-list {_rm['pl_import']}",
-            f"no route-map {_rm['rm_export_v6']}",
-            f"route-map {_rm['rm_export_v6']} permit 10",
-            f" match ipv6 address prefix-list {_rm['pl_export_v6']}",
-        ])
-        
+        # v0.5.428: changed where they are, not deleted and created again,
+        # see bgp_route_map_lines.
+        from utils.bgp import bgp_redistribute_lines, bgp_route_map_lines, read_bgp_running_config
+        try:
+            _running = read_bgp_running_config(container)
+        except Exception as _running_exc:
+            logging.warning(f"[BGP ROUTE ADV] Could not read the pools of the other neighbors: {_running_exc}")
+            _running = ""
+        _export_v6 = [f"match ipv6 address prefix-list {_rm['pl_export_v6']}"]
+
         # For IPv6 routes, set the next-hop to the device's IPv6 address
         # This ensures the protocol next-hop is on the interface (fixes "Protocol nexthop is not on the interface")
-        # IMPORTANT: This must be INSIDE the route-map RM-EXPORT-IPV6 permit 10 block
         # FRR syntax: "set ipv6 next-hop global <ipv6_address>" (not "nexthop")
-        # After setting, we need to exit the route-map permit block before defining permit 20
         if ipv6_pools_check and device_ipv6 and is_ipv6_neighbor:
-            vtysh_commands.append(f" set ipv6 next-hop global {device_ipv6}")
-            vtysh_commands.append("exit")  # Exit route-map permit 10 block
+            _export_v6.append(f"set ipv6 next-hop global {device_ipv6}")
             logging.info(f"[BGP ROUTE ADV] Setting IPv6 next-hop to {device_ipv6} for route-map {_rm['rm_export_v6']} permit 10")
         elif ipv6_pools_check and is_ipv6_neighbor:
             logging.warning(f"[BGP ROUTE ADV] IPv6 pools configured but device IPv6 address not found - next-hop may be incorrect")
             logging.warning(f"[BGP ROUTE ADV] device_ipv6={device_ipv6}, ipv6_pools_check={bool(ipv6_pools_check)}, is_ipv6_neighbor={is_ipv6_neighbor}")
-            # Still need to exit if we didn't set nexthop
-            vtysh_commands.append("exit")
-        else:
-            # No IPv6 pools or not IPv6 neighbor, still need to exit the route-map block
-            vtysh_commands.append("exit")
-        
-        # Continue with remaining route-map configurations.
-        # v0.5.200: removed the RM-EXPORT-IPV6 permit 20 catch-all
-        # for the same reason as its IPv4 twin above.
-        vtysh_commands.extend([
-            f"route-map {_rm['rm_import_v6']} permit 10",
-            f" match ipv6 address prefix-list {_rm['pl_import_v6']}",
-        ])
-        
+
+        for _map, _map_body in (
+                (_rm["rm_export"], [f"match ip address prefix-list {_rm['pl_export']}"]),
+                (_rm["rm_import"], [f"match ip address prefix-list {_rm['pl_import']}"]),
+                (_rm["rm_export_v6"], _export_v6),
+                (_rm["rm_import_v6"], [f"match ipv6 address prefix-list {_rm['pl_import_v6']}"])):
+            vtysh_commands.extend(bgp_route_map_lines(_running, _map, _map_body))
+
         # v0.5.198: scope static routes to the device's VRF so
         # `redistribute static` inside `router bgp <asn> vrf <name>`
         # actually sees them. Pre-fix, static routes landed in the
@@ -10341,6 +10691,16 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
                     logging.info(f"[BGP ROUTE ADV] Static routes will be scoped to VRF {_vrf_name}")
         except Exception as _vrf_exc:
             logging.debug(f"[BGP ROUTE ADV] VRF lookup failed: {_vrf_exc}")
+
+        # v0.5.428: what BGP redistributes is shared by the neighbors of an
+        # address family, see utils.bgp._REDISTRIBUTE_MAPS.
+        _router_clause = _bgp_router_clause(bgp_asn, device_id)
+        _redistribute = {}
+        for _family, _has_pools in (("ipv4", ipv4_pools_check), ("ipv6", ipv6_pools_check)):
+            if _has_pools:
+                _map_lines, _redistribute[_family] = bgp_redistribute_lines(
+                    _running, _vrf_route_suffix.removeprefix(" vrf "), _router_clause, _family, add=_rm["pl_export"])
+                vtysh_commands.extend(_map_lines)
 
         # Add static routes for each route (so BGP can advertise them)
         for pool_name in route_pools:
@@ -10376,7 +10736,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         
         # Apply route-maps to BGP neighbor and add network statements
         bgp_commands = [
-            _bgp_router_clause(bgp_asn, device_id),
+            _router_clause,
         ]
         
         # Separate IPv4 and IPv6 pools
@@ -10401,7 +10761,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         if ipv4_pools:
             bgp_commands.append(" address-family ipv4 unicast")
             # Use redistribute static instead of individual network statements
-            bgp_commands.append(f"  redistribute static route-map {_rm['rm_export']}")
+            bgp_commands.extend(f"  {line}" for line in _redistribute["ipv4"])
             logging.info(f"[BGP ROUTE ADV] Using redistribute static for IPv4 pools")
 
             # Add IPv4 neighbor route-map configurations
@@ -10415,7 +10775,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         if ipv6_pools:
             bgp_commands.append(" address-family ipv6 unicast")
             # Use redistribute static instead of individual network statements
-            bgp_commands.append(f"  redistribute static route-map {_rm['rm_export_v6']}")
+            bgp_commands.extend(f"  {line}" for line in _redistribute["ipv6"])
             logging.info(f"[BGP ROUTE ADV] Using redistribute static for IPv6 pools")
 
             # Add IPv6 neighbor route-map configurations
@@ -10440,11 +10800,14 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         logging.info(f"[BGP ROUTE ADV] Commands to execute: {vtysh_commands}")
         
         # Use vtysh with here document to execute all commands at once
-        config_commands = "\n".join(vtysh_commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
+        # (in several, if there are too many for one)
         logging.info(f"[BGP ROUTE ADV] Executing BGP route advertisement commands using here document")
         
-        result = container.exec_run(["bash", "-c", exec_cmd])
+        from utils.bgp import vtysh_scripts
+        for exec_cmd in vtysh_scripts(vtysh_commands):
+            result = container.exec_run(["bash", "-c", exec_cmd])
+            if result.exit_code != 0:
+                break
         logging.info(f"[BGP ROUTE ADV] Command exit code: {result.exit_code}")
         
         if result.exit_code != 0:
@@ -10633,6 +10996,7 @@ def configure_ospf_route_advertisement(device_id, device_name, area_id, route_po
         # (`router ospf`) with it. Adding the VRF suffix
         # places the redistribute on the right router.
         _vrf_suffix = _router_vrf_suffix(device_id)
+        _router = f"router ospf6{_vrf_suffix}" if is_ipv6 else f"router ospf{_vrf_suffix}"
         if is_ipv6:
             vtysh_commands.extend([
                 f"router ospf6{_vrf_suffix}",
@@ -10651,7 +11015,16 @@ def configure_ospf_route_advertisement(device_id, device_name, area_id, route_po
         exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
         logging.info(f"[OSPF ROUTE ADV] Executing OSPF route advertisement commands using here document")
         
-        result = container.exec_run(["bash", "-c", exec_cmd])
+        # v0.5.428: only for a router that runs. The line above creates one
+        # if there is none, and this runs 2 s after the request: it would
+        # undo a Stop or Delete that came in between. Start restores the
+        # attached pools itself.
+        from utils.ospf import _ospf_device_lock, ospf_running_blocks
+        with _ospf_device_lock(device_id):
+            if _router not in ospf_running_blocks(container):
+                logging.info(f"[OSPF ROUTE ADV] {af_type} OSPF does not run on {device_name}, nothing to advertise")
+                return False
+            result = container.exec_run(["bash", "-c", exec_cmd])
         logging.info(f"[OSPF ROUTE ADV] Command exit code: {result.exit_code}")
         
         if result.exit_code != 0:
@@ -10699,6 +11072,11 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         is_ipv6_only = af_type == "IPv6"
         is_ipv4_only = af_type == "IPv4"
 
+        # v0.5.428: what the device has. Pre-fix this removed the routes
+        # of every known pool, also those BGP or IS-IS advertise.
+        from utils.ospf import _ospf_device_lock, ospf_running_blocks, ospf_unshared_null_routes
+        _removable = set(ospf_unshared_null_routes(ospf_running_blocks(container)))
+
         # v0.5.200: OSPF parity with BGP v0.5.198 fix — match the
         # VRF suffix the advertise path used, else `no ip route X`
         # in global-VRF no-ops while VRF-scoped routes leak forever.
@@ -10735,6 +11113,8 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
 
                 # Add removal commands for each generated route (only for the specified AF)
                 for route in generated_routes:
+                    if str(route) not in _removable:
+                        continue
                     if network.version == 6 and not is_ipv4_only:
                         cleanup_commands.append(f"no ipv6 route {route} null0{_vrf_route_suffix}")
                     elif network.version == 4 and not is_ipv6_only:
@@ -10758,7 +11138,11 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
             ])
         
         # Remove OSPF redistribution based on AF
-        if not is_ipv6_only:
+        # v0.5.428: only from a router that runs: entering `router ospf6`
+        # on a device with IPv4 OSPF alone started OSPFv3 on it.
+        _vrf_suffix_c = _router_vrf_suffix(device_id)
+        with _ospf_device_lock(device_id):
+            _running = ospf_running_blocks(container)
             # v0.5.211: VRF-scoped router — see configure_ospf_
             # route_advertisement for the full context. Removing
             # `redistribute static` from the default-VRF router
@@ -10768,34 +11152,31 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
             # (broken) config we did land on the default-VRF
             # router. Post-fix cleanup targets the same VRF-
             # scoped router the configure path uses.
-            _vrf_suffix_c = _router_vrf_suffix(device_id)
-            cleanup_commands.extend([
-                f"router ospf{_vrf_suffix_c}",
-                " no redistribute static route-map RM-OSPF-EXPORT",
-                "exit"
-            ])
+            if not is_ipv6_only and f"router ospf{_vrf_suffix_c}" in _running:
+                cleanup_commands.extend([
+                    f"router ospf{_vrf_suffix_c}",
+                    " no redistribute static route-map RM-OSPF-EXPORT",
+                    "exit"
+                ])
 
-        if not is_ipv4_only:
-            _vrf_suffix_c = _router_vrf_suffix(device_id)
-            cleanup_commands.extend([
-                f"router ospf6{_vrf_suffix_c}",
-                " no redistribute static route-map RM-OSPF6-EXPORT",
-                "exit"
-            ])
-        
-        # Execute cleanup commands
-        if cleanup_commands:
+            if not is_ipv4_only and f"router ospf6{_vrf_suffix_c}" in _running:
+                cleanup_commands.extend([
+                    f"router ospf6{_vrf_suffix_c}",
+                    " no redistribute static route-map RM-OSPF6-EXPORT",
+                    "exit"
+                ])
+
+            # Execute cleanup commands
             config_commands = "\n".join(cleanup_commands)
             exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
             logging.info(f"[OSPF ROUTE CLEANUP] Executing cleanup commands")
-            
             result = container.exec_run(["bash", "-c", exec_cmd])
-            logging.info(f"[OSPF ROUTE CLEANUP] Command exit code: {result.exit_code}")
-            
-            if result.exit_code != 0:
-                logging.error(f"[OSPF ROUTE CLEANUP] Command failed: {result.output.decode()}")
-            else:
-                logging.info(f"[OSPF ROUTE CLEANUP] ✅ All cleanup commands executed successfully")
+
+        logging.info(f"[OSPF ROUTE CLEANUP] Command exit code: {result.exit_code}")
+        if result.exit_code != 0:
+            logging.error(f"[OSPF ROUTE CLEANUP] Command failed: {result.output.decode()}")
+        else:
+            logging.info(f"[OSPF ROUTE CLEANUP] ✅ All cleanup commands executed successfully")
         
         logging.info(f"[OSPF ROUTE CLEANUP] ✅ Successfully cleaned up route advertisement for {device_name}")
         return True
@@ -10807,8 +11188,12 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         return False
 
 
-def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip, af_type=None):
-    """Clean up BGP route advertisement by removing static routes, prefix-lists, and route-maps."""
+def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip, af_type=None,
+                                    keep_route_maps=False):
+    """Clean up BGP route advertisement by removing static routes, prefix-lists, and route-maps.
+
+    keep_route_maps: for a caller that configures the neighbor's pools next,
+    see utils.bgp.bgp_route_map_lines (v0.5.428)."""
     try:
         from utils.frr_docker import FRRDockerManager
 
@@ -10873,6 +11258,30 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         from utils.device_database import DeviceDatabase
         all_pools_db = device_db.get_all_route_pools()
 
+        # v0.5.428: but not the ones another BGP neighbor, OSPF or IS-IS
+        # still redistributes: with two neighbors, the cleanup for the one
+        # without pools took the other one's routes away. The same goes for
+        # `redistribute static`: there is one per address family, see
+        # utils.bgp._REDISTRIBUTE_MAPS.
+        from utils.bgp import (
+            bgp_redistribute_lines, bgp_static_routes_of_others, read_bgp_running_config,
+        )
+        _router_clause = _bgp_router_clause(bgp_asn, device_id)
+        _families = [] if is_ipv6_only else ["ipv4"]
+        _families += [] if is_ipv4_only else ["ipv6"]
+        _routes_of_others = set()
+        try:
+            _running = read_bgp_running_config(container)
+            _vrf = _vrf_route_suffix.removeprefix(" vrf ")
+            _routes_of_others = bgp_static_routes_of_others(_running, _vrf, _rm["pl_export"])
+            _redistribute = {
+                f: bgp_redistribute_lines(_running, _vrf, _router_clause, f, drop=_rm["pl_export"]) for f in _families}
+        except Exception as _others_exc:
+            logging.warning(f"[BGP ROUTE CLEANUP] Could not read which pool routes are in use: {_others_exc}")
+            _redistribute = {f: ([], ["no redistribute static"]) for f in _families}
+        if keep_route_maps:
+            _redistribute = {f: ([], []) for f in _families}
+
         # Remove static routes for all pools (both IPv4 and IPv6, or filtered by af_type)
         for pool in all_pools_db:
             pool_name = pool["pool_name"]
@@ -10893,6 +11302,8 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
 
                 # Add removal commands for each generated route (only for the specified AF)
                 for route in generated_routes:
+                    if str(route) in _routes_of_others:
+                        continue
                     if network.version == 6 and not is_ipv4_only:
                         cleanup_commands.append(f"no ipv6 route {route} null0{_vrf_route_suffix}")
                     elif network.version == 4 and not is_ipv6_only:
@@ -10902,6 +11313,9 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
                 logging.warning(f"[BGP ROUTE CLEANUP] Failed to generate routes for pool {pool_name}: {e}")
                 continue
         
+        for _map_lines, _family_lines in _redistribute.values():
+            cleanup_commands.extend(_map_lines)
+
         # Remove prefix-list entries based on AF.
         # v0.5.200: previously enumerated seq 5..50 explicitly. But
         # configure generates seq += 5 per route with NO cap — a
@@ -10916,10 +11330,10 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
             cleanup_commands.append(f"no ipv6 prefix-list {_rm['pl_export_v6']}")
 
         # Remove route-maps based on AF
-        if not is_ipv6_only:
+        if not is_ipv6_only and not keep_route_maps:
             cleanup_commands.append(f"no route-map {_rm['rm_export']} permit 10")
 
-        if not is_ipv4_only:
+        if not is_ipv4_only and not keep_route_maps:
             cleanup_commands.append(f"no route-map {_rm['rm_export_v6']} permit 10")
 
         # v0.5.428: `no neighbor X route-map <name> in` removes the
@@ -10940,12 +11354,12 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         cleanup_commands.extend(bgp_inbound_permit_all_rm_lines())
 
         # Remove BGP redistribution and route-map configurations based on AF
-        cleanup_commands.append(_bgp_router_clause(bgp_asn, device_id))
+        cleanup_commands.append(_router_clause)
 
         if not is_ipv6_only:
             cleanup_commands.extend([
                 " address-family ipv4 unicast",
-                f"  no redistribute static route-map {_rm['rm_export']}",
+                *(f"  {line}" for line in _redistribute["ipv4"][1]),
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import']} in",
                 # Every neighbor is enabled in ipv4 unicast (an IPv6 one
@@ -10957,7 +11371,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         if not is_ipv4_only:
             cleanup_commands.extend([
                 " address-family ipv6 unicast",
-                f"  no redistribute static route-map {_rm['rm_export_v6']}",
+                *(f"  {line}" for line in _redistribute["ipv6"][1]),
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_export_v6']} out",
                 f"  no neighbor {neighbor_ip} route-map {_rm['rm_import_v6']} in",
             ])
@@ -10982,11 +11396,12 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         # already uses (works reliably): pipe the commands into
         # `vtysh << EOF ... EOF` via `bash -c` so vtysh reads each
         # command from stdin one line at a time.
-        config_commands = "\n".join(cleanup_commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-
         logging.info(f"[BGP ROUTE CLEANUP] Executing BGP route cleanup commands using here document")
-        result = container.exec_run(["bash", "-c", exec_cmd])
+        from utils.bgp import vtysh_scripts
+        for exec_cmd in vtysh_scripts(cleanup_commands):
+            result = container.exec_run(["bash", "-c", exec_cmd])
+            if result.exit_code != 0:
+                break
 
         if result.exit_code == 0:
             logging.info(f"[BGP ROUTE CLEANUP] Command exit code: {result.exit_code}")
@@ -11376,6 +11791,52 @@ def configure_bgp():
         if not device_id or not bgp_config:
             return jsonify({"error": "Missing device_id or BGP configuration"}), 400
 
+        # The route-pool jobs below are out of date once BGP, or their
+        # neighbor, is deleted after this point.
+        _job_seq = next(_BGP_JOB_SEQ)
+
+        # v0.5.428: take the internal keys out of the config: they steer
+        # this request and are never stored. What remains empty, e.g. of
+        # {"_marked_for_removal": true}, is not a config.
+        from utils.bgp import (
+            bgp_config_is_empty, bgp_config_neighbors, bgp_removed_families,
+            normalize_neighbor_ip, split_bgp_neighbors,
+        )
+        apply_address_families = bgp_config.get("_apply_address_families") or []
+        if isinstance(apply_address_families, str):
+            apply_address_families = [apply_address_families]
+        apply_address_families = [str(af).strip().lower() for af in apply_address_families]
+        removed_families = bgp_removed_families(bgp_config)
+        is_partial_apply = bool(apply_address_families)
+        if bgp_config_is_empty(bgp_config):
+            if not removed_families:
+                return jsonify({"error": "Missing device_id or BGP configuration"}), 400
+            is_partial_apply = True   # nothing to apply, only to remove
+        bgp_config = {k: v for k, v in bgp_config.items() if not str(k).startswith("_")}
+        if removed_families:
+            err = _bgp_delete_families(device_id, removed_families, bgp_config)
+            if err is not None:
+                return jsonify(err[0]), err[1]
+        bgp_config = _bgp_config_in_scope(
+            device_id, bgp_config, removed_families,
+            apply_address_families if is_partial_apply else ["ipv4", "ipv6"])
+        # The client keeps the pools of a neighbor it deleted or gave
+        # another address; applied, they would bring its routes back.
+        if isinstance(bgp_config.get("route_pools"), dict):
+            _neighbors = split_bgp_neighbors(bgp_config.get("bgp_neighbor_ipv4")) + split_bgp_neighbors(
+                bgp_config.get("bgp_neighbor_ipv6"))
+            bgp_config["route_pools"] = {
+                n: pools for n, pools in bgp_config["route_pools"].items() if normalize_neighbor_ip(n) in _neighbors}
+        if removed_families and not bgp_config_neighbors(bgp_config):
+            # No address family left: that is a delete of BGP.
+            body, status = _bgp_delete_from_device(device_id, device_db.get_device(device_id) or {})
+            if status not in (200, 404):   # 404: the container is gone, and BGP with it
+                return jsonify(body), status
+            return jsonify({
+                "status": "removed", "device_id": device_id, "device_name": device_name,
+                "neighbor_ip": "", "neighbor_as": "", "route_added": False, "warnings": [],
+            }), 200
+
         # Import FRR Docker utilities
         from utils.frr_docker import configure_bgp_neighbor
         
@@ -11384,9 +11845,6 @@ def configure_bgp():
         logging.info(f"BGP Config Keys: {list(bgp_config.keys())}")
         
         # Check if this is a partial apply (only selected address families)
-        apply_address_families = bgp_config.get("_apply_address_families", [])
-        is_partial_apply = bool(apply_address_families)
-        
         if is_partial_apply:
             logging.info(f"[BGP CONFIGURE] Partial apply detected for address families: {apply_address_families}")
             # Get existing BGP config to preserve unselected families
@@ -11564,317 +12022,56 @@ def configure_bgp():
                     except Exception:
                         existing_bgp_config = {}
                 
-                # Check if IPv4 was previously enabled but now disabled - need to remove IPv4 neighbors
-                existing_ipv4_enabled = existing_bgp_config.get("ipv4_enabled", False)
-                existing_ipv4_neighbor = existing_bgp_config.get("bgp_neighbor_ipv4", "")
-                
-                # Remove IPv4 neighbors from FRR if IPv4 was enabled but now disabled
-                # Skip removal check during partial apply if IPv4 is not in selected families
-                if not is_partial_apply or "ipv4" in apply_address_families:
-                    if existing_ipv4_enabled and existing_ipv4_neighbor and not ipv4_enabled:
-                        logging.info(f"[BGP CONFIGURE] IPv4 was enabled but now disabled - removing IPv4 neighbors {existing_ipv4_neighbor}")
-                        try:
-                            # Remove IPv4 neighbors using FRR commands (handle comma-separated list)
-                            container_name = frr_manager._get_container_name(device_id, device_name)
-                            container = frr_manager.client.containers.get(container_name)
-                            
-                            bgp_asn = bgp_config.get("bgp_asn", existing_bgp_config.get("bgp_asn", 65000))
-                            
-                            # Split comma-separated neighbor list
-                            ipv4_neighbors = [n.strip() for n in existing_ipv4_neighbor.split(",") if n.strip()]
-                            
-                            # Build commands to remove all IPv4 neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv4 unicast",
-                            ]
-                            
-                            # Deactivate each IPv4 neighbor
-                            for neighbor_ip in ipv4_neighbors:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv4_neighbors:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute using here document
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP CONFIGURE] Successfully removed IPv4 neighbors: {ipv4_neighbors}")
-                                # Update BGP status in database to reflect IPv4 removal
-                                try:
-                                    device_db.update_device(device_id, {
-                                        'bgp_ipv4_established': False,
-                                        'bgp_ipv4_state': 'Idle',
-                                        'last_bgp_check': datetime.now(timezone.utc).isoformat()
-                                    })
-                                    logging.info(f"[BGP CONFIGURE] Updated IPv4 BGP status to Idle in database")
-                                except Exception as db_e:
-                                    logging.warning(f"[BGP CONFIGURE] Failed to update IPv4 BGP status in database: {db_e}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP CONFIGURE] Failed to remove IPv4 neighbors {ipv4_neighbors}: {output_str}")
-                        except Exception as e:
-                            logging.warning(f"[BGP CONFIGURE] Failed to remove IPv4 neighbors: {e}")
-                
-                # Check if IPv6 was previously enabled but now disabled - need to remove IPv6 neighbors
-                existing_ipv6_enabled = existing_bgp_config.get("ipv6_enabled", False)
-                existing_ipv6_neighbor = existing_bgp_config.get("bgp_neighbor_ipv6", "")
-                
-                # Remove IPv6 neighbors from FRR if IPv6 was enabled but now disabled
-                # Skip removal check during partial apply if IPv6 is not in selected families
-                if not is_partial_apply or "ipv6" in apply_address_families:
-                    if existing_ipv6_enabled and existing_ipv6_neighbor and not ipv6_enabled:
-                        logging.info(f"[BGP CONFIGURE] IPv6 was enabled but now disabled - removing IPv6 neighbors {existing_ipv6_neighbor}")
-                        try:
-                            # Remove IPv6 neighbors using FRR commands (handle comma-separated list)
-                            container_name = frr_manager._get_container_name(device_id, device_name)
-                            container = frr_manager.client.containers.get(container_name)
-                            
-                            bgp_asn = bgp_config.get("bgp_asn", existing_bgp_config.get("bgp_asn", 65000))
-                            
-                            # Split comma-separated neighbor list
-                            ipv6_neighbors = [n.strip() for n in existing_ipv6_neighbor.split(",") if n.strip()]
-                            
-                            # Build commands to remove all IPv6 neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv6 unicast",
-                            ]
-                            
-                            # Deactivate each IPv6 neighbor
-                            for neighbor_ip in ipv6_neighbors:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv6_neighbors:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute using here document
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP CONFIGURE] Successfully removed IPv6 neighbors: {ipv6_neighbors}")
-                                # Update BGP status in database to reflect IPv6 removal
-                                try:
-                                    device_db.update_device(device_id, {
-                                        'bgp_ipv6_established': False,
-                                        'bgp_ipv6_state': 'Idle',
-                                        'last_bgp_check': datetime.now(timezone.utc).isoformat()
-                                    })
-                                    logging.info(f"[BGP CONFIGURE] Updated IPv6 BGP status to Idle in database")
-                                except Exception as db_e:
-                                    logging.warning(f"[BGP CONFIGURE] Failed to update IPv6 BGP status in database: {db_e}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP CONFIGURE] Failed to remove IPv6 neighbors {ipv6_neighbors}: {output_str}")
-                        except Exception as e:
-                            logging.warning(f"[BGP CONFIGURE] Failed to remove IPv6 neighbors: {e}")
-                
-                # DIFF LOGIC: Compare old vs new neighbors and handle changes
-                # This handles cases where individual neighbors are edited (IP changed, removed, etc.)
-                try:
-                    container_name = frr_manager._get_container_name(device_id, device_name)
-                    container = frr_manager.client.containers.get(container_name)
-                    bgp_asn = bgp_config.get("bgp_asn", existing_bgp_config.get("bgp_asn", 65000))
-                    
-                    # Parse old and new neighbor lists
-                    old_ipv4_neighbors_str = existing_bgp_config.get("bgp_neighbor_ipv4", "")
-                    new_ipv4_neighbors_str = bgp_config.get("bgp_neighbor_ipv4", "")
-                    old_ipv6_neighbors_str = existing_bgp_config.get("bgp_neighbor_ipv6", "")
-                    new_ipv6_neighbors_str = bgp_config.get("bgp_neighbor_ipv6", "")
-                    
-                    old_ipv4_list = [n.strip() for n in old_ipv4_neighbors_str.split(",") if n.strip()] if old_ipv4_neighbors_str else []
-                    new_ipv4_list = [n.strip() for n in new_ipv4_neighbors_str.split(",") if n.strip()] if new_ipv4_neighbors_str else []
-                    old_ipv6_list = [n.strip() for n in old_ipv6_neighbors_str.split(",") if n.strip()] if old_ipv6_neighbors_str else []
-                    new_ipv6_list = [n.strip() for n in new_ipv6_neighbors_str.split(",") if n.strip()] if new_ipv6_neighbors_str else []
-                    
-                    # v0.5.201: partial-apply must not touch neighbors
-                    # in an address family the client didn't select.
-                    # Pre-fix, a v6-only apply's payload didn't carry
-                    # `bgp_neighbor_ipv4`, so new_ipv4_list=[], the
-                    # diff computed "remove all existing v4 neighbors",
-                    # and the operator's live v4 BGP session got wiped
-                    # from FRR. Skip the ipv4 diff entirely when the
-                    # partial-apply flag says v4 is out of scope.
-                    if is_partial_apply and "ipv4" not in apply_address_families:
-                        logging.info(
-                            f"[BGP DIFF] Skipping IPv4 diff — partial apply "
-                            f"scope is {apply_address_families}"
-                        )
-                        ipv4_to_remove = []
-                        ipv4_to_add = []
-                        ipv4_to_check = []
-                    # Only process diff if IPv4 is still enabled (not already handled above)
-                    elif ipv4_enabled and (old_ipv4_list or new_ipv4_list):
-                        # Find neighbors to remove (in old but not in new)
-                        ipv4_to_remove = [n for n in old_ipv4_list if n not in new_ipv4_list]
-                        
-                        # Find neighbors to add (in new but not in old)
-                        ipv4_to_add = [n for n in new_ipv4_list if n not in old_ipv4_list]
-                        
-                        # Find neighbors that might need updates (in both, but config might have changed)
-                        ipv4_to_check = [n for n in old_ipv4_list if n in new_ipv4_list]
-                        
-                        if ipv4_to_remove:
-                            logging.info(f"[BGP DIFF] Removing IPv4 neighbors that are no longer in config: {ipv4_to_remove}")
-                            # Build commands to remove these neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv4 unicast",
-                            ]
-                            
-                            # Deactivate each neighbor
-                            for neighbor_ip in ipv4_to_remove:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv4_to_remove:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute removal
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP DIFF] Successfully removed IPv4 neighbors: {ipv4_to_remove}")
-                                # Clean up route pools for removed neighbors
-                                route_pools = bgp_config.get("route_pools", {})
-                                for removed_neighbor in ipv4_to_remove:
-                                    if removed_neighbor in route_pools:
-                                        del route_pools[removed_neighbor]
-                                        device_db.remove_device_route_pools(device_id, removed_neighbor)
-                                        logging.info(f"[BGP DIFF] Removed route pools for deleted neighbor {removed_neighbor}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP DIFF] Failed to remove IPv4 neighbors {ipv4_to_remove}: {output_str}")
-                        
-                        # Log neighbors that need checking (they'll be updated by configure_bgp_neighbor below)
-                        if ipv4_to_check:
-                            logging.info(f"[BGP DIFF] IPv4 neighbors to check/update: {ipv4_to_check}")
-                        
-                        if ipv4_to_add:
-                            logging.info(f"[BGP DIFF] New IPv4 neighbors to add: {ipv4_to_add}")
-                    
-                    # v0.5.201: symmetric guard for the v6 diff — same
-                    # bug in the other direction (a v4-only apply's
-                    # payload didn't carry `bgp_neighbor_ipv6`, so the
-                    # diff would wipe existing v6 neighbors).
-                    if is_partial_apply and "ipv6" not in apply_address_families:
-                        logging.info(
-                            f"[BGP DIFF] Skipping IPv6 diff — partial apply "
-                            f"scope is {apply_address_families}"
-                        )
-                        ipv6_to_remove = []
-                        ipv6_to_add = []
-                        ipv6_to_check = []
-                    # Only process diff if IPv6 is still enabled (not already handled above)
-                    elif ipv6_enabled and (old_ipv6_list or new_ipv6_list):
-                        # Find neighbors to remove (in old but not in new)
-                        ipv6_to_remove = [n for n in old_ipv6_list if n not in new_ipv6_list]
-                        
-                        # Find neighbors to add (in new but not in old)
-                        ipv6_to_add = [n for n in new_ipv6_list if n not in old_ipv6_list]
-                        
-                        # Find neighbors that might need updates (in both, but config might have changed)
-                        ipv6_to_check = [n for n in old_ipv6_list if n in new_ipv6_list]
-                        
-                        if ipv6_to_remove:
-                            logging.info(f"[BGP DIFF] Removing IPv6 neighbors that are no longer in config: {ipv6_to_remove}")
-                            # Build commands to remove these neighbors
-                            remove_commands = [
-                                "configure terminal",
-                                _bgp_router_clause(bgp_asn, device_id),
-                                "address-family ipv6 unicast",
-                            ]
-                            
-                            # Deactivate each neighbor
-                            for neighbor_ip in ipv6_to_remove:
-                                remove_commands.append(f" no neighbor {neighbor_ip} activate")
-                            
-                            remove_commands.extend([
-                                "exit-address-family",
-                            ])
-                            
-                            # Remove neighbor configuration
-                            for neighbor_ip in ipv6_to_remove:
-                                remove_commands.append(f"no neighbor {neighbor_ip}")
-                            
-                            remove_commands.extend([
-                                "exit",
-                                "exit",
-                                "write"
-                            ])
-                            
-                            # Execute removal
-                            config_commands = "\n".join(remove_commands)
-                            exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-                            result = container.exec_run(["bash", "-c", exec_cmd])
-                            
-                            if result.exit_code == 0:
-                                logging.info(f"[BGP DIFF] Successfully removed IPv6 neighbors: {ipv6_to_remove}")
-                                # Clean up route pools for removed neighbors
-                                route_pools = bgp_config.get("route_pools", {})
-                                for removed_neighbor in ipv6_to_remove:
-                                    if removed_neighbor in route_pools:
-                                        del route_pools[removed_neighbor]
-                                        device_db.remove_device_route_pools(device_id, removed_neighbor)
-                                        logging.info(f"[BGP DIFF] Removed route pools for deleted neighbor {removed_neighbor}")
-                            else:
-                                output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
-                                logging.warning(f"[BGP DIFF] Failed to remove IPv6 neighbors {ipv6_to_remove}: {output_str}")
-                        
-                        # Log neighbors that need checking (they'll be updated by configure_bgp_neighbor below)
-                        if ipv6_to_check:
-                            logging.info(f"[BGP DIFF] IPv6 neighbors to check/update: {ipv6_to_check}")
-                        
-                        if ipv6_to_add:
-                            logging.info(f"[BGP DIFF] New IPv6 neighbors to add: {ipv6_to_add}")
-                
-                except Exception as e:
-                    logging.warning(f"[BGP DIFF] Error processing neighbor diff: {e}")
-                    import traceback
-                    logging.warning(traceback.format_exc())
-                
+                # DIFF LOGIC: neighbors this Apply no longer has (IP changed,
+                # taken off the list, address family switched off)
+                def _neighbor_list(config, family):
+                    return [n.strip() for n in re.split(r"[,;]", str(config.get(f"bgp_neighbor_{family}") or ""))
+                            if n.strip()]
+
+                old_ipv4_list = _neighbor_list(existing_bgp_config, "ipv4")
+                new_ipv4_list = _neighbor_list(bgp_config, "ipv4")
+                old_ipv6_list = _neighbor_list(existing_bgp_config, "ipv6")
+                new_ipv6_list = _neighbor_list(bgp_config, "ipv6")
+
+                # v0.5.201: partial-apply must not touch neighbors
+                # in an address family the client didn't select.
+                # Pre-fix, a v6-only apply's payload didn't carry
+                # `bgp_neighbor_ipv4`, so new_ipv4_list=[], the
+                # diff computed "remove all existing v4 neighbors",
+                # and the operator's live v4 BGP session got wiped
+                # from FRR. Skip the ipv4 diff entirely when the
+                # partial-apply flag says v4 is out of scope.
+                if is_partial_apply and "ipv4" not in apply_address_families:
+                    logging.info(
+                        f"[BGP DIFF] Skipping IPv4 diff — partial apply "
+                        f"scope is {apply_address_families}"
+                    )
+                    ipv4_to_remove = []
+                else:
+                    ipv4_to_remove = [n for n in old_ipv4_list if n not in new_ipv4_list]
+
+                # v0.5.201: symmetric guard for the v6 diff — same
+                # bug in the other direction (a v4-only apply's
+                # payload didn't carry `bgp_neighbor_ipv6`, so the
+                # diff would wipe existing v6 neighbors).
+                if is_partial_apply and "ipv6" not in apply_address_families:
+                    logging.info(
+                        f"[BGP DIFF] Skipping IPv6 diff — partial apply "
+                        f"scope is {apply_address_families}"
+                    )
+                    ipv6_to_remove = []
+                else:
+                    ipv6_to_remove = [n for n in old_ipv6_list if n not in new_ipv6_list]
+
+                if ipv4_to_remove or ipv6_to_remove:
+                    logging.info(f"[BGP DIFF] Removing neighbors that are no longer in config: "
+                                 f"{ipv4_to_remove + ipv6_to_remove}")
+                    err = _bgp_drop_neighbors(
+                        device_id, existing_device, ipv4_to_remove + ipv6_to_remove, new_ipv4_list + new_ipv6_list,
+                        in_frr=container is not None)   # None: it was created just now
+                    if err is not None:
+                        return jsonify(err[0]), err[1]
+
                 # Update device with BGP protocol and configuration
                 update_data = {}
                 
@@ -11990,7 +12187,8 @@ def configure_bgp():
         success = True
         
         # Configure IPv4 BGP neighbors (handle single or multiple neighbors uniformly)
-        if ipv4_enabled and bgp_config.get("bgp_neighbor_ipv4"):
+        if (ipv4_enabled and bgp_config.get("bgp_neighbor_ipv4")
+                and (not is_partial_apply or "ipv4" in apply_address_families)):
             ipv4_neighbors_str = bgp_config.get("bgp_neighbor_ipv4", "")
             ipv4_neighbors_list = [n.strip() for n in ipv4_neighbors_str.split(",") if n.strip()] if ipv4_neighbors_str else []
             
@@ -11999,7 +12197,7 @@ def configure_bgp():
                 from utils.frr_docker import configure_bgp_neighbor
                 
                 # Get loopback IPv4 from database for use_loopback_ip check
-                loopback_ipv4 = None
+                loopback_ipv4 = device_data = None
                 try:
                     # Module-level `device_db` is already in scope —
                     # rebinding to a local would promote `device_db`
@@ -12022,7 +12220,9 @@ def configure_bgp():
                 else:
                     update_source_ipv4 = bgp_config.get("bgp_update_source_ipv4")
                     if not update_source_ipv4:
-                        update_source_ipv4 = ipv4.split('/')[0] if ipv4 else None
+                        # v0.5.428: a DHCP client sends no address, its lease is in the
+                        # row. FRR took "update-source None" for an interface.
+                        update_source_ipv4 = (ipv4 or (device_data or {}).get("ipv4_address") or "").split('/')[0]
                         logging.info(f"[BGP CONFIGURE] Using interface IPv4 {update_source_ipv4} as update-source (default)")
                 
                 for neighbor_ip in ipv4_neighbors_list:
@@ -12041,7 +12241,8 @@ def configure_bgp():
                         logging.error(f"[BGP CONFIGURE] Failed to configure IPv4 BGP neighbor {neighbor_ip}")
         
         # Configure IPv6 BGP neighbors (handle single or multiple neighbors uniformly)
-        if ipv6_enabled and bgp_config.get("bgp_neighbor_ipv6"):
+        if (ipv6_enabled and bgp_config.get("bgp_neighbor_ipv6")
+                and (not is_partial_apply or "ipv6" in apply_address_families)):
             ipv6_neighbors_str = bgp_config.get("bgp_neighbor_ipv6", "")
             ipv6_neighbors_list = [n.strip() for n in ipv6_neighbors_str.split(",") if n.strip()] if ipv6_neighbors_str else []
             
@@ -12050,7 +12251,7 @@ def configure_bgp():
                 from utils.frr_docker import configure_bgp_neighbor
                 
                 # Get loopback IPv6 from database for use_loopback_ip check
-                loopback_ipv6 = None
+                loopback_ipv6 = device_data = None
                 try:
                     # Same scoping rationale as the loopback_ipv4
                     # block above — don't rebind device_db locally.
@@ -12070,7 +12271,7 @@ def configure_bgp():
                 else:
                     update_source_ipv6 = bgp_config.get("bgp_update_source_ipv6")
                     if not update_source_ipv6:
-                        update_source_ipv6 = ipv6.split('/')[0] if ipv6 else None
+                        update_source_ipv6 = (ipv6 or (device_data or {}).get("ipv6_address") or "").split('/')[0]
                         logging.info(f"[BGP CONFIGURE] Using interface IPv6 {update_source_ipv6} as update-source (default)")
                 
                 for neighbor_ip in ipv6_neighbors_list:
@@ -12194,6 +12395,17 @@ def configure_bgp():
                     if s.strip()]
         _v4_neighbors = _split_neighbor_field(bgp_config.get("bgp_neighbor_ipv4", ""))
         _v6_neighbors = _split_neighbor_field(bgp_config.get("bgp_neighbor_ipv6", ""))
+        if is_partial_apply:
+            # v0.5.428: the pools of a family that is not being applied
+            # stay as they are; re-applying them would withdraw the routes
+            # for a moment.
+            if "ipv4" not in apply_address_families:
+                _v4_neighbors = []
+            if "ipv6" not in apply_address_families:
+                _v6_neighbors = []
+            route_pools_per_neighbor = {
+                n: pools for n, pools in (route_pools_per_neighbor or {}).items()
+                if _bgp_families_of([n])[0].lower() in apply_address_families}
         all_configured_neighbors = _v4_neighbors + _v6_neighbors
         # Preserve legacy neighbor_ip for downstream code that still
         # expects a single value (mostly logging + the v0.5.197
@@ -12301,6 +12513,8 @@ def configure_bgp():
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_routes(neighbor_ip=current_neighbor_ip):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         cleanup_bgp_route_advertisement(
                             device_id, device_name, bgp_asn, neighbor_ip
                         )
@@ -12344,9 +12558,11 @@ def configure_bgp():
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_then_configure(neighbor_ip=current_neighbor_ip, pools=known_pools):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         try:
                             cleanup_bgp_route_advertisement(
-                                device_id, device_name, bgp_asn, neighbor_ip
+                                device_id, device_name, bgp_asn, neighbor_ip, keep_route_maps=True
                             )
                         except Exception as _clean_exc:
                             logging.warning(
@@ -12365,6 +12581,8 @@ def configure_bgp():
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_routes(neighbor_ip=current_neighbor_ip):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         cleanup_bgp_route_advertisement(
                             device_id, device_name, bgp_asn, neighbor_ip
                         )
@@ -12372,19 +12590,16 @@ def configure_bgp():
                 threading.Thread(target=_cleanup_routes, daemon=True).start()
 
         # Also handle cleanup for neighbors that are configured but have no route pools
-        configured_neighbors = []
-        if bgp_config.get("bgp_neighbor_ipv4", "").strip():
-            configured_neighbors.append(bgp_config.get("bgp_neighbor_ipv4", "").strip())
-        if bgp_config.get("bgp_neighbor_ipv6", "").strip():
-            configured_neighbors.append(bgp_config.get("bgp_neighbor_ipv6", "").strip())
-
-        for configured_neighbor in configured_neighbors:
+        # (v0.5.428: one by one, the fields may hold a comma-separated list)
+        for configured_neighbor in all_configured_neighbors:
             if configured_neighbor not in route_pools_per_neighbor:
                 logging.info(f"[BGP ROUTE DEBUG] No route pools attached to configured neighbor {configured_neighbor} - cleaning up existing route advertisement")
                 # Run cleanup in background to avoid blocking.
                 # v0.5.384 (audit BGP-Z2): serialise per-device.
                 def _cleanup_routes(neighbor_ip=configured_neighbor):
                     with _bgp_device_config_lock(device_id):
+                        if _bgp_removed_since(device_id, neighbor_ip, _job_seq):
+                            return
                         cleanup_bgp_route_advertisement(
                             device_id, device_name, bgp_asn, neighbor_ip
                         )
@@ -12569,6 +12784,185 @@ def remove_vxlan_tunnel():
         logging.error(f"[VXLAN REMOVE ERROR] Traceback: {traceback.format_exc()}")
         return jsonify({"error": str(e)}), 500
 
+def _bgp_device_container(device_id, device):
+    """v0.5.428: the device's FRR container for BGP Stop / Start / Delete.
+
+    Returns ``(container, vrf_name, None)``, or ``(None, "", (json_body,
+    http_status))`` as _isis_device_container_name does: 404 when the
+    container does not exist, 500 when Docker itself failed. Stop and
+    Start answered 404 for both, and the client reads 404 as "gone"."""
+    from utils.frr_docker import FRRDockerManager
+    _name, container_name, err = _isis_device_container_name(device_id, device)
+    if err is not None:
+        return None, "", err
+    frr_manager = FRRDockerManager()
+    container = frr_manager.client.containers.get(container_name)
+    return container, frr_manager.vrf_name_for_device(device_id) or "", None
+
+
+def _bgp_drop_pool_attachments(device_id, neighbors):
+    """Detach the route pools of these BGP neighbors. OSPF and IS-IS keep
+    theirs in the same table under the area id; those stay."""
+    from utils.bgp import normalize_neighbor_ip
+    gone = {normalize_neighbor_ip(n) for n in neighbors}
+    for key in list(device_db.get_device_route_pools(device_id)):
+        if normalize_neighbor_ip(key) in gone:
+            device_db.remove_device_route_pools(device_id, key)
+
+
+def _bgp_delete_from_device(device_id, device):
+    """v0.5.428: delete BGP from a device: from its FRR, then from the
+    database, so that a Device Start or a server restart does not bring it
+    back. Returns ``(json_body, http_status)``.
+
+    /api/bgp/cleanup used to call a method FRRDockerManager does not have,
+    logged that and answered 200: BGP kept running, and the database kept
+    the config. When FRR refuses, this answers 500 and the database still
+    says the device has BGP. The container and the other protocols keep
+    running. A container that is stopped or missing has no BGP: it is built
+    anew from the database, so forgetting it there is enough."""
+    from utils.bgp import BgpFrrError, bgp_config_neighbor_names, remove_bgp_from_frr
+    neighbors = bgp_config_neighbor_names(device.get("bgp_config"))
+    _bgp_note_removed(device_id)
+    with _bgp_device_config_lock(device_id):
+        container, vrf_name, err = _bgp_device_container(device_id, device)
+        if err is not None and err[1] != 404:
+            return {"error": f"Failed to remove BGP: {err[0]['error']}"}, err[1]
+        running = container is not None and container.status not in ("exited", "created", "dead")
+        if running:
+            try:
+                neighbors += remove_bgp_from_frr(container, device_id, vrf_name)
+            except BgpFrrError as exc:
+                logging.error(f"[BGP CLEANUP] {device_id}: {exc}")
+                return {"error": f"Failed to remove BGP: {exc}"}, 500
+
+        protocols = device.get("protocols") or []
+        protocols = ({k: v for k, v in protocols.items() if str(k).upper() != "BGP"}
+                     if isinstance(protocols, dict) else [p for p in protocols if str(p).upper() != "BGP"])
+        if device and not device_db.update_device(device_id, {
+            "protocols": protocols, "bgp_config": {}, "bgp_established": False,
+            "bgp_ipv4_established": False, "bgp_ipv6_established": False,
+            "bgp_ipv4_state": "Unknown", "bgp_ipv6_state": "Unknown", "last_bgp_check": None,
+        }):
+            return {"error": "Failed to remove BGP: the database could not be updated"}, 500
+        _bgp_drop_pool_attachments(device_id, neighbors)
+
+    logging.info(f"[BGP CLEANUP] BGP removed from device {device_id} (FRR running: {running})")
+    if err is not None:
+        return err
+    return {
+        "message": f"Cleaned up BGP configuration for device {device_id}",
+        "device_id": device_id,
+        "docker_cleanup": running,
+    }, 200
+
+
+def _bgp_delete_families(device_id, families, bgp_config):
+    """v0.5.428: delete these address families from a device's BGP, in FRR
+    and then in the database. Returns None, or ``(json_body, http_status)``
+    when FRR refused; the database then still has them."""
+    from utils.bgp import (
+        BgpFrrError, bgp_config_neighbor_names, bgp_config_without_families,
+        remove_bgp_families_from_frr, split_bgp_neighbors,
+    )
+    device = device_db.get_device(device_id) or {}
+    names = [n for n in bgp_config_neighbor_names(device.get("bgp_config")) + bgp_config_neighbor_names(bgp_config)
+             if _bgp_families_of([n])[0].lower() in families]
+    _bgp_note_removed(device_id, split_bgp_neighbors(names))
+    what = "/".join({"ipv4": "IPv4", "ipv6": "IPv6"}[f] for f in families)
+    with _bgp_device_config_lock(device_id):
+        container, vrf_name, err = _bgp_device_container(device_id, device)
+        if err is not None and err[1] != 404:
+            return {"error": f"Failed to remove {what} BGP: {err[0]['error']}"}, err[1]
+        # (A stopped or missing container is built anew, without BGP.)
+        if container is not None and container.status not in ("exited", "created", "dead"):
+            try:
+                names += remove_bgp_families_from_frr(container, vrf_name, families, names)
+            except BgpFrrError as exc:
+                logging.error(f"[BGP CONFIGURE] {device_id}: {exc}")
+                return {"error": f"Failed to remove {what} BGP: {exc}"}, 500
+        if not device:
+            return None
+        update = {"bgp_established": any(
+            device.get(f"bgp_{f}_established") for f in ("ipv4", "ipv6") if f not in families)}
+        for family in families:
+            update.update({f"bgp_{family}_established": False, f"bgp_{family}_state": "Unknown"})
+        if device.get("bgp_config"):
+            update["bgp_config"] = bgp_config_without_families(device["bgp_config"], families)
+        if not device_db.update_device(device_id, update):
+            return {"error": f"Failed to remove {what} BGP: the database could not be updated"}, 500
+        _bgp_drop_pool_attachments(device_id, names)
+    logging.info(f"[BGP CONFIGURE] {what} BGP removed from device {device_id}")
+    return None
+
+
+def _bgp_drop_neighbors(device_id, device, names, kept, in_frr=True):
+    """v0.5.428: remove the neighbors an Apply no longer has, with their
+    route pools, from FRR and from the pool attachments. `no neighbor X`
+    alone left the prefix-list, the static routes and `redistribute
+    static` behind, and the other neighbors were sent those routes.
+    Returns None, or ``(json_body, http_status)`` when FRR refused; the
+    database then still has them."""
+    from utils.bgp import BgpFrrError, remove_bgp_neighbors_from_frr, split_bgp_neighbors
+    # `names` are as the client wrote them: one that only changed its
+    # spelling stays a neighbor, but its pool objects get other names.
+    kept = split_bgp_neighbors(kept)
+    gone = [n for n in split_bgp_neighbors(names) if n not in kept]
+    _bgp_note_removed(device_id, gone)
+    with _bgp_device_config_lock(device_id):
+        if in_frr:
+            container, vrf_name, err = _bgp_device_container(device_id, device)
+            what = f"Failed to remove BGP neighbor {', '.join(gone or names)}"
+            if err is not None and err[1] != 404:
+                return {"error": f"{what}: {err[0]['error']}"}, err[1]
+            # (A stopped or missing container is built anew, without them.)
+            if container is not None and container.status not in ("exited", "created", "dead"):
+                try:
+                    remove_bgp_neighbors_from_frr(container, vrf_name, gone, names)
+                except BgpFrrError as exc:
+                    logging.error(f"[BGP CONFIGURE] {device_id}: {exc}")
+                    return {"error": f"{what}: {exc}"}, 500
+        for name in names:
+            device_db.remove_device_route_pools(device_id, name)
+    # An address family without a neighbor has no session.
+    update = {}
+    for family in {f.lower() for f in _bgp_families_of(gone)} - {f.lower() for f in _bgp_families_of(kept)}:
+        update.update({f"bgp_{family}_established": False, f"bgp_{family}_state": "Idle"})
+    if update:
+        device_db.update_device(device_id, {**update, "last_bgp_check": datetime.now(timezone.utc).isoformat()})
+    return None
+
+
+def _bgp_config_in_scope(device_id, bgp_config, removed_families, families):
+    """The config to apply: `bgp_config` for the address families in scope,
+    the stored one for the others, so that they stay exactly as they are,
+    whatever the client sent for them."""
+    from utils.bgp import bgp_config_is_empty, bgp_config_without_families
+    from utils.isis import _isis_config_dict
+    config = bgp_config_without_families(bgp_config, removed_families)
+    others = [f for f in ("ipv4", "ipv6") if f not in families and f not in removed_families]
+    if not others:
+        return config
+    stored = _isis_config_dict((device_db.get_device(device_id) or {}).get("bgp_config"))
+    if bgp_config_is_empty(stored):
+        return {**config, **{f"{f}_enabled": False for f in others}}
+    for family in others:
+        config[f"{family}_enabled"] = stored.get(
+            f"{family}_enabled", bool(stored.get(f"bgp_neighbor_{family}")))
+        for key in (f"bgp_neighbor_{family}", f"bgp_update_source_{family}"):
+            config[key] = stored.get(key, "")
+    if "route_pools" in config or stored.get("route_pools"):
+        config["route_pools"] = {
+            n: p for source, wanted in ((config, False), (stored, True))
+            for n, p in (source.get("route_pools") or {}).items()
+            if (_bgp_families_of([n])[0].lower() in others) is wanted}
+    return config
+
+
+def _bgp_families_of(neighbors):
+    return sorted({"IPv6" if ":" in ip else "IPv4" for ip in neighbors})
+
+
 @app.route("/api/device/bgp/stop", methods=["POST"])
 @require_role("operator")
 def stop_bgp():
@@ -12582,181 +12976,83 @@ def stop_bgp():
     try:
         device_id = data.get("device_id")
         device_name = data.get("device_name")
-        # Handle both 'bgp_config' and 'bgp' field names for backward compatibility
-        bgp_config = data.get("bgp_config", data.get("bgp", {}))
         
-        if not device_id or not bgp_config:
-            return jsonify({"error": "Missing device_id or BGP configuration"}), 400
+        # v0.5.428: without a config too, which Stop does not use. A BGP
+        # that waits for its removal has none, and may still be running.
+        if not device_id:
+            return jsonify({"error": "Missing device_id"}), 400
 
-        # Check current BGP status from database
+        device_data = device_db.get_device(device_id)
+        if not device_data:
+            return jsonify({"error": "Device not found in database"}), 404
+
+        container, vrf_name, err = _bgp_device_container(device_id, device_data)
+        if err is not None:
+            logging.error(f"[BGP STOP] {err[0]['error']}")
+            return jsonify(err[0]), err[1]
+
+        # v0.5.428: what to stop, and under which AS number, is read from
+        # FRR. The database's "established" flags left a neighbor in
+        # Active / Connect running and called it "already stopped"; the
+        # client's Local AS may be edited but not applied. See the helpers
+        # in utils/bgp.py for the checks behind the 200.
+        from utils.bgp import BgpFrrError, apply_bgp_lines, bgp_instance_in_frr, split_bgp_neighbors
         try:
-            device_data = device_db.get_device(device_id)
-            if not device_data:
-                return jsonify({"error": "Device not found in database"}), 404
-            
-            # Get current BGP status from database
-            bgp_ipv4_established = device_data.get('bgp_ipv4_established', False)
-            bgp_ipv6_established = device_data.get('bgp_ipv6_established', False)
-            bgp_ipv4_state = device_data.get('bgp_ipv4_state', 'Unknown')
-            bgp_ipv6_state = device_data.get('bgp_ipv6_state', 'Unknown')
-            
-            logging.info(f"[BGP STOP] Current database status - IPv4: {bgp_ipv4_state} (established: {bgp_ipv4_established}), IPv6: {bgp_ipv6_state} (established: {bgp_ipv6_established})")
-            
-        except Exception as e:
-            logging.warning(f"[BGP STOP] Could not get device status from database: {e}")
-            # Continue anyway, but log the issue
+            instance = bgp_instance_in_frr(container, vrf_name)
+            running = instance["neighbors"] if instance else {}
+            # Without a selection: every neighbor the device has. One that
+            # was added but not applied has nothing to stop; the answer
+            # names it.
+            targets = split_bgp_neighbors(data.get("selected_neighbors")) or list(running)
+            missing = [ip for ip in targets if ip not in running]
+            if missing == targets:
+                raise BgpFrrError(f"{', '.join(missing) or 'BGP'} is not configured on the device")
+            note = f"; {', '.join(missing)} is not configured on the device" if missing else ""
 
-        # Import FRR Docker utilities
-        from utils.frr_docker import FRRDockerManager
-        
-        frr_manager = FRRDockerManager()
-        container_name = frr_manager._get_container_name(device_id, device_name)
-        
-        try:
-            container = frr_manager.client.containers.get(container_name)
-        except Exception as e:
-            logging.error(f"[BGP STOP] Container not found: {container_name} - {e}")
-            return jsonify({"error": f"Container not found: {container_name}"}), 404
+            to_stop = [ip for ip in targets if ip in running and not running[ip]]
+            if not to_stop:
+                return jsonify({
+                    "status": "already_stopped",
+                    "device_id": device_id,
+                    "device_name": device_name,
+                    "not_configured": missing,
+                    "message": f"All BGP neighbors are already stopped{note}"
+                }), 200
 
-        # Get BGP configuration details
-        bgp_asn = bgp_config.get("bgp_asn", 65001)
-        neighbor_ipv4 = bgp_config.get("bgp_neighbor_ipv4", "")
-        neighbor_ipv6 = bgp_config.get("bgp_neighbor_ipv6", "")
-        
-        if not neighbor_ipv4 and not neighbor_ipv6:
-            return jsonify({"error": "No BGP neighbor IP configured"}), 400
+            apply_bgp_lines(container, [
+                instance["clause"], *(f"neighbor {ip} shutdown" for ip in to_stop), "exit"])
+            running = (bgp_instance_in_frr(container, vrf_name) or {}).get("neighbors", {})
+            still_up = [ip for ip in to_stop if not running.get(ip, True)]
+            if still_up:
+                raise BgpFrrError(f"{', '.join(still_up)} is not shut down in FRR")
+        except BgpFrrError as exc:
+            logging.error(f"[BGP STOP] {device_name}: {exc}")
+            return jsonify({"error": f"Failed to stop BGP: {exc}"}), 500
 
-        # Check if specific neighbors were selected in the UI
-        selected_neighbors = request.json.get("selected_neighbors", [])
-        logging.info(f"[BGP STOP] Selected neighbors from UI: {selected_neighbors}")
-        logging.info(f"[BGP STOP] selected_neighbors type: {type(selected_neighbors)}, length: {len(selected_neighbors) if selected_neighbors else 'None'}")
-        
-        # Determine which neighbors need to be stopped based on database status and UI selection
-        neighbors_to_stop = []
-        
-        # If specific neighbors were selected, only stop those
-        if selected_neighbors:
-            logging.info(f"[BGP STOP] Processing specific neighbor selection")
-            for neighbor_ip in selected_neighbors:
-                is_ipv6 = ':' in neighbor_ip
-                if is_ipv6 and neighbor_ipv6 and neighbor_ip == neighbor_ipv6 and bgp_ipv6_established:
-                    neighbors_to_stop.append(("IPv6", neighbor_ipv6))
-                    logging.info(f"[BGP STOP] Selected IPv6 neighbor {neighbor_ipv6} needs to be stopped (current state: {bgp_ipv6_state})")
-                elif not is_ipv6 and neighbor_ipv4 and neighbor_ip == neighbor_ipv4 and bgp_ipv4_established:
-                    neighbors_to_stop.append(("IPv4", neighbor_ipv4))
-                    logging.info(f"[BGP STOP] Selected IPv4 neighbor {neighbor_ipv4} needs to be stopped (current state: {bgp_ipv4_state})")
-                else:
-                    logging.info(f"[BGP STOP] Selected neighbor {neighbor_ip} is not established or doesn't match configured neighbors")
-        else:
-            # No specific selection - stop all established neighbors (original behavior)
-            logging.info(f"[BGP STOP] No specific neighbors selected, using original behavior (stop all)")
-            if neighbor_ipv4 and bgp_ipv4_established:
-                neighbors_to_stop.append(("IPv4", neighbor_ipv4))
-                logging.info(f"[BGP STOP] IPv4 neighbor {neighbor_ipv4} needs to be stopped (current state: {bgp_ipv4_state})")
-            elif neighbor_ipv4 and not bgp_ipv4_established:
-                logging.info(f"[BGP STOP] IPv4 neighbor {neighbor_ipv4} is already stopped, skipping")
-                
-            if neighbor_ipv6 and bgp_ipv6_established:
-                neighbors_to_stop.append(("IPv6", neighbor_ipv6))
-                logging.info(f"[BGP STOP] IPv6 neighbor {neighbor_ipv6} needs to be stopped (current state: {bgp_ipv6_state})")
-            elif neighbor_ipv6 and not bgp_ipv6_established:
-                logging.info(f"[BGP STOP] IPv6 neighbor {neighbor_ipv6} is already stopped, skipping")
-        
-        if not neighbors_to_stop:
-            return jsonify({
-                "status": "already_stopped",
-                "device_id": device_id,
-                "device_name": device_name,
-                "message": "All BGP neighbors are already stopped"
-            }), 200
+        logging.info(f"[BGP STOP] Successfully shut down BGP neighbors {to_stop} for {device_name}")
 
-        # Execute shutdown commands using here document approach (fixed syntax).
-        # `router bgp <asn>` is scoped to the device's VRF — see
-        # _bgp_router_clause. Without this, shutdown commands were
-        # applied to the empty default-VRF instance and the actual
-        # session in `router bgp <asn> vrf vrf-<id>` stayed up.
-        logging.info(f"[BGP STOP] Executing BGP shutdown commands")
-        commands = [
-            "configure terminal",
-            _bgp_router_clause(bgp_asn, device_id),
-        ]
-
-        # Only add shutdown commands for neighbors that need to be stopped
-        for neighbor_type, neighbor_ip in neighbors_to_stop:
-            commands.append(f"neighbor {neighbor_ip} shutdown")
-            logging.info(f"[BGP STOP] Adding shutdown command for {neighbor_type} neighbor {neighbor_ip}")
-            
-        commands.extend([
-            "end",
-            "write"
-        ])
-        
-        # Use here document approach with proper syntax
-        config_commands = "\n".join(commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-        logging.info(f"[BGP STOP] Executing: {exec_cmd}")
-        result = container.exec_run(["bash", "-c", exec_cmd])
-        
-        if result.exit_code != 0:
-            error_msg = result.output.decode() if result.output else "Unknown error"
-            logging.error(f"[BGP STOP] Failed to execute shutdown commands: {error_msg}")
-            return jsonify({"error": f"Failed to execute shutdown commands: {error_msg}"}), 500
-        
-        # All commands succeeded
-        stopped_neighbor_ips = [neighbor_ip for _, neighbor_ip in neighbors_to_stop]
-        logging.info(f"[BGP STOP] Successfully shut down BGP neighbors {stopped_neighbor_ips} for {device_name}")
-        
-        # Clear BGP sessions to ensure shutdown takes effect. `clear ip
-        # bgp` also needs the VRF qualifier when the session lives in
-        # a per-device VRF — otherwise vtysh clears the wrong instance
-        # and the session sticks until the next 30s keepalive expires.
-        clear_prefix = _bgp_clear_prefix(device_id)
-        for neighbor_type, neighbor_ip in neighbors_to_stop:
-            clear_result = container.exec_run(["vtysh", "-c", f"{clear_prefix} {neighbor_ip}"])
-            if clear_result.exit_code == 0:
-                logging.info(f"[BGP STOP] Cleared BGP session with {neighbor_type} neighbor {neighbor_ip}")
-            else:
-                logging.warning(f"[BGP STOP] Failed to clear BGP session: {clear_result.output.decode()}")
-        
-        # Update BGP status in database after successful stop
-        try:
-            update_data = {}
-            
-            # Update IPv4 status if IPv4 neighbor was stopped
-            if neighbor_ipv4 and any(neighbor_type == "IPv4" for neighbor_type, _ in neighbors_to_stop):
-                update_data.update({
-                    'bgp_ipv4_established': False,
-                    'bgp_ipv4_state': 'Idle',
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP STOP] Updated IPv4 BGP status to Idle in database (manual override)")
-            
-            # Update IPv6 status if IPv6 neighbor was stopped
-            if neighbor_ipv6 and any(neighbor_type == "IPv6" for neighbor_type, _ in neighbors_to_stop):
-                update_data.update({
-                    'bgp_ipv6_established': False,
-                    'bgp_ipv6_state': 'Idle',
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP STOP] Updated IPv6 BGP status to Idle in database (manual override)")
-            
-            if update_data:
-                device_db.update_device(device_id, update_data)
-                logging.info(f"[BGP STOP] Successfully updated BGP status in database for device {device_name}")
-        except Exception as e:
-            logging.warning(f"[BGP STOP] Failed to update BGP status in database: {e}")
+        # Update BGP status in database after successful stop. A family is
+        # Idle when all its neighbors are down; else the BGP monitor knows
+        # better how the remaining sessions are.
+        update_data = {}
+        for family in _bgp_families_of(to_stop):
+            if all(down for ip, down in running.items() if _bgp_families_of([ip]) == [family]):
+                update_data[f"bgp_{family.lower()}_established"] = False
+                update_data[f"bgp_{family.lower()}_state"] = "Idle"
+        if all(running.values()):
+            update_data["bgp_established"] = False
+        if update_data:
+            update_data["last_bgp_check"] = datetime.now(timezone.utc).isoformat()
+            device_db.update_device(device_id, update_data)
         
         return jsonify({
             "status": "stopped",
             "device_id": device_id,
             "device_name": device_name,
-            "neighbor_ips": stopped_neighbor_ips,
-            "neighbors_stopped": [{"type": neighbor_type, "ip": neighbor_ip} for neighbor_type, neighbor_ip in neighbors_to_stop],
-            "message": f"BGP neighbors {stopped_neighbor_ips} shut down successfully"
+            "neighbor_ips": to_stop,
+            "neighbors_stopped": [{"type": _bgp_families_of([ip])[0], "ip": ip} for ip in to_stop],
+            "not_configured": missing,
+            "message": f"BGP neighbors {to_stop} shut down successfully{note}"
         }), 200
             
     except Exception as e:
@@ -12889,6 +13185,31 @@ def _bgp_bind_inbound_for_established(container, bgp_asn, device_id, neighbor_ip
         return []
 
 
+def _bgp_reapply_for_start(device_id, device_data, instance, client_config, missing):
+    """v0.5.428: Start for neighbors FRR does not have (a recreated
+    container starts without BGP): put the stored config back, or the
+    client's when the server has none. BgpFrrError if `missing` is not in
+    it; adding a neighbor that was never applied is Apply's job."""
+    from utils.bgp import (
+        BgpFrrError, bgp_config_neighbors, bgp_config_is_empty, configure_bgp_for_device,
+    )
+    from utils.isis import _isis_config_dict
+    stored = _isis_config_dict(device_data.get("bgp_config"))
+    config = _isis_config_dict(client_config) if bgp_config_is_empty(stored) else stored
+    config = {k: v for k, v in config.items() if not str(k).startswith("_")}
+    unknown = [ip for ip in missing if ip not in bgp_config_neighbors(config)]
+    if unknown:
+        raise BgpFrrError(f"{', '.join(unknown)} is not configured on the device, apply BGP first")
+    if instance:
+        config["bgp_asn"] = instance["asn"]
+
+    # The device's IPs come from the database: the container runs
+    # `--net=host`, so its own interfaces say nothing about the device.
+    logging.info(f"[BGP START] {missing} not in FRR, re-applying the BGP configuration")
+    if not configure_bgp_for_device(device_id, config, device_name=device_data.get("device_name")):
+        raise BgpFrrError("FRR did not take the BGP configuration")
+
+
 @app.route("/api/device/bgp/start", methods=["POST"])
 @require_role("operator")
 def start_bgp():
@@ -12908,348 +13229,114 @@ def start_bgp():
         if not device_id or not bgp_config:
             return jsonify({"error": "Missing device_id or BGP configuration"}), 400
 
-        # Check current BGP status from database
-        try:
-            device_data = device_db.get_device(device_id)
-            if not device_data:
-                return jsonify({"error": "Device not found in database"}), 404
-            
-            # Get current BGP status from database
-            bgp_ipv4_established = device_data.get('bgp_ipv4_established', False)
-            bgp_ipv6_established = device_data.get('bgp_ipv6_established', False)
-            bgp_ipv4_state = device_data.get('bgp_ipv4_state', 'Unknown')
-            bgp_ipv6_state = device_data.get('bgp_ipv6_state', 'Unknown')
-            
-            logging.info(f"[BGP START] Current database status - IPv4: {bgp_ipv4_state} (established: {bgp_ipv4_established}), IPv6: {bgp_ipv6_state} (established: {bgp_ipv6_established})")
-            
-        except Exception as e:
-            logging.warning(f"[BGP START] Could not get device status from database: {e}")
-            # Continue anyway, but log the issue
+        _job_seq = next(_BGP_JOB_SEQ)   # for the route-pool jobs below, as in configure_bgp
+        device_data = device_db.get_device(device_id)
+        if not device_data:
+            return jsonify({"error": "Device not found in database"}), 404
 
-        # Import FRR Docker utilities
-        from utils.frr_docker import FRRDockerManager
-        
-        frr_manager = FRRDockerManager()
-        container_name = frr_manager._get_container_name(device_id, device_name)
-        
-        try:
-            container = frr_manager.client.containers.get(container_name)
-        except Exception as e:
-            logging.error(f"[BGP START] Container not found: {container_name} - {e}")
-            return jsonify({"error": f"Container not found: {container_name}"}), 404
+        container, vrf_name, err = _bgp_device_container(device_id, device_data)
+        if err is not None:
+            logging.error(f"[BGP START] {err[0]['error']}")
+            return jsonify(err[0]), err[1]
 
-        # Get BGP configuration details
-        bgp_asn = bgp_config.get("bgp_asn", 65001)
-        neighbor_ipv4 = bgp_config.get("bgp_neighbor_ipv4", "")
-        neighbor_ipv6 = bgp_config.get("bgp_neighbor_ipv6", "")
-        
-        if not neighbor_ipv4 and not neighbor_ipv6:
-            return jsonify({"error": "No BGP neighbor IP configured"}), 400
-
-        # Check if specific neighbors were selected in the UI
-        selected_neighbors = request.json.get("selected_neighbors", [])
-        logging.info(f"[BGP START] Selected neighbors from UI: {selected_neighbors}")
-        
-        # Determine which neighbors need to be started based on database status and UI selection
-        neighbors_to_start = []
-        
-        # If specific neighbors were selected, only start those
-        if selected_neighbors:
-            for neighbor_ip in selected_neighbors:
-                is_ipv6 = ':' in neighbor_ip
-                if is_ipv6 and neighbor_ipv6 and neighbor_ip == neighbor_ipv6 and not bgp_ipv6_established:
-                    neighbors_to_start.append(("IPv6", neighbor_ipv6))
-                    logging.info(f"[BGP START] Selected IPv6 neighbor {neighbor_ipv6} needs to be started (current state: {bgp_ipv6_state})")
-                elif not is_ipv6 and neighbor_ipv4 and neighbor_ip == neighbor_ipv4 and not bgp_ipv4_established:
-                    neighbors_to_start.append(("IPv4", neighbor_ipv4))
-                    logging.info(f"[BGP START] Selected IPv4 neighbor {neighbor_ipv4} needs to be started (current state: {bgp_ipv4_state})")
-                else:
-                    logging.info(f"[BGP START] Selected neighbor {neighbor_ip} is already established or doesn't match configured neighbors")
-        else:
-            # No specific selection - start all non-established neighbors (original behavior)
-            if neighbor_ipv4 and not bgp_ipv4_established:
-                neighbors_to_start.append(("IPv4", neighbor_ipv4))
-                logging.info(f"[BGP START] IPv4 neighbor {neighbor_ipv4} needs to be started (current state: {bgp_ipv4_state})")
-            elif neighbor_ipv4 and bgp_ipv4_established:
-                logging.info(f"[BGP START] IPv4 neighbor {neighbor_ipv4} is already established, skipping")
-                
-            if neighbor_ipv6 and not bgp_ipv6_established:
-                neighbors_to_start.append(("IPv6", neighbor_ipv6))
-                logging.info(f"[BGP START] IPv6 neighbor {neighbor_ipv6} needs to be started (current state: {bgp_ipv6_state})")
-            elif neighbor_ipv6 and bgp_ipv6_established:
-                logging.info(f"[BGP START] IPv6 neighbor {neighbor_ipv6} is already established, skipping")
-
-        # v0.5.428: neighbors in scope that are NOT restarted below (DB
-        # says established) still get the inbound permit-all if they
-        # lack one — an Established eBGP session showing "(Policy)" is
-        # the case this fix exists for. See
-        # _bgp_bind_inbound_for_established.
-        _started_ips = {ip for _, ip in neighbors_to_start}
-        if selected_neighbors:
-            _in_scope = [ip for ip in selected_neighbors
-                         if ip and ip in (neighbor_ipv4, neighbor_ipv6)]
-        else:
-            _in_scope = [ip for ip in (neighbor_ipv4, neighbor_ipv6) if ip]
-        _bgp_bind_inbound_for_established(
-            container, bgp_asn, device_id,
-            [ip for ip in dict.fromkeys(_in_scope) if ip not in _started_ips],
+        from utils.bgp import (
+            BgpFrrError, apply_bgp_lines, bgp_config_neighbors, bgp_instance_in_frr, split_bgp_neighbors,
         )
-
-        if not neighbors_to_start:
-            return jsonify({
-                "status": "already_started",
-                "device_id": device_id,
-                "device_name": device_name,
-                "message": "All BGP neighbors are already established"
-            }), 200
-
-        # Check if address family configuration is missing and needs to be reapplied
-        logging.info(f"[BGP START] Checking BGP configuration completeness for device {device_name}")
-        
-        # Get current BGP configuration
-        config_result = container.exec_run(["vtysh", "-c", "show running-config"])
-        if config_result.exit_code == 0:
-            current_config = config_result.output.decode('utf-8')
-            
-            # Check if IPv6 address family is missing
-            needs_ipv6_af = neighbor_ipv6 and "address-family ipv6 unicast" not in current_config
-            needs_ipv4_af = neighbor_ipv4 and "address-family ipv4 unicast" not in current_config
-            
-            if needs_ipv6_af or needs_ipv4_af:
-                logging.info(f"[BGP START] Missing address family configuration detected. Reapplying complete BGP config.")
-                
-                # Reapply complete BGP configuration using the FRR manager
-                from utils.frr_docker import FRRDockerManager
-                frr_manager = FRRDockerManager()
-
-                # Get device IPs. Previously this exec'd `ip addr show
-                # eth0` inside the container — but the container runs
-                # `--net=host` so eth0 is the host's loopback alias,
-                # NOT the device's iface. The IPs we want are the
-                # ones already stored in the device DB.
-                #
-                # Also: the old IPv6 regex hardcoded `2001:db8::\d+/\d+`,
-                # which only matched the default doc subnet and missed
-                # anything user-configured (e.g. `2001:db8:1::2/64`).
-                # Reading from the DB sidesteps the regex entirely.
-                ipv4 = ""
-                ipv6 = ""
-                try:
-                    _dev = device_db.get_device(device_id) if device_id else None
-                    if _dev:
-                        _v4 = (_dev.get("ipv4_address") or "").strip()
-                        _v4m = str(_dev.get("ipv4_mask") or "24").strip()
-                        _v6 = (_dev.get("ipv6_address") or "").strip()
-                        _v6m = str(_dev.get("ipv6_mask") or "64").strip()
-                        if _v4:
-                            ipv4 = _v4 if "/" in _v4 else f"{_v4}/{_v4m}"
-                        if _v6:
-                            ipv6 = _v6 if "/" in _v6 else f"{_v6}/{_v6m}"
-                except Exception as _ip_exc:
-                    logging.warning(
-                        f"[BGP START] Could not read device IPs from DB: {_ip_exc}"
-                    )
-                
-                # Reapply BGP configuration
-                from utils.bgp import configure_bgp_for_device
-                # Extract device_id from container_name
-                device_id = container_name.replace(f"{frr_manager.container_prefix}-", "")
-                # CRITICAL: device_name_from_container should be extracted from database using device_id
-                # since container names only contain device_id, not device_name
-                # Try to get device_name from database, fallback to None
-                device_name_from_container = None
-                try:
-                    # Do NOT do `device_db = DeviceDatabase()` here —
-                    # `device_db` is already the module-level singleton,
-                    # and adding a local rebind makes Python treat
-                    # `device_db` as function-local everywhere in
-                    # start_bgp(). My earlier DB-sourced IP read up in
-                    # this same function would then fail with
-                    # "cannot access local variable 'device_db' where
-                    # it is not associated with a value" because the
-                    # rebind line below sits after the read in source
-                    # order but in a different conditional branch.
-                    device_data = device_db.get_device(device_id) if device_id else None
-                    if device_data:
-                        device_name_from_container = device_data.get('device_name')
-                except Exception as e:
-                    logging.debug(f"[BGP START] Could not retrieve device_name from database: {e}")
-                success = configure_bgp_for_device(device_id, bgp_config, ipv4, ipv6, device_name_from_container)
-                if success:
-                    logging.info(f"[BGP START] Successfully reapplied complete BGP configuration")
-                else:
-                    logging.warning(f"[BGP START] Failed to reapply complete BGP configuration")
-            else:
-                logging.info(f"[BGP START] BGP configuration is complete, proceeding with standard start")
-
-        # Build vtysh commands to remove shutdown from BGP neighbors that need to be started.
-        # v0.5.428: also (re)bind the inbound permit-all in each started
-        # neighbor's AF. Neighbors configured before this release have
-        # no inbound policy, so under FRR's ebgp-requires-policy an eBGP
-        # peer discards every route it receives; binding it here lets
-        # Start heal them without a full re-apply (established ones
-        # were handled above by _bgp_bind_inbound_for_established).
-        # Neighbors with route pools get RM-IMPORT-<slug> back from the
-        # restore thread below (both accept everything). Outbound is
-        # untouched.
         from utils.frr_docker import (
             bgp_inbound_permit_all_rm_lines,
             bgp_inbound_permit_all_neighbor_line,
             bgp_inbound_permit_all_afs,
         )
-        # Scope the `router bgp` block to the device's VRF so we edit
-        # the instance that's actually peering (the default-VRF block
-        # is a phantom from the image init — see _bgp_router_clause).
-        commands = [
-            "configure terminal",
-            *bgp_inbound_permit_all_rm_lines(),
-            _bgp_router_clause(bgp_asn, device_id),
-        ]
-
-        # Only add no shutdown commands for neighbors that need to be started
-        for neighbor_type, neighbor_ip in neighbors_to_start:
-            commands.append(f"no neighbor {neighbor_ip} shutdown")
-            logging.info(f"[BGP START] Adding no shutdown command for {neighbor_type} neighbor {neighbor_ip}")
-
-        for neighbor_type, neighbor_ip in neighbors_to_start:
-            # Own AF, plus ipv4 unicast for an IPv6 neighbor (see
-            # bgp_inbound_permit_all_afs).
-            for _afi in bgp_inbound_permit_all_afs(neighbor_ip):
-                commands.extend([
-                    f" address-family {_afi} unicast",
-                    f"  {bgp_inbound_permit_all_neighbor_line(neighbor_ip)}",
-                    " exit-address-family",
-                ])
-
-        commands.extend([
-            "end",
-            "write"
-        ])
-        
-        # Use here document approach with proper syntax
-        config_commands = "\n".join(commands)
-        exec_cmd = f"vtysh << 'EOF'\n{config_commands}\nEOF"
-        logging.info(f"[BGP START] Executing: {exec_cmd}")
-        result = container.exec_run(["bash", "-c", exec_cmd])
-        
-        if result.exit_code != 0:
-            error_msg = result.output.decode() if result.output else "Unknown error"
-            logging.error(f"[BGP START] Failed to execute start commands: {error_msg}")
-            return jsonify({"error": f"Failed to execute start commands: {error_msg}"}), 500
-        
-        # All commands succeeded
-        started_neighbor_ips = [neighbor_ip for _, neighbor_ip in neighbors_to_start]
-        logging.info(f"[BGP START] Successfully removed shutdown from BGP neighbors {started_neighbor_ips} for {device_name}")
-        
-        # Update BGP status in database after successful start
         try:
-            update_data = {}
-            
-            # Update IPv4 status if IPv4 neighbor was started
-            if neighbor_ipv4 and any(neighbor_type == "IPv4" for neighbor_type, _ in neighbors_to_start):
-                update_data.update({
-                    'bgp_ipv4_established': True,  # Will be updated by monitor when actually established
-                    'bgp_ipv4_state': 'Connect',  # Initial state after removing shutdown
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP START] Updated IPv4 BGP status to Connect in database (manual override)")
-            
-            # Update IPv6 status if IPv6 neighbor was started
-            if neighbor_ipv6 and any(neighbor_type == "IPv6" for neighbor_type, _ in neighbors_to_start):
-                update_data.update({
-                    'bgp_ipv6_established': True,  # Will be updated by monitor when actually established
-                    'bgp_ipv6_state': 'Connect',  # Initial state after removing shutdown
-                    'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                    'bgp_manual_override': True,  # Flag to prevent monitor from overriding
-                    'bgp_manual_override_time': datetime.now(timezone.utc).isoformat()
-                })
-                logging.info(f"[BGP START] Updated IPv6 BGP status to Connect in database (manual override)")
-            
-            if update_data:
-                device_db.update_device(device_id, update_data)
-                logging.info(f"[BGP START] Successfully updated BGP status in database for device {device_name}")
-        except Exception as e:
-            logging.warning(f"[BGP START] Failed to update BGP status in database: {e}")
-        
-        # Clear BGP sessions to ensure start takes effect
-        for neighbor_type, neighbor_ip in neighbors_to_start:
-            if ":" in neighbor_ip:  # IPv6
-                clear_result = container.exec_run(["vtysh", "-c", f"clear ip bgp {neighbor_ip}"])
-            else:  # IPv4
-                clear_result = container.exec_run(["vtysh", "-c", f"clear ip bgp {neighbor_ip}"])
-                
-            if clear_result.exit_code == 0:
-                logging.info(f"[BGP START] Cleared BGP session with {neighbor_type} neighbor {neighbor_ip}")
-            else:
-                logging.warning(f"[BGP START] Failed to clear BGP session: {clear_result.output.decode()}")
-        
+            # v0.5.428: like Stop, this goes by what FRR runs.
+            instance = bgp_instance_in_frr(container, vrf_name)
+            running = instance["neighbors"] if instance else {}
+            # Without a selection: every neighbor the device has or, if
+            # FRR lost it, should have.
+            targets = split_bgp_neighbors(data.get("selected_neighbors")) or list(dict.fromkeys(
+                [*running, *(bgp_config_neighbors(device_data.get("bgp_config"))
+                             or bgp_config_neighbors(bgp_config))]))
+            if not targets:
+                raise BgpFrrError("no BGP neighbor is configured on the device")
+
+            reapplied = [ip for ip in targets if ip not in running]
+            if reapplied:
+                _bgp_reapply_for_start(device_id, device_data, instance, bgp_config, reapplied)
+                instance = bgp_instance_in_frr(container, vrf_name)
+                running = instance["neighbors"] if instance else {}
+                missing = [ip for ip in targets if ip not in running]
+                if missing:
+                    raise BgpFrrError(f"FRR does not have {', '.join(missing)}")
+
+            # Shut down in FRR, or not known to be up: a neighbor that is
+            # up is not touched, whatever the database says about it.
+            to_start = [ip for ip in targets if running[ip]
+                        or not device_data.get(f"bgp_{_bgp_families_of([ip])[0].lower()}_established")]
+
+            # Neighbors in scope that are NOT started below still get the
+            # inbound permit-all if they lack one: an Established eBGP
+            # session showing "(Policy)" is the case that exists for. See
+            # _bgp_bind_inbound_for_established.
+            _bgp_bind_inbound_for_established(
+                container, instance["asn"], device_id, [ip for ip in targets if ip not in to_start])
+
+            if not to_start:
+                return jsonify({
+                    "status": "already_started",
+                    "device_id": device_id,
+                    "device_name": device_name,
+                    "message": "All BGP neighbors are already established"
+                }), 200
+
+            # Also (re)bind the inbound permit-all in each started
+            # neighbor's AFs (own AF, plus ipv4 unicast for an IPv6 one, see
+            # bgp_inbound_permit_all_afs). Neighbors configured before
+            # v0.5.428 have no inbound policy, so under FRR's
+            # ebgp-requires-policy an eBGP peer discards every route it
+            # receives. One with route pools gets RM-IMPORT-<slug> back from
+            # the restore thread below (both accept everything). Outbound is
+            # untouched.
+            lines = [*bgp_inbound_permit_all_rm_lines(), instance["clause"],
+                     *(f"no neighbor {ip} shutdown" for ip in to_start)]
+            for ip in to_start:
+                for _afi in bgp_inbound_permit_all_afs(ip):
+                    lines.extend([
+                        f"address-family {_afi} unicast",
+                        bgp_inbound_permit_all_neighbor_line(ip),
+                        "exit-address-family",
+                    ])
+            apply_bgp_lines(container, [*lines, "exit"])
+            running = (bgp_instance_in_frr(container, vrf_name) or {}).get("neighbors", {})
+            still_down = [ip for ip in to_start if running.get(ip, True)]
+            if still_down:
+                raise BgpFrrError(f"{', '.join(still_down)} is still shut down in FRR")
+        except BgpFrrError as exc:
+            logging.error(f"[BGP START] {device_name}: {exc}")
+            return jsonify({"error": f"Failed to start BGP: {exc}"}), 500
+
+        logging.info(f"[BGP START] Successfully removed shutdown from BGP neighbors {to_start} for {device_name}")
+
+        # Update BGP status in database after successful start. The session
+        # still has to come up; the BGP monitor reports that.
+        update_data = {}
+        for family in _bgp_families_of(to_start):
+            if not device_data.get(f"bgp_{family.lower()}_established"):
+                update_data[f"bgp_{family.lower()}_state"] = "Connect"
+        if update_data:
+            update_data["last_bgp_check"] = datetime.now(timezone.utc).isoformat()
+            device_db.update_device(device_id, update_data)
+
         # After starting BGP, restore route pool configurations if they exist
-        try:
-            # Get route pool attachments from database
-            device_route_pools = device_db.get_device_route_pools(device_id)
-            if device_route_pools:
-                logging.info(f"[BGP START] Found route pool attachments for {len(device_route_pools)} neighbors, restoring them")
-                
-                # device_route_pools is already a Dict[str, List[str]] (neighbor_ip -> pool_names)
-                route_pools_per_neighbor = device_route_pools
-                
-                # Get all available route pools
-                all_pools_db = device_db.get_all_route_pools()
-                all_pools = []
-                for pool in all_pools_db:
-                    all_pools.append({
-                        "name": pool["pool_name"],
-                        "subnet": pool["subnet"],
-                        "count": pool["route_count"],
-                        "first_host": pool["first_host_ip"],
-                        "last_host": pool["last_host_ip"],
-                        "increment_type": pool.get("increment_type", "host")
-                    })
-                
-                # v0.5.197: split attached into known / unknown so a
-                # stale attachment (pool since deleted, or attach
-                # committed without saving the pool) doesn't silently
-                # skip everything. Advertise the known subset; log a
-                # WARNING for the unknown one(s).
-                known_pool_names = {p["name"] for p in all_pools}
-
-                # Restore route pool configurations for each neighbor
-                for neighbor_ip, attached_pools in route_pools_per_neighbor.items():
-                    if not attached_pools:
-                        continue
-                    known_pools = [n for n in attached_pools if n in known_pool_names]
-                    unknown_pools = [n for n in attached_pools if n not in known_pool_names]
-                    if unknown_pools:
-                        logging.warning(
-                            f"[BGP START] Neighbor {neighbor_ip}: attached "
-                            f"pool(s) {unknown_pools} do not exist on the "
-                            f"server — skipping. Re-create them via Manage "
-                            f"Route Pools and re-apply BGP."
-                        )
-                    if known_pools:
-                        logging.info(f"[BGP START] Restoring route pools for neighbor {neighbor_ip}: {known_pools}")
-                        # Run route advertisement configuration in background
-                        def _restore_routes(neighbor_ip=neighbor_ip, pools=known_pools):
-                            configure_bgp_route_advertisement(
-                                device_id, device_name, bgp_asn, neighbor_ip,
-                                pools, all_pools
-                            )
-                        import threading
-                        threading.Thread(target=_restore_routes, daemon=True).start()
-            else:
-                logging.info(f"[BGP START] No route pool attachments found for device {device_id}")
-        except Exception as e:
-            logging.warning(f"[BGP START] Failed to restore route pool configurations: {e}")
+        _restore_bgp_route_pools(
+            device_id, device_name, instance["asn"], set(running) if reapplied else set(to_start), _job_seq)
         
         return jsonify({
             "status": "started",
             "device_id": device_id,
             "device_name": device_name,
-            "neighbor_ips": started_neighbor_ips,
-            "neighbors_started": [{"type": neighbor_type, "ip": neighbor_ip} for neighbor_type, neighbor_ip in neighbors_to_start],
-            "message": f"BGP neighbors {started_neighbor_ips} started successfully"
+            "neighbor_ips": to_start,
+            "neighbors_started": [{"type": _bgp_families_of([ip])[0], "ip": ip} for ip in to_start],
+            "message": f"BGP neighbors {to_start} started successfully"
         }), 200
             
     except Exception as e:
@@ -14679,6 +14766,21 @@ def get_device_bgp_status_batch():
         }), 500
 
 
+def _stop_all_frr_containers():
+    """Stop the running FRR containers of all devices. v0.5.428: a DHCP
+    client's (dhcp-frr-<id>) too; those kept running, BGP and OSPF with them."""
+    from utils.frr_docker import FRRDockerManager, _CONTAINER_NAME_PREFIXES, _strip_container_prefix
+    frr_manager = FRRDockerManager()
+    try:
+        for container in frr_manager.client.containers.list():
+            if container.name.startswith(_CONTAINER_NAME_PREFIXES):
+                device_id = _strip_container_prefix(container.name)
+                frr_manager.stop_frr_container(device_id)
+                logging.info(f"Stopped FRR container for device {device_id}")
+    except Exception as e:
+        logging.warning(f"Failed to stop some FRR containers: {e}")
+
+
 @app.route("/api/bgp/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_bgp_routes():
@@ -14688,59 +14790,17 @@ def cleanup_bgp_routes():
     
     try:
         if device_id:
-            # Clean up specific device - use Docker FRR manager
+            # Clean up specific device
             logging.info(f"[BGP CLEANUP] Starting BGP cleanup for device {device_id}")
-            
-            success = False
-            try:
-                from utils.frr_docker import FRRDockerManager
-                logging.info(f"[BGP CLEANUP] Successfully imported FRRDockerManager")
-                
-                frr_manager = FRRDockerManager()
-                logging.info(f"[BGP CLEANUP] Created FrrDockerManager instance")
-                
-                # Remove BGP neighbors from Docker container
-                success = frr_manager.remove_bgp_neighbors(device_id)
-                
-                if success:
-                    logging.info(f"Successfully removed BGP neighbors from Docker container for device {device_id}")
-                else:
-                    logging.warning(f"Failed to remove BGP neighbors from Docker container for device {device_id}")
-            except Exception as docker_e:
-                logging.error(f"[BGP CLEANUP] Docker FRR cleanup failed: {docker_e}")
-                logging.error(f"[BGP CLEANUP] Exception type: {type(docker_e)}")
-                import traceback
-                logging.error(f"[BGP CLEANUP] Traceback: {traceback.format_exc()}")
-            
-            # Also clean up system FRR routes if any
-            try:
-                from utils import bgp
-                bgp.cleanup_device_routes(device_id)
-                bgp.remove_bgp_config(device_id)
-            except Exception as bgp_e:
-                logging.warning(f"System FRR cleanup failed (expected for Docker-only setup): {bgp_e}")
-            
-            return jsonify({
-                "message": f"Cleaned up BGP configuration for device {device_id}",
-                "device_id": device_id,
-                "docker_cleanup": success
-            }), 200
+            device = device_db.get_device(device_id)
+            if not device:
+                return jsonify({"error": "Device not found"}), 404
+            body, status = _bgp_delete_from_device(device_id, device)
+            return jsonify(body), status
         else:
             # Clean up all devices - stop all FRR containers
-            from utils.frr_docker import FRRDockerManager
-            
-            frr_manager = FRRDockerManager()
-            
-            # Get all running FRR containers and stop them
-            try:
-                containers = frr_manager.client.containers.list(filters={"name": frr_manager.container_prefix})
-                for container in containers:
-                    device_id_from_container = container.name.replace(f"{frr_manager.container_prefix}-", "")
-                    frr_manager.stop_frr_container(device_id_from_container)
-                    logging.info(f"Stopped FRR container for device {device_id_from_container}")
-            except Exception as e:
-                logging.warning(f"Failed to stop some FRR containers: {e}")
-            
+            _stop_all_frr_containers()
+
             # Also clean up system FRR if any
             try:
                 from utils import bgp
@@ -14768,58 +14828,49 @@ def cleanup_ospf_routes():
         if device_id:
             # Clean up specific device - use Docker FRR manager
             logging.info(f"[OSPF CLEANUP] Starting OSPF cleanup for device {device_id}")
-            
-            success = False
-            try:
-                from utils.frr_docker import FRRDockerManager
-                logging.info(f"[OSPF CLEANUP] Successfully imported FRRDockerManager")
-                
-                frr_manager = FRRDockerManager()
-                logging.info(f"[OSPF CLEANUP] Created FrrDockerManager instance")
-                
-                # Remove OSPF configuration from Docker container
-                # Note: remove_ospf_config method doesn't exist yet, so we'll just stop the container
-                success = frr_manager.stop_frr_container(device_id)
-                
-                if success:
-                    logging.info(f"Successfully removed OSPF configuration from Docker container for device {device_id}")
-                else:
-                    logging.warning(f"Failed to remove OSPF configuration from Docker container for device {device_id}")
-            except Exception as docker_e:
-                logging.error(f"[OSPF CLEANUP] Docker FRR cleanup failed: {docker_e}")
-                logging.error(f"[OSPF CLEANUP] Exception type: {type(docker_e)}")
-                import traceback
-                logging.error(f"[OSPF CLEANUP] Traceback: {traceback.format_exc()}")
-            
-            # Also clean up system FRR routes if any
-            try:
-                from utils import ospf
-                ospf.cleanup_device_routes(device_id)
-                ospf.remove_ospf_config(device_id)
-            except Exception as ospf_e:
-                logging.warning(f"System FRR cleanup failed (expected for Docker-only setup): {ospf_e}")
-            
+            from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_config
+            # Until the database knows, see _ospf_config_unless_deleted.
+            with _ospf_device_lock(device_id):
+                device = device_db.get_device(device_id)
+                if not device:
+                    return jsonify({"error": "Device not found"}), 404
+
+                # v0.5.428: take OSPF out of the running FRR. Pre-fix this
+                # stopped the whole container, BGP and IS-IS with it, and
+                # answered 200 whatever happened.
+                _name, _container, err = _isis_device_container_name(device_id, device)
+                if err is not None and err[1] != 404:
+                    return jsonify({"error": f"Failed to clean up OSPF: {err[0]['error']}"}), err[1]
+                if err is None and not remove_ospf_config(device_id):
+                    return jsonify({
+                        "error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
+
+                # And out of the database, else the next Device Start or
+                # server restart configures it again.
+                _pool_keys = list(_ospf_pool_attachments(device_id))
+                if not device_db.update_device(device_id, {
+                    "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
+                    "ospf_config": {},
+                    "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
+                    "ospf_ipv4_running": False, "ospf_ipv6_running": False,
+                    "ospf_ipv4_established": False, "ospf_ipv6_established": False,
+                    "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
+                }):
+                    return jsonify({"error": "Failed to clean up OSPF: the database was not updated"}), 500
+                for _key in _pool_keys:
+                    device_db.remove_device_route_pools(device_id, _key)
+            if err is not None:
+                return jsonify(err[0]), err[1]
+
             return jsonify({
                 "message": f"Cleaned up OSPF configuration for device {device_id}",
                 "device_id": device_id,
-                "docker_cleanup": success
+                "docker_cleanup": True
             }), 200
         else:
             # Clean up all devices - stop all FRR containers
-            from utils.frr_docker import FRRDockerManager
-            
-            frr_manager = FRRDockerManager()
-            
-            # Get all running FRR containers and stop them
-            try:
-                containers = frr_manager.client.containers.list(filters={"name": frr_manager.container_prefix})
-                for container in containers:
-                    device_id_from_container = container.name.replace(f"{frr_manager.container_prefix}-", "")
-                    frr_manager.stop_frr_container(device_id_from_container)
-                    logging.info(f"Stopped FRR container for device {device_id_from_container}")
-            except Exception as e:
-                logging.warning(f"Failed to stop some FRR containers: {e}")
-            
+            _stop_all_frr_containers()
+
             # Also clean up system FRR if any
             try:
                 from utils import ospf

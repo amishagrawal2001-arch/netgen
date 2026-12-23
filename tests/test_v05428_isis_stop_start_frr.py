@@ -2857,8 +2857,9 @@ def test_newer_device_apply_wins(rig, quiet_host, newer_first):
     assert _metrics(rig) == ("77", "77")
 
 
-@pytest.mark.parametrize("write", [1, 2])
-def test_isis_applied_before_device_apply_writes_the_row(rig, quiet_host, monkeypatch, write):
+# `read`: the row is read once at the start, then before each write
+@pytest.mark.parametrize("read", [1, 2, 3])
+def test_isis_applied_before_device_apply_writes_the_row(rig, quiet_host, monkeypatch, read):
     """It came in later than Device Apply, so it stays."""
     rig.add_device(protocols=["BGP", "IS-IS"])
     real, seen, answers, thread = rig.db.get_device, [], [], threading.Thread
@@ -2867,7 +2868,7 @@ def test_isis_applied_before_device_apply_writes_the_row(rig, quiet_host, monkey
         row = real(device_id, *a, **k)
         if sys._getframe(1).f_code.co_name == "apply_device":
             seen.append(1)
-            if len(seen) == write:
+            if len(seen) == read:
                 with patch.object(threading, "Thread", thread):  # _device_apply_held holds them back
                     answers.append(rig.apply(_client_config(metric="77")).status_code)
         return row

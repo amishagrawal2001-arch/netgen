@@ -3126,7 +3126,7 @@ def configure_bgp_neighbor(device_id: str, neighbor_config: Dict, device_name: s
         # Configure neighbor
         commands.extend([
             f"neighbor {neighbor_ip} remote-as {neighbor_as}",
-            f"neighbor {neighbor_ip} update-source {update_source}",
+            *([f"neighbor {neighbor_ip} update-source {update_source}"] if update_source else []),
             f"neighbor {neighbor_ip} timers {neighbor_config.get('keepalive', 30)} {neighbor_config.get('hold_time', 90)}",
         ])
         

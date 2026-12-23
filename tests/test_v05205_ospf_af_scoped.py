@@ -225,8 +225,9 @@ def test_delete_last_af_fires_full_cleanup(qapp):
         post_mock.return_value.status_code = 200
         handler.prompt_delete_ospf()
 
-    # OSPF removed from protocols + marked for removal
-    assert "OSPF" not in device["protocols"]
+    # Marked for removal. v0.5.428: "OSPF" stays in protocols until Apply
+    # finished the removal, else the row is gone and Apply can not select it.
+    assert "OSPF" in device["protocols"]
     assert device["ospf_config"].get("_marked_for_removal") is True
     # Full-device cleanup was fired
     post_mock.assert_called_once()

@@ -64,13 +64,23 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
+from tests._frr_ospf_model import join_threads, make_rig, ospf_lock_is_held, ui_config  # noqa: E402
+
 
 def _read(rel: str) -> str:
     return (_REPO / rel).read_text()
+
+
+@pytest.fixture
+def ospf_rig(tmp_path, monkeypatch):
+    """The real routes on a simulated FRR (tests/_frr_ospf_model.py)."""
+    yield from make_rig(tmp_path, monkeypatch)
 
 
 def _strip_comments(src: str) -> str:
@@ -111,29 +121,24 @@ def test_mm1_full_ospf_teardown_defined():
     assert "def _full_ospf_teardown(device_id):" in src
 
 
-def test_mm1_full_ospf_teardown_uses_stop_ospf_locked():
-    """The helper must delegate to the already-robust
-    `_stop_ospf_locked` for router-level cleanup, under the
-    per-device lock."""
-    src = _read("utils/ospf.py")
-    _idx = src.index("def _full_ospf_teardown(device_id):")
-    _end = src.index("def cleanup_device_routes", _idx)
-    body = src[_idx:_end]
-    assert "_ospf_device_lock(device_id)" in body
-    assert "_stop_ospf_locked(device_id, _iface)" in body
-
-
-def test_mm1_full_ospf_teardown_issues_interface_level_cleanup():
-    """The helper must additionally emit per-interface
-    `no ip ospf area` / `no ipv6 ospf6 area` since
-    `_stop_ospf_locked` only drops the router-level config."""
-    src = _read("utils/ospf.py")
-    _idx = src.index("def _full_ospf_teardown(device_id):")
-    _end = src.index("def cleanup_device_routes", _idx)
-    body = src[_idx:_end]
-    assert "no ip ospf area" in body
-    assert "no ipv6 ospf6 area" in body
-    assert "interface {_iface}" in body
+@pytest.mark.parametrize("name", [
+    "_full_ospf_teardown", "cleanup_device_routes", "remove_ospf_config"])
+def test_mm1_teardown_removes_router_and_interface_lines(ospf_rig, name):
+    """v0.5.428: was two checks for strings in ``_full_ospf_teardown``
+    (``interface {_iface}`` with the stored interface and area, which are
+    not always the ones in use). Check what FRR has left instead."""
+    import utils.ospf as ospf
+    rig = ospf_rig
+    rig.add_device(ospf_config=ui_config("ngt0"))
+    assert rig.configure(ui_config("ngt0", area_id_ipv6="0.0.0.2")).status_code == 200
+    join_threads()
+    assert rig.frr.attached("IPv4") and rig.frr.attached("IPv6")
+    held = []
+    real = rig.container.exec_run.side_effect
+    rig.container.exec_run.side_effect = lambda cmd, *a, **kw: (held.append(ospf_lock_is_held()), real(cmd))[1]
+    assert getattr(ospf, name)(rig.row()["device_id"]) is True
+    assert rig.frr.ospf_lines() == []
+    assert held and all(held), "under the per-device lock"
 
 
 def test_mm1_cleanup_device_routes_delegates():

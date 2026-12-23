@@ -1,11 +1,16 @@
 #bgp.py#
+import ipaddress
+import itertools
 import json
 import logging
+import re
 import subprocess
 import random
 import time
 import shutil
 from typing import Dict, List, Any, Optional
+
+from utils.isis import _isis_config_dict as _config_dict   # decodes any stored protocol config
 
 BGP_INSTANCES = {}
 BGP_ROUTES = {}  # Store advertised routes per device
@@ -1325,6 +1330,501 @@ def generate_bgp_test_routes(device_id: str, route_count: int = 10,
     return advertise_bgp_routes(device_id, route_config)
 
 
+# ─── v0.5.428: the BGP a device's FRR really runs ─────────────────────
+#
+# Stop, Start and Delete used to act on what the client sent and on the
+# status flags in the database: a neighbor that was configured but not
+# Established was never shut down, a Local AS edited but not applied
+# produced a `router bgp` line FRR refuses, and vtysh's exit code (always
+# 0) was taken as success. The helpers below read `show running-config`,
+# change what is there with the AS number FRR runs, fail on any rejected
+# line and read the config again before they report success.
+
+
+class BgpFrrError(RuntimeError):
+    """FRR did not take a BGP change. str() is a short reason that can go
+    into a JSON error."""
+
+
+_BGP_HEADER_RE = re.compile(r"router bgp (\d+(?:\.\d+)?)(?: vrf (\S+))?")
+_BGP_FAMILIES = ("ipv4", "ipv6")
+
+
+def normalize_neighbor_ip(value: Any) -> str:
+    """A neighbor as FRR prints it (IPv6 lower-case and compressed)."""
+    text = str(value or "").strip()
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text
+
+
+def split_bgp_neighbors(value: Any) -> List[str]:
+    """Neighbors of a `bgp_neighbor_ipvX` field ("a, b", or a list), in
+    order, without duplicates."""
+    parts = value if isinstance(value, (list, tuple, set)) else re.split(r"[,;]", str(value or ""))
+    return list(dict.fromkeys(ip for ip in (normalize_neighbor_ip(p) for p in parts) if ip))
+
+
+def bgp_config_neighbors(bgp_config: Any) -> List[str]:
+    """Neighbors of a BGP config, without those of a family that is
+    switched off (`ipvX_enabled` false)."""
+    config = _config_dict(bgp_config)
+    return [ip for af in _BGP_FAMILIES if config.get(f"{af}_enabled") is not False
+            for ip in split_bgp_neighbors(config.get(f"bgp_neighbor_{af}"))]
+
+
+def bgp_config_neighbor_names(bgp_config: Any) -> List[str]:
+    """Every neighbor a BGP config mentions, spelled as the client wrote
+    it: route-pool objects in FRR and in the database are named after
+    that spelling."""
+    config = _config_dict(bgp_config)
+    names = [n.strip() for af in _BGP_FAMILIES
+             for n in re.split(r"[,;]", str(config.get(f"bgp_neighbor_{af}") or ""))]
+    pools = config.get("route_pools")
+    return list(dict.fromkeys(n for n in [*names, *(pools if isinstance(pools, dict) else ())] if n))
+
+
+def _neighbor_family(neighbor: str) -> str:
+    return "ipv6" if ":" in neighbor else "ipv4"
+
+
+def bgp_config_is_empty(bgp_config: Any) -> bool:
+    """True when there is nothing in it but internal markers and empty
+    values, e.g. the {"_marked_for_removal": true} a client leaves behind
+    after a Delete. That is no config and must never be stored."""
+    return all(str(k).startswith("_") or v in (None, "", [], {})
+               for k, v in _config_dict(bgp_config).items())
+
+
+def bgp_removed_families(bgp_config: Any) -> List[str]:
+    """Address families the client deleted: `_removed_address_families`,
+    in any letter case."""
+    raw = _config_dict(bgp_config).get("_removed_address_families") or []
+    wanted = {str(f).strip().lower() for f in ([raw] if isinstance(raw, str) else raw)}
+    return [f for f in _BGP_FAMILIES if f in wanted]
+
+
+def bgp_config_without_families(bgp_config: Any, families: List[str]) -> Dict[str, Any]:
+    """Copy of a BGP config with these address families off (flag,
+    neighbors, update-source, route pools) and the marker for them gone."""
+    config = dict(_config_dict(bgp_config))
+    config.pop("_removed_address_families", None)
+    for family in families:
+        config[f"{family}_enabled"] = False
+        config[f"bgp_neighbor_{family}"] = ""
+        config[f"bgp_update_source_{family}"] = ""
+    if isinstance(config.get("route_pools"), dict):
+        config["route_pools"] = {n: p for n, p in config["route_pools"].items()
+                                 if _neighbor_family(n) not in families}
+    return config
+
+
+def _exec_output(result) -> str:
+    output = getattr(result, "output", "")
+    return output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output or "")
+
+
+def _exec_in_frr(container, command, timeout_sec: float):
+    """Run a command in the container; BgpFrrError if that fails, e.g.
+    because the container is stopped. Returns (exit code, output)."""
+    from utils.frr_docker import _exec_run_with_timeout
+    try:
+        result = _exec_run_with_timeout(container, command, timeout_sec=timeout_sec)
+    except Exception as exc:
+        raise BgpFrrError(f"no access to FRR: {' '.join(str(exc).split())[:160]}") from exc
+    if result is None:
+        raise BgpFrrError("FRR did not answer")
+    return result.exit_code, _exec_output(result)
+
+
+def _vtysh_first_error(output: str) -> str:
+    """First line with which FRR rejected a command, "" if none. Two of
+    them have no `%`: the AS mismatch, after which every line runs in the
+    wrong node, and a bgpd that died on the way."""
+    for line in (output or "").splitlines():
+        if (_vtysh_output_has_error(line) or line.strip().startswith("BGP is already running")
+                or re.search(r"error reading from bgpd|connecting to bgpd\.*failed", line)):
+            return " ".join(line.split())[:160]
+    return ""
+
+
+def read_bgp_running_config(container) -> str:
+    """`show running-config` of the container; BgpFrrError if unreadable."""
+    exit_code, output = _exec_in_frr(container, ["vtysh", "-c", "show running-config"], 8.0)
+    if exit_code != 0 or not re.search(
+        r"(?m)^(Current configuration:|frr version |interface |router )", output,
+    ):
+        raise BgpFrrError(_vtysh_first_error(output) or "could not read the FRR running config")
+    return output
+
+
+_CONFIG_NODE_RE = re.compile(r"(no )?(ip|ipv6) (route|prefix-list) |no (route-map|router bgp) ")
+
+
+def vtysh_scripts(commands: List[str]) -> List[str]:
+    """`commands` ("configure terminal" first) as scripts for `bash -c`.
+    Linux takes at most 128 KiB in one argument, about 2,400 routes of a
+    pool, so a long list is split, between commands of the config node.
+    200 lines also stay below the exec timeout on a slow host (35 ms per
+    line seen)."""
+    parts: List[List[str]] = [[]]
+    for line in commands:
+        if len(parts[-1]) >= 200 and _CONFIG_NODE_RE.match(line):
+            parts.append(["configure terminal"])
+        parts[-1].append(line)
+    return ["vtysh << 'EOF'\n" + "\n".join(part) + "\nEOF" for part in parts]
+
+
+def apply_bgp_lines(container, lines: List[str]) -> None:
+    """Send config-node lines to vtysh; BgpFrrError if FRR rejects one."""
+    for script in vtysh_scripts(["configure terminal", *lines, "end", "write"]):
+        logging.info(f"[BGP] Sending to FRR: {script}")
+        exit_code, output = _exec_in_frr(container, ["bash", "-c", script], 15.0)
+        error = _vtysh_first_error(output)
+        if exit_code != 0 or error:
+            logging.error(f"[BGP] FRR rejected the change (rc={exit_code}): {output[:1500]}")
+            raise BgpFrrError(error or f"vtysh exit code {exit_code}")
+
+
+def _bgp_blocks(running_config: str) -> List[tuple]:
+    """Top-level blocks of a running config as (header, [lines])."""
+    blocks: List[tuple] = []
+    for raw in (running_config or "").splitlines():
+        if not raw.strip() or raw.strip() == "!":
+            continue
+        if raw[:1].isspace():
+            if blocks:
+                blocks[-1][1].append(raw)
+        elif raw.strip() not in ("exit", "exit-vrf", "end"):
+            blocks.append((" ".join(raw.split()), []))
+    return blocks
+
+
+def _device_bgp_blocks(running_config: str, vrf_name: str) -> List[Dict[str, Any]]:
+    """The device's BGP instances, its VRF's one first. The default VRF
+    also has one: the image's template creates it, without neighbors."""
+    found = []
+    for header, lines in _bgp_blocks(running_config):
+        match = _BGP_HEADER_RE.fullmatch(header)
+        if not match or (match.group(2) or "") not in ("", vrf_name or ""):
+            continue
+        neighbors: Dict[str, bool] = {}   # {neighbor: shut down?}
+        unicast: Dict[str, List[str]] = {af: [] for af in _BGP_FAMILIES}   # address-family lines
+        family = None
+        for raw in lines:
+            words = raw.split()
+            if words[0] == "address-family":
+                family = words[1] if words[2:] == ["unicast"] else None
+            elif words[0] == "exit-address-family":
+                family = None
+            elif family in unicast:
+                unicast[family].append(" ".join(words))
+            if words[0] != "neighbor" or len(words) < 3:
+                continue
+            if words[2] == "remote-as":
+                neighbors.setdefault(words[1], False)
+            elif words[2] == "shutdown":
+                neighbors[words[1]] = True
+        found.append({"clause": header, "asn": match.group(1), "vrf": match.group(2) or "",
+                      "neighbors": neighbors, "unicast": unicast})
+    return sorted(found, key=lambda inst: not inst["vrf"])
+
+
+def _require_bgpd(container) -> None:
+    """With bgpd down the running config simply has no BGP in it."""
+    if "bgpd is not running" in _exec_in_frr(container, "vtysh -c 'show bgp summary'", 8.0)[1]:
+        raise BgpFrrError("bgpd is not running in the device's container")
+
+
+def bgp_instance_in_frr(container, vrf_name: str) -> Optional[Dict[str, Any]]:
+    """The BGP instance the device peers with: {clause, asn, vrf,
+    neighbors: {ip: shut down?}}. It is the one in the device's VRF; the
+    default VRF's only counts when it has neighbors or the device has no
+    VRF. None when FRR runs no BGP for the device."""
+    instances = _device_bgp_blocks(read_bgp_running_config(container), vrf_name)
+    for inst in instances:
+        if inst["vrf"] or inst["neighbors"] or not vrf_name:
+            return inst
+    if not instances:
+        _require_bgpd(container)
+    return None
+
+
+def _null_routes(blocks: List[tuple]) -> Dict[tuple, str]:
+    """{(ip|ipv6, prefix, vrf): `no ...` line} of the discard routes that
+    route pools add."""
+    routes = {}
+    for header, lines in blocks:
+        in_vrf = re.fullmatch(r"vrf (\S+)", header)
+        for line in ([header] if not in_vrf else [" ".join(raw.split()) for raw in lines]):
+            match = re.fullmatch(r"(ip|ipv6) route (\S+) Null0(?: vrf (\S+))?", line, re.I)
+            if match:
+                vrf = (in_vrf.group(1) if in_vrf else match.group(3)) or ""
+                routes[(match.group(1), match.group(2), vrf)] = (
+                    f"no {match.group(1)} route {match.group(2)} Null0" + (f" vrf {vrf}" if vrf else ""))
+    return routes
+
+
+def _prefix_lists(blocks: List[tuple]) -> Dict[tuple, set]:
+    """{(ip|ipv6, name): the exact prefixes it permits}."""
+    lists: Dict[tuple, set] = {}
+    for header, _lines in blocks:
+        match = re.fullmatch(r"(ip|ipv6) prefix-list (\S+) seq \d+ (permit|deny) (.+)", header)
+        if match:
+            prefixes = lists.setdefault((match.group(1), match.group(2)), set())
+            if match.group(3) == "permit":
+                prefixes.add(match.group(4))
+    return lists
+
+
+def _pool_neighbor(name: str) -> str:
+    """The neighbor a route-pool object is named after ("10.77.0.2" for
+    PL-EXPORT-10_77_0_2), "" for any other name."""
+    match = re.fullmatch(r"(?:RM|PL)-(?:EXPORT|IMPORT)(?:-IPV6)?-(\w+)", name)
+    for separator in ".:" if match else "":
+        try:
+            return str(ipaddress.ip_address(match.group(1).replace("_", separator)))
+        except ValueError:
+            pass
+    return ""
+
+
+def bgp_static_routes_of_others(running_config: str, vrf_name: str, own_list: str) -> set:
+    """Prefixes that a prefix-list other than `own_list` permits: another
+    BGP neighbor, OSPF or IS-IS redistributes their static route. The
+    list of a neighbor that is no longer in FRR does not count."""
+    neighbors = {n for inst in _device_bgp_blocks(running_config, vrf_name) for n in inst["neighbors"]}
+    return {prefix for (_af, name), prefixes in _prefix_lists(_bgp_blocks(running_config)).items()
+            if name != own_list and (not neighbors or _pool_neighbor(name) in {"", *neighbors})
+            for prefix in prefixes}
+
+
+# FRR has one `redistribute static` per address family. It names this
+# route-map, which has one entry per neighbor with route pools; what a
+# neighbor gets of them is up to its own RM-EXPORT-<slug> `out`. With the
+# neighbor's own map there, only the pools applied last were in BGP.
+_REDISTRIBUTE_MAPS = {"ipv4": "RM-EXPORT-ALL", "ipv6": "RM-EXPORT-IPV6-ALL"}
+
+
+def _redistribute_lines(blocks: List[tuple], instances: List[Dict[str, Any]], family: str,
+                        add: str = "", drop: Any = ()) -> tuple:
+    """What makes BGP redistribute the pools of the neighbors FRR has, and
+    of the prefix-list `add`, but not of the lists in `drop`: (lines for
+    the route-map, {`router bgp` clause: lines for the address family})."""
+    shared, af = _REDISTRIBUTE_MAPS[family], {"ipv4": "ip", "ipv6": "ipv6"}[family]
+    neighbors = {n for inst in instances for n in inst["neighbors"]}
+    wanted = [name for kind, name in _prefix_lists(blocks)
+              if kind == af and name.startswith("PL-EXPORT-") and _pool_neighbor(name) in neighbors
+              and name not in drop]
+    wanted += [add] if add and add not in wanted else []
+
+    entries = {}   # {sequence number: prefix-list}
+    for header, lines in blocks:
+        match = re.fullmatch(rf"route-map {shared} permit (\d+)", header)
+        if match:
+            entries[int(match.group(1))] = lines[0].split()[-1] if lines else ""
+    free = (seq for seq in itertools.count(10, 10) if seq not in entries)
+    map_lines = []
+    for name in wanted:
+        if name not in entries.values():
+            map_lines += [f"route-map {shared} permit {next(free)}",
+                          f"match {af} address prefix-list {name}", "exit"]
+    map_lines += [f"no route-map {shared} permit {seq}" for seq, name in entries.items() if name not in wanted]
+
+    line = f"redistribute static route-map {shared}"
+    family_lines = {}
+    for inst in instances:
+        ours = next((l for l in inst["unicast"][family] if l.startswith("redistribute static route-map RM-EXPORT")), "")
+        if ours and not wanted:
+            family_lines[inst["clause"]] = [f"no {ours}"]
+        elif ours and ours != line:
+            family_lines[inst["clause"]] = [line]
+    return map_lines, family_lines
+
+
+def bgp_redistribute_lines(running_config: str, vrf_name: str, router_clause: str, family: str,
+                           add: str = "", drop: str = "") -> tuple:
+    """For a route-pool job of one neighbor: (route-map lines, address
+    family lines) that add its prefix-list to what BGP redistributes, or
+    take it out, without touching the pools of the other neighbors."""
+    map_lines, family_lines = _redistribute_lines(
+        _bgp_blocks(running_config), _device_bgp_blocks(running_config, vrf_name), family, add, [drop])
+    if add:
+        return map_lines, [f"redistribute static route-map {_REDISTRIBUTE_MAPS[family]}"]
+    return map_lines, family_lines.get(router_clause, [])
+
+
+def bgp_route_map_lines(running_config: str, name: str, body: List[str]) -> List[str]:
+    """Lines that make route-map `name` one `permit 10` entry with `body`,
+    whatever it was before.
+
+    Not `no route-map` and then a new one: FRR 8.5.2's bgpd keeps a deleted
+    map for 5 s, takes it for the new one of that name and crashes (signal
+    11) when it advertises routes just then, as after a Start. It comes back
+    without its neighbors."""
+    lines, entry = [], f"route-map {name} permit 10"
+    stale = []
+    for header, old in _bgp_blocks(running_config):
+        if header == entry:
+            stale = [" ".join(line.split()) for line in old]
+        elif header.startswith(f"route-map {name} "):
+            lines.append(f"no {header}")
+    return [*lines, entry, *(f"no {line}" for line in stale if line not in body), *body, "exit"]
+
+
+def _drop_policy_lines(blocks: List[tuple], is_ours) -> List[str]:
+    """`no` lines for the route-maps and prefix-lists `is_ours(name)`
+    accepts, and for the pool routes only they redistribute. `blocks` is
+    the config without the BGP being removed; an object something in
+    there still uses stays."""
+    lines = []
+    maps = [n for n in dict.fromkeys(h.split()[1] for h, _l in blocks if h.startswith("route-map ")) if is_ours(n)]
+    users = [raw.split() for h, ls in blocks if not h.startswith("route-map ") for raw in [h, *ls]]
+    maps = [n for n in maps if not any(n in words for words in users)]
+    lines += [f"no route-map {n}" for n in maps]
+
+    lists = _prefix_lists(blocks)
+    users = [raw.split() for h, ls in blocks for raw in [h, *ls]
+             if not (h.startswith("route-map ") and h.split()[1] in maps)
+             and not re.match(r"(ip|ipv6) prefix-list ", h)]
+    gone = [key for key in lists if is_ours(key[1]) and not any(key[1] in words for words in users)]
+    lines += [f"no {af} prefix-list {name}" for af, name in gone]
+
+    kept = {(key[0], p) for key, prefixes in lists.items() if key not in gone for p in prefixes}
+    freed = {(key[0], p) for key in gone for p in lists[key]} - kept
+    lines += [line for (af, prefix, _vrf), line in _null_routes(blocks).items() if (af, prefix) in freed]
+    return lines
+
+
+def _bgp_removal_lines(running_config: str, device_id: str, vrf_name: str) -> List[str]:
+    """All it takes to remove the device's BGP; empty when it is gone.
+
+    `router bgp` goes last. FRR 8.5.2's bgpd crashes (signal 11) when a
+    route-map that was deleted and created again, as every re-apply of
+    route pools does, is deleted right after the BGP that used it."""
+    from utils.frr_docker import BGP_INBOUND_PERMIT_ALL_RM
+    instances = _device_bgp_blocks(running_config, vrf_name)
+    clauses = [inst["clause"] for inst in instances]
+
+    def _is_ours(name):
+        return bool(name in (BGP_INBOUND_PERMIT_ALL_RM, "PERMIT_ALL_EVPN")
+                    or name.startswith(f"RM_{device_id[:8]}_")   # advertise_bgp_routes
+                    or re.fullmatch(r"(RM|PL)-(EXPORT|IMPORT)(-.+)?", name))
+
+    rest = [b for b in _bgp_blocks(running_config) if b[0] not in clauses]
+    return _drop_policy_lines(rest, _is_ours) + [f"no {clause}" for clause in clauses]
+
+
+def remove_bgp_from_frr(container, device_id: str, vrf_name: str) -> List[str]:
+    """Remove the device's BGP from FRR: the `router bgp` of its VRF (and
+    of the default VRF), the route-maps, prefix-lists and pool routes
+    that belong to it. What OSPF or IS-IS uses stays. Doing it again is
+    fine. Returns the neighbors it had; BgpFrrError when it is not gone
+    afterwards."""
+    running = read_bgp_running_config(container)
+    instances = _device_bgp_blocks(running, vrf_name)
+    if not instances:
+        _require_bgpd(container)
+    lines = _bgp_removal_lines(running, device_id, vrf_name)
+    if lines:
+        apply_bgp_lines(container, lines)
+        left = _bgp_removal_lines(read_bgp_running_config(container), device_id, vrf_name)
+        if left:
+            raise BgpFrrError(f"FRR still has it after `{next(line for line in left if line.startswith('no '))}`")
+    BGP_ROUTES.pop(device_id, None)
+    BGP_INSTANCES.pop(device_id, None)
+    return [n for inst in instances for n in inst["neighbors"]]
+
+
+def _neighbor_removal_lines(running_config: str, vrf_name: str, is_gone, spellings: List[str],
+                            families: Any = ()) -> List[str]:
+    """The lines _remove_neighbors sends; policies first, see
+    _bgp_removal_lines."""
+    blocks, instances = _bgp_blocks(running_config), _device_bgp_blocks(running_config, vrf_name)
+    slugs = {re.sub(r"[^0-9A-Za-z]", "_", n)
+             for n in [*spellings, *(n for inst in instances for n in inst["neighbors"] if is_gone(n))]}
+    owned = {f"{kind}-{slug}" for slug in slugs
+             for kind in ("PL-EXPORT", "PL-IMPORT", "RM-EXPORT", "RM-IMPORT", "RM-EXPORT-IPV6", "RM-IMPORT-IPV6")}
+
+    lines, redistribute = [], {}
+    for family in _BGP_FAMILIES:
+        map_lines, redistribute[family] = _redistribute_lines(blocks, instances, family, drop=owned)
+        lines += map_lines
+    headers = {inst["clause"] for inst in instances}
+    lines += _drop_policy_lines(
+        [b for b in blocks if b[0] not in headers
+         and not (b[0].startswith("route-map ") and b[0].split()[1] in _REDISTRIBUTE_MAPS.values())],
+        owned.__contains__)
+
+    for inst in instances:
+        gone = [n for n in inst["neighbors"] if is_gone(n)]
+        body = [f"no neighbor {n}" for n in gone]
+        for family in _BGP_FAMILIES:
+            changes = list(redistribute[family].get(inst["clause"], []))
+            if gone and family in families:
+                changes += [f"no network {l.split()[1]}" for l in inst["unicast"][family] if l.startswith("network ")]
+            if changes:
+                body += [f"address-family {family} unicast", *changes, "exit-address-family"]
+        if body:
+            lines += [inst["clause"], *body, "exit"]
+    return lines
+
+
+def _remove_neighbors(container, vrf_name: str, is_gone, spellings: Any, families: Any = ()) -> List[str]:
+    """Remove the neighbors `is_gone(ip)` accepts from the device's BGP,
+    with the route-maps, prefix-lists and pool routes only they use, and
+    the networks of `families`. `spellings` are the neighbors as the client
+    wrote them (pool objects are named after that). Returns the neighbors
+    removed; BgpFrrError when one is still there."""
+    running = read_bgp_running_config(container)
+    instances = _device_bgp_blocks(running, vrf_name)
+    if not instances:
+        _require_bgpd(container)
+    spellings = [str(s).strip() for s in spellings if s]
+    lines = _neighbor_removal_lines(running, vrf_name, is_gone, spellings, families)
+    if lines:
+        apply_bgp_lines(container, lines)
+        left = _neighbor_removal_lines(read_bgp_running_config(container), vrf_name, is_gone, spellings, families)
+        if left:
+            raise BgpFrrError(f"FRR still has it after `{next((l for l in left if l.startswith('no ')), left[0])}`")
+    return [n for inst in instances for n in inst["neighbors"] if is_gone(n)]
+
+
+def remove_bgp_families_from_frr(container, vrf_name: str, families: List[str],
+                                 spellings: Any = ()) -> List[str]:
+    """Remove every neighbor of `families`, and the networks advertised
+    there; the other family is not touched. See _remove_neighbors."""
+    return _remove_neighbors(container, vrf_name, lambda n: _neighbor_family(n) in families,
+                             [s for s in spellings if _neighbor_family(str(s)) in families], families)
+
+
+def remove_bgp_neighbors_from_frr(container, vrf_name: str, neighbors: Any, spellings: Any = ()) -> List[str]:
+    """Remove these neighbors; see _remove_neighbors."""
+    gone = set(split_bgp_neighbors(neighbors))
+    return _remove_neighbors(container, vrf_name, gone.__contains__, spellings)
+
+
+def _neighbors_with_inbound_map(container, vrf_name: str) -> set:
+    """{(ipv4|ipv6, neighbor)} that have an inbound route-map in FRR.
+    Empty when the running config cannot be read."""
+    try:
+        running = read_bgp_running_config(container)
+    except Exception as exc:
+        logging.warning(f"[BGP] Could not read the inbound route-maps in use: {exc}")
+        return set()
+    defined = {header.split()[1] for header, _lines in _bgp_blocks(running) if header.startswith("route-map ")}
+    bound = set()
+    for inst in _device_bgp_blocks(running, vrf_name):
+        if inst["vrf"] != (vrf_name or ""):
+            continue
+        for family, lines in inst["unicast"].items():
+            for words in (line.split() for line in lines):
+                if len(words) == 5 and words[2] == "route-map" and words[4] == "in" and words[3] in defined:
+                    bound.add((family, words[1]))
+    return bound
+
+
 def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None, ipv6: str = None, device_name: str = None) -> bool:
     """
     Configure BGP for a device in FRR container.
@@ -1354,8 +1854,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # First, try to get loopback IPv4/IPv6 and interface IPv4/IPv6 from database
         loopback_ipv4 = None
         loopback_ipv6 = None
-        device_ipv4 = None
-        device_ipv6 = None
+        device_data = None
         try:
             from utils.device_database import DeviceDatabase
             device_db = DeviceDatabase()
@@ -1368,19 +1867,37 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                 if loopback_ipv6 and loopback_ipv6.strip():
                     loopback_ipv6 = loopback_ipv6.strip().split('/')[0]
                 # Also get interface IPv4/IPv6 from database if not provided
+                # (v0.5.428: a DHCP client's has its mask already)
+                def _with_mask(address, mask):
+                    address = (address or '').strip()
+                    return address if not address or '/' in address else f"{address}/{str(mask).strip()}"
+
                 if not ipv4:
-                    device_ipv4 = device_data.get('ipv4_address', '')
-                    if device_ipv4:
-                        device_ipv4_mask = device_data.get('ipv4_mask', '24')
-                        ipv4 = f"{device_ipv4}/{device_ipv4_mask}" if device_ipv4_mask else device_ipv4
+                    ipv4 = _with_mask(device_data.get('ipv4_address'), device_data.get('ipv4_mask') or '24')
                 if not ipv6:
-                    device_ipv6 = device_data.get('ipv6_address', '')
-                    if device_ipv6:
-                        device_ipv6_mask = device_data.get('ipv6_mask', '64')
-                        ipv6 = f"{device_ipv6}/{device_ipv6_mask}" if device_ipv6_mask else device_ipv6
+                    ipv6 = _with_mask(device_data.get('ipv6_address'), device_data.get('ipv6_mask') or '64')
         except Exception as e:
             logging.warning(f"[BGP] Could not retrieve device data from database: {e}")
         
+        # v0.5.428: an address family the client deleted
+        # (`_removed_address_families`) goes from FRR whichever families
+        # are being applied, and is not configured again below.
+        removed_families = bgp_removed_families(bgp_config)
+        if removed_families:
+            vrf_name = frr_manager.vrf_name_for_device(device_id) or ""
+            remove_bgp_families_from_frr(
+                container, vrf_name, removed_families,
+                bgp_config_neighbor_names(bgp_config)
+                + bgp_config_neighbor_names((device_data or {}).get("bgp_config")))
+            bgp_config = bgp_config_without_families(bgp_config, removed_families)
+            if not bgp_config_neighbors(bgp_config):
+                # Nothing to configure. (FRR may still have the other
+                # family: a partial apply does not mention it.)
+                if not (bgp_instance_in_frr(container, vrf_name) or {}).get("neighbors"):
+                    logging.info(f"[BGP] No BGP neighbor left for device {device_id}, removing BGP")
+                    remove_bgp_from_frr(container, device_id, vrf_name)
+                return True
+
         # Router ID must be loopback IPv4
         if loopback_ipv4:
             router_id = loopback_ipv4
@@ -1480,8 +1997,13 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Note: Interface IP addresses (IPv4/IPv6) are configured via frr.conf.template
         # when the container is created, not via vtysh commands here
         
-        # Configure IPv4 BGP if enabled
-        neighbor_ipv4 = bgp_config.get('bgp_neighbor_ipv4')
+        # Configure IPv4 BGP if enabled.
+        # v0.5.428: the field may hold several neighbors ("a,b"). FRR takes
+        # one address per line; the whole list in one line was rejected
+        # ("% Create the peer-group or interface first") and with it the
+        # configure request.
+        neighbors_ipv4 = split_bgp_neighbors(bgp_config.get('bgp_neighbor_ipv4'))
+        neighbor_ipv4 = ", ".join(neighbors_ipv4)
         # Check use_loopback_ip flag FIRST - if True, ignore bgp_update_source_ipv4 from config
         use_loopback_ip = bgp_config.get('use_loopback_ip', False)
         logging.info(f"[BGP] use_loopback_ip={use_loopback_ip}, loopback_ipv4={loopback_ipv4}, bgp_update_source_ipv4={bgp_config.get('bgp_update_source_ipv4')}")
@@ -1509,14 +2031,16 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         
         if neighbor_ipv4 and update_source_ipv4:
             logging.info(f"[BGP] Configuring IPv4 BGP neighbor {neighbor_ipv4} with update-source {update_source_ipv4}")
-            vtysh_commands.extend([
-                f"neighbor {neighbor_ipv4} remote-as {neighbor_as}",
-                f"neighbor {neighbor_ipv4} update-source {update_source_ipv4}",
-                f"neighbor {neighbor_ipv4} timers {keepalive} {hold_time}",
-            ])
+            for _nbr in neighbors_ipv4:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} remote-as {neighbor_as}",
+                    f"neighbor {_nbr} update-source {update_source_ipv4}",
+                    f"neighbor {_nbr} timers {keepalive} {hold_time}",
+                ])
         
         # Configure IPv6 BGP if enabled
-        neighbor_ipv6 = bgp_config.get('bgp_neighbor_ipv6')
+        neighbors_ipv6 = split_bgp_neighbors(bgp_config.get('bgp_neighbor_ipv6'))
+        neighbor_ipv6 = ", ".join(neighbors_ipv6)
         # Check use_loopback_ip flag FIRST - if True, ignore bgp_update_source_ipv6 from config
         # (use_loopback_ip already retrieved above)
         
@@ -1543,31 +2067,43 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         
         if neighbor_ipv6 and update_source_ipv6:
             logging.info(f"[BGP] Configuring IPv6 BGP neighbor {neighbor_ipv6} with update-source {update_source_ipv6}")
-            vtysh_commands.extend([
-                f"neighbor {neighbor_ipv6} remote-as {neighbor_as}",
-                f"neighbor {neighbor_ipv6} update-source {update_source_ipv6}",
-                f"neighbor {neighbor_ipv6} timers {keepalive} {hold_time}",
-            ])
+            for _nbr in neighbors_ipv6:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} remote-as {neighbor_as}",
+                    f"neighbor {_nbr} update-source {update_source_ipv6}",
+                    f"neighbor {_nbr} timers {keepalive} {hold_time}",
+                ])
         
         # Check if any BGP neighbors were configured
         if not neighbor_ipv4 and not neighbor_ipv6:
             logging.warning(f"[BGP] No BGP neighbors configured for device {device_id}")
             return False
         
+        # v0.5.428: a neighbor keeps the inbound route-map it has, e.g. the
+        # RM-IMPORT-<slug> of its route pools: a partial apply also comes
+        # through here for the address family that is not being applied, and
+        # nothing would bind that map again.
+        _has_inbound = _neighbors_with_inbound_map(
+            container, frr_manager.vrf_name_for_device(device_id) or "")
+
+        def _inbound_policy(family, neighbors):
+            return [bgp_inbound_permit_all_neighbor_line(n) for n in neighbors if (family, n) not in _has_inbound]
+
         # Configure IPv4 address family if IPv4 neighbor exists
         if neighbor_ipv4:
             logging.info(f"[BGP] Configuring IPv4 address family for neighbor {neighbor_ipv4}")
-            vtysh_commands.extend([
-                "address-family ipv4 unicast",
-                f"neighbor {neighbor_ipv4} activate",
-                # v0.5.428: inbound policy (route-pool configure swaps
-                # in RM-IMPORT-<slug>; outbound untouched).
-                bgp_inbound_permit_all_neighbor_line(neighbor_ipv4),
-            ])
+            vtysh_commands.append("address-family ipv4 unicast")
+            for _nbr in neighbors_ipv4:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} activate",
+                    # v0.5.428: inbound policy (route-pool configure swaps
+                    # in RM-IMPORT-<slug>; outbound untouched).
+                    *_inbound_policy("ipv4", [_nbr]),
+                ])
 
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
             if is_ibgp:
-                vtysh_commands.append(f"neighbor {neighbor_ipv4} next-hop-self")
+                vtysh_commands.extend(f"neighbor {_nbr} next-hop-self" for _nbr in neighbors_ipv4)
                 logging.info(f"[BGP iBGP] Added next-hop-self for IPv4 neighbor {neighbor_ipv4}")
             
             # Add network advertisement if IPv4 network is available
@@ -1589,16 +2125,17 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # Configure IPv6 address family if IPv6 neighbor exists
         if neighbor_ipv6:
             logging.info(f"[BGP] Configuring IPv6 address family for neighbor {neighbor_ipv6}")
-            vtysh_commands.extend([
-                "address-family ipv6 unicast",
-                f"neighbor {neighbor_ipv6} activate",
-                # v0.5.428: inbound policy — see the IPv4 block above.
-                bgp_inbound_permit_all_neighbor_line(neighbor_ipv6),
-            ])
+            vtysh_commands.append("address-family ipv6 unicast")
+            for _nbr in neighbors_ipv6:
+                vtysh_commands.extend([
+                    f"neighbor {_nbr} activate",
+                    # v0.5.428: inbound policy — see the IPv4 block above.
+                    *_inbound_policy("ipv6", [_nbr]),
+                ])
 
             # For iBGP, add next-hop-self to ensure routes are advertised with local router-id as next-hop
             if is_ibgp:
-                vtysh_commands.append(f"neighbor {neighbor_ipv6} next-hop-self")
+                vtysh_commands.extend(f"neighbor {_nbr} next-hop-self" for _nbr in neighbors_ipv6)
                 logging.info(f"[BGP iBGP] Added next-hop-self for IPv6 neighbor {neighbor_ipv6}")
             
             # Add network advertisement if IPv6 network is available
@@ -1624,7 +2161,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             # route discarded. Activation (and so outbound) is unchanged.
             vtysh_commands.extend([
                 "address-family ipv4 unicast",
-                bgp_inbound_permit_all_neighbor_line(neighbor_ipv6),
+                *_inbound_policy("ipv4", neighbors_ipv6),
                 "exit-address-family",
             ])
 
@@ -1720,26 +2257,26 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                         logging.warning(f"[BGP EVPN] Could not add route-targets: {rt_exc}")
                     
                     # Activate EVPN on IPv4 neighbor (if exists)
-                    if neighbor_ipv4:
+                    for _nbr in neighbors_ipv4:
                         evpn_commands.extend([
-                            f"neighbor {neighbor_ipv4} activate",
-                            f"neighbor {neighbor_ipv4} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
-                            f"neighbor {neighbor_ipv4} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
+                            f"neighbor {_nbr} activate",
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
                             # Note: By default, FRR uses router-id (VTEP IP) as next-hop for EVPN routes, which is CORRECT
                             # For iBGP, this is especially important as it ensures the VTEP IP is used as next-hop
                         ])
-                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv4 neighbor {neighbor_ipv4} with route-map (in/out)")
+                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv4 neighbor {_nbr} with route-map (in/out)")
                     
                     # Activate EVPN on IPv6 neighbor (if exists)
-                    if neighbor_ipv6:
+                    for _nbr in neighbors_ipv6:
                         evpn_commands.extend([
-                            f"neighbor {neighbor_ipv6} activate",
-                            f"neighbor {neighbor_ipv6} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
-                            f"neighbor {neighbor_ipv6} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
+                            f"neighbor {_nbr} activate",
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN out",  # Permit all EVPN routes (outgoing)
+                            f"neighbor {_nbr} route-map PERMIT_ALL_EVPN in",  # Permit all EVPN routes (incoming)
                             # Note: By default, FRR uses router-id (VTEP IP) as next-hop for EVPN routes, which is CORRECT
                             # For iBGP, this is especially important as it ensures the VTEP IP is used as next-hop
                         ])
-                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv6 neighbor {neighbor_ipv6} with route-map (in/out)")
+                        logging.info(f"[BGP EVPN] Will activate EVPN on IPv6 neighbor {_nbr} with route-map (in/out)")
                     
                     evpn_commands.append("exit-address-family")
                     
