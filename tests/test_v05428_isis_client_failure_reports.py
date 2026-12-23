@@ -419,3 +419,101 @@ def test_applying_the_device_does_not_configure_a_pending_removal(env):
     env.answer = _response(400, {"error": "ISIS NET is empty"})
     assert env.tab._apply_isis_to_server_sync(SERVER, device) is True
     assert env.posts == [] and "_apply_error" not in device
+
+
+# ── C3: Start / Stop failures reach the user ──────────────────────
+
+PROTOCOLS = [
+    pytest.param("BGP", "bgp_config", "bgp",
+                 {"bgp_asn": "65001", "bgp_neighbor_ipv4": "10.77.0.1"}, id="BGP"),
+    pytest.param("OSPF", "ospf_config", "ospf",
+                 {"area_id": "0.0.0.0", "ipv4_enabled": True}, id="OSPF"),
+    pytest.param("IS-IS", "isis_config", "isis",
+                 {"area_id": "49.0001.1922.5500.0012.00", "ipv4_enabled": True}, id="IS-IS"),
+]
+
+
+def _refreshes(env, monkeypatch):
+    """Record the table refreshes a finished toggle asks for."""
+    seen = []
+    monkeypatch.setattr(env.tab.device_db_snapshot, "refresh_after_write",
+                        lambda key, cb: seen.append(key))
+    return seen
+
+
+@pytest.mark.parametrize("starting", [True, False], ids=["start", "stop"])
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_toggle_failure_shows_one_dialog(env, monkeypatch, protocol, key, slug, config, starting):
+    for name, did in (("dev1", "d1"), ("dev2", "d2"), ("dev3", "d3")):
+        env.add(name, did, protocol=protocol, key=key, config=config)
+    env.answers = {"d2": FAIL_JSON, "d3": TIMEOUT}
+    refreshed = _refreshes(env, monkeypatch)
+    env.tab._toggle_protocol_action(protocol, starting=starting)
+    assert env.spin(lambda: env.results and refreshed), (env.results, refreshed)
+
+    act = "start" if starting else "stop"
+    assert {u for u, _ in env.posts} == {f"{SERVER}/api/device/{slug}/{act}"}
+    assert len(env.results) == 1 and env.boxes == []
+    seen = env.results[0]
+    assert seen["ui_thread"]
+    assert seen["title"] == f"{protocol} {act.capitalize()} Failed"
+    assert f"Could not {act} {protocol} on 2 of 3 device(s)" in seen["summary"]
+    assert len(seen["results"]) == 2
+    assert "dev2" in seen["results"][0] and "area-tag instance" in seen["results"][0]
+    assert "dev3" in seen["results"][1] and "did not answer in time" in seen["results"][1]
+    assert refreshed == [slug]                          # refresh kept, once
+
+
+@pytest.mark.parametrize("outcome,reason", FAILURES + [
+    pytest.param(GONE, "Device not found", id="404")])
+def test_stop_isis_failure_reasons(env, outcome, reason):
+    env.add()
+    env.answer = outcome
+    env.tab.isis_handler.stop_isis_protocol()
+    assert env.spin(lambda: env.results), "Stop failed and the user was not told"
+    line, = env.results[0]["results"]
+    assert "isisB" in line and reason in line and "<html>" not in line
+
+
+def test_toggle_long_reason_is_capped(env):
+    env.add()
+    env.answer = _response(500, {"error": "y" * 5000})
+    env.tab.isis_handler.stop_isis_protocol()
+    assert env.spin(lambda: env.results)
+    assert len(env.results[0]["results"][0]) < 300
+
+
+@pytest.mark.parametrize("protocol,key,slug,config", PROTOCOLS)
+def test_toggle_success_stays_silent(env, monkeypatch, protocol, key, slug, config):
+    env.add(protocol=protocol, key=key, config=config)
+    refreshed = _refreshes(env, monkeypatch)
+    env.tab._toggle_protocol_action(protocol, starting=False)
+    assert env.spin(lambda: refreshed)
+    assert env.results == [] and env.boxes == []
+
+
+def test_failed_bgp_stop_dialog_does_not_hold_up_the_refresh(env, monkeypatch):
+    """Real dialog, left open: the row must still leave the interim "Stopping"
+    state, although the server is unreachable."""
+    from widgets import devices_tab as dt
+    monkeypatch.setattr(dt, "MultiDeviceResultsDialog", env.real_results_dialog)
+    env.add("dev1", "d1", protocol="BGP", key="bgp_config",
+            config={"bgp_asn": "65001", "bgp_neighbor_ipv4": "10.77.0.1"})
+    env.tab.update_bgp_table()
+    env.answer = REFUSED
+
+    def status():
+        return env.tab.bgp_table.item(0, 1).toolTip()
+
+    env.tab._toggle_protocol_action("BGP", starting=False)
+    assert status() == "BGP Stopping"
+
+    def dialogs():
+        return [d for d in env.tab.findChildren(env.real_results_dialog) if d.isVisible()]
+
+    assert env.spin(dialogs), "no dialog"
+    dialog, = dialogs()
+    assert env.spin(lambda: status() != "BGP Stopping"), "row stuck on Stopping"
+    assert dialogs() == [dialog]                        # still open meanwhile
+    dialog.accept()
+    assert env.spin(lambda: not dialogs())

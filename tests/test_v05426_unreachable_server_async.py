@@ -158,7 +158,10 @@ def test_nn2_proto_toggle_worker_defined_and_wired():
     _end_rel = _after.find("\n    def ", 100)
     body = _after[: _end_rel if _end_rel > 0 else 20000]
     assert "class _ProtoToggleWorker(QThread):" in body
-    assert "done = pyqtSignal(int, int)" in body
+    # v0.5.428: `done` also carries the per-device failures. With only
+    # (success_count, total) a failed Start/Stop could not be shown to the
+    # user (behaviour: tests/test_v05428_isis_client_failure_reports.py).
+    assert "done = pyqtSignal(int, int, list)" in body
     assert "_tw.start()" in body
     # Pre-fix sync requests.post is gone from the loop body
     _live = _strip_comments(body)

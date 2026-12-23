@@ -22,6 +22,7 @@ from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
+from utils.server_errors import request_error_reason, response_reason
 from .add_device_dialog import AddDeviceDialog
 # Audit MED #7: removed `from .unified_add_device_dialog import
 # UnifiedAddDeviceDialog`. The class was imported here but never
@@ -11581,6 +11582,18 @@ class DevicesTab(QWidget):
     def stop_isis_protocol(self):
         """Stop IS-IS protocol for selected devices."""
         return self.isis_handler.stop_isis_protocol()
+    def _show_toggle_failures(self, protocol, action, failures, total):
+        """One dialog listing each device a protocol Start / Stop failed on.
+        UI thread only. open(), not exec_(): the caller is not held up."""
+        summary = f"Could not {action} {protocol} on {len(failures)} of {total} device(s)."
+        if action == "stop":
+            summary += " It may still be running there."
+        dialog = MultiDeviceResultsDialog(
+            f"{protocol} {action.capitalize()} Failed", summary,
+            [f"❌ {name}: {reason}" for name, reason in failures], self)
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.open()
+
     def _toggle_protocol_action(self, protocol, starting=True):
         """Start or stop a specific protocol for devices that have it configured."""
         server_url = self.get_server_url()
@@ -11727,8 +11740,8 @@ class DevicesTab(QWidget):
         from PyQt5.QtCore import QThread, pyqtSignal
 
         class _ProtoToggleWorker(QThread):
-            # (success_count, total)
-            done = pyqtSignal(int, int)
+            # (success_count, total, [(device_name, reason), ...] failed)
+            done = pyqtSignal(int, int, list)
 
             def __init__(self, jobs, proto, act):
                 super().__init__()
@@ -11738,6 +11751,7 @@ class DevicesTab(QWidget):
 
             def run(self):
                 _ok = 0
+                _failures = []
                 for _j in self._jobs:
                     try:
                         _r = requests.post(_j["url"], json=_j["payload"], timeout=10)
@@ -11746,15 +11760,18 @@ class DevicesTab(QWidget):
                             logging.info(f"[{self._proto} {self._act.upper()}] Success: {_j['device_name']}")
                         else:
                             logging.error(f"[{self._proto} {self._act.upper()}] Failed: {_j['device_name']} - {_r.text[:200]}")
+                            _failures.append((_j["device_name"], response_reason(_r)))
                     except Exception as _e:
+                        _failures.append((_j["device_name"], request_error_reason(_e)))
                         logging.error(f"[{self._proto} {self._act.upper()}] Error: {_j['device_name']} - {_e}")
-                self.done.emit(_ok, len(self._jobs))
+                self.done.emit(_ok, len(self._jobs), _failures)
 
         _tw = _ProtoToggleWorker(_jobs, protocol, action)
 
         # Capture state we need in the slot (post-worker refresh +
         # monitoring start/stop).
-        def _on_toggle_done(success_count, total, _proto=protocol, _act=action, _starting=starting):
+        def _on_toggle_done(success_count, total, failures,
+                            _proto=protocol, _act=action, _starting=starting):
             logger.info(f"{_proto.upper()} {_act.upper()} RESULTS: {success_count}/{total} successful")
             if success_count > 0:
                 logger.info(f"  ✅ Successfully {_act}ed {_proto} for {success_count} device(s)")
@@ -11787,6 +11804,11 @@ class DevicesTab(QWidget):
                 _QT.singleShot(1000, lambda: (_snap.refresh_after_write("isis", self.update_isis_table)
                                               if hasattr(self, "update_isis_table") else None,
                                               logger.info(f"Refreshing ISIS table after {_act} operation")))
+
+            # Last: the refresh above is already queued (it also clears a
+            # failed BGP stop's interim "Stopping" paint).
+            if failures:
+                self._show_toggle_failures(_proto, _act, failures, total)
 
         _tw.done.connect(_on_toggle_done)
         try:
