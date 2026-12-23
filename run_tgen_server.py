@@ -24278,6 +24278,10 @@ def api_admin_install_dpdk():
                 "--setenv=DEBIAN_PRIORITY=critical",
                 "--",
             ] + cmd
+        # The script keeps a DPDK that is already here. The page asks for a
+        # new build when the user wants one or the version does not fit.
+        if (request.get_json(silent=True) or {}).get("rebuild") is True:
+            cmd.append("--rebuild")
         # v0.5.77 (audit endpoint #1): re-check + spawn + commit
         # state under _ADMIN_INSTALL_LOCK to close the check-then-
         # set TOCTOU window. Pre-fix two parallel POSTs both saw
@@ -27378,10 +27382,12 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     function installResult(kind, d) {
       const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
+      // The last line of the DPDK installer has a reason: why it failed, or which card cannot use DPDK yet.
+      const why = kind === 'dpdk' ? ((logText.dpdk.match(/^DPDK-RESULT .*$/gm) || []).pop() || '').replace(/^.*? reason=/, '').trim() : '';
       if (d.reboot_required || rc === 75) return [`${t} finished${took}. The server needs a reboot before DPDK works.`, false];
-      if (d.success === true || rc === 0) return [`${t} finished${took}.`, false];
+      if (d.success === true || rc === 0) return [`${t} finished${took}.${why && ' ' + why}`, false];
       if (rc == null) return [`${t} has ended, but the server did not keep the result. Read the end of the log.`, true];
-      return [`${t} failed${took}. The reason is at the end of the log.`, true];
+      return [`${t} failed${took}. ${why || 'The reason is at the end of the log.'}`, true];
     }
     function showPhase(kind, d, f) {
       const p = f.phase = d.running ? d.phase : null;
@@ -27424,10 +27430,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('log-autoscroll').addEventListener('change', () => { if ($('log-autoscroll').checked) $('log').scrollTop = $('log').scrollHeight; });
 
     // Starts an install and follows its log. `what` is the POST address.
-    async function startInstall(kind, what, title, lines, ok) {
+    async function startInstall(kind, what, title, lines, ok, body = {}) {
       if (!await ask({ title, lines, ok })) return;
       setNote(kind, 'Starting…');
-      const res = await change(what, {}, { busyOk: 'Stop it and start again' });
+      const res = await change(what, body, { busyOk: 'Stop it and start again' });
       if (!res.done) { setNote(kind, res.text); report(res); return; }
       logText[kind] = '';
       if (shownLog === kind) shownLog = null;
@@ -27436,17 +27442,20 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     $('btn-install-dpdk').addEventListener('click', () => busyWhile($('btn-install-dpdk'), () => {
       const s = dpdkState(health || {}), all = totalMemory(), iommu = ((health || {}).iommu || {}).enabled;
-      const vfio = (health || {}).vfio || {}, pages = setAside((health || {}).hugepages || {}).small;
+      const vfio = (health || {}).vfio || {}, { small, giant } = setAside((health || {}).hugepages || {});
+      // The installer keeps the DPDK that is here. When only the traffic program is missing, it builds just that.
+      const rebuild = s.libs && (s.program || !!((health || {}).dpdk || {}).version_mismatch);
       return startInstall('dpdk', '/api/admin/install_dpdk', `${s.button} on this server?`, [
-        'It takes 10 to 20 minutes and changes these things for everyone on this server:',
-        ['Installs building tools and libraries from the package sources, and about 2 GB of files.',
-         pages > 1024 ? `Can lower the memory set aside for DPDK from ${num(pages)} pages (${sizeMb(pages * 2)}) to 1,024 (2 GB), also after a reboot. Look at it after the install and set it again if you need more.`
-           : `Sets 1,024 memory pages (2 GB${all ? ` of ${sizeMb(all)}` : ''}) aside for DPDK. Other programs cannot use them, also after a reboot.`,
-         iommu ? 'IOMMU is already on, so the start settings of the server should stay as they are.' : 'Can turn on IOMMU in the start settings of the server. That needs a reboot later.'],
+        `It takes ${s.libs && !rebuild ? 'a few minutes, or 10 to 20 if DPDK itself has to be built too,' : '10 to 20 minutes'} and changes these things for everyone on this server:`,
+        [`Installs building tools and libraries from the package sources${s.libs && !rebuild ? '' : ', and about 2 GB of files'}.`,
+         small >= 1024 ? `Leaves the memory set aside for DPDK as it is: ${num(small)} pages (${sizeMb(small * 2)}).`
+           : !small && giant >= 2 ? 'Leaves the memory set aside for DPDK as it is.'
+           : `Sets up to 1,024 memory pages (2 GB${all ? ` of ${sizeMb(all)}` : ''}) aside for DPDK, at most a quarter of the free memory. Other programs cannot use them, also after a reboot.`,
+         `Binds no card, does not change the start settings of the server and does not reboot it.${iommu ? '' : ' IOMMU stays off. If your cards need it, turn it on afterwards.'}`],
         needsVfio() && !(vfio.vfio_loaded && vfio.vfio_pci_loaded)
           ? 'Cards that are not from NVIDIA also need their card driver for DPDK (vfio). If it says "Not loaded" after the install, press "Load the card driver".' : '',
         s.libs ? 'DPDK traffic that runs now can stop.' : '',
-      ], s.button);
+      ], s.button, rebuild ? { rebuild: true } : {});
     }));
     $('btn-install-rdma').addEventListener('click', () => busyWhile($('btn-install-rdma'), () =>
       startInstall('rdma', '/api/admin/install_rdma', `${$('btn-install-rdma').textContent} on this server?`, [

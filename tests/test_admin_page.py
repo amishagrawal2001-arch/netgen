@@ -173,9 +173,12 @@ def test_install_question_lists_what_changes_on_the_host():
         await t.click('#ask-cancel');
         return [q, t.calls.filter(c => c.method === 'POST').length];
     """, health_answer=health(
-        dpdk={"installed": False, "ready": False}, iommu={"enabled": False}))
-    for text in ("10 to 20 minutes", "package sources", "1,024 memory pages",
-                 "2 GB of 64 GB", "IOMMU"):
+        dpdk={"installed": False, "ready": False}, iommu={"enabled": False},
+        hugepages=NO_PAGES))
+    for text in ("10 to 20 minutes", "package sources",
+                 "up to 1,024 memory pages", "2 GB of 64 GB",
+                 "a quarter of the free memory", "Binds no card",
+                 "does not change the start settings", "IOMMU stays off"):
         assert text in out[0]
     assert out[1] == 0
 
@@ -195,11 +198,38 @@ def test_install_question_does_not_promise_the_card_driver():
     assert "card driver" not in nvidia
 
 
-def test_install_question_says_when_memory_can_become_less():
-    out = run_page(_INSTALL_QUESTION, health_answer=health(hugepages={
-        "total": 8192, "free": 8192, "per_size": {"2MB": 8192, "1GB": 0}}))
-    assert "from 8,192 pages (16 GB) to 1,024 (2 GB)" in out
-    assert "lower" in out and "Sets 1,024" not in out
+@pytest.mark.parametrize("pages, text", [
+    ({"total": 8192, "per_size": {"2MB": 8192, "1GB": 0}},
+     "Leaves the memory set aside for DPDK as it is: 8,192 pages (16 GB)."),
+    ({"total": 4, "per_size": {"2MB": 0, "1GB": 4}},
+     "Leaves the memory set aside for DPDK as it is."),
+])
+def test_install_question_says_that_enough_memory_stays(pages, text):
+    """install_dpdk.sh never takes pages away."""
+    out = run_page(_INSTALL_QUESTION, health_answer=health(hugepages=pages))
+    assert text in out and "1,024" not in out and "lower" not in out
+
+
+@pytest.mark.parametrize("state, button, sent", [
+    (dict(dpdk={"installed": False, "ready": False}), "Install DPDK", {}),
+    (dict(tx_worker={"present": False}, dpdk={"ready": False}),
+     "Repair DPDK", {}),
+    (dict(dpdk={"version_mismatch": True}), "Repair DPDK", {"rebuild": True}),
+    ({}, "Rebuild DPDK", {"rebuild": True}),
+])
+def test_dpdk_is_built_again_when_the_button_says_so(state, button, sent):
+    """install_dpdk.sh keeps a DPDK that is here, unless it is told not to:
+    "Rebuild DPDK" ended after a second and had built nothing."""
+    out = run_page("""
+        const name = t.text('#btn-install-dpdk');
+        await t.click('#btn-install-dpdk'); const q = t.question();
+        await t.click('#ask-ok');
+        return [name, q, t.posts('/api/admin/install_dpdk')[0].body];
+    """, health_answer=health(**state),
+        extra={"POST /api/admin/install_dpdk": {"json": {"started": True}}})
+    assert out[0] == button and out[2] == sent
+    assert ("a few minutes" in out[1]) == (
+        button == "Repair DPDK" and not sent)
 
 
 def _pages(**hugepages):
@@ -713,6 +743,26 @@ def test_reboot_needed_after_dpdk_is_a_success():
     """)
     assert out == ["DPDK install finished. The server needs a reboot before "
                    "DPDK works.", 0, True]
+
+
+@pytest.mark.parametrize("code, line, says", [
+    (0, "DPDK-RESULT ok reason=", "DPDK install finished."),
+    (0, "DPDK-RESULT ok reason=DPDK can't use the NVIDIA card yet.",
+     "DPDK install finished. DPDK can't use the NVIDIA card yet."),
+    (3, "DPDK-RESULT no-internet reason=This server has no internet access.",
+     "DPDK install failed. This server has no internet access."),
+    (137, "", "DPDK install failed. The reason is at the end of the log."),
+])
+def test_end_of_a_dpdk_install_gives_the_reason_of_the_installer(
+        code, line, says):
+    answer = {"running": False, "return_code": code, "success": code == 0,
+              "tail": f"Step 10\n{line}\n", "log_size": 200}
+    out = _dpdk_log(f"""
+        t.routes['GET /api/admin/install_dpdk/log'].json = {json.dumps(answer)};
+        t.routes['GET /api/admin/health'].json.install_running = false;
+        await t.advance(2000); return t.text('#install-status');
+    """)
+    assert out == says
 
 
 # ---- Upgrade ----
