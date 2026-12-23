@@ -279,8 +279,10 @@ class FakeFrr:
     def running_config(self):
         out = ["Building configuration...", "", "Current configuration:", "!",
                "frr version 8.5.2", "frr defaults traditional", "hostname x", "!"]
+        # Pools in a fixed order: one thread per family restores them, so
+        # either may come first.
         if self.routes:
-            out += [f"vrf {VRF}", *(f" {r}" for r in self.routes), "exit-vrf", "!"]
+            out += [f"vrf {VRF}", *(f" {r}" for r in sorted(self.routes)), "exit-vrf", "!"]
         for name, lines in self.ifaces.items():
             header = f"interface {name}" + ("" if name == "lo" else VRF_SUFFIX)
             out += [header, *(f" {l}" for l in sorted(lines)), "exit", "!"]
@@ -288,8 +290,8 @@ class FakeFrr:
             out += block + ["exit", "!"]
         for header, lines in sorted(self.routers.items()):  # ospfd, then ospf6d
             out += [header, *(f" {l}" for l in sorted(lines)), "exit", "!"]
-        out += self.prefix_lists + (["!"] if self.prefix_lists else [])
-        for name, lines in self.route_maps.items():
+        out += sorted(self.prefix_lists, key=lambda p: p.split()[:3]) + (["!"] if self.prefix_lists else [])
+        for name, lines in sorted(self.route_maps.items()):
             out += [f"route-map {name} permit 10", *(f" {l}" for l in lines), "exit", "!"]
         return "\n".join(out + ["end"]) + "\n"
 
