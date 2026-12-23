@@ -255,6 +255,36 @@ def test_delete_asks_the_server_that_runs_the_device(env):
     assert [u for u, _ in env.posts] == [f"{OTHER_SERVER}/api/isis/cleanup"]
 
 
+def _remove_server_tg1(env):
+    """What Remove Server leaves: the entry is gone, its devices are not."""
+    env.mw.server_interfaces = [s for s in env.mw.server_interfaces if s["tg_id"] != 1]
+
+
+def test_delete_does_not_ask_an_unrelated_server(env):
+    """The device's server was removed from the client: the 404 of whichever
+    server is left does not mean IS-IS is gone."""
+    device = env.add(iface="TG 1 - ngt1")
+    _remove_server_tg1(env)
+    env.answer = GONE
+    _delete_selected(env)
+    assert env.posts == []
+    assert len(env.boxes) == 1
+    _, _, text = env.boxes[0]
+    assert "already gone" not in text
+    assert "isisB" in text and "only marked for removal in this client" in text
+    assert "TG 1" in text and "may still be running" in text
+    assert _marked(device)
+
+
+def test_delete_still_asks_the_devices_own_server_while_it_is_offline(env):
+    env.add(iface="TG 1 - ngt1")
+    env.mw.server_interfaces[1]["online"] = False
+    env.answer = REFUSED
+    _delete_selected(env)
+    assert [u for u, _ in env.posts] == [f"{OTHER_SERVER}/api/isis/cleanup"]
+    assert env.boxes[0][0] == "warning"
+
+
 def test_delete_long_reason_is_capped(env):
     env.add()
     env.answer = _response(500, {"error": "vtysh failed\n" + "x" * 5000})
@@ -340,6 +370,19 @@ def test_apply_removes_on_the_server_that_runs_the_device(env):
     env.add(iface="TG 1 - ngt1", config=PENDING_CONFIG)
     _apply(env)
     assert [u for u, _ in env.posts] == [f"{OTHER_SERVER}/api/device/isis/stop"]
+
+
+def test_apply_does_not_ask_an_unrelated_server(env):
+    device = env.add(iface="TG 1 - ngt1", config=PENDING_CONFIG)
+    _remove_server_tg1(env)
+    env.answer = GONE
+    seen = _apply(env)
+    assert env.posts == []
+    line, = seen["results"]
+    assert line.startswith("⚠️ isisB") and "removed locally only" in line
+    assert "TG 1" in line and "may still be running" in line
+    assert "already gone" not in line
+    assert _gone_locally(device)
 
 
 def test_remove_without_a_server_stays_local_only(env):

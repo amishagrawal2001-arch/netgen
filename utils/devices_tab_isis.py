@@ -462,11 +462,17 @@ class ISISHandler:
                 f"IS-IS may still be running there. It is marked for removal: "
                 f"click 'Apply ISIS Configuration' to try again.")
         elif outcome == "local":
+            missing_tg = self._isis_missing_tg(device_info)
+            if missing_tg:
+                next_step = (f"Its server ({missing_tg}) is not in this client, so IS-IS may "
+                             f"still be running there. 'Apply ISIS Configuration' will "
+                             f"remove it from this client only.")
+            else:
+                next_step = "Select a server and click 'Apply ISIS Configuration' to remove it there."
             QMessageBox.information(
                 self.parent, "ISIS Configuration Marked for Removal",
                 f"IS-IS for '{device_name}' is only marked for removal in this client; "
-                f"the server was not contacted.\n\n"
-                f"Select a server and click 'Apply ISIS Configuration' to remove it there.")
+                f"the server was not contacted.\n\n{next_step}")
         else:
             done = ("was removed from the server" if outcome == "removed"
                     else "is already gone from the server")
@@ -485,11 +491,22 @@ class ISISHandler:
         config = config or device.get("isis_config") or device.get("is_is_config")
         return isinstance(config, dict) and bool(config.get("_marked_for_removal"))
 
+    def _isis_missing_tg(self, device):
+        """The "TG n" `device` is on when no server in this client has that
+        id (Remove Server keeps the server's devices), else ""."""
+        tg, sep, _ = str(device.get("Interface") or "").partition(" - ")
+        tg = tg.strip()
+        if not sep or not tg.startswith("TG "):
+            return ""
+        servers = getattr(self.parent.main_window, "server_interfaces", None) or []
+        return "" if tg in {f"TG {s.get('tg_id', '')}" for s in servers} else tg
+
     def _isis_server_url(self, device, server_url):
         """The server that runs `device` (same choice as the apply path), or
         `server_url`. A 404 there means "already gone"; from another server
-        it would mean nothing. None when no server is selected."""
-        if not server_url:
+        it would mean nothing. None when no server is selected, or when the
+        device's own server is not in this client."""
+        if not server_url or self._isis_missing_tg(device):
             return None
         return self.parent._get_server_url_from_interface(device.get("Interface", "")) or server_url
 
@@ -924,7 +941,13 @@ class ISISHandler:
                 continue
 
             device_server_url = self._isis_server_url(device, server_url)
-            done = f"⚠️ {device_name}: ISIS removed locally only (no server selected)"
+            missing_tg = self._isis_missing_tg(device)
+            if missing_tg:
+                done = (f"⚠️ {device_name}: ISIS removed locally only. Its server "
+                        f"({missing_tg}) is not in this client, so ISIS may still be "
+                        f"running there.")
+            else:
+                done = f"⚠️ {device_name}: ISIS removed locally only (no server selected)"
             if device_server_url:
                 reason = None
                 try:
