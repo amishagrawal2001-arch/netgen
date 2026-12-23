@@ -173,7 +173,7 @@ def test_isis_cleanup_resolves_container_and_stops_isis():
     mgr = _frr_manager()
     with patch.object(srv, "device_db") as db, \
          patch("utils.frr_docker.FRRDockerManager", return_value=mgr), \
-         patch("utils.isis.stop_isis_neighbor", return_value=True) as stop_mock:
+         patch("utils.isis._stop_isis_neighbor_locked", return_value=True) as stop_mock:
         row = _device_row("dev-4")
         db.get_device.return_value = row
         with srv.app.test_client() as client:
@@ -196,14 +196,14 @@ def test_isis_cleanup_404_when_container_really_missing():
     mgr = _frr_manager(missing=True)
     with patch.object(srv, "device_db") as db, \
          patch("utils.frr_docker.FRRDockerManager", return_value=mgr), \
-         patch("utils.isis.stop_isis_neighbor", return_value=True) as stop_mock:
+         patch("utils.frr_docker._exec_run_with_timeout") as exec_mock:
         db.get_device.return_value = _device_row("dev-5")
         with srv.app.test_client() as client:
             resp = client.post("/api/isis/cleanup", json={"device_id": "dev-5"})
 
     assert resp.status_code == 404
     assert "ostg-frr-dev-5" in resp.get_json()["error"]
-    stop_mock.assert_not_called()
+    exec_mock.assert_not_called()
 
 
 def test_isis_cleanup_404_when_device_missing():
@@ -212,7 +212,7 @@ def test_isis_cleanup_404_when_device_missing():
     mgr = _frr_manager()
     with patch.object(srv, "device_db") as db, \
          patch("utils.frr_docker.FRRDockerManager", return_value=mgr), \
-         patch("utils.isis.stop_isis_neighbor", return_value=True) as stop_mock:
+         patch("utils.isis._stop_isis_neighbor_locked", return_value=True) as stop_mock:
         db.get_device.return_value = None
         with srv.app.test_client() as client:
             resp = client.post("/api/isis/cleanup", json={"device_id": "nope"})

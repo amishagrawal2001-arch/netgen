@@ -9,6 +9,7 @@ import json
 import re
 import threading
 import subprocess
+from contextlib import contextmanager
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timezone
 
@@ -94,6 +95,25 @@ def _isis_device_lock(device_id: Optional[str]):
             _lk = threading.Lock()
             _ISIS_DEVICE_LOCKS[device_id] = _lk
     return _lk
+
+
+# v0.5.428: how often IS-IS was deleted, per device. Device Start,
+# Device Apply and Apply IS-IS take a config first and run it seconds
+# later. They note the count before they take it; when it has moved, the
+# config was deleted meanwhile and must not come back.
+_ISIS_REMOVALS: Dict[str, int] = {}
+
+
+def isis_removal_count(device_id: Optional[str]) -> int:
+    return _ISIS_REMOVALS.get(device_id or "", 0)
+
+
+@contextmanager
+def isis_unless_removed(device_id: Optional[str], removals: Optional[int]):
+    """Hold the device's IS-IS lock; yields False when IS-IS was deleted
+    since ``removals`` was read (None: do not check)."""
+    with _isis_device_lock(device_id):
+        yield removals is None or isis_removal_count(device_id) == removals
 
 
 class IsisVrfProbeError(RuntimeError):
@@ -346,7 +366,15 @@ def is_isis_removal_request(raw: Any) -> bool:
     return bool(_isis_config_dict(raw).get("_marked_for_removal"))
 
 
-def forget_isis_config(device_db: Any, device_id: str) -> bool:
+def _is_isis_label(protocol: Any) -> bool:
+    return str(protocol).upper() in ("ISIS", "IS-IS")
+
+
+_ISIS_FORGET_FAILED = ("IS-IS was stopped, but its saved configuration could not be deleted; "
+                       "starting the device would bring it back")
+
+
+def _forget_isis_config_locked(device_db: Any, device_id: str) -> bool:
     """v0.5.428: drop the stored IS-IS config of a device, after a Delete.
 
     Delete used to clean FRR only. The row kept ``isis_config``, and
@@ -354,24 +382,49 @@ def forget_isis_config(device_db: Any, device_id: str) -> bool:
     configures whatever the row holds: the deleted IS-IS came back.
     Stop keeps the config on purpose; Start needs it. False when the row
     could not be updated."""
+    row = device_db.get_device(device_id)
+    if not row:
+        return False    # get_device answers None on a DB error too
+    protocols = row.get("protocols") or []
+    update = {
+        "isis_config": {},
+        "isis_running": False, "isis_established": False, "isis_state": "Down",
+        "isis_neighbors": None, "isis_areas": None, "isis_system_id": None,
+        "isis_net": None, "isis_uptime": None,
+    }
+    if isinstance(protocols, list):
+        update["protocols"] = [p for p in protocols if not _is_isis_label(p)]
+    elif isinstance(protocols, dict):
+        update["protocols"] = {k: v for k, v in protocols.items() if not _is_isis_label(k)}
+    return bool(device_db.update_device(device_id, update))
+
+
+def remove_isis(device_db: Any, device_id: str, device_name: str = None,
+                container_id: str = None, isis_config: Any = None) -> bool:
+    """v0.5.428: Delete: take IS-IS out of FRR and out of the device row.
+
+    Both under one hold of the lock, and counted before it is released:
+    a Device Start or Apply that already holds a copy of the config runs
+    either before (and is torn down here) or after (and sees the count)."""
     with _isis_device_lock(device_id):
-        row = device_db.get_device(device_id)
-        if not row:
-            return False    # get_device answers None on a DB error too
-        protocols = row.get("protocols") or []
-        update = {
-            "isis_config": {},
-            "isis_running": False, "isis_established": False, "isis_state": "Down",
-            "isis_neighbors": None, "isis_areas": None, "isis_system_id": None,
-            "isis_net": None, "isis_uptime": None,
-        }
-        if isinstance(protocols, list):
-            update["protocols"] = [p for p in protocols
-                                   if str(p).upper() not in ("ISIS", "IS-IS")]
-        elif isinstance(protocols, dict):
-            update["protocols"] = {k: v for k, v in protocols.items()
-                                   if str(k).upper() not in ("ISIS", "IS-IS")}
-        return bool(device_db.update_device(device_id, update))
+        _note_isis_error("")
+        if not _stop_isis_neighbor_locked(device_id, device_name, container_id, isis_config):
+            return False
+        if not _forget_isis_config_locked(device_db, device_id):
+            logger.error(f"[ISIS] {_ISIS_FORGET_FAILED} (device {device_id})")
+            _note_isis_error(_ISIS_FORGET_FAILED)
+            return False
+        _ISIS_REMOVALS[device_id] = isis_removal_count(device_id) + 1
+        return True
+
+
+def keep_stored_isis(update: Dict[str, Any], row: Any) -> None:
+    """v0.5.428: make a row update leave IS-IS as the row has it now."""
+    update.pop("isis_config", None)
+    if isinstance(update.get("protocols"), list):
+        stored = (row or {}).get("protocols") or []
+        update["protocols"] = ([p for p in update["protocols"] if not _is_isis_label(p)]
+                               + [p for p in stored if _is_isis_label(p)])
 
 
 def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface: Any = None,
@@ -693,14 +746,21 @@ def get_isis_status(device_id: str, device_name: str, container_id: str) -> Dict
             "uptime": None
         }
 
-def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None) -> bool:
+def configure_isis_neighbor(device_id: str, isis_config: Dict[str, Any], device_name: str = None, ipv4: str = None, ipv6: str = None, removals: int = None) -> bool:
     """Configure ISIS for a device in FRR container.
 
     v0.5.417 (audit stream-FF8): public wrapper acquires the per-
     device lock, then dispatches to `_configure_isis_neighbor_locked`.
+
+    v0.5.428: ``removals`` is isis_removal_count() from before
+    ``isis_config`` was read. IS-IS deleted since then: nothing is
+    configured or saved, and that is no failure.
     """
-    with _isis_device_lock(device_id):
+    with isis_unless_removed(device_id, removals) as wanted:
         _note_isis_error("")
+        if not wanted:
+            logger.info(f"[ISIS CONFIGURE] Skipping {device_name} ({device_id}): IS-IS was deleted meanwhile")
+            return True
         return _configure_isis_neighbor_locked(
             device_id, isis_config, device_name=device_name, ipv4=ipv4, ipv6=ipv6,
         )
@@ -1020,7 +1080,7 @@ def _configure_isis_neighbor_locked(device_id: str, isis_config: Dict[str, Any],
         _note_isis_error(e)
         return False
 
-def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isis_config: Dict[str, Any]) -> bool:
+def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isis_config: Dict[str, Any], removals: int = None) -> bool:
     """
     Start ISIS on a device.
 
@@ -1032,12 +1092,16 @@ def start_isis_neighbor(device_id: str, device_name: str, container_id: str, isi
         device_name: Device name
         container_id: Docker container ID
         isis_config: ISIS configuration
+        removals: as in configure_isis_neighbor
 
     Returns:
         True if successful, False otherwise
     """
-    with _isis_device_lock(device_id):
+    with isis_unless_removed(device_id, removals) as wanted:
         _note_isis_error("")
+        if not wanted:
+            logger.info(f"[ISIS START] Skipping {device_name} ({device_id}): IS-IS was deleted meanwhile")
+            return True
         return _start_isis_neighbor_locked(device_id, device_name, container_id, isis_config)
 
 

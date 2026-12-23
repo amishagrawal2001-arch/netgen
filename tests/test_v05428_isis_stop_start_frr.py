@@ -373,6 +373,7 @@ def rig(tmp_path, monkeypatch):
     container.name = f"ostg-frr-{DEVICE_ID}"
     container.exec_run.side_effect = frr.exec_run
     mgr = MagicMock()
+    mgr.container_prefix = "ostg-frr"  # Device Start takes the id from the name
     mgr._get_container_name.side_effect = (
         lambda device_id, device_name=None, dhcp_mode=None: f"ostg-frr-{device_id}")
     mgr.client.containers.get.return_value = container
@@ -1090,6 +1091,196 @@ def test_isis_added_again_after_delete_has_only_the_new_values(rig):
     assert rig.apply(config).status_code == 200
     assert rig.row()["isis_config"].get("metric") != "77"
     assert {"IS-IS", "ISIS"} & set(rig.row()["protocols"])
+
+
+# ─── Delete while another request still holds the config ─────────────
+#
+# Device Start, Device Apply and Apply IS-IS take the config first and
+# run it seconds later. "Delete" is the client's request, sent from
+# inside the other one at the point where it used to slip in.
+
+
+def _bgp_config():
+    return {"bgp_asn": "65001", "bgp_remote_asn": "65002", "ipv4_enabled": True}
+
+
+def _device_apply(rig, **over):
+    body = {
+        "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
+        "ipv4": "10.77.0.1", "ipv4_mask": "30", "protocols": ["BGP", "IS-IS"],
+        "bgp_config": _bgp_config(), "isis_config": _client_config("ngt0")}
+    body.update(over)
+    return rig.post("/api/device/apply", body)
+
+
+def _device_apply_held(rig):
+    """Device Apply; returns what it left to its background thread."""
+    pending = []
+
+    class _Thread:
+        def __init__(self, target=None, daemon=None):
+            self.start = lambda: pending.append(target)
+
+    with patch.object(threading, "Thread", _Thread):
+        assert _device_apply(rig).status_code == 200
+
+    def _run():
+        with patch("utils.bgp.configure_bgp_for_device") as bgp, patch("time.sleep"):
+            for target in pending:
+                target()
+        assert bgp.called
+    return _run
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_delete_while_device_start_configures_bgp(rig, quiet_host, remove):
+    rig.add_device(protocols=["BGP", "IS-IS"], bgp_config=_bgp_config())
+    rig.configure()
+    answers = []
+    with patch("utils.bgp.configure_bgp_for_device", side_effect=lambda *_a, **_k:
+               answers.append(getattr(rig, remove)().status_code)):
+        assert _device_start(rig).status_code == 200
+    assert answers == [200]
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+    # The next Start works from the row alone.
+    with patch("utils.bgp.configure_bgp_for_device"):
+        assert _device_start(rig).status_code == 200
+    rig.frr.assert_no_isis()
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+def test_delete_right_after_device_apply(rig, quiet_host, remove):
+    """The route answers at once; a thread configures IS-IS later."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    run_background = _device_apply_held(rig)
+    assert rig.row()["isis_config"]["area_id"] == NET
+    assert getattr(rig, remove)().status_code == 200
+    run_background()
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
+@pytest.mark.parametrize("write", [1, 2])
+def test_delete_before_device_apply_writes_the_row(rig, quiet_host, monkeypatch, write):
+    """The apply route writes its isis_config and label twice."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    real, seen = rig.db.get_device, []
+
+    def _get(device_id, *a, **k):
+        row = real(device_id, *a, **k)
+        if sys._getframe(1).f_code.co_name == "apply_device":
+            seen.append(1)
+            if len(seen) == write:
+                assert rig.cleanup().status_code == 200
+        return row
+
+    monkeypatch.setattr(rig.db, "get_device", _get)
+    _device_apply_held(rig)()
+    assert len(seen) >= write
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
+def test_device_apply_without_delete_configures_isis(rig, quiet_host):
+    """Proves the two tests above can fail."""
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    _device_apply_held(rig)()
+    assert ROUTER in rig.frr.routers
+    assert rig.row()["isis_config"]["area_id"] == NET
+
+
+@pytest.mark.parametrize("remove", ["cleanup", "remove_marked"])
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_delete_while_isis_is_applied(rig, remove, when):
+    """Before FRR is configured, and between FRR and the row."""
+    from utils import isis
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    real = isis.configure_isis_neighbor
+
+    def _configure(*args, **kwargs):
+        if when == "before":
+            assert getattr(rig, remove)().status_code == 200
+        done = real(*args, **kwargs)
+        if when == "after":
+            assert getattr(rig, remove)().status_code == 200
+        return done
+
+    with patch("utils.isis.configure_isis_neighbor", side_effect=_configure):
+        resp = rig.apply(_client_config())
+    assert resp.status_code == 409
+    assert "deleted" in resp.get_json()["error"]
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_delete_while_isis_starts(rig, when):
+    from utils import isis
+    rig.add_device(protocols=["BGP", "IS-IS"])
+    rig.configure()
+    real = isis.start_isis_neighbor
+
+    def _start(*args, **kwargs):
+        if when == "before":
+            assert rig.cleanup().status_code == 200
+        done = real(*args, **kwargs)
+        if when == "after":
+            assert rig.cleanup().status_code == 200
+        return done
+
+    with patch("utils.isis.start_isis_neighbor", side_effect=_start):
+        resp = rig.toggle("start")
+    assert resp.status_code == 409
+    rig.frr.assert_no_isis()
+    _assert_forgotten(rig, ["BGP"])
+
+
+def test_isis_added_again_beats_an_older_device_start(rig, quiet_host):
+    """Delete, Add and Apply while Device Start is busy: the new config
+    stays, the copy Device Start took is dropped."""
+    rig.add_device(protocols=["BGP", "IS-IS"], bgp_config=_bgp_config())
+    rig.configure(metric="77")
+
+    def _bgp(*_a, **_k):
+        assert rig.cleanup().status_code == 200
+        assert rig.apply(_client_config(metric="20")).status_code == 200
+
+    with patch("utils.bgp.configure_bgp_for_device", side_effect=_bgp):
+        assert _device_start(rig).status_code == 200
+    assert rig.frr.interfaces["interface ngt0"]["isis"]["leaves"]["metric"] == "20"
+    assert rig.row()["isis_config"]["metric"] == "20"
+
+
+def test_delete_stops_and_forgets_under_one_lock(rig, monkeypatch):
+    """A configure between the two would leave IS-IS in FRR."""
+    from utils import isis
+    rig.add_device()
+    rig.configure()
+    lock = isis._isis_device_lock(DEVICE_ID)
+    trace = []
+    rig.frr.on_session = lambda: trace.append(("frr", lock.locked()))
+    real = rig.db.update_device
+
+    def _update(device_id, data):
+        trace.append(("row" if data.get("isis_config") == {} else "status", lock.locked()))
+        return real(device_id, data)
+
+    monkeypatch.setattr(rig.db, "update_device", _update)
+    released = []
+    real_guard = isis._isis_device_lock
+    monkeypatch.setattr(isis, "_isis_device_lock", lambda d: released.append(d) or real_guard(d))
+    before = isis.isis_removal_count(DEVICE_ID)
+    assert rig.cleanup().status_code == 200
+    assert trace == [("frr", True), ("status", True), ("row", True)]
+    assert released == [DEVICE_ID]
+    assert isis.isis_removal_count(DEVICE_ID) == before + 1
+    # A plain Stop is no removal.
+    assert rig.toggle("stop").status_code == 200
+    assert isis.isis_removal_count(DEVICE_ID) == before + 1
 
 
 # ─── The shared normaliser ───────────────────────────────────────────
