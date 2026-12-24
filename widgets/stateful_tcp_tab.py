@@ -37,8 +37,8 @@ from PyQt5.QtWidgets import (
     QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QRadioButton, QSpinBox, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QPushButton, QRadioButton, QSizePolicy, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 # v0.2.94: shared UX helpers landed for the Devices tab + L2 emulation
@@ -54,7 +54,8 @@ from utils.table_sort_state import capture_sort_state, restore_sort_state
 from widgets.l2_emulation_tab import (
     FilterOverlay, StatusLine, _FitScroll, _FitStack,
     _JsonPostWorker as _JsonStartWorker, _WheelScrolls, ask_again,
-    chosen_server, fetch_problem, no_server_text, server_name, start_problem,
+    chosen_server, fetch_problem, no_server_text, server_name, show_no_answer,
+    start_problem,
 )
 
 
@@ -800,18 +801,22 @@ class StatefulTcpTab(QWidget):
         self._info_label = StatusLine()
         self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         self._info_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        bar.addWidget(self._info_label, 1)
+        bar.addStretch(0)       # what the line and the filter do not need
+        bar.addWidget(self._info_label)
 
         self._filter_edit = QLineEdit()
         self._filter_edit.setPlaceholderText("Filter: role / protocol / target / sid…")
         self._filter_edit.setFixedHeight(_BTN_H)
-        self._filter_edit.setFixedWidth(240)
+        self._filter_edit.setMinimumWidth(120)
+        self._filter_edit.setMaximumWidth(240)
+        self._filter_edit.setSizePolicy(QSizePolicy.Expanding,
+                                        QSizePolicy.Fixed)
         self._filter_edit.setStyleSheet(
             "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px; "
             "padding: 2px 6px; }"
         )
         self._filter_edit.textChanged.connect(self._apply_session_filter)
-        bar.addWidget(self._filter_edit)
+        bar.addWidget(self._filter_edit, 1)
 
         self._count_chip = QLabel("—")
         self._count_chip.setAlignment(Qt.AlignCenter)
@@ -976,6 +981,7 @@ class StatefulTcpTab(QWidget):
             f"background: {bg}; color: {fg}; font-size: 11px; "
             f"padding: 2px 10px; border-radius: 9px;"
         )
+        self._count_chip.setToolTip("")
 
     def _on_refresh_failed(self, msg: str, http_code: int):
         if self._other_server():
@@ -985,8 +991,8 @@ class StatefulTcpTab(QWidget):
             self._shown_url = self._fetch_url
             self._sessions_cache = []
             self._render_sessions([])
-            self._set_count_chip(0, 0)
             self._exit_unsupported_mode()
+        show_no_answer(self._count_chip, http_code)
         self._empty_overlay.set_message(
             "It is not known what runs on this server"
             + (": it does not answer." if not http_code else "."))
@@ -1008,10 +1014,6 @@ class StatefulTcpTab(QWidget):
         self._info_label.setText(fetch_problem(http_code), msg)
 
     def _enter_unsupported_mode(self, reason: str):
-        if getattr(self, "_unsupported", False):
-            self._unsupported_reason = reason
-            return
-        self._unsupported = True
         self._unsupported_reason = reason
         self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
         self._info_label.setText(reason)
@@ -1020,6 +1022,10 @@ class StatefulTcpTab(QWidget):
             "background: #fef3c7; color: #b45309; font-size: 11px; "
             "padding: 2px 10px; border-radius: 9px;"
         )
+        self._count_chip.setToolTip("")
+        if getattr(self, "_unsupported", False):
+            return
+        self._unsupported = True
         self._start_btn.setToolTip(reason)
         try:
             self._timer.setInterval(60_000)

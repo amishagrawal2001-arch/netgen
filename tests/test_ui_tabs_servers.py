@@ -88,3 +88,57 @@ def test_without_a_server_the_tabs_say_how_to_add_one():
               "wait = lambda cond, seconds=8: _WAIT(cond, .3)\n")
     for name in TABS:
         assert "Server → Add TGEN Chassis" in out[name], name
+
+
+def test_a_lost_server_can_be_read_on_a_laptop(monkeypatch):
+    """At 1280 px the line had room for "The server …" only, and the count
+    stayed green."""
+    monkeypatch.setenv("QT_FONT_DPI", "72")     # as large as on a real Mac
+    out = run("""
+    w.resize(1280, 720); pump(.3)
+    def now(t):
+        chip = QTextDocument(); chip.setHtml(t._count_chip.text())
+        return dict(drawn=QLabel.text(t._info_label), full=t._info_label.text(),
+                    tip=t._info_label.toolTip(), chip=chip.toPlainText(),
+                    rows=t._table.rowCount(), width=w.width(),
+                    filter=t._filter_edit.width())
+    tabs = {n: tab(n) for n in ("Stateful TCP", "L2 Emulation")}
+    for n, t in tabs.items():
+        tab(n); wait(lambda: t._table.rowCount(), 3); pump(.2)
+        say(**{n + " well": now(t)})
+    SERVERS[0].http.shutdown(); SERVERS[0].http.server_close()
+    for n, t in tabs.items():
+        tab(n); t.refresh(); wait(lambda: t._info_label.text(), 5); pump(.2)
+        say(**{n + " lost": now(t)})
+    t._on_refresh_ok({"sessions": []}, 200); say(back=now(t))
+    """, SESSIONS, """
+    _f = app.font(); _f.setPointSize(13); app.setFont(_f)
+    SERVERS[0].answers["/api/l2/sessions"] = {"sessions": [
+        {"session_id": f"s{n}", "protocol": "lacp", "iface": f"ens{n}f0np0",
+         "running": True, "config": {}, "counters": {}} for n in range(3)]}
+    SERVERS[0].answers["/api/l2/peers"]["peers"] = [
+        {"id": f"p{n}", "protocol": "lacp", "iface": f"ens{n}f0np0",
+         "name": f"sw{n}", "text": "Up", "lost": False} for n in range(12)]
+    """)
+    for name in "Stateful TCP", "L2 Emulation":
+        well, lost = out[name + " well"], out[name + " lost"]
+        assert "3 running" in well["chip"] and well["drawn"] == "", name
+        assert lost["rows"] == well["rows"] and lost["chip"] == "no answer"
+        assert lost["drawn"] == lost["full"] == "The server does not answer."
+        text, why = lost["tip"].split("\n", 1)
+        assert text == lost["full"] and "Error" in why
+        assert lost["filter"] >= 120 and lost["width"] == 1280, name
+    assert "0 running" in out["back"]["chip"]
+
+
+def test_a_server_that_is_too_old_says_so_again_after_a_pause():
+    out = run("""
+    t = tab("Stateful TCP"); wait(lambda: t._unsupported, 3); pump(.2)
+    seen = [t._count_chip.text()]
+    t._on_refresh_failed("ConnectTimeout: ", 0)
+    seen.append(t._count_chip.text())
+    t._on_refresh_failed("HTTP 404", 404)
+    say(seen=seen + [t._count_chip.text()], line=t._info_label.text())
+    """)
+    assert out["seen"] == ["unavailable", "no answer", "unavailable"]
+    assert "upgrade" in out["line"]

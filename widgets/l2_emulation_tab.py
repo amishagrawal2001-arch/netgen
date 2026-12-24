@@ -147,6 +147,15 @@ def fetch_problem(http_code: int) -> str:
     return f"The server answered with an error (HTTP {http_code})."
 
 
+def show_no_answer(chip: QLabel, http_code: int) -> None:
+    """The count of a table whose last fetch failed: its rows are old."""
+    chip.setText("not known" if http_code else "no answer")
+    chip.setStyleSheet(
+        "background: #e2e8f0; color: #475569; font-size: 11px; "
+        "padding: 2px 10px; border-radius: 9px;")
+    chip.setToolTip("The table shows what was known before.")
+
+
 def start_problem(msg: str, http_code: int) -> str:
     """Why a start failed."""
     if http_code:
@@ -166,16 +175,17 @@ def ask_again(parent, why: str) -> bool:
 
 
 class StatusLine(QLabel):
-    """One line of text that never makes the window wider: what does not fit
-    ends with "…" and is shown on hover."""
+    """One line of text that takes the room it needs, but never makes the
+    window wider: what does not fit ends with "…" and is shown on hover."""
 
     _full = ""
 
     def setText(self, text: str, more: str = "") -> None:
-        """`more`: what to show on hover instead of the text itself."""
+        """`more`: what to show on hover below the text itself."""
         self._full = text
-        self.setToolTip(more or text)
+        self.setToolTip(f"{text}\n{more}" if more else text)
         self._cut()
+        self.updateGeometry()
 
     def text(self) -> str:
         return self._full
@@ -188,7 +198,10 @@ class StatusLine(QLabel):
         return QSize(0, super().minimumSizeHint().height())
 
     def sizeHint(self):
-        return self.minimumSizeHint()
+        border = self.width() - self.contentsRect().width()
+        return QSize(
+            self.fontMetrics().horizontalAdvance(self._full) + border + 2,
+            self.minimumSizeHint().height())
 
     def event(self, event):
         done = super().event(event)
@@ -2130,7 +2143,8 @@ class L2EmulationTab(QWidget):
         self._info_label = StatusLine()
         self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         self._info_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        bar.addWidget(self._info_label, 1)
+        bar.addStretch(0)       # what the line and the filter do not need
+        bar.addWidget(self._info_label)
 
         # v0.2.84: filter box — substring-match on protocol / iface /
         # session_id (case-insensitive). Empty filter shows all. Useful
@@ -2152,7 +2166,7 @@ class L2EmulationTab(QWidget):
         self._filter_edit.textChanged.connect(self._apply_session_filter)
         self._filter_edit.setSizePolicy(QSizePolicy.Expanding,
                                         QSizePolicy.Fixed)
-        bar.addWidget(self._filter_edit, 2)
+        bar.addWidget(self._filter_edit, 1)
 
         # Live count chip — running / total. Updated each poll.
         self._count_chip = QLabel("—")
@@ -2455,6 +2469,7 @@ class L2EmulationTab(QWidget):
             f"background: {bg}; color: {fg}; font-size: 11px; "
             f"padding: 2px 10px; border-radius: 9px;"
         )
+        self._count_chip.setToolTip("")
 
     def _on_refresh_failed(self, msg: str, http_code: int):
         """Categorise the failure so the operator sees something
@@ -2466,8 +2481,8 @@ class L2EmulationTab(QWidget):
             # The rows are still those of the server shown before.
             self._sessions_cache = []
             self._render_sessions([])
-            self._set_count_chip(0, 0)
             self._exit_unsupported_mode()
+        show_no_answer(self._count_chip, http_code)
         self._empty.set_message(
             "It is not known what runs on this server: it does not answer."
             if not http_code else
@@ -2500,10 +2515,6 @@ class L2EmulationTab(QWidget):
         status label. Instead, Start is intercepted in
         `_on_start_clicked` and shows the same message in a modal
         QMessageBox the moment the operator clicks."""
-        if getattr(self, "_unsupported", False):
-            self._unsupported_reason = reason
-            return
-        self._unsupported = True
         self._unsupported_reason = reason
         self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
         self._info_label.setText(reason)
@@ -2512,6 +2523,10 @@ class L2EmulationTab(QWidget):
             "background: #fef3c7; color: #b45309; font-size: 11px; "
             "padding: 2px 10px; border-radius: 9px;"
         )
+        self._count_chip.setToolTip("")
+        if getattr(self, "_unsupported", False):
+            return
+        self._unsupported = True
         # Tooltip on the button for hover-discovery.
         self._start_btn.setToolTip(reason)
         # Slow the timer way down — once a minute is plenty for
