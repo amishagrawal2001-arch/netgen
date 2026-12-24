@@ -83,6 +83,7 @@ class VXLANHandler:
             "Last Error",
         ]
         self.parent.vxlan_table = QTableWidget(0, len(table_headers))
+        self.parent.vxlan_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.vxlan_table.setHorizontalHeaderLabels(table_headers)
         self.parent.VXLAN_COL = {h: i for i, h in enumerate(table_headers)}
         self.parent.vxlan_table.setEditTriggers(QTableWidget.NoEditTriggers)

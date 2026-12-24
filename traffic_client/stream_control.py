@@ -73,6 +73,7 @@ class TrafficGenClientStreamControl:
 
         # --- Stream Table ---
         self.stream_table = QTableWidget()
+        self.stream_table.setWordWrap(False)  # else cut at a hyphen or a colon
         # Cap icon size so the Status column's dot doesn't render as a
         # 22+px square block on high-DPI Macs. Matches the 12×12 pixmap
         # the per-cell setIcon callers explicitly produce.

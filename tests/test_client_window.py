@@ -1,0 +1,92 @@
+"""The whole client window: sizes, columns and what it keeps."""
+import os
+
+import pytest
+
+pytest.importorskip("PyQt5")
+from tests.client_window import run_client  # noqa: E402
+
+
+def test_the_window_fits_a_laptop_and_shows_whole_port_names():
+    out = run_client("""
+    w.resize(1280, 720); pump(.4)
+    tree = w.server_tree
+    top = tree.topLevelItem(0); top.setExpanded(True); pump(.2)
+    name = tree.visualItemRect(top.child(1))
+    need = tree.fontMetrics().horizontalAdvance(top.child(1).text(0))
+    say(size=[w.width(), w.height()], least=w.minimumSizeHint().width(),
+        name=top.child(1).text(0), seen=min(name.right(),
+        tree.columnWidth(0), tree.viewport().width()) - name.left(), need=need,
+        scrolled=tree.horizontalScrollBar().value())
+    """)
+    assert out["size"] == [1280, 720]
+    assert out["least"] <= 1280
+    assert out["name"] == "enp160s0f0np0"
+    assert out["seen"] >= out["need"] and out["scrolled"] == 0
+
+
+def test_the_width_of_the_port_tree_is_kept_for_the_next_start():
+    out = run_client("""
+    w.top_section.setSizes([420, 900]); pump(.1); want = w.top_section.sizes()
+    w._save_window_layout()
+    w.top_section.setSizes([200, 1200]); pump(.1)
+    w._restore_window_layout(); pump(.1)
+    say(want=want, got=w.top_section.sizes())
+    """)
+    assert out["want"] == out["got"]
+
+
+def test_the_height_of_the_statistics_is_kept_for_the_next_start():
+    out = run_client("""
+    pump(.3)
+    w.resizeDocks([w.statistics_dock], [300], Qt.Vertical); pump(.2)
+    want = w.statistics_dock.height(); w._save_window_layout()
+    again = TrafficGeneratorClient(server_url=SERVERS[0].url,
+                                   server_explicitly_provided=True)
+    again.show(); pump(.6)
+    say(want=want, got=again.statistics_dock.height())
+    """)
+    assert abs(out["want"] - 300) < 20 and abs(out["got"] - out["want"]) < 20
+
+
+def test_no_table_cuts_a_name_at_its_first_hyphen():
+    """Wrapped, "tor-q5241-08" in a row of one line was shown as "tor-…"."""
+    out = run_client("""
+    d = w.devices_tab
+    tables = {n: getattr(d, n) for n in ("devices_table", "bgp_table",
+              "ospf_table", "isis_table", "dhcp_table", "vxlan_table")}
+    tables.update(streams=w.stream_table, stats=w.statistics_table,
+                  stream_stats=w.stream_statistics_table,
+                  l2=w.l2_emulation_tab._table, tcp=w.stateful_tcp_tab._table)
+    say(wrapped=[n for n, t in tables.items() if t.wordWrap()], n=len(tables))
+    """)
+    assert out["n"] == 11 and out["wrapped"] == []
+
+
+PEERS = """
+def peer(iface, name, port, text):
+    return dict(id=f"{iface}|lldp|{name}", iface=iface, protocol="lldp",
+                name=name, port=port, text=text, frames=5, age_s=3.0,
+                lost=False, info={})
+SERVERS[0].answers["/api/l2/peers"]["peers"] = [
+    peer("eno8303", "mgmt-sw-a02.lab.example.net", "ge-0/0/41", "Mgmt 192.0.2.3"),
+    peer("enp160s0f0np0", "tor-q5241-08.lab.example.net", "et-0/0/12:1", "Mgmt 192.0.2.9")]
+"""
+
+
+def test_the_l2_table_gives_its_room_to_the_names():
+    out = run_client("""
+    l2 = tab("L2 Emulation"); t = l2._table; l2.refresh()
+    wait(lambda: t.rowCount() == 2); pump(.3)
+    def cut():
+        m = t.fontMetrics()
+        return [t.item(r, c).text() for r in range(2)
+                for c in (l2.COL_IFACE, l2.COL_VLAN, l2.COL_PEER, l2.COL_PEER_PORT)
+                if m.horizontalAdvance(t.item(r, c).text()) + 6 > t.columnWidth(c)]
+    wide = cut(), t.horizontalScrollBar().maximum()
+    t.setColumnWidth(l2.COL_PEER, 90); pump(.1); l2.refresh(); pump(1)
+    say(rows=t.rowCount(), wide=wide, mine=t.columnWidth(l2.COL_PEER))
+    """, before=PEERS)
+    assert out["rows"] == 2
+    assert out["wide"] == [[], 0]
+    assert out["mine"] == 90, "a width that the user chose was changed"

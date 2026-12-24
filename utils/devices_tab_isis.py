@@ -46,6 +46,7 @@ class ISISHandler:
         # attached pool names for each address family are visible.
         isis_headers = ["Device", "ISIS Status", "Neighbor Type", "Neighbor Hostname", "Interface", "ISIS Area", "Level", "ISIS Net", "System ID", "Hello Interval", "Multiplier", "Route Pools"]
         self.parent.isis_table = QTableWidget(0, len(isis_headers))
+        self.parent.isis_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.isis_table.setHorizontalHeaderLabels(isis_headers)
 
         # Set column widths for better visibility

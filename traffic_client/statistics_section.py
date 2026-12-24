@@ -613,6 +613,7 @@ class TrafficGenClientStatisticsSection():
         
         # Interface Statistics Table
         self.statistics_table = QTableWidget()
+        self.statistics_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.statistics_table.setRowCount(12)
         self.statistics_table.setColumnCount(0)
         self.statistics_table.setVerticalHeaderLabels([
@@ -695,6 +696,7 @@ class TrafficGenClientStatisticsSection():
         
         # Stream Statistics Table
         self.stream_statistics_table = QTableWidget()
+        self.stream_statistics_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.stream_statistics_table.setColumnCount(13)
         self.stream_statistics_table.setHorizontalHeaderLabels([
             "Stream Name", "Interface", "Engine", "TX Count", "RX Count",

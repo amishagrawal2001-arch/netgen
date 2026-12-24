@@ -952,6 +952,7 @@ class DHCPHandler:
         ]
 
         self.parent.dhcp_table = QTableWidget(0, len(headers))
+        self.parent.dhcp_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.dhcp_table.setHorizontalHeaderLabels(headers)
         self.parent.DHCP_COL = {h: i for i, h in enumerate(headers)}
         self.parent.dhcp_table.setEditTriggers(QTableWidget.NoEditTriggers)

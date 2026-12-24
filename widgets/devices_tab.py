@@ -1771,6 +1771,7 @@ class DevicesTab(QWidget):
         # "Devices" already identifies the section; the extra label
         # was redundant chrome that ate vertical space.
         self.devices_table = QTableWidget(0, len(self.device_headers))
+        self.devices_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.devices_table.setHorizontalHeaderLabels(self.device_headers)
         # map header -> index
         self.COL = {h: i for i, h in enumerate(self.device_headers)}
@@ -2214,6 +2215,7 @@ class DevicesTab(QWidget):
         # BGP Neighbors Table - each neighbor IP gets its own row
         bgp_headers = ["Device", "BGP Status", "Neighbor Type", "Neighbor IP", "Source IP", "BGP Local AS", "BGP Remote AS", "State", "Routes", "Route Pools", "Keepalive", "Hold-time"]
         self.bgp_table = QTableWidget(0, len(bgp_headers))
+        self.bgp_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.bgp_table.setHorizontalHeaderLabels(bgp_headers)
         self.BGP_COL = {h: i for i, h in enumerate(bgp_headers)}
         
@@ -2320,6 +2322,7 @@ class DevicesTab(QWidget):
         # OSPF Neighbors Table
         ospf_headers = ["Device", "OSPF Status", "Area ID", "Neighbor Type", "Interface", "Neighbor ID", "State", "Priority", "Dead Timer", "Uptime", "Graceful Restart"]
         self.ospf_table = QTableWidget(0, len(ospf_headers))
+        self.ospf_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.ospf_table.setHorizontalHeaderLabels(ospf_headers)
         
         # Enable inline editing for the OSPF table
@@ -2410,6 +2413,7 @@ class DevicesTab(QWidget):
         # ISIS Neighbors Table with requested columns
         isis_headers = ["Device", "ISIS Status", "Neighbor Type", "Neighbor Hostname", "Interface", "ISIS Area", "Level", "ISIS Net", "System ID", "Hello Interval", "Multiplier"]
         self.isis_table = QTableWidget(0, len(isis_headers))
+        self.isis_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.isis_table.setHorizontalHeaderLabels(isis_headers)
         
         # Set column widths for better visibility

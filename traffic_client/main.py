@@ -350,6 +350,11 @@ class TrafficGeneratorClient(
             }
         """)
         self.top_section.addWidget(self.tab_widget)
+        # Wide enough for the names of the ports. The width that the user
+        # gives it is kept for the next start (_restore_window_layout).
+        self.top_section.setStretchFactor(0, 0)
+        self.top_section.setStretchFactor(1, 1)
+        self.top_section.setSizes([310, 1130])
 
         self.main_layout.addWidget(self.top_section)
 
@@ -700,6 +705,9 @@ class TrafficGeneratorClient(
         """
         if not hasattr(self, "statistics_dock"):
             return
+        # The height that the user gave it came back with the layout.
+        if getattr(self, "_dock_layout_restored", False):
+            return
         if self.statistics_dock.isFloating() or not self.statistics_dock.isVisible():
             return
         try:
@@ -820,6 +828,8 @@ class TrafficGeneratorClient(
     _LAYOUT_SETTINGS_APP = "netgen-client"
     _LAYOUT_GEOMETRY_KEY = "mainwindow/geometry"
     _LAYOUT_STATE_KEY = "mainwindow/state"
+    # saveState() knows the docks, not the splitter beside the port tree.
+    _LAYOUT_SPLIT_KEY = "mainwindow/top_splitter"
 
     def _layout_settings(self):
         """Lazy-init the shared QSettings handle."""
@@ -842,10 +852,14 @@ class TrafficGeneratorClient(
                     logger.debug(f"[LAYOUT] restoreGeometry failed: {_ge}")
             if _state is not None:
                 try:
-                    self.restoreState(_state)
+                    self._dock_layout_restored = bool(
+                        self.restoreState(_state))
                     logger.debug("[LAYOUT] restored dock state from QSettings")
                 except Exception as _se:
                     logger.debug(f"[LAYOUT] restoreState failed: {_se}")
+            _split = _s.value(self._LAYOUT_SPLIT_KEY)
+            if _split is not None:
+                self.top_section.restoreState(_split)
         except Exception as _outer:
             logger.debug(f"[LAYOUT] restore skipped: {_outer}")
 
@@ -862,6 +876,10 @@ class TrafficGeneratorClient(
                 _s.setValue(self._LAYOUT_STATE_KEY, self.saveState())
             except Exception as _se:
                 logger.debug(f"[LAYOUT] saveState failed: {_se}")
+            try:
+                _s.setValue(self._LAYOUT_SPLIT_KEY, self.top_section.saveState())
+            except Exception as _spe:
+                logger.debug(f"[LAYOUT] splitter not saved: {_spe}")
             try:
                 _s.sync()
             except Exception:

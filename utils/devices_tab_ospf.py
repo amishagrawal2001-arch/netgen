@@ -51,6 +51,7 @@ class OSPFHandler:
         # OSPF Neighbors Table
         ospf_headers = ["Device", "OSPF Status", "Area ID", "Neighbor Type", "Interface", "Neighbor ID", "State", "Priority", "Dead Timer", "Uptime", "Graceful Restart", "P2P", "Route Pools"]
         self.parent.ospf_table = QTableWidget(0, len(ospf_headers))
+        self.parent.ospf_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.ospf_table.setHorizontalHeaderLabels(ospf_headers)
         
         # Enable inline editing for the OSPF table

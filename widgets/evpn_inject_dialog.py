@@ -100,6 +100,7 @@ class EvpnInjectDialog(QDialog):
         ab_layout.addLayout(refresh_row)
 
         self.active_table = QTableWidget(0, len(self.COLUMNS))
+        self.active_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.active_table.setHorizontalHeaderLabels(self.COLUMNS)
         self.active_table.verticalHeader().setVisible(False)
         self.active_table.horizontalHeader().setStretchLastSection(False)

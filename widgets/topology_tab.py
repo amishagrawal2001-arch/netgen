@@ -843,7 +843,15 @@ class TopologyTab(QWidget):
             "scroll wheel (or +/- buttons) to zoom."
         )
         hint.setStyleSheet("color: #6b7280; font-size: 11px;")
-        outer.addWidget(hint)
+        # Beside the legend, and in two lines where there is no room: a row
+        # of buttons and texts in one line made the whole window wider than
+        # a laptop's screen.
+        hint.setWordWrap(True)
+        footer = QHBoxLayout()
+        footer.setSpacing(16)
+        footer.addWidget(self._build_legend())
+        footer.addWidget(hint, 1)
+        outer.addLayout(footer)
 
     # ------------------------------------------------------------------
     def _build_toolbar(self) -> QHBoxLayout:
@@ -891,10 +899,13 @@ class TopologyTab(QWidget):
 
         self._info_label = QLabel("No devices loaded.")
         self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
-        toolbar.addWidget(self._info_label)
+        self._info_label.setSizePolicy(QSizePolicy.Ignored,
+                                       QSizePolicy.Preferred)
+        toolbar.addWidget(self._info_label, 1)
+        return toolbar
 
-        toolbar.addStretch(1)
-
+    @staticmethod
+    def _build_legend() -> QLabel:
         legend = QLabel(
             "<span style='color:#16a34a;'>●</span> up &nbsp;"
             "<span style='color:#d97706;'>●</span> partial &nbsp;"
@@ -906,8 +917,7 @@ class TopologyTab(QWidget):
             "<span style='color:#0891b2;'>┄</span> IS-IS"
         )
         legend.setTextFormat(Qt.RichText)
-        toolbar.addWidget(legend)
-        return toolbar
+        return legend
 
     # ------------------------------------------------------------------
     # Server-URL resolver, refresh, and dangling-handle-safe finish hook

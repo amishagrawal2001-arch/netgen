@@ -515,6 +515,7 @@ class BGPHandler:
         # BGP Neighbors Table - each neighbor IP gets its own row
         bgp_headers = ["Device", "BGP Status", "Neighbor Type", "Neighbor IP", "Source IP", "BGP Local AS", "BGP Remote AS", "State", "Routes", "Route Pools", "Keepalive", "Hold-time"]
         self.parent.bgp_table = QTableWidget(0, len(bgp_headers))
+        self.parent.bgp_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.bgp_table.setHorizontalHeaderLabels(bgp_headers)
         self.parent.BGP_COL = {h: i for i, h in enumerate(bgp_headers)}
         

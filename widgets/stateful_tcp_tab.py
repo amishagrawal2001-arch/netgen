@@ -752,6 +752,7 @@ class StatefulTcpTab(QWidget):
 
         # ── Session table ─────────────────────────────────────────────
         self._table = QTableWidget(0, len(self.COLUMNS))
+        self._table.setWordWrap(False)  # else cut at a hyphen or a colon
         self._table.setHorizontalHeaderLabels(self.COLUMNS)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)

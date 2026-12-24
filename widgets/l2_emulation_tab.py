@@ -1867,6 +1867,12 @@ class L2EmulationTab(QWidget):
      COL_FRAMES, COL_FRAMES_RX, COL_FAILED, COL_BYTES, COL_UPTIME,
      COL_SID, COL_ERR, COL_ACTION) = range(15)
 
+    # Columns that get as wide as their texts while there is room for it, in
+    # the order in which they get it, and how wide at most.
+    _TEXT_COLS = {COL_VLAN: 140, COL_IFACE: 200, COL_PEER_PORT: 200,
+                  COL_PEER: 420}
+    _STRETCH_MIN = 170              # what stays for "Peer state", "Last Error"
+
     # Per-protocol accent colour for the badge text.
     _PROTO_COLORS = {
         "lacp": "#7c3aed",   # violet
@@ -1999,7 +2005,8 @@ class L2EmulationTab(QWidget):
         self._filter_edit = QLineEdit()
         self._filter_edit.setPlaceholderText("Filter: protocol, port, peer…")
         self._filter_edit.setFixedHeight(_BTN_H)
-        self._filter_edit.setFixedWidth(220)
+        self._filter_edit.setMinimumWidth(120)
+        self._filter_edit.setMaximumWidth(220)
         self._filter_edit.setStyleSheet(
             "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px; "
             "padding: 2px 6px; }"
@@ -2009,7 +2016,9 @@ class L2EmulationTab(QWidget):
             "interface, the peer or the session ID."
         )
         self._filter_edit.textChanged.connect(self._apply_session_filter)
-        bar.addWidget(self._filter_edit)
+        self._filter_edit.setSizePolicy(QSizePolicy.Expanding,
+                                        QSizePolicy.Fixed)
+        bar.addWidget(self._filter_edit, 2)
 
         # Live count chip — running / total. Updated each poll.
         self._count_chip = QLabel("—")
@@ -2035,6 +2044,8 @@ class L2EmulationTab(QWidget):
         # compact (24px).
         self._table.verticalHeader().setDefaultSectionSize(26)
         self._table.verticalHeader().hide()     # the row numbers say nothing
+        # Wrapped, a name was cut at its first hyphen: "tor-…".
+        self._table.setWordWrap(False)
         self._table.setAlternatingRowColors(True)
         head = self._table.horizontalHeader()
         head.setHighlightSections(False)
@@ -2047,7 +2058,14 @@ class L2EmulationTab(QWidget):
             (self.COL_UPTIME, 80), (self.COL_SID, 132),
             (self.COL_ACTION, 84),
         ):
-            self._table.setColumnWidth(col, width)
+            # The name of a column fits in it on every system.
+            self._table.setColumnWidth(col, max(
+                width, head.sectionSizeHint(col) if self.COLUMNS[col] else 0))
+        self._widths = {col: self._table.columnWidth(col)
+                        for col in self._TEXT_COLS}
+        self._sized: set = set()        # columns the user has made wider
+        self._fitting = True
+        head.sectionResized.connect(self._on_section_resized)
         # The two texts share the spare width. The last section had it
         # before, and the Stop button stretched across half the table.
         head.setStretchLastSection(False)
@@ -2059,6 +2077,7 @@ class L2EmulationTab(QWidget):
         self._columns_set: Dict[int, bool] = {}
         for col in (self.COL_SID, self.COL_BYTES, self.COL_FAILED):
             self._table.setColumnHidden(col, True)
+        self._fitting = False
         for col, tip in ((self.COL_FRAMES, "Frames sent"),
                          (self.COL_FRAMES_RX, "Frames heard from the peer")):
             self._table.horizontalHeaderItem(col).setToolTip(tip)
@@ -2449,6 +2468,49 @@ class L2EmulationTab(QWidget):
         self._show_error_columns()
         self._apply_session_filter()
         self._update_buttons()
+        self._fit_columns()
+
+    def _on_section_resized(self, col: int, old: int, new: int) -> None:
+        if (not self._fitting and old and new and col in self._TEXT_COLS):
+            self._sized.add(col)
+
+    def _fit_columns(self) -> None:
+        """Give the spare width to the names that don't fit. Their columns
+        were too narrow while "Peer state" was half empty."""
+        table = self._table
+        stretch = (self.COL_PEER_STATE, self.COL_ERR)
+        spare = table.viewport().width()
+        for col in range(table.columnCount()):
+            if table.isColumnHidden(col):
+                continue
+            if col in stretch:
+                spare -= self._STRETCH_MIN
+            elif col in self._widths and col not in self._sized:
+                spare -= self._widths[col]
+            else:
+                spare -= table.columnWidth(col)
+        metrics = table.fontMetrics()
+        self._fitting = True
+        try:
+            for col, most in self._TEXT_COLS.items():
+                if col in self._sized or table.isColumnHidden(col):
+                    continue
+                texts = {table.item(n, col).text()
+                         for n in range(table.rowCount())
+                         if table.item(n, col) is not None}
+                need = max([metrics.horizontalAdvance(t) for t in
+                            sorted(texts, key=len)[-20:]] or [0]) + 14
+                extra = max(0, min(min(need, most) - self._widths[col], spare))
+                spare -= extra
+                if table.columnWidth(col) != self._widths[col] + extra:
+                    table.setColumnWidth(col, self._widths[col] + extra)
+        finally:
+            self._fitting = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # The table gets its new size after this.
+        QTimer.singleShot(0, self._fit_columns)
 
     def _set(self, row: int, col: int, text, *, color: str = "",
              align=None, bold: bool = False, mono: bool = False,
@@ -2712,13 +2774,18 @@ class L2EmulationTab(QWidget):
         self._table.setColumnHidden(col, not on)
 
     def _show_error_columns(self) -> None:
-        """The error columns take no room while there is no error."""
+        """The error columns take no room while there is no error, and those
+        of an emulation none while only peers are shown."""
         counters = [(r["session"] or {}).get("counters") or {}
                     for r in self._rows]
         for col, field in ((self.COL_ERR, "last_error"),
                            (self.COL_FAILED, "frames_failed")):
             on = self._columns_set.get(col, any(c.get(field) for c in counters))
             self._table.setColumnHidden(col, not on)
+        emulated = not self._rows or any(r["session"] for r in self._rows)
+        for col in (self.COL_FRAMES, self.COL_UPTIME):
+            self._table.setColumnHidden(
+                col, not self._columns_set.get(col, emulated))
 
     def _on_row_menu(self, pos) -> None:
         index = self._table.indexAt(pos)
