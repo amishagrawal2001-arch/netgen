@@ -706,6 +706,12 @@ class TrafficGenClientServerSection():
         except Exception:
             pass  # never break selection on a chip glitch
 
+        # Tabs that show one server: at once, not at their next refresh.
+        for name in ("topology_tab", "l2_emulation_tab", "stateful_tcp_tab"):
+            tab = getattr(self, name, None)
+            if tab is not None and tab.isVisible():
+                tab.refresh()
+
         # OPTIMIZATION: Update device table immediately for instant feedback
         if hasattr(self, "devices_tab") and hasattr(self, "all_devices"):
             self.devices_tab.update_device_table(self.all_devices)

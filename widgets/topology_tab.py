@@ -19,23 +19,27 @@ Modelled after IXNetwork's topology canvas:
     Circular (legacy MVP layout). Persisted via QSettings.
 
 All read-only; no drag-from-palette creation workflow. To add or
-change devices, use the Devices tab — this view auto-reflects changes
-on the next Refresh.
+change devices, use the Devices tab — this view shows changes when it is
+opened, on Refresh, and live while it is open.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
-from PyQt5.QtCore import Qt, QRectF, QPointF, QSettings, QThread, pyqtSignal
+from PyQt5.QtCore import (
+    Qt, QRectF, QPointF, QSettings, QThread, QTimer, pyqtSignal,
+)
 from PyQt5.QtGui import (
-    QBrush, QColor, QFont, QPainter, QPainterPath, QPen,
+    QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen,
 )
 from PyQt5.QtWidgets import (
     QGraphicsItem, QGraphicsScene, QGraphicsView,
@@ -45,6 +49,8 @@ from PyQt5.QtWidgets import (
     QSplitter, QFrame, QComboBox, QSizePolicy, QMessageBox,
     QTextEdit, QScrollArea,
 )
+
+from widgets.l2_emulation_tab import StatusLine, fetch_problem, server_name
 
 
 logger = logging.getLogger(__name__)
@@ -130,7 +136,10 @@ class _TopologyView(QGraphicsView):
             return
         step = 1.15 if angle > 0 else 1 / 1.15
         new_scale = self._current_scale * step
-        if new_scale < self.MIN_SCALE or new_scale > self.MAX_SCALE:
+        # Only in its own direction: "Fit" can go below the limit, and the
+        # wheel has to get back from there.
+        if (new_scale < self.MIN_SCALE if angle < 0
+                else new_scale > self.MAX_SCALE):
             event.accept()
             return
         self._current_scale = new_scale
@@ -166,7 +175,7 @@ class _JsonFetchWorker(QThread):
     rationale on the dangling-handle pattern fixed in _on_worker_finished."""
 
     finished_ok = pyqtSignal(object, int)
-    failed = pyqtSignal(str)
+    failed = pyqtSignal(str, int)   # message, http_code (0 if no response)
 
     def __init__(self, url: str, timeout_s: float = 5.0):
         super().__init__()
@@ -177,20 +186,69 @@ class _JsonFetchWorker(QThread):
         try:
             r = requests.get(self._url, timeout=self._timeout)
         except Exception as exc:
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            self.failed.emit(f"{type(exc).__name__}: {exc}", 0)
             return
         if r.status_code != 200:
-            self.failed.emit(f"HTTP {r.status_code}: {r.text[:200]}")
+            self.failed.emit(f"HTTP {r.status_code}: {r.text[:200]}",
+                             r.status_code)
             return
         try:
             self.finished_ok.emit(r.json(), r.status_code)
         except Exception as exc:
-            self.failed.emit(f"bad JSON: {exc}")
+            self.failed.emit(f"bad JSON: {exc}", r.status_code)
 
 
 # ====================================================================
 # Status helpers
 # ====================================================================
+
+
+def _protocols(row: Dict[str, Any]) -> Set[str]:
+    """The protocols that the device uses: "bgp", "ospf", "isis", "dhcp"…"""
+    protos = row.get("protocols") or []
+    if isinstance(protos, str):
+        try:
+            protos = json.loads(protos)
+        except Exception:
+            protos = []
+    if not isinstance(protos, list):
+        protos = []
+    # Some devices have "IS-IS" there, some "ISIS".
+    names = {p.strip().lower().replace("-", "")
+             for p in protos if isinstance(p, str)}
+    if row.get("dhcp_mode") or row.get("dhcp_running"):
+        names.add("dhcp")
+    return names
+
+
+def _config(row: Dict[str, Any], key: str) -> Dict[str, Any]:
+    value = row.get(key)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    return value if isinstance(value, dict) else {}
+
+
+def _address(text: Any) -> str:
+    """An address without its mask, always written in the same way."""
+    text = str(text or "").split("/")[0].strip()
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return text
+
+
+def _local_time(text: Any) -> str:
+    """The server writes UTC; the user reads the time of his computer."""
+    try:
+        at = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return str(text or "")
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return at.astimezone().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _is_state_up(value: Any) -> bool:
@@ -209,14 +267,6 @@ def _device_overall_health(row: Dict[str, Any]) -> str:
     """
     configured = []
     up = []
-    protos = row.get("protocols") or []
-    if isinstance(protos, str):
-        try:
-            protos = json.loads(protos)
-        except Exception:
-            protos = []
-    if not isinstance(protos, list):
-        protos = []
 
     proto_to_state_keys = {
         "bgp":  ("bgp_ipv4_state", "bgp_ipv6_state"),
@@ -231,10 +281,7 @@ def _device_overall_health(row: Dict[str, Any]) -> str:
         if _is_state_up(row.get("arp_status")):
             up.append("arp")
 
-    for p in protos:
-        if not isinstance(p, str):
-            continue
-        pkey = p.strip().lower()
+    for pkey in _protocols(row):
         if pkey in proto_to_state_keys:
             configured.append(pkey)
             for sk in proto_to_state_keys[pkey]:
@@ -412,6 +459,7 @@ class _DeviceCard(QGraphicsRectItem):
 
         # Protocol chips
         y = self.HEADER_HEIGHT + 6
+        cut: List[str] = []         # lines that are too long for the card
         for proto, line, is_up in chips:
             border_c, fill_idle, fill_up = CHIP_PALETTE.get(
                 proto, ("#475569", "#e2e8f0", "#dcfce7")
@@ -426,11 +474,18 @@ class _DeviceCard(QGraphicsRectItem):
             chip.setAcceptedMouseButtons(Qt.NoButton)
 
             chip_label = QGraphicsTextItem(self)
-            chip_label.setHtml(
-                f"<span style='font-size:9pt;'>"
-                f"<b style='color:{border_c}'>{proto}</b>"
-                f"&nbsp;&nbsp;{line}</span>"
-            )
+            html = (f"<span style='font-size:9pt;'>"
+                    f"<b style='color:{border_c}'>{proto}</b>"
+                    f"&nbsp;&nbsp;%s</span>")
+            chip_label.setHtml(html % line)
+            over = (chip_label.boundingRect().width()
+                    - (self.WIDTH - 2 * self.PADDING - 6))
+            if over > 0:
+                metrics = QFontMetrics(QFont(chip_label.font().family(), 9))
+                chip_label.setHtml(html % metrics.elidedText(
+                    line, Qt.ElideRight,
+                    int(metrics.horizontalAdvance(line) - over)))
+                cut.append(f"{proto} {line}")
             chip_label.setPos(self.PADDING + 6, y + 2)
             chip_label.setAcceptedMouseButtons(Qt.NoButton)
 
@@ -440,6 +495,7 @@ class _DeviceCard(QGraphicsRectItem):
         self.setToolTip(
             f"{name}\n{self._device_id}\nhealth={health}\n"
             f"interface={row.get('server_interface') or row.get('interface') or '—'}"
+            + "".join(f"\n{line}" for line in cut)
         )
 
     # ------------------------------------------------------------------
@@ -468,15 +524,7 @@ class _DeviceCard(QGraphicsRectItem):
             chips.append(("IPv6", str(ipv6),
                           bool(row.get("arp_ipv6_resolved"))))
 
-        # Decode the protocols list once for the IGP/EGP chips
-        protos = row.get("protocols") or []
-        if isinstance(protos, str):
-            try:
-                protos = json.loads(protos)
-            except Exception:
-                protos = []
-        proto_set = {p.lower() for p in protos if isinstance(p, str)}
-
+        proto_set = _protocols(row)
         if "bgp" in proto_set:
             v4 = row.get("bgp_ipv4_state") or "—"
             v6 = row.get("bgp_ipv6_state")
@@ -490,7 +538,7 @@ class _DeviceCard(QGraphicsRectItem):
         if "isis" in proto_set:
             chips.append(("ISIS", str(row.get("isis_state") or "—"),
                           _is_state_up(row.get("isis_state"))))
-        if row.get("dhcp_state") or row.get("dhcp_running"):
+        if "dhcp" in proto_set:
             chips.append(("DHCP", str(row.get("dhcp_state") or "—"),
                           _is_state_up(row.get("dhcp_state"))))
 
@@ -511,12 +559,16 @@ class _DeviceCard(QGraphicsRectItem):
                 logger.debug(f"[TOPOLOGY] selection signal failed: {_exc}")
         return super().itemChange(change, value)
 
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self._parent_tab._save_moved_cards()
+
     def mouseDoubleClickEvent(self, event):
-        try:
-            self._parent_tab._open_config_viewer(self._row)
-        except Exception as exc:
-            logger.debug(f"[TOPOLOGY] viewer open failed: {exc}")
-        super().mouseDoubleClickEvent(event)
+        # After this event: while the viewer is open the picture may be drawn
+        # anew, and then this card is gone.
+        event.accept()
+        tab, row = self._parent_tab, self._row
+        QTimer.singleShot(0, lambda: tab._open_config_viewer(row))
 
 
 # ====================================================================
@@ -540,6 +592,8 @@ class _PropertyPanel(QWidget):
     def __init__(self, server_url_getter, parent=None):
         super().__init__(parent)
         self._server_url_getter = server_url_getter
+        self.device_id = ""             # the device that is shown
+        self._transitions = "Loading…"  # and its last known transitions
         self.setMinimumWidth(280)
         self.setMaximumWidth(420)
 
@@ -572,6 +626,7 @@ class _PropertyPanel(QWidget):
                 w.deleteLater()
 
     def show_placeholder(self):
+        self.device_id = ""
         self._clear()
         ph = QLabel(
             "Select a device on the canvas to see its properties, "
@@ -583,6 +638,14 @@ class _PropertyPanel(QWidget):
         self._inner_layout.addStretch(1)
 
     def show_device(self, row: Dict[str, Any]):
+        """Show the device. If it is the one shown already, only its values
+        change: the user may be reading further down."""
+        bar = self._scroll.verticalScrollBar()
+        same = row.get("device_id") and row["device_id"] == self.device_id
+        place = bar.value() if same else 0
+        if not same:
+            self.device_id = row.get("device_id") or ""
+            self._transitions = "Loading…"
         self._clear()
 
         # ---- Metadata block ----
@@ -591,8 +654,8 @@ class _PropertyPanel(QWidget):
             ("device_name", "Name"),
             ("device_id",   "ID"),
             ("server_interface", "Server interface"),
-            ("ipv4",        "IPv4"),
-            ("ipv6",        "IPv6"),
+            ("ipv4_address", "IPv4"),
+            ("ipv6_address", "IPv6"),
             ("mac_address", "MAC"),
             ("loopback_ipv4", "Loopback v4"),
             ("vlan",        "VLAN"),
@@ -615,16 +678,9 @@ class _PropertyPanel(QWidget):
         self._inner_layout.addWidget(meta_box)
 
         # ---- Per-protocol block ----
-        protos = row.get("protocols") or []
-        if isinstance(protos, str):
-            try:
-                protos = json.loads(protos)
-            except Exception:
-                protos = []
-        proto_set = {p.lower() for p in protos if isinstance(p, str)}
-
+        proto_set = _protocols(row)
         for proto in ("bgp", "ospf", "isis", "dhcp"):
-            if proto not in proto_set and not row.get(f"{proto}_state"):
+            if proto not in proto_set:
                 continue
             self._inner_layout.addWidget(self._make_section(
                 proto.upper(),
@@ -632,9 +688,14 @@ class _PropertyPanel(QWidget):
             ))
 
         # ---- Recent state-history block ----
-        history_section = self._make_section("Recent transitions", "Loading…")
+        history_section = self._make_section("Recent transitions",
+                                             self._transitions)
         self._inner_layout.addWidget(history_section)
         self._inner_layout.addStretch(1)
+        if place:
+            self._inner_layout.activate()
+            self._inner.adjustSize()
+            bar.setValue(place)
 
         # Fire off a background fetch for the history rows; refresh
         # the section in-place when it comes back.
@@ -664,6 +725,18 @@ class _PropertyPanel(QWidget):
     @staticmethod
     def _protocol_summary(proto: str, row: Dict[str, Any]) -> str:
         bits: List[str] = []
+        # The states are in the row, the settings in the protocol's config.
+        config = _config(row, f"{proto}_config")
+        row = {**row,
+               "bgp_as": config.get("bgp_asn"),
+               "bgp_peer_as": config.get("bgp_remote_asn"),
+               "bgp_peer_ip": ", ".join(
+                   str(config[k]) for k in ("bgp_neighbor_ipv4",
+                                            "bgp_neighbor_ipv6")
+                   if config.get(k)),
+               "ospf_area": config.get("area_id"),
+               "isis_system_id": (row.get("isis_system_id")
+                                  or config.get("system_id"))}
         if proto == "bgp":
             for k, lbl in (
                 ("bgp_ipv4_state", "v4 state"),
@@ -725,28 +798,33 @@ class _PropertyPanel(QWidget):
             timeout_s=3.0,
         )
 
+        def _show(text):
+            if device_id != self.device_id:
+                return              # another device was chosen meanwhile
+            try:
+                section_frame._body.setText(text)
+            except RuntimeError:
+                return              # or the panel was filled anew
+            self._transitions = text
+
         def _ok(payload, _code):
             rows = (payload or {}).get("history") or []
             if not rows:
-                section_frame._body.setText(
-                    "<i style='color:#6b7280;'>no transitions yet</i>"
-                )
+                _show("<i style='color:#6b7280;'>no transitions yet</i>")
                 return
             lines = []
             for r in rows[:10]:
-                ts = str(r.get("timestamp", ""))[:19].replace("T", " ")
+                ts = _local_time(r.get("timestamp"))
                 proto = (r.get("protocol") or "").upper()
                 state = r.get("state") or ""
                 lines.append(
                     f"<span style='color:#6b7280;'>{ts}</span> "
                     f"<b style='color:#1f2937;'>{proto}</b> &rarr; {state}"
                 )
-            section_frame._body.setText("<br/>".join(lines))
+            _show("<br/>".join(lines))
 
-        def _fail(msg):
-            section_frame._body.setText(
-                f"<i style='color:#dc2626;'>fetch failed: {msg[:80]}</i>"
-            )
+        def _fail(_msg, code):
+            _show(f"<i style='color:#dc2626;'>{fetch_problem(code)}</i>")
 
         worker.finished_ok.connect(_ok)
         worker.failed.connect(_fail)
@@ -792,6 +870,16 @@ class TopologyTab(QWidget):
             self._layout_mode = self.LAYOUT_HIERARCHICAL
         self._rebuilding = False
         self._fetch_worker: Optional[QThread] = None
+        self._fetch_url = ""        # the server of the fetch under way
+        self._again = False         # refresh() was called during that fetch
+        self._shown_url = ""        # the server whose devices are shown
+        self._viewer_worker: Optional[QThread] = None
+        self._placed: Dict[str, QPointF] = {}   # where each card was put
+        self._fitted: Optional[tuple] = None    # the view after the last fit
+        # Refreshes that wait until the user lets go of a card.
+        self._later = QTimer(self)
+        self._later.setSingleShot(True)
+        self._later.timeout.connect(self.refresh)
         # SSE worker — connects on first refresh() and stays connected.
         # Live state-transition events trigger a coalesced re-fetch so
         # the canvas stays in sync without polling.
@@ -827,7 +915,7 @@ class TopologyTab(QWidget):
         self._splitter.addWidget(self._view)
 
         # Property panel
-        self._panel = _PropertyPanel(self._get_server_url, self)
+        self._panel = _PropertyPanel(self._rows_url, self)
         self._panel.setStyleSheet(
             "QWidget { background: #ffffff; border-left: 1px solid #e5e7eb; }"
         )
@@ -897,10 +985,9 @@ class TopologyTab(QWidget):
         self._layout_combo.currentIndexChanged.connect(self._on_layout_changed)
         toolbar.addWidget(self._layout_combo)
 
-        self._info_label = QLabel("No devices loaded.")
+        self._info_label = StatusLine()
+        self._info_label.setText("No devices loaded.")
         self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
-        self._info_label.setSizePolicy(QSizePolicy.Ignored,
-                                       QSizePolicy.Preferred)
         toolbar.addWidget(self._info_label, 1)
         return toolbar
 
@@ -931,19 +1018,33 @@ class TopologyTab(QWidget):
             pass
         return os.environ.get("NETGEN_SERVER_URL", "http://localhost:5050").rstrip("/")
 
+    def _rows_url(self) -> Optional[str]:
+        """The server whose devices are shown. After a click on another
+        server that is not the chosen one until its answer is there."""
+        return self._shown_url or self._get_server_url()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Live changes were not followed while the tab was hidden.
+        QTimer.singleShot(0, self.refresh)
+
+    def _card_held(self) -> bool:
+        """Is the user dragging a card? A new picture would put it back."""
+        return isinstance(self._scene.mouseGrabberItem(), _DeviceCard)
+
     def refresh(self):
         url = self._get_server_url()
         if not url:
             self._info_label.setText("No server URL configured.")
             return
-        existing = getattr(self, "_fetch_worker", None)
-        if existing is not None:
-            try:
-                if existing.isRunning():
-                    return
-            except RuntimeError:
-                self._fetch_worker = None
-        self._info_label.setText("Loading…")
+        if self._fetch_worker is not None:
+            self._again = True
+            return
+        if self._card_held():
+            self._later.start(300)
+            return
+        self._fetch_url = url
+        self._say("loading…")
         self._refresh_btn.setEnabled(False)
 
         worker = _JsonFetchWorker(f"{url}/api/device/database/devices", timeout_s=5.0)
@@ -963,12 +1064,29 @@ class TopologyTab(QWidget):
         # teardown race → SIGABRT). The global keepalive registry owns
         # the worker's lifetime and trims it safely >30s after finish.
         self._fetch_worker = None
+        if self._again:
+            self._again = False
+            self.refresh()
+
+    def _say(self, text: str, more: str = "") -> None:
+        """The status line, with the server it is about."""
+        self._info_label.setText(
+            f"{server_name(self._parent_window, self._fetch_url)}: {text}",
+            more)
 
     def _on_refresh_ok(self, payload, _code: int):
+        if self._fetch_url != self._get_server_url():
+            self.refresh()      # another server was chosen meanwhile
+            return
+        if self._card_held():
+            self._later.start(300)
+            return
         rows = (payload or {}).get("devices") or []
         self._rows_cache = rows
-        self._rebuild(rows)
-        self._info_label.setText(
+        same = self._shown_url == self._fetch_url
+        self._shown_url = self._fetch_url
+        self._rebuild(rows, fit=not same)
+        self._say(
             f"{len(rows)} device(s) · {len(self._edges)} peering(s) · "
             f"{len(self._ports)} port(s)"
         )
@@ -978,8 +1096,18 @@ class TopologyTab(QWidget):
         # without operator intervention.
         self._ensure_sse_worker()
 
-    def _on_refresh_failed(self, msg: str):
-        self._info_label.setText(f"Fetch failed: {msg[:120]}")
+    def _on_refresh_failed(self, msg: str, http_code: int):
+        if self._fetch_url != self._get_server_url():
+            self.refresh()
+            return
+        if self._shown_url != self._fetch_url:
+            # The devices are still those of the server shown before.
+            self._shown_url = self._fetch_url
+            self._stop_sse_worker()
+            self._rows_cache = []
+            self._rebuild([])
+        self._say(f"{fetch_problem(http_code)} Press Refresh to try again.",
+                  msg)
 
     # ------------------------------------------------------------------
     # SSE live-updates
@@ -987,24 +1115,22 @@ class TopologyTab(QWidget):
     def _ensure_sse_worker(self):
         """Start the SSE consumer if not already running. Reused across
         refresh() calls so we don't pile up multiple workers if the
-        operator clicks Refresh repeatedly."""
+        operator clicks Refresh repeatedly. One that listens to another
+        server than the one shown is replaced."""
+        url = f"{self._shown_url}/api/events/stream"
         try:
-            if self._sse_worker is not None:
-                if self._sse_worker.isRunning():
-                    return
-                # Tombstoned worker handle — let go and start fresh.
-                self._sse_worker = None
+            if (self._sse_worker is not None and self._sse_worker.isRunning()
+                    and self._sse_worker._url == url):
+                return
         except RuntimeError:
-            self._sse_worker = None
-        url = self._get_server_url()
-        if not url:
-            return
+            pass
+        self._stop_sse_worker()
         try:
             from utils.sse_client import SSEWorker
         except Exception as exc:
             logger.debug(f"[TOPOLOGY] SSE client unavailable: {exc}")
             return
-        worker = SSEWorker(f"{url}/api/events/stream")
+        worker = SSEWorker(url)
         worker.event.connect(self._on_sse_event)
         worker.disconnected.connect(self._on_sse_disconnected)
         # No finished→deleteLater (QThread teardown race → SIGABRT).
@@ -1018,6 +1144,17 @@ class TopologyTab(QWidget):
         worker.start()
         logger.debug("[TOPOLOGY] SSE worker started")
 
+    def _stop_sse_worker(self) -> Optional[QThread]:
+        """Tell the SSE consumer to end, and return it."""
+        worker, self._sse_worker = self._sse_worker, None
+        if worker is not None:
+            try:
+                worker.event.disconnect(self._on_sse_event)
+                worker.stop()
+            except (RuntimeError, TypeError):
+                pass
+        return worker
+
     def _on_sse_event(self, event_type: str, payload: dict):
         """Handle one event from the SSE stream.
 
@@ -1026,17 +1163,18 @@ class TopologyTab(QWidget):
         device) coalesce into a single refresh via QTimer.singleShot
         so we don't slam the server with one /devices call per neighbor.
         """
-        if event_type != "state_transition":
+        # Opening the tab refreshes it, so nothing to do while it is hidden.
+        if event_type != "state_transition" or not self.isVisible():
             return
         if self._sse_refresh_pending:
             return
         self._sse_refresh_pending = True
-        from PyQt5.QtCore import QTimer
 
         def _fire():
             self._sse_refresh_pending = False
             try:
-                self.refresh()
+                if self.isVisible():
+                    self.refresh()
             except Exception as exc:
                 logger.debug(f"[TOPOLOGY] SSE-triggered refresh failed: {exc}")
 
@@ -1051,7 +1189,18 @@ class TopologyTab(QWidget):
     # ------------------------------------------------------------------
     # Render
     # ------------------------------------------------------------------
-    def _rebuild(self, rows: List[Dict[str, Any]]):
+    def _view_now(self) -> tuple:
+        return (self._view.transform().m11(),
+                self._view.horizontalScrollBar().value(),
+                self._view.verticalScrollBar().value())
+
+    def _rebuild(self, rows: List[Dict[str, Any]], fit: bool = True):
+        """Draw everything anew. The chosen devices stay chosen. Without
+        `fit` the zoom and the place stay too, while a device of before is
+        still there."""
+        before = set(self._cards)
+        chosen = [d for d, c in self._cards.items() if c.isSelected()]
+        moved_view = self._fitted != self._view_now()
         self._rebuilding = True
         try:
             self._cards.clear()
@@ -1059,10 +1208,7 @@ class TopologyTab(QWidget):
             self._edges.clear()
             self._cables.clear()
             self._scene.clear()
-            self._panel.show_placeholder()
-
-            if not rows:
-                return
+            self._placed.clear()
 
             # Create cards
             for row in rows:
@@ -1078,23 +1224,29 @@ class TopologyTab(QWidget):
             else:
                 self._layout_circular(rows)
 
+            self._placed = {d: c.pos() for d, c in self._cards.items()}
+
             # Peer protocol edges between cards
             self._infer_peer_edges(rows)
+            for did in chosen:
+                if did in self._cards:
+                    self._cards[did].setSelected(True)
         finally:
             self._rebuilding = False
 
+        shown = self._cards.get(self._panel.device_id)
+        if shown is not None:
+            self._panel.show_device(shown._row)
+        else:
+            self._panel.show_placeholder()
         self._redraw_links()
-        rect = self._scene.itemsBoundingRect()
-        if not rect.isEmpty():
-            self._view.fitInView(rect.adjusted(-60, -60, 60, 60),
-                                 Qt.KeepAspectRatio)
-            # fitInView writes the transform directly without going
-            # through .scale(); keep _current_scale in sync so the
-            # next wheel/+/- tick computes a sensible bound.
-            try:
-                self._view._current_scale = self._view.transform().m11()
-            except Exception:
-                pass
+        # Every card can be reached by scrolling, also with 30 on a port.
+        self._scene.setSceneRect(self._scene.sceneRect().united(
+            self._scene.itemsBoundingRect().adjusted(-600, -600, 600, 600)))
+        now = self._cards.keys()
+        if not fit and before & now and (moved_view or not now - before):
+            return
+        self._zoom_fit()
 
     # ------------------------------------------------------------------
     # Layout algorithms
@@ -1132,7 +1284,8 @@ class TopologyTab(QWidget):
             self._ports[key] = port
 
             # Stack cards vertically above the port
-            for j, row in enumerate(members):
+            y = CARD_TOP
+            for row in members:
                 did = row.get("device_id") or ""
                 card = self._cards.get(did)
                 if not card:
@@ -1143,9 +1296,8 @@ class TopologyTab(QWidget):
                 else:
                     # Stagger cards downward as the column grows
                     card.setPos(
-                        x + (col_width - _DeviceCard.WIDTH) / 2,
-                        CARD_TOP + j * (card._height + 30),
-                    )
+                        x + (col_width - _DeviceCard.WIDTH) / 2, y)
+                y += card._height + 30      # each has its own height
 
     def _layout_circular(self, rows: List[Dict[str, Any]]):
         n = len(rows)
@@ -1173,7 +1325,9 @@ class TopologyTab(QWidget):
         gating loses saved layouts on some PyQt5 builds."""
         if not device_id:
             return None
-        key = f"pos/{self._layout_mode}/{device_id}"
+        # Not the older "pos/": that has the place of every card, also of
+        # those that nobody moved, and a new device was drawn over them.
+        key = f"moved/{self._layout_mode}/{device_id}"
         try:
             raw = self._settings.value(key, None)
         except Exception:
@@ -1209,11 +1363,11 @@ class TopologyTab(QWidget):
         addr_to_did: Dict[str, str] = {}
         for row in rows:
             did = row.get("device_id") or ""
-            for key in ("ipv4", "ipv4_address", "ipv6",
+            for key in ("ipv4", "ipv4_address", "ipv6", "ipv6_address",
                         "loopback_ipv4", "loopback_ipv6"):
                 v = row.get(key)
                 if v and isinstance(v, str):
-                    addr_to_did[v.split("/")[0].strip()] = did
+                    addr_to_did[_address(v)] = did
 
         pairs: Dict[Tuple[str, str], List[str]] = {}
 
@@ -1229,6 +1383,11 @@ class TopologyTab(QWidget):
             src = row.get("device_id") or ""
             if not src:
                 continue
+            if "bgp" in _protocols(row):
+                config = _config(row, "bgp_config")
+                for key in ("bgp_neighbor_ipv4", "bgp_neighbor_ipv6"):
+                    for ip in str(config.get(key) or "").split(","):
+                        _add(src, addr_to_did.get(_address(ip)), "bgp")
             for nb_key in ("bgp_neighbors", "bgp_peers"):
                 v = row.get(nb_key)
                 if isinstance(v, str):
@@ -1244,7 +1403,7 @@ class TopologyTab(QWidget):
                         elif isinstance(nb, str):
                             ip = nb
                         if ip:
-                            dst = addr_to_did.get(ip.split("/")[0].strip())
+                            dst = addr_to_did.get(_address(ip))
                             if dst:
                                 _add(src, dst, "bgp")
             for k, proto in (("ospf_neighbors", "ospf"),
@@ -1263,7 +1422,7 @@ class TopologyTab(QWidget):
                         elif isinstance(nb, str):
                             ip = nb
                         if ip:
-                            dst = addr_to_did.get(ip.split("/")[0].strip())
+                            dst = addr_to_did.get(_address(ip))
                             if dst:
                                 _add(src, dst, proto)
 
@@ -1354,6 +1513,8 @@ class TopologyTab(QWidget):
     # Selection / property-panel hook
     # ------------------------------------------------------------------
     def _on_card_selected(self, row: Dict[str, Any]):
+        if self._rebuilding:
+            return
         try:
             self._panel.show_device(row)
         except Exception as exc:
@@ -1363,8 +1524,7 @@ class TopologyTab(QWidget):
     # Layout-mode toggle / reset / persistence
     # ------------------------------------------------------------------
     def _zoom_fit(self):
-        """Reset zoom + scroll so every card is visible. Equivalent to
-        the auto-fit that fires at the end of _rebuild()."""
+        """Reset zoom + scroll so every card is visible."""
         rect = self._scene.itemsBoundingRect()
         if rect.isEmpty():
             return
@@ -1374,6 +1534,7 @@ class TopologyTab(QWidget):
         # fitInView sets the transform directly; sync our _current_scale
         # so subsequent +/- still clamp sensibly.
         self._view._current_scale = self._view.transform().m11()
+        self._fitted = self._view_now()
 
     def _on_layout_changed(self, _idx: int):
         new_mode = self._layout_combo.currentData()
@@ -1388,7 +1549,7 @@ class TopologyTab(QWidget):
 
     def _reset_layout(self):
         try:
-            self._settings.beginGroup(f"pos/{self._layout_mode}")
+            self._settings.beginGroup(f"moved/{self._layout_mode}")
             for k in self._settings.allKeys():
                 self._settings.remove(k)
             self._settings.endGroup()
@@ -1397,28 +1558,29 @@ class TopologyTab(QWidget):
         if self._rows_cache:
             self._rebuild(self._rows_cache)
 
+    def _save_moved_cards(self):
+        """Keep the places of the cards that the user has dragged, for the
+        next picture and the next start."""
+        for did, card in self._cards.items():
+            pos = card.pos()
+            if pos != self._placed.get(did):
+                self._placed[did] = pos
+                self._settings.setValue(
+                    f"moved/{self._layout_mode}/{did}", [pos.x(), pos.y()])
+
     def save_layout(self):
-        """Persist current card positions per layout-mode so the next
-        session opens with the same layout. Called from main_window
-        on close. Also tears down the SSE worker so the GUI close
-        doesn't leave a thread orphaned on a half-open HTTP socket."""
+        """Persist the layout-mode; the places are saved when a card is
+        dropped. Called from main_window on close. Also tears down the SSE
+        worker so the GUI close doesn't leave a thread orphaned on a
+        half-open HTTP socket."""
+        self._later.stop()
         try:
-            if self._sse_worker is not None:
-                try:
-                    self._sse_worker.stop()
-                    if self._sse_worker.isRunning():
-                        self._sse_worker.wait(1000)
-                except RuntimeError:
-                    pass
+            worker = self._stop_sse_worker()
+            if worker is not None and worker.isRunning():
+                worker.wait(1000)
         except Exception as exc:
             logger.debug(f"[TOPOLOGY] SSE worker shutdown failed: {exc}")
         try:
-            for did, card in self._cards.items():
-                pos = card.pos()
-                self._settings.setValue(
-                    f"pos/{self._layout_mode}/{did}",
-                    [pos.x(), pos.y()],
-                )
             self._settings.setValue("layout_mode", self._layout_mode)
         except Exception as exc:
             logger.debug(f"[TOPOLOGY] save_layout: {exc}")
@@ -1427,27 +1589,50 @@ class TopologyTab(QWidget):
     # Hook back into the Devices-tab config viewer
     # ------------------------------------------------------------------
     def _open_config_viewer(self, row: Dict[str, Any]):
+        """Ask the server for all of the device, then show it. Without an
+        answer the viewer shows what is known here."""
+        device_id = row.get("device_id") or ""
+        if not device_id or self._viewer_worker is not None:
+            return
+        url = self._rows_url()
+        if not url:
+            self._show_config(row, row)
+            return
+        before = self._info_label.text()
+        waiting = f"Loading {row.get('device_name') or device_id}…"
+        self._info_label.setText(waiting)
+        worker = _JsonFetchWorker(
+            f"{url}/api/device/database/devices/{device_id}", timeout_s=3.0)
+
+        def _done(payload):
+            self._viewer_worker = None
+            if self._info_label.text() == waiting:
+                self._info_label.setText(before)
+            if self.isVisible():
+                self._show_config(row, payload)
+
+        worker.finished_ok.connect(lambda payload, _code: _done(payload))
+        worker.failed.connect(lambda _msg, _code: _done(row))
+        try:
+            from utils.qthread_keepalive import keep
+            keep(worker)
+        except Exception:
+            pass
+        self._viewer_worker = worker
+        worker.start()
+
+    def _show_config(self, row: Dict[str, Any], payload: Dict[str, Any]):
         try:
             from widgets.devices_tab import _DeviceConfigViewerDialog
         except Exception as exc:
             logger.debug(f"[TOPOLOGY] viewer import failed: {exc}")
             return
+        # The viewer can take the mouse before the card hears that the button
+        # is up, and the picture would wait for that.
+        held = self._scene.mouseGrabberItem()
+        if held is not None:
+            held.ungrabMouse()
         device_id = row.get("device_id") or ""
-        if not device_id:
-            return
-        device_name = row.get("device_name") or device_id
-        url = self._get_server_url()
-        if not url:
-            payload = row
-        else:
-            try:
-                r = requests.get(
-                    f"{url}/api/device/database/devices/{device_id}",
-                    timeout=3,
-                )
-                payload = r.json() if r.status_code == 200 else row
-            except Exception as exc:
-                logger.debug(f"[TOPOLOGY] single-device fetch failed: {exc}")
-                payload = row
-        dlg = _DeviceConfigViewerDialog(self, device_name, device_id, payload)
+        dlg = _DeviceConfigViewerDialog(
+            self, row.get("device_name") or device_id, device_id, payload)
         dlg.exec_()
