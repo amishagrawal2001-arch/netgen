@@ -215,13 +215,19 @@ class TrafficGenClientMenuAction():
             return
 
         existing = {server["address"] for server in self.server_interfaces}
-        added, skipped, added_offline = [], [], []
+        added, skipped, added_offline, new_login = [], [], [], []
         for entry in targets:
             full_url = entry.get("url")
             if not full_url:
                 continue
             if full_url in existing:
-                skipped.append(full_url)
+                # Tokens are not saved, so after a start of the client this
+                # is where the user enters them.
+                if entry.get("auth_token"):
+                    server_login.add(full_url, token=entry["auth_token"])
+                    new_login.append(full_url)
+                else:
+                    skipped.append(full_url)
                 continue
 
             # connect_now=False entries come from the dialog's "Add to
@@ -291,6 +297,15 @@ class TrafficGenClientMenuAction():
                     self._check_dpdk_and_suggest_setup(url)
             except Exception as e:
                 logger.debug(f"[ADD SERVER] DPDK auto-detect failed: {e}")
+        for server in self.server_interfaces:
+            if server["address"] in new_login:
+                self.retry_server_connection(server)
+        if new_login:
+            QMessageBox.information(
+                self, "Login updated",
+                "These chassis were already in your active list. Their login "
+                "was updated:\n\n• " + "\n• ".join(dict.fromkeys(new_login)),
+            )
         if skipped:
             QMessageBox.information(
                 self, "Already connected",
@@ -590,6 +605,8 @@ class TrafficGenClientMenuAction():
                 self.server_interfaces = [
                     server for server in self.server_interfaces if server["address"] != server_address
                 ]
+                server_login.remove(
+                    server_address, others=[s["address"] for s in self.server_interfaces])
 
                 # Remove related entries from removed_interfaces
                 self.removed_interfaces = {

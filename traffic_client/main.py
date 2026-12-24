@@ -1933,9 +1933,9 @@ class TrafficGeneratorClient(
         it forward. There is one, and it does not block this window: an
         install goes on while it is closed, and is there again here.
 
-        Pre-fills the Server URL field from the currently-connected server
-        and the auth token from NETGEN_AUTH_TOKEN env, so the common
-        'upgrade the server I'm pointed at' case is one click.
+        Pre-fills the Server URL field from the currently-connected server;
+        the window finds the login for it. So the common 'upgrade the server
+        I'm pointed at' case is one click.
         """
         try:
             from widgets.install_server_dialog import InstallServerDialog
@@ -1968,7 +1968,6 @@ class TrafficGeneratorClient(
             window = InstallServerDialog(
                 owner=self,
                 default_server_url=default_url,
-                default_auth_token=os.environ.get("NETGEN_AUTH_TOKEN", ""),
             )
             window.install_state.connect(self._show_install_state)
             self._install_window = window

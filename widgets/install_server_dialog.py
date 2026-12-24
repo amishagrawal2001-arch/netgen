@@ -30,7 +30,7 @@ import time
 from shlex import quote as _shquote
 from typing import Optional
 
-from utils import install_log, server_probe, server_release
+from utils import install_log, server_login, server_probe, server_release
 from utils.qthread_keepalive import keep as _keep_thread
 from utils.server_errors import response_reason
 from widgets.install_check_dialog import CANCEL, DPDK_ONLY, InstallCheckDialog
@@ -109,11 +109,12 @@ class WheelUploadWorker(QThread):
     def stop(self) -> None:
         self._stop = True
 
-    def _headers(self) -> dict:
-        h = {}
+    def _auth(self, request):
+        """The token of the window. As `auth` and not as a header, because
+        the login that the client has for this server would replace that."""
         if self.auth_token:
-            h["Authorization"] = f"Bearer {self.auth_token}"
-        return h
+            request.headers["Authorization"] = f"Bearer {self.auth_token}"
+        return request
 
     def run(self) -> None:
         try:
@@ -133,7 +134,7 @@ class WheelUploadWorker(QThread):
             with open(self.wheel_path, "rb") as fh:
                 r = requests.post(
                     f"{self.server_url}/api/admin/upgrade_wheel",
-                    headers=self._headers(),
+                    auth=self._auth,
                     files={"wheel": (wheel_name, fh, "application/octet-stream")},
                     timeout=120,
                 )
@@ -187,7 +188,7 @@ class WheelUploadWorker(QThread):
             try:
                 lr = requests.get(
                     f"{self.server_url}/api/admin/upgrade_wheel/log",
-                    headers=self._headers(),
+                    auth=self._auth,
                     timeout=10,
                 )
                 if lr.status_code != 200:
@@ -2018,7 +2019,6 @@ class InstallServerDialog(QDialog):
         self,
         parent=None,
         default_server_url: str = "",
-        default_auth_token: str = "",
         owner=None,
     ):
         super().__init__(parent)
@@ -2096,7 +2096,7 @@ class InstallServerDialog(QDialog):
         layout.addWidget(intro)
 
         self.tabs = _DialogTabWidget()
-        self.tabs.addTab(self._build_upgrade_tab(default_server_url, default_auth_token),
+        self.tabs.addTab(self._build_upgrade_tab(default_server_url),
                          "Upgrade running server")
         self.tabs.addTab(self._build_fresh_install_tab(), "Fresh install via SSH")
         # v0.5.428: the tabs take the height their current page asks
@@ -2247,7 +2247,7 @@ class InstallServerDialog(QDialog):
 
     # -- Tab 1: HTTP upgrade -------------------------------------------------
 
-    def _build_upgrade_tab(self, default_url: str, default_token: str) -> QWidget:
+    def _build_upgrade_tab(self, default_url: str) -> QWidget:
         w = QWidget()
         form = QFormLayout(w)
 
@@ -2267,9 +2267,12 @@ class InstallServerDialog(QDialog):
         )
         form.addRow("Server URL:", self.up_server)
 
-        self.up_token = QLineEdit(default_token or "")
+        self.up_token = QLineEdit()
+        self._offered_token = ""
         self.up_token.setEchoMode(QLineEdit.Password)
         self.up_token.setPlaceholderText("(only if NETGEN_AUTH_TOKEN is set on server)")
+        self.up_server.currentTextChanged.connect(self._offer_token)
+        self._offer_token()
         form.addRow("Auth token:", self.up_token)
 
         wheel_row = QHBoxLayout()
@@ -2695,6 +2698,13 @@ class InstallServerDialog(QDialog):
         if hasattr(self, "up_ssh_manual_btn"):
             self.up_ssh_manual_btn.setEnabled(not busy)
 
+    def _offer_token(self, _url: str = "") -> None:
+        """Fill in the login of the server in the URL field, unless the user
+        typed another one."""
+        if self.up_token.text() == self._offered_token:
+            self._offered_token = server_login.suggested_for(self.up_server.currentText())
+            self.up_token.setText(self._offered_token)
+
     def _start_ssh_upgrade_manual(self) -> None:
         """Direct SSH upgrade — skip the HTTP endpoint entirely.
 
@@ -2735,6 +2745,10 @@ class InstallServerDialog(QDialog):
             return
         if not wheel or not os.path.isfile(wheel):
             QMessageBox.warning(self, "Missing", "Pick a valid wheel file.")
+            return
+        fault = server_login.fault_in(token)
+        if fault:
+            QMessageBox.warning(self, "Auth token", fault)
             return
 
         self._new_log()
@@ -3944,6 +3958,7 @@ class InstallServerDialog(QDialog):
             combo.clear()
             self._populate_chassis_dropdown(combo, text, full_url=full_url)
             combo.blockSignals(False)
+        self._offer_token()
 
     def _request_close(self) -> bool:
         """The window is about to be closed: ask where that would stop

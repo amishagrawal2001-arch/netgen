@@ -48,6 +48,7 @@ from PyQt5.QtWidgets import (
     QAbstractItemView,
 )
 
+from utils import server_login
 from utils.server_errors import response_reason
 
 
@@ -854,6 +855,10 @@ class AddTGenDialog(QDialog):
         scheme = "https" if self.https_cb.isChecked() else "http"
         label = (self.label_in.text() or "").strip()
         auth = (self.auth_in.text() or "").strip()
+        fault = server_login.fault_in(auth)
+        if fault:
+            QMessageBox.warning(self, "Auth token", fault)
+            return None
         return {
             "url": f"{scheme}://{address}:{port}",
             "address": address,
@@ -862,6 +867,15 @@ class AddTGenDialog(QDialog):
             "label": label,
             "auth_token": auth,
         }
+
+    def _queue(self, entry: dict) -> None:
+        """Once per URL. The same one again fills in what the first one did
+        not have, such as the token or the wish to connect."""
+        for queued in self.chosen_connections:
+            if queued.get("url") == entry["url"]:
+                queued.update({k: v for k, v in entry.items() if v})
+                return
+        self.chosen_connections.append(entry)
 
     def _add_to_history_only(self) -> None:
         """Save form contents to history but don't add to tree or connect.
@@ -900,9 +914,7 @@ class AddTGenDialog(QDialog):
             entry["address"], entry["port"],
             label=entry["label"], scheme=entry["scheme"],
         )
-        # Avoid double-queueing the same URL if the operator clicks twice.
-        if not any(e.get("url") == entry["url"] for e in self.chosen_connections):
-            self.chosen_connections.append(entry)
+        self._queue(entry)
         # Refresh history table too — chassis was added via record_connection
         self._entries = _load_history()
         self._populate_history_table()
@@ -926,9 +938,7 @@ class AddTGenDialog(QDialog):
         )
         # Append (not replace) — operator may have already queued
         # additions via "Add to TGen List" before clicking Connect & Add.
-        # Skip if this URL was already queued.
-        if not any(e.get("url") == entry["url"] for e in self.chosen_connections):
-            self.chosen_connections.append(entry)
+        self._queue(entry)
         self._set_results(self.chosen_connections)
         self.accept()
 

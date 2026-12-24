@@ -66,7 +66,8 @@ class ServerManager:
             if server.address in self.server_by_url:
                 del self.server_by_url[server.address]
             del self.servers[server_id]
-            server_login.remove(server.address)
+            # The login stays: the id is only the host name, so this can be
+            # another server than the one that the user removes.
             logger.info(f"Unregistered server: {server_id}")
     
     def get_server_url(self, server_id: Optional[str] = None, 
@@ -172,7 +173,7 @@ class ServerManager:
         if clear_existing:
             kept = {str(s.get("address", "")).rstrip("/") for s in server_interfaces}
             for address in set(self.server_by_url) - kept:
-                server_login.remove(address)
+                server_login.remove(address, others=kept)
             self.servers.clear()
             self.server_by_tg_id.clear()
             self.server_by_url.clear()
