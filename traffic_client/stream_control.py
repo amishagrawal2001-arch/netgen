@@ -1684,7 +1684,8 @@ class TrafficGenClientStreamControl:
                             break
 
                 # As after an edit in the table: Apply has to send it.
-                self.mark_stream_dirty(updated["stream_id"])
+                if any(original.get(k) != v for k, v in updated.items()):
+                    self.mark_stream_dirty(updated["stream_id"])
                 self.update_stream_table()
                 logger.info(
                     f"Stream renamed {stream_name!r} → {_new_name!r} "

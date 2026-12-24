@@ -148,3 +148,16 @@ write_session()
     assert ("TG 1 is offline: 33 stream(s) not started (one, two, three and "
             "30 more)") in out["text"]
     assert "The PCAP file is missing: 9 stream(s)" in out["text"]
+
+
+def test_save_in_edit_without_a_change_is_no_unapplied_edit():
+    out = run("""
+def edit(change=lambda d: None):
+    save(change); T.selectRow(row("a1")); w.edit_selected_stream(); pump(.5)
+def marked():
+    return "unapplied" in w.apply_stream_button.toolTip()
+edit(); w.clear_dirty_streams()     # now it is as the dialog writes it
+edit(); say(same=marked())
+edit(lambda d: d.frame_size.setText("555")); say(changed=marked(), boxes=BOXES)
+""", OFFLINE)
+    assert not out["same"] and out["changed"] and out["boxes"] == []
