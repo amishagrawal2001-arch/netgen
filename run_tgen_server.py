@@ -17535,7 +17535,11 @@ try:
         l2_bp,
         configure as _configure_l2_bp,
     )
-    _configure_l2_bp(require_role=require_role)
+    _configure_l2_bp(
+        require_role=require_role,
+        # Defined further down; it is there when the first request comes.
+        lldp_neighbors=lambda: _lldp_neighbors_by_port(),
+        management_ports=_management_ifaces)
     app.register_blueprint(l2_bp)
 except Exception as _bp_err:
     logging.error(f"[L2] Blueprint registration failed: {_bp_err}")
@@ -21583,7 +21587,8 @@ _NO_PMD_DRIVERS = {
 # fork it N times. TTL keeps it cheap and avoids stale data when
 # switches reboot. Single global dict; protected by a lock against
 # concurrent /api/dpdk/interfaces calls.
-_LLDP_CACHE = {"ts": 0.0, "by_iface": {}}
+# "all": every neighbor of a port; "by_iface" has one of them.
+_LLDP_CACHE = {"ts": 0.0, "by_iface": {}, "all": {}}
 _LLDP_CACHE_TTL = 30.0
 _LLDP_CACHE_LOCK = threading.Lock()
 
@@ -21681,6 +21686,7 @@ def _refresh_lldp_cache():
         # "(no LLDP)" for every row after one transient blip.
         # That's the exact v0.5.87-style failure mode.
         new_by_iface = {}
+        new_all = {}
         try:
             _r = subprocess.run(
                 ["lldpcli", "-f", "json", "show", "neighbors"],
@@ -21753,10 +21759,13 @@ def _refresh_lldp_cache():
                     "port_descr": (port.get("descr") or "")[:120],
                     "mgmt_ips": chassis.get("mgmt_ips", [])[:4],
                 }
+                new_all.setdefault(name, []).append(
+                    {**new_by_iface[name], "via": str(entry.get("via") or "")})
             # v0.5.93 (audit H2): success — commit the fresh
             # dict + ts atomically. Until this line the prior
             # good cache is untouched.
             _LLDP_CACHE["by_iface"] = new_by_iface
+            _LLDP_CACHE["all"] = new_all
             _LLDP_CACHE["ts"] = now
         except (subprocess.TimeoutExpired, FileNotFoundError):
             # v0.5.93 (audit H2): bump ts so we don't retry on
@@ -21778,6 +21787,12 @@ def _get_lldp_neighbor(iface_name):
         return None
     by_iface = _refresh_lldp_cache()
     return by_iface.get(iface_name)
+
+
+def _lldp_neighbors_by_port():
+    """{port: [neighbor, ...]}: every neighbor the LLDP service knows."""
+    _refresh_lldp_cache()
+    return _LLDP_CACHE["all"]
 
 
 _ETHTOOL_CACHE = {}  # iface → (ts, dict)
@@ -30479,6 +30494,7 @@ def api_admin_caches_flush():
     if which in ("all", "lldp"):
         with _LLDP_CACHE_LOCK:
             _LLDP_CACHE["by_iface"] = {}
+            _LLDP_CACHE["all"] = {}
             _LLDP_CACHE["ts"] = 0
         cleared.append("lldp")
     _admin_audit("caches_flush", None, which=which,

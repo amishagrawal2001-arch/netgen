@@ -940,6 +940,8 @@ companion — see §20.</p>
       <td>List every L2 session (running + finished).</td></tr>
   <tr><td class="method">GET</td> <td><code>/api/l2/stats/&lt;id&gt;</code></td>
       <td>Live counters for one L2 session — frames sent / failed / bytes.</td></tr>
+  <tr><td class="method">GET</td> <td><code>/api/l2/peers</code></td>
+      <td>Devices heard on the server's ports (LLDP, LACP, VRRP, IGMP, PIM, BFD), and which L2 session each one belongs to.</td></tr>
   <tr><th colspan="3" style="background:#eff6ff; color:#1d4ed8;">EVPN bulk inject (§24) — new in 0.2.62 / 0.2.66</th></tr>
   <tr><td class="method">POST</td><td><code>/api/evpn/type2/inject</code></td>
       <td>Manufacture N synthetic MAC (+ optional IP) entries on a VXLAN iface so FRR advertises them as Type-2 routes.</td></tr>
@@ -2434,6 +2436,31 @@ curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
           "outer_vlan_id":200,"outer_vlan_pcp":5}' \
      http://&lt;server&gt;:5050/api/l2/lldp/start</code></pre>
 
+<h3>Several ports, and the devices behind them</h3>
+<p>In the <strong>L2 Emulation</strong> tab, <strong>Start emulation…</strong>
+lists the server's ports with their link and the switch they are connected
+to. Tick one, several, or <strong>All</strong>. The ports selected in the
+server tree are ticked already. <strong>All</strong> leaves out the port
+through which the server itself is reached. With several ports,
+<strong>On several ports</strong> says what changes from one to the next:
+LACP can show all of them as one LAG, VRRP counts the VRID up, and so on.</p>
+
+<p>The table finds the devices at the other end by itself. An emulation
+shows the peer that answers it, its state and, for LACP and BFD, whether
+the peer sees our frames. Devices without an emulation get a row of their
+own (<em>Found</em>) with an <strong>Emulate…</strong> button. Double-click
+a row for all details. The server only listens for this; it sends nothing.
+LLDP devices show up within about 30 seconds.</p>
+
+<pre><code># the same LACP partner on two ports, as one LAG
+curl -X POST -H "Authorization: Bearer $NETGEN_AUTH_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"ifaces":["eth1","eth2"],"per_port":"bundle","fast":true}' \
+     http://&lt;server&gt;:5050/api/l2/lacp/start
+
+# the devices heard on the ports
+curl http://&lt;server&gt;:5050/api/l2/peers</code></pre>
+
 <h3>Stats snapshot</h3>
 
 <pre><code>curl http://&lt;server&gt;:5050/api/l2/stats/&lt;session_id&gt;
@@ -2460,6 +2487,8 @@ netgen-cli l2 start-vrrp --iface eth0 --vrid 42 --priority 200 \
                           --virtual-ips 192.168.1.254
 netgen-cli l2 start-igmp --iface eth0 --group 239.1.1.1
 netgen-cli l2 start-pim  --iface eth0
+netgen-cli l2 start-lacp --iface eth1,eth2   # one LAG over two ports
+netgen-cli l2 peers                          # devices heard on the ports
 netgen-cli l2 list
 netgen-cli l2 stats --session-id &lt;id&gt;
 netgen-cli l2 stop   --session-id &lt;id&gt;     # or just `stop` to stop all</code></pre>
@@ -3200,7 +3229,9 @@ Steps 1–3 auto-detect "already done" and skip to whatever's pending.</p>
   <tr><td>N×M RDMA topology</td>
       <td><span class="where">Tools → RDMA → Topology Test…</span></td></tr>
   <tr><td>L2 emulation (BFD/IGMP/VRRP/PIM)</td>
-      <td><span class="where">L2 Emulation tab → Start new session</span></td></tr>
+      <td><span class="where">L2 Emulation tab → Start emulation…</span></td></tr>
+  <tr><td>Devices connected to the server's ports</td>
+      <td><span class="where">L2 Emulation tab → Find peers</span></td></tr>
   <tr><td>Stateful TCP</td>
       <td><span class="where">Stateful TCP tab</span></td></tr>
 </table>
@@ -4183,7 +4214,10 @@ hellos on a cadence. All accept inline 802.1Q + 802.1ad tags.</p>
       <td>Single-hop UDP/3784 with TTL=255; sub-second cadence
           supported; State = Up / Down for keepalive vs. tear-down.</td></tr>
 </table>
-<p><span class="where">Where: L2 Emulation tab → Start session.</span></p>
+<p>One start can take several ports, and the tab shows the devices that the
+server hears on its ports: the peer of each emulation, and devices that no
+emulation answers yet.</p>
+<p><span class="where">Where: L2 Emulation tab → Start emulation….</span></p>
 
 
 <h2>3. Routing / control plane (per-device FRR)</h2>

@@ -165,7 +165,7 @@ def test_stop_all_uses_background_worker():
 
 
 def test_per_row_stop_uses_background_worker():
-    idx = TAB.find("def _stop_session_by_id(self, session_id: str)")
+    idx = TAB.find("def _stop_session_by_id(self, session_id: str")
     end = TAB.find("\n    def ", idx + 1)
     body = TAB[idx:end if end > 0 else idx + 2000]
     assert "audit L2-6" in body
@@ -239,7 +239,7 @@ def test_lacp_preview_default_state_matches_live_emitter():
     # Marker still present.
     assert "audit L2-9" in _preview_body
     # Default state 0x05 still the base (untouched by v0.5.269).
-    assert 'b.get("state") or 0x05' in _preview_body
+    assert '_num(b, "state", 0x05)' in _preview_body
     # The pre-fix 0x3d literal must not resurface in a live line
     # of the preview (comments referencing it as history are fine).
     live_lines = [

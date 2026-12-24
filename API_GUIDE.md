@@ -1027,8 +1027,10 @@ Periodic-frame emitters for the protocols every datacenter / enterprise lab test
 | POST | `/api/l2/vrrp/start` | VRRP v2 or v3 master advertisement |
 | POST | `/api/l2/igmp/start` | IGMP v2 or v3 membership-report emitter |
 | POST | `/api/l2/pim/start`  | PIM Hello (RFC 7761) — adjacency only |
+| POST | `/api/l2/bfd/start`  | BFD control packets (RFC 5880) |
 | POST | `/api/l2/stop` | Stop one session by ID, or all if no ID given |
 | GET  | `/api/l2/sessions` | List all sessions |
+| GET  | `/api/l2/peers` | The devices heard on the ports of the server, and which session each belongs to |
 | GET  | `/api/l2/stats/<session_id>` | Live counters: frames sent / failed / bytes |
 
 Start bodies (every protocol needs at least `iface`):
@@ -1061,6 +1063,23 @@ Start bodies (every protocol needs at least `iface`):
 { "iface": "eth0", "hold_time": 105, "dr_priority": 1,
   "generation_id": 2882400001 }
 ```
+
+Several ports, or several sessions on a port: `ifaces` instead of `iface`, and `count`. `per_port` says what changes from port to port:
+
+| `per_port` | Meaning |
+|---|---|
+| `same` (default) | The same values on every port. A blank MAC, port ID or address still becomes that of each port. An LACP `system_mac` and a BFD `my_discriminator` always differ. |
+| `count` | The numbers go on from port to port: VRID and virtual IPs, IGMP group, PIM generation ID, BFD addresses. LLDP and LACP: as `same`. |
+| `bundle` | LACP only: one system and key on all ports, with a port number of its own each, as the members of one LAG. |
+
+```json
+// One LAG on two ports
+{ "ifaces": ["eth1", "eth2"], "per_port": "bundle", "fast": true }
+```
+
+The answer has one entry per port in `results`: `iface`, `session_ids` and `error`. A port that can not start does not stop the others.
+
+`GET /api/l2/peers` starts listening on the network cards of the server (Linux only) and sends nothing. The first call therefore has little to tell; LLDP devices show up within about 30 seconds. `ports` marks the ones that the server itself is reached through as `management`; when the server can't tell, `management_known` is false.
 
 Stats snapshot:
 

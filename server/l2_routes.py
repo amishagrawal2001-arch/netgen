@@ -9,6 +9,9 @@ Routes:
   POST /api/l2/stop                  role=operator   (by session_id or all)
   GET  /api/l2/sessions              role=viewer
   GET  /api/l2/stats/<session_id>    role=viewer
+  GET  /api/l2/peers                 role=viewer     (devices heard on the ports)
+
+A start takes one port (``iface``) or several (``ifaces``, a list).
 
 Design note: per-protocol *start* (one endpoint per protocol kind so
 the body schema can be protocol-specific), but ONE generic *stop*
@@ -23,7 +26,8 @@ Supported ``<protocol>`` values (v0.2.81): ``lacp``, ``lldp``,
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+import time
+from typing import Callable, Dict, Optional, Tuple
 
 from flask import Blueprint, jsonify, request
 
@@ -37,6 +41,8 @@ except Exception as _l2_imp_err:
     _l2 = None
     logging.warning(f"[L2] utils.l2_protocols unavailable: {_l2_imp_err}")
 
+from utils import l2_peers as _peers
+
 
 def _noop_role(_role: str):
     def _decorator(fn):
@@ -46,11 +52,25 @@ def _noop_role(_role: str):
 
 _require_role: Callable[[str], Callable] = _noop_role
 
+# {port: [neighbor, ...]} from the server's own LLDP service.
+_lldp_neighbors: Callable[[], dict] = dict
 
-def configure(*, require_role: Optional[Callable] = None) -> None:
-    global _require_role
+# {port: why} for the ports that this request and the server's own traffic
+# go over. Raises when it can't be told.
+_management_ports: Optional[Callable[[], Dict[str, str]]] = None
+
+
+def configure(*, require_role: Optional[Callable] = None,
+              lldp_neighbors: Optional[Callable[[], dict]] = None,
+              management_ports: Optional[Callable[[], Dict[str, str]]] = None,
+              ) -> None:
+    global _require_role, _lldp_neighbors, _management_ports
+    if management_ports is not None:
+        _management_ports = management_ports
     if require_role is not None:
         _require_role = require_role
+    if lldp_neighbors is not None:
+        _lldp_neighbors = lldp_neighbors
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -112,10 +132,18 @@ def _l2_start_impl(protocol):
         body = request.get_json(force=True, silent=True) or {}
     except Exception as exc:
         return jsonify({"error": f"bad JSON: {exc}"}), 400
+    if not isinstance(body, dict):
+        return jsonify({"error": "the request must be a JSON object"}), 400
 
+    if "ifaces" in body:
+        return _start_on_ports(proto, body)
     iface = body.get("iface")
     if not iface:
         return jsonify({"error": "missing field: iface"}), 400
+    if not isinstance(iface, str):
+        # A list belongs into "ifaces". Such a session could not send, and
+        # nothing could tell its peers.
+        return jsonify({"error": "iface must be the name of one port"}), 400
 
     factory_name, allowed_keys = _PROTOCOL_FACTORIES[proto]
     factory = getattr(_l2, factory_name, None)
@@ -145,6 +173,7 @@ def _l2_start_impl(protocol):
         except Exception as exc:
             logging.error(f"[L2] start_scaled({proto}) failed: {exc}")
             return jsonify({"error": str(exc)}), 500
+        _listen_on([iface])
         return jsonify({
             "session_ids": sids,
             "count":       len(sids),
@@ -163,7 +192,112 @@ def _l2_start_impl(protocol):
     except Exception as exc:
         logging.error(f"[L2] {factory_name} failed: {exc}")
         return jsonify({"error": str(exc)}), 500
+    _listen_on([iface])
     return jsonify({"session_id": sid, "protocol": proto, "iface": iface}), 200
+
+
+def _start_on_ports(proto, body):
+    """Start on every port of ``ifaces``. ``per_port`` says how the numbers
+    go on from port to port (see ``l2_protocols.start_on_ports``). A port
+    that fails does not stop the others; ``results`` says which did."""
+    ifaces = body.get("ifaces")
+    if (not isinstance(ifaces, list) or not ifaces
+            or not all(isinstance(i, str) for i in ifaces)):
+        return jsonify({"error": "ifaces must be a list of port names"}), 400
+    _factory, allowed_keys = _PROTOCOL_FACTORIES[proto]
+    kwargs = {k: body[k] for k in allowed_keys if k in body}
+    try:
+        count = int(body.get("count") or 1)
+    except (TypeError, ValueError):
+        return jsonify({"error": "count must be a number"}), 400
+    try:
+        results = _l2.start_on_ports(
+            proto, ifaces, count, kwargs, str(body.get("per_port") or "same"))
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        logging.error(f"[L2] start_on_ports({proto}) failed: {exc}")
+        return jsonify({"error": str(exc)}), 500
+    sids = [sid for r in results for sid in r["session_ids"]]
+    if not sids:
+        return jsonify({
+            "error": "; ".join(f"{r['iface']}: {r['error']}" for r in results),
+            "results": results}), 500
+    _listen_on([r["iface"] for r in results if r["session_ids"]])
+    return jsonify({
+        "protocol": proto, "results": results, "session_ids": sids,
+        "count": len(sids), "requested": len(results) * max(1, count),
+        "session_id": sids[0],
+    }), 200
+
+
+def _listen_on(ports):
+    """Hear the peers of an emulation from its first frame on."""
+    if _peers.supported():
+        _peers.FINDER.watch(ports)
+
+
+@l2_bp.route("/api/l2/peers", methods=["GET"])
+def l2_peers():
+    """The devices heard on the ports. Viewer-only.
+
+    Asking starts the listener: it hears the frames that arrive on the
+    server's network cards and on every port with an emulation, sends
+    nothing, and ends by itself some minutes after the last question."""
+    return _require_role("viewer")(_l2_peers_impl)()
+
+
+_protected_cache: Dict[tuple, Tuple[float, Optional[dict]]] = {}
+_PROTECTED_TTL = 15.0
+
+
+def _protected_ports() -> Optional[Dict[str, str]]:
+    """{port: why}, or None when the server can't tell. Asked with every
+    refresh of every client, and it runs a few commands: kept for a while,
+    for each client and each address of the server that it uses, as each may
+    come in over another port."""
+    if _management_ports is None:
+        return None
+    try:
+        local = request.environ["werkzeug.socket"].getsockname()[0]
+    except Exception:
+        local = None
+    who, now = (request.remote_addr, local), time.monotonic()
+    at, ports = _protected_cache.get(who, (0.0, None))
+    if at and now - at < _PROTECTED_TTL:
+        return ports
+    try:
+        ports = _management_ports()
+    except Exception as exc:
+        logging.warning(f"[L2] the server's own ports are not known: {exc}")
+        ports = None
+    if len(_protected_cache) > 200:
+        _protected_cache.clear()
+    _protected_cache[who] = (now, ports)
+    return ports
+
+
+def _l2_peers_impl():
+    sessions = _l2.list_sessions() if _l2 is not None else []
+    if not _peers.supported():
+        return jsonify({
+            "supported": False, "peers": [], "ports": [], "sessions": {},
+            "reason": "Peers can be heard only on a Linux server."}), 200
+    running = [s["iface"] for s in sessions if s.get("running")]
+    ports = list(dict.fromkeys(_peers.network_cards() + running))
+    _peers.FINDER.watch(ports)
+    try:
+        lldp = _lldp_neighbors() or {}
+    except Exception as exc:
+        logging.warning(f"[L2] neighbors of the LLDP service: {exc}")
+        lldp = {}
+    protected = _protected_ports()
+    out = _peers.describe(
+        sessions, _peers.FINDER.table.peers(), lldp,
+        _peers.port_facts(ports, protected), _peers.FINDER.state())
+    out.update(supported=True, reason="",
+               management_known=protected is not None)
+    return jsonify(out), 200
 
 
 @l2_bp.route("/api/l2/stop", methods=["POST"])
