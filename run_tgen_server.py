@@ -17213,9 +17213,14 @@ def restore_database():
         success = device_db.restore_database()
         _admin_audit("restore_device_database", rc="ok" if success else "fail")
         if success:
-            return jsonify({"status": "success", "message": "Database restored successfully"}), 200
+            return jsonify({
+                "status": "success",
+                "message": f"Database restored successfully. "
+                           f"{device_db.restore_note}".strip()}), 200
         else:
-            return jsonify({"error": "Failed to restore database"}), 500
+            return jsonify({
+                "error": f"Failed to restore database. "
+                         f"{device_db.restore_note}".strip()}), 500
     except Exception as e:
         _admin_audit("restore_device_database", rc="fail")
         logging.error(f"[DEVICE DB] Failed to restore database: {e}")
