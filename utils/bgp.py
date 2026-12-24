@@ -12,6 +12,7 @@ from typing import Dict, List, Any, Optional
 
 from utils.docker_outage import docker_reason
 from utils.isis import _isis_config_dict as _config_dict   # decodes any stored protocol config
+from utils.vxlan import keep_the_peers
 
 BGP_INSTANCES = {}
 BGP_ROUTES = {}  # Store advertised routes per device
@@ -119,7 +120,8 @@ def execute_vtysh_command(device_id, vtysh_commands, timeout=10, device_name=Non
                                 # One with another AS, of this VRF or of the image's
                                 # template (without a VRF): FRR takes no second AS
                                 vrf = re.search(r' vrf (\S+)', cmd)
-                                for header, _lines in _bgp_blocks(config_output):
+                                stopped = []
+                                for header, lines in _bgp_blocks(config_output):
                                     existing = _BGP_HEADER_RE.fullmatch(header)
                                     if (not existing or existing[1] == target_asn
                                             or existing[2] not in (None, vrf and vrf[1])):
@@ -129,6 +131,12 @@ def execute_vtysh_command(device_id, vtysh_commands, timeout=10, device_name=Non
                                     if remove_result.exit_code != 0:
                                         remove_output = remove_result.output.decode('utf-8') if isinstance(remove_result.output, bytes) else str(remove_result.output)
                                         logging.warning(f"[BGP] Failed to remove '{header}': {remove_output}")
+                                    stopped += [line.split()[1] for line in lines if re.fullmatch(
+                                        r"neighbor \S+ shutdown", line.strip())]
+                                # A neighbor that was stopped stays so
+                                vtysh_commands = [line for command in vtysh_commands for line in (command, *(
+                                    f"neighbor {ip} shutdown" for ip in stopped
+                                    if command.startswith(f"neighbor {ip} remote-as ")))]
                         break  # Only need to check once
             except Exception as e:
                 logging.warning(f"[BGP] Could not check/remove existing BGP config: {e}")
@@ -1492,6 +1500,7 @@ def apply_bgp_lines(container, lines: List[str]) -> None:
         if exit_code != 0 or error:
             logging.error(f"[BGP] FRR rejected the change (rc={exit_code}): {output[:1500]}")
             raise BgpFrrError(error or f"vtysh exit code {exit_code}")
+    keep_the_peers(container)
 
 
 def _bgp_blocks(running_config: str) -> List[tuple]:
@@ -1700,7 +1709,7 @@ def _drop_policy_lines(blocks: List[tuple], is_ours) -> List[str]:
     there still uses stays."""
     lines = []
     maps = [n for n in dict.fromkeys(h.split()[1] for h, _l in blocks if h.startswith("route-map ")) if is_ours(n)]
-    users = [raw.split() for h, ls in blocks if not h.startswith("route-map ") for raw in [h, *ls]]
+    users = [raw.split() for h, ls in blocks if not re.match(r"(no )?route-map ", h) for raw in [h, *ls]]
     maps = [n for n in maps if not any(n in words for words in users)]
     lines += [f"no route-map {n}" for n in maps]
 

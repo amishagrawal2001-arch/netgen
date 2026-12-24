@@ -9,6 +9,8 @@ import logging
 import re
 import subprocess
 import ipaddress
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -264,18 +266,118 @@ def _mac_of(name: str) -> str:
     return found[1] if found else ""
 
 
-def _taken_by(vni: Any, config: Dict[str, Any]) -> str:
-    """What else on the server has the names of this VNI: the tunnel of
-    another device, or a bridge br<VNI> that no tunnel made (those get a MAC
-    aa:bb:...). Making or deleting this one would destroy it."""
+def _owner_of(name: str, vni: Any) -> Dict[str, Any]:
+    """The row of the device whose tunnel this interface is, or {}. A request
+    that was refused may have left the same name in another row: the id of the
+    device in the name tells, or that the tunnel was made."""
+    try:
+        from utils.device_database import DeviceDatabase
+        rows = DeviceDatabase().get_all_devices()
+    except Exception as exc:
+        logger.warning("[VXLAN] Could not look up whose tunnel %s is: %s", name, exc)
+        return {}
+    named = {}
+    for row in rows:
+        seed = str(row.get("device_id") or "").replace("-", "")
+        if any(tunnel["vni"] == vni and (tunnel["vxlan_interface"] or f"vx{vni}-{seed[:6]}") == name
+               for tunnel in tunnels_of(row.get("vxlan_config"))):
+            named[seed.startswith(name.split("-")[-1]), row.get("vxlan_state") == "Configured"] = row
+    return next((named[key] for key in ((True, True), (True, False), (False, True)) if key in named), {})
+
+
+def _another_device(device_id: str, name: str, vni: Any) -> str:
+    owner = _owner_of(name, vni)
+    return "" if owner.get("device_id", device_id) == device_id else owner.get("device_name") or owner["device_id"]
+
+
+def _name_taken(device_id: str, name: str) -> str:
+    """Why the interface `name` is not for a tunnel of this device, or ""."""
+    if not name:
+        return ""
+    there = {other["name"]: other.get("vni") for other in _list_vxlan_interfaces()}
+    if name not in there:
+        return f"{name} is an interface of the server" if _mac_of(name) else ""
+    owner = _another_device(device_id, name, there[name])
+    return f"{name} is the tunnel of {owner}" if owner else ""
+
+
+def _vni_taken(device_id: str, config: Dict[str, Any]) -> str:
+    """What else on the server has this VNI: the tunnel of another device, or
+    a bridge br<VNI> that no tunnel made (those get a MAC aa:bb:...). Making
+    or deleting this one would destroy it."""
+    vni = config.get("vni")
     if not vni:
         return ""
     for other in _list_vxlan_interfaces():
-        if other.get("vni") == vni and other["name"] != config.get("vxlan_interface") \
-                and other.get("local") and other["local"] != config.get("local_ip"):
-            return f"the tunnel {other['name']} from {other['local']}"
+        name, local = other["name"], other.get("local")
+        if other.get("vni") != vni:
+            continue
+        owner = _another_device(device_id, name, vni)
+        if owner:
+            return f"the tunnel {name} of {owner}"
+        if name != config.get("vxlan_interface") and local and local != config.get("local_ip") \
+                and not _owner_of(name, vni):
+            return f"the tunnel {name} from {local}"
     mac = _mac_of(f"br{vni}")
     return f"the bridge br{vni} of the server" if mac and not mac.startswith("aa:bb:") else ""
+
+
+def _tunnels_in_row(device_id: str) -> List[Dict[str, Any]]:
+    try:
+        from utils.device_database import DeviceDatabase
+        return tunnels_of((DeviceDatabase().get_device(device_id) or {}).get("vxlan_config"))
+    except Exception as exc:
+        logger.warning("[VXLAN] Could not read the tunnels of %s: %s", device_id, exc)
+        return []
+
+
+def _no_endpoints(local_ip: str, peers: List[str]) -> str:
+    """Why Linux would not take these addresses for a tunnel, or ""."""
+    addresses = []
+    for given in [local_ip, *peers]:
+        try:
+            addresses.append(ipaddress.ip_address(given))
+        except ValueError:
+            return f"{given} is not an IP address"
+        if addresses[-1].is_multicast or addresses[-1].is_unspecified:
+            return f"{given} is not the address of an endpoint"
+        if addresses[-1].version != addresses[0].version:
+            return f"the endpoints {local_ip} and {given} are not of the same IP version"
+    return ""
+
+
+def _add_peers(run: Any, iface: str, peers: List[str]) -> None:
+    """Broadcasts go to each peer: one entry for each (RFC 7348 4.2)."""
+    for peer in dict.fromkeys(peers):
+        try:
+            run(["bridge", "fdb", "append", "00:00:00:00:00:00", "dev", iface, "dst", peer])
+        except Exception as exc:
+            if "File exists" not in str(exc):
+                raise RuntimeError(f"Linux does not take the remote endpoint {peer}: {exc}")
+
+
+def keep_the_peers(container: Any) -> None:
+    """To call when BGP, or a neighbor, was stopped. A moment later zebra takes
+    the broadcast entries of the peers away with their Type-3 routes: they are
+    the ones that `_add_peers` made. The settings still have these peers."""
+    from utils.frr_docker import _strip_container_prefix
+    device_id = _strip_container_prefix(str(getattr(container, "name", "")))
+
+    def again() -> None:
+        for wait in (1, 2, 4, 8):
+            time.sleep(wait)
+            for tunnel in _tunnels_in_row(device_id):
+                if tunnel["enabled"] and tunnel["vxlan_interface"] and not _group_of(tunnel):
+                    try:
+                        _add_peers(container.exec_run, tunnel["vxlan_interface"], tunnel["remote_peers"])
+                    except Exception as exc:
+                        logger.debug("[VXLAN] Peers of %s: %s", tunnel["vxlan_interface"], exc)
+    if _tunnels_in_row(device_id):
+        threading.Thread(target=again, daemon=True).start()
+
+
+def _group_of(config: Dict[str, Any]) -> str:
+    return config.get("multicast_group") or config.get("vxlan_multicast_group") or ""
 
 
 def tunnels_of(raw_config: Any) -> List[Dict[str, Any]]:
@@ -336,7 +438,16 @@ def ensure_vxlan_interface(
         return {"success": False, "error": (
             f"the server itself is reached over {taken[0]}. Use another "
             f"VNI, VLAN or interface name")}
-    other = _taken_by(vni, config)
+    wrong = _no_endpoints(local_ip, remote_peers)
+    if wrong:
+        return {"success": False, "error": wrong}
+    if not config["vxlan_interface"]:   # in the row, when the request leaves it out
+        config["vxlan_interface"] = next(
+            (t["vxlan_interface"] for t in _tunnels_in_row(device_id) if t["vni"] == vni), "")
+    other = _name_taken(device_id, config["vxlan_interface"])
+    if other:
+        return {"success": False, "error": f"{other}. Use another interface name"}
+    other = _vni_taken(device_id, config)
     if other:
         return {"success": False, "error": f"VNI {vni} is in use by {other}. Use another VNI"}
 
@@ -350,6 +461,11 @@ def ensure_vxlan_interface(
         )
         config["vxlan_interface"] = vxlan_iface
         remote_ip = remote_peers[0]
+        # Of no device any more, or it would be in use. Linux makes no second
+        # tunnel with this VNI.
+        for left in _find_vxlan_interfaces_by_vni(vni):
+            if left != vxlan_iface:
+                _safe_delete_interface(left)
         try:
             _ensure_vxlan_in_container_iproute(
                 container_name=container_name,
@@ -512,13 +628,17 @@ def tear_down_vxlan_interface(
     bridge_name = f"br{vni}" if vni else None
     if bridge_name in kept:
         bridge_name = None
-    other = _taken_by(vni, {**config, "vxlan_interface": iface})
+    other = _vni_taken(device_id, {**config, "vxlan_interface": iface})
+    if _name_taken(device_id, iface):
+        iface = None
     if other:
         logger.warning("[VXLAN CLEANUP] br%s and veth%s stay: VNI %s is in use by %s", vni, vni, vni, other)
         kept, bridge_name = [*kept, f"br{vni}", f"veth{vni}", svi_name], None
 
     if container_name and frr_manager and not _is_running(frr_manager, container_name):
         container_name = None       # the interfaces are the server's, and still there
+    if not other:
+        give_back_the_vlan(config, container_name, frr_manager)
 
     if container_name and frr_manager:
         try:
@@ -560,7 +680,6 @@ def tear_down_vxlan_interface(
                     if result.exit_code == 0:
                         output = result.output.decode("utf-8", errors="ignore") if isinstance(result.output, bytes) else str(result.output)
                         # Parse bridge link output to find veth interfaces
-                        import re
                         for line in output.split('\n'):
                             if 'veth' in line.lower():
                                 # Extract interface name (format: "NNN: vethA@vethB: ..." or "vethA@vethB")
@@ -579,7 +698,6 @@ def tear_down_vxlan_interface(
                     )
                     if result2.exit_code == 0:
                         output2 = result2.output.decode("utf-8", errors="ignore") if isinstance(result2.output, bytes) else str(result2.output)
-                        import re
                         for line in output2.split('\n'):
                             if ':' in line and 'veth' in line.lower():
                                 # Extract interface name (format: "NNN: ifname@peer: ...")
@@ -646,7 +764,6 @@ def tear_down_vxlan_interface(
                             )
                             if result.exit_code == 0:
                                 output = result.output.decode("utf-8", errors="ignore") if isinstance(result.output, bytes) else str(result.output)
-                                import re
                                 for line in output.split('\n'):
                                     if ':' in line:
                                         match = re.search(r':\s+([^:@\s]+)', line)
@@ -667,7 +784,6 @@ def tear_down_vxlan_interface(
                             logger.info("[VXLAN CLEANUP] ✅ Successfully removed bridge %s from container %s", bridge_name, container_name)
                             
                             # Verify bridge was removed
-                            import time
                             time.sleep(0.5)  # Brief wait for kernel to process
                             if not _container_ip_exists(frr_manager, container_name, bridge_name):
                                 logger.info("[VXLAN CLEANUP] ✅ Verified bridge %s was removed", bridge_name)
@@ -826,16 +942,41 @@ def _device_vrf_args(container_name: str) -> list:
     return []
 
 
-def _give_back_the_vlan(frr_manager: Any, container_name: str, vlan_id: int, mac: str, address: str) -> None:
+def _svi_mac(vni: int, vlan_id: int) -> str:
+    # v0.5.259 (audit VXLAN-2): XOR, a sum could be more than one byte.
+    return f"aa:bb:cc:00:{(vni >> 8) & 0xff:02x}:{((vni & 0xff) ^ (vlan_id & 0xff)) & 0xff:02x}"
+
+
+def _svi_address(config: Dict[str, Any]) -> str:
+    """The address of the tunnel (bridge_svi_ip) with its mask. FRR takes the
+    VNI for a layer 2 one, and announces MACs, only when it has one."""
+    vni, given, subnet = config["vni"], config.get("bridge_svi_ip"), config.get("bridge_svi_subnet")
+    if given:
+        return given if "/" in given else f"{given}/{(subnet or '24').split('/')[-1]}"
+    if subnet:
+        try:
+            network = ipaddress.IPv4Network(subnet, strict=False)
+            return f"{network.network_address + 100}/{network.prefixlen}"
+        except ValueError:
+            return "10.0.0.100/24"
+    # v0.5.259 (audit VXLAN-3): all 24 bits of the VNI, each in its byte
+    return f"10.{(vni >> 16) & 0xff}.{(vni >> 8) & 0xff}.{vni & 0xff}/24"
+
+
+def give_back_the_vlan(config: Dict[str, Any], container_name: Optional[str] = None, frr_manager: Any = None) -> None:
     """Before v0.5.428 the SVI was called vlan<ID>, and a VLAN of a card with
     that name was taken for it. Its MAC, still the SVI's, tells."""
-    name = f"vlan{vlan_id}"
+    vni, vlan_id = config.get("vni"), config.get("vlan_id")
+    if not vni or not vlan_id or vlan_id < 1:
+        return
+    name, address = f"vlan{vlan_id}", _svi_address(config)
     try:
         shown = subprocess.run(["ip", "addr", "show", "dev", name], capture_output=True, text=True).stdout or ""
-        if f"link/ether {mac} " not in shown or f"inet {address} " not in shown:
+        if f"link/ether {_svi_mac(vni, vlan_id)} " not in shown or f"inet {address} " not in shown:
             return
-        _run_vtysh(frr_manager, container_name, [
-            "configure terminal", f"interface {name}", f"no ip address {address}", "end"])
+        if container_name and frr_manager:
+            _run_vtysh(frr_manager, container_name, [
+                "configure terminal", f"interface {name}", f"no ip address {address}", "end"])
         subprocess.run(["ip", "addr", "del", address, "dev", name], capture_output=True, text=True)
         logger.info("[VXLAN] Took the address %s of the tunnel off %s", address, name)
     except Exception as exc:
@@ -892,172 +1033,103 @@ def _ensure_vxlan_in_container_iproute(
     except Exception as cleanup_exc:
         logger.debug("[VXLAN] Cleanup of old interfaces failed (non-critical): %s", cleanup_exc)
     
-    # Check existence and configuration
-    exists = _container_ip_exists(frr_manager, container_name, iface)
-    needs_recreation = False
-    
-    if exists:
-        # Check if the interface has a multicast group (required for Type-3 routes)
-        # If it only has 'remote', we need to recreate it with 'group'
+    # Made again each time: Linux changes neither the addresses nor the group
+    # nor the card of one that is there.
+    if _container_ip_exists(frr_manager, container_name, iface):
         try:
-            container = frr_manager.client.containers.get(container_name)
-            check_result = container.exec_run(["ip", "-d", "link", "show", iface])
-            check_output = check_result.output.decode("utf-8", errors="ignore") if isinstance(check_result.output, bytes) else str(check_result.output)
-            
-            # Find the VXLAN configuration line (contains "vxlan id")
-            vxlan_line = None
-            for line in check_output.split('\n'):
-                if 'vxlan id' in line.lower():
-                    vxlan_line = line.lower()
-                    break
-            
-            # Check if VXLAN line has 'group' (multicast)
-            # Also check for 'nolearning' flag which prevents MAC learning (required for L2 VNI)
-            # Note: We check the VXLAN line specifically, not the entire output, because
-            # "group" appears elsewhere (e.g., "group default" in interface flags)
-            if vxlan_line:
-                vxlan_tokens = vxlan_line.split()
-                has_group_in_vxlan = ' group ' in vxlan_line or 'group' in vxlan_tokens  # Check for "group" as a VXLAN parameter
-                has_nolearning = ' nolearning ' in vxlan_line or 'nolearning' in vxlan_tokens  # Check for "nolearning" flag
-                
-                if not has_group_in_vxlan:
-                    logger.info("[VXLAN] Interface %s is made again, with the peers of now", iface)
-                    needs_recreation = True
-                elif f" dev {underlay} ".lower() not in f"{vxlan_line} ":
-                    logger.info("[VXLAN] Interface %s does not use %s, needs recreation", iface, underlay)
-                    needs_recreation = True
-                elif has_nolearning:
-                    logger.info("[VXLAN] Interface %s exists with 'nolearning' flag, needs recreation with MAC learning enabled for L2 VNI", iface)
-                    needs_recreation = True
-                elif has_group_in_vxlan:
-                    logger.debug("[VXLAN] Interface %s already has multicast group configured", iface)
-            else:
-                # Couldn't find VXLAN line, assume it needs recreation to be safe
-                logger.warning("[VXLAN] Could not find VXLAN configuration line for interface %s, assuming recreation needed", iface)
-                needs_recreation = True
-        except Exception as check_exc:
-            logger.warning("[VXLAN] Failed to check interface configuration: %s", check_exc)
-            # If we can't check, assume it needs recreation to be safe
-            needs_recreation = True
-    
-    use_multicast = True        # an interface that stays has a group
-    if not exists or needs_recreation:
-        if needs_recreation:
-            try:
-                logger.info("[VXLAN] Deleting existing interface %s to recreate it", iface)
-                _container_ip(frr_manager, container_name, ["ip", "link", "del", iface])
-            except Exception as del_exc:
-                logger.warning("[VXLAN] Failed to delete existing interface %s: %s", iface, del_exc)
-                # Continue anyway - the create might fail and we'll handle it
-        cfg_remote_peers = []
-        cfg_multicast_group = None
-        if vxlan_config:
-            cfg_remote_peers = vxlan_config.get("remote_peers") or []
-            cfg_multicast_group = vxlan_config.get("multicast_group") or vxlan_config.get("vxlan_multicast_group")
-        # Default behavior: use unicast VXLAN when remote peers are provided (ingress replication).
-        # Only fall back to multicast when explicitly requested or when no peers exist (legacy behavior).
-        # v0.5.259 (audit VXLAN-7): pre-fix used `239.0.0.{vni % 255}`
-        # (a) `%255` (not %256) mapped VNI 0/255/510 → `239.0.0.0`,
-        # the network address — unusable as a multicast group; and
-        # (b) cross-VNI collisions every 255 VNIs floods BUM
-        # traffic between unrelated tenants (peers filter by VNI
-        # but the CPU cost is real). Use the full 24-bit VNI across
-        # the /8 slot and avoid `.0` / `.255`.
-        def _vxlan_default_mcast_group(_v: int) -> str:
-            low = _v & 0xff
-            if low == 0:
-                low = 1
-            elif low == 255:
-                low = 254
-            return f"239.{(_v >> 16) & 0xff}.{(_v >> 8) & 0xff}.{low}"
+            logger.info("[VXLAN] Deleting existing interface %s to recreate it", iface)
+            _container_ip(frr_manager, container_name, ["ip", "link", "del", iface])
+        except Exception as del_exc:
+            logger.warning("[VXLAN] Failed to delete existing interface %s: %s", iface, del_exc)
+            # Continue anyway - the create might fail and we'll handle it
+    cfg_remote_peers = []
+    cfg_multicast_group = None
+    if vxlan_config:
+        cfg_remote_peers = vxlan_config.get("remote_peers") or []
+        cfg_multicast_group = _group_of(vxlan_config)
+    # Default behavior: use unicast VXLAN when remote peers are provided (ingress replication).
+    # Only fall back to multicast when explicitly requested or when no peers exist (legacy behavior).
+    # v0.5.259 (audit VXLAN-7): pre-fix used `239.0.0.{vni % 255}`
+    # (a) `%255` (not %256) mapped VNI 0/255/510 → `239.0.0.0`,
+    # the network address — unusable as a multicast group; and
+    # (b) cross-VNI collisions every 255 VNIs floods BUM
+    # traffic between unrelated tenants (peers filter by VNI
+    # but the CPU cost is real). Use the full 24-bit VNI across
+    # the /8 slot and avoid `.0` / `.255`.
+    def _vxlan_default_mcast_group(_v: int) -> str:
+        low = _v & 0xff
+        if low == 0:
+            low = 1
+        elif low == 255:
+            low = 254
+        return f"239.{(_v >> 16) & 0xff}.{(_v >> 8) & 0xff}.{low}"
 
-        use_multicast = bool(cfg_multicast_group)
-        if not cfg_remote_peers and not use_multicast:
-            cfg_multicast_group = _vxlan_default_mcast_group(vni)
-            use_multicast = True
+    use_multicast = bool(cfg_multicast_group)
+    if not cfg_remote_peers and not use_multicast:
+        cfg_multicast_group = _vxlan_default_mcast_group(vni)
+        use_multicast = True
 
-        # Without `remote`: FRR takes that address for a multicast group, and
-        # announces no Type-3 route, so no peer sends its broadcasts here. The
-        # peers get their entries in the FDB below.
-        unicast_cmd = [
+    # Without `remote`: FRR takes that address for a multicast group, and
+    # announces no Type-3 route, so no peer sends its broadcasts here. The
+    # peers get their entries in the FDB below.
+    unicast_cmd = [
+        "ip", "link", "add", iface, "type", "vxlan",
+        "id", str(vni),
+        "local", local_ip,
+        "dev", underlay,
+        "dstport", str(udp_port),
+    ]
+    if use_multicast:
+        multicast_group = cfg_multicast_group or _vxlan_default_mcast_group(vni)
+        base_cmd = [
             "ip", "link", "add", iface, "type", "vxlan",
             "id", str(vni),
             "local", local_ip,
+            "group", multicast_group,
             "dev", underlay,
             "dstport", str(udp_port),
         ]
-        if use_multicast:
-            multicast_group = cfg_multicast_group or _vxlan_default_mcast_group(vni)
-            base_cmd = [
-                "ip", "link", "add", iface, "type", "vxlan",
-                "id", str(vni),
-                "local", local_ip,
-                "group", multicast_group,
-                "dev", underlay,
-                "dstport", str(udp_port),
-            ]
-            logger.debug("[VXLAN] Creating %s with multicast group %s (VNI %s)", iface, multicast_group, vni)
-        else:
-            base_cmd = unicast_cmd
-            logger.debug("[VXLAN] Creating %s in unicast mode (remote %s, VNI %s)", iface, remote_ip, vni)
-        
-        try:
-            # CRITICAL: Do NOT use 'nolearning' flag - MAC learning is required
-            _container_ip(frr_manager, container_name, base_cmd)
-        except Exception as exc:
-            msg = str(exc)
-            if use_multicast and ("Attribute failed policy validation" in msg or "Operation not supported" in msg):
-                # Retry once (some kernels momentarily reject multicast config)
-                try:
-                    _container_ip(frr_manager, container_name, base_cmd)
-                except Exception as exc2:
-                    logger.warning("[VXLAN] Multicast group configuration failed, falling back to remote-only: %s", exc2)
+        logger.debug("[VXLAN] Creating %s with multicast group %s (VNI %s)", iface, multicast_group, vni)
+    else:
+        base_cmd = unicast_cmd
+        logger.debug("[VXLAN] Creating %s in unicast mode (remote %s, VNI %s)", iface, remote_ip, vni)
+    
+    try:
+        # CRITICAL: Do NOT use 'nolearning' flag - MAC learning is required
+        _container_ip(frr_manager, container_name, base_cmd)
+    except Exception as exc:
+        msg = str(exc)
+        if use_multicast and ("Attribute failed policy validation" in msg or "Operation not supported" in msg):
+            # Retry once (some kernels momentarily reject multicast config)
+            try:
+                _container_ip(frr_manager, container_name, base_cmd)
+            except Exception as exc2:
+                logger.warning("[VXLAN] Multicast group configuration failed, falling back to remote-only: %s", exc2)
+                _container_ip(frr_manager, container_name, unicast_cmd)
+                use_multicast = False
+        elif "File exists" in msg or "A VXLAN device with the specified VNI already exists" in msg:
+            try:
+                _container_ip(frr_manager, container_name, ["ip", "link", "del", iface])
+            except Exception:
+                pass
+            try:
+                _container_ip(frr_manager, container_name, base_cmd)
+            except Exception as exc2:
+                if use_multicast:
+                    logger.warning("[VXLAN] Multicast group configuration failed after recreate, falling back to remote-only: %s", exc2)
                     _container_ip(frr_manager, container_name, unicast_cmd)
                     use_multicast = False
-            elif "File exists" in msg or "A VXLAN device with the specified VNI already exists" in msg:
-                try:
-                    _container_ip(frr_manager, container_name, ["ip", "link", "del", iface])
-                except Exception:
-                    pass
-                try:
-                    _container_ip(frr_manager, container_name, base_cmd)
-                except Exception as exc2:
-                    if use_multicast:
-                        logger.warning("[VXLAN] Multicast group configuration failed after recreate, falling back to remote-only: %s", exc2)
-                        _container_ip(frr_manager, container_name, unicast_cmd)
-                        use_multicast = False
-                    else:
-                        raise
-            else:
-                raise
+                else:
+                    raise
+        else:
+            raise
     # Bring up
     _container_ip(frr_manager, container_name, ["ip", "link", "set", iface, "up"])
 
-    # v0.5.263 (audit VXLAN-6): head-end / ingress-replication BUM
-    # (RFC 7348 §4.2) needs one FDB entry per remote VTEP:
-    #   bridge fdb append 00:00:00:00:00:00 dev <vxlan> dst <peer>
+    # v0.5.263 (audit VXLAN-6): the broadcasts (ingress replication)
     if not use_multicast:
-        for _peer in dict.fromkeys([remote_ip, *((vxlan_config or {}).get("remote_peers") or [])]):
-            if not _peer:
-                continue
-            try:
-                _container_ip(frr_manager, container_name, [
-                    "bridge", "fdb", "append",
-                    "00:00:00:00:00:00",
-                    "dev", iface,
-                    "dst", str(_peer),
-                ])
-                logger.info(
-                    "[VXLAN] head-end FDB entry: %s → %s (VNI %s)",
-                    iface, _peer, vni,
-                )
-            except Exception as _fdb_exc:
-                if "File exists" not in str(_fdb_exc):
-                    logger.warning(
-                        "[VXLAN] failed to add FDB entry for peer %s "
-                        "on %s (VNI %s): %s",
-                        _peer, iface, vni, _fdb_exc,
-                    )
+        _add_peers(lambda cmd: _container_ip(frr_manager, container_name, cmd), iface,
+                   [remote_ip, *((vxlan_config or {}).get("remote_peers") or [])])
 
     # Get VLAN ID from config if provided (for VLAN-aware mode)
     vlan_id = None
@@ -1133,11 +1205,12 @@ def _ensure_vxlan_in_container_iproute(
                 except Exception as cleanup_exc:
                     logger.debug("[VXLAN] Failed to clean up old bridge (non-critical): %s", cleanup_exc)
             
-            # Try to create bridge via ip link (if it doesn't exist)
+            # Try to create bridge via ip link (if it doesn't exist). With its MAC,
+            # which stays the same and tells that the bridge is a tunnel's.
             # Create plain bridge (no VLAN filtering) by default for better compatibility
             # "File exists" errors are expected and can be ignored
             try:
-                _container_ip(frr_manager, container_name, ["ip", "link", "add", "name", bridge_name, "type", "bridge"])
+                _container_ip(frr_manager, container_name, ["ip", "link", "add", "name", bridge_name, "address", _bridge_mac(vni), "type", "bridge"])
                 logger.info("[VXLAN] ✅ Created new plain bridge %s (no VLAN filtering)", bridge_name)
             except Exception as create_exc:
                 create_exc_str = str(create_exc)
@@ -1180,14 +1253,6 @@ def _ensure_vxlan_in_container_iproute(
                     logger.info("[VXLAN] Added VLAN %s to bridge %s (self, tagged)", vlan_id, bridge_name)
                 except Exception as vlan_exc:
                     logger.warning("[VXLAN] Failed to configure VLAN-aware mode on bridge %s: %s", bridge_name, vlan_exc)
-            
-            # A MAC that stays the same, and tells that the bridge is a tunnel's
-            try:
-                bridge_mac = _bridge_mac(vni)
-                _container_ip(frr_manager, container_name, ["ip", "link", "set", bridge_name, "addr", bridge_mac])
-                logger.debug("[VXLAN] Set bridge MAC address %s for %s", bridge_mac, bridge_name)
-            except Exception as mac_exc:
-                logger.debug("[VXLAN] Could not set bridge MAC address (non-critical): %s", mac_exc)
             
             # Bring bridge up (before configuring VLANs if VLAN-aware mode)
             try:
@@ -1290,82 +1355,8 @@ def _ensure_vxlan_in_container_iproute(
         # IMPORTANT: Bridge SVI should use a DIFFERENT subnet from loopback/VTEP IPs
         # This prevents routing conflicts and allows proper separation of overlay/underlay
         try:
-            import ipaddress
-            
-            # Check if bridge SVI IP/subnet is explicitly configured
-            bridge_svi_ip = vxlan_config.get("bridge_svi_ip") if vxlan_config else None
-            bridge_svi_subnet = vxlan_config.get("bridge_svi_subnet") if vxlan_config else None
-            
-            if bridge_svi_ip:
-                # Use explicitly configured bridge SVI IP
-                # Check if IP already contains prefix (e.g., "20.0.0.100/24")
-                if '/' in str(bridge_svi_ip):
-                    # IP already has prefix, use it as-is
-                    svi_ip_str = str(bridge_svi_ip)
-                    logger.info("[VXLAN] Using explicitly configured bridge SVI IP (with prefix): %s", svi_ip_str)
-                elif bridge_svi_subnet:
-                    # Validate subnet format (e.g., "24" or "192.168.100.0/24")
-                    try:
-                        if '/' in bridge_svi_subnet:
-                            svi_ip_str = f"{bridge_svi_ip}/{bridge_svi_subnet.split('/')[-1]}"
-                        else:
-                            # Assume it's a prefix length
-                            svi_ip_str = f"{bridge_svi_ip}/{bridge_svi_subnet}"
-                    except Exception:
-                        svi_ip_str = f"{bridge_svi_ip}/24"
-                    logger.info("[VXLAN] Using explicitly configured bridge SVI IP: %s", svi_ip_str)
-                else:
-                    # Use /24 as default if subnet not specified
-                    svi_ip_str = f"{bridge_svi_ip}/24"
-                    logger.info("[VXLAN] Using explicitly configured bridge SVI IP: %s", svi_ip_str)
-            elif bridge_svi_subnet:
-                # Only subnet provided, derive IP from subnet
-                try:
-                    subnet_network = ipaddress.IPv4Network(bridge_svi_subnet, strict=False)
-                    # Use .100 as the host IP in the subnet
-                    svi_ip = str(subnet_network.network_address + 100)
-                    svi_ip_str = f"{svi_ip}/{subnet_network.prefixlen}"
-                    logger.info("[VXLAN] Using bridge SVI subnet %s, derived IP: %s", bridge_svi_subnet, svi_ip_str)
-                except Exception:
-                    # Fallback to default
-                    svi_ip_str = "10.0.0.100/24"
-                    logger.warning("[VXLAN] Failed to parse bridge_svi_subnet %s, using default: %s", bridge_svi_subnet, svi_ip_str)
-            else:
-                # No explicit configuration - use a different subnet from loopback/VTEP
-                # Default: Use 10.0.0.0/24 subnet for bridge SVI (different from typical loopback subnets)
-                # This ensures bridge SVI is in a separate subnet from VTEP/loopback IPs
-                try:
-                    local_ip_obj = ipaddress.IPv4Address(local_ip)
-                    # Check if local_ip is in common loopback ranges
-                    if local_ip_obj in ipaddress.IPv4Network("192.255.0.0/16") or \
-                       local_ip_obj in ipaddress.IPv4Network("192.168.0.0/16"):
-                        # Use 10.0.0.0/24 for bridge SVI (different subnet)
-                        # v0.5.259 (audit VXLAN-3): `100 + (vni % 256)` overflows the 0-255
-                        # byte range for vni % 256 >= 156, producing invalid IPs like
-                        # `10.0.0.256/24` (VNI 156) or `10.0.19.336/24` (VNI 5100).
-                        # `ip addr add` rejected these silently → SVI never came up
-                        # → EVPN Type-2 routes never advertised (silent blackhole).
-                        # Bijective mapping: full 24-bit VNI spread across the /8.
-                        svi_ip_str = f"10.{(vni >> 16) & 0xff}.{(vni >> 8) & 0xff}.{vni & 0xff}/24"
-                    else:
-                        # For other ranges, use a derived subnet
-                        # Use 10.0.0.0/24 as base, vary based on VNI
-                        # v0.5.259 (audit VXLAN-3): `100 + (vni % 256)` overflows the 0-255
-                        # byte range for vni % 256 >= 156, producing invalid IPs like
-                        # `10.0.0.256/24` (VNI 156) or `10.0.19.336/24` (VNI 5100).
-                        # `ip addr add` rejected these silently → SVI never came up
-                        # → EVPN Type-2 routes never advertised (silent blackhole).
-                        # Bijective mapping: full 24-bit VNI spread across the /8.
-                        svi_ip_str = f"10.{(vni >> 16) & 0xff}.{(vni >> 8) & 0xff}.{vni & 0xff}/24"
-                    logger.info("[VXLAN] Using default bridge SVI subnet (separate from VTEP): %s", svi_ip_str)
-                except Exception:
-                    # Fallback: use a default subnet different from common loopback ranges.
-                    # v0.5.259 (audit VXLAN-3): use the bijective 24-bit
-                    # mapping here too so the exception path doesn't
-                    # regress to the overflow-prone `100 + (vni%256)`.
-                    svi_ip_str = f"10.{(vni >> 16) & 0xff}.{(vni >> 8) & 0xff}.{vni & 0xff}/24"
-                    logger.info("[VXLAN] Using fallback bridge SVI IP: %s", svi_ip_str)
-            
+            svi_ip_str = _svi_address({"vni": vni, **(vxlan_config or {})})
+
             # For VLAN-aware bridges, create a VLAN subinterface as the SVI (per FRR EVPN documentation)
             # For plain bridges, use the bridge itself as the SVI
             svi_interface = bridge_name  # Default: use bridge as SVI
@@ -1373,7 +1364,6 @@ def _ensure_vxlan_in_container_iproute(
                 # VLAN-aware mode: Create VLAN subinterface as SVI (per FRR EVPN best practices)
                 # According to FRR docs: "In Linux an SVI can either be a traditional bridge or a VLAN subinterface of a VLAN-aware bridge"
                 vlan_svi_name = _svi_name(vni, vlan_id)
-                vlan_svi_mac = f"aa:bb:cc:00:{(vni >> 8) & 0xff:02x}:{((vni & 0xff) ^ (vlan_id & 0xff)) & 0xff:02x}"
                 try:
                     # Check if VLAN subinterface already exists
                     try:
@@ -1386,18 +1376,8 @@ def _ensure_vxlan_in_container_iproute(
                     
                     # Set unique MAC address for VLAN subinterface (per FRR docs recommendation)
                     try:
-                        # Use bridge MAC with VLAN ID in last octet for uniqueness.
-                        # v0.5.259 (audit VXLAN-2): pre-fix used
-                        # `(vni & 0xff) + (vlan_id & 0xff)` for the last octet,
-                        # which overflows to 3+ hex digits for values > 255
-                        # (e.g. VNI 5000 low=0x88 + VLAN 200 = 0x150 → invalid
-                        # `aa:bb:cc:00:13:150`). `ip link set addr` failed and
-                        # the "non-critical" swallow below left the interface
-                        # with an arbitrary MAC. XOR keeps the last octet
-                        # inside the byte range while still varying with both
-                        # VNI and VLAN.
-                        _container_ip(frr_manager, container_name, ["ip", "link", "set", vlan_svi_name, "addr", vlan_svi_mac])
-                        logger.debug("[VXLAN] Set VLAN subinterface MAC address %s", vlan_svi_mac)
+                        _container_ip(frr_manager, container_name, ["ip", "link", "set", vlan_svi_name, "addr", _svi_mac(vni, vlan_id)])
+                        logger.debug("[VXLAN] Set the MAC address of %s", vlan_svi_name)
                     except Exception as mac_exc:
                         logger.debug("[VXLAN] Could not set VLAN subinterface MAC (non-critical): %s", mac_exc)
                     
@@ -1417,8 +1397,7 @@ def _ensure_vxlan_in_container_iproute(
                     _container_ip(frr_manager, container_name, [
                         "bridge", "vlan", "add", "vid", str(vlan_id), "dev", bridge_name, "self", "pvid", "untagged"])
             
-            if vlan_id and vlan_id > 0:
-                _give_back_the_vlan(frr_manager, container_name, vlan_id, vlan_svi_mac, svi_ip_str)
+            give_back_the_vlan(vxlan_config or {}, container_name, frr_manager)
 
             # Flush any existing addresses on SVI interface before adding SVI IP (ensures clean state)
             try:
@@ -1510,7 +1489,7 @@ def _ensure_vxlan_in_container_iproute(
         # First, check FRR's routing table via vtysh to see if OSPF/BGP/ISIS has the route
         has_protocol_route = False
         try:
-            frr_route_result = container.exec_run(["vtysh", "-c", f"show ip route {remote_ip}"])
+            frr_route_result = container.exec_run(["vtysh", "-c", f"show {'ipv6' if ':' in remote_ip else 'ip'} route {remote_ip}"])
             frr_route_output = frr_route_result.output.decode("utf-8", errors="ignore") if isinstance(frr_route_result.output, bytes) else str(frr_route_result.output)
             
             # Check if route exists via a routing protocol (not kernel/connected)
@@ -1535,7 +1514,7 @@ def _ensure_vxlan_in_container_iproute(
         if has_protocol_route:
             try:
                 # Try to remove kernel route if it exists
-                _container_ip(frr_manager, container_name, ["ip", "route", "del", f"{remote_ip}/32"] + vrf_args)
+                _container_ip(frr_manager, container_name, ["ip", "route", "del", f"{remote_ip}/{128 if ':' in remote_ip else 32}"] + vrf_args)
                 logger.debug("[VXLAN] Removed kernel route to %s to allow %s route to be used", remote_ip, "protocol")
             except Exception:
                 pass  # Route might not exist, ignore
@@ -1558,7 +1537,7 @@ def _ensure_vxlan_in_container_iproute(
             # Only add/replace static route if required
             if needs_route:
                 route_iface = underlay
-                route_cmd = ["ip", "route", "replace", f"{remote_ip}/32"]
+                route_cmd = ["ip", "route", "replace", f"{remote_ip}/{128 if ':' in remote_ip else 32}"]
                 if local_prefix and _remote_in_local_subnet(local_ip, remote_ip, local_prefix):
                     route_cmd.extend(["dev", route_iface])
                 elif underlay_gateway:
@@ -1586,7 +1565,7 @@ def _ensure_vxlan_in_container_iproute(
                                         gateway = parts[idx + 1]
                                         break
                         if gateway:
-                            _container_ip(frr_manager, container_name, ["ip", "route", "replace", f"{remote_ip}/32", "via", gateway, "dev", route_iface] + vrf_args)
+                            _container_ip(frr_manager, container_name, ["ip", "route", "replace", f"{remote_ip}/{128 if ':' in remote_ip else 32}", "via", gateway, "dev", route_iface] + vrf_args)
                             logger.debug("[VXLAN] Added host route to remote endpoint %s via gateway %s (fallback)", remote_ip, gateway)
                         else:
                             logger.warning("[VXLAN] Could not determine gateway for remote endpoint %s: %s", remote_ip, exc)
@@ -1595,6 +1574,22 @@ def _ensure_vxlan_in_container_iproute(
     except Exception as check_exc:
         logger.warning("[VXLAN] Could not check existing routes for remote endpoint %s: %s", remote_ip, check_exc)
     
+    # What follows takes every MAC for one of the first peer. With more peers
+    # that is wrong: zebra knows the peer of each MAC from the Type-2 routes,
+    # and Linux learns the others. The ones in the settings are set here.
+    peers = (vxlan_config or {}).get("remote_peers") or []
+    if len(peers) > 1:
+        macs, addresses = ((vxlan_config.get(key) or {}) for key in ("remote_peer_macs", "remote_peer_svi_ips"))
+        for peer in peers:
+            if macs.get(peer):
+                _container_ip(frr_manager, container_name, [
+                    "bridge", "fdb", "replace", macs[peer], "dev", iface, "dst", peer, "self", "permanent"])
+            if macs.get(peer) and addresses.get(peer):
+                _container_ip(frr_manager, container_name, [
+                    "ip", "neigh", "replace", addresses[peer].split("/")[0], "lladdr", macs[peer],
+                    "dev", _svi_name(vni, vlan_id), "nud", "permanent"])
+        return
+
     # Configure ARP and FDB entries for remote VXLAN peers to fix INCOMPLETE ARP issues
     # This is required for proper VXLAN traffic forwarding
     # The MAC address should ideally come from EVPN Type-2 routes, but can be configured manually
@@ -1737,33 +1732,6 @@ def _ensure_vxlan_in_container_iproute(
                             break
             except Exception as evpn_query_exc:
                 logger.debug("[VXLAN] Could not query EVPN routes for MAC: %s", evpn_query_exc)
-        
-        # If MAC still not found, try to query EVPN MAC table directly
-        if not remote_mac and remote_svi_ip:
-            try:
-                container = frr_manager.client.containers.get(container_name)
-                # Query EVPN MAC table for the VNI
-                evpn_mac_result = container.exec_run(["vtysh", "-c", f"show evpn mac vni {vni}"])
-                evpn_mac_output = evpn_mac_result.output.decode("utf-8", errors="ignore") if isinstance(evpn_mac_result.output, bytes) else str(evpn_mac_result.output)
-                
-                # Parse MAC table to find remote MACs
-                # Format: MAC               Type   Flags Intf/Remote ES/VTEP            VLAN  Seq #'s
-                #         24:5d:92:a7:65:06 remote      192.168.0.1                          0/0
-                # Note: The VTEP shown here is the BGP next-hop, not the actual VTEP IP
-                # We need to get the actual VTEP IP from the Type-3 route
-                for line in evpn_mac_output.split('\n'):
-                    if 'remote' in line.lower():
-                        # Try to extract MAC address (first column)
-                        parts = line.split()
-                        if len(parts) >= 1:
-                            mac_candidate = parts[0].strip()
-                            # Validate MAC format (xx:xx:xx:xx:xx:xx)
-                            if len(mac_candidate.split(':')) == 6:
-                                remote_mac = mac_candidate
-                                logger.info("[VXLAN] Found MAC %s from EVPN MAC table", remote_mac)
-                                break
-            except Exception as evpn_mac_exc:
-                logger.debug("[VXLAN] Could not query EVPN MAC table: %s", evpn_mac_exc)
         
         # Get the actual VTEP IP from Type-3 route OrigIP field (not BGP next-hop)
         # Type-3 route format: [3]:[EthTag]:[IPlen]:[OrigIP] where OrigIP is the actual VTEP IP
@@ -2524,6 +2492,15 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
             logger.debug("[VXLAN ARP/FDB] Missing VNI or remote peers")
             return False
         
+        # zebra puts the MACs of the Type-2 routes into the FDB and the neighbor
+        # table, each with its own peer. What follows is for one peer whose
+        # routes zebra did not take: it could not tell several peers apart.
+        container = frr_manager.client.containers.get(container_name)
+        known = container.exec_run(["vtysh", "-c", f"show evpn mac vni {vni}"]).output
+        known = known.decode("utf-8", errors="ignore") if isinstance(known, bytes) else str(known)
+        if len(remote_peers) > 1 or re.search(r"^[0-9a-f:]{17}\s+remote\s", known, re.M):
+            return True
+
         bridge_name = f"br{vni}"
         remote_ip = remote_peers[0]  # Use first remote peer
         
@@ -2535,7 +2512,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
         
         # Get local SVI IP to derive remote SVI IP
         # In VLAN-aware mode, SVI IP is on VLAN subinterface, not bridge
-        container = frr_manager.client.containers.get(container_name)
         vlan_id = config.get("vlan_id")
         svi_interface = bridge_name  # Default: bridge
         if vlan_id and vlan_id > 0:
@@ -2588,7 +2564,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
         # downstream MAC lookup can try each remote peer. If the
         # operator wants explicit mapping, they can pass a
         # `remote_peer_svi_ips` map in the config; we honor it first.
-        import ipaddress
         _explicit_map = config.get("remote_peer_svi_ips")
         _remote_svi_candidates = []
         try:
@@ -2649,7 +2624,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
         # Parse EVPN output to find MAC for remote SVI IP
         # Format: [2]:[EthTag]:[48]:[MAC]:[32]:[IP]
         # Example: [2]:[5000]:[48]:[24:5d:92:a7:65:06]:[32]:[10.0.0.101]
-        import re
         # v0.5.263 (audit VXLAN-10): accept BOTH `[32]` (IPv4) and
         # `[128]` (IPv6) prefix lengths and match either an IPv4
         # dotted-quad or an IPv6 colon-separated address in the
@@ -2747,7 +2721,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                                     # Delete zebra-managed entry
                                     _container_ip(frr_manager, container_name, ["ip", "neigh", "del", remote_svi_ip, "dev", iface])
                                     logger.info("[VXLAN ARP/FDB] ✅ Deleted existing zebra-managed ARP entry for %s on %s", remote_svi_ip, iface)
-                                    import time
                                     time.sleep(0.3)  # Give time for deletion to complete
                                     
                                     # CRITICAL: Also disable zebra from managing this ARP entry
@@ -2785,7 +2758,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                 try:
                     type3_result = container.exec_run(["vtysh", "-c", "show bgp l2vpn evpn route type multicast"])
                     type3_output = type3_result.output.decode("utf-8", errors="ignore") if isinstance(type3_result.output, bytes) else str(type3_result.output)
-                    import re
                     # Look for OrigIP in Type-3 route: [3]:[5000]:[32]:[192.168.250.1]
                     # The route format can be: *>i [3]:[5000]:[32]:[192.168.250.1]
                     for line in type3_output.split('\n'):
@@ -2815,7 +2787,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                     try:
                         evpn_vni_result = container.exec_run(["vtysh", "-c", f"show evpn vni {vni} detail"])
                         evpn_vni_output = evpn_vni_result.output.decode("utf-8", errors="ignore") if isinstance(evpn_vni_result.output, bytes) else str(evpn_vni_result.output)  # v0.5.259 (audit VXLAN-5): was `str(evpn_vni_output)` — self-reference → UnboundLocalError swallowed by outer except
-                        import re
                         in_remote_vteps = False
                         for line in evpn_vni_output.split('\n'):
                             if 'Remote VTEPs' in line:
@@ -2887,7 +2858,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                                     _container_ip(frr_manager, container_name, del_cmd)
                                     deleted_entries.append(f"{current_dst} (vlan {vlan_tag})" if vlan_tag else current_dst)
                                     logger.info("[VXLAN ARP/FDB] ✅ Deleted existing FDB entry with wrong VTEP %s", deleted_entries[-1])
-                                    import time
                                     time.sleep(0.2)  # Give time for deletion to complete
                                 except Exception as del_exc:
                                     logger.warning("[VXLAN ARP/FDB] Failed to delete FDB entry with dst %s: %s", current_dst, del_exc)
@@ -2960,7 +2930,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                                         route_output = route_result.output.decode("utf-8", errors="ignore") if isinstance(route_result.output, bytes) else str(route_result.output)
                                         
                                         # Extract interface from route output (e.g., "192.168.0.1 via 192.168.0.2 dev vlan20")
-                                        import re
                                         route_match = re.search(r'dev\s+(\S+)', route_output)
                                         if route_match:
                                             underlay_interface = route_match.group(1)
@@ -2974,7 +2943,6 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                                             route_result = container.exec_run(["ip", "route", "get", actual_vtep_ip])
                                             route_output = route_result.output.decode("utf-8", errors="ignore") if isinstance(route_result.output, bytes) else str(route_result.output)
                                             
-                                            import re
                                             route_match = re.search(r'dev\s+(\S+)', route_output)
                                             if route_match:
                                                 underlay_interface = route_match.group(1)
@@ -3047,199 +3015,9 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
             except Exception as fdb_exc:
                 logger.warning("[VXLAN ARP/FDB] Failed to configure FDB entry: %s", fdb_exc)
                 return False
-        else:
-            # Remote MAC not found for remote SVI IP, but we should still:
-            # 1. Extract VTEP IP from Type-3 routes
-            # 2. Try to find any remote MAC in the VNI from EVPN MAC table
-            # 3. Delete incorrect FDB entries with dst 0.0.0.0
-            logger.debug("[VXLAN ARP/FDB] Could not find MAC address for remote SVI IP %s in EVPN routes, trying alternative methods", remote_svi_ip)
-            
-            # Extract VTEP IP from Type-3 routes
-            actual_vtep_ip = remote_ip  # Default to remote_ip from config
-            try:
-                type3_result = container.exec_run(["vtysh", "-c", "show bgp l2vpn evpn route type multicast"])
-                type3_output = type3_result.output.decode("utf-8", errors="ignore") if isinstance(type3_result.output, bytes) else str(type3_result.output)
-                import re
-                for line in type3_output.split('\n'):
-                    if '[3]:' in line:
-                        origip_match = re.search(r'\[3\]:\[(\d+)\]:\[32\]:\[(\d+\.\d+\.\d+\.\d+)\]', line)
-                        if origip_match:
-                            eth_tag = origip_match.group(1)
-                            orig_ip = origip_match.group(2)
-                            # CRITICAL: Verify this route is for the correct VNI
-                            if str(eth_tag) != str(vni):
-                                continue
-                            local_ip = config.get("local_ip", "")
-                            if _is_plausible_vtep_ip(orig_ip, local_ip=local_ip):
-                                actual_vtep_ip = orig_ip
-                                logger.info("[VXLAN ARP/FDB] Extracted VTEP IP %s from Type-3 route OrigIP (VNI=%s)", actual_vtep_ip, vni)
-                                break
-            except Exception:
-                logger.debug("[VXLAN ARP/FDB] Could not extract VTEP IP from Type-3 routes")
-            
-            # Try to find any remote MAC in the VNI from EVPN MAC table
-            fallback_remote_mac = None
-            try:
-                evpn_mac_result = container.exec_run(["vtysh", "-c", f"show evpn mac vni {vni}"])
-                evpn_mac_output = evpn_mac_result.output.decode("utf-8", errors="ignore") if isinstance(evpn_mac_result.output, bytes) else str(evpn_mac_result.output)
-                
-                # Parse MAC table to find any remote MAC
-                # Format: MAC               Type   Flags Intf/Remote ES/VTEP            VLAN  Seq #'s
-                #         24:5d:92:a7:65:06 remote      192.168.0.1                          0/0
-                for line in evpn_mac_output.split('\n'):
-                    if 'remote' in line.lower():
-                        parts = line.split()
-                        if len(parts) >= 1:
-                            mac_candidate = parts[0].strip()
-                            # Validate MAC format (xx:xx:xx:xx:xx:xx)
-                            if len(mac_candidate.split(':')) == 6:
-                                fallback_remote_mac = mac_candidate
-                                logger.info("[VXLAN ARP/FDB] Found fallback remote MAC %s from EVPN MAC table for VNI %s", fallback_remote_mac, vni)
-                                break
-            except Exception as evpn_mac_exc:
-                logger.debug("[VXLAN ARP/FDB] Could not query EVPN MAC table for fallback MAC: %s", evpn_mac_exc)
-            
-            # Delete incorrect FDB entries with dst 0.0.0.0, even if we don't have a MAC yet
-            if actual_vtep_ip and actual_vtep_ip != '0.0.0.0' and actual_vtep_ip != remote_ip:
-                try:
-                    fdb_result = container.exec_run(["bridge", "fdb", "show", "dev", vxlan_iface])
-                    fdb_output = fdb_result.output.decode("utf-8", errors="ignore") if isinstance(fdb_result.output, bytes) else str(fdb_result.output)
-                    
-                    deleted_count = 0
-                    for line in fdb_output.split('\n'):
-                        if 'dst' in line and ('0.0.0.0' in line or '::' in line):
-                            # Extract MAC and VLAN from the line
-                            parts = line.split()
-                            mac_in_line = None
-                            vlan_tag = None
-                            current_dst = None
-                            
-                            for i, part in enumerate(parts):
-                                if part == 'dst' and i+1 < len(parts):
-                                    current_dst = parts[i+1]
-                                if part == 'vlan' and i+1 < len(parts):
-                                    try:
-                                        vlan_tag = int(parts[i+1])
-                                    except (ValueError, IndexError):
-                                        pass
-                            
-                            # MAC is typically the first field
-                            if len(parts) > 0:
-                                mac_candidate = parts[0]
-                                if len(mac_candidate.split(':')) == 6:
-                                    mac_in_line = mac_candidate
-                            
-                            # Delete entry with dst 0.0.0.0
-                            if mac_in_line and current_dst and (current_dst == '0.0.0.0' or current_dst == '::'):
-                                try:
-                                    del_cmd = ["bridge", "fdb", "del", mac_in_line, "dev", vxlan_iface, "dst", current_dst]
-                                    if vlan_tag:
-                                        del_cmd.extend(["vlan", str(vlan_tag)])
-                                    del_cmd.extend(["self"])
-                                    _container_ip(frr_manager, container_name, del_cmd)
-                                    deleted_count += 1
-                                    import time
-                                    time.sleep(0.2)
-                                except Exception:
-                                    pass
-                    
-                    if deleted_count > 0:
-                        logger.info("[VXLAN ARP/FDB] Deleted %d FDB entry/entries with invalid dst 0.0.0.0 for VNI %s", deleted_count, vni)
-                except Exception as fdb_cleanup_exc:
-                    logger.debug("[VXLAN ARP/FDB] Error cleaning up FDB entries: %s", fdb_cleanup_exc)
-            
-            # If we found a fallback MAC and valid VTEP IP, configure both ARP and FDB entries
-            if fallback_remote_mac and actual_vtep_ip and actual_vtep_ip != '0.0.0.0' and actual_vtep_ip != '::':
-                try:
-                    # Configure ARP entry using fallback MAC
-                    svi_interface_for_arp = bridge_name  # Default: bridge
-                    if vlan_id and vlan_id > 0:
-                        svi_interface_for_arp = _svi_name(vni, vlan_id)
-                        # Verify VLAN subinterface exists
-                        try:
-                            check_result = container.exec_run(["ip", "link", "show", svi_interface_for_arp])
-                            exit_code = check_result.exit_code if hasattr(check_result, 'exit_code') else (check_result.returncode if hasattr(check_result, 'returncode') else 0)
-                            if exit_code != 0:
-                                logger.warning("[VXLAN ARP/FDB] VLAN subinterface %s not found, will try to create ARP on bridge %s", _svi_name(vni, vlan_id), bridge_name)
-                                svi_interface_for_arp = bridge_name
-                        except Exception as check_exc:
-                            logger.warning("[VXLAN ARP/FDB] Error checking VLAN subinterface %s: %s, using bridge", _svi_name(vni, vlan_id), check_exc)
-                            svi_interface_for_arp = bridge_name
-                    
-                    # Delete any existing zebra-managed ARP entry first
-                    interfaces_to_check = [svi_interface_for_arp]
-                    if vlan_id and vlan_id > 0 and svi_interface_for_arp != bridge_name:
-                        interfaces_to_check.append(bridge_name)
-                    
-                    for iface in interfaces_to_check:
-                        try:
-                            neigh_result = container.exec_run(["ip", "neigh", "show", "dev", iface])
-                            neigh_output = neigh_result.output.decode("utf-8", errors="ignore") if isinstance(neigh_result.output, bytes) else str(neigh_result.output)
-                            
-                            if remote_svi_ip in neigh_output:
-                                for line in neigh_output.split('\n'):
-                                    if remote_svi_ip in line and ('NOARP' in line or 'proto zebra' in line or 'extern_learn' in line or 'FAILED' in line):
-                                        try:
-                                            _container_ip(frr_manager, container_name, ["ip", "neigh", "del", remote_svi_ip, "dev", iface])
-                                            logger.info("[VXLAN ARP/FDB] ✅ Deleted existing zebra-managed/failed ARP entry for %s on %s", remote_svi_ip, iface)
-                                            import time
-                                            time.sleep(0.3)
-                                            
-                                            # Disable zebra ARP management
-                                            try:
-                                                _container_ip(frr_manager, container_name, ["sysctl", "-w", f"net.ipv4.conf.{iface}.arp_ignore=1"])
-                                                _container_ip(frr_manager, container_name, ["sysctl", "-w", f"net.ipv4.conf.{iface}.arp_announce=2"])
-                                                logger.debug("[VXLAN ARP/FDB] Disabled zebra ARP management on %s", iface)
-                                            except Exception:
-                                                pass
-                                        except Exception as del_exc:
-                                            logger.warning("[VXLAN ARP/FDB] Failed to delete ARP entry on %s: %s", iface, del_exc)
-                                        break
-                        except Exception as check_exc:
-                            logger.debug("[VXLAN ARP/FDB] Error checking ARP on %s: %s", iface, check_exc)
-                    
-                    # Create kernel-managed ARP entry using fallback MAC
-                    try:
-                        _container_ip(frr_manager, container_name, [
-                            "ip", "neigh", "replace", remote_svi_ip,
-                            "lladdr", fallback_remote_mac,
-                            "dev", svi_interface_for_arp,
-                            "nud", "permanent"
-                        ])
-                        logger.info("[VXLAN ARP/FDB] ✅ Configured permanent ARP entry using fallback MAC: %s -> %s on %s (kernel-managed)", remote_svi_ip, fallback_remote_mac, svi_interface_for_arp)
-                    except Exception as arp_exc:
-                        logger.warning("[VXLAN ARP/FDB] Failed to configure ARP entry with fallback MAC: %s", arp_exc)
-                    
-                    # Configure FDB entry using fallback MAC
-                    fdb_cmd = [
-                        "bridge",
-                        "fdb",
-                        "replace",
-                        fallback_remote_mac,
-                        "dev",
-                        vxlan_iface,
-                        "dst",
-                        actual_vtep_ip,
-                    ]
-                    if vlan_id:
-                        fdb_cmd.extend(["vlan", str(vlan_id)])
-                    fdb_cmd.extend(["self", "permanent"])
-                    _container_ip(frr_manager, container_name, fdb_cmd)
-                    logger.info(
-                        "[VXLAN ARP/FDB] Configured FDB entry using fallback MAC %s -> %s via %s%s (remote SVI IP %s MAC not found)",
-                        fallback_remote_mac,
-                        actual_vtep_ip,
-                        vxlan_iface,
-                        f" (VLAN {vlan_id})" if vlan_id else "",
-                        remote_svi_ip
-                    )
-                    return True
-                except Exception as fdb_fallback_exc:
-                    logger.warning("[VXLAN ARP/FDB] Failed to configure FDB entry with fallback MAC: %s", fdb_fallback_exc)
-            
-            logger.warning("[VXLAN ARP/FDB] Could not configure FDB entry: remote MAC not found for SVI IP %s, and no fallback MAC available", remote_svi_ip)
-            return False
-            
+        logger.debug("[VXLAN ARP/FDB] No MAC for %s in the EVPN routes", remote_svi_ip)
+        return False
+
     except Exception as exc:
         logger.warning("[VXLAN ARP/FDB] Failed to configure ARP/FDB from EVPN: %s", exc)
         return False

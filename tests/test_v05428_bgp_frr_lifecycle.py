@@ -1752,6 +1752,35 @@ def test_a_partial_apply_leaves_the_pools_of_the_other_family_alone(rig, monkeyp
     assert rig.row()["bgp_config"]["route_pools"] == pools
 
 
+@pytest.mark.parametrize("family, other", [("ipv4", A6), ("ipv6", A4)])
+@pytest.mark.parametrize("change", ["as", "lost"])
+def test_another_as_for_one_family_takes_the_other_one_along(rig, family, other, change):
+    """FRR has one AS for both: the instance is made anew. The pools of the
+    other family were no longer announced, and a neighbor that was stopped
+    there came up."""
+    pools = {A4: ["p4"], A6: ["p6"]}
+    assert rig.configure(config(pools=pools)) == 200, rig.last
+    assert rig.stop({}, other) == 200, rig.last
+    before = rig.bgp()
+    asn = "65010" if change == "as" else "65001"
+    if change == "lost":
+        rig.frr.exec_run(["bash", "-c", f"vtysh << 'EOF'\nconfigure terminal\nno {CLAUSE}\nend\nEOF"])
+        assert rig.bgp() is None
+    # the client leaves the other family out of what it sends
+    sent = config(pools=pools, bgp_asn=asn, _apply_address_families=[family])
+    for key in (f"bgp_neighbor_{'ipv6' if family == 'ipv4' else 'ipv4'}", "bgp_keepalive"):
+        del sent[key]
+    assert rig.configure(sent) == 200, rig.last
+    after = rig.bgp(CLAUSE.replace("65001", asn))
+    if change == "lost":        # FRR lost the shutdown too
+        before.remove(f"neighbor {other} shutdown")
+    assert sorted(after) == sorted(before)
+    assert rig.bgp() is None or change == "lost"
+    stored = rig.row()["bgp_config"]
+    assert (stored["bgp_asn"], stored["route_pools"], stored["bgp_keepalive"]) == (asn, pools, "30")
+    assert stored["bgp_neighbor_ipv4"] == A4 and stored["bgp_neighbor_ipv6"] == A6
+
+
 def test_a_deleted_family_goes_under_the_as_number_frr_runs(rig):
     assert rig.configure(config()) == 200
     rig.db.update_device(DEVICE_ID, {"bgp_config": config(bgp_asn="65010")})

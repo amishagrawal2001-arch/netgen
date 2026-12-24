@@ -3953,6 +3953,21 @@ def _row_has_protocol(row, key, label):
     return bool((row or {}).get(key)) or label in [str(p).upper() for p in labels]
 
 
+def _vxlan_config_of(row):
+    """The VXLAN settings in the row, without what Apply took from the device
+    itself: its card, gateway and mask may be others in the new request."""
+    tunnels = vxlan_utils.tunnels_of(row.get("vxlan_config"))
+    for tunnel in tunnels:
+        for key, taken in (("underlay_interface", ["interface"]),
+                           ("underlay_gateway", ["ipv4_gateway", "ipv6_gateway"]),
+                           ("local_prefix_len", ["ipv4_mask", "ipv6_mask"])):
+            if str(tunnel.get(key)) in [str(row.get(column)) for column in taken]:
+                del tunnel[key]
+        for key in ("overlay_interface", "underlay_route_interface"):
+            tunnel.pop(key, None)
+    return {"tunnels": tunnels} if len(tunnels) > 1 else (tunnels or [{}])[0]
+
+
 def _request_drops_protocol(request, key, label):
     """v0.5.428: does a Device Apply say that the device has no BGP / OSPF?
     Both keys are there, without a config or the label. (IS-IS: the same,
@@ -6191,7 +6206,7 @@ def apply_device():
         if (str(vxlan_config_raw or "{}").strip() == "{}"
                 and not _request_drops_protocol(data, "vxlan_config", "VXLAN")):
             # Not mentioned, so it stays, as BGP and OSPF do
-            vxlan_config_raw = ((device_db.get_device(device_id) if device_id else None) or {}).get("vxlan_config") or {}
+            vxlan_config_raw = _vxlan_config_of((device_db.get_device(device_id) if device_id else None) or {})
         if isinstance(vxlan_config_raw, str):
             try:
                 vxlan_config = json.loads(vxlan_config_raw) if vxlan_config_raw else {}
@@ -6645,37 +6660,19 @@ def apply_device():
             iface_name_for_commands = interface_normalized
         
         if vxlan_enabled:
-            # Handle multiple tunnels format
-            if isinstance(vxlan_config, dict) and "tunnels" in vxlan_config:
-                tunnels = vxlan_config.get("tunnels", [])
-                for tunnel in tunnels:
-                    if isinstance(tunnel, dict):
-                        if not tunnel.get("underlay_interface"):
-                            tunnel["underlay_interface"] = interface_normalized
-                        if not tunnel.get("overlay_interface"):
-                            tunnel["overlay_interface"] = iface_name
-                        tunnel["underlay_route_interface"] = iface_name
-                        if ipv4_gateway:
-                            tunnel.setdefault("underlay_gateway", ipv4_gateway)
-                        if ipv4_mask:
-                            tunnel.setdefault("local_prefix_len", ipv4_mask)
-                        validation_errors = vxlan_utils.validate_config(tunnel)
-                        if validation_errors:
-                            error_msg = f"Invalid VXLAN tunnel configuration: {validation_errors[0]}"
-                            logging.error(f"[DEVICE APPLY] {error_msg}")
-                            return jsonify({"error": error_msg}), 400
-            else:
-                # Single tunnel format (backward compatibility)
-                if not vxlan_config.get("underlay_interface"):
-                    vxlan_config["underlay_interface"] = interface_normalized
-                if not vxlan_config.get("overlay_interface"):
-                    vxlan_config["overlay_interface"] = iface_name
-                vxlan_config["underlay_route_interface"] = iface_name
-                if ipv4_gateway:
-                    vxlan_config.setdefault("underlay_gateway", ipv4_gateway)
-                if ipv4_mask:
-                    vxlan_config.setdefault("local_prefix_len", ipv4_mask)
-                validation_errors = vxlan_utils.validate_config(vxlan_config)
+            for tunnel in vxlan_config["tunnels"] if "tunnels" in vxlan_config else [vxlan_config]:
+                if not tunnel.get("underlay_interface"):
+                    tunnel["underlay_interface"] = interface_normalized
+                if not tunnel.get("overlay_interface"):
+                    tunnel["overlay_interface"] = iface_name
+                tunnel["underlay_route_interface"] = iface_name
+                gateway, mask = (ipv6_gateway, ipv6_mask) if ":" in tunnel.get("local_ip", "") else (
+                    ipv4_gateway, ipv4_mask)
+                if gateway:
+                    tunnel.setdefault("underlay_gateway", gateway)
+                if mask:
+                    tunnel.setdefault("local_prefix_len", mask)
+                validation_errors = vxlan_utils.validate_config(tunnel)
                 if validation_errors:
                     error_msg = f"Invalid VXLAN configuration: {validation_errors[0]}"
                     logging.error(f"[DEVICE APPLY] {error_msg}")
@@ -7649,7 +7646,9 @@ def apply_device():
         # it below, and nothing could remove it after that.
         wanted_vnis = {tunnel["vni"] for tunnel in vxlan_utils.tunnels_of(vxlan_config)}
         for old_tunnel in vxlan_utils.tunnels_of((_stored_row or {}).get("vxlan_config")):
-            if old_tunnel["vni"] not in wanted_vnis:
+            if old_tunnel["vni"] in wanted_vnis:    # with another VLAN or address, perhaps
+                vxlan_utils.give_back_the_vlan(old_tunnel, container_name if container_exists else None, frr_manager)
+            else:
                 logging.info(f"[DEVICE APPLY] Removing the tunnel VNI {old_tunnel['vni']} of device {device_id}")
                 vxlan_utils.tear_down_vxlan_interface(
                     device_id, old_tunnel,
@@ -13036,6 +13035,13 @@ def configure_bgp():
         bgp_config = _bgp_config_in_scope(
             device_id, bgp_config, removed_families,
             apply_address_families if is_partial_apply else ["ipv4", "ipv6"])
+        if (apply_address_families and bgp_config.get("bgp_asn")
+                and not _bgp_runs_as(device_id, bgp_config["bgp_asn"])):
+            # Another AS, or a BGP that FRR does not have: it is made anew,
+            # and needs both families. The other one's settings are the stored.
+            is_partial_apply = False
+            from utils.isis import _isis_config_dict
+            bgp_config = {**_isis_config_dict((device_db.get_device(device_id) or {}).get("bgp_config")), **bgp_config}
         # The client keeps the pools of a neighbor it deleted or gave
         # another address; applied, they would bring its routes back.
         if isinstance(bgp_config.get("route_pools"), dict):
@@ -13932,6 +13938,17 @@ def _bgp_device_container(device_id, device):
     frr_manager = FRRDockerManager()
     container = frr_manager.client.containers.get(container_name)
     return container, frr_manager.vrf_name_for_device(device_id) or "", None
+
+
+def _bgp_runs_as(device_id, asn):
+    """Does FRR run the BGP of the device, with this AS?"""
+    from utils.bgp import BgpFrrError, bgp_instance_in_frr
+    container, vrf_name, err = _bgp_device_container(device_id, device_db.get_device(device_id) or {})
+    try:
+        instance = bgp_instance_in_frr(container, vrf_name) if err is None else None
+    except BgpFrrError:
+        return False
+    return bool(instance) and instance["asn"] == str(asn).strip()
 
 
 def _bgp_drop_pool_attachments(device_id, neighbors):
