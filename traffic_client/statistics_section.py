@@ -415,6 +415,7 @@ class StatisticsFetchWorker(QThread):
 
             # Fetch stream stats if needed
             if self.fetch_type in ("streams", "both"):
+                asked_at = _time.monotonic()
                 try:
                     if self.connection_manager:
                         response = self.connection_manager.get(f"{server_address}/api/streams/stats", timeout=3)
@@ -453,6 +454,7 @@ class StatisticsFetchWorker(QThread):
                                 # rather than failing the whole stats poll.
                                 pass
                         for s in stream_stats:
+                            s["_asked_at"] = asked_at
                             iface = s.get("interface")
                             if iface and iface in latency_by_iface:
                                 iface_blob = latency_by_iface[iface]
@@ -2836,21 +2838,17 @@ class TrafficGenClientStatisticsSection():
                 raw_rx = int(stream.get("rx_count", 0) or 0)
             except (ValueError, TypeError):
                 raw_rx = 0
-            # Subtract Clear Stats baseline. If the tracker reset (stream
-            # stop/start, server restart) made the current count drop below
-            # the captured baseline, re-baseline to the new low so the
-            # display starts climbing from 0 again instead of staying
-            # stuck at zero forever.
+            # Subtract the Clear Stats baseline. A count below it started again
+            # from 0, unless it is only the late answer of the slower poll.
             base_tx = int(sb.get("tx_count", 0) or 0)
             base_rx = int(sb.get("rx_count", 0) or 0)
-            if raw_tx < base_tx:
-                sb["tx_count"] = raw_tx
-                base_tx = raw_tx
-            if raw_rx < base_rx:
-                sb["rx_count"] = raw_rx
-                base_rx = raw_rx
-            tx_count = raw_tx - base_tx
-            rx_count = raw_rx - base_rx
+            if stream.get("_asked_at", 0) >= sb.get("_asked_at", 0):
+                if raw_tx < base_tx:
+                    sb["tx_count"] = base_tx = 0
+                if raw_rx < base_rx:
+                    sb["rx_count"] = base_rx = 0
+            tx_count = max(0, raw_tx - base_tx)
+            rx_count = max(0, raw_rx - base_rx)
             # Handle tx_rate and rx_rate - they may be None, 0.0, or a float
             tx_rate = stream.get("tx_rate")
             if tx_rate is None:
@@ -3685,6 +3683,7 @@ class TrafficGenClientStatisticsSection():
                 self._stream_baselines[sid] = {
                     "tx_count": int(s.get("tx_count", 0) or 0),
                     "rx_count": int(s.get("rx_count", 0) or 0),
+                    "_asked_at": s.get("_asked_at", 0),
                 }
 
         # Visual immediate reset — overwrite each numeric cell with its

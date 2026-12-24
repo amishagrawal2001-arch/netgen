@@ -341,6 +341,14 @@ class TrafficGenClientStreamLogic:
             return stream
         return dict(stream, pcap_stream=dict(pcap, pcap_file_path=path))
 
+    def _count_from_zero(self, started):
+        """The server counts a stream from 0 when it starts it, so what Clear
+        Stats took off the last run no longer holds. ``started``: its answer."""
+        baselines = getattr(self, "_stream_baselines", None) or {}
+        for entry in started or []:
+            if entry.get("stream_id") in baselines and not entry.get("error"):
+                baselines[entry["stream_id"]].update(tx_count=0, rx_count=0)
+
     def _stop_stream_by_id(self, server_url, interface, stream_id, row_idx=None):
         """POST a stop for a single stream_id, update UI + local state (do NOT flip 'enabled').
 
@@ -901,6 +909,7 @@ class TrafficGenClientStreamLogic:
                             entry.get("stream_id") for entry in partial
                             if entry.get("stream_id")
                         }
+                        self._count_from_zero(partial)
                         _collect_dpdk_warnings(partial)
                     except Exception:
                         pass
@@ -936,6 +945,7 @@ class TrafficGenClientStreamLogic:
 
                 data = resp.json()
                 started = data.get("started_streams", [])
+                self._count_from_zero(started)
                 _collect_dpdk_warnings(started)
                 if started:
                     ids_started = set()
@@ -2045,6 +2055,7 @@ class TrafficGenClientStreamLogic:
                         _started_partial: set = set()
                         try:
                             _partial = resp.json() or {}
+                            self._count_from_zero(_partial.get("started_streams"))
                             for _entry in (_partial.get("started_streams") or []):
                                 _psid = _entry.get("stream_id")
                                 if _psid:
@@ -2080,6 +2091,7 @@ class TrafficGenClientStreamLogic:
 
                     data = resp.json()
                     started = data.get("started_streams", [])
+                    self._count_from_zero(started)
                     if started:
                         ids_started = set()
                         for entry in started:
