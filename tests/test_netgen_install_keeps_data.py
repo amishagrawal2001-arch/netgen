@@ -143,12 +143,18 @@ def test_what_the_new_folder_has_already_is_newer_and_stays(install):
 
 
 def test_an_old_folder_from_long_ago_is_not_used(install, monkeypatch):
+    """Unpacked over a server that people have used for long: its own data
+    is there, and .bak is from the upgrade before."""
     database(install.old / "database.db").close()
-    now = time.time()
-    monkeypatch.setattr(install.mod.time, "time", lambda: now + 7200)
-    assert install() == 0
-    assert not (install.root / "database.db").exists()
-    assert any("from an earlier installation" in l for l in install.lines)
+    database(install.root / "database.db", ["r3"]).close()
+    (install.root / "bin").mkdir()
+    (install.root / "bin/netgen-install").write_text("")
+    monkeypatch.setattr(install.mod, "SHORT_LIVED_S", -3600)
+    for _ in range(2):
+        assert install() == 0
+        assert devices(install.root / "database.db") == ["r3"]
+        assert any("still has devices or settings from" in l for l in install.lines)
+        assert install.old.is_dir()
 
 
 def test_a_first_installation(tmp_path, monkeypatch):
@@ -363,7 +369,7 @@ def test_a_file_with_a_name_from_another_system(install, monkeypatch):
     assert install() == 0
     assert devices(install.root / "database.db") == ["r1", "r2"]
     aside, = install.tmp.glob("netgen-server.data-*")
-    assert install.mod._still_missing(aside) == [odd]
+    assert install.mod._still_missing(aside)[1] == [odd]
     assert any(l.startswith("[ERROR] [DATA]") and "pr?fung" in l for l in install.lines)
 
 
@@ -421,7 +427,7 @@ def server(lab):  # noqa: F811
             database(path, ["case"]).close()
         else:
             path.write_text(text)
-    lab.server = root
+    lab.server_side, lab.server = lab.server, root
     lab.folders = lambda: sorted(p.name for p in root.parent.iterdir()
                                  if p.name.startswith("netgen-server"))
 
@@ -481,7 +487,10 @@ def test_an_upgrade_after_one_that_took_nothing_over(server, code, names):
 
 
 def remove(server, name):
+    """Like the server: what happened to a removed device stays."""
     con = sqlite3.connect(server.server / "database.db")
+    con.execute("create table if not exists device_events_archive (event text)")
+    con.execute("insert into device_events_archive values (?)", (f"{name} removed",))
     con.execute("delete from devices where device_id = ?", (name,))
     con.commit()
     con.close()
@@ -502,9 +511,9 @@ def test_killed_and_then_started_again_by_hand(server):
     assert devices(server.server / "database.db") == ["r2"]
 
 
-def test_a_disk_without_room_for_the_mark(server):
-    """Everything was over, only that could not be written down."""
-    server.install(keeps("""
+def test_a_disk_without_room_for_the_numbers(server):
+    """Nothing is copied that could not be written down."""
+    log = server.install(keeps("""
 good = pathlib.Path.write_text
 def write_text(self, *a, **k):
     if self.name == mod.TAKEN_FROM:
@@ -512,11 +521,13 @@ def write_text(self, *a, **k):
         raise OSError(28, "No space left on device")
     return good(self, *a, **k)
 pathlib.Path.write_text = write_text"""))
-    assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
+    assert "No space left on device" in log and "the next installation tries again" in log
+    old_server_opens(server.server, ["r3"])
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2", "r3"] and everything(server.server)
     remove(server, "r1")
     server.install(keeps())
-    assert devices(server.server / "database.db") == ["r2"], "it came back"
-    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r2", "r3"], "it came back"
     assert server.folders() == ["netgen-server", "netgen-server.bak"]
 
 
@@ -628,12 +639,206 @@ def test_after_going_back_to_the_version_before(server):
     assert devices(server.server / "database.db") == ["back", "r1", "r2"], log
 
 
-def test_a_clean_start_after_the_server_was_removed(server):
-    """The version before is still there. Its devices must not come back, not
-    now and not with the upgrades that follow."""
-    server.install(keeps())
+def back(server, minutes=60):
+    """The user goes back to the version before, by hand. `minutes`: the time
+    since the installation."""
+    bak = server.server.with_name("netgen-server.bak")
     shutil.rmtree(server.server)
-    server.install(keeps("now = time.time; mod.time.time = lambda: now() + 7200"))
+    if (bak / ".data-taken-over").exists():
+        then = time.time() - minutes * 60
+        os.utime(bak / ".data-taken-over", (then, then))
+    bak.rename(server.server)
+
+
+def released_client(server, script):
+    """Up to 0.5.427: it always deletes .bak and knows nothing of the rest."""
+    bak = server.server.with_name("netgen-server.bak")
+    shutil.rmtree(bak, ignore_errors=True)
+    server.server.rename(bak)
+    by_hand(server, script)
+
+
+def by_hand(server, script):
+    path = server.server / "bin/netgen-install"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(script)
+    done = subprocess.run(["sh", str(path)], capture_output=True, text=True)
+    return done.stdout + done.stderr
+
+
+# A new package that stops before it has looked for the devices.
+STOPS = "#!/bin/sh\n# data-taken-over\nmkdir -p \"$(dirname \"$0\")/../netgen-venv\"\nexit 9\n"
+DAYS_LATER = "mod.SHORT_LIVED_S = 0"
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_what_an_installation_wrote_into_a_folder_that_people_went_back_to(server, ended):
+    """The list of what is still to do, and the mark, are about the folder
+    that is gone. A released client leaves both there."""
+    server.install(keeps("mod._copy_whole = lambda *a: os._exit(137)" if ended else ""), ok=not ended)
+    assert (server.server.with_name("netgen-server.bak") /
+            (".data-missing" if ended else ".data-taken-over")).exists()
+    back(server)
+    released_client(server, keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
+
+
+def test_back_and_then_a_released_package(server):
+    server.install(keeps())
+    back(server)
+    released_client(server, TAKES_NOTHING % 0)
+    old_server_opens(server.server)
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"], log
+    assert everything(server.server)
+
+
+def test_back_after_three_installations_that_did_not_finish(server):
+    """A folder in between, whose data went into the version that is gone,
+    hid the one that has the devices."""
+    server.install(TAKES_NOTHING % 0)
+    old_server_opens(server.server)
+    time.sleep(1.1)             # the names go by the second
+    server.install(STOPS, ok=False)
+    time.sleep(1.1)
+    server.install(keeps("""
+good = mod._merge_database
+def full(src, dst):
+    if ".data-" in str(src): raise OSError(28, "No space left on device")
+    good(src, dst)
+mod._merge_database = full"""))
+    assert not devices(server.server / "database.db")
+    back(server)
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"], log
+
+
+def test_a_new_package_unpacked_by_hand_after_one_that_took_nothing(server):
+    server.install(TAKES_NOTHING % 0)
+    old_server_opens(server.server)
+    log = by_hand(server, keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"], log
+    assert everything(server.server)
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
+
+
+def test_a_new_package_that_did_not_start_and_was_used_for_days(server):
+    server.install(STOPS, ok=False)
+    old_server_opens(server.server, ["new"])
+    log = server.install(keeps(DAYS_LATER))
+    assert devices(server.server / "database.db") == ["new", "r1", "r2"], log
+    assert everything(server.server)
+
+
+@pytest.mark.parametrize("way", ["client", "by hand"])
+def test_the_folder_that_every_released_upgrade_leaves(server, way):
+    """Its devices are from long ago. The user has removed all of today's."""
+    bak = server.server.with_name("netgen-server.bak")
+    (bak / "netgen-venv").mkdir(parents=True)
+    database(bak / "database.db", ["ancient"]).close()
+    if way == "client":
+        time.sleep(1.1)         # the names go by the second
+    for name in ("r1", "r2"):
+        remove(server, name)
+    for _ in range(2):
+        (server.install if way == "client" else lambda s: by_hand(server, s))(keeps(DAYS_LATER))
+        assert devices(server.server / "database.db") == []
+
+
+def test_a_look_into_a_folder_does_not_make_it_the_server_of_yesterday(server):
+    """The installer looks whether there are devices in it, and that changes
+    the time of the folder."""
+    bak = server.server.with_name("netgen-server.bak")
+    (bak / "netgen-venv").mkdir(parents=True)
+    database(bak / "database.db", ["ancient"]).close()
+    by_hand(server, keeps(DAYS_LATER))
+    then = time.time() - 7200
+    os.utime(bak / ".data-taken-over", (then, then))
+    by_hand(server, keeps(DAYS_LATER))
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"]
+
+
+def test_the_folder_in_between_was_deleted(server):
+    """A released client does that. What is left is from months ago."""
+    bak = server.server.with_name("netgen-server.bak")
+    (bak / "netgen-venv").mkdir(parents=True)
+    database(bak / "database.db", ["ancient"]).close()
+    time.sleep(1.1)             # the names go by the second
+    server.install(TAKES_NOTHING % 0)
+    old_server_opens(server.server)
+    released_client(server, keeps("mod.GAP_S = 0; " + DAYS_LATER))
+    assert devices(server.server / "database.db") == []
+
+
+def test_a_version_that_took_nothing_and_that_nobody_used(server):
+    """Only the monitors of the old server wrote into its database, while the
+    folders were exchanged. The user comes back to it days later."""
+    server.install(TAKES_NOTHING % 0)
+    old_server_opens(server.server)
+    con = sqlite3.connect(server.server / "database.db")
+    con.execute("insert into device_events (event) values ('r1 is down')")
+    con.commit()
+    con.close()
+    log = server.install(keeps(DAYS_LATER))
+    assert devices(server.server / "database.db") == ["r1", "r2"], log
+
+
+def test_removing_the_old_folder_ends_halfway(server):
+    """The mark was gone, the devices not yet."""
+    server.install(keeps())
+    remove(server, "r1")
+    way = f'#!/bin/sh\nPATH="{os.path.dirname(shutil.which("rm"))}:/usr/bin:/bin"\n'
+    server.server_side.put("rm", way + '''for a; do case "$a" in
+  -*) ;;
+  *) [ ! -e "$a/.data-taken-over" ] || { rm "$a/.data-taken-over"; exit 1; }; rm -rf "$a";;
+esac; done
+''')
+    server.install(keeps(), ok=False)
+    left, = server.server.parent.glob("netgen-server.*/database.db")
+    assert devices(left) == ["r1", "r2"]
+    server.server_side.put("rm", way + 'exec rm "$@"\n')
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["r2"], log
+    assert everything(server.server)
+    assert server.folders() == ["netgen-server", "netgen-server.bak"]
+
+
+def test_a_folder_that_is_a_link_to_another_disk(server, tmp_path):
+    disk = tmp_path / "disk"
+    server.server.rename(disk)
+    server.server.symlink_to(disk)
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
+    remove(server, "r1")
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r2"] and everything(server.server)
+    assert server.folders() == ["netgen-server", "netgen-server.bak"]
+
+
+def test_a_folder_that_is_put_aside_is_small(server):
+    server.install(TAKES_NOTHING % 9, ok=False)
+    server.install(TAKES_NOTHING % 9, ok=False)
+    aside, = server.server.parent.glob("netgen-server.data-*")
+    assert devices(aside / "database.db") == ["r1", "r2"] and everything(aside)
+    assert not (aside / "netgen-venv").exists()
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_a_clean_start_after_the_server_was_removed(server, ended):
+    """The version before is still there. Its devices must not come back, not
+    now and not with the upgrades that follow, and also not when the first
+    attempt ended while the package was unpacked."""
+    server.install(keeps())
+    mark = server.server.with_name("netgen-server.bak") / ".data-taken-over"
+    assert mark.exists()
+    shutil.rmtree(server.server)
+    if ended:
+        server.server.with_name("netgen-server.new").mkdir()
+    server.install(keeps())
     assert not devices(server.server / "database.db")
     for _ in range(2):
         old_server_opens(server.server)
@@ -646,7 +851,9 @@ def test_a_clean_start_after_the_server_was_removed(server):
 def test_an_older_client_with_the_new_package(install):
     """Its commands know nothing of the marks and always remove .bak."""
     database(install.old / "database.db").close()
-    (install.old / ".data-taken-over").write_text("from an earlier upgrade\n")
+    mark = install.old / ".data-taken-over"
+    mark.write_text("from an earlier upgrade\n")
+    os.utime(mark, (time.time() - 3600,) * 2)
     assert install() == 0
     assert devices(install.root / "database.db") == ["r1", "r2"]
 
@@ -659,7 +866,7 @@ def test_purge_removes_the_devices_everywhere(tmp_path, monkeypatch):
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("netgen_uninstall", loader))
     loader.exec_module(mod)
     root = tmp_path / "netgen-server"
-    for end in ("", ".bak", ".data-20261224-010203"):
+    for end in ("", ".bak", ".deleting", ".data-20261224-010203"):
         (tmp_path / f"netgen-server{end}").mkdir()
     (tmp_path / "netgen-server-mine").mkdir()
     monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))

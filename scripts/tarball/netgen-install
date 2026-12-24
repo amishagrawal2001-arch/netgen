@@ -915,20 +915,27 @@ DATA_FILES = (".netgen_ai_server_settings.env", "share/netgen/.ostg_ai_server_se
 DATA_FOLDERS = ("share/netgen/ai_models", "share/netgen/pytest_scripts", "pytest_scripts")
 # What people made themselves. The other tables fill up without them.
 OWN_TABLES = ("devices", "streams", "route_pools", "dhcp_pools")
+REMOVED_DEVICES = "device_events_archive"
 
-# Whoever unpacks the package renames the server's folder to <folder>.bak.
-# When all of its data is in the new folder, both get the same text in these
-# files. Only then may <folder>.bak be deleted. The client looks at them too:
-# widgets/install_server_dialog.py. It renames a folder without them to
-# <folder>.data-<time>.
-TAKEN_OVER, TAKEN_FROM = ".data-taken-over", ".data-taken-from"
+# Whoever unpacks the package renames the server's folder to <folder>.bak, and
+# the one that had this name to <folder>.data-<when it stopped being the
+# server>, unless all of its data is in the server's folder by now. The client
+# does both: widgets/install_server_dialog.py. Clients up to 0.5.427 always
+# delete <folder>.bak.
+#
+# Each folder that data is taken from gets a number:
+#   <from>/.data-missing     the number, and the names of what is not over yet
+#   <from>/.data-taken-over  the number, when everything is over
+#   <new>/.data-taken-from   the numbers of all folders whose data it has. It
+#                            is there as soon as an installer has looked.
+# A list or a mark counts only when the server's folder knows its number:
+# people go back to the folder before by hand, with everything that is in it.
+TAKEN_OVER, TAKEN_FROM, MISSING = ".data-taken-over", ".data-taken-from", ".data-missing"
 NOT_USED = "not used"       # in TAKEN_OVER: people went on without it
-# In a folder from which something is still to be taken over: the names of
-# that, with a zero byte between them. Without this file it is everything.
-MISSING = ".data-missing"
 PART_COPY = ".taking-over-"
-OLD_FOLDER_AGE_S = 3600
-SHORT_LIVED_S = 86400
+SHORT_LIVED_S = 86400       # a version that was the server for less was a try
+GAP_S = 86400               # the next version is unpacked within that time
+SERVER_AGAIN_S = 60         # renamed so much later than its mark: it was the server again
 
 
 def _open(path: Path) -> sqlite3.Connection:
@@ -963,45 +970,120 @@ def _holds_data(folder: Path) -> bool:
         return True
 
 
-def _same_text(over: Path, taken: Path) -> bool:
+def _read(path: Path) -> str:
     try:
-        text = over.read_text().strip()
-        return bool(text) and text == taken.read_text().strip()
+        return path.read_text().strip()
     except (OSError, ValueError):
-        return False
+        return ""
 
 
-def _was_taken_over(source: Path, into: Path) -> bool:
-    return _same_text(source / TAKEN_OVER, into / TAKEN_FROM)
-
-
-def _folder_before(install_root: Path) -> Optional[Path]:
-    """The folder of the version that this one replaces, or None. An old one
-    that was left behind once is not the server of today."""
-    old = install_root.with_name(install_root.name + ".bak")
-    if not (old / "netgen-venv").is_dir():
-        return None
-    # Renaming a folder sets this time, writing into its files does not.
-    if time.time() - old.stat().st_ctime < OLD_FOLDER_AGE_S:
-        return old
-    if (old / DEVICES).exists() and not _was_taken_over(old, install_root):
-        logger.info(f"[DATA] {old} is from an earlier installation; its devices "
-                    f"and settings are not used.")
-        (old / TAKEN_OVER).write_text(f"{NOT_USED}\n")
-    return None
-
-
-def _put_aside(install_root: Path) -> list:
-    """[(time, folder)] with data that no version took over, newest first."""
-    found = []
+def _folders_before(install_root: Path) -> list:
+    """[(when it stopped being the server, folder)], the last one first."""
+    found, last = [], install_root.with_name(install_root.name + ".bak")
     for path in install_root.parent.glob(install_root.name + ".data-*"):
         try:
             when = time.mktime(time.strptime(path.name.rpartition(".data-")[2], "%Y%m%d-%H%M%S"))
         except ValueError:
             continue
-        if path.is_dir() and not path.is_symlink():
+        if path.is_dir():
             found.append((when, path))
-    return sorted(found, reverse=True)
+    found.sort(reverse=True)
+    if (last / "netgen-venv").is_dir():
+        # Renaming a folder, or a link to one, sets this time. So does a new
+        # file in it, but writing into its files does not.
+        found.insert(0, (last.lstat().st_ctime, last))
+    return found
+
+
+def _was_a_try(folder: Path, since: float, until: float, install_root: Path,
+               unfinished: bool) -> bool:
+    """Was this folder, which came after another one, no real successor? Then
+    the data of the other one still belongs to the server."""
+    if until - since < SHORT_LIVED_S:
+        return True
+    if folder != install_root:
+        if not unfinished and _unpacked(folder) - since > GAP_S:
+            return False        # there was one more in between, which is gone
+        try:
+            if not (folder / TAKEN_FROM).exists() and \
+                    TAKEN_OVER[1:].encode() in (folder / "bin/netgen-install").read_bytes():
+                return True     # its installer ended before it looked for data
+        except OSError:
+            pass
+    try:                    # did anybody use it?
+        return not _rows(folder / DEVICES).keys() & {*OWN_TABLES, REMOVED_DEVICES}
+    except sqlite3.Error:
+        return False
+
+
+def _unpacked(folder: Path) -> float:
+    """When the package was unpacked there."""
+    try:
+        return (folder / "bin/netgen-install").stat().st_ctime
+    except OSError:
+        return time.time()
+
+
+def _whose_data_to_take(install_root: Path) -> tuple:
+    """([(when, folder)] to take data from, the last one first; the folders
+    whose data is over since long). Writes down for each folder what will be
+    done with it, before anything is copied."""
+    has = _read(install_root / TAKEN_FROM).split("\n")
+    take, over = [], []
+    after, until = install_root, _unpacked(install_root)
+    for when, path in _folders_before(install_root):
+        mark, (number, _names) = _read(path / TAKEN_OVER), _still_missing(path)
+        if mark and mark not in has and when > (path / TAKEN_OVER).stat().st_mtime + SERVER_AGAIN_S:
+            mark = ""           # it was the server again since then
+        if mark and mark in has:
+            over.append(path)
+        elif number and number in has:
+            take.append((when, path))
+        elif not mark and after and _was_a_try(after, when, until, install_root, bool(number)):
+            number = uuid.uuid4().hex
+            (path / TAKEN_OVER).unlink(missing_ok=True)
+            _write_missing(path, number, _parts(path))
+            take.append((when, path))
+        else:
+            _leave_alone(when, path, install_root)
+            if mark and mark != NOT_USED:       # its data went into a version that is gone
+                after, until = path, when
+            else:
+                after = None    # what came before it is not wanted either
+            continue
+        has += [number, *_read(path / TAKEN_FROM).split("\n")]
+        after, until = path, when
+    (install_root / TAKEN_FROM).write_text(
+        "".join(f"{number}\n" for number in dict.fromkeys(has) if number))
+    return take, over
+
+
+def _leave_alone(when: float, path: Path, install_root: Path) -> None:
+    mark = path / TAKEN_OVER
+    if not mark.exists():
+        mark.write_text(f"{NOT_USED}\n")
+    holds_data = _holds_data(path)
+    mark.touch()            # that look has changed the folder's time
+    if holds_data:
+        logger.warning(f"[DATA] {path} still has devices or settings from "
+                       f"{time.strftime('%d %b %Y', time.localtime(when))}. They are not "
+                       f"used. Delete the folder if nobody needs them.")
+    elif not path.name.endswith(".bak"):
+        _remove(path, install_root)
+
+
+def _remove(path: Path, install_root: Path) -> None:
+    """Under another name first: if this ends halfway, what is left must not
+    look like a folder that data is still to be taken from."""
+    gone = install_root.with_name(install_root.name + ".deleting")
+    try:
+        shutil.rmtree(gone, ignore_errors=True)
+        path.rename(gone)
+        if gone.is_symlink():
+            gone.unlink()
+        shutil.rmtree(gone, ignore_errors=True)
+    except OSError as exc:
+        logger.warning(f"[DATA] Could not delete {path}: {exc}")
 
 
 def _new_file(path: Path, like: Path) -> bool:
@@ -1153,33 +1235,44 @@ def _copy_whole(src: Path, dst: Path) -> None:
         Path(name).unlink(missing_ok=True)
 
 
-def _still_missing(old: Path) -> list:
-    """The names of what is still to be taken over from this folder; [""] when
-    it is nothing any more, [] when it is everything."""
+def _parts(old: Path) -> dict:
+    """{name: (how to bring it over, where it is)}, the devices first: the old
+    server goes on working, and there can be large files."""
+    parts = {name: (_merge_database, old / name) for name in (DEVICES, *DATABASES)
+             if (old / name).is_file() and (old / name).stat().st_size}
+    parts.update((str(f.relative_to(old)), (_make_folder, f)) for f in _data_folders(old))
+    parts.update((str(f.relative_to(old)), (_copy_whole, f)) for f in _data_files(old))
+    return parts
+
+
+def _still_missing(old: Path) -> tuple:
+    """(number, names of what is still to be taken over from this folder)"""
     try:
-        return [os.fsdecode(name) for name in (old / MISSING).read_bytes().split(b"\0")]
+        number, *names = [os.fsdecode(n) for n in (old / MISSING).read_bytes().split(b"\0")]
+        return number, names
     except OSError:
-        return []
+        return "", []
 
 
-def _take_over_data(old: Path, install_root: Path):
-    """Bring devices, streams and settings into the new folder, or what is
-    still missing of them. What is there already stays. One part that fails
-    does not stop the others. Returns (names of what came over, {name: error})."""
-    taken, errors, only = [], {}, _still_missing(old)
-    data = {name: (_merge_database, old / name) for name in (DEVICES, *DATABASES)
-            if (old / name).is_file() and (old / name).stat().st_size}
-    data.update((str(f.relative_to(old)), (_make_folder, f)) for f in _data_folders(old))
-    data.update((str(f.relative_to(old)), (_copy_whole, f)) for f in _data_files(old))
-    left = [name for name in data if not only or name in only]
+def _write_missing(old: Path, number: str, names) -> None:
+    new = old / (MISSING + ".new")
+    new.write_bytes(b"\0".join(os.fsencode(n) for n in (number, *names)))
+    os.replace(new, old / MISSING)
+
+
+def _take_over_data(old: Path, install_root: Path) -> tuple:
+    """Bring what is still missing from this folder into the new one. What is
+    there already stays. One part that fails does not stop the others.
+    Returns (names of what came over, {name: error})."""
+    taken, errors, parts = [], {}, _parts(old)
+    number, names = _still_missing(old)
+    left = [name for name in parts if name in set(names)]
 
     def note():
-        """What is still to do, for the next installation if this one ends.
-        On a full disk the list from before stays, which has more in it."""
-        new = old / (MISSING + ".new")
+        """For the next installation if this one ends. On a full disk the
+        list from before stays, which has more in it."""
         try:
-            new.write_bytes(b"\0".join(os.fsencode(name) for name in [*left, *errors]))
-            os.replace(new, old / MISSING)
+            _write_missing(old, number, [*left, *errors])
         except OSError:
             pass
 
@@ -1197,10 +1290,9 @@ def _take_over_data(old: Path, install_root: Path):
                 errors[name] = str(exc) or repr(exc)
             return
 
-    note()
     noted = time.monotonic()
-    while left:                 # the devices first: the server is running
-        work, src = data[left[0]]
+    while left:
+        work, src = parts[left[0]]
         dst = install_root / left[0]
         if work is _copy_whole and src.is_symlink() and dst.is_dir() \
                 and not dst.is_symlink() and not any(dst.iterdir()):
@@ -1213,6 +1305,10 @@ def _take_over_data(old: Path, install_root: Path):
         if not left or work is _merge_database or time.monotonic() - noted > 1:
             note()
             noted = time.monotonic()
+    if not errors:
+        os.sync()               # a power cut must not leave only the mark
+        (old / TAKEN_OVER).write_text(f"{number}\n")
+        (old / MISSING).unlink(missing_ok=True)
     return taken, errors
 
 
@@ -1220,71 +1316,44 @@ def _keep_data(install_root: Path) -> None:
     """Take the data of the version before over. This is the first step: a
     stop later on loses nothing, and what the old server still writes until
     it is restarted goes into the new folder already."""
-    before = _folder_before(install_root)
+    last = install_root.with_name(install_root.name + ".bak")
+    when = last.lstat().st_ctime if last.is_dir() else 0
     try:
-        _bring_data_over(before, install_root)
+        errors = _bring_data_over(last, install_root)
     except Exception as exc:
-        _report_failure(before, install_root, {"": str(exc) or repr(exc)})
+        errors = {"": str(exc) or repr(exc)} if when else {}
+        if not when:
+            logger.error(f"[DATA] Could not look for data of an earlier installation: {exc}")
+    if errors:
+        _report_failure(when, last, install_root, errors)
 
 
-def _bring_data_over(before: Optional[Path], install_root: Path) -> None:
-    aside = []
-    for when, path in _put_aside(install_root):
-        if _was_taken_over(path, install_root):
-            continue
-        if (before and _was_taken_over(path, before)) or not _holds_data(path):
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            aside.append((when, path))
-    if before and _was_taken_over(before, install_root):
-        before = None       # started a second time
-    # Was the server until now itself the result of an installation that did
-    # not finish, or of a version that takes nothing over? Then the data that
-    # was put aside belongs to it.
-    recent = time.time() - SHORT_LIVED_S
-    short_lived = before is None or (before / "netgen-venv").stat().st_ctime > recent
-
-    done = []
-    if before:
-        taken, errors = _take_over_data(before, install_root)
-        if errors:
-            _report_failure(before, install_root, errors)
-        else:
-            done.append(before)
-        if DEVICES in taken:
-            logger.info(f"[DATA] ✓ Kept from the version before: "
-                        f"{_devices(install_root)} device(s), the streams and the settings.")
-        elif taken:
-            logger.info("[DATA] ✓ Kept from the version before: the settings and own files.")
-    for when, path in aside:
-        only = _still_missing(path)
-        # One that a version since removed had taken over is from before that.
-        if (path / TAKEN_OVER).exists() or (
-                not only and _own_rows(install_root) and not (short_lived and when > recent)):
-            (path / TAKEN_OVER).write_text(f"{NOT_USED}\n")
-            logger.warning(f"[DATA] {path} still has devices or settings from "
-                           f"{time.strftime('%d %b %Y', time.localtime(when))}. They are not "
-                           f"used. Delete the folder if nobody needs them.")
-            continue
+def _bring_data_over(last: Path, install_root: Path) -> dict:
+    """Returns {name: error} for the version before."""
+    take, over = _whose_data_to_take(install_root)
+    failed = {}
+    for when, path in take:
         had = _devices(install_root)
         taken, errors = _take_over_data(path, install_root)
+        if path == last:
+            failed = errors
+            if DEVICES in taken:
+                logger.info(f"[DATA] ✓ Kept from the version before: "
+                            f"{_devices(install_root)} device(s), the streams and the settings.")
+            elif taken:
+                logger.info("[DATA] ✓ Kept from the version before: the settings and own files.")
+            continue
         if errors:
             logger.error(f"[DATA] Not everything in {path} could be taken over: "
                          f"{_listed(errors)}. It stays there.")
-        else:
-            done.append(path)
         if taken:
             logger.info(f"[DATA] ✓ Taken over from {path}, where an earlier installation had "
                         f"put it: {_devices(install_root) - had} device(s), "
                         f"{len(set(taken) - {DEVICES})} other part(s).")
-    if done:
-        mark = install_root / TAKEN_FROM
-        text = mark.read_text() if mark.exists() else f"{uuid.uuid4().hex}\n"
-        mark.write_text(text)
-        os.sync()           # a power cut must not leave only the mark
-        for path in done:
-            (path / TAKEN_OVER).write_text(text)
-            (path / MISSING).unlink(missing_ok=True)
+    for path in over:
+        if path != last:
+            _remove(path, install_root)
+    return failed
 
 
 def _devices(folder: Path) -> int:
@@ -1296,17 +1365,15 @@ def _listed(errors: dict) -> str:
     return text.encode("utf-8", "replace").decode()     # a file can have any name
 
 
-def _report_failure(before: Optional[Path], install_root: Path, errors: dict) -> None:
-    where = "their old folder"
-    if before and before.is_dir():
-        when = time.time()
-        while True:
-            where = before.with_name(f"{install_root.name}.data-"
-                                     f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(when))}")
-            if not where.exists():
-                break
-            when += 1
-        before.rename(where)
+def _report_failure(when: float, last: Path, install_root: Path, errors: dict) -> None:
+    """Out of the way of clients that always delete <folder>.bak."""
+    while True:
+        where = last.with_name(f"{install_root.name}.data-"
+                               f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(when))}")
+        if not os.path.lexists(where):
+            break
+        when += 1
+    last.rename(where)
     logger.error(f"[DATA] The devices, streams and settings of the version before could not all "
                  f"be taken over: {_listed(errors)}. They are not lost: they are in {where}, "
                  f"and the next installation tries again.")

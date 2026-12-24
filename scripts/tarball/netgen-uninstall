@@ -119,7 +119,7 @@ def main() -> int:
         # The version before (.bak) and data that an installation put aside
         # (.data-<time>) hold devices and settings too.
         name = install_root.name
-        for tree in [install_root, *(install_root.with_name(name + end) for end in (".bak", ".new")),
+        for tree in [install_root, *(install_root.with_name(name + end) for end in (".bak", ".new", ".deleting")),
                      *sorted(install_root.parent.glob(f"{name}.data-*"))]:
             if tree.exists():
                 logger.info(f"[TREE] Removing {tree}...")
