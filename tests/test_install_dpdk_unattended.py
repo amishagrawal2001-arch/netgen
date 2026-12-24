@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import re
-import select
+import selectors
 import shutil
 import subprocess
 import sys
@@ -284,9 +284,13 @@ class Server:
                                 stderr=theirs, start_new_session=True)
         os.close(theirs)
         out, asked_to, end = b"", 0, time.monotonic() + 90
+        # Not select(): in a long test run the number of the file can be
+        # above 1023, which it refuses.
+        ready = selectors.DefaultSelector()
+        ready.register(ours, selectors.EVENT_READ)
         try:
             while time.monotonic() < end:
-                if select.select([ours], [], [], 0.2)[0]:
+                if ready.select(0.2):
                     try:
                         data = os.read(ours, 65536)
                     except OSError:         # Linux: the other side is closed
@@ -304,6 +308,7 @@ class Server:
             rc = proc.wait(timeout=10)
         finally:
             proc.kill()
+            ready.close()
             os.close(ours)
         text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out.decode("utf-8", "replace")).replace("\r", "")
         return Run(rc, text, self.calls_file.read_text().splitlines())
