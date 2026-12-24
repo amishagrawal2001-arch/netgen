@@ -371,6 +371,51 @@ def test_no_card_covers_another_also_after_a_new_start():
     assert out["kept"] == out["put"] and out["back"]
 
 
+@pytest.mark.parametrize("layout", ["hierarchical", "circular"])
+def test_a_card_dragged_a_little_is_not_covered_later(layout):
+    """The others change their places when a device comes or goes."""
+    out = run("""
+    t = tab("Topology"); wait(lambda: len(t._cards) == 3); pump(.2)
+    t._layout_combo.setCurrentIndex(t._layout_combo.findData(LAYOUT)); pump(.2)
+    drag(t, "d2", 25, 4); pump(.1); put = places(t)["d2"]
+    # The server lists the newest first.
+    more = [dev(9, "BGP", "OSPF"), dev(1), dev(2), dev(3)]
+    seen = []
+    for devices in more, more[:3], more[1:3], more[2:3], more[:1] + more[2:]:
+        SERVERS[0].answers[PATH] = {"devices": devices}
+        t.refresh(); wait(lambda: len(t._cards) == len(devices)
+                          and t._fetch_worker is None)
+        seen.append([covered(t), places(t)["d2"] == put])
+    say(moved=put, seen=seen)
+    """, f"\nLAYOUT = {layout!r}\n")
+    assert out["seen"] == [[[], True]] * 5
+
+
+def test_a_text_marked_in_the_panel_stays_while_nothing_in_it_changes():
+    out = run("""
+    t = tab("Topology"); wait(lambda: len(t._cards) == 3); pump(.2)
+    click(t, "d2"); pump(.5)
+    def label(text):
+        return next(l for l in t._panel.findChildren(QLabel) if text in l.text())
+    label("10.0.0.2").setSelection(4, 7); marked = label("10.0.0.2").selectedText()
+    def change(**more):
+        before = asked(SERVERS[0], PATH + "/d2/history")
+        SERVERS[0].answers[PATH] = {"devices": [
+            dev(1, "BGP", bgp_ipv4_state="Idle"), dev(2, "OSPF", **more), dev(3)]}
+        LIVE[0].emit()
+        wait(lambda: asked(SERVERS[0], PATH + "/d2/history") > before); pump(.3)
+    change(); same = label("10.0.0.2").selectedText()
+    SERVERS[0].answers[PATH + "/d2/history"] = {"history": [
+        {"protocol": "ospf", "state": "Full"}]}
+    change(ospf_state="Init"); other = label("10.0.0.2").selectedText()
+    say(marked=marked, same=same, other=other, words=panel(t))
+    change(ipv4_address="10.0.0.77"); say(then=panel(t))
+    """)
+    assert out["marked"] and out["same"] == out["other"] == out["marked"]
+    assert "Init" in out["words"] and "Full" in out["words"]
+    assert "10.0.0.77" in out["then"] and "10.0.0.2<" not in out["then"]
+
+
 def test_twenty_devices_on_a_port_can_be_zoomed_and_reached():
     out = run("""
     t = tab("Topology"); wait(lambda: len(t._cards) == 20); pump(.3)

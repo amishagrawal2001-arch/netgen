@@ -607,11 +607,15 @@ class _PropertyPanel(QWidget):
         /api/device/database/devices/<id>/history when shown)
     """
 
+    _HISTORY = "Recent transitions"
+
     def __init__(self, server_url_getter, parent=None):
         super().__init__(parent)
         self._server_url_getter = server_url_getter
         self.device_id = ""             # the device that is shown
         self._transitions = "Loading…"  # and its last known transitions
+        self._bodies: Dict[str, QLabel] = {}    # the texts, by their titles
+        self._asked = self._answered = 0        # questions for transitions
         self.setMinimumWidth(280)
         self.setMaximumWidth(420)
 
@@ -636,6 +640,7 @@ class _PropertyPanel(QWidget):
 
     # ------------------------------------------------------------------
     def _clear(self):
+        self._bodies = {}
         while self._inner_layout.count():
             item = self._inner_layout.takeAt(0)
             w = item.widget()
@@ -656,15 +661,15 @@ class _PropertyPanel(QWidget):
         self._inner_layout.addStretch(1)
 
     def show_device(self, row: Dict[str, Any]):
-        """Show the device. If it is the one shown already, only its values
-        change: the user may be reading further down."""
+        """Show the device. If it is the one shown already, only the texts
+        that are different change: the user may be reading further down, or
+        copying an address."""
         bar = self._scroll.verticalScrollBar()
         same = row.get("device_id") and row["device_id"] == self.device_id
         place = bar.value() if same else 0
         if not same:
             self.device_id = row.get("device_id") or ""
             self._transitions = "Loading…"
-        self._clear()
 
         # ---- Metadata block ----
         meta_html_rows = []
@@ -686,38 +691,46 @@ class _PropertyPanel(QWidget):
                 f"<tr><td style='color:#6b7280;padding:2px 8px 2px 0;'>"
                 f"{label}</td><td><code>{v}</code></td></tr>"
             )
-        meta_box = QLabel(
-            "<table style='font-size:11px;'>"
-            + "".join(meta_html_rows) + "</table>"
-        )
-        meta_box.setTextFormat(Qt.RichText)
-        meta_box.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        meta_box.setWordWrap(True)
-        self._inner_layout.addWidget(meta_box)
+        texts = {"": "<table style='font-size:11px;'>"
+                     + "".join(meta_html_rows) + "</table>"}
 
         # ---- Per-protocol block ----
         proto_set = _protocols(row)
         for proto in ("bgp", "ospf", "isis", "dhcp"):
-            if proto not in proto_set:
-                continue
-            self._inner_layout.addWidget(self._make_section(
-                proto.upper(),
-                self._protocol_summary(proto, row),
-            ))
+            if proto in proto_set:
+                texts[proto.upper()] = self._protocol_summary(proto, row)
 
         # ---- Recent state-history block ----
-        history_section = self._make_section("Recent transitions",
-                                             self._transitions)
-        self._inner_layout.addWidget(history_section)
-        self._inner_layout.addStretch(1)
-        if place:
-            self._inner_layout.activate()
-            self._inner.adjustSize()
-            bar.setValue(place)
+        texts[self._HISTORY] = self._transitions
+
+        if same and list(texts) == list(self._bodies):
+            # Qt leaves a label alone, with what is marked in it, when it
+            # gets the text that it has.
+            for title, text in texts.items():
+                self._bodies[title].setText(text)
+        else:
+            self._clear()
+            for title, text in texts.items():
+                self._inner_layout.addWidget(
+                    self._make_section(title, text) if title
+                    else self._make_metadata(text))
+            self._inner_layout.addStretch(1)
+            if place:
+                self._inner_layout.activate()
+                self._inner.adjustSize()
+                bar.setValue(place)
 
         # Fire off a background fetch for the history rows; refresh
         # the section in-place when it comes back.
-        self._fetch_history_async(row.get("device_id") or "", history_section)
+        self._fetch_history_async(row.get("device_id") or "")
+
+    def _make_metadata(self, content_html: str) -> QLabel:
+        meta_box = QLabel(content_html)
+        meta_box.setTextFormat(Qt.RichText)
+        meta_box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        meta_box.setWordWrap(True)
+        self._bodies[""] = meta_box
+        return meta_box
 
     def _make_section(self, title: str, content_html: str) -> QFrame:
         frame = QFrame()
@@ -736,8 +749,7 @@ class _PropertyPanel(QWidget):
         body.setTextInteractionFlags(Qt.TextSelectableByMouse)
         body.setStyleSheet("font-size: 11px;")
         lay.addWidget(body)
-        # Stash the body label so the async history fetch can update it.
-        frame._body = body
+        self._bodies[title] = body
         return frame
 
     @staticmethod
@@ -797,18 +809,20 @@ class _PropertyPanel(QWidget):
         return "<br/>".join(bits) if bits else "<i style='color:#6b7280;'>no state yet</i>"
 
     # ------------------------------------------------------------------
-    def _fetch_history_async(self, device_id: str, section_frame: QFrame):
+    def _fetch_history_async(self, device_id: str):
         if not device_id:
-            section_frame._body.setText(
+            self._bodies[self._HISTORY].setText(
                 "<i style='color:#6b7280;'>device not yet applied</i>"
             )
             return
         url_base = self._server_url_getter()
         if not url_base:
-            section_frame._body.setText(
+            self._bodies[self._HISTORY].setText(
                 "<i style='color:#6b7280;'>no server URL</i>"
             )
             return
+        self._asked += 1
+        number = self._asked
 
         # Tiny inline worker — same pattern as the canvas refresh.
         worker = _JsonFetchWorker(
@@ -817,13 +831,14 @@ class _PropertyPanel(QWidget):
         )
 
         def _show(text):
-            if device_id != self.device_id:
-                return              # another device was chosen meanwhile
-            try:
-                section_frame._body.setText(text)
-            except RuntimeError:
-                return              # or the panel was filled anew
+            if device_id != self.device_id or number < self._answered:
+                return              # another device, or a newer answer
+            self._answered = number
             self._transitions = text
+            try:
+                self._bodies[self._HISTORY].setText(text)
+            except RuntimeError:
+                pass                # the window is gone
 
         def _ok(payload, _code):
             rows = (payload or {}).get("history") or []
@@ -855,8 +870,7 @@ class _PropertyPanel(QWidget):
             keep(worker)
         except Exception:
             pass
-        # Keep a handle on the frame too (harmless belt-and-suspenders).
-        section_frame._history_worker = worker
+        self._history_worker = worker
         worker.start()
 
 
@@ -1275,6 +1289,24 @@ class TopologyTab(QWidget):
     # ------------------------------------------------------------------
     # Layout algorithms
     # ------------------------------------------------------------------
+    def _put_dragged_cards(self) -> Dict[str, _DeviceCard]:
+        """Put the cards that the user has dragged where he left them. The
+        others keep clear of these: their places change when a device comes
+        or goes."""
+        dragged = {}
+        for did, card in self._cards.items():
+            stored = self._read_pos_setting(did)
+            if stored is not None:
+                card.setPos(*stored)
+                dragged[did] = card
+        return dragged
+
+    @staticmethod
+    def _covered(card: _DeviceCard, others) -> List[_DeviceCard]:
+        """Those of the others that this card would lie on."""
+        rect = card.sceneBoundingRect()
+        return [c for c in others if rect.intersects(c.sceneBoundingRect())]
+
     def _layout_hierarchical(self, rows: List[Dict[str, Any]]):
         """Group cards by server-side interface, render a port badge
         per interface at y=PORT_Y, stack cards vertically above each
@@ -1295,6 +1327,8 @@ class TopologyTab(QWidget):
         CARD_TOP = PORT_Y + 80
         COL_GAP = 50
 
+        dragged = self._put_dragged_cards()
+
         # Each column width = max(port width, card width)
         col_width = max(_PortBadge.WIDTH, _DeviceCard.WIDTH)
         for idx, key in enumerate(col_keys):
@@ -1314,13 +1348,13 @@ class TopologyTab(QWidget):
                 card = self._cards.get(did)
                 if not card:
                     continue
-                stored = self._read_pos_setting(did)
-                if stored is not None:
-                    card.setPos(stored[0], stored[1])
-                else:
+                if did not in dragged:
                     # Stagger cards downward as the column grows
                     card.setPos(
                         x + (col_width - _DeviceCard.WIDTH) / 2, y)
+                    while below := self._covered(card, dragged.values()):
+                        y = max(c.y() + c._height for c in below) + 30
+                        card.setY(y)
                 y += card._height + 30      # each has its own height
 
     def _layout_circular(self, rows: List[Dict[str, Any]]):
@@ -1328,20 +1362,22 @@ class TopologyTab(QWidget):
         if n == 0:
             return
         radius = max(240, 90 * n)
+        dragged = self._put_dragged_cards()
         for i, row in enumerate(rows):
             did = row.get("device_id") or ""
             card = self._cards.get(did)
             if not card:
                 continue
-            stored = self._read_pos_setting(did)
-            if stored is not None:
-                card.setPos(stored[0], stored[1])
+            if did in dragged:
                 continue
             if n == 1:
                 card.setPos(0, 0)
                 continue
-            angle = (2 * math.pi * i) / n
-            card.setPos(radius * math.cos(angle), radius * math.sin(angle))
+            angle, away = (2 * math.pi * i) / n, radius
+            card.setPos(away * math.cos(angle), away * math.sin(angle))
+            while self._covered(card, dragged.values()):
+                away += 40
+                card.setPos(away * math.cos(angle), away * math.sin(angle))
 
     def _read_pos_setting(self, device_id: str) -> Optional[Tuple[float, float]]:
         """Defensive QSettings reader — see commit notes; QSettings
