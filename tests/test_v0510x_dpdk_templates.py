@@ -98,10 +98,12 @@ def test_dpdk_loopback_check_throttles_below_switch_storm_cap():
     typical 1-10 Mpps thresholds."""
     t = get_template("dpdk_loopback_check")
     sd = t.stream_data
-    assert sd.get("stream_rate_type") == "Custom PPS"
+    # A name of the dialog's list; with any other name the rate of the
+    # template before stays, also Line Rate.
+    assert sd.get("stream_rate_type") == "Packets Per Second (PPS)"
     pps = sd.get("stream_pps_rate")
     assert pps is not None
-    assert 1_000 <= pps <= 1_000_000, (
+    assert 1_000 <= int(pps) <= 1_000_000, (
         f"loopback check rate {pps} should be a safe sub-storm-control "
         f"value (1K..1M pps); a higher rate defeats the point"
     )
