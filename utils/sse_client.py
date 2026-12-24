@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
 import time
 from typing import Optional
 
@@ -41,7 +42,7 @@ class SSEWorker(QThread):
         self._retry_ms = retry_ms
         self._stop = False
         # Reference to the in-flight requests Response so stop() can
-        # forcibly close it. Without this, requests' `iter_lines()`
+        # end it. Without this, requests' `iter_lines()`
         # blocks until the next byte arrives — on a quiet fabric with
         # 15s heartbeats, that's up to a 15-second GUI-close hang.
         self._inflight_resp = None
@@ -49,18 +50,24 @@ class SSEWorker(QThread):
     def stop(self):
         """Request the worker to exit ASAP.
 
-        Sets the stop flag AND forcibly closes any in-flight HTTP
-        response so requests.iter_lines() unblocks immediately. Without
-        the close, a worker waiting between heartbeats stays blocked
-        for up to `heartbeat_interval` seconds — making the GUI
-        close-handler look frozen on quiet fabrics."""
+        Sets the stop flag AND ends the read that is under way, so that
+        requests.iter_lines() returns at once. Otherwise a worker waiting
+        between heartbeats stays blocked for up to `heartbeat_interval`
+        seconds, and with it the window that is being closed."""
         self._stop = True
         resp = self._inflight_resp
         if resp is not None:
             try:
-                # close() drains and closes the connection. raw.close()
-                # tears down the underlying urllib3 socket so any
-                # blocked recv() returns immediately.
+                # First of all: close() waits for the lock that the reader
+                # holds, so for the next byte. This ends its recv() at once.
+                sock = socket.socket(fileno=resp.raw.fileno())
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                finally:
+                    sock.detach()       # the response closes it
+            except Exception:
+                pass
+            try:
                 if resp.raw is not None:
                     resp.raw.close()
             except Exception:
@@ -87,6 +94,8 @@ class SSEWorker(QThread):
                 ) as resp:
                     self._inflight_resp = resp
                     try:
+                        if self._stop:      # while it was connecting
+                            return
                         if resp.status_code != 200:
                             self.disconnected.emit(
                                 f"HTTP {resp.status_code}: {resp.text[:120]}"
