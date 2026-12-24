@@ -246,10 +246,9 @@ def test_memory_in_pages_of_1_gb_is_counted_right():
     row, question = _pages(total=32, free=32, per_size={"2MB": 0, "1GB": 32})
     assert row == "32 free of 32 pages of 1 GB (32 GB)"
     assert "32 pages of 1 GB (32 GB)" in question
-    # The server saves the bare number, and at the next start that number
-    # means pages of 1 GB.
-    assert "It stays so after a reboot" not in question
-    assert "2,048 pages of 1 GB" in question
+    # The server saves the number together with the page size.
+    assert "It stays so after a reboot" in question
+    assert "2,048 pages of 1 GB" not in question
 
 
 def test_memory_in_both_page_sizes_is_shown():
@@ -1007,8 +1006,7 @@ def test_missing_tool_is_named_and_can_be_installed():
 
 
 def test_support_files_are_not_called_safe_to_share():
-    """The service settings are packed as they are, and a login token can be
-    set there. Only the log is cleaned."""
+    """The server takes login tokens out; addresses and names stay in."""
     text = run_page("return t.text('#support-card')")
     assert "Safe to share" not in text
-    assert "A login token can be in the settings" in text
+    assert "Login tokens are taken out" in text and "only with support" in text

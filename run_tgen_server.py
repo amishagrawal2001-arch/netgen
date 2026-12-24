@@ -26944,8 +26944,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     <section class="card wide" id="support-card" tabindex="-1">
       <div class="card-head"><h2>Support files</h2></div>
       <p class="note">
-        Contain host names, IP addresses, hardware details, logs and the service settings. A
-        login token can be in the settings, so share them only with support.
+        Contain host names, IP addresses, hardware details, logs and the service settings. Login
+        tokens are taken out. Share them only with support all the same.
       </p>
       <div class="actions">
         <button type="button" id="btn-diag-bundle" class="secondary">Download diagnostics</button>
@@ -27346,6 +27346,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const REFUSALS = {
       MANAGEMENT_CARD: { title: 'This card connects you to the server', ok: 'Do it anyway' },
       BUSY: { title: 'Something is still running', ok: 'Do it anyway' },
+      NOT_ENOUGH_MEMORY: { title: 'This leaves little memory for everything else', ok: 'Set it anyway' },
       STREAMS_RUNNING: { title: 'Traffic is running', ok: 'Stop the traffic' },
       NO_DPDK_DRIVER: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
       NO_PMD: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
@@ -27630,14 +27631,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         return;
       }
       const image = e.frr_image || {}, shaky = (e.containerd || {}).restarting || (e.docker_service || {}).restarting;
-      const fault = e.docker_ok === false || image.present === false;
-      setPill($('p-engine'), fault ? 'bad' : shaky ? 'warn' : 'ok', e.docker_ok === false ? 'Not working' : image.present === false ? 'Image missing' : shaky ? 'Unstable' : 'Working');
+      // Without the image devices still start: the first one makes it.
+      setPill($('p-engine'), e.docker_ok === false ? 'bad' : image.present === false || shaky ? 'warn' : 'ok', e.docker_ok === false ? 'Not working' : image.present === false ? 'Image missing' : shaky ? 'Unstable' : 'Working');
       const docker = e.docker_ok === false
         ? tone('bad', 'Not answering') + (e.docker_error ? `<br><span class="small">${escapeHtml(e.docker_error)}</span>` : '')
         : `Answers${e.docker_version ? escapeHtml(`, version ${e.docker_version}`) : ''}`;
       // With Docker down nobody can say whether the image or the containers are there.
       const img = e.docker_ok === false ? 'not known'
-        : image.present === false ? tone('bad', 'Missing: devices cannot start')
+        : image.present === false ? tone('warn', 'Missing. The first device that starts makes it. That takes a few minutes and may need internet access.')
         : image.present ? `Present${image.created ? escapeHtml(`, built ${when(image.created)}`) : ''}` : 'not known';
       setHtml($('engine-rows'),
         rowHtml('Docker', docker) + rowHtml('Protocol image', img) +
@@ -27681,11 +27682,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       hugepagesNote();
 
       const need = needsVfio(), other = need === false ? 'Not needed for these cards' : '';
-      const io = !!(d.iommu || {}).enabled, vfio = !!(d.vfio || {}).vfio_loaded && !!(d.vfio || {}).vfio_pci_loaded;
+      const iommu = d.iommu || {}, io = !!iommu.enabled, vfio = !!(d.vfio || {}).vfio_loaded && !!(d.vfio || {}).vfio_pci_loaded;
       const off = (text) => s.libs && need ? tone('warn', text) : text;
-      setHtml($('p-iommu'), io ? 'On' : other || off('Off'));
+      const why = io ? '' : iommu.details;
+      setHtml($('p-iommu'), io ? 'On' : other || off('Off') + (need && why ? `<br><span class="small">${escapeHtml(why)}</span>` : ''));
       setHtml($('p-vfio'), vfio ? 'Loaded' : other || off('Not loaded'));
-      $('btn-config-iommu').hidden = io || need === false;
+      // Asked for at the last start and still off: that is a BIOS setting, no button helps.
+      $('btn-config-iommu').hidden = io || need === false || !!iommu.requested;
       $('btn-load-modules').hidden = vfio || need === false;
       setText($('btn-install-dpdk'), s.button);
       $('btn-install-dpdk').className = s.button === 'Rebuild DPDK' ? 'secondary' : '';
@@ -28126,6 +28129,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           <button type="button" class="secondary rxw-stop" hidden>Stop counting</button>
           <span class="small rxw-status" role="status"></span>
         </div>`}
+        ${!ifaceState(i).action && !isNvidia(i) ? `<div class="actions" style="margin-top: 0;">
+          <button type="button" class="danger bind-anyway" data-change>Bind to DPDK anyway</button>
+          <span class="small">${isManagement(i) ? 'This cuts you off from the server.' : 'Only for a DPDK of your own that has a driver for this card.'}</span>
+        </div>` : ''}
         ${Object.keys(SECTIONS).filter(k => sections[k]).map(k => {
           const sec = typeof sections[k] === 'string' ? { stdout: sections[k] } : sections[k];
           if (!sec.stdout && !sec.error) return '';
@@ -28133,6 +28140,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         }).join('')}`;
       watchCounters(i.name, td, row);
       wireRxWorkerButtons(i, td);
+      const anyway = td.querySelector('.bind-anyway');
+      if (anyway) anyway.addEventListener('click', () => busyWhile(anyway, () => bindInterface(i)));
     }
 
     // Counts received packets with DPDK, which keeps up where Linux drops packets.
@@ -28365,16 +28374,16 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         const r = await api('/api/admin/deps');
         const d = await readJson(r);
         if (!r.ok) throw new Error(reason(d, r.status));
-        const list = d.packages || [], missing = list.filter(p => !p.installed), must = missing.some(p => p.criticality === 'critical');
+        const list = d.packages || [], missing = list.filter(p => !p.installed && p.known !== false), must = missing.some(p => p.criticality === 'critical');
         setHtml($('deps-summary'), !list.length ? 'not known' : !missing.length ? 'All basic tools are present.'
           : tone(must ? 'bad' : 'warn', `${missing.length} missing: ${missing.map(p => p.name).join(', ')}`));
         if (must) $('card-deps').open = true;
         setHtml(wrap, !list.length ? '<div class="empty">The server did not send its list of tools.</div>'
           : `<table class="stack"><thead><tr><th>Tool</th><th>State</th><th>Used for</th><th></th></tr></thead><tbody>${list.map(p =>
             `<tr><td><b>${escapeHtml(p.name)}</b> <span class="small">${escapeHtml(NEED[p.criticality] || p.criticality)}</span></td>
-            <td data-label="State">${p.installed ? 'Present' : pillHtml(p.criticality === 'critical' ? 'bad' : p.criticality === 'optional' ? '' : 'warn', 'Missing')}${p.version ? ` <span class="small">${escapeHtml(p.version)}</span>` : ''}</td>
-            <td data-label="Used for">${escapeHtml(TOOL_USE[p.name] || p.purpose)}</td>
-            <td>${p.installed ? '' : `<button type="button" class="secondary btn-dep-install" data-change data-pkg="${escapeHtml(p.name)}" aria-label="Install ${escapeHtml(p.name)}">Install</button>`}</td></tr>`).join('')}</tbody></table>`);
+            <td data-label="State">${p.installed ? 'Present' : p.known === false ? pillHtml('', 'Not known') : pillHtml(p.criticality === 'critical' ? 'bad' : p.criticality === 'optional' ? '' : 'warn', 'Missing')}${p.version ? ` <span class="small">${escapeHtml(p.version)}</span>` : ''}</td>
+            <td data-label="Used for">${escapeHtml(TOOL_USE[p.name] || p.purpose)}${p.note ? `<br><span class="small">${escapeHtml(p.note)}</span>` : ''}</td>
+            <td>${p.installed || p.installable === false ? '' : `<button type="button" class="secondary btn-dep-install" data-change data-pkg="${escapeHtml(p.name)}" aria-label="Install ${escapeHtml(p.name)}">Install</button>`}</td></tr>`).join('')}</tbody></table>`);
         refreshButtons();
       } catch (e) {
         setText($('deps-summary'), 'not known');
@@ -28430,6 +28439,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
       hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
       upgrade: 'Upgrade netgen', restart: 'Restart netgen', reboot: 'Reboot server',
+      load_modules: 'Load the card driver', install_package: 'Install tool', orphans_reap: 'End left-over DPDK programs',
+      add_device: 'Apply device', start_device: 'Start device', remove_device: 'Remove device',
+      remove_all_devices: 'Remove all devices', container_remove: 'Remove container',
+      clean_device_database: 'Clean up the device list', restore_device_database: 'Restore the device list',
     };
     async function loadActions() {
       const wrap = $('actions-wrap');
@@ -28442,7 +28455,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         setHtml(wrap, !list.length ? '<div class="empty">No change was made yet.</div>'
           : `<table class="stack"><thead><tr><th>Time</th><th>Change</th><th>On</th><th>From</th></tr></thead><tbody>${list.map(a =>
             `<tr><td>${escapeHtml(when(a.time))}</td><td data-label="Change">${escapeHtml(ACTION_WORDS[a.action] || String(a.action || '').replace(/_/g, ' '))}${a.rc === 'refused' ? ' ' + pillHtml('', 'Refused') : /^fail/.test(a.rc || '') ? ' ' + pillHtml('', 'Failed') : ''}${a.forced ? ' ' + pillHtml('warn', 'Forced') : ''}</td>
-            <td data-label="On">${escapeHtml(a.target || '')}</td><td data-label="From" class="mono">${escapeHtml(a.caller || '')}</td></tr>`).join('')}</tbody></table>`);
+            <td data-label="On">${escapeHtml([a.target, a.address, a.version && `version ${a.version}`].filter(Boolean).join(', '))}</td><td data-label="From" class="mono">${escapeHtml(a.caller || '')}</td></tr>`).join('')}</tbody></table>`);
       } catch (e) {
         setHtml(wrap, `<div class="empty">Could not read the list of changes. ${escapeHtml(problem(e))}</div>`);
       }
@@ -28843,9 +28856,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (!await ask({
           title: `Set ${num(n)} pages (${sizeMb(n * 2)}) aside for DPDK?`, ok: `Set ${num(n)} pages`, danger: true,
           lines: [`Now it is ${num(now)} (${sizeMb(now * 2)}).${giant ? ` Also set aside: ${giantText(giant)}.` : ''}`,
-            `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server.${giantStandard ? '' : ' It stays so after a reboot.'}`,
-            // The server saves only the number, and the system counts that in its standard size.
-            giantStandard ? `Careful: the standard page size of this server is 1 GB. At the next start it would try to set ${num(n)} pages of 1 GB aside, which can take all of its memory. DPDK can use the pages of 1 GB that are there.` : '',
+            `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server. It stays so after a reboot.`,
             n < inUse ? `${num(inUse)} pages are in use now. With fewer, running DPDK traffic can stop.` : '',
             free != null && (n - now) * 2 > free ? `Only ${sizeMb(free)} is free, so other programs can fail.` : ''],
         })) return;
@@ -28869,10 +28880,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         title: 'Turn on IOMMU?', ok: 'Turn on',
         lines: ['This changes the start settings of the server. Nothing happens until someone reboots it; this button does not reboot.', 'DPDK needs it to take over cards that are not from NVIDIA.'],
       })) return;
-      // Intel and AMD need different settings. Say which only when the processor name is clear.
-      const cpu = ((((health || {}).system || {}).cpu || {}).model || '');
-      const maker = /\b(AMD|EPYC|Ryzen)\b/i.test(cpu) ? 'amd' : /\b(Intel|Xeon)\b/i.test(cpu.replace(/\((R|TM)\)/gi, ' ')) ? 'intel' : '';
-      report(await change('/api/dpdk/iommu', Object.assign({ enable: true, reboot: false }, maker ? { cpu_vendor: maker } : {})), 'IOMMU will be on after the next reboot.');
+      // The server knows whether it has an Intel or an AMD processor.
+      const res = await change('/api/dpdk/iommu', { enable: true, reboot: false });
+      report(res, res.data.message || 'IOMMU will be on after the next reboot.');
       refreshHealth();
     }));
 
