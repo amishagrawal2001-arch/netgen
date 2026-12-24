@@ -428,9 +428,10 @@ class TrafficGenClientStreamControl:
         self._dirty_streams().add(stream_id)
         self._refresh_apply_button_state()
 
-    def clear_dirty_streams(self):
-        """Called from apply_stream after a successful sync."""
-        self._dirty_streams().clear()
+    def clear_dirty_streams(self, keep=()):
+        """Called from apply_stream after a sync. ``keep``: the stream_ids
+        whose server did not get the edits."""
+        self._dirty_streams().intersection_update(keep)
         self._refresh_apply_button_state()
 
     def _refresh_apply_button_state(self):
@@ -1682,6 +1683,8 @@ class TrafficGenClientStreamControl:
                             self.streams[tx_port][i] = updated
                             break
 
+                # As after an edit in the table: Apply has to send it.
+                self.mark_stream_dirty(updated["stream_id"])
                 self.update_stream_table()
                 logger.info(
                     f"Stream renamed {stream_name!r} → {_new_name!r} "

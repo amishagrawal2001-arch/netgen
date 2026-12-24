@@ -47,6 +47,13 @@ def find_port_key(streams: dict, port_text: str):
     return None
 
 
+def _some(names: list, most: int = 3) -> str:
+    """The names for a message that must stay short: one, two, three and
+    29 more."""
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
+
+
 def _pcap_of(stream: dict) -> dict:
     """The PCAP settings of a stream. An older Edit left them only inside
     protocol_selection."""
@@ -1828,7 +1835,7 @@ class TrafficGenClientStreamLogic:
             row_by_id = {}  # { stream_id: row_index }
             sid_to_port = {}  # { stream_id: port_label }
             unknown_ports = set()  # ports in self.streams but not in the current UI
-            not_sent = []  # why a stream of the table was left out
+            not_sent = {}  # { why streams of the table were left out: their names }
 
             # --- Collect & prepare payloads ---
             for port_label, stream_list in self.streams.items():
@@ -1880,7 +1887,7 @@ class TrafficGenClientStreamLogic:
                         disabled_streams.append((port_label, name))
                         continue
                     if not server_online:
-                        not_sent.append(f"{name} on {port_label}: the server is offline")
+                        not_sent.setdefault(f"TG {tx_tg_id} is offline", []).append(name)
                         continue
 
                     # Ensure id/interface
@@ -1894,12 +1901,14 @@ class TrafficGenClientStreamLogic:
                         local_pcap = pcap_cfg.get("pcap_file_path")
                         if not local_pcap or not os.path.isfile(local_pcap):
                             logger.error(f"[PCAP] Missing file for '{name}' on {port_label}")
-                            not_sent.append(f"{name} on {port_label}: its PCAP file is missing")
+                            not_sent.setdefault("The PCAP file is missing", []).append(
+                                f"{name} on {port_label}")
                             continue
                         server_pcap = self.upload_pcap_to_server(local_pcap, server_url)
                         if not server_pcap:
                             logger.error(f"[PCAP] Upload failed for '{name}' on {port_label}")
-                            not_sent.append(f"{name} on {port_label}: its PCAP file could not be uploaded")
+                            not_sent.setdefault("The PCAP file could not be uploaded", []).append(
+                                f"{name} on {port_label}")
                             continue
                         self._pcap_was_sent(s, server_pcap)
 
@@ -2000,7 +2009,9 @@ class TrafficGenClientStreamLogic:
             # v0.5.408 (audit stream-M13): collect per-server
             # errors so the operator sees a single dialog at the
             # end instead of log-only failures.
-            _start_all_errors: list[str] = list(not_sent)
+            _start_all_errors: list[str] = [
+                f"{why}: {len(names)} stream(s) not started ({_some(names)})"
+                for why, names in not_sent.items()]
             # v0.5.412 (audit stream-diag): summary of what the
             # payload build produced. If server_payload_map is
             # empty but streams exist locally, the loop above
@@ -2418,12 +2429,23 @@ class TrafficGenClientStreamLogic:
         # 🚀 Apply changes to ALL streams (not just running ones)
         # For running streams: restart them on the server
         # For stopped streams: just update the config locally (will be used when started)
+        not_sent = set()  # edited streams of the servers that are away
         for server in getattr(self, "server_interfaces", []):
-            if not server.get("online"):
-                continue
-
             server_addr = server.get("address")
             tg_id = server.get("tg_id")
+            if not server.get("online"):
+                dirty = getattr(self, "_dirty_stream_ids", ())
+                edited = [s for label, streams in self.streams.items() for s in streams
+                          if str(label).split(" - ", 1)[0].strip() == f"TG {tg_id}"
+                          and s.get("stream_id") in dirty]
+                if edited:
+                    not_sent.update(s["stream_id"] for s in edited)
+                    names = [s.get("name") or s.get("protocol_selection", {}).get("name", "")
+                             for s in edited]
+                    self._apply_errors.append(
+                        f"TG {tg_id} is offline, the changes were not sent: "
+                        f"{_some(names)}. Click Apply again when it is back.")
+                continue
 
             for port_label, stream_list in self.streams.items():
                 # Audit LOW #10: substring-match bug. The previous test
@@ -2693,10 +2715,10 @@ class TrafficGenClientStreamLogic:
                 if stopped_streams:
                     logger.info(f"Applied changes to {len(stopped_streams)} stopped stream(s) on {port_label} (will take effect when started)")
 
-        # All in-memory edits have been pushed to the server; clear the dirty set
-        # so the Apply button drops its "unapplied edits" highlight.
+        # The in-memory edits have been pushed to the servers that are online;
+        # drop these from the "unapplied edits" of the Apply button.
         if hasattr(self, "clear_dirty_streams"):
-            self.clear_dirty_streams()
+            self.clear_dirty_streams(keep=not_sent)
 
         # 🔁 Refresh GUI - this will show all streams with their updated configurations
         self.update_stream_table()

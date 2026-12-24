@@ -94,3 +94,57 @@ write_session()
         assert "TG 0 - Port: ens3f0np0" in items
     assert "TG 1 - Port: ens2f0np0" in out["shown"]["b1"][1]
     assert out["chosen"] == "TG 1 - Port: ens1f0np0"
+
+
+def test_apply_says_what_an_offline_server_did_not_get():
+    """It said nothing and dropped the mark of unapplied edits."""
+    out = run("""
+for n in (0, 1):
+    SERVERS[n].answers["/api/streams/stats"] = live(*("a1",) if n == 0 else ("b1", "b2"))
+for s in ("a1", "b1", "b2"):
+    T.selectRow(row(s)); w.start_stream(); pump(.2)
+say(gone=offline(1))
+def tip():
+    return w.apply_stream_button.toolTip()
+T.item(row("a1"), 8).setText("777"); T.item(row("b1"), 8).setText("999")
+save(lambda d: d.frame_size.setText("555"))
+T.selectRow(row("b2")); w.edit_selected_stream(); pump(.7)
+say(before=tip()); SERVERS[1].asked.clear()
+w.apply_stream(); pump(.6)
+say(first=[tip(), sent("restart")], boxes=BOXES[:]); BOXES.clear()
+away(SERVERS[1], False); w.poll_server_health()
+say(back=wait(lambda: dot("b1") == "Running")); w.apply_stream(); pump(.6)
+say(second=[tip(), sent("restart")[1:]], quiet=BOXES, size={
+    s["stream_id"]: s["protocol_selection"]["frame_size"]
+    for _, path, body in SERVERS[1].asked if path == "/api/traffic/restart"
+    for s in body["streams"]})
+""", OFFLINE)
+    assert out["gone"] and "3 unapplied" in out["before"]
+    tip, sent = out["first"]
+    assert "2 unapplied" in tip and sent == [[0, ["a1"]]]
+    (_, _, text), = out["boxes"]
+    assert "TG 1 is offline" in text and "one, two" in text
+    assert "TG 0" not in text
+    assert out["back"] and out["quiet"] == []
+    assert "unapplied" not in out["second"][0]
+    assert out["second"][1] == [[0, ["a1"]], [1, ["b1", "b2"]]]
+    assert out["size"] == {"b1": "999", "b2": "555"}
+
+
+def test_start_all_keeps_its_message_short():
+    """It had a paragraph for each stream, so OK was below the screen."""
+    out = run("""
+say(gone=offline(1)); w.start_all_streams(); pump(.3)
+say(start=sent("start"), text=BOXES[-1][2], boxes=len(BOXES))
+""", OFFLINE + MORE + """
+STREAMS["TG 0 - Port: ens1f0np0"] += [stream(f"p{i}", f"pcap-{i}", pcap_stream={
+    "pcap_enabled": True, "pcap_file_path": "/none.pcap"}) for i in range(9)]
+write_session()
+""", rows=44)
+    assert out["gone"] and out["boxes"] == 1
+    assert out["start"] == [[0, ["a1", "a2"]]]
+    lines = [line for line in out["text"].split("\n") if line]
+    assert len(lines) == 3
+    assert ("TG 1 is offline: 33 stream(s) not started (one, two, three and "
+            "30 more)") in out["text"]
+    assert "The PCAP file is missing: 9 stream(s)" in out["text"]
