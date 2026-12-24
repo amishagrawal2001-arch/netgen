@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import (
 )
 
 from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
-from PyQt5.QtCore import QItemSelectionModel, QSize, Qt, QTimer, pyqtSignal, QThread
+from PyQt5.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt, QTimer, pyqtSignal, QThread
 import contextlib, os, json,logging,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
@@ -4387,12 +4387,12 @@ class DevicesTab(QWidget):
 
     # ---------- Row creation ----------
 
-    def add_device(self, name, mac, ipv4, ipv6, vlan="0", status="Pending", ipv4_mask="24", ipv6_mask="64", ipv4_gateway="", ipv6_gateway="", loopback_ipv4="", loopback_ipv6=""):
+    def add_device(self, name, mac, ipv4, ipv6, vlan="0", status="Pending", ipv4_mask="24", ipv6_mask="64", ipv4_gateway="", ipv6_gateway="", loopback_ipv4="", loopback_ipv6="", device_id=""):
         """Create a GUI row for a device with simplified columns."""
         row = self.devices_table.rowCount()
         self.devices_table.insertRow(row)
 
-        device_id = str(uuid.uuid4())
+        device_id = device_id or str(uuid.uuid4())
 
         def put(header, val, *, icon: QIcon = None, align=Qt.AlignCenter, user_data=None):
             item = QTableWidgetItem(str(val))
@@ -4465,8 +4465,8 @@ class DevicesTab(QWidget):
             if again and key != "Device Name":
                 row.pop(key, None)
             value = str(row.get(column) or ("0" if key == "VLAN" else ""))
-            if column in ("ipv4_address", "ipv6_address"):
-                # A DHCP client's is the lease, not one to configure
+            if column in ("ipv4_address", "ipv6_address", "ipv4_gateway", "ipv6_gateway"):
+                # A DHCP client's is that of the lease, not one to configure
                 value = "" if ISISHandler._is_dhcp_client(row) else value.split("/")[0]
             row.setdefault(key, value)
         for key, default in (("ipv4_mask", "24"), ("ipv6_mask", "64")):
@@ -4832,25 +4832,14 @@ class DevicesTab(QWidget):
         """
         # v0.5.389 E1: capture state BEFORE the rebuild.
         _sort_state = None
-        _selected_ids = set()
+        _selected = {}, (None, 0)
         try:
             from utils.table_sort_state import capture_sort_state
             _sort_state = capture_sort_state(self.devices_table)
         except Exception as _sort_exc:
             logger.debug(f"[POPULATE] sort capture skipped: {_sort_exc}")
         try:
-            from PyQt5.QtCore import Qt as _Qt
-            for _it in self.devices_table.selectedItems():
-                if _it is None:
-                    continue
-                _row = _it.row()
-                _name_item = self.devices_table.item(
-                    _row, self.COL.get("Device Name"))
-                if _name_item is None:
-                    continue
-                _sid = _name_item.data(_Qt.UserRole)
-                if _sid:
-                    _selected_ids.add(str(_sid))
+            _selected = self._selected_cells()
         except Exception as _sel_exc:
             logger.debug(f"[POPULATE] selection capture skipped: {_sel_exc}")
 
@@ -5016,7 +5005,8 @@ class DevicesTab(QWidget):
                         ipv4_gateway=ipv4_gateway,
                         ipv6_gateway=ipv6_gateway,
                         loopback_ipv4=loopback_ipv4,
-                        loopback_ipv6=loopback_ipv6
+                        loopback_ipv6=loopback_ipv6,
+                        device_id=device_info.get("device_id"),
                     )
             
             logger.debug(f"Populated table with {self.devices_table.rowCount()} devices")
@@ -5040,21 +5030,10 @@ class DevicesTab(QWidget):
                     restore_sort_state(self.devices_table, _sort_state)
                 except Exception as _rs_exc:
                     logger.debug(f"[POPULATE] sort restore skipped: {_rs_exc}")
-            if _selected_ids:
-                try:
-                    from PyQt5.QtCore import Qt as _Qt
-                    # Re-select rows whose device_id was previously
-                    # selected. Uses UserRole stash so the match
-                    # survives sort re-ordering.
-                    for _r in range(self.devices_table.rowCount()):
-                        _name_item = self.devices_table.item(
-                            _r, self.COL.get("Device Name"))
-                        if _name_item is None:
-                            continue
-                        if str(_name_item.data(_Qt.UserRole) or "") in _selected_ids:
-                            self.devices_table.selectRow(_r)
-                except Exception as _rr_exc:
-                    logger.debug(f"[POPULATE] selection restore skipped: {_rr_exc}")
+            try:
+                self._select_cells(*_selected)
+            except Exception as _rr_exc:
+                logger.debug(f"[POPULATE] selection restore skipped: {_rr_exc}")
 
     # ---------- Dialogs / actions ----------
     def apply_selected_device(self):
@@ -9479,9 +9458,9 @@ class DevicesTab(QWidget):
 
     def _show_port_too(self, iface):
         """The table has only the devices of the ports that are selected in
-        the server tree: select this one with them."""
+        the server tree: select this one with them. (All devices, when none is.)"""
         tree = getattr(self.main_window, "server_tree", None)
-        if not tree or not tree.selectedItems():
+        if not tree or not any(map(self._port_key, tree.selectedItems())):
             return
         for server in map(tree.topLevelItem, range(tree.topLevelItemCount())):
             for port in map(server.child, range(server.childCount())):
@@ -9494,20 +9473,28 @@ class DevicesTab(QWidget):
         return (item.data(Qt.UserRole) or item.text()) if item else None
 
     def _selected_cells(self):
-        """{device: its selected columns}"""
-        cells = {}
-        for index in self.devices_table.selectionModel().selectedIndexes():
+        """{device: its selected columns}, and (device, column) of the current cell"""
+        cells, table = {}, self.devices_table
+        for index in table.selectionModel().selectedIndexes():
             cells.setdefault(self._device_in_row(index.row()), []).append(index.column())
-        return cells
+        return cells, (self._device_in_row(table.currentRow()), table.currentColumn())
 
-    def _select_cells(self, cells):
+    def _select_cells(self, cells, current=(None, 0)):
         """By device: a row can have another one after a reload. (selectRow()
         would leave only the last one selected.)"""
-        cells, selection = dict(cells), self.devices_table.selectionModel()
-        selection.clearSelection()
-        for row in range(self.devices_table.rowCount()):
-            for column in cells.pop(self._device_in_row(row), ()):
-                selection.select(self.devices_table.model().index(row, column), QItemSelectionModel.Select)
+        table, wanted = self.devices_table, QItemSelection()
+        rows = {self._device_in_row(row): row for row in reversed(range(table.rowCount()))}
+        for device, columns in cells.items():
+            for column in columns if device in rows else ():
+                index = table.model().index(rows[device], column)
+                wanted.select(index, index)
+        table.selectionModel().select(wanted, QItemSelectionModel.ClearAndSelect)
+        device, column = current
+        if device is not None:      # the keys act on it; the list does not scroll to it
+            scrolls = table.hasAutoScroll()
+            table.setAutoScroll(False)
+            table.setCurrentCell(rows.get(device, -1), column, QItemSelectionModel.NoUpdate)
+            table.setAutoScroll(scrolls)
 
     def update_device_table(self, all_devices=None):
         """Rebuild the device table based on selected interfaces.
@@ -9550,7 +9537,7 @@ class DevicesTab(QWidget):
                         devices_to_add.append((iface, device))
                         total_rows += 1
             
-            selected_cells = self._selected_cells()
+            selected_cells, current_cell = self._selected_cells()
             # Set row count once instead of multiple insertRow calls
             self.devices_table.setRowCount(total_rows)
             
@@ -9686,7 +9673,7 @@ class DevicesTab(QWidget):
                     self.devices_table.setSortingEnabled(True)
                     from utils.table_sort_state import restore_sort_state
                     restore_sort_state(self.devices_table, _devices_sort_state)
-                self._select_cells(selected_cells)
+                self._select_cells(selected_cells, current_cell)
             finally:
                 # Re-enable table updates after bulk population
                 self.devices_table.setUpdatesEnabled(True)

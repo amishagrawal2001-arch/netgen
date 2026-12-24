@@ -59,9 +59,10 @@ def test_e1_captures_and_restores_selection_by_device_id():
     _idx = src.index("def populate_device_table(self):")
     _end = src.index("    # ---------- Dialogs / actions ----------", _idx)
     body = src[_idx:_end]
-    assert "_selected_ids = set()" in body
-    # Restore uses UserRole stash so it survives sort re-order
-    assert "self.devices_table.selectRow(_r)" in body
+    # By device, so it survives sort re-order; what it does is in
+    # test_former_place_client.py
+    assert "_selected = self._selected_cells()" in body
+    assert "self._select_cells(*_selected)" in body
 
 
 # ─── E2: column layout persistence ───

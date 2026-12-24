@@ -166,6 +166,103 @@ def test_edit_device_shows_the_port_that_it_is_on_now(env, monkeypatch, has_port
     assert all(port.isSelected() for port in ports)
 
 
+@pytest.mark.parametrize("server_selected", [True, False])
+def test_edit_device_leaves_the_other_devices_in_the_table(env, monkeypatch, server_selected):      # noqa: F811
+    """With no port selected, as after the start, the table has all devices."""
+    from PyQt5.QtWidgets import QTreeWidgetItem
+    BGP.add(env)
+    BGP.add(env, name="dev2", device_id="d-2")
+    server = QTreeWidgetItem(env.mw.server_tree, ["TG 0"])
+    ports = [QTreeWidgetItem(server, [f"• {name}"]) for name in ("ngt1", "ens9f1")]
+    if server_selected:
+        env.mw.server_tree.setCurrentItem(server)
+    _edit_device(env, monkeypatch, BGP, lambda d: d.iface_input.setText(CARD))
+    assert env.tab.devices_table.rowCount() == 2 and selected(env) == ["dev1"]
+    assert not any(port.isSelected() for port in ports) and server.isSelected() is server_selected
+
+
+@pytest.mark.parametrize("by", ["this client", "another client"])
+def test_the_keys_act_on_the_device_that_is_selected(env, monkeypatch, by):       # noqa: F811
+    """Return, Ctrl+H and Ctrl+J take the current cell. That stayed in its row."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    from PyQt5.QtWidgets import QLineEdit
+    devices = {name: BGP.add(env, name=name, device_id=name.replace("dev", "d-")) for name in ("dev1", "dev2", "dev3")}
+    env.tab.update_device_table()
+    table, column = env.tab.devices_table, env.tab.COL["VLAN"]
+    mine = "dev1" if by == "this client" else "dev2"
+    if by == "this client":
+        _edit_device(env, monkeypatch, BGP, lambda d: d.iface_input.setText(CARD))
+        table.setCurrentCell(table.currentRow(), column)
+    else:
+        table.setCurrentCell(1, column)
+        reload(env, monkeypatch, d_1=MOVED, d_2="ngt1", d_3="ngt1")
+    assert selected(env) == [mine] and env.tab._device_in_row(table.currentRow()) == mine.replace("dev", "d-")
+    assert table.currentColumn() == column and table.hasAutoScroll()
+    for device in devices.values():
+        device.pop("_needs_apply", None)
+    table.editItem(table.currentItem())
+    editor = table.viewport().findChild(QLineEdit)
+    editor.selectAll()
+    QTest.keyClicks(editor, "77")
+    QTest.keyClick(editor, Qt.Key_Return)
+    env.app.processEvents()
+    assert [name for name, device in devices.items() if device.get("_needs_apply")] == [mine]
+
+
+def test_there_is_no_current_cell_when_its_device_is_gone(env):     # noqa: F811
+    for number in "123":
+        BGP.add(env, name=f"dev{number}", device_id=f"d-{number}")
+    env.tab.update_device_table()
+    env.tab.devices_table.setCurrentCell(0, 1)
+    del env.tab.main_window.all_devices[IFACE][0]
+    env.tab.update_device_table()
+    assert env.tab.devices_table.currentRow() == -1 and not selected(env)
+
+
+def test_a_large_selection_is_set_at_once(env):       # noqa: F811
+    """One signal for each cell: with 500 devices the window stood still for 2 seconds."""
+    for number in range(30):
+        BGP.add(env, name=f"dev{number}", device_id=f"d-{number}")
+    env.tab.update_device_table()
+    env.tab.devices_table.selectAll()
+    cells, signals = len(env.tab.devices_table.selectedIndexes()), []
+    env.tab.devices_table.itemSelectionChanged.connect(lambda: signals.append(1))
+    env.tab.update_device_table()
+    assert len(env.tab.devices_table.selectedIndexes()) == cells >= 30 * 12 and len(signals) <= 2
+
+
+def test_after_reset_interface_the_rows_are_those_of_the_devices(env, monkeypatch):       # noqa: F811
+    """They had made-up ids: Force Apply found none of them and did nothing."""
+    monkeypatch.setattr(env.tab, "_check_arp_resolution_sync", lambda _d: (True, "ok"))
+    for number in "123":
+        BGP.add(env, name=f"dev{number}", device_id=f"d-{number}")
+    select(env, "d-1", "d-3")
+    env.tab.populate_device_table()
+    assert sorted(map(env.tab._device_in_row, range(3))) == ["d-1", "d-2", "d-3"]
+    assert sorted(selected(env)) == ["dev1", "dev3"]
+    BGP.add(env, name="new", device_id="")
+    env.tab.populate_device_table()
+    assert max(len(env.tab._device_in_row(row)) for row in range(4)) == 36
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_the_gateway_of_a_lease_is_not_a_configured_one(env, monkeypatch, known):     # noqa: F811
+    """It stayed in the table when the next lease brought another one."""
+    empty = {"IPv4": "", "IPv6": "", "Gateway": "", "IPv4 Gateway": "", "IPv6 Gateway": "", "dhcp_mode": "client"}
+    if known:
+        BGP.add(env, **empty)
+    for last in ("2", "99"):
+        reload(env, monkeypatch, d_1={
+            **MOVED, "dhcp_mode": "client", "ipv4_gateway": f"203.0.113.{last}", "dhcp_lease_gateway": f"203.0.113.{last}",
+            "ipv6_gateway": f"2001:db8::{last}", "dhcp_lease_gateway6": f"2001:db8::{last}"})
+        device, = env.tab.main_window.all_devices[CARD]
+        assert {key: device[key] for key in empty} == empty
+        env.tab.update_device_table()
+        shown = [env.tab.devices_table.item(0, env.tab.COL[c]).text() for c in ("IPv4 Gateway", "IPv6 Gateway")]
+        assert shown == [f"203.0.113.{last} (leased)", f"2001:db8::{last} (leased)"]
+
+
 def test_force_apply_sends_the_devices_that_were_refused(env, monkeypatch):     # noqa: F811
     """A reload while the question was open had moved them to other rows."""
     from PyQt5.QtWidgets import QMessageBox

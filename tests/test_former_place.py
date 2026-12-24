@@ -472,6 +472,31 @@ def test_the_former_neighbor_goes_with_a_move_that_works(lab, monkeypatch):
     assert forgotten == [["192.0.2.2"]]
 
 
+@pytest.mark.parametrize("already", ["", "there", "in use"])
+@pytest.mark.parametrize("card,name", [("ens2f0", "vlan40"), ("ens3f0", "vlan40"), ("ens2f0", "vlan40-ens2f0")])
+def test_a_refused_move_leaves_no_new_vlan(lab, monkeypatch, card, name, already):
+    """The former neighbor could not be removed, so the device stays."""
+    apply(lab)
+    if name != "vlan40":        # another device has the usual name, on the other card
+        apply(lab, D2, vlan="40")
+    if already == "there":
+        lab.kernel.run(f"ip link add link {card} name {name} type vlan id 40".split())
+        monkeypatch.setattr(lab.srv, "_server_needs", set)
+
+    def refuse(*_a):
+        if already == "in use":
+            lab.kernel.links[name]["addresses"].append("203.0.113.9/24")
+        assert name in lab.kernel.links
+        return {"error": "FRR refused"}, 500
+    monkeypatch.setattr(lab.srv, "_bgp_drop_neighbors", refuse)
+    before = lab.db.get_device(D1)
+    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(
+        D1, interface=card, vlan="40", bgp_config={**body(D1)["bgp_config"], "bgp_neighbor_ipv4": "203.0.113.2"}))
+    assert (answer.status_code, answer.get_json()) == (500, {"error": "FRR refused"})
+    assert (name in lab.kernel.links) is bool(already)
+    assert lab.db.get_device(D1)["vlan"] == before["vlan"] and at(lab, "vlan30") == (VRF, [f"{IP}/24"])
+
+
 def test_force_apply_removes_nobody_for_a_place_that_is_not_there(lab):
     apply(lab)
     lab.db.add_device({"device_id": D2, "device_name": D2, "interface": "ens9f9", "vlan": "40"})
@@ -515,6 +540,36 @@ def test_a_device_without_a_protocol_does_not_wait_for_docker(lab, monkeypatch, 
     assert not left(apply(lab, vlan="40", **plain))
     assert "vlan30" not in lab.kernel.links and at(lab, "vlan40") == ("", [f"{IP}/24"])
     assert asked == [{"timeout": 5}] * hangs
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_container_of_a_protocol_that_was_unticked_goes_with_the_usual_patience(lab, monkeypatch, fails):
+    """Docker needs more than the 5 seconds to stop a container that runs."""
+    import docker
+    apply(lab)
+    lab.db.update_device(D1, {"protocols": [], "bgp_config": {}})
+    client, plain = docker.from_env(), {"protocols": [], "bgp_config": {}}
+
+    def short(**kw):
+        def get(name):
+            there = client.containers.get(name)
+            def too_slow(**_kw):
+                raise TimeoutError("Read timed out")
+            return types.SimpleNamespace(**{**vars(there), "remove": too_slow})
+        return types.SimpleNamespace(containers=types.SimpleNamespace(get=get)) if kw.get("timeout") else client
+
+    def refused(**_kw):
+        raise RuntimeError("removal is already in progress")
+    monkeypatch.setattr("docker.from_env", short)
+    if fails:
+        monkeypatch.setattr(lab.docker[NAME], "remove", refused)
+    told = left(apply(lab, vlan="40", **plain))
+    if fails:
+        assert "its container could not be removed: removal is already in progress" in told[0]
+        assert at(lab, "vlan30") == (VRF, [f"{IP}/24"])
+    else:
+        assert not told and "vlan30" not in lab.kernel.links
+        assert NAME not in lab.docker or container(lab)[0] == "vlan40"
 
 
 def test_one_with_a_protocol_is_not_cleaned_up_without_docker(lab, monkeypatch):

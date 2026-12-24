@@ -4210,9 +4210,8 @@ def _leave_former_place(device_id, row, now, tunnels):
 
     has_one = bool(row.get("protocols") or row.get("dhcp_mode"))
 
-    def _containers():
-        # (A device without a protocol does not wait for a Docker that hangs.)
-        client, there = FRRDockerManager().client if has_one else docker.from_env(timeout=5), []
+    def _containers(client=None):
+        client, there = client or FRRDockerManager().client, []
         for mode in ("client", "static"):
             try:
                 there.append(client.containers.get(
@@ -4224,9 +4223,12 @@ def _leave_former_place(device_id, row, now, tunnels):
     ran, containers = False, []
     try:
         try:
-            containers = try_docker(_containers) if has_one else _containers()
+            # One without a protocol does not wait for a Docker that hangs.
+            # Its container of before can still run.
+            has_one = has_one or bool(_containers(docker.from_env(timeout=5)))
+            if has_one:
+                containers = try_docker(_containers)
         except Exception:
-            # One without a protocol has none, and works without Docker.
             if has_one and former_place.find(row, [], now):
                 raise
         found = former_place.find(row, containers, now)
@@ -6972,7 +6974,7 @@ def apply_device():
         needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
 
         # Step 1: Create VLAN interface if needed
-        vlan_error = ""
+        vlan_error = new_vlan = ""
         if vlan and vlan != "0":
             try:
                 # CRITICAL: Use normalized interface name for VLAN creation
@@ -7068,7 +7070,7 @@ def apply_device():
                         # Linux shows it as vlan{vlan}@{parent} in ip link show, but commands use just the name
                         iface_name_for_commands = vlan_name_only
                         logging.info(f"[DEVICE APPLY] Created VLAN interface {vlan_name_only} (linked to {interface_normalized})")
-                        result["vlan_created"] = True
+                        result["vlan_created"], new_vlan = True, vlan_name_only
                     else:
                         logging.warning(f"[DEVICE APPLY] Failed to create VLAN interface {iface_name}: {vlan_result.stderr}")
                         result["vlan_created"] = False
@@ -7131,7 +7133,7 @@ def apply_device():
                             # Linux shows it as vlan_name@{parent} in ip link show, but commands use just the name
                             iface_name_for_commands = vlan_name_with_parent
                             logging.info(f"[DEVICE APPLY] Created VLAN interface {vlan_name_with_parent} (VLAN ID {vlan} on {interface_normalized})")
-                            result["vlan_created"] = True
+                            result["vlan_created"], new_vlan = True, vlan_name_with_parent
                             # Store the actual interface name for use in OSPF/ISIS configuration
                             result["actual_vlan_interface"] = vlan_name_with_parent
                         else:
@@ -7146,7 +7148,7 @@ def apply_device():
                                 # CRITICAL: Use just the interface name (without @parent) for commands
                                 iface_name_for_commands = vlan_name_only
                                 logging.info(f"[DEVICE APPLY] Created VLAN interface {vlan_name_only} using simple name (linked to {interface_normalized})")
-                                result["vlan_created"] = True
+                                result["vlan_created"], new_vlan = True, vlan_name_only
                             else:
                                 error_msg = f"VLAN interface {vlan_name_only} exists but is linked to a different parent interface. Failed to create alternative interface name. Error: {vlan_result.stderr}. Try removing the existing VLAN interface first or use a different VLAN ID."
                                 logging.error(f"[DEVICE APPLY] {error_msg}")
@@ -7169,6 +7171,8 @@ def apply_device():
                         if n not in _kept]
             _err = _bgp_drop_neighbors(device_id, _stored_row, _dropped, _kept) if _dropped else None
             if _err is not None:
+                if moves and new_vlan:
+                    former_place.take_back(new_vlan)
                 return jsonify(_err[0]), _err[1]
 
         # Before the addresses: it takes those of the interface away.

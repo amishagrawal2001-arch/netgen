@@ -189,6 +189,16 @@ def _take_off(name: str, gone: Set[Any]) -> str:
     return error
 
 
+def take_back(name: str) -> None:
+    """Remove a VLAN interface that was just made for a device that does not
+    move after all, unless somebody has given it an address by now."""
+    try:
+        if not _on(name):
+            _ip("link", "del", name)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning(f"[FORMER PLACE] {name} was made and is not used: {exc}")
+
+
 def _drop_routes(name: str, gone: Set[Any], gateways: Iterable[Any], stays: Iterable[Any], vrf: str) -> None:
     """The routes that netgen set by hand, see _create_vrf() and Step 5 of
     Device Apply. They stay when the address goes."""
