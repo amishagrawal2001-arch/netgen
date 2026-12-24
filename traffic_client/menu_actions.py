@@ -183,35 +183,45 @@ _STREAM_SETTINGS = ("name", "enabled", "rx_port", "engine", "rx_engine", "rdma",
                     "protocol_selection", "protocol_data", "override_settings")
 
 
+# The stream table writes these into a stream that has none.
+_USUAL_FRAME = {"frame_type": "Fixed", "frame_min": "64",
+                "frame_max": "1518", "frame_size": "64"}
+
+
 def _stream_settings(stream) -> dict:
-    return {k: v for k, v in stream.items()
-            if k in _STREAM_SETTINGS or (k != "stream_id" and k.startswith(
-                ("stream_", "dpdk_", "enable_")))}
+    settings = {k: v for k, v in stream.items()
+                if k in _STREAM_SETTINGS or (k != "stream_id" and k.startswith(
+                    ("stream_", "dpdk_", "enable_")))}
+    selection = stream.get("protocol_selection") or {}
+    settings["protocol_selection"] = dict(selection, **{
+        k: selection.get(k) or stream.get(k) or usual
+        for k, usual in _USUAL_FRAME.items()})
+    return settings
 
 
-def _was_edited(before, now) -> bool:
-    """Whether the user changed a value. The stream table writes the usual
-    frame sizes into a stream that has none, and a start replaces the PCAP
-    file by the one on the server: these are no edits."""
+def _was_edited(before, now, uploaded) -> bool:
+    """Whether the user changed a value. A start replaces the PCAP file by the
+    one on the server: that is no edit. ``uploaded`` is {that one: the file of
+    the user}."""
     if isinstance(before, dict) or isinstance(now, dict):
         before, now = before or {}, now or {}
         if not (isinstance(before, dict) and isinstance(now, dict)):
             return True
-        return any(_was_edited(before.get(k), now.get(k))
-                   for k in set(before) | set(now)
-                   if k != "pcap_file_path"
-                   and not (k.startswith("frame_") and not before.get(k)))
-    return str(before or "") != str(now or "")
+        return any(_was_edited(before.get(k), now.get(k), uploaded)
+                   for k in set(before) | set(now))
+    before, now = str(before or ""), str(now or "")
+    return before != now and before != uploaded.get(now)
 
 
-def _streams_edited(before: dict, now: dict) -> bool:
+def _streams_edited(before: dict, now: dict, uploaded: dict) -> bool:
     """Whether the user added, removed or changed a stream."""
     def by_id(streams):
         return {(port, s.get("stream_id")): _stream_settings(s)
                 for port, on_port in streams.items() for s in on_port}
     before, now = by_id(before), by_id(now)
     return set(before) != set(now) or any(
-        _was_edited(settings, now[key]) for key, settings in before.items())
+        _was_edited(settings, now[key], uploaded)
+        for key, settings in before.items())
 
 
 class TrafficGenClientMenuAction():
@@ -1671,7 +1681,8 @@ class TrafficGenClientMenuAction():
         kept = getattr(self, "_kept_work", None)
         return kept is not None and (
             set(kept["hidden"]) != self.removed_interfaces
-            or _streams_edited(kept["streams"], self.streams))
+            or _streams_edited(kept["streams"], self.streams,
+                               self._uploaded_pcaps))
 
     def _ask_about_unsaved(self) -> bool:
         """Before the open session is left: save what is not saved yet, or

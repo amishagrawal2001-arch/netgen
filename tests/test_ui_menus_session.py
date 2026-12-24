@@ -336,6 +336,68 @@ def test_nothing_is_asked_when_only_the_client_changed_something():
     assert out["now"] == {"TG 0 - Port: ens1f0np0": ["c1"]}
 
 
+@pytest.mark.parametrize("top", ["", "900"])
+def test_a_frame_size_in_a_stream_that_had_none_is_an_edit(top):
+    """Files of older clients have none, or have it beside the selection. The
+    table fills in the usual ones, which is no edit: here after the load, when
+    the server has answered."""
+    out = client("""
+    wait(lambda: w.stream_table.rowCount() == 1, 3)
+    cell = w.stream_table.item(0, 8)
+    was = cell.text(), w._has_unsaved_work()
+    cell.setText("1400"); pump(.1)
+    load(OTHER)
+    say(was=was, now=names(w.streams), asked=[b[1] for b in BOXES])
+    """, f"""
+old = stream("a1"{", frame_size='900'" if top else ""})
+write(streams={{"TG 0 - ens1f0np0": [old]}})
+data = read(); del data["servers"][0]["interfaces"]
+json.dump(data, open(SESSION, "w"))
+OTHER = write(os.path.join(TMP, "other.json"))
+""")
+    assert out["was"] == [top or "64", False]
+    assert out["asked"] == [ASKED] and out["now"] == {"TG 0 - ens1f0np0": ["a1"]}
+
+
+def test_another_pcap_file_is_an_edit_and_a_start_is_none():
+    out = client("""
+    from widgets.stream_dialog import AddStreamDialog
+    def choose(name):
+        def fill(dialog):
+            dialog.enable_pcap_checkbox.setChecked(True)
+            dialog.pcap_file_path.setText(os.path.join(TMP, name))
+            return QDialog.Accepted
+        AddStreamDialog.exec = AddStreamDialog.exec_ = fill
+    def save():
+        return w.save_session(blocking=True, manual=True)[0]
+    top = w.server_tree.topLevelItem(0); top.setExpanded(True)
+    w.server_tree.setCurrentItem(top.child(0)); pump(.6)
+    choose("a.pcap"); w.open_add_stream_dialog(); pump(.6)
+    on_port, = w.streams.values(); on_port[0]["enabled"] = True
+    on_port[0]["protocol_selection"]["enabled"] = True
+    say(saved=save(), after_save=w._has_unsaved_work())
+    w._do_update_stream_table(); w.start_all_streams()
+    wait(lambda: any(a[1] == "/api/traffic/start" for a in SERVERS[0].asked))
+    pump(.3)
+    say(asked=[a[1] for a in SERVERS[0].asked], after_start=w._has_unsaved_work())
+    w.stream_table.selectRow(0); choose("a.pcap"); w.edit_selected_stream()
+    pump(.6); save(); before = w._has_unsaved_work()
+    w.stream_table.selectRow(0); choose("b.pcap"); w.edit_selected_stream()
+    say(before=before, after_edit=w._has_unsaved_work())
+    """, """
+for name in ("a.pcap", "b.pcap"):
+    open(os.path.join(TMP, name), "wb").write(b"\\0" * 24)
+write()
+SERVERS[0].answers.update({
+    "/api/pcap/upload": {"filepath": "/srv/pcaps/a.pcap"},
+    "/api/traffic/start": {"started": []}})
+""")
+    assert out["saved"] and out["after_save"] is False
+    assert {"/api/pcap/upload", "/api/traffic/start"} <= set(out["asked"])
+    assert out["after_start"] is False      # the path there is not the user's
+    assert out["before"] is False and out["after_edit"] is True
+
+
 def test_a_new_client_without_a_file_does_not_ask():
     out = client("""
     pump(.5); w.close(); say(boxes=BOXES, closed=w._is_closing)

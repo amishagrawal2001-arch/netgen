@@ -2721,10 +2721,12 @@ class TrafficGenClientStreamLogic:
             logger.error(f"[UPLOAD] Failed to upload PCAP: {sc} {body}")
             return None
         try:
-            return response.json().get("filepath")
+            path = response.json().get("filepath")
         except Exception as e:
             logger.error(f"[UPLOAD] Could not parse response JSON: {e}")
             return None
+        self._uploaded_pcaps[path] = local_path
+        return path
 
     # ───────── v0.5.168 orphan worker handling ─────────
 
