@@ -40,7 +40,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full diff. Highlights:
   for stateful sessions.
 - **GUI quality-of-life** — Apply progress bar, monitor-health
   indicator, filter bar, Retry Failed Apply, Settings dialog, and a
-  complete keyboard-shortcut set (`Ctrl+Return / S / X / R / F / H / J`).
+  complete keyboard-shortcut set (`Ctrl+Return / R / F / H / J`).
 - **480-test pytest suite** — 20 of those cover the stateful-TCP +
   VRF cluster alone (loopback echo / HTTP framing / TLS handshake /
   DNS-over-TCP / SIP-over-TCP / VRF degrade-to-no-op / TCP_INFO

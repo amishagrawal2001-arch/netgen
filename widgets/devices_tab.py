@@ -2153,10 +2153,8 @@ class DevicesTab(QWidget):
         # underlying handlers already guard on that).
         _apply_shortcut = _QShortcut(_QKeySequence("Ctrl+Return"), self)
         _apply_shortcut.activated.connect(self.apply_selected_device_with_arp)
-        _start_shortcut = _QShortcut(_QKeySequence("Ctrl+S"), self)
-        _start_shortcut.activated.connect(self.start_selected_devices)
-        _stop_shortcut = _QShortcut(_QKeySequence("Ctrl+X"), self)
-        _stop_shortcut.activated.connect(self.stop_selected_devices)
+        # Start and Stop have none: Ctrl+S saves the session, and a cut key
+        # must not stop devices.
         _refresh_shortcut = _QShortcut(_QKeySequence("Ctrl+R"), self)
         _refresh_shortcut.activated.connect(self._on_arp_button_clicked)
         # Ctrl+F focuses the filter box.
