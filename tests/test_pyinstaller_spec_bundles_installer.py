@@ -234,7 +234,10 @@ def test_guess_wheel_path_picks_most_recent_across_dirs(monkeypatch, tmp_path):
     fresh build in dist/."""
     import sys, os, time, importlib
     from unittest.mock import MagicMock
-    sys.modules.setdefault("paramiko", MagicMock())
+    try:
+        import paramiko  # noqa: F401
+    except ImportError:
+        sys.modules["paramiko"] = MagicMock()
 
     from widgets.install_server_dialog import InstallServerDialog
 
