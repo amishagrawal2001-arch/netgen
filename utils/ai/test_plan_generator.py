@@ -935,12 +935,13 @@ Test Cases:
                 prompt += f"   Steps: {', '.join(str(s) for s in steps[:3])}\n"  # First 3 steps
             prompt += f"   Expected: {tc.get('expected_result', '')}\n\n"
         
-        prompt += f"""
+        # Not an f-string: the braces are for the model to read.
+        prompt += """
 CRITICAL: NETGENAI TEST FRAMEWORK CONTEXT (MANDATORY - READ CAREFULLY)
 =======================================================================
 This pytest script will run in NetGenAI Test Framework which AUTOMATICALLY INJECTS:
 
-**DEVICE FIXTURE NAME**: Based on device name in CSV, the fixture is `{{device_name}}_device`
+**DEVICE FIXTURE NAME**: Based on device name in CSV, the fixture is `{device_name}_device`
   - Example: Device name "la-q5130-05" → fixture name: `la_q5130_05_device`
   - Device name "router-01" → fixture name: `router_01_device`
   - Hyphens and spaces are converted to underscores, everything is lowercase

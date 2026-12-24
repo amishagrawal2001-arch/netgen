@@ -13,6 +13,7 @@ from pathlib import Path
 from dataclasses import dataclass, asdict
 from enum import Enum
 import sqlite3
+import uuid
 
 logger = logging.getLogger(__name__)
 

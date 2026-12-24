@@ -2290,7 +2290,7 @@ class FRRDockerManager:
                 # skips loopback-IP setup when it's empty.
                 logger.warning(
                     f"[FRR] v0.5.419 GG7: no loopback_ipv4 / ipv4 / "
-                    f"router_id available for {device_name}; NOT "
+                    f"router_id available for {(device_config or {}).get('device_name') or device_id}; NOT "
                     f"falling back to 1.1.1.1 — leaving loopback "
                     f"IPv4 unset. Operator must supply loopback_ipv4 "
                     f"or router_id to get a unique router identifier."
