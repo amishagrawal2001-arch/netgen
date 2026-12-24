@@ -174,6 +174,68 @@ def test_a_session_that_only_fails_does_not_look_well():
     assert out["tip"].startswith("ConnectionRefusedError: [Errno 111]")
 
 
+def test_a_client_whose_tls_handshakes_all_fail_does_not_look_well():
+    """The server counts a connection before the handshake."""
+    out = run("""
+    t = tab("Stateful TCP"); shown(t, "aaaa", "bbbb", "cccc")
+    def tls(sid, running=True, tls=True, role="client", at_once=1, **counters):
+        s = tcp(sid, running, **dict(bytes_tx=0, bytes_rx=0,
+                                     last_error="SSLError: no", **counters))
+        s["role"] = role; s["config"].update(tls=tls, concurrency=at_once)
+        return s
+    def conns(attempted, established, failed):
+        return dict(conns_attempted=attempted, conns_established=established,
+                    conns_failed=failed)
+    serve(SERVERS[0],
+        tls("all fail", **conns(900, 900, 899)),
+        tls("ended", False, **conns(900, 900, 900)),
+        tls("eight at once", at_once=8, **conns(900, 895, 892)),
+        # These did something.
+        tls("most went well", **conns(900, 900, 40)),
+        tls("then the server went", **conns(900, 100, 800)),
+        tls("nothing failed", **conns(3, 3, 0)),
+        tls("no TLS", tls=False, **conns(900, 900, 900)),
+        tls("listens", role="server", **conns(900, 900, 900)))
+    t.refresh(); wait(lambda: t._table.rowCount() == 8); pump(.2)
+    say(rows={s: r[t.COL_STATUS] for s, r in zip(ids(t), rows(t._table))})
+    sent_ = tls("some bytes", **conns(900, 900, 900))
+    sent_["counters"]["bytes_tx"] = 1; serve(SERVERS[0], sent_)
+    t.refresh(); shown(t, "some bytes"); say(bytes=rows(t._table)[0][0])
+    """)
+    assert out["rows"] == {
+        "all fail": "● Failing", "ended": "● Failed",
+        "eight at once": "● Failing", "most went well": "● Running",
+        "then the server went": "● Running", "nothing failed": "● Running",
+        "no TLS": "● Running", "listens": "● Running"}
+    assert out["bytes"] == "● Running"
+
+
+def test_quick_clicks_on_stop_are_one_stop_and_one_message():
+    out = run("""
+    t = tab("Stateful TCP"); shown(t, "aaaa", "bbbb", "cccc")
+    for _ in range(3):
+        stop_button(t, "aaaa").click(); pump(.05)
+    t.refresh(); pump(.3)                   # new rows, new buttons
+    stop_button(t, "aaaa").click()
+    during = [stop_button(t, s).isEnabled() for s in ("aaaa", "bbbb")]
+    wait(lambda: BOXES); pump(.3)
+    say(during=during, sent=len(sent(SERVERS[0], "stop")), boxes=BOXES,
+        after=stop_button(t, "aaaa").isEnabled())
+    t._on_stop_all(); wait(lambda: BOXES[-1][0] == "warning" and len(BOXES) > 2)
+    say(all=BOXES[-1][2])
+    """, """
+    def gone(h):
+        time.sleep(1); h.connection.shutdown(2); return {}
+    SERVERS[0].answers[API + "stop"] = gone
+    """)
+    assert out["during"] == [False, True]
+    assert out["sent"] == 1 and out["after"]
+    assert out["boxes"] == [["warning", "Stop failed", "The server did not "
+                             "answer. It is not known whether the session was "
+                             "stopped."]]
+    assert "whether the sessions were stopped" in out["all"]
+
+
 def test_a_start_does_not_block_the_window_and_is_sent_once():
     out = run("""
     t = tab("Stateful TCP"); shown(t, "aaaa", "bbbb", "cccc")

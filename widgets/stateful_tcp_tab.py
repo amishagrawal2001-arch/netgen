@@ -733,6 +733,7 @@ class StatefulTcpTab(QWidget):
         self._sessions_cache: List[Dict[str, Any]] = []
         self._fetch_url = ""            # the server of the fetch under way
         self._shown_url = ""            # the server whose rows are shown
+        self._stopping: set = set()     # sessions whose Stop has no answer yet
         self._unsupported: bool = False
         self._unsupported_reason: str = ""
 
@@ -1150,8 +1151,18 @@ class StatefulTcpTab(QWidget):
         """Nothing worked so far. The error alone does not say that: a VRF
         that could not be used is written there too, and the session runs."""
         c = sess.get("counters") or {}
+        config = sess.get("config") or {}
         if c.get("conns_established"):
-            return False
+            if (sess.get("role") != "client" or not config.get("tls")
+                    or c.get("bytes_tx") or c.get("bytes_rx")):
+                return False
+            # A client counts a connection before its TLS handshake. Nothing
+            # worked if all have failed but those that can be open now.
+            open_now = (max(1, int(config.get("concurrency") or 1))
+                        if sess.get("running") else 0)
+            return bool(c.get("conns_failed")) and (
+                int(c.get("conns_attempted") or c["conns_established"])
+                - int(c["conns_failed"]) <= open_now)
         err = str(c.get("last_error") or "")
         return bool(c.get("conns_failed")) or (
             not sess.get("running") and bool(err)
@@ -1275,7 +1286,9 @@ class StatefulTcpTab(QWidget):
                     "color: #b91c1c; border: 1px solid #fca5a5; "
                     "padding: 1px 8px; border-radius: 4px; "
                     "font-size: 10px; } "
-                    "QPushButton:hover { background-color: #fef2f2; }"
+                    "QPushButton:hover { background-color: #fef2f2; } "
+                    "QPushButton:disabled { color: #cbd5e1; "
+                    "border-color: #e5e7eb; }"
                 )
                 # Default-arg lambda captures THIS row's sid (closure-
                 # in-loop trap otherwise).
@@ -1283,6 +1296,7 @@ class StatefulTcpTab(QWidget):
                     (lambda _checked=False, _sid=session_id:
                      self._stop_session_by_id(_sid))
                 )
+                btn.setEnabled(session_id not in self._stopping)
                 self._table.setCellWidget(row, self.COL_ACTION, btn)
             else:
                 # Explicitly evict any prior-render Stop QPushButton at
@@ -1369,37 +1383,52 @@ class StatefulTcpTab(QWidget):
         except Exception:
             pass
         worker.done.connect(
-            (lambda code, msg, _t=tag:
-             self._on_stop_post_done(code, msg, _t))
+            (lambda code, msg, _t=tag, _sid=body.get("session_id", ""):
+             self._on_stop_post_done(code, msg, _t, _sid))
         )
         worker.start()
 
-    def _on_stop_post_done(self, http_code: int, err: str, tag: str) -> None:
+    def _on_stop_post_done(self, http_code: int, err: str, tag: str,
+                           session_id: str = "") -> None:
+        self._stopping.discard(session_id)
         if err:
             logger.debug(f"[STATEFUL TCP] {tag} POST failed: {err}")
+            self._update_stop_buttons()     # it can be tried again
             QMessageBox.warning(self, "Stop failed", self._stop_problem(
-                http_code, err))
+                http_code, err, "the session was" if session_id
+                else "the sessions were"))
         # Schedule a refresh so the row flips from running→stopped
         # without waiting for the next 3 s poll.
         QTimer.singleShot(150, self.refresh)
 
     @staticmethod
-    def _stop_problem(http_code: int, err: str) -> str:
+    def _stop_problem(http_code: int, err: str,
+                      what: str = "the session was") -> str:
         if not http_code:
-            return ("The server did not answer. The table shows which "
-                    "sessions still run.")
+            return ("The server did not answer. It is not known whether "
+                    f"{what} stopped.")
         if http_code in (401, 403):
             return ("This login may not stop sessions; it needs the operator "
                     f"or admin role (HTTP {http_code}).")
         return err
 
     def _stop_session_by_id(self, session_id: str) -> None:
-        if not session_id:
+        url = self._rows_url()
+        if not session_id or not url or session_id in self._stopping:
             return
+        self._stopping.add(session_id)
+        self._update_stop_buttons()
         self._spawn_stop_post(
-            {"session_id": session_id}, self._rows_url(),
+            {"session_id": session_id}, url,
             tag=f"per-row stop {session_id[:8]}",
         )
+
+    def _update_stop_buttons(self) -> None:
+        """A second click on Stop has to wait for the answer to the first."""
+        for row in range(self._table.rowCount()):
+            button = self._table.cellWidget(row, self.COL_ACTION)
+            if button is not None:
+                button.setEnabled(self._sid_at(row) not in self._stopping)
 
     def _on_stop_selected(self):
         url = self._rows_url()
