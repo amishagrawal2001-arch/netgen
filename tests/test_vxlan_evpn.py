@@ -882,10 +882,11 @@ def test_start_makes_a_tunnel_that_a_reboot_took_away(rig, monkeypatch):  # noqa
 @pytest.mark.parametrize("local_ip, gateway, address", [
     ("10.77.0.10", "10.77.0.254", "10.77.0.10/24"), ("2001:db8:77::10", "2001:db8:77::fe", "2001:db8:77::10/64")])
 @pytest.mark.parametrize("older", [True, False])
-def test_start_takes_gateway_and_address_from_the_row(rig, monkeypatch, local_ip, gateway, address, older):  # noqa: F811
+@pytest.mark.parametrize("lost", [True, False])
+def test_start_knows_gateway_and_address_of_the_device(rig, monkeypatch, local_ip, gateway, address, older, lost):  # noqa: F811
     """An older version stored those of the device as if they had been asked
     for: after an upgrade and a reboot the way to a peer on the link went over
-    the gateway."""
+    the gateway. And its BGP tab took them out of the row."""
     asked = []
     monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
                         asked.append(dict(config)) or {"success": True, "interface": "vx", "config": config})
@@ -896,10 +897,11 @@ def test_start_takes_gateway_and_address_from_the_row(rig, monkeypatch, local_ip
            ospf_config={}, isis_config={})
     db = rig.srv.device_db
     stored = db.get_device(DEVICE_ID)["vxlan_config"]
-    given = {"underlay_gateway": gateway if older else "10.77.0.9", "local_prefix_len": "24"}
+    given = {"underlay_gateway": gateway if older else "10.77.0.9", "local_prefix_len": address.split("/")[1]}
     if older:
         stored = {k: v for k, v in stored.items() if not k.startswith("device_")}
-    db.update_device(DEVICE_ID, {"vxlan_config": {**stored, **given}})
+    db.update_device(DEVICE_ID, {"vxlan_config": {**stored, **given}, **({
+        "ipv4_mask": "23", "ipv4_gateway": "", "ipv6_mask": "63", "ipv6_gateway": ""} if lost else {})})
     asked.clear()
     assert "VXLAN" not in (_start(rig).get("protocol_errors") or {})
     keys = ("underlay_gateway", "local_prefix_len", "device_gateway", "device_address", "device_learns_routes")
@@ -915,10 +917,10 @@ def test_start_says_that_a_tunnel_is_missing_without_a_container(rig, monkeypatc
         "success": True, "interface": "vx5000", "config": {**config, "vxlan_interface": "vx5000"}})
     _apply(rig, vxlan_config=PLAIN, protocols=["VXLAN"], bgp_config={}, ospf_config={}, isis_config={})
     monkeypatch.setattr(vxlan, "_interface_exists", lambda _n: there)
-
-    def away(*_a, **_k):
-        raise RuntimeError("the FRR image is missing on the server")
-    monkeypatch.setattr("utils.frr_docker.FRRDockerManager", away)
+    # (The rig's own stand-in: a module that is imported now keeps the class.)
+    import utils.frr_docker as frr_docker
+    monkeypatch.setattr(frr_docker.FRRDockerManager, "side_effect", RuntimeError(
+        "the FRR image is missing on the server"))
     said = _start(rig).get("protocol_errors") or {}
     assert ("FRR image" in said.get("VXLAN", "")) is not there
 

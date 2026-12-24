@@ -3969,10 +3969,16 @@ def _learns_routes(row, ospf_config, isis_config, ipv6):
                 and not isis_family_is_off("IPv6" if ipv6 else "IPv4", isis_config, row))
 
 
+def _of_an_older_version(tunnel):
+    """It stored mask and gateway of the device as local_prefix_len and
+    underlay_gateway, as if they had been asked for."""
+    return "underlay_route_interface" in tunnel and "device_gateway" not in tunnel
+
+
 def _note_the_device(tunnel, dhcp_mode, ipv4, ipv6):
     """The device's own (address, mask, gateway), for the way to the peers of
-    a tunnel. An older version stored them as if they had been asked for."""
-    if "underlay_route_interface" in tunnel and "device_gateway" not in tunnel:
+    a tunnel."""
+    if _of_an_older_version(tunnel):
         tunnel.pop("underlay_gateway", None)
         tunnel.pop("local_prefix_len", None)
     own, mask, tunnel["device_gateway"] = ipv6 if ":" in tunnel["local_ip"] else ipv4
@@ -4291,8 +4297,10 @@ def _make_lost_tunnels(device_id, device_name, container_name, frr_manager):
                 errors.append(f"VNI {vni} is in use by the tunnel of {owner}")
                 continue
             wanted, dhcp_mode = dict(tunnel), str(row.get("dhcp_mode") or "").lower()
-            _note_the_device(wanted, dhcp_mode, *(
-                (row.get(f"{ip}_address"), row.get(f"{ip}_mask"), row.get(f"{ip}_gateway")) for ip in ("ipv4", "ipv6")))
+            if _of_an_older_version(tunnel):
+                _note_the_device(wanted, dhcp_mode, *((
+                    row.get(f"{ip}_address"), tunnel.get("local_prefix_len") or row.get(f"{ip}_mask"),
+                    tunnel.get("underlay_gateway") or row.get(f"{ip}_gateway")) for ip in ("ipv4", "ipv6")))
             wanted["device_learns_routes"] = dhcp_mode == "client" or _learns_routes(
                 row, None, None, ":" in tunnel["local_ip"])
             try:
@@ -13366,14 +13374,19 @@ def configure_bgp():
                 update_data = {}
                 
                 # Always update IP addresses if provided (they may have changed)
+                def _mask_and_gateway(ip, prefix):
+                    """The BGP tab sends neither, and both were lost."""
+                    sent = {f"{ip}_mask": data.get(f"{ip}_mask") or existing_device.get(f"{ip}_mask") or prefix}
+                    if data.get(f"{ip}_gateway") is not None:
+                        sent[f"{ip}_gateway"] = data[f"{ip}_gateway"]
+                    return sent
                 if ipv4:
                     existing_ipv4 = existing_device.get("ipv4_address", "")
                     if existing_ipv4 != ipv4:
                         logging.info(f"[BGP CONFIGURE] IPv4 address changed from '{existing_ipv4}' to '{ipv4}' for device {device_name}")
                     update_data.update({
                         "ipv4_address": ipv4,
-                        "ipv4_mask": data.get("ipv4_mask", "24"),
-                        "ipv4_gateway": data.get("ipv4_gateway", "")
+                        **_mask_and_gateway("ipv4", "24")
                     })
                 if ipv6:
                     existing_ipv6 = existing_device.get("ipv6_address", "")
@@ -13381,8 +13394,7 @@ def configure_bgp():
                         logging.info(f"[BGP CONFIGURE] IPv6 address changed from '{existing_ipv6}' to '{ipv6}' for device {device_name}")
                     update_data.update({
                         "ipv6_address": ipv6,
-                        "ipv6_mask": data.get("ipv6_mask", "64"),
-                        "ipv6_gateway": data.get("ipv6_gateway", "")
+                        **_mask_and_gateway("ipv6", "64")
                     })
                 
                 # Always update protocols and BGP config for existing devices

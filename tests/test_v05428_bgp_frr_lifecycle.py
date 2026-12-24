@@ -1840,6 +1840,21 @@ def test_another_as_by_device_apply_or_start_keeps_policies_and_pools(rig, how):
     assert rig.bgp() is None and sorted(after) == sorted(before)
 
 
+@pytest.mark.parametrize("sent, mask, gateway", [
+    ({}, ("28", "56"), ("10.77.0.14", "2001:db8:77::fe")),       # by the BGP tab
+    ({"ipv4_mask": "25", "ipv6_mask": "60", "ipv4_gateway": "10.77.0.126", "ipv6_gateway": ""},
+     ("25", "60"), ("10.77.0.126", ""))])
+def test_bgp_apply_keeps_the_mask_and_the_gateway_of_the_device(rig, sent, mask, gateway):
+    """They became 24, 64 and nothing."""
+    rig.db.update_device(DEVICE_ID, {"ipv4_mask": "28", "ipv6_mask": "56", "ipv4_gateway": "10.77.0.14",
+                                     "ipv6_gateway": "2001:db8:77::fe"})
+    assert rig.post("/api/device/bgp/configure", interface="ngt0", vlan="0", ipv4="10.77.0.1",
+                    ipv6="2001:db8:77::1", bgp_config=config(), **sent) == 200, rig.last
+    rig.settle()
+    row = rig.db.get_device(DEVICE_ID)
+    assert (row["ipv4_mask"], row["ipv6_mask"]) == mask and (row["ipv4_gateway"], row["ipv6_gateway"]) == gateway
+
+
 def test_a_deleted_family_goes_under_the_as_number_frr_runs(rig):
     assert rig.configure(config()) == 200
     rig.db.update_device(DEVICE_ID, {"bgp_config": config(bgp_asn="65010")})
