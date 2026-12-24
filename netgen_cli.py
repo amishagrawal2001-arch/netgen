@@ -216,12 +216,20 @@ def _wait_for_device(base: str, device_id: str, timeout: int) -> bool:
 
 
 def cmd_l2(args) -> int:
-    """L2 frame generator subcommands: start-<protocol>, stop, list, stats."""
+    """L2 frame generator subcommands: start-<protocol>, stop, list, stats, peers."""
     base = args.server
     action = args.action
     if action.startswith("start-"):
         proto = action.removeprefix("start-")
-        body = {"iface": args.iface}
+        ports = [p.strip() for p in args.iface.split(",") if p.strip()]
+        if not ports:
+            _exit_fail("--iface names no port")
+        body = {"iface": ports[0]}
+        if len(ports) > 1:
+            # No "iface" then, so that a server that knows only one port
+            # refuses instead of starting on the first and dropping the rest.
+            body = {"ifaces": ports, "per_port": args.per_port
+                    or ("bundle" if proto == "lacp" else "same")}
         # Map argparse attributes back into the REST body verbatim.
         # Protocol-specific knobs are sparse since most have sensible
         # defaults baked into utils/l2_protocols.py.
@@ -237,12 +245,15 @@ def cmd_l2(args) -> int:
             v = getattr(args, attr, None)
             if v is not None:
                 body[attr] = v
-        r = _api("POST", base, f"/api/l2/{proto}/start", json=body, timeout=15)
+        r = _api("POST", base, f"/api/l2/{proto}/start", json=body,
+                 timeout=60 if len(ports) > 1 else 15)
     elif action == "stop":
         body = {"session_id": args.session_id} if args.session_id else {}
         r = _api("POST", base, "/api/l2/stop", json=body, timeout=10)
     elif action == "list":
         r = _api("GET", base, "/api/l2/sessions", timeout=10)
+    elif action == "peers":
+        r = _api("GET", base, "/api/l2/peers", timeout=10)
     elif action == "stats":
         if not args.session_id:
             _exit_fail("stats requires --session-id")
@@ -568,7 +579,13 @@ def main(argv=None) -> int:
     # it per-action via _add_iface().
     def _add_iface(p):
         p.add_argument("--iface", required=True,
-                       help="Network interface to send frames on (eth0, ens1, …)")
+                       help="Network interface to send frames on (eth0, ens1, …); "
+                            "several separated by commas")
+        p.add_argument("--per-port", dest="per_port", default=None,
+                       choices=("same", "count", "bundle"),
+                       help="With several interfaces: send the same on each, "
+                            "count the VRID / group / … on from one to the "
+                            "next, or (LACP, its default) show them as one LAG")
         p.add_argument("--duration-s", dest="duration_s", type=float, default=None,
                        help="Stop after N seconds (default: run forever)")
         p.add_argument("--interval-s", dest="interval_s", type=float, default=None)
@@ -641,6 +658,11 @@ def main(argv=None) -> int:
 
     p_l2_list = l2_sub.add_parser("list", help="List L2 sessions")
     p_l2_list.set_defaults(func=cmd_l2)
+
+    p_l2_peers = l2_sub.add_parser(
+        "peers", help="List the devices heard on the server's ports "
+                      "(LLDP, LACP, VRRP, IGMP, PIM, BFD)")
+    p_l2_peers.set_defaults(func=cmd_l2)
 
     p_l2_stats = l2_sub.add_parser("stats", help="Live counters for one L2 session")
     p_l2_stats.add_argument("--session-id", required=True)

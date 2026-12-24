@@ -239,7 +239,7 @@ def test_lacp_preview_default_state_matches_live_emitter():
     # Marker still present.
     assert "audit L2-9" in _preview_body
     # Default state 0x05 still the base (untouched by v0.5.269).
-    assert 'b.get("state") or 0x05' in _preview_body
+    assert '_num(b, "state", 0x05)' in _preview_body
     # The pre-fix 0x3d literal must not resurface in a live line
     # of the preview (comments referencing it as history are fine).
     live_lines = [

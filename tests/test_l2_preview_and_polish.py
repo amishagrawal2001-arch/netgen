@@ -112,11 +112,11 @@ def make_tab(qapp, monkeypatch):
 
 def test_sessions_table_has_action_column(make_tab):
     """v0.2.84 #3: a new COL_ACTION column hosts the per-row Stop
-    button. It's the 11th column (index 10) and its header is
+    button. It is the last column and its header is
     blank — the button itself is the affordance."""
     tab = make_tab()
-    assert tab.COL_ACTION == 10
-    assert tab._table.columnCount() == 11
+    assert tab.COL_ACTION == len(tab.COLUMNS) - 1
+    assert tab._table.columnCount() == len(tab.COLUMNS)
     # Header for action column is blank.
     hdr = tab._table.horizontalHeaderItem(tab.COL_ACTION)
     if hdr is not None:

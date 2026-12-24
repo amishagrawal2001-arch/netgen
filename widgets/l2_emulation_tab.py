@@ -11,16 +11,23 @@ Protocols today:
   * VRRP v2 / v3 (RFC 3768 / 5798)
   * IGMP v2 / v3 (RFC 2236 / 3376)
   * PIM Hello (RFC 7761 §4.3)
+  * BFD (RFC 5880)
 
-Backend: `server/l2_routes.py` → `utils/l2_protocols.py`. The tab is
-a thin REST client — no scapy import here, no business logic.
+One start can take several ports. The table also shows the devices that
+the server hears on its ports: next to the emulation they answer, or in
+a row of their own.
+
+Backend: `server/l2_routes.py` → `utils/l2_protocols.py` (sending) and
+`utils/l2_peers.py` (hearing). The tab is a thin REST client — no scapy
+import here, no business logic.
 """
 
 from __future__ import annotations
 
-import json
+import html
 import logging
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -28,21 +35,18 @@ import requests
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QSpinBox, QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
-    QWidget, QHeaderView, QGroupBox, QDoubleSpinBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QTableWidget, QTableWidgetItem, QTextBrowser,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
+
+from widgets.empty_state_overlay import EmptyStateOverlay
 
 
 logger = logging.getLogger(__name__)
-
-
-def _bold_font() -> QFont:
-    """A semibold font for the protocol-badge cell."""
-    f = QFont()
-    f.setBold(True)
-    return f
 
 
 # ──────────────────────────────────────────────── input validators (v0.2.81)
@@ -110,10 +114,25 @@ class _JsonFetchWorker(QThread):
     finished_ok = pyqtSignal(object, int)
     failed = pyqtSignal(str, int)   # short_msg, http_code (0 if no response)
 
-    def __init__(self, url: str, timeout_s: float = 5.0):
+    def __init__(self, url: str, timeout_s: float = 5.0, peers_url: str = ""):
+        """`peers_url`: also fetched, into the answer's "peers" key. A
+        server without it says {"missing": True} there; any other failure
+        gives None, and never fails the main answer."""
         super().__init__()
         self._url = url
         self._timeout = timeout_s
+        self._peers_url = peers_url
+
+    def _peers(self, headers):
+        try:
+            r = requests.get(self._peers_url, headers=headers, timeout=6.0)
+            if r.status_code == 404:
+                return {"missing": True}
+            data = r.json() if r.status_code == 200 else None
+            return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.debug(f"[L2] peers: {exc}")
+            return None
 
     def run(self):
         token = os.environ.get("NETGEN_AUTH_TOKEN", "").strip()
@@ -127,7 +146,10 @@ class _JsonFetchWorker(QThread):
             self.failed.emit(f"HTTP {r.status_code}", r.status_code)
             return
         try:
-            self.finished_ok.emit(r.json(), r.status_code)
+            answer = r.json()
+            if self._peers_url and isinstance(answer, dict):
+                answer["peers"] = self._peers(headers)
+            self.finished_ok.emit(answer, r.status_code)
         except Exception as exc:
             self.failed.emit(f"bad JSON: {exc}", r.status_code)
 
@@ -194,6 +216,111 @@ class _JsonPostWorker(QThread):
 # ====================================================================
 
 
+class _FitStack(QWidget):
+    """Shows one of its pages and is as high as that one. A QStackedWidget
+    is as high as its highest page, whatever it shows."""
+
+    def __init__(self):
+        super().__init__()
+        self._pages: List[QWidget] = []
+        self._col = QVBoxLayout(self)
+        self._col.setContentsMargins(0, 0, 0, 0)
+
+    def addWidget(self, page: QWidget) -> None:
+        page.setVisible(not self._pages)
+        self._pages.append(page)
+        self._col.addWidget(page)
+
+    def setCurrentIndex(self, idx: int) -> None:
+        for n, page in enumerate(self._pages):
+            page.setVisible(n == idx)
+
+
+class _FitScroll(QScrollArea):
+    """Asks for the full height of its content, and scrolls only when the
+    screen has less. The bar stays in view then: macOS hides it otherwise,
+    and nothing says that there is more below."""
+
+    def __init__(self, content: QWidget):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setWidget(content)
+
+    def sizeHint(self):
+        return self.widget().sizeHint()
+
+    def minimumSizeHint(self):
+        # Never narrower than the content: it scrolls up and down only.
+        hint = self.widget().minimumSizeHint()
+        hint.setWidth(hint.width()
+                      + self.verticalScrollBar().sizeHint().width() + 4)
+        hint.setHeight(min(hint.height(), 220))
+        return hint
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        short = self.height() < self.widget().minimumSizeHint().height()
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAlwaysOn if short else Qt.ScrollBarAsNeeded)
+
+
+class _LacpState(QWidget):
+    """The eight flags of a LACP state, by name instead of as one number."""
+
+    FLAGS = (
+        (0x01, "Active", "Sends LACP frames without being asked."),
+        (0x02, "Short timeout", "Asks the partner for a frame every second."),
+        (0x04, "Aggregation", "The port may join a LAG."),
+        (0x08, "In sync", "The port is in the right LAG."),
+        (0x10, "Collecting", "Takes traffic from the LAG."),
+        (0x20, "Distributing", "Sends traffic to the LAG."),
+        (0x40, "Defaulted", "Has heard no partner."),
+        (0x80, "Expired", "Has lost its partner."),
+    )
+
+    def __init__(self, value: int):
+        super().__init__()
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(2)
+        self._boxes = {}
+        for n, (bit, name, tip) in enumerate(self.FLAGS):
+            box = QCheckBox(name)
+            box.setToolTip(f"{tip} (bit 0x{bit:02x})")
+            self._boxes[bit] = box
+            grid.addWidget(box, n // 4, n % 4)
+        grid.setColumnStretch(4, 1)
+        self.setValue(value)
+
+    def value(self) -> int:
+        return sum(bit for bit, box in self._boxes.items() if box.isChecked())
+
+    def setValue(self, value: int) -> None:
+        for bit, box in self._boxes.items():
+            box.setChecked(bool(value & bit))
+
+
+def _snug(label: QLabel) -> QLabel:
+    """A note only as high as its text; it used to take all spare height."""
+    policy = label.sizePolicy()     # keeps that the height follows the width
+    policy.setVerticalPolicy(QSizePolicy.Maximum)
+    label.setSizePolicy(policy)
+    return label
+
+
+def _speed_text(mbps) -> str:
+    try:
+        mbps = int(mbps or 0)
+    except (TypeError, ValueError):
+        return ""
+    if mbps <= 0:
+        return ""
+    return f"{mbps / 1000:g}G" if mbps >= 1000 else f"{mbps}M"
+
+
 class _L2ConfigDialog(QDialog):
     """One dialog, multiple protocol-specific field sets via
     QStackedWidget. Pick a protocol → the matching form shows; the
@@ -219,58 +346,78 @@ class _L2ConfigDialog(QDialog):
         ("bfd",  "BFD — Bidirectional Forwarding Detection (RFC 5880)"),
     ]
 
-    def __init__(self, parent=None, default_iface: str = ""):
+    # How the numbers go on from port to port, when several are chosen.
+    # The first entry is the usual one for the protocol.
+    PER_PORT = {
+        "lacp": (("bundle", "One LAG: all ports show the same device"),
+                 ("same", "Separate: each port is a device of its own")),
+        "lldp": (("same", "One device; each port sends its own name"),),
+        "vrrp": (("count", "Count up the VRID and the virtual IPs"),
+                 ("same", "Same VRID and virtual IPs on every port")),
+        "igmp": (("same", "Same group on every port"),
+                 ("count", "Count up the group")),
+        "pim": (("same", "Same settings, each port's own address"),
+                ("count", "Count up the source IP and generation ID")),
+        "bfd": (("same", "Same peer IP on every port"),
+                ("count", "Count up the peer IP")),
+    }
+
+    def __init__(self, parent=None, default_iface: str = "",
+                 ports: Optional[List[Dict[str, Any]]] = None,
+                 selected: Optional[List[str]] = None,
+                 protocol: str = "", server: str = ""):
+        """`ports`: the server's ports to choose from, each {"iface", "up",
+        "speed_mbps", "mac", "management", "virtual", "neighbor"}. Without
+        them the port is typed in. `selected`: the ones ticked at first."""
         super().__init__(parent)
-        self.setWindowTitle("Start L2 emulation session")
+        self.setWindowTitle("Start L2 emulation")
         # v0.5.353 (audit ui-cramp): IGMP `_igmp_type_code` placeholder
-        # is 102 chars ("(default: 0x12 Report for v1, 0x16 for v2,
-        # 0x22 for v3 — override to 0x17 for Leave or 0x11 for
-        # Query)"). At 560px it clips mid-word. Bump the minimum so
-        # the longest per-protocol field fits without dragging.
+        # is 102 chars; at 560px it clipped mid-word.
         self.setMinimumWidth(880)
         self._payload: Optional[Dict[str, Any]] = None
+        self._ports = {p["iface"]: p for p in (ports or [])}
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setContentsMargins(16, 14, 16, 14)
         outer.setSpacing(10)
 
-        # Dialog header — title + one-line purpose.
-        hdr = QLabel("Start L2 / multicast emulation")
-        hdr.setStyleSheet(
-            "font-size: 15px; font-weight: 600; color: #0f172a;"
-        )
-        outer.addWidget(hdr)
-        sub = QLabel(
-            "Pick a protocol and tune its parameters. The frame egresses the "
-            "chosen interface on the server."
-        )
-        sub.setStyleSheet("color: #64748b; font-size: 11px;")
-        sub.setWordWrap(True)
-        outer.addWidget(sub)
-
-        # Common settings (apply to every protocol) live in their own box
-        # so the protocol-specific stack reads as a distinct second section.
-        common_box = QGroupBox("Common settings")
-        top_form = QFormLayout(common_box)
-        top_form.setLabelAlignment(Qt.AlignRight)
         self._proto_combo = QComboBox()
         for key, label in self.PROTOCOLS:
             self._proto_combo.addItem(label, key)
         self._proto_combo.currentIndexChanged.connect(self._on_protocol_changed)
-        top_form.addRow("Protocol:", self._proto_combo)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("Protocol:"))
+        top.addWidget(self._proto_combo, 1)
+        if server:
+            where = QLabel(f"on {server}")
+            where.setTextFormat(Qt.PlainText)
+            where.setStyleSheet("color: #64748b;")
+            top.addWidget(where)
+        outer.addLayout(top)
 
-        self._iface_input = QLineEdit(default_iface or "eth0")
-        self._iface_input.setPlaceholderText(
-            "Network interface (eth0, ens1, …) — requires CAP_NET_RAW / root"
-        )
-        top_form.addRow("Interface:", self._iface_input)
+        # Left: where to send. Right: what to send.
+        body = QHBoxLayout()
+        body.setSpacing(12)
+        outer.addLayout(body, 1)
+        left = QWidget()        # like the right side, so that both line up
+        where_col = QVBoxLayout(left)
+        where_col.setContentsMargins(0, 0, 0, 0)
+        where_col.addWidget(
+            self._build_ports_box(default_iface, selected or []))
+        body.addWidget(left, 0 if not self._ports else 2)
+        right = QWidget()
+        what = QVBoxLayout(right)
+        what.setContentsMargins(0, 0, 0, 0)
+        what.setSpacing(10)
+        self._scroll = _FitScroll(right)
+        body.addWidget(self._scroll, 3)
 
+        # Duration, tags and scale: the same for every protocol.
         self._duration_spin = QDoubleSpinBox()
         self._duration_spin.setRange(0.0, 86400.0)
         self._duration_spin.setSpecialValueText("forever")
         self._duration_spin.setSuffix(" s")
         self._duration_spin.setValue(0.0)   # 0 = forever
-        top_form.addRow("Duration:", self._duration_spin)
 
         # Inline 802.1Q encapsulation (Spirent-style) — applies to ALL
         # protocols. 0 = untagged. When set, the frame egresses VLAN-tagged
@@ -284,13 +431,10 @@ class _L2ConfigDialog(QDialog):
             "802.1Q VLAN ID for the emulated frames. 0 = untagged. Set this "
             "to send tagged frames without creating a vlanN subinterface."
         )
-        top_form.addRow("VLAN ID:", self._vlan_id_spin)
-
         self._vlan_pcp_spin = QSpinBox()
         self._vlan_pcp_spin.setRange(0, 7)
         self._vlan_pcp_spin.setValue(0)
         self._vlan_pcp_spin.setToolTip("802.1p priority (PCP), 0-7. Only used when VLAN ID > 0.")
-        top_form.addRow("VLAN PCP:", self._vlan_pcp_spin)
 
         # 802.1ad / QinQ outer (S-VLAN) tag — 0.2.60. Set > 0 to add a
         # second outer tag (TPID 0x88a8); the field above becomes the
@@ -306,8 +450,6 @@ class _L2ConfigDialog(QDialog):
             "is the VLAN ID above and the outer tag is added with TPID "
             "0x88a8 (IEEE 802.1ad)."
         )
-        top_form.addRow("Outer VLAN ID:", self._outer_vlan_id_spin)
-
         self._outer_vlan_pcp_spin = QSpinBox()
         self._outer_vlan_pcp_spin.setRange(0, 7)
         self._outer_vlan_pcp_spin.setValue(0)
@@ -315,7 +457,6 @@ class _L2ConfigDialog(QDialog):
             "802.1p priority on the outer (S-VLAN) tag, 0-7. Only used "
             "when Outer VLAN ID > 0."
         )
-        top_form.addRow("Outer VLAN PCP:", self._outer_vlan_pcp_spin)
 
         # v0.5.271 (L2-E1): scale count. When > 1 the server spawns
         # N sessions on this interface with per-protocol identity
@@ -339,40 +480,42 @@ class _L2ConfigDialog(QDialog):
             "  • BFD   — dst_ip + my_discriminator ++\n"
             "\n"
             "Per-instance failures don't abort the fan-out — the "
-            "operator gets back partial-success. Capped at 500."
+            "operator gets back partial-success. 500 sessions at most, "
+            "all ports together."
         )
-        top_form.addRow("Scale count:", self._scale_count_spin)
-
-        outer.addWidget(common_box)
+        self._scale_count_spin.valueChanged.connect(self._on_ports_changed)
 
         # Per-protocol stack
-        self._stack = QStackedWidget()
+        self._stack = _FitStack()
         self._stack.addWidget(self._build_lacp_panel())
         self._stack.addWidget(self._build_lldp_panel())
         self._stack.addWidget(self._build_vrrp_panel())
         self._stack.addWidget(self._build_igmp_panel())
         self._stack.addWidget(self._build_pim_panel())
         self._stack.addWidget(self._build_bfd_panel())
-        outer.addWidget(self._stack, 1)
+        what.addWidget(self._stack)
+        what.addWidget(self._build_common_box())
+        what.addStretch(1)
+        for form in self.findChildren(QFormLayout):
+            # The style of macOS keeps text fields at their smallest width.
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
-        # Hint footer
-        hint = QLabel(
-            "After clicking Start, watch the session table's <b>Last Error</b> "
-            "column — root / <code>CAP_NET_RAW</code> failures surface there."
-        )
-        hint.setTextFormat(Qt.RichText)
-        hint.setStyleSheet("color: #6b7280; font-size: 11px;")
-        hint.setWordWrap(True)
-        outer.addWidget(hint)
+        # What a click on Start will do.
+        self._summary = QLabel("")
+        self._summary.setStyleSheet("color: #475569;")
+        self._summary.setWordWrap(True)
+        outer.addWidget(self._summary)
 
         # Buttons
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        ok_btn = buttons.button(QDialogButtonBox.Ok)
+        ok_btn = self._ok_btn = buttons.button(QDialogButtonBox.Ok)
         ok_btn.setText("Start")
         ok_btn.setStyleSheet(
             "QPushButton { background-color: #16a34a; color: white; "
             "font-weight: 600; padding: 5px 18px; border-radius: 4px; } "
-            "QPushButton:hover { background-color: #15803d; }"
+            "QPushButton:hover { background-color: #15803d; } "
+            "QPushButton:disabled { background-color: #cbd5e1; }"
         )
         # v0.2.84: Preview frame button — destructive role so Qt
         # doesn't treat it as Apply/OK. Calls _on_preview which builds
@@ -397,9 +540,212 @@ class _L2ConfigDialog(QDialog):
         buttons.rejected.connect(self.reject)
         outer.addWidget(buttons)
 
+        at = self._proto_combo.findData(protocol)
+        if at > 0:
+            self._proto_combo.setCurrentIndex(at)
+        else:
+            self._on_protocol_changed(0)
+        self._on_ports_changed()
+
+    # ------------------------------------------------------------- ports
+    def _build_ports_box(self, default_iface: str,
+                         selected: List[str]) -> QWidget:
+        box = QGroupBox("Ports")
+        col = QVBoxLayout(box)
+        col.setSpacing(6)
+        self._port_tree = QTreeWidget()
+        self._port_tree.setHeaderLabels(["Port", "Link", "Connected to"])
+        self._port_tree.setRootIsDecorated(False)
+        self._port_tree.setSelectionMode(QAbstractItemView.NoSelection)
+        self._port_tree.setMinimumWidth(380)
+        for name, p in self._ports.items():
+            link = "up" if p.get("up") else "down"
+            speed = _speed_text(p.get("speed_mbps")) if p.get("up") else ""
+            shown = name + (" (management)" if p.get("management") else "")
+            item = QTreeWidgetItem([shown, f"{link} {speed}".strip(),
+                                    p.get("neighbor") or ""])
+            item.setData(0, Qt.UserRole, name)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.Checked if name in selected
+                               else Qt.Unchecked)
+            if not p.get("up"):
+                item.setForeground(1, QColor("#b91c1c"))
+            tip = html.escape(name)
+            if p.get("neighbor"):
+                tip += f"<br>Connected to {html.escape(p['neighbor'])}"
+            if p.get("management"):
+                tip += ("<br>The server is reached through this port. “All” "
+                        "leaves it out; tick it if you mean it.")
+                item.setForeground(0, QColor("#b45309"))
+            for c in range(3):
+                item.setToolTip(c, f"<span>{tip}</span>")
+            self._port_tree.addTopLevelItem(item)
+        self._port_tree.itemChanged.connect(lambda *_: self._on_ports_changed())
+        head = self._port_tree.header()
+        head.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        head.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        head.setStretchLastSection(True)
+
+        quick = QHBoxLayout()
+        quick.setSpacing(6)
+        for text, tip, wanted in (
+            ("All", "Every network card of the server, except the port "
+                    "through which the server itself is reached.",
+             lambda p: not p.get("management") and not p.get("virtual")),
+            ("With link", "The same, but only ports whose link is up.",
+             lambda p: p.get("up") and not p.get("management")
+             and not p.get("virtual")),
+            ("None", "Untick every port.", lambda p: False),
+        ):
+            btn = QPushButton(text)
+            btn.setAutoDefault(False)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _c=False, w=wanted: self._tick(w))
+            quick.addWidget(btn)
+        quick.addStretch(1)
+        self._port_count = QLabel("")
+        self._port_count.setStyleSheet("color: #64748b;")
+        quick.addWidget(self._port_count)
+        col.addLayout(quick)
+        col.addWidget(self._port_tree, 1)
+
+        # Ports that are not in the list: a bond, a VLAN interface, or any
+        # port when the list is not known.
+        self._iface_input = QLineEdit()
+        self._iface_input.setToolTip(
+            "Names of network interfaces on the server, separated by commas.")
+        other = QHBoxLayout()
+        other.addWidget(QLabel("Other port:" if self._ports else "Port:"))
+        other.addWidget(self._iface_input, 1)
+        col.addLayout(other)
+        if self._ports:
+            self._iface_input.setPlaceholderText("such as bond0 or vlan100")
+            self._iface_input.setText(", ".join(
+                n for n in selected if n not in self._ports))
+        else:
+            self._iface_input.setPlaceholderText("such as eth0; several with commas")
+            self._iface_input.setText(
+                ", ".join(selected) or default_iface or "eth0")
+            self._port_tree.hide()
+            self._port_count.hide()
+            for i in range(quick.count()):
+                w = quick.itemAt(i).widget()
+                if w is not None:
+                    w.hide()
+            col.addStretch(1)
+        self._iface_input.textChanged.connect(self._on_ports_changed)
+        return box
+
+    def _tick(self, wanted) -> None:
+        self._port_tree.blockSignals(True)
+        for i in range(self._port_tree.topLevelItemCount()):
+            item = self._port_tree.topLevelItem(i)
+            on = bool(wanted(self._ports[item.data(0, Qt.UserRole)]))
+            item.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+        self._port_tree.blockSignals(False)
+        self._port_tree.viewport().update()
+        self._sync_port_id()
+        self._on_ports_changed()
+
+    def chosen_ports(self) -> List[str]:
+        """The ports to start on, in the order of the list."""
+        out = [self._port_tree.topLevelItem(i).data(0, Qt.UserRole)
+               for i in range(self._port_tree.topLevelItemCount())
+               if self._port_tree.topLevelItem(i).checkState(0) == Qt.Checked]
+        out += _re.split(r"[\s,;]+", self._iface_input.text().strip())
+        return list(dict.fromkeys(p for p in out if p))
+
+    def _on_ports_changed(self, *_args) -> None:
+        if not hasattr(self, "_ok_btn"):
+            return                      # still being built
+        ports = self.chosen_ports()
+        n, each = len(ports), self._scale_count_spin.value()
+        self._port_count.setText(f"{n} chosen")
+        self._per_port_label.setVisible(n > 1)
+        self._per_port_combo.setVisible(n > 1)
+        self._ok_btn.setText(f"Start on {n} ports" if n > 1 else "Start")
+        self._ok_btn.setEnabled(n > 0)
+        name = self._proto_combo.currentData().upper()
+        if not n:
+            text = "Choose at least one port."
+        elif n * each > 500:
+            text = (f"{n} ports with {each} sessions each are {n * each} "
+                    "sessions. The server runs 500 at most.")
+            self._ok_btn.setEnabled(False)
+        else:
+            text = f"{name} on {', '.join(ports[:4])}"
+            text += f" and {n - 4} more" if n > 4 else ""
+            if n * each > 1:
+                text += f": {n * each} sessions"
+            down = [p for p in ports if p in self._ports
+                    and not self._ports[p].get("up")]
+            if down:
+                text += (f". No link on {', '.join(down[:4])}"
+                         + (" and others" if len(down) > 4 else "")
+                         + ": nothing can be sent there yet")
+            text += "."
+        self._summary.setTextFormat(Qt.PlainText)
+        self._summary.setText(text)
+
+    def _build_common_box(self) -> QWidget:
+        box = QGroupBox("Tags, time and scale")
+        grid = QGridLayout(box)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+
+        def put(row, col, text, field):
+            label = QLabel(text)
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            grid.addWidget(label, row, col)
+            grid.addWidget(field, row, col + 1)
+            return label
+        put(0, 0, "VLAN ID:", self._vlan_id_spin)
+        put(0, 2, "Priority:", self._vlan_pcp_spin)
+        put(1, 0, "Outer VLAN ID:", self._outer_vlan_id_spin)
+        put(1, 2, "Priority:", self._outer_vlan_pcp_spin)
+        put(0, 4, "Duration:", self._duration_spin)
+        put(1, 4, "Sessions per port:", self._scale_count_spin)
+        self._per_port_combo = QComboBox()
+        self._per_port_combo.setToolTip(
+            "What changes from port to port when you start on several.")
+        self._per_port_label = put(2, 0, "On several ports:", self._per_port_combo)
+        grid.addWidget(self._per_port_combo, 2, 1, 1, 5)
+        for spin in (self._vlan_id_spin, self._outer_vlan_id_spin,
+                     self._duration_spin, self._scale_count_spin):
+            spin.setMinimumWidth(118)
+        grid.setColumnStretch(6, 1)
+        return box
+
     # ------------------------------------------------------------------
     def _on_protocol_changed(self, idx: int):
         self._stack.setCurrentIndex(idx)
+        self._per_port_combo.clear()
+        for key, label in self.PER_PORT[self._proto_combo.currentData()]:
+            self._per_port_combo.addItem(label, key)
+        self._stack.updateGeometry()
+        self._on_ports_changed()
+        QTimer.singleShot(0, self._fit)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        """As high as the content needs, but never higher than the screen."""
+        try:
+            self._scroll.widget().layout().activate()
+            self._scroll.updateGeometry()
+            self.layout().activate()
+            # Wide enough for this page: it scrolls up and down only.
+            self.setMinimumWidth(max(880, self.minimumSizeHint().width()))
+            self.resize(max(self.width(), 1060),
+                        min(self.sizeHint().height(), self._room()))
+        except RuntimeError:
+            pass                        # closed in the meantime
+
+    def _room(self) -> int:
+        """The height that the screen has for this window."""
+        return QApplication.desktop().availableGeometry(self).height() - 60
 
     # ------------------------------------------------------------------
     def _build_lacp_panel(self) -> QWidget:
@@ -416,12 +762,14 @@ class _L2ConfigDialog(QDialog):
         #   • netgen ↔ switch (LAG negotiation with the switch)
         #   • netgen ↔ back-to-back netgen (direct cable, no bridge)
         _warn = QLabel(
-            "⚠ <b>Bridge-consumed protocol.</b> LACPDUs (dst "
-            "01:80:c2:00:00:02) are IEEE 802.1D reserved and filtered "
-            "by every bridge in the path. This test only works "
-            "netgen↔switch (LAG partner mode) or back-to-back "
-            "netgen↔netgen. Two netgen boxes across a switch will "
-            "not see each other's LACPDUs — expected, not a bug."
+            "⚠ <b>Only the next device sees LACP.</b> A switch keeps the "
+            "frames for itself, so this works with the switch on the "
+            "cable or back-to-back with another netgen, but not between "
+            "two netgen servers across a switch."
+        )
+        _warn.setToolTip(
+            "LACP frames go to 01:80:c2:00:00:02, which a bridge never "
+            "passes on (IEEE 802.1D)."
         )
         _warn.setTextFormat(Qt.RichText)
         _warn.setWordWrap(True)
@@ -430,7 +778,7 @@ class _L2ConfigDialog(QDialog):
             "color: #92400e; padding: 6px 10px; border-radius: 4px; "
             "font-size: 11px;"
         )
-        _outer.addWidget(_warn)
+        _outer.addWidget(_snug(_warn))
         _form_holder = QWidget()
         f = QFormLayout(_form_holder)
         _outer.addWidget(_form_holder)
@@ -463,22 +811,19 @@ class _L2ConfigDialog(QDialog):
         self._lacp_port_number = QSpinBox()
         self._lacp_port_number.setRange(0, 65535)
         self._lacp_port_number.setValue(1)
-        self._lacp_state = QSpinBox()
-        self._lacp_state.setRange(0, 255)
-        self._lacp_state.setValue(0x05)
-        self._lacp_state.setToolTip(
-            "Bits: 0x01=Activity, 0x02=Timeout, 0x04=Aggregation, "
-            "0x08=Sync, 0x10=Collecting, 0x20=Distributing"
+        self._lacp_state = _LacpState(0x05)
+        self._lacp_fast = QCheckBox("Send every second (else every 30 s)")
+        self._lacp_fast.setToolTip(
+            "Also asks the partner for a frame every second (Short timeout)."
         )
-        self._lacp_fast = QCheckBox("Fast (1s) cadence — default is 30s")
 
         f.addRow("System MAC:", self._lacp_system_mac)
         f.addRow("System Priority:", self._lacp_system_priority)
         f.addRow("Key:", self._lacp_key)
         f.addRow("Port Priority:", self._lacp_port_priority)
         f.addRow("Port Number:", self._lacp_port_number)
-        f.addRow("State (bits):", self._lacp_state)
-        f.addRow("", self._lacp_fast)
+        f.addRow("State:", self._lacp_state)
+        f.addRow("Timing:", self._lacp_fast)
         return w
 
     def _build_lldp_panel(self) -> QWidget:
@@ -508,10 +853,7 @@ class _L2ConfigDialog(QDialog):
         # operator sees the right Port ID even if they change the
         # interface after opening the dialog. Only auto-update when
         # the operator hasn't manually edited Port ID.
-        _initial_port_id = (
-            self._iface_input.text().strip() if hasattr(self, "_iface_input") else ""
-        ) or "eth0"
-        self._lldp_port_id = QLineEdit(_initial_port_id)
+        self._lldp_port_id = QLineEdit(self._iface_input.text().strip())
         self._lldp_port_id_manually_edited = False
         self._lldp_port_id.setToolTip(
             "LLDP Port ID TLV — the remote switch shows this in its "
@@ -522,16 +864,22 @@ class _L2ConfigDialog(QDialog):
             # Only fire on user-driven edits, not our own setText calls.
             self._lldp_port_id_manually_edited = True
         self._lldp_port_id.textEdited.connect(_mark_port_id_edited)
-        def _sync_port_id_from_iface(_iface_txt: str) -> None:
+        def _sync_port_id_from_iface(*_args) -> None:
             if self._lldp_port_id_manually_edited:
                 return
+            # With several ports it stays blank: each sends its own name.
+            _chosen = self.chosen_ports()
             self._lldp_port_id.blockSignals(True)
             try:
-                self._lldp_port_id.setText(_iface_txt.strip() or "eth0")
+                self._lldp_port_id.setText(
+                    _chosen[0] if len(_chosen) == 1 else "")
             finally:
                 self._lldp_port_id.blockSignals(False)
-        if hasattr(self, "_iface_input"):
-            self._iface_input.textChanged.connect(_sync_port_id_from_iface)
+        self._lldp_port_id.setPlaceholderText("each port's own name")
+        self._iface_input.textChanged.connect(_sync_port_id_from_iface)
+        self._port_tree.itemChanged.connect(_sync_port_id_from_iface)
+        self._sync_port_id = _sync_port_id_from_iface
+        _sync_port_id_from_iface()
 
         self._lldp_system_name = QLineEdit(_client_host)
         self._lldp_system_name.setToolTip(
@@ -705,8 +1053,8 @@ class _L2ConfigDialog(QDialog):
             "ports that already sent a Report for <i>G</i>. Verify "
             "via <code>show ip igmp snooping groups</code> on the "
             "switch — <code>tcpdump</code> on a non-joined peer "
-            "port will not see these reports. See "
-            "<i>Also emit Query</i> below to prime snooping tables."
+            "port will not see these reports. Type code <code>0x11</code> "
+            "sends a query instead, which primes the snooping tables."
         )
         _note.setTextFormat(Qt.RichText)
         _note.setWordWrap(True)
@@ -715,7 +1063,7 @@ class _L2ConfigDialog(QDialog):
             "color: #1e40af; padding: 6px 10px; border-radius: 4px; "
             "font-size: 11px;"
         )
-        _outer.addWidget(_note)
+        _outer.addWidget(_snug(_note))
         _form_holder = QWidget()
         f = QFormLayout(_form_holder)
         _outer.addWidget(_form_holder)
@@ -791,7 +1139,7 @@ class _L2ConfigDialog(QDialog):
             "color: #1e40af; padding: 6px 10px; border-radius: 4px; "
             "font-size: 11px;"
         )
-        _outer.addWidget(_note)
+        _outer.addWidget(_snug(_note))
         _form_holder = QWidget()
         f = QFormLayout(_form_holder)
         _outer.addWidget(_form_holder)
@@ -993,10 +1341,11 @@ class _L2ConfigDialog(QDialog):
     # ------------------------------------------------------------------
     def _on_accept(self):
         proto = self._proto_combo.currentData()
-        iface = self._iface_input.text().strip()
-        if not iface:
-            QMessageBox.warning(self, "Missing field", "Interface is required.")
+        ports = self.chosen_ports()
+        if not ports:
+            QMessageBox.warning(self, "No port", "Choose at least one port.")
             return
+        iface = ports[0]
 
         body: Dict[str, Any] = {"iface": iface}
         # v0.5.271 (L2-E1): scale count. Only include when > 1 so
@@ -1005,6 +1354,12 @@ class _L2ConfigDialog(QDialog):
         _scale = int(self._scale_count_spin.value())
         if _scale > 1:
             body["count"] = _scale
+        if len(ports) > 1:
+            # No "iface" then: a server that knows only that field would
+            # start on one port and say nothing about the others.
+            del body["iface"]
+            body["ifaces"] = ports
+            body["per_port"] = self._per_port_combo.currentData()
         duration = self._duration_spin.value()
         if duration > 0:
             body["duration_s"] = duration
@@ -1322,7 +1677,7 @@ class _L2ConfigDialog(QDialog):
             return  # validation rejected; the warning was shown
         try:
             from utils.l2_protocols import build_preview_frame
-            frame = build_preview_frame(p["protocol"], p["body"])
+            frame = build_preview_frame(p["protocol"], self._preview_body(p))
         except Exception as exc:
             QMessageBox.warning(
                 self, "Preview failed",
@@ -1337,6 +1692,20 @@ class _L2ConfigDialog(QDialog):
             )
             return
         self._show_preview_modal(p["protocol"], frame)
+
+    def _preview_body(self, payload) -> Dict[str, Any]:
+        """The request as the first port will send it: the server fills in
+        the port's MAC and name where the dialog has none."""
+        body = dict(payload["body"])
+        first = self.chosen_ports()[0]
+        mac = (self._ports.get(first) or {}).get("mac") or ""
+        field = {"lacp": "system_mac", "lldp": "src_mac", "igmp": "src_mac",
+                 "pim": "src_mac", "bfd": "src_mac"}.get(payload["protocol"])
+        if field and mac and not body.get(field):
+            body[field] = mac
+        if payload["protocol"] == "lldp" and not body.get("port_id"):
+            body["port_id"] = first
+        return body
 
     def _show_preview_modal(self, protocol, frame):
         """Render the preview frame's summary + hex dump in a modal.
@@ -1411,16 +1780,18 @@ class L2EmulationTab(QWidget):
     """
 
     POLL_INTERVAL_MS = 3000
-    # Column order is glance-first: status & protocol up front, the long
-    # opaque Session ID near the end, Last Error stretches to fill.
+    # Glance first: what runs where, then who is at the other end, then the
+    # counters. Some start hidden (right-click the header to show them).
     COLUMNS = [
         "Status", "Protocol", "Interface", "VLAN",
-        "Frames TX", "Failed", "Bytes TX", "Uptime",
-        "Session ID", "Last Error", "",  # blank header for Stop button col
+        "Peer device", "Peer port", "Peer state",
+        "TX", "RX", "Failed", "Bytes TX", "Uptime",
+        "Session ID", "Last Error", "",  # blank header for the button
     ]
-    COL_STATUS, COL_PROTO, COL_IFACE, COL_VLAN = 0, 1, 2, 3
-    COL_FRAMES, COL_FAILED, COL_BYTES, COL_UPTIME = 4, 5, 6, 7
-    COL_SID, COL_ERR, COL_ACTION = 8, 9, 10
+    (COL_STATUS, COL_PROTO, COL_IFACE, COL_VLAN,
+     COL_PEER, COL_PEER_PORT, COL_PEER_STATE,
+     COL_FRAMES, COL_FRAMES_RX, COL_FAILED, COL_BYTES, COL_UPTIME,
+     COL_SID, COL_ERR, COL_ACTION) = range(15)
 
     # Per-protocol accent colour for the badge text.
     _PROTO_COLORS = {
@@ -1430,13 +1801,25 @@ class L2EmulationTab(QWidget):
         "igmp": "#2563eb",   # blue
         "pim":  "#db2777",   # pink
         "bfd":  "#059669",   # emerald — distinct from running/stopped greens
+        "cdp":  "#0891b2",
     }
+
+    # Interfaces of containers and tunnels. Offered in the dialog only when
+    # chosen in the tree: a Kubernetes host has dozens.
+    _CONTAINER_PORTS = ("cali", "cilium", "lxc", "flannel", "cni", "tunl",
+                        "nodelocaldns", "kube-ipvs", "ifb", "dummy")
 
     def __init__(self, parent_window):
         super().__init__(parent_window)
         self._parent_window = parent_window
         self._fetch_worker: Optional[QThread] = None
         self._sessions_cache: List[Dict[str, Any]] = []
+        # The last answer of /api/l2/peers; None while it is not known.
+        self._peers_cache: Optional[Dict[str, Any]] = None
+        self._fetch_url = ""            # the server of the fetch under way
+        self._shown_url = ""            # the server whose rows are shown
+        self._rows: List[Dict[str, Any]] = []   # what each table row is
+        self._notice_until = 0.0
         # Flipped to True when the server returns 404 for /api/l2/*.
         # Slows the poll timer and intercepts Start clicks. Flipped
         # back automatically when the server starts responding again.
@@ -1455,8 +1838,11 @@ class L2EmulationTab(QWidget):
         # action_bar. Sits directly on top of the table (bottom border
         # only) so the two read as a single panel.
         action_bar = QFrame()
+        # By name: a label is a QFrame too, and drew the border around the
+        # empty status line.
+        action_bar.setObjectName("l2ActionBar")
         action_bar.setStyleSheet(
-            "QFrame { background-color: #f3f4f6; "
+            "#l2ActionBar { background-color: #f3f4f6; "
             "border: 1px solid #e5e7eb; border-bottom: none; }"
         )
         bar = QHBoxLayout(action_bar)
@@ -1472,7 +1858,7 @@ class L2EmulationTab(QWidget):
             "font-weight: 600; padding: 0 14px; border-radius: 5px; } "
             "QPushButton:hover { background-color: #15803d; }"
         )
-        self._start_btn.clicked.connect(self._on_start_clicked)
+        self._start_btn.clicked.connect(lambda: self._on_start_clicked())
         bar.addWidget(self._start_btn)
 
         # Neutral / danger buttons share a consistent flat style.
@@ -1512,6 +1898,16 @@ class L2EmulationTab(QWidget):
         self._refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self._refresh_btn)
 
+        self._find_box = QCheckBox("Find peers")
+        self._find_box.setChecked(True)
+        self._find_box.setToolTip(
+            "The server listens on its network cards and on every port with "
+            "an emulation, and the table shows the devices it hears: LLDP, "
+            "LACP, VRRP, IGMP, PIM and BFD. It only listens; nothing is sent."
+        )
+        self._find_box.toggled.connect(self._on_find_toggled)
+        bar.addWidget(self._find_box)
+
         # Status / notice line — transient errors and unsupported-server
         # notices land here. Sits between the buttons and the chip.
         self._info_label = QLabel("")
@@ -1523,7 +1919,7 @@ class L2EmulationTab(QWidget):
         # session_id (case-insensitive). Empty filter shows all. Useful
         # once an operator has more than ~10 sessions running.
         self._filter_edit = QLineEdit()
-        self._filter_edit.setPlaceholderText("Filter: protocol / iface / sid…")
+        self._filter_edit.setPlaceholderText("Filter: protocol, port, peer…")
         self._filter_edit.setFixedHeight(_BTN_H)
         self._filter_edit.setFixedWidth(220)
         self._filter_edit.setStyleSheet(
@@ -1531,8 +1927,8 @@ class L2EmulationTab(QWidget):
             "padding: 2px 6px; }"
         )
         self._filter_edit.setToolTip(
-            "Substring filter — matches on protocol (lacp/lldp/vrrp/igmp/"
-            "pim/bfd), interface, or session ID. Case-insensitive."
+            "Shows the rows that contain this text in the protocol, the "
+            "interface, the peer or the session ID."
         )
         self._filter_edit.textChanged.connect(self._apply_session_filter)
         bar.addWidget(self._filter_edit)
@@ -1559,21 +1955,37 @@ class L2EmulationTab(QWidget):
         # app (Devices / Streams / BGP / OSPF / IS-IS / DHCP / VXLAN) — the
         # L2 table used to be the lone outlier that hid it. Rows stay
         # compact (24px).
-        self._table.verticalHeader().setDefaultSectionSize(24)
-        self._table.horizontalHeader().setStretchLastSection(True)
-        self._table.horizontalHeader().setHighlightSections(False)
-        self._table.setColumnWidth(self.COL_STATUS, 96)
-        self._table.setColumnWidth(self.COL_PROTO, 86)
-        self._table.setColumnWidth(self.COL_IFACE, 110)
-        self._table.setColumnWidth(self.COL_VLAN, 92)
-        self._table.setColumnWidth(self.COL_FRAMES, 108)
-        self._table.setColumnWidth(self.COL_FAILED, 72)
-        self._table.setColumnWidth(self.COL_BYTES, 100)
-        self._table.setColumnWidth(self.COL_UPTIME, 92)
-        self._table.setColumnWidth(self.COL_SID, 132)
-        # v0.2.84: per-row Stop button column — fixed width, no header
-        # text (the button itself is the affordance).
-        self._table.setColumnWidth(self.COL_ACTION, 60)
+        self._table.verticalHeader().setDefaultSectionSize(26)
+        self._table.verticalHeader().hide()     # the row numbers say nothing
+        self._table.setAlternatingRowColors(True)
+        head = self._table.horizontalHeader()
+        head.setHighlightSections(False)
+        for col, width in (
+            (self.COL_STATUS, 92), (self.COL_PROTO, 68),
+            (self.COL_IFACE, 112), (self.COL_VLAN, 76),
+            (self.COL_PEER, 150), (self.COL_PEER_PORT, 96),
+            (self.COL_FRAMES, 62), (self.COL_FRAMES_RX, 62),
+            (self.COL_FAILED, 60), (self.COL_BYTES, 84),
+            (self.COL_UPTIME, 80), (self.COL_SID, 132),
+            (self.COL_ACTION, 84),
+        ):
+            self._table.setColumnWidth(col, width)
+        # The two texts share the spare width. The last section had it
+        # before, and the Stop button stretched across half the table.
+        head.setStretchLastSection(False)
+        head.setSectionResizeMode(self.COL_PEER_STATE, QHeaderView.Stretch)
+        head.setSectionResizeMode(self.COL_ERR, QHeaderView.Stretch)
+        head.setMinimumSectionSize(48)
+        head.setSectionResizeMode(self.COL_ACTION, QHeaderView.Fixed)
+        # Columns the user switched on or off in the header's menu.
+        self._columns_set: Dict[int, bool] = {}
+        for col in (self.COL_SID, self.COL_BYTES, self.COL_FAILED):
+            self._table.setColumnHidden(col, True)
+        for col, tip in ((self.COL_FRAMES, "Frames sent"),
+                         (self.COL_FRAMES_RX, "Frames heard from the peer")):
+            self._table.horizontalHeaderItem(col).setToolTip(tip)
+        head.setContextMenuPolicy(Qt.CustomContextMenu)
+        head.customContextMenuRequested.connect(self._on_header_menu)
         # v0.2.84: header-click sort considered but skipped — Qt
         # reorders items on sort but NOT the cellWidget-based per-row
         # Stop buttons, so a click after sort fires the wrong stream's
@@ -1581,7 +1993,7 @@ class L2EmulationTab(QWidget):
         # session" case well enough for the ~5-running typical load.
         # Right-align the numeric-column headers so they sit over their
         # right-aligned values.
-        for col in (self.COL_FRAMES, self.COL_FAILED,
+        for col in (self.COL_FRAMES, self.COL_FRAMES_RX, self.COL_FAILED,
                     self.COL_BYTES, self.COL_UPTIME):
             hi = self._table.horizontalHeaderItem(col)
             if hi is not None:
@@ -1593,7 +2005,14 @@ class L2EmulationTab(QWidget):
             "If you see PermissionError in Last Error, the worker stopped — "
             "fix the server-side permissions and retry."
         )
+        self._table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._on_row_menu)
+        self._table.cellDoubleClicked.connect(
+            lambda row, _col: self._show_details(row))
+        self._table.itemSelectionChanged.connect(self._update_buttons)
         outer.addWidget(self._table, 1)
+        self._empty = EmptyStateOverlay(self._table, self._empty_text())
+        self._update_buttons()
 
         # Auto-refresh timer — light, just polls /api/l2/sessions.
         self._timer = QTimer()
@@ -1636,7 +2055,12 @@ class L2EmulationTab(QWidget):
         except RuntimeError:
             self._fetch_worker = None
 
-        worker = _JsonFetchWorker(f"{url}/api/l2/sessions", timeout_s=3.0)
+        # Peers only while somebody looks: asking keeps the server listening.
+        find = self._find_box.isChecked() and self.isVisible()
+        worker = _JsonFetchWorker(
+            f"{url}/api/l2/sessions", timeout_s=3.0,
+            peers_url=f"{url}/api/l2/peers" if find else "")
+        self._fetch_url = url
         # Pin a process-global strong ref so the worker survives the
         # QThread teardown race (PyQt5 5.15.11 + Python 3.14). See
         # utils/qthread_keepalive.py. NB: the QThread.start monkeypatch
@@ -1666,19 +2090,73 @@ class L2EmulationTab(QWidget):
         self._fetch_worker = None
 
     def _on_refresh_ok(self, payload, _code: int):
+        if self._fetch_url and self._fetch_url != self._get_server_url():
+            # Another server was chosen while this one answered.
+            QTimer.singleShot(0, self.refresh)
+            return
         sessions = (payload or {}).get("sessions") or []
+        if self._shown_url != self._fetch_url:
+            self._shown_url = self._fetch_url
+            self._peers_cache = None
+        if "peers" in (payload or {}):
+            # A single failed question does not empty the table.
+            self._peers_cache = payload["peers"] or self._peers_cache
+        elif not self._find_box.isChecked():
+            self._peers_cache = None
         self._sessions_cache = sessions
         self._render_sessions(sessions)
         running = sum(1 for s in sessions if s.get("running"))
-        self._set_count_chip(running, len(sessions))
+        self._set_count_chip(running, len(sessions), len(self._peers()))
         # Clear any stale error/notice now that the server is healthy.
-        self._info_label.setText("")
-        self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        if time.monotonic() >= self._notice_until:
+            self._info_label.setText("")
+            self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self._find_box.setEnabled(True)
+        missing = bool((self._peers_cache or {}).get("missing"))
+        reason = (self._peers_cache or {}).get("reason") or ""
+        if (missing or reason) and not self._info_label.text():
+            self._info_label.setText(
+                "This server can't find peers yet: upgrade it." if missing
+                else reason)
+        self._empty.set_message(self._empty_text())
         # If a previous 404 had us in degraded mode, restore the full
         # poll cadence and re-enable Start.
         self._exit_unsupported_mode()
 
-    def _set_count_chip(self, running: int, total: int):
+    def _peers(self) -> List[Dict[str, Any]]:
+        return (self._peers_cache or {}).get("peers") or []
+
+    def _empty_text(self) -> str:
+        text = "No L2 emulation is running."
+        if not self._find_box.isChecked():
+            return text + "\nClick Start emulation… to begin."
+        cache = self._peers_cache
+        if cache is not None and not (cache.get("missing")
+                                      or cache.get("reason")):
+            text = ("No L2 emulation is running, and no device has been "
+                    "heard on the ports yet.")
+        return (text + "\nClick Start emulation… to begin. Devices show up "
+                "by themselves, with LLDP within about 30 seconds.")
+
+    def _notice(self, text: str) -> None:
+        """A line in the bar that the next refreshes leave alone."""
+        self._notice_until = time.monotonic() + 8.0
+        self._info_label.setStyleSheet("color: #166534; font-size: 11px;")
+        self._info_label.setText(text)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # The peers were not asked for while the tab was hidden.
+        QTimer.singleShot(0, self.refresh)
+
+    def _on_find_toggled(self, on: bool) -> None:
+        if not on:
+            self._peers_cache = None
+            self._render_sessions(self._sessions_cache)
+        self._empty.set_message(self._empty_text())
+        self.refresh()
+
+    def _set_count_chip(self, running: int, total: int, peers: int = 0):
         """Render the header status chip: green when something's running,
         slate when idle. Reads at a glance — 'N running · M total'."""
         if running > 0:
@@ -1690,6 +2168,7 @@ class L2EmulationTab(QWidget):
         self._count_chip.setText(
             f"<span style='color:{dot};'>●</span> "
             f"<b>{running}</b> running · {total} total"
+            + (f" · {peers} peer{'' if peers == 1 else 's'}" if peers else "")
         )
         self._count_chip.setTextFormat(Qt.RichText)
         self._count_chip.setStyleSheet(
@@ -1700,6 +2179,16 @@ class L2EmulationTab(QWidget):
     def _on_refresh_failed(self, msg: str, http_code: int):
         """Categorise the failure so the operator sees something
         actionable instead of a Flask 404 HTML body."""
+        if self._fetch_url and self._fetch_url != self._get_server_url():
+            QTimer.singleShot(0, self.refresh)
+            return
+        if self._shown_url != self._fetch_url:
+            # The rows are still those of the server shown before.
+            self._shown_url = self._fetch_url
+            self._peers_cache = None
+            self._sessions_cache = []
+            self._render_sessions([])
+            self._set_count_chip(0, 0)
         if http_code == 404:
             # The /api/l2/* Blueprint isn't registered on this server.
             # Most common cause: the server is running 0.2.3 or older.
@@ -1752,6 +2241,8 @@ class L2EmulationTab(QWidget):
             pass
         # Make sure the table is empty so a stale row doesn't suggest
         # a session exists when the surface is actually unavailable.
+        self._peers_cache = None
+        self._sessions_cache = []
         self._render_sessions([])
 
     def _exit_unsupported_mode(self):
@@ -1806,138 +2297,396 @@ class L2EmulationTab(QWidget):
             return f"{m}m {sec}s"
         return f"{sec}s"
 
+    def _rows_for(self, sessions) -> List[Dict[str, Any]]:
+        """One row per emulation, then one per peer that no emulation of
+        its protocol answers on that port."""
+        links = (self._peers_cache or {}).get("sessions") or {}
+        by_id = {p.get("id"): p for p in self._peers()}
+        rows, taken = [], set()
+        for s in sessions:
+            sid = str(s.get("session_id", ""))
+            link = links.get(sid) or {}
+            mine = [by_id[i] for i in link.get("peers") or () if i in by_id]
+            mine.sort(key=lambda p: bool(p.get("lost")))
+            taken.update(p["id"] for p in mine)
+            rows.append({"key": f"s:{sid}", "sid": sid, "session": s,
+                         "peers": mine, "sees_us": link.get("sees_us")})
+        rows += [{"key": f"p:{i}", "sid": "", "session": None, "peers": [p],
+                  "sees_us": None}
+                 for i, p in by_id.items() if i not in taken]
+        return rows
+
     def _render_sessions(self, sessions: List[Dict[str, Any]]):
-        mono = QFont("Menlo")
-        mono.setStyleHint(QFont.Monospace)
-        mono.setPointSize(11)
-
-        # v0.2.84: sorting must be OFF during population — Qt sorts
-        # rows as items land and the column data ends up in the wrong
-        # row otherwise. Saved + restored around the loop so the
-        # header-click sort the constructor enabled stays in effect.
-        was_sorting = self._table.isSortingEnabled()
-        self._table.setSortingEnabled(False)
-        self._table.setRowCount(len(sessions))
-        for row, sess in enumerate(sessions):
-            counters = sess.get("counters", {}) or {}
-            config = sess.get("config", {}) or {}
-            session_id = str(sess.get("session_id", ""))
-            proto = str(sess.get("protocol", "")).lower()
-            running = bool(sess.get("running"))
-
-            def _set(col, text, *, color: Optional[QColor] = None,
-                     align=None, font: Optional[QFont] = None,
-                     tooltip: Optional[str] = None, sid: bool = False):
-                item = QTableWidgetItem(str(text))
-                if color is not None:
-                    item.setForeground(color)
-                if align is not None:
-                    item.setTextAlignment(align | Qt.AlignVCenter)
-                if font is not None:
-                    item.setFont(font)
-                if tooltip is not None:
-                    item.setToolTip(tooltip)
-                if sid:
-                    # Stash the full session_id so Stop-selected can
-                    # recover it regardless of the displayed column text.
-                    item.setData(Qt.UserRole, session_id)
-                self._table.setItem(row, col, item)
-
-            # Status pill — coloured dot + word, the most glanceable cell.
-            _set(self.COL_STATUS,
-                 ("● Running" if running else "● Stopped"),
-                 color=QColor("#16a34a") if running else QColor("#94a3b8"),
-                 align=Qt.AlignCenter, sid=True)
-
-            # Protocol badge — uppercase, per-protocol accent colour.
-            _set(self.COL_PROTO, proto.upper(),
-                 color=QColor(self._PROTO_COLORS.get(proto, "#334155")),
-                 align=Qt.AlignCenter, font=_bold_font())
-
-            _set(self.COL_IFACE, sess.get("iface", ""))
-
-            # VLAN — render as "untagged" / "<id> [· p<pcp>]" (single
-            # tag) / "<outer>·<inner>" (QinQ, 0.2.60). PCP suffix
-            # collapsed in QinQ to keep the cell readable.
-            vlan_id = config.get("vlan_id")
-            outer_id = config.get("outer_vlan_id")
-            if outer_id and vlan_id:
-                vlan_txt = f"{outer_id} » {vlan_id}"
-                tip = (f"802.1ad QinQ: outer S-VLAN {outer_id}"
-                       f" (pcp {config.get('outer_vlan_pcp') or 0})"
-                       f", inner C-VLAN {vlan_id}"
-                       f" (pcp {config.get('vlan_pcp') or 0})")
-                _set(self.COL_VLAN, vlan_txt, align=Qt.AlignCenter,
-                     color=QColor("#0f172a"), tooltip=tip)
-            elif vlan_id:
-                pcp = config.get("vlan_pcp") or 0
-                vlan_txt = f"{vlan_id}" + (f" · p{pcp}" if pcp else "")
-                _set(self.COL_VLAN, vlan_txt, align=Qt.AlignCenter,
-                     color=QColor("#0f172a"))
+        """Show the emulations and the peers. Cells are changed in place, so
+        that the selection, the scroll position and a button under the
+        mouse survive the refresh every three seconds."""
+        rows = self._rows_for(sessions)
+        old, new = [r["key"] for r in self._rows], [r["key"] for r in rows]
+        chosen = None
+        if old != new:
+            chosen = {old[i.row()] for i in
+                      self._table.selectionModel().selectedRows()
+                      if i.row() < len(old)}
+            for row in range(self._table.rowCount()):
+                self._table.removeCellWidget(row, self.COL_ACTION)
+            self._table.setRowCount(len(rows))
+        self._rows = rows
+        for n, row in enumerate(rows):
+            if row["session"] is not None:
+                self._fill_session(n, row)
             else:
-                _set(self.COL_VLAN, "untagged", align=Qt.AlignCenter,
-                     color=QColor("#cbd5e1"))
-
-            _set(self.COL_FRAMES, self._fmt_count(counters.get("frames_sent", 0)),
-                 align=Qt.AlignRight)
-
-            failed = counters.get("frames_failed", 0) or 0
-            _set(self.COL_FAILED, self._fmt_count(failed),
-                 align=Qt.AlignRight,
-                 color=QColor("#dc2626") if failed else QColor("#94a3b8"))
-
-            _set(self.COL_BYTES, self._fmt_bytes(counters.get("bytes_sent", 0)),
-                 align=Qt.AlignRight)
-
-            _set(self.COL_UPTIME, self._fmt_uptime(counters.get("uptime_s", 0)),
-                 align=Qt.AlignRight)
-
-            # Session ID — monospaced, truncated, full value on hover.
-            short_sid = (session_id[:10] + "…") if len(session_id) > 11 else session_id
-            _set(self.COL_SID, short_sid, font=mono,
-                 color=QColor("#64748b"), tooltip=session_id)
-
-            err = counters.get("last_error") or ""
-            # v0.2.84: 120 was too tight for scapy tracebacks (e.g.
-            # "ValueError: invalid literal for int() with base 16: ..."
-            # is 100 chars just for the prefix). 200 keeps the column
-            # wide-but-readable; full text still in the tooltip.
-            _set(self.COL_ERR, err[:200],
-                 color=QColor("#dc2626") if err else None,
-                 tooltip=err or None)
-
-            # v0.2.84: per-row Stop button on running sessions.
-            # Stopped rows get a placeholder item so the column reads
-            # cleanly. Default-arg lambda captures THIS row's
-            # session_id (classic closure-in-loop trap otherwise).
-            if running:
-                btn = QPushButton("Stop")
-                btn.setCursor(Qt.PointingHandCursor)
-                btn.setStyleSheet(
-                    "QPushButton { background-color: #ffffff; "
-                    "color: #b91c1c; border: 1px solid #fca5a5; "
-                    "padding: 1px 8px; border-radius: 4px; "
-                    "font-size: 10px; } "
-                    "QPushButton:hover { background-color: #fef2f2; }"
-                )
-                btn.clicked.connect(
-                    (lambda _checked=False, _sid=session_id:
-                     self._stop_session_by_id(_sid))
-                )
-                self._table.setCellWidget(row, self.COL_ACTION, btn)
-            else:
-                # No button on stopped rows — but DO place an item so
-                # sorting / filtering see a stable cell.
-                self._table.setItem(row, self.COL_ACTION, QTableWidgetItem(""))
-
-        # v0.2.84: restore sorting (was suspended during population so
-        # Qt didn't move cells around mid-loop and orphan cellWidgets);
-        # re-apply filter so a poll mid-typing doesn't blow it away.
-        self._table.setSortingEnabled(was_sorting)
+                self._fill_peer(n, row)
+        if chosen is not None:
+            # Rows moved: select the same emulations, not the same places.
+            self._table.clearSelection()
+            model = self._table.selectionModel()
+            for n, key in enumerate(new):
+                if key in chosen:
+                    model.select(self._table.model().index(n, 0),
+                                 model.Select | model.Rows)
+        self._show_error_columns()
         self._apply_session_filter()
+        self._update_buttons()
+
+    def _set(self, row: int, col: int, text, *, color: str = "",
+             align=None, bold: bool = False, mono: bool = False,
+             tooltip: str = "") -> None:
+        item = self._table.item(row, col)
+        if item is None:
+            item = QTableWidgetItem()
+            self._table.setItem(row, col, item)
+        text = str(text)
+        if item.text() != text:
+            item.setText(text)
+        item.setForeground(QColor(color or "#0f172a"))
+        item.setTextAlignment((align or Qt.AlignLeft) | Qt.AlignVCenter)
+        font = QFont("Menlo") if mono else QFont()
+        if mono:
+            font.setStyleHint(QFont.Monospace)
+            font.setPointSize(11)
+        font.setBold(bold)
+        item.setFont(font)
+        item.setToolTip(tooltip)
+
+    def _button(self, row: int, text: str, tip: str, css: str, on_click):
+        """The row's button; kept while it stays the same."""
+        btn = self._table.cellWidget(row, self.COL_ACTION)
+        want = (self._rows[row]["key"], text)
+        if btn is not None and btn.property("what") == list(want):
+            return
+        btn = QPushButton(text)
+        btn.setProperty("what", list(want))
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip(tip)
+        btn.setStyleSheet(
+            "QPushButton { background-color: #ffffff; " + css +
+            " padding: 1px 8px; border-radius: 4px; font-size: 10px; } "
+            "QPushButton:hover { background-color: #f1f5f9; }"
+        )
+        btn.clicked.connect(on_click)
+        self._table.setCellWidget(row, self.COL_ACTION, btn)
+
+    def _fill_vlan(self, row: int, config: Dict[str, Any]) -> None:
+        # "untagged" / "<id> [· p<pcp>]" / "<outer> » <inner>" (QinQ).
+        vlan_id = config.get("vlan_id")
+        outer_id = config.get("outer_vlan_id")
+        text, tip, color = "untagged", "", "#94a3b8"
+        if outer_id and vlan_id:
+            text, color = f"{outer_id} » {vlan_id}", ""
+            tip = (f"802.1ad QinQ: outer S-VLAN {outer_id}"
+                   f" (pcp {config.get('outer_vlan_pcp') or 0})"
+                   f", inner C-VLAN {vlan_id}"
+                   f" (pcp {config.get('vlan_pcp') or 0})")
+        elif vlan_id:
+            pcp = config.get("vlan_pcp") or 0
+            text, color = f"{vlan_id}" + (f" · p{pcp}" if pcp else ""), ""
+        self._set(row, self.COL_VLAN, text, align=Qt.AlignCenter,
+                  color=color, tooltip=tip)
+
+    def _fill_session(self, n: int, row: Dict[str, Any]) -> None:
+        sess, sid = row["session"], row["sid"]
+        counters = sess.get("counters", {}) or {}
+        proto = str(sess.get("protocol", "")).lower()
+        running = bool(sess.get("running"))
+        self._set(n, self.COL_STATUS,
+                  "● Running" if running else "● Stopped",
+                  color="#16a34a" if running else "#94a3b8",
+                  align=Qt.AlignCenter,
+                  tooltip=html.escape(f"Session {sid}"))
+        self._set(n, self.COL_PROTO, proto.upper(), bold=True,
+                  color=self._PROTO_COLORS.get(proto, "#334155"),
+                  align=Qt.AlignCenter)
+        self._set(n, self.COL_IFACE, sess.get("iface", ""))
+        self._fill_vlan(n, sess.get("config", {}) or {})
+        self._fill_peer_cells(n, row)
+        self._set(n, self.COL_FRAMES,
+                  self._fmt_count(counters.get("frames_sent", 0)),
+                  align=Qt.AlignRight)
+        failed = counters.get("frames_failed", 0) or 0
+        self._set(n, self.COL_FAILED, self._fmt_count(failed),
+                  align=Qt.AlignRight,
+                  color="#dc2626" if failed else "#94a3b8")
+        self._set(n, self.COL_BYTES,
+                  self._fmt_bytes(counters.get("bytes_sent", 0)),
+                  align=Qt.AlignRight)
+        self._set(n, self.COL_UPTIME,
+                  self._fmt_uptime(counters.get("uptime_s", 0)),
+                  align=Qt.AlignRight)
+        # Session ID — monospaced, truncated, full value on hover.
+        self._set(n, self.COL_SID,
+                  (sid[:10] + "…") if len(sid) > 11 else sid,
+                  mono=True, color="#64748b", tooltip=sid)
+        # v0.2.84: 200 keeps a scapy error readable; all of it on hover.
+        err = counters.get("last_error") or ""
+        self._set(n, self.COL_ERR, err[:200],
+                  color="#dc2626" if err else "", tooltip=err)
+        self._set(n, self.COL_ACTION, "")
+        if running:
+            self._button(n, "Stop", "Stop this emulation.",
+                         "color: #b91c1c; border: 1px solid #fca5a5;",
+                         lambda _checked=False, _sid=sid:
+                         self._stop_session_by_id(_sid))
+        else:
+            self._table.removeCellWidget(n, self.COL_ACTION)
+
+    def _fill_peer(self, n: int, row: Dict[str, Any]) -> None:
+        p = row["peers"][0]
+        proto = str(p.get("protocol") or "").lower()
+        lost = bool(p.get("lost"))
+        self._set(n, self.COL_STATUS, "○ Lost" if lost else "◆ Found",
+                  color="#94a3b8" if lost else "#2563eb",
+                  align=Qt.AlignCenter,
+                  tooltip="A device on this port. No emulation of this "
+                          "protocol answers it.")
+        self._set(n, self.COL_PROTO, proto.upper(), bold=True,
+                  color=self._PROTO_COLORS.get(proto, "#334155"),
+                  align=Qt.AlignCenter)
+        self._set(n, self.COL_IFACE, p.get("iface") or "")
+        self._fill_vlan(n, {"vlan_id": p.get("vlan"),
+                            "outer_vlan_id": p.get("outer_vlan")})
+        self._fill_peer_cells(n, row)
+        for col in (self.COL_FRAMES, self.COL_FAILED, self.COL_BYTES,
+                    self.COL_UPTIME, self.COL_SID, self.COL_ERR,
+                    self.COL_ACTION):
+            self._set(n, col, "")
+        if proto in _L2ConfigDialog.PER_PORT:
+            self._button(n, "Emulate…",
+                         f"Start {proto.upper()} on this port.",
+                         "color: #166534; border: 1px solid #86efac;",
+                         lambda _checked=False, _i=p.get("iface"), _p=proto:
+                         self._on_start_clicked([_i], _p))
+        else:
+            self._table.removeCellWidget(n, self.COL_ACTION)
+
+    def _neighbor(self, iface: str) -> Optional[Dict[str, Any]]:
+        """The device on the port's cable, as LLDP names it."""
+        for p in self._peers():
+            if (p.get("iface") == iface and not p.get("lost")
+                    and p.get("protocol") in ("lldp", "cdp")):
+                return p
+        return None
+
+    def _fill_peer_cells(self, n: int, row: Dict[str, Any]) -> None:
+        peers, session = row["peers"], row["session"]
+        device = port = state = tip = ""
+        color = near_color = ""
+        frames = None
+        if peers:
+            p = peers[0]
+            more = len(peers) - 1
+            device = str(p.get("name") or "") + (f"  +{more}" if more else "")
+            port = str(p.get("port") or "")
+            state = str(p.get("text") or "")
+            if p.get("own_port"):
+                state += f" · this server's {p['own_port']}"
+            if p.get("lost"):
+                color = "#94a3b8"
+            elif row["sees_us"] is True:
+                state += " · sees us"
+                color = "#166534"
+            elif row["sees_us"] is False:
+                state += " · doesn't see us yet"
+                color = "#b45309"
+            heard = [q.get("frames") for q in peers
+                     if q.get("frames") is not None]
+            frames = sum(heard) if heard else None
+            tip = "<hr>".join(self._peer_html(q) for q in peers[:8])
+        elif session is not None and session.get("running") and (
+                self._peers_cache or {}).get("supported"):
+            iface = session.get("iface") or ""
+            proto = str(session.get("protocol") or "").upper()
+            state, color = f"No {proto} device heard yet", "#94a3b8"
+            for f in self._peers_cache.get("ports") or ():
+                if f.get("iface") == iface and f.get("error"):
+                    state, color = f["error"], "#b45309"
+            near = self._neighbor(iface)
+            if near:
+                device, port = near.get("name") or "", near.get("port") or ""
+                near_color = "#94a3b8"
+                tip = ("The device on the cable, from LLDP. It has not sent "
+                       f"{html.escape(proto)} here.<br>"
+                       + self._peer_html(near))
+        self._set(n, self.COL_PEER, device, color=near_color, tooltip=tip)
+        self._set(n, self.COL_PEER_PORT, port, color=near_color, tooltip=tip)
+        self._set(n, self.COL_PEER_STATE, state, color=color, tooltip=tip)
+        self._set(n, self.COL_FRAMES_RX,
+                  "" if frames is None else self._fmt_count(frames),
+                  align=Qt.AlignRight)
+
+    def _peer_facts(self, p: Dict[str, Any]) -> List[tuple]:
+        """[(label, value)] of what is known about a peer."""
+        info = p.get("info") or {}
+        out = [("Device", p.get("name")), ("Port", p.get("port")),
+               ("State", p.get("text")), ("Address", p.get("address")),
+               ("MAC", p.get("mac"))]
+        proto = p.get("protocol")
+        if proto in ("lldp", "cdp"):
+            out += [("Management", ", ".join(info.get("mgmt_ips") or [])),
+                    ("Kind", ", ".join(info.get("capabilities") or [])),
+                    ("Chassis ID", info.get("chassis_id")),
+                    ("Port ID", info.get("port_id")),
+                    ("Port text", info.get("port_descr")),
+                    ("System", info.get("sys_descr"))]
+        elif proto == "lacp":
+            for who in ("actor", "partner"):
+                x = info.get(who) or {}
+                flags = [name for bit, name, _tip in _LacpState.FLAGS
+                         if int(x.get("state") or 0) & bit]
+                out.append((
+                    "It says" if who == "actor" else "It hears",
+                    f"system {x.get('system')}, key {x.get('key')}, "
+                    f"port {x.get('port')}: {', '.join(flags) or 'no flag'}"))
+        else:
+            out += [(k.replace("_", " ").capitalize(),
+                     ", ".join(map(str, v)) if isinstance(v, list) else v)
+                    for k, v in info.items()]
+        if p.get("own_port"):
+            out.append(("Note", f"This is port {p['own_port']} of the "
+                                "same server."))
+        if p.get("source") == "lldpd":
+            out.append(("Known from", "the server's LLDP service"))
+        elif p.get("age_s") is not None:
+            out.append(("Heard", f"{self._fmt_count(p.get('frames'))} frames, "
+                                 f"the last {self._fmt_uptime(p['age_s'])} ago"))
+        return [(k, str(v)) for k, v in out if v not in (None, "", [])]
+
+    def _peer_html(self, p: Dict[str, Any]) -> str:
+        # Devices write these texts themselves: never as markup.
+        return "<br>".join(f"<b>{html.escape(k)}:</b> {html.escape(v)}"
+                           for k, v in self._peer_facts(p))
+
+    # ------------------------------------------------------------------
+    def _chosen_rows(self) -> List[Dict[str, Any]]:
+        return [self._rows[i.row()] for i in
+                self._table.selectionModel().selectedRows()
+                if i.row() < len(self._rows)
+                and not self._table.isRowHidden(i.row())]
+
+    def _update_buttons(self) -> None:
+        self._stop_btn.setEnabled(any(r["sid"] for r in self._chosen_rows()))
+        self._stop_all_btn.setEnabled(bool(self._sessions_cache)
+                                      or any(r["sid"] for r in self._rows))
+
+    def _on_header_menu(self, pos) -> None:
+        menu = QMenu(self)
+        for col, name in enumerate(self.COLUMNS[:-1]):
+            act = menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(not self._table.isColumnHidden(col))
+            act.setEnabled(col != self.COL_STATUS)
+            act.toggled.connect(lambda on, c=col: self._set_column(c, on))
+        menu.exec_(self._table.horizontalHeader().mapToGlobal(pos))
+
+    def _set_column(self, col: int, on: bool) -> None:
+        self._columns_set[col] = on
+        self._table.setColumnHidden(col, not on)
+
+    def _show_error_columns(self) -> None:
+        """The error columns take no room while there is no error."""
+        counters = [(r["session"] or {}).get("counters") or {}
+                    for r in self._rows]
+        for col, field in ((self.COL_ERR, "last_error"),
+                           (self.COL_FAILED, "frames_failed")):
+            on = self._columns_set.get(col, any(c.get(field) for c in counters))
+            self._table.setColumnHidden(col, not on)
+
+    def _on_row_menu(self, pos) -> None:
+        index = self._table.indexAt(pos)
+        if not index.isValid() or index.row() >= len(self._rows):
+            return
+        row = self._rows[index.row()]
+        session = row["session"]
+        iface = (session or row["peers"][0]).get("iface") or ""
+        menu = QMenu(self)
+        menu.addAction("Details…", lambda k=row["key"]: self._show_details_of(k))
+        menu.addAction(f"Start emulation on {iface}…",
+                       lambda: self._on_start_clicked([iface]))
+        if session is not None:
+            menu.addSeparator()
+            if session.get("running"):
+                menu.addAction("Stop", lambda s=row["sid"]:
+                               self._stop_session_by_id(s))
+            menu.addAction("Copy session ID", lambda s=row["sid"]:
+                           QApplication.clipboard().setText(s))
+        menu.exec_(self._table.viewport().mapToGlobal(pos))
+
+    def _show_details(self, row: int) -> None:
+        if 0 <= row < len(self._rows):
+            self._show_details_of(self._rows[row]["key"])
+
+    def _details_html(self, row: Dict[str, Any]) -> str:
+        def table(title, facts):
+            return (f"<h3>{html.escape(title)}</h3><table cellpadding='3'>"
+                    + "".join(
+                        f"<tr><td style='color:#64748b'>{html.escape(str(k))}"
+                        f"</td><td>{html.escape(str(v))}</td></tr>"
+                        for k, v in facts) + "</table>")
+        out = []
+        s = row["session"]
+        if s is not None:
+            c = s.get("counters") or {}
+            out.append(table(
+                f"{str(s.get('protocol', '')).upper()} on {s.get('iface', '')}",
+                [("Session", row["sid"]),
+                 ("Status", "running" if s.get("running") else "stopped"),
+                 ("Frames sent", self._fmt_count(c.get("frames_sent", 0))),
+                 ("Frames failed", self._fmt_count(c.get("frames_failed", 0))),
+                 ("Bytes sent", self._fmt_bytes(c.get("bytes_sent", 0))),
+                 ("Uptime", self._fmt_uptime(c.get("uptime_s", 0))),
+                 ("Last error", c.get("last_error") or "none")]))
+            out.append(table("Settings", [
+                (k.replace("_", " "),
+                 ", ".join(map(str, v)) if isinstance(v, list) else v)
+                for k, v in (s.get("config") or {}).items()
+                if v not in (None, "")]))
+        for p in row["peers"]:
+            out.append(table(
+                f"Peer ({str(p.get('protocol') or '').upper()})",
+                self._peer_facts(p)))
+        if s is not None and not row["peers"]:
+            out.append("<p style='color:#64748b'>No peer heard yet.</p>")
+        return "".join(out)
+
+    def _show_details_of(self, key: str) -> None:
+        row = next((r for r in self._rows if r["key"] == key), None)
+        if row is None:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("L2 emulation details" if row["session"]
+                           else "Peer details")
+        dlg.resize(620, 520)
+        col = QVBoxLayout(dlg)
+        view = QTextBrowser()
+        view.setOpenLinks(False)
+        view.setHtml(self._details_html(row))
+        col.addWidget(view, 1)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.rejected.connect(dlg.reject)
+        col.addWidget(close)
+        dlg.exec_()
 
     def _apply_session_filter(self, *_args) -> None:
-        """Substring filter on protocol / iface / session_id. Hides
+        """Substring filter on protocol / iface / peer / session_id. Hides
         non-matching rows; empty filter shows all. Called on every
         textChanged and re-applied on every render so the filter
         survives the 3 s poll. v0.2.84."""
@@ -1950,17 +2699,14 @@ class L2EmulationTab(QWidget):
             if not needle:
                 self._table.setRowHidden(row, False)
                 continue
-            hay = []
-            for col in (self.COL_PROTO, self.COL_IFACE, self.COL_SID):
+            hay = [self._rows[row]["sid"].lower()] if row < len(self._rows) else []
+            for col in (self.COL_PROTO, self.COL_IFACE, self.COL_PEER,
+                        self.COL_PEER_PORT, self.COL_STATUS):
                 item = self._table.item(row, col)
                 if item is not None:
                     hay.append(item.text().lower())
-                    # SID cell carries the FULL session_id in UserRole;
-                    # the display is truncated. Match on the full thing.
-                    ud = item.data(Qt.UserRole)
-                    if isinstance(ud, str):
-                        hay.append(ud.lower())
             self._table.setRowHidden(row, not any(needle in h for h in hay))
+        self._update_buttons()
 
     def _stop_session_by_id(self, session_id: str) -> None:
         """Stop one specific session — invoked by the per-row Stop
@@ -1975,7 +2721,8 @@ class L2EmulationTab(QWidget):
         self._start_l2_stop_worker(url.rstrip("/"), [session_id], all_flag=False)
 
     # ------------------------------------------------------------------
-    def _on_start_clicked(self):
+    def _on_start_clicked(self, ports: Optional[List[str]] = None,
+                          protocol: str = ""):
         # If the refresh path has already flagged this server as not
         # supporting L2, short-circuit BEFORE opening the dialog. No
         # point filling out 8 fields just to fail at POST time.
@@ -1993,8 +2740,11 @@ class L2EmulationTab(QWidget):
             QMessageBox.warning(self, "No server", "No server URL configured.")
             return
 
-        default_iface = self._guess_default_iface()
-        dlg = _L2ConfigDialog(self, default_iface=default_iface)
+        chosen = ports or self._selected_ports(url)
+        known = self._known_ports(url, chosen)
+        dlg = _L2ConfigDialog(
+            self, default_iface=self._guess_default_iface(), ports=known,
+            selected=chosen, protocol=protocol, server=self._server_name(url))
         if dlg.exec_() != QDialog.Accepted:
             return
         payload = dlg.accepted_payload()
@@ -2013,7 +2763,9 @@ class L2EmulationTab(QWidget):
         # signals instead of run inline.
         worker = _JsonPostWorker(
             f"{url}/api/l2/{proto}/start",
-            json_body=body, timeout_s=15.0,
+            json_body=body,
+            # BFD asks for the address of each peer first.
+            timeout_s=60.0 if "ifaces" in body or body.get("count") else 15.0,
         )
         # Reuse the same keepalive pin as the refresh worker so the
         # GC can't free the QThread mid-run (the v0.2.20-v0.2.25
@@ -2032,9 +2784,17 @@ class L2EmulationTab(QWidget):
         worker.finished_ok.connect(
             lambda payload, _code: self._on_start_ok(payload)
         )
-        worker.failed.connect(
-            lambda msg, code, _proto=proto: self._on_start_failed(msg, code, _proto)
-        )
+        several = "ifaces" in body
+
+        def _failed(msg, code, _proto=proto):
+            if several and code == 400 and "missing field: iface" in msg:
+                QMessageBox.warning(
+                    self, "Start failed",
+                    "This server can start on one port at a time only. "
+                    "Upgrade it, or start the ports one by one.")
+                return
+            self._on_start_failed(msg, code, _proto)
+        worker.failed.connect(_failed)
         worker.start()
 
     def _on_start_ok(self, payload: Dict[str, Any]) -> None:
@@ -2051,7 +2811,10 @@ class L2EmulationTab(QWidget):
         except (TypeError, ValueError):
             spawned = requested = 0
             sids = []
-        if spawned > 1 or requested > 1:
+        results = payload.get("results") or []
+        if results:
+            self._report_ports(payload, results, spawned, requested)
+        elif spawned > 1 or requested > 1:
             if spawned < requested:
                 QMessageBox.warning(
                     self, "Scale start partial",
@@ -2067,6 +2830,25 @@ class L2EmulationTab(QWidget):
                     f"they appear in the L2 sessions table below."
                 )
         QTimer.singleShot(150, self.refresh)
+
+    def _report_ports(self, payload, results, spawned, requested) -> None:
+        """What a start on several ports gave."""
+        proto = str(payload.get("protocol") or "").upper()
+        bad = [r for r in results if r.get("error")]
+        if not bad and spawned >= requested:
+            self._notice(f"{proto} started on {len(results)} ports.")
+            return
+        text = (f"{proto} started on {len(results) - len(bad)} of "
+                f"{len(results)} ports.")
+        if bad:
+            text += "\n\n" + "\n".join(
+                f"{r.get('iface')}: {r['error']}" for r in bad[:12])
+            if len(bad) > 12:
+                text += f"\n… and {len(bad) - 12} more"
+        else:
+            text += (f"\n\nOnly {spawned} of {requested} sessions run; the "
+                     "server's log says why.")
+        QMessageBox.warning(self, "Not all ports started", text)
 
     def _on_start_failed(self, msg: str, http_code: int, proto: str) -> None:
         """v0.3.8: dispatcher for the async start POST's failed
@@ -2117,6 +2899,68 @@ class L2EmulationTab(QWidget):
         if n in ("lo", "lo0", "loopback"):
             return True
         return n.startswith(("vrf-", "docker", "br-", "veth", "virbr", "tap", "tun"))
+
+    def _server_entry(self, url: str) -> Dict[str, Any]:
+        for s in getattr(self._parent_window, "server_interfaces", None) or []:
+            if str(s.get("address", "")).rstrip("/") == url.rstrip("/"):
+                return s
+        return {}
+
+    def _server_name(self, url: str) -> str:
+        host = _re.sub(r"^https?://|:\d+/?$|/$", "", url)
+        tg = self._server_entry(url).get("tg_id")
+        return f"TG {tg} · {host}" if tg is not None else host
+
+    def _selected_ports(self, url: str) -> List[str]:
+        """The ports chosen in the tree, of this server only."""
+        out = []
+        try:
+            for item in self._parent_window.server_tree.selectedItems():
+                tg = item.parent()
+                if tg is not None and tg.text(1).rstrip("/") == url.rstrip("/"):
+                    out.append(item.text(0).strip())
+        except (AttributeError, RuntimeError):
+            pass
+        return [p for p in out if p and p not in ("lo", "lo0")]
+
+    def _known_ports(self, url: str, chosen: List[str]) -> List[Dict[str, Any]]:
+        """The ports to offer: those of the tree, with what the server says
+        about them, its network cards first."""
+        entry = self._server_entry(url)
+        removed = getattr(self._parent_window, "removed_interfaces", None) or ()
+        cache = self._peers_cache if self._shown_url == url else None
+        facts = {f.get("iface"): f for f in (cache or {}).get("ports") or ()}
+        out: Dict[str, Dict[str, Any]] = {}
+
+        def add(name, p):
+            if not name or name in out or name in ("lo", "lo0"):
+                return
+            if (f"TG {entry.get('tg_id')} - {name}" in removed
+                    or (name not in facts and name not in chosen and (
+                        self._skip_as_default_iface(name)
+                        or name.lower().startswith(self._CONTAINER_PORTS)))):
+                return
+            near = self._neighbor(name) if cache else None
+            out[name] = {
+                "iface": name, "up": p.get("up"),
+                "speed_mbps": p.get("speed_mbps"), "mac": p.get("mac"),
+                "management": bool(p.get("management")),
+                # Not a network card. An older server does not tell.
+                "virtual": bool(facts) and name not in facts,
+                "neighbor": " ".join(filter(None, (
+                    near.get("name"), near.get("port")))) if near else "",
+            }
+        for ent in entry.get("interfaces") or ():
+            if isinstance(ent, dict):
+                name = ent.get("name") or ""
+                add(name, facts.get(name) or {
+                    "up": ent.get("status") != "down",
+                    "speed_mbps": ent.get("speed"),
+                    "mac": ent.get("mac_address")})
+        for name, f in facts.items():
+            add(name, f)
+        return sorted(out.values(), key=lambda p: (
+            p["virtual"], p["management"], not p["up"]))
 
     def _guess_default_iface(self) -> str:
         """Pick a sane default EGRESS interface for the dialog.
@@ -2171,23 +3015,13 @@ class L2EmulationTab(QWidget):
         url = self._get_server_url()
         if not url:
             return
-        rows = sorted({i.row() for i in self._table.selectionModel().selectedIndexes()})
-        if not rows:
+        sids = [r["sid"] for r in self._chosen_rows() if r["sid"]]
+        if not sids:
             QMessageBox.information(
                 self, "Stop selected",
                 "Select one or more session rows first."
             )
             return
-        sids = []
-        for row in rows:
-            it = self._table.item(row, self.COL_STATUS)
-            if it is None:
-                continue
-            # Full session_id is stashed in UserRole (the Status cell shows
-            # a pill, not the ID — the ID lives in its own column now).
-            sid = it.data(Qt.UserRole)
-            if sid:
-                sids.append(str(sid))
         # v0.5.252 (audit L2-6): fire the stop POSTs from a
         # background QThread so the UI stays responsive. Pre-fix
         # this looped requests.post(timeout=5) on the Qt main

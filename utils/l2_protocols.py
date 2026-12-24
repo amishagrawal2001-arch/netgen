@@ -308,6 +308,27 @@ def stop_all_sessions() -> int:
 # ---------------------------------------------------------------- worker
 
 
+_RELOAD_LOCK = threading.Lock()
+
+
+def _renew_port(iface: str) -> None:
+    """scapy remembers the number of each port. A port that was deleted and
+    created again (a VLAN port, after an Apply) has a new one, and every
+    frame failed with "No such device" until the server was restarted."""
+    import socket
+    from scapy.all import conf
+    from scapy.interfaces import resolve_iface
+    try:
+        index = socket.if_nametoindex(iface)
+        if resolve_iface(iface).index == index:
+            return
+        with _RELOAD_LOCK:
+            if resolve_iface(iface).index != index:
+                conf.ifaces.reload()
+    except (OSError, ValueError):
+        pass                    # no such port: sending says so
+
+
 def _run_periodic(sess: _Session, frame_factory, interval_s: float,
                   duration_s: Optional[float]):
     """Generic send loop. Each tick calls `frame_factory()` to (re)build
@@ -338,6 +359,7 @@ def _run_periodic(sess: _Session, frame_factory, interval_s: float,
         _cycle_started_at = time.time()
         try:
             frame = frame_factory()
+            _renew_port(sess.iface)
             sendp(frame, iface=sess.iface, verbose=False)
             with sess.lock:
                 sess.counters.frames_sent += 1
@@ -552,19 +574,28 @@ def start_lldp(
     iface: str,
     *,
     chassis_id: str = "netgen-host",
-    port_id: str = "eth0",
+    port_id: str = "",   # blank -> the name of the port
     system_name: str = "netgen",
     system_description: str = "Netgen L2 emulator",
     ttl_s: int = 120,
     interval_s: float = 30.0,
     duration_s: Optional[float] = None,
-    src_mac: str = "00:11:22:33:44:02",
+    src_mac: str = "",   # blank -> the port's own MAC
     vlan_id: Optional[int] = None,   # 802.1Q inner tag; None/0 = untagged
     vlan_pcp: int = 0,               # 802.1p inner priority (0-7)
     outer_vlan_id: Optional[int] = None,  # 802.1ad outer (S-VLAN); None/0 = single-tagged
     outer_vlan_pcp: int = 0,              # outer priority (0-7); QinQ only
 ) -> str:
-    """Spawn an LLDP advertiser. Returns session_id."""
+    """Spawn an LLDP advertiser. Returns session_id.
+
+    A blank `src_mac` is the port's own MAC, as the client's dialog says.
+    It used to go out as it was, as 00:00:00:00:00:00, and a switch drops a
+    frame from that address: no neighbor ever saw the advertiser.
+    """
+    src_mac = (src_mac or "").strip().lower() or (
+        _iface_mac(iface) or "00:11:22:33:44:02"
+    )
+    port_id = (port_id or "").strip() or iface
     sid = str(uuid.uuid4())
     config = {
         "chassis_id": chassis_id, "port_id": port_id,
@@ -1404,7 +1435,7 @@ MAX_SCALE_COUNT = 500
 
 
 def start_scaled(protocol: str, iface: str, count: int,
-                 base_kwargs: Dict[str, Any]) -> List[str]:
+                 base_kwargs: Dict[str, Any], first: int = 0) -> List[str]:
     """Spawn `count` instances of `protocol` on `iface`, incrementing
     the protocol-appropriate identity fields per instance.
 
@@ -1420,6 +1451,9 @@ def start_scaled(protocol: str, iface: str, count: int,
     of session_ids (a partial-success). This matches the
     v0.5.264 monitor-per-neighbor semantic (one dead peer
     doesn't stop the rest).
+
+    `first` is where the numbers begin, for a start on several ports that
+    counts on from port to port.
     """
     proto = (protocol or "").lower().strip()
     incrementer = _SCALE_INCREMENTERS.get(proto)
@@ -1446,7 +1480,7 @@ def start_scaled(protocol: str, iface: str, count: int,
         n_want = MAX_SCALE_COUNT
     sids: List[str] = []
     for n in range(n_want):
-        kw = incrementer(base_kwargs, n, iface)
+        kw = incrementer(base_kwargs, first + n, iface)
         try:
             sids.append(factory(iface=iface, **kw))
         except Exception as exc:
@@ -1464,6 +1498,96 @@ def start_scaled(protocol: str, iface: str, count: int,
         proto, len(sids), n_want, iface,
     )
     return sids
+
+
+# ====================================================================
+# One emulation on several ports
+# ====================================================================
+
+# How the numbers of an emulation go on from port to port.
+#   "same"    every port sends the same (its own addresses apart)
+#   "count"   VRID, group, discriminator ... count on from port to port
+#   "bundle"  LACP: all ports are one device, as the members of one LAG
+PER_PORT_MODES = ("same", "count", "bundle")
+
+
+def _on_port(proto: str, base: Dict[str, Any], iface: str, nth: int,
+             count: int, mode: str, bundle_mac: str):
+    """(settings, first number) for the `nth` port of a start."""
+    k = dict(base)
+    if proto == "lldp":
+        # One device with several ports: only the port's name differs.
+        k["port_id"] = k.get("port_id") or iface
+        return k, 0
+    if proto == "lacp":
+        if mode == "bundle":
+            # A partner puts ports into one LAG when they show the same
+            # system and key; the port numbers must differ.
+            k["system_mac"] = bundle_mac
+            k["port_number"] = int(k.get("port_number", 1)) + nth * count
+        elif k.get("system_mac"):
+            k["system_mac"] = _increment_last_octet(k["system_mac"], nth * count)
+        return k, 0
+    if mode == "count":
+        return k, nth * count
+    if proto == "bfd" and k.get("my_discriminator") is not None:
+        # RFC 5880: unique among all sessions of a system.
+        k["my_discriminator"] = (
+            int(k["my_discriminator"]) + nth * count) & 0xffffffff
+    return k, 0
+
+
+def start_on_ports(protocol: str, ifaces: List[str], count: int,
+                   base_kwargs: Dict[str, Any],
+                   mode: str = "same") -> List[Dict[str, Any]]:
+    """Start `count` sessions of `protocol` on each port.
+
+    Returns one entry per port, in the order given: {"iface",
+    "session_ids", "error"}. A port that can not start does not stop the
+    others. Raises ValueError when the request as a whole makes no sense.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    proto = (protocol or "").lower().strip()
+    if proto not in _SCALE_INCREMENTERS:
+        raise ValueError(f"unknown protocol: {protocol!r}")
+    ports = list(dict.fromkeys(p.strip() for p in ifaces if p and p.strip()))
+    if not ports:
+        raise ValueError("no port given")
+    if mode not in PER_PORT_MODES or (mode == "bundle" and proto != "lacp"):
+        raise ValueError(f"unknown way to number the ports: {mode!r}")
+    count = max(1, int(count))
+    if len(ports) * count > MAX_SCALE_COUNT:
+        raise ValueError(
+            f"{len(ports)} ports with {count} sessions each are "
+            f"{len(ports) * count} sessions; the most at once is "
+            f"{MAX_SCALE_COUNT}")
+    bundle_mac = (str(base_kwargs.get("system_mac") or "").strip().lower()
+                  or _iface_mac(ports[0]) or "00:11:22:33:44:01")
+
+    def one(nth_port):
+        nth, iface = nth_port
+        if not _port_exists(iface):
+            return {"iface": iface, "session_ids": [],
+                    "error": "This server has no such port."}
+        kw, first = _on_port(proto, base_kwargs, iface, nth, count, mode,
+                             bundle_mac)
+        try:
+            return {"iface": iface, "error": "", "session_ids": start_scaled(
+                proto, iface, count, kw, first)}
+        except Exception as exc:
+            return {"iface": iface, "session_ids": [], "error": str(exc)}
+
+    # At the same time: BFD may wait seconds for the address of its peer.
+    with ThreadPoolExecutor(max_workers=min(16, len(ports))) as pool:
+        return list(pool.map(one, enumerate(ports)))
+
+
+def _port_exists(iface: str) -> bool:
+    import socket
+    try:
+        return bool(socket.if_nametoindex(iface))
+    except (OSError, ValueError):
+        return False
 
 
 # ====================================================================
@@ -1525,14 +1649,21 @@ def build_preview_frame(protocol: str, body: Dict[str, Any]) -> "Optional[Any]":
     return None
 
 
+def _num(b: Dict[str, Any], field: str, default: int) -> int:
+    """A number of the request. 0 is one too: VRRP priority 0, PIM hold time
+    0, BFD AdminDown. The preview showed the default for them."""
+    v = b.get(field)
+    return default if v is None or v == "" else int(v)
+
+
 def _lacpdu(b):
     from scapy.contrib.lacp import LACP, SlowProtocol
     return SlowProtocol(subtype=0x01) / LACP(
-        actor_system_priority=int(b.get("system_priority") or 32768),
+        actor_system_priority=_num(b, "system_priority", 32768),
         actor_system=b.get("system_mac") or "00:11:22:33:44:01",
-        actor_key=int(b.get("key") or 1),
-        actor_port_priority=int(b.get("port_priority") or 32768),
-        actor_port_number=int(b.get("port_number") or 1),
+        actor_key=_num(b, "key", 1),
+        actor_port_priority=_num(b, "port_priority", 32768),
+        actor_port_number=_num(b, "port_number", 1),
         # v0.5.252 (audit L2-9): default matches start_lacp's live
         # emitter (0x05 = Activity | Aggregation). Pre-fix used 0x3d
         # (adds Sync | Collecting | Distributing) so preview and
@@ -1542,7 +1673,7 @@ def _lacpdu(b):
         # v0.5.269 (L2-C6): mirror the live path — with fast=True the
         # Timeout=Short bit (0x02) is OR'd into state so preview
         # matches the wire's actor_state byte.
-        actor_state=(int(b.get("state") or 0x05) | (0x02 if b.get("fast") else 0)),
+        actor_state=(_num(b, "state", 0x05) | (0x02 if b.get("fast") else 0)),
     )
 
 
@@ -1564,7 +1695,7 @@ def _lldpdu(b):
                         id=chassis_id.encode("utf-8", errors="replace"))
         / LLDPDUPortID(subtype="locally assigned",
                        id=port_id.encode("utf-8", errors="replace"))
-        / LLDPDUTimeToLive(ttl=int(b.get("ttl_s") or 120))
+        / LLDPDUTimeToLive(ttl=_num(b, "ttl_s", 120))
         / LLDPDUSystemName(system_name=system_name.encode("utf-8", errors="replace"))
         / LLDPDUSystemDescription(
             description=system_description.encode("utf-8", errors="replace"))
@@ -1575,9 +1706,9 @@ def _lldpdu(b):
 def _vrrp_preview(b, vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp):
     from scapy.layers.inet import IP
     from scapy.layers.vrrp import VRRP, VRRPv3
-    version = int(b.get("version") or 3)
-    vrid = int(b.get("vrid") or 1)
-    priority = int(b.get("priority") or 100)
+    version = _num(b, "version", 3)
+    vrid = _num(b, "vrid", 1)
+    priority = _num(b, "priority", 100)
     family = str(b.get("family") or "ipv4").lower()
     src_ip = b.get("src_ip") or "10.0.0.1"
     src_mac = b.get("src_mac") or _vrrp_virtual_mac(vrid, family)
@@ -1603,7 +1734,7 @@ def _vrrp_preview(b, vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp):
             / ip
             / VRRP(version=2, vrid=vrid, priority=priority,
                    addrlist=virtual_ips, adv=int(interval_s),
-                   authtype=int(b.get("auth_type") or 0),
+                   authtype=_num(b, "auth_type", 0),
                    auth1=int.from_bytes(auth_bytes[:4], "big"),
                    auth2=int.from_bytes(auth_bytes[4:8], "big"))
         )
@@ -1623,7 +1754,7 @@ def _igmp_preview(b, vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp):
     # (RFC 2236 §2 for v1/v2, RFC 3376 §4 for v3). Pre-fix preview
     # matched the pre-v0.5.269 live path: RA on v3 only, none on v2.
     _ra = [IPOption_Router_Alert()]
-    version = int(b.get("version") or 2)
+    version = _num(b, "version", 2)
     group = b.get("group") or "239.1.1.1"
     src_ip = b.get("src_ip") or "10.0.0.10"
     src_mac = b.get("src_mac") or "00:11:22:33:44:04"
@@ -1676,10 +1807,10 @@ def _pim_preview(b, vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp):
         / IP(src=src_ip, dst="224.0.0.13", ttl=1, proto=103)
         / PIMv2Hdr(type=0)  # 0 = Hello
         / PIMv2Hello(option=[
-            PIMv2HelloHoldtime(holdtime=int(b.get("hold_time") or 105)),
-            PIMv2HelloDRPriority(dr_priority=int(b.get("dr_priority") or 1)),
+            PIMv2HelloHoldtime(holdtime=_num(b, "hold_time", 105)),
+            PIMv2HelloDRPriority(dr_priority=_num(b, "dr_priority", 1)),
             PIMv2HelloGenerationID(
-                generation_id=int(b.get("generation_id") or 0xABCDEF01)
+                generation_id=_num(b, "generation_id", 0xABCDEF01)
             ),
         ])
     )
@@ -1693,14 +1824,14 @@ def _bfd_preview(b, vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp):
     dst_ip = b.get("dst_ip") or "10.0.0.2"
     src_mac = b.get("src_mac") or "00:11:22:33:44:06"
     dst_mac = b.get("dst_mac") or "00:11:22:33:44:07"
-    my_disc = int(b.get("my_discriminator") or 0x11111111)
-    your_disc = int(b.get("your_discriminator") or 0)
-    state = int(b.get("state") or 3)  # Up
-    detect_mult = int(b.get("detect_mult") or 3)
-    diag = int(b.get("diag") or 0)
-    tx_us = int(b.get("desired_min_tx_us") or 1_000_000)
-    rx_us = int(b.get("required_min_rx_us") or 1_000_000)
-    echo_us = int(b.get("required_min_echo_rx_us") or 0)
+    my_disc = _num(b, "my_discriminator", 0x11111111)
+    your_disc = _num(b, "your_discriminator", 0)
+    state = _num(b, "state", 3)  # Up
+    detect_mult = _num(b, "detect_mult", 3)
+    diag = _num(b, "diag", 0)
+    tx_us = _num(b, "desired_min_tx_us", 1_000_000)
+    rx_us = _num(b, "required_min_rx_us", 1_000_000)
+    echo_us = _num(b, "required_min_echo_rx_us", 0)
     # v0.5.252 (audit L2-1): version=1 per RFC 5880 §4.1 — same bug
     # as start_bfd's live emitter above; preview must match wire.
     ver_diag = (1 << 5) | (diag & 0x1f)
@@ -1716,6 +1847,6 @@ def _bfd_preview(b, vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp):
         _l2_hdr(src_mac, dst_mac, 0x0800,
                 vlan_id, vlan_pcp, outer_vlan_id, outer_vlan_pcp)
         / IP(src=src_ip, dst=dst_ip, ttl=255)
-        / UDP(sport=49152, dport=int(b.get("dst_udp_port") or 3784))
+        / UDP(sport=49152, dport=_num(b, "dst_udp_port", 3784))
         / Raw(load=payload)
     )
