@@ -47,6 +47,15 @@ def locked(server, monkeypatch):
     """The server with one token for each role."""
     with_settings(server, monkeypatch,
                   NETGEN_AUTH_TOKENS_JSON=json.dumps(LOGINS))
+    # Another test file loads the server a second time, and the routes in
+    # server/ then ask that copy, which has no logins. A check that was
+    # never set stays as it is.
+    for name, module in list(sys.modules.items()):
+        check = getattr(module, "_require_role", None)
+        if name.startswith("server.") and \
+                getattr(check, "__name__", "") == "require_role":
+            monkeypatch.setattr(module, "_require_role",
+                                server.srv.require_role)
     return server
 
 
