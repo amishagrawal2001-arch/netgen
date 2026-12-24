@@ -1723,6 +1723,14 @@ If DPDK still fails:
         reboot_checkbox.setCurrentIndex(0)  # Default to reboot
         layout.addWidget(QLabel(""))
         layout.addWidget(reboot_checkbox)
+
+        def offer_reboot(action):
+            # The server restarts only after turning IOMMU on.
+            reboot_checkbox.setCurrentIndex(action)
+            reboot_checkbox.setEnabled(action == 0)
+
+        enable_iommu_checkbox.currentIndexChanged.connect(offer_reboot)
+        offer_reboot(enable_iommu_checkbox.currentIndex())
         
         warning_label = QLabel(
             "WARNING: Server will reboot if you choose to enable IOMMU and reboot.\n"
@@ -1766,12 +1774,6 @@ If DPDK still fails:
         result handler that distinguishes network vs server-side
         errors.
         """
-        payload = {
-            "enable": enable_iommu,
-            "cpu_vendor": cpu_vendor,
-            "reboot": reboot_after,
-        }
-
         # Show confirmation dialog (unchanged — same modal, same wording)
         action = "enable" if enable_iommu else "disable"
         reboot_msg = " and reboot the server" if reboot_after else ""
@@ -1789,7 +1791,19 @@ If DPDK still fails:
 
         if reply != QMessageBox.Yes:
             return
+        self._send_configure_iommu(server_address, enable_iommu, cpu_vendor, reboot_after)
 
+    def _send_configure_iommu(self, server_address, enable_iommu, cpu_vendor,
+                              reboot_after, force=False):
+        payload = {
+            "enable": enable_iommu,
+            "cpu_vendor": cpu_vendor,
+            "reboot": reboot_after,
+        }
+        if reboot_after:
+            payload["confirm"] = "REBOOT"   # the user said yes to exactly this
+        if force:
+            payload["force"] = True
         progress = self._make_dpdk_progress(
             "Configuring IOMMU",
             f"Writing GRUB configuration on {server_address}...",
@@ -1804,6 +1818,17 @@ If DPDK still fails:
 
         def _cb(data, err):
             progress.close()
+            if (not force and isinstance(data, dict)
+                    and data.get("_status_code") == 409 and data.get("can_force")):
+                # Something still runs there. Nothing was changed so far.
+                reply = QMessageBox.question(
+                    self, "The server is in use",
+                    f"{body_reason(data, 409)}\n\nReboot anyway?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if reply == QMessageBox.Yes:
+                    self._send_configure_iommu(
+                        server_address, enable_iommu, cpu_vendor, reboot_after, force=True)
+                return
             self._handle_iommu_result(server_address, enable_iommu, reboot_after, data, err)
 
         worker.done.connect(_cb)

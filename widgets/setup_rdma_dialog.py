@@ -57,9 +57,10 @@ class _InstallRdmaWorker(QThread):
                 body = r.json()
             except Exception:
                 body = {}
-            # Another install (DPDK, an upgrade) has to end first. Its log is
-            # not the RDMA log, so there is nothing to follow here.
-            if (body.get("busy") or {}).get("kind", "rdma") != "rdma":
+            # Every server names "log_path" only for a running RDMA install.
+            # Another install (DPDK, an upgrade) has to end first, and there
+            # is nothing to follow here.
+            if not body.get("log_path"):
                 self.failed.emit(body_reason(body, r.status_code))
                 return
             # Already running — that's fine, we'll just start polling.

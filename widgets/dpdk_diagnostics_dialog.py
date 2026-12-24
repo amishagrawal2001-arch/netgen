@@ -16,6 +16,7 @@ picture. Merging them removes the choice + frees a menu slot.
 from __future__ import annotations
 
 import logging
+from html import escape
 from typing import Optional
 
 from PyQt5.QtCore import Qt
@@ -25,6 +26,7 @@ from PyQt5.QtWidgets import (
 )
 
 from traffic_client.dpdk_menu_actions import _DpdkApiWorker
+from utils.dpdk_orchestrator import answer_error, status_error
 
 
 logger = logging.getLogger(__name__)
@@ -86,7 +88,7 @@ class DpdkDiagnosticsDialog(QDialog):
         self._refresh_btn.setToolTip(
             "Re-fetch both Status and Verify from the server."
         )
-        self._refresh_btn.clicked.connect(self._refresh)
+        self._refresh_btn.clicked.connect(lambda: self._refresh(ask_again=True))
         btn_row.addWidget(self._refresh_btn)
         btn_row.addStretch(1)
         close_btn = QPushButton("Close")
@@ -96,19 +98,19 @@ class DpdkDiagnosticsDialog(QDialog):
 
         self._refresh()
 
-    def _refresh(self) -> None:
+    def _refresh(self, ask_again: bool = False) -> None:
         """Kick off both fetches in parallel via async workers."""
         self._refresh_btn.setEnabled(False)
-        self._fetch_status()
+        self._fetch_status(ask_again)
         self._fetch_verify()
 
-    def _fetch_status(self) -> None:
+    def _fetch_status(self, ask_again: bool = False) -> None:
         # v0.5.18: check the shared 30s TTL cache first — if the
         # status-bar chip just polled, we can render instantly
         # instead of burning another round-trip.
         try:
             from traffic_client.dpdk_menu_actions import get_cached_dpdk_status
-            cached = get_cached_dpdk_status(self._server_url)
+            cached = None if ask_again else get_cached_dpdk_status(self._server_url)
         except Exception:
             cached = None
         if cached is not None:
@@ -139,10 +141,11 @@ class DpdkDiagnosticsDialog(QDialog):
 
     def _on_status_ready(self, data, err) -> None:
         self._refresh_btn.setEnabled(True)
-        if err:
+        reason = status_error(data, err)
+        if reason:
             self._status_view.setHtml(
                 f"<p style='color:#b91c1c;'><b>Status fetch failed:</b> "
-                f"{err}</p>"
+                f"{escape(reason)}</p>"
             )
             return
         # v0.5.18: populate the TTL cache so other surfaces
@@ -225,10 +228,11 @@ class DpdkDiagnosticsDialog(QDialog):
     # ─────────────────────────────────────────────────── verify render
 
     def _on_verify_ready(self, data, err) -> None:
-        if err:
+        reason = answer_error(data, err)
+        if reason:
             self._verify_view.setHtml(
                 f"<p style='color:#b91c1c;'><b>Verify fetch failed:</b> "
-                f"{err}</p>"
+                f"{escape(reason)}</p>"
             )
             return
         self._verify_view.setHtml(self._render_verify_html(data or {}))
