@@ -75,8 +75,10 @@ def test_what_the_frames_say():
     assert (vrrp["version"], vrrp["vrid"], vrrp["priority"],
             vrrp["virtual_ips"]) == (3, 5, 200, ["10.0.0.1"])
     igmp = P.parse_frame(frame("igmp"))
-    assert (igmp["address"], igmp["joined"]) == ("10.0.0.3", ["239.1.1.1"])
-    assert P.parse_frame(frame("igmp", type_code=0x17))["gone"] == ["239.1.1.1"]
+    assert (igmp["address"], igmp["reports"]) == (
+        "10.0.0.3", [(P._ALL_BUT, "239.1.1.1", [])])
+    assert P.parse_frame(frame("igmp", type_code=0x17))["reports"] == [
+        (P._ONLY, "239.1.1.1", [])]
     assert P.parse_frame(frame("igmp", type_code=0x11))["info"]["querier"]
     pim = P.parse_frame(frame("pim"))
     assert (pim["life_s"], pim["info"]["dr_priority"]) == (105.0, 9)
@@ -266,10 +268,101 @@ def test_igmp_groups_come_and_go():
     assert table.peers()[0]["info"]["groups"] == ["239.1.1.1"]
 
 
+def named(name):
+    return lldp_frame((1, b"\x07" + name.encode()), (2, b"\x07p"),
+                      (3, b"\0\x78"))
+
+
 def test_a_flood_of_made_up_devices_stays_small():
-    table, _ = table_with(*(frame("lldp", chassis_id=f"x{n}")
-                            for n in range(P._MAX_PEERS_PER_PORT + 50)))
-    assert len(table.peers()) == P._MAX_PEERS_PER_PORT
+    table, _ = table_with(*(named(f"x{n}") for n in range(P._MAX_PEERS + 50)))
+    assert len(table.peers()) == P._MAX_PEERS
+
+
+def bfd_frame(n):
+    raw = bytearray(frame("bfd", src_ip=f"10.0.{n // 250}.{n % 250 + 1}"))
+    raw[14 + 20 + 8 + 4:14 + 20 + 8 + 12] = struct.pack("!II", n + 1, 0)
+    return bytes(raw)
+
+
+def test_as_many_peers_as_sessions_and_still_the_switch():
+    """500 sessions can run on a port. 256 of their peers filled the table,
+    and the switch's LLDP and LACP found no room any more."""
+    assert P._MAX_PEERS >= L.MAX_SCALE_COUNT
+    table, _ = table_with(*map(bfd_frame, range(500)), frame("lldp"),
+                          frame("lacp"))
+    found = [p["protocol"] for p in table.peers()]
+    assert (found.count("bfd"), found.count("lldp"), found.count("lacp")) == (
+        500, 1, 1)
+    sessions = [session("bfd", f"s{n}", my_discriminator=n + 1,
+                        dst_ip=f"10.0.{n // 250}.{n % 250 + 1}")
+                for n in range(500)]
+    began = time.monotonic()
+    out = P.describe(sessions, table.peers())
+    assert time.monotonic() - began < 2
+    assert all(len(v["peers"]) == 1 for v in out["sessions"].values())
+
+
+def igmp3(*records, src="10.0.0.3"):
+    """An IGMPv3 report: (record type, group, source, ...)."""
+    import socket
+    body = b"\x22\0\0\0\0\0" + struct.pack("!H", len(records))
+    for kind, group, *sources in records:
+        body += struct.pack("!BBH", kind, 0, len(sources)) + b"".join(
+            map(socket.inet_aton, (group, *sources)))
+    ip = struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(body), 0, 0, 1, 2, 0)
+    return (bytes.fromhex("01005e000016020000000007") + b"\x08\0" + ip
+            + socket.inet_aton(src) + socket.inet_aton("224.0.0.22") + body)
+
+
+def groups_after(*reports):
+    table, _ = table_with(*reports)
+    return table.peers()[0]["info"]["groups"]
+
+
+def test_igmpv3_a_group_is_left_with_its_last_source():
+    g, a, b = "232.1.1.1", "10.9.9.1", "10.9.9.2"
+    assert groups_after(igmp3((5, g, a, b))) == [g]
+    assert groups_after(igmp3((5, g, a, b)), igmp3((6, g, a))) == [g]
+    assert groups_after(igmp3((5, g, a, b)), igmp3((6, g, a)),
+                        igmp3((6, g, b))) == []
+    assert groups_after(igmp3((3, g, a)), igmp3((3, g))) == []
+    # From everywhere, some sources less: still a member.
+    assert groups_after(igmp3((4, g)), igmp3((6, g, a))) == [g]
+    assert groups_after(igmp3((4, g)), igmp3((5, g, a)), igmp3((6, g, a))) == [g]
+    assert groups_after(igmp3((6, g, a))) == []
+    assert groups_after(igmp3((5, g, a)), igmp3((1, g, a), (2, "239.1.1.1"))
+                        ) == [g, "239.1.1.1"]
+
+
+def test_old_groups_make_room_for_new_ones():
+    table, clock = table_with(*(frame("igmp", group=f"239.1.1.{n}")
+                                for n in range(P._MAX_GROUPS_PER_PEER)))
+    for _ in range(6):
+        clock.now += 60
+        table.heard("eth1", P.parse_frame(frame("igmp", group="239.2.2.1")))
+    p, = table.peers()
+    assert p["info"]["groups"] == ["239.2.2.1"]
+
+
+def test_a_router_that_lost_the_querier_election():
+    table, clock = table_with(frame("igmp", type_code=0x11))
+    assert P.peer_text(table.peers()[0]).startswith("Asks")
+    for _ in range(5):
+        clock.now += 60
+        table.heard("eth1", P.parse_frame(frame("igmp")))
+    assert P.peer_text(table.peers()[0]) == "Joined 239.1.1.1"
+
+
+def test_a_goodbye_keeps_the_name_of_the_device():
+    """The last LLDP frame has only the IDs; the row then read
+    "02:00:00:00:00:07, 651" for the switch that had left."""
+    ids = (1, b"\x04\x02\0\0\0\0\7"), (2, b"\x07651")
+    table, _ = table_with(
+        lldp_frame(*ids, (3, b"\0\x78"), (4, b"et-0/0/12"), (5, b"leaf-8")),
+        lldp_frame(*ids, (3, b"\0\0")))
+    p, = table.peers()
+    assert (p["name"], p["port"], P.peer_text(p)) == (
+        "leaf-8", "et-0/0/12", "Left")
 
 
 # ----------------------------------------------------------------- the listener
@@ -377,6 +470,19 @@ def test_a_port_that_is_deleted_and_created_again(finder):
     assert until(lambda: finder.table.peers())
     assert finder.state()["eth1"] == {
         "listening": True, "busy": False, "error": ""}
+
+
+def test_an_odd_name_does_not_end_the_listener(finder):
+    def port_index(name, real=finder._port_index):
+        if name in (5, "et\0h"):
+            raise (TypeError if name == 5 else ValueError)("odd")
+        return real(name)
+    finder._port_index = port_index
+    finder.watch(["eth1", 5, "et\0h"])
+    assert until(lambda: finder.table.peers())
+    time.sleep(0.1)
+    assert finder.state()["eth1"]["listening"]
+    assert finder.state()[5]["error"]
 
 
 def test_a_port_that_can_not_be_opened_says_why_and_is_not_hammered(finder):
@@ -490,6 +596,42 @@ def test_the_lldp_service_shows_what_it_knows_already():
     assert [p["source"] for p in out["peers"]] == ["heard"]
 
 
+def test_a_device_that_left_is_listed_once():
+    """The LLDP service remembers it for some seconds more."""
+    ids = (1, b"\x04\x02\0\0\0\0\7"), (2, b"\x07651")
+    here = lldp_frame(*ids, (3, b"\0\x78"), (5, b"leaf-1"))
+    table, clock = table_with(here, lldp_frame(*ids, (3, b"\0\0")))
+    ours = [session("lldp")]
+    out = P.describe(ours, table.peers(), {"eth1": [neighbor()]})
+    assert [p["text"] for p in out["peers"]] == ["Left"]
+    assert len(out["sessions"]["s1"]["peers"]) == 1
+    # Only silent for us, but the service still hears it.
+    table, clock = table_with(here)
+    clock.now += 125
+    out = P.describe(ours, table.peers(), {"eth1": [neighbor()]})
+    assert [(p["source"], p["lost"]) for p in out["peers"]] == [
+        ("lldpd", False)]
+
+
+def test_a_bfd_peer_that_we_asked_to_be_slow_is_not_lost():
+    raw = frame("bfd", desired_min_tx_us=300000)
+    for asked, age, lost in ((5_000_000, 6, False), (5_000_000, 19, True),
+                             (300_000, 6, True)):
+        table, clock = table_with(raw)
+        clock.now += age
+        out = P.describe([session(
+            "bfd", dst_ip="10.0.0.5", my_discriminator=0x22,
+            required_min_rx_us=asked)], table.peers())
+        assert out["peers"][0]["lost"] is lost
+
+
+@pytest.mark.parametrize("vlan", (100, "100"))
+def test_a_vlan_given_as_text_is_the_same_vlan(vlan):
+    out = described([session("pim", vlan_id=vlan), session(
+        "pim", "odd", vlan_id="x")], frame("pim", vlan_id=100))
+    assert [len(out["sessions"][s]["peers"]) for s in ("s1", "odd")] == [1, 0]
+
+
 def test_a_port_of_this_server_at_the_other_end_is_named():
     out = described([], frame("lldp"), ports=[
         {"iface": "eth1", "mac": "02:00:00:00:00:01"},
@@ -509,8 +651,7 @@ def test_the_words_for_a_lacp_state():
 
 
 def test_cards_and_the_servers_own_port(tmp_path, monkeypatch):
-    net, proc = tmp_path / "net", tmp_path / "proc"
-    proc.mkdir()
+    net = tmp_path / "net"
     for name, kind, card, state, speed in (
             ("eth0", 1, True, "up", "1000"), ("eth1", 1, True, "down", "-1"),
             ("br0", 1, False, "up", "1000"), ("ib0", 32, True, "up", "1000"),
@@ -522,17 +663,14 @@ def test_cards_and_the_servers_own_port(tmp_path, monkeypatch):
             (d / f).write_text(f"{v}\n")
         if card:
             (d / "device").mkdir()
-    (proc / "route").write_text(
-        "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU\n"
-        "eth0 00000000 0102000A 0003 0 0 0 00000000 0 0 0\n"
-        "eth1 0002000A 00000000 0001 0 0 0 00FFFFFF 0 0 0\n")
     monkeypatch.setattr(P, "_SYS_NET", str(net))
-    monkeypatch.setattr(P, "_PROC_NET", str(proc))
     assert P.network_cards() == ["eth0", "eth1"]
-    a, b = P.port_facts(["eth0", "eth1"])
-    assert (a["management"], a["up"], a["speed_mbps"], a["mac"]) == (
-        True, True, 1000, "02:00:00:00:00:0a")
+    a, b, c = P.port_facts(["eth0", "eth1", "br0"], {"eth0": "because"})
+    assert (a["management"], a["up"], a["speed_mbps"], a["mac"], a["card"]) == (
+        True, True, 1000, "02:00:00:00:00:0a", True)
+    assert a["management_why"] == "because"
     assert (b["management"], b["up"], b["speed_mbps"]) == (False, False, 0)
+    assert not c["card"]
 
 
 # -------------------------------------------------- starting on several ports
@@ -609,6 +747,80 @@ def test_bfd_sessions_never_share_a_discriminator(started, monkeypatch):
         assert sorted(configs(started, "my_discriminator")) == [7, 8, 9, 10]
 
 
+@pytest.mark.parametrize("proto,field,want", (
+    ("vrrp", "vrid", [1, 2]), ("igmp", "group", ["239.1.1.1", "239.1.1.2"]),
+    ("vrrp", "virtual_ips", [["192.168.1.1"], ["192.168.1.254"]]),
+    ("pim", "generation_id", [0xABCDEF01, 0xABCDEF02]),
+    ("bfd", "my_discriminator", [0x11111111, 0x11111112])))
+def test_what_the_request_leaves_out_counts_on_too(
+        started, monkeypatch, proto, field, want):
+    """netgen-cli sends only what is typed. Every port was VRID 1 then."""
+    monkeypatch.setattr(L, "_resolve_dst_mac", lambda *a, **k: MAC)
+    L.start_on_ports(proto, ["eth1", "eth2"], 1, {field: None}, "count")
+    assert sorted(s.config[field] for s in started) == want
+
+
+def test_bfd_without_a_discriminator_on_two_ports(started, monkeypatch):
+    monkeypatch.setattr(L, "_resolve_dst_mac", lambda *a, **k: MAC)
+    L.start_on_ports("bfd", ["eth1", "eth2"], 1, {}, "same")
+    assert configs(started, "my_discriminator") == [0x11111111, 0x11111112]
+
+
+def test_addresses_of_hosts_count_past_the_end_of_the_network():
+    assert [L._next_host("192.168.1.254", n) for n in (0, 1, 2)] == [
+        "192.168.1.254", "192.168.1.1", "192.168.1.2"]
+    assert L._increment_last_octet("fe80::5", 1) == "fe80::6"
+    assert L._increment_last_octet("2001:db8:1:2::ff", 1) == "2001:db8:1:2::100"
+    assert L._increment_last_octet(MAC, 1) == "02:00:00:00:00:08"
+    kw = L._scale_kwargs_vrrp({"vrid": 255, "virtual_ips": [
+        "192.168.1.254", "fe80::1"]}, 1, "eth1")
+    assert (kw["vrid"], kw["virtual_ips"]) == (1, ["192.168.1.1", "fe80::2"])
+
+
+def test_numbers_stay_inside_their_field(started, monkeypatch):
+    monkeypatch.setattr(L, "_resolve_dst_mac", lambda *a, **k: MAC)
+    L.start_on_ports("lacp", ["eth1", "eth2"], 2, {"port_number": 65534},
+                     "bundle")
+    assert sorted(configs(started, "port_number")) == [1, 2, 65534, 65535]
+    started.clear()
+    L.start_on_ports("bfd", ["eth1", "eth2"], 1, {
+        "my_discriminator": 0xFFFFFFFF}, "same")
+    assert sorted(configs(started, "my_discriminator")) == [1, 0xFFFFFFFF]
+
+
+def test_one_lag_takes_the_mac_of_a_port_that_exists(started):
+    """With a typed-in name that does not exist first, the LAG got the fixed
+    address that two netgen servers would share."""
+    L.start_on_ports("lacp", ["typo0", "eth1", "eth2"], 1, {}, "bundle")
+    assert configs(started, "system_mac") == ["02:00:00:00:01:01"] * 2
+
+
+def test_stop_all_ends_a_start_that_is_still_going_on(monkeypatch):
+    stopped, made = [], []
+
+    def slow(iface, **_kw):
+        made.append(iface)
+        if len(made) == 3:              # while it waits for an address
+            L.stop_all_sessions()
+        return f"sid{len(made)}"
+    monkeypatch.setattr(L, "start_igmp", slow)
+    monkeypatch.setattr(L, "stop_session", lambda s: stopped.append(s))
+    with pytest.raises(RuntimeError, match="stopped during the start"):
+        L.start_scaled("igmp", "eth1", 50, {"group": "239.1.1.1"})
+    assert len(made) == 3 and stopped == ["sid3"]
+    # The next start is not affected.
+    made[:] = [0] * 5
+    assert len(L.start_scaled("igmp", "eth1", 2, {"group": "239.1.1.1"})) == 2
+
+
+def test_the_reason_of_a_failed_start_is_told(started, monkeypatch):
+    def broken(**_kw):
+        raise ValueError("no route to it")
+    monkeypatch.setattr(L, "start_lldp", broken)
+    got, = L.start_on_ports("lldp", ["eth1"], 1, {})
+    assert "no route to it" in got["error"]
+
+
 def test_a_port_that_fails_does_not_stop_the_others(started):
     got = L.start_on_ports("lldp", ["eth1", "nope", "eth1", " eth2 "], 1, {})
     assert [(r["iface"], bool(r["session_ids"]), bool(r["error"]))
@@ -664,6 +876,8 @@ def api(monkeypatch, started):
     monkeypatch.setattr(P, "network_cards", lambda: ["eth1", "eth2"])
     monkeypatch.setattr(l2_routes, "_require_role", l2_routes._noop_role)
     monkeypatch.setattr(l2_routes, "_lldp_neighbors", dict)
+    monkeypatch.setattr(l2_routes, "_management_ports", None)
+    monkeypatch.setattr(l2_routes, "_protected_cache", {})
     app = Flask(__name__)
     app.register_blueprint(l2_routes.l2_bp)
     client = app.test_client()
@@ -696,6 +910,50 @@ def test_a_bad_start_says_why(api, started, body, code):
     r = api.post("/api/l2/lldp/start", json=body)
     assert r.status_code == code and r.get_json()["error"]
     assert started == [] and api.watched == []
+
+
+@pytest.mark.parametrize("body", (
+    {"iface": ["eth1"]}, {"iface": 5}, {"iface": {"a": 1}}, ["eth1"], "eth1"))
+def test_a_port_that_is_no_name_starts_nothing(api, started, body):
+    """The session started, and the peers of all ports were gone with it."""
+    r = api.post("/api/l2/lldp/start", json=body)
+    assert r.status_code == 400 and r.get_json()["error"]
+    assert started == [] and api.watched == []
+    assert api.get("/api/l2/peers").status_code == 200
+
+
+def test_the_servers_own_ports_are_marked(api, monkeypatch):
+    asked = []
+
+    def own():
+        asked.append(1)
+        return {"bond0": "you are connected through it",
+                "eth1": "bond0 runs on it"}
+    d = api.get("/api/l2/peers").get_json()
+    assert d["management_known"] is False       # nobody told
+    monkeypatch.setattr(l2_routes, "_management_ports", own)
+    for _ in range(3):
+        d = api.get("/api/l2/peers").get_json()
+    assert d["management_known"] is True and len(asked) == 1
+    assert [(p["iface"], p["management"], p["management_why"])
+            for p in d["ports"]] == [
+        ("eth1", True, "bond0 runs on it"), ("eth2", False, "")]
+    # Another client may come in over another port.
+    api.get("/api/l2/peers", environ_base={"REMOTE_ADDR": "192.0.2.77"})
+    assert len(asked) == 2
+
+
+def test_not_known_is_not_the_same_as_none(api, monkeypatch):
+    def broken():
+        raise RuntimeError("ip: command not found")
+    monkeypatch.setattr(l2_routes, "_management_ports", broken)
+    d = api.get("/api/l2/peers").get_json()
+    assert d["supported"] and d["management_known"] is False
+
+
+def test_the_server_asks_the_check_that_guards_its_cards():
+    text = (ROOT / "run_tgen_server.py").read_text()
+    assert "management_ports=_management_ifaces)" in text
 
 
 def test_peers_endpoint(api, monkeypatch):

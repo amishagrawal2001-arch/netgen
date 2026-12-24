@@ -32,10 +32,10 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QColor, QFont
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
@@ -303,6 +303,17 @@ class _LacpState(QWidget):
             box.setChecked(bool(value & bit))
 
 
+class _WheelScrolls(QObject):
+    """The mouse wheel scrolls the form. Over a field that the user has not
+    clicked it changed the field's value instead, unnoticed."""
+
+    def eventFilter(self, field, event):
+        if event.type() == QEvent.Wheel and not field.hasFocus():
+            event.ignore()              # on to the scroll area
+            return True
+        return False
+
+
 def _snug(label: QLabel) -> QLabel:
     """A note only as high as its text; it used to take all spare height."""
     policy = label.sizePolicy()     # keeps that the height follows the width
@@ -351,7 +362,8 @@ class _L2ConfigDialog(QDialog):
     PER_PORT = {
         "lacp": (("bundle", "One LAG: all ports show the same device"),
                  ("same", "Separate: each port is a device of its own")),
-        "lldp": (("same", "One device; each port sends its own name"),),
+        "lldp": (("same", "One device; each port sends its own name, "
+                          "unless Port ID is filled in"),),
         "vrrp": (("count", "Count up the VRID and the virtual IPs"),
                  ("same", "Same VRID and virtual IPs on every port")),
         "igmp": (("same", "Same group on every port"),
@@ -365,10 +377,13 @@ class _L2ConfigDialog(QDialog):
     def __init__(self, parent=None, default_iface: str = "",
                  ports: Optional[List[Dict[str, Any]]] = None,
                  selected: Optional[List[str]] = None,
-                 protocol: str = "", server: str = ""):
+                 protocol: str = "", server: str = "",
+                 management_known: bool = True):
         """`ports`: the server's ports to choose from, each {"iface", "up",
-        "speed_mbps", "mac", "management", "virtual", "neighbor"}. Without
-        them the port is typed in. `selected`: the ones ticked at first."""
+        "speed_mbps", "mac", "management", "management_why", "virtual",
+        "neighbor"}. Without them the port is typed in. `selected`: the ones
+        ticked at first. `management_known`: whether the server said which
+        port it is reached through; "All" can't leave it out otherwise."""
         super().__init__(parent)
         self.setWindowTitle("Start L2 emulation")
         # v0.5.353 (audit ui-cramp): IGMP `_igmp_type_code` placeholder
@@ -376,6 +391,8 @@ class _L2ConfigDialog(QDialog):
         self.setMinimumWidth(880)
         self._payload: Optional[Dict[str, Any]] = None
         self._ports = {p["iface"]: p for p in (ports or [])}
+        self._management_known = management_known
+        self._per_port_choice: Dict[str, str] = {}      # {protocol: chosen}
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
@@ -501,6 +518,13 @@ class _L2ConfigDialog(QDialog):
             form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
             form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
+        self._wheel = _WheelScrolls(self)
+        for kind in (QAbstractSpinBox, QComboBox):
+            for field in right.findChildren(kind):
+                # The usual policy gives the focus to what the wheel is over.
+                field.setFocusPolicy(Qt.StrongFocus)
+                field.installEventFilter(self._wheel)
+
         # What a click on Start will do.
         self._summary = QLabel("")
         self._summary.setStyleSheet("color: #475569;")
@@ -574,8 +598,10 @@ class _L2ConfigDialog(QDialog):
             if p.get("neighbor"):
                 tip += f"<br>Connected to {html.escape(p['neighbor'])}"
             if p.get("management"):
-                tip += ("<br>The server is reached through this port. “All” "
-                        "leaves it out; tick it if you mean it.")
+                why = p.get("management_why") or (
+                    "the server is reached through it")
+                tip += (f"<br>Careful: {html.escape(why)}. “All” leaves this "
+                        "port out; tick it if you mean it.")
                 item.setForeground(0, QColor("#b45309"))
             for c in range(3):
                 item.setToolTip(c, f"<span>{tip}</span>")
@@ -601,6 +627,13 @@ class _L2ConfigDialog(QDialog):
             btn.setAutoDefault(False)
             btn.setToolTip(tip)
             btn.clicked.connect(lambda _c=False, w=wanted: self._tick(w))
+            if text != "None" and not self._management_known:
+                btn.setEnabled(False)
+                btn.setToolTip(
+                    "The server has not said which port it is reached "
+                    "through, so this could cut you off. Close the dialog, "
+                    "tick “Find peers” and try again, or choose the ports "
+                    "one by one.")
             quick.addWidget(btn)
         quick.addStretch(1)
         self._port_count = QLabel("")
@@ -663,6 +696,9 @@ class _L2ConfigDialog(QDialog):
         self._port_count.setText(f"{n} chosen")
         self._per_port_label.setVisible(n > 1)
         self._per_port_combo.setVisible(n > 1)
+        if self.isVisible():
+            # The row above, or a longer summary, may need more room.
+            QTimer.singleShot(0, lambda: self._fit(shrink=False))
         self._ok_btn.setText(f"Start on {n} ports" if n > 1 else "Start")
         self._ok_btn.setEnabled(n > 0)
         name = self._proto_combo.currentData().upper()
@@ -708,6 +744,10 @@ class _L2ConfigDialog(QDialog):
         self._per_port_combo = QComboBox()
         self._per_port_combo.setToolTip(
             "What changes from port to port when you start on several.")
+        self._per_port_combo.activated.connect(
+            lambda _i: self._per_port_choice.__setitem__(
+                self._proto_combo.currentData(),
+                self._per_port_combo.currentData()))
         self._per_port_label = put(2, 0, "On several ports:", self._per_port_combo)
         grid.addWidget(self._per_port_combo, 2, 1, 1, 5)
         for spin in (self._vlan_id_spin, self._outer_vlan_id_spin,
@@ -720,8 +760,11 @@ class _L2ConfigDialog(QDialog):
     def _on_protocol_changed(self, idx: int):
         self._stack.setCurrentIndex(idx)
         self._per_port_combo.clear()
-        for key, label in self.PER_PORT[self._proto_combo.currentData()]:
+        proto = self._proto_combo.currentData()
+        for key, label in self.PER_PORT[proto]:
             self._per_port_combo.addItem(label, key)
+        self._per_port_combo.setCurrentIndex(max(
+            0, self._per_port_combo.findData(self._per_port_choice.get(proto))))
         self._stack.updateGeometry()
         self._on_ports_changed()
         QTimer.singleShot(0, self._fit)
@@ -730,22 +773,34 @@ class _L2ConfigDialog(QDialog):
         super().showEvent(event)
         self._fit()
 
-    def _fit(self) -> None:
-        """As high as the content needs, but never higher than the screen."""
+    def _fit(self, shrink: bool = True) -> None:
+        """As high as the content needs, but never higher than the screen,
+        and with all of it on the screen."""
         try:
             self._scroll.widget().layout().activate()
             self._scroll.updateGeometry()
             self.layout().activate()
             # Wide enough for this page: it scrolls up and down only.
             self.setMinimumWidth(max(880, self.minimumSizeHint().width()))
+            height = min(self.sizeHint().height(), self._room())
             self.resize(max(self.width(), 1060),
-                        min(self.sizeHint().height(), self._room()))
+                        height if shrink else max(height, self.height()))
+            if self.isVisible():
+                screen, me = self._screen(), self.frameGeometry()
+                self.move(
+                    max(screen.left(), min(
+                        me.left(), screen.right() + 1 - me.width())),
+                    max(screen.top(), min(
+                        me.top(), screen.bottom() + 1 - me.height())))
         except RuntimeError:
             pass                        # closed in the meantime
 
     def _room(self) -> int:
         """The height that the screen has for this window."""
-        return QApplication.desktop().availableGeometry(self).height() - 60
+        return self._screen().height() - 60
+
+    def _screen(self):
+        return QApplication.desktop().availableGeometry(self)
 
     # ------------------------------------------------------------------
     def _build_lacp_panel(self) -> QWidget:
@@ -942,7 +997,7 @@ class _L2ConfigDialog(QDialog):
         self._vrrp_priority.setToolTip(
             "1-254: non-owner; 255 = owner of the virtual IP (highest preempt)"
         )
-        self._vrrp_virtual_ips = QLineEdit("192.168.1.254")
+        self._vrrp_virtual_ips = QLineEdit("192.168.1.100")
         self._vrrp_virtual_ips.setPlaceholderText(
             "Comma-separated virtual IPs (e.g. 192.168.1.254,192.168.1.253)"
         )
@@ -1816,6 +1871,10 @@ class L2EmulationTab(QWidget):
         self._sessions_cache: List[Dict[str, Any]] = []
         # The last answer of /api/l2/peers; None while it is not known.
         self._peers_cache: Optional[Dict[str, Any]] = None
+        # What that server said about its ports. Kept when "Find peers" is
+        # off: it tells which port must not be ticked by "All".
+        self._port_facts: Dict[str, Dict[str, Any]] = {}
+        self._management_known = False
         self._fetch_url = ""            # the server of the fetch under way
         self._shown_url = ""            # the server whose rows are shown
         self._rows: List[Dict[str, Any]] = []   # what each table row is
@@ -2095,12 +2154,15 @@ class L2EmulationTab(QWidget):
             QTimer.singleShot(0, self.refresh)
             return
         sessions = (payload or {}).get("sessions") or []
-        if self._shown_url != self._fetch_url:
-            self._shown_url = self._fetch_url
-            self._peers_cache = None
+        self._show_server(self._fetch_url)
         if "peers" in (payload or {}):
             # A single failed question does not empty the table.
             self._peers_cache = payload["peers"] or self._peers_cache
+            if (self._peers_cache or {}).get("ports"):
+                self._port_facts = {
+                    f.get("iface"): f for f in self._peers_cache["ports"]}
+                self._management_known = bool(
+                    self._peers_cache.get("management_known"))
         elif not self._find_box.isChecked():
             self._peers_cache = None
         self._sessions_cache = sessions
@@ -2123,16 +2185,31 @@ class L2EmulationTab(QWidget):
         # poll cadence and re-enable Start.
         self._exit_unsupported_mode()
 
+    def _show_server(self, url: str) -> bool:
+        """The table is about this server from now on. True if it was about
+        another one; what is known of that one goes."""
+        if self._shown_url == url:
+            return False
+        self._shown_url = url
+        self._peers_cache = None
+        self._port_facts, self._management_known = {}, False
+        return True
+
+    def _rows_url(self) -> Optional[str]:
+        """The server whose rows are shown. After a click on another server
+        in the tree that is not the chosen one until its answer is there."""
+        return self._shown_url or self._get_server_url()
+
     def _peers(self) -> List[Dict[str, Any]]:
         return (self._peers_cache or {}).get("peers") or []
 
     def _empty_text(self) -> str:
         text = "No L2 emulation is running."
-        if not self._find_box.isChecked():
+        cache = self._peers_cache or {}
+        if (not self._find_box.isChecked() or cache.get("missing")
+                or cache.get("reason")):
             return text + "\nClick Start emulation… to begin."
-        cache = self._peers_cache
-        if cache is not None and not (cache.get("missing")
-                                      or cache.get("reason")):
+        if cache:
             text = ("No L2 emulation is running, and no device has been "
                     "heard on the ports yet.")
         return (text + "\nClick Start emulation… to begin. Devices show up "
@@ -2182,13 +2259,16 @@ class L2EmulationTab(QWidget):
         if self._fetch_url and self._fetch_url != self._get_server_url():
             QTimer.singleShot(0, self.refresh)
             return
-        if self._shown_url != self._fetch_url:
+        if self._show_server(self._fetch_url):
             # The rows are still those of the server shown before.
-            self._shown_url = self._fetch_url
-            self._peers_cache = None
             self._sessions_cache = []
             self._render_sessions([])
             self._set_count_chip(0, 0)
+            self._exit_unsupported_mode()
+        self._empty.set_message(
+            "It is not known what runs on this server: it does not answer."
+            if not http_code else
+            "It is not known what runs on this server.")
         if http_code == 404:
             # The /api/l2/* Blueprint isn't registered on this server.
             # Most common cause: the server is running 0.2.3 or older.
@@ -2338,12 +2418,15 @@ class L2EmulationTab(QWidget):
                 self._fill_peer(n, row)
         if chosen is not None:
             # Rows moved: select the same emulations, not the same places.
+            # Without a signal for each of them: 500 took a second.
+            self._table.blockSignals(True)
             self._table.clearSelection()
             model = self._table.selectionModel()
             for n, key in enumerate(new):
                 if key in chosen:
                     model.select(self._table.model().index(n, 0),
                                  model.Select | model.Rows)
+            self._table.blockSignals(False)
         self._show_error_columns()
         self._apply_session_filter()
         self._update_buttons()
@@ -2715,7 +2798,7 @@ class L2EmulationTab(QWidget):
         thread on a slow / unreachable server."""
         if not session_id:
             return
-        url = self._get_server_url()
+        url = self._rows_url()
         if not url:
             return
         self._start_l2_stop_worker(url.rstrip("/"), [session_id], all_flag=False)
@@ -2726,7 +2809,10 @@ class L2EmulationTab(QWidget):
         # If the refresh path has already flagged this server as not
         # supporting L2, short-circuit BEFORE opening the dialog. No
         # point filling out 8 fields just to fail at POST time.
-        if getattr(self, "_unsupported", False):
+        # The rows' own buttons mean the server of the rows.
+        url = self._rows_url() if ports else self._get_server_url()
+        if (getattr(self, "_unsupported", False)
+                and url in (self._shown_url, "", None)):
             QMessageBox.information(
                 self, "L2 emulation unavailable",
                 self._unsupported_reason or
@@ -2735,7 +2821,6 @@ class L2EmulationTab(QWidget):
             )
             return
 
-        url = self._get_server_url()
         if not url:
             QMessageBox.warning(self, "No server", "No server URL configured.")
             return
@@ -2744,7 +2829,9 @@ class L2EmulationTab(QWidget):
         known = self._known_ports(url, chosen)
         dlg = _L2ConfigDialog(
             self, default_iface=self._guess_default_iface(), ports=known,
-            selected=chosen, protocol=protocol, server=self._server_name(url))
+            selected=chosen, protocol=protocol, server=self._server_name(url),
+            management_known=(self._management_known
+                              and self._shown_url == url))
         if dlg.exec_() != QDialog.Accepted:
             return
         payload = dlg.accepted_payload()
@@ -2764,8 +2851,10 @@ class L2EmulationTab(QWidget):
         worker = _JsonPostWorker(
             f"{url}/api/l2/{proto}/start",
             json_body=body,
-            # BFD asks for the address of each peer first.
-            timeout_s=60.0 if "ifaces" in body or body.get("count") else 15.0,
+            # BFD asks for the address of each peer first, on each port one
+            # after the other, and waits seconds for one that is silent.
+            timeout_s=(60.0 if "ifaces" in body or body.get("count") else 15.0)
+            + (3.0 * int(body.get("count") or 1) if proto == "bfd" else 0.0),
         )
         # Reuse the same keepalive pin as the refresh worker so the
         # GC can't free the QThread mid-run (the v0.2.20-v0.2.25
@@ -2929,7 +3018,7 @@ class L2EmulationTab(QWidget):
         entry = self._server_entry(url)
         removed = getattr(self._parent_window, "removed_interfaces", None) or ()
         cache = self._peers_cache if self._shown_url == url else None
-        facts = {f.get("iface"): f for f in (cache or {}).get("ports") or ()}
+        facts = self._port_facts if self._shown_url == url else {}
         out: Dict[str, Dict[str, Any]] = {}
 
         def add(name, p):
@@ -2945,8 +3034,10 @@ class L2EmulationTab(QWidget):
                 "iface": name, "up": p.get("up"),
                 "speed_mbps": p.get("speed_mbps"), "mac": p.get("mac"),
                 "management": bool(p.get("management")),
-                # Not a network card. An older server does not tell.
-                "virtual": bool(facts) and name not in facts,
+                "management_why": p.get("management_why") or "",
+                # Not a network card: a bond or VLAN port.
+                "virtual": bool(facts) and not (
+                    facts.get(name) or {}).get("card"),
                 "neighbor": " ".join(filter(None, (
                     near.get("name"), near.get("port")))) if near else "",
             }
@@ -3012,7 +3103,7 @@ class L2EmulationTab(QWidget):
 
     # ------------------------------------------------------------------
     def _on_stop_selected(self):
-        url = self._get_server_url()
+        url = self._rows_url()
         if not url:
             return
         sids = [r["sid"] for r in self._chosen_rows() if r["sid"]]
@@ -3030,12 +3121,13 @@ class L2EmulationTab(QWidget):
         self._start_l2_stop_worker(url, sids, all_flag=False)
 
     def _on_stop_all(self):
-        url = self._get_server_url()
+        url = self._rows_url()
         if not url:
             return
         confirm = QMessageBox.question(
             self, "Stop all L2 sessions",
-            "Stop every running L2 emulation session on the server?\n"
+            "Stop every running L2 emulation session on "
+            f"{self._server_name(url)}?\n"
             "This affects every operator currently using the L2 emulator.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,

@@ -46,8 +46,13 @@ _IGMP_LIFE_S = 260.0    # RFC 3376 group membership interval
 _MAX_LIFE_S = 3600.0
 # A lost peer stays in the list this long, so that one can see it left.
 _LOST_KEEP_S = 120.0
-_MAX_PEERS_PER_PORT = 256
+# The other router took over the asking when a querier is silent this long.
+_QUERIER_S = 255.0
+# Per port and protocol, so that many peers of one protocol never keep the
+# device on the cable out. More than the sessions that can run on a port.
+_MAX_PEERS = 512
 _MAX_GROUPS_PER_PEER = 64
+_MAX_SOURCES = 64
 
 
 # ------------------------------------------------------------------ parsing
@@ -171,31 +176,37 @@ def _parse_vrrp(p: bytes, src: str) -> Optional[Dict[str, Any]]:
     }
 
 
+_ONLY, _ALL_BUT, _MORE, _LESS = 1, 2, 5, 6      # record types (RFC 3376)
+
+
 def _parse_igmp(p: bytes, src: str) -> Optional[Dict[str, Any]]:
     if len(p) < 8:
         return None
     kind = p[0]
     group = str(ipaddress.IPv4Address(p[4:8]))
-    joined: List[str] = []
-    gone: List[str] = []
+    # (record type of version 3, group, sources). A join of versions 1 and 2
+    # is "all sources", a leave "from no source".
+    reports: List[Tuple[int, str, List[str]]] = []
     if kind in (0x12, 0x16):
-        joined.append(group)
+        reports.append((_ALL_BUT, group, []))
     elif kind == 0x17:
-        gone.append(group)
+        reports.append((_ONLY, group, []))
     elif kind == 0x22:
         at = 8
         for _ in range(min(struct.unpack_from("!H", p, 6)[0], 128)):
             if at + 8 > len(p):
                 break
-            mode, aux, sources = p[at], p[at + 1], struct.unpack_from(
+            mode, aux, count = p[at], p[at + 1], struct.unpack_from(
                 "!H", p, at + 2)[0]
-            g = str(ipaddress.IPv4Address(p[at + 4:at + 8]))
-            # "Only from these sources", with no source, means left.
-            if mode in (1, 3) and not sources:
-                gone.append(g)
-            elif mode != 6:             # 6: some sources less, still a member
-                joined.append(g)
-            at += 8 + sources * 4 + aux * 4
+            end = at + 8 + count * 4
+            if end > len(p):
+                break
+            reports.append((
+                {3: _ONLY, 4: _ALL_BUT}.get(mode, mode),
+                str(ipaddress.IPv4Address(p[at + 4:at + 8])),
+                [str(ipaddress.IPv4Address(p[i:i + 4]))
+                 for i in range(at + 8, end, 4)]))
+            at = end + aux * 4
     elif kind != 0x11:
         return None
     version = {0x12: 1, 0x16: 2, 0x17: 2, 0x22: 3}.get(kind) or (
@@ -203,7 +214,7 @@ def _parse_igmp(p: bytes, src: str) -> Optional[Dict[str, Any]]:
     return {
         "protocol": "igmp", "key": src, "name": src, "port": "",
         "address": src, "life_s": _IGMP_LIFE_S,
-        "joined": joined, "gone": gone,
+        "reports": reports,
         "info": {"version": version, "querier": kind == 0x11},
     }
 
@@ -343,32 +354,63 @@ class PeerTable:
             if peer.get("left") and rec is None:
                 return              # it says goodbye before we knew it
             if rec is None:
-                if len(here) >= _MAX_PEERS_PER_PORT:
+                def full():
+                    return sum(r["protocol"] == peer["protocol"]
+                               for r in here.values()) >= _MAX_PEERS
+                if full():
                     self._forget(here, now)
-                if len(here) >= _MAX_PEERS_PER_PORT:
-                    return
+                    if full():
+                        return
                 rec = here[key] = {"id": f"{iface}|{key}", "iface": iface,
-                                   "first": now, "frames": 0, "groups": {}}
+                                   "first": now, "frames": 0, "groups": {},
+                                   "asked": None}
             life = min(max(float(peer.get("life_s") or 0), 0.0), _MAX_LIFE_S)
             rec["last"] = now
             rec["until"] = now if peer.get("left") else now + life
             rec["frames"] += 1
+            rec["left"] = bool(peer.get("left"))
+            if rec["left"] and peer["protocol"] == "lldp":
+                return              # a goodbye has no names: keep the known
             info = dict(peer.get("info") or {})
             if peer["protocol"] == "igmp":
-                groups = rec["groups"]
-                for g in peer.get("gone") or ():
-                    groups.pop(g, None)
-                for g in peer.get("joined") or ():
-                    if g in groups or len(groups) < _MAX_GROUPS_PER_PEER:
-                        groups[g] = now
-                # A router that asks also joins groups of its own.
-                info["querier"] = bool(info.get("querier") or (
-                    (rec.get("info") or {}).get("querier")))
+                self._groups(rec["groups"], peer.get("reports") or (), now)
+                if info.get("querier"):
+                    rec["asked"] = now
             for k in ("protocol", "name", "port", "address", "mac", "vlan",
                       "outer_vlan"):
                 rec[k] = peer.get(k)
-            rec["left"] = bool(peer.get("left"))
             rec["info"] = info
+
+    @staticmethod
+    def _groups(groups: Dict[str, Tuple[float, Optional[set]]],
+                reports: Iterable[Tuple[int, str, List[str]]],
+                now: float) -> None:
+        """Keep the groups of a host: {group: (when, sources or None)}.
+        None: from everywhere, or from more sources than are kept."""
+        for g in [g for g, (at, _) in groups.items()
+                  if now - at > _IGMP_LIFE_S]:
+            del groups[g]
+        for kind, g, sources in reports:
+            known = g in groups
+            have = groups[g][1] if known else set()
+            if kind == _ONLY:
+                have = set(sources)
+            elif kind == _ALL_BUT:
+                have = None
+            elif kind == _MORE:
+                have = None if have is None else have | set(sources)
+            elif kind == _LESS:
+                if not known:
+                    continue
+                have = None if have is None else have - set(sources)
+            else:
+                continue
+            if have is not None and not have:
+                groups.pop(g, None)     # from no source: it left the group
+            elif known or len(groups) < _MAX_GROUPS_PER_PEER:
+                if have is not None and len(have) > _MAX_SOURCES:
+                    have = None
+                groups[g] = (now, have)
 
     def _forget(self, here: Dict[str, Dict[str, Any]], now: float) -> None:
         for key in [k for k, r in here.items()
@@ -388,8 +430,11 @@ class PeerTable:
                     p["info"] = dict(r["info"])
                     if r["protocol"] == "igmp":
                         p["info"]["groups"] = sorted(
-                            g for g, at in r["groups"].items()
+                            g for g, (at, _) in r["groups"].items()
                             if now - at <= _IGMP_LIFE_S)
+                        p["info"]["querier"] = (
+                            r["asked"] is not None
+                            and now - r["asked"] <= _QUERIER_S)
                     p["known_s"] = round(now - r["first"], 1)
                     p["age_s"] = round(now - r["last"], 1)
                     p["lost"] = now > r["until"] or r["left"]
@@ -640,8 +685,8 @@ class PeerFinder:
         for name in wanted:
             try:
                 index = self._port_index(name)
-            except OSError:
-                index = None
+            except (OSError, TypeError, ValueError):
+                index = None        # one odd name must not end the listener
             port = open_.get(name)
             if port and port["index"] != index:
                 # Removed, or made again under the same name.
@@ -724,7 +769,6 @@ class PeerFinder:
 # ------------------------------------------------------------------- the ports
 
 _SYS_NET = "/sys/class/net"
-_PROC_NET = "/proc/net"
 
 
 def _sys(iface: str, name: str) -> str:
@@ -746,40 +790,23 @@ def network_cards() -> List[str]:
             and os.path.exists(f"{_SYS_NET}/{n}/device")]
 
 
-def _own_network_ports() -> set:
-    """Ports of the default route: the server itself is reached there."""
-    out = set()
-    try:
-        with open(f"{_PROC_NET}/route") as f:
-            for line in f.readlines()[1:]:
-                w = line.split()
-                if len(w) > 7 and w[1] == "00000000" and w[7] == "00000000":
-                    out.add(w[0])
-    except OSError:
-        pass
-    try:
-        with open(f"{_PROC_NET}/ipv6_route") as f:
-            for line in f:
-                w = line.split()
-                if len(w) > 9 and w[0] == "0" * 32 and w[1] == "00":
-                    out.add(w[9])
-    except OSError:
-        pass
-    out.discard("lo")
-    return out
-
-
-def port_facts(names: Iterable[str]) -> List[Dict[str, Any]]:
-    own = _own_network_ports()
+def port_facts(names: Iterable[str],
+               protected: Optional[Dict[str, str]] = None
+               ) -> List[Dict[str, Any]]:
+    """`protected`: {port: why} for the ports that carry the connection to
+    the server itself, with the cards beneath a bond, bridge or VLAN."""
     out = []
     for n in names:
         speed = _sys(n, "speed")
+        why = (protected or {}).get(n)
         out.append({
             "iface": n,
             "up": _sys(n, "operstate") in ("up", "unknown"),
             "speed_mbps": int(speed) if speed.isdigit() else 0,
             "mac": _sys(n, "address").lower(),
-            "management": n in own,
+            "card": os.path.exists(f"{_SYS_NET}/{n}/device"),
+            "management": why is not None,
+            "management_why": why or "",
         })
     return out
 
@@ -862,16 +889,40 @@ def _match(session: Dict[str, Any], peer: Dict[str, Any]) -> bool:
     proto = peer["protocol"]
     if proto in ("lacp", "lldp"):
         return True                     # always the device on the cable
-    if ((cfg.get("vlan_id") or None) != peer.get("vlan")
-            or (cfg.get("outer_vlan_id") or None) != peer.get("outer_vlan")):
+    # The cheap checks first: 500 sessions may meet 500 peers.
+    if proto == "vrrp" and cfg.get("vrid") != info.get("vrid"):
         return False
-    if proto == "vrrp":
-        return cfg.get("vrid") == info.get("vrid")
-    if proto == "bfd":
-        yours = info.get("your_discriminator")
-        return (_same_address(cfg.get("dst_ip"), peer.get("address"))
-                and yours in (0, cfg.get("my_discriminator")))
-    return True
+    if proto == "bfd" and info.get("your_discriminator") not in (
+            0, cfg.get("my_discriminator")):
+        return False
+    return (_vlan(cfg.get("vlan_id")) == peer.get("vlan")
+            and _vlan(cfg.get("outer_vlan_id")) == peer.get("outer_vlan")
+            and (proto != "bfd" or _same_address(
+                cfg.get("dst_ip"), peer.get("address"))))
+
+
+def _vlan(value: Any) -> Any:
+    """A VLAN of a request, which may be text; None for untagged."""
+    try:
+        return int(value or 0) or None
+    except (TypeError, ValueError):
+        return value
+
+
+def _slow_bfd(sessions: List[Dict[str, Any]],
+              peers: List[Dict[str, Any]]) -> None:
+    """RFC 5880 6.8.2: a peer sends no faster than we ask for. One that we
+    asked to be slow is not lost because it is."""
+    for s in sessions:
+        cfg = s.get("config") or {}
+        ours = cfg.get("required_min_rx_us") or 0
+        if s.get("protocol") != "bfd" or not s.get("running") or ours <= 1e6:
+            continue
+        for p in peers:
+            if (p["protocol"] == "bfd" and p["lost"] and not p["left"]
+                    and p["age_s"] <= 1.2 * p["info"]["detect_mult"] * ours / 1e6
+                    and _match(s, p)):
+                p["lost"] = False
 
 
 def _same_address(a, b) -> bool:
@@ -902,15 +953,20 @@ def describe(sessions: List[Dict[str, Any]], heard: List[Dict[str, Any]],
              listening: Optional[Dict[str, Dict[str, Any]]] = None,
              ) -> Dict[str, Any]:
     """Peers, ports and the peers of each running emulation."""
-    peers = list(heard)
-    known = {(p["iface"], p["protocol"],
-              str(p["info"].get("chassis_id", "")).lower(),
-              str(p["info"].get("port_id", "")).lower())
-             for p in peers if p["protocol"] == "lldp" and not p["lost"]}
-    for p in _from_lldp_service(lldp or {}):
-        if (p["iface"], p["protocol"], p["info"]["chassis_id"].lower(),
-                p["info"]["port_id"].lower()) not in known:
-            peers.append(p)
+    def who(p):
+        return (p["iface"], p["protocol"],
+                str(p["info"].get("chassis_id", "")).lower(),
+                str(p["info"].get("port_id", "")).lower())
+    _slow_bfd(sessions, heard)
+    # A goodbye that we heard is newer than what the service remembers. A
+    # device that is only silent here is taken from the service.
+    known = {who(p) for p in heard if p["protocol"] == "lldp"
+             and (p["left"] or not p["lost"])}
+    more = {who(p): p for p in _from_lldp_service(lldp or {})
+            if who(p) not in known}
+    peers = [p for p in heard
+             if p["protocol"] != "lldp" or who(p) not in more]
+    peers += more.values()
 
     macs = {}
     for port in ports or []:
@@ -928,19 +984,23 @@ def describe(sessions: List[Dict[str, Any]], heard: List[Dict[str, Any]],
             # LACP names a device only by its MAC. LLDP comes from the same
             # cable and has the name; with several of them, only a matching
             # MAC tells which one it is.
-            near = on_cable.get(p["iface"]) or []
-            same = [n for n in near if str(n["info"].get(
+            there = on_cable.get(p["iface"]) or []
+            same = [n for n in there if str(n["info"].get(
                 "chassis_id")).lower() == p["info"]["actor"]["system"]]
-            near = same or (near if len(near) == 1 else [])
-            if near:
-                p["name"] = near[0]["name"]
-                p["port"] = near[0]["port"] or p["port"]
+            there = same or (there if len(there) == 1 else [])
+            if there:
+                p["name"] = there[0]["name"]
+                p["port"] = there[0]["port"] or p["port"]
 
+    near: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for p in peers:
+        near.setdefault((p["iface"], p["protocol"]), []).append(p)
     by_session = {}
     for s in sessions:
         if not s.get("running"):
             continue
-        mine = [p for p in peers if _match(s, p)]
+        mine = [p for p in near.get((s.get("iface"), s.get("protocol")), ())
+                if _match(s, p)]
         sees = [x for x in (_sees_us(s, p) for p in mine) if x is not None]
         by_session[s["session_id"]] = {
             "peers": [p["id"] for p in mine],

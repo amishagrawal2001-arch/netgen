@@ -31,6 +31,7 @@ silent failure.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import threading
 import time
@@ -292,8 +293,15 @@ def stop_session(session_id: str) -> Optional[Dict[str, Any]]:
     return snap
 
 
+# How often all sessions were stopped. A start on many ports can take a while
+# and looks at it, so that "stop all" ends it as well.
+_STOPS = 0
+
+
 def stop_all_sessions() -> int:
+    global _STOPS
     with _REG_LOCK:
+        _STOPS += 1
         ids = list(_SESSIONS.keys())
     n = 0
     for sid in ids:
@@ -1293,6 +1301,11 @@ def _increment_last_octet(value: str, offset: int) -> str:
     if not value or offset == 0:
         return value
     try:
+        # IPv6. Counted on as a number; a MAC is never a valid one.
+        return str(ipaddress.IPv6Address(value) + offset)
+    except ValueError:
+        pass
+    try:
         # MAC (5 colons) — increment last hex byte, wrap at 0xff.
         if value.count(":") == 5:
             parts = value.split(":")
@@ -1308,6 +1321,22 @@ def _increment_last_octet(value: str, offset: int) -> str:
     except (ValueError, IndexError):
         pass
     return value
+
+
+def _next_host(value: str, offset: int) -> str:
+    """Like `_increment_last_octet`, for the address of a host: 192.168.1.254
+    goes on with .1, not with .255 (broadcast) and .0 (the network)."""
+    parts = str(value or "").split(".")
+    if len(parts) == 4 and parts[3].isdigit() and 0 < int(parts[3]) < 255:
+        return ".".join(parts[:3] + [str((int(parts[3]) - 1 + offset) % 254 + 1)])
+    return _increment_last_octet(value, offset)
+
+
+def _count_on(value: Any, by: int, top: int) -> int:
+    """`by` numbers on, from 1 to `top` and round again. 0 is no port
+    number (LACP) and no discriminator (BFD)."""
+    value = int(value)
+    return (value + by - 1) % top + 1 if by else value
 
 
 # Per-protocol scale increment functions. Each takes (base_kwargs
@@ -1346,7 +1375,7 @@ def _scale_kwargs_lacp(base: Dict[str, Any], n: int, iface: str) -> Dict[str, An
     if k.get("system_mac"):
         k["system_mac"] = _increment_last_octet(k["system_mac"], n)
     if k.get("port_number") is not None:
-        k["port_number"] = int(k["port_number"]) + n
+        k["port_number"] = _count_on(k["port_number"], n, 0xffff)
     return k
 
 
@@ -1364,7 +1393,7 @@ def _scale_kwargs_vrrp(base: Dict[str, Any], n: int, iface: str) -> Dict[str, An
         k["vrid"] = v
     if k.get("virtual_ips"):
         k["virtual_ips"] = [
-            _increment_last_octet(vip, n) for vip in k["virtual_ips"]
+            _next_host(vip, n) for vip in k["virtual_ips"]
         ]
     if k.get("src_mac"):
         k["src_mac"] = _increment_last_octet(k["src_mac"], n)
@@ -1391,7 +1420,7 @@ def _scale_kwargs_pim(base: Dict[str, Any], n: int, iface: str) -> Dict[str, Any
     if n == 0:
         return k
     if k.get("src_ip"):
-        k["src_ip"] = _increment_last_octet(k["src_ip"], n)
+        k["src_ip"] = _next_host(k["src_ip"], n)
     if k.get("src_mac"):
         k["src_mac"] = _increment_last_octet(k["src_mac"], n)
     if k.get("generation_id") is not None:
@@ -1409,13 +1438,24 @@ def _scale_kwargs_bfd(base: Dict[str, Any], n: int, iface: str) -> Dict[str, Any
     if n == 0:
         return k
     if k.get("dst_ip"):
-        k["dst_ip"] = _increment_last_octet(k["dst_ip"], n)
+        k["dst_ip"] = _next_host(k["dst_ip"], n)
     if k.get("dst_mac"):
         k["dst_mac"] = _increment_last_octet(k["dst_mac"], n)
     if k.get("my_discriminator") is not None:
-        k["my_discriminator"] = (int(k["my_discriminator"]) + n) & 0xffffffff
+        k["my_discriminator"] = _count_on(k["my_discriminator"], n, 0xffffffff)
     return k
 
+
+# What the factories take when a request leaves these out. Only a number that
+# is there can count on; without them every session was the same one.
+_SCALE_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "lldp": {"chassis_id": "netgen-host", "system_name": "netgen"},
+    "lacp": {"port_number": 1},
+    "vrrp": {"vrid": 1, "virtual_ips": ["192.168.1.254"]},
+    "igmp": {"group": "239.1.1.1"},
+    "pim":  {"generation_id": 0xABCDEF01},
+    "bfd":  {"dst_ip": "10.0.0.2", "my_discriminator": 0x11111111},
+}
 
 _SCALE_INCREMENTERS = {
     "lldp": _scale_kwargs_lldp,
@@ -1435,7 +1475,8 @@ MAX_SCALE_COUNT = 500
 
 
 def start_scaled(protocol: str, iface: str, count: int,
-                 base_kwargs: Dict[str, Any], first: int = 0) -> List[str]:
+                 base_kwargs: Dict[str, Any], first: int = 0,
+                 stops: Optional[int] = None) -> List[str]:
     """Spawn `count` instances of `protocol` on `iface`, incrementing
     the protocol-appropriate identity fields per instance.
 
@@ -1453,7 +1494,8 @@ def start_scaled(protocol: str, iface: str, count: int,
     doesn't stop the rest).
 
     `first` is where the numbers begin, for a start on several ports that
-    counts on from port to port.
+    counts on from port to port. `stops` is the count of "stop all" that the
+    whole start began with: one that comes meanwhile ends the start too.
     """
     proto = (protocol or "").lower().strip()
     incrementer = _SCALE_INCREMENTERS.get(proto)
@@ -1478,20 +1520,39 @@ def start_scaled(protocol: str, iface: str, count: int,
             proto, n_want, MAX_SCALE_COUNT,
         )
         n_want = MAX_SCALE_COUNT
+    defaults = _SCALE_DEFAULTS[proto]
+    base_kwargs = {k: v for k, v in base_kwargs.items()
+                   if v is not None or k not in defaults}
+    if n_want > 1 or first:
+        base_kwargs.update((k, v) for k, v in defaults.items()
+                           if base_kwargs.get(k) in (None, "", []))
+    if stops is None:
+        stops = _STOPS
     sids: List[str] = []
+    last: Any = "see server log."
     for n in range(n_want):
+        if _STOPS != stops:
+            break
         kw = incrementer(base_kwargs, first + n, iface)
         try:
-            sids.append(factory(iface=iface, **kw))
+            sid = factory(iface=iface, **kw)
+            sids.append(sid)
+            if _STOPS != stops:
+                # BFD waits for the address of its peer. This one was not in
+                # the list yet when all others were stopped.
+                stop_session(sid)
         except Exception as exc:
+            last = exc
             logger.warning(
                 "[L2] start_scaled(%s) iter %d/%d failed: %s",
                 proto, n + 1, n_want, exc,
             )
+    if _STOPS != stops:
+        raise RuntimeError("All L2 sessions were stopped during the start.")
     if not sids:
         raise RuntimeError(
             f"start_scaled({protocol}, count={n_want}) — every "
-            f"iteration failed; see server log."
+            f"iteration failed; {last}"
         )
     logger.info(
         "[L2] start_scaled(%s) spawned %d/%d sessions on %s",
@@ -1524,16 +1585,17 @@ def _on_port(proto: str, base: Dict[str, Any], iface: str, nth: int,
             # A partner puts ports into one LAG when they show the same
             # system and key; the port numbers must differ.
             k["system_mac"] = bundle_mac
-            k["port_number"] = int(k.get("port_number", 1)) + nth * count
+            k["port_number"] = _count_on(
+                _num(k, "port_number", 1), nth * count, 0xffff)
         elif k.get("system_mac"):
             k["system_mac"] = _increment_last_octet(k["system_mac"], nth * count)
         return k, 0
     if mode == "count":
         return k, nth * count
-    if proto == "bfd" and k.get("my_discriminator") is not None:
+    if proto == "bfd":
         # RFC 5880: unique among all sessions of a system.
-        k["my_discriminator"] = (
-            int(k["my_discriminator"]) + nth * count) & 0xffffffff
+        k["my_discriminator"] = _count_on(
+            _num(k, "my_discriminator", 0x11111111), nth * count, 0xffffffff)
     return k, 0
 
 
@@ -1562,7 +1624,9 @@ def start_on_ports(protocol: str, ifaces: List[str], count: int,
             f"{len(ports) * count} sessions; the most at once is "
             f"{MAX_SCALE_COUNT}")
     bundle_mac = (str(base_kwargs.get("system_mac") or "").strip().lower()
-                  or _iface_mac(ports[0]) or "00:11:22:33:44:01")
+                  or next(filter(None, map(_iface_mac, ports)),
+                          "00:11:22:33:44:01"))
+    stops = _STOPS
 
     def one(nth_port):
         nth, iface = nth_port
@@ -1573,7 +1637,7 @@ def start_on_ports(protocol: str, ifaces: List[str], count: int,
                              bundle_mac)
         try:
             return {"iface": iface, "error": "", "session_ids": start_scaled(
-                proto, iface, count, kw, first)}
+                proto, iface, count, kw, first, stops)}
         except Exception as exc:
             return {"iface": iface, "session_ids": [], "error": str(exc)}
 

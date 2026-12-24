@@ -129,7 +129,7 @@ def neighbor(name="leaf-1", port="et-0/0/1"):
 
 def port(iface, **more):
     return {"iface": iface, "up": True, "speed_mbps": 100000, "mac": "",
-            "management": False, **more}
+            "card": True, "management": False, "management_why": "", **more}
 
 
 FACTS = [port("mgmt0", management=True), port("eth1"), port("eth2"),
@@ -146,7 +146,7 @@ def heard(proto="bfd", iface="eth1", address="10.0.0.2", **info):
 
 def answer(sessions=(), peers=(), lldp=None, ports=FACTS):
     out = P.describe(list(sessions), [dict(p) for p in peers], lldp, ports, {})
-    out.update(supported=True, reason="")
+    out.update(supported=True, reason="", management_known=True)
     return {"sessions": list(sessions), "peers": out}
 
 
@@ -158,7 +158,7 @@ def text(tab, row, col):
 def dialog(tab, *chosen, protocol=""):
     return T._L2ConfigDialog(
         tab, "eth0", tab._known_ports(URL, list(chosen)), list(chosen),
-        protocol, "TG 0")
+        protocol, "TG 0", tab._management_known)
 
 
 def listed(dlg):
@@ -215,6 +215,52 @@ def test_all_leaves_out_the_servers_own_port(tab):
     assert dlg.chosen_ports() == []
 
 
+def test_all_does_nothing_while_the_servers_own_port_is_not_known(tab):
+    def usable(dlg):
+        return {b.text(): b.isEnabled() for b in dlg.findChildren(T.QPushButton)
+                if b.text() in ("All", "With link", "None")}
+    off = {"All": False, "With link": False, "None": True}
+    assert usable(dialog(tab)) == off               # no answer yet
+    got = answer()
+    got["peers"]["management_known"] = False        # the server can't tell
+    tab._on_refresh_ok(got, 200)
+    assert usable(dialog(tab)) == off
+    tab._on_refresh_ok(answer(), 200)
+    assert all(usable(dialog(tab)).values())
+
+
+def test_the_own_port_is_known_with_find_peers_off(tab):
+    """It was forgotten then, and "All" ticked it."""
+    tab._on_refresh_ok(answer(), 200)
+    tab._find_box.setChecked(False)
+    tab._on_refresh_ok({"sessions": []}, 200)
+    dlg = dialog(tab)
+    dlg._tick(lambda p: not p["management"] and not p["virtual"])
+    assert dlg.chosen_ports() == ["eth1", "eth2", "eth3"]
+    # But never that of another server.
+    tab.win.server_url = tab._fetch_url = "http://other:5050"
+    tab._on_refresh_ok({"sessions": []}, 200)
+    assert tab._port_facts == {} and not tab._management_known
+
+
+def test_the_reason_is_told_at_the_port(tab):
+    tab._on_refresh_ok(answer(ports=[port(
+        "eth1", management=True, management_why="bond0 <runs> on it")]), 200)
+    tree = dialog(tab)._port_tree
+    tips = [tree.topLevelItem(i).toolTip(0)
+            for i in range(tree.topLevelItemCount())]
+    assert any("bond0 &lt;runs&gt; on it" in t for t in tips)
+
+
+def test_all_never_takes_a_bond_even_with_an_emulation_on_it(tab):
+    tab.win.server_interfaces[0]["interfaces"].append(
+        {"name": "bond0", "status": "up"})
+    tab._on_refresh_ok(answer(ports=FACTS + [port("bond0", card=False)]), 200)
+    dlg = dialog(tab)
+    {b.text(): b for b in dlg.findChildren(T.QPushButton)}["All"].click()
+    assert dlg.chosen_ports() == ["eth1", "eth2", "eth3"]
+
+
 def test_other_ports_can_be_typed(tab):
     dlg = dialog(tab, "eth1")
     dlg._iface_input.setText("bond0, vlan5  eth1")
@@ -256,6 +302,21 @@ def test_with_several_ports_each_sends_its_own_name(tab):
     dlg._lldp_port_id.setText("mine")
     dlg._port_tree.topLevelItem(2).setCheckState(0, Qt.Checked)
     assert dlg._lldp_port_id.text() == "mine"
+
+
+def test_the_choice_per_protocol_is_kept(tab):
+    dlg = dialog(tab, "eth1", "eth2", protocol="lacp")
+    dlg._per_port_combo.setCurrentIndex(1)
+    dlg._per_port_combo.activated.emit(1)
+    dlg._proto_combo.setCurrentIndex(dlg._proto_combo.findData("vrrp"))
+    assert dlg._per_port_combo.currentData() == "count"
+    dlg._proto_combo.setCurrentIndex(dlg._proto_combo.findData("lacp"))
+    assert accept(dlg)["body"]["per_port"] == "same"
+
+
+def test_the_prefilled_virtual_ip_has_room_to_count(tab):
+    body = accept(dialog(tab, "eth1", "eth2", protocol="vrrp"))["body"]
+    assert int(body["virtual_ips"][0].rsplit(".", 1)[1]) < 200
 
 
 def test_too_many_sessions_can_not_be_started(tab):
@@ -317,6 +378,74 @@ def test_on_a_small_screen_the_scroll_bar_shows(tab, monkeypatch):
         assert dlg._scroll.verticalScrollBar().isVisible()
         assert dlg._ok_btn.isVisible()
         assert dlg._ok_btn.mapTo(dlg, dlg._ok_btn.rect().bottomLeft()).y() < 480
+    finally:
+        dlg.close()
+
+
+def shown(dlg):
+    dlg.show()
+    for _ in range(4):
+        QApplication.processEvents()
+    return dlg
+
+
+def test_a_second_port_makes_room_for_its_row(tab, monkeypatch):
+    monkeypatch.setattr(T._L2ConfigDialog, "_room", lambda self: 1200)
+    dlg = shown(dialog(tab, "eth1", protocol="lacp"))
+    try:
+        dlg._tick(lambda p: True)
+        for _ in range(4):
+            QApplication.processEvents()
+        assert dlg._per_port_combo.isVisible()
+        assert dlg._scroll.verticalScrollBar().maximum() == 0
+    finally:
+        dlg.close()
+
+
+def test_the_buttons_are_never_below_the_screen(tab, monkeypatch):
+    from PyQt5.QtCore import QRect
+    screen = QRect(0, 0, 1280, 700)
+    monkeypatch.setattr(T._L2ConfigDialog, "_screen", lambda self: screen)
+    dlg = dialog(tab, "eth1", protocol="lacp")
+    dlg.move(300, 400)
+    shown(dlg)
+    try:
+        for proto in ("lacp", "bfd"):
+            dlg._proto_combo.setCurrentIndex(dlg._proto_combo.findData(proto))
+            for _ in range(4):
+                QApplication.processEvents()
+            assert screen.contains(dlg.frameGeometry())
+    finally:
+        dlg.close()
+
+
+def test_the_wheel_scrolls_and_changes_no_value(tab, monkeypatch):
+    from PyQt5.QtCore import QPoint, QPointF
+    from PyQt5.QtGui import QWheelEvent
+    monkeypatch.setattr(T._L2ConfigDialog, "_room", lambda self: 420)
+    dlg = shown(dialog(tab, "eth1", protocol="bfd"))
+    try:
+        page = dlg._scroll.widget()
+        fields = [f for kind in (T.QAbstractSpinBox, T.QComboBox)
+                  for f in page.findChildren(kind) if f.isVisible()]
+        assert len(fields) > 5
+
+        def values():
+            return [f.text() if hasattr(f, "text") else f.currentText()
+                    for f in fields]
+        before = values()
+        for f in fields:
+            f.clearFocus()
+            turn = QWheelEvent(
+                QPointF(5, 5), QPointF(f.mapToGlobal(QPoint(5, 5))),
+                QPoint(0, -120), QPoint(0, -120), Qt.NoButton, Qt.NoModifier,
+                Qt.NoScrollPhase, False)
+            QApplication.sendEvent(f, turn)
+            # Left for the scroll area. Qt hands on only what comes from a
+            # real mouse, so that it scrolls can't be seen here.
+            assert not turn.isAccepted()
+            assert f.focusPolicy() == Qt.StrongFocus
+        assert values() == before
     finally:
         dlg.close()
 
@@ -439,6 +568,44 @@ def test_stop_selected_only_with_a_session(tab):
     assert tab._stop_btn.isEnabled()
 
 
+def test_the_rows_buttons_mean_the_server_of_the_rows(tab, monkeypatch, sent):
+    """After a click on another server its answer takes a moment. "Stop"
+    went to the new server then, and "Stop all" stopped everything there."""
+    tab._on_refresh_ok(answer([session("a")], [heard("pim", "eth2")]), 200)
+    tab.win.server_url = "http://other:5050"
+    stops, asked = [], []
+    monkeypatch.setattr(tab, "_start_l2_stop_worker",
+                        lambda url, sids, all_flag: stops.append((url, sids)))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda _p, _t, text, *a: asked.append(text) or QMessageBox.Yes))
+    tab._table.cellWidget(0, tab.COL_ACTION).click()
+    tab._table.selectRow(0)
+    tab._stop_btn.click()
+    tab._stop_all_btn.click()
+    assert stops == [(URL, ["a"]), (URL, ["a"]), (URL, None)]
+    assert "tg-lab" in asked[0]
+    monkeypatch.setattr(T._L2ConfigDialog, "exec_", lambda self: (
+        self._on_accept(), self.result())[1])
+    tab._on_start_clicked(["eth2"], "pim")          # a row's button
+    assert sent[-1].url.startswith(URL)
+    pick(tab, 1, "eth7")
+    tab._on_start_clicked()                         # the bar's button
+    assert sent[-1].url.startswith("http://other:5050")
+    assert sent[-1].body["iface"] == "eth7"
+
+
+def test_a_large_selection_is_quick_to_restore(tab):
+    many = [session(f"s{n}") for n in range(500)]
+    tab._on_refresh_ok(answer(many), 200)
+    tab._table.selectAll()
+    calls = []
+    real = tab._update_buttons
+    tab._table.itemSelectionChanged.disconnect()
+    tab._table.itemSelectionChanged.connect(lambda: calls.append(1) or real())
+    tab._on_refresh_ok(answer(many[1:]), 200)
+    assert len(tab._chosen_rows()) == 499 and len(calls) < 5
+
+
 def test_a_hidden_row_is_never_stopped(tab, sent, said):
     tab._on_refresh_ok(answer([session("a"), session("b", iface="eth2")]), 200)
     tab._table.selectAll()
@@ -523,6 +690,37 @@ def test_rows_of_the_server_before_go_when_the_new_one_is_silent(tab):
     tab.win.server_url = tab._fetch_url = "http://other:5050"
     tab._on_refresh_failed("timeout", 0)
     assert tab._table.rowCount() == 0 and "timeout" in tab._info_label.text()
+
+
+def test_the_empty_table_says_only_what_is_known(tab):
+    def words():
+        return tab._empty_text()
+    assert "by themselves" in words()
+    tab._on_refresh_ok({"sessions": [], "peers": {"missing": True}}, 200)
+    assert "by themselves" not in words()
+    said = []
+    tab._empty.set_message = said.append
+    tab._on_refresh_failed("timeout", 0)
+    assert "not known" in said[-1] and "No L2 emulation" not in said[-1]
+
+
+def test_an_old_server_does_not_block_the_next_one(tab, monkeypatch, said):
+    tab._on_refresh_failed("nope", 404)
+    assert tab._unsupported and tab._timer.interval() == 60_000
+    opened = []
+    monkeypatch.setattr(T._L2ConfigDialog, "exec_",
+                        lambda self: opened.append(1) or 0)
+    tab._on_start_clicked()
+    assert not opened and said
+    tab.win.server_url = "http://other:5050"
+    tab._on_start_clicked()                 # not refused for the old one
+    assert opened == [1]
+    tab._fetch_url = "http://other:5050"
+    tab._on_refresh_failed("timeout", 0)
+    assert not tab._unsupported
+    assert tab._timer.interval() == tab.POLL_INTERVAL_MS
+    tab._on_refresh_failed("nope", 404)
+    assert tab._count_chip.text() == "unavailable"
 
 
 def test_a_server_without_peers_still_works(tab):

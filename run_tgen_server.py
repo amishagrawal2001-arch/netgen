@@ -17538,7 +17538,8 @@ try:
     _configure_l2_bp(
         require_role=require_role,
         # Defined further down; it is there when the first request comes.
-        lldp_neighbors=lambda: _lldp_neighbors_by_port())
+        lldp_neighbors=lambda: _lldp_neighbors_by_port(),
+        management_ports=_management_ifaces)
     app.register_blueprint(l2_bp)
 except Exception as _bp_err:
     logging.error(f"[L2] Blueprint registration failed: {_bp_err}")

@@ -26,7 +26,8 @@ Supported ``<protocol>`` values (v0.2.81): ``lacp``, ``lldp``,
 from __future__ import annotations
 
 import logging
-from typing import Callable, Optional
+import time
+from typing import Callable, Dict, Optional, Tuple
 
 from flask import Blueprint, jsonify, request
 
@@ -54,10 +55,18 @@ _require_role: Callable[[str], Callable] = _noop_role
 # {port: [neighbor, ...]} from the server's own LLDP service.
 _lldp_neighbors: Callable[[], dict] = dict
 
+# {port: why} for the ports that this request and the server's own traffic
+# go over. Raises when it can't be told.
+_management_ports: Optional[Callable[[], Dict[str, str]]] = None
+
 
 def configure(*, require_role: Optional[Callable] = None,
-              lldp_neighbors: Optional[Callable[[], dict]] = None) -> None:
-    global _require_role, _lldp_neighbors
+              lldp_neighbors: Optional[Callable[[], dict]] = None,
+              management_ports: Optional[Callable[[], Dict[str, str]]] = None,
+              ) -> None:
+    global _require_role, _lldp_neighbors, _management_ports
+    if management_ports is not None:
+        _management_ports = management_ports
     if require_role is not None:
         _require_role = require_role
     if lldp_neighbors is not None:
@@ -123,12 +132,18 @@ def _l2_start_impl(protocol):
         body = request.get_json(force=True, silent=True) or {}
     except Exception as exc:
         return jsonify({"error": f"bad JSON: {exc}"}), 400
+    if not isinstance(body, dict):
+        return jsonify({"error": "the request must be a JSON object"}), 400
 
     if "ifaces" in body:
         return _start_on_ports(proto, body)
     iface = body.get("iface")
     if not iface:
         return jsonify({"error": "missing field: iface"}), 400
+    if not isinstance(iface, str):
+        # A list belongs into "ifaces". Such a session could not send, and
+        # nothing could tell its peers.
+        return jsonify({"error": "iface must be the name of one port"}), 400
 
     factory_name, allowed_keys = _PROTOCOL_FACTORIES[proto]
     factory = getattr(_l2, factory_name, None)
@@ -232,6 +247,31 @@ def l2_peers():
     return _require_role("viewer")(_l2_peers_impl)()
 
 
+_protected_cache: Dict[Optional[str], Tuple[float, Optional[dict]]] = {}
+_PROTECTED_TTL = 15.0
+
+
+def _protected_ports() -> Optional[Dict[str, str]]:
+    """{port: why}, or None when the server can't tell. Asked with every
+    refresh of every client, and it runs a few commands: kept for a while,
+    for each client, as each may come in over another port."""
+    if _management_ports is None:
+        return None
+    who, now = request.remote_addr, time.monotonic()
+    at, ports = _protected_cache.get(who, (0.0, None))
+    if at and now - at < _PROTECTED_TTL:
+        return ports
+    try:
+        ports = _management_ports()
+    except Exception as exc:
+        logging.warning(f"[L2] the server's own ports are not known: {exc}")
+        ports = None
+    if len(_protected_cache) > 200:
+        _protected_cache.clear()
+    _protected_cache[who] = (now, ports)
+    return ports
+
+
 def _l2_peers_impl():
     sessions = _l2.list_sessions() if _l2 is not None else []
     if not _peers.supported():
@@ -246,10 +286,12 @@ def _l2_peers_impl():
     except Exception as exc:
         logging.warning(f"[L2] neighbors of the LLDP service: {exc}")
         lldp = {}
+    protected = _protected_ports()
     out = _peers.describe(
         sessions, _peers.FINDER.table.peers(), lldp,
-        _peers.port_facts(ports), _peers.FINDER.state())
-    out.update(supported=True, reason="")
+        _peers.port_facts(ports, protected), _peers.FINDER.state())
+    out.update(supported=True, reason="",
+               management_known=protected is not None)
     return jsonify(out), 200
 
 
