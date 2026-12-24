@@ -6650,7 +6650,7 @@ def apply_device():
                             tunnel["underlay_interface"] = interface_normalized
                         if not tunnel.get("overlay_interface"):
                             tunnel["overlay_interface"] = iface_name
-                        tunnel.setdefault("underlay_route_interface", iface_name)
+                        tunnel["underlay_route_interface"] = iface_name
                         if ipv4_gateway:
                             tunnel.setdefault("underlay_gateway", ipv4_gateway)
                         if ipv4_mask:
@@ -6666,7 +6666,7 @@ def apply_device():
                     vxlan_config["underlay_interface"] = interface_normalized
                 if not vxlan_config.get("overlay_interface"):
                     vxlan_config["overlay_interface"] = iface_name
-                vxlan_config.setdefault("underlay_route_interface", iface_name)
+                vxlan_config["underlay_route_interface"] = iface_name
                 if ipv4_gateway:
                     vxlan_config.setdefault("underlay_gateway", ipv4_gateway)
                 if ipv4_mask:
@@ -16393,7 +16393,7 @@ def get_interfaces():
             # Skip VXLAN-style bridges (br followed by numbers) on host - these come from containers
             # Skip VXLAN interfaces (vx* followed by numbers and dashes) on host - these come from containers
             is_vxlan_bridge = re.match(r'^br\d+$', name)  # Matches br5000, br5001, etc.
-            is_vxlan_interface = re.match(r'^vx\d+-\w+$', name)  # Matches vx5000-9d751a, vx5001-abc123, etc.
+            is_vxlan_interface = re.match(r'^(vx\d+-\w+|svi\d+)$', name)  # Matches vx5000-9d751a, svi5000, etc.
             
             if (name.startswith('vlan') or
                 (name.startswith('lo') and name != 'lo') or  # Skip lo* except 'lo' itself

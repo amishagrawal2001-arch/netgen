@@ -322,7 +322,6 @@ def make(lab, config, **where):  # noqa: F811
 
 
 @pytest.mark.parametrize("config, name", [
-    ({}, "vlan100"),
     ({"vlan_id": 300, "vxlan_interface": "vlan100"}, "vlan100"),
     ({"vlan_id": 300, "vni": 77}, "br77"),
     ({"vlan_id": 300, "vni": 77}, "veth77")])
@@ -336,6 +335,17 @@ def test_no_tunnel_takes_over_the_way_to_the_server(tunnel, config, name):
         assert made["success"] is False
         assert f"the server itself is reached over {name}" in made["error"]
     assert changes(tunnel) == []
+
+
+def test_a_tunnel_with_the_number_of_the_management_vlan(tunnel):
+    """Its SVI was vlan100 too: the server lost its address to the tunnel, and
+    the VLAN when the tunnel was removed. Then such a tunnel was refused."""
+    where = {"container_name": "c", "frr_manager": tunnel.frr}
+    assert make(tunnel, TUNNEL, **where)["success"]
+    assert "ip link add svi5000 link br5000 type vlan id 100" in changes(tunnel)
+    from utils import vxlan
+    vxlan.tear_down_vxlan_interface("d1", TUNNEL, **where)
+    assert touched(tunnel, "vlan100") == []
 
 
 @pytest.mark.parametrize("inside", [True, False], ids=["container", "host"])

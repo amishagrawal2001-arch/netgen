@@ -143,7 +143,8 @@ def validate_config(config: Dict[str, Any]) -> List[str]:
 
 
 def _pick_unique_vxlan_iface(vni: Any, device_id: str,
-                             existing_name: Optional[str] = None) -> str:
+                             existing_name: Optional[str] = None,
+                             local_ip: Optional[str] = None) -> str:
     """v0.5.373 (audit vxlan-iface-name-truncation-collision):
     build a unique VXLAN interface name in the IFNAMSIZ (15-char)
     limit, avoiding collisions with interfaces already on the
@@ -196,8 +197,11 @@ def _pick_unique_vxlan_iface(vni: Any, device_id: str,
             _rot = (_seed[_seed_len_max // 2:] + _seed[:_seed_len_max // 2])
             _candidates.append(_base + _rot[:_seed_len_max])
 
+    # An Apply without the name, for a tunnel that is there: Linux makes no
+    # second one with the same VNI. The address tells whose it is.
+    _own = _find_vxlan_interfaces_by_vni(vni, local_ip) if local_ip else []
     for _name in _candidates:
-        if len(_name) <= 15 and not _interface_exists(_name):
+        if len(_name) <= 15 and (_name in _own or not _interface_exists(_name)):
             return _name
 
     # Last-resort: numeric suffix. Try vxN, vxN-2, vxN-3, ... up
@@ -227,14 +231,30 @@ def _remote_in_local_subnet(local_ip: str, remote_ip: str, prefix_len: Any) -> b
         return False
 
 
+def _svi_name(vni: Any, vlan_id: Any) -> str:
+    """The interface with the address of the tunnel (bridge_svi_ip). It was
+    called vlan100 on VLAN 100, as is the VLAN of a card, and one that was
+    already there lost its address to the tunnel and went away with it."""
+    return f"svi{vni}" if vlan_id and vlan_id > 0 else f"br{vni}"
+
+
+def _way_out(config: Dict[str, Any]) -> str:
+    """The interface that the packets of the tunnel leave by. A device on a
+    VLAN has its address there: over the card they would go without the tag."""
+    from utils.vlan_names import vlan_interface
+    card = config.get("underlay_interface") or ""
+    own = str(config.get("underlay_route_interface") or "").split("@")[0]
+    vlan = re.match(r"vlan(\d+)", own)
+    return vlan_interface(vlan[1], card) if vlan and own != card else card
+
+
 def _names_of_the_server(device_id: str, config: Dict[str, Any]) -> List[str]:
     """Which of the names that this tunnel makes and deletes are the server's
-    own way in. The containers use the server's network, so a tunnel with the
-    number of the management VLAN would take that one over."""
+    own way in. The containers use the server's network."""
     from utils.frr_docker import is_the_servers
     vni, vlan_id = config.get("vni"), config.get("vlan_id")
     names = [config.get("vxlan_interface"), vni and f"br{vni}",
-             vni and f"veth{vni}", vlan_id and f"vlan{vlan_id}"]
+             vni and f"veth{vni}", vni and _svi_name(vni, vlan_id)]
     return [name for name in names if name and is_the_servers(name, device_id)]
 
 
@@ -258,7 +278,7 @@ def ensure_vxlan_interface(
     vni = config["vni"]
     remote_peers = config.get("remote_peers") or []
     local_ip = config.get("local_ip")
-    underlay = config.get("underlay_interface")
+    underlay = _way_out(config)
     udp_port = config.get("udp_port", 4789)
 
     if not remote_peers:
@@ -279,7 +299,7 @@ def ensure_vxlan_interface(
         # pick an actually-unique name — see _pick_unique_vxlan_iface.
         vxlan_iface = _pick_unique_vxlan_iface(
             vni, device_id,
-            existing_name=config.get("vxlan_interface"),
+            existing_name=config.get("vxlan_interface"), local_ip=local_ip,
         )
         config["vxlan_interface"] = vxlan_iface
         remote_ip = remote_peers[0]
@@ -318,7 +338,7 @@ def ensure_vxlan_interface(
     # rotates the seed until it finds a genuinely free name.
     vxlan_iface = _pick_unique_vxlan_iface(
         vni, device_id,
-        existing_name=config.get("vxlan_interface"),
+        existing_name=config.get("vxlan_interface"), local_ip=local_ip,
     )
     config["vxlan_interface"] = vxlan_iface
     remote_ip = remote_peers[0]
@@ -421,12 +441,12 @@ def tear_down_vxlan_interface(
     iface = config.get("vxlan_interface")
     vni = config.get("vni")
     vlan_id = config.get("vlan_id")
+    svi_name = _svi_name(vni, vlan_id)
     kept = _names_of_the_server(device_id, config)
     if kept:
         logger.error("[VXLAN CLEANUP] %s stays: the server is reached over it",
                      ", ".join(kept))
         iface = None if iface in kept else iface
-        vlan_id = None if f"vlan{vlan_id}" in kept else vlan_id
 
     if not iface and vni:
         # Interface name format: vx{vni}-{device_id_prefix}
@@ -613,59 +633,16 @@ def tear_down_vxlan_interface(
                 except Exception as bridge_exc:
                     logger.warning("[VXLAN CLEANUP] ❌ Exception while removing bridge %s: %s", bridge_name, bridge_exc)
             
-            # Step 5: Remove bridge SVI configuration from FRR (if it exists)
-            # Also remove VLAN subinterface SVI if it exists (for VLAN-aware bridges)
-            if bridge_name:
-                # Remove VLAN subinterface SVI if VLAN-aware mode was used
-                if vlan_id and vlan_id > 0:
-                    vlan_svi_name = f"vlan{vlan_id}"
-                    # Remove VLAN subinterface SVI configuration from FRR if it exists
-                    try:
-                        _run_vtysh(frr_manager, container_name, [
-                            "configure terminal",
-                            f"interface {vlan_svi_name}",
-                            "shutdown",
-                            "no ip address",
-                            "exit",
-                            "end"
-                        ])
-                        logger.info("[VXLAN CLEANUP] Removed VLAN subinterface %s SVI configuration from FRR", vlan_svi_name)
-                    except Exception as vlan_svi_remove_exc:
-                        # VLAN subinterface SVI might not exist in FRR
-                        error_msg = str(vlan_svi_remove_exc).lower()
-                        if "not found" in error_msg or "does not exist" in error_msg or "no such" in error_msg:
-                            logger.debug("[VXLAN CLEANUP] VLAN subinterface %s SVI configuration does not exist in FRR", vlan_svi_name)
-                        else:
-                            logger.debug("[VXLAN CLEANUP] Failed to remove VLAN subinterface %s SVI from FRR (non-critical): %s", vlan_svi_name, vlan_svi_remove_exc)
-                    
-                    # Remove VLAN subinterface at kernel level
-                    try:
-                        _container_ip(frr_manager, container_name, ["ip", "link", "del", vlan_svi_name])
-                        logger.info("[VXLAN CLEANUP] Removed VLAN subinterface %s", vlan_svi_name)
-                    except Exception as vlan_svi_del_exc:
-                        # VLAN subinterface might not exist
-                        if "Cannot find device" not in str(vlan_svi_del_exc) and "does not exist" not in str(vlan_svi_del_exc):
-                            logger.debug("[VXLAN CLEANUP] Failed to remove VLAN subinterface %s (non-critical): %s", vlan_svi_name, vlan_svi_del_exc)
-                
-                # Remove bridge SVI configuration from FRR (if it exists)
+            # Step 5: FRR forgets them too. It keeps the address of an interface
+            # that is gone, and sets it again when one of that name comes. The
+            # SVI on the bridge went away with the bridge.
+            for name in dict.fromkeys(n for n in (iface, bridge_name and svi_name, bridge_name) if n and n not in kept):
                 try:
                     _run_vtysh(frr_manager, container_name, [
-                        "configure terminal",
-                        f"interface {bridge_name}",
-                        "shutdown",
-                        "no ip address",
-                        "exit",
-                        "end"
-                    ])
-                    logger.info("[VXLAN CLEANUP] Removed bridge %s SVI configuration from FRR", bridge_name)
-                except Exception as svi_remove_exc:
-                    # SVI might not exist or interface might not be configured, which is fine
-                    error_msg = str(svi_remove_exc).lower()
-                    if "not found" in error_msg or "does not exist" in error_msg or "no such" in error_msg:
-                        logger.debug("[VXLAN CLEANUP] Bridge %s SVI configuration does not exist in FRR", bridge_name)
-                    else:
-                        logger.debug("[VXLAN CLEANUP] Failed to remove bridge %s SVI from FRR (non-critical): %s", bridge_name, svi_remove_exc)
-            
+                        "configure terminal", f"no interface {name}", "end"])
+                except Exception as frr_exc:
+                    logger.debug("[VXLAN CLEANUP] Could not remove %s from FRR (non-critical): %s", name, frr_exc)
+
             return True
         except Exception as exc:
             logger.warning("[VXLAN CLEANUP] Failed to tear down VXLAN in container %s: %s", container_name, exc)
@@ -876,6 +853,9 @@ def _ensure_vxlan_in_container_iproute(
                 
                 if has_remote_only:
                     logger.info("[VXLAN] Interface %s exists but only has 'remote', needs recreation with multicast group for Type-3 routes", iface)
+                    needs_recreation = True
+                elif f" dev {underlay} ".lower() not in f"{vxlan_line} ":
+                    logger.info("[VXLAN] Interface %s does not use %s, needs recreation", iface, underlay)
                     needs_recreation = True
                 elif has_nolearning:
                     logger.info("[VXLAN] Interface %s exists with 'nolearning' flag, needs recreation with MAC learning enabled for L2 VNI", iface)
@@ -1171,24 +1151,11 @@ def _ensure_vxlan_in_container_iproute(
                         # VLAN 1 might not exist, which is fine
                         pass
                     
-                    # Add specified VLAN to bridge
-                    _container_ip(
-                        frr_manager,
-                        container_name,
-                        [
-                            "bridge",
-                            "vlan",
-                            "add",
-                            "vid",
-                            str(vlan_id),
-                            "dev",
-                            bridge_name,
-                            "self",
-                            "pvid",
-                            "untagged",
-                        ],
-                    )
-                    logger.info("[VXLAN] Added VLAN %s to bridge %s (self pvid)", vlan_id, bridge_name)
+                    # Tagged: the SVI below is a VLAN interface on the bridge and
+                    # gets no frame that comes without the tag.
+                    _container_ip(frr_manager, container_name, [
+                        "bridge", "vlan", "add", "vid", str(vlan_id), "dev", bridge_name, "self"])
+                    logger.info("[VXLAN] Added VLAN %s to bridge %s (self, tagged)", vlan_id, bridge_name)
                 except Exception as vlan_exc:
                     logger.warning("[VXLAN] Failed to configure VLAN-aware mode on bridge %s: %s", bridge_name, vlan_exc)
             
@@ -1248,66 +1215,12 @@ def _ensure_vxlan_in_container_iproute(
                 _container_ip(frr_manager, container_name, ["ip", "link", "set", veth_name, "up"])
                 _container_ip(frr_manager, container_name, ["ip", "link", "set", veth_peer, "up"])
                 
-                # Add IP address to veth interface to trigger MAC learning and route generation.
-                # v0.5.263 (audit VXLAN-4): derive the last-octet
-                # from a stable hash of device_id so multiple
-                # devices with loopbacks in the same /24 (common in
-                # fabric loopback pools like 192.255.0.0/24) don't
-                # all collide on `<net>.10/24`. Pre-fix, only the
-                # first device's veth got the IP; every subsequent
-                # `ip addr add` failed with "File exists" (silently
-                # swallowed) → subsequent devices' L2 VNIs had no
-                # ARP entries → no Type-2 routes generated. Use a
-                # deterministic per-device suffix in [11, 250] to
-                # stay well clear of common .1 (gateway) and .10
-                # (legacy behavior for backward-compat when only one
-                # device is in the subnet).
-                # v0.5.363 (audit vxlan-veth-ip-assumes-v4, A6): pre-fix,
-                # `veth_ip = f"{local_ip.rsplit('.', 1)[0]}.{_suffix}/24"`
-                # built the veth IP by string-slicing the last octet.
-                # For an IPv6 VTEP (`local_ip=2001:db8::10`) this
-                # produces nonsense (`2001:db8:.11/24`), `ip addr add`
-                # rejects it, the except-swallow hides the failure, and
-                # the L2 VNI has no ARP anchor → Type-2 EVPN routes
-                # never generate. Now: detect family and build a
-                # family-appropriate host address, or skip the veth-IP
-                # step entirely for v6 (netgen's v6 EVPN path doesn't
-                # need the same anchor shape — see v0.5.263 IPv6 EVPN
-                # for that plumbing).
-                try:
-                    import hashlib as _hashlib
-                    import ipaddress as _ipa
-                    _digest = int(_hashlib.md5(str(device_id).encode()).hexdigest()[:8], 16)
-                    _suffix = 11 + (_digest % 240)  # [11, 250]
-                    try:
-                        _local_addr = _ipa.ip_address(str(local_ip).split("/")[0])
-                    except (ValueError, _ipa.AddressValueError):
-                        _local_addr = None
-                    if _local_addr is not None and _local_addr.version == 4:
-                        veth_ip = f"{local_ip.rsplit('.', 1)[0]}.{_suffix}/24"
-                        _container_ip(frr_manager, container_name, ["ip", "addr", "add", veth_ip, "dev", veth_name])
-                        logger.debug("[VXLAN] Added IPv4 address %s to veth interface %s (device=%s)", veth_ip, veth_name, device_id)
-                    elif _local_addr is not None and _local_addr.version == 6:
-                        # v6 VTEP: skip the v4 anchor step. v0.5.263's
-                        # IPv6 EVPN plumbing installs ND anchors via a
-                        # different code path.
-                        logger.debug(
-                            "[VXLAN] v0.5.363: local_ip %s is IPv6 — "
-                            "skipping v4-shaped veth anchor (would build "
-                            "malformed address). v6 ND anchors go via the "
-                            "v0.5.263 EVPN path.",
-                            local_ip,
-                        )
-                    else:
-                        logger.debug(
-                            "[VXLAN] v0.5.363: local_ip %r could not be "
-                            "parsed as v4 or v6; skipping veth anchor.",
-                            local_ip,
-                        )
-                except Exception as veth_ip_exc:
-                    if "File exists" not in str(veth_ip_exc):
-                        logger.debug("[VXLAN] Could not add IP address to veth interface (non-critical): %s", veth_ip_exc)
-                
+                # No address on it. v0.5.263 wanted one next to local_ip, "for the
+                # Type-2 routes", and never set it. FRR announces the MACs without
+                # it, and a second connected route for the network of local_ip
+                # leads the server's own packets into this pair: with local_ip in
+                # the management network nobody reaches the server any more.
+
                 # Configure VLAN on veth interface if VLAN-aware mode is enabled
                 if vlan_id and vlan_id > 0:
                     try:
@@ -1444,7 +1357,7 @@ def _ensure_vxlan_in_container_iproute(
             if vlan_id and vlan_id > 0:
                 # VLAN-aware mode: Create VLAN subinterface as SVI (per FRR EVPN best practices)
                 # According to FRR docs: "In Linux an SVI can either be a traditional bridge or a VLAN subinterface of a VLAN-aware bridge"
-                vlan_svi_name = f"vlan{vlan_id}"
+                vlan_svi_name = _svi_name(vni, vlan_id)
                 try:
                     # Check if VLAN subinterface already exists
                     try:
@@ -1485,6 +1398,9 @@ def _ensure_vxlan_in_container_iproute(
                 except Exception as vlan_svi_exc:
                     logger.warning("[VXLAN] Failed to create VLAN subinterface for SVI, falling back to bridge: %s", vlan_svi_exc)
                     svi_interface = bridge_name
+                    # The bridge itself takes only frames without a tag.
+                    _container_ip(frr_manager, container_name, [
+                        "bridge", "vlan", "add", "vid", str(vlan_id), "dev", bridge_name, "self", "pvid", "untagged"])
             
             # Flush any existing addresses on SVI interface before adding SVI IP (ensures clean state)
             try:
@@ -1516,33 +1432,9 @@ def _ensure_vxlan_in_container_iproute(
                 logger.error("[VXLAN] ❌ Failed to configure interface %s in FRR: %s", svi_interface, str(frr_iface_exc))
                 # Don't raise - kernel-level IP is already set, FRR might pick it up automatically
             
-            # Force EVPN daemon to re-evaluate SVI association by toggling advertise-all-vni
-            # This is a workaround for FRR issue where EVPN daemon doesn't immediately recognize SVI
-            # Try common ASNs (65000 is the default in OSTG)
-            try:
-                bgp_asns = ["65000", "65001"]  # Try common ASNs
-                toggled = False
-                for bgp_asn in bgp_asns:
-                    try:
-                        _run_vtysh(frr_manager, container_name, [
-                            "configure terminal",
-                            f"router bgp {bgp_asn}",
-                            "address-family l2vpn evpn",
-                            "no advertise-all-vni",
-                            "advertise-all-vni",
-                            "exit-address-family",
-                            "end"
-                        ])
-                        logger.debug("[VXLAN] Toggled advertise-all-vni to force EVPN SVI recognition (ASN: %s)", bgp_asn)
-                        toggled = True
-                        break
-                    except Exception:
-                        continue  # Try next ASN
-                if not toggled:
-                    logger.debug("[VXLAN] Could not toggle advertise-all-vni (ASN not found)")
-            except Exception as toggle_exc:
-                logger.debug("[VXLAN] Failed to toggle advertise-all-vni (non-critical): %s", toggle_exc)
-            
+            # advertise-all-vni is for the BGP step, which knows the AS and the VRF
+            # of the device: FRR takes it in one BGP instance only.
+
             logger.info("[VXLAN] Configured %s as SVI with IP %s for L2 VNI recognition", svi_interface, svi_ip_str)
             logger.info("[VXLAN] VNI %s should now be recognized as L2 by FRR for EVPN route generation", vni)
             if vlan_id and vlan_id > 0:
@@ -1647,9 +1539,7 @@ def _ensure_vxlan_in_container_iproute(
 
             # Only add/replace static route if required
             if needs_route:
-                route_iface = vxlan_config.get("underlay_route_interface") if vxlan_config else None
-                if not route_iface:
-                    route_iface = underlay
+                route_iface = underlay
                 route_cmd = ["ip", "route", "replace", f"{remote_ip}/32"]
                 if local_prefix and _remote_in_local_subnet(local_ip, remote_ip, local_prefix):
                     route_cmd.extend(["dev", route_iface])
@@ -2256,7 +2146,7 @@ def _ensure_vxlan_in_container_iproute(
             svi_interface_for_arp = bridge_name  # Default: use bridge
             if vlan_id and vlan_id > 0:
                 # For VLAN-aware bridges, use VLAN subinterface for ARP entries (consistent with SVI)
-                svi_interface_for_arp = f"vlan{vlan_id}"
+                svi_interface_for_arp = _svi_name(vni, vlan_id)
                 # Check if VLAN subinterface exists (it should if SVI was configured above)
                 try:
                     container = frr_manager.client.containers.get(container_name)
@@ -2264,7 +2154,7 @@ def _ensure_vxlan_in_container_iproute(
                     if check_result.returncode != 0:
                         # VLAN subinterface doesn't exist, fall back to bridge
                         svi_interface_for_arp = bridge_name
-                        logger.debug("[VXLAN] VLAN subinterface %s not found, using bridge %s for ARP", f"vlan{vlan_id}", bridge_name)
+                        logger.debug("[VXLAN] VLAN subinterface %s not found, using bridge %s for ARP", _svi_name(vni, vlan_id), bridge_name)
                 except Exception:
                     svi_interface_for_arp = bridge_name
             
@@ -2631,7 +2521,7 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
         vlan_id = config.get("vlan_id")
         svi_interface = bridge_name  # Default: bridge
         if vlan_id and vlan_id > 0:
-            svi_interface = f"vlan{vlan_id}"
+            svi_interface = _svi_name(vni, vlan_id)
             logger.debug("[VXLAN ARP/FDB] VLAN-aware mode: checking SVI IP on %s", svi_interface)
         
         ip_result = container.exec_run(["ip", "addr", "show", svi_interface])
@@ -2803,26 +2693,26 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
             # Determine SVI interface for ARP entries (VLAN subinterface if VLAN-aware, bridge otherwise)
             svi_interface_for_arp = bridge_name  # Default: bridge
             if vlan_id and vlan_id > 0:
-                svi_interface_for_arp = f"vlan{vlan_id}"
+                svi_interface_for_arp = _svi_name(vni, vlan_id)
                 # Verify VLAN subinterface exists
                 try:
                     check_result = container.exec_run(["ip", "link", "show", svi_interface_for_arp])
                     # Docker SDK uses exit_code, not returncode
                     exit_code = check_result.exit_code if hasattr(check_result, 'exit_code') else (check_result.returncode if hasattr(check_result, 'returncode') else 0)
                     if exit_code != 0:
-                        logger.warning("[VXLAN ARP/FDB] VLAN subinterface %s not found, will try to create ARP on bridge %s", f"vlan{vlan_id}", bridge_name)
+                        logger.warning("[VXLAN ARP/FDB] VLAN subinterface %s not found, will try to create ARP on bridge %s", _svi_name(vni, vlan_id), bridge_name)
                         svi_interface_for_arp = bridge_name
                     else:
                         logger.debug("[VXLAN ARP/FDB] Using VLAN subinterface %s for ARP entries", svi_interface_for_arp)
                 except Exception as check_exc:
-                    logger.warning("[VXLAN ARP/FDB] Error checking VLAN subinterface %s: %s, using bridge", f"vlan{vlan_id}", check_exc)
+                    logger.warning("[VXLAN ARP/FDB] Error checking VLAN subinterface %s: %s, using bridge", _svi_name(vni, vlan_id), check_exc)
                     svi_interface_for_arp = bridge_name
             
             # Configure permanent ARP entry
-            # CRITICAL: Delete any existing zebra-managed ARP entry first on BOTH vlan100 AND br5000
+            # CRITICAL: Delete any existing zebra-managed ARP entry first on BOTH the SVI AND the bridge
             # Zebra might have created it on either interface
             interfaces_to_check = [svi_interface_for_arp]
-            if vlan_id and vlan_id > 0 and svi_interface_for_arp == f"vlan{vlan_id}":
+            if vlan_id and vlan_id > 0 and svi_interface_for_arp != bridge_name:
                 # Also check bridge in case zebra created entry there
                 interfaces_to_check.append(bridge_name)
             
@@ -3037,7 +2927,7 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                     if not is_loopback:
                         try:
                             # Get underlay interface from config
-                            underlay_interface = config.get("underlay_interface")
+                            underlay_interface = _way_out(config)
                             if not underlay_interface:
                                 # Try to find the interface that has the BGP neighbor IP
                                 # This is typically the interface used for BGP peering
@@ -3246,21 +3136,21 @@ def configure_vxlan_arp_fdb_from_evpn(device_id: str, vxlan_config: Dict[str, An
                     # Configure ARP entry using fallback MAC
                     svi_interface_for_arp = bridge_name  # Default: bridge
                     if vlan_id and vlan_id > 0:
-                        svi_interface_for_arp = f"vlan{vlan_id}"
+                        svi_interface_for_arp = _svi_name(vni, vlan_id)
                         # Verify VLAN subinterface exists
                         try:
                             check_result = container.exec_run(["ip", "link", "show", svi_interface_for_arp])
                             exit_code = check_result.exit_code if hasattr(check_result, 'exit_code') else (check_result.returncode if hasattr(check_result, 'returncode') else 0)
                             if exit_code != 0:
-                                logger.warning("[VXLAN ARP/FDB] VLAN subinterface %s not found, will try to create ARP on bridge %s", f"vlan{vlan_id}", bridge_name)
+                                logger.warning("[VXLAN ARP/FDB] VLAN subinterface %s not found, will try to create ARP on bridge %s", _svi_name(vni, vlan_id), bridge_name)
                                 svi_interface_for_arp = bridge_name
                         except Exception as check_exc:
-                            logger.warning("[VXLAN ARP/FDB] Error checking VLAN subinterface %s: %s, using bridge", f"vlan{vlan_id}", check_exc)
+                            logger.warning("[VXLAN ARP/FDB] Error checking VLAN subinterface %s: %s, using bridge", _svi_name(vni, vlan_id), check_exc)
                             svi_interface_for_arp = bridge_name
                     
                     # Delete any existing zebra-managed ARP entry first
                     interfaces_to_check = [svi_interface_for_arp]
-                    if vlan_id and vlan_id > 0 and svi_interface_for_arp == f"vlan{vlan_id}":
+                    if vlan_id and vlan_id > 0 and svi_interface_for_arp != bridge_name:
                         interfaces_to_check.append(bridge_name)
                     
                     for iface in interfaces_to_check:

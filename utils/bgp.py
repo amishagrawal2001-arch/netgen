@@ -1053,6 +1053,9 @@ def _vtysh_output_has_error(output: str) -> bool:
         # Warnings are advisory, not command-rejections.
         if _stripped.lower().startswith("% warning"):
             continue
+        # An Apply sends the route targets of the tunnels again.
+        if _stripped.lower().startswith("% rt specified already configured"):
+            continue
         for _mark in _VTYSH_ERROR_MARKERS:
             if _mark.lower() in _stripped.lower():
                 return True
@@ -1501,6 +1504,19 @@ def _bgp_blocks(running_config: str) -> List[tuple]:
         elif raw.strip() not in ("exit", "exit-vrf", "end"):
             blocks.append((" ".join(raw.split()), []))
     return blocks
+
+
+def _leave_evpn_to_the_vrf(container) -> None:
+    """Delete the BGP instance without a VRF, if it has no neighbors: the one
+    of the image's template, always AS 65000. FRR takes advertise-all-vni in
+    one instance only, and while this one is there, in no other. For a device
+    with another AS execute_vtysh_command() deletes it already."""
+    ran = container.exec_run(["vtysh", "-c", "show running-config"])
+    text = ran.output.decode("utf-8", "ignore") if isinstance(ran.output, bytes) else str(ran.output or "")
+    for header, lines in _bgp_blocks(text):
+        match = _BGP_HEADER_RE.fullmatch(header)
+        if match and not match.group(2) and not any(line.split()[0] == "neighbor" for line in lines):
+            _exec_vtysh_lines(container, ["configure terminal", f"no {header}", "end"])
 
 
 def _device_bgp_blocks(running_config: str, vrf_name: str) -> List[Dict[str, Any]]:
@@ -2225,6 +2241,9 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                         vtysh_commands[1:1] = route_map_block
                     logging.info(f"[BGP EVPN] Created PERMIT_ALL_EVPN route-map for EVPN route advertisement")
                     
+                    if " vrf " in router_clause:
+                        _leave_evpn_to_the_vrf(container)
+
                     # Configure EVPN address-family - SINGLE block with all neighbors and VNIs
                     # CRITICAL: All EVPN configuration must be in ONE address-family block
                     evpn_commands = [

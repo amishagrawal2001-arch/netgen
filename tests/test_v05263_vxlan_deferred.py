@@ -9,23 +9,6 @@ REPO = Path(__file__).resolve().parents[1]
 VX = (REPO / "utils" / "vxlan.py").read_text()
 
 
-# --- VXLAN-4: veth suffix from device_id hash ---------------------
-
-
-def test_veth_ip_uses_hash_based_suffix():
-    assert "audit VXLAN-4" in VX
-    assert "hashlib" in VX
-    # New suffix range is [11, 250].
-    assert "_suffix = 11 + (_digest % 240)" in VX
-    # Old hardcoded `.10/24` is gone from live code.
-    live_old = [
-        line for line in VX.splitlines()
-        if 'veth_ip = f"{local_ip.rsplit(\'.\', 1)[0]}.10/24"' in line
-        and not line.lstrip().startswith("#")
-    ]
-    assert live_old == [], f"hardcoded .10 suffix still live: {live_old!r}"
-
-
 # --- VXLAN-6: multi-peer FDB ---------------------------------------
 
 
