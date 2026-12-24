@@ -13,6 +13,9 @@ import re
 import subprocess
 import sys
 import tarfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -355,9 +358,55 @@ def test_the_ai_settings_are_written_in_one_place_only():
     text = (REPO / "run_tgen_server.py").read_text()
     route = text[text.index("def set_ai_settings():"):]
     route = route[:route.index("# Initialize AI Troubleshooting")]
-    assert "_save_ai_settings(ai_settings)" in route
+    assert "_persist_ai_settings(ai_settings)" in route
+    assert '"persisted": persisted' in route and '"message": message' in route
     assert "open(" not in route
     assert text.count('"/opt/OSTG/source_ai_settings.sh"') == 1
+
+
+def test_two_people_save_the_ai_settings_at_once(server, monkeypatch,
+                                                 tmp_path):
+    """One save failed, and both were told that it worked. The settings of
+    the first one could also be missing in the file."""
+    path = tmp_path / "ai.env"
+    monkeypatch.setenv("NETGEN_AI_SETTINGS_PATH", str(path))
+    monkeypatch.setattr(server.srv, "_OLD_AI_SCRIPT", str(tmp_path / "none"))
+    settings, faults = {}, []
+
+    def save(name):
+        for n in range(200):
+            settings[name] = f"{name}-{n}"
+            try:
+                server.srv._save_ai_settings(settings)
+                if f"{name}-{n}'" not in path.read_text():
+                    faults.append(f"{name}-{n} is not in the file")
+            except OSError as exc:
+                faults.append(str(exc))
+    people = [threading.Thread(target=save, args=(name,))
+              for name in ("openai_api_key", "openai_api_base")]
+    for p in people:
+        p.start()
+    for p in people:
+        p.join()
+    assert faults == []
+
+
+def test_ai_settings_that_were_not_saved_are_not_called_saved(
+        server, monkeypatch, tmp_path):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("NETGEN_AI_SETTINGS_PATH", str(tmp_path / "file/ai.env"))
+    saved, text = server.srv._persist_ai_settings({"openai_api_key": "sk-x"})
+    assert saved is False
+    assert "could not save them" in text and "gone after a restart" in text
+    assert "sk-x" not in text
+
+
+def test_no_part_of_the_ai_key_is_in_the_log():
+    """main() holds the route, so it is read and not called."""
+    text = (REPO / "run_tgen_server.py").read_text()
+    for line in re.findall(r"logging\.\w+\(f?\"\[AI.*", text):
+        assert not re.search(r"\{(api_key|key)\b|preview|length", line), line
+    assert not re.search(r"api_key\[", text)
 
 
 @pytest.mark.parametrize("path", [
@@ -435,6 +484,23 @@ def test_measurements_are_limited(locked, samplers):
     assert status == 503 and "too many" in answer["error"]
     assert len(samplers) == 64
     assert latency(locked, OPERATOR, "iface=ens2f0&udp_port=1")[0] == 200
+
+
+def test_many_measurements_at_once_are_limited_too(locked, samplers,
+                                                   monkeypatch):
+    from utils import latency_sampler
+    start = latency_sampler.LatencySampler.start
+    monkeypatch.setattr(latency_sampler.LatencySampler, "start",
+                        lambda self: (time.sleep(0.01), start(self))[1])
+    with ThreadPoolExecutor(100) as pool:
+        answers = list(pool.map(
+            lambda port: latency(locked, OPERATOR,
+                                 f"iface=ens2f0&udp_port={port}"),
+            range(1, 101)))
+    assert len(samplers) == 64
+    assert [status for status, _ in answers].count(200) == 64
+    for status, answer in answers:
+        assert status == 200 or "too many places" in answer["error"]
 
 
 def test_the_own_token_works_only_on_the_server(locked):

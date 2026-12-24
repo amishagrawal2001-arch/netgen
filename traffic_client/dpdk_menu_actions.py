@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
+from utils.dpdk_orchestrator import with_true_iommu
 from utils.server_errors import body_reason, response_reason
 
 logger = logging.getLogger(__name__)
@@ -98,7 +99,7 @@ class _DpdkApiWorker(QThread):
                 self.done.emit(None, f"Unsupported HTTP method: {self.method}")
                 return
             try:
-                data = resp.json()
+                data = with_true_iommu(resp.json())
                 if not isinstance(data, dict):
                     data = {"_value": data}
             except Exception:
@@ -846,7 +847,7 @@ class TrafficGenClientDPDKMenuActions():
         try:
             response = requests.get(f"{address}/api/dpdk/status", timeout=3)
             if response.status_code == 200:
-                status_data = response.json()
+                status_data = with_true_iommu(response.json())
                 current_iommu_enabled = status_data.get('iommu_enabled', False)
                 iommu_details = status_data.get('iommu_details', '')
                 
@@ -1305,7 +1306,7 @@ class TrafficGenClientDPDKMenuActions():
         try:
             response = requests.get(f"{address}/api/dpdk/status", timeout=3)
             if response.status_code == 200:
-                status_data = response.json()
+                status_data = with_true_iommu(response.json())
                 current_iommu_enabled = status_data.get('iommu_enabled', False)
                 iommu_details = status_data.get('iommu_details', '')
                 

@@ -254,3 +254,25 @@ def test_chip_silent_on_non_200(make_chip, monkeypatch):
                             status_code=503, json=lambda: {}, text=""))
     chip.refresh(synchronous=True)
     assert chip.state() == "amber"  # unchanged
+
+
+# A server whose BIOS has the IOMMU off. For released clients it says
+# "enabled" when the boot options ask for it; the truth is in iommu_active.
+ONLY_ASKED_FOR = {"iommu_enabled": True, "iommu_active": False}
+
+
+def test_the_client_goes_by_what_the_kernel_really_does(
+        make_chip, monkeypatch, qapp):
+    chip, _ = make_chip(payload={**_ready_payload(), **ONLY_ASKED_FOR})
+    chip.refresh(synchronous=True)
+    assert chip.last_payload()["iommu_enabled"] is False
+    from traffic_client import dpdk_menu_actions as menu
+    # Every window asks through this one; a server up to now has no such key.
+    for body, wanted in ((ONLY_ASKED_FOR, False), ({"iommu_enabled": True}, True)):
+        monkeypatch.setattr(menu.requests, "get", lambda *a, **k: SimpleNamespace(
+            status_code=200, json=lambda body=body: dict(body), text=""))
+        got = []
+        worker = menu._DpdkApiWorker("GET", "http://x/api/dpdk/status")
+        worker.done.connect(lambda data, _err: got.append(data))
+        worker.run()
+        assert got[0]["iommu_enabled"] is wanted

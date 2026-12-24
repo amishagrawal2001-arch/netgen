@@ -186,7 +186,10 @@ def test_iommu_state_comes_from_the_kernel(
     for name in in_use:
         put(f"{admin_status.SYS_IOMMU}/{name}")
     status, health = get(server, "/api/dpdk/status"), get(server)
-    assert status["iommu_enabled"] is health["iommu"]["enabled"] is enabled
+    assert status["iommu_active"] is health["iommu"]["enabled"] is enabled
+    # A released client asks for a reboot, again and again, while this is
+    # false. That helps only when the boot option is missing.
+    assert status["iommu_enabled"] is (enabled or "iommu=on" in options)
     assert words in status["iommu_details"]
     assert health["iommu"]["cmdline_excerpt"] == options
 

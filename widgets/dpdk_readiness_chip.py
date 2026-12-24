@@ -33,6 +33,7 @@ import requests
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QWidget
 
+from utils.dpdk_orchestrator import with_true_iommu
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ class _DpdkStatusFetchThread(QThread):
             self.failed.emit(f"HTTP {r.status_code}")
             return
         try:
-            payload = r.json() or {}
+            payload = with_true_iommu(r.json() or {})
         except Exception as exc:
             self.failed.emit(f"json decode failed: {exc}")
             return
@@ -205,7 +206,7 @@ class DpdkReadinessChip(QLabel):
             logger.debug(f"[DPDK CHIP] HTTP {r.status_code}")
             return
         try:
-            payload = r.json() or {}
+            payload = with_true_iommu(r.json() or {})
         except Exception:
             return
         self._apply(payload)

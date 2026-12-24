@@ -19360,7 +19360,11 @@ def dpdk_status():
         
         # The same answer as on the admin page
         _iommu = _part("IOMMU", admin_status.iommu_state, {})
-        iommu_enabled = _iommu.get("enabled", False)
+        # Released clients plan "Enable IOMMU" and a reboot for as long as
+        # this is false. That helps only when the boot option is missing;
+        # iommu_active is what the kernel really does.
+        iommu_active = bool(_iommu.get("enabled"))
+        iommu_enabled = iommu_active or bool(_iommu.get("requested"))
         iommu_details = _iommu.get("details", "")
 
         # Check if vfio-pci module is loaded or builtin
@@ -19452,6 +19456,7 @@ def dpdk_status():
             "hugepages_mounted": hugepages_mounted,
             "hugepages_mount_point": hugepages_mount_point,
             "iommu_enabled": iommu_enabled,
+            "iommu_active": iommu_active,
             "iommu_details": iommu_details,
             "vfio_pci_loaded": vfio_pci_loaded,
             "vfio_loaded": vfio_loaded,
@@ -31233,6 +31238,13 @@ _LATENCY_SAMPLERS_LOCK = __import__("threading").Lock()
 _LATENCY_SAMPLERS_MAX = 64
 
 
+def _too_many_latency_samplers():
+    if len(_LATENCY_SAMPLERS) >= _LATENCY_SAMPLERS_MAX:
+        return ("The delay is measured in too many places already. Stop one "
+                "first."), 503
+    return None
+
+
 def _why_no_latency_sampler(iface):
     """(text, status) when this request may not start one, else None.
 
@@ -31246,10 +31258,7 @@ def _why_no_latency_sampler(iface):
     from utils.latency_sampler import _iface_exists
     if not _iface_exists(iface):
         return f"This server has no network card named {iface}.", 404
-    if len(_LATENCY_SAMPLERS) >= _LATENCY_SAMPLERS_MAX:
-        return ("The delay is measured in too many places already. Stop one "
-                "first."), 503
-    return None
+    return _too_many_latency_samplers()
 
 
 def _get_or_start_latency_sampler(iface, udp_port=4791):
@@ -31269,6 +31278,10 @@ def _get_or_start_latency_sampler(iface, udp_port=4791):
         s = _LATENCY_SAMPLERS.get(key)
         if s is not None:
             return s
+        # Asked again here: many requests can come at the same time.
+        if _too_many_latency_samplers():
+            logging.warning(f"[LATENCY] no sampler on {iface}: too many")
+            return None
         try:
             from utils.latency_sampler import LatencySampler
         except Exception as e:
@@ -31322,11 +31335,9 @@ def latency_stats():
                 "ok": False, "error": refused[0], "iface": iface}), refused[1]
         s = _get_or_start_latency_sampler(iface, udp_port=udp_port)
     if s is None:
-        return jsonify({
-            "ok": False,
-            "error": "latency sampler unavailable (scapy/libpcap missing?)",
-            "iface": iface,
-        }), 503
+        error, status = _too_many_latency_samplers() or (
+            "latency sampler unavailable (scapy/libpcap missing?)", 503)
+        return jsonify({"ok": False, "error": error, "iface": iface}), status
 
     stats = s.stats()
     # v0.3.5: add per-stream latency buckets to the response. The
@@ -31691,27 +31702,46 @@ def _resolve_ai_settings_path():
 _OLD_AI_SCRIPT = "/opt/OSTG/source_ai_settings.sh"
 
 
+_AI_SETTINGS_LOCK = threading.Lock()
+
+
 def _save_ai_settings(settings):
     """Keep the AI key and address for the next start, in a file that only
     its owner can read and that a shell can source. Returns its path."""
     path = _resolve_ai_settings_path()
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    text = ""
-    for name in ("openai_api_key", "openai_api_base"):
-        if settings.get(name):
-            value = settings[name].replace("'", "'\"'\"'")
-            text += f"export {name.upper()}='{value}'\n"
-    # A new file, so that it is private before the key is in it.
-    new = path + ".new"
-    if os.path.lexists(new):
-        os.remove(new)
-    with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
-                   "w") as f:
-        f.write(text)
-    os.replace(new, path)
-    if os.path.lexists(_OLD_AI_SCRIPT):
-        os.remove(_OLD_AI_SCRIPT)
+    # The settings are read under the lock as well: of two people who save
+    # at once, the second one writes what both have set.
+    with _AI_SETTINGS_LOCK:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        text = ""
+        for name in ("openai_api_key", "openai_api_base"):
+            if settings.get(name):
+                value = settings[name].replace("'", "'\"'\"'")
+                text += f"export {name.upper()}='{value}'\n"
+        # A new file, so that it is private before the key is in it.
+        new = path + ".new"
+        if os.path.lexists(new):
+            os.remove(new)
+        with os.fdopen(os.open(
+                new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(text)
+        os.replace(new, path)
+        if os.path.lexists(_OLD_AI_SCRIPT):
+            os.remove(_OLD_AI_SCRIPT)
     return path
+
+
+def _persist_ai_settings(settings):
+    """(were they saved, what to tell the person who set them)"""
+    try:
+        path = _save_ai_settings(settings)
+    except Exception as exc:
+        logging.warning(
+            f"[AI SETTINGS] Could not persist settings to file: {exc}")
+        return False, (f"The server uses these AI settings now, but could not "
+                       f"save them: {exc}. They are gone after a restart.")
+    logging.info(f"[AI SETTINGS] Settings persisted to {path}")
+    return True, "AI settings updated successfully and persisted to server"
 
 
 def _hide_old_ai_script():
@@ -32159,7 +32189,7 @@ def main(argv=None):
         
         # Debug logging (warn only once per process to avoid log spam)
         if key:
-            logging.debug(f"[AI SETTINGS] API key found: length={len(key)}, source={'ai_settings' if ai_settings.get('openai_api_key') else 'environment'}")
+            logging.debug(f"[AI SETTINGS] API key found: source={'ai_settings' if ai_settings.get('openai_api_key') else 'environment'}")
         else:
             if not getattr(get_ai_api_key, '_warned', False):
                 logging.warning("[AI SETTINGS] API key not found. Cloud AI features will be disabled. Set OPENAI_API_KEY or configure via client Settings. Local Ollama can still be used.")
@@ -32381,21 +32411,11 @@ def main(argv=None):
                     logging.info("[AI SETTINGS] API base URL cleared")
             
             # Persist settings to file for server restarts
-            try:
-                # Ensure directory exists
-                settings_dir = "/opt/OSTG"
-                if not os.path.exists(settings_dir):
-                    os.makedirs(settings_dir, mode=0o755)
-                
-                settings_file = _save_ai_settings(ai_settings)
-                logging.info(f"[AI SETTINGS] Settings persisted to {settings_file}")
-                logging.info(f"[AI SETTINGS] To use these settings, run: source {settings_file}")
-            except Exception as e:
-                logging.warning(f"[AI SETTINGS] Could not persist settings to file: {e}")
-            
+            persisted, message = _persist_ai_settings(ai_settings)
             return jsonify({
                 "status": "success",
-                "message": "AI settings updated successfully and persisted to server",
+                "message": message,
+                "persisted": persisted,
                 "has_api_key": bool(ai_settings.get("openai_api_key")),
                 "has_api_base": bool(ai_settings.get("openai_api_base"))
             }), 200
@@ -34946,9 +34966,8 @@ If off-topic, ask for clarification."""
             
             # Log API key status for debugging
             api_key_present = bool(api_key)
-            api_key_length = len(api_key) if api_key else 0
-            api_key_preview = f"{api_key[:10]}..." if api_key and len(api_key) > 10 else "(empty)"
-            logging.info(f"[AI TEST PLAN] API Key Status: present={api_key_present}, length={api_key_length}, preview={api_key_preview}")
+            # No part of the key: viewers can read the log.
+            logging.info(f"[AI TEST PLAN] API Key Status: present={api_key_present}")
             logging.info(f"[AI TEST PLAN] API Base: {api_base or '(default - OpenAI)'}")
             logging.info(f"[AI TEST PLAN] AI Mode Preference: {ai_mode_preference}, cloud_only={use_cloud_only}, local_only={use_local_only}")
             

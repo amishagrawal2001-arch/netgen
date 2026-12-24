@@ -110,6 +110,15 @@ def recommended_hugepages(total_ram_bytes: Optional[int] = None) -> int:
     return DEFAULT_HUGEPAGES_2MB
 
 
+def with_true_iommu(answer: Any) -> Any:
+    """An answer of /api/dpdk/status in which iommu_enabled is what the
+    kernel does. A server says there also "enabled" when it was only asked
+    for at boot, for released clients, and the truth in iommu_active."""
+    if isinstance(answer, dict) and "iommu_active" in answer:
+        answer["iommu_enabled"] = answer["iommu_active"]
+    return answer
+
+
 # What DPDK itself needs on a server, whatever card is used: the key of
 # /api/dpdk/status and the words for people.
 _SOFTWARE_PARTS = (
