@@ -2269,6 +2269,7 @@ class InstallServerDialog(QDialog):
 
         self.up_token = QLineEdit()
         self._offered_token = ""
+        self._used_token = ("", "")     # (server, token) of the last upgrade
         self.up_token.setEchoMode(QLineEdit.Password)
         self.up_token.setPlaceholderText("(only if NETGEN_AUTH_TOKEN is set on server)")
         self.up_server.currentTextChanged.connect(self._offer_token)
@@ -2700,9 +2701,15 @@ class InstallServerDialog(QDialog):
 
     def _offer_token(self, _url: str = "") -> None:
         """Fill in the login of the server in the URL field, unless the user
-        typed another one."""
+        typed another one. One that did its work on another server is not for
+        this one."""
+        url = self.up_server.currentText()
+        server, token = self._used_token
+        if (token and self.up_token.text().strip() == token
+                and not server_login.same_server(server, url)):
+            self._offered_token = self.up_token.text()
         if self.up_token.text() == self._offered_token:
-            self._offered_token = server_login.suggested_for(self.up_server.currentText())
+            self._offered_token = server_login.suggested_for(url)
             self.up_token.setText(self._offered_token)
 
     def _start_ssh_upgrade_manual(self) -> None:
@@ -2792,6 +2799,8 @@ class InstallServerDialog(QDialog):
             self._told_worker = self._worker
             self._http_broken = False
             self._http_broken_reason = ""
+            self._used_token = (self._pending_upgrade["url"],
+                                self._pending_upgrade["token"])
             self._set_upgrade_busy(False)
             self._tell_result("information", "Upgrade complete",
                               "Server has restarted with the new wheel.")
