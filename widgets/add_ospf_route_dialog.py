@@ -223,7 +223,7 @@ class ManageOspfRoutePoolsDialog(QDialog):
         
         # Remove button
         remove_button = QPushButton("Remove")
-        remove_button.clicked.connect(lambda: self.remove_pool(row))
+        remove_button.clicked.connect(lambda: self.remove_pool(self._row_of(remove_button)))
         self.attached_table.setCellWidget(row, 4, remove_button)
         
         # Store pool data
@@ -234,6 +234,13 @@ class ManageOspfRoutePoolsDialog(QDialog):
             "increment_type": increment_type
         }
         self.route_pools.append(pool_entry)
+    
+    def _row_of(self, button):
+        """Where the button is now: the rows below a removed one move up."""
+        for row in range(self.attached_table.rowCount()):
+            if self.attached_table.cellWidget(row, 4) is button:
+                return row
+        return -1
     
     def remove_pool(self, row):
         """Remove a pool from the attached pools table."""

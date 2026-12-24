@@ -520,12 +520,19 @@ class ManageRoutePoolsDialog(QDialog):
         
         # Remove button
         remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(lambda: self.remove_pool_row(row))
+        remove_btn.clicked.connect(lambda: self.remove_pool_row(self._row_of(remove_btn)))
         self.pools_table.setCellWidget(row, 7, remove_btn)
+    
+    def _row_of(self, button):
+        """Where the button is now: the rows below a removed one move up."""
+        for row in range(self.pools_table.rowCount()):
+            if self.pools_table.cellWidget(row, 7) is button:
+                return row
+        return -1
     
     def remove_pool_row(self, row):
         """Remove a pool from the table and database."""
-        if row < len(self.route_pools):
+        if 0 <= row < len(self.route_pools):
             pool_name = self.route_pools[row]["name"]
             
             # Ask for confirmation
@@ -713,6 +720,14 @@ class ManageRoutePoolsDialog(QDialog):
     
     def save_both_local_and_database(self):
         """Save route pools both locally and to database."""
+        # Typed in, but 'Add Pool' was not clicked: take it along. When that
+        # does not work, it says why.
+        if self.pool_name_input.text().strip() or self.subnet_input.text().strip():
+            pools_before = len(self.route_pools)
+            self.add_pool_to_table()
+            if len(self.route_pools) == pools_before:
+                return
+        
         if not self.route_pools:
             QMessageBox.information(self, "No Pools", "No route pools to save.")
             return
