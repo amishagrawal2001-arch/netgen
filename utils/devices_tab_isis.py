@@ -15,7 +15,7 @@ import logging
 import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.devices_tab_bgp import delete_rows, selected_families
+from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families
 from utils.devices_tab_rows import device_cell, device_key, keeps_view
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
@@ -720,6 +720,9 @@ class ISISHandler:
         # config progress bar is not visible similar to ospf and
         # bgp."
         if not devices_to_apply_isis and not devices_to_remove_isis:
+            return
+        if not agrees_to_all(self.parent, self.parent.isis_table, "IS-IS",
+                             devices_to_apply_isis + devices_to_remove_isis):
             return
 
         from PyQt5.QtCore import QThread, pyqtSignal

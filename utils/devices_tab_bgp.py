@@ -493,6 +493,23 @@ def split_apply(tab, table, protocol, type_column):
     return to_apply, to_remove, selected
 
 
+def agrees_to_all(tab, table, protocol, devices):
+    """No row is selected, and Apply goes to every device: ask once, unless
+    that is only one."""
+    if len(devices) < 2 or table.selectedIndexes():
+        return True
+    servers = {}
+    for device in devices:
+        servers[str(device.get("Interface") or "").partition(" - ")[0]] = tab._server_of(device)
+    where = "".join(f"\n• {name} ({url or 'not in this client'})"
+                    for name, url in servers.items()) if len(servers) > 1 else ""
+    return QMessageBox.question(
+        tab, f"Apply {protocol}",
+        f"Apply to all {len(devices)} devices?" + (f"\n\nThey are on these servers:{where}" if where else "")
+        + "\n\nNo row is selected. To apply only some, answer No and select their rows first.",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
+
+
 def show_apply_results(tab, protocol, applied, removed):
     """One dialog for an Apply. Both arguments are shaped like the result of
     remove_protocol_from_devices()."""
@@ -2370,6 +2387,9 @@ class BGPHandler:
             else:
                 QMessageBox.information(self.parent, "No BGP Configuration", 
                                       "No devices have BGP configuration to apply or remove.")
+            return
+        if not agrees_to_all(self.parent, self.parent.bgp_table, "BGP",
+                             devices_to_apply_bgp + devices_to_remove_bgp):
             return
         
         # CRITICAL: Run BGP apply operations in background thread to prevent UI blocking

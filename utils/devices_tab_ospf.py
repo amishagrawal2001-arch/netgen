@@ -16,7 +16,7 @@ import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING, ospf_status_from_row
 from utils.devices_tab_bgp import (
-    FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, attached_pools,
+    FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, agrees_to_all, attached_pools,
     config_to_send, delete_protocol, delete_rows, failed_apply_line, forget_removed, is_pending_removal,
     list_removed_families, protocol_applied, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
@@ -2242,6 +2242,9 @@ class OSPFHandler:
         if not devices_to_apply_ospf and not devices_to_remove_ospf:
             QMessageBox.information(self.parent, "No OSPF Changes", 
                                   "No OSPF configurations to apply or remove.")
+            return
+        if not agrees_to_all(self.parent, self.parent.ospf_table, "OSPF",
+                             devices_to_apply_ospf + devices_to_remove_ospf):
             return
 
         # CRITICAL: Run OSPF apply operations in background thread to prevent UI blocking
