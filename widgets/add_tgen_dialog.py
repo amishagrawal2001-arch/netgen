@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QFont
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
+    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QAbstractItemView,
@@ -291,7 +291,7 @@ class AddTGenDialog(QDialog):
         self.table.itemDoubleClicked.connect(self._on_row_double_clicked)
         hb.addWidget(self.table)
 
-        hist_btns = QHBoxLayout()
+        hist_btns = QGridLayout()
         self.connect_selected_btn = QPushButton("Connect Selected")
         self.connect_selected_btn.setToolTip(
             "Connect to every chassis selected in the table above. "
@@ -335,13 +335,12 @@ class AddTGenDialog(QDialog):
             "(v0.5.2+); falls back to SSH for older servers."
         )
         self.reboot_btn.clicked.connect(self._reboot_physical_server)
-        hist_btns.addWidget(self.connect_selected_btn)
-        hist_btns.addWidget(self.open_admin_btn)
-        hist_btns.addWidget(self.remove_btn)
-        hist_btns.addWidget(self.test_btn)
-        hist_btns.addWidget(self.restart_btn)
-        hist_btns.addWidget(self.reboot_btn)
-        hist_btns.addStretch(1)
+        # Two rows: in one the names of the buttons were cut off.
+        for n, button in enumerate((
+                self.connect_selected_btn, self.remove_btn, self.test_btn,
+                self.open_admin_btn, self.restart_btn, self.reboot_btn)):
+            hist_btns.addWidget(button, n // 3, n % 3)
+        hist_btns.setColumnStretch(3, 1)
         hb.addLayout(hist_btns)
 
         root.addWidget(hist_box, 1)

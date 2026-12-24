@@ -46,6 +46,7 @@ from PyQt5.QtWidgets import (
     QProgressBar, QPushButton, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from widgets.scroll_body import scroll_body
 
 logger = logging.getLogger(__name__)
 
@@ -921,9 +922,6 @@ class RdmaBlastFlowDialog(QDialog):
         root.addWidget(self._results_card)
 
         # ── Live stats panel (populated by _poll_jobs).
-        # v0.5.152: bumped min-height 160 → 280 + addWidget stretch
-        # factor 1 so the panel claims the freed-up vertical room
-        # from the compacted test-params section above.
         stats_box = QGroupBox("Live stats")
         sv = QVBoxLayout(stats_box)
         sv.setContentsMargins(6, 4, 6, 6)
@@ -932,11 +930,9 @@ class RdmaBlastFlowDialog(QDialog):
         mono = QFont("Menlo")
         mono.setStyleHint(QFont.Monospace)
         self._stats_view.setFont(mono)
-        # v0.5.159: bumped 280 → 320. With 16 parallel workers the
-        # "[worker N] both halves running" lines push the [client]
-        # done summary below the visible area; the extra ~40 px
-        # lets the operator see the BW row without scrolling.
-        self._stats_view.setMinimumHeight(320)
+        # It takes the room that is left: 320 at the opening height, if the
+        # screen has it, so that the [client] done line is in view.
+        self._stats_view.setMinimumHeight(140)
         self._stats_view.setPlaceholderText(
             "Stats appear here once perftest is running on both sides."
         )
@@ -953,6 +949,8 @@ class RdmaBlastFlowDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.reject)
         root.addWidget(bb)
+        self.resize(self.minimumWidth(), 950)
+        self._page = scroll_body(self)
 
     # ─────────── hook called by menu handler
 
@@ -1379,7 +1377,7 @@ class RdmaBlastFlowDialog(QDialog):
             f"{tail}</span>"
         )
         self._results_card.setText(html)
-        self._results_card.setVisible(True)
+        self._page.show_row(self._results_card)
 
     def _render_lat_results_card(self, run, params, summary, rows):
         """v0.5.176: latency-flavoured headline. `avg` is the
@@ -1437,7 +1435,7 @@ class RdmaBlastFlowDialog(QDialog):
             f"{tail}</span>"
         )
         self._results_card.setText(html)
-        self._results_card.setVisible(True)
+        self._page.show_row(self._results_card)
 
     # ───────── v0.5.150 pre-flight check
 

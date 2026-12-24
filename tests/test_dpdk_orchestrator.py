@@ -864,18 +864,31 @@ def test_blast_flow_dialog_grows_to_fit_sample_stream(qapp):
     the action QListWidget rendered ON TOP of the Rate row in
     the user's latest screenshot.
 
-    Correct fix: grow the DIALOG itself so every widget gets its
-    sizeHint and no one has to overflow. Pin dialog.minimumHeight
-    >= dialog.sizeHint so the parent can never re-shrink below
-    the natural size."""
+    Growing the dialog fixed that, but it became higher than a laptop's
+    screen. Now the rows are in a scroll area: whatever the size of the
+    dialog, each has the height it needs and none is on top of another."""
+    from PyQt5.QtCore import QPoint, QRect
+    from PyQt5.QtWidgets import QScrollArea
     from widgets.dpdk_blast_flow_dialog import DpdkBlastFlowDialog
     dlg = DpdkBlastFlowDialog("http://stub:5050")
-    assert dlg.minimumHeight() >= dlg.sizeHint().height(), (
-        f"Dialog min height ({dlg.minimumHeight()}) is below "
-        f"its sizeHint ({dlg.sizeHint().height()}) — there isn't "
-        f"enough room for every child widget; the Sample Stream "
-        f"group will overflow into the action list."
-    )
+    dlg.show()
+    try:
+        for height in (450, 640, 1000):
+            dlg.resize(720, height)
+            qapp.processEvents()
+            rows = dlg.findChild(QScrollArea).widget().layout()
+            shown = [rows.itemAt(n).geometry() for n in range(rows.count())
+                     if not rows.itemAt(n).isEmpty()]
+            assert len(shown) > 5
+            for n, above in enumerate(shown[:-1]):
+                assert above.bottom() < shown[n + 1].top(), (height, n)
+            assert dlg._src_ip.height() >= 24 and dlg._rate_pps.height() >= 24, height
+            assert dlg._list.height() >= dlg._list.minimumSizeHint().height(), height
+            rate = QRect(dlg._rate_pps.mapTo(dlg, QPoint(0, 0)), dlg._rate_pps.size())
+            steps = QRect(dlg._list.mapTo(dlg, QPoint(0, 0)), dlg._list.size())
+            assert not rate.intersects(steps), height
+    finally:
+        dlg.close()
 
 
 def test_blast_flow_sample_stream_labels_vcenter_aligned(qapp):

@@ -27,7 +27,7 @@ from typing import List, Optional
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QHBoxLayout,
     QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QRadioButton, QSizePolicy, QSpinBox, QTextBrowser, QVBoxLayout,
     QWidget,
@@ -396,9 +396,13 @@ class MakeDpdkReadyDialog(QDialog):
         btns.addButton(self._close_btn, QDialogButtonBox.RejectRole)
         outer.addWidget(btns)
         # The wrapped text at the top needs more than the default height; the
-        # buttons covered the end of the detail pane.
+        # buttons covered the end of the detail pane. On a small screen the
+        # list and the detail pane get lower.
+        screen = self.screen() or QApplication.primaryScreen()
+        room = screen.availableGeometry().height() - 40
+        needed = max(self.height(), outer.totalHeightForWidth(self.width()))
         self.resize(self.width(), max(
-            self.height(), outer.totalHeightForWidth(self.width())))
+            outer.minimumHeightForWidth(self.width()), min(needed, room)))
 
         # Defer the initial status fetch to showEvent — that way
         # constructing the dialog (e.g. in tests) doesn't spawn a

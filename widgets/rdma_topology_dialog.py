@@ -47,6 +47,7 @@ from utils.rdma_topology import (
     aggregate_stats, client_start_payload, expand_pairs,
     server_start_payload, validate_spec,
 )
+from widgets.scroll_body import scroll_body
 from widgets.rdma_blast_flow_dialog import (
     _DEFAULT_DURATION_SECS, _DEFAULT_GID_INDEX, _DEFAULT_MSG_SIZE,
     _DEFAULT_MTU_CODE, _DEFAULT_QP_COUNT, _DEFAULT_TX_DEPTH,
@@ -746,6 +747,7 @@ class RdmaTopologyDialog(QDialog):
         self._total_label.setStyleSheet("padding: 4px 0;")
         sv.addWidget(self._total_label)
         root.addWidget(stats_box, 1)
+        self._page = scroll_body(self, keep=0)
 
         self._refresh_pair_count()
 
@@ -2669,7 +2671,7 @@ class RdmaTopologyDialog(QDialog):
             f"{tail}</span>"
         )
         self._results_card.setText(html)
-        self._results_card.setVisible(True)
+        self._page.show_row(self._results_card)
 
     def _render_lat_results_card(self, run, params, summary, rows):
         """v0.5.179: latency-flavoured headline. Mirrors the Blast
@@ -2740,7 +2742,7 @@ class RdmaTopologyDialog(QDialog):
             f"{tail}</span>"
         )
         self._results_card.setText(html)
-        self._results_card.setVisible(True)
+        self._page.show_row(self._results_card)
 
     def _update_progress_from_jobs(self) -> None:
         """v0.5.164: derive elapsed/duration from the active

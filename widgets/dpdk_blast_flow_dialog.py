@@ -36,6 +36,7 @@ from PyQt5.QtWidgets import (
 
 from utils.dpdk_orchestrator import answer_error
 from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
+from widgets.scroll_body import scroll_body
 
 
 logger = logging.getLogger(__name__)
@@ -427,30 +428,6 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         # We slot Sample Stream after hugepage row (index 3, pushes
         # the list down).
         self.layout().insertWidget(3, cfg)
-        # CRITICAL: the parent dialog (MakeDpdkReadyDialog) sized
-        # itself for its original child list; inserting Sample
-        # Stream after-the-fact does NOT trigger Qt to recompute
-        # the minimum dialog height. Without an explicit bump,
-        # the dialog stays at the OLD minimum and there isn't
-        # enough vertical space for all widgets — the Sample
-        # Stream group then either gets squeezed (compressed row
-        # spacing → IP/MAC line edits visually touch) OR forces
-        # its min height and OVERFLOWS into the next widget (the
-        # action list renders ON TOP of the Rate row, which is
-        # what the user's latest screenshot showed).
-        # Fix: grow the DIALOG (not the group) so every widget
-        # gets its natural sizeHint and nothing has to overflow.
-        # sizeHint() is reliable here because every child widget
-        # has been added by this point.
-        _needed = self.sizeHint().height()
-        if _needed > self.minimumHeight():
-            self.setMinimumHeight(_needed)
-        # Also nudge current size up if it's still below the new
-        # minimum — show() will respect minimum but for code that
-        # reads size() before show(), this gives a sane value.
-        if self.height() < _needed:
-            self.resize(self.width(), _needed)
-
         # v0.3.11: live TX stats label — sits just above the buttons.
         # Hidden until the flow starts; populated by the 2 s poll
         # against /api/streams/stats. For Mellanox bifurcated NICs
@@ -471,6 +448,9 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         self._stats_label.hide()
         # Insert just before the button box (last item).
         self.layout().insertWidget(self.layout().count() - 1, self._stats_label)
+        # All of this is higher than a laptop's screen, and squeezed rows run
+        # into each other: what is above the buttons scrolls.
+        self._page = scroll_body(self)
 
         # Listen for the parent's success signal — fires after the
         # full ready plan completes with a bound NIC.
@@ -610,7 +590,7 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         self._stats_label.setText(
             "Waiting for first stats sample (≤2 s)…"
         )
-        self._stats_label.show()
+        self._page.show_row(self._stats_label)
         self._last_tx_count = 0
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(2000)
