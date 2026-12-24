@@ -58,8 +58,8 @@ def lab(server, monkeypatch):
         if cmd[:3] == ["ip", "link", "del"]:
             server.vlans.pop(cmd[-1], None)
         elif cmd[:3] == ["ip", "link", "add"] and "vlan" in cmd:
-            server.vlans[cmd[cmd.index("name") + 1]] = cmd[
-                cmd.index("link", 3) + 1]
+            name = cmd[cmd.index("name") + 1] if "name" in cmd else cmd[3]
+            server.vlans[name] = cmd[cmd.index("link", 3) + 1]
 
     run = host.run
 

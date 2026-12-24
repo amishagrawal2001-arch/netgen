@@ -1,4 +1,4 @@
-"""v0.5.363 — VXLAN v6 parity: two fixes for family-blind code paths
+"""v0.5.363 — VXLAN v6 parity: a fix for a family-blind code path
 in `utils/vxlan.py`.
 
 A4 — `configure_vxlan_arp_fdb_from_evpn` remote SVI derivation
@@ -18,16 +18,7 @@ A4 — `configure_vxlan_arp_fdb_from_evpn` remote SVI derivation
     logged for future extension; current shape returns the first
     candidate to preserve backward-compat.
 
-A6 — veth IP derivation assumes IPv4 dotted-quad
-    Pre-fix, `veth_ip = f"{local_ip.rsplit('.', 1)[0]}.{suffix}/24"`.
-    IPv6 VTEP (`local_ip=2001:db8::10`) → nonsense address
-    (`2001:db8:.11/24`) → `ip addr add` rejects → outer except
-    swallows → L2 VNI has no ARP anchor → Type-2 EVPN routes
-    never generate (silent failure).
-    Fix: detect family via `ipaddress.ip_address(...)`; v4 keeps
-    the historical shape; v6 skips the v4-shaped anchor step
-    (v0.5.263's IPv6 EVPN plumbing installs ND anchors via a
-    different code path).
+A6 — the address on veth<vni> is gone: tests/test_vxlan_evpn.py
 """
 from __future__ import annotations
 
@@ -46,7 +37,6 @@ def _vxlan_src():
 def test_all_markers_present():
     src = _vxlan_src()
     assert "v0.5.363 (audit vxlan-remote-svi-derive-v4-only, A4)" in src
-    assert "v0.5.363 (audit vxlan-veth-ip-assumes-v4, A6)" in src
 
 
 # --- A4: family-aware remote SVI derivation ---
@@ -109,60 +99,11 @@ def test_A4_no_bare_ipv4address_int_plus_one():
     assert "IPv4Address(int(local_svi_obj) + 1)" not in _code_only
 
 
-# --- A6: veth-IP family branch ---
-
-
-def test_A6_veth_ip_family_aware():
-    """The fix must detect family via ipaddress.ip_address, keep
-    the historical dotted-quad shape for v4, and skip the v4
-    anchor step for v6 (logging that it's routed via the v0.5.263
-    IPv6 EVPN path instead)."""
-    src = _vxlan_src()
-    marker_idx = src.index("v0.5.363 (audit vxlan-veth-ip-assumes-v4, A6)")
-    body = src[marker_idx:marker_idx + 3500]
-    assert "_ipa.ip_address(str(local_ip).split(" in body
-    assert "_local_addr.version == 4" in body
-    assert "_local_addr.version == 6" in body
-
-
-def test_A6_v6_skip_logs_reason():
-    """The v6 skip branch must log WHY it's skipping — future
-    maintainers need to see this isn't a silent skip, it's a
-    deliberate handoff to the v0.5.263 EVPN path."""
-    src = _vxlan_src()
-    marker_idx = src.index("v0.5.363 (audit vxlan-veth-ip-assumes-v4, A6)")
-    body = src[marker_idx:marker_idx + 3500]
-    assert "v0.5.263" in body
-    assert "IPv6" in body
-
-
-def test_A6_no_bare_rsplit_on_v6_unguarded():
-    """Regression guard: the bare
-    `f"{local_ip.rsplit('.', 1)[0]}.{_suffix}/24"` form must be
-    reachable only inside the v4 branch (`_local_addr.version
-    == 4:`), never unconditionally. Strip comment lines before
-    the search so the fix's own docstring (which mentions the
-    buggy form for context) doesn't false-positive."""
-    src = _vxlan_src()
-    marker_idx = src.index("v0.5.363 (audit vxlan-veth-ip-assumes-v4, A6)")
-    body = src[marker_idx:marker_idx + 3500]
-    _code_only = "\n".join(
-        _l for _l in body.splitlines()
-        if not _l.lstrip().startswith("#")
-    )
-    _v4_branch = _code_only.index("_local_addr.version == 4")
-    _rsplit = _code_only.index("local_ip.rsplit")
-    assert _rsplit > _v4_branch, (
-        "veth_ip rsplit must be inside the v4 branch, not before"
-    )
-
-
 # --- Regression guards ---
 
 
 def test_v0_5_263_ipv6_evpn_path_still_intact():
-    """A6 hands v6 VTEPs off to v0.5.263's IPv6 EVPN plumbing.
-    Regression guard so v0.5.263 markers stay in the file."""
+    """Regression guard so v0.5.263 markers stay in the file."""
     src = _vxlan_src()
     assert "v0.5.263" in src
 

@@ -9,43 +9,6 @@ REPO = Path(__file__).resolve().parents[1]
 VX = (REPO / "utils" / "vxlan.py").read_text()
 
 
-# --- VXLAN-4: veth suffix from device_id hash ---------------------
-
-
-def test_veth_ip_uses_hash_based_suffix():
-    assert "audit VXLAN-4" in VX
-    assert "hashlib" in VX
-    # New suffix range is [11, 250].
-    assert "_suffix = 11 + (_digest % 240)" in VX
-    # Old hardcoded `.10/24` is gone from live code.
-    live_old = [
-        line for line in VX.splitlines()
-        if 'veth_ip = f"{local_ip.rsplit(\'.\', 1)[0]}.10/24"' in line
-        and not line.lstrip().startswith("#")
-    ]
-    assert live_old == [], f"hardcoded .10 suffix still live: {live_old!r}"
-
-
-# --- VXLAN-6: multi-peer FDB ---------------------------------------
-
-
-def test_multi_peer_fdb_loop_defined():
-    assert "audit VXLAN-6" in VX
-    # Every extra peer gets a `bridge fdb append` with the
-    # all-zero MAC (BUM head-end).
-    assert '"bridge", "fdb", "append"' in VX
-    assert '"00:00:00:00:00:00"' in VX
-    assert "_extra_peers = [p for p in _all_peers if p and p != remote_ip]" in VX
-
-
-def test_multi_peer_gated_on_not_multicast():
-    """FDB append is unicast head-end replication; skip when the
-    VXLAN is already in multicast BUM mode (`use_multicast=True`)."""
-    idx = VX.find("audit VXLAN-6")
-    body = VX[idx:idx + 2000]
-    assert "if _extra_peers and not use_multicast:" in body
-
-
 # --- VXLAN-8: allowlist replaced by class-based helper ------------
 
 
