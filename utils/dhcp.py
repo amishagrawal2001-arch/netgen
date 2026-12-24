@@ -20,6 +20,8 @@ from docker.errors import NotFound
 import ipaddress
 
 from utils.docker_outage import docker_reason
+from utils.dpdk_bind_safety import CLIENT_ROUTE_METRIC
+from utils.vlan_names import own_name
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +31,6 @@ DNSMASQ_PID_DIR = "/run"
 DNSMASQ_LEASE_DIR = "/var/lib/misc"
 DNSMASQ_CONF_DIR = "/etc/dnsmasq.d"
 DNSMASQ_LOG_DIR = "/var/log"
-
-from utils.dpdk_bind_safety import CLIENT_ROUTE_METRIC
 
 DHCP_CONTAINER_PREFIX = "ostg-dhcp"
 DHCP_CLIENT_PREFIX = "dhcp-client"
@@ -5575,7 +5575,7 @@ def stop_dhcp_server(device_db, device_id: str, interface: str, container=None) 
     # Pre-fix, ``stop_dhcp_server`` only touched the main table, so
     # every VRF-scoped route leaked past Stop / Remove.
     vrf_name = _resolve_device_vrf(device_id)
-    interface_from_cfg = (dhcp_cfg.get("interface") if device else None) or interface
+    interface_from_cfg = own_name(dhcp_cfg.get("interface") or interface, device) if device else interface
 
     # Remove IPv4 routes from container (regardless of gateway, since gateway_routes may not have gateway)
     if networks and container:

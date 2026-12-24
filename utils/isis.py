@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from utils.docker_outage import docker_reason
 from utils.isis_net import validate_isis_net
 from utils.isis_net import compose_isis_net, is_short_area_form, system_id_from_net
+from utils.vlan_names import vlan_interface
 
 
 # v0.5.417 (audit stream-FF3): vtysh returns exit-code 0 even when
@@ -382,7 +383,7 @@ def _isis_vlan_interface(device_data: Any) -> str:
         return ""
     if vlan <= 0:
         return ""
-    return normalize_isis_interface(device_data.get("actual_vlan_interface")) or f"vlan{vlan}"
+    return vlan_interface(vlan, device_data.get("interface"))
 
 
 def _isis_config_dict(raw: Any) -> Dict[str, Any]:

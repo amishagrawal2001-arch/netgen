@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import queue
 
 from utils import own_calls
+from utils.vlan_names import vlan_interface
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -510,7 +511,7 @@ class ARPStatusMonitor:
             # Prefer the vlan sub-interface when a VLAN is set
             # (mirrors v0.5.279 ARP-H6 in the ARP endpoint).
             if _vlan and _vlan != "0":
-                _iface = f"vlan{_vlan}"
+                _iface = vlan_interface(_vlan, _dev.get("interface"))
             _iface = _norm(_iface)
             if not _iface:
                 logger.debug(
@@ -896,7 +897,7 @@ class ARPStatusMonitor:
             )
             _vlan = str(_dev.get("vlan") or "0").strip()
             if _vlan and _vlan != "0":
-                _iface = f"vlan{_vlan}"
+                _iface = vlan_interface(_vlan, _dev.get("interface"))
             _iface = (_iface or "").split("@", 1)[0]
             if not _iface:
                 continue
@@ -1152,7 +1153,7 @@ class ARPStatusMonitor:
             )
             _vlan = str(_dev.get("vlan") or "0").strip()
             if _vlan and _vlan != "0":
-                _iface = f"vlan{_vlan}"
+                _iface = vlan_interface(_vlan, _dev.get("interface"))
             _iface = (_iface or "").split("@", 1)[0]
             if not _iface:
                 continue

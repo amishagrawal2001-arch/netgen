@@ -73,13 +73,14 @@ def test_reconcile_lives_inside_already_running_branch():
 
 def test_reconcile_computes_iface_name_the_same_way_as_fresh_launch():
     """iface_name derivation must match the fresh-launch path (VLAN →
-    `vlan{N}`, else the raw `interface` field). Regression guard so
+    its interface, else the raw `interface` field). Regression guard so
     a future refactor of the fresh-launch derivation stays aligned."""
     src = _frr_docker_src()
     marker_idx = src.index("v0.5.333 (audit vrf-reconcile-on-reapply)")
     body = src[marker_idx:marker_idx + 3000]
     # VLAN branch:
-    assert '_reconcile_iface = f"vlan{_vlan}"' in body
+    assert '_reconcile_iface = vlan_interface(_vlan, _interface)' in body
+    assert 'iface_name = vlan_interface(vlan, interface)' in src
     # Interface fallback:
     assert '_reconcile_iface = _interface' in body
     # None guard so a device missing both fields doesn't crash:
