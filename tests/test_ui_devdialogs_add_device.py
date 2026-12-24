@@ -84,6 +84,7 @@ def test_a_batch_that_the_server_would_refuse_is_not_added():
         end=try_it(increment_count=300, ipv4_octet_combo="1st", gateway_octet_combo="1st"),
         loopback=try_it(increment_count=3, increment_checkbox_loopback=False),
         mac=try_it(increment_count=3, mac_byte_combo="1st"),
+        same_vni=try_it(increment_count=3, vxlan_enable_checkbox=True, vxlan_vni_input="5000"),
         vni=try_it(increment_count=3, vxlan_enable_checkbox=True, increment_checkbox_vxlan=True,
                    vxlan_remote_input="192.0.2.1", vxlan_vni_input="16777214"))
     w.all_devices[IFACE] = [{"Device Name": "other", "device_id": "x", "Interface": IFACE, "VLAN": "12",
@@ -101,6 +102,7 @@ def test_a_batch_that_the_server_would_refuse_is_not_added():
             ("end", "Device 33 of 300", "224.168.0.2 is no address for a device"),
             ("loopback", "Device 2 of 3", "192.255.0.1 is already used by device 1", "Tick Loopback"),
             ("mac", "Device 2 of 3", "03:", "multicast"),
+            ("same_vni", "3 devices", "VNI 5000", "only one device for each VNI", "Tick VXLAN"),
             ("vni", "VNI up to 16777216", "16777215"),
             ("vlan_in_use", "Device 3 of 5", "VLAN 12 on ens1f0np0 is already used by 'other'"),
             ("loopback_in_use", "Device 5 of 5", "192.255.4.1 is already used by 'other'")):
@@ -123,14 +125,19 @@ def test_each_template_makes_a_batch_too():
             dialog.ok_button.click()
         before = len(BOXES); add(choose)
         said = " ".join(b[2] for b in BOXES[before:] if b[0] != "information")
-        return [said, [[d["VLAN"], d["IPv4"] or d["IPv6"], d["IPv4 Gateway"] or d["IPv6 Gateway"]] for d in devices()]]
+        return [said, [[d["VLAN"], d["IPv4"] or d["IPv6"], d["IPv4 Gateway"] or d["IPv6 Gateway"]] for d in devices()],
+                [t["vni"] for d in devices() for t in d["vxlan_config"].get("tunnels", [])]]
     say(all={t["key"]: three(t["key"]) for t in list_templates()},
+        vxlan=three("vxlan_vtep", increment_checkbox_vxlan=True),
         one_address=three("dhcp_server", increment_checkbox_ipv4=False, increment_checkbox_gateway=False))
     """)
     assert len(out["all"]) > 10
-    assert {key: (said, len(made)) for key, (said, made) in out["all"].items()} == dict.fromkeys(out["all"], ("", 3))
+    said, made, _ = out["all"].pop("vxlan_vtep")
+    assert "VNI 10000" in said and "Tick VXLAN" in said and not made
+    assert {key: (said, len(made)) for key, (said, made, _) in out["all"].items()} == dict.fromkeys(out["all"], ("", 3))
     assert out["all"]["dhcp_server"][1] == [[str(10 + i), f"172.16.{30 + i}.1", f"172.16.{30 + i}.1"] for i in range(3)]
-    assert out["one_address"] == ["", [[str(10 + i), "172.16.30.1", "172.16.30.1"] for i in range(3)]]
+    assert out["vxlan"][0] == "" and out["vxlan"][2] == [10000, 10001, 10002]
+    assert out["one_address"][:2] == ["", [[str(10 + i), "172.16.30.1", "172.16.30.1"] for i in range(3)]]
 
 
 def test_the_gateway_counts_only_when_the_devices_cannot_share_it():

@@ -613,7 +613,7 @@ class AddDeviceDialog(QDialog):
         # VLAN is ticked with the first Count above 1, Gateway when the
         # batch needs it: see _on_count_changed, _tick_gateway_if_needed.
         # VXLAN stays UNCHECKED — VNI/UDP increment is
-        # scale-flow-specific.
+        # scale-flow-specific. _batch_problem asks for it.
         self.increment_checkbox_mac = QCheckBox("MAC")
         self.increment_checkbox_mac.setChecked(True)
         self.increment_checkbox_ipv4 = QCheckBox("IPv4")
@@ -3372,7 +3372,12 @@ class AddDeviceDialog(QDialog):
                      for d in self._existing_devices}))
 
         endpoints = []
-        if self.vxlan_enable_checkbox.isChecked() and self.increment_checkbox_vxlan.isChecked():
+        if self.vxlan_enable_checkbox.isChecked():
+            if not self.increment_checkbox_vxlan.isChecked():
+                return (f"All {count} devices would use VNI {text_of(self.vxlan_vni_input)}. The server "
+                        f"takes only one device for each VNI.\n\n"
+                        f"Tick VXLAN under Increment Options, which counts the VNI, the endpoints and "
+                        f"the UDP port up, or set Count to 1.")
             for label, text, step, last in (
                 ("VNI", text_of(self.vxlan_vni_input), self.vxlan_vni_increment_combo, 16777215),
                 ("VXLAN UDP port", text_of(self.vxlan_udp_port_input) or "4789",
