@@ -1118,6 +1118,8 @@ class TrafficGenClientStatisticsSection():
         # 1. Pending fetch buffers
         try:
             self._pending_stats_data.pop(server_address, None)
+            (getattr(self, "_live_ports", None) or {}).pop(
+                server_address, None)
         except (AttributeError, TypeError):
             pass
         try:
@@ -1242,6 +1244,11 @@ class TrafficGenClientStatisticsSection():
         if server_address not in self._pending_stats_data:
             self._pending_stats_data[server_address] = {"server": server, "interfaces": [], "streams": []}
         self._pending_stats_data[server_address]["interfaces"] = interfaces
+        # The tree's own list is as old as its last refresh. The L2 dialog
+        # reads the link state from here.
+        if interfaces:
+            self._live_ports = {**(getattr(self, "_live_ports", None) or {}),
+                                server_address: interfaces}
     
     def _on_stream_stats_fetched(self, server, stream_stats):
         """Handle stream stats fetched from background worker."""

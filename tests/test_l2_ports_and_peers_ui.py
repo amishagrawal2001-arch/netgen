@@ -257,9 +257,39 @@ def test_with_find_peers_off_the_tree_says_which_ports_have_link(tab):
     assert dlg.chosen_ports() == ["eth3"]
     assert "eth2" not in dlg._ports
     assert dlg._ports["mgmt0"]["management"]
+    # The tree read its list at the start. The statistics have a newer one.
+    tab.win._live_ports = {URL: [
+        {"name": "eth1", "status": "up"}, {"name": "eth3", "status": "down"},
+        {"name": "vrf-1", "status": "up"}, {"name": "mgmt0", "status": "up"},
+        {"name": "eth4", "status": "up"}]}
+    dlg = dialog(tab)
+    assert dlg._ports["eth1"]["up"] and not dlg._ports["eth3"]["up"]
+    assert "eth4" in dlg._ports and "vrf-1" not in dlg._ports
+    assert dlg._ports["mgmt0"]["management"]
+    tab.win._live_ports = {"http://other:5050": [{"name": "x", "status": "up"}]}
+    assert dialog(tab)._ports["eth3"]["up"]
+    del tab.win._live_ports
     # Without any port in the tree the old answer is better than nothing.
     ports[:] = []
     assert "eth2" in dialog(tab)._ports
+
+
+def test_the_statistics_keep_the_newest_list_of_ports():
+    from traffic_client.statistics_section import TrafficGenClientStatisticsSection
+    class Window(TrafficGenClientStatisticsSection):
+        def __init__(self):
+            self.failed_servers, self._pending_stats_data = [], {}
+
+        def update_server_status_icon(self, *_a):
+            pass
+    win, new = Window(), [{"name": "eth1", "status": "down"}]
+    server = {"tg_id": 0, "address": URL, "interfaces": [{"name": "eth1"}]}
+    win._on_interfaces_fetched(server, {"interfaces": new})
+    win._on_interfaces_fetched(server, {"interfaces": []})
+    assert win._live_ports == {URL: new}
+    assert server["interfaces"] == [{"name": "eth1"}]       # goes in the session
+    win.prune_server_stats(URL, 0)
+    assert win._live_ports == {}
 
 
 def test_the_reason_is_told_at_the_port(tab):
@@ -449,6 +479,50 @@ def test_a_size_and_place_of_the_user_are_kept(tab, monkeypatch):
         after(lambda: dlg._tick(lambda p: True))
         assert screen.contains(dlg.frameGeometry())
         assert dlg.x() == 100 and dlg.y() < low.y()
+    finally:
+        dlg.close()
+
+
+def test_a_row_that_comes_and_goes_makes_the_dialog_no_higher(
+        tab, monkeypatch):
+    from PyQt5.QtCore import QRect
+    screen = QRect(0, 0, 1600, 1000)
+    monkeypatch.setattr(T._L2ConfigDialog, "_screen", lambda self: screen)
+    dlg = shown(dialog(tab, "eth1", protocol="lldp"))
+
+    def after(change):
+        change()
+        for _ in range(4):
+            QApplication.processEvents()
+        return dlg.geometry()
+
+    def cycle():
+        after(lambda: dlg._tick(lambda p: False))
+        return after(lambda: dlg._tick(lambda p: True))
+    try:
+        first = cycle()
+        assert [cycle() for _ in range(4)] == [first] * 4
+        after(lambda: dlg._tick(lambda p: False))
+        small = after(lambda: dlg.resize(dlg.width(), 400)).height()
+        assert len({cycle().height() for _ in range(4)}) == 1
+        assert dlg.height() - small < 60
+        after(lambda: dlg._tick(lambda p: False))
+        high = after(lambda: dlg.resize(dlg.width(), 900))
+        assert cycle() == high                  # it has room already
+        # A little below the lower edge, and right at the right one.
+        for at in ("below", "right"):
+            after(lambda: (dlg._tick(lambda p: False), dlg._fit()))
+            after(lambda: dlg.setMinimumWidth(880))
+            after(lambda: dlg.resize(1132, 560))
+            box = dlg.frameGeometry()
+            after(lambda: dlg.move(*(
+                (100, 1003 - box.height()) if at == "below"
+                else (1600 - box.width(), 50))))
+            after(lambda: dlg._tick(lambda p: True))
+            assert dlg.frameGeometry().right() <= screen.right()
+            button = dlg._ok_btn
+            assert button.mapToGlobal(
+                button.rect().bottomLeft()).y() <= screen.bottom()
     finally:
         dlg.close()
 

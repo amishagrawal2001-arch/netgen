@@ -783,20 +783,26 @@ class _L2ConfigDialog(QDialog):
             self._scroll.updateGeometry()
             self.layout().activate()
             # Wide enough for this page: it scrolls up and down only.
+            screen, old = self._screen(), self.frameGeometry()
             self.setMinimumWidth(max(880, self.minimumSizeHint().width()))
             need = self.sizeHint().height()
-            more, self._needed = need - self._needed, need
-            screen = self._screen()
             if again:
-                room = min(more, self._room() - self.height())
-                if room <= 0:
-                    return
-                below = screen.bottom() - self.frameGeometry().bottom()
+                # The row that comes and goes counts once.
+                more, self._needed = need - self._needed, max(self._needed, need)
+                room = max(0, min(more, need - self.height(),
+                                  self._room() - self.height()))
                 self.resize(self.width(), self.height() + room)
-                if 0 <= below < room:   # it fitted, and does not any more
-                    self.move(self.x(), max(
-                        screen.top(), self.y() - (room - below)))
+                # What it grew over the edge of the screen, it goes back.
+                now = self.frameGeometry()
+                up = min(room, now.bottom() - screen.bottom(),
+                         now.top() - screen.top())
+                left = (min(now.right() - screen.right(),
+                            now.left() - screen.left())
+                        if old.right() <= screen.right() else 0)
+                if up > 0 or left > 0:
+                    self.move(self.x() - max(0, left), self.y() - max(0, up))
                 return
+            self._needed = need
             self.resize(max(self.width(), 1060), min(need, self._room()))
             if self.isVisible():
                 me = self.frameGeometry()
@@ -3065,15 +3071,18 @@ class L2EmulationTab(QWidget):
                 "neighbor": " ".join(filter(None, (
                     near.get("name"), near.get("port")))) if near else "",
             }
-        for ent in entry.get("interfaces") or ():
+        # The tree reads its list once; the statistics ask every few seconds.
+        live = getattr(self._parent_window, "_live_ports", None) or {}
+        for ent in (live.get(entry.get("address"))
+                    or entry.get("interfaces") or ()):
             if isinstance(ent, dict):
                 name = ent.get("name") or ""
                 now = {"up": ent.get("status") != "down",
                        "speed_mbps": ent.get("speed"),
                        "mac": ent.get("mac_address")}
                 fact = facts.get(name) or {}
-                # With "Find peers" off the facts are old: only what the
-                # tree does not know is taken from them.
+                # With "Find peers" off the facts are old: only what that
+                # list does not have is taken from them.
                 add(name, fact if fact and cache else {**fact, **now})
         if cache or not out:
             for name, f in facts.items():
