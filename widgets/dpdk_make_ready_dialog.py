@@ -422,10 +422,9 @@ class MakeDpdkReadyDialog(QDialog):
             url=f"{self._server_url}/api/dpdk/status",
             timeout=10,
         )
-        # Qt-parent the worker so closing the dialog mid-fetch
-        # gracefully cleans it up (don't leak a QThread on cancel).
+        # Never a child of the dialog: closing it would destroy a thread
+        # that still runs, and Qt ends the client for that.
         w.done.connect(self._on_status_ready)
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
@@ -459,7 +458,6 @@ class MakeDpdkReadyDialog(QDialog):
             timeout=15,
         )
         w.done.connect(self._on_cards_ready)
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
@@ -624,7 +622,6 @@ class MakeDpdkReadyDialog(QDialog):
         w.done.connect(
             lambda data, err, a=action, r=row: self._on_step_done(a, r, data, err)
         )
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
@@ -793,8 +790,9 @@ class MakeDpdkReadyDialog(QDialog):
             json={},
             timeout=10,
         )
-        w.done.connect(self._on_reboot_response)
-        w.setParent(self)
+        # Through a function, which keeps the dialog: a refusal is told also
+        # when it is closed by then.
+        w.done.connect(lambda data, err: self._on_reboot_response(data, err))
         self._workers.append(w)
         w.start()
 
@@ -803,12 +801,13 @@ class MakeDpdkReadyDialog(QDialog):
         server's too old (pre-v0.5.2) and the operator must reboot
         manually."""
         err = answer_error(data, err)
+        window = self if self.isVisible() else self.parent()
         if err:
             if isinstance(data, dict) and data.get("_status_code") == 404:
                 # Pre-v0.5.2 server — no /api/system/reboot endpoint.
                 # Tell the operator how to reboot manually.
                 QMessageBox.warning(
-                    self, "Reboot Endpoint Missing",
+                    window, "Reboot Endpoint Missing",
                     "This server is too old to support remote reboot "
                     "(no /api/system/reboot — added in v0.5.2).\n\n"
                     "Reboot manually:\n"
@@ -817,7 +816,7 @@ class MakeDpdkReadyDialog(QDialog):
                 )
             else:
                 QMessageBox.warning(
-                    self, "Reboot Request Failed",
+                    window, "Reboot Request Failed",
                     f"POST /api/system/reboot returned an error:\n\n"
                     f"{err}\n\n"
                     f"Reboot the server manually and re-run Make DPDK "
@@ -887,7 +886,6 @@ class MakeDpdkReadyDialog(QDialog):
             timeout=10,
         )
         w.done.connect(self._on_install_dpdk_log_response)
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
@@ -1080,7 +1078,6 @@ class MakeDpdkReadyDialog(QDialog):
         w.done.connect(
             lambda data, err, a=action, r=row: self._on_interfaces_for_bind(a, r, data, err)
         )
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
@@ -1110,7 +1107,6 @@ class MakeDpdkReadyDialog(QDialog):
             url=f"{self._server_url}/api/admin/bind_history",
             timeout=5,
         )
-        w.setParent(self)
         w.done.connect(
             lambda hist_data, hist_err, a=action, r=row, ifaces=interfaces:
                 self._on_bind_history_ready(a, r, ifaces, hist_data, hist_err)
@@ -1321,7 +1317,6 @@ class MakeDpdkReadyDialog(QDialog):
         w.done.connect(
             lambda data, err, a=action, r=row: self._on_bind_done(a, r, chosen, data, err)
         )
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
@@ -1354,7 +1349,6 @@ class MakeDpdkReadyDialog(QDialog):
             timeout=15,
         )
         w.done.connect(self._on_final_status)
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 

@@ -273,3 +273,44 @@ d = Rfc2544Dialog(w, server_url=SERVERS[0].url); d._on_start(); pump(.3)
 say(boxes=BOXES, asked=asked("/api/rfc2544/start"))
 """, RFC)
     assert "TX interface" in out["boxes"][0][2] and out["asked"] == []
+
+
+# ── windows that are closed while they ask the server ───────────────
+
+@pytest.mark.parametrize("what, path", [
+    ("show_dpdk_make_ready_dialog", "/api/dpdk/status"),
+    ("show_dpdk_diagnostics", "/api/dpdk/verify"),
+])
+def test_closing_a_dpdk_window_early_does_not_end_the_client(what, path):
+    out = client(f"""
+import gc
+select(0)
+QTimer.singleShot(300, lambda: app.activeModalWidget().reject())
+w.{what}(); gc.collect()
+wait(lambda: asked("{path}")); pump(1.5); gc.collect()
+say(alive=True, boxes=BOXES)
+""", f"""
+def late(_request):
+    time.sleep(1); return {{"dpdk_installed": True}}
+SERVERS[0].answers.update({{"/api/dpdk/status": late, "/api/dpdk/verify": late}})
+""")
+    assert out["alive"] and out["boxes"] == []
+
+
+def test_a_refused_reboot_is_told_after_the_window_is_closed():
+    out = client("""
+import gc
+def reboot():
+    d = app.activeModalWidget(); d._trigger_reboot(); d.reject()
+select(0); QTimer.singleShot(300, reboot)
+w.show_dpdk_make_ready_dialog(); gc.collect()
+wait(lambda: BOXES, 4)
+say(boxes=BOXES)
+""", """
+def refused(_request):
+    time.sleep(.6); return 403, {"error": "this needs the role admin"}
+SERVERS[0].answers.update({"/api/dpdk/status": {"dpdk_installed": True},
+                           "/api/system/reboot": refused})
+""")
+    (kind, title, text), = out["boxes"]
+    assert title == "Reboot Request Failed" and "this needs the role admin" in text

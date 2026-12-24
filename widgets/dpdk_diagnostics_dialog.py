@@ -98,6 +98,16 @@ class DpdkDiagnosticsDialog(QDialog):
 
         self._refresh()
 
+    def done(self, result) -> None:
+        """Closed: the answers that are still to come have no place to go.
+        The threads end by themselves; they must not belong to the dialog."""
+        for w in self._workers:
+            try:
+                w.done.disconnect()
+            except TypeError:
+                pass            # nothing connected any more
+        super().done(result)
+
     def _refresh(self, ask_again: bool = False) -> None:
         """Kick off both fetches in parallel via async workers."""
         self._refresh_btn.setEnabled(False)
@@ -122,7 +132,6 @@ class DpdkDiagnosticsDialog(QDialog):
             timeout=10,
         )
         w.done.connect(self._on_status_ready)
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
@@ -133,7 +142,6 @@ class DpdkDiagnosticsDialog(QDialog):
             timeout=10,
         )
         w.done.connect(self._on_verify_ready)
-        w.setParent(self)
         self._workers.append(w)
         w.start()
 
