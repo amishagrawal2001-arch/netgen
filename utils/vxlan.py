@@ -331,6 +331,12 @@ def _owner_of(device_id: str, tunnel: Dict[str, Any]) -> Dict[str, Any]:
     return {"device_id": device_id} if named else {}
 
 
+def is_tunnel_of(device_id: str, name: str) -> bool:
+    """Is the interface `name` a tunnel, and this device's?"""
+    tunnel = next((other for other in _list_vxlan_interfaces() if other["name"] == name), None)
+    return bool(tunnel) and _owner_of(device_id, tunnel).get("device_id") == device_id
+
+
 def _called(owner: Dict[str, Any]) -> str:
     return owner.get("device_name") or owner["device_id"]
 

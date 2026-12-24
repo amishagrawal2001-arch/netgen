@@ -1381,6 +1381,21 @@ def split_bgp_neighbors(value: Any) -> List[str]:
     return list(dict.fromkeys(ip for ip in (normalize_neighbor_ip(p) for p in parts) if ip))
 
 
+def bgp_update_source(bgp_config: Dict[str, Any], family: str, device_id: str, own: Any, loopback: Any) -> str:
+    """The source address that the BGP settings of a device name. After a
+    change of its address they still have the former one, which Device Apply
+    has removed: FRR could not connect from it. Then it is the device's own."""
+    from utils.former_place import address_of, is_there_for
+    source = str(bgp_config.get(f"bgp_update_source_{family}") or "").strip()
+    own = str(own or "").split("/")[0].strip()
+    if not source or not own or address_of(source) in (address_of(own), address_of(loopback)):
+        return source
+    if is_there_for(device_id, source):
+        return source
+    logging.warning(f"[BGP] {source} is not an address of {device_id} any more, its sessions start at {own}")
+    return own
+
+
 def bgp_config_neighbors(bgp_config: Any) -> List[str]:
     """Neighbors of a BGP config, without those of a family that is
     switched off (`ipvX_enabled` false)."""
@@ -2055,7 +2070,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             logging.info(f"[BGP] Using loopback IPv4 {update_source_ipv4} as update-source (use_loopback_ip=True)")
         else:
             # Get update_source_ipv4 from config, or derive from interface IP
-            update_source_ipv4 = bgp_config.get('bgp_update_source_ipv4')
+            update_source_ipv4 = bgp_update_source(bgp_config, 'ipv4', device_id, ipv4, loopback_ipv4)
             if not update_source_ipv4:
                 if ipv4:
                     # Default: use interface IP
@@ -2091,7 +2106,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
             logging.info(f"[BGP] Using loopback IPv6 {update_source_ipv6} as update-source (use_loopback_ip=True)")
         else:
             # Get update_source_ipv6 from config, or derive from interface IP
-            update_source_ipv6 = bgp_config.get('bgp_update_source_ipv6')
+            update_source_ipv6 = bgp_update_source(bgp_config, 'ipv6', device_id, ipv6, loopback_ipv6)
             if not update_source_ipv6:
                 if ipv6:
                     # Default: use interface IP

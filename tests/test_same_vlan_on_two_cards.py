@@ -6,6 +6,7 @@ monitors took ``vlan30`` for both: the second device pulled the VLAN of the
 first one into its own table, and ran on the wrong card.
 """
 import importlib
+import ipaddress
 import subprocess
 import types
 
@@ -25,7 +26,7 @@ class Kernel:
 
     def __init__(self):
         self.links = {name: {"below": "", "vlan": "", "master": "", "addresses": []}
-                      for name in ("eno1", "ens2f0", "ens3f0")}
+                      for name in ("lo", "eno1", "ens2f0", "ens3f0")}
         self.commands, self.default = [], "eno1"
 
     def run(self, cmd, *_a, **_kw):
@@ -39,9 +40,11 @@ class Kernel:
         if words[:2] == ["link", "add"]:
             if words[2] == "link":
                 card, name, vlan = words[3], words[5], words[9]
+                if card not in self.links:
+                    return 1, f"Cannot find device '{card}'"
                 if name in self.links or any((link["below"], link["vlan"]) == (card, vlan)
                                              for link in self.links.values()):
-                    return 2, "RTNETLINK answers: File exists"
+                    return 2, "Error: 8021q: VLAN device already exists."
             else:
                 card, name, vlan = "", words[2], ""
                 if name in self.links:
@@ -52,6 +55,9 @@ class Kernel:
             return 0, f"default via 10.0.0.1 dev {self.default}\n" if words[1:] == ["show", "default"] else ""
         if words[0] not in ("link", "addr") or words[1:] == ["show"]:
             return 0, ""
+        if words[1:3] == ["show", "to"]:
+            return 0, "".join(f"7: {name}    inet {a}\n" for name, link in self.links.items()
+                              for a in link["addresses"] if a.split("/")[0] == words[3].split("/")[0])
         name = words[words.index("dev") + 1] if "dev" in words else words[2]
         if name not in self.links:
             return 1, f'Device "{name}" does not exist.'
@@ -69,7 +75,7 @@ class Kernel:
             return 0, (f"7: {name}{'@' + link['below'] if link['below'] else ''}: <UP> mtu 1500"
                        f"{' master ' + link['master'] if link['master'] else ''} state UP\n")
         elif words[:2] == ["addr", "show"]:
-            return 0, "".join(f"7: {name}    inet {address} scope global {name}\n"
+            return 0, "".join(f"7: {name}    inet{6 if ':' in address else ''} {address} scope global {name}\n"
                               for address in link["addresses"])
         elif words[1] == "flush":
             link["addresses"].clear()
@@ -78,7 +84,11 @@ class Kernel:
         elif words[1] == "del":
             if words[2] not in link["addresses"]:
                 return 2, "RTNETLINK answers: Cannot assign requested address"
+            network = ipaddress.ip_interface(words[2]).network
+            same = [a for a in link["addresses"] if ipaddress.ip_interface(a).network == network]
             link["addresses"].remove(words[2])
+            if same[0] == words[2] and network.version == 4:    # the others were secondary addresses
+                link["addresses"] = [a for a in link["addresses"] if a not in same]
         return 0, ""
 
     def vrfs(self):
@@ -249,8 +259,9 @@ def test_a_server_that_an_older_version_mixed_up_gets_well(lab):
     assert lab.docker[f"ostg-frr-{D1}"] is old[f"ostg-frr-{D1}"]
 
 
-@pytest.mark.parametrize("made_for", ["ens2f0", "vlan40", FIRST, ""])
+@pytest.mark.parametrize("made_for", [FIRST, ""])
 def test_a_container_of_one_card_is_never_made_again(lab, made_for):
+    """(One for another interface is, see test_former_place.py.)"""
     apply(lab, D1)
     container = lab.docker[f"ostg-frr-{D1}"]
     container.attrs["Config"]["Env"][:] = [f"INTERFACE={made_for}"] if made_for else []

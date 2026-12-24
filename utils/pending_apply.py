@@ -6,6 +6,8 @@ True is set by whatever changes the device. No Qt: also used by workers.
 """
 from __future__ import annotations
 
+import time
+
 OSPF = "OSPF"               # only its OSPF was changed: Apply OSPF is enough
 _APPLYING = "applying"      # a Device Apply sends what is here now
 
@@ -32,5 +34,6 @@ def apply_ended(device: dict, applied: bool) -> bool:
         # All of it, also when only the OSPF was changed meanwhile.
         device["_needs_apply"] = True
     elif not changed:
+        device["_applied_at"] = time.time()     # what was asked of the server earlier is outdated
         device["_needs_apply"] = False
     return changed
