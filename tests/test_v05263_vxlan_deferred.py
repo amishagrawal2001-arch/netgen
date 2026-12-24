@@ -9,26 +9,6 @@ REPO = Path(__file__).resolve().parents[1]
 VX = (REPO / "utils" / "vxlan.py").read_text()
 
 
-# --- VXLAN-6: multi-peer FDB ---------------------------------------
-
-
-def test_multi_peer_fdb_loop_defined():
-    assert "audit VXLAN-6" in VX
-    # Every extra peer gets a `bridge fdb append` with the
-    # all-zero MAC (BUM head-end).
-    assert '"bridge", "fdb", "append"' in VX
-    assert '"00:00:00:00:00:00"' in VX
-    assert "_extra_peers = [p for p in _all_peers if p and p != remote_ip]" in VX
-
-
-def test_multi_peer_gated_on_not_multicast():
-    """FDB append is unicast head-end replication; skip when the
-    VXLAN is already in multicast BUM mode (`use_multicast=True`)."""
-    idx = VX.find("audit VXLAN-6")
-    body = VX[idx:idx + 2000]
-    assert "if _extra_peers and not use_multicast:" in body
-
-
 # --- VXLAN-8: allowlist replaced by class-based helper ------------
 
 

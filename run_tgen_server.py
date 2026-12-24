@@ -6188,6 +6188,10 @@ def apply_device():
             loopback_ipv4 = ""
 
         vxlan_config_raw = data.get("vxlan_config", {})
+        if (str(vxlan_config_raw or "{}").strip() == "{}"
+                and not _request_drops_protocol(data, "vxlan_config", "VXLAN")):
+            # Not mentioned, so it stays, as BGP and OSPF do
+            vxlan_config_raw = ((device_db.get_device(device_id) if device_id else None) or {}).get("vxlan_config") or {}
         if isinstance(vxlan_config_raw, str):
             try:
                 vxlan_config = json.loads(vxlan_config_raw) if vxlan_config_raw else {}
@@ -7641,6 +7645,17 @@ def apply_device():
                 if loopback_ipv6:
                     result["loopback_ipv6_configured"] = False
         
+        # A tunnel that is not in the settings any more goes: the row forgets
+        # it below, and nothing could remove it after that.
+        wanted_vnis = {tunnel["vni"] for tunnel in vxlan_utils.tunnels_of(vxlan_config)}
+        for old_tunnel in vxlan_utils.tunnels_of((_stored_row or {}).get("vxlan_config")):
+            if old_tunnel["vni"] not in wanted_vnis:
+                logging.info(f"[DEVICE APPLY] Removing the tunnel VNI {old_tunnel['vni']} of device {device_id}")
+                vxlan_utils.tear_down_vxlan_interface(
+                    device_id, old_tunnel,
+                    container_name=container_name if container_exists else None,
+                    frr_manager=frr_manager)
+
         # Configure VXLAN BEFORE routing protocols to ensure zebra knows about the interface
         # This is critical for BGP EVPN to work correctly with advertise-all-vni
         if vxlan_enabled:

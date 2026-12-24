@@ -108,25 +108,27 @@ def execute_vtysh_command(device_id, vtysh_commands, timeout=10, device_name=Non
                         target_asn_match = re.search(r'router bgp (\d+)', cmd)
                         if target_asn_match:
                             target_asn = target_asn_match.group(1)
+                            if " vrf " in cmd and "advertise-all-vni" in vtysh_commands:
+                                _leave_evpn_to_the_vrf(container)
                             
                             # Check existing BGP configuration
                             check_result = container.exec_run("vtysh -c 'show running-config'")
                             if check_result.exit_code == 0:
                                 config_output = check_result.output.decode('utf-8') if isinstance(check_result.output, bytes) else str(check_result.output)
                                 
-                                # Look for existing router bgp with different AS
-                                existing_bgp_match = re.search(r'router bgp (\d+)', config_output)
-                                if existing_bgp_match:
-                                    existing_asn = existing_bgp_match.group(1)
-                                    if existing_asn != target_asn:
-                                        logging.info(f"[BGP] Removing existing BGP AS {existing_asn} before configuring AS {target_asn}")
-                                        # Remove old BGP configuration
-                                        remove_result = container.exec_run(f"vtysh -c 'configure terminal' -c 'no router bgp {existing_asn}'")
-                                        if remove_result.exit_code == 0:
-                                            logging.info(f"[BGP] Successfully removed old BGP AS {existing_asn}")
-                                        else:
-                                            remove_output = remove_result.output.decode('utf-8') if isinstance(remove_result.output, bytes) else str(remove_result.output)
-                                            logging.warning(f"[BGP] Failed to remove old BGP AS {existing_asn}: {remove_output}")
+                                # One with another AS, of this VRF or of the image's
+                                # template (without a VRF): FRR takes no second AS
+                                vrf = re.search(r' vrf (\S+)', cmd)
+                                for header, _lines in _bgp_blocks(config_output):
+                                    existing = _BGP_HEADER_RE.fullmatch(header)
+                                    if (not existing or existing[1] == target_asn
+                                            or existing[2] not in (None, vrf and vrf[1])):
+                                        continue
+                                    logging.info(f"[BGP] Removing '{header}' before configuring AS {target_asn}")
+                                    remove_result = container.exec_run(f"vtysh -c 'configure terminal' -c 'no {header}'")
+                                    if remove_result.exit_code != 0:
+                                        remove_output = remove_result.output.decode('utf-8') if isinstance(remove_result.output, bytes) else str(remove_result.output)
+                                        logging.warning(f"[BGP] Failed to remove '{header}': {remove_output}")
                         break  # Only need to check once
             except Exception as e:
                 logging.warning(f"[BGP] Could not check/remove existing BGP config: {e}")
@@ -1507,10 +1509,10 @@ def _bgp_blocks(running_config: str) -> List[tuple]:
 
 
 def _leave_evpn_to_the_vrf(container) -> None:
-    """Delete the BGP instance without a VRF, if it has no neighbors: the one
-    of the image's template, always AS 65000. FRR takes advertise-all-vni in
-    one instance only, and while this one is there, in no other. For a device
-    with another AS execute_vtysh_command() deletes it already."""
+    """Delete the BGP instance without a VRF, if it has no neighbors: each
+    container starts with one from its template. FRR takes advertise-all-vni
+    in one instance only, and while this one is there, in no other. To call
+    when bgpd runs: before that there is nothing to see."""
     ran = container.exec_run(["vtysh", "-c", "show running-config"])
     text = ran.output.decode("utf-8", "ignore") if isinstance(ran.output, bytes) else str(ran.output or "")
     for header, lines in _bgp_blocks(text):
@@ -2228,22 +2230,15 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                             router_bgp_index = i
                             break
                     
-                    if router_bgp_index >= 0:
-                        # Insert route-map commands before "router bgp"
-                        # CRITICAL: Use slice assignment to insert both commands at once
-                        # This avoids index shifting issues from sequential insert() calls
-                        # Insert in reverse order: exit first, then route-map, so final order is: route-map, exit, router bgp
-                        route_map_block = ["route-map PERMIT_ALL_EVPN permit 10", "exit"]
-                        vtysh_commands[router_bgp_index:router_bgp_index] = route_map_block
-                    else:
-                        # Fallback: add at the beginning (after configure terminal)
-                        route_map_block = ["route-map PERMIT_ALL_EVPN permit 10", "exit"]
-                        vtysh_commands[1:1] = route_map_block
+                    # FRR 8.5 looks a route up in a route-map by its IP prefix. Type-3
+                    # routes and MACs without an address have none, and it drops
+                    # them both ways, unless it goes through the entries.
+                    at = router_bgp_index if router_bgp_index >= 0 else 1
+                    vtysh_commands[at:at] = [
+                        "route-map PERMIT_ALL_EVPN permit 10", "exit",
+                        "no route-map PERMIT_ALL_EVPN optimization"]
                     logging.info(f"[BGP EVPN] Created PERMIT_ALL_EVPN route-map for EVPN route advertisement")
                     
-                    if " vrf " in router_clause:
-                        _leave_evpn_to_the_vrf(container)
-
                     # Configure EVPN address-family - SINGLE block with all neighbors and VNIs
                     # CRITICAL: All EVPN configuration must be in ONE address-family block
                     evpn_commands = [
@@ -2268,11 +2263,14 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
                         # Add route-targets and per-VNI advertise settings for each unique VNI
                         for tunnel_vni in unique_vnis:
                             rt_value = f"{local_as_int}:{tunnel_vni}"
-                            evpn_commands.extend([
-                                f"route-target import {rt_value}",
-                                f"route-target export {rt_value}",
-                            ])
-                            logging.info(f"[BGP EVPN] Added route-target import/export {rt_value} for VNI {tunnel_vni}")
+                            # One of the two numbers must fit into 16 bits. FRR
+                            # makes targets of its own, too.
+                            if local_as_int <= 0xffff or tunnel_vni <= 0xffff:
+                                evpn_commands.extend([
+                                    f"route-target import {rt_value}",
+                                    f"route-target export {rt_value}",
+                                ])
+                                logging.info(f"[BGP EVPN] Added route-target import/export {rt_value} for VNI {tunnel_vni}")
                             
                             # Configure per-VNI advertise-default-gw and advertise-svi-ip
                             # These must be configured under each VNI within the EVPN address-family
@@ -2330,6 +2328,11 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         
         if result.exit_code == 0:
             logging.info(f"[BGP] ✅ Successfully configured BGP for device {device_id} in container {container_name}")
+            if "advertise-all-vni" in vtysh_commands:
+                # A session that is up keeps what the route-map did before
+                in_vrf = router_clause.partition(" vrf ")[2]
+                _exec_vtysh_lines(container, [
+                    f"clear bgp {f'vrf {in_vrf} ' if in_vrf else ''}l2vpn evpn * soft"])
             return True
         else:
             output_str = result.output.decode('utf-8') if isinstance(result.output, bytes) else str(result.output)
