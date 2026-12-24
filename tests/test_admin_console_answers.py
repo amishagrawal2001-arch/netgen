@@ -267,6 +267,45 @@ def test_the_wrong_number_of_an_older_netgen_goes(pages):
     assert hugepages.why_next_start_fails() == ""
 
 
+@pytest.mark.parametrize("was, stays", [(2048, False), (GB, True)])
+def test_the_number_from_before_a_new_standard_size_goes(pages, was, stays):
+    """The file says which size it was written for. 1024 pages of 2 MB there
+    became 1,024 GB after default_hugepagesz=1G, and the advice of the page,
+    "Set the hugepages again", did not help."""
+    from utils import hugepages
+    pages.std = was
+    assert pages.set(1024 if was == 2048 else 4,
+                     "2MB" if was == 2048 else "1GB").status_code == 200
+    pages.std = GB
+    assert pages.set(1024).status_code == 200
+    assert pages.sysctl.exists() is stays
+    assert hugepages.why_next_start_fails() == ""
+
+
+@pytest.mark.parametrize("small, giant, missing", [
+    (0, 0, True), (0, 16, False), (1024, 0, False)])
+def test_pages_of_every_size_count_in_the_health_answer(
+        server, tmp_path, monkeypatch, small, giant, missing):
+    """The numbers in /proc/meminfo are those of the standard size only. The
+    light of a server that DPDK can use was yellow."""
+    files = {"/proc/mounts": "none /mnt/huge hugetlbfs rw 0 0\n",
+             "/proc/meminfo": "HugePages_Total: 0\nHugePages_Free: 0\n",
+             "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages": f"{small}\n",
+             "/sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages": f"{giant}\n"}
+
+    def fake(path, *a, **k):
+        if str(path) not in files:
+            return open(path, *a, **k)
+        copy = tmp_path / "file"
+        copy.write_text(files[str(path)])
+        return open(copy, *a, **k)
+    monkeypatch.setattr(server.srv, "open", fake, raising=False)
+    server.host.answer("pkg-config", out="24.11.1\n")
+    health = server.client.get("/api/admin/health").get_json()
+    assert health["hugepages"]["per_size"] == {"2MB": small, "1GB": giant}
+    assert ("DPDK installed but no hugepages allocated" in health["issues"]) is missing
+
+
 def test_pages_that_leave_no_memory_are_refused(server, pages):
     r = pages.set(300, "1GB")
     d = r.get_json()

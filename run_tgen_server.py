@@ -24819,7 +24819,9 @@ def api_admin_health():
         # vfio is deliberately NOT checked here: vfio_pci is
         # frequently a builtin the module probe can't see, which would
         # produce spurious amber on a perfectly healthy DPDK host.
-        if int(out["hugepages"].get("total", 0) or 0) == 0:
+        # "total" counts only pages of the server's standard size.
+        if not (out["hugepages"].get("total")
+                or any((out["hugepages"].get("per_size") or {}).values())):
             issues.append("DPDK installed but no hugepages allocated")
         elif not out["hugepages"].get("mounted"):
             # v0.5.69 (audit H1): hugepages allocated but mount
@@ -27340,9 +27342,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     $('btn-sign-out').addEventListener('click', () => showSignIn(false));
 
     // ---------- questions ----------
-    let askDone = null;
-    // Resolves true or false. `type` asks for a word that has to be typed first.
-    function ask({ title, lines = [], ok = 'OK', danger = false, type = '' }) {
+    let askDone = null, askWait = 0;
+    // Resolves true or false. `type` asks for a word that has to be typed first. `wait` is for a
+    // question that takes the place of another one: a second click must not answer it unread.
+    function ask({ title, lines = [], ok = 'OK', danger = false, type = '', wait = false }) {
       const d = $('ask');
       if (!d.showModal) {   // very old browser
         const text = [title, ...lines].join('\n\n');
@@ -27358,15 +27361,18 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       $('ask-input').value = '';
       setText($('ask-ok'), ok);
       $('ask-ok').className = danger ? 'danger solid' : '';
-      $('ask-ok').disabled = !!type;
-      $('ask-input').oninput = () => { $('ask-ok').disabled = $('ask-input').value.trim() !== type; };
+      const allow = () => { $('ask-ok').disabled = wait || (!!type && $('ask-input').value.trim() !== type); };
+      allow();
+      $('ask-input').oninput = allow;
+      clearTimeout(askWait);
+      if (wait) askWait = setTimeout(() => { wait = false; allow(); }, 600);
       return new Promise((resolve) => {
         askDone = (yes) => { askDone = null; if (d.open) d.close(); resolve(yes); };
         d.showModal();
         (type ? $('ask-input') : danger ? $('ask-cancel') : $('ask-ok')).focus();
       });
     }
-    $('ask-ok').addEventListener('click', () => { if (askDone) askDone(true); });
+    $('ask-ok').addEventListener('click', (ev) => { if (askDone && !(ev.detail > 1)) askDone(true); });
     $('ask-cancel').addEventListener('click', () => { if (askDone) askDone(false); });
     $('ask-input').addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' && !$('ask-ok').disabled && askDone) { ev.preventDefault(); askDone(true); }
@@ -27388,10 +27394,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       IFACE_DOWN_UNSAFE: { title: 'This card is in use', ok: 'Turn off anyway' },
       IFACE_RESET_UNSAFE: { title: 'This card is in use', ok: 'Reset anyway' },
     };
+    // A traffic program of an earlier stream is in no list on this page, so the user cannot know it.
+    const leftover = (answer) => (answer.leftover_processes || []).length > 0;
     // Sends one change. When the server refuses but allows an override, asks and sends it again.
     // opts.card: name to type for the management card. opts.accepted(answer): true when the
     // user has already said yes to exactly this. opts.busyOk: button text for a running install.
-    // opts.limit: seconds to wait for the answer.
+    // opts.limit: seconds to wait for the answer. opts.ended: gets the reason when the login has
+    // ended, so that no "Starting…" stays on the page.
     async function change(url, body, opts = {}) {
       let extra = opts.extra || {};
       const asked = new Set();
@@ -27405,8 +27414,10 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
             r = await api(url, { method: 'POST', json: Object.assign({}, body, extra), limit: opts.limit });
           }
         } catch (e) {
-          // The caller has to know, so that it does not leave "Starting…" on the page.
-          if (e instanceof SignInNeeded) throw e;
+          if (e instanceof SignInNeeded) {
+            if (opts.ended) opts.ended(problem(e));
+            throw e;
+          }
           return { done: false, data: {}, text: problem(e) };
         }
         const data = await readJson(r);
@@ -27417,10 +27428,11 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         // Asked once per reason: a second refusal for the same reason is a real no.
         if (!data.can_force || asked.has(code) || (managed && !type)) return { done: false, data, text: reason(data, r.status) };
         asked.add(code);
-        const q = REFUSALS[code] || { title: 'The server refused', ok: 'Do it anyway' };
+        const q = leftover(data) ? { title: 'This card is in use', ok: 'Do it anyway' }
+          : REFUSALS[code] || { title: 'The server refused', ok: 'Do it anyway' };
         // Always the server's own text: it can name more than one danger.
         const yes = (!type && opts.accepted && opts.accepted(data))
-          || await ask({ title: q.title, lines: [reason(data, r.status)], ok: (code === 'BUSY' && opts.busyOk) || q.ok, danger: true, type });
+          || await ask({ title: q.title, lines: [reason(data, r.status)], ok: (code === 'BUSY' && opts.busyOk) || q.ok, danger: true, type, wait: true });
         if (!yes) return { done: false, cancelled: true, data, text: 'Nothing was changed.' };
         extra = Object.assign({}, extra, { force: true }, type ? { confirm: type } : {});
       }
@@ -27865,7 +27877,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     }
     // The server refuses while traffic runs. Go on without a second question only when
     // it counts no more streams than the user was told.
-    const toldStreams = (count) => (answer) => ['STREAMS_RUNNING', 'BIND_UNSAFE'].includes(answer.code)
+    const toldStreams = (count) => (answer) => ['STREAMS_RUNNING', 'BIND_UNSAFE'].includes(answer.code) && !leftover(answer)
       && (count === null || (answer.streams != null && answer.streams <= count));
     const toldCounts = (n) => toldStreams(n.streams && n.streams.length);
     function stopLines(n) {
@@ -28377,7 +28389,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       })) return;
       setText($('containers-remove-result'), `Removing ${plural(chosen.length, 'container')}…`);
       // They are stopped one after the other, each in up to half a minute.
-      const res = await change('/api/admin/containers/remove', { names: chosen.map(c => c.name) }, { limit: 60 + 30 * chosen.length });
+      const res = await change('/api/admin/containers/remove', { names: chosen.map(c => c.name) }, {
+        limit: 60 + 30 * chosen.length, ended: (why) => setText($('containers-remove-result'), `Nothing was removed. ${why}`),
+      });
       if (!res.done) { setText($('containers-remove-result'), res.text); return; }
       await refreshContainers();
       const results = res.data.results || [], after = containers;
@@ -28430,7 +28444,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       if (!await ask({ title: `Install ${name}?`, ok: 'Install', lines: ['This installs the package on the server. It takes up to 3 minutes and needs the package sources of the server to be reachable.'] })) return;
       const log = $('deps-install-log');
       setHtml(log, `<p class="note">Installing ${escapeHtml(name)}…</p>`);
-      const res = await change('/api/admin/deps/install', { name });
+      const res = await change('/api/admin/deps/install', { name }, {
+        ended: (why) => setHtml(log, `<p>${tone('bad', `${name} was not installed. ${why}`)}</p>`),
+      });
       const detail = res.data.stderr || res.data.stdout || '';
       setHtml(log, `<p>${res.done ? tone('ok', `${name} is installed.`) : tone('bad', `Could not install ${name}. ${res.data.error || res.data.message || (detail ? 'See below.' : res.text)}`)}</p>${!res.done && detail ? `<pre class="log" tabindex="0">${escapeHtml(detail)}</pre>` : ''}`);
       await refreshDeps();
@@ -28749,7 +28765,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     async function startInstall(kind, what, title, lines, ok, body = {}) {
       if (!await ask({ title, lines, ok })) return;
       setNote(kind, 'Starting…');
-      const res = await change(what, body, { busyOk: 'Stop it and start again' });
+      const res = await change(what, body, {
+        busyOk: 'Stop it and start again', ended: (why) => setNote(kind, `Not started. ${why}`),
+      });
       if (!res.done) { setNote(kind, res.text); report(res); return; }
       logText[kind] = '';
       if (shownLog === kind) shownLog = null;
@@ -28836,13 +28854,9 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       setNote('upgrade', `Uploading ${file.name}…`);
       const form = new FormData();
       form.append('wheel', file);
-      let res;
-      try {
-        res = await change('/api/admin/upgrade_wheel', null, { form, accepted: toldCounts(n) });
-      } catch (e) {
-        setNote('upgrade', `The upload failed. ${problem(e)}`);
-        throw e;
-      }
+      const res = await change('/api/admin/upgrade_wheel', null, {
+        form, accepted: toldCounts(n), ended: (why) => setNote('upgrade', `The upload failed. ${why}`),
+      });
       if (!res.done) { setNote('upgrade', res.text); report(res); return; }
       store.set(UPGRADE_KEY, JSON.stringify({ expected: to, before: now, pid: ((health || {}).service || {}).pid, at: Date.now() }));
       logText.upgrade = '';

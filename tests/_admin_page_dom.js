@@ -66,12 +66,12 @@ class Element {
     for (const fn of (doc.listeners[type] || []).slice()) fn.call(doc, ev);
     return ev;
   }
-  click() {
+  click(extra) {
     if (this.disabled) return;
     if (this.tag === 'a' && this.download) downloads.push(this.download);
     const form = this.closest('form');
     if (this.getAttribute('type') === 'checkbox') { this.checked = !this.checked; this.dispatch('change'); return; }
-    this.dispatch('click');
+    this.dispatch('click', extra);
     if (form && this.getAttribute('type') === 'submit') form.dispatch('submit');
   }
   focus() { doc.activeElement = this; }
@@ -235,6 +235,8 @@ Object.assign(world, {
       if (el.disabled) throw new Error('this button is off: ' + s);
       el.click(); await settle();
     },
+    // Yes to a question that takes the place of another one. Its button waits.
+    clickAgain: async () => { await advance(700); await world.t.click('#ask-ok'); },
     open: async (s) => { const el = root.querySelector(s); el.open = true; el.dispatch('toggle'); await settle(); },
     type: async (s, v) => { const el = root.querySelector(s); el.value = v; el.dispatch('input'); await settle(); },
     // The open question as text, '' when there is none.

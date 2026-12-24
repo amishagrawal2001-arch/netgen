@@ -160,9 +160,14 @@ def keep_at_start(pages, size_kb):
     others[size_kb] = pages
     _save_others(others)
     saved, standard = _saved_standard(), standard_kb()
-    if (saved and saved[1] is None and standard != SIZES_KB["2MB"]
-            and saved[0] != pages_now(standard)):
+    if saved and saved[1] is not None:
+        # Written before the standard size of this server was changed.
+        other = standard is not None and saved[1] != standard
+    else:
         # Meant as 2 MB pages by an older netgen or the installer.
+        other = (saved and standard != SIZES_KB["2MB"]
+                 and saved[0] != pages_now(standard))
+    if other:
         os.remove(SYSCTL_FILE)
     return TMPFILES_FILE
 

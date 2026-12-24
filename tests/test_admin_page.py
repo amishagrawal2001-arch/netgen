@@ -474,7 +474,7 @@ def test_management_refusal_asks_for_the_card_name():
     out = run_page(act("ens2f0", "bind") + """
         await t.click('#ask-ok');
         const q = t.question(), off = t.$('#ask-ok').disabled;
-        await t.type('#ask-input', 'eno1'); await t.click('#ask-ok');
+        await t.type('#ask-input', 'eno1'); await t.clickAgain();
         return {q, off, last: t.posts('/api/dpdk/bind').pop().body};
     """, cards=[card()], extra={"POST /api/dpdk/bind": [
         _refusal("MANAGEMENT_CARD", "eno1 is the management card.",
@@ -506,10 +506,58 @@ def test_no_question_when_force_is_not_possible():
     assert out[0] == "" and "The RDMA install is running." in out[1]
 
 
+def test_a_double_click_does_not_answer_the_next_question():
+    """The refusal opens a second question with its button at the same place."""
+    out = run_page(act("ens2f0", "bind") + """
+        const ok = t.$('#ask-ok'), press = async (detail) => { ok.click({detail}); await t.settle(); };
+        await press(1); await press(2); await press(1);     // the third one comes too early
+        const early = t.posts('/api/dpdk/bind').length;
+        await t.advance(700); await press(2);
+        const twice = t.posts('/api/dpdk/bind').length, q = t.question();
+        await press(1);
+        return {early, twice, q, sent: t.posts('/api/dpdk/bind').map(c => !!c.body.force)};
+    """, cards=[card()], extra={"POST /api/dpdk/bind": [
+        _refusal("BIND_UNSAFE", "Careful."), {"json": {"success": True}}]})
+    assert (out["early"], out["twice"]) == (1, 1) and "Careful." in out["q"]
+    assert out["sent"] == [False, True]
+
+
+def test_the_pause_does_not_allow_an_answer_without_the_name():
+    out = run_page(act("ens2f0", "bind") + """
+        await t.click('#ask-ok'); const ok = t.$('#ask-ok'), seen = [];
+        await t.type('#ask-input', 'eno1'); seen.push(ok.disabled);
+        await t.advance(700); seen.push(ok.disabled);
+        await t.type('#ask-input', 'eno'); seen.push(ok.disabled);
+        return seen;
+    """, cards=[card()], extra={"POST /api/dpdk/bind": _refusal(
+        "MANAGEMENT_CARD", type_to_confirm="eno1")})
+    assert out == [True, False, True]
+
+
+@pytest.mark.parametrize("path, action, code, driver", [
+    ("bind", "bind", "BIND_UNSAFE", "bnxt_en"),
+    ("unbind", "unbind", "STREAMS_RUNNING", "vfio-pci")])
+def test_a_left_over_program_is_shown_before_anything_is_forced(path, action, code, driver):
+    """The page has no list with this program, so nobody has agreed to it."""
+    text = "1 traffic program of an earlier stream still uses ens2f0. sudo kill -9 4242"
+    out = run_page(act("ens2f0", action) + f"""
+        await t.click('#ask-ok');
+        const q = t.question(), sent = t.posts('/api/dpdk/{path}').length, ok = t.text('#ask-ok');
+        await t.clickAgain();
+        return [q, sent, ok, t.posts('/api/dpdk/{path}').pop().body.force];
+    """, cards=[card(driver=driver, status="bound" if driver == "vfio-pci" else "unbound")],
+        extra={f"POST /api/dpdk/{path}": [
+            _refusal(code, text, streams=0, leftover_processes=[4242]),
+            {"json": {"success": True}}]})
+    assert "4242" in out[0] and out[1] == 1
+    assert out[2] == "Do it anyway", "force does not end that program"
+    assert out[3] is True
+
+
 def test_same_refusal_twice_is_a_no():
     """A server that keeps refusing must not lead to endless questions."""
     out = run_page(act("ens2f0", "bind") + """
-        await t.click('#ask-ok'); await t.click('#ask-ok');
+        await t.click('#ask-ok'); await t.clickAgain();
         return [t.question(), t.posts('/api/dpdk/bind').length, t.toasts().pop()];
     """, cards=[card()], extra={"POST /api/dpdk/bind": _refusal("X", "No!")})
     assert out == ["", 2, "No!Close"]
@@ -744,6 +792,25 @@ def test_install_that_got_no_answer_does_not_say_starting(answer):
     """, extra={"POST /api/admin/install_dpdk": answer})
     assert "Starting" not in out[0] and "answer" in out[0]
     assert out[1] == 1
+
+
+@pytest.mark.parametrize("path, press, place", [
+    ("containers/remove", "await t.click('.container-select');"
+     " await t.click('#btn-remove-containers');", "#containers-remove-result"),
+    ("deps/install", "await t.click('.btn-dep-install');", "#deps-install-log"),
+    ("install_dpdk", "await t.click('#btn-install-dpdk');", None),
+])
+def test_work_that_the_login_stopped_does_not_seem_to_go_on(path, press, place):
+    seen = f"t.text('{place}')" if place else "note.dpdk"
+    out = run_page(f"""
+        {press} await t.click('#ask-ok');
+        return [{seen}, t.$('#signin').hidden];
+    """, containers=[{"name": "ostg-frr-a", "status": "running", "device_id": "a"}], extra={
+        "GET /api/admin/deps": {"json": {"packages": [
+            {"name": "lldpd", "criticality": "optional", "installed": False}]}},
+        f"POST /api/admin/{path}": {"status": 401, "json": {"error": "no"}}})
+    assert "…" not in out[0] and "Sign in first." in out[0], out
+    assert out[1] is False
 
 
 def test_slow_work_on_the_server_is_not_cut_off():
