@@ -5371,7 +5371,7 @@ class DevicesTab(QWidget):
                         else:
                             ok = False
                             output = ""
-                            error = f"Server error: {response.status_code}"
+                            error = response_reason(response)
 
                         if ok:
                             message = output.strip() or "Reachable"

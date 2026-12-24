@@ -10,6 +10,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
+from utils.server_errors import body_reason, response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -1833,20 +1834,17 @@ If DPDK still fails:
             except (TypeError, ValueError):
                 _status = 0
         if _status < 200 or _status >= 300:
-            _body = ""
-            if isinstance(data, dict):
-                _body = str(data.get("_full_text") or "")[:400]
             QMessageBox.warning(
                 self,
                 "IOMMU configure failed (server)",
                 f"Server {server_address} returned HTTP {_status}:\n\n"
-                f"{_body or '(empty body)'}",
+                f"{body_reason(data, _status)}",
             )
             return
         if not (isinstance(data, dict) and data.get("success")):
             _msg = "Unknown error"
             if isinstance(data, dict):
-                _msg = str(data.get("message") or _msg)
+                _msg = str(data.get("error") or data.get("message") or _msg)
             QMessageBox.warning(
                 self,
                 "IOMMU configure failed",
@@ -1864,9 +1862,11 @@ If DPDK still fails:
                 f"After reboot, check DPDK Status to verify IOMMU is enabled.",
             )
         else:
+            # The server knows whether a reboot is still needed.
             QMessageBox.information(
                 self,
                 "Success",
+                data.get("message") or
                 f"IOMMU configuration updated successfully.\n\n"
                 f"GRUB configuration has been modified.\n\n"
                 f"Please reboot the server manually to apply changes:\n"
@@ -2112,7 +2112,6 @@ If DPDK still fails:
             return
 
         status_code = (data or {}).get("_status_code", 0)
-        full_text = (data or {}).get("_full_text", "")
         result = {k: v for k, v in (data or {}).items() if not k.startswith("_")}
 
         if status_code == 200:
@@ -2256,7 +2255,10 @@ If DPDK still fails:
                     full_msg += f"\n\nOutput:\n{output}"
                 QMessageBox.warning(self, "Failed", full_msg)
         else:
-            QMessageBox.warning(self, "Error", f"HTTP {status_code}: {full_text}")
+            QMessageBox.warning(
+                self, "Not Unbound" if not is_unbound else "Not Restored",
+                f"{interface_name or pci} was not changed.\n\n"
+                f"{body_reason(result, status_code)}")
     
     def _perform_load_modules(self, server_address, refresh_callback=None):
         """Perform VFIO module loading via API."""
@@ -2380,7 +2382,7 @@ If DPDK still fails:
                 else:
                     QMessageBox.warning(self, "Failed", f"Failed to configure hugepages: {result.get('message', 'Unknown error')}")
             else:
-                QMessageBox.warning(self, "Error", f"HTTP {response.status_code}: {response.text}")
+                QMessageBox.warning(self, "Hugepages", f"Nothing was changed.\n\n{response_reason(response)}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to configure hugepages: {str(e)}")
 

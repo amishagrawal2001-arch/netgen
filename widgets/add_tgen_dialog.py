@@ -48,6 +48,8 @@ from PyQt5.QtWidgets import (
     QAbstractItemView,
 )
 
+from utils.server_errors import response_reason
+
 
 # ---------------------------------------------------------------------------
 # History persistence
@@ -633,8 +635,7 @@ class AddTGenDialog(QDialog):
                 )
                 return
             self.status_lbl.setText(
-                f"✗ HTTP {r.status_code} from {addr}:{port}: "
-                f"{r.text[:120]}"
+                f"✗ {addr}:{port}: {response_reason(r)}"
             )
         except Exception as exc:
             self.status_lbl.setText(
@@ -696,8 +697,7 @@ class AddTGenDialog(QDialog):
                 )
                 return
             self.status_lbl.setText(
-                f"✗ HTTP {r.status_code} from {addr}:{port}: "
-                f"{r.text[:120]}"
+                f"✗ {addr}:{port}: {response_reason(r)}"
             )
         except Exception as exc:
             self.status_lbl.setText(

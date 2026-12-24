@@ -594,17 +594,22 @@ rm -rf ~/.config/netgen-client
 
 <h2>Auth (optional)</h2>
 
-<p>By default the server is open. To require a bearer token, drop
-in a systemd override:</p>
+<p>By default the server is open. To require a token, run this on the
+server:</p>
 
-<pre>sudo mkdir -p /etc/systemd/system/netgen-server.service.d
-sudo tee /etc/systemd/system/netgen-server.service.d/auth.conf &lt;&lt;EOF
-[Service]
-Environment=NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)
-EOF
+<pre>DROPIN=/etc/systemd/system/netgen-server.service.d
+sudo mkdir -p /etc/netgen $DROPIN
+sudo install -m 600 /dev/null /etc/netgen/auth.env          # only root can read it
+echo "NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)" | sudo tee /etc/netgen/auth.env
+printf '[Service]\nEnvironmentFile=/etc/netgen/auth.env\n' | sudo tee $DROPIN/auth.conf
 sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart netgen-server</pre>
 
-<p>Clients pass <code>Authorization: Bearer &lt;token&gt;</code> headers.
+<p>The fourth line prints the token. Enter it under <b>Auth token</b> when
+you add the server, or set the same <code>NETGEN_AUTH_TOKEN</code> on the
+computer where you start the client. Do not write <code>$(...)</code> into
+the systemd file itself: systemd does not run it.</p>
+
+<p>Other callers pass <code>Authorization: Bearer &lt;token&gt;</code> headers.
 Per-endpoint role gating (admin / operator / viewer) is enforced
 by <code>@require_role</code>.</p>
 
@@ -753,9 +758,9 @@ companion — see §20.</p>
       <td>Stop + start a stream in one call.</td></tr>
   <tr><td class="method">GET</td> <td><code>/api/streams/stats</code></td>
       <td>Live per-stream stats (tx/rx counts, rates, status).</td></tr>
-  <tr><td class="method">GET</td> <td><code>/api/streams/load</code></td>
+  <tr><td class="method">POST</td><td><code>/api/streams/load</code></td>
       <td>Persisted streams from the SQLite stream database.</td></tr>
-  <tr><td class="method">GET</td> <td><code>/api/streams/save</code></td>
+  <tr><td class="method">POST</td><td><code>/api/streams/save</code></td>
       <td>Force a sync of the in-memory stream tracker to disk.</td></tr>
   <tr><td class="method">GET</td> <td><code>/api/interfaces</code></td>
       <td>Per-interface kernel netdev counters + link state.</td></tr>
@@ -772,9 +777,8 @@ companion — see §20.</p>
       <td>Confirm a NIC is functionally usable by DPDK (EAL probe).</td></tr>
   <tr><td class="method">POST</td><td><code>/api/dpdk/hugepages</code></td>
       <td>Allocate hugepages. Schema:
-          <code>{"num_pages": N, "page_size": "2MB"}</code>. <b>v0.3.11:</b>
-          server accepts <code>"2MB"</code> only; <code>"1GB"</code>
-          requires kernel boot-time reservation.</td></tr>
+          <code>{"num_pages": N, "page_size": "2MB"}</code>, or
+          <code>"1GB"</code> where the server has pages of that size.</td></tr>
   <tr><td class="method">POST</td><td><code>/api/dpdk/iommu</code></td>
       <td>Enable IOMMU on the host (reboot required to take effect).</td></tr>
   <tr><td class="method">POST</td><td><code>/api/dpdk/load_modules</code></td>
@@ -1414,8 +1418,8 @@ curl -X POST http://&lt;server&gt;:5050/api/dpdk/unbind \
 <code>"2MB"</code> or <code>"1GB"</code>). Earlier clients sent
 <code>count</code>/<code>size_kb</code> which the server silently
 ignored — hugepages never allocated, DPDK init failed downstream.
-Server currently allocates <code>"2MB"</code> only at runtime;
-<code>"1GB"</code> needs a kernel boot-time reservation.</p>
+Pages of <code>"1GB"</code> need a free piece of memory of that size,
+so ask for them soon after a start of the server.</p>
 
 <h3>Bind history <span class="muted">(GUI helper for vfio-bound NICs)</span></h3>
 <pre>curl http://&lt;server&gt;:5050/api/admin/bind_history
@@ -1846,10 +1850,10 @@ endpoints still gate on token presence but don't role-check yet
      http://&lt;server&gt;:5050/api/interfaces</code></pre>
 
 <h3>Client (GUI)</h3>
-<p>Set <code>NETGEN_AUTH_TOKEN</code> in the environment before launching
-the client; a bootstrap hook in <code>run_tgen_client.py</code> auto-
-injects the header into every <code>requests.{get,post,put,…}</code>
-call so the existing 100+ HTTP sites Just Work.</p>
+<p>Enter the token under <b>Auth token</b> when you add the server, or set
+<code>NETGEN_AUTH_TOKEN</code> in the environment before launching the
+client. The client sends it with every request to the servers in its list,
+and to no other address.</p>
 
 <h3>What's still not handled</h3>
 <p>No CORS preflight handling. No rate limiting. Tokens are shared

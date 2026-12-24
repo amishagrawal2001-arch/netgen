@@ -32,6 +32,7 @@ from typing import Optional
 
 from utils import install_log, server_probe, server_release
 from utils.qthread_keepalive import keep as _keep_thread
+from utils.server_errors import response_reason
 from widgets.install_check_dialog import CANCEL, DPDK_ONLY, InstallCheckDialog
 from widgets.install_log_view import InstallLogView, InstallLogWindow
 
@@ -147,7 +148,7 @@ class WheelUploadWorker(QThread):
 
         if r.status_code != 200:
             self.log_chunk.emit(
-                f"[client] [ERROR] server rejected upload: {r.status_code} {r.text[:400]}\n"
+                f"[client] [ERROR] server rejected upload: {r.status_code} {response_reason(r)}\n"
             )
             # Which HTTP failures are SSH-recoverable?
             #   • 404 / 501 → the /api/admin/upgrade_wheel endpoint does
