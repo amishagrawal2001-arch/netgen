@@ -860,10 +860,48 @@ def test_a_clean_start_on_a_server_from_a_released_client(server, ended):
         unpacked = server.server.with_name("netgen-server.new") / "bin/netgen-install"
         unpacked.parent.mkdir(parents=True)
         unpacked.write_text("half of it")
-    log = server.install(keeps("mod.GAP_S = 0; " + DAYS_LATER))
+    log = server.install(keeps("mod.LEFTOVER_S = 0; " + DAYS_LATER))
     assert not devices(server.server / "database.db"), log
     assert "still has devices or settings from" in log
-    assert devices(server.server.with_name("netgen-server.bak") / "database.db") == ["r1", "r2"]
+    left, = server.server.parent.glob("netgen-server.data-*")
+    assert str(left) in log, "the log names the folder"
+    for _ in range(2):          # they always delete .bak, and this is the only copy
+        old_server_opens(server.server)
+        released_client(server, keeps())
+    assert devices(left / "database.db") == ["r1", "r2"]
+    assert devices(server.server / "database.db") == []
+
+
+@pytest.mark.parametrize("way", ["it stopped early", "moved by hand"])
+def test_some_days_without_a_server_are_no_clean_start(server, way):
+    """The user removes what did not work and tries again on Monday, or has
+    moved the server away on Friday."""
+    if way == "it stopped early":
+        server.install(STOPS, ok=False)
+        shutil.rmtree(server.server)
+    else:
+        server.server.rename(server.server.with_name("netgen-server.bak"))
+    time.sleep(1.1)
+    log = server.install(keeps("mod.GAP_S = 0; " + DAYS_LATER))
+    assert devices(server.server / "database.db") == ["r1", "r2"], log
+    assert everything(server.server)
+
+
+def test_back_by_exchanging_the_names(server):
+    """The version that people went back to was unpacked long ago. It was the
+    server again for a few hours only, so the devices from between count."""
+    server.install(keeps())
+    old_server_opens(server.server, ["n1"])
+    time.sleep(1.1)
+    bak, x = (server.server.with_name(n) for n in ("netgen-server.bak", "x"))
+    server.server.rename(x)
+    bak.rename(server.server)
+    x.rename(bak)
+    time.sleep(1.1)
+    log = server.install(keeps("""
+real = mod._unpacked
+mod._unpacked = lambda f: real(f) - (300 * 86400 if f.name.endswith(".bak") else 0)"""))
+    assert devices(server.server / "database.db") == ["n1", "r1", "r2"], log
 
 
 def test_an_installation_that_ended_and_much_later_a_new_one_by_hand(server):
@@ -897,19 +935,45 @@ def test_a_look_and_then_a_clean_start(server):
     assert not devices(server.server / "database.db"), log
 
 
-def test_a_look_into_a_folder_from_long_ago(server):
-    """Its time said then that it was the server until today, so the one
-    after it had only been a try."""
+@pytest.mark.parametrize("looked", [True, False])
+def test_a_look_does_not_change_when_a_folder_was_the_server(server, looked):
+    """The client gives the folder a name with that time. With the time of
+    the look, the version after it seemed to be a try of some hours."""
     bak = server.server.with_name("netgen-server.bak")
     (bak / "netgen-venv").mkdir(parents=True)
     database(bak / "database.db", ["ancient"]).close()
-    look(bak)
-    time.sleep(1.1)             # the names go by the second
-    log = server.install(keeps("""
-real = mod._unpacked
-mod._unpacked = lambda f: real(f) - (90 * 86400 if f.name.endswith(".bak") else 0)"""))
-    assert devices(server.server / "database.db") == ["r1", "r2"], log
-    assert "still has devices or settings from" in log
+    bak.rename(bak.with_name("x"))
+    bak.with_name("x").rename(bak)
+    then = int(bak.stat().st_ctime)
+    (server.server / "bin").mkdir()
+    (server.server / "bin/netgen-install").write_text("")
+    then = max(then, int((server.server / "bin/netgen-install").stat().st_ctime))
+    time.sleep(2.1)             # the names go by the second
+    if looked:
+        look(bak)
+        time.sleep(1.1)
+    server.install(keeps(DAYS_LATER))
+    aside, = server.server.parent.glob("netgen-server.data-*")
+    named = time.mktime(time.strptime(aside.name[-15:], "%Y%m%d-%H%M%S"))
+    assert then - 1 <= named <= then
+    assert devices(server.server / "database.db") == ["r1", "r2"]
+
+
+def test_a_look_after_a_clean_start(server):
+    """Two hours later, and the next upgrade on the same day brought back
+    what the user had got rid of."""
+    server.install(keeps())
+    shutil.rmtree(server.server)
+    server.install(keeps())
+    left, = server.server.parent.glob("netgen-server.data-*")
+    then = time.time() - 7200   # all of that was two hours ago
+    left = left.rename(left.with_name(time.strftime("netgen-server.data-%Y%m%d-%H%M%S",
+                                                    time.localtime(then))))
+    os.utime(left / ".data-taken-over", (then, then))
+    look(left)
+    old_server_opens(server.server, ["mine"])
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["mine"], log
 
 
 def test_a_server_that_was_only_used_for_traffic(server):
@@ -977,9 +1041,11 @@ def test_uploads_and_captures_from_before_the_first_restart(server):
     for path in files:
         path.parent.mkdir(parents=True)
         path.write_bytes(b"x")
-    for _ in range(2):
-        server.install(keeps())
+    numbers = [f.stat().st_ino for f in files]
+    for first in ("", "", "def no(*a): raise OSError(18, 'Invalid cross-device link')\nmod.os.link = no"):
+        server.install(keeps(first))
         assert all(f.read_bytes() == b"x" for f in files)
+        assert ([f.stat().st_ino for f in files] == numbers) is (not first), "large files need no room"
 
 
 def test_the_server_never_works_in_the_folder_that_is_replaced(install, monkeypatch):

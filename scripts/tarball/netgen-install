@@ -918,6 +918,9 @@ DATA_FILES = (".netgen_ai_server_settings.env", "share/netgen/.ostg_ai_server_se
 DATA_FOLDERS = ("share/netgen/ai_models", "share/netgen/pytest_scripts", "pytest_scripts",
                 # Up to 0.5.427, until the server was started again
                 "uploads/pcaps", "captures")
+# Large, and nothing changes such a file after it was written. So it gets a
+# second name in the new folder, which needs no room.
+WRITTEN_ONCE = ("uploads/pcaps/", "captures/")
 # What people made themselves. The other tables fill up without them.
 OWN_TABLES = ("devices", "streams", "route_pools", "dhcp_pools")
 REMOVED_DEVICES = "device_events_archive"
@@ -940,6 +943,7 @@ NOT_USED = "not used"       # in TAKEN_OVER: people went on without it
 PART_COPY = ".taking-over-"
 SHORT_LIVED_S = 86400       # a version that was the server for less was a try
 GAP_S = 86400               # the next version is unpacked within that time
+LEFTOVER_S = 14 * 86400     # older than that at a clean start: nobody waits for it
 SERVER_AGAIN_S = 60         # renamed so much later than its mark: it was the server again
 
 
@@ -1019,17 +1023,15 @@ def _was_a_try(folder: Path, since: float, until: float, install_root: Path,
                unfinished: bool) -> bool:
     """Was this folder, which came after another one, no real successor? Then
     the data of the other one still belongs to the server."""
-    # It was unpacked right before the other one was renamed. If that is said
-    # to be later, somebody has looked into the other one since then.
-    since = min(since, _unpacked(folder))
     if until - since < SHORT_LIVED_S:
         return True
-    if not unfinished and _unpacked(folder) - since > GAP_S:
-        if folder != install_root:
+    gap = 0 if unfinished else _unpacked(folder) - since
+    if folder == install_root:
+        if gap > LEFTOVER_S:
+            return False        # somebody removed the server, for a clean start
+    else:
+        if gap > GAP_S:
             return False        # there was one more in between, which is gone
-        if not os.path.lexists(folder / DEVICES):
-            return False        # a clean start, long after
-    if folder != install_root:
         try:
             if not (folder / TAKEN_FROM).exists() and \
                     TAKEN_OVER[1:].encode() in (folder / "bin/netgen-install").read_bytes():
@@ -1088,7 +1090,7 @@ def _whose_data_to_take(install_root: Path) -> tuple:
                 _write_missing(path, number, _parts(path))
                 take.append((when, path))
             else:
-                _leave_alone(when, path, install_root)
+                path = _leave_alone(when, path, install_root)
                 if mark and mark != NOT_USED:   # its data went into a version that is gone
                     after, until = path, when
                 else:
@@ -1110,7 +1112,8 @@ def _whose_data_to_take(install_root: Path) -> tuple:
     return take, over
 
 
-def _leave_alone(when: float, path: Path, install_root: Path) -> None:
+def _leave_alone(when: float, path: Path, install_root: Path) -> Path:
+    """Returns where it is now."""
     mark = path / TAKEN_OVER
     with contextlib.suppress(OSError):
         if not mark.exists():
@@ -1119,11 +1122,33 @@ def _leave_alone(when: float, path: Path, install_root: Path) -> None:
     with contextlib.suppress(OSError):
         mark.touch()        # that look has changed the folder's time
     if holds_data:
+        if path.name.endswith(".bak") and not _in_use(install_root):
+            path = _put_aside(when, path, install_root)
         logger.warning(f"[DATA] {path} still has devices or settings from "
                        f"{time.strftime('%d %b %Y', time.localtime(when))}. They are not "
                        f"used. Delete the folder if nobody needs them.")
     elif not path.name.endswith(".bak"):
         _remove(path, install_root)
+    return path
+
+
+def _in_use(install_root: Path) -> bool:
+    """Has the server devices or streams of its own?"""
+    try:
+        return bool(_own_rows(install_root))
+    except sqlite3.Error:
+        return False
+
+
+def _put_aside(when: float, path: Path, install_root: Path) -> Path:
+    """Out of the way of clients that always delete <folder>.bak."""
+    while True:
+        where = path.with_name(f"{install_root.name}.data-"
+                               f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(when))}")
+        if not os.path.lexists(where):
+            path.rename(where)
+            return where
+        when += 1
 
 
 def _remove(path: Path, install_root: Path) -> None:
@@ -1289,13 +1314,24 @@ def _copy_whole(src: Path, dst: Path) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def _second_name(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:         # on another disk, or this one knows no second names
+        _copy_whole(src, dst)
+
+
 def _parts(old: Path) -> dict:
     """{name: (how to bring it over, where it is)}, the devices first: the old
     server goes on working, and there can be large files."""
     parts = {name: (_merge_database, old / name) for name in (DEVICES, *DATABASES)
              if (old / name).is_file() and (old / name).stat().st_size}
     parts.update((str(f.relative_to(old)), (_make_folder, f)) for f in _data_folders(old))
-    parts.update((str(f.relative_to(old)), (_copy_whole, f)) for f in _data_files(old))
+    for f in _data_files(old):
+        name = str(f.relative_to(old))
+        once = name.startswith(WRITTEN_ONCE) and not f.is_symlink()
+        parts[name] = (_second_name if once else _copy_whole, f)
     return parts
 
 
@@ -1352,7 +1388,7 @@ def _take_over_data(old: Path, install_root: Path) -> tuple:
         if work is _copy_whole and src.is_symlink() and dst.is_dir() \
                 and not dst.is_symlink() and not any(dst.iterdir()):
             dst.rmdir()         # the package's empty folder
-        if work is not _copy_whole or not os.path.lexists(dst):
+        if work not in (_copy_whole, _second_name) or not os.path.lexists(dst):
             part(left[0], work, src, dst)
         del left[0]
         # There can be thousands of files, and one that is there is not
@@ -1376,11 +1412,15 @@ def _keep_data(install_root: Path) -> None:
     try:
         errors = _bring_data_over(last, install_root)
     except Exception as exc:
-        errors = {"": str(exc) or repr(exc)} if when else {}
-        if not when:
-            logger.error(f"[DATA] Could not look for data of an earlier installation: {exc}")
-    if errors:
-        _report_failure(when, last, install_root, errors)
+        errors = {"": str(exc) or repr(exc)}
+    if errors and last.is_dir():
+        where = _put_aside(when, last, install_root)
+        logger.error(f"[DATA] The devices, streams and settings of the version before could not "
+                     f"all be taken over: {_listed(errors)}. They are not lost: they are in "
+                     f"{where}, and the next installation tries again.")
+    elif errors:
+        logger.error(f"[DATA] Could not look for data of an earlier installation: "
+                     f"{_listed(errors)}")
 
 
 def _bring_data_over(last: Path, install_root: Path) -> dict:
@@ -1423,20 +1463,6 @@ def _devices(folder: Path) -> int:
 def _listed(errors: dict) -> str:
     text = "; ".join(f"{name}: {text}" if name else text for name, text in errors.items())
     return text.encode("utf-8", "replace").decode()     # a file can have any name
-
-
-def _report_failure(when: float, last: Path, install_root: Path, errors: dict) -> None:
-    """Out of the way of clients that always delete <folder>.bak."""
-    while True:
-        where = last.with_name(f"{install_root.name}.data-"
-                               f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(when))}")
-        if not os.path.lexists(where):
-            break
-        when += 1
-    last.rename(where)
-    logger.error(f"[DATA] The devices, streams and settings of the version before could not all "
-                 f"be taken over: {_listed(errors)}. They are not lost: they are in {where}, "
-                 f"and the next installation tries again.")
 
 
 # ─────────────────────────────────────────────────── PATH symlinks
