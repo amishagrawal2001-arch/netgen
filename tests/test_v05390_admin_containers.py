@@ -74,7 +74,7 @@ def test_f1_db_ids_precomputed_not_per_row_query():
     _idx = src.index("def admin_list_containers():")
     body = src[_idx:_idx + 3500]
     assert "_db_ids = set()" in body
-    assert "for _d in device_db.get_all_devices():" in body
+    assert "for _d in device_db.get_all_devices(" in body
 
 
 # ─── F2: remove endpoint ───
@@ -99,7 +99,7 @@ def test_f2_uses_stop_frr_container():
     src = _read("run_tgen_server.py")
     _idx = src.index("def admin_remove_containers():")
     body = src[_idx:_idx + 3500]
-    assert "_fm.stop_frr_container(_did, None, remove=True)" in body
+    assert "_fm.stop_frr_container(_did, None, remove=True," in body
 
 
 def test_f2_whitelist_prefixes():

@@ -8,8 +8,8 @@ From the v0.5.91 admin-console audit:
         silently reported "no active streams" and allowed a
         down on a NIC with running streams.
 
-        Fix: fail SAFE — return 503 + "use force=true to
-        override" so the operator gets an explicit signal.
+        Fix: fail SAFE — refuse, and let force go on, so the
+        operator gets an explicit signal.
 
   H5 — `_ethtool_full_dump` returned text-with-error-marker
         (`"(ethtool returned rc=2: ...)"`) as the stdout value.
@@ -55,25 +55,21 @@ def _src() -> str:
 # ─── Source-level checks (H4, H5, H7) ───
 
 
-def test_safety_check_fails_safe_on_tracker_error():
-    src = _src()
-    m = re.search(
-        r"def _iface_action_safety_check[\s\S]+?(?=\ndef [a-z_])",
-        src,
-    )
-    body = m.group(0)
-    # Pre-fix had `except Exception: pass`; new code returns
-    # 503 + "use force=true".
-    assert re.search(
-        r"return\s*\(\s*$\s*f?\"stream tracker unavailable",
-        body,
-        re.MULTILINE,
-    ) or "stream tracker unavailable" in body, (
-        "safety check still silently passes on tracker errors"
-    )
-    assert "503" in body
-    # Logs the warning so operator can see in journal.
-    assert "logging.warning" in body or "logging.info" in body
+def test_safety_check_fails_safe_on_tracker_error(
+        client, monkeypatch, caplog):
+    """Not knowing whether streams run is not the same as none running."""
+    _c, server = client
+
+    class Broken:
+        def get_stream_stats(self):
+            raise RuntimeError("tracker is broken")
+
+    monkeypatch.setattr(server, "stream_tracker", Broken())
+    reason, code = server._iface_action_safety_check("eth0", "down")
+    assert code == 409
+    assert "could not check" in reason
+    # The journal says why.
+    assert "tracker is broken" in caplog.text
 
 
 def test_full_dump_returns_structured_section():
@@ -162,6 +158,9 @@ def client(tmp_path_factory):
     server = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(server)
     server.app.config["TESTING"] = True
+    # The management card check runs `ip`; it has its own tests.
+    server._management_card_refusal = lambda *_a, **_k: None
+    server._main_card_name = lambda name: name
     return server.app.test_client(), server
 
 

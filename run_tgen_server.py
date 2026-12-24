@@ -1,6 +1,8 @@
 ## here is the server side code for a traffic generator app ##
-from flask import Flask, request, jsonify, send_file
-from flask_cors import CORS
+from flask import (
+    Flask, after_this_request, has_request_context, jsonify, request,
+    send_file,
+)
 from scapy.all import Ether, Dot1Q, IP, IPv6, TCP, UDP, ICMP, ARP, Raw, sendp, wrpcap, sendpfast, rdpcap, sniff
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
@@ -30,9 +32,15 @@ from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import ensure_dhcp_services, stop_dhcp_services
 from utils import docker_outage, vxlan as vxlan_utils
+from utils import admin_status
+from utils import host_packages as _host_packages
+from utils import hugepages as _hugepages
+from utils import own_calls
+from utils.other_sites import from_browser as _from_browser
+from utils.other_sites import other_site as _other_site
+from utils.other_sites import strange_name as _strange_name
 
 
-# Initialize Flask app and CORS
 app = Flask(__name__)
 # v0.5.68 (audit C4): cap request body size at 200 MB. Real
 # wheels are <30 MB; admin bind_history POSTs are <16 KB. With
@@ -507,7 +515,6 @@ def _bgp_router_clause(asn, device_id=None):
 #
 # Set the token on the server side via systemd EnvironmentFile or a
 # launch-script export. The client picks it up the same way.
-_AUTH_TOKEN = os.environ.get("NETGEN_AUTH_TOKEN", "").strip()
 _AUTH_EXEMPT_PREFIXES = ("/admin", "/api/health")
 
 # v0.5.370 (audit health-version-drift-lie): snapshot the on-disk
@@ -555,44 +562,73 @@ except Exception:
 #    @require_role("operator")
 #    def devices_import(): ...
 #
-# Annotated endpoints are the ONLY ones that get role-checked. Older
-# unannotated routes keep their pre-existing behaviour (token-required
-# when token is set, but no role discrimination). This is a deliberate
-# choice so the migration can be incremental — each PR can role-gate
-# a handful of routes without touching the rest.
+# Every route that changes something needs a role, and a test fails when a
+# new one has none. Routes that only read may leave it out: with a login
+# set they need a token, whatever its role.
 
 _ROLE_RANK = {"viewer": 0, "operator": 1, "admin": 2}
 
 
-def _load_token_map():
-    """Build the {token: role} mapping from env. The single-token case
-    collapses to {token: 'admin'} so legacy and multi-token paths share
-    a single lookup at request time."""
-    multi = os.environ.get("NETGEN_AUTH_TOKENS_JSON", "").strip()
-    if multi:
-        try:
-            parsed = json.loads(multi)
-            # Validate roles + normalise
-            cleaned = {}
-            for tok, role in parsed.items():
-                tok = str(tok).strip()
-                role = str(role).strip().lower()
-                if tok and role in _ROLE_RANK:
-                    cleaned[tok] = role
-                else:
-                    logging.warning(
-                        f"[AUTH] Dropping invalid token mapping (role={role!r} "
-                        f"not in {sorted(_ROLE_RANK)})"
-                    )
-            return cleaned
-        except Exception as exc:
-            logging.warning(f"[AUTH] NETGEN_AUTH_TOKENS_JSON parse failed: {exc}")
-    if _AUTH_TOKEN:
-        return {_AUTH_TOKEN: "admin"}
-    return {}
+def _token_fault(token):
+    """What is wrong with a token from the settings, or None."""
+    if not token:
+        return "is empty"
+    # systemd does not run commands or fill in names in Environment=, so
+    # everybody who has read the same guide would know this token.
+    if token.startswith(("$(", "${", "`")):
+        return "is a command that was not run, not a token"
+    return None
 
 
-_AUTH_TOKEN_MAP = _load_token_map()
+def _read_token_list(text):
+    """({token: role}, faults) of NETGEN_AUTH_TOKENS_JSON. The faults say
+    nothing of what is in the list: it may hold a token in the wrong place."""
+    name = "NETGEN_AUTH_TOKENS_JSON"
+    try:
+        listed = json.loads(text)
+    except ValueError as exc:
+        return {}, [f"{name} can't be read ({exc})"]
+    if not isinstance(listed, dict) or not listed:
+        return {}, [f"{name} is not a list of tokens with their roles"]
+    logins, faults = {}, []
+    for token, role in listed.items():
+        token, role = token.strip(), str(role).strip().lower()
+        fault = _token_fault(token)
+        if fault:
+            faults.append(f"a token in {name} {fault}")
+        elif role not in _ROLE_RANK:
+            faults.append(f"a role in {name} is not admin, operator or viewer")
+        else:
+            logins[token] = role
+    return logins, faults
+
+
+def _load_token_map(env=os.environ):
+    """({token: role}, faults) from the environment. A single token has
+    the admin role."""
+    logins, faults = {}, []
+    single, listed = (env.get(name) for name in
+                      ("NETGEN_AUTH_TOKEN", "NETGEN_AUTH_TOKENS_JSON"))
+    if listed is not None:
+        logins, faults = _read_token_list(listed.strip())
+    if single is not None and not logins:
+        fault = _token_fault(single.strip())
+        if fault:
+            faults.append(f"NETGEN_AUTH_TOKEN {fault}")
+        else:
+            logins = {single.strip(): "admin"}
+    return logins, faults
+
+
+_AUTH_TOKEN_MAP, _AUTH_FAULTS = _load_token_map()     # logged further down
+
+# Why nobody can sign in although a login was asked for. The server then
+# refuses its API instead of being open to everybody.
+_AUTH_PROBLEM = "" if _AUTH_TOKEN_MAP else "; ".join(_AUTH_FAULTS)
+
+
+def _login_needed():
+    return bool(_AUTH_TOKEN_MAP or _AUTH_PROBLEM)
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -622,17 +658,21 @@ def _role_for_request():
          at all (legacy zero-friction mode — back-compat with 0.2.0)
        - None when auth is on but the token is missing/wrong
     """
-    if not _AUTH_TOKEN_MAP:
+    if not _login_needed():
         return "admin"   # auth disabled → everyone is admin
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         return None
     presented = auth[len("Bearer "):].strip()
+    if own_calls.is_own(presented, request.remote_addr):
+        return own_calls.ROLE
     # Constant-time compare against every known token. With <10 tokens
-    # the cost is negligible and avoids dict-lookup timing leaks.
+    # the cost is negligible and avoids dict-lookup timing leaks. As bytes,
+    # because it takes text only when that is plain ASCII.
     import hmac as _hmac
+    presented = presented.encode("utf-8", "replace")
     for tok, role in _AUTH_TOKEN_MAP.items():
-        if _hmac.compare_digest(presented, tok):
+        if _hmac.compare_digest(presented, tok.encode("utf-8", "replace")):
             return role
     return None
 
@@ -666,9 +706,71 @@ def require_role(required: str):
                 }), 403
             return fn(*args, **kwargs)
 
+        _wrapped.required_role = required
         return _wrapped
 
     return _decorator
+
+
+def _changes_something():
+    """Can the current request change anything on this server?
+
+    A GET never may: browsers send it for a picture on any website, and
+    without https they do not say from where.
+    """
+    return request.method not in ("GET", "HEAD", "OPTIONS")
+
+
+_STRANGE_NAMES = set()      # those that are in the log already
+
+
+def _refuse_strange_name():
+    """A website that gave its own name this server's address must not even
+    read. With a login it can't anyway: it has none."""
+    if _login_needed() or not request.path.startswith("/api/"):
+        return None
+    name = _strange_name(request.headers,
+                         os.environ.get("NETGEN_ALLOWED_HOSTS", ""))
+    if name is None:
+        return None
+    if name not in _STRANGE_NAMES and len(_STRANGE_NAMES) < 100:
+        _STRANGE_NAMES.add(name)        # an open page asks all the time
+        logging.warning(
+            f"[OTHER SITE] refused {request.method} {request.path} from "
+            f"{request.remote_addr}, and all that follow: {name[:200]!r} is "
+            f"not known as a name of this server")
+    return jsonify({
+        "ok": False,
+        "error": f"This server does not know the name {name[:200]}, so it "
+                 f"does not answer: another website could be behind it. Open "
+                 f"the page with the server's address, or add the name to "
+                 f"NETGEN_ALLOWED_HOSTS in the settings of the netgen-server "
+                 f"service and restart netgen.",
+        "code": "UNKNOWN_NAME",
+    }), 403
+
+
+@app.before_request
+def _refuse_other_sites():
+    """A website that somebody has open must not control this server
+    through the browser."""
+    refused = _refuse_strange_name()
+    if refused or not _changes_something():
+        return refused
+    page = _other_site(request.headers)
+    if page is None:
+        return None
+    logging.warning(
+        f"[OTHER SITE] refused {request.method} {request.path} from "
+        f"{request.remote_addr}: sent by {page[:200]}, this server was called "
+        f"{request.headers.get('Host')}. A proxy in front of this server "
+        f"must pass on the name and port that the browser used.")
+    return jsonify({
+        "ok": False,
+        "error": "This was sent by another website and was not done. Use "
+                 "the admin page at this server's own address.",
+        "code": "OTHER_SITE",
+    }), 403
 
 
 @app.before_request
@@ -681,9 +783,9 @@ def _require_bearer_token():
 
     No-op when both NETGEN_AUTH_TOKEN and NETGEN_AUTH_TOKENS_JSON are
     unset (default), so this is fully backward-compatible until an
-    operator opts in. CORS preflight (OPTIONS) is always allowed.
+    operator opts in. OPTIONS is always allowed: it changes nothing.
     """
-    if not _AUTH_TOKEN_MAP:
+    if not _login_needed():
         return None
     if request.method == "OPTIONS":
         return None
@@ -693,6 +795,14 @@ def _require_bearer_token():
     if any(path.startswith(p) for p in _AUTH_EXEMPT_PREFIXES):
         return None
     role = _role_for_request()
+    if role is None and _AUTH_PROBLEM:
+        # Not 401: asking for a token again would not help.
+        return jsonify({
+            "ok": False,
+            "error": f"Nobody can sign in to this server: {_AUTH_PROBLEM}. "
+                     f"Correct the setting on the server and restart netgen.",
+            "code": "LOGIN_SETTINGS",
+        }), 503
     if role is None:
         return jsonify({"ok": False, "error": "Missing or invalid bearer token"}), 401
     return None
@@ -702,11 +812,19 @@ app.before_request(docker_outage.begin_request)
 app.teardown_request(docker_outage.end_request)
 
 
+def _request_log_level(status=200):
+    """Clients read the state all the time. That fills the log and pushes
+    out what matters, and the web server writes a line for each request
+    anyway. Changes and failures always get their own lines."""
+    return (logging.INFO if _changes_something() or status >= 400
+            else logging.DEBUG)
+
+
 # Global request/response logging to help trace API calls (including ISIS)
 @app.before_request
 def _log_request_info():
     try:
-        logging.info(f"[REQUEST] {request.method} {request.path} from {request.remote_addr}")
+        logging.log(_request_log_level(), f"[REQUEST] {request.method} {request.path} from {request.remote_addr}")
         # For ISIS endpoints, include payload
         if request.method == 'POST' and request.path.startswith('/api/device/isis'):
             try:
@@ -719,11 +837,11 @@ def _log_request_info():
 @app.after_request
 def _log_response_info(response):
     try:
-        logging.info(f"[RESPONSE] {response.status_code} for {request.method} {request.path}")
+        logging.log(_request_log_level(response.status_code),
+                    f"[RESPONSE] {response.status_code} for {request.method} {request.path}")
     except Exception:
         pass
     return response
-CORS(app)
 
 # Initialize device database
 device_db = DeviceDatabase()
@@ -775,10 +893,12 @@ def validate_subnet(subnet_str):
 # on 5050 for a while, so every monitor request looped to a
 # connection refused (visible in the server log as repeated
 # "BGP MONITOR Request error ... [Errno 111] Connection refused").
-# Resolve from NETGEN_SERVER_PORT env var with a 5050 default; the
-# user can override if they actually run on a different port.
+# Resolve from NETGEN_SERVER_PORT env var with a 5050 default; main()
+# corrects it to the port that the server listens on.
+# The address and not "localhost": that can mean ::1, where this server
+# does not listen, so another program there would get the login.
 _SELF_PORT = int(os.environ.get("NETGEN_SERVER_PORT") or "5050")
-_SELF_URL = f"http://localhost:{_SELF_PORT}"
+_SELF_URL = f"http://127.0.0.1:{_SELF_PORT}"
 
 # Initialize BGP status monitor
 bgp_monitor = BGPStatusManager(device_db, server_url=_SELF_URL)
@@ -793,6 +913,17 @@ isis_monitor = ISISMonitor(device_db)
 
 # Initialize ARP status monitor
 arp_monitor = ARPStatusMonitor(device_db, server_url=_SELF_URL)
+
+
+def _call_self_on(port):
+    """Let the server's own calls go to the port that it listens on. On
+    another one they would tell their login to whatever program is there."""
+    global _SELF_PORT, _SELF_URL
+    _SELF_PORT, _SELF_URL = port, f"http://127.0.0.1:{port}"
+    for monitor in (bgp_monitor.monitor, ospf_monitor.monitor, arp_monitor):
+        if monitor is not None:
+            monitor.server_url = _SELF_URL
+
 
 # Initialize DHCP client monitor
 from utils.dhcp_monitor import DHCPClientMonitor
@@ -867,10 +998,692 @@ def _is_safe_iface_name(name) -> bool:
         return False
     return bool(_IFACE_NAME_RE.match(name))
 
+
+# ---- Checks before something that can cut people off or stop tests ----
+#
+# Every refusal is a 409 with "error" (a sentence for the operator),
+# "code", "can_force" and "type_to_confirm". Sending "force": true goes on.
+# For the management card that is not enough: "confirm" must hold the
+# card's name too, so a client that always forces cannot cut people off.
+
+_RE_PCI_ADDRESS = re.compile(
+    r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+# Drivers that hand a card to DPDK; never the one to give it back to.
+_DPDK_KERNEL_DRIVERS = {None, "", "vfio-pci", "igb_uio", "uio_pci_generic"}
+
+_CARD_ACTIONS = {
+    "bind": "Binding it to DPDK",
+    "unbind": "Unbinding it",
+    "down": "Turning it off",
+    "reset": "Resetting it",
+    "address": "Removing this address",
+    "cleanup": "Removing its addresses",
+    "remove": "Removing it",
+    "device": "Putting a device on it",
+}
+
+
+def _this_connection():
+    """(caller's address, this server's address) of the current request."""
+    if not has_request_context():
+        return None, None
+    try:
+        local = request.environ["werkzeug.socket"].getsockname()[0]
+    except Exception:
+        local = None
+    return request.remote_addr, local
+
+
+def _management_ifaces():
+    """{interface: why it is protected}. Raises when it can't be told."""
+    from utils.dpdk_bind_safety import collect_management_ifaces
+    remote, local = _this_connection()
+    return collect_management_ifaces(
+        remote_addr=remote, local_addr=local,
+        ssh_client_env=os.environ.get("SSH_CLIENT"),
+    )
+
+
+def _main_card_name(name):
+    """The kernel's own name of a card that a request may call by another
+    one. When it can't be told, `name`: the card check then refuses."""
+    from utils.dpdk_bind_safety import SafetyCheckError, main_name
+    try:
+        return main_name(name) or name
+    except SafetyCheckError:
+        return name
+
+
+def _management_card_refusal(action, interface=None, pci=None):
+    """Why `action` must not touch this card, or None.
+
+    Any name of the card counts, not only the kernel's own. Bind and
+    unbind take the whole device, so every port at its PCI address counts
+    there too; the other actions touch one port only. A check that does
+    not work counts as a no.
+    """
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_for_pci, main_name, protected_iface,
+    )
+    doing = _CARD_ACTIONS[action]
+    name = str(interface or "").strip().split("@", 1)[0]
+    try:
+        names = [main_name(name) or name]
+        if action in ("bind", "unbind"):
+            names += sorted(ifaces_for_pci(
+                pci or _get_pci_from_interface(names[0])))
+        management = _management_ifaces()
+    except SafetyCheckError as exc:
+        card = name or pci or ""
+        logging.warning(f"[CARD CHECK] {action} of {card} refused: {exc}")
+        return {
+            "error": (
+                f"The server could not check whether {card} is its "
+                f"management card. {doing} can cut you off from the server."
+            ),
+            "code": "MANAGEMENT_CARD", "can_force": True,
+            "type_to_confirm": card, "interface": card,
+        }
+    hit = protected_iface(names, management)
+    if not hit:
+        return None
+    return {
+        "error": (
+            f"{hit} is the management card: {management[hit]}. {doing} cuts "
+            f"you off until someone works at the server itself."
+        ),
+        "code": "MANAGEMENT_CARD", "can_force": True,
+        "type_to_confirm": hit, "interface": hit,
+    }
+
+
+def _device_card_refusal(card, vlan, device_id):
+    """Why a device must not go onto this card, or None.
+
+    A device without a VLAN takes the whole card: its MAC, the addresses of
+    its network, and a routing table of its own. With a VLAN it takes only
+    that, so the management card is fine unless the server is reached over
+    a VLAN of that name, on this card or on another one: the container of
+    the device goes by the name.
+    """
+    from utils.dpdk_bind_safety import SYS_NET
+    if not vlan or vlan == "0":
+        refusal = _management_card_refusal("device", card)
+        if not refusal:
+            return None
+        # Already in the routing table of this device: nobody reaches the
+        # server over it. Its DHCP client can leave a default route behind,
+        # and that must not stop a second Apply.
+        from utils.frr_docker import FRRDockerManager
+        try:
+            table = os.path.basename(os.readlink(
+                f"{SYS_NET}/{_main_card_name(card)}/master"))
+            if table == FRRDockerManager._vrf_name(None, device_id):
+                return None
+        except OSError:
+            pass
+        refusal["error"] += " Use another card, or a VLAN on this one."
+        return refusal
+    refusal = _management_card_refusal("device", f"vlan{vlan}")
+    if refusal:
+        refusal["error"] += " Use another VLAN."
+    return refusal
+
+
+def _device_refused(action, card, vlan, device_id, body):
+    """The answer when a device must not go onto this card, or None."""
+    refusal = _device_card_refusal(card, vlan, device_id)
+    if not refusal:
+        return None
+    # Everywhere else only an admin may cut the server off.
+    refusal["can_force"] = _role_for_request() == "admin"
+    if refusal["can_force"] and _confirmed(refusal, body):
+        _admin_audit(action, refusal["interface"], force=True)
+        return None
+    return _refused(action, [refusal], refusal["interface"])
+
+
+def _server_needs(names):
+    """Those of these interfaces that the server itself is reached over; all
+    of them when that can't be told."""
+    try:
+        management = _management_ifaces()
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] {', '.join(names)} kept: {exc}")
+        return set(names)
+    return {name for name in names if name in management}
+
+
+def _confirmed(refusal, body):
+    """Did the caller force this and, where needed, type the card name?"""
+    if not _strict_true(body.get("force", False)):
+        return False
+    typed = refusal.get("type_to_confirm") or ""
+    return not typed or str(body.get("confirm") or "").strip() == typed
+
+
+def _refused(action, refusals, target=None):
+    """409 with the first refusal; the text names all of them, so nobody
+    forces past a second danger without having read it."""
+    first = dict(refusals[0])
+    first["error"] = " ".join(r["error"] for r in refusals)
+    first.setdefault("can_force", True)
+    first.setdefault("type_to_confirm", "")
+    _admin_audit(action, target, rc="refused", code=first["code"])
+    return jsonify({"ok": False, "success": False, **first}), 409
+
+
+def _count(number, one, many=None):
+    return f"{number} {one if number == 1 else (many or one + 's')}"
+
+
+def _streams_on_card(names, pci=None):
+    """(stream ids, processes) that send or receive on a card.
+
+    A card that DPDK owns has no kernel name, so its traffic programs are
+    also looked up by PCI address. The processes are programs left over
+    from a stream that is not in the stream list any more. Raises when
+    the list can't be read.
+    """
+    names = {str(n).strip() for n in names if n}
+    ids, known, leftover = set(), set(), []
+    for row in stream_tracker.get_stream_stats() or []:
+        known.add(row.get("stream_id"))
+        cards = {str(row.get(k) or "").split(" - ")[-1].split(":")[-1].strip()
+                 for k in ("interface", "rx_interface")}
+        cards |= {row.get("interface"), row.get("rx_interface")}
+        if names & cards:
+            ids.add(row.get("stream_id"))
+    if pci:
+        from utils.dpdk_orphans import find_dpdk_workers
+        for worker in find_dpdk_workers():
+            if worker.bdf != pci:
+                continue
+            if worker.stream_id and worker.stream_id in known:
+                ids.add(worker.stream_id)
+            else:
+                leftover.append(worker.pid)
+    return ids, sorted(leftover)
+
+
+def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
+    """Refusal while streams use the card, or None."""
+    names = [n for n in names if n]
+    card = names[0] if names else pci
+    try:
+        running, leftover = _streams_on_card(names, pci)
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] streams on {card} not readable: {exc}")
+        return {
+            "error": (f"The server could not check whether streams are "
+                      f"running on {card}."),
+            "code": code, "can_force": True, "interface": card,
+        }
+    if not running and not leftover:
+        return None
+    parts = []
+    if running:
+        parts.append(
+            f"{_count(len(running), 'stream is', 'streams are')} "
+            f"running on {card}. Stop {'it' if len(running) == 1 else 'them'} "
+            f"first.")
+    if leftover:
+        one = len(leftover) == 1
+        pids = " ".join(str(pid) for pid in leftover)
+        parts.append(
+            f"{_count(len(leftover), 'traffic program')} of an earlier "
+            f"stream still {'uses' if one else 'use'} {card}. The stream "
+            f"list does not show {'it' if one else 'them'}. End "
+            f"{'it' if one else 'them'} with \"orphan\" at the bottom of the "
+            f"desktop client, or on the server with: sudo kill -9 {pids}")
+    return {
+        "error": " ".join(parts),
+        "code": code, "can_force": True, "interface": card,
+        "streams": len(running), "leftover_processes": leftover,
+    }
+
+
+def _card_names(pci):
+    """Kernel names of the card at a PCI address; [] when it has none."""
+    from utils.dpdk_bind_safety import SafetyCheckError, ifaces_for_pci
+    try:
+        return sorted(ifaces_for_pci(pci))
+    except SafetyCheckError:
+        return []
+
+
+def _remember_kernel_driver(pci, name, driver):
+    """Keep the driver a card had, so unbind can give it back even when
+    the bind itself is not saved."""
+    if not (pci and driver):
+        return
+    try:
+        history = _load_bind_history()
+        if (history.get(pci) or {}).get("kernel_driver"):
+            return
+        history[pci] = {"name": name or "", "kernel_driver": driver,
+                        "bound_at": datetime.now().isoformat()}
+        _save_bind_history(history)
+    except Exception as exc:
+        logging.warning(f"[DPDK BIND] driver of {pci} not saved: {exc}")
+
+
+def _names_of_bound_card(pci):
+    """Names a card had before DPDK took it, from the two bind records."""
+    names = []
+    try:
+        with open(_DPDK_BIND_REGISTRY) as f:
+            for bind in (json.load(f) or {}).get("binds") or []:
+                if bind.get("pci") == pci:
+                    names.append(bind.get("iface_name"))
+    except Exception:
+        pass
+    try:
+        names.append((_load_bind_history().get(pci) or {}).get("name"))
+    except Exception:
+        pass
+    return [n for n in names if n]
+
+
+def _called_from_page():
+    """True for the admin page. Browsers name the page a request comes
+    from; the desktop client and scripts do not."""
+    headers = request.headers
+    return bool(headers.get("Origin") or headers.get("Sec-Fetch-Site"))
+
+
+def _running_work():
+    """{"streams": n, "devices": n}; None where it could not be read."""
+    out = {"streams": None, "devices": None}
+    try:
+        out["streams"] = len(stream_tracker.get_stream_stats() or [])
+    except Exception as exc:
+        logging.warning(f"[RUNNING] streams not readable: {exc}")
+    try:
+        out["devices"] = len(device_db.get_all_devices(
+            status_filter="Running", limit=None, strict=True))
+    except Exception as exc:
+        logging.warning(f"[RUNNING] devices not readable: {exc}")
+    return out
+
+
+def _running_work_refusal(work, device_text):
+    """Refusal for something that stops every stream, or None."""
+    streams, devices = work["streams"], work["devices"]
+    if streams == 0 and devices == 0:
+        return None
+    parts = []
+    if streams is None:
+        parts.append("The server could not check whether streams are running.")
+    elif streams:
+        parts.append(
+            f"This stops {_count(streams, 'running stream')}. "
+            f"{'It does' if streams == 1 else 'They do'} not start again "
+            f"by {'itself' if streams == 1 else 'themselves'}.")
+    if devices:
+        parts.append(f"{_count(devices, 'running device')} {device_text}.")
+    if not parts:
+        return None
+    return {"error": " ".join(parts), "code": "STREAMS_RUNNING",
+            "can_force": True, **work}
+
+
+def _refuse_stop(action, body, work, device_text, every_caller=False):
+    """409 answer when a restart, reboot or upgrade should wait, or None.
+
+    By default only the admin page is asked to wait. The desktop client
+    asks its user first and cannot send force: refusing it would leave no
+    way to restart a server whose install hangs. It goes on and finds what
+    was running in the answer.
+    """
+    if _strict_true(body.get("force", False)):
+        return None
+    if not every_caller and not _called_from_page():
+        return None
+    refusals = [r for r in (_busy_refusal(),
+                            _running_work_refusal(work, device_text)) if r]
+    return _refused(action, refusals) if refusals else None
+
+
+# ---- One install or upgrade at a time ----
+
+_JOB_NAMES = {
+    "dpdk": "DPDK install",
+    "rdma": "RDMA install",
+    "package": "package install",
+    "upgrade": "netgen upgrade",
+}
+
+# systemd-run answers before the unit of an upgrade can be asked about.
+# For this many seconds an unknown unit means "just started".
+_UPGRADE_START_SECONDS = 10
+
+
+def _busy(*kinds):
+    """The install or upgrade that runs now: {"kind", "text", "since"}.
+
+    All three are "" when nothing runs. `kinds` limits what is looked at.
+    """
+    for kind in kinds or _JOB_NAMES:
+        state = _job_states()[kind]
+        if _job_result(kind)[0]:
+            return {"kind": kind,
+                    "text": f"The {_JOB_NAMES[kind]} is running.",
+                    "since": _with_timezone(state.get("started_at"))}
+    return {"kind": "", "text": "", "since": ""}
+
+
+def _busy_refusal(*kinds, can_force=True):
+    """Refusal while an install or upgrade runs, or None."""
+    busy = _busy(*kinds)
+    if not busy["kind"]:
+        return None
+    return {"error": f"{busy['text']} Wait until it has finished.",
+            "code": "BUSY", "can_force": can_force, "busy": busy}
+
+
+def _job_states():
+    return {"dpdk": _ADMIN_INSTALL_STATE,
+            "rdma": _ADMIN_INSTALL_RDMA_STATE,
+            "package": _ADMIN_PACKAGE_STATE,
+            "upgrade": _ADMIN_UPGRADE_STATE}
+
+
+def _job_result(kind):
+    """(running, exit code) of an install or upgrade; the code is None
+    while it runs and when nobody knows it.
+
+    The systemd unit is what counts once there is no process to ask: the
+    upgrade always runs detached, and an install outlives a server restart.
+    """
+    state = _job_states()[kind]
+    if kind == "package":
+        # Runs inside its request, which clears this when it ends.
+        return state.get("started_at") is not None, None
+    if state.get("finished_at") and state.get("return_code") is not None:
+        return False, state["return_code"]
+    proc, unit = state.get("process"), state.get("systemd_unit")
+    if unit and kind == "upgrade":
+        return _upgrade_unit_result(state, proc, unit)
+    if unit and proc is None:
+        running, code = _systemd_unit_state(unit)
+        if not running and code is None:
+            code = _read_exit_code(state.get("exit_code_path"))
+        return running, code
+    if proc is None:
+        return False, None
+    code = proc.poll()
+    return code is None, code
+
+
+def _upgrade_unit_result(state, proc, unit):
+    """_job_result for an upgrade in its own unit; `proc` is systemd-run,
+    which only starts it."""
+    launcher = proc.poll() if proc is not None else 0
+    if launcher is None:
+        return True, None
+    running, code = _systemd_unit_state(unit)
+    if running or code is not None:
+        return running, code
+    # systemd does not know the unit: it has ended and is forgotten, it
+    # never started, or it is not there yet.
+    code = _infer_upgrade_rc_from_log(state.get("log_path") or "")
+    if code is None and launcher:
+        code = launcher
+    return code is None and _just_started(state), code
+
+
+def _just_started(state):
+    try:
+        started = datetime.fromisoformat(state.get("started_at"))
+        age = (datetime.now() - started).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age < _UPGRADE_START_SECONDS
+
+
+def _install_result(kind):
+    """Like _job_result for a DPDK or RDMA install; notes its end once."""
+    state = _job_states()[kind]
+    running, code = _job_result(kind)
+    if state.get("started_at") and not running and \
+            not state.get("finished_at"):
+        state["finished_at"] = (_log_end_time(state.get("log_path"))
+                                or datetime.now().isoformat())
+        state["return_code"] = code
+        _install_state_save()
+    return running, code
+
+
+def _log_end_time(log_path):
+    """When the last line was written, as an ISO time, or None."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(log_path)).isoformat()
+    except (OSError, TypeError):
+        return None
+
+
+def _keep_exit_code(cmd, path):
+    """`cmd`, with its exit code written to `path`.
+
+    systemd forgets a finished install, and a server that was restarted
+    meanwhile has no process to ask.
+    """
+    return ["sh", "-c", '"$@"; code=$?; echo "$code" > "$0"; exit "$code"',
+            path, *cmd]
+
+
+def _read_exit_code(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _install_state_save():
+    """Keep the last DPDK and RDMA install across a server restart."""
+    data = {kind: {k: v for k, v in _job_states()[kind].items()
+                   if k != "process"} for kind in ("dpdk", "rdma")}
+    try:
+        os.makedirs(os.path.dirname(_ADMIN_INSTALL_STATE_FILE), exist_ok=True)
+        tmp = _ADMIN_INSTALL_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, _ADMIN_INSTALL_STATE_FILE)
+    except Exception as exc:
+        logging.debug(f"[INSTALL STATE] not saved: {exc}")
+
+
+def _install_state_load():
+    try:
+        with open(_ADMIN_INSTALL_STATE_FILE) as f:
+            data = json.load(f)
+        for kind in ("dpdk", "rdma"):
+            state = _job_states()[kind]
+            for key, value in (data.get(kind) or {}).items():
+                if key in state and key != "process":
+                    state[key] = value
+    except Exception:
+        pass
+
+
+def _install_started(kind, proc, log_path, unit, exit_code_path, force=False):
+    """Record a new install; the caller holds _ADMIN_INSTALL_LOCK."""
+    _job_states()[kind].update({
+        "process": proc, "log_path": log_path, "systemd_unit": unit,
+        "exit_code_path": exit_code_path,
+        "started_at": datetime.now().isoformat(),
+        "finished_at": None, "return_code": None,
+    })
+    _install_state_save()
+    _admin_audit(f"install_{kind}", rc="ok", force=force)
+
+
+def _stop_install(kind):
+    """End a running install. Ending systemd-run alone leaves the unit,
+    and with it the install, running."""
+    state = _job_states()[kind]
+    if state.get("systemd_unit"):
+        try:
+            subprocess.run(["systemctl", "stop", state["systemd_unit"]],
+                           capture_output=True, timeout=30)
+        except Exception as exc:
+            logging.warning(f"[INSTALL] unit not stopped: {exc}")
+    proc = state.get("process")
+    if proc is not None and proc.poll() is None:
+        _stop_process_group(proc)
+    logging.warning(f"[INSTALL] stopped the running {_JOB_NAMES[kind]}")
+
+
+def _stop_process_group(proc, wait=5.0):
+    """End a process and everything it started. It leads its own group
+    (start_new_session); ending only the leader leaves the install script
+    and its apt-get running."""
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            return      # nobody is left
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            proc.poll()     # collects the leader, which would count as alive
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
+
+
+def _install_refusal(kind, force):
+    """409 answer when an install of `kind` can't start now, or None.
+
+    With force a running install of the same kind is stopped. Another
+    kind is never pushed aside: both wait for the same package lock.
+    The caller holds _ADMIN_INSTALL_LOCK.
+    """
+    others = [k for k in _JOB_NAMES if k != kind]
+    refusal = _busy_refusal(*others, can_force=False)
+    if refusal:
+        # Released clients read the other install's log from this field.
+        other = refusal["busy"]["kind"]
+        log_path = _job_states()[other].get("log_path")
+        if log_path:
+            refusal[f"{other}_log_path"] = log_path
+        return _refused(f"install_{kind}", [refusal])
+    refusal = _busy_refusal(kind)
+    if not refusal:
+        return None
+    if force:
+        _stop_install(kind)
+        return None
+    refusal["error"] = (f"The {_JOB_NAMES[kind]} is already running. Wait "
+                        f"until it has finished.")
+    refusal["log_path"] = _job_states()[kind].get("log_path")
+    return _refused(f"install_{kind}", [refusal])
+
+
+@contextlib.contextmanager
+def _package_install_turn(name="RDMA tools", wait=1800, poll=5):
+    """Around an install that the server starts by itself: waits until no
+    other one runs, then counts as the running one. A restart in between
+    would leave the packages half installed."""
+    until = time.monotonic() + wait
+    while True:
+        with _ADMIN_INSTALL_LOCK:
+            busy = _busy()
+            if not busy["kind"]:
+                _ADMIN_PACKAGE_STATE.update(
+                    name=name, started_at=datetime.now().isoformat())
+                break
+        if time.monotonic() >= until:
+            raise TimeoutError(busy["text"])
+        time.sleep(poll)
+    try:
+        _admin_audit("install_package", name, rc="ok")
+        yield
+    finally:
+        _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
+
+
+def _last_install():
+    """The install or upgrade that ended last, or None."""
+    done = []
+    for kind, state in _job_states().items():
+        if kind == "package" or not state.get("started_at"):
+            continue
+        running, code = (_job_result(kind) if kind == "upgrade"
+                         else _install_result(kind))
+        if running:
+            continue
+        ended = state.get("finished_at") or _log_end_time(
+            state.get("log_path")) or state["started_at"]
+        done.append((ended, kind, code, state))
+    if not done:
+        return None
+    ended, kind, code, state = max(done, key=lambda d: d[0])
+    return {
+        "kind": kind,
+        "started": _with_timezone(state["started_at"]),
+        "ended": _with_timezone(ended),
+        "ok": None if code is None else code in _JOB_OK_CODES[kind],
+        "text": _job_text(kind, code, state),
+        "log_path": state.get("log_path"),
+    }
+
+
+# install_dpdk.sh ends with 75 when it worked but needs a reboot.
+_JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "upgrade": (0,)}
+
+
+def _job_text(kind, code, state):
+    name = _JOB_NAMES[kind]
+    name = name[0].upper() + name[1:]
+    if kind == "upgrade":
+        parts = str(state.get("wheel_name") or "").split("-")
+        if len(parts) > 1:
+            name += f" to {parts[1]}"
+    if code is None:
+        return f"{name} ended, but its result is not known. See the log."
+    if code == 75 and kind == "dpdk":
+        return f"{name} finished. A reboot is needed."
+    if code in _JOB_OK_CODES[kind]:
+        return f"{name} finished."
+    step = None
+    if kind == "dpdk":
+        try:
+            with open(state.get("log_path"), "rb") as f:
+                step = _parse_install_phase(
+                    f.read().decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+    if step:
+        return (f"{name} failed at step {step['current_step']} "
+                f"({step['step_name']}). See the log.")
+    return f"{name} failed. See the log."
+
+
+def _with_timezone(stamp):
+    """An ISO time of this server, with its time zone. "" when unknown."""
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromisoformat(stamp).astimezone().isoformat(
+            timespec="seconds")
+    except (TypeError, ValueError):
+        return ""
+
+
 # Set up logging
 log_level = os.environ.get('OSTG_LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(level=getattr(logging, log_level, logging.INFO), format='%(asctime)s - %(levelname)s - %(message)s')
 logging.info(f"[SERVER] Starting OSTG server with log level: {log_level}")
+for _fault in _AUTH_FAULTS:
+    logging.error(f"[AUTH] The login settings are wrong: {_fault}.")
+if _AUTH_PROBLEM:
+    logging.error("[AUTH] Nobody can sign in. Correct the setting and "
+                  "restart netgen; until then only /api/health answers.")
 
 
 @app.route("/api/ping", methods=["GET"])
@@ -888,9 +1701,8 @@ def api_health():
     Returns:
         status         — always "ok" when the route fires (the process
                          is alive enough to handle a request)
-        auth_required  — informational; True when NETGEN_AUTH_TOKEN is
-                         set so /api/health probes survive even with
-                         auth on
+        auth_required  — informational; True when a token or a token
+                         list is set, also when that setting is wrong
         version        — API contract version; bumped on backwards-
                          incompatible response-shape changes (still 1)
         netgen_version — the actual ostg-trafficgen package version on
@@ -915,7 +1727,7 @@ def api_health():
         pass
     return jsonify({
         "status": "ok",
-        "auth_required": bool(_AUTH_TOKEN),
+        "auth_required": _login_needed(),
         "version": 1,
         "netgen_version": netgen_version,
         "running_version": _STARTUP_NETGEN_VERSION,
@@ -1320,16 +2132,12 @@ def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> None:
         )
 
 
-@app.route("/api/streams/save", methods=["GET"])
+@app.route("/api/streams/save", methods=["POST"])
 @require_role("operator")
 def save_session():
-    # v0.5.366 (audit route-auth-sweep, MP1): pre-fix, this GET
-    # endpoint wrote `stream_session.json` on disk with no role
-    # gate — a `<img src="…streams/save">` in a viewer's browser
-    # (or any CSRF vector) overwrote the session file. Operator-
-    # role gate closes the CSRF class of attack because the
-    # bearer token isn't automatically included on cross-site
-    # requests.
+    # v0.5.366 (audit route-auth-sweep, MP1): it writes a file, so it needs
+    # the operator role, and POST: a GET is sent for a picture on any
+    # website, which is enough on a server without a login.
     import json
     from utils.path_utils import get_ostg_data_directory
     
@@ -1341,7 +2149,7 @@ def save_session():
     return jsonify({"message": "Session saved.", "file": session_file})
 
 
-@app.route("/api/streams/load", methods=["GET"])
+@app.route("/api/streams/load", methods=["POST"])
 @require_role("operator")  # v0.5.396 (audit streams M5): mutates global STREAMS
 def load_session():
     import json
@@ -1920,7 +2728,7 @@ def api_streams_orphans_reap():
         logging.exception("[orphans] cannot import dpdk_orphans")
         return jsonify({"error": str(_imp_exc)}), 500
     try:
-        _worker_pids = {int(w.get("pid")) for w in (find_dpdk_workers() or []) if w.get("pid")}
+        _worker_pids = {w.pid for w in find_dpdk_workers()}
     except Exception:
         _worker_pids = set()
     _out_of_scope = [p for p in pids if p not in _worker_pids]
@@ -1939,6 +2747,8 @@ def api_streams_orphans_reap():
             f"terminated={result['terminated']} "
             f"killed={result['killed']} failed={result['failed']}"
         )
+        _admin_audit("orphans_reap", ", ".join(map(str, pids)),
+                     rc="fail" if result["failed"] else "ok")
         return jsonify(result)
     except Exception as exc:
         logging.exception("[orphans] reap failed")
@@ -3416,15 +4226,6 @@ def start_device():
         
         logging.info(f"[DEVICE START] Extracted values: device_id={device_id}, iface={iface}, vlan={vlan}, ipv4={ipv4}, ipv6={ipv6}")
 
-        # Mark device as starting to indicate in-progress lifecycle
-        try:
-            if device_id:
-                former_status = (device_db.get_device(device_id) or {}).get("status")
-                device_db.update_device_status(device_id, "Starting")
-                logging.info(f"[DEVICE DB] Device {device_id} status updated to Starting")
-        except Exception as e:
-            logging.warning(f"[DEVICE DB] Failed to update device {device_id} status to Starting: {e}")
-
         # Normalize interface name (extract base interface from labels like "TG 0 - Port: ens4np0")
         def normalize_iface(iface_str):
             """Normalize interface name from UI label format."""
@@ -3437,9 +4238,24 @@ def start_device():
                 s = s.rsplit(":", 1)[-1].strip()
             parts = s.split()
             return parts[-1] if parts else ""
-        
+
         # Normalize interface name
         iface_normalized = normalize_iface(iface)
+
+        # A start sets the addresses too, and its DHCP client removes them.
+        refused = _device_refused("start_device", iface_normalized, vlan,
+                                  device_id, data)
+        if refused:
+            return refused
+
+        # Mark device as starting to indicate in-progress lifecycle
+        try:
+            if device_id:
+                former_status = (device_db.get_device(device_id) or {}).get("status")
+                device_db.update_device_status(device_id, "Starting")
+                logging.info(f"[DEVICE DB] Device {device_id} status updated to Starting")
+        except Exception as e:
+            logging.warning(f"[DEVICE DB] Failed to update device {device_id} status to Starting: {e}")
 
         # Light start: enable interface and configure IP addresses if provided
         result = {"device_id": device_id, "device": device_name, "interface": iface_normalized}
@@ -4256,7 +5072,6 @@ def device_isis_start():
     """Start ISIS on a device."""
     data = request.get_json()
     logging.info(f"[ISIS START] Incoming request from {request.remote_addr}")
-    logging.debug(f"[ISIS START] Headers: {dict(request.headers)}")
     logging.info(f"[ISIS START] Payload: {data}")
     if not data:
         return jsonify({"error": "Missing ISIS configuration"}), 400
@@ -4816,7 +5631,6 @@ def configure_isis():
     """Configure ISIS for a specific device using FRR."""
     data = request.get_json()
     logging.info(f"[ISIS CONFIGURE] Incoming request from {request.remote_addr}")
-    logging.debug(f"[ISIS CONFIGURE] Headers: {dict(request.headers)}")
     logging.info(f"[ISIS CONFIGURE] Payload: {data}")
     
     if not data:
@@ -5452,6 +6266,11 @@ def apply_device():
         # Normalize interface name
         interface_normalized = normalize_iface(interface)
 
+        refused = _device_refused("add_device", interface_normalized, vlan,
+                                  device_id, data)
+        if refused:
+            return refused
+
         # --- Multi-device-on-same-interface validation gate -------------
         # Two devices can share a physical NIC only via different VLAN
         # tags (each ends up on its own vlanN subinterface, which can
@@ -5914,7 +6733,11 @@ def apply_device():
                         _self_heal_candidates = [vlan_name_only]
                         if _alt_cand not in _self_heal_candidates:
                             _self_heal_candidates.append(_alt_cand)
+                        # Not made by netgen, but by whoever set up the server.
+                        _needed = _server_needs(_self_heal_candidates)
                         for _cand in _self_heal_candidates:
+                            if _cand in _needed:
+                                continue
                             try:
                                 subprocess.run(
                                     ["ip", "link", "set", _cand, "down"],
@@ -8232,7 +9055,7 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
                     f"still-in-use-by device_id={d.get('device_id')}"
                 ),
             }
-    deleted = []
+    deleted, kept = [], None
     # v0.5.305: use _vlan_alt_name so the alt candidate matches the
     # truncated form Apply-create actually put on the wire (was
     # naive f-string in v0.5.304 → missed leaks on parents > 8
@@ -8264,6 +9087,9 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
             )
             if not _parent_ok:
                 continue
+            if _server_needs([candidate]):
+                kept = f"the server is reached over {candidate}"
+                continue
             subprocess.run(
                 ["ip", "link", "set", candidate, "down"],
                 capture_output=True, text=True, timeout=5,
@@ -8276,7 +9102,7 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
                 deleted.append(candidate)
         except Exception:
             continue
-    return {"deleted": deleted, "kept_reason": None}
+    return {"deleted": deleted, "kept_reason": kept}
 
 
 # v0.5.428 (srv01 device-remove id guard): accepted device_id shape for
@@ -8791,11 +9617,20 @@ def remove_device():
             # the sub-iface, kept it (still-in-use), or found it
             # already gone.
             _payload["vlan_teardown"] = vlan_teardown_report
+        if not already_absent:
+            _note_device_removal(device_name or device_id, db_removed)
         return jsonify(_payload), 200
 
     except Exception as e:
         logging.error(f"[REMOVE ERROR] {e}")
+        _note_device_removal(device_name or device_id, False)
         return jsonify({"error": str(e)}), 500
+
+
+def _note_device_removal(device, done):
+    """For the list of changes. Removing all devices is one entry there."""
+    if not request.environ.get("netgen.clear_all"):
+        _admin_audit("remove_device", device, rc="ok" if done else "fail")
 
 
 @app.route("/api/devices/clear_all", methods=["POST"])
@@ -8857,6 +9692,9 @@ def clear_all_devices():
                     "/api/device/remove",
                     json={"device_id": did, "device_name": dname},
                     headers=fwd_headers,
+                    # The log names who asked, and not this server.
+                    environ_base={"REMOTE_ADDR": request.remote_addr or "",
+                                  "netgen.clear_all": True},
                 )
                 body = {}
                 try:
@@ -8879,6 +9717,11 @@ def clear_all_devices():
                 })
 
     removed = sum(1 for r in results if r["status_code"] == 200)
+    done = removed == len(devices)
+    _admin_audit("remove_all_devices",
+                 ("" if done else f"{removed} of ")
+                 + _count(len(devices), "device"),
+                 rc="ok" if done else "fail")
     return jsonify({
         "total": len(devices),
         "removed": removed,
@@ -9203,6 +10046,7 @@ def restart_dhcp_service():
 
 
 @app.route("/api/device/dhcp/server/pool", methods=["POST"])
+@require_role("operator")
 def update_dhcp_server_pool():
     """Attach or replace a DHCP pool for an existing DHCP server device."""
     try:
@@ -9442,6 +10286,7 @@ def update_dhcp_server_pool():
 
 
 @app.route("/api/device/dhcp/server/attach_pools", methods=["POST"])
+@require_role("operator")
 def attach_dhcp_pools_to_server():
     """Attach named DHCP pools from the database to a DHCP server device."""
     try:
@@ -9921,6 +10766,7 @@ def _arp_vrf_prefix(device_id):
 
 
 @app.route("/api/device/arp/check", methods=["POST"])
+@require_role("viewer")
 def check_arp_resolution():
     """Check ARP resolution for a given IP address."""
     data = request.get_json()
@@ -10025,6 +10871,7 @@ def check_arp_resolution():
 
 
 @app.route("/api/device/arp/check/batch", methods=["POST"])
+@require_role("viewer")
 def check_arp_resolution_batch():
     """Check ARP resolution for multiple IP addresses in a single request (batching optimization).
 
@@ -10106,6 +10953,7 @@ def check_arp_resolution_batch():
 
 
 @app.route("/api/device/ping", methods=["POST"])
+@require_role("operator")
 def ping_device():
     """Ping a given IP address (IPv4 or IPv6) from the server.
 
@@ -10185,6 +11033,7 @@ def ping_device():
 
 
 @app.route("/api/device/check", methods=["POST"])
+@require_role("viewer")
 def check_device_interface():
     """Check existing IP configuration on an interface."""
     data = request.get_json()
@@ -10430,6 +11279,7 @@ def send_arp_request_internal(data):
         return {"error": str(e)}
 
 @app.route("/api/device/arp/request", methods=["POST"])
+@require_role("operator")
 def send_arp_request():
     """Send proactive ARP request to populate ARP table."""
     data = request.get_json()
@@ -12868,6 +13718,7 @@ def configure_bgp():
         return jsonify({"error": f"Failed to configure BGP: {docker_reason(e)}"}), 500
 
 @app.route("/api/device/vxlan/remove", methods=["POST"])
+@require_role("operator")
 def remove_vxlan_tunnel():
     """Remove a single VXLAN tunnel from a device."""
     data = request.get_json()
@@ -13731,6 +14582,7 @@ def debug_mapping():
     }), 200
 
 @app.route("/api/debug/populate_mapping", methods=["POST"])
+@require_role("admin")   # says which addresses a cleanup may remove
 def populate_mapping():
     """Debug endpoint to manually populate device-to-IP mapping for existing IPs."""
     data = request.get_json()
@@ -13751,10 +14603,23 @@ def populate_mapping():
         "device_ip_mapping": DEVICE_IP_MAPPING
     }), 200
 
+def _address_is_gone(removal):
+    """Did this `ip addr del` leave the address off the card? The kernel
+    removes the other addresses of a network with its first one, and then
+    does not know them any more."""
+    return removal.returncode == 0 or bool(re.search(
+        "Cannot assign requested address|Address not found",
+        removal.stderr or ""))
+
+
 @app.route("/api/device/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_device_interface():
-    """Clean up IP addresses from an interface (remove all IPs) or remove entire VLAN interface."""
+    """Clean up IP addresses from an interface (remove all IPs) or remove entire VLAN interface.
+
+    Answers 409 for the management card unless "force" is true and
+    "confirm" holds its name. Removing the addresses of one device
+    ("device_specific" with "device_id") needs neither."""
     data = request.get_json()
     interface = data.get("interface")
     vlan = data.get("vlan", "0")
@@ -13763,21 +14628,23 @@ def cleanup_device_interface():
     device_specific = data.get("device_specific", False)
     device_id = data.get("device_id", "")
     device_name = data.get("device_name", "")
-    
+
     if not interface:
         return jsonify({"error": "Interface is required"}), 400
-    
+
+    # Nothing is changed, so nothing is noted, until the card is allowed.
+    whole_card, actual_interface, removed_ips = False, interface, []
     try:
         # Determine the actual interface name - check both old and new naming conventions
         if vlan != "0":
             # Try new naming convention first
             new_interface = f"vlan{vlan}"
             old_interface = f"vlan{vlan}@{interface}"
-            
+
             # Check which interface actually exists
             new_exists = subprocess.run(["ip", "link", "show", new_interface], capture_output=True).returncode == 0
             old_exists = subprocess.run(["ip", "link", "show", old_interface], capture_output=True).returncode == 0
-            
+
             if new_exists:
                 actual_interface = new_interface
                 # Interface naming logic
@@ -13787,9 +14654,19 @@ def cleanup_device_interface():
                 actual_interface = new_interface
         else:
             actual_interface = interface
-        
+
+        whole_vlan = bool(remove_vlan and vlan != "0")
+        did = "vlan_remove" if whole_vlan else "address_remove"
+        forced = _strict_true(data.get("force", False))
+        if whole_vlan or not (device_specific and device_id):
+            management = _management_card_refusal(
+                "remove" if whole_vlan else "cleanup", actual_interface)
+            if management and not _confirmed(management, data):
+                return _refused(did, [management], actual_interface)
+            whole_card = True
+
         # Check if we should remove the entire VLAN interface
-        if remove_vlan and vlan != "0":
+        if whole_vlan:
             # First, bring down the interface
             down_result = subprocess.run(["ip", "link", "set", actual_interface, "down"], 
                                        capture_output=True, text=True, timeout=5)
@@ -13797,10 +14674,12 @@ def cleanup_device_interface():
             # Then remove the VLAN interface
             remove_result = subprocess.run(["ip", "link", "del", actual_interface], 
                                          capture_output=True, text=True, timeout=5)
-            
+
+            _admin_audit(did, actual_interface, force=forced,
+                         rc="ok" if remove_result.returncode == 0 else "fail")
             if remove_result.returncode == 0:
                 return jsonify({
-                    "success": True, 
+                    "success": True,
                     "message": f"VLAN interface {actual_interface} removed successfully",
                     "removed_vlan": actual_interface,
                     "interface": actual_interface
@@ -13818,16 +14697,19 @@ def cleanup_device_interface():
                               capture_output=True, text=True, timeout=10)
         
         if result.returncode != 0:
+            if whole_card:
+                _admin_audit(did, actual_interface, rc="fail", force=forced)
             return jsonify({
-                "success": False, 
+                "success": False,
                 "message": f"Interface {actual_interface} not found or error getting info",
                 "error": result.stderr
             }), 200
-        
+
         # Parse and remove IP addresses
         lines = result.stdout.split('\n')
         removed_ips = []
-        
+        failed = []     # (address, why)
+
         for line in lines:
             line = line.strip()
             if line.startswith('inet '):
@@ -13845,10 +14727,12 @@ def cleanup_device_interface():
                 remove_cmd = ["ip", "addr", "del", ip_part, "dev", actual_interface]
                 remove_result = subprocess.run(remove_cmd, capture_output=True, text=True, timeout=5)
                 
-                if remove_result.returncode == 0:
+                if _address_is_gone(remove_result):
                     removed_ips.append(ip_part)
                     # Remove from device mapping
                     _remove_ip_from_device_mapping(ip_addr, device_id, actual_interface)
+                else:
+                    failed.append((ip_part, remove_result.stderr.strip()))
             
             elif line.startswith('inet6 ') and not line.startswith('inet6 fe80:'):
                 # Extract IPv6 address with CIDR (skip link-local)
@@ -13865,25 +14749,48 @@ def cleanup_device_interface():
                 remove_cmd = ["ip", "addr", "del", ip_part, "dev", actual_interface]
                 remove_result = subprocess.run(remove_cmd, capture_output=True, text=True, timeout=5)
                 
-                if remove_result.returncode == 0:
+                if _address_is_gone(remove_result):
                     removed_ips.append(ip_part)
                     # Remove from device mapping
                     _remove_ip_from_device_mapping(ip_addr, device_id, actual_interface)
-        
+                else:
+                    failed.append((ip_part, remove_result.stderr.strip()))
+
+        if whole_card:
+            _admin_audit(did, actual_interface, force=forced,
+                         rc="fail" if failed else "ok",
+                         address=", ".join(removed_ips))
+        if failed:
+            left = ", ".join(address for address, _ in failed)
+            return jsonify({
+                "success": False,
+                "message": f"These addresses are still on {actual_interface}: "
+                           f"{left}",
+                "error": failed[0][1],
+                "removed_ips": removed_ips,
+                "failed_ips": [address for address, _ in failed],
+                "interface": actual_interface
+            }), 200
         return jsonify({
-            "success": True, 
+            "success": True,
             "message": f"Interface {actual_interface} cleaned up successfully",
             "removed_ips": removed_ips,
             "interface": actual_interface
         }), 200
-        
+
     except subprocess.TimeoutExpired:
+        if whole_card:
+            _admin_audit(did, actual_interface, rc="fail", force=forced,
+                         address=", ".join(removed_ips))
         return jsonify({
-            "success": False, 
+            "success": False,
             "message": f"Cleanup timeout for interface {actual_interface}",
             "error": "Command timed out"
         }), 200
     except Exception as e:
+        if whole_card:
+            _admin_audit(did, actual_interface, rc="fail", force=forced,
+                         address=", ".join(removed_ips))
         return jsonify({
             "success": False, 
             "message": f"Cleanup error for interface {actual_interface}: {str(e)}",
@@ -13891,10 +14798,22 @@ def cleanup_device_interface():
         }), 200
 
 
+def _vlan_card(link):
+    """The card below a VLAN, from what `ip link show` prints for it
+    ("5: vlan21@ens4np0: <..."), or None. Compared as a whole name: "eth1"
+    is also a part of "vlan5@eth10"."""
+    found = re.match(r"\s*\d+:\s+[^:@\s]+@([^:\s]+):", link)
+    return found.group(1) if found else None
+
+
 @app.route("/api/interface/reset", methods=["POST"])
+@require_role("admin")   # removes devices, as /api/device/remove does
 def reset_interface_with_vlans():
-    """Reset a physical interface and all its associated VLAN interfaces."""
-    data = request.get_json()
+    """Reset a physical interface and all its associated VLAN interfaces.
+
+    Answers 409 for the management card unless "force" is true and
+    "confirm" holds its name."""
+    data = request.get_json(silent=True) or {}
     interface = data.get("interface")
     remove_vlans = data.get("remove_vlans", True)  # Default to True - remove VLAN interfaces
     cleanup_physical = data.get("cleanup_physical", True)  # Default to True - cleanup physical interface IPs
@@ -13915,6 +14834,15 @@ def reset_interface_with_vlans():
         if parts:
             base_interface = parts[-1]
         
+        # Reset removes every address of the card, so the management card
+        # needs its name typed; force alone is not enough.
+        base_interface = _main_card_name(base_interface)
+        management = _management_card_refusal("reset", base_interface)
+        if management and not _confirmed(management, data):
+            return _refused("interface_reset", [management], base_interface)
+        _admin_audit("interface_reset", base_interface, rc="ok",
+                     force=_strict_true(data.get("force", False)))
+
         logging.info(f"[INTERFACE RESET] Resetting interface '{base_interface}' (normalized from '{interface}')")
         logging.info(f"[INTERFACE RESET] Looking for VLANs associated with base interface: {base_interface}")
         
@@ -13949,7 +14877,7 @@ def reset_interface_with_vlans():
                         # Format 1: vlan20@{base_interface} - directly associated
                         if '@' in current_iface:
                             # Extract the parent interface from vlanXX@parent
-                            if f"@{base_interface}" in current_iface:
+                            if _vlan_card(line) == base_interface:
                                 vlan_interfaces.append(current_iface)
                                 logging.info(f"[INTERFACE RESET] Found VLAN with @ format: {current_iface} (parent: {base_interface})")
                             else:
@@ -13963,9 +14891,7 @@ def reset_interface_with_vlans():
                                 link_check = subprocess.run(["ip", "-d", "link", "show", current_iface],
                                                           capture_output=True, text=True, timeout=5)
                                 if link_check.returncode == 0:
-                                    # Look for parent interface in output
-                                    # The output will contain something like "link/ether ... parent ens4np0" or similar
-                                    if base_interface in link_check.stdout:
+                                    if _vlan_card(link_check.stdout) == base_interface:
                                         vlan_interfaces.append(current_iface)
                                         logging.debug(f"[INTERFACE RESET] Found standalone VLAN: {current_iface} (parent: {base_interface})")
                             except Exception as e:
@@ -13985,7 +14911,7 @@ def reset_interface_with_vlans():
                             iface_name = parts[1].strip()
                             # Check if it matches our base interface
                             if iface_name.startswith('vlan'):
-                                if '@' in iface_name and f"@{base_interface}" in iface_name:
+                                if '@' in iface_name and _vlan_card(line) == base_interface:
                                     if iface_name not in vlan_interfaces:
                                         vlan_interfaces.append(iface_name)
                                         logging.debug(f"[INTERFACE RESET] Found VLAN via type vlan: {iface_name}")
@@ -13994,7 +14920,7 @@ def reset_interface_with_vlans():
                                     try:
                                         link_check = subprocess.run(["ip", "-d", "link", "show", iface_name],
                                                                   capture_output=True, text=True, timeout=5)
-                                        if link_check.returncode == 0 and base_interface in link_check.stdout:
+                                        if link_check.returncode == 0 and _vlan_card(link_check.stdout) == base_interface:
                                             if iface_name not in vlan_interfaces:
                                                 vlan_interfaces.append(iface_name)
                                                 logging.debug(f"[INTERFACE RESET] Found standalone VLAN via type vlan: {iface_name}")
@@ -14106,7 +15032,7 @@ def reset_interface_with_vlans():
                     # For standalone vlanXX format, verify parent interface matches using ip link
                     link_result = subprocess.run(["ip", "-d", "link", "show", vlan_iface],
                                                capture_output=True, text=True, timeout=5)
-                    if link_result.returncode != 0 or base_interface not in link_result.stdout:
+                    if link_result.returncode != 0 or _vlan_card(link_result.stdout) != base_interface:
                         logging.debug(f"[INTERFACE RESET] VLAN {vlan_iface} is not linked to {base_interface}, skipping")
                         continue
                 
@@ -14647,6 +15573,7 @@ def get_bgp_routes():
 
 
 @app.route("/api/bgp/routes/generate", methods=["POST"])
+@require_role("operator")
 def generate_bgp_test_routes():
     """Generate and advertise test BGP routes for a device."""
     data = request.get_json()
@@ -14953,6 +15880,7 @@ def get_device_bgp_status(device_id):
         }), 500
 
 @app.route("/api/bgp/status/batch", methods=["POST"])
+@require_role("viewer")
 def get_device_bgp_status_batch():
     """Get BGP status for multiple devices in a single request (batching optimization)."""
     data = request.get_json()
@@ -15163,7 +16091,8 @@ def get_bgp_status():
         if bgp.DOCKER_FRR_AVAILABLE:
             try:
                 from utils.frr_docker import list_all_containers
-                result["docker_containers"] = list_all_containers()
+                result["docker_containers"] = []
+                result["docker_containers"] = list_all_containers(strict=True)
                 result["docker_available"] = True
             except Exception as e:
                 logging.warning(f"[BGP STATUS] Failed to get Docker status: {e}")
@@ -16141,9 +17070,6 @@ def import_devices():
         # We re-enter apply_device() in-process by POSTing to the
         # local Flask server — avoids duplicating the apply pipeline
         # but adds an HTTP hop. For typical batches this is fine.
-        import requests as _requests
-        self_url = f"http://127.0.0.1:{int(os.environ.get('NETGEN_SERVER_PORT', '5050'))}"
-
         for entry in devices:
             if not isinstance(entry, dict):
                 failed += 1
@@ -16156,8 +17082,8 @@ def import_devices():
             apply_payload.setdefault("ipv4", entry.get("ipv4_address", ""))
             apply_payload.setdefault("ipv6", entry.get("ipv6_address", ""))
             try:
-                r = _requests.post(
-                    f"{self_url}/api/device/apply",
+                r = own_calls.post(
+                    f"{_SELF_URL}/api/device/apply",
                     json=apply_payload,
                     timeout=60,
                 )
@@ -16249,6 +17175,7 @@ except Exception as _bp_err:
 
 
 @app.route("/api/device/database/backup", methods=["POST"])
+@require_role("operator")
 def backup_database():
     """Create a backup of the database."""
     try:
@@ -16263,36 +17190,47 @@ def backup_database():
 
 
 @app.route("/api/device/database/restore", methods=["POST"])
+@require_role("admin")
 def restore_database():
     """Restore database from backup."""
     try:
         success = device_db.restore_database()
+        _admin_audit("restore_device_database", rc="ok" if success else "fail")
         if success:
             return jsonify({"status": "success", "message": "Database restored successfully"}), 200
         else:
             return jsonify({"error": "Failed to restore database"}), 500
     except Exception as e:
+        _admin_audit("restore_device_database", rc="fail")
         logging.error(f"[DEVICE DB] Failed to restore database: {e}")
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/device/database/cleanup", methods=["POST"])
+@require_role("admin")
 def cleanup_database():
     """Clean up old data from database."""
+    target = ""
     try:
         data = request.get_json() or {}
         days = data.get('days', 30)
+        target = f"older than {days} days"
         success = device_db.cleanup_old_data(days)
+        _admin_audit("clean_device_database", target,
+                     rc="ok" if success else "fail")
         if success:
             return jsonify({"status": "success", "message": f"Cleaned up data older than {days} days"}), 200
         else:
             return jsonify({"error": "Failed to cleanup database"}), 500
     except Exception as e:
+        if target:
+            _admin_audit("clean_device_database", target, rc="fail")
         logging.error(f"[DEVICE DB] Failed to cleanup database: {e}")
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/bgp/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_bgp_monitoring():
     """Start BGP status monitoring."""
     try:
@@ -16304,6 +17242,7 @@ def start_bgp_monitoring():
 
 
 @app.route("/api/bgp/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_bgp_monitoring():
     """Stop BGP status monitoring."""
     try:
@@ -16478,6 +17417,7 @@ def force_bgp_check():
 
 
 @app.route("/api/bgp/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_bgp_monitor_config():
     """Update BGP monitoring configuration."""
     try:
@@ -16495,6 +17435,7 @@ def update_bgp_monitor_config():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/ospf/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_ospf_monitoring():
     """Start OSPF status monitoring."""
     try:
@@ -16506,6 +17447,7 @@ def start_ospf_monitoring():
 
 
 @app.route("/api/ospf/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_ospf_monitoring():
     """Stop OSPF status monitoring."""
     try:
@@ -16557,6 +17499,7 @@ def force_isis_check():
 
 
 @app.route("/api/ospf/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_ospf_monitor_config():
     """Update OSPF monitoring configuration."""
     try:
@@ -16743,6 +17686,7 @@ def delete_ospf_route_pool(pool_name):
 # ===== ARP MONITORING ENDPOINTS =====
 
 @app.route("/api/arp/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_arp_monitor():
     """Start ARP status monitoring."""
     try:
@@ -16753,6 +17697,7 @@ def start_arp_monitor():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/arp/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_arp_monitor():
     """Stop ARP status monitoring."""
     try:
@@ -16801,6 +17746,7 @@ def force_dhcp_check():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/arp/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_arp_monitor_config():
     """Update ARP monitoring configuration."""
     try:
@@ -17985,6 +18931,7 @@ def get_dhcp_pools():
 
 
 @app.route("/api/dhcp/pools", methods=["POST"])
+@require_role("operator")
 def create_dhcp_pool():
     """Create a new DHCP pool definition."""
     try:
@@ -18067,6 +19014,7 @@ def get_dhcp_pool(pool_name):
 
 
 @app.route("/api/dhcp/pools/<pool_name>", methods=["PUT"])
+@require_role("operator")
 def update_dhcp_pool_endpoint(pool_name):
     """Update an existing DHCP pool definition."""
     try:
@@ -18099,6 +19047,7 @@ def update_dhcp_pool_endpoint(pool_name):
 
 
 @app.route("/api/dhcp/pools/<pool_name>", methods=["DELETE"])
+@require_role("operator")
 def delete_dhcp_pool(pool_name):
     """Delete a DHCP pool definition."""
     try:
@@ -18383,28 +19332,11 @@ def dpdk_status():
         except Exception:
             pass
         
-        # Check IOMMU status
-        try:
-            with open("/proc/cmdline", "r") as f:
-                cmdline = f.read()
-            
-            # Check for Intel IOMMU
-            if "intel_iommu=on" in cmdline:
-                iommu_enabled = True
-                iommu_details = "Intel IOMMU enabled"
-                if "iommu=pt" in cmdline:
-                    iommu_details += " (passthrough mode)"
-            # Check for AMD IOMMU
-            elif "amd_iommu=on" in cmdline:
-                iommu_enabled = True
-                iommu_details = "AMD IOMMU enabled"
-                if "iommu=pt" in cmdline:
-                    iommu_details += " (passthrough mode)"
-            else:
-                iommu_details = "IOMMU not enabled in kernel (required for vfio-pci)"
-        except Exception as e:
-            iommu_details = f"Could not check IOMMU: {e}"
-        
+        # The same answer as on the admin page
+        _iommu = admin_status.iommu_state()
+        iommu_enabled = _iommu["enabled"]
+        iommu_details = _iommu["details"]
+
         # Check if vfio-pci module is loaded or builtin
         try:
             # First check if modules are builtin (always available)
@@ -18475,26 +19407,11 @@ def dpdk_status():
             except Exception as e:
                 logging.debug(f"[DPDK STATUS] Failed to get interface status: {e}")
         
-        # v0.5.51: surface the install_dpdk.sh reboot-required
-        # marker so the admin chip can warn even after the install
-        # log has scrolled off. The shell writes this file via
-        # netgen_mark_reboot_required() when it edits GRUB or the
-        # sysctl reload fails.
-        reboot_needed = False
-        reboot_reasons = []
-        for marker_path in ("/run/netgen-reboot-required",
-                            "/var/run/netgen-reboot-required"):
-            if os.path.isfile(marker_path):
-                reboot_needed = True
-                try:
-                    with open(marker_path) as f:
-                        for ln in f:
-                            ln = ln.strip()
-                            if ln.startswith("#   - "):
-                                reboot_reasons.append(ln[len("#   - "):])
-                except Exception:
-                    pass
-                break
+        # /run/netgen-reboot-required, from the DPDK install or the IOMMU
+        # button: the page can warn also after the install log is gone.
+        _reasons = admin_status.reboot_reasons()
+        reboot_needed = _reasons is not None
+        reboot_reasons = _reasons or []
         return jsonify({
             "dpdk_installed": dpdk_installed,
             "tx_worker_exists": tx_worker_exists,
@@ -18525,12 +19442,9 @@ def dpdk_status():
 
 @app.route("/api/dpdk/interfaces", methods=["GET"])
 def dpdk_interfaces():
-    """Get available interfaces for DPDK operations."""
+    """The network cards of this server. A card looks the same whether the
+    DPDK tools or the kernel's own files found it."""
     try:
-        import subprocess
-        import os
-        import glob
-        
         interfaces = []
         
         # Method 1: Try dpdk-devbind.py directly (most reliable)
@@ -18584,28 +19498,7 @@ def dpdk_interfaces():
             if interfaces:
                 logging.info(f"[DPDK INTERFACES] Found {len(interfaces)} interfaces via /sys filesystem")
         
-        # Method 4: Fallback to ip link (minimal info)
-        if not interfaces:
-            try:
-                result = subprocess.run(
-                    ["ip", "link", "show"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                if result.returncode == 0:
-                    interfaces = _parse_ip_link_output(result.stdout)
-                    # Enhance with PCI info from /sys
-                    for iface in interfaces:
-                        pci = _get_pci_from_interface(iface["name"])
-                        if pci:
-                            iface["pci"] = pci
-                            iface["driver"] = _get_driver_from_pci(pci) or "unknown"
-                            iface["vendor"] = _get_vendor_from_pci(pci) or "unknown"
-            except Exception as e:
-                logging.debug(f"[DPDK INTERFACES] Failed to get system interfaces: {e}")
-        
-        return jsonify({"interfaces": interfaces}), 200
+        return jsonify({"interfaces": _mark_cards(interfaces)}), 200
         
     except Exception as e:
         logging.error(f"[DPDK INTERFACES] Error: {e}")
@@ -18925,7 +19818,12 @@ def _dpdk_unpersist_bind(pci):
 @app.route("/api/dpdk/bind", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1): bind can disconnect the management NIC
 def dpdk_bind():
-    """Bind an interface to DPDK."""
+    """Bind an interface to DPDK.
+
+    Answers 409 when the card is the management card, when DPDK cannot
+    use it, while an install runs or while streams use it. "force": true
+    goes on; the management card also needs its name in "confirm".
+    """
     try:
         import subprocess
         import os
@@ -18958,92 +19856,48 @@ def dpdk_bind():
         if not pci and interface:
             pci = _get_pci_from_interface(interface)
 
-        # v0.5.75: refuse bind when the current kernel driver has no
-        # matching DPDK PMD. tg3 (BCM5719/5720/5717), e1000, e1000e,
-        # r8169 etc. — vfio-pci will mechanically claim the device
-        # but DPDK apps can't use it. Pre-fix the operator clicked
-        # Bind on a tg3 card, watched the screen "hang" for the 30s
-        # subprocess.run window, then saw the card still not enabled
-        # for DPDK. ens10f3 (BCM5719) is the canonical bite. The
-        # operator can still force the bind with force=true — they
-        # may have a custom DPDK build with an out-of-tree PMD.
-        if not force and interface:
-            _drv = None
-            if pci:
-                try:
-                    # /sys/bus/pci/devices/<bdf>/driver is a symlink
-                    # to the driver module dir; basename = driver name.
-                    _drv = os.path.basename(
-                        os.readlink(f"/sys/bus/pci/devices/{pci}/driver")
-                    )
-                except Exception:
-                    pass
-            # v0.5.80: use the module-scope _NO_PMD_DRIVERS set
-            # (formerly duplicated inline here).
-            if _drv and _drv.lower() in _NO_PMD_DRIVERS:
-                logging.warning(
-                    f"[DPDK BIND] refused bind of '{interface}' on "
-                    f"{pci}: kernel driver '{_drv}' has no DPDK PMD"
+        # The management card comes first and is checked even with force:
+        # forcing past another warning must not skip it.
+        management = _management_card_refusal("bind", interface, pci)
+        refusals = []
+        if management and not _confirmed(management, data):
+            refusals.append(management)
+
+        kernel_drv = None
+        if pci:
+            try:
+                kernel_drv = os.path.basename(
+                    os.readlink(f"/sys/bus/pci/devices/{pci}/driver")
                 )
-                return jsonify({
+            except Exception:
+                pass
+
+        # v0.5.75: tg3, e1000, r8169 ... have no DPDK driver: vfio-pci
+        # takes the card, but no DPDK program can use it. Force stays
+        # possible for people with their own DPDK build.
+        if not force and interface:
+            if kernel_drv and kernel_drv.lower() in _NO_PMD_DRIVERS:
+                refusals.append({
                     "error": (
-                        f"{_drv}-driven NIC has no DPDK PMD in stock "
-                        f"DPDK. vfio-pci will claim it but DPDK apps "
-                        f"won't recognise the device. Use force=true "
-                        f"to override (for out-of-tree PMDs)."
+                        f"{interface} uses the {kernel_drv} driver, which "
+                        f"DPDK does not support. DPDK programs could not "
+                        f"use the card."
                     ),
                     "code": "NO_PMD",
                     "interface": interface,
-                    "driver": _drv,
+                    "driver": kernel_drv,
                     "can_force": True,
-                }), 409
+                })
+        if not force:
+            # BIND_UNSAFE is the code released clients offer force for.
+            refusals += filter(None, [
+                _busy_refusal(),
+                _card_streams_refusal(
+                    [interface, *_card_names(pci)], pci, code="BIND_UNSAFE"),
+            ])
+        if refusals:
+            return _refused("bind", refusals, interface or pci)
 
-        # v0.2.76: pre-flight safety guard. Binding the management
-        # interface locks the operator out of the host; binding a NIC
-        # with an active stream kills the test mid-flight. Refuse with
-        # 409 unless force=true (the GUI offers a "Bind anyway" button
-        # that re-posts with force=true after the operator acknowledges).
-        if interface and not force:
-            try:
-                from utils.dpdk_bind_safety import (
-                    check_bind_safe,
-                    collect_default_route_iface,
-                    collect_ssh_client_iface,
-                )
-                default_iface = collect_default_route_iface()
-                ssh_iface = collect_ssh_client_iface(
-                    os.environ.get("SSH_CLIENT")
-                )
-                active_ifaces = set()
-                try:
-                    for s in stream_tracker.get_stream_stats() or []:
-                        iface_val = s.get("interface")
-                        if iface_val:
-                            active_ifaces.add(iface_val)
-                except Exception:
-                    pass
-                refusal = check_bind_safe(
-                    interface,
-                    default_route_iface=default_iface,
-                    ssh_client_iface=ssh_iface,
-                    active_stream_ifaces=active_ifaces,
-                )
-                if refusal:
-                    logging.warning(
-                        f"[DPDK BIND] refused bind of '{interface}': {refusal}"
-                    )
-                    return jsonify({
-                        "error": refusal,
-                        "code": "BIND_UNSAFE",
-                        "interface": interface,
-                        "can_force": True,
-                    }), 409
-            except Exception as _e:
-                # Safety check failure is itself non-fatal — log and
-                # proceed (don't lock out a user because we couldn't
-                # parse `ip route`).
-                logging.debug(f"[DPDK BIND] safety check skipped: {_e}")
-        
         dpdk_bind_script = _resolve_dpdk_bind_script()
         if not os.path.exists(dpdk_bind_script):
             return jsonify({"error": "dpdk_bind.sh not found"}), 404
@@ -19093,17 +19947,38 @@ def dpdk_bind():
                 _orig_drv = (_hist.get(pci) or {}).get("kernel_driver")
             except Exception:
                 pass
-            persisted = _dpdk_persist_bind(
-                pci, "vfio-pci", interface or "",
-                original_driver=_orig_drv,
-            )
+            if not _orig_drv and kernel_drv not in _DPDK_KERNEL_DRIVERS:
+                _orig_drv = kernel_drv
+            if management:
+                # A reboot must give the management card back, so this
+                # bind is not saved, and an older saved one goes too.
+                _remember_kernel_driver(pci, interface, _orig_drv)
+                _dpdk_unpersist_bind(pci)
+                persisted = False
+            else:
+                persisted = _dpdk_persist_bind(
+                    pci, "vfio-pci", interface or "",
+                    original_driver=_orig_drv,
+                )
+            _admin_audit("bind", interface or pci, force=force, rc="ok",
+                         pci=pci)
+            if management:
+                return jsonify({
+                    "success": True,
+                    "message": ("Interface bound. This is the management "
+                                "card, so a reboot gives it back."),
+                    "output": result.stdout,
+                    "persisted": False,
+                }), 200
             return jsonify({
                 "success": True,
-                "message": f"Interface {'bound' if result.returncode == 0 else 'binding attempted'}",
+                "message": "Interface bound",
                 "output": result.stdout,
                 "persisted": persisted,
             }), 200
         else:
+            _admin_audit("bind", interface or pci, force=force, rc="failed",
+                         pci=pci)
             return jsonify({
                 "success": False,
                 "message": result.stderr or "Binding failed",
@@ -19118,7 +19993,11 @@ def dpdk_bind():
 @app.route("/api/dpdk/unbind", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1)
 def dpdk_unbind():
-    """Unbind an interface from DPDK."""
+    """Unbind an interface from DPDK.
+
+    Answers 409 while streams use the card, while an install runs, or
+    when the card is in use by Linux and is the management card.
+    """
     try:
         import subprocess
         import os
@@ -19148,6 +20027,29 @@ def dpdk_unbind():
 
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
+
+        # The name ends up in modprobe and rmmod, so only a plain driver
+        # name is passed on; anything else is looked up below instead.
+        if kernel_driver and not re.match(
+                r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$", str(kernel_driver)):
+            logging.warning(
+                f"[DPDK UNBIND] ignoring driver name {kernel_driver!r}")
+            kernel_driver = ""
+
+        force = _strict_true(data.get("force", False))
+        refusals = []
+        management = _management_card_refusal("unbind", interface, pci)
+        if management and not _confirmed(management, data):
+            refusals.append(management)
+        streams = _card_streams_refusal(
+            [interface, *_card_names(pci), *_names_of_bound_card(pci)], pci)
+        if not force:
+            # The desktop client has already asked whether the traffic may
+            # stop, and it cannot send force: it gets the number instead.
+            refusals += filter(None, [
+                _busy_refusal(), streams if _called_from_page() else None])
+        if refusals:
+            return _refused("unbind", refusals, interface or pci)
 
         # v0.5.53 (audit H3): when the request body didn't include
         # kernel_driver (typical — admin UI doesn't always send it),
@@ -19234,12 +20136,24 @@ def dpdk_unbind():
             # unbound.
             if pci:
                 _dpdk_unpersist_bind(pci)
+            _admin_audit("unbind", interface or pci, force=force, rc="ok",
+                         pci=pci)
+            # The card can be free of DPDK and still have no driver.
+            reboot_needed = "a server reboot is needed" in output_lower
             return jsonify({
                 "success": True,
-                "message": "Interface unbound from DPDK successfully",
+                "message": (
+                    "DPDK no longer uses the card, but Linux could not take "
+                    "it back. A server reboot is needed."
+                    if reboot_needed else
+                    "Interface unbound from DPDK successfully"),
+                "reboot_needed": reboot_needed,
+                "streams": (streams or {"streams": 0}).get("streams"),
                 "output": result.stdout
             }), 200
         else:
+            _admin_audit("unbind", interface or pci, force=force,
+                         rc="failed", pci=pci)
             return jsonify({
                 "success": False,
                 "message": result.stderr or "Unbinding failed",
@@ -19413,6 +20327,7 @@ def dpdk_hugepages():
         }), 409
     try:
         import subprocess
+        from utils import hugepages as _hp
 
         data = request.get_json() or {}
         num_pages = data.get("num_pages")
@@ -19439,7 +20354,8 @@ def dpdk_hugepages():
                     f"Supported: {', '.join(_HUGEPAGE_LEAVES)}"
                 ),
             }), 400
-        hugepage_file = "/sys/kernel/mm/hugepages/" + leaf
+        page_kb = _hp.SIZES_KB[page_size]
+        hugepage_file = _hp.pages_file(page_kb)
         _hp_sysfs_leaf = leaf
 
         # v0.5.59 (audit M2 cont): validate num_pages is a non-
@@ -19454,7 +20370,7 @@ def dpdk_hugepages():
             return jsonify({
                 "error": f"num_pages must be a non-negative integer; got {data.get('num_pages')!r}",
             }), 400
-        # v0.5.70 (audit M7): upper bound. 32 GiB of 2MB pages or
+        # v0.5.70 (audit M7): upper bound. 128 GiB of 2MB pages or
         # 64 TiB of 1GB pages — well above any real workload. Pre-
         # fix `num_pages: 999999999` was accepted; the kernel
         # mostly clamps but huge ints trip surprising int-truncation
@@ -19464,9 +20380,18 @@ def dpdk_hugepages():
             return jsonify({
                 "error": (
                     f"num_pages {num_pages} exceeds maximum 65536 "
-                    f"(32 GiB of 2MB pages / 64 TiB of 1GB pages)"
+                    f"(128 GiB of 2MB pages / 64 TiB of 1GB pages)"
                 ),
             }), 400
+
+        _target = f"{num_pages} pages of {page_size}"
+        _forced = _strict_true(data.get("force", False))
+        _why, _can_force = _hp.why_too_many(num_pages, page_kb) or ("", True)
+        if _why and not (_can_force and _forced):
+            return _refused("hugepages", [{
+                "code": "NOT_ENOUGH_MEMORY", "error": _why,
+                "can_force": _can_force}], _target)
+        _prev_hugepages = _hp.pages_now(page_kb) or 0
 
         # v0.5.54 (audit H5): NUMA-aware allocation. Pre-fix wrote
         # to the global `/sys/kernel/mm/hugepages/.../nr_hugepages`
@@ -19558,15 +20483,8 @@ def dpdk_hugepages():
                 # the response while the hugepages stayed reserved
                 # but unmounted — every subsequent stream start
                 # then failed with the cryptic "no free hugepages"
-                # even though `cat nr_hugepages` said N. Zero the
-                # sysfs back to whatever it was before so the next
-                # attempt starts from a clean baseline.
-                _prev_hugepages = 0
-                try:
-                    with open(hugepage_file, "r") as _f:
-                        _prev_hugepages = int(_f.read().strip())
-                except Exception:
-                    pass
+                # even though `cat nr_hugepages` said N. Set the
+                # sysfs back to what it was before this call.
                 try:
                     subprocess.run(
                         ["mkdir", "-p", mount_point],
@@ -19697,17 +20615,18 @@ def dpdk_hugepages():
                     # actionable than a doubled-up traceback).
                     try:
                         with open(hugepage_file, "w") as _f:
-                            _f.write("0")
+                            _f.write(str(_prev_hugepages))
                         logging.warning(
                             f"[DPDK HUGEPAGES] mount failed ({mount_exc}); "
-                            f"rolled back sysfs from {num_pages} to 0 "
-                            f"(was {_prev_hugepages} before this call)"
+                            f"rolled back sysfs from {num_pages} to "
+                            f"{_prev_hugepages}"
                         )
                     except Exception as rb_exc:
                         logging.error(
                             f"[DPDK HUGEPAGES] mount failed AND rollback "
                             f"failed: mount={mount_exc} rollback={rb_exc}"
                         )
+                    _admin_audit("hugepages", _target, rc="fail")
                     return jsonify({
                         "success": False,
                         "message": (
@@ -19727,6 +20646,13 @@ def dpdk_hugepages():
                     actual_allocated = int(f.read().strip())
             except Exception:
                 pass
+            if num_pages and not actual_allocated:
+                _admin_audit("hugepages", _target, rc="fail")
+                _none = (f"Not one page of {page_size} could be set aside. "
+                         f"The free memory is in too small pieces. Try again "
+                         f"after a reboot.")
+                return jsonify({"success": False, "message": _none,
+                                "error": _none}), 500
 
             # v0.5.37: persist the allocation to /etc/sysctl.d/ so
             # systemd-sysctl reapplies it on every boot. Pre-v0.5.37
@@ -19740,41 +20666,41 @@ def dpdk_hugepages():
             # via the v0.5.34 button, Diagnostics flipped to
             # ✗ Hugepages and ✗ vfio-pci.
             #
-            # The file lives at /etc/sysctl.d/99-netgen-hugepages.conf
-            # so it loads AFTER any other sysctl-d files (the
-            # `99-` prefix). Same path used by install_dpdk.sh's
-            # standalone hugepages step.
-            persist_path = "/etc/sysctl.d/99-netgen-hugepages.conf"
+            # Pages of the standard size go to
+            # /etc/sysctl.d/99-netgen-hugepages.conf, which loads AFTER
+            # any other sysctl-d files (the `99-` prefix) and which
+            # install_dpdk.sh uses too; other sizes to a file that names
+            # the size.
+            persist_path = None
             persist_written = False
             try:
-                with open(persist_path, "w") as pf:
-                    pf.write(
-                        "# /etc/sysctl.d/99-netgen-hugepages.conf\n"
-                        "# Written by netgen-server /api/dpdk/hugepages\n"
-                        "# (v0.5.37). Lets the kernel restore the "
-                        "DPDK hugepage\n"
-                        "# allocation on reboot via systemd-sysctl.\n"
-                        f"vm.nr_hugepages = {int(actual_allocated)}\n"
-                    )
+                persist_path = _hp.keep_at_start(
+                    int(actual_allocated), page_kb)
                 persist_written = True
                 logging.info(
-                    f"[DPDK HUGEPAGES] Persisted "
-                    f"vm.nr_hugepages={actual_allocated} → "
-                    f"{persist_path}"
+                    f"[DPDK HUGEPAGES] Persisted {actual_allocated} "
+                    f"pages of {page_size} → {persist_path}"
                 )
             except Exception as pe:
                 # Best-effort. Runtime allocation already succeeded.
                 # Log loudly so operator can SSH-add the file by
                 # hand if needed.
                 logging.warning(
-                    f"[DPDK HUGEPAGES] Failed to persist to "
-                    f"{persist_path}: {pe}. Hugepages will be lost "
-                    f"on next reboot."
+                    f"[DPDK HUGEPAGES] Failed to persist: {pe}. "
+                    f"Hugepages will be lost on next reboot."
                 )
 
+            _admin_audit("hugepages", _target, rc="ok", force=_forced,
+                         got=int(actual_allocated))
+            _message = f"Configured {num_pages} x {page_size} hugepages"
+            if actual_allocated < num_pages:
+                _message = (
+                    f"Only {actual_allocated} of {num_pages} pages of "
+                    f"{page_size} could be set aside. The free memory is in "
+                    f"too small pieces. After a reboot more may fit.")
             return jsonify({
                 "success": True,
-                "message": f"Configured {num_pages} x {page_size} hugepages",
+                "message": _message,
                 "requested": int(num_pages),
                 "actual_allocated": int(actual_allocated),
                 "page_size": page_size,
@@ -19883,182 +20809,127 @@ def _parse_dpdk_devbind_status(output):
                     else:
                         driver = "unknown"
                 
-                # Determine status: bound to DPDK driver, kernel driver, or unbound
-                is_bound_to_dpdk = driver in ["vfio-pci", "uio_pci_generic"]
-                is_bound_to_kernel = driver and driver != "unknown" and not is_bound_to_dpdk
-                is_unbound = not driver or driver == "unknown" or driver == ""
-                
-                # Extract kernel driver from unused_drivers for unbound devices
-                kernel_driver = None
-                # For unbound devices (not bound to DPDK), extract kernel driver from unused list
-                if is_unbound and unused_drivers:
-                    # For unbound devices, find the kernel driver (not a DPDK driver)
-                    dpdk_drivers = ["vfio-pci", "uio_pci_generic", "igb_uio"]
-                    for unused_drv in unused_drivers:
-                        if unused_drv not in dpdk_drivers:
-                            kernel_driver = unused_drv
-                            break
-                elif is_bound_to_kernel:
-                    # For kernel-bound devices, the driver itself is the kernel driver
-                    kernel_driver = driver
-                
-                # Include interface even if no interface name (for DPDK-bound devices)
-                # Use PCI address as display name if no interface name
-                display_name = iface if iface else f"{pci} (no interface)"
-                
-                # Determine status string
-                if is_bound_to_dpdk:
-                    status_str = "dpdk-bound"
-                elif is_bound_to_kernel:
-                    status_str = "kernel-bound"
-                else:
-                    status_str = "unbound"
-                
-                # v0.5.76: PCI base-class filter. Operator on srv06
-                # saw 16 ioatdma DMA-engine rows in the iface table
-                # because dpdk-devbind's "Other DMA devices" header
-                # didn't match our network-section regex → state
-                # leaked from the prior network section. Real fix is
-                # the sysfs class read: PCI base-class 0x02 =
-                # Network controller (0x0200 Ethernet, 0x0207 IB);
-                # anything else gets routed to the accelerator
-                # list. Per-device sysfs read is ~20 µs.
-                _cls = _detect_pci_class(pci)
-                _drv_lc = (driver or "").lower()
-                _kdrv_lc = (kernel_driver or "").lower()
-                _accel_drv = _drv_lc if _drv_lc in _DPDK_ACCELERATOR_CLASSES else (
-                    _kdrv_lc if _kdrv_lc in _DPDK_ACCELERATOR_CLASSES else None
-                )
-                # v0.5.78 (audit LOW endpoint #8): tighten from
-                # `startswith("02")` to whitelist Ethernet (0200) +
-                # InfiniBand (0207) only. Pre-fix class 0280 ("Other
-                # network controller" — sometimes onboard management
-                # controllers) leaked through. NICs the operator
-                # actually traffic-generates with are always 0200/0207.
-                _is_network = _cls and _cls[:4] in ("0200", "0207")
-                if _accel_drv or (_cls and not _is_network):
-                    # Route to accelerators bucket. We don't have a
-                    # local var for it here in the parser (the func
-                    # only returns NICs); the accelerator list is
-                    # rebuilt in /api/dpdk/accelerators directly via
-                    # the parallel scan. Just skip silently — the
-                    # endpoint surfaces them.
-                    continue
-                interfaces.append({
-                    "name": display_name,
-                    "pci": pci,
-                    "driver": driver or "unknown",
-                    "vendor": vendor or "unknown",
-                    "status": status_str,
-                    "kernel_driver": kernel_driver or "",
-                    "has_interface": iface is not None,  # Track if interface name exists
-                    # v0.5.73: marketing model (ConnectX-7, Thor 2,
-                    # Pollara 400, etc.). None when the device ID
-                    # isn't in our database OR sysfs entry missing
-                    # (vfio-bound + sysfs hidden). Front-end falls
-                    # back to vendor.
-                    "card_model": _detect_nic_model(pci),
-                    "pci_class": _cls,  # v0.5.76: surface for transparency
-                    # v0.5.91 (Diagnostics+ID): driver + firmware
-                    # version from `ethtool -i`. Operator on srv06:
-                    # "show driver/fw version column". Empty dict
-                    # on rows with no kernel netdev (vfio-bound).
-                    "drvinfo": _ethtool_drvinfo(iface) if iface else {},
-                    # v0.5.77: link status (carrier + speed + duplex).
-                    # Operator on srv06: "also show the link status of
-                    # interface on admin console". Sysfs read; None on
-                    # vfio-bound rows where the kernel netdev is gone.
-                    "link": _get_link_info(iface) if iface else {
-                        "carrier": None, "speed_mbps": None, "duplex": None,
-                    },
-                    # v0.5.80 (audit LOW endpoint #12): preemptively
-                    # flag drivers with no DPDK PMD so the GUI can
-                    # disable the Bind button without round-tripping.
-                    # Mirrors the v0.5.75 /api/dpdk/bind 409 guard.
-                    "pmd_supported": (
-                        (driver or "").lower() not in _NO_PMD_DRIVERS
-                        and (kernel_driver or "").lower() not in _NO_PMD_DRIVERS
-                    ),
-                    # v0.5.82: operator-requested LLDP neighbor
-                    # ("admin console should see the lldp neighbor in
-                    # the network interface table"). None when lldpd
-                    # isn't installed/running OR no neighbor on this
-                    # port. Cached 30s; lldpcli runs at most ~once
-                    # per refresh cycle.
-                    "lldp_neighbor": _get_lldp_neighbor(iface) if iface else None,
-                })
-    
+                # An unbound card: the first driver that is not for DPDK is
+                # the one to give it back to.
+                kernel_driver = next(
+                    (d for d in unused_drivers
+                     if d not in _DPDK_KERNEL_DRIVERS), "")
+                row = _card_row(pci, iface, driver, kernel_driver, vendor)
+                if row:
+                    interfaces.append(row)
+
     return interfaces
 
 
-def _parse_ip_link_output(output):
-    """Parse ip link show output to get basic interface info."""
-    interfaces = []
-    lines = output.split('\n')
-    
-    for line in lines:
-        line = line.strip()
-        if ':' in line and not line.startswith(' '):
-            # Extract interface name
-            parts = line.split(':')
-            if len(parts) >= 2:
-                iface_name = parts[1].strip().split()[0]
-                # Skip loopback and virtual interfaces
-                if iface_name.startswith('lo') or iface_name.startswith('docker') or iface_name.startswith('veth'):
-                    continue
-                interfaces.append({
-                    "name": iface_name,
-                    "pci": "N/A",
-                    "driver": "unknown",
-                    "vendor": "unknown",
-                    "status": "unknown",
-                    "kernel_driver": ""
-                })
-    
-    return interfaces
+def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
+    """One row of /api/dpdk/interfaces, the same however the card was found.
+    None for what is not a network card.
+
+    `iface` is None for a card without a kernel name, for example because
+    DPDK owns it. `kernel_driver` counts only for an unbound card.
+    """
+    driver = driver or "unknown"
+    if driver == "unknown":
+        status = "unbound"
+    elif driver in _DPDK_KERNEL_DRIVERS:
+        status, kernel_driver = "dpdk-bound", ""
+    else:
+        status, kernel_driver = "kernel-bound", driver
+    drivers = {driver.lower(), kernel_driver.lower()}
+    # The tools also list DMA engines and the like among the network cards.
+    # Test cards are always Ethernet (0200) or InfiniBand (0207); 0280 can
+    # be an onboard management controller.
+    _cls = _detect_pci_class(pci)
+    _is_network = _cls and _cls[:4] in ("0200", "0207")
+    if drivers & set(_DPDK_ACCELERATOR_CLASSES) or (_cls and not _is_network):
+        return None
+    row = {
+        "name": iface if iface else f"{pci} (no interface)",
+        "pci": pci,
+        "driver": driver,
+        "vendor": vendor or _get_vendor_from_pci(pci) or "unknown",
+        "status": status,
+        "kernel_driver": kernel_driver,
+        "has_interface": iface is not None,
+        # None when the model is not in our list; the vendor is shown then.
+        "card_model": _detect_nic_model(pci),
+        "pci_class": _cls,
+        # Driver and firmware version; {} without a kernel name.
+        "drvinfo": _ethtool_drvinfo(iface) if iface else {},
+        "link": _get_link_info(iface) if iface else {
+            "carrier": None, "speed_mbps": None, "duplex": None,
+        },
+        # False for cards that DPDK has no driver for, so that Bind can be
+        # off before anyone tries. /api/dpdk/bind refuses them too.
+        "pmd_supported": not drivers & _NO_PMD_DRIVERS,
+        # None without lldpd or without a neighbor on this port.
+        "lldp_neighbor": _get_lldp_neighbor(iface) if iface else None,
+    }
+    row.update(model=row["card_model"], link_state=_link_state(row["link"]),
+               speed_mbps=row["link"].get("speed_mbps"))
+    return row
+
+
+def _link_state(link):
+    """"up", "down" or "unknown" from what _get_link_info read."""
+    if link.get("carrier") is not None:
+        return "up" if link["carrier"] else "down"
+    state = link.get("operstate")
+    return state if state in ("up", "down") else "unknown"
+
+
+_SYS_PCI_DEVICES = "/sys/bus/pci/devices"
 
 
 def _get_interfaces_from_sys():
-    """Get interface information from /sys filesystem."""
-    import os
+    """The network cards without any DPDK tool, also those that DPDK owns
+    and that have no kernel name."""
     import glob
-    
     interfaces = []
-    
-    # Find all network interfaces in /sys/class/net
-    net_dir = "/sys/class/net"
-    if not os.path.exists(net_dir):
+    try:
+        addresses = sorted(os.listdir(_SYS_PCI_DEVICES))
+    except OSError:
         return interfaces
-    
-    for iface_name in os.listdir(net_dir):
-        # Skip loopback and virtual interfaces
-        if iface_name.startswith('lo') or iface_name.startswith('docker') or iface_name.startswith('veth'):
+    for pci in addresses:
+        if (_detect_pci_class(pci) or "")[:4] not in ("0200", "0207"):
             continue
-        
-        # Get PCI address from /sys/class/net/<iface>/device
-        device_link = os.path.join(net_dir, iface_name, "device")
-        if os.path.exists(device_link):
-            pci = os.path.basename(os.readlink(device_link))
-            
-            # Get driver
-            driver = _get_driver_from_pci(pci)
-            
-            # Get vendor
-            vendor = _get_vendor_from_pci(pci)
-            
-            # Determine status
-            status = "bound" if driver in ["vfio-pci", "uio_pci_generic"] else "unbound"
-            
-            interfaces.append({
-                "name": iface_name,
-                "pci": pci,
-                "driver": driver or "unknown",
-                "vendor": vendor or "unknown",
-                "status": status,
-                "kernel_driver": driver if driver not in ["vfio-pci", "uio_pci_generic"] else ""
-            })
-    
+        base = f"{_SYS_PCI_DEVICES}/{pci}"
+        names = []
+        # The card of a virtual machine has its name one folder below.
+        for folder in (f"{base}/net", *glob.glob(f"{base}/virtio*/net")):
+            try:
+                names += os.listdir(folder)
+            except OSError:
+                pass
+        for name in sorted(names) or [None]:
+            row = _card_row(pci, name, _get_driver_from_pci(pci))
+            if row:
+                interfaces.append(row)
     return interfaces
+
+
+def _mark_cards(rows):
+    """Say which cards are for tests and which one keeps the server
+    reachable, by the same rule that bind and unbind go by."""
+    from utils.dpdk_bind_safety import ifaces_for_pci, protected_iface
+    try:
+        management, unknown = _management_ifaces(), ""
+    except Exception as exc:
+        logging.warning(f"[DPDK INTERFACES] management card unknown: {exc}")
+        management = {}
+        unknown = ("The server could not check whether this is its "
+                   "management card.")
+    for row in rows:
+        names = [row["name"]] if row["has_interface"] else []
+        try:
+            names += sorted(ifaces_for_pci(row["pci"]))
+        except Exception:
+            pass
+        hit = protected_iface(names, management)
+        row["management"] = bool(hit)
+        row["management_reason"] = management[hit] if hit else unknown
+        row["usable"] = bool(row["pmd_supported"] and not hit)
+    return rows
 
 
 def _get_pci_from_interface(iface_name):
@@ -20088,41 +20959,48 @@ def _get_driver_from_pci(pci):
     """Get driver name from PCI address."""
     import os
     
-    driver_link = f"/sys/bus/pci/devices/{pci}/driver"
+    driver_link = f"{_SYS_PCI_DEVICES}/{pci}/driver"
     if os.path.exists(driver_link):
         return os.path.basename(os.readlink(driver_link))
     return None
 
 
-def _get_vendor_from_pci(pci):
-    """Get vendor name from PCI address using lspci."""
-    import subprocess
-    
+def _vendor_id(pci):
+    """The vendor number of a card, like "15b3", or None."""
     try:
-        result = subprocess.run(
-            ["lspci", "-n", "-s", pci],
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            parts = result.stdout.strip().split()
-            if len(parts) >= 3:
-                vendor_id = parts[2].split(':')[0]
-                vendor_map = {
-                    "15b3": "NVIDIA/Mellanox",
-                    "14e4": "Broadcom",
-                    "8086": "Intel",
-                    "1022": "AMD",
-                    "1023": "AMD",
-                    "1002": "AMD",
-                    "1dd8": "AMD/Pensando",
-                }
-                return vendor_map.get(vendor_id, f"Unknown ({vendor_id})")
-    except Exception:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/vendor") as f:
+            return f.read().strip().lower().removeprefix("0x") or None
+    except OSError:
         pass
-
+    result = subprocess.run(
+        ["lspci", "-n", "-s", pci],
+        capture_output=True,
+        text=True,
+        timeout=5
+    )
+    parts = (result.stdout or "").split()
+    if result.returncode == 0 and len(parts) >= 3:
+        return parts[2].split(':')[0]
     return None
+
+
+def _get_vendor_from_pci(pci):
+    """Get vendor name from PCI address."""
+    try:
+        vendor_id = _vendor_id(pci)
+    except Exception:
+        return None
+    if not vendor_id:
+        return None
+    return {
+        "15b3": "NVIDIA/Mellanox",
+        "14e4": "Broadcom",
+        "8086": "Intel",
+        "1022": "AMD",
+        "1023": "AMD",
+        "1002": "AMD",
+        "1dd8": "AMD/Pensando",
+    }.get(vendor_id, f"Unknown ({vendor_id})")
 
 
 # v0.5.73: NIC model database. Operator on srv06 asked the admin
@@ -20217,9 +21095,9 @@ def _detect_nic_model(pci):
     if not pci:
         return None
     try:
-        with open(f"/sys/bus/pci/devices/{pci}/vendor") as _vf:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/vendor") as _vf:
             vendor = _vf.read().strip().lower().removeprefix("0x")
-        with open(f"/sys/bus/pci/devices/{pci}/device") as _df:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/device") as _df:
             device = _df.read().strip().lower().removeprefix("0x")
     except Exception:
         return None
@@ -20248,7 +21126,7 @@ def _detect_pci_class(pci):
     if not pci:
         return None
     try:
-        with open(f"/sys/bus/pci/devices/{pci}/class") as _cf:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/class") as _cf:
             return _cf.read().strip().lower().removeprefix("0x")
     except Exception:
         return None
@@ -20780,18 +21658,28 @@ def admin_list_containers():
             list_all_containers as _list_all,
             frr_manager as _fm,
         )
-        _raw = _list_all()
+        try:
+            _raw = _list_all(strict=True)
+        except Exception:
+            # An empty list would say that there are no containers.
+            return jsonify({
+                "error": "Docker is not answering, so the containers can't "
+                         "be listed.",
+                "containers": [],
+            }), 503
         # Build a set of device_ids known to the DB so we can flag
         # orphans in one lookup instead of N.
         _db_ids = set()
         try:
-            for _d in device_db.get_all_devices():
+            for _d in device_db.get_all_devices(limit=None, strict=True):
                 if isinstance(_d, dict):
                     _did = _d.get("device_id") or _d.get("Device ID")
                     if _did:
                         _db_ids.add(str(_did))
+            _db_read = True
         except Exception as _db_exc:
-            logging.debug(f"[ADMIN CONTAINERS] DB device-id fetch: {_db_exc}")
+            _db_read = False
+            logging.warning(f"[ADMIN CONTAINERS] DB device-id fetch: {_db_exc}")
 
         _out = []
         for _row in _raw:
@@ -20820,7 +21708,9 @@ def admin_list_containers():
                 **_row,
                 "vrf": _vrf,
                 "interface": _iface,
-                "has_db_row": _did in _db_ids,
+                # None: the device list could not be read. False would call
+                # a running device "left over, safe to remove".
+                "has_db_row": (_did in _db_ids) if _db_read else None,
             })
         return jsonify({
             "containers": _out,
@@ -20881,12 +21771,21 @@ def admin_remove_containers():
                     _did = _name_str[len(_p):]
                     break
             try:
-                _ok = _fm.stop_frr_container(_did, None, remove=True)
-                _results.append({
+                # The bool says only that the cleanup ran to its end.
+                _report = {}
+                _fm.stop_frr_container(_did, None, remove=True,
+                                       report=_report, only=_name_str)
+                _row = {
                     "name": _name_str,
                     "device_id": _did,
-                    "ok": bool(_ok),
-                })
+                    "ok": bool(_report.get("container_removed")),
+                }
+                if not _row["ok"]:
+                    _row["error"] = (
+                        f"Docker did not remove it: {docker_outage.docker_reason(_report['error'])}"
+                        if _report.get("error") else
+                        "There is no container with this name any more.")
+                _results.append(_row)
             except Exception as _stop_exc:
                 logging.warning(
                     f"[ADMIN CONTAINERS] stop failed for "
@@ -20896,10 +21795,13 @@ def admin_remove_containers():
                     "name": _name_str,
                     "device_id": _did,
                     "ok": False,
-                    "error": str(_stop_exc),
+                    "error": docker_outage.docker_reason(_stop_exc),
                 })
         _succ = sum(1 for r in _results if r.get("ok"))
         _fail = len(_results) - _succ
+        for _row in _results:
+            _admin_audit("container_remove", _row["name"],
+                         rc="ok" if _row["ok"] else "fail")
         return jsonify({
             "results": _results,
             "success_count": _succ,
@@ -20937,12 +21839,9 @@ def admin_lldp_raw():
 
 
 # v0.5.92 (audit M11): redact bearer tokens before returning
-# journal text. If OSTG_LOG_LEVEL=DEBUG ever gets set, two
-# `logging.debug(dict(request.headers))` sites would dump live
-# `Authorization: Bearer <token>` lines into the journal. The
-# /api/admin/journal endpoint reads journal verbatim, so a
-# viewer with admin-token-after-rotation could exfil the
-# old-but-still-valid token.
+# journal text. Older versions wrote the headers of some requests to the
+# log, with live `Authorization: Bearer <token>` lines, and the journal
+# keeps those. A viewer could read a token that still works there.
 _RE_BEARER_TOKEN = re.compile(
     r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE,
 )
@@ -20950,25 +21849,132 @@ _RE_AUTH_HEADER = re.compile(
     r"(Authorization['\":\s]+)['\"]?Bearer\s+[^'\",\s]+",
     re.IGNORECASE,
 )
+# Everything to the end of the line goes, and the lines it continues on: a
+# list of tokens has quotes and spaces inside.
 _RE_AUTH_TOKEN_ENV = re.compile(
-    r"(NETGEN_AUTH_TOKEN[S]?(?:_JSON)?\s*=\s*)['\"]?[^'\"\s]+",
+    r"(NETGEN_AUTH_TOKENS?(?:_JSON)?\s*=)(?:[^\n]*\\\n)*[^\n]*",
     re.IGNORECASE,
 )
+# name=value, name: value and "name": "value", for names that say secret.
+_RE_NAMED_SECRET = re.compile(
+    r"((?:token|secret|password|passwd|passphrase|api[_-]?key"
+    r"|private[_-]?key|access[_-]?key)s?\\?[\"']?\s*[=:]\s*)"
+    r"(\\\"[^\"\\]*\\\"|\"(?:[^\"\\]|\\.)*\"|'[^'\n]*'"
+    # true, null and numbers in JSON say nothing
+    r"|(?!(?:true|false|null|[\d.]+)\s*[,}\]])(?:[^\s\"'\\]|\\.)+)",
+    re.IGNORECASE,
+)
+_RE_URL_PASSWORD = re.compile(r"(://[^/\s:@]+:)[^/\s@]+@")
+_RE_KNOWN_KEYS = re.compile(
+    r"\b(?:sk-[\w-]{16,}|gh[a-z]_\w{20,}|github_pat_\w{20,})")
+
+
+def _known_secrets():
+    """The secrets this server was started with. Very short ones are left
+    to the patterns: replacing "admin" everywhere would spoil the text."""
+    known = list(_AUTH_TOKEN_MAP) + [os.environ.get("OPENAI_API_KEY") or ""]
+    return sorted((s for s in known if len(s) >= 8), key=len, reverse=True)
+
+
+def _hidden_value(found):
+    """The name stays, and the quotes, so that JSON is still JSON."""
+    name, value = found.groups()
+    quote = next((q for q in ('\\"', '"', "'") if value.startswith(q)), "")
+    return f"{name}{quote}[REDACTED]{quote}"
 
 
 def _redact_journal_secrets(text):
-    """Strip auth tokens out of journal text. Best-effort; the
-    first time an unknown shape leaks we add another regex.
-    Idempotent — safe to apply twice."""
+    """`text` without passwords, keys and login tokens. Safe to apply twice.
+    Text that cannot be cleaned is left out, never passed on as it is."""
     if not text:
         return text
     try:
+        text = own_calls.hide(text)
+        for secret in _known_secrets():
+            text = text.replace(secret, "[REDACTED]")
         text = _RE_BEARER_TOKEN.sub(r"\1[REDACTED]", text)
         text = _RE_AUTH_HEADER.sub(r"\1Bearer [REDACTED]", text)
         text = _RE_AUTH_TOKEN_ENV.sub(r"\1[REDACTED]", text)
-        return text
-    except Exception:
-        return text
+        text = _RE_NAMED_SECRET.sub(_hidden_value, text)
+        text = _RE_URL_PASSWORD.sub(r"\1[REDACTED]@", text)
+        return _RE_KNOWN_KEYS.sub("[REDACTED]", text)
+    except Exception as e:
+        logging.warning("[REDACT] could not clean a text: %s", e)
+        return "[left out: the secrets in this text could not be removed]"
+
+
+# The level is in the text: everything that netgen prints has the same
+# priority in the journal.
+_RE_LOG_LEVEL = re.compile(r" - (DEBUG|INFO|WARNING|ERROR|CRITICAL) - ")
+_RE_SERVICE_FAILED = re.compile(
+    r" systemd\[\d+\]: .*(?:exited|killed|[Ff]ailed|timed out|core-dump)")
+_JOURNAL_LEVELS = {"warning": {"WARNING", "ERROR", "CRITICAL"},
+                   "error": {"ERROR", "CRITICAL"}}
+_JOURNAL_SEARCH_SEC = 8
+
+
+def _journal_problems(newest_first, level, limit):
+    """The newest `limit` lines of this level or worse, oldest first.
+
+    Tracebacks stay whole: their lines have no level of their own, and in
+    this order they come before the line that they belong to."""
+    wanted = _JOURNAL_LEVELS[level]
+    found, without_level = [], []
+
+    def end_block():
+        if any("Traceback (most recent call last)" in line
+               for line in without_level):
+            found.extend(without_level)
+        without_level.clear()
+
+    for line in newest_first:
+        line = line.rstrip("\n")
+        match = _RE_LOG_LEVEL.search(line)
+        if match or _RE_SERVICE_FAILED.search(line):
+            end_block()
+            if not match or match.group(1) in wanted:
+                found.append(line)
+            if len(found) >= limit:
+                break
+        elif len(without_level) < 200:
+            without_level.append(line)
+    else:
+        end_block()
+    return found[:limit][::-1]
+
+
+def _search_journal(level, hours, limit):
+    """(lines, None), or (lines, time) when the search had to stop at that
+    time: a busy server writes millions of lines a day."""
+    proc = subprocess.Popen(
+        ["journalctl", "-u", "netgen-server", "--reverse", "--no-pager",
+         "--output=short", "--since", f"{hours} hours ago"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        errors="replace")
+    stopped = threading.Event()
+
+    def stop():
+        stopped.set()
+        proc.kill()
+    timer = threading.Timer(_JOURNAL_SEARCH_SEC, stop)
+    timer.daemon = True
+    timer.start()
+    last = [""]
+
+    def read():
+        for line in proc.stdout:
+            last[0] = line
+            yield line
+    try:
+        lines = _journal_problems(read(), level, limit)
+    finally:
+        timer.cancel()
+        proc.kill()         # it may have more lines than were wanted
+        _, error = proc.communicate()
+    if not last[0] and not stopped.is_set() and (error or "").strip():
+        raise RuntimeError(error.strip())
+    # "Dec 24 10:00:01"
+    return lines, (last[0][:15].strip() or "now") if stopped.is_set() else None
 
 
 @app.route("/api/admin/journal", methods=["GET"])
@@ -20983,16 +21989,39 @@ def admin_journal():
     Output is verbatim journal text; the admin console renders
     it in a <pre> with monospace + scroll. No structured
     parsing — operator reads raw.
+
+    ?level=warning (or error) searches the whole time for such lines
+    instead of the newest ones; ?since_hours=24 says how far back.
     """
     try:
         lines = int(request.args.get("lines", 50))
     except (TypeError, ValueError):
         lines = 50
     lines = max(1, min(500, lines))
+    level = (request.args.get("level") or "").strip().lower()
+    if level and level not in _JOURNAL_LEVELS:
+        return jsonify({"error": "level must be warning or error",
+                        "lines": []}), 400
+    since = request.args.get("since_hours")
+    if since is not None and not re.fullmatch(r"[1-9]\d{0,3}", since):
+        return jsonify({"error": "since_hours must be a whole number of hours",
+                        "lines": []}), 400
+    if level:
+        try:
+            _found, _until = _search_journal(level, int(since or 24), lines)
+        except Exception as _e:
+            return jsonify({"error": str(_e), "lines": []}), 500
+        if _until:
+            _found.insert(0, f"(The log is very long. It was searched back "
+                             f"to {_until}.)")
+        _split = [_redact_journal_secrets(line) for line in _found]
+        return jsonify({"lines": _split, "count": len(_split),
+                        "complete": not _until})
     try:
         _r = subprocess.run(
             ["journalctl", "-u", "netgen-server",
-             "-n", str(lines), "--no-pager", "--output=short"],
+             "-n", str(lines), "--no-pager", "--output=short",
+             *(["--since", f"{since} hours ago"] if since else [])],
             capture_output=True, text=True, timeout=5,
         )
         if _r.returncode != 0:
@@ -21012,6 +22041,29 @@ def admin_journal():
         return jsonify({"error": "journalctl timed out (5s)", "lines": []}), 504
     except Exception as _e:
         return jsonify({"error": str(_e), "lines": []}), 500
+
+
+def _login_of_request():
+    """The caller's token, for calls that this server makes to itself.
+    Without it they are refused as soon as a login is set."""
+    token = request.headers.get("Authorization")
+    return {"Authorization": token} if token else {}
+
+
+def _report_interfaces(interfaces, cards):
+    """Rows for the report: what Linux says about each interface, with the
+    driver and model of its card, and the cards that DPDK has."""
+    by_name = {card.get("name"): card for card in cards}
+    rows = []
+    for row in interfaces:
+        card = by_name.pop(row.get("name"), None) or {}
+        rows.append({**row,
+                     "driver": card.get("driver"),
+                     "nic_model": card.get("card_model")})
+    rows.extend({"name": card.get("name"), "driver": card.get("driver"),
+                 "nic_model": card.get("card_model")}
+                for card in by_name.values())
+    return rows
 
 
 @app.route("/api/admin/report.html", methods=["GET"])
@@ -21043,33 +22095,38 @@ def admin_report_html():
     # GET runs through the same Flask routing + auth + serialisers
     # as a real request.
     client = app.test_client()
+    login = _login_of_request()
+    unreadable = []
 
-    def _get_json(path: str, default):
+    def _get_json(path: str, what: str) -> Any:
+        """The answer, or {} when there is none; the report then says
+        that `what` could not be read."""
         try:
-            r = client.get(path)
-            if r.status_code != 200:
-                return default
-            return r.get_json(force=True) or default
+            r = client.get(path, headers=login)
+            if r.status_code == 200:
+                return r.get_json(force=True) or {}
+            logger.warning(f"[admin-report] {path}: HTTP {r.status_code}")
         except Exception as exc:
-            logger.debug(f"[admin-report] {path}: {exc}")
-            return default
+            logger.warning(f"[admin-report] {path}: {exc}")
+        unreadable.append(what)
+        return {}
 
-    health = _get_json("/api/admin/health", {})
-    interfaces = (_get_json("/api/interfaces", {}) or {}
-                  ).get("interfaces", [])
-    rdma_devices = (_get_json("/api/rdma/devices", {}) or {}
-                    ).get("devices", [])
-    bind_history = (_get_json("/api/admin/bind_history", {}) or {}
-                    ).get("history", [])
-    orphans = (_get_json("/api/streams/orphans", {}) or {}
-               ).get("orphans", [])
-
+    health = _get_json("/api/admin/health", "server health")
+    interfaces = _get_json("/api/interfaces", "network interfaces") or []
+    cards = _get_json("/api/dpdk/interfaces", "network cards")
     snapshot = {
         "health": health,
-        "interfaces": interfaces,
-        "rdma_devices": rdma_devices,
-        "bind_history": bind_history,
-        "orphans": orphans,
+        "interfaces": _report_interfaces(
+            interfaces, cards.get("interfaces") or []),
+        "rdma_devices": _get_json(
+            "/api/rdma/devices", "RDMA cards").get("devices") or [],
+        "bind_history": _get_json(
+            "/api/admin/bind_history",
+            "cards bound to DPDK").get("history") or {},
+        "orphans": _get_json(
+            "/api/streams/orphans",
+            "leftover traffic programs").get("orphans") or [],
+        "unreadable": unreadable,
     }
 
     # Best-effort server version — read from pyproject.toml that
@@ -21083,11 +22140,15 @@ def admin_report_html():
 
     generated_at = datetime.now(timezone.utc).strftime(
         "%Y-%m-%d %H:%M:%S UTC")
-    html = build_admin_report_html(
-        snapshot=snapshot,
-        generated_at=generated_at,
-        server_version=server_version,
-    )
+    try:
+        html = build_admin_report_html(
+            snapshot=snapshot,
+            generated_at=generated_at,
+            server_version=server_version,
+        )
+    except Exception as exc:
+        logger.exception("[admin-report] build failed")
+        return jsonify({"error": f"The report could not be made: {exc}"}), 500
     host = (health.get("hostname") or "netgen").replace(".", "-")
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     fname = f"netgen-admin-report-{host}-{ts}.html"
@@ -21128,7 +22189,7 @@ def admin_diag_bundle():
         (filtered to network-relevant lines)
       - netgen: pip-show + netgen-upgrade head
 
-    The journal is passed through _redact_journal_secrets()
+    Every file is passed through _redact_journal_secrets()
     before inclusion. Returned as a tar.gz with a filename
     that includes the hostname + UTC timestamp so operators
     don't accidentally overwrite a previous capture.
@@ -21145,9 +22206,10 @@ def admin_diag_bundle():
     # Uses test_client() so we run through the same Flask
     # routing/auth/serialization as a real request.
     client = app.test_client()
+    login = _login_of_request()
 
     def _fetch(path: str) -> dict:
-        r = client.get(path)
+        r = client.get(path, headers=login)
         # Some endpoints return non-JSON on error; tolerate.
         try:
             return r.get_json(force=True) or {"_status": r.status_code,
@@ -21260,50 +22322,19 @@ def dpdk_accelerators():
     })
 
 
+_CPU_NAMES = {"intel": "Intel", "amd": "AMD"}
+
+
 @app.route("/api/dpdk/cpu-vendor", methods=["GET"])
 def dpdk_cpu_vendor():
     """Detect CPU vendor (Intel or AMD) for IOMMU configuration."""
-    try:
-        import subprocess
-        
-        vendor = "intel"  # default
-        
-        # Check /proc/cpuinfo for vendor
-        try:
-            with open("/proc/cpuinfo", "r") as f:
-                cpuinfo = f.read()
-                if "AuthenticAMD" in cpuinfo or "amd" in cpuinfo.lower():
-                    vendor = "amd"
-                elif "GenuineIntel" in cpuinfo or "intel" in cpuinfo.lower():
-                    vendor = "intel"
-        except Exception:
-            pass
-        
-        # Also check lscpu output
-        try:
-            result = subprocess.run(
-                ["lscpu"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                output = result.stdout.lower()
-                if "amd" in output or "authenticamd" in output:
-                    vendor = "amd"
-                elif "intel" in output or "genuineintel" in output:
-                    vendor = "intel"
-        except Exception:
-            pass
-        
-        return jsonify({
-            "vendor": vendor,
-            "iommu_param": "amd_iommu=on" if vendor == "amd" else "intel_iommu=on"
-        }), 200
-        
-    except Exception as e:
-        logging.error(f"[DPDK CPU VENDOR] Error: {e}")
-        return jsonify({"error": str(e)}), 500
+    # Released clients go on with "intel" and "amd" only, and tell the user
+    # to look at the server for any other answer.
+    vendor = admin_status.cpu_vendor() or "unknown"
+    return jsonify({
+        "vendor": vendor,
+        "iommu_param": f"{vendor}_iommu=on" if vendor in _CPU_NAMES else "",
+    })
 
 
 @app.route("/api/dpdk/load_modules", methods=["POST"])
@@ -21697,6 +22728,7 @@ def dpdk_load_modules():
             error_message += "\n\nTry manually: sudo modprobe vfio && sudo modprobe vfio-pci"
             
             logging.error(f"[DPDK LOAD MODULES] {error_message}")
+            _admin_audit("load_modules", "vfio, vfio-pci", rc="fail")
             return jsonify({
                 "success": False,
                 "message": error_message,
@@ -21743,6 +22775,7 @@ def dpdk_load_modules():
                 f"next reboot."
             )
 
+        _admin_audit("load_modules", "vfio, vfio-pci", rc="ok")
         return jsonify({
             "success": True,
             "message": f"Successfully loaded modules: {', '.join(loaded_modules)}",
@@ -21769,16 +22802,28 @@ def dpdk_configure_iommu():
         
         data = request.get_json() or {}
         enable = data.get("enable", True)
-        cpu_vendor = data.get("cpu_vendor", "intel").lower()
-        # v0.5.60 (audit M3 cont): allowlist cpu_vendor — pre-fix
-        # any string other than "amd" silently fell through to
-        # the Intel branch, so a typo like "intl" wrote Intel
-        # IOMMU params on an AMD box (which the AMD kernel
-        # quietly ignores → IOMMU stays off → vfio-pci fails).
-        if cpu_vendor not in ("intel", "amd"):
+        # The admin page can't tell the processor, but this server can. The
+        # wrong setting does nothing, so a wrong guess would not be noticed.
+        detected = admin_status.cpu_vendor()
+        cpu_vendor = str(data.get("cpu_vendor") or detected or "").lower()
+        if not cpu_vendor and enable:
+            return jsonify({
+                "success": False,
+                "error": ("This server's processor is not known to netgen, so "
+                          "it can't choose the IOMMU setting. Nothing was "
+                          "changed."),
+            }), 400
+        if cpu_vendor and cpu_vendor not in ("intel", "amd"):
             return jsonify({
                 "success": False,
                 "error": f"Invalid cpu_vendor {cpu_vendor!r}; supported: 'intel', 'amd'",
+            }), 400
+        if detected and cpu_vendor != detected:
+            return jsonify({
+                "success": False,
+                "error": (f"This server has an {_CPU_NAMES[detected]} "
+                          f"processor, not {_CPU_NAMES[cpu_vendor]}. Nothing "
+                          f"was changed."),
             }), 400
         # v0.5.68 (audit C2): strict bool. Pre-fix `reboot: "false"`
         # (a truthy string!) triggered `sh -c "sleep 10 && reboot"`.
@@ -21794,7 +22839,18 @@ def dpdk_configure_iommu():
                     "the same JSON body. Refusing to reboot."
                 ),
             }), 400
-        
+        target = "on" if enable else "off"
+        if reboot and enable:
+            # Before anything is written. Every caller is asked: no
+            # released client can start this reboot, so none is locked out.
+            work = _running_work()
+            refused = _refuse_stop(
+                "reboot", data, work,
+                "goes down" if work["devices"] == 1 else "go down",
+                every_caller=True)
+            if refused:
+                return refused
+
         grub_file = "/etc/default/grub"
         
         # Check if GRUB file exists
@@ -21886,7 +22942,19 @@ def dpdk_configure_iommu():
         
         # Update the line
         lines[cmdline_line_index] = f'GRUB_CMDLINE_LINUX="{new_cmdline}"'
-        
+        if not enable:
+            # The DPDK install writes the same options into the _DEFAULT line.
+            for i, line in enumerate(lines):
+                if line.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
+                    lines[i] = re.sub(
+                        r'[ ]*\b((intel_iommu|amd_iommu)=on|iommu=pt)\b',
+                        '', line)
+        # Whether the running kernel already has what is asked for.
+        options = {iommu_param, "iommu=pt"} if enable else {
+            "intel_iommu=on", "amd_iommu=on", "iommu=pt"}
+        booted = options & set(admin_status.boot_options())
+        reboot_needed = booted != (options if enable else set())
+
         # Write back to file
         try:
             # Create backup
@@ -21914,27 +22982,54 @@ def dpdk_configure_iommu():
                 # v0.5.92 (audit M12): timeout on restore too.
                 subprocess.run(["cp", backup_file, grub_file],
                                check=True, timeout=10)
+                _admin_audit("iommu", target, rc="fail")
                 return jsonify({
                     "success": False,
                     "message": f"Failed to update GRUB: {result.stderr}"
                 }), 500
-            
+
+            admin_status.set_reboot_reason(
+                "IOMMU ", f"IOMMU was turned {target} in the boot settings"
+                if reboot_needed else "")
+            forced = _strict_true(data.get("force", False))
+            if enable and not reboot_needed and not (
+                    admin_status.iommu_state()["enabled"]):
+                # Another reboot changes nothing, so none is started.
+                _admin_audit("iommu", target, rc="fail", force=forced)
+                why = (f"{admin_status.IOMMU_OFF_IN_BIOS} netgen can't do "
+                       f"that. The boot settings of this server are right.")
+                return jsonify({
+                    "success": False, "error": why, "message": why,
+                    "backup_file": backup_file, "cpu_vendor": cpu_vendor,
+                    "reboot_needed": False,
+                }), 200
+            _admin_audit("iommu", target, rc="ok", force=forced,
+                         reboot=reboot and enable)
             # Reboot if requested
             if reboot and enable:
                 # Schedule reboot in 10 seconds
-                subprocess.Popen(["sh", "-c", "sleep 10 && reboot"], 
-                              stdout=subprocess.DEVNULL, 
+                subprocess.Popen(["sh", "-c", "sleep 10 && reboot"],
+                              stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
+                _admin_audit("reboot", rc="ok", force=forced)
                 return jsonify({
                     "success": True,
                     "message": f"IOMMU configured successfully. Server will reboot in 10 seconds.",
-                    "backup_file": backup_file
+                    "backup_file": backup_file,
+                    "cpu_vendor": cpu_vendor,
+                    "reboot_needed": reboot_needed,
                 }), 200
             else:
                 return jsonify({
                     "success": True,
-                    "message": f"IOMMU configuration updated. Reboot required to apply changes.",
-                    "backup_file": backup_file
+                    "message": (
+                        "IOMMU configuration updated. Reboot required to "
+                        "apply changes." if reboot_needed else
+                        f"IOMMU was already set to {target} when the server "
+                        f"started. No reboot is needed."),
+                    "backup_file": backup_file,
+                    "cpu_vendor": cpu_vendor,
+                    "reboot_needed": reboot_needed,
                 }), 200
                 
         except Exception as e:
@@ -21975,11 +23070,19 @@ def dpdk_configure_iommu():
 
 _ADMIN_INSTALL_STATE = {
     "process": None,     # subprocess.Popen of the running install (None when idle)
+    "systemd_unit": None,    # the install's own unit; outlives this process
+    "exit_code_path": None,  # file the install leaves its exit code in
     "log_path": None,    # path to the captured install log
     "started_at": None,  # ISO timestamp
     "finished_at": None,
     "return_code": None,
 }
+
+# The package that the dependency table installs right now. Only in memory:
+# apt-get ends with this process.
+_ADMIN_PACKAGE_STATE = {"name": None, "started_at": None}
+
+_ADMIN_INSTALL_STATE_FILE = "/var/lib/netgen-server/install-state.json"
 
 # v0.5.77 (audit endpoint #1): mutex around the check-then-spawn
 # of install_dpdk.sh / install_rdma.sh / wheel upgrade. Pre-fix
@@ -22422,6 +23525,40 @@ def _ensure_netgen_upgrade_script_deployed():
         )
 
 
+def _ensure_dpdk_bind_script_current():
+    """Replace the deployed dpdk_bind.sh by the one of this version.
+
+    A package upgrade does not touch /opt/netgen, so bind and unbind went
+    on with the script of the version that last installed DPDK. Only this
+    file is replaced: next to it lie the programs built on this host. A
+    host without the script gets it with the DPDK install.
+    """
+    deployed = _resolve_dpdk_bind_script()
+    if not os.path.isfile(deployed):
+        return
+    try:
+        import resources.dpdk as package
+        source = os.path.join(
+            os.path.dirname(os.path.abspath(package.__file__)),
+            "dpdk_bind.sh")
+        with open(source, "rb") as f:
+            new = f.read()
+        with open(deployed, "rb") as f:
+            if f.read() == new:
+                return
+        # A running script reads on in the old file.
+        tmp = f"{deployed}.new"
+        with open(tmp, "wb") as f:
+            f.write(new)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, deployed)
+        logging.info(f"[DPDK BIND] updated {deployed}")
+    except Exception as exc:
+        logging.warning(
+            f"[DPDK BIND] {deployed} is still the one of an older version, "
+            f"it could not be replaced: {exc}")
+
+
 def _ensure_dpdk_tree_deployed():
     """Sync /opt/netgen/resources/dpdk/ from the wheel's pip-install
     location. Always overwrites — wheel is the canonical source.
@@ -22646,18 +23783,16 @@ _NETGEN_HOST_DEPS = [
     {
         "name": "iputils-arping",
         "binary": "arping",
-        "purpose": "ARP monitor arp-warm primitive. Without it the "
-                   "gateway ARP status can incorrectly show orange "
-                   "on hosts where the VRF routing table populates "
-                   "late (v0.5.278 ARP-H3 → v0.5.310 auto-install).",
+        "purpose": "Checks that a device can reach its gateway. Without it "
+                   "the gateway of a new device can look unreachable for "
+                   "some time.",
         "criticality": "recommended",
         "since_version": "v0.5.278",
     },
     {
         "name": "lldpd",
         "binary": "lldpcli",
-        "purpose": "LLDP neighbor discovery — per-interface Neighbor "
-                   "column in the admin console (v0.5.82).",
+        "purpose": "Shows which switch port each card is connected to.",
         "criticality": "recommended",
         "since_version": "v0.5.82",
     },
@@ -22666,45 +23801,37 @@ _NETGEN_HOST_DEPS = [
         "binary": None,  # library, not a binary
         "check_cmd": ["ldconfig", "-p"],
         "check_grep": "libpcap.so",
-        "purpose": "Scapy runtime dependency. Missing it means "
-                   "netgen-server can't import scapy → traffic-gen "
-                   "features fail at import time.",
+        "purpose": "Lets netgen send and capture packets.",
         "criticality": "critical",
         "since_version": "v0.4.0",
     },
     {
         "name": "ethtool",
         "binary": "ethtool",
-        "purpose": "Interface stat + link parameter probes (line "
-                   "speed, ring size, driver) in the Network "
-                   "Interfaces table + Down/Up buttons.",
+        "purpose": "Reads the speed, driver and counters of the cards.",
         "criticality": "recommended",
         "since_version": "v0.4.0",
     },
     {
         "name": "iproute2",
         "binary": "ip",
-        "purpose": "Core interface management (ip link/addr/route/"
-                   "neigh). Universally preinstalled but checked "
-                   "for completeness — a broken install without "
-                   "this breaks every device apply.",
+        "purpose": "Sets up cards, addresses and routes. No device works "
+                   "without it.",
         "criticality": "critical",
         "since_version": "v0.4.0",
     },
     {
         "name": "iputils-ping",
         "binary": "ping",
-        "purpose": "Health-check ping for self-check and gateway "
-                   "reachability probes.",
+        "purpose": "Checks whether an address answers.",
         "criticality": "recommended",
         "since_version": "v0.4.0",
     },
     {
         "name": "dnsmasq",
         "binary": "dnsmasq",
-        "purpose": "DHCP server backend. Optional on the host — "
-                   "the FRR-container flow (default) spins dnsmasq "
-                   "inside the container, not on the host.",
+        "purpose": "Gives out addresses (DHCP). Usually runs inside a "
+                   "container instead.",
         "criticality": "optional",
         "since_version": "v0.5.222",
     },
@@ -22735,24 +23862,111 @@ def _dep_installed(dep):
     return False
 
 
+# What the table can't install itself, and what to do instead.
+_DEPS_INSTALLED_ELSEWHERE = {
+    "Docker": "Docker can't be installed from here. Install Docker Engine on "
+              "the server (docs.docker.com/engine/install), then restart "
+              "netgen.",
+    "FRR image": "The FRR image is made by itself when the first device "
+                 "starts.",
+    "DPDK": "Use the Install DPDK button on this page.",
+    "RDMA tools": "Use the Install RDMA tools button on this page.",
+    "Ollama": "Ollama can't be installed from here. It is only needed for the "
+              "AI assistant without a cloud service (ollama.com/download).",
+}
+
+
+def _local_ollama_version():
+    """Its version when it runs on this server, else ""."""
+    from urllib.request import ProxyHandler, build_opener
+    try:
+        # Never through the proxy of a company network.
+        with build_opener(ProxyHandler({})).open(
+                "http://127.0.0.1:11434/api/version", timeout=1) as r:
+            return str(json.load(r).get("version") or "")
+    except Exception:
+        return ""
+
+
+def _big_deps():
+    """Rows for what is not one system package: (name, criticality, purpose,
+    installed, version, note). "installed" is None when it is not known."""
+    import shutil
+    found, late = _ADMIN_CHECKS.run({
+        "engine": (admin_status.engine_state, _ENGINE_LIMIT),
+        "dpdk": (_dpdk_libraries, 2),
+        "ollama": (_local_ollama_version, 1.5),
+        "perftest": (lambda: _host_packages.where_from(
+            [{"name": "perftest", "binary": "ib_send_bw"}]), 2),
+    })
+    engine = found["engine"] or admin_status.no_engine("")
+    docker = engine["docker_ok"]
+    image = engine["frr_image"]
+    dpdk = found["dpdk"] or {}
+    vendor = dpdk.get("vendor_copy")
+    rdma = bool(shutil.which("ib_send_bw"))
+    return [
+        ("Docker", "critical",
+         "Runs the devices. Each device that uses BGP, OSPF, IS-IS or DHCP "
+         "has its own container.",
+         docker or bool(shutil.which("docker")), engine["docker_version"],
+         "" if docker else "It does not answer." if shutil.which("docker")
+         else ""),
+        # Not critical: a server without it starts devices all the same.
+        ("FRR image", "recommended",
+         "The program for BGP, OSPF, IS-IS and DHCP. It is made when the "
+         "first device starts.",
+         image["present"], image["created"][:10],
+         "Not known, because Docker does not answer."
+         if image["present"] is None else ""),
+        ("DPDK", "optional", "Sends traffic at the full speed of the card.",
+         bool(dpdk.get("installed")), dpdk.get("version") or "",
+         f"DPDK {vendor['version']} from NVIDIA is in {vendor['path']}, but "
+         f"netgen can't use it. It needs its own copy."
+         if vendor and not dpdk.get("installed") else ""),
+        ("RDMA tools", "optional", "Tests RDMA cards (bandwidth and delay).",
+         rdma, ((found["perftest"] or {}).get("perftest") or {}).get(
+             "version", "") if rdma else "", ""),
+        ("Ollama", "optional",
+         "Answers in the AI assistant without a cloud service.",
+         bool(found["ollama"] or shutil.which("ollama")),
+         found["ollama"] or "", ""),
+    ]
+
+
 @app.route("/api/admin/deps", methods=["GET"])
 @require_role("viewer")
 def api_admin_deps():
-    """v0.5.312: enumerate netgen host-side apt packages with
-    installed status. UI card drives off this."""
-    return jsonify({
-        "packages": [
-            {
-                "name": dep["name"],
-                "binary": dep.get("binary"),
-                "purpose": dep["purpose"],
-                "criticality": dep["criticality"],
-                "since_version": dep["since_version"],
-                "installed": _dep_installed(dep),
-            }
-            for dep in _NETGEN_HOST_DEPS
-        ],
-    })
+    """What netgen needs on this server, and what is there."""
+    installed = {dep["name"]: _dep_installed(dep) for dep in _NETGEN_HOST_DEPS}
+    sources = _host_packages.where_from(
+        [dep for dep in _NETGEN_HOST_DEPS if installed[dep["name"]]])
+    rows = [
+        {
+            "name": dep["name"],
+            "binary": dep.get("binary"),
+            "purpose": dep["purpose"],
+            "criticality": dep["criticality"],
+            "since_version": dep["since_version"],
+            "installed": installed[dep["name"]],
+            "installable": True,
+            **sources.get(dep["name"],
+                          {"package": "", "version": "", "note": ""}),
+        }
+        for dep in _NETGEN_HOST_DEPS
+    ]
+    rows += [
+        {
+            "name": name, "binary": None, "purpose": purpose,
+            "criticality": criticality, "since_version": "",
+            # The desktop client reads "installed" as yes or no.
+            "installed": bool(present), "known": present is not None,
+            "installable": False, "package": "",
+            "version": version, "note": note,
+        }
+        for name, criticality, purpose, present, version, note in _big_deps()
+    ]
+    return jsonify({"packages": rows})
 
 
 @app.route("/api/admin/deps/install", methods=["POST"])
@@ -22773,6 +23987,8 @@ def api_admin_deps_install():
     """
     data = request.get_json(silent=True) or {}
     name = str(data.get("name") or "").strip()
+    if name in _DEPS_INSTALLED_ELSEWHERE:
+        return jsonify({"error": _DEPS_INSTALLED_ELSEWHERE[name]}), 400
     dep = next((d for d in _NETGEN_HOST_DEPS if d["name"] == name), None)
     if not dep:
         return jsonify({
@@ -22786,6 +24002,14 @@ def api_admin_deps_install():
             "installed": True,
             "message": f"{name} already installed",
         })
+    # apt-get is a child of this service: a restart would stop it half
+    # way, and it holds the lock that the other installs need.
+    with _ADMIN_INSTALL_LOCK:
+        busy = _busy_refusal(can_force=False)
+        if busy:
+            return _refused("install_package", [busy], name)
+        _ADMIN_PACKAGE_STATE.update(
+            name=name, started_at=datetime.now().isoformat())
     try:
         res = subprocess.run(
             [
@@ -22798,6 +24022,7 @@ def api_admin_deps_install():
         )
         installed_now = _dep_installed(dep)
         ok = res.returncode == 0 and installed_now
+        _admin_audit("install_package", name, rc="ok" if ok else "fail")
         payload = {
             "success": ok,
             "installed": installed_now,
@@ -22810,6 +24035,7 @@ def api_admin_deps_install():
         }
         return jsonify(payload), (200 if ok else 500)
     except subprocess.TimeoutExpired:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
@@ -22820,17 +24046,317 @@ def api_admin_deps_install():
             ),
         }), 504
     except FileNotFoundError:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
             "error": "apt-get not found — this host isn't Debian/Ubuntu.",
         }), 500
     except Exception as exc:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
             "error": str(exc),
         }), 500
+    finally:
+        _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
+
+
+# ---- The parts of /api/admin/health that can hang ----
+#
+# Every client asks for the health all the time and gives up after 4
+# seconds. These run side by side, each with its own limit.
+
+_ADMIN_CHECKS = admin_status.Checks()
+_ENGINE_LIMIT = 2.5
+
+# (card, what to say) when a check has no answer.
+_CHECK_FAILED = {
+    "jobs": ("server", "It is not known whether an install or upgrade is "
+                       "running: the server did not answer in time."),
+    "service": ("server", "The state of the netgen service could not be "
+                          "read."),
+    "services": ("engine", "The state of the Docker services could not be "
+                           "read."),
+    "dpdk": ("dpdk", "It could not be read whether DPDK is installed."),
+    "rdma": ("rdma", "The RDMA cards could not be read."),
+    "disks": ("disk", "The free disk space could not be read."),
+    "mounts": ("disk", "A disk does not answer. It may be a network disk "
+                       "whose server is down."),
+    "block_devices": ("disk", "The list of disks could not be read."),
+}
+
+
+def _dpdk_libraries():
+    """The DPDK that netgen can use, and a copy that came with the card."""
+    out = {"installed": False, "version": None}
+    try:
+        from utils.dpdk_tx_worker import pkg_config_env
+        result = subprocess.run(
+            ["pkg-config", "--modversion", "libdpdk"],
+            capture_output=True, text=True, timeout=2, env=pkg_config_env(),
+        )
+        if result.returncode == 0:
+            out = {"installed": True, "version": (result.stdout or "").strip()}
+    except FileNotFoundError:
+        pass
+    out["vendor_copy"] = admin_status.vendor_dpdk()
+    return out
+
+
+def _jobs_now():
+    """What is being installed, and what was installed last."""
+    return {
+        **{kind: _job_result(kind)[0] for kind in ("dpdk", "rdma", "upgrade")},
+        "busy": _busy(),
+        "last_install": _last_install(),
+    }
+
+
+def _netgen_service():
+    """The netgen service itself, as systemd sees it."""
+    service = {
+        "active": None, "since_iso": None, "pid": None,
+        "uptime_sec": None, "mem_mb": None,
+    }
+    try:
+        _r = subprocess.run(
+            ["systemctl", "show", "netgen-server",
+             "--property=ActiveState,ActiveEnterTimestamp,MainPID,MemoryCurrent"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except FileNotFoundError:
+        return service      # a server without systemd
+    if _r.returncode == 0:
+        _kv = {}
+        for _line in _r.stdout.splitlines():
+            if "=" in _line:
+                _k, _v = _line.split("=", 1)
+                _kv[_k.strip()] = _v.strip()
+        service["active"] = (_kv.get("ActiveState") == "active")
+        service["since_iso"] = _kv.get("ActiveEnterTimestamp") or None
+        try:
+            service["pid"] = int(_kv.get("MainPID") or 0) or None
+        except ValueError:
+            pass
+        try:
+            _mem = int(_kv.get("MemoryCurrent") or 0)
+            service["mem_mb"] = round(_mem / 1024 / 1024, 1) if _mem else None
+        except ValueError:
+            pass    # "[not set]"
+    # Uptime from /proc/<pid>/stat if we found the PID.
+    if service.get("pid"):
+        try:
+            with open("/proc/uptime") as _uf:
+                _sys_uptime = float(_uf.read().split()[0])
+            with open(f"/proc/{service['pid']}/stat") as _sf:
+                _starttime_jiffies = int(_sf.read().split()[21])
+            _hz = os.sysconf("SC_CLK_TCK")
+            service["uptime_sec"] = max(
+                0, int(_sys_uptime - _starttime_jiffies / _hz)
+            )
+        except Exception:
+            pass
+    return service
+
+
+def _netgen_folders():
+    """Free space where installs and netgen's own files go. A full /tmp
+    stops the DPDK install half way."""
+    disk = {}
+    import shutil as _shutil
+    for _label, _path in (
+        ("tmp", "/tmp"),
+        ("var_lib_netgen", "/var/lib/netgen"),
+        ("opt_netgen", "/opt/netgen-server"),
+    ):
+        try:
+            _u = _shutil.disk_usage(_path)
+            disk[_label] = {
+                # The text about a nearly full disk needs less than a MB.
+                "free_bytes": _u.free,
+                "free_mb": _u.free // (1024 * 1024),
+                "total_mb": _u.total // (1024 * 1024),
+            }
+        except Exception:
+            disk[_label] = None
+    return disk
+
+
+def _netgen_disks():
+    """The disks that netgen needs, each one once."""
+    return admin_status.disks([
+        ("Program", os.path.dirname(os.path.abspath(__file__))),
+        ("Program", "/opt/netgen-server"),
+        ("Data", "/var/lib/netgen-server"),
+        ("Data", "/var/lib/netgen"),
+        ("Data", os.path.dirname(os.path.abspath(device_db.db_path))),
+        ("Docker", admin_status.docker_root()),
+        ("Temporary files", "/tmp"),
+    ])
+
+
+def _mounted_disks():
+    """Every mounted disk with its free space. Asking a network disk whose
+    server is down never ends."""
+    import shutil as _shutil
+    mounts = []
+    try:
+        # Skip pseudo-FS types — they're not "disks" in the
+        # operator's mental model.
+        _skip_types = {
+            "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup",
+            "cgroup2", "pstore", "bpf", "tracefs", "debugfs",
+            "securityfs", "configfs", "fusectl", "mqueue",
+            "hugetlbfs", "ramfs", "rpc_pipefs", "autofs",
+            "binfmt_misc", "selinuxfs", "fuse.snapfuse",
+            "fuse.gvfsd-fuse", "nsfs", "overlay", "squashfs",
+        }
+        _seen_devices = set()
+        with open("/proc/mounts") as _mf:
+            for line in _mf:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                device, mountpoint, fstype = parts[0], parts[1], parts[2]
+                if fstype in _skip_types:
+                    continue
+                # Dedupe bind mounts pointing at the same device.
+                if device.startswith("/dev/") and device in _seen_devices:
+                    continue
+                _seen_devices.add(device)
+                # Filter to mountpoints rooted in / (skip
+                # /var/lib/docker/overlay2/* containers).
+                if "/docker/" in mountpoint or "/containers/" in mountpoint:
+                    continue
+                try:
+                    _u = _shutil.disk_usage(mountpoint)
+                except Exception:
+                    continue
+                mounts.append({
+                    "mountpoint": mountpoint,
+                    "device": device,
+                    "fstype": fstype,
+                    "total_mb": _u.total // (1024 * 1024),
+                    "free_mb": _u.free // (1024 * 1024),
+                    "used_pct": (
+                        int(100 * (_u.total - _u.free) / _u.total)
+                        if _u.total else 0
+                    ),
+                })
+        # Sort largest-first so the boot disk floats to the top.
+        mounts.sort(key=lambda m: -m["total_mb"])
+        # Cap to 16 entries — enterprise boxes with many LUNs
+        # don't need to spam the dashboard.
+        if len(mounts) > 16:
+            mounts = mounts[:16]
+    except Exception as _de:
+        logging.debug(f"[DISK] /proc/mounts read failed: {_de}")
+    return mounts
+
+
+def _block_devices():
+    """All disks and their partitions, mounted or not. lsblk -J gives a
+    tree; this is a flat list where each entry names its parent."""
+    block_devices = []
+    try:
+        _r = subprocess.run(
+            ["lsblk", "-J", "-b",
+             "-o", "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,SERIAL"],
+            capture_output=True, text=True, timeout=4,
+        )
+        if _r.returncode == 0 and _r.stdout.strip():
+            _bd = json.loads(_r.stdout)
+            def _walk(nodes, parent=None):
+                for n in nodes or []:
+                    if not isinstance(n, dict):
+                        continue
+                    name = n.get("name") or ""
+                    if not name:
+                        continue
+                    # Skip loop devices + ramdisks — operator
+                    # cares about real disks + partitions.
+                    if name.startswith("loop") or name.startswith("ram"):
+                        continue
+                    try:
+                        size = int(n.get("size") or 0)
+                    except (TypeError, ValueError):
+                        size = 0
+                    entry = {
+                        "name": name,
+                        "parent": parent,
+                        "type": n.get("type") or "",
+                        "size_bytes": size,
+                        "fstype": n.get("fstype") or "",
+                        "mountpoint": n.get("mountpoint") or "",
+                        "model": (n.get("model") or "").strip(),
+                        "serial": (n.get("serial") or "").strip(),
+                    }
+                    block_devices.append(entry)
+                    _walk(n.get("children"), parent=name)
+            _walk(_bd.get("blockdevices"))
+    except FileNotFoundError:
+        pass
+    # Cap to a sane upper bound.
+    return block_devices[:64]
+
+
+def _rdma_state():
+    """RDMA test tools, kernel modules and ports. Reading a port asks the
+    card, and a card that hangs does not answer."""
+    rdma = {
+        "perftest_installed": False,
+        "tools": {},
+        "modules_loaded": {},
+        "hca_count": 0,
+        "ports_active": 0,
+        "ports_total": 0,
+    }
+    import shutil as _sh
+    # perftest CLI tools — same list install_rdma.sh installs.
+    for tool in ("ib_send_bw", "ib_write_bw", "ib_read_bw",
+                 "ib_send_lat", "rping"):
+        rdma["tools"][tool] = bool(_sh.which(tool))
+    rdma["perftest_installed"] = rdma["tools"].get("ib_send_bw", False)
+    # RDMA kernel modules — same list install_rdma.sh writes
+    # to /etc/modules-load.d/netgen-rdma.conf.
+    rdma["modules_loaded"] = admin_status.loaded_modules((
+        "ib_uverbs", "rdma_cm", "rdma_ucm", "ib_umad", "iw_cm"))
+    # HCA + port count from /sys/class/infiniband.
+    _ib_root = "/sys/class/infiniband"
+    if os.path.isdir(_ib_root):
+        _hcas = [
+            h for h in os.listdir(_ib_root)
+            if os.path.isdir(os.path.join(_ib_root, h))
+        ]
+        rdma["hca_count"] = len(_hcas)
+        for hca in _hcas:
+            _ports_dir = os.path.join(_ib_root, hca, "ports")
+            if not os.path.isdir(_ports_dir):
+                continue
+            for port in os.listdir(_ports_dir):
+                rdma["ports_total"] += 1
+                try:
+                    with open(os.path.join(_ports_dir, port, "state")) as _sf:
+                        state = _sf.read().strip()
+                    # State format: "4: ACTIVE" / "1: DOWN"
+                    if "ACTIVE" in state.upper():
+                        rdma["ports_active"] += 1
+                except Exception:
+                    pass
+    return rdma
+
+
+# The program that runs does not change, so it is read once.
+_NETGEN_BUILD = {}
+
+
+def _netgen_build():
+    if not _NETGEN_BUILD:
+        _NETGEN_BUILD["build"] = admin_status.build_stamp(
+            os.path.dirname(os.path.abspath(__file__)))
+    return _NETGEN_BUILD["build"]
 
 
 @app.route("/api/admin/health", methods=["GET"])
@@ -22885,81 +24411,36 @@ def api_admin_health():
             ),
         },
     }
-    # DPDK libs presence
-    try:
-        from utils.dpdk_tx_worker import pkg_config_env
-        result = subprocess.run(
-            ["pkg-config", "--modversion", "libdpdk"],
-            capture_output=True, text=True, timeout=5, env=pkg_config_env(),
-        )
-        if result.returncode == 0:
-            out["dpdk"] = {"installed": True, "version": (result.stdout or "").strip()}
-        else:
-            out["dpdk"] = {"installed": False, "version": None}
-    except Exception:
-        out["dpdk"] = {"installed": False, "version": None}
+    checks, late = _ADMIN_CHECKS.run({
+        "engine": (admin_status.engine_state, _ENGINE_LIMIT),
+        "services": (lambda: admin_status.service_states(
+            ("containerd", "docker")), 2),
+        "service": (_netgen_service, 2),
+        "jobs": (_jobs_now, 2.5),
+        "dpdk": (_dpdk_libraries, 2),
+        "rdma": (_rdma_state, 2),
+        "folders": (_netgen_folders, 1.5),
+        "disks": (_netgen_disks, 1.5),
+        "mounts": (_mounted_disks, 1.5),
+        "block_devices": (_block_devices, 2),
+        "build": (_netgen_build, 2),
+        "memory": (_hugepages.why_next_start_fails, 1),
+    })
+    # A check that hangs keeps its last answer for some time; say so before
+    # that answer is old.
+    not_read = [("warn", *_CHECK_FAILED[name]) for name in _CHECK_FAILED
+                if checks[name] is None or late.get(name, 0) > 30]
 
-    # IOMMU
-    try:
-        with open("/proc/cmdline", "r") as f:
-            cmdline = f.read()
-        out["iommu"] = {
-            "enabled": ("intel_iommu=on" in cmdline) or ("amd_iommu=on" in cmdline),
-            "cmdline_excerpt": cmdline.strip()[:200],
-        }
-    except Exception:
-        out["iommu"] = {"enabled": False, "cmdline_excerpt": ""}
+    libraries = dict(checks["dpdk"] or {"installed": False, "version": None})
+    vendor_copy = libraries.pop("vendor_copy", None)
+    out["dpdk"] = libraries
 
-    # VFIO modules — check both `modinfo` for "(builtin)" AND `lsmod` for
-    # loadable modules. Ubuntu kernels often ship vfio_pci as builtin, in
-    # which case it never appears in lsmod but is still always-available.
-    # v0.5.72 (audit M6): memoize lsmod + modinfo for 10 s.
-    # Pre-fix the admin polling loop (every 30 s) ran 4 subprocs
-    # each call: 2× modinfo + 2× lsmod, up to 5 s timeout each.
-    # On a host where lsmod hangs (kdump-contended /proc) the
-    # Flask worker stalled for 25 s. Cache stays consistent
-    # within a single response, plus survives across the 30 s
-    # poll cycle.
-    import time as _time
-    _now_ts = _time.time()
-    _MODULE_CACHE_TTL = 10.0
-    if not hasattr(api_admin_health, "_module_cache"):
-        api_admin_health._module_cache = {}  # type: ignore[attr-defined]
+    out["iommu"] = admin_status.iommu_state()
 
-    def _module_loaded(name):
-        cache = api_admin_health._module_cache  # type: ignore[attr-defined]
-        ent = cache.get(name)
-        if ent and (_now_ts - ent[0]) < _MODULE_CACHE_TTL:
-            return ent[1]
-        result = False
-        try:
-            mi = subprocess.run(["modinfo", name], capture_output=True, text=True, timeout=5)
-            if mi.returncode == 0:
-                # v0.5.72 (audit H5-class): mirror /api/dpdk/verify's
-                # two-clause builtin check. Some kernels' modinfo
-                # doesn't emit the "(builtin)" literal but omits the
-                # `filename:` line for built-in modules.
-                if "(builtin)" in mi.stdout or "filename:" not in mi.stdout:
-                    result = True
-        except Exception:
-            pass
-        if not result:
-            try:
-                ls = subprocess.run(["lsmod"], capture_output=True, text=True, timeout=5)
-                if ls.returncode == 0:
-                    import re as _re
-                    # lsmod uses underscores in names regardless of how they're written
-                    # in modinfo (vfio-pci → vfio_pci); normalise for the regex match.
-                    normalised = name.replace("-", "_")
-                    result = bool(_re.search(rf"^{normalised}\s", ls.stdout, _re.MULTILINE))
-            except Exception:
-                pass
-        cache[name] = (_now_ts, result)
-        return result
-
+    modules = admin_status.loaded_modules(("vfio", "vfio-pci"))
     out["vfio"] = {
-        "vfio_loaded": _module_loaded("vfio"),
-        "vfio_pci_loaded": _module_loaded("vfio-pci"),
+        "vfio_loaded": modules["vfio"],
+        "vfio_pci_loaded": modules["vfio-pci"],
     }
 
     # Hugepages
@@ -23097,105 +24578,25 @@ def api_admin_health():
     # in-flight (the v0.5.22 srv06 wedge ancestor) — operator
     # might queue a destructive action against a half-upgraded
     # site-packages tree.
-    proc = _ADMIN_INSTALL_STATE.get("process")
-    out["install_running"] = bool(proc and proc.poll() is None)
+    # The same answer that bind and restart go by: an install goes on in
+    # its own unit when this server restarts and has no process to ask.
+    jobs = checks["jobs"] or {}
+    out["install_running"] = bool(jobs.get("dpdk"))
     out["install_log_path"] = _ADMIN_INSTALL_STATE.get("log_path")
+    out["rdma_install_running"] = bool(jobs.get("rdma"))
+    out["upgrade_running"] = bool(jobs.get("upgrade"))
+    out["busy"] = jobs.get("busy") or {"kind": "", "text": "", "since": ""}
+    out["last_install"] = jobs.get("last_install")
 
-    try:
-        _rdma_proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        out["rdma_install_running"] = bool(
-            _rdma_proc and _rdma_proc.poll() is None
-        )
-    except Exception:
-        out["rdma_install_running"] = False
+    # /run/netgen-reboot-required, from the DPDK install or the IOMMU button.
+    _reasons = admin_status.reboot_reasons()
+    out["reboot_needed"] = _reasons is not None
+    out["reboot_reasons"] = _reasons or []
 
-    try:
-        _upg_proc = _ADMIN_UPGRADE_STATE.get("process")
-        # Match api_admin_upgrade_wheel_log: even after proc
-        # exits, the detached systemd unit may still be running.
-        # Use the per-unit state probe if we have a unit name.
-        _unit = _ADMIN_UPGRADE_STATE.get("systemd_unit")
-        _upg_running = bool(_upg_proc and _upg_proc.poll() is None)
-        if _unit and not _upg_running:
-            try:
-                _upg_running = (
-                    _systemd_unit_state(_unit).get("active") is True
-                )
-            except Exception:
-                pass
-        out["upgrade_running"] = _upg_running
-    except Exception:
-        out["upgrade_running"] = False
-
-    # v0.5.69 (audit H1): surface the reboot-required marker that
-    # /api/dpdk/status has read since v0.5.51. Pre-fix an operator
-    # who edited IOMMU via /api/dpdk/iommu got `health: healthy`
-    # back from the admin chip and never knew the reboot was
-    # required to activate `intel_iommu=on`.
-    _reboot_needed = False
-    _reboot_reasons = []
-    for _marker_path in ("/run/netgen-reboot-required",
-                          "/var/run/netgen-reboot-required"):
-        if os.path.isfile(_marker_path):
-            _reboot_needed = True
-            try:
-                with open(_marker_path) as _mf:
-                    for _ln in _mf:
-                        _ln = _ln.strip()
-                        if _ln.startswith("#   - "):
-                            _reboot_reasons.append(_ln[len("#   - "):])
-            except Exception:
-                pass
-            break
-    out["reboot_needed"] = _reboot_needed
-    out["reboot_reasons"] = _reboot_reasons
-
-    # v0.5.78 (audit HIGH #4): service status. The admin console is
-    # SERVED BY the netgen-server unit but displays nothing about
-    # it — operators can't see "active since X" or "last journal
-    # line" without SSH. Best-effort: systemctl show + journal tail.
-    service = {
+    service = checks["service"] or {
         "active": None, "since_iso": None, "pid": None,
         "uptime_sec": None, "mem_mb": None,
     }
-    try:
-        _r = subprocess.run(
-            ["systemctl", "show", "netgen-server",
-             "--property=ActiveState,ActiveEnterTimestamp,MainPID,MemoryCurrent"],
-            capture_output=True, text=True, timeout=3,
-        )
-        if _r.returncode == 0:
-            _kv = {}
-            for _line in _r.stdout.splitlines():
-                if "=" in _line:
-                    _k, _v = _line.split("=", 1)
-                    _kv[_k.strip()] = _v.strip()
-            service["active"] = (_kv.get("ActiveState") == "active")
-            service["since_iso"] = _kv.get("ActiveEnterTimestamp") or None
-            try:
-                service["pid"] = int(_kv.get("MainPID") or 0) or None
-            except Exception:
-                pass
-            try:
-                _mem = int(_kv.get("MemoryCurrent") or 0)
-                service["mem_mb"] = round(_mem / 1024 / 1024, 1) if _mem else None
-            except Exception:
-                pass
-    except Exception:
-        pass
-    # Uptime from /proc/<pid>/stat if we found the PID.
-    if service.get("pid"):
-        try:
-            with open("/proc/uptime") as _uf:
-                _sys_uptime = float(_uf.read().split()[0])
-            with open(f"/proc/{service['pid']}/stat") as _sf:
-                _starttime_jiffies = int(_sf.read().split()[21])
-            _hz = os.sysconf("SC_CLK_TCK")
-            service["uptime_sec"] = max(
-                0, int(_sys_uptime - _starttime_jiffies / _hz)
-            )
-        except Exception:
-            pass
     out["service"] = service
 
     # Operator-requested (Jun 10 2026): expose host hardware in the
@@ -23291,137 +24692,12 @@ def api_admin_health():
         pass
     out["system"] = system
 
-    # v0.5.78 (audit MEDIUM #9): disk-space visibility on the install
-    # + log paths. A full /tmp silently aborts install_dpdk.sh step
-    # 5; a full /var/lib/netgen corrupts bind_history.json's atomic
-    # rename. Operator has no warning until something fails.
-    disk = {}
-    import shutil as _shutil
-    for _label, _path in (
-        ("tmp", "/tmp"),
-        ("var_lib_netgen", "/var/lib/netgen"),
-        ("opt_netgen", "/opt/netgen-server"),
-    ):
-        try:
-            _u = _shutil.disk_usage(_path)
-            disk[_label] = {
-                # v0.5.330: stash raw bytes so the "Disk critical:
-                # X MB free" formatter can drop to KB/bytes when
-                # free < 1 MB (integer-divide otherwise floors to 0
-                # → operator can't tell 0-bytes from 900-KB).
-                "free_bytes": _u.free,
-                "free_mb": _u.free // (1024 * 1024),
-                "total_mb": _u.total // (1024 * 1024),
-            }
-        except Exception:
-            disk[_label] = None
-    # Operator-requested (Jun 10): enumerate every real mounted
-    # filesystem so the dashboard shows per-disk free/total, not
-    # just the three netgen-relevant paths.
-    mounts = []
-    try:
-        # Skip pseudo-FS types — they're not "disks" in the
-        # operator's mental model.
-        _skip_types = {
-            "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup",
-            "cgroup2", "pstore", "bpf", "tracefs", "debugfs",
-            "securityfs", "configfs", "fusectl", "mqueue",
-            "hugetlbfs", "ramfs", "rpc_pipefs", "autofs",
-            "binfmt_misc", "selinuxfs", "fuse.snapfuse",
-            "fuse.gvfsd-fuse", "nsfs", "overlay", "squashfs",
-        }
-        _seen_devices = set()
-        with open("/proc/mounts") as _mf:
-            for line in _mf:
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                device, mountpoint, fstype = parts[0], parts[1], parts[2]
-                if fstype in _skip_types:
-                    continue
-                # Dedupe bind mounts pointing at the same device.
-                if device.startswith("/dev/") and device in _seen_devices:
-                    continue
-                _seen_devices.add(device)
-                # Filter to mountpoints rooted in / (skip
-                # /var/lib/docker/overlay2/* containers).
-                if "/docker/" in mountpoint or "/containers/" in mountpoint:
-                    continue
-                try:
-                    _u = _shutil.disk_usage(mountpoint)
-                except Exception:
-                    continue
-                mounts.append({
-                    "mountpoint": mountpoint,
-                    "device": device,
-                    "fstype": fstype,
-                    "total_mb": _u.total // (1024 * 1024),
-                    "free_mb": _u.free // (1024 * 1024),
-                    "used_pct": (
-                        int(100 * (_u.total - _u.free) / _u.total)
-                        if _u.total else 0
-                    ),
-                })
-        # Sort largest-first so the boot disk floats to the top.
-        mounts.sort(key=lambda m: -m["total_mb"])
-        # Cap to 16 entries — enterprise boxes with many LUNs
-        # don't need to spam the dashboard.
-        if len(mounts) > 16:
-            mounts = mounts[:16]
-    except Exception as _de:
-        logging.debug(f"[DISK] /proc/mounts read failed: {_de}")
-    disk["mounts"] = mounts
-    # Operator-requested (Jun 10): show ALL block devices on the
-    # server, not just mounted partitions. lsblk -J emits a JSON
-    # tree of devices + their children (partitions). We flatten
-    # to a list with name / size / type / fstype / mountpoint /
-    # parent so the dashboard can group partitions under their
-    # parent disk.
-    block_devices = []
-    try:
-        _r = subprocess.run(
-            ["lsblk", "-J", "-b",
-             "-o", "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,SERIAL"],
-            capture_output=True, text=True, timeout=4,
-        )
-        if _r.returncode == 0 and _r.stdout.strip():
-            import json as _json
-            _bd = _json.loads(_r.stdout)
-            def _walk(nodes, parent=None):
-                for n in nodes or []:
-                    if not isinstance(n, dict):
-                        continue
-                    name = n.get("name") or ""
-                    if not name:
-                        continue
-                    # Skip loop devices + ramdisks — operator
-                    # cares about real disks + partitions.
-                    if name.startswith("loop") or name.startswith("ram"):
-                        continue
-                    try:
-                        size = int(n.get("size") or 0)
-                    except (TypeError, ValueError):
-                        size = 0
-                    entry = {
-                        "name": name,
-                        "parent": parent,
-                        "type": n.get("type") or "",
-                        "size_bytes": size,
-                        "fstype": n.get("fstype") or "",
-                        "mountpoint": n.get("mountpoint") or "",
-                        "model": (n.get("model") or "").strip(),
-                        "serial": (n.get("serial") or "").strip(),
-                    }
-                    block_devices.append(entry)
-                    _walk(n.get("children"), parent=name)
-            _walk(_bd.get("blockdevices"))
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
-    except Exception as _be:
-        logging.debug(f"[DISK] lsblk failed: {_be}")
-    # Cap to a sane upper bound.
-    disk["block_devices"] = block_devices[:64]
+    disk = dict(checks["folders"] or {
+        "tmp": None, "var_lib_netgen": None, "opt_netgen": None})
+    disk["mounts"] = checks["mounts"] or []
+    disk["block_devices"] = checks["block_devices"] or []
     out["disk"] = disk
+    out["disks"] = checks["disks"] or []
     # Stash disk warnings — the main `issues` list isn't created
     # until later in the function. Merged in below.
     # v0.5.85 hot-fix: `disk` now has a "mounts" key (list) too,
@@ -23462,64 +24738,10 @@ def api_admin_health():
                 f"Disk low: {_label} only {_info['free_mb']} MB free"
             )
 
-    # v0.5.74 (audit F6): RDMA stack status.
-    # Pre-fix /api/admin/health surfaced DPDK / vfio / hugepages /
-    # tx_worker / IOMMU but NOTHING about RDMA. The admin console
-    # couldn't tell the operator if perftest was installed, if the
-    # RDMA modules were loaded, or if any HCA ports were active —
-    # they had to poll /api/rdma/devices + something we didn't have
-    # for module state.
-    rdma = {
-        "perftest_installed": False,
-        "tools": {},
-        "modules_loaded": {},
-        "hca_count": 0,
-        "ports_active": 0,
-        "ports_total": 0,
+    out["rdma"] = checks["rdma"] or {
+        "perftest_installed": False, "tools": {}, "modules_loaded": {},
+        "hca_count": 0, "ports_active": 0, "ports_total": 0,
     }
-    try:
-        # perftest CLI tools — same list install_rdma.sh installs.
-        for tool in ("ib_send_bw", "ib_write_bw", "ib_read_bw",
-                     "ib_send_lat", "rping"):
-            import shutil as _sh
-            rdma["tools"][tool] = bool(_sh.which(tool))
-        rdma["perftest_installed"] = rdma["tools"].get(
-            "ib_send_bw", False
-        )
-        # RDMA kernel modules — same list install_rdma.sh writes
-        # to /etc/modules-load.d/netgen-rdma.conf (v0.5.62 sync'd
-        # this to the canonical set).
-        for mod in ("ib_uverbs", "rdma_cm", "rdma_ucm",
-                    "ib_umad", "iw_cm"):
-            rdma["modules_loaded"][mod] = _module_loaded(mod)
-        # HCA + port count from /sys/class/infiniband.
-        try:
-            _ib_root = "/sys/class/infiniband"
-            if os.path.isdir(_ib_root):
-                _hcas = [
-                    h for h in os.listdir(_ib_root)
-                    if os.path.isdir(os.path.join(_ib_root, h))
-                ]
-                rdma["hca_count"] = len(_hcas)
-                for hca in _hcas:
-                    _ports_dir = os.path.join(_ib_root, hca, "ports")
-                    if not os.path.isdir(_ports_dir):
-                        continue
-                    for port in os.listdir(_ports_dir):
-                        rdma["ports_total"] += 1
-                        try:
-                            with open(os.path.join(_ports_dir, port, "state")) as _sf:
-                                state = _sf.read().strip()
-                            # State format: "4: ACTIVE" / "1: DOWN"
-                            if "ACTIVE" in state.upper():
-                                rdma["ports_active"] += 1
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-    except Exception as _re:
-        logging.debug(f"[ADMIN HEALTH] RDMA probe failed: {_re}")
-    out["rdma"] = rdma
 
     # v0.5.69 (audit H1): version-vs-target match for libdpdk.
     # The install_dpdk.sh script targets 23.11 (v0.5.61 added the
@@ -23597,6 +24819,26 @@ def api_admin_health():
     out["issues"] = issues
     out["degraded"] = bool(issues)
     out["health"] = "degraded" if issues else "healthy"
+
+    # The same things in words, for the page. `issues` stays as released
+    # clients know it.
+    services = checks["services"] or {}
+    out["engine"] = {
+        **(checks["engine"] or admin_status.no_engine(
+            "Docker did not answer in time.")),
+        "containerd": services.get("containerd"),
+        "docker_service": services.get("docker"),
+    }
+    out["dpdk"]["vendor_copy"] = vendor_copy
+    out["hugepages"]["saved"] = _hugepages.saved_for_next_start()
+    out["dpdk"]["ready"], out["dpdk"]["next_step"] = (
+        admin_status.dpdk_next_step(out, vendor_copy))
+    out["build"] = checks["build"]
+    out["auth_required"] = _login_needed()
+    if checks["memory"]:
+        not_read.append(("bad", "dpdk", checks["memory"]))
+    out["problems"] = admin_status.problems(out, late, not_read)
+    out["summary"] = admin_status.summary(out["problems"])
 
     return jsonify(out)
 
@@ -23705,6 +24947,7 @@ def api_rdma_probe():
 
 
 @app.route("/api/rdma/test_ifaces/validate", methods=["POST"])
+@require_role("viewer")
 def api_rdma_test_ifaces_validate():
     """Validate operator-proposed (iface, CIDR) entries WITHOUT
     applying. Returns the same shape `apply` would refuse —
@@ -23728,6 +24971,7 @@ def api_rdma_test_ifaces_validate():
 
 
 @app.route("/api/rdma/test_ifaces/configure", methods=["POST"])
+@require_role("operator")
 def api_rdma_test_ifaces_configure():
     """Apply runtime test IPs. Always validates first; refuses
     apply on any error-severity issue. On success returns the
@@ -23762,6 +25006,7 @@ def api_rdma_test_ifaces_configure():
 
 
 @app.route("/api/rdma/test_ifaces/cleanup", methods=["POST"])
+@require_role("operator")
 def api_rdma_test_ifaces_cleanup():
     """Undo a configure. `state_id` cleans one record; omit it to
     clean ALL netgen-applied test IPs (operator-triggered
@@ -24107,44 +25352,11 @@ def api_admin_install_dpdk():
         or (request.get_json(silent=True) or {}).get("force") is True
     )
     with _ADMIN_INSTALL_LOCK:
-        proc = _ADMIN_INSTALL_STATE.get("process")
-        if proc and proc.poll() is None:
-            if force:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                logging.warning(
-                    "[ADMIN INSTALL DPDK] force-killed previous "
-                    "install process (was wedged?)"
-                )
-            else:
-                return jsonify({
-                    "error": "DPDK install is already running",
-                    "log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-                    "hint": "pass ?force=1 to terminate the wedged install",
-                }), 409
-
-        # v0.5.71 (audit M3): mutual exclusion with install_rdma.
-        # Both invoke apt-get install which contends on dpkg lock;
-        # parallel runs block each other for minutes and the
-        # progress UI looks frozen. Now inside the same lock so
-        # the check is coherent with the RDMA spawn site (also
-        # gated by _ADMIN_INSTALL_LOCK in v0.5.93+).
-        rdma_proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        if rdma_proc and rdma_proc.poll() is None:
-            return jsonify({
-                "error": (
-                    "RDMA install is in progress; both install paths "
-                    "contend on the dpkg lock. Wait for RDMA to "
-                    "finish, then retry."
-                ),
-                "rdma_log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-            }), 409
+        # One at a time, RDMA and the netgen upgrade included: they all
+        # wait for the same package lock (v0.5.71).
+        refused = _install_refusal("dpdk", force)
+        if refused:
+            return refused
 
     # v0.5.71 (audit M5): prune /tmp install logs older than 7
     # days. Pre-fix one log file per install accumulated forever
@@ -24260,6 +25472,10 @@ def api_admin_install_dpdk():
         # use --wait (server stays alive during install, no need
         # for detached state tracking).
         cmd = ["bash", script, "--auto"]
+        unit_name = None
+        exit_code_path = _exit_code_path("dpdk")
+        if exit_code_path:
+            cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
         if systemd_run:
             # v0.5.370 (audit systemd-run-unit-name-collision):
@@ -24291,26 +25507,18 @@ def api_admin_install_dpdk():
         # this point, both spawned — second overwrote first's
         # state dict, orphaning the first process.
         with _ADMIN_INSTALL_LOCK:
-            _proc_now = _ADMIN_INSTALL_STATE.get("process")
-            if _proc_now and _proc_now.poll() is None:
-                return jsonify({
-                    "error": (
-                        "another install began while we were "
-                        "preparing this one"
-                    ),
-                    "log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-                }), 409
+            refused = _install_refusal("dpdk", False)
+            if refused:
+                return refused
             new_proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh, stderr=subprocess.STDOUT,
                 env=env, start_new_session=True,
             )
-            _ADMIN_INSTALL_STATE["process"] = new_proc
-            _ADMIN_INSTALL_STATE["log_path"] = log_path
-            _ADMIN_INSTALL_STATE["started_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_STATE["finished_at"] = None
-            _ADMIN_INSTALL_STATE["return_code"] = None
+            _install_started("dpdk", new_proc, log_path, unit_name,
+                             exit_code_path, force)
     except Exception as e:
+        _admin_audit("install_dpdk", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch install: {e}"}), 500
 
     return jsonify({
@@ -24444,15 +25652,7 @@ def api_admin_install_dpdk_log():
             "log_size": 0, "phase": None,
         })
 
-    proc = _ADMIN_INSTALL_STATE.get("process")
-    running = bool(proc and proc.poll() is None)
-    return_code = None
-    if proc is not None and not running:
-        return_code = proc.poll()
-        if _ADMIN_INSTALL_STATE.get("finished_at") is None:
-            import datetime as _dt
-            _ADMIN_INSTALL_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_STATE["return_code"] = return_code
+    running, return_code = _install_result("dpdk")
 
     # Incremental fetch: ?offset=N returns just the new bytes.
     try:
@@ -24638,6 +25838,10 @@ _ADMIN_UPGRADE_STATE = {
 # write thread) could double-Popen pip.
 _ADMIN_UPGRADE_LOCK = threading.Lock()
 
+# An upgrade that ended before this has nothing to restart: this process
+# already runs its version.
+_PROCESS_STARTED = psutil.Process().create_time()
+
 # v0.5.23: state file the server reloads on startup. We need this
 # because the upgrade now intentionally restarts the server (via
 # netgen-upgrade's own systemctl call) — the post-restart server's
@@ -24684,7 +25888,9 @@ def _admin_upgrade_load():
         for k in (
             "log_path", "wheel_path", "wheel_name", "started_at",
             "finished_at", "return_code", "restart_scheduled",
-            "systemd_unit",
+            # Without the mode, the restarted server took a finished
+            # tarball upgrade for a plain one and restarted once more.
+            "systemd_unit", "upgrade_mode",
         ):
             if k in data:
                 _ADMIN_UPGRADE_STATE[k] = data[k]
@@ -24746,6 +25952,12 @@ def _infer_upgrade_rc_from_log(log_path: str) -> Optional[int]:
             _tail = f.read().decode("utf-8", errors="replace")
     except Exception:
         return None
+    # netgen-upgrade says so itself when all its steps worked. pip's own
+    # success line comes before steps that can still fail.
+    if "netgen-server upgrade complete." in _tail:
+        return 0
+    if re.search(r"^\[ERROR\] ", _tail, re.MULTILINE):
+        return 1
     if "Successfully installed ostg-trafficgen" in _tail or \
        "Successfully installed ostg_trafficgen" in _tail or \
        "[upgrade] verify: ok" in _tail:
@@ -24784,20 +25996,81 @@ def _systemd_unit_state(unit: str):
         return (False, None)
     if is_active in ("active", "activating", "reloading"):
         return (True, None)
-    # Unit has exited (inactive / failed / collected). Pull
-    # ExecMainStatus for the actual rc. After --collect the unit
-    # is gone — that's still "not running" with unknown rc.
+    # The unit has ended. systemd forgets it at once (--collect) and then
+    # answers ExecMainStatus=0 for the unknown name, which is no result.
     try:
-        rc_str = subprocess.run(
-            ["systemctl", "show", unit, "--property=ExecMainStatus"],
+        shown = subprocess.run(
+            ["systemctl", "show", unit, "--property=ExecMainStatus",
+             "--property=LoadState"],
             capture_output=True, text=True, timeout=4,
-        ).stdout.strip()
-        if "=" in rc_str:
-            rc = int(rc_str.split("=", 1)[1])
-            return (False, rc)
+        ).stdout
+        props = dict(line.split("=", 1) for line in shown.splitlines()
+                     if "=" in line)
+        if props.get("LoadState") == "not-found":
+            return (False, None)
+        if "ExecMainStatus" in props:
+            return (False, int(props["ExecMainStatus"]))
     except Exception:
         pass
     return (False, None)
+
+
+_UPGRADE_UPLOAD_DIR = "/var/lib/netgen-server/upgrade"
+
+# Folders of the uploads that are being received or checked right now.
+_UPGRADE_UPLOADS = set()
+
+
+def _new_upgrade_dir():
+    """A new private folder for one uploaded package.
+
+    Older folders stay: a running upgrade may install from one of them.
+    """
+    import tempfile
+    # Under the lock: an upgrade that starts now must not find the folder
+    # before it is on the list.
+    with _ADMIN_UPGRADE_LOCK:
+        try:
+            os.makedirs(_UPGRADE_UPLOAD_DIR, mode=0o700, exist_ok=True)
+            os.chmod(_UPGRADE_UPLOAD_DIR, 0o700)
+            folder = tempfile.mkdtemp(dir=_UPGRADE_UPLOAD_DIR)
+        except OSError:
+            # Not running as root. mkdtemp makes a private folder here too.
+            folder = tempfile.mkdtemp(prefix="netgen_upgrade_")
+        _UPGRADE_UPLOADS.add(folder)
+    return folder
+
+
+def _delete_folder(path):
+    import shutil
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _delete_old_upgrades(keep):
+    """Delete the packages of earlier upgrades. The caller holds
+    _ADMIN_UPGRADE_LOCK and has just started the upgrade in `keep`, so no
+    other one is running."""
+    try:
+        names = os.listdir(_UPGRADE_UPLOAD_DIR)
+    except OSError:
+        return
+    for name in names:
+        folder = os.path.join(_UPGRADE_UPLOAD_DIR, name)
+        if folder != keep and folder not in _UPGRADE_UPLOADS:
+            _delete_folder(folder)
+
+
+def _exit_code_path(kind):
+    """File for the exit code of an install, or None if it can't be kept."""
+    folder = os.path.dirname(_ADMIN_INSTALL_STATE_FILE)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"install-{kind}.exit-code")
+        if os.path.exists(path):
+            os.unlink(path)
+        return path
+    except OSError:
+        return None
 
 
 def _allowed_wheel_name(name: str) -> bool:
@@ -24825,11 +26098,17 @@ def _allowed_wheel_name(name: str) -> bool:
 
 _ADMIN_INSTALL_RDMA_STATE = {
     "process": None,
+    "systemd_unit": None,
+    "exit_code_path": None,
     "log_path": None,
     "started_at": None,
     "finished_at": None,
     "return_code": None,
 }
+
+
+# Both install states exist from here on; bring back the last results.
+_install_state_load()
 
 
 @app.route("/api/admin/install_rdma", methods=["POST"])
@@ -24858,38 +26137,9 @@ def api_admin_install_rdma():
         or (request.get_json(silent=True) or {}).get("force") is True
     )
     with _ADMIN_INSTALL_LOCK:
-        proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        if proc and proc.poll() is None:
-            if force:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                logging.warning(
-                    "[ADMIN INSTALL RDMA] force-killed previous install"
-                )
-            else:
-                return jsonify({
-                    "error": "RDMA install is already running",
-                    "log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-                    "hint": "pass ?force=1 to terminate the wedged install",
-                }), 409
-
-        # Mutual exclusion with install_dpdk (dpkg-lock contention).
-        dpdk_proc = _ADMIN_INSTALL_STATE.get("process")
-        if dpdk_proc and dpdk_proc.poll() is None:
-            return jsonify({
-                "error": (
-                    "DPDK install is in progress; both install paths "
-                    "contend on the dpkg lock. Wait for DPDK to "
-                    "finish, then retry."
-                ),
-                "dpdk_log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-            }), 409
+        refused = _install_refusal("rdma", force)
+        if refused:
+            return refused
 
     # Same self-heal pattern as install_dpdk — wheel is the canonical
     # source for resources/dpdk/install_rdma.sh.
@@ -24929,6 +26179,10 @@ def api_admin_install_rdma():
         # systemd-run --wait --pipe --collect so install_rdma.sh
         # runs in a fresh transient unit with vanilla defaults.
         cmd = ["bash", script, "--auto"]
+        unit_name = None
+        exit_code_path = _exit_code_path("rdma")
+        if exit_code_path:
+            cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
         if systemd_run:
             # v0.5.370 (audit systemd-run-unit-name-collision):
@@ -24959,27 +26213,19 @@ def api_admin_install_rdma():
             # lock-protected check then blocked on log_fh.open
             # could be racing another POST through. Re-verify
             # that no install is now running before spawning.
-            _existing = _ADMIN_INSTALL_RDMA_STATE.get("process")
-            if _existing and _existing.poll() is None and not force:
-                try:
-                    log_fh.close()
-                except Exception:
-                    pass
-                return jsonify({
-                    "error": "RDMA install is already running",
-                    "log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-                }), 409
+            refused = _install_refusal("rdma", False)
+            if refused:
+                log_fh.close()
+                return refused
             new_proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh, stderr=subprocess.STDOUT,
                 env=env, start_new_session=True,
             )
-            _ADMIN_INSTALL_RDMA_STATE["process"] = new_proc
-            _ADMIN_INSTALL_RDMA_STATE["log_path"] = log_path
-            _ADMIN_INSTALL_RDMA_STATE["started_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_RDMA_STATE["finished_at"] = None
-            _ADMIN_INSTALL_RDMA_STATE["return_code"] = None
+            _install_started("rdma", new_proc, log_path, unit_name,
+                             exit_code_path, force)
     except Exception as e:
+        _admin_audit("install_rdma", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch RDMA install: {e}"}), 500
 
     return jsonify({
@@ -25006,15 +26252,7 @@ def api_admin_install_rdma_log():
             "running": False, "log": "", "log_path": None, "log_size": 0,
         })
 
-    proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-    running = bool(proc and proc.poll() is None)
-    return_code = None
-    if proc is not None and not running:
-        return_code = proc.poll()
-        if _ADMIN_INSTALL_RDMA_STATE.get("finished_at") is None:
-            import datetime as _dt
-            _ADMIN_INSTALL_RDMA_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_RDMA_STATE["return_code"] = return_code
+    running, return_code = _install_result("rdma")
 
     # Read entire log — install_rdma logs are tiny (a few KB).
     log_size = 0
@@ -25053,13 +26291,24 @@ def api_admin_upgrade_wheel():
     # window. The Popen and state mutation further down also
     # re-acquire it. Same pattern as install_dpdk's mutex.
     with _ADMIN_UPGRADE_LOCK:
-        proc = _ADMIN_UPGRADE_STATE.get("process")
-        if proc is not None and proc.poll() is None:
-            return jsonify({
-                "ok": False,
-                "error": "Upgrade already in progress",
-                "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-            }), 409
+        # Force does not push a running upgrade aside: two at once leave
+        # a half installed server.
+        busy = _busy_refusal("upgrade", can_force=False)
+        if busy:
+            busy["error"] = "Upgrade already in progress"
+            busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
+            return _refused("upgrade", [busy])
+    work, other_job = _running_work(), _busy()
+    options = {"force": (request.form.get("force") or
+                         request.args.get("force") or "").lower()
+               in ("1", "true")}
+    refused = _refuse_stop(
+        "upgrade", options, work,
+        "shows no new status until the server is back"
+        if work["devices"] == 1 else
+        "show no new status until the server is back")
+    if refused:
+        return refused
 
     if "wheel" not in request.files:
         return jsonify({"ok": False, "error": "Missing 'wheel' file field"}), 400
@@ -25091,9 +26340,19 @@ def api_admin_upgrade_wheel():
 
     # Persist the wheel to a stable path before kicking pip — pip needs a
     # filesystem path, not a Werkzeug file stream.
-    wheel_dir = "/tmp/netgen_upgrade"
-    os.makedirs(wheel_dir, exist_ok=True)
+    # The folder is private and new each time: in a shared one another
+    # user could swap the file between the check and the install.
+    wheel_dir = _new_upgrade_dir()
     wheel_path = os.path.join(wheel_dir, safe_name)
+
+    @after_this_request
+    def _upload_done(response):
+        _UPGRADE_UPLOADS.discard(wheel_dir)
+        if _ADMIN_UPGRADE_STATE.get("wheel_path") != wheel_path:
+            # Refused or not a netgen package: nobody installs from here.
+            _delete_folder(wheel_dir)
+        return response
+
     f.save(wheel_path)
 
     # v0.5.68 (audit C4): cheap zipfile sanity check + project-
@@ -25120,6 +26379,11 @@ def api_admin_upgrade_wheel():
                 raise ValueError(
                     f"wheel is for project {_project!r}, expected 'ostg-trafficgen'"
                 )
+            # From the package: the file name is whatever was typed.
+            wheel_version = next(
+                (_ln.split(":", 1)[1].strip()
+                 for _ln in _metadata.splitlines()
+                 if _ln.lower().startswith("version:")), "")
     except Exception as _ze:
         try:
             os.unlink(wheel_path)
@@ -25130,13 +26394,17 @@ def api_admin_upgrade_wheel():
             "error": f"Wheel content validation failed: {_ze}",
         }), 400
 
+    import hashlib as _hashlib
+    with open(wheel_path, "rb") as _wf:
+        wheel_sha256 = _hashlib.sha256(_wf.read()).hexdigest()
+
+    # Emptied further down, once it is sure that no upgrade writes to it.
     log_path = "/var/log/netgen-upgrade.log"
     try:
-        log_fh = open(log_path, "wb", buffering=0)
+        open(log_path, "ab").close()
     except PermissionError:
         # Fallback when /var/log isn't writable (non-root run, container, ...)
         log_path = os.path.join(wheel_dir, "upgrade.log")
-        log_fh = open(log_path, "wb", buffering=0)
 
     # v0.5.6: prefer the v0.5.0+ tarball's bundled netgen-upgrade
     # script if it exists — it runs pip inside the bundled venv,
@@ -25232,30 +26500,23 @@ def api_admin_upgrade_wheel():
         ] + cmd
         upgrade_mode = upgrade_mode + "+detached"
 
-    log_fh.write(f"[upgrade] {_dt.datetime.now().isoformat()} cmd: {' '.join(cmd)}\n".encode())
-    log_fh.write(f"[upgrade] wheel: {wheel_path} ({os.path.getsize(wheel_path)} bytes)\n".encode())
-    log_fh.write(f"[upgrade] mode: {upgrade_mode}\n".encode())
-    log_fh.write(f"[upgrade] python: {sys.executable}\n".encode())
-    if systemd_unit:
-        log_fh.write(f"[upgrade] systemd_unit: {systemd_unit}\n".encode())
-    log_fh.flush()
-
     # v0.5.93 (audit M5): re-take the lock for Popen + state
     # update so a concurrent POST can't slip between our
     # original check and this point.
     with _ADMIN_UPGRADE_LOCK:
-        # Defense-in-depth re-check.
-        _existing = _ADMIN_UPGRADE_STATE.get("process")
-        if _existing is not None and _existing.poll() is None:
-            try:
-                log_fh.close()
-            except Exception:
-                pass
-            return jsonify({
-                "ok": False,
-                "error": "Upgrade already in progress",
-                "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-            }), 409
+        # Another upload may have started an upgrade meanwhile.
+        busy = _busy_refusal("upgrade", can_force=False)
+        if busy:
+            busy["error"] = "Upgrade already in progress"
+            busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
+            return _refused("upgrade", [busy])
+        log_fh = open(log_path, "wb", buffering=0)
+        log_fh.write(f"[upgrade] {_dt.datetime.now().isoformat()} cmd: {' '.join(cmd)}\n".encode())
+        log_fh.write(f"[upgrade] wheel: {wheel_path} ({os.path.getsize(wheel_path)} bytes)\n".encode())
+        log_fh.write(f"[upgrade] mode: {upgrade_mode}\n".encode())
+        log_fh.write(f"[upgrade] python: {sys.executable}\n".encode())
+        if systemd_unit:
+            log_fh.write(f"[upgrade] systemd_unit: {systemd_unit}\n".encode())
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -25265,6 +26526,9 @@ def api_admin_upgrade_wheel():
             )
         except Exception as e:
             log_fh.close()
+            _admin_audit("upgrade", safe_name, rc="fail",
+                         version=wheel_version, sha256=wheel_sha256,
+                         force=options["force"])
             return jsonify({"ok": False, "error": f"Failed to spawn pip: {e}"}), 500
 
         _ADMIN_UPGRADE_STATE.update({
@@ -25285,9 +26549,18 @@ def api_admin_upgrade_wheel():
             "upgrade_mode": upgrade_mode,
         })
         _admin_upgrade_persist()
+        _delete_old_upgrades(keep=wheel_dir)
+    _watch_upgrade()
+    _admin_audit("upgrade", safe_name, rc="ok",
+                 version=wheel_version, sha256=wheel_sha256,
+                 force=options["force"], busy=other_job["kind"] or "-",
+                 **work)
 
     return jsonify({
         "ok": True,
+        "sha256": wheel_sha256,
+        **work,
+        "busy": other_job,
         "pid": proc.pid,
         "log_path": log_path,
         "wheel_name": f.filename,
@@ -25296,109 +26569,95 @@ def api_admin_upgrade_wheel():
     })
 
 
+def _note_upgrade_end():
+    """Keep the result of an upgrade that has ended, and restart this
+    server when nothing else does. False while it runs."""
+    # The lock is held from the question to the note, so that the end of
+    # one upgrade is never noted for the next one.
+    with _ADMIN_UPGRADE_LOCK:
+        state = _ADMIN_UPGRADE_STATE
+        if state.get("finished_at") or not (
+                state.get("process") is not None
+                or state.get("systemd_unit")):
+            return True
+        running, return_code = _job_result("upgrade")
+        if running:
+            return False
+        log_path = state.get("log_path") or ""
+        try:
+            already_new = os.path.getmtime(log_path) < _PROCESS_STARTED
+        except OSError:
+            already_new = False
+        state["finished_at"] = datetime.now().isoformat()
+        state["return_code"] = return_code
+
+        # v0.5.368 (audit upgrade-wheel-legacy-no-restart): only the
+        # tarball helper (/opt/netgen-server/bin/netgen-upgrade) restarts
+        # the server itself. Every other way runs plain pip, which leaves
+        # the old code in memory while /api/health already reads the new
+        # version from disk.
+        _upgrade_mode = state.get("upgrade_mode") or ""
+        _helper_restarts = _upgrade_mode.startswith("tarball:")
+        restart = return_code == 0 and not _helper_restarts and \
+            not already_new and not state.get("restart_scheduled")
+        if return_code == 0:
+            # The client now waits for /api/health, not for more log lines.
+            state["restart_scheduled"] = True
+        _admin_upgrade_persist()
+        if restart:
+            try:
+                with open(log_path, "ab") as lf:
+                    lf.write(b"[upgrade] pip ok; scheduling systemctl restart in 2s\n")
+                # Detached shell so the restart survives this process dying
+                subprocess.Popen(
+                    ["sh", "-c", "sleep 2 && systemctl restart netgen-server"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except Exception as e:
+                logging.error(f"[UPGRADE] restart not started: {e}")
+    return True
+
+
+def _watch_upgrade():
+    """Wait for the end of the upgrade. In its own thread and not when
+    somebody reads the log: reading must not restart the server."""
+    def watch():
+        while True:
+            try:
+                if _note_upgrade_end():
+                    return
+            except Exception as exc:
+                logging.warning(f"[UPGRADE] its state is not known: {exc}")
+            time.sleep(1)
+    threading.Thread(target=watch, name="upgrade-watch", daemon=True).start()
+
+
 @app.route("/api/admin/upgrade_wheel/log", methods=["GET"])
 # v0.5.370 (audit upgrade-wheel-log-viewer-role-elevation): pre-fix
 # this GET was `@require_role("viewer")` because the response body
 # leaks wheel paths / pip output that a viewer role documented for
-# observability could see. But the SAME handler ALSO schedules a
-# `systemctl restart netgen-server` when it detects pip
-# completion (v0.5.368 legacy-path fix). Viewer role → viewer can
-# trigger a service restart just by polling the log. Bump to
-# operator; viewer's read-only observability is best served by
-# /api/health which we now also emit `running_version` +
-# `restart_pending` on (v0.5.370 B8) so they can tell whether an
-# upgrade landed without needing the pip log at all.
+# observability could see. Bump to operator; viewer's read-only
+# observability is best served by /api/health which we now also emit
+# `running_version` + `restart_pending` on (v0.5.370 B8) so they can
+# tell whether an upgrade landed without needing the pip log at all.
 @require_role("operator")
 def api_admin_upgrade_wheel_log():
-    """Tail the upgrade log + report status. Triggers restart when pip done."""
+    """Tail the upgrade log + report status. Changes nothing:
+    _watch_upgrade notes the end and restarts the server."""
     log_path = _ADMIN_UPGRADE_STATE.get("log_path")
     if not log_path or not os.path.isfile(log_path):
         return jsonify({"running": False, "log": "", "log_path": None})
 
-    # v0.5.23: when the upgrade was spawned via systemd-run, track
-    # status via systemctl (the Popen handle reflects only
-    # systemd-run's dispatcher exit, not the actual pip process).
-    # When systemd_unit is None we fall back to proc.poll() — both
-    # the legacy code path and the not-as-root code path land here.
-    systemd_unit = _ADMIN_UPGRADE_STATE.get("systemd_unit")
-    proc = _ADMIN_UPGRADE_STATE.get("process")
-    if systemd_unit:
-        running, return_code = _systemd_unit_state(systemd_unit)
-        # v0.5.370 (audit upgrade-wheel-legacy-detached-restart):
-        # `systemd-run --no-block --collect` reaps the unit as
-        # soon as it exits, so ExecMainStatus is gone by the
-        # time we poll — `_systemd_unit_state` returns
-        # (False, None). Pre-fix the v0.5.368 restart branch then
-        # never fired (`return_code == 0` was False on None),
-        # and the legacy+detached path reproduced the exact
-        # v0.5.368 lie. Fall back to a log-body inspection —
-        # pip's "Successfully installed" line is definitive.
-        if not running and return_code is None:
-            _log_rc = _infer_upgrade_rc_from_log(log_path)
-            if _log_rc is not None:
-                return_code = _log_rc
-    else:
-        running = bool(proc and proc.poll() is None)
-        return_code = None
-        if proc is not None and not running:
-            return_code = proc.poll()
-
-    if not running and _ADMIN_UPGRADE_STATE.get("finished_at") is None:
-        # Only stamp finished_at once we genuinely have a tracked
-        # exit (proc handle, or systemd_unit set). If both are
-        # absent we're in the post-reload "no upgrade ever
-        # started" state — leave finished_at None.
-        if proc is not None or systemd_unit:
-            import datetime as _dt
-            _ADMIN_UPGRADE_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_UPGRADE_STATE["return_code"] = return_code
-
-            # v0.5.368 (audit upgrade-wheel-legacy-no-restart):
-            # pre-fix, the restart-decision keyed off `systemd_unit`:
-            # if set, we assumed "the netgen-upgrade helper script
-            # will restart the server itself" and did nothing. That's
-            # only true for the tarball path
-            # (`upgrade_mode = "tarball:netgen-upgrade"`, which
-            # actually runs `/opt/netgen-server/bin/netgen-upgrade`).
-            # For the legacy path (`upgrade_mode = "legacy:system-
-            # pip+…"`, which srv04's system-pip layout uses), the
-            # systemd-run wrap runs RAW pip — pip installs the wheel
-            # to disk and exits. NO restart. The running process
-            # keeps the old code in memory; `/api/health` LIES about
-            # the version because it reads on-disk metadata; the
-            # client polls health, sees the new version, declares
-            # "upgrade verified", and hands control back to a
-            # server still running the pre-upgrade code.
-            # Fix: schedule the restart whenever `upgrade_mode`
-            # starts with `legacy:` — the raw-pip path has no
-            # helper, so netgen-server must trigger its own restart.
-            # Skip only when the tarball helper is in charge.
-            _upgrade_mode = _ADMIN_UPGRADE_STATE.get("upgrade_mode") or ""
-            _helper_restarts = _upgrade_mode.startswith("tarball:")
-            if return_code == 0 and not _helper_restarts and \
-                    not _ADMIN_UPGRADE_STATE.get("restart_scheduled"):
-                _ADMIN_UPGRADE_STATE["restart_scheduled"] = True
-                try:
-                    with open(log_path, "ab") as lf:
-                        lf.write(b"[upgrade] pip ok; scheduling systemctl restart in 2s\n")
-                    # Detached shell so the restart survives this process dying
-                    subprocess.Popen(
-                        ["sh", "-c", "sleep 2 && systemctl restart netgen-server"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except Exception as e:
-                    with open(log_path, "ab") as lf:
-                        lf.write(f"[upgrade] restart scheduling failed: {e}\n".encode())
-            elif return_code == 0 and _helper_restarts:
-                # The netgen-upgrade tarball script issues its own
-                # restart when pip + import-check + verify succeed.
-                # Flag restart_scheduled so the client knows to
-                # wait for /api/health instead of expecting more
-                # log output.
-                _ADMIN_UPGRADE_STATE["restart_scheduled"] = True
-            _admin_upgrade_persist()
+    # The same answer that a second upload goes by. An upgrade that was
+    # just started counts as running, so it is not reported as ended.
+    running, return_code = _job_result("upgrade")
+    finished_at = _ADMIN_UPGRADE_STATE.get("finished_at")
+    if not running and finished_at is None and (
+            _ADMIN_UPGRADE_STATE.get("process") is not None
+            or _ADMIN_UPGRADE_STATE.get("systemd_unit")):
+        finished_at = _log_end_time(log_path)
 
     try:
         with open(log_path, "rb") as f:
@@ -25418,8 +26677,11 @@ def api_admin_upgrade_wheel_log():
         "log_path": log_path,
         "wheel_name": _ADMIN_UPGRADE_STATE.get("wheel_name"),
         "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-        "finished_at": _ADMIN_UPGRADE_STATE.get("finished_at"),
-        "restart_scheduled": _ADMIN_UPGRADE_STATE.get("restart_scheduled", False),
+        "finished_at": finished_at,
+        # A restart follows every upgrade that worked.
+        "restart_scheduled": bool(
+            _ADMIN_UPGRADE_STATE.get("restart_scheduled")
+            or not running and return_code == 0),
         "log": data,
     })
 
@@ -27708,64 +28970,31 @@ def api_admin_interface_ips():
 
 
 def _iface_action_safety_check(iface, action):
-    """v0.5.88: refuse iface up/down/reset on the management NIC
-    OR an iface with active streams unless force=true.
+    """Why streams speak against this action: (reason, 409) or (None, 0).
 
-    Returns (refusal_str, status_code) when unsafe, else (None, 0).
-    The check shape mirrors the v0.2.76 bind-safety guard so the
-    GUI's force=true confirm dialog pattern can be reused.
-
-    Down + reset are the destructive operations — up is harmless
-    so we skip the check for it (only flagged for symmetry in
-    case a future operator wants up-time UX consistency).
+    The management card is a separate check (_management_card_refusal),
+    because force alone must not skip that one. "up" harms nothing.
     """
     if action == "up":
         return None, 0
-    try:
-        from utils.dpdk_bind_safety import (
-            collect_default_route_iface,
-            collect_ssh_client_iface,
-        )
-        default_iface = collect_default_route_iface()
-        ssh_iface = collect_ssh_client_iface(
-            os.environ.get("SSH_CLIENT")
-        )
-        if iface in (default_iface, ssh_iface):
-            return (
-                f"{iface} carries the default route or this SSH "
-                f"session. {action} would disconnect the management "
-                f"plane. Use force=true to override."
-            ), 409
-        # v0.5.95 (audit H4): pre-fix this was `except Exception:
-        # pass`. If the stream-tracker is broken (transient state
-        # corruption, unrelated import-time failure), the safety
-        # check silently reported "no active streams" and allowed
-        # a down on a NIC with running streams. Fail SAFE — refuse
-        # the action and tell the operator to use force=true.
-        try:
-            _streams = stream_tracker.get_stream_stats() or []
-        except Exception as _se:
-            logging.warning(
-                f"[IFACE-SAFETY] stream-tracker query failed: "
-                f"{_se}; refusing {action} without force"
-            )
-            return (
-                f"stream tracker unavailable, can't verify "
-                f"{iface} is idle. Use force=true to override."
-            ), 503
-        for s in _streams:
-            if s.get("interface") == iface:
-                return (
-                    f"{iface} has an active stream. {action} "
-                    f"would disrupt the test. Use force=true "
-                    f"to override."
-                ), 409
-    except Exception as _e:
-        # Safety check failure is itself non-fatal — log and
-        # proceed (don't lock out a user because we couldn't
-        # parse `ip route`).
-        logging.debug(f"[IFACE-SAFETY] check skipped: {_e}")
-    return None, 0
+    refusal = _card_streams_refusal([iface])
+    if not refusal:
+        return None, 0
+    return refusal["error"], 409
+
+
+def _iface_refusals(iface, action, body, code):
+    """Everything that speaks against `action` on this card right now."""
+    refusals = []
+    management = _management_card_refusal(action, iface)
+    if management and not _confirmed(management, body):
+        refusals.append(management)
+    if not _strict_true(body.get("force", False)):
+        reason, _status = _iface_action_safety_check(iface, action)
+        if reason:
+            refusals.append({"error": reason, "code": code,
+                             "can_force": True, "interface": iface})
+    return refusals
 
 
 # v0.5.97 (audit H11/M9): per-iface lock for lifecycle actions.
@@ -27834,6 +29063,76 @@ def _invalidate_iface_caches(iface):
 # of their own — operators couldn't reconstruct who issued
 # what action from journalctl. This helper standardises the
 # format so all admin mutations grep cleanly.
+# The last changes, for the admin page. A file, so that a restart (often
+# the change itself) does not empty the list.
+_ADMIN_ACTIONS_FILE = "/var/lib/netgen-server/admin-actions.jsonl"
+_ADMIN_ACTIONS_KEEP = 200
+_ADMIN_ACTIONS_KEEP_DEVICES = 50
+_ADMIN_ACTIONS_LOCK = threading.Lock()
+
+
+def _saved_actions():
+    """The saved changes, oldest first."""
+    rows = []
+    try:
+        with open(_ADMIN_ACTIONS_FILE, encoding="utf-8",
+                  errors="replace") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def _save_action(action, target, fields):
+    rc = str(fields.get("rc") or "")
+    if action == "iface_details" or rc == "invalid_name":
+        return              # nothing was changed or tried
+    try:
+        caller = request.remote_addr or ""
+    except RuntimeError:    # not in a request
+        caller = "this server"
+    row = {
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "action": str(action), "target": str(target or "")[:200],
+        "caller": caller, "forced": fields.get("force") is True,
+        "rc": "refused" if rc == "busy" else rc[:40],
+        # Only these: error texts and the like can hold anything.
+        **{key: str(fields[key])[:100] for key in
+           ("address", "version", "sha256") if fields.get(key)},
+    }
+    with _ADMIN_ACTIONS_LOCK:
+        os.makedirs(os.path.dirname(_ADMIN_ACTIONS_FILE), exist_ok=True)
+        rows = [*_saved_actions(), row]
+        # Devices come and go in normal work. They must not push out the rest.
+        devices = [r for r in rows if r.get("action") == "remove_device"]
+        old = {id(r) for r in devices[:-_ADMIN_ACTIONS_KEEP_DEVICES]}
+        rows = [r for r in rows if id(r) not in old][-_ADMIN_ACTIONS_KEEP:]
+        tmp = _ADMIN_ACTIONS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        os.replace(tmp, _ADMIN_ACTIONS_FILE)
+
+
+@app.route("/api/admin/actions", methods=["GET"])
+@require_role("viewer")
+def admin_actions():
+    """The last changes made to this server, newest first."""
+    limit = request.args.get("limit", 20, type=int)
+    limit = max(1, min(_ADMIN_ACTIONS_KEEP, limit))
+    try:
+        rows = _saved_actions()
+    except OSError as exc:
+        return jsonify({"error": f"The list of changes can't be read: {exc}",
+                        "actions": []}), 500
+    return jsonify({"actions": rows[::-1][:limit]})
+
+
 def _admin_audit(action, iface=None, **fields):
     """Emit one INFO line per admin mutation. Format:
 
@@ -27858,6 +29157,7 @@ def _admin_audit(action, iface=None, **fields):
         for k, v in fields.items():
             parts.append(f"{k}={v}")
         logging.info("[ADMIN] " + " ".join(parts))
+        _save_action(action, iface, fields)
     except Exception as _e:
         # Audit logging is best-effort — must NEVER crash the
         # handler. Print to stderr if logging is broken.
@@ -27911,26 +29211,19 @@ def api_admin_iface_up(iface):
 def api_admin_iface_down(iface):
     """v0.5.88: bring an iface down via `ip link set <n> down`.
 
-    Refuses with 409 + can_force=true when the iface carries the
-    default route, the SSH session, or has an active stream.
-    Body `{"force": true}` overrides.
+    Refuses with 409 on the management card and while streams use the
+    card. `{"force": true}` overrides; the management card also needs
+    its name in `confirm`.
     """
     if not _RE_IFACE_NAME.match(iface or ""):
         _admin_audit("iface_down", iface, rc="invalid_name")
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
-    if not force:
-        refusal, code = _iface_action_safety_check(iface, "down")
-        if refusal:
-            _admin_audit("iface_down", iface, force=False,
-                         rc="refused_unsafe")
-            return jsonify({
-                "error": refusal,
-                "code": "IFACE_DOWN_UNSAFE",
-                "interface": iface,
-                "can_force": True,
-            }), code
+    iface = _main_card_name(iface)
+    refusals = _iface_refusals(iface, "down", body, "IFACE_DOWN_UNSAFE")
+    if refusals:
+        return _refused("iface_down", refusals, iface)
     # v0.5.97 (audit H11/M9): per-iface lock — see iface_up.
     _lock = _iface_lifecycle_lock(iface)
     if not _lock.acquire(blocking=False):
@@ -27965,8 +29258,7 @@ def api_admin_iface_reset(iface):
     """v0.5.88: cycle an iface — `ip link set <n> down`, brief
     sleep so the kernel sees the carrier change, then `up`.
 
-    Same safety guard as `down`: refuses on management iface or
-    active stream unless force=true. Useful for clearing stuck
+    Same safety guard as `down`. Useful for clearing stuck
     link states, re-negotiating speed, etc.
     """
     if not _RE_IFACE_NAME.match(iface or ""):
@@ -27974,17 +29266,10 @@ def api_admin_iface_reset(iface):
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
-    if not force:
-        refusal, code = _iface_action_safety_check(iface, "reset")
-        if refusal:
-            _admin_audit("iface_reset", iface, force=False,
-                         rc="refused_unsafe")
-            return jsonify({
-                "error": refusal,
-                "code": "IFACE_RESET_UNSAFE",
-                "interface": iface,
-                "can_force": True,
-            }), code
+    iface = _main_card_name(iface)
+    refusals = _iface_refusals(iface, "reset", body, "IFACE_RESET_UNSAFE")
+    if refusals:
+        return _refused("iface_reset", refusals, iface)
     # v0.5.97 (audit H11/M9): per-iface lock around the entire
     # down→sleep→up sequence — pre-fix two concurrent resets
     # could interleave (one's down, the other's up). Hold the
@@ -28784,17 +30069,31 @@ def api_admin_interface_ip():
     if any(c in address for c in (";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\r", "\t")):
         return jsonify({"error": "invalid characters in address"}), 400
 
+    if action == "remove":
+        iface = _main_card_name(iface)
+        management = _management_card_refusal("address", iface)
+        if management and not _confirmed(management, data):
+            return _refused("address_remove", [management], iface)
+
     cmd = ["ip", "addr", "add" if action == "add" else "del", f"{address}/{prefix}", "dev", iface]
+
+    def _record(rc):
+        _admin_audit(f"address_{action}", iface, rc=rc,
+                     address=f"{address}/{prefix}",
+                     force=_strict_true(data.get("force", False)))
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
     except Exception as e:
+        _record("fail")
         return jsonify({"error": f"ip command failed: {e}"}), 500
     if result.returncode != 0:
+        _record("fail")
         return jsonify({
             "error": (result.stderr or result.stdout or "ip command exited non-zero").strip(),
             "cmd": " ".join(cmd),
             "rc": result.returncode,
         }), 500
+    _record("ok")
     return jsonify({
         "success": True, "iface": iface, "action": action,
         "address": f"{address}/{prefix}",
@@ -28867,11 +30166,14 @@ def api_admin_bind_history():
         # lose each other's writes.
         with _BIND_REGISTRY_LOCK:
             history = {}
-            try:
-                with open(_ADMIN_BIND_HISTORY_PATH, "r") as _f:
-                    history = json.load(_f)
-            except Exception:
-                pass
+            for _path in (_ADMIN_BIND_HISTORY_PATH,
+                          _ADMIN_BIND_HISTORY_FALLBACK):
+                try:
+                    with open(_path, "r") as _f:
+                        history = json.load(_f)
+                    break
+                except Exception:
+                    continue
             # Cap the total registry size so a runaway client
             # can't bloat the JSON file.
             if len(history) >= 256 and pci not in history:
@@ -28882,25 +30184,34 @@ def api_admin_bind_history():
                     ),
                 }), 409
             import datetime as _dt
+            # A card that DPDK already has shows no name and a DPDK
+            # driver. That must not replace what unbind needs to give the
+            # card back.
+            _before = history.get(pci) or {}
+            if _kdrv in _DPDK_KERNEL_DRIVERS:
+                _kdrv = _before.get("kernel_driver") or ""
             history[pci] = {
-                "name": _name,
+                "name": _name or _before.get("name") or "",
                 "kernel_driver": _kdrv,
                 "bound_at": _dt.datetime.now().isoformat(),
             }
+            _saved = True
             # Atomic write inside the same locked window — pulled
             # from _save_bind_history but inline so we don't drop
             # the lock between the in-memory mutation and the
             # disk write.
             try:
-                _tmp = _ADMIN_BIND_HISTORY_PATH + ".tmp"
+                _target = _admin_bind_history_path()
+                _tmp = _target + ".tmp"
                 with open(_tmp, "w") as _f:
                     json.dump(history, _f, indent=2)
-                os.replace(_tmp, _ADMIN_BIND_HISTORY_PATH)
+                os.replace(_tmp, _target)
             except Exception as _se:
+                _saved = False
                 logging.warning(
                     f"[ADMIN BIND HISTORY] save failed: {_se}"
                 )
-        return jsonify({"recorded": True, "pci": pci, "history_size": len(history)})
+        return jsonify({"recorded": _saved, "pci": pci, "history_size": len(history)})
     # GET
     history = _load_bind_history()
     return jsonify({"history": history})
@@ -28910,7 +30221,10 @@ def api_admin_bind_history():
 def admin_portal():
     """Serve the single-page admin portal."""
     from flask import Response
-    return Response(_ADMIN_HTML, mimetype="text/html")
+    # Not inside another website's page, which could lay its own buttons
+    # over the ones here.
+    return Response(_ADMIN_HTML, mimetype="text/html",
+                    headers={"X-Frame-Options": "DENY"})
 @app.route("/api/dpdk/recommend", methods=["GET"])
 def dpdk_recommend_tx_cores():
     """
@@ -29081,9 +30395,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     — see _rfc2544_decide_step)."""
     import time as _t
     import uuid as _uuid
-    import requests as _req
 
-    base_url = "http://127.0.0.1:5050"
+    base_url = _SELF_URL
     attempts = []
     lo_pps = 0
     hi_pps = max(int(link_pps), 1)
@@ -29180,9 +30493,9 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # start→stop window and hand THAT to `_decide_step`.
         tx_window_start = _t.monotonic()
         try:
-            _req.post(f"{base_url}/api/traffic/start",
-                      json={"streams": {f"Port:{tx_iface}": [stream_data]}},
-                      timeout=10)
+            own_calls.post(f"{base_url}/api/traffic/start",
+                           json={"streams": {f"Port:{tx_iface}": [stream_data]}},
+                           timeout=10)
         except Exception as e:
             logging.warning(f"[RFC 2544] start failed: {e}")
 
@@ -29214,10 +30527,10 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
 
         # Stop and read final counters
         try:
-            _req.post(f"{base_url}/api/traffic/stop",
-                      json={"streams": [{"interface": tx_iface,
-                                          "stream_id": stream_id}]},
-                      timeout=15)
+            own_calls.post(f"{base_url}/api/traffic/stop",
+                           json={"streams": [{"interface": tx_iface,
+                                              "stream_id": stream_id}]},
+                           timeout=15)
         except Exception as e:
             logging.warning(f"[RFC 2544] stop failed: {e}")
         tx_window_end = _t.monotonic()
@@ -29233,8 +30546,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # capped at 3 s so a truly-dead stream doesn't wedge us.
         def _read_stats_once():
             try:
-                _r = _req.get(f"{base_url}/api/streams/stats",
-                              params={"status": "all"}, timeout=10)
+                _r = own_calls.get(f"{base_url}/api/streams/stats",
+                                   params={"status": "all"}, timeout=10)
                 _streams = _r.json().get("active_streams", []) if _r.ok else []
                 _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
                 if _ours is None:
@@ -29553,6 +30866,7 @@ def rfc2544_start():
 
 
 @app.route("/api/rfc2544/stop", methods=["POST"])
+@require_role("operator")
 def rfc2544_stop():
     """Cooperatively cancel a running RFC 2544 test.
 
@@ -29564,7 +30878,6 @@ def rfc2544_stop():
     Idempotent — calling on an already-stopped test returns ok=True
     with `was_running=False`.
     """
-    import requests as _req
     with _RFC2544_LOCK:
         was_running = bool(_RFC2544_STATE.get("running"))
         sid = _RFC2544_STATE.get("active_stream_id")
@@ -29576,8 +30889,8 @@ def rfc2544_stop():
     # instead of waiting duration_per_step+1.5s to time out.
     if was_running and sid and iface:
         try:
-            _req.post(
-                "http://127.0.0.1:5050/api/traffic/stop",
+            own_calls.post(
+                f"{_SELF_URL}/api/traffic/stop",
                 json={"streams": [{"interface": iface, "stream_id": sid}]},
                 timeout=5,
             )
@@ -29836,6 +31149,27 @@ def preflight_check():
 
 _LATENCY_SAMPLERS = {}            # {(iface_name, udp_port): LatencySampler}
 _LATENCY_SAMPLERS_LOCK = __import__("threading").Lock()
+# Each one is a thread that reads a card, and it does not end by itself.
+_LATENCY_SAMPLERS_MAX = 64
+
+
+def _why_no_latency_sampler(iface):
+    """(text, status) when this request may not start one, else None.
+
+    It is started by a read, because released clients only read. So the
+    caller is looked at: no viewer, and no picture on a website.
+    """
+    if (_ROLE_RANK.get(_role_for_request(), 0) < _ROLE_RANK["operator"]
+            or _from_browser(request.headers)):
+        return (f"The delay on {iface} is not measured yet. The netgen client "
+                f"of an operator starts that."), 404
+    from utils.latency_sampler import _iface_exists
+    if not _iface_exists(iface):
+        return f"This server has no network card named {iface}.", 404
+    if len(_LATENCY_SAMPLERS) >= _LATENCY_SAMPLERS_MAX:
+        return ("The delay is measured in too many places already. Stop one "
+                "first."), 503
+    return None
 
 
 def _get_or_start_latency_sampler(iface, udp_port=4791):
@@ -29897,8 +31231,16 @@ def latency_stats():
         udp_port = int(request.args.get("udp_port") or 4791)
     except Exception:
         udp_port = 4791
+    if not 0 < udp_port < 65536:
+        udp_port = 4791
 
-    s = _get_or_start_latency_sampler(iface, udp_port=udp_port)
+    s = _LATENCY_SAMPLERS.get((iface, udp_port))
+    if s is None:
+        refused = _why_no_latency_sampler(iface)
+        if refused:
+            return jsonify({
+                "ok": False, "error": refused[0], "iface": iface}), refused[1]
+        s = _get_or_start_latency_sampler(iface, udp_port=udp_port)
     if s is None:
         return jsonify({
             "ok": False,
@@ -29932,6 +31274,7 @@ def latency_stats():
 
 
 @app.route("/api/latency/stop", methods=["POST"])
+@require_role("operator")
 def latency_stop():
     """Stop the latency sampler for an interface (or all if no iface)."""
     data = request.get_json(silent=True) or {}
@@ -30017,6 +31360,10 @@ def interface_admin(iface):
                 "ok": False,
                 "error": "state must be 'up' or 'down'",
             }), 400
+        if state == "down":
+            management = _management_card_refusal("down", iface)
+            if management and not _confirmed(management, data):
+                return _refused("iface_down", [management], iface)
         # Step 3 — apply via `ip link set`.
         #
         # v0.5.38: dropped the `--` end-of-options separator. iproute2
@@ -30038,6 +31385,9 @@ def interface_admin(iface):
             ["ip", "link", "set", "dev", iface, state],
             capture_output=True, text=True, timeout=10,
         )
+        _admin_audit(f"iface_{state}", iface,
+                     rc="ok" if r.returncode == 0 else "fail",
+                     force=_strict_true(data.get("force", False)))
         if r.returncode != 0:
             return jsonify({
                 "ok": False,
@@ -30105,6 +31455,14 @@ def system_restart_service():
             delay_s = max(1, min(30, int(data.get("delay_s", 2))))
         except (TypeError, ValueError):
             delay_s = 2
+        work, busy = _running_work(), _busy()
+        refused = _refuse_stop(
+            "restart", data, work,
+            "shows no new status until the server is back"
+            if work["devices"] == 1 else
+            "show no new status until the server is back")
+        if refused:
+            return refused
         # Try the canonical netgen-server unit first; fall back to
         # the legacy ostg-server unit so unmigrated hosts work too.
         # The shell does the existence check at restart time so
@@ -30126,14 +31484,19 @@ def system_restart_service():
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
+        _admin_audit("restart", force=_strict_true(data.get("force", False)),
+                     rc="ok", busy=busy["kind"] or "-", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "unit": "netgen-server (fallback: ostg-server)",
             "hostname": socket.gethostname(),
+            **work,
+            "busy": busy,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM RESTART] failed to schedule: {exc}")
+        _admin_audit("restart", rc="fail")
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
@@ -30188,6 +31551,12 @@ def system_reboot():
             delay_s = max(1, min(60, int(data.get("delay_s", 5))))
         except (TypeError, ValueError):
             delay_s = 5
+        work, busy = _running_work(), _busy()
+        refused = _refuse_stop(
+            "reboot", data, work,
+            "goes down" if work["devices"] == 1 else "go down")
+        if refused:
+            return refused
         # Single-shot detached subprocess. Mirrors the
         # /api/dpdk/iommu reboot pattern (same file, line ~14146).
         # `systemctl reboot` first; if not available (e.g. some
@@ -30201,14 +31570,19 @@ def system_reboot():
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
+        _admin_audit("reboot", force=_strict_true(data.get("force", False)),
+                     rc="ok", busy=busy["kind"] or "-", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "reboot_at_unix": int(_t.time()) + delay_s,
             "hostname": socket.gethostname(),
+            **work,
+            "busy": busy,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM REBOOT] failed to schedule: {exc}")
+        _admin_audit("reboot", rc="fail")
         return jsonify({
             "ok": False,
             "error": str(exc),
@@ -30231,6 +31605,43 @@ def _resolve_ai_settings_path():
     if (not os.path.exists(new_default)) and os.path.exists(legacy_default):
         return legacy_default
     return new_default
+
+
+# Older versions wrote the key here too, readable for every user.
+_OLD_AI_SCRIPT = "/opt/OSTG/source_ai_settings.sh"
+
+
+def _save_ai_settings(settings):
+    """Keep the AI key and address for the next start, in a file that only
+    its owner can read and that a shell can source. Returns its path."""
+    path = _resolve_ai_settings_path()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    text = ""
+    for name in ("openai_api_key", "openai_api_base"):
+        if settings.get(name):
+            value = settings[name].replace("'", "'\"'\"'")
+            text += f"export {name.upper()}='{value}'\n"
+    # A new file, so that it is private before the key is in it.
+    new = path + ".new"
+    if os.path.lexists(new):
+        os.remove(new)
+    with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+                   "w") as f:
+        f.write(text)
+    os.replace(new, path)
+    if os.path.lexists(_OLD_AI_SCRIPT):
+        os.remove(_OLD_AI_SCRIPT)
+    return path
+
+
+def _hide_old_ai_script():
+    """The key that an older version left readable for every user."""
+    try:
+        if os.path.isfile(_OLD_AI_SCRIPT):
+            os.chmod(_OLD_AI_SCRIPT, 0o600)
+    except OSError as exc:
+        logging.warning(f"[AI SETTINGS] {_OLD_AI_SCRIPT} holds the AI key "
+                        f"and every user can read it: {exc}")
 
 
 def _prune_vrf_table_map_at_startup() -> None:
@@ -30285,7 +31696,8 @@ def main(argv=None):
     parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "5050")))
     args = parser.parse_args(argv)
-    
+    _call_self_on(args.port)
+
     # Orphan tx_worker sweep on startup. If the previous netgen-server
     # was SIGKILL'd (or this host rebooted into a fresh process while
     # tx_worker was still alive), the launcher's atexit/finally block
@@ -30375,6 +31787,13 @@ def main(argv=None):
             f"[NETGEN-UPGRADE SELFHEAL] Unexpected error: {e}"
         )
 
+    # Bind and unbind run a script that a package upgrade does not touch.
+    _ensure_dpdk_bind_script_current()
+
+    # An upgrade that was running when the server before this one ended.
+    _watch_upgrade()
+    _hide_old_ai_script()
+
     # v0.5.56 (audit H8): self-heal the systemd caps drop-in so
     # existing tarball installs get the expanded capability set
     # without a tarball reinstall.
@@ -30451,7 +31870,7 @@ def main(argv=None):
         def _rdma_userspace_autoinstall():
             try:
                 from utils.system_deps import ensure_rdma_userspace_installed
-                ensure_rdma_userspace_installed()
+                ensure_rdma_userspace_installed(turn=_package_install_turn)
             except Exception as e:
                 logging.warning(f"[STARTUP RDMA AUTO-INSTALL] failed: {e}")
 
@@ -30888,37 +32307,9 @@ def main(argv=None):
                 if not os.path.exists(settings_dir):
                     os.makedirs(settings_dir, mode=0o755)
                 
-                # Save to .env file (can be sourced)
-                settings_file = _resolve_ai_settings_path()
-                with open(settings_file, 'w') as f:
-                    if ai_settings.get("openai_api_key"):
-                        # Escape single quotes in the value
-                        api_key_escaped = ai_settings['openai_api_key'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_KEY='{api_key_escaped}'\n")
-                    if ai_settings.get("openai_api_base"):
-                        api_base_escaped = ai_settings['openai_api_base'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_BASE='{api_base_escaped}'\n")
-                
-                # Make file readable only by owner
-                os.chmod(settings_file, 0o600)
-                
-                # Also create a shell script that can be sourced
-                script_file = "/opt/OSTG/source_ai_settings.sh"
-                with open(script_file, 'w') as f:
-                    f.write("#!/bin/bash\n")
-                    f.write("# OSTG AI Settings - Source this file to export AI environment variables\n")
-                    f.write(f"# Generated automatically by OSTG server\n\n")
-                    if ai_settings.get("openai_api_key"):
-                        api_key_escaped = ai_settings['openai_api_key'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_KEY='{api_key_escaped}'\n")
-                    if ai_settings.get("openai_api_base"):
-                        api_base_escaped = ai_settings['openai_api_base'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_BASE='{api_base_escaped}'\n")
-                
-                os.chmod(script_file, 0o755)
-                
-                logging.info(f"[AI SETTINGS] Settings persisted to {settings_file} and {script_file}")
-                logging.info(f"[AI SETTINGS] To use these settings, run: source {_resolve_ai_settings_path()}")
+                settings_file = _save_ai_settings(ai_settings)
+                logging.info(f"[AI SETTINGS] Settings persisted to {settings_file}")
+                logging.info(f"[AI SETTINGS] To use these settings, run: source {settings_file}")
             except Exception as e:
                 logging.warning(f"[AI SETTINGS] Could not persist settings to file: {e}")
             
@@ -31065,6 +32456,7 @@ def main(argv=None):
     
     # External Device Management API Endpoints
     @app.route("/api/device/add-external", methods=["POST"])
+    @require_role("operator")
     def add_external_device():
         """Add external network device"""
         try:

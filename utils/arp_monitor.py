@@ -14,6 +14,8 @@ from typing import Dict, List, Optional, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import queue
 
+from utils import own_calls
+
 # Configure logging
 logger = logging.getLogger(__name__)
 
@@ -1416,7 +1418,7 @@ class ARPStatusMonitor:
         
         try:
             # Call the server's ARP status API
-            response = requests.get(
+            response = own_calls.get(
                 f"{self.server_url}/api/device/arp/{device_id}",
                 timeout=10
             )

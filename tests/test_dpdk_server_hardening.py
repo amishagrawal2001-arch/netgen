@@ -167,7 +167,8 @@ def test_v0_3_1_hugepages_subprocess_calls_have_timeouts(src):
 
 def test_v0_3_1_hugepages_rollback_on_mount_failure(src):
     """When mount fails, the sysfs allocation must be rolled back
-    (write '0' to nr_hugepages). Pre-v0.3.1 the operator saw
+    (to the number before this call; it was 0 at first, which took the
+    pages of running streams away). Pre-v0.3.1 the operator saw
     'success' but every subsequent stream-start failed with
     cryptic 'no free hugepages'."""
     body = re.search(
@@ -178,8 +179,8 @@ def test_v0_3_1_hugepages_rollback_on_mount_failure(src):
     assert "rolled back sysfs" in text or "rolled back" in text, (
         "dpdk_hugepages mount-failure path missing rollback log line"
     )
-    # The actual rollback writes "0" to the hugepage file.
     assert re.search(
-        r"open\(hugepage_file,\s*['\"]w['\"]\).*?write\(['\"]0['\"]\)",
+        r"open\(hugepage_file,\s*['\"]w['\"]\).*?"
+        r"write\(str\(_prev_hugepages\)\)",
         text, flags=re.DOTALL,
-    ), "rollback should write '0' to nr_hugepages on mount failure"
+    ), "rollback should write the old number to nr_hugepages"

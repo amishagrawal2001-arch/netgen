@@ -118,14 +118,12 @@ def test_interfaces_response_includes_card_model():
     """The /api/dpdk/interfaces response items must include a
     `card_model` field."""
     src = _src()
-    # Look for the dpdk_interfaces handler's append call.
+    # Every row is made in one place, however the card was found.
     m = re.search(
-        r"interfaces\.append\(\{[\s\S]+?\"card_model\":\s*_detect_nic_model\(pci\)",
+        r"def _card_row\([\s\S]+?\"card_model\":\s*_detect_nic_model\(pci\)",
         src,
     )
-    assert m, (
-        "interfaces.append() doesn't include card_model field"
-    )
+    assert m, "_card_row() doesn't include card_model field"
 
 
 def test_admin_html_renders_card_model_under_vendor():

@@ -118,24 +118,10 @@ def test_b3_dpdk_install_preflight_under_lock():
     fn_start = src.index("def api_admin_install_dpdk():")
     # First lock acquisition inside the handler.
     lock_pos = src.index("with _ADMIN_INSTALL_LOCK:", fn_start)
-    # 1. force-kill logging must appear AFTER lock acquire.
-    #    The msg is Python string-concat across two source lines
-    #    (`"... force-killed previous "` + `"install process ..."`),
-    #    so search for the first half token.
-    force_kill_pos = src.index(
-        "ADMIN INSTALL DPDK] force-killed previous",
-        fn_start,
-    )
-    assert force_kill_pos > lock_pos, (
-        "DPDK install force-kill still outside _ADMIN_INSTALL_LOCK "
-        "— TOCTOU parity with RDMA v0.5.93 not applied"
-    )
-    # 2. RDMA-mutex 409 message must appear AFTER lock too.
-    rdma_mutex_pos = src.index(
-        "RDMA install is in progress; both install paths",
-        fn_start,
-    )
-    assert rdma_mutex_pos > lock_pos, (
+    # One helper now does all three; it must run inside the lock.
+    # (tests/test_admin_console_guards.py checks what it answers.)
+    check_pos = src.index('_install_refusal("dpdk", force)', fn_start)
+    assert check_pos > lock_pos, (
         "DPDK install RDMA mutex check still outside "
         "_ADMIN_INSTALL_LOCK — race window with RDMA install"
     )
@@ -212,19 +198,20 @@ def test_b5_log_rc_inference_helper_exists():
 def test_b5_completion_branch_uses_log_fallback():
     """When systemd_unit is set AND `_systemd_unit_state`
     returns (False, None), the completion branch must fall
-    back to log-body inspection."""
+    back to log-body inspection. It asks _job_result, which does."""
     src = _server_src()
     fn_pos = src.index("def api_admin_upgrade_wheel_log(")
     end_pos = src.index("\n@app.route", fn_pos + 1)
-    body = src[fn_pos:end_pos]
+    assert '_job_result("upgrade")' in src[fn_pos:end_pos]
+    fn_pos = src.index("def _upgrade_unit_result(")
+    body = src[fn_pos:src.index("\ndef ", fn_pos + 1)]
     assert "_infer_upgrade_rc_from_log" in body, (
-        "api_admin_upgrade_wheel_log doesn't call "
-        "_infer_upgrade_rc_from_log — legacy+detached path "
-        "still hits v0.5.368 lie"
+        "the result of an upgrade is not read from its log — "
+        "legacy+detached path still hits v0.5.368 lie"
     )
-    # And the fallback must be gated on the exact reap-unknown
-    # condition (return_code is None + not running).
-    assert "return_code is None" in body
+    # And only when systemd itself has no answer.
+    assert body.index("if running or code is not None:") < \
+        body.index("_infer_upgrade_rc_from_log")
 
 
 def test_b5_marker():

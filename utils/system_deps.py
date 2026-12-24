@@ -63,6 +63,7 @@ Design properties (each pinned by tests/test_system_deps_auto_install.py):
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import shutil
@@ -199,9 +200,66 @@ def _apt_update_first() -> Tuple[bool, str]:
         return False, f"apt-get update raised: {e}"
 
 
-def ensure_rdma_userspace_installed() -> None:
+def _install_packages(pm: str) -> None:
+    """Run the package manager; the outcome goes to the log."""
+    packages = _PACKAGES[pm]
+    _log(logging.INFO,
+         f"perftest missing on {pm} host; installing: "
+         f"{' '.join(packages)}")
+
+    # apt family — refresh index first (best-effort; install
+    # still attempted even if update fails since the index may
+    # be fresh enough from systemd-timer-driven background
+    # updates).
+    if pm == "apt":
+        ok, msg = _apt_update_first()
+        _log(logging.INFO if ok else logging.WARNING, msg)
+
+    cmd = _build_install_cmd(pm, packages)
+    try:
+        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+        r = subprocess.run(
+            cmd, capture_output=True, text=True,
+            timeout=APT_TIMEOUT_SEC, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        _log(logging.WARNING,
+             f"install timed out after {APT_TIMEOUT_SEC}s — "
+             "leaving as-is (operator can retry by restarting "
+             "the service or running the apt command manually)")
+        return
+    except Exception as e:
+        _log(logging.WARNING, f"install subprocess raised: {e}")
+        return
+
+    if r.returncode == 0:
+        # Verify the install actually placed ib_send_bw — apt
+        # has been observed to return 0 even when packages
+        # didn't actually land (broken dependency tree etc.).
+        if _perftest_installed():
+            _log(logging.INFO,
+                 f"perftest installed successfully via {pm}; "
+                 "RDMA features now available without server "
+                 "restart")
+        else:
+            _log(logging.WARNING,
+                 f"{pm} returned rc=0 but ib_send_bw still not "
+                 "on PATH — possible packaging issue, install "
+                 "perftest manually")
+        return
+
+    _log(logging.WARNING,
+         f"{pm} install rc={r.returncode}: "
+         f"{(r.stderr or r.stdout or '').strip()[:300]}")
+
+
+def ensure_rdma_userspace_installed(turn=contextlib.nullcontext) -> None:
     """Server startup self-heal: install perftest + rdma-core +
     libibverbs-dev if missing.
+
+    ``turn()`` is a context manager that is open while the package
+    manager works. The server waits in it for another install and
+    says that this one runs; TimeoutError means its turn never came.
 
     Safe to call from a daemon thread. Never raises. Logs to both
     the standard logger and ``/var/log/netgen-auto-install.log``.
@@ -255,55 +313,10 @@ def ensure_rdma_userspace_installed() -> None:
                  "skipping auto-install (apt-get install needs root)")
             return
 
-        packages = _PACKAGES[pm]
-        _log(logging.INFO,
-             f"perftest missing on {pm} host; installing: "
-             f"{' '.join(packages)}")
-
-        # apt family — refresh index first (best-effort; install
-        # still attempted even if update fails since the index may
-        # be fresh enough from systemd-timer-driven background
-        # updates).
-        if pm == "apt":
-            ok, msg = _apt_update_first()
-            _log(logging.INFO if ok else logging.WARNING, msg)
-
-        cmd = _build_install_cmd(pm, packages)
-        try:
-            env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-            r = subprocess.run(
-                cmd, capture_output=True, text=True,
-                timeout=APT_TIMEOUT_SEC, env=env,
-            )
-        except subprocess.TimeoutExpired:
-            _log(logging.WARNING,
-                 f"install timed out after {APT_TIMEOUT_SEC}s — "
-                 "leaving as-is (operator can retry by restarting "
-                 "the service or running the apt command manually)")
-            return
-        except Exception as e:
-            _log(logging.WARNING, f"install subprocess raised: {e}")
-            return
-
-        if r.returncode == 0:
-            # Verify the install actually placed ib_send_bw — apt
-            # has been observed to return 0 even when packages
-            # didn't actually land (broken dependency tree etc.).
-            if _perftest_installed():
-                _log(logging.INFO,
-                     f"perftest installed successfully via {pm}; "
-                     "RDMA features now available without server "
-                     "restart")
-            else:
-                _log(logging.WARNING,
-                     f"{pm} returned rc=0 but ib_send_bw still not "
-                     "on PATH — possible packaging issue, install "
-                     "perftest manually")
-            return
-
-        _log(logging.WARNING,
-             f"{pm} install rc={r.returncode}: "
-             f"{(r.stderr or r.stdout or '').strip()[:300]}")
+        with turn():
+            _install_packages(pm)
+    except TimeoutError as e:
+        _log(logging.WARNING, f"perftest not installed: {e}")
     except Exception as e:
         # Final safety net — public API contract is "never raises".
         _log(logging.ERROR, f"unexpected error: {e}")

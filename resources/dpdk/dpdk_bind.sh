@@ -444,10 +444,39 @@ bind_to_dpdk() {
     fi
 }
 
+# Other cards that run on this driver. Unloading it takes them down too,
+# and one of them may be the card everybody is connected through.
+other_cards_on_driver() {
+    local driver="$1" pci="$2" entry
+    for entry in "${NETGEN_SYSFS:-/sys}/bus/pci/drivers/$driver/"*:*:*.*; do
+        if [[ -e "$entry" ]] && [[ "${entry##*/}" != "$pci" ]]; then
+            echo "${entry##*/}"
+        fi
+    done
+    return 0
+}
+
+# Unload and load a driver. Returns 1 without touching it when other cards
+# use it, unless force is 1.
+reload_kernel_driver() {
+    local driver="$1" pci="$2" force="${3:-0}" others
+    others=$(other_cards_on_driver "$driver" "$pci" | tr '\n' ' ')
+    if [[ -n "$others" ]] && [[ "$force" -ne 1 ]]; then
+        log_warning "Not reloading $driver, these cards use it too: $others"
+        return 1
+    fi
+    rmmod "$driver" 2>/dev/null || true
+    sleep 2
+    modprobe "$driver" || log_warning "Failed to reload driver $driver"
+    return 0
+}
+
 # Unbind NIC from DPDK (return to kernel driver)
 unbind_from_dpdk() {
     local pci="$1"
     local kernel_driver="${2:-}"
+    local force="${3:-0}"
+    local reload_skipped=false
 
     check_root
 
@@ -587,11 +616,7 @@ unbind_from_dpdk() {
         # If binding failed and this is a Broadcom NIC, try more aggressive recovery
         if [[ $bind_retry -eq 0 ]] && [[ "$is_broadcom" == true ]] && [[ -z "$bound_driver" ]]; then
             log_info "First bind attempt failed for Broadcom NIC, trying driver reload..."
-            rmmod "$kernel_driver" 2>/dev/null || true
-            sleep 2
-            modprobe "$kernel_driver" || {
-                log_warning "Failed to reload driver, continuing with next attempt..."
-            }
+            reload_kernel_driver "$kernel_driver" "$pci" "$force" || reload_skipped=true
             sleep 2
         elif [[ $bind_retry -eq 1 ]] && [[ "$is_broadcom" == true ]] && [[ -z "$bound_driver" ]]; then
             log_info "Second bind attempt failed for Broadcom NIC, trying PCI reset..."
@@ -635,11 +660,7 @@ unbind_from_dpdk() {
             fi
             
             # Reload driver after PCI reset (give it more time)
-            rmmod "$kernel_driver" 2>/dev/null || true
-            sleep 2
-            modprobe "$kernel_driver" || {
-                log_warning "Failed to reload driver after PCI reset..."
-            }
+            reload_kernel_driver "$kernel_driver" "$pci" "$force" || reload_skipped=true
             sleep 3  # Wait longer for driver to be ready
             
             # Check dmesg for firmware errors before retrying
@@ -785,6 +806,9 @@ unbind_from_dpdk() {
         
         return 0
     else
+        if [[ "$reload_skipped" == true ]]; then
+            log_warning "Could not return this card. A server reboot is needed."
+        fi
         # Bind failed or device not bound to expected driver
         # If we successfully unbound from DPDK, consider it a partial success
         if [[ "$was_dpdk_bound" == true ]] && [[ -z "$bound_driver" ]]; then
@@ -966,7 +990,9 @@ Commands:
   show                    Alias for status
 
 Options:
-  --force                 Force binding even if routes exist
+  --force                 bind: go on even if routes exist
+                          unbind: reload the driver even if that takes
+                          other cards down
   --kernel-driver <drv>   Specify kernel driver for unbind (auto-detected if not specified)
   --help, -h              Show this help
 
@@ -1031,12 +1057,17 @@ main() {
             shift
             local pci=""
             local kernel_driver=""
+            local force=0
             
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --kernel-driver)
                         kernel_driver="$2"
                         shift 2
+                        ;;
+                    --force)
+                        force=1
+                        shift
                         ;;
                     --help|-h)
                         usage
@@ -1057,7 +1088,7 @@ main() {
                 exit 1
             fi
             
-            unbind_from_dpdk "$pci" "$kernel_driver"
+            unbind_from_dpdk "$pci" "$kernel_driver" "$force"
             ;;
             
         status|show)

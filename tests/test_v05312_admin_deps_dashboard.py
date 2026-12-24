@@ -176,7 +176,7 @@ def test_install_endpoint_handles_apt_not_found():
     server-side crash."""
     src = _src()
     idx = src.index("def api_admin_deps_install():")
-    body = src[idx:idx + 3000]
+    body = src[idx:src.index("\n@app.route", idx)]
     assert "except FileNotFoundError:" in body
     assert "isn't Debian/Ubuntu" in body
 

@@ -193,6 +193,13 @@ def test_upgrade_endpoint_records_systemd_unit_in_state():
     )
 
 
+def _function(name: str) -> str:
+    m = re.search(rf"\ndef {name}\([\s\S]+?(?=\n\n\ndef |\n\n\n#)",
+                  _SERVER.read_text())
+    assert m, f"{name} not found"
+    return m.group(0)
+
+
 # ─────────────────── 2. status via systemctl, not proc.poll ─────────
 
 
@@ -200,9 +207,13 @@ def test_log_endpoint_uses_systemctl_when_unit_set():
     """When _ADMIN_UPGRADE_STATE has systemd_unit, the log endpoint
     must use systemctl to compute (running, return_code) instead of
     proc.poll() — Popen tracks systemd-run's dispatcher exit, not
-    the unit lifecycle."""
+    the unit lifecycle. The log endpoint and the check for a second
+    upload share _job_result; what it answers is tested in
+    test_admin_console_guards.py."""
     body = _log_endpoint_body()
-    assert "_systemd_unit_state(" in body or "systemctl is-active" in body, (
+    assert '_job_result("upgrade")' in body
+    assert "_upgrade_unit_result(" in _function("_job_result")
+    assert "_systemd_unit_state(" in _function("_upgrade_unit_result"), (
         "Log endpoint still relies on proc.poll() — would report "
         "the upgrade as done immediately (systemd-run --no-block "
         "exits in milliseconds)."
@@ -238,22 +249,18 @@ def test_log_endpoint_skips_server_side_restart_when_detached():
     server-side restart trigger (sh -c 'sleep 2 && systemctl
     restart netgen-server') MUST be skipped — otherwise we get a
     double-restart race where the first restart kills the
-    in-flight netgen-upgrade script."""
-    body = _log_endpoint_body()
-    # The restart-scheduling block must check systemd_unit to gate
-    # whether to spawn the detached restart shell.
-    # Pattern: the existing `subprocess.Popen(["sh", "-c", "sleep 2
-    # && systemctl restart netgen-server"], ...)` block must be
-    # behind a `not systemd_unit` guard.
+    in-flight netgen-upgrade script. The log endpoint itself restarts
+    nothing: reading must not change anything."""
+    assert "systemctl restart" not in _log_endpoint_body()
     m = re.search(
-        r"if return_code == 0[\s\S]+?subprocess\.Popen\(\s*\[\"sh\"",
-        body,
+        r"restart = return_code == 0[\s\S]+?subprocess\.Popen\(\s*\[\"sh\"",
+        _function("_note_upgrade_end"),
     )
     assert m, "Server-side restart trigger block not found"
     guard = m.group(0)
-    assert "not systemd_unit" in guard, (
-        "Server-side restart trigger isn't gated on `not "
-        "systemd_unit` — would race with the netgen-upgrade "
+    assert "not _helper_restarts" in guard, (
+        "Server-side restart trigger isn't gated on the helper that "
+        "restarts by itself — would race with the netgen-upgrade "
         "script's own restart call."
     )
 
@@ -263,13 +270,12 @@ def test_log_endpoint_flags_restart_scheduled_when_detached():
     to know restart_scheduled=True so it switches to polling
     /api/health. Without the flag the client would assume the
     upgrade never finished cleanly."""
-    body = _log_endpoint_body()
-    # After the restart-skip path, restart_scheduled must still be
-    # set to True so the client transitions to /api/health polling.
+    # It follows from the result alone, whoever restarts the server, so the
+    # client transitions to /api/health polling.
     assert re.search(
-        r'elif return_code == 0 and systemd_unit:[\s\S]+?'
-        r'_ADMIN_UPGRADE_STATE\[["\']restart_scheduled["\']\]\s*=\s*True',
-        body,
+        r'"restart_scheduled": bool\([\s\S]+?'
+        r'or not running and return_code == 0\)',
+        _log_endpoint_body(),
     ), (
         "Detached path doesn't set restart_scheduled=True — client "
         "would keep polling the log endpoint forever."
@@ -385,7 +391,6 @@ def test_legacy_path_unchanged_when_systemd_run_unavailable():
     behavior: spawn pip directly + use proc.poll() + server-side
     restart trigger."""
     body = _upgrade_endpoint_body()
-    log_body = _log_endpoint_body()
     # Endpoint: systemd_unit defaults to None when systemd-run not
     # available.
     assert "systemd_unit = None" in body, (
@@ -394,7 +399,8 @@ def test_legacy_path_unchanged_when_systemd_run_unavailable():
     )
     # Log endpoint: when systemd_unit is None, MUST fall back to
     # proc.poll() (else legacy install hosts break entirely).
-    assert "proc.poll()" in log_body, (
+    assert '_job_result("upgrade")' in _log_endpoint_body()
+    assert "proc.poll()" in _function("_job_result"), (
         "Log endpoint dropped the proc.poll() fallback — legacy "
         "install hosts can no longer track upgrade progress."
     )
