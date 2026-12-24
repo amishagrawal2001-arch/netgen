@@ -309,12 +309,12 @@ class TrafficGenClientServerSection():
         remove_interface_button = _tgen_btn("Trash.png", "Delete Port", self.remove_selected_interface)
         action_button_layout.addWidget(remove_interface_button)
 
-        reset_interface_button = _tgen_btn(
+        self.reset_interface_button = _tgen_btn(
             "reset_btn.png", "Reset Interface",
             self.reset_selected_interface,
             fallback_icon="reset.png",
         )
-        action_button_layout.addWidget(reset_interface_button)
+        action_button_layout.addWidget(self.reset_interface_button)
 
         refresh_interface_button = _tgen_btn(
             "refresh.png", "Refresh Interface List",
@@ -459,9 +459,8 @@ class TrafficGenClientServerSection():
             # state until the next full /api/interfaces refresh
             # which v0.5.421 II2 ALSO had to force).
             srv_label = (srv_item.text(1) or "").lower()
-            if server_addr.lower() not in srv_label and \
-                    server_addr.split(":")[0].lower() not in srv_label:
-                continue
+            if srv_label != server_addr.lower():
+                continue  # another server can have a port of the same name
             for j in range(srv_item.childCount()):
                 child = srv_item.child(j)
                 child_label = child.text(0) or ""
@@ -1754,13 +1753,10 @@ class TrafficGenClientServerSection():
             checkbox.setFixedSize(24, 24)  # Set fixed size for checkbox (24x24 is standard checkbox size)
             checkbox.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
-            """checkbox.stateChanged.connect(
-                lambda state, idx=i: self.on_server_checkbox_state_changed(idx, state)
-            )"""
             from functools import partial  # ensure this import is at the top
 
             checkbox.stateChanged.connect(
-                partial(self.on_server_checkbox_state_changed, i)
+                partial(self.on_server_checkbox_state_changed, server_address)
             )
             self.server_tree.setItemWidget(server_item, 2, checkbox)
 
@@ -2701,22 +2697,32 @@ class TrafficGenClientServerSection():
             QMessageBox.warning(self, "No Selection", "Please select one or more interfaces to reset.")
             return
         
-        # Filter to only port items (not server items)
-        port_items = []
+        # The server of each port, in plain values: while the requests run the
+        # tree can be rebuilt, and then its items are gone.
+        targets = []  # [(server address, "TG n - port", port)]
         for item in selected_items:
             parent_item = item.parent()
-            if parent_item:  # Only process child items (ports)
-                port_items.append(item)
-        
-        if not port_items:
+            if not parent_item:  # a server, not a port
+                continue
+            address = parent_item.text(1)
+            server = next((s for s in self.server_interfaces
+                           if s.get("address") == address), None)
+            if server:
+                port_name = item.text(0).strip()
+                targets.append((address, f"TG {server.get('tg_id', '0')} - {port_name}",
+                                port_name))
+
+        if not targets:
             QMessageBox.warning(self, "Invalid Selection", "Please select interface(s), not server(s).")
             return
         
         # Confirm reset
+        listed = "\n".join(f"  • {label}" for _, label, _ in targets)
         reply = QMessageBox.question(
             self, 
             "Confirm Interface Reset", 
-            f"Are you sure you want to reset {len(port_items)} selected interface(s)?\n\n"
+            f"Are you sure you want to reset {len(targets)} selected interface(s)?\n\n"
+            f"{listed}\n\n"
             f"This will:\n"
             f"- Remove all IP addresses from the interface(s)\n"
             f"- Remove all VLAN interfaces associated with the interface(s)\n"
@@ -2730,77 +2736,50 @@ class TrafficGenClientServerSection():
         if reply != QMessageBox.Yes:
             return
         
-        # Get server URL
-        server_url = self.get_server_url(silent=True)
-        if not server_url:
-            QMessageBox.warning(self, "No Server", "No server is available. Please select a server first.")
-            return
-        
         # Process each selected interface
         reset_results = []
         errors = []
         
-        for item in port_items:
-            try:
-                parent_item = item.parent()
-                if not parent_item:
-                    continue
-                
-                # Extract TG ID from the custom widget in column 0
-                tg_id_widget = self.server_tree.itemWidget(parent_item, 0)
-                tg_id = None
-                if tg_id_widget:
-                    tg_id_label = tg_id_widget.findChild(QLabel)
-                    if tg_id_label:
-                        tg_id = tg_id_label.text()
-                
-                # Fallback: get from server_interfaces based on parent item index
-                if not tg_id:
-                    parent_index = self.server_tree.indexOfTopLevelItem(parent_item)
-                    if parent_index >= 0 and parent_index < len(self.server_interfaces):
-                        server = self.server_interfaces[parent_index]
-                        tg_id = f"TG {server.get('tg_id', '0')}"
-                
-                if not tg_id:
-                    continue  # Skip if we can't determine TG ID
-                
-                # Get port name (no bullet prefix since we use icons now)
-                port_name = item.text(0)  # Interface name (e.g., "ens14f1")
-                
-                # Normalize interface name - extract base interface
-                base_interface = port_name
-                if ":" in base_interface:
-                    base_interface = base_interface.rsplit(":", 1)[-1].strip()
-                
-                logger.info(f"[INTERFACE RESET] Resetting interface '{base_interface}' (from port '{port_name}')")
-                
-                # Call the reset API
-                reset_payload = {
-                    "interface": base_interface,
-                    "remove_vlans": True,
-                    "cleanup_physical": True
-                }
-                
-                response = requests.post(f"{server_url}/api/interface/reset", json=reset_payload, timeout=30)
-                
-                if response.status_code == 200:
-                    result_data = response.json()
-                    if result_data.get("success"):
-                        reset_results.append(f"{base_interface}: {result_data.get('message', 'Reset successful')}")
-                        logger.info(f"Interface '{base_interface}' reset successfully")
+        self.reset_interface_button.setEnabled(False)  # a second click would ask again
+        try:
+            for server_url, label, port_name in targets:
+                try:
+                    # Normalize interface name - extract base interface
+                    base_interface = port_name
+                    if ":" in base_interface:
+                        base_interface = base_interface.rsplit(":", 1)[-1].strip()
+                    
+                    logger.info(f"[INTERFACE RESET] Resetting '{label}' on {server_url}")
+                    
+                    # Call the reset API
+                    reset_payload = {
+                        "interface": base_interface,
+                        "remove_vlans": True,
+                        "cleanup_physical": True
+                    }
+                    
+                    response = self._post_off_window(
+                        f"{server_url}/api/interface/reset", reset_payload, timeout=30)
+                    
+                    if response.status_code == 200:
+                        result_data = response.json()
+                        if result_data.get("success"):
+                            reset_results.append(f"{label}: {result_data.get('message', 'Reset successful')}")
+                            logger.info(f"Interface '{label}' reset successfully")
+                        else:
+                            error_msg = result_data.get("message", "Unknown error")
+                            errors.append(f"{label}: {error_msg}")
+                            logger.warning(f"Interface '{label}' reset failed: {error_msg}")
                     else:
-                        error_msg = result_data.get("message", "Unknown error")
-                        errors.append(f"{base_interface}: {error_msg}")
-                        logger.warning(f"Interface '{base_interface}' reset failed: {error_msg}")
-                else:
-                    error_msg = response_reason(response)
-                    errors.append(f"{base_interface}: {error_msg}")
-                    logger.error(f"Interface '{base_interface}' reset failed: {error_msg}")
+                        error_msg = response_reason(response)
+                        errors.append(f"{label}: {error_msg}")
+                        logger.error(f"Interface '{label}' reset failed: {error_msg}")
 
-            except Exception as e:
-                error_msg = f"Error: {str(e)}"
-                errors.append(f"{port_name if 'port_name' in locals() else 'Unknown'}: {error_msg}")
-                logger.error(f"Exception resetting interface: {e}")
+                except Exception as e:
+                    errors.append(f"{label}: Error: {e}")
+                    logger.error(f"Exception resetting interface '{label}': {e}")
+        finally:
+            self.reset_interface_button.setEnabled(True)
         
         # Show results
         if reset_results:
@@ -2818,8 +2797,24 @@ class TrafficGenClientServerSection():
                 self.devices_tab.update_ospf_table()
                 self.devices_tab.update_isis_table()
         else:
-            error_msg = f"Failed to reset all {len(port_items)} interface(s):\n" + "\n".join(errors)
+            error_msg = f"Failed to reset all {len(targets)} interface(s):\n" + "\n".join(errors)
             QMessageBox.critical(self, "Interface Reset Failed", error_msg)
+
+    def _post_off_window(self, url, payload, timeout):
+        """requests.post on a worker thread, so that the window stays usable
+        while the server works."""
+        from PyQt5.QtCore import QEventLoop
+        from traffic_client.stream_logic import _TrafficPostWorker
+        loop = QEventLoop()
+        worker = _TrafficPostWorker(url, payload, timeout)
+        worker.finished.connect(loop.quit)
+        worker.start()
+        loop.exec_()
+        worker.wait()
+        self._keepalive_worker(worker)
+        if worker.error is not None:
+            raise worker.error
+        return worker.response
     
     def get_server_url(self, silent=False):
         """Get the current server URL from selected server or main window."""
@@ -2965,9 +2960,13 @@ class TrafficGenClientServerSection():
             QMessageBox.information(self, "No Ports Selected", "No ports were selected to re-add.")
 
         dialog.accept()
-    def on_server_checkbox_state_changed(self, index, state):
+    def on_server_checkbox_state_changed(self, address, state):
         """Handle state changes for the server selection checkboxes."""
-        server = self.server_interfaces[index]
+        # Not by row: that changes when a server is removed.
+        server = next((s for s in self.server_interfaces
+                       if s.get("address") == address), None)
+        if server is None:
+            return
         if state == Qt.Checked:
             if server not in self.selected_servers:
                 self.selected_servers.append(server)
