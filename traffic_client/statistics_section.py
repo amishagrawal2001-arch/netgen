@@ -1251,6 +1251,8 @@ class TrafficGenClientStatisticsSection():
         if interfaces:
             self._live_ports = {**(getattr(self, "_live_ports", None) or {}),
                                 server_address: interfaces}
+            if hasattr(self, "show_port_states"):
+                self.show_port_states(server, interfaces)
     
     def _on_stream_stats_fetched(self, server, stream_stats):
         """Handle stream stats fetched from background worker."""
@@ -1914,6 +1916,10 @@ class TrafficGenClientStatisticsSection():
             logger.debug(f"[STATS B5] index build skipped: {_idx_exc}")
             _stream_id_index = {}
 
+        # A server that is away says nothing about its streams.
+        offline_tg_ids = {f"TG {s.get('tg_id')}" for s in getattr(self, "server_interfaces", [])
+                          if not s.get("online", True)}
+
         # Track if any stream status changed
         status_changed = False
 
@@ -1980,6 +1986,8 @@ class TrafficGenClientStatisticsSection():
                 logger.info(f"[UPDATE STATS] No match found for interface '{interface}' in streams (available keys: {list(self.streams.keys())[:3]}...)")
                 continue
 
+            if matched_iface.split(" - ")[0] in offline_tg_ids:
+                continue
             matched_streams = self.streams.get(matched_iface, [])
 
             # stream_id_from_table was already read above for the iface
