@@ -450,17 +450,23 @@ ARGS = dict(server_url=SERVERS[1].url, server_explicitly_provided=True)
     assert out["own"] == [1] and out["shown"] == 1
 
 
-def test_a_reload_keeps_the_devices_of_a_server_that_is_down():
+@pytest.mark.parametrize("second", [
+    "SERVERS[1].http.shutdown(); SERVERS[1].http.server_close()",
+    'SERVERS[1].answers[DEVICES] = (500, {"error": "database is locked"})',
+    'SERVERS[1].answers[DEVICES] = (401, {"error": "login needed"})',
+], ids=["down", "500", "401"])
+def test_a_reload_keeps_the_devices_of_a_server_that_does_not_list_them(second):
     """Also the import of devices ends with this reload."""
     out = client("""
     w.devices_tab.reload_devices_from_server(); pump(.3)
     w.save_session(blocking=True, manual=True)
     say(table=[r[0] for r in rows(w.devices_tab.devices_table)],
         file=sorted(read()["devices"]))
-    """, """
+    """, f"""
 SERVERS.append(Server())
-write(servers=2, devices={"kept": device("kept", "TG 1 - ens1f0np0", "id-2"),
-                          "gone": device("gone", "TG 0 - ens1f0np0", "id-1")})
-SERVERS[1].http.shutdown(); SERVERS[1].http.server_close()
+write(servers=2, devices={{"kept": device("kept", "TG 1 - ens1f0np0", "id-2"),
+                          "gone": device("gone", "TG 0 - ens1f0np0", "id-1")}})
+DEVICES = "/api/device/database/devices"
+{second}
 """)
     assert out["table"] == ["kept"] and out["file"] == ["kept"]

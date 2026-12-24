@@ -4525,6 +4525,9 @@ class DevicesTab(QWidget):
                             self.devices = body
                         elif isinstance(body, dict):
                             self.devices = body.get("devices") or []
+                    else:
+                        # A refusal says nothing about its devices.
+                        self.error = response_reason(r)
                 except Exception as exc:
                     self.error = exc
 
