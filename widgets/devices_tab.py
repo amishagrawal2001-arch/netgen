@@ -17,7 +17,7 @@ import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from utils.address_increment import (
-    increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
+    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
     BGPHandler, CONFIG_KEYS, active_families, config_to_send, families_on_server,
@@ -12909,9 +12909,9 @@ class _BulkEditDialog(QDialog):
         if starts.get("mac"):
             if not re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", starts["mac"]):
                 raise ValueError(f"'{starts['mac']}' is not a MAC address.")
-            if is_multicast_mac(starts["mac"]):
-                raise ValueError(f"{starts['mac']} is a multicast address, which no device can have.")
 
+        columns = {"vlan": "VLAN", "ipv4": "IPv4", "ipv4_gw": "IPv4 Gateway",
+                   "loopback": "Loopback IPv4", "mac": "MAC Address"}
         plans = []
         for i, row_idx in enumerate(self._rows):
             plan = {}
@@ -12922,14 +12922,19 @@ class _BulkEditDialog(QDialog):
                         vlan = int(start or "0") + step
                         if vlan > 4094:
                             raise ValueError("the last VLAN is 4094")
-                        plan["VLAN"] = str(vlan)
+                        value = str(vlan)
                     elif key == "mac":
-                        plan["MAC Address"] = self._parent_tab._increment_mac(start, step)
+                        value = self._parent_tab._increment_mac(start, step)
                     else:
-                        column = {"ipv4": "IPv4", "ipv4_gw": "IPv4 Gateway", "loopback": "Loopback IPv4"}[key]
-                        plan[column] = self._parent_tab._increment_ipv4(start, step)
+                        value = self._parent_tab._increment_ipv4(start, step)
                 except ValueError as exc:
                     raise ValueError(f"Not enough for device {i + 1} of {len(self._rows)}: {exc}.") from None
+                if start and key == "mac" and is_multicast_mac(value):
+                    raise ValueError(f"Device {i + 1} of {len(self._rows)}: {value} is a multicast "
+                                     f"address, which no device can have.")
+                if start and key in ("ipv4", "ipv4_gw", "loopback") and not can_be_an_address(value):
+                    raise ValueError(f"Device {i + 1} of {len(self._rows)}: {value} is no address for a device.")
+                plan[columns[key]] = value
 
             # The same for every device
             for p, cb in self._proto_checks.items():

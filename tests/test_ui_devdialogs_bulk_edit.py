@@ -65,18 +65,21 @@ def test_a_value_that_no_device_can_have_is_refused_and_nothing_changes():
     before = copy.deepcopy(devices)
     dt.update_device_table(w.all_devices); dt.devices_table.selectAll()
     open_after = []
-    for fields in (dict(vlan="4093"), dict(vlan="ten"), dict(ipv4="255.255.255.254"), dict(ipv4="10.0.0.300"),
-                   dict(mac="02:00:00:00:00"), dict(mac="01:00:00:00:00:01")):
+    for fields in (dict(vlan="4093"), dict(vlan="ten"), dict(ipv4="223.255.255.254"), dict(ipv4="10.0.0.300"),
+                   dict(mac="02:00:00:00:00"), dict(mac="01:00:00:00:00:01"), dict(mac="02:ff:ff:ff:ff:fe"),
+                   dict(ipv4="0.0.0.0"), dict(ipv4_gw="224.0.0.1"), dict(loopback="127.0.0.1")):
         def todo(dialog):
             fill(dialog, **fields); click_apply(dialog); open_after.append(dialog.isVisible())
         in_the_dialog(todo)
     say(open_after=open_after, texts=[b[2] for b in BOXES], same=before == devices)
     """)
-    assert out["open_after"] == [True] * 6 and out["same"]
+    assert out["open_after"] == [True] * 10 and out["same"]
     for text, part in zip(out["texts"], (
             "device 3 of 3: the last VLAN is 4094", "'ten' is not a VLAN",
-            "device 3 of 3: the IPv4 addresses end at 255.255.255.255",
-            "'10.0.0.300' is not an IPv4 address", "is not a MAC address", "multicast")):
+            "Device 3 of 3: 224.0.0.0 is no address",
+            "'10.0.0.300' is not an IPv4 address", "is not a MAC address",
+            "Device 1 of 3: 01:00:00:00:00:01 is a multicast", "Device 3 of 3: 03:00:00:00:00:00 is a multicast",
+            "0.0.0.0 is no address", "224.0.0.1 is no address", "127.0.0.1 is no address")):
         assert part in text and "Nothing was changed" in text
 
 
