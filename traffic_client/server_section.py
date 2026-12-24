@@ -1558,6 +1558,7 @@ class TrafficGenClientServerSection():
             _GRACE_S_RO = float("inf")
             import time as _time_ro
             _now_ro = _time_ro.monotonic()
+            shown, repainted = [], False
             for row in range(table.rowCount()):
                 name_item = table.item(row, 2)
                 if name_item is None:
@@ -1570,6 +1571,7 @@ class TrafficGenClientServerSection():
                     # Row exists for a stream no longer in self.streams —
                     # leave it alone; a structural refresh will reconcile.
                     continue
+                shown.append(sid)
                 status = stream.get("status", "stopped")
                 color = self._STATUS_TO_COLOR.get(status, "red")
                 # v0.5.405 (audit stats-W4): if operator recently
@@ -1610,10 +1612,14 @@ class TrafficGenClientServerSection():
                     item.setData(Qt.AccessibleTextRole, label)
                     table.setItem(row, 0, item)
                     pushed[sid] = color
+                    repainted = True
                 except Exception as e:
                     logger.warning(
                         f"[STATUS-IN-PLACE] sid={sid} row={row} failed: {e}"
                     )
+            if repainted and hasattr(self, "_set_stream_count_chip"):
+                self._set_stream_count_chip(
+                    sum(pushed.get(sid) == "green" for sid in shown), table.rowCount())
         finally:
             table.blockSignals(was_blocked)
 

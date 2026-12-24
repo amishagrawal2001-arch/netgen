@@ -1762,9 +1762,10 @@ class TrafficGenClientStatisticsSection():
                            if self._should_poll_server(s)]
 
         if not servers_to_poll:
-            if hasattr(self, "update_stream_table"):
-                from PyQt5.QtCore import QTimer
-                QTimer.singleShot(0, lambda: self.update_stream_table())
+            # Only the dots can change. A rebuild every 2 s would be slow and
+            # lose the place in the table.
+            if hasattr(self, "_refresh_stream_status_in_place"):
+                self._refresh_stream_status_in_place()
             return
 
         # Start background worker to fetch stream stats
