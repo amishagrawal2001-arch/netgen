@@ -3959,10 +3959,25 @@ def _row_has_protocol(row, key, label):
 
 def _learns_routes(row, ospf_config, isis_config, ipv6):
     """Does the device get routes of that IP version from OSPF or IS-IS?"""
-    ospf_config = ospf_config or (row or {}).get("ospf_config") or {}
-    return bool(isis_config or _row_has_protocol(row, "isis_config", "IS-IS")
-                or (ospf_config or _row_has_protocol(row, "ospf_config", "OSPF"))
-                and ospf_config.get("ipv6_enabled" if ipv6 else "ipv4_enabled") is not False)
+    from utils.isis import isis_family_is_off
+    row = row or {}
+    ospf_config = ospf_config or row.get("ospf_config") or {}
+    isis_config = isis_config or row.get("isis_config") or {}
+    return bool((ospf_config or _row_has_protocol(row, "ospf_config", "OSPF"))
+                and ospf_config.get("ipv6_enabled" if ipv6 else "ipv4_enabled") is not False
+                or (isis_config or _row_has_protocol(row, "isis_config", "IS-IS"))
+                and not isis_family_is_off("IPv6" if ipv6 else "IPv4", isis_config, row))
+
+
+def _note_the_device(tunnel, dhcp_mode, ipv4, ipv6):
+    """The device's own (address, mask, gateway), for the way to the peers of
+    a tunnel. An older version stored them as if they had been asked for."""
+    if "underlay_route_interface" in tunnel and "device_gateway" not in tunnel:
+        tunnel.pop("underlay_gateway", None)
+        tunnel.pop("local_prefix_len", None)
+    own, mask, tunnel["device_gateway"] = ipv6 if ":" in tunnel["local_ip"] else ipv4
+    own = str(own or "").split("/")[0].strip()
+    tunnel["device_address"] = f"{own}/{mask}" if own and mask and dhcp_mode != "client" else ""
 
 
 def _vxlan_config_of(row):
@@ -4275,18 +4290,23 @@ def _make_lost_tunnels(device_id, device_name, container_name, frr_manager):
             if owner:
                 errors.append(f"VNI {vni} is in use by the tunnel of {owner}")
                 continue
+            wanted, dhcp_mode = dict(tunnel), str(row.get("dhcp_mode") or "").lower()
+            _note_the_device(wanted, dhcp_mode, *(
+                (row.get(f"{ip}_address"), row.get(f"{ip}_mask"), row.get(f"{ip}_gateway")) for ip in ("ipv4", "ipv6")))
+            wanted["device_learns_routes"] = dhcp_mode == "client" or _learns_routes(
+                row, None, None, ":" in tunnel["local_ip"])
             try:
-                made = vxlan_utils.ensure_vxlan_interface(device_id, device_name, tunnel, **where)
+                made = vxlan_utils.ensure_vxlan_interface(device_id, device_name, wanted, **where)
             except TimeoutError as exc:
                 made = {"error": str(exc)}
             _, tunnels, now = stored(vni)
             if not now:
                 if made.get("success"):
-                    vxlan_utils.tear_down_vxlan_interface(device_id, made.get("config") or tunnel, **where)
+                    vxlan_utils.tear_down_vxlan_interface(device_id, made.get("config") or wanted, **where)
             elif not made.get("success"):
                 errors.append(made.get("error") or "see the server log")
             elif now == tunnel:
-                tunnels[tunnels.index(now)] = made.get("config") or tunnel
+                tunnels[tunnels.index(now)] = made.get("config") or wanted
                 device_db.update_device(device_id, {
                     "vxlan_config": {"tunnels": tunnels} if len(tunnels) > 1 else tunnels[0]})
         tunnels = stored()[1]
@@ -4985,6 +5005,12 @@ def start_device():
         dhcp_error = _dhcp_error(result.get("dhcp"))
         if dhcp_error:
             protocol_errors["DHCP"] = dhcp_error
+        if restore_error and not tunnel_error:      # it did not get that far
+            _row = device_db.get_device(device_id) or {}
+            if _row.get("vxlan_enabled") and not all(
+                    vxlan_utils._interface_exists(tunnel["vxlan_interface"])
+                    for tunnel in vxlan_utils.tunnels_of(_row.get("vxlan_config")) if tunnel["enabled"]):
+                tunnel_error = restore_error
         if tunnel_error:
             protocol_errors["VXLAN"] = tunnel_error
         if protocol_errors:
@@ -6735,14 +6761,8 @@ def apply_device():
                     tunnel["underlay_interface"] = interface_normalized
                 if not tunnel.get("overlay_interface"):
                     tunnel["overlay_interface"] = iface_name
-                if "underlay_route_interface" in tunnel and "device_gateway" not in tunnel:
-                    # Stored by an older version, with those of the device as if asked for
-                    tunnel.pop("underlay_gateway", None)
-                    tunnel.pop("local_prefix_len", None)
+                _note_the_device(tunnel, dhcp_mode, (ipv4, ipv4_mask, ipv4_gateway), (ipv6, ipv6_mask, ipv6_gateway))
                 tunnel["underlay_route_interface"] = iface_name
-                _own, _mask, tunnel["device_gateway"] = (
-                    (ipv6, ipv6_mask, ipv6_gateway) if ":" in tunnel["local_ip"] else (ipv4, ipv4_mask, ipv4_gateway))
-                tunnel["device_address"] = f"{_own}/{_mask}" if _own and _mask and dhcp_mode != "client" else ""
                 validation_errors = vxlan_utils.validate_config(tunnel)
                 if validation_errors:
                     error_msg = f"Invalid VXLAN configuration: {validation_errors[0]}"

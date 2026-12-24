@@ -815,6 +815,8 @@ def test_the_way_to_the_peers_is_of_their_ip_version(rig, monkeypatch, local_ip,
 @pytest.mark.parametrize("sent, learns", [
     ({}, False), ({"ospf_config": {"area_id": "0.0.0.0"}}, True), ({"isis_config": {"area_id": "49.0001"}}, True),
     ({"ospf_config": {"area_id": "0.0.0.0", "ipv4_enabled": False, "ipv6_enabled": True}}, False),
+    ({"isis_config": {"area_id": "49.0001", "ipv4_enabled": False, "ipv6_enabled": True}}, False),
+    ({"isis_config": {"area_id": "49.0001", "ipv4_enabled": True, "ipv6_enabled": False}}, True),
     ({"dhcp_mode": "client", "dhcp_config": {"mode": "client"}}, True)])
 def test_apply_says_whether_the_device_learns_routes(rig, monkeypatch, sent, learns):  # noqa: F811
     asked = []
@@ -875,6 +877,50 @@ def test_start_makes_a_tunnel_that_a_reboot_took_away(rig, monkeypatch):  # noqa
     row = rig.srv.device_db.get_device(DEVICE_ID)
     assert (row["vxlan_state"], row["vxlan_last_error"]) == ("Partial", "Cannot find device vlan30")
     assert [t["vni"] for t in vxlan.tunnels_of(row["vxlan_config"])] == [5000, 6000]
+
+
+@pytest.mark.parametrize("local_ip, gateway, address", [
+    ("10.77.0.10", "10.77.0.254", "10.77.0.10/24"), ("2001:db8:77::10", "2001:db8:77::fe", "2001:db8:77::10/64")])
+@pytest.mark.parametrize("older", [True, False])
+def test_start_takes_gateway_and_address_from_the_row(rig, monkeypatch, local_ip, gateway, address, older):  # noqa: F811
+    """An older version stored those of the device as if they had been asked
+    for: after an upgrade and a reboot the way to a peer on the link went over
+    the gateway."""
+    asked = []
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
+                        asked.append(dict(config)) or {"success": True, "interface": "vx", "config": config})
+    monkeypatch.setattr(vxlan, "_interface_exists", lambda _n: False)
+    rig.srv.device_db.update_device(DEVICE_ID, {"ospf_config": {}, "isis_config": {}, "protocols": ["BGP"]})
+    _apply(rig, ipv4="10.77.0.10", ipv4_mask="24", ipv4_gateway="10.77.0.254", ipv6="2001:db8:77::10", ipv6_mask="64",
+           ipv6_gateway="2001:db8:77::fe", vxlan_config={**PLAIN, "local_ip": local_ip}, protocols=["BGP"],
+           ospf_config={}, isis_config={})
+    db = rig.srv.device_db
+    stored = db.get_device(DEVICE_ID)["vxlan_config"]
+    given = {"underlay_gateway": gateway if older else "10.77.0.9", "local_prefix_len": "24"}
+    if older:
+        stored = {k: v for k, v in stored.items() if not k.startswith("device_")}
+    db.update_device(DEVICE_ID, {"vxlan_config": {**stored, **given}})
+    asked.clear()
+    assert "VXLAN" not in (_start(rig).get("protocol_errors") or {})
+    keys = ("underlay_gateway", "local_prefix_len", "device_gateway", "device_address", "device_learns_routes")
+    want = [None, None] if older else list(given.values())
+    assert [asked[0].get(k) for k in keys] == [*want, gateway, address, False]
+    assert [db.get_device(DEVICE_ID)["vxlan_config"].get(k) for k in keys[2:4]] == [gateway, address]
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_start_says_that_a_tunnel_is_missing_without_a_container(rig, monkeypatch, there):  # noqa: F811
+    """With VXLAN as the only protocol the answer was a plain "started"."""
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k: {
+        "success": True, "interface": "vx5000", "config": {**config, "vxlan_interface": "vx5000"}})
+    _apply(rig, vxlan_config=PLAIN, protocols=["VXLAN"], bgp_config={}, ospf_config={}, isis_config={})
+    monkeypatch.setattr(vxlan, "_interface_exists", lambda _n: there)
+
+    def away(*_a, **_k):
+        raise RuntimeError("the FRR image is missing on the server")
+    monkeypatch.setattr("utils.frr_docker.FRRDockerManager", away)
+    said = _start(rig).get("protocol_errors") or {}
+    assert ("FRR image" in said.get("VXLAN", "")) is not there
 
 
 def test_start_blames_the_tunnel_only(rig, monkeypatch):  # noqa: F811
