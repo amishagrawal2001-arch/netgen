@@ -37,6 +37,7 @@ class Host:
         self.other_names = {"enp1s0f0": "eno1",    # what `ip a` calls altname
                             "enp43s0f0": "ens2f0"}
         self.ip_broken = False
+        self.vfio_works = True
         self.answers = []       # (predicate, returncode, stdout[, stderr])
         self.net = tmp_path / "net"
         self.pci = tmp_path / "pci"
@@ -53,6 +54,7 @@ class Host:
         if not (self.pci / pci).exists():
             (self.pci / pci).symlink_to(folder)
         (folder / "class").write_text("0x020000\n")
+        (folder / "vendor").write_text("0x8086\n")
         self.give(pci, driver)
         return folder
 
@@ -91,6 +93,8 @@ class Host:
         self.commands.append(cmd)
         for predicate, code, out, *err in self.answers:
             if predicate(cmd):
+                if cmd[1:2] == ["bind"] and not code and self.vfio_works:
+                    self.give(cmd[2], "vfio-pci")
                 return SimpleNamespace(returncode=code, stdout=out,
                                        stderr="".join(err))
         if cmd[0] == "ip" and self.ip_broken:

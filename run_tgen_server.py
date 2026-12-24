@@ -1261,6 +1261,28 @@ def _not_a_network_card(action, pci):
                     "code": code, "can_force": False}), 400
 
 
+def _is_nvidia(pci):
+    try:
+        return _vendor_id(pci) == "15b3"
+    except Exception:
+        return False
+
+
+def _needs_no_bind(pci, card):
+    """The answer to a bind of an NVIDIA card. A saved bind would take the
+    card away from Linux at the next reboot, so an older one goes."""
+    from utils.dpdk_bind_safety import held_by_dpdk
+    _dpdk_unpersist_bind(pci)
+    _admin_audit("bind", card, rc="not_needed", pci=pci)
+    message = (f"{card} needs no bind: DPDK uses NVIDIA cards with their "
+               f"Linux driver. Nothing was changed.")
+    if held_by_dpdk(pci):
+        message += (f" At the moment Linux does not have {card}. Unbind it to "
+                    f"give it back.")
+    return jsonify({"success": True, "bound": False, "persisted": False,
+                    "message": message}), 200
+
+
 def _card_names(pci):
     """Kernel names of the card at a PCI address; [] when it has none."""
     from utils.dpdk_bind_safety import SafetyCheckError, ifaces_for_pci
@@ -19682,15 +19704,21 @@ def main():
         try:
             with open(f"{sysfs_path}/class") as f:
                 kind = f.read().strip()
+            with open(f"{sysfs_path}/vendor") as f:
+                vendor = f.read().strip().lower()
         except OSError:
-            kind = ""
-        if not kind:
+            kind = vendor = ""
+        if not kind or not vendor:
             print(f"netgen-dpdk-rebind: SKIP {pci} (could not check whether "
                   f"it is a network card)", file=sys.stderr)
             failed.append(pci)
             continue
-        if not kind.startswith("0x02"):
-            print(f"netgen-dpdk-rebind: SKIP {pci} (not a network card) — "
+        wrong = ("not a network card" if not kind.startswith("0x02") else
+                 # Older versions saved them, although nothing was bound.
+                 "DPDK uses NVIDIA cards with their Linux driver"
+                 if vendor == "0x15b3" else "")
+        if wrong:
+            print(f"netgen-dpdk-rebind: SKIP {pci} ({wrong}) — "
                   f"will be cleaned from registry", file=sys.stderr)
             missing.append(pci)
             continue
@@ -19906,7 +19934,8 @@ def dpdk_bind():
     Answers 400 for anything that is not a network card. Answers 409 when
     the card is the management card, when DPDK cannot use it, while an
     install runs or while streams use it. "force": true goes on; the
-    management card also needs its name in "confirm".
+    management card also needs its name in "confirm". An NVIDIA card is
+    left as it is, with "bound": false.
     """
     try:
         import subprocess
@@ -19942,6 +19971,8 @@ def dpdk_bind():
         refused = pci and _not_a_network_card("bind", pci)
         if refused:
             return refused
+        if pci and _is_nvidia(pci):
+            return _needs_no_bind(pci, interface or pci)
 
         # The management card comes first and is checked even with force:
         # forcing past another warning must not skip it.
@@ -20013,6 +20044,17 @@ def dpdk_bind():
                 timeout=30
             )
         
+        from utils.dpdk_bind_safety import held_by_dpdk
+        if result.returncode == 0 and not held_by_dpdk(pci):
+            # Saved, it would be taken from Linux at the next reboot.
+            _admin_audit("bind", interface or pci, force=force, rc="failed",
+                         pci=pci)
+            return jsonify({
+                "success": False,
+                "message": (f"DPDK did not take the card. Its driver is "
+                            f"{_get_driver_from_pci(pci) or 'not known'}."),
+                "output": result.stdout,
+            }), 500
         if result.returncode == 0:
             # v0.5.39: persist the bind so it survives reboot.
             # Best-effort — the runtime bind has already succeeded.

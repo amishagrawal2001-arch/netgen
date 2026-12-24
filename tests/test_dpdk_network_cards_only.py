@@ -1,7 +1,8 @@
-"""Only a network card can be given to DPDK.
+"""What can be given to DPDK, and what is saved for the next reboot.
 
 Bind took the PCI address of any device. With the one of the disk controller
-the server lost its disk.
+the server lost its disk. And it saved an NVIDIA card, which it had left as it
+was: the next reboot took that card away from Linux.
 """
 import json
 import os
@@ -90,6 +91,45 @@ def test_a_network_card_works_as_before(server, kind):
     server.host.give(CARD, "vfio-pci")
     assert post(server, "unbind", pci=CARD)[0] == 200
     assert [c[1] for c in script_calls(server)] == ["bind", "unbind"]
+
+
+# ---- a bind that did not happen ----
+
+MLX = "0000:41:00.0"
+
+
+@pytest.fixture
+def nvidia(server):
+    server.host.card("ens9", MLX, "mlx5_core")
+    (server.host.pci / MLX / "vendor").write_text("0x15b3\n")
+    return server
+
+
+@pytest.mark.parametrize("body", [
+    {"interface": "ens9"}, {"pci": MLX}, {"interface": "ens9", "pci": MLX, **FORCE}])
+def test_an_nvidia_card_is_left_as_it_is_and_not_saved(nvidia, body):
+    nvidia.srv._dpdk_persist_bind(MLX, "vfio-pci", "ens9")      # by an older version
+    status, answer = post(nvidia, "bind", **body)
+    assert (status, answer["success"], answer["bound"], answer["persisted"]) == (
+        200, True, False, False)
+    assert "needs no bind" in answer["message"]
+    assert "Unbind it" not in answer["message"]
+    assert script_calls(nvidia) == [] and saved_binds(nvidia) == []
+
+
+def test_an_nvidia_card_that_a_reboot_took_can_be_given_back(nvidia):
+    nvidia.host.bind_to_dpdk("ens9", MLX)
+    assert "Unbind it to give it back" in post(nvidia, "bind", pci=MLX)[1]["message"]
+    assert post(nvidia, "unbind", pci=MLX)[0] == 200
+    assert script_calls(nvidia)[0][1:3] == ["unbind", MLX]
+
+
+def test_a_card_that_dpdk_did_not_take_is_not_saved(server):
+    server.host.vfio_works = False
+    status, answer = post(server, "bind", interface="ens2f0")
+    assert (status, answer["success"]) == (500, False)
+    assert answer["message"] == "DPDK did not take the card. Its driver is ice."
+    assert saved_binds(server) == []
 
 
 # ---- the scripts, called by hand ----
@@ -197,12 +237,16 @@ def boot(monkeypatch, tmp_path):
     devbind.chmod(0o755)
     devices = tmp_path / "devices"
 
-    def run(**kinds):
-        """{address: class, or None when it can't be read}"""
+    def run(vendor="0x8086\n", **kinds):
+        """{address: class, or None when it can't be read}; `vendor` is the
+        one of the first."""
         for pci, kind in kinds.items():
             (devices / pci).mkdir(parents=True)
             if kind is not None:
                 (devices / pci / "class").write_text(kind)
+            if vendor is not None:
+                (devices / pci / "vendor").write_text(vendor)
+            vendor = "0x8086\n"
         registry.write_text(json.dumps({"binds": [
             {"pci": pci, "driver": "vfio-pci"} for pci in kinds]}))
         text = program.read_text()
@@ -234,6 +278,19 @@ def test_a_saved_address_that_can_not_be_checked_is_left_alone(boot, kind):
     assert r.bound == [f"--bind=vfio-pci {CARD}"]
     assert r.kept == [DISK, CARD], "it can be a card at the next start"
     assert f"{DISK} (could not check" in r.said
+
+
+@pytest.mark.parametrize("kind", ["0x020000\n", "0x020700\n"])
+def test_a_saved_nvidia_card_stays_with_linux(boot, kind):
+    r = boot.run(**{DISK: kind, CARD: "0x020000\n"}, vendor="0x15b3\n")
+    assert r.bound == [f"--bind=vfio-pci {CARD}"]
+    assert r.kept == [CARD] and r.code == 0
+    assert f"{DISK} (DPDK uses NVIDIA cards with their Linux driver)" in r.said
+
+
+def test_a_saved_card_whose_maker_is_not_known_is_left_alone(boot):
+    r = boot.run(**{DISK: "0x020000\n", CARD: "0x020000\n"}, vendor=None)
+    assert r.bound == [f"--bind=vfio-pci {CARD}"] and r.kept == [DISK, CARD]
 
 
 def test_the_program_of_an_older_version_is_replaced(boot):
