@@ -1389,15 +1389,18 @@ class TrafficGeneratorClient(
         edit_menu = QMenu("&Edit", self)
         menu_bar.addMenu(edit_menu)
 
-        copy_stream_action = QAction("Copy Stream", self)
-        copy_stream_action.setShortcut(QKeySequence.Copy)
-        copy_stream_action.triggered.connect(self.copy_selected_stream)
-        edit_menu.addAction(copy_stream_action)
+        # For what is in view: streams or devices.
+        copy_action = QAction("Copy", self)
+        copy_action.setShortcut(QKeySequence.Copy)
+        copy_action.triggered.connect(lambda: self._on_open_tab(
+            "Copy", self.copy_selected_stream, self.copy_selected_device))
+        edit_menu.addAction(copy_action)
 
-        paste_stream_action = QAction("Paste Stream", self)
-        paste_stream_action.setShortcut(QKeySequence.Paste)
-        paste_stream_action.triggered.connect(self.paste_stream_to_interface)
-        edit_menu.addAction(paste_stream_action)
+        paste_action = QAction("Paste", self)
+        paste_action.setShortcut(QKeySequence.Paste)
+        paste_action.triggered.connect(lambda: self._on_open_tab(
+            "Paste", self.paste_stream_to_interface, self.paste_device_to_interface))
+        edit_menu.addAction(paste_action)
 
         edit_menu.addSeparator()
 
@@ -2171,17 +2174,23 @@ class TrafficGeneratorClient(
         """Open the RFC 2544 throughput test dialog from Tools menu."""
         try:
             from widgets.rfc2544_dialog import Rfc2544Dialog
-            # Pick the first online server's address; bail if none.
-            srv = next((s for s in getattr(self, "server_interfaces", [])
+            # The selected server, else the first one that is online.
+            chosen = self._get_selected_servers()
+            srv = next((s for s in chosen or getattr(self, "server_interfaces", [])
                         if s.get("online", True)), None)
             if not srv:
                 from PyQt5.QtWidgets import QMessageBox
                 QMessageBox.warning(
                     self, "No server online",
+                    f"{chosen[0].get('address')} is offline. Select a server that is "
+                    f"online for the RFC 2544 test." if chosen else
                     "Connect to a TGEN server before running the RFC 2544 test."
                 )
                 return
-            dlg = Rfc2544Dialog(self, server_url=str(srv.get("address") or ""))
+            address = str(srv.get("address") or "")
+            port = next((item.text(0).strip() for item in self.server_tree.selectedItems()
+                         if item.parent() and item.parent().text(1) == address), "")
+            dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port)
             dlg.exec_()
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
@@ -2311,6 +2320,17 @@ class TrafficGeneratorClient(
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Help unavailable", f"Could not open guide: {e}")
+
+    def _on_open_tab(self, name, for_streams, for_devices):
+        """Edit > Copy and Paste act on the tab that is open."""
+        tab = self.tab_widget.currentWidget()
+        if tab is self.streams_tab:
+            for_streams()
+        elif tab is self.devices_tab:
+            for_devices()
+        else:
+            self.statusBar().showMessage(
+                f"{name} works on the Streams and Devices tabs.", 5000)
 
     def copy_selected_device(self):
         """Copy the selected device - delegate to devices tab."""

@@ -151,3 +151,125 @@ say(gone=gone, server=w.capture_client.server_url == SERVERS[1].url, entries=ent
     boxes, entries = out["gone"]
     assert "could not be stopped" in boxes[0][2] and entries == [True, True, False]
     assert out["server"] and out["entries"] == [False, True, False]
+
+
+# ── devices to and from a file ──────────────────────────────────────
+
+def test_devices_are_exported_from_the_selected_server():
+    out = client("""
+path = os.path.join(TMP, "devices.json")
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (path, ""))
+select(1)
+t = time.monotonic(); w.export_devices_to_file(); took = time.monotonic() - t
+wait(lambda: BOXES, 5)
+say(took=took, boxes=BOXES, file=json.load(open(path)),
+    first=asked("/api/devices/export", 0))
+""", TWO + """
+ANSWER = {"version": 1, "count": 1, "devices": [{"device_id": "d-1"}]}
+SERVERS[1].answers["/api/devices/export"] = lambda r: (time.sleep(.7), ANSWER)[1]
+""")
+    assert out["file"] == {"version": 1, "count": 1, "devices": [{"device_id": "d-1"}]}
+    assert out["took"] < .5 and out["first"] == []
+    assert out["boxes"][0][1] == "Export Complete" and "1 device(s)" in out["boxes"][0][2]
+
+
+def test_an_export_that_fails_leaves_the_old_file():
+    out = client("""
+path = os.path.join(TMP, "devices.json"); open(path, "w").write("old")
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (path, ""))
+select(0); w.export_devices_to_file(); wait(lambda: BOXES, 5)
+say(boxes=BOXES, file=open(path).read())
+""", 'SERVERS[0].answers["/api/devices/export"] = 500, {"error": "database is locked"}\n')
+    assert out["file"] == "old"
+    assert out["boxes"][0][1] == "Export Failed" and "database is locked" in out["boxes"][0][2]
+
+
+def test_imported_devices_are_shown():
+    out = client("""
+path = os.path.join(TMP, "devices.json")
+json.dump({"devices": [{"device_id": "d-1"}]}, open(path, "w"))
+QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (path, ""))
+select(1); w.import_devices_from_file()
+ok = wait(lambda: w.devices_tab.devices_table.rowCount() == 1, 5)
+say(ok=ok, boxes=BOXES, rows=rows(w.devices_tab.devices_table),
+    first=asked("/api/devices/import", 0))
+""", TWO + """
+def imported(_request):
+    SERVERS[1].answers["/api/device/database/devices"] = {"count": 1, "devices": [
+        {"device_id": "d-1", "device_name": "device1", "interface": "ens1f0np0",
+         "ipv4_address": "192.0.2.5", "status": "Stopped"}]}
+    return {"imported": 1, "failed": 0}
+SERVERS[1].answers["/api/devices/import"] = imported
+""")
+    assert out["ok"] and "device1" in str(out["rows"]) and out["first"] == []
+    assert out["boxes"][-1][1] == "Import Complete"
+
+
+# ── Edit > Copy and Paste ───────────────────────────────────────────
+
+def test_copy_and_paste_act_on_the_tab_that_is_open():
+    out = client("""
+done = []
+for name in ("copy_selected_stream", "paste_stream_to_interface"):
+    setattr(w, name, lambda name=name: done.append(name))
+for name in ("copy_selected_device", "paste_device_to_interface"):
+    setattr(w.devices_tab, name, lambda name=name: done.append(name))
+out = {}
+for name in ("Streams", "Devices", "Topology"):
+    tab(name); del done[:]
+    entry("Copy").trigger(); entry("Paste").trigger()
+    out[name] = list(done)
+keys = [entry("Copy").shortcut() == QKeySequence(QKeySequence.Copy),
+        entry("Paste").shortcut() == QKeySequence(QKeySequence.Paste)]
+say(out=out, keys=keys, bar=w.statusBar().currentMessage())
+""", """
+import traffic_client.main as main
+for name in ("copy_selected_stream", "paste_stream_to_interface"):
+    # Bound when the menu is made, so through the object of the window.
+    setattr(main.TrafficGeneratorClient, name,
+            lambda self, *_a, name=name: self.__dict__[name]())
+""")
+    assert out["out"] == {
+        "Streams": ["copy_selected_stream", "paste_stream_to_interface"],
+        "Devices": ["copy_selected_device", "paste_device_to_interface"],
+        "Topology": []}
+    assert out["keys"] == [True, True] and "Streams and Devices" in out["bar"]
+
+
+# ── RFC 2544 ────────────────────────────────────────────────────────
+
+RFC = """
+from widgets.rfc2544_dialog import Rfc2544Dialog
+SEEN = []
+def seen(d):
+    SEEN.append([d.server_url, d.windowTitle(), d.tx_iface_field.text()])
+    if len(SEEN) == 1:
+        d.tx_iface_field.setText("used0")
+    d.close()
+Rfc2544Dialog.exec_ = seen
+"""
+
+
+def test_rfc_2544_runs_on_the_selected_server_and_port():
+    out = client("""
+select(1, 1); w.show_rfc2544_dialog()
+select(1); w.show_rfc2544_dialog()
+w.server_tree.clearSelection(); w.server_tree.setCurrentItem(None); w.show_rfc2544_dialog()
+select(1); w.server_interfaces[1]["online"] = False; w.show_rfc2544_dialog()
+say(seen=SEEN, urls=[s.url for s in SERVERS], boxes=BOXES)
+""", TWO + RFC)
+    first, second = out["urls"]
+    assert [s[0] for s in out["seen"]] == [second, second, first]
+    assert all(url in title for url, title, _port in out["seen"])
+    # The selected port, the last one of this server, none for another server.
+    assert [s[2] for s in out["seen"]] == ["enp160s0f0np0", "used0", ""]
+    (kind, title, text), = out["boxes"]
+    assert "offline" in text
+
+
+def test_rfc_2544_does_not_start_without_a_port():
+    out = client("""
+d = Rfc2544Dialog(w, server_url=SERVERS[0].url); d._on_start(); pump(.3)
+say(boxes=BOXES, asked=asked("/api/rfc2544/start"))
+""", RFC)
+    assert "TX interface" in out["boxes"][0][2] and out["asked"] == []

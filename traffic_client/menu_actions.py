@@ -995,15 +995,8 @@ class TrafficGenClientMenuAction():
         state (ARP / BGP / OSPF status, lease info, container_id) on
         the server side so the file represents intent."""
         from PyQt5.QtWidgets import QFileDialog
-        import requests, json as _json
-        server_url = None
-        # Prefer the active server URL; fall back to the first
-        # registered one.
-        if hasattr(self, "server_manager") and self.server_manager:
-            try:
-                server_url = self.server_manager.get_server_url()
-            except Exception:
-                server_url = None
+        from traffic_client.dpdk_menu_actions import _DpdkApiWorker
+        server_url = self.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(self, "No Server", "Select a server first.")
             return
@@ -1012,23 +1005,37 @@ class TrafficGenClientMenuAction():
         )
         if not path:
             return
-        try:
-            r = requests.get(f"{server_url}/api/devices/export", timeout=15)
-            if r.status_code != 200:
+
+        def _on_export_done(data, err):
+            if getattr(self, "_is_closing", False):
+                return
+            status = data.pop("_status_code", 0) if data else 0
+            text = data.pop("_full_text", "") if data else ""
+            if err or status != 200 or "devices" not in data:
                 QMessageBox.critical(
                     self, "Export Failed",
-                    f"Server returned HTTP {r.status_code}:\n{r.text[:300]}",
+                    f"The devices of {server_url} could not be exported:\n"
+                    + (err or f"HTTP {status}: {text[:300] or '(empty answer)'}"),
                 )
                 return
-            payload = r.json()
-            with open(path, "w") as f:
-                _json.dump(payload, f, indent=2)
+            try:
+                session_files.write_text(path, json.dumps(data, indent=2))
+            except OSError as exc:
+                QMessageBox.critical(
+                    self, "Export Failed",
+                    f"{path}\ncould not be written: {session_files.reason(exc)}.")
+                return
             QMessageBox.information(
                 self, "Export Complete",
-                f"Exported {payload.get('count', 0)} device(s) to:\n{path}",
+                f"Exported {data.get('count', len(data['devices']))} device(s) "
+                f"of {server_url} to:\n{path}",
             )
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Error", str(exc))
+
+        _worker = _DpdkApiWorker("GET", f"{server_url}/api/devices/export", timeout=15)
+        self._keepalive_worker(_worker)
+        _worker.done.connect(_on_export_done)
+        _worker.start()
+        self.statusBar().showMessage(f"Exporting the devices of {server_url}…", 5000)
 
     def import_devices_from_file(self):
         """File → Import Devices: read a JSON file produced by Export
@@ -1048,12 +1055,7 @@ class TrafficGenClientMenuAction():
         """
         from PyQt5.QtWidgets import QFileDialog
         import json as _json
-        server_url = None
-        if hasattr(self, "server_manager") and self.server_manager:
-            try:
-                server_url = self.server_manager.get_server_url()
-            except Exception:
-                server_url = None
+        server_url = self.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(self, "No Server", "Select a server first.")
             return
@@ -1146,6 +1148,8 @@ class TrafficGenClientMenuAction():
                     self.update_server_tree()
                 except Exception as _tree_exc:
                     logger.debug(f"[IMPORT] server tree refresh skipped: {_tree_exc}")
+            if imported and not getattr(self, "_is_closing", False):
+                self.devices_tab.reload_devices_from_server()
 
         _worker.done.connect(_on_import_done)
         _worker.start()
@@ -1610,6 +1614,15 @@ class TrafficGenClientMenuAction():
         if not path:
             return  # user cancelled
 
+        self._open_session_file(path)
+
+    def _open_session_file(self, path):
+        """Load From and Recent Sessions: ask about unsaved work, load the
+        file and make it the active one. The open session stays as it is
+        when the user cancels or the file can't be read."""
+        if not self._ask_about_unsaved():
+            return
+        open_now = {name: getattr(self, name, None) for name in _SESSION_STATE}
         try:
             self.load_session(session_file_path=path)
         except Exception as exc:
@@ -1625,15 +1638,6 @@ class TrafficGenClientMenuAction():
             self._rebuild_recent_sessions_menu()
             return
 
-        self._open_session_file(path)
-
-    def _open_session_file(self, path):
-        """Load From and Recent Sessions: ask about unsaved work, load the
-        file and make it the active one. The open session stays as it is
-        when the user cancels or the file can't be read."""
-        if not self._ask_about_unsaved():
-            return
-        open_now = {name: getattr(self, name, None) for name in _SESSION_STATE}
         try:
             from utils.recent_sessions import add_recent
             add_recent(path)
