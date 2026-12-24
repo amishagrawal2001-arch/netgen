@@ -793,6 +793,10 @@ class FRRDockerManager:
     is no longer needed and the setup helpers were removed.
     """
 
+    # Kept at ostg-frr for backwards compatibility with already-running
+    # deployments (renaming would orphan in-flight containers).
+    container_prefix = "ostg-frr"
+
     def __init__(self):
         self.client = docker.from_env()
         # v0.5.386 (audit FRR-B4): remember when we last confirmed
@@ -806,11 +810,8 @@ class FRRDockerManager:
         except Exception:
             self._client_last_ok = 0
         self._client_ping_interval = 30.0  # seconds between forced pings
-        # Container prefix kept at ostg-frr for backwards compatibility
-        # with already-running deployments (renaming would orphan
-        # in-flight containers); the image name auto-resolves so the
+        # The image name auto-resolves so the
         # new netgen-frr build works without config edits.
-        self.container_prefix = "ostg-frr"
         self.image_name = _resolve_frr_image(self.client)
 
         # v0.5.418 (audit stream-GG1): the two init blocks below were

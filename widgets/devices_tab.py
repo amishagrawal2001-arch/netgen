@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import (
 )
 
 from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
-from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal, QThread
+from PyQt5.QtCore import QItemSelectionModel, QSize, Qt, QTimer, pyqtSignal, QThread
 import contextlib, os, json,logging,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
@@ -4452,15 +4452,18 @@ class DevicesTab(QWidget):
         put("Loopback IPv6", loopback_ipv6 if loopback_ipv6 else "")
 
     @staticmethod
-    def _add_client_keys(row):
+    def _add_client_keys(row, again=False):
         """v0.5.428: a device this client first sees in the server's database
-        has only the column names. Without its name nothing here finds it."""
+        has only the column names. Without its name nothing here finds it.
+        `again`: another client moved it, and what is here is of before."""
         for key, column in (
             ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
             ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
             ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
             ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"),
         ):
+            if again and key != "Device Name":
+                row.pop(key, None)
             value = str(row.get(column) or ("0" if key == "VLAN" else ""))
             if column in ("ipv4_address", "ipv6_address"):
                 # A DHCP client's is the lease, not one to configure
@@ -4591,7 +4594,7 @@ class DevicesTab(QWidget):
                     # It can be under another card: by an edit here that is
                     # not applied yet, or by one of another client.
                     existing = next(
-                        (d for card in sorted(lists, key=lambda card: card != iface)
+                        (d for card in sorted(lists, key=lambda card: (card != iface, extract_tg(card) != here))
                          for d in (lists[card] if isinstance(lists[card], list) else [])
                          if isinstance(d, dict) and d.get("device_id") == dev_id and (
                              extract_tg(card) == here or d.get("_needs_apply") or d.get("_is_new"))),
@@ -4600,9 +4603,9 @@ class DevicesTab(QWidget):
                     if existing is not None:
                         if existing.get("_needs_apply") or existing.get("_is_new"):
                             continue  # Preserve user's pending edit
-                        if not any(d is existing for d in lists.get(iface, [])):
-                            self._move_to_list(existing, iface)
-                            existing["Interface"] = iface
+                        if existing.get("_applied_at", 0) >= fetched_at:
+                            continue  # the row can be of before that Apply
+                        moved = not any(d is existing for d in lists.get(iface, []))
                         row = {
                             k: v for k, v in keep_pending_removals(existing, dev).items()
                             if not k.startswith("_")
@@ -4611,6 +4614,10 @@ class DevicesTab(QWidget):
                         if "isis_config" in row:
                             existing.pop("is_is_config", None)     # an old copy of it
                         existing.update(row)
+                        if moved:
+                            self._move_to_list(existing, iface)
+                            existing["Interface"] = iface
+                            self._add_client_keys(existing, again=True)
                     else:
                         # Server-side device new to us — add it,
                         # mark as already applied (no _is_new).
@@ -8690,6 +8697,7 @@ class DevicesTab(QWidget):
             # v0.5.428: the address families the server may be running now. The
             # ones turned off in the dialog have to be removed there.
             families_before = {_p: families_on_server(device_info, _p) for _p in ("BGP", "OSPF")}
+            former_iface = device_info.get("Interface")
             iface = self._list_under_card(device_info, iface)
             device_info.update({
                 "Device Name": new_name or device_name,
@@ -8941,8 +8949,13 @@ class DevicesTab(QWidget):
                     f"[EDIT] {handler_attr}.{method_name} raised: {_refresh_exc}"
                 )
 
+        moved = ""
+        if iface != former_iface:
+            self._show_port_too(iface)
+            self.update_device_table()
+            moved = f"It is listed under {iface} now.\n\n"
         QMessageBox.information(self, "Device Updated", 
-                               f"Device '{new_name or device_name}' updated locally.\n\n"
+                               f"Device '{new_name or device_name}' updated locally.\n\n{moved}"
                                f"Click 'Apply' to update on server and save to session.")
 
     def copy_selected_device(self):
@@ -9448,6 +9461,54 @@ class DevicesTab(QWidget):
             # block the table from rendering.
             pass
 
+    def _port_key(self, item):
+        """"TG 0 - ens1" for a port in the server tree, "" for a server."""
+        tree, server = self.main_window.server_tree, item.parent()
+        if server is None:
+            return ""
+        servers = getattr(self.main_window, "server_interfaces", None) or []
+        index = tree.indexOfTopLevelItem(server)
+        if 0 <= index < len(servers):
+            tg_id = f"TG {servers[index].get('tg_id', '0')}"
+        else:       # update_server_tree() shows it in a widget, not in the item
+            widget = tree.itemWidget(server, 0)
+            label = widget.findChild(QLabel) if widget else None
+            tg_id = (label.text().strip() if label else "") or server.text(0).strip()
+        port = item.text(0).replace("• ", "").strip()
+        return f"{tg_id} - {port}" if tg_id and port else ""
+
+    def _show_port_too(self, iface):
+        """The table has only the devices of the ports that are selected in
+        the server tree: select this one with them."""
+        tree = getattr(self.main_window, "server_tree", None)
+        if not tree or not tree.selectedItems():
+            return
+        for server in map(tree.topLevelItem, range(tree.topLevelItemCount())):
+            for port in map(server.child, range(server.childCount())):
+                if self._port_key(port) == iface:
+                    port.setSelected(True)
+
+    def _device_in_row(self, row):
+        """The id of the device in this row, or its name when it has none."""
+        item = self.devices_table.item(row, self.COL["Device Name"])
+        return (item.data(Qt.UserRole) or item.text()) if item else None
+
+    def _selected_cells(self):
+        """{device: its selected columns}"""
+        cells = {}
+        for index in self.devices_table.selectionModel().selectedIndexes():
+            cells.setdefault(self._device_in_row(index.row()), []).append(index.column())
+        return cells
+
+    def _select_cells(self, cells):
+        """By device: a row can have another one after a reload. (selectRow()
+        would leave only the last one selected.)"""
+        cells, selection = dict(cells), self.devices_table.selectionModel()
+        selection.clearSelection()
+        for row in range(self.devices_table.rowCount()):
+            for column in cells.pop(self._device_in_row(row), ()):
+                selection.select(self.devices_table.model().index(row, column), QItemSelectionModel.Select)
+
     def update_device_table(self, all_devices=None):
         """Rebuild the device table based on selected interfaces.
 
@@ -9466,47 +9527,9 @@ class DevicesTab(QWidget):
         self._populating_devices_table = True
         # OPTIMIZATION: Calculate row count first, then set once instead of clear+insertRow
         try:
-            selected_interfaces = set()
             tree = getattr(self.main_window, "server_tree", None)
-            if tree:
-                # OPTIMIZATION: Cache TG ID extraction to avoid repeated lookups
-                tg_id_cache = {}
-                
-                for item in tree.selectedItems():
-                    parent = item.parent()
-                    if parent:
-                        # OPTIMIZATION: Use cached TG ID if available, otherwise extract once
-                        parent_index = tree.indexOfTopLevelItem(parent)
-                        if parent_index not in tg_id_cache:
-                            tg_id = None
-                            # Try fastest method first: server_interfaces lookup
-                            if parent_index >= 0 and hasattr(self.main_window, "server_interfaces"):
-                                if parent_index < len(self.main_window.server_interfaces):
-                                    server = self.main_window.server_interfaces[parent_index]
-                                    tg_id = f"TG {server.get('tg_id', '0')}"
-                            
-                            # Fallback: Extract from custom widget (slower)
-                            if not tg_id:
-                                tg_id_widget = tree.itemWidget(parent, 0)
-                                if tg_id_widget:
-                                    tg_id_label = tg_id_widget.findChild(QLabel)
-                                    if tg_id_label:
-                                        tg_id = tg_id_label.text().strip()
-                            
-                            # Last resort: text(0)
-                            if not tg_id:
-                                tg_id = parent.text(0).strip()
-                            
-                            tg_id_cache[parent_index] = tg_id
-                        else:
-                            tg_id = tg_id_cache[parent_index]
-                        
-                        port_name = item.text(0).replace("• ", "").strip()
-                        if tg_id and port_name:
-                            interface_key = f"{tg_id} - {port_name}"
-                            selected_interfaces.add(interface_key)
-                            logging.debug(f"[DEVICE TABLE] Selected interface: '{interface_key}'")
-            
+            selected_interfaces = {self._port_key(item) for item in tree.selectedItems()} - {""} if tree else set()
+
             logging.debug(f"[DEVICE TABLE] Selected interfaces: {selected_interfaces}, All device keys: {list(all_devices.keys())}")
 
             interfaces_to_show = selected_interfaces or list(all_devices.keys())
@@ -9527,6 +9550,7 @@ class DevicesTab(QWidget):
                         devices_to_add.append((iface, device))
                         total_rows += 1
             
+            selected_cells = self._selected_cells()
             # Set row count once instead of multiple insertRow calls
             self.devices_table.setRowCount(total_rows)
             
@@ -9662,6 +9686,7 @@ class DevicesTab(QWidget):
                     self.devices_table.setSortingEnabled(True)
                     from utils.table_sort_state import restore_sort_state
                     restore_sort_state(self.devices_table, _devices_sort_state)
+                self._select_cells(selected_cells)
             finally:
                 # Re-enable table updates after bulk population
                 self.devices_table.setUpdatesEnabled(True)
@@ -11101,17 +11126,16 @@ class DevicesTab(QWidget):
                     QMessageBox.No,
                 )
                 if _reply == QMessageBox.Yes:
-                    _force_rows = set()
+                    _forced = {}
                     for _row, _dev_info, _det in _force_retry_candidates:
                         _dev_info["_force_apply"] = True
                         _dev_info.pop("_apply_error", None)
                         _dev_info.pop("_apply_error_details", None)
                         _dev_info["_needs_apply"] = True
-                        _force_rows.add(_row)
+                        _forced[_dev_info.get("device_id") or _dev_info.get("Device Name")] = [
+                            self.COL["Device Name"]]
                     try:
-                        self.devices_table.clearSelection()
-                        for _r in _force_rows:
-                            self.devices_table.selectRow(_r)
+                        self._select_cells(_forced)
                         # Give the worker cleanup below a beat to run
                         # (finish handler is still executing) before
                         # firing the next apply on the same worker slot.
@@ -12510,6 +12534,8 @@ class DevicesTab(QWidget):
             # dict uses the table-column names as keys (verified via
             # update_device_data_in_memory's mapping).
             device[k] = v
+            if k == "IPv4 Gateway":
+                device["Gateway"] = v       # BGP Apply sends this one
 
         if not protocol_overrides:
             return

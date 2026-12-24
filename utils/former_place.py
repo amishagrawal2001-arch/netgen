@@ -139,8 +139,12 @@ def link_of(name: str) -> Any:
     return Link(own, below, master[1] if master else "")
 
 
-def is_missing(name: str) -> bool:
-    return bool(_ip("link", "show", name).returncode)
+def is_there(name: str) -> Any:
+    """None when Linux does not tell."""
+    try:
+        return not _ip("link", "show", name).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def is_there_for(device_id: str, address: str) -> bool:

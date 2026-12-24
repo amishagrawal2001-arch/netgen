@@ -4125,6 +4125,8 @@ def _stop_former_dhcp(device_id, left, addresses=True, frr=True):
 def _add_default_route(device_id, device_name, gateway):
     """The default route of a device with BGP, over its gateway, in FRR."""
     try:
+        # The request can be older than the last Apply, or name the former one.
+        gateway = (device_db.get_device(device_id) or {}).get("ipv4_gateway") or gateway
         # v0.5.385 (audit BGP-A4): scope the default
         # route to the device's VRF so the per-device
         # `router bgp <asn> vrf <name>` instance can
@@ -4174,21 +4176,47 @@ def _add_default_route(device_id, device_name, gateway):
         logging.error(f"[BGP ROUTE BG] Error for {device_name}: {e}")
 
 
+def _other_devices(device_id):
+    return [row for row in device_db.get_all_devices(limit=None, strict=True) if row.get("device_id") != device_id]
+
+
+def _addresses_in_use(others, now, tunnels):
+    """{address: what needs it}, for one that the device no longer has.
+    `tunnels`: its own."""
+    from utils import dpdk_bind_safety
+    from utils.former_place import address_of
+    starts = [(tunnel, {address.ip for address in now.addresses} | now.loopbacks) for tunnel in tunnels]
+    for row in others:
+        its_own = {address_of(row.get(column)) for column in (
+            "ipv4_address", "ipv6_address", "loopback_ipv4", "loopback_ipv6")}
+        starts += [(tunnel, its_own) for tunnel in vxlan_utils.tunnels_of(row.get("vxlan_config"))]
+    # (A tunnel starts at the address of its own device if that has it too.)
+    needed = {address_of(tunnel.get("local_ip")): f"the tunnel with VNI {tunnel['vni']} starts at it"
+              for tunnel, its_own in starts if address_of(tunnel.get("local_ip")) not in its_own}
+    needed[address_of(dpdk_bind_safety._clean_address(_this_connection()[1]))] = "the server is reached at it"
+    for address in now.addresses:
+        needed.pop(address.ip, None)
+    return needed
+
+
 def _leave_former_place(device_id, row, now, tunnels):
     """Take a device away from the card, VLAN and addresses that its row or its
     container has and it no longer has `now`, see utils.former_place. Returns
     (its container ran and was removed, what could not be cleaned up)."""
     import docker.errors
-    from utils import dpdk_bind_safety, former_place
+    from utils import former_place
     from utils.docker_outage import docker_reason, try_docker
     from utils.frr_docker import FRRDockerManager
 
+    has_one = bool(row.get("protocols") or row.get("dhcp_mode"))
+
     def _containers():
-        manager, there = FRRDockerManager(), []
+        # (A device without a protocol does not wait for a Docker that hangs.)
+        client, there = FRRDockerManager().client if has_one else docker.from_env(timeout=5), []
         for mode in ("client", "static"):
             try:
-                there.append(manager.client.containers.get(
-                    manager._get_container_name(device_id, None, dhcp_mode=mode)))
+                there.append(client.containers.get(
+                    FRRDockerManager._get_container_name(FRRDockerManager, device_id, dhcp_mode=mode)))
             except docker.errors.NotFound:
                 pass
         return there
@@ -4196,10 +4224,10 @@ def _leave_former_place(device_id, row, now, tunnels):
     ran, containers = False, []
     try:
         try:
-            containers = try_docker(_containers) if row.get("protocols") or row.get("dhcp_mode") else _containers()
+            containers = try_docker(_containers) if has_one else _containers()
         except Exception:
             # One without a protocol has none, and works without Docker.
-            if (row.get("protocols") or row.get("dhcp_mode")) and former_place.find(row, [], now):
+            if has_one and former_place.find(row, [], now):
                 raise
         found = former_place.find(row, containers, now)
         if not found:
@@ -4225,16 +4253,9 @@ def _leave_former_place(device_id, row, now, tunnels):
                 if container.status == "running":
                     former_place.move_default_route(
                         container, device_id, [one for place in found for one in place.gateways], gateway)
-        others = [other for other in device_db.get_all_devices(limit=None, strict=True)
-                  if other.get("device_id") != device_id]
-        needed = {former_place.address_of(tunnel.get("local_ip")): f"the tunnel with VNI {tunnel['vni']} starts at it"
-                  for tunnel in [*tunnels, *(tunnel for other in others
-                                             for tunnel in vxlan_utils.tunnels_of(other.get("vxlan_config")))]}
-        needed[former_place.address_of(dpdk_bind_safety._clean_address(_this_connection()[1]))] = (
-            "the server is reached at it")
-        for address in now.addresses:
-            needed.pop(address.ip, None)
-        return ran, former_place.leave(device_id, found, row, now, others, needed, _server_needs)
+        others = _other_devices(device_id)
+        return ran, former_place.leave(
+            device_id, found, row, now, others, _addresses_in_use(others, now, tunnels), _server_needs)
     except Exception as exc:
         logging.error(f"[DEVICE APPLY] Cleaning up the former place of {device_id}", exc_info=True)
         return ran, [str(exc)]
@@ -5991,7 +6012,8 @@ def configure_isis():
         # device added through Add IS-IS; that is not an interface.
         # A device not in the DB yet is judged by the request's VLAN.
         from utils.isis import isis_active_route_pools, resolve_isis_interface
-        device_row = device_db.get_device(device_id) or {"vlan": data.get("vlan")}
+        device_row = device_db.get_device(device_id) or (
+            {"vlan": data["vlan"]} if data.get("vlan") not in (None, "") else {})
         isis_config["interface"] = resolve_isis_interface(
             isis_config, device_row, interface, use_stored=False)
 
@@ -6567,6 +6589,21 @@ def apply_device():
         if refused:
             return refused
 
+        # Before anything changes: Force Apply removes the row of the device
+        # that has the place, and then this one could not go there.
+        from utils import former_place
+        _row = (device_db.get_device(device_id) or {}) if device_id else {}
+        _was = former_place.of_row(_row)
+        moves = bool(_was.interface) and (_was.card, str(_row.get("vlan") or "0")) != (
+            former_place.card_of(interface_normalized), str(vlan or "0"))
+
+        def _stays_where_it_was(reason):
+            logging.error(f"[DEVICE APPLY] {device_name} ({device_id}) stays on {_was.interface}: {reason}")
+            return jsonify({"error": f"{reason}. The device stays on {_was.interface}."}), 400
+
+        if moves and former_place.is_there(interface_normalized) is False:
+            return _stays_where_it_was(f"The server has no interface {interface_normalized}")
+
         # --- Multi-device-on-same-interface validation gate -------------
         # Two devices can share a physical NIC only via different VLAN
         # tags (each ends up on its own vlanN subinterface, which can
@@ -6761,16 +6798,6 @@ def apply_device():
             bgp_config = _bgp_left if bgp_config else {}
         # What the database keeps of the three configs.
         _stored_row = device_db.get_device(device_id) if device_id else None
-        # v0.5.428: neighbors the device no longer has. FRR kept them, and
-        # once the row is written no later Apply knows about them either.
-        if bgp_config and (_stored_row or {}).get("bgp_config"):
-            from utils.bgp import bgp_config_neighbor_names
-            _kept = bgp_config_neighbor_names(dict(bgp_config, route_pools=None))
-            _dropped = [n for n in bgp_config_neighbor_names(dict(_stored_row["bgp_config"], route_pools=None))
-                        if n not in _kept]
-            _err = _bgp_drop_neighbors(device_id, _stored_row, _dropped, _kept) if _dropped else None
-            if _err is not None:
-                return jsonify(_err[0]), _err[1]
         if ospf_config:
             ospf_config = _ospf_config_without_family_timers(
                 keep_ipv4_deleted(ospf_config, (_stored_row or {}).get("ospf_config")))
@@ -7045,7 +7072,7 @@ def apply_device():
                     else:
                         logging.warning(f"[DEVICE APPLY] Failed to create VLAN interface {iface_name}: {vlan_result.stderr}")
                         result["vlan_created"] = False
-                        vlan_error = str(vlan_result.stderr).strip().rstrip(".")
+                        vlan_error = str(vlan_result.stderr).strip().rstrip(".") or "see the server log"
                 else:
                     # VLAN interface already exists - verify it's linked to correct parent
                     link_output = check_result.stdout
@@ -7127,15 +7154,22 @@ def apply_device():
             except Exception as e:
                 logging.warning(f"[DEVICE APPLY] Error creating VLAN interface {iface_name}: {e}")
                 result["vlan_created"] = False
-                vlan_error = str(e)
+                vlan_error = ("the server did not answer in time" if isinstance(e, subprocess.TimeoutExpired)
+                              else str(e) or "see the server log")
 
-        from utils import former_place
-        former_interface = _interface_of_device(_stored_row or {})
-        if former_interface not in ("", iface_name_for_commands) and former_place.is_missing(iface_name_for_commands):
-            reason = (f"VLAN {vlan} could not be created on {interface_normalized}: {vlan_error or 'see the server log'}"
-                      if vlan and vlan != "0" else f"The server has no interface {interface_normalized}")
-            logging.error(f"[DEVICE APPLY] {device_name} ({device_id}) stays on {former_interface}. {reason}")
-            return jsonify({"error": f"{reason}. The device stays on {former_interface}."}), 400
+        if moves and vlan_error and not former_place.is_there(iface_name_for_commands):
+            return _stays_where_it_was(f"VLAN {vlan} could not be created on {interface_normalized}: {vlan_error}")
+
+        # v0.5.428: neighbors the device no longer has. FRR kept them, and
+        # once the row is written no later Apply knows about them either.
+        if bgp_config and (_stored_row or {}).get("bgp_config"):
+            from utils.bgp import bgp_config_neighbor_names
+            _kept = bgp_config_neighbor_names(dict(bgp_config, route_pools=None))
+            _dropped = [n for n in bgp_config_neighbor_names(dict(_stored_row["bgp_config"], route_pools=None))
+                        if n not in _kept]
+            _err = _bgp_drop_neighbors(device_id, _stored_row, _dropped, _kept) if _dropped else None
+            if _err is not None:
+                return jsonify(_err[0]), _err[1]
 
         # Before the addresses: it takes those of the interface away.
         former_dhcp = str((_stored_row or {}).get("dhcp_mode") or "").lower()
@@ -7167,17 +7201,24 @@ def apply_device():
         # The device can come from another card or VLAN, or have had another
         # address. All of that stayed, and FRR went on with it.
         container_ran, kept_configs = False, {}     # what the new one needs and the request does not have
+        from utils.frr_docker import FRRDockerManager
+        _router_id = "" if dhcp_mode == "client" or loopback_ipv4 else (
+            FRRDockerManager._derive_router_id_from_device_id(None, device_id))
+        # (The gateways of a DHCP client come with its lease.)
+        _of_the_lease = _stored_row if former_dhcp == dhcp_mode == "client" else {}
+        place_now = former_place.place(
+            iface_name_for_commands, interface_normalized, vlan, [(ipv4, ipv4_mask), (ipv6, ipv6_mask)],
+            [loopback_ipv4 or _router_id, loopback_ipv6],
+            [ipv4_gateway or _of_the_lease.get("ipv4_gateway"), ipv6_gateway or _of_the_lease.get("ipv6_gateway")])
+
+        def _something_needs(address):
+            """Step 4 also removes what is in the network of the new address."""
+            needed = _addresses_in_use(_other_devices(device_id), place_now, vxlan_utils.tunnels_of(vxlan_config))
+            return former_place.address_of(address) in needed or bool(_server_needs([iface_name_for_commands]))
+
         if _stored_row:
-            from utils.frr_docker import FRRDockerManager
-            _router_id = "" if dhcp_mode == "client" or loopback_ipv4 else (
-                FRRDockerManager._derive_router_id_from_device_id(None, device_id))
-            # (The gateways of a DHCP client come with its lease.)
-            _of_the_lease = _stored_row if former_dhcp == dhcp_mode == "client" else {}
-            container_ran, _left = _leave_former_place(device_id, _stored_row, former_place.place(
-                iface_name_for_commands, interface_normalized, vlan, [(ipv4, ipv4_mask), (ipv6, ipv6_mask)],
-                [loopback_ipv4 or _router_id, loopback_ipv6],
-                [ipv4_gateway or _of_the_lease.get("ipv4_gateway"), ipv6_gateway or _of_the_lease.get("ipv6_gateway")]),
-                vxlan_utils.tunnels_of(vxlan_config))
+            container_ran, _left = _leave_former_place(
+                device_id, _stored_row, place_now, vxlan_utils.tunnels_of(vxlan_config))
             if _left:
                 apply_warnings.append({
                     "code": "former_place_left",
@@ -7345,7 +7386,8 @@ def apply_device():
                         # Only remove same-subnet strays; leave cross-
                         # subnet addresses (pool anchors, etc.) alone
                         if _existing_net.network_address == _new_net.network_address \
-                                and _existing_net.prefixlen == _new_net.prefixlen:
+                                and _existing_net.prefixlen == _new_net.prefixlen \
+                                and not _something_needs(_cidr):
                             logging.info(
                                 f"[DEVICE APPLY] Removing stale same-subnet IPv4 "
                                 f"{_cidr} on {iface_name_for_commands} before "
@@ -7508,7 +7550,8 @@ def apply_device():
                         # subnet addresses (deliberate multi-net)
                         # alone.
                         if (_existing_net6.network_address == _new_net6.network_address
-                                and _existing_net6.prefixlen == _new_net6.prefixlen):
+                                and _existing_net6.prefixlen == _new_net6.prefixlen
+                                and not _something_needs(_cidr6)):
                             logging.info(
                                 f"[DEVICE APPLY] Removing stale same-subnet IPv6 "
                                 f"{_cidr6} on {iface_name_for_commands} before "

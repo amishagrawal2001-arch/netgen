@@ -152,7 +152,7 @@ def test_a4_uses_singleton_frr_manager():
     not FRRDockerManager() per call."""
     src = _read("run_tgen_server.py")
     _idx = src.index("v0.5.385 (audit BGP-A4)")
-    body = src[_idx:_idx + 3000]
+    body = src[_idx:src.index("\ndef ", _idx)]
     assert "from utils.frr_docker import frr_manager as _fm" in body
     assert "FRRDockerManager()" not in body
 
