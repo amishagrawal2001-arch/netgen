@@ -26895,7 +26895,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     #toast-host { position: fixed; bottom: 16px; right: 16px; left: 16px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; z-index: 50; pointer-events: none; }
     .toast { background: #1f2937; color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 13px; max-width: 480px; pointer-events: auto; display: flex; gap: 12px; align-items: flex-start; overflow-wrap: anywhere; }
     .toast.bad { background: #7f1d1d; }
-    .toast button { background: none; border: 1px solid rgba(255,255,255,0.6); min-height: 0; padding: 0 8px; }
+    .toast button { background: none; border: 1px solid rgba(255,255,255,0.6); min-height: 0; padding: 0 8px; flex: none; white-space: nowrap; }
 
     /* Narrow screens: every table row becomes a small block with named values. */
     @media (max-width: 760px) {
@@ -27766,16 +27766,16 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // Only cards that must leave their Linux driver need vfio and IOMMU. null: cards not loaded yet.
     const needsVfio = () => !cards.length ? null : cards.some(i => !isNvidia(i) && !isManagement(i) && !hasNoDpdkDriver(i));
     // Why DPDK can take no such card, or ''. The software can be complete all the same.
-    function iommuMissing(d) {
+    function iommuMissing(d, inBox) {
       const io = (d || {}).iommu || {};
       if (io.enabled !== false) return '';
       return io.requested ? 'IOMMU is asked for at boot, but it is off. Turn on VT-d or AMD-Vi in the BIOS.'
-        : 'IOMMU is off on this server. Turn it on under "DPDK (fast traffic)", then reboot the server.';
+        : `IOMMU is off on this server. Turn it on ${inBox ? 'below' : 'under "DPDK (fast traffic)"'}, then reboot the server.`;
     }
 
     function renderDpdk(d) {
       const s = dpdkState(d), k = d.dpdk || {}, h = d.hugepages || {}, vendor = k.vendor_copy;
-      const blocked = s.ready && needsVfio() ? iommuMissing(d) : '';
+      const blocked = s.ready && needsVfio() ? iommuMissing(d, true) : '';
       setPill($('p-dpdk'), blocked ? 'warn' : s.level, blocked ? 'Needs IOMMU' : s.pill);
       setText($('dpdk-line'), blocked ? `The software is ready, but DPDK cannot take ${cards.some(isNvidia) ? 'every' : 'a'} card yet. ${blocked}` : s.line);
       const versionNote = k.version_mismatch ? tone('warn', `, netgen needs ${k.target_version || 'another version'}`) : '';

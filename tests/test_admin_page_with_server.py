@@ -246,7 +246,7 @@ def test_dpdk_is_not_called_ready_while_no_card_can_be_bound():
     pill, line, said, sent = dpdk_part([card()], OFF)
     assert pill == "Needs IOMMU"
     assert "The software is ready, but DPDK cannot take a card yet." in line
-    assert "Turn it on" in line and "Ready for fast traffic" not in line
+    assert "Turn it on below" in line and "Ready for fast traffic" not in line
     assert said.startswith("DPDK cannot take ens2f0 yet. IOMMU is off")
     assert sent == 0
 
