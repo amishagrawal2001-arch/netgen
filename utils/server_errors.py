@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import requests
 
-MAX_REASON = 200
+# Long enough for a refusal that names two dangers, short enough for a dialog.
+MAX_REASON = 600
 
 
 def _short(text) -> str:
@@ -16,10 +17,15 @@ def response_reason(response) -> str:
     Never raises (a proxy or crash page is not JSON)."""
     try:
         body = response.json()
-        text = body.get("error") if isinstance(body, dict) else None
     except Exception:  # noqa: BLE001
-        text = None
-    return _short(text) if text else f"the server returned HTTP {response.status_code}"
+        body = None
+    return body_reason(body, response.status_code)
+
+
+def body_reason(body, status) -> str:
+    """The same for an answer that is already read."""
+    text = (body.get("error") or body.get("message")) if isinstance(body, dict) else None
+    return _short(text) if text else f"the server returned HTTP {status}"
 
 
 def protocol_errors(response) -> dict:

@@ -44,6 +44,7 @@ from traffic_client.stream_control import TrafficGenClientStreamControl
 from traffic_client.dpdk_menu_actions import TrafficGenClientDPDKMenuActions
 from traffic_client.rdma_menu_actions import TrafficGenClientRDMAMenuActions
 from traffic_client.server_retry_workers import ServerRetryWorker, HealthCheckWorker, ConnectionManager
+from utils import server_login
 from utils.server_manager import ServerManager
 from utils.device_server_migration import DeviceServerMigration
 
@@ -474,6 +475,7 @@ class TrafficGeneratorClient(
             # Create server entry with initial online status (will be updated when tree fetches interfaces)
             server_entry = {"tg_id": tg_id, "address": self.server_url, "online": True}
             self.server_interfaces.append(server_entry)
+            server_login.add(self.server_url)   # load_session() asks it already
             logger.info(f"Using server from command line: {self.server_url} (TG {tg_id})")
             logger.info(f"Skipped loading servers from session.json (only connecting to {self.server_url})")
         

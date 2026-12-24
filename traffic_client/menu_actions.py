@@ -7,6 +7,8 @@ from PyQt5.QtWidgets import QTableWidgetItem
 import uuid
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import logging
+from utils import server_login
+from utils.server_errors import response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -240,38 +242,12 @@ class TrafficGenClientMenuAction():
             self.server_interfaces.append(server_entry)
             existing.add(full_url)
 
-            # v0.5.372 (audit client-auth-token-leak-monkey-patch):
-            # register this server's host as trusted so the module-
-            # level requests wrapper injects the bearer token for
-            # its URLs. Non-registered hosts (Ollama, LLM, GitHub)
-            # continue to get NO token forwarded.
-            #
-            # v0.5.373 (audit client-multi-server-auth-token-routing):
-            # also forward the per-server auth_token from the Add-
-            # Server dialog so multi-server labs with distinct
-            # bearers per server actually route correctly. Fallback
-            # to env-var NETGEN_AUTH_TOKEN when no per-server token
-            # was entered.
-            try:
-                import requests as _rq
-                from urllib.parse import urlparse as _urlparse
-                _host = (_urlparse(full_url).hostname or "").lower()
-                _tok = entry.get("auth_token") or None
-                if _host and hasattr(_rq, "_netgen_register_server_host"):
-                    _rq._netgen_register_server_host(_host, token=_tok)
-            except Exception:
-                pass
+            # The token is kept until the client closes, not on disk.
+            server_login.add(full_url, token=entry.get("auth_token"))
             if connect_now:
                 added.append(full_url)
             else:
                 added_offline.append(full_url)
-
-            # Auth token (session-only — not persisted to disk) for /api/*
-            auth = entry.get("auth_token", "")
-            if auth:
-                if not hasattr(self, "_server_auth_tokens"):
-                    self._server_auth_tokens = {}
-                self._server_auth_tokens[full_url] = auth
 
             # Forgive a prior remove
             if full_url in self.removed_servers:
@@ -737,19 +713,8 @@ class TrafficGenClientMenuAction():
             self.server_interfaces = [{"tg_id": i, "address": server} for i, server in enumerate(servers)]
             logger.info(f"Loaded servers: {self.server_interfaces}")
 
-            # v0.5.372 (audit client-auth-token-leak-monkey-patch):
-            # register each loaded server host so the requests
-            # wrapper injects the bearer token for its URLs.
-            try:
-                import requests as _rq
-                from urllib.parse import urlparse as _urlparse
-                if hasattr(_rq, "_netgen_register_server_host"):
-                    for _s in self.server_interfaces:
-                        _host = (_urlparse(_s.get("address", "")).hostname or "").lower()
-                        if _host:
-                            _rq._netgen_register_server_host(_host)
-            except Exception:
-                pass
+            for server in servers:
+                server_login.add(server)
         except FileNotFoundError:
             logger.info("server_interfaces.txt not found. Starting with an empty server list.")
             self.server_interfaces = []
@@ -3559,7 +3524,7 @@ class TrafficGenClientMenuAction():
                 )
                 return (
                     f"❌ TG {tg_id} ({hostname}): HTTP reboot failed "
-                    f"(HTTP {r.status_code} — {r.text[:120]})"
+                    f"(HTTP {r.status_code} — {response_reason(r)})"
                 )
         except requests.exceptions.RequestException as exc:
             logger.info(
