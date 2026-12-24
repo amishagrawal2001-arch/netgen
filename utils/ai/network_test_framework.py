@@ -18,8 +18,8 @@ import uuid
 logger = logging.getLogger(__name__)
 
 
-class TestStatus(Enum):
-    """Test execution status"""
+class TestStatus(str, Enum):
+    """Test execution status. A str, because the report is sent as JSON."""
     PENDING = "pending"
     RUNNING = "running"
     PASSED = "passed"

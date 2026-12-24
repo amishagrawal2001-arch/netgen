@@ -47,6 +47,27 @@ def test_interface_settings_of_a_device_without_any_address(monkeypatch):
     assert not [e for e in errors if "not defined" in str(e)], errors
 
 
+def test_the_report_of_a_test_suite_reaches_the_client(monkeypatch):
+    """It was made, and the answer was still "Error running tests: 500"."""
+    from dataclasses import asdict
+
+    import flask
+    import utils.device_database
+    from utils.ai.network_test_framework import NetworkTestFramework
+    monkeypatch.setattr(utils.device_database, "DeviceDatabase", lambda *a, **k: SimpleNamespace(
+        get_device=lambda _id: {"device_name": "d1", "device_type": "frr_container", "interface": "eth9"}))
+    it = NetworkTestFramework()
+    ids = list(it.test_cases)[:2]
+    assert ids
+    report = it.run_test_suite(ids, "id-1", "d1", "mine")
+    app = flask.Flask("x")
+    with app.test_request_context():
+        sent = flask.jsonify(asdict(report)).get_json()
+    assert sent["total_tests"] == len(ids)
+    states = {r["status"] for r in sent["test_results"]}
+    assert states and states <= {"passed", "failed", "skipped", "error"}
+
+
 @pytest.mark.parametrize("path", ["utils/ai/network_test_framework.py", "utils/ai/test_plan_generator.py",
                                   "utils/frr_docker.py", "utils/dhcp.py", "utils/device_database.py",
                                   "widgets/install_server_dialog.py", "scripts/tarball/netgen-install"])
