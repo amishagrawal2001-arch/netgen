@@ -879,14 +879,24 @@ def test_start_makes_a_tunnel_that_a_reboot_took_away(rig, monkeypatch):  # noqa
     assert [t["vni"] for t in vxlan.tunnels_of(row["vxlan_config"])] == [5000, 6000]
 
 
-@pytest.mark.parametrize("local_ip, gateway, address", [
-    ("10.77.0.10", "10.77.0.254", "10.77.0.10/24"), ("2001:db8:77::10", "2001:db8:77::fe", "2001:db8:77::10/64")])
+IN_THE_TUNNEL = {"underlay_gateway": "10.77.0.254", "local_prefix_len": "24"}
+LOST = {"ipv4_mask": "23", "ipv4_gateway": "", "ipv6_mask": "63", "ipv6_gateway": ""}
+
+
+@pytest.mark.parametrize("local_ip, row, gateway, address", [
+    ("10.77.0.10", {}, "10.77.0.254", "10.77.0.10/24"),
+    ("10.77.0.10", LOST, "10.77.0.254", "10.77.0.10/24"),
+    # (changed since, and the tunnel was not)
+    ("10.77.0.10", {"ipv4_mask": "16", "ipv4_gateway": "10.77.0.1"}, "10.77.0.1", "10.77.0.10/16"),
+    ("2001:db8:77::10", {}, "2001:db8:77::fe", "2001:db8:77::10/64"),
+    ("2001:db8:77::10", LOST, "", "2001:db8:77::10/63")])
 @pytest.mark.parametrize("older", [True, False])
-@pytest.mark.parametrize("lost", [True, False])
-def test_start_knows_gateway_and_address_of_the_device(rig, monkeypatch, local_ip, gateway, address, older, lost):  # noqa: F811
-    """An older version stored those of the device as if they had been asked
-    for: after an upgrade and a reboot the way to a peer on the link went over
-    the gateway. And its BGP tab took them out of the row."""
+def test_start_knows_gateway_and_address_of_the_device(
+        rig, monkeypatch, local_ip, row, gateway, address, older):  # noqa: F811
+    """An older version stored the IPv4 ones of the device in each tunnel, as
+    if they had been asked for: after an upgrade and a reboot the way to a peer
+    on the link went over the gateway, and an IPv6 peer behind the gateway had
+    none. And its BGP tab took them out of the row."""
     asked = []
     monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
                         asked.append(dict(config)) or {"success": True, "interface": "vx", "config": config})
@@ -897,15 +907,17 @@ def test_start_knows_gateway_and_address_of_the_device(rig, monkeypatch, local_i
            ospf_config={}, isis_config={})
     db = rig.srv.device_db
     stored = db.get_device(DEVICE_ID)["vxlan_config"]
-    given = {"underlay_gateway": gateway if older else "10.77.0.9", "local_prefix_len": address.split("/")[1]}
     if older:
         stored = {k: v for k, v in stored.items() if not k.startswith("device_")}
-    db.update_device(DEVICE_ID, {"vxlan_config": {**stored, **given}, **({
-        "ipv4_mask": "23", "ipv4_gateway": "", "ipv6_mask": "63", "ipv6_gateway": ""} if lost else {})})
+    else:       # what Apply noted counts, whatever the row says
+        gateway, address = stored["device_gateway"], stored["device_address"]
+        assert (gateway, address.split("/")[0]) == (
+            "2001:db8:77::fe" if ":" in local_ip else "10.77.0.254", local_ip)
+    db.update_device(DEVICE_ID, {"vxlan_config": {**stored, **IN_THE_TUNNEL}, **row})
     asked.clear()
     assert "VXLAN" not in (_start(rig).get("protocol_errors") or {})
     keys = ("underlay_gateway", "local_prefix_len", "device_gateway", "device_address", "device_learns_routes")
-    want = [None, None] if older else list(given.values())
+    want = [None, None] if older else list(IN_THE_TUNNEL.values())
     assert [asked[0].get(k) for k in keys] == [*want, gateway, address, False]
     assert [db.get_device(DEVICE_ID)["vxlan_config"].get(k) for k in keys[2:4]] == [gateway, address]
 

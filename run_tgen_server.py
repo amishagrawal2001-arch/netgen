@@ -3971,7 +3971,8 @@ def _learns_routes(row, ospf_config, isis_config, ipv6):
 
 def _of_an_older_version(tunnel):
     """It stored mask and gateway of the device as local_prefix_len and
-    underlay_gateway, as if they had been asked for."""
+    underlay_gateway, as if they had been asked for: the IPv4 ones, also for a
+    tunnel over IPv6."""
     return "underlay_route_interface" in tunnel and "device_gateway" not in tunnel
 
 
@@ -4298,9 +4299,11 @@ def _make_lost_tunnels(device_id, device_name, container_name, frr_manager):
                 continue
             wanted, dhcp_mode = dict(tunnel), str(row.get("dhcp_mode") or "").lower()
             if _of_an_older_version(tunnel):
-                _note_the_device(wanted, dhcp_mode, *((
-                    row.get(f"{ip}_address"), tunnel.get("local_prefix_len") or row.get(f"{ip}_mask"),
-                    tunnel.get("underlay_gateway") or row.get(f"{ip}_gateway")) for ip in ("ipv4", "ipv6")))
+                ipv4, ipv6 = ([row.get(f"{ip}_{what}") for what in ("address", "mask", "gateway")]
+                              for ip in ("ipv4", "ipv6"))
+                if not ipv4[2]:     # the BGP tab of that version took mask and gateway out of the row
+                    ipv4[1:] = tunnel.get("local_prefix_len") or ipv4[1], tunnel.get("underlay_gateway") or ipv4[2]
+                _note_the_device(wanted, dhcp_mode, ipv4, ipv6)
             wanted["device_learns_routes"] = dhcp_mode == "client" or _learns_routes(
                 row, None, None, ":" in tunnel["local_ip"])
             try:
