@@ -924,7 +924,7 @@ OWN_TABLES = ("devices", "streams", "route_pools", "dhcp_pools")
 TAKEN_OVER, TAKEN_FROM = ".data-taken-over", ".data-taken-from"
 NOT_USED = "not used"       # in TAKEN_OVER: people went on without it
 # In a folder from which something is still to be taken over: the names of
-# that. Without this file it is everything.
+# that, with a zero byte between them. Without this file it is everything.
 MISSING = ".data-missing"
 PART_COPY = ".taking-over-"
 OLD_FOLDER_AGE_S = 3600
@@ -1059,21 +1059,47 @@ def _merge_table(con: sqlite3.Connection, name: str) -> None:
     def columns(schema):
         return {r[1]: r for r in con.execute(f'pragma {schema}.table_info("{name}")')}
     old, new = columns("old"), columns("main")
-    for column, info in old.items():
-        if column not in new:
-            con.execute(f'alter table main."{name}" add column "{column}" {info[2]}')
-    taken = list(old)
+    for column, (_, _, kind, not_null, default, _) in old.items():
+        if column in new:
+            continue
+        # The new server doesn't look at a column that is there, so its
+        # default has to come along. Some are not possible in an old table.
+        rule = (" not null" if not_null else "") + (f" default {default}" if default else "")
+        add = f'alter table main."{name}" add column "{column}" {kind}'
+        try:
+            con.execute(add + rule)
+        except sqlite3.OperationalError:
+            con.execute(add)
+    if not old:
+        return
+    rest = ""
     keys = [c for c, info in old.items() if info[5]]
-    if len(keys) == 1 and old[keys[0]][2].upper() == "INTEGER" and \
-            con.execute(f'select 1 from main."{name}" limit 1').fetchone():
-        # Running numbers: the same one means something else on each side.
-        taken.remove(keys[0])
-        rest = f' except select {_names(taken)} from main."{name}"'
-    else:
-        rest = ""
-    if taken:
-        con.execute(f'insert or ignore into main."{name}" ({_names(taken)}) '
-                    f'select {_names(taken)} from old."{name}"{rest}')
+    if len(keys) == 1 and old[keys[0]][2].upper() == "INTEGER":
+        rest = _make_room(con, name, keys[0], [c for c in old if c != keys[0]])
+    con.execute(f'insert or ignore into main."{name}" ({_names(old)}) '
+                f'select {_names(old)} from old."{name}" as was{rest}')
+
+
+def _make_room(con: sqlite3.Connection, name: str, number: str, others: list) -> str:
+    """Running numbers: the same one means something else on each side, and
+    the server takes the highest one for the newest. So what main has gets
+    higher ones than all of old. Returns the condition that leaves out what
+    is on both sides."""
+    here, before = (con.execute(f'select max("{number}") from {schema}."{name}"').fetchone()[0]
+                    for schema in ("main", "old"))
+    if here is None or before is None:
+        return ""
+    rest = ""
+    if others:
+        con.execute("drop table if exists temp.on_both_sides")
+        con.execute(f'create temp table on_both_sides as select {_names(others)} from old."{name}" '
+                    f'intersect select {_names(others)} from main."{name}"')
+        con.execute(f"create index temp.on_both_sides_all on on_both_sides ({_names(others[:60])})")
+        same = " and ".join(f'both."{c}" is was."{c}"' for c in others)
+        rest = f" where not exists (select 1 from temp.on_both_sides as both where {same})"
+    # Higher than every number there is, so none is used twice on the way.
+    con.execute(f'update main."{name}" set "{number}" = "{number}" + ?', (max(here, before, 0),))
+    return rest
 
 
 def _names(columns) -> str:
@@ -1094,6 +1120,21 @@ def _data_files(folder: Path) -> list:
     return [f for f in found if not f.name.startswith(PART_COPY)]
 
 
+def _data_folders(folder: Path) -> list:
+    """The folders in those places. Somebody may have opened them for others."""
+    return [Path(where) for name in DATA_FOLDERS if not (folder / name).is_symlink()
+            for where, _, _ in os.walk(folder / name)]
+
+
+def _make_folder(src: Path, dst: Path) -> None:
+    """The folder with the owner and the rights of another."""
+    if dst.is_symlink():
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    os.chown(dst, src.stat().st_uid, src.stat().st_gid)
+    shutil.copymode(src, dst)
+
+
 def _copy_whole(src: Path, dst: Path) -> None:
     """Copy next to it and then put it in place, so that a stop in the middle
     leaves no half of it. A link stays a link."""
@@ -1112,28 +1153,42 @@ def _copy_whole(src: Path, dst: Path) -> None:
         Path(name).unlink(missing_ok=True)
 
 
-def _take_over_data(old: Path, install_root: Path, only=()):
-    """Bring devices, streams and settings into the new folder, or only the
-    parts with these names. What is there already stays. One part that fails
+def _still_missing(old: Path) -> list:
+    """The names of what is still to be taken over from this folder; [""] when
+    it is nothing any more, [] when it is everything."""
+    try:
+        return [os.fsdecode(name) for name in (old / MISSING).read_bytes().split(b"\0")]
+    except OSError:
+        return []
+
+
+def _take_over_data(old: Path, install_root: Path):
+    """Bring devices, streams and settings into the new folder, or what is
+    still missing of them. What is there already stays. One part that fails
     does not stop the others. Returns (names of what came over, {name: error})."""
-    taken, errors = [], {}
+    taken, errors, only = [], {}, _still_missing(old)
     data = {name: (_merge_database, old / name) for name in (DEVICES, *DATABASES)
             if (old / name).is_file() and (old / name).stat().st_size}
+    data.update((str(f.relative_to(old)), (_make_folder, f)) for f in _data_folders(old))
     data.update((str(f.relative_to(old)), (_copy_whole, f)) for f in _data_files(old))
     left = [name for name in data if not only or name in only]
 
     def note():
-        """What is still to do, for the next installation if this one ends."""
+        """What is still to do, for the next installation if this one ends.
+        On a full disk the list from before stays, which has more in it."""
+        new = old / (MISSING + ".new")
         try:
-            (old / MISSING).write_text("\n".join([*left, *errors]))
-        except OSError:         # a full disk: then it is everything again
-            (old / MISSING).unlink(missing_ok=True)
+            new.write_bytes(b"\0".join(os.fsencode(name) for name in [*left, *errors]))
+            os.replace(new, old / MISSING)
+        except OSError:
+            pass
 
     def part(name, work, *args):
         for pause in (0.5, 2, 5, 0):
             try:
                 work(*args)
-                taken.append(name)
+                if work is not _make_folder:
+                    taken.append(name)
             except Exception as exc:
                 # sqlite does not always wait for the old server by itself.
                 if pause and isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
@@ -1143,18 +1198,21 @@ def _take_over_data(old: Path, install_root: Path, only=()):
             return
 
     note()
+    noted = time.monotonic()
     while left:                 # the devices first: the server is running
         work, src = data[left[0]]
         dst = install_root / left[0]
         if work is _copy_whole and src.is_symlink() and dst.is_dir() \
                 and not dst.is_symlink() and not any(dst.iterdir()):
             dst.rmdir()         # the package's empty folder
-        if work is _merge_database or not os.path.lexists(dst):
+        if work is not _copy_whole or not os.path.lexists(dst):
             part(left[0], work, src, dst)
         del left[0]
-        note()
-    if not errors:
-        (old / MISSING).unlink(missing_ok=True)
+        # There can be thousands of files, and one that is there is not
+        # copied again anyway.
+        if not left or work is _merge_database or time.monotonic() - noted > 1:
+            note()
+            noted = time.monotonic()
     return taken, errors
 
 
@@ -1199,10 +1257,7 @@ def _bring_data_over(before: Optional[Path], install_root: Path) -> None:
         elif taken:
             logger.info("[DATA] ✓ Kept from the version before: the settings and own files.")
     for when, path in aside:
-        try:
-            only = (path / MISSING).read_text().split("\n")
-        except OSError:
-            only = []
+        only = _still_missing(path)
         # One that a version since removed had taken over is from before that.
         if (path / TAKEN_OVER).exists() or (
                 not only and _own_rows(install_root) and not (short_lived and when > recent)):
@@ -1212,7 +1267,7 @@ def _bring_data_over(before: Optional[Path], install_root: Path) -> None:
                            f"used. Delete the folder if nobody needs them.")
             continue
         had = _devices(install_root)
-        taken, errors = _take_over_data(path, install_root, only)
+        taken, errors = _take_over_data(path, install_root)
         if errors:
             logger.error(f"[DATA] Not everything in {path} could be taken over: "
                          f"{_listed(errors)}. It stays there.")
@@ -1229,6 +1284,7 @@ def _bring_data_over(before: Optional[Path], install_root: Path) -> None:
         os.sync()           # a power cut must not leave only the mark
         for path in done:
             (path / TAKEN_OVER).write_text(text)
+            (path / MISSING).unlink(missing_ok=True)
 
 
 def _devices(folder: Path) -> int:
@@ -1236,7 +1292,8 @@ def _devices(folder: Path) -> int:
 
 
 def _listed(errors: dict) -> str:
-    return "; ".join(f"{name}: {text}" if name else text for name, text in errors.items())
+    text = "; ".join(f"{name}: {text}" if name else text for name, text in errors.items())
+    return text.encode("utf-8", "replace").decode()     # a file can have any name
 
 
 def _report_failure(before: Optional[Path], install_root: Path, errors: dict) -> None:

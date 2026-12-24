@@ -289,6 +289,98 @@ def test_one_damaged_part_does_not_stop_the_others(install):
     assert len(list(install.tmp.glob("netgen-server.data-*"))) == 1
 
 
+def test_the_order_of_events_stays(install):
+    """The server takes the entry with the highest number for the newest. One
+    entry that the old server stored in the new folder was enough to sort
+    those from before by their text."""
+    old, new = install.old / "database.db", install.root / "database.db"
+    con = database(old, [])
+    con.executemany("insert into device_events (event) values (?)",
+                    [("Idle",), ("Connect",), ("Up",), ("Active",), ("Up",)])
+    con.commit()
+    con.close()
+    con = database(new, [])
+    con.executemany("insert into device_events (event) values (?)", [("Down",), ("Again",)])
+    con.commit()
+    con.close()
+
+    def by_number():
+        con = sqlite3.connect(new)
+        try:
+            return [r[0] for r in con.execute("select event from device_events order by id")]
+        finally:
+            con.close()
+    everything_there = ["Idle", "Connect", "Up", "Active", "Up", "Down", "Again"]
+    assert install() == 0
+    assert by_number() == everything_there
+    (install.old / ".data-taken-over").unlink()         # once more
+    assert install() == 0
+    assert by_number() == everything_there
+    con = sqlite3.connect(new)
+    con.execute("insert into device_events (event) values ('last')")
+    con.commit()
+    con.close()
+    assert by_number() == [*everything_there, "last"]
+
+
+def test_a_column_that_comes_along_keeps_its_default(install):
+    """The new server doesn't look at a column that is there already, so
+    devices added later had no type and counted as somebody else's."""
+    con = database(install.old / "database.db")
+    con.execute("alter table devices add column device_type text default 'frr_container'")
+    con.execute("alter table devices add column running integer not null default 0")
+    con.commit()
+    con.close()
+    con = sqlite3.connect(install.old / "database.db")
+    con.execute("create table made (name text primary key, at text not null default current_timestamp, "
+                "must text not null)")
+    con.execute("insert into made (name, must) values ('a', 'b')")
+    con.commit()
+    con.close()
+    con = database(install.root / "database.db", ["r3"])
+    con.execute("create table made (name text primary key)")
+    con.execute("insert into made values ('c')")
+    con.commit()
+    con.close()
+    assert install() == 0
+    con = sqlite3.connect(install.root / "database.db")
+    con.execute("insert into devices (device_id) values ('r4')")
+    rows = con.execute("select device_id, device_type, running from devices order by 1").fetchall()
+    made = con.execute("select name, must from made order by 1").fetchall()
+    con.close()
+    assert rows == [(n, "frr_container", 0) for n in ("r1", "r2", "r3", "r4")]
+    assert made == [("a", "b"), ("c", None)]
+
+
+def test_a_file_with_a_name_from_another_system(install, monkeypatch):
+    """Its name could not be written into the list of what is still to do,
+    and nothing was taken over, at every upgrade again."""
+    database(install.old / "database.db").close()
+    # macOS doesn't store such a name, so it is only in the listing.
+    odd, real = os.fsdecode(b"share/netgen/pytest_scripts/pr\xfcfung\n1.py"), install.mod._data_files
+    monkeypatch.setattr(install.mod, "_data_files",
+                        lambda f: real(f) + ([f / odd] if f != install.root else []))
+    assert install() == 0
+    assert devices(install.root / "database.db") == ["r1", "r2"]
+    aside, = install.tmp.glob("netgen-server.data-*")
+    assert install.mod._still_missing(aside) == [odd]
+    assert any(l.startswith("[ERROR] [DATA]") and "pr?fung" in l for l in install.lines)
+
+
+def test_a_folder_that_others_may_write_into(install):
+    old, new = (r / "share/netgen/pytest_scripts" for r in (install.old, install.root))
+    (old / "mine").mkdir(parents=True)
+    (old / "mine/a.py").write_text("a\n")
+    (old / "empty").mkdir()
+    new.mkdir(parents=True)             # the package's
+    for path, mode in ((old, 0o2777), (old / "mine", 0o775), (old / "empty", 0o770)):
+        path.chmod(mode)
+    assert install() == 0
+    assert [stat.S_IMODE(p.stat().st_mode) for p in (new, new / "mine", new / "empty")] == \
+        [stat.S_IMODE(p.stat().st_mode) for p in (old, old / "mine", old / "empty")]
+    assert stat.S_IMODE((new / "mine").stat().st_mode) == 0o775
+
+
 # ── with the commands that the client really runs on the server ─────
 
 
@@ -386,6 +478,46 @@ def test_an_upgrade_after_one_that_took_nothing_over(server, code, names):
     server.install(keeps())
     assert server.folders() == ["netgen-server", "netgen-server.bak"], "never cleaned up"
     assert devices(server.server / "database.db") == ["r1", "r2", *(names or ())]
+
+
+def remove(server, name):
+    con = sqlite3.connect(server.server / "database.db")
+    con.execute("delete from devices where device_id = ?", (name,))
+    con.commit()
+    con.close()
+
+
+def test_killed_and_then_started_again_by_hand(server):
+    """The devices were there already, so the user went on with them."""
+    server.install(keeps("mod._copy_whole = lambda *a: os._exit(137)"), ok=False)
+    assert devices(server.server / "database.db") == ["r1", "r2"]
+    remove(server, "r1")
+    script = server.server / "bin/netgen-install"
+    script.write_text(keeps())
+    subprocess.run(["sh", str(script)], check=True, capture_output=True)
+    assert devices(server.server / "database.db") == ["r2"], "it came back"
+    assert everything(server.server)
+    server.install(keeps())
+    assert server.folders() == ["netgen-server", "netgen-server.bak"]
+    assert devices(server.server / "database.db") == ["r2"]
+
+
+def test_a_disk_without_room_for_the_mark(server):
+    """Everything was over, only that could not be written down."""
+    server.install(keeps("""
+good = pathlib.Path.write_text
+def write_text(self, *a, **k):
+    if self.name == mod.TAKEN_FROM:
+        self.touch()
+        raise OSError(28, "No space left on device")
+    return good(self, *a, **k)
+pathlib.Path.write_text = write_text"""))
+    assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
+    remove(server, "r1")
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r2"], "it came back"
+    server.install(keeps())
+    assert server.folders() == ["netgen-server", "netgen-server.bak"]
 
 
 def test_two_failed_upgrades_in_a_row(server):
