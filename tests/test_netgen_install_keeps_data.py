@@ -6,6 +6,7 @@ the next installation removed."""
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -24,18 +25,27 @@ def database(path: Path, names=("r1", "r2")):
     path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(path)
     con.execute("pragma journal_mode=wal")
-    con.execute("create table devices (device_name text)")
-    con.executemany("insert into devices values (?)", [(n,) for n in names])
+    con.execute("create table if not exists devices (device_id text primary key, device_name text)")
+    con.execute("create table if not exists device_events "
+                "(id integer primary key autoincrement, event text)")
+    con.executemany("insert into devices values (?, ?)", [(n, n) for n in names])
+    con.executemany("insert into device_events (event) values (?)", [(f"{n} added",) for n in names])
     con.commit()
     return con
 
 
-def devices(path: Path):
+def devices(path: Path, column="device_name", table="devices"):
+    if not path.exists():
+        return None
     con = sqlite3.connect(path)
     try:
-        return [r[0] for r in con.execute("select device_name from devices order by 1")]
+        return [r[0] for r in con.execute(f"select {column} from {table} order by 1")]
     finally:
         con.close()
+
+
+def events(path: Path):
+    return devices(path, "event", "device_events")
 
 
 @pytest.fixture
@@ -55,8 +65,10 @@ def test_devices_streams_and_settings_are_kept(install):
     secret = install.old / ".netgen_ai_server_settings.env"
     secret.write_text("OSTG_AI_API_KEY=x\n")
     secret.chmod(0o600)
-    before = install.old / "database.db.before-restore.20261224"
-    before.write_bytes(b"x")
+    copies = [install.old / f"database.db.{n}" for n in (
+        "before-restore.20261224", "backup", "backup.20261201120000")]
+    for copy in copies:
+        copy.write_bytes(b"x")
     script = install.old / "share/netgen/pytest_scripts/mine/test_1.py"
     script.parent.mkdir(parents=True)
     script.write_text("pass\n")
@@ -69,7 +81,7 @@ def test_devices_streams_and_settings_are_kept(install):
     assert kept.read_text() == secret.read_text()
     assert stat.S_IMODE(kept.stat().st_mode) == 0o600
     assert (install.root / "share/netgen/pytest_scripts/mine/test_1.py").read_text() == "pass\n"
-    assert (install.root / before.name).read_bytes() == b"x"
+    assert all((install.root / c.name).read_bytes() == b"x" for c in copies)
     assert any("[DATA]" in l and "2 device(s)" in l for l in install.lines)
     assert devices(install.old / "database.db") == ["r1", "r2"], "the way back is gone"
     assert not list(install.root.rglob(".taking-over-*"))
@@ -105,7 +117,7 @@ def test_what_the_old_server_writes_afterwards_stays(install, monkeypatch):
 
     def change(*_a, **_k):
         con = sqlite3.connect(install.root / "database.db")
-        con.execute("insert into devices values ('r3')")
+        con.execute("insert into devices values ('r3', 'r3')")
         con.commit()
         con.close()
     monkeypatch.setattr(install.mod, "_setup_frr_image", change)
@@ -113,11 +125,20 @@ def test_what_the_old_server_writes_afterwards_stays(install, monkeypatch):
     assert devices(install.root / "database.db") == ["r1", "r2", "r3"]
 
 
-def test_devices_that_are_there_already_are_not_replaced(install):
-    database(install.old / "database.db", ["older"]).close()
-    database(install.root / "database.db", ["today"]).close()
+def test_what_the_new_folder_has_already_is_newer_and_stays(install):
+    """The old server, which still runs, stored a device there first."""
+    database(install.old / "database.db", ["r1", "r2"]).close()
+    con = database(install.root / "database.db", ["r3"])
+    con.execute("insert into devices values ('r1', 'r1 with a new name')")
+    con.commit()
     assert install() == 0
-    assert devices(install.root / "database.db") == ["today"]
+    con.close()
+    path = install.root / "database.db"
+    assert devices(path) == ["r1 with a new name", "r2", "r3"]
+    # Its running numbers are the same as those of other entries before.
+    assert events(path) == ["r1 added", "r2 added", "r3 added"]
+    assert install() == 0
+    assert events(path) == ["r1 added", "r2 added", "r3 added"], "taken over twice"
 
 
 def test_an_old_folder_from_long_ago_is_not_used(install, monkeypatch):
@@ -142,7 +163,7 @@ def test_data_that_can_not_be_copied_is_put_away_safely(install, monkeypatch):
 
     def full(*_a, **_k):
         raise OSError(28, "No space left on device")
-    monkeypatch.setattr(install.mod, "_copy_database", full)
+    monkeypatch.setattr(install.mod, "_merge_database", full)
     assert install() == 0
     safe = list(install.tmp.glob("netgen-server.data-*"))
     assert len(safe) == 1 and devices(safe[0] / "database.db") == ["r1", "r2"]
@@ -171,7 +192,7 @@ def test_while_the_old_server_writes(install):
         while not stop.is_set():
             try:
                 con = sqlite3.connect(install.old / "database.db", timeout=5)
-                con.execute("insert into devices values (?)", (f"w{n}",))
+                con.execute("insert into devices values (?, '')", (f"w{n}",))
                 con.commit()
                 con.close()
                 n += 1
@@ -185,46 +206,315 @@ def test_while_the_old_server_writes(install):
     finally:
         stop.set()
         thread.join()
-    assert not faults and {"r1", "r2"} <= set(devices(install.root / "database.db"))
+    assert not faults and {"r1", "r2"} <= set(devices(install.root / "database.db", "device_id"))
+
+
+def test_while_the_old_server_uses_the_new_folder(install):
+    """From the renaming on, the old server opens the database of the new
+    folder: it makes its tables, and what it stores must survive."""
+    database(install.old / "database.db", [f"r{i:03}" for i in range(300)]).close()
+    new, stop, stored = install.root / "database.db", threading.Event(), []
+
+    def serve(k):
+        n = 0
+        while not stop.is_set():
+            try:
+                con = sqlite3.connect(new, timeout=20)
+                con.execute("pragma journal_mode=wal")
+                con.execute("create table if not exists devices "
+                            "(device_id text primary key, device_name text)")
+                con.execute("insert into devices values (?, 'new')", (f"n{k}-{n}",))
+                con.commit()
+                con.close()
+                stored.append(f"n{k}-{n}")
+                n += 1
+            except sqlite3.OperationalError:
+                pass        # it says so to its user, who tries again
+    threads = [threading.Thread(target=serve, args=(k,)) for k in range(3)]
+    for t in threads:
+        t.start()
+    try:
+        assert install() == 0
+        time.sleep(0.2)
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+    there = set(devices(new, "device_id"))
+    assert stored
+    assert not set(stored) - there, "the old server's changes were lost"
+    assert not {f"r{i:03}" for i in range(300)} - there
+
+
+def test_a_link_stays_a_link(install, tmp_path):
+    """People keep their scripts in a checkout somewhere else."""
+    database(install.old / "database.db").close()
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (checkout / "a.py").write_text("a\n")
+    folder = install.old / "share/netgen/pytest_scripts"
+    folder.mkdir(parents=True)
+    (folder / "linked").symlink_to(checkout)
+    (install.old / "pytest_scripts").symlink_to(checkout)
+    (install.root / "pytest_scripts").mkdir()       # the package's, empty
+    assert install() == 0
+    for link in (install.root / "pytest_scripts",
+                 install.root / "share/netgen/pytest_scripts/linked"):
+        assert link.is_symlink() and os.readlink(link) == str(checkout)
+
+
+def test_a_server_with_its_devices_in_another_folder(install):
+    """Where /opt/netgen is a real folder, the devices stay in it: "0
+    device(s)" looked as if they were lost."""
+    (install.old / "share/netgen/ai_models").mkdir(parents=True)
+    (install.old / "share/netgen/ai_models/m.bin").write_bytes(b"m")
+    assert install() == 0
+    assert (install.root / "share/netgen/ai_models/m.bin").exists()
+    said = [l for l in install.lines if "[DATA]" in l]
+    assert len(said) == 1 and "device" not in said[0]
+
+
+def test_one_damaged_part_does_not_stop_the_others(install):
+    database(install.old / "database.db").close()
+    (install.old / ".netgen_ai_server_settings.env").write_text("K=1\n")
+    reports = install.old / "share/netgen/test_reports.db"
+    reports.parent.mkdir(parents=True)
+    reports.write_bytes(b"SQLite format 3\0" + b"\xff" * 5000)
+    assert install() == 0
+    assert devices(install.root / "database.db") == ["r1", "r2"]
+    assert (install.root / ".netgen_ai_server_settings.env").exists()
+    error = next(l for l in install.lines if l.startswith("[ERROR] [DATA]"))
+    assert "share/netgen/test_reports.db" in error and ".env" not in error
+    assert len(list(install.tmp.glob("netgen-server.data-*"))) == 1
 
 
 # ── with the commands that the client really runs on the server ─────
 
 
-_KEEPS = f"""#!/bin/sh
+def keeps(first=""):
+    """A package whose netgen-install only takes the data over. `first`:
+    Python that runs before that, with `mod` and `root`."""
+    return f"""#!/bin/sh
+# data-taken-over
 exec {sys.executable} - "$(cd "$(dirname "$0")/.." && pwd)" <<'PY'
-import importlib.machinery, importlib.util, pathlib, sys
+import importlib.machinery, importlib.util, os, pathlib, sqlite3, sys, time
 loader = importlib.machinery.SourceFileLoader("ni", {str(SCRIPT)!r})
 mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ni", loader))
 loader.exec_module(mod)
-mod._keep_data(pathlib.Path(sys.argv[1]))
+root = pathlib.Path(sys.argv[1])
+(root / "netgen-venv").mkdir(exist_ok=True)
+{first}
+mod._keep_data(root)
 PY
 """
 
 
-def test_two_upgrades_in_a_row_through_the_client(lab):  # noqa: F811
+TAKES_NOTHING = "#!/bin/sh\nmkdir -p \"$(dirname \"$0\")/../netgen-venv\"\nexit %d\n"
+OWN = {"user_test_cases.db": None, ".netgen_ai_server_settings.env": "K=1\n",
+       "share/netgen/pytest_scripts/mine/test_1.py": "pass\n",
+       "share/netgen/ai_models/m.bin": "m"}
+
+
+@pytest.fixture
+def server(lab):  # noqa: F811
+    """A server with devices r1 and r2 and everything else that is kept."""
     root = lab.root / "opt/netgen-server"
     (root / "netgen-venv").mkdir(parents=True)
     database(root / "database.db").close()
+    for name, text in OWN.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            database(path, ["case"]).close()
+        else:
+            path.write_text(text)
+    lab.server = root
+    lab.folders = lambda: sorted(p.name for p in root.parent.iterdir()
+                                 if p.name.startswith("netgen-server"))
+
+    def install(script, ok=True):
+        got = lab.run(**_package(lab, script))
+        assert got.ok == [ok], got.log
+        return got.log
+    lab.install = install
+    return lab
+
+
+def everything(root: Path):
+    return [n for n in OWN if not (root / n).exists()] == [] and \
+        devices(root / "user_test_cases.db") == ["case"]
+
+
+def old_server_opens(root: Path, names=()):
+    """It runs until the end of the installation and makes all its tables."""
+    database(root / "database.db", names).close()
+
+
+def test_upgrades_in_a_row_leave_one_folder_behind(server):
+    for _ in range(3):
+        server.install(keeps())
+        assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
+        assert server.folders() == ["netgen-server", "netgen-server.bak"]
+
+
+@pytest.mark.parametrize("names", [(), ("r3",)])
+def test_the_old_server_uses_the_new_folder_during_the_swap(server, names):
+    """It answers a status request in the moment between the renaming and
+    the first step of the installation. All devices were gone then."""
+    log = server.install(keeps(f"""
+con = sqlite3.connect(root / "database.db")
+con.execute("create table devices (device_id text primary key, device_name text)")
+con.executemany("insert into devices values (?, ?)", {[(n, n) for n in names]!r})
+con.commit(); con.close()"""))
+    assert devices(server.server / "database.db") == ["r1", "r2", *names], log
+    assert everything(server.server)
+
+
+@pytest.mark.parametrize("names", [None, (), ("r3",)])
+@pytest.mark.parametrize("code", [9, 0])
+def test_an_upgrade_after_one_that_took_nothing_over(server, code, names):
+    """It stopped before that, or it was an older version. <folder>.bak was
+    then the only place with the devices, and the next upgrade removed it."""
+    log = server.install(TAKES_NOTHING % code, ok=not code)
+    assert "[WARNING] This version can not take the devices" in log
+    if names is not None:
+        old_server_opens(server.server, names)
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2", *(names or ())], log
+    assert everything(server.server)
+    server.install(keeps())
+    assert server.folders() == ["netgen-server", "netgen-server.bak"], "never cleaned up"
+    assert devices(server.server / "database.db") == ["r1", "r2", *(names or ())]
+
+
+def test_two_failed_upgrades_in_a_row(server):
     for _ in range(2):
-        got = lab.run(**_package(lab, _KEEPS))
-        assert got.ok == [True], got.log
-        assert devices(root / "database.db") == ["r1", "r2"], got.log
-        (root / "netgen-venv").mkdir(exist_ok=True)
+        server.install(TAKES_NOTHING % 9, ok=False)
+        old_server_opens(server.server)
+        time.sleep(1.1)         # the names go by the second
+    server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"] and everything(server.server)
 
 
-def test_an_upgrade_after_one_that_stopped_halfway(lab):  # noqa: F811
-    """The first one stopped before it took anything over: <folder>.bak was
-    the only place with the devices, and the second one removed it."""
-    root = lab.root / "opt/netgen-server"
-    (root / "netgen-venv").mkdir(parents=True)
-    database(root / "database.db").close()
-    got = lab.run(**_package(lab, "#!/bin/sh\nexit 9\n"))
-    assert got.ok == [False] and not (root / "database.db").exists()
-    (root / "database.db").touch()      # made by the old server, which still runs
-    got = lab.run(**_package(lab, _KEEPS))
-    assert got.ok == [True], got.log
-    assert devices(root / "database.db") == ["r1", "r2"], got.log
+@pytest.mark.parametrize("step", range(1, 8))
+def test_killed_at_any_step(server, step):
+    log = server.install(keeps(f"""
+left = [{step}]
+def dies(work):
+    def run(*args, **kw):
+        left[0] -= 1
+        if not left[0]:
+            os._exit(137)
+        return work(*args, **kw)
+    return run
+for name in ("_merge_database", "_copy_whole", "_new_file"):
+    setattr(mod, name, dies(getattr(mod, name)))"""), ok=False)
+    old_server_opens(server.server) if not (server.server / "database.db").exists() else None
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["r1", "r2"], log
+    assert everything(server.server), log
+    assert not list(server.server.rglob(".taking-over-*"))
+
+
+def test_killed_between_the_two_renames(server):
+    """There is no server folder at all then, and the user may come back
+    the next day."""
+    server.server.rename(server.server.with_name("netgen-server.bak"))
+    log = server.install(keeps("now = time.time; mod.time.time = lambda: now() + 7200"))
+    assert devices(server.server / "database.db") == ["r1", "r2"], log
+    assert everything(server.server)
+
+
+def test_a_full_disk_and_then_again(server):
+    log = server.install(keeps("""
+def full(*_a): raise OSError(28, "No space left on device")
+mod._merge_database = mod._copy_whole = full"""))
+    assert "No space left on device" in log and "the next installation tries again" in log
+    old_server_opens(server.server, ["r3"])
+    log = server.install(keeps("mod.SHORT_LIVED_S = 0"))       # many days later
+    assert devices(server.server / "database.db") == ["r1", "r2", "r3"], log
+    assert everything(server.server)
+
+
+def test_only_what_failed_is_tried_again(server):
+    """r1 was taken over and removed by the user afterwards."""
+    server.install(keeps("""
+good = mod._merge_database
+def one_fails(src, dst):
+    if src.name == "user_test_cases.db": raise OSError("locked")
+    good(src, dst)
+mod._merge_database = one_fails"""))
+    assert devices(server.server / "database.db") == ["r1", "r2"]
+    con = sqlite3.connect(server.server / "database.db")
+    con.execute("delete from devices where device_id = 'r1'")
+    con.commit()
+    con.close()
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["r2"], log
+    assert everything(server.server)
+
+
+def test_devices_from_long_ago_do_not_come_back(server):
+    """An older version took nothing over, and people went on with new
+    devices for weeks."""
+    server.install(TAKES_NOTHING % 0)
+    old_server_opens(server.server, ["new"])
+    log = server.install(keeps("mod.SHORT_LIVED_S = 0"))
+    assert devices(server.server / "database.db") == ["new"]
+    assert "still has devices or settings from" in log
+    aside = [n for n in server.folders() if ".data-" in n]
+    assert len(aside) == 1
+    assert devices(server.server.with_name(aside[0]) / "database.db") == ["r1", "r2"]
+
+
+def test_after_going_back_to_the_version_before(server):
+    server.install(keeps())
+    con = sqlite3.connect(server.server.with_name("netgen-server.bak") / "database.db")
+    con.execute("insert into devices values ('back', 'back')")
+    con.commit()
+    con.close()
+    server.server.rename(server.server.with_name("broken"))
+    server.server.with_name("netgen-server.bak").rename(server.server)
+    server.install(TAKES_NOTHING % 9, ok=False)
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == ["back", "r1", "r2"], log
+
+
+def test_a_clean_start_after_the_server_was_removed(server):
+    server.install(keeps())
+    import shutil
+    shutil.rmtree(server.server)
+    log = server.install(keeps())
+    assert not devices(server.server / "database.db"), log
+    assert "still has devices or settings from" in log
+
+
+def test_an_older_client_with_the_new_package(install):
+    """Its commands know nothing of the marks and always remove .bak."""
+    database(install.old / "database.db").close()
+    (install.old / ".data-taken-over").write_text("from an earlier upgrade\n")
+    assert install() == 0
+    assert devices(install.root / "database.db") == ["r1", "r2"]
+
+
+def test_purge_removes_the_devices_everywhere(tmp_path, monkeypatch):
+    import importlib.machinery
+    import importlib.util
+    script = SCRIPT.with_name("netgen-uninstall")
+    loader = importlib.machinery.SourceFileLoader("netgen_uninstall", str(script))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("netgen_uninstall", loader))
+    loader.exec_module(mod)
+    root = tmp_path / "netgen-server"
+    for end in ("", ".bak", ".data-20261224-010203"):
+        (tmp_path / f"netgen-server{end}").mkdir()
+    (tmp_path / "netgen-server-mine").mkdir()
+    monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sys, "argv", ["netgen-uninstall", "--purge", "--install-root", str(root)])
+    monkeypatch.setattr(mod, "Path", lambda p: tmp_path / "x" / str(p).strip("/") if str(p).startswith(
+        ("/etc", "/var", "/usr")) else Path(p))
+    mod.main()
+    assert [p.name for p in tmp_path.iterdir()] == ["netgen-server-mine"]
 
 
 def test_the_list_has_every_file_that_the_server_keeps_in_its_folder():
@@ -232,7 +522,7 @@ def test_the_list_has_every_file_that_the_server_keeps_in_its_folder():
     installer, or an upgrade loses it."""
     import re
     mod, repo = load("netgen_install_names"), Path(__file__).resolve().parents[1]
-    known = {os.path.basename(n) for n in mod.DATABASES + mod.DATA_FILES + mod.DATA_FOLDERS}
+    known = {os.path.basename(n) for n in (mod.DEVICES, *mod.DATABASES) + mod.DATA_FILES + mod.DATA_FOLDERS}
     known |= {"source_ai_settings.sh",      # only deleted
               "Dockerfile.frr", "frr.conf.template", "start-frr.sh", "resources",
               "ostg_docker", "bin", "VERSION", "netgen-venv", "share"}     # from the package

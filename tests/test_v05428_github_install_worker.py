@@ -42,7 +42,7 @@ NAME = f"netgen-server-{VERSION}-linux-x86_64.tar.gz"
 URL = f"https://github.com/amishagrawal2001-arch/netgen/releases/download/v{VERSION}/{NAME}"
 STORE = "https://release-assets.githubusercontent.com/x?sig=1"
 TOOLS = ["cat", "rm", "sleep", "mktemp", "wc", "tr", "sed", "tail", "df", "awk", "head",
-         "mkdir", "mv", "nohup", "gzip", "dirname", "find", "id", "du", "grep"]
+         "mkdir", "mv", "nohup", "gzip", "dirname", "find", "id", "du", "grep", "date"]
 
 
 def _package(rc=0, takes=0) -> bytes:

@@ -142,7 +142,7 @@ sudo netgen-upgrade /path/to/ostg_trafficgen-<new-version>-py3-none-any.whl
 # Linux server
 sudo systemctl stop netgen-server
 sudo /opt/netgen-server/bin/netgen-uninstall
-sudo rm -rf /opt/netgen-server
+sudo rm -rf /opt/netgen-server /opt/netgen-server.*   # the devices and settings too
 ```
 
 ```bash

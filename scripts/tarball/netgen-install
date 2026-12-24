@@ -90,6 +90,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import urllib.request
 from pathlib import Path
 from typing import Optional, Tuple
@@ -904,54 +905,204 @@ WantedBy=multi-user.target
 # What a server writes into its own folder, seen from that folder. The
 # device list, the streams and the settings are here and not in /var/lib,
 # so a new folder starts empty unless they are taken over.
-DATABASES = ("database.db", "user_test_cases.db", "share/netgen/device_database.db",
+DEVICES = "database.db"
+DATABASES = ("user_test_cases.db", "share/netgen/device_database.db",
              "share/netgen/ai_knowledge_base.db", "share/netgen/test_reports.db")
 DATA_FILES = (".netgen_ai_server_settings.env", "share/netgen/.ostg_ai_server_settings.env",
-              "stream_session.json", "database.db.backup",
+              "stream_session.json", "database.db.backup", "database.db.backup.*",
               # What the database held before somebody restored a backup
               "database.db.before-restore.*")
 DATA_FOLDERS = ("share/netgen/ai_models", "share/netgen/pytest_scripts", "pytest_scripts")
+# What people made themselves. The other tables fill up without them.
+OWN_TABLES = ("devices", "streams", "route_pools", "dhcp_pools")
+
+# Whoever unpacks the package renames the server's folder to <folder>.bak.
+# When all of its data is in the new folder, both get the same text in these
+# files. Only then may <folder>.bak be deleted. The client looks at them too:
+# widgets/install_server_dialog.py. It renames a folder without them to
+# <folder>.data-<time>.
+TAKEN_OVER, TAKEN_FROM = ".data-taken-over", ".data-taken-from"
+# In a folder that was put aside: the names of what could not be taken over.
+# Without this file it is everything.
+MISSING = ".data-missing"
+PART_COPY = ".taking-over-"
 OLD_FOLDER_AGE_S = 3600
+SHORT_LIVED_S = 86400
 
 
-def _tables(path: Path) -> dict:
-    """{table: number of rows} of an sqlite file; empty when it has none."""
+def _open(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(path, timeout=20, isolation_level=None)
+
+
+def _rows(path: Path) -> dict:
+    """{table: rows} of an sqlite file, without empty tables."""
     if not path.is_file() or not path.stat().st_size:
         return {}
-    con = sqlite3.connect(path, timeout=20)
+    con = _open(path)
     try:
         names = [r[0] for r in con.execute(
-            "select name from sqlite_master where type='table' and name not like 'sqlite_%'")]
-        return {n: con.execute(f'select count(*) from "{n}"').fetchone()[0] for n in names}
+            "select name from sqlite_master where type='table' "
+            "and name not like 'sqlite!_%' escape '!'")]
+        rows = {n: con.execute(f'select count(*) from "{n}"').fetchone()[0] for n in names}
+        return {t: n for t, n in rows.items() if n}
     finally:
         con.close()
 
 
-def _folder_before(install_root: Path) -> Optional[Path]:
-    """The folder of the version that this one replaces, or None.
+def _own_rows(folder: Path) -> dict:
+    return {t: n for t, n in _rows(folder / DEVICES).items() if t in OWN_TABLES}
 
-    Whoever unpacks the package renames it to <folder>.bak just before. An
-    old one that was left behind once is not the server of today."""
+
+def _holds_data(folder: Path) -> bool:
+    try:
+        return (bool(_own_rows(folder))
+                or any(f.is_symlink() or f.stat().st_size for f in _data_files(folder))
+                or any(_rows(folder / name) for name in DATABASES))
+    except Exception:       # damaged: somebody has to look at it
+        return True
+
+
+def _same_text(over: Path, taken: Path) -> bool:
+    try:
+        text = over.read_text().strip()
+        return bool(text) and text == taken.read_text().strip()
+    except (OSError, ValueError):
+        return False
+
+
+def _was_taken_over(source: Path, into: Path) -> bool:
+    return _same_text(source / TAKEN_OVER, into / TAKEN_FROM)
+
+
+def _folder_before(install_root: Path) -> Optional[Path]:
+    """The folder of the version that this one replaces, or None. An old one
+    that was left behind once is not the server of today."""
     old = install_root.with_name(install_root.name + ".bak")
     if not (old / "netgen-venv").is_dir():
         return None
     # Renaming a folder sets this time, writing into its files does not.
     if time.time() - old.stat().st_ctime < OLD_FOLDER_AGE_S:
         return old
-    if (old / "database.db").exists():
+    if (old / DEVICES).exists() and not _was_taken_over(old, install_root):
         logger.info(f"[DATA] {old} is from an earlier installation; its devices "
                     f"and settings are not used.")
     return None
 
 
-def _copy_whole(src: Path, dst: Path, copy) -> None:
-    """copy(src, file) and then put the file in place, so that a stop in the
-    middle leaves no half of it. Only root can read it until it is complete."""
+def _put_aside(install_root: Path) -> list:
+    """[(time, folder)] with data that no version took over, newest first."""
+    found = []
+    for path in install_root.parent.glob(install_root.name + ".data-*"):
+        try:
+            when = time.mktime(time.strptime(path.name.rpartition(".data-")[2], "%Y%m%d-%H%M%S"))
+        except ValueError:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            found.append((when, path))
+    return sorted(found, reverse=True)
+
+
+def _new_file(path: Path, like: Path) -> bool:
+    """An empty file with the owner and the rights of another. False: there
+    is one already."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    st = like.stat()
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    os.fchown(fd, st.st_uid, st.st_gid)
+    os.fchmod(fd, st.st_mode & 0o777)
+    os.close(fd)
+    return True
+
+
+def _merge_database(src: Path, dst: Path) -> None:
+    """Put everything from src into dst, in one step and under dst's lock:
+    until it is restarted, the old server uses dst as well. What dst has
+    already is newer and stays."""
+    made = _new_file(dst, like=src)
+    con = _open(dst)
+    try:
+        # Not a copy of the file: the newest changes can be in its -wal file.
+        con.execute("attach ? as old", (str(src),))
+        fault = con.execute("pragma old.integrity_check(1)").fetchone()[0]
+        if fault != "ok":
+            raise OSError(f"it is damaged ({fault})")
+        con.execute("begin immediate")
+        have = {r[0] for r in con.execute("select name from main.sqlite_master")}
+        parts = [r for r in con.execute(
+            "select type, name, sql from old.sqlite_master "
+            "where sql is not null and name not like 'sqlite!_%' escape '!'")]
+        for _, name, sql in [p for p in parts if p[0] == "table"]:
+            if name not in have:
+                con.execute(sql)
+            _merge_table(con, name)
+        for kind, name, sql in parts:
+            if kind != "table" and name not in have:
+                con.execute(sql)
+        version = con.execute("pragma old.user_version").fetchone()[0]
+        if not con.execute("pragma main.user_version").fetchone()[0]:
+            con.execute(f"pragma main.user_version = {int(version)}")
+        con.execute("commit")
+    except BaseException:
+        con.close()         # takes back what was not committed
+        if made and not dst.stat().st_size:
+            dst.unlink()
+        raise
+    con.close()
+
+
+def _merge_table(con: sqlite3.Connection, name: str) -> None:
+    def columns(schema):
+        return {r[1]: r for r in con.execute(f'pragma {schema}.table_info("{name}")')}
+    old, new = columns("old"), columns("main")
+    for column, info in old.items():
+        if column not in new:
+            con.execute(f'alter table main."{name}" add column "{column}" {info[2]}')
+    taken = list(old)
+    keys = [c for c, info in old.items() if info[5]]
+    if len(keys) == 1 and old[keys[0]][2].upper() == "INTEGER" and \
+            con.execute(f'select 1 from main."{name}" limit 1').fetchone():
+        # Running numbers: the same one means something else on each side.
+        taken.remove(keys[0])
+        rest = f' except select {_names(taken)} from main."{name}"'
+    else:
+        rest = ""
+    if taken:
+        con.execute(f'insert or ignore into main."{name}" ({_names(taken)}) '
+                    f'select {_names(taken)} from old."{name}"{rest}')
+
+
+def _names(columns) -> str:
+    return ", ".join(f'"{c}"' for c in columns)
+
+
+def _data_files(folder: Path) -> list:
+    """The files and the links in the places where people have their own."""
+    found = [f for name in DATA_FILES for f in sorted(folder.glob(name))]
+    for name in DATA_FOLDERS:
+        top = folder / name
+        if top.is_symlink():
+            found.append(top)
+            continue
+        for where, folders, files in os.walk(top):
+            found += [Path(where, f) for f in sorted(files)]
+            found += [Path(where, f) for f in sorted(folders) if Path(where, f).is_symlink()]
+    return [f for f in found if not f.name.startswith(PART_COPY)]
+
+
+def _copy_whole(src: Path, dst: Path) -> None:
+    """Copy next to it and then put it in place, so that a stop in the middle
+    leaves no half of it. A link stays a link."""
     dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".taking-over-", dir=dst.parent)
+    if src.is_symlink():
+        os.symlink(os.readlink(src), dst)
+        return
+    fd, name = tempfile.mkstemp(prefix=PART_COPY, dir=dst.parent)
     os.close(fd)
     try:
-        copy(src, Path(name))
+        shutil.copyfile(src, name)
         shutil.copystat(src, name)
         os.chown(name, src.stat().st_uid, src.stat().st_gid)
         os.replace(name, dst)
@@ -959,56 +1110,145 @@ def _copy_whole(src: Path, dst: Path, copy) -> None:
         Path(name).unlink(missing_ok=True)
 
 
-def _copy_database(src: Path, dst: Path) -> None:
-    # Not the file: the newest changes can still be in the -wal file.
-    a, b = sqlite3.connect(src, timeout=20), sqlite3.connect(dst)
-    try:
-        a.backup(b)
-        fault = b.execute("pragma integrity_check").fetchone()[0]
-    finally:
-        a.close()
-        b.close()
-    if fault != "ok":
-        raise OSError(f"{src} is damaged: {fault}")
+def _take_over_data(old: Path, install_root: Path, only=()):
+    """Bring devices, streams and settings into the new folder, or only the
+    parts with these names. What is there already stays. One part that fails
+    does not stop the others. Returns (names of what came over, {name: error})."""
+    taken, errors = [], {}
 
+    def part(name, work, *args):
+        if only and name not in only:
+            return
+        for pause in (0.5, 2, 5, 0):
+            try:
+                work(*args)
+                taken.append(name)
+            except Exception as exc:
+                # sqlite does not always wait for the old server by itself.
+                if pause and isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
+                    time.sleep(pause)
+                    continue
+                errors[name] = str(exc) or repr(exc)
+            return
 
-def _take_over_data(old: Path, install_root: Path) -> None:
-    """Copy devices, streams and settings of the version before into the new
-    folder. What is there already stays."""
+    def merge(name):
+        if (old / name).is_file() and (old / name).stat().st_size:
+            part(name, _merge_database, old / name, install_root / name)
+
     for name in DATABASES:
-        src, dst = old / name, install_root / name
-        # Until it is restarted, the old server looks for its database in the
-        # new folder, and that alone makes an empty one there.
-        if _tables(src) and not _tables(dst):
-            for ending in ("-wal", "-shm"):     # these belong to the empty one
-                Path(f"{dst}{ending}").unlink(missing_ok=True)
-            _copy_whole(src, dst, _copy_database)
-    files = [f for name in DATA_FILES for f in sorted(old.glob(name))]
-    files += [f for name in DATA_FOLDERS for f in sorted((old / name).rglob("*"))]
-    for src in files:
-        dst = install_root / src.relative_to(old)
-        if src.is_file() and not dst.exists():
-            _copy_whole(src, dst, shutil.copyfile)
+        merge(name)
+    for src in _data_files(old):
+        name = str(src.relative_to(old))
+        dst = install_root / name
+        if src.is_symlink() and dst.is_dir() and not dst.is_symlink() \
+                and not any(dst.iterdir()):
+            dst.rmdir()     # the package's empty folder
+        if not os.path.lexists(dst):
+            part(name, _copy_whole, src, dst)
+    merge(DEVICES)          # last: without devices, the next try begins again
+    return taken, errors
 
 
 def _keep_data(install_root: Path) -> None:
     """Take the data of the version before over. This is the first step: a
     stop later on loses nothing, and what the old server still writes until
     it is restarted goes into the new folder already."""
-    old = _folder_before(install_root)
-    if old is None or _tables(install_root / "database.db"):
-        return
+    before = _folder_before(install_root)
     try:
-        _take_over_data(old, install_root)
-        devices = _tables(install_root / "database.db").get("devices", 0)
-        logger.info(f"[DATA] ✓ Kept from the version before: {devices} device(s), "
-                    f"the streams and the settings.")
+        _bring_data_over(before, install_root)
     except Exception as exc:
-        # The next installation removes <folder>.bak.
-        safe = old.with_name(f"{install_root.name}.data-{time.strftime('%Y%m%d-%H%M%S')}")
-        old.rename(safe)
-        logger.error(f"[DATA] The devices, streams and settings of the version before could "
-                     f"not all be taken over: {exc}. They are not lost: they are in {safe}.")
+        _report_failure(before, install_root, {"": str(exc) or repr(exc)})
+
+
+def _bring_data_over(before: Optional[Path], install_root: Path) -> None:
+    aside = []
+    for when, path in _put_aside(install_root):
+        if _was_taken_over(path, install_root):
+            continue
+        if (before and _was_taken_over(path, before)) or not _holds_data(path):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            aside.append((when, path))
+    if before and _was_taken_over(before, install_root):
+        before = None       # started a second time
+    # Was the server until now itself the result of an installation that did
+    # not finish, or of a version that takes nothing over? Then the data that
+    # was put aside belongs to it.
+    recent = time.time() - SHORT_LIVED_S
+    short_lived = before is None or (before / "netgen-venv").stat().st_ctime > recent
+
+    done = []
+    if before:
+        taken, errors = _take_over_data(before, install_root)
+        if errors:
+            _report_failure(before, install_root, errors)
+        else:
+            done.append(before)
+        if DEVICES in taken:
+            logger.info(f"[DATA] ✓ Kept from the version before: "
+                        f"{_devices(install_root)} device(s), the streams and the settings.")
+        elif taken:
+            logger.info("[DATA] ✓ Kept from the version before: the settings and own files.")
+    for when, path in aside:
+        try:
+            only = (path / MISSING).read_text().split("\n")
+        except OSError:
+            only = []
+        # One that a version since removed had taken over is from before that.
+        if (path / TAKEN_OVER).exists() or (
+                not only and _own_rows(install_root) and not (short_lived and when > recent)):
+            logger.warning(f"[DATA] {path} still has devices or settings from "
+                           f"{time.strftime('%d %b %Y', time.localtime(when))}. They are not "
+                           f"used. Delete the folder if nobody needs them.")
+            continue
+        had = _devices(install_root)
+        taken, errors = _take_over_data(path, install_root, only)
+        if errors:
+            (path / MISSING).write_text("\n".join(errors))
+            logger.error(f"[DATA] Not everything in {path} could be taken over: "
+                         f"{_listed(errors)}. It stays there.")
+        else:
+            done.append(path)
+        if taken:
+            logger.info(f"[DATA] ✓ Taken over from {path}, where an earlier installation had "
+                        f"put it: {_devices(install_root) - had} device(s), "
+                        f"{len(set(taken) - {DEVICES})} other part(s).")
+    if done:
+        mark = install_root / TAKEN_FROM
+        text = mark.read_text() if mark.exists() else f"{uuid.uuid4().hex}\n"
+        mark.write_text(text)
+        os.sync()           # a power cut must not leave only the mark
+        for path in done:
+            (path / TAKEN_OVER).write_text(text)
+
+
+def _devices(folder: Path) -> int:
+    return _own_rows(folder).get("devices", 0)
+
+
+def _listed(errors: dict) -> str:
+    return "; ".join(f"{name}: {text}" if name else text for name, text in errors.items())
+
+
+def _report_failure(before: Optional[Path], install_root: Path, errors: dict) -> None:
+    where = "their old folder"
+    if before and before.is_dir():
+        when = time.time()
+        while True:
+            where = before.with_name(f"{install_root.name}.data-"
+                                     f"{time.strftime('%Y%m%d-%H%M%S', time.localtime(when))}")
+            if not where.exists():
+                break
+            when += 1
+        before.rename(where)
+        if all(errors):
+            try:
+                (where / MISSING).write_text("\n".join(errors))
+            except OSError:     # a full disk: then it is everything again
+                (where / MISSING).unlink(missing_ok=True)
+    logger.error(f"[DATA] The devices, streams and settings of the version before could not all "
+                 f"be taken over: {_listed(errors)}. They are not lost: they are in {where}, "
+                 f"and the next installation tries again.")
 
 
 # ─────────────────────────────────────────────────── PATH symlinks

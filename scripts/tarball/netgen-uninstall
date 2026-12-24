@@ -116,10 +116,15 @@ def main() -> int:
                 f"to purge this path, do it manually."
             )
             return 2
-        if install_root.exists():
-            logger.info(f"[TREE] Removing {install_root}...")
-            shutil.rmtree(install_root)
-            logger.info(f"[TREE] ✓ Removed {install_root}")
+        # The version before (.bak) and data that an installation put aside
+        # (.data-<time>) hold devices and settings too.
+        name = install_root.name
+        for tree in [install_root, *(install_root.with_name(name + end) for end in (".bak", ".new")),
+                     *sorted(install_root.parent.glob(f"{name}.data-*"))]:
+            if tree.exists():
+                logger.info(f"[TREE] Removing {tree}...")
+                shutil.rmtree(tree)
+                logger.info(f"[TREE] ✓ Removed {tree}")
     else:
         logger.info(
             f"[TREE] Install tree at {install_root} preserved. "
