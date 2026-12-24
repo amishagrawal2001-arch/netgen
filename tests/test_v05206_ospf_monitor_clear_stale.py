@@ -58,7 +58,7 @@ def test_404_returns_synthesized_down_status_not_none():
 
     fake_response = MagicMock()
     fake_response.status_code = 404
-    with patch.object(m.requests, "get", return_value=fake_response):
+    with patch.object(m.requests.Session, "request", return_value=fake_response):
         result = monitor._check_single_device_ospf_status({"device_id": "d1"})
 
     assert result is not None, (
@@ -91,7 +91,7 @@ def test_synthesized_down_status_flows_to_db_update():
 
     fake_response = MagicMock()
     fake_response.status_code = 404
-    with patch.object(m.requests, "get", return_value=fake_response):
+    with patch.object(m.requests.Session, "request", return_value=fake_response):
         monitor._check_ospf_status_batch([{"device_id": "d1"}])
 
     # Both tables get the all-down write.
@@ -122,7 +122,7 @@ def test_non_200_non_404_still_returns_none():
 
     fake_response = MagicMock()
     fake_response.status_code = 500
-    with patch.object(m.requests, "get", return_value=fake_response):
+    with patch.object(m.requests.Session, "request", return_value=fake_response):
         result = monitor._check_single_device_ospf_status({"device_id": "d1"})
 
     assert result is None
@@ -140,7 +140,7 @@ def test_200_with_real_status_returns_it_unchanged():
     fake_response.status_code = 200
     fake_response.json.return_value = {"ospf_status": real_status}
 
-    with patch.object(m.requests, "get", return_value=fake_response):
+    with patch.object(m.requests.Session, "request", return_value=fake_response):
         result = monitor._check_single_device_ospf_status({"device_id": "d1"})
 
     assert result == real_status

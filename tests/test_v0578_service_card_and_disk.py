@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, health, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -31,8 +33,8 @@ def _src() -> str:
 
 def _health_body() -> str:
     src = _src()
-    m = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
+    m = re.search(      # with its slow parts, which stand before it
+        r"def _dpdk_libraries\(\)[\s\S]+?return\s+jsonify\(out\)",
         src,
     )
     return m.group(0)
@@ -64,18 +66,11 @@ def test_health_reads_uptime_from_proc_stat():
     assert "/proc/{service['pid']}/stat" in body or "/stat" in body
 
 
-def test_admin_html_includes_server_card():
-    src = _src()
-    assert "<h2>Server</h2>" in src, "Admin HTML missing Server card heading"
-    for elem_id in ("p-svc-state", "p-svc-pid", "p-svc-uptime", "p-disk-tmp"):
-        assert f'id="{elem_id}"' in src, f"Server card missing #{elem_id}"
-
-
 def test_admin_js_renders_service_card():
-    src = _src()
-    assert "d.service" in src, "JS doesn't consume d.service"
-    assert "svc.active" in src
-    assert "svc.uptime_sec" in src
+    out = run_page("return t.text('#card-server')", health_answer=health(
+        service={"active": True, "uptime_sec": 3700, "pid": 42, "mem_mb": 90}))
+    for text in ("Running", "1 h 1 min", "90 MB (process 42)"):
+        assert text in out
 
 
 # ─── Disk space (MEDIUM #9) ───
@@ -98,26 +93,37 @@ def test_health_disk_warns_at_low_threshold():
     assert "Disk low" in body or "Disk critical" in body
 
 
-def test_admin_js_renders_disk_tmp_with_color_thresholds():
-    src = _src()
-    assert "d.disk" in src or "diskTmp" in src or "_diskTmp" in src
-    # The render branches on the free_mb thresholds.
-    assert "free_mb" in src
+def test_admin_js_renders_disks_with_color_thresholds():
+    """Under 15 % free is a warning, under 10 % or 1 GB a fault. The page
+    judges the same way when the server gives no level."""
+    for free, total, color in ((20000, 100000, None), (14000, 100000, "t-warn"),
+                               (9000, 100000, "t-bad"), (900, 2000, "t-bad")):
+        out = run_page("""
+            const e = t.$('#disk-rows .t-warn, #disk-rows .t-bad'); return e.className;
+        """ if color else "return t.all('#disk-rows .t-warn, #disk-rows .t-bad').length",
+            health_answer=health(disks=[{
+                "name": "Main disk", "path": "/", "free_mb": free,
+                "total_mb": total}]))
+        assert out == (color or 0), (free, total)
 
 
 # ─── Connection-lost banner (MEDIUM #6) ───
 
 
 def test_admin_js_connection_lost_banner():
-    src = _src()
-    assert "banner-conn-lost" in src
-    assert "_lastHealthOkMs" in src, (
-        "No timestamp variable for last successful health"
-    )
-    # 90s threshold (3× the 30s poll).
-    assert "> 90" in src or ">90" in src, (
-        "No 90s staleness threshold"
-    )
+    """After the first missed answer the page says that its values may be
+    old, and how old, tries again soon, and stops saying it when the server
+    is back."""
+    out = run_page("""
+        const r = 'GET /api/admin/health', good = t.routes[r], b = t.$('#banner-conn-lost');
+        const seen = [b.hidden]; t.routes[r] = 'down';
+        await t.advance(40000); seen.push(b.hidden, t.text('#banner-conn-lost'));
+        t.routes[r] = good; await t.advance(5000); seen.push(b.hidden);
+        return seen;
+    """)
+    assert out[:2] == [True, False] and out[3] is True
+    assert re.search(r"The server does not answer\. Last answer (3\d|40) s ago\. "
+                     r"The values below may be old\.", out[2]), out[2]
 
 
 def test_admin_js_stamps_last_health_ok_on_success():
@@ -134,15 +140,18 @@ def test_admin_js_stamps_last_health_ok_on_success():
 
 
 def test_js_driver_name_allowlist_regex():
-    src = _src()
-    assert "_VALID_DRIVER_RE" in src, (
-        "No driver-name allowlist regex"
-    )
-    # The regex restricts to safe characters.
-    assert re.search(
-        r"_VALID_DRIVER_RE\s*=\s*/\^\[[A-Za-z0-9_\-]+\]\{1,32\}\$/",
-        src,
-    ), "Allowlist regex doesn't restrict to [A-Za-z0-9_-]{1,32}"
+    """The server loads the driver it is given, and the saved name comes
+    from a POST anyone can send: only a plain name is passed on."""
+    for saved, sent in (("bnxt_en", "bnxt_en"), ("x; reboot", "")):
+        out = run_page("""
+            await t.click('button[data-act="unbind"]'); await t.click('#ask-ok');
+            return t.posts('/api/dpdk/unbind')[0].body.kernel_driver;
+        """, cards=[card(name="N/A", driver="vfio-pci", status="dpdk-bound")],
+            extra={"POST /api/dpdk/unbind": {"json": {"success": True}},
+                   "GET /api/admin/bind_history": {"json": {"history": {
+                       "0000:3b:00.0": {"name": "ens2f0",
+                                        "kernel_driver": saved}}}}})
+        assert out == sent
 
 
 # ─── PCI class filter tightening (LOW endpoint #8) ───
@@ -167,13 +176,14 @@ def test_iface_filter_whitelists_0200_and_0207():
 
 
 def test_hugepages_js_enforces_upper_bound():
-    src = _src()
-    # The bounds check must include n > 65536 rejection.
-    assert "n > 65536" in src, (
-        "hugepages JS doesn't reject typed values > 65536"
-    )
-    # Friendly message.
-    assert "Pages must be 64..65536" in src
+    """65536 pages are 128 GB; more would starve the server."""
+    for pages, asked in ((65537, False), (63, False), (65536, True)):
+        out = run_page("""
+            await t.type('#hp-pages', '%d'); await t.click('#btn-config-hp');
+            return [t.question() !== '', t.toasts().join()];
+        """ % pages)
+        assert out[0] is asked, pages
+        assert asked or "from 64 to 65536" in out[1]
 
 
 # ─── Version ───

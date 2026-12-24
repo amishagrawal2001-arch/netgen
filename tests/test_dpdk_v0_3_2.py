@@ -163,9 +163,9 @@ def test_v0_3_2_install_sh_tee_uses_umask_077():
     src = INSTALL_SH.read_text()
     # Must have a subshell that sets umask 077 + tees the log.
     assert re.search(
-        r"\(\s*umask\s+077\s*&&[^)]*tee\s+/tmp/dpdk_deps_install\.log",
+        r"\(\s*umask\s+077\s*&&[^)]*tee\s+-a\s+\"\$APT_LOG\"",
         src,
-    ), (
+    ) and "\nAPT_LOG=/tmp/dpdk_deps_install.log\n" in src, (
         "install_dpdk.sh tee should run in a (umask 077 && ...) "
         "subshell to keep the temp log owner-only"
     )

@@ -69,9 +69,9 @@ def test_autodetect_uses_async_worker():
     )
 
 
-def test_autodetect_uses_is_dpdk_ready_helper():
-    """Don't reimplement readiness criteria — reuse the same
-    `is_dpdk_ready(status)` function the wizard uses so we stay
+def test_autodetect_uses_the_shared_conditions():
+    """Don't reimplement readiness criteria — reuse the conditions of
+    utils/dpdk_orchestrator.py that the wizard uses so we stay
     consistent."""
     src = _MENU_ACTIONS.read_text()
     m = re.search(
@@ -80,8 +80,8 @@ def test_autodetect_uses_is_dpdk_ready_helper():
     )
     assert m, "_on_dpdk_probe_for_suggest callback not found"
     body = m.group(0)
-    assert "is_dpdk_ready" in body, (
-        "Probe callback doesn't use is_dpdk_ready() — risk of "
+    assert "missing_software" in body, (
+        "Probe callback doesn't use missing_software() — risk of "
         "drift between wizard's notion of 'ready' and the banner's."
     )
 

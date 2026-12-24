@@ -28,9 +28,10 @@ broken ``| python3.10`` pattern gets caught immediately."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 
-_INSTALLER_PATH = "/Users/surajsharma/dev/netgen/install_ostg_complete.py"
+_INSTALLER_PATH = str(Path(__file__).resolve().parents[1] / "install_ostg_complete.py")
 
 
 def test_anti_pattern_get_pip_pipe_to_bare_python_is_gone():

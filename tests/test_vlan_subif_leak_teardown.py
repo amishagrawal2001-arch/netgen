@@ -179,22 +179,8 @@ def test_vlan_alt_name_helper_matches_apply_truncation():
     so Apply-create had truncated to `vlan20-ens2f0np` (15) but the
     v0.5.304 teardown loop used the raw f-string `vlan20-ens2f0np0`
     and never matched, leaking the interface indefinitely."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "_srv_mod", str(_SERVER_PY),
-    )
-    # Just source-check the function's shape — importing the full
-    # module pulls in Flask + docker + everything else.
-    src = _src()
-    assert "def _vlan_alt_name(" in src
-    # Extract the function body and eval() it in a scratch namespace
-    # so we can hit the actual truncation math.
-    idx = src.index("def _vlan_alt_name(")
-    end = src.index("def _teardown_stale_vlan_subif(", idx)
-    fn_src = src[idx:end]
-    ns = {}
-    exec(fn_src, ns)
-    _vlan_alt_name = ns["_vlan_alt_name"]
+    from utils.vlan_names import vlan_alt_name as _vlan_alt_name
+    assert "vlan_alt_name as _vlan_alt_name" in _src()
     # The operator's actual srv06 case.
     assert _vlan_alt_name("20", "ens2f0np0") == "vlan20-ens2f0np"
     # No-truncation case (short parent).

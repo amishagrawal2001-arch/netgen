@@ -17,8 +17,9 @@ Privacy: the bundle includes lspci output, kernel cmdline,
 hostname, network iface MACs/IPs, and journal text. It does
 NOT include: /etc/shadow, ssh keys, sudoers, env vars from
 the running server process, or operator-uploaded pcap files.
-The journal is passed through _redact_journal_secrets()
-(see run_tgen_server.py) before inclusion to scrub tokens.
+Every file is passed through _redact_journal_secrets()
+(see run_tgen_server.py) before inclusion: the unit and its
+drop-ins hold the login tokens, and any other text may.
 
 The bundle is built in-memory (BytesIO) and streamed to the
 client; no temp files left on disk. Each `_capture_*`
@@ -72,13 +73,17 @@ def _run_capture(
         # tail_truncate keeps the most recent content for
         # log-like commands; head_truncate keeps the start for
         # snapshot-like commands.
+        # The line that was cut in two goes completely: half a token
+        # can no longer be recognised and removed.
         encoded = out.encode("utf-8", "replace")
         if tail_truncate:
             kept = encoded[-(_PER_FILE_CAP_BYTES - 200):]
+            kept = kept.partition(b"\n")[2] or kept
             marker = b"\n... [head truncated; bundle cap reached] ...\n"
             out = (marker + kept).decode("utf-8", "replace")
         else:
             kept = encoded[: _PER_FILE_CAP_BYTES - 200]
+            kept = kept.rpartition(b"\n")[0] or kept
             marker = b"\n... [tail truncated; bundle cap reached] ...\n"
             out = (kept + marker).decode("utf-8", "replace")
     return out
@@ -305,15 +310,8 @@ def _capture_systemd_state() -> list[tuple[str, str]]:
     return out
 
 
-def _capture_journal_and_dmesg(
-    journal_redactor: Optional[Callable[[str], str]] = None,
-) -> list[tuple[str, str]]:
-    """Last hour of netgen-server journal + dmesg tail.
-
-    journal_redactor: called on the journal output before
-    inclusion. Pass run_tgen_server._redact_journal_secrets
-    to scrub tokens before they hit the bundle. None = no
-    redaction (used by unit tests)."""
+def _capture_journal_and_dmesg() -> list[tuple[str, str]]:
+    """Last hour of netgen-server journal + dmesg tail."""
     out = []
     v = _run_capture(
         ["journalctl", "-u", "netgen-server", "--since", "1 hour ago",
@@ -321,11 +319,6 @@ def _capture_journal_and_dmesg(
         timeout=10, tail_truncate=True,
     )
     if v is not None:
-        if journal_redactor is not None:
-            try:
-                v = journal_redactor(v)
-            except Exception as exc:
-                LOG.warning(f"[diag] journal redactor failed: {exc}")
         out.append(("journal/netgen-server-last-hour.txt", v))
     v = _run_capture(["dmesg", "-T"], timeout=10, tail_truncate=True)
     if v is not None:
@@ -398,6 +391,20 @@ def _capture_netgen_version() -> list[tuple[str, str]]:
     return out
 
 
+def _without_secrets(
+    name: str, content: str, redactor: Optional[Callable[[str], str]],
+) -> str:
+    """The text as it may leave the server. The bundle is sent around, so a
+    file that cannot be cleaned is replaced by a note."""
+    if redactor is None:
+        return content
+    try:
+        return redactor(content)
+    except Exception as exc:
+        LOG.warning(f"[diag] could not remove secrets from {name}: {exc}")
+        return "Left out: the secrets in this file could not be removed.\n"
+
+
 # ─── Top-level orchestration ───
 
 
@@ -411,8 +418,8 @@ def build_bundle(
     api_fetcher: closure that fetches a netgen API path and
         returns a dict (for in-process calls; bypasses HTTP).
         None = skip API snapshots.
-    journal_redactor: closure that scrubs secrets from journal
-        text before inclusion. None = no redaction.
+    journal_redactor: closure that scrubs secrets from the text
+        of every file before inclusion. None = no redaction.
 
     Returns the raw tar.gz bytes — caller wraps in a Flask
     Response with appropriate headers.
@@ -456,14 +463,13 @@ def build_bundle(
         except Exception as exc:
             LOG.warning(f"[diag] api snapshot crashed: {exc}")
         try:
-            all_entries.extend(
-                _capture_journal_and_dmesg(journal_redactor)
-            )
+            all_entries.extend(_capture_journal_and_dmesg())
         except Exception as exc:
             LOG.warning(f"[diag] journal capture crashed: {exc}")
 
         for name, content in all_entries:
-            raw = content.encode("utf-8", "replace")
+            raw = _without_secrets(name, content, journal_redactor).encode(
+                "utf-8", "replace")
             if total + len(raw) > _TOTAL_CAP_BYTES:
                 manifest_lines.append(
                     f"  - {name} (SKIPPED: total bundle cap hit)"

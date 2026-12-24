@@ -61,10 +61,10 @@ def _setup_logging() -> None:
     logger.addHandler(sh)
 
 
-def _run(cmd: list[str], *, check: bool = True,
-         capture: bool = False) -> subprocess.CompletedProcess:
+def _run(cmd: list[str], *, check: bool = True, capture: bool = False,
+         env: dict | None = None) -> subprocess.CompletedProcess:
     logger.info(f"$ {' '.join(cmd)}")
-    return subprocess.run(cmd, check=check, capture_output=capture, text=capture)
+    return subprocess.run(cmd, check=check, capture_output=capture, text=capture, env=env)
 
 
 def _require_root() -> None:
@@ -280,6 +280,24 @@ def _ensure_rlimits_dropin() -> None:
         )
 
 
+def _dpdk_build_env() -> dict:
+    """The environment to build tx_worker and rx_worker with: netgen's own DPDK
+    (install_dpdk.sh puts it there beside somebody else's) goes before the one
+    of the server. The programs keep the folder of its libraries, as when
+    install_dpdk.sh builds them."""
+    env = dict(os.environ)
+    own = f"/opt/netgen-dpdk/lib/{os.uname().machine}-linux-gnu/pkgconfig"
+    env["PKG_CONFIG_PATH"] = ":".join(filter(None, [own, env.get("PKG_CONFIG_PATH")]))
+    try:
+        libdir = subprocess.run(["pkg-config", "--variable=libdir", "libdpdk"], env=env,
+                                capture_output=True, text=True).stdout.strip()
+    except OSError:
+        libdir = ""
+    if libdir:
+        env["LDFLAGS"] = f"-Wl,--disable-new-dtags,-rpath,{libdir}"
+    return env
+
+
 def _rebuild_tx_worker(install_root: Path, venv_py: Path) -> None:
     """Rebuild tx_worker.c against the locally-installed DPDK.
 
@@ -367,7 +385,7 @@ def _rebuild_tx_worker(install_root: Path, venv_py: Path) -> None:
     try:
         _pkgcfg_rc = subprocess.run(
             ["pkg-config", "--exists", "libdpdk"],
-            capture_output=True,
+            capture_output=True, env=_dpdk_build_env(),
         ).returncode
     except FileNotFoundError:
         # pkg-config itself missing — same failure mode as above,
@@ -381,7 +399,7 @@ def _rebuild_tx_worker(install_root: Path, venv_py: Path) -> None:
             f"[TX_WORKER] build deps missing: {', '.join(missing)}. "
             f"Skipping tx_worker rebuild — the binary at "
             f"/usr/local/bin/tx_worker may be stale. Run "
-            f"`sudo bash {install_root}/resources/dpdk/install_dpdk.sh` "
+            f"`sudo bash {src_dir.parent}/install_dpdk.sh` "
             f"to install build deps + rebuild."
         )
         return
@@ -395,7 +413,7 @@ def _rebuild_tx_worker(install_root: Path, venv_py: Path) -> None:
                 check=True, timeout=10,
             )
         _run(["meson", "setup", str(build_dir), str(src_dir)],
-             check=True)
+             check=True, env=_dpdk_build_env())
         _run(["meson", "compile", "-C", str(build_dir)], check=True)
     except subprocess.CalledProcessError as exc:
         logger.warning(
@@ -481,7 +499,7 @@ def _rebuild_rx_worker(install_root: Path, venv_py: Path) -> None:
                 check=True, timeout=10,
             )
         _run(["meson", "setup", str(build_dir), str(src_dir)],
-             check=True)
+             check=True, env=_dpdk_build_env())
         _run(["meson", "compile", "-C", str(build_dir)], check=True)
     except subprocess.CalledProcessError as exc:
         logger.warning(

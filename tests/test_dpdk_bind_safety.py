@@ -1,149 +1,111 @@
-"""Pre-bind safety helper tests (v0.2.76).
+"""Which cards count as the management card (first added in v0.2.76).
 
-The server's /api/dpdk/bind endpoint pre-flights the bind against three
-hazards before invoking the bind script. Pure-function tests covering
-every combo so future changes can't accidentally lock an operator out
-of their own host.
+Binding, switching off or resetting that card locks operators out of
+their own server. These tests feed `ip` output to the helper functions;
+tests/test_admin_console_guards.py covers the endpoints.
 """
 
-import pytest
 from types import SimpleNamespace
 
+import pytest
+
+from utils import dpdk_bind_safety as safety
 from utils.dpdk_bind_safety import (
-    check_bind_safe,
-    collect_default_route_iface,
-    collect_ssh_client_iface,
+    DEFAULT_ROUTE, SSH_SESSION, THIS_CONNECTION, SafetyCheckError,
+    collect_default_route_ifaces, collect_management_ifaces,
+    collect_ssh_client_iface, protected_iface,
 )
 
 
-# ──────────────────────────────────────────────────── check_bind_safe
-def test_safe_when_no_hazards():
-    assert check_bind_safe(
-        "ens1f0",
-        default_route_iface="eno1",
-        ssh_client_iface="eno1",
-        active_stream_ifaces={"ens2f0"},
-    ) is None
+@pytest.fixture(autouse=True)
+def no_ipv6(monkeypatch):
+    monkeypatch.setattr(safety, "IF_INET6", "/does/not/exist")
 
 
-def test_refuses_management_interface_by_default_route():
-    reason = check_bind_safe(
-        "eno1",
-        default_route_iface="eno1",
-        ssh_client_iface=None,
-        active_stream_ifaces=None,
-    )
-    assert reason is not None
-    assert "default route" in reason
-    assert "eno1" in reason
+def ip(**answers):
+    """`run` that answers `ip` by the word after the options."""
+    def run(cmd):
+        words = " ".join(cmd)
+        for part, out in answers.items():
+            if part.replace("_", " ") in words:
+                return SimpleNamespace(stdout=out, returncode=0)
+        return SimpleNamespace(stdout="", returncode=0)
+    return run
 
 
-def test_refuses_management_interface_by_ssh_session():
-    reason = check_bind_safe(
-        "eno1",
-        default_route_iface=None,
-        ssh_client_iface="eno1",
-        active_stream_ifaces=None,
-    )
-    assert reason is not None
-    assert "SSH" in reason
+DEFAULT = "default via 10.0.0.1 dev eno1 proto static metric 100\n"
+BACK = "10.0.0.5 via 10.0.0.1 dev eno1 src 10.0.0.42 uid 0\n"
 
 
-def test_refuses_iface_with_active_stream():
-    reason = check_bind_safe(
-        "ens1f0",
-        default_route_iface="eno1",
-        ssh_client_iface="eno1",
-        active_stream_ifaces={"ens1f0", "ens2f0"},
-    )
-    assert reason is not None
-    assert "active traffic stream" in reason
-    assert "ens1f0" in reason
+# ──────────────────────────────────────────────────── is it protected?
+def test_a_test_card_is_not_protected():
+    cards = collect_management_ifaces(run=ip(show_default=DEFAULT))
+    assert protected_iface(["ens1f0"], cards) is None
 
 
-def test_handles_empty_iface_gracefully():
-    """Empty / None iface = nothing to check, no crash."""
-    assert check_bind_safe("") is None
-    assert check_bind_safe("   ") is None
-    assert check_bind_safe(None) is None
+def test_the_card_of_the_default_route_is():
+    cards = collect_management_ifaces(run=ip(show_default=DEFAULT))
+    assert protected_iface(["eno1"], cards) == "eno1"
+    assert cards["eno1"] == DEFAULT_ROUTE
 
 
-def test_strips_iface_whitespace():
-    """Operator's iface string from a form may have stray whitespace
-    — don't false-negative because of it."""
-    reason = check_bind_safe(
-        "  eno1  ",
-        default_route_iface="eno1",
-    )
-    assert reason is not None
+def test_the_card_of_the_ssh_session_is():
+    cards = collect_management_ifaces(
+        ssh_client_env="10.0.0.5 54321 22", run=ip(route_get=BACK))
+    assert cards == {"eno1": SSH_SESSION}
 
 
-def test_active_stream_set_tolerates_duplicates_and_blanks():
-    reason = check_bind_safe(
-        "ens1f0",
-        active_stream_ifaces=["ens1f0", "ens1f0", "", None, "ens2f0"],
-    )
-    assert reason is not None
-    assert "active traffic stream" in reason
+def test_the_callers_own_connection_is_the_reason_given_first():
+    cards = collect_management_ifaces(
+        remote_addr="10.0.0.5", ssh_client_env="10.0.0.5 54321 22",
+        run=ip(route_get=BACK, show_default=DEFAULT))
+    assert cards["eno1"] == THIS_CONNECTION
 
 
-def test_default_route_check_takes_precedence_over_ssh():
-    """Both hazards apply → default-route reason wins (it's the more
-    accurate description of what's broken; SSH is symptom, route is
-    cause)."""
-    reason = check_bind_safe(
-        "eno1",
-        default_route_iface="eno1",
-        ssh_client_iface="eno1",
-    )
-    assert reason is not None
-    assert "default route" in reason
+def test_names_from_a_form_may_be_empty_or_padded():
+    cards = {"eno1": DEFAULT_ROUTE}
+    assert protected_iface(["", "   ", None], cards) is None
+    assert protected_iface(["  eno1  "], cards) == "eno1"
+    # `ip link` writes a VLAN as name@card.
+    assert protected_iface(["eno1@if3"], cards) == "eno1"
 
 
-# ───────────────────────────────────────────── collect_default_route_iface
-def test_collect_default_route_iface_parses_ip_route_output():
-    """Parses `ip -o route show default` for the `dev <iface>` field."""
-    fake = SimpleNamespace(
-        stdout="default via 10.0.0.1 dev eno1 proto static metric 100\n",
-        returncode=0,
-    )
-    iface = collect_default_route_iface(run=lambda _cmd: fake)
-    assert iface == "eno1"
+# ───────────────────────────────────────────── default routes
+def test_default_route_card_is_read_from_ip_route():
+    assert collect_default_route_ifaces(
+        run=ip(show_default=DEFAULT)) == {"eno1": DEFAULT_ROUTE}
 
 
-def test_collect_default_route_iface_returns_none_when_no_default():
-    fake = SimpleNamespace(stdout="", returncode=0)
-    assert collect_default_route_iface(run=lambda _cmd: fake) is None
+def test_the_default_route_of_a_dhcp_client_is_not_the_servers():
+    """dhclient-script counts up from the metric for more than one router."""
+    client = ("default via 10.30.0.1 dev vlan30 metric 4242000\n"
+              "default via 10.30.0.2 dev vlan30 metric 4242001\n")
+    for own in ("", DEFAULT, "default via 10.1.0.1 dev eno1 metric 100\n",
+                "default via 10.1.0.1 dev eno1 metric 42420000\n"):
+        assert collect_default_route_ifaces(run=ip(show_default=client + own)) \
+            == ({"eno1": DEFAULT_ROUTE} if own else {})
 
 
-def test_collect_default_route_iface_swallows_subprocess_errors():
+def test_a_server_without_a_default_route_has_none():
+    assert collect_default_route_ifaces(run=ip()) == {}
+
+
+def test_a_command_that_fails_is_not_the_same_as_no_route():
     def raise_oops(_cmd):
         raise OSError("ip not found")
-    assert collect_default_route_iface(run=raise_oops) is None
+    with pytest.raises(SafetyCheckError):
+        collect_default_route_ifaces(run=raise_oops)
+    with pytest.raises(SafetyCheckError):
+        collect_default_route_ifaces(run=lambda _cmd: SimpleNamespace(
+            stdout="", stderr="nope", returncode=1))
 
 
-# ──────────────────────────────────────────── collect_ssh_client_iface
-def test_collect_ssh_client_iface_parses_ip_route_get():
-    fake = SimpleNamespace(
-        stdout="10.0.0.5 via 10.0.0.1 dev eno1 src 10.0.0.42 uid 0\n",
-        returncode=0,
-    )
-    iface = collect_ssh_client_iface(
-        ssh_client_env="10.0.0.5 54321 22",
-        run=lambda _cmd: fake,
-    )
-    assert iface == "eno1"
+# ──────────────────────────────────────────── SSH session
+def test_ssh_card_is_read_from_ip_route_get():
+    assert collect_ssh_client_iface(
+        "10.0.0.5 54321 22", run=ip(route_get=BACK)) == "eno1"
 
 
-def test_collect_ssh_client_iface_returns_none_when_no_ssh_env():
-    """No SSH session (e.g. local console run) → None, no crash."""
-    assert collect_ssh_client_iface(None) is None
-    assert collect_ssh_client_iface("") is None
-
-
-def test_collect_ssh_client_iface_handles_malformed_env():
-    """$SSH_CLIENT can in theory be malformed — don't crash."""
-    fake = SimpleNamespace(stdout="", returncode=0)
-    # Empty first token after split should still produce None gracefully.
-    result = collect_ssh_client_iface("   ", run=lambda _c: fake)
-    assert result is None
+@pytest.mark.parametrize("env", [None, "", "   "])
+def test_no_ssh_session_protects_nothing(env):
+    assert collect_ssh_client_iface(env, run=ip()) is None

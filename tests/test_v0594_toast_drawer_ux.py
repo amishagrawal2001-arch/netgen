@@ -31,148 +31,80 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page, stream
+
 
 _REPO = Path(__file__).resolve().parents[1]
-_SERVER = _REPO / "run_tgen_server.py"
-
-
-def _src() -> str:
-    return _SERVER.read_text()
 
 
 # ─── H9: sticky toast regex matches " failed:" anywhere ───
 
 
-def test_sticky_regex_catches_x_failed_messages():
-    src = _src()
-    # Find the regex assignment.
-    m = re.search(r"const sticky\s*=\s*(/[^/]+/[a-z]*)", src)
-    assert m, "sticky regex line not found"
-    pattern_text = m.group(1)
-    # Must extend beyond the v0.5.93 prefix-only check.
-    # Look for either the alternation (^pre|\sword:) or an "i"
-    # flag on a regex that matches "failed" mid-string.
-    assert "failed" in pattern_text or "(failed" in pattern_text
-    # The fix uses `\s(failed|error)[:.]` or similar — verify
-    # an explicit mid-string match exists.
-    assert (
-        re.search(r"\\s\(?failed", pattern_text)
-        or re.search(r"\\sfailed", pattern_text)
-    ), (
-        "Sticky regex doesn't catch 'X failed: ...' style "
-        "messages — operators will miss errors"
-    )
+def test_failure_message_stays():
+    """An error must not vanish before it is read, however it is worded."""
+    out = run_page("""
+        await t.click('button[data-act="reset"]'); await t.click('#ask-ok');
+        await t.advance(60000); return t.toasts();
+    """, cards=[card()], extra={"POST /api/admin/iface/ens2f0/reset": {
+        "status": 500, "json": {"error": "ip link: no such device"}}})
+    assert out == ["ip link: no such deviceClose"]
 
 
 # ─── H10: drawer restored after refresh ───
 
 
-def test_open_drawers_tracked_in_set():
-    src = _src()
-    assert "_openIfaceDrawers" in src
-    assert re.search(
-        r"_openIfaceDrawers\s*=\s*new\s+Set\(\)",
-        src,
-    )
-
-
-def test_drawer_toggle_adds_to_open_set():
-    src = _src()
-    idx = src.find("async function ifaceDetailsToggle(")
-    assert idx > 0
-    body = src[idx:idx + 3000]
-    assert "_openIfaceDrawers.add(iface.name)" in body
-    assert "_openIfaceDrawers.delete(iface.name)" in body
-
-
 def test_refresh_interfaces_restores_open_drawers():
-    src = _src()
-    idx = src.find("async function refreshInterfaces(")
-    assert idx > 0
-    # refreshInterfaces is huge (the iface row render is inline).
-    # Find the matching `}` that closes it by scanning balanced
-    # braces — but simpler: locate the next top-level `async
-    # function` or `function` after refreshInterfaces and use
-    # that as the bound.
-    rest = src[idx:]
-    next_fn = re.search(
-        r"\n    (async function|function) [a-zA-Z_]+\(",
-        rest[200:],  # skip the opening declaration itself
-    )
-    end = (200 + next_fn.start()) if next_fn else len(rest)
-    body = rest[:end]
-    # After the table re-renders, the finally block iterates
-    # _openIfaceDrawers and re-opens each.
-    assert "_openIfaceDrawers" in body, (
-        "refreshInterfaces doesn't reference _openIfaceDrawers"
-    )
-    assert "ifaceDetailsToggle" in body, (
-        "refreshInterfaces doesn't re-open closed drawers"
-    )
+    """Drawing the table again keeps open details and open menus open, and
+    the focus on its button."""
+    out = run_page("""
+        await t.click('button[data-key="ens2f1:details"]');
+        await t.open('details[data-more="ens2f0"]');
+        t.$('button[data-key="ens2f1:details"]').focus();
+        await refreshInterfaces(); await t.settle();
+        return [t.all('.details-row').length, t.$('details[data-more="ens2f0"]').open,
+                t.$('details[data-more="ens2f1"]').open, document.activeElement.dataset.key];
+    """, cards=[card(), card("ens2f1", "0000:3b:00.1")], extra={
+        "GET /api/admin/iface/ens2f1/details": {"json": {"sections": {}}}})
+    assert out == [1, True, False, "ens2f1:details"]
 
 
 # ─── M7: enriched down/reset confirm ───
 
 
 def test_down_reset_confirm_enriched_with_ips_and_streams():
-    src = _src()
-    # Find the click handler's confirm flow.
-    m = re.search(
-        r"realAction === 'down' \|\| realAction === 'reset'"
-        r"[\s\S]+?if \(!confirm\([^)]+\)\) return;",
-        src,
-    )
-    assert m, "down/reset confirm flow not found"
-    body = m.group(0)
-    # IP-count summary line.
-    assert "ipCount" in body
-    # Stream-count summary line.
-    assert "sCount" in body or "summary" in body
-    # Persistence hint.
-    assert "reverts on reboot" in body
+    """Both questions say what is lost."""
+    for action in ("down", "reset"):
+        out = run_page("""
+            await t.click('button[data-act="%s"]'); return t.question();
+        """ % action, cards=[card()], streams=[stream()],
+            ips={"ens2f0": {"ipv4": ["10.0.0.1/24"], "ipv6": []}})
+        assert "1 address on it goes away." in out
+        assert "1 running stream on it stops." in out
 
 
 # ─── M8: aria-label on lifecycle buttons ───
 
 
 def test_lifecycle_buttons_have_aria_label():
-    src = _src()
-    # All 5 lifecycle buttons must have aria-label.
-    block_start = src.find("let lifecycleBtn = ''")
-    assert block_start > 0
-    block = src[block_start:block_start + 3000]
-    for action in ("up", "down", "reset", "flash", "details"):
-        m = re.search(
-            rf'data-iface-action="{action}"[^>]+',
-            block,
-        )
-        assert m, f"Button for {action} not found"
-        assert "aria-label" in m.group(0), (
-            f"Button for {action} missing aria-label — screen "
-            f"reader users get no context"
-        )
+    """A screen reader hears which card a button belongs to."""
+    out = run_page("""
+        return t.all('button[data-act]').map(b => [b.dataset.act, b.getAttribute('aria-label')]);
+    """, cards=[card()])
+    assert len(out) >= 6
+    for action, label in out:
+        assert label.endswith(": ens2f0") and len(label) > 12, action
 
 
 # ─── L5: literal \n confirm bug ───
 
 
-def test_force_confirm_uses_real_newlines():
-    src = _src()
-    # The fixed line uses `\n\n` (single backslash). The pre-
-    # fix `\\n\\n` (double backslash in source) rendered as
-    # literal `\n` text. We want exactly one backslash before
-    # each n.
-    m = re.search(
-        r'confirm\(`\${data\.error}[^`]*Force \${action} anyway',
-        src,
-    )
-    assert m, "force-confirm prompt not found"
-    snippet = m.group(0)
-    assert r"\\n" not in snippet, (
-        "Force-confirm still uses literal `\\n` — operator sees "
-        "the message on one line"
-    )
-    assert r"\n" in snippet
+def test_question_keeps_its_sentences_apart():
+    """Each line of a question is a paragraph; "\\n" is never shown."""
+    out = run_page("""
+        await t.click('button[data-act="reset"]');
+        return [t.all('#ask-body p').length + t.all('#ask-body li').length, t.question()];
+    """, cards=[card()], streams=[stream()])
+    assert out[0] >= 2 and "\\n" not in out[1]
 
 
 # ─── Version ───

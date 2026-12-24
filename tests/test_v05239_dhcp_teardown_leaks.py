@@ -48,19 +48,12 @@ SERVER = (REPO / "run_tgen_server.py").read_text()
 
 def test_disable_dhcp_edit_removes_dhcp_container():
     """The Edit-time disable-DHCP branch must remove the container
-    after stopping the daemon (mirror /api/device/remove)."""
-    # The branch lives in the /api/device/apply handler in
-    # run_tgen_server.py. Landmark on the pre-fix stop calls is the
-    # "Disable-DHCP: stop daemons" log line; the new container-remove
-    # block sits between the stop call and that except clause.
-    idx = SERVER.find("Disable-DHCP: stop daemons")
-    assert idx > 0, "landmark log line missing from disable-DHCP branch"
-    body = SERVER[max(0, idx - 3000):idx + 500]
-    assert "v0.5.239 (audit U-teardown-1)" in body
-    assert "_stop_dhcp_container" in body
-    assert "remove=True" in body
-    # Must run for both prev-modes.
-    assert 'if _prev_mode in ("server", "client"):' in body
+    after stopping the daemon (mirror /api/device/remove). v0.5.428: that
+    branch was never reached; what replaced it is run for real in
+    test_v05428_apply_tells_the_truth.py."""
+    body = SERVER[SERVER.index("def _stop_former_dhcp("):]
+    body = body[:body.index("\ndef ", 10)]
+    assert "stop_dhcp_services(" in body and "remove_container=True" in body
 
 
 # --- Bug 2: anchor IP leak past device Remove ------------------------

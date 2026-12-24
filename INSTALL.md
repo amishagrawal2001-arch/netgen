@@ -14,9 +14,9 @@ If you have a Linux box you can SSH into + your operator laptop, the client can 
 3. Open **Help → Install / Upgrade Server…**
 4. Switch to the **Fresh install via SSH** tab
 5. Enter the server's address and the SSH user + password (or key). The user must be `root` or have sudo without a password
-6. Under **Server package**, keep **Latest release: server downloads it from GitHub**. If the server has no internet access, pick **Latest release: this computer downloads it and copies it over**. If neither can reach GitHub, pick **File on this computer** and choose a `netgen-server-*.tar.gz` you got some other way
-7. Optional: click **Test Connection** to check the login, disk space and Docker first
-8. Click **Install**. The package is checked against its published checksum, installed, and the log streams in the dialog. If the server can't download the package, your computer downloads it and copies it over. You can close the dialog once the install itself is running; it carries on, and re-opening the dialog lets you follow it again
+6. Under **Server package**, keep **Automatic (recommended): newest version from GitHub**: the client checks whether the server can reach GitHub, and if it can't, your computer downloads the full package and copies it over. **Copy from this computer** always does the latter. If neither can reach GitHub, pick **File on this computer** and choose a `netgen-server-*.tar.gz` you got some other way. **Install DPDK** is on by default; it takes 10 to 30 minutes and needs internet on the server, so untick it if you don't need line-rate traffic
+7. Optional: click **Test Connection** to see what is already on the server and what is missing. Nothing is changed
+8. Click **Install**. The client looks at the server first and shows what is there, what is missing and what it will do (fresh install, upgrade, same version again), then waits for your OK. The package is checked against its published checksum, installed, and the log streams in the window. You can close the window meanwhile: the install carries on, and opening it again shows the same log
 9. When done, **Server → Add TGEN Chassis** → enter the server's address (port 5050) → green LED = ready
 
 Nothing else needs downloading by hand. **Docker must be installed on the server for BGP, OSPF, IS-IS and DHCP**; without it the rest still works. The package includes the Docker image they run in, so they need no internet access, and you can install Docker later without running the install again. They also need the kernel's VRF module, which some Ubuntu cloud images leave out (`sudo apt install linux-modules-extra-$(uname -r)`). On a server without internet access the install warns that lldpd and iputils-arping could not be installed and goes on, which can take up to 4 minutes; LLDP neighbours stay empty until you install lldpd, and DPDK and the RDMA tools need a separate install.
@@ -126,15 +126,13 @@ First launch → activate the license (see [above](#license-activation)) → **S
 
 ## Upgrades
 
-From the admin console: **Tools → Upgrade Wheel** → drag the new `.whl` in. Server restarts itself when pip is done.
+Before you upgrade, look at the login settings: `systemctl cat netgen-server` and the files it names. An empty `NETGEN_AUTH_TOKEN=` used to mean "no login", and `$(openssl ...)` in the systemd file was never a secret token. The server now refuses every call until the line has a real token (see [Auth](#auth-optional)) or is removed.
 
-From a shell on the server:
+From the admin console: **Tools → Upgrade Wheel** → drag the new `.whl` in. Server restarts itself when pip is done. From a shell on the server:
 
 ```bash
 sudo netgen-upgrade /path/to/ostg_trafficgen-<new-version>-py3-none-any.whl
 ```
-
-Both paths share the same state machinery (locked, persists across server restart).
 
 ---
 
@@ -144,7 +142,7 @@ Both paths share the same state machinery (locked, persists across server restar
 # Linux server
 sudo systemctl stop netgen-server
 sudo /opt/netgen-server/bin/netgen-uninstall
-sudo rm -rf /opt/netgen-server
+sudo rm -rf /opt/netgen-server /opt/netgen-server.*   # the devices and settings too
 ```
 
 ```bash
@@ -163,19 +161,26 @@ rm -rf ~/.config/netgen-client
 
 ## Auth (optional)
 
-By default the server is open. To require a bearer token:
+By default the server is open. To require a token, run this on the server:
 
 ```bash
-# In /etc/systemd/system/netgen-server.service.d/auth.conf
-[Service]
-Environment=NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)
-```
-
-```bash
+DROPIN=/etc/systemd/system/netgen-server.service.d
+sudo mkdir -p /etc/netgen $DROPIN
+sudo install -m 600 /dev/null /etc/netgen/auth.env          # only root can read it
+echo "NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)" | sudo tee /etc/netgen/auth.env
+printf '[Service]\nEnvironmentFile=/etc/netgen/auth.env\n' | sudo tee $DROPIN/auth.conf
 sudo systemctl daemon-reload && sudo systemctl restart netgen-server
 ```
 
-Then clients pass `Authorization: Bearer <token>` headers. Per-endpoint role gating (admin / operator / viewer) is wired in via `@require_role`.
+The fourth line prints the token. Set the same `NETGEN_AUTH_TOKEN` on the computer where you start the client; other callers send the header `Authorization: Bearer <token>`. For several people with different rights (viewer / operator / admin), see "Per-role tokens" in `API_GUIDE.md`. If the setting has a mistake, the server refuses all calls and `sudo journalctl -u netgen-server` says what is wrong.
+
+Without a login or https, browsers may open the server only by its address, its own name or a name inside your network. To allow another one:
+
+```bash
+sudo mkdir -p /etc/systemd/system/netgen-server.service.d
+printf '[Service]\nEnvironment="NETGEN_ALLOWED_HOSTS=netgen.example.com"\n' | sudo tee /etc/systemd/system/netgen-server.service.d/names.conf
+sudo systemctl daemon-reload && sudo systemctl restart netgen-server
+```
 
 ---
 

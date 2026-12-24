@@ -33,6 +33,7 @@ import requests
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QWidget
 
+from utils.dpdk_orchestrator import with_true_iommu
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ class _DpdkStatusFetchThread(QThread):
             self.failed.emit(f"HTTP {r.status_code}")
             return
         try:
-            payload = r.json() or {}
+            payload = with_true_iommu(r.json() or {})
         except Exception as exc:
             self.failed.emit(f"json decode failed: {exc}")
             return
@@ -113,6 +114,8 @@ class DpdkReadinessChip(QLabel):
         self._poll_interval_ms = int(poll_interval_ms)
         self._last_payload: Dict[str, Any] = {}
         self._state = "gray"
+        self._shown_url = ""    # the server that the chip shows
+        self._asked_url = ""    # the server of the request that runs
         # v0.4.7: in-flight fetch deduplication. Rapid TG-selection
         # changes (operator clicking through 4 TGs in 2 sec) used to
         # stack 4 synchronous fetches on the UI thread. Now refresh()
@@ -153,6 +156,11 @@ class DpdkReadinessChip(QLabel):
         (timer, selection-change hook) should never pass it.
         """
         url = self._get_server_url() or ""
+        if url != self._shown_url:
+            # Never show the state of one server for another one.
+            self._shown_url = url
+            self._last_payload, self._state = {}, "gray"
+            self._paint("gray", "DPDK: —", "Not known yet for this server.")
         if not url:
             self._paint("gray", "DPDK: —", "No server selected yet.")
             return
@@ -181,6 +189,7 @@ class DpdkReadinessChip(QLabel):
         thread.finished.connect(self._clear_in_flight)
         thread.finished.connect(thread.deleteLater)
         self._fetch_in_flight = thread
+        self._asked_url = url
         thread.start()
 
     def _refresh_blocking(self, full_url: str) -> None:
@@ -197,7 +206,7 @@ class DpdkReadinessChip(QLabel):
             logger.debug(f"[DPDK CHIP] HTTP {r.status_code}")
             return
         try:
-            payload = r.json() or {}
+            payload = with_true_iommu(r.json() or {})
         except Exception:
             return
         self._apply(payload)
@@ -205,7 +214,8 @@ class DpdkReadinessChip(QLabel):
     # ─────────────────────────────── async result slots
     def _on_async_payload(self, payload: Dict[str, Any]) -> None:
         """Slot — runs on UI thread when the worker delivers JSON."""
-        self._apply(payload)
+        if self._asked_url == self._shown_url:
+            self._apply(payload)
 
     def _on_async_failed(self, reason: str) -> None:
         """Slot — silent on failure, just like the pre-v0.4.7 sync
@@ -218,6 +228,8 @@ class DpdkReadinessChip(QLabel):
         (whether success or failure). Drops the dedup guard so the
         next refresh() can spawn a fresh worker."""
         self._fetch_in_flight = None
+        if self._asked_url != self._shown_url:
+            self.refresh()      # the user picked another server meanwhile
 
     def stop(self) -> None:
         """Stop the periodic poll and wait briefly for any in-flight
@@ -249,6 +261,10 @@ class DpdkReadinessChip(QLabel):
     def state(self) -> str:
         """Current state tag for tests."""
         return self._state
+
+    def last_payload(self) -> Dict[str, Any]:
+        """The last /api/dpdk/status answer, {} before the first one."""
+        return self._last_payload or {}
 
     # ─────────────────────────────────────────────── internals
     def _apply(self, payload: Dict[str, Any]) -> None:
@@ -302,16 +318,24 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
     subsystem's state so a hover answers "why amber?".
 
     The hard requirements for any DPDK usage are libdpdk + tx_worker;
-    missing either is **red**. Hugepages / IOMMU / vfio-pci are
-    "usually required" — many mlx5 (Mellanox) NICs work without them
-    via the kernel driver, so we call that combination **amber** not
-    red.
+    missing either is **red**. Without hugepages no card can send:
+    **amber**. IOMMU / vfio-pci count only when no card of the server can
+    send without them (utils/dpdk_orchestrator.py): NVIDIA/Mellanox cards
+    never need them.
     """
+    from utils.dpdk_orchestrator import (
+        ONLY_VFIO_CARDS, card_hint, missing_for_vfio_cards, part_state,
+        usable_cards, vfio_needed,
+    )
     libdpdk = bool(payload.get("dpdk_installed"))
     tx_worker = bool(payload.get("tx_worker_exists"))
     hugepages = bool(payload.get("hugepages_configured"))
-    iommu = bool(payload.get("iommu_enabled"))
-    vfio_pci = bool(payload.get("vfio_pci_loaded"))
+    # Older servers do not send vfio_loaded; vfio-pci cannot be loaded
+    # without it.
+    payload = {**payload, "vfio_loaded": (
+        payload.get("vfio_loaded") or payload.get("vfio_pci_loaded"))}
+    iommu = part_state(payload, "iommu_enabled")
+    vfio_pci = part_state(payload, "vfio_pci_loaded")
 
     # Detail rows for the tooltip — built incrementally so the order
     # is stable.
@@ -340,8 +364,11 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         f"{payload.get('hugepage_size', '?')})" if hugepages else "not allocated"
     ))
     iommu_detail = payload.get("iommu_details") or ("on" if iommu else "off")
-    rows.append(("IOMMU", iommu_detail))
-    rows.append(("vfio-pci", "loaded" if vfio_pci else "not loaded"))
+    rows.append(("IOMMU", f"off ({ONLY_VFIO_CARDS})" if iommu is None
+                 else iommu_detail))
+    rows.append(("vfio-pci", "loaded" if vfio_pci
+                 else f"not loaded ({ONLY_VFIO_CARDS})" if vfio_pci is None
+                 else "not loaded"))
 
     # v0.3.11 fix #5: surface the bound-NIC count in the tooltip so
     # operators know their bound NICs aren't lost — they're just
@@ -373,10 +400,9 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         missing_items.append("tx_worker")
     if not hugepages:
         missing_items.append("hugepages")
-    if not iommu:
-        missing_items.append("IOMMU")
-    if not vfio_pci:
-        missing_items.append("vfio-pci")
+    cards_wait = (missing_for_vfio_cards(payload)
+                  if vfio_needed(payload) else [])
+    missing_items += cards_wait
     summary_line = ""
     if missing_items:
         summary_line = (
@@ -404,16 +430,19 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
                 tip + "\n\nUse-DPDK on streams will silently fall back "
                       "to Scapy.")
 
-    if hugepages and iommu and vfio_pci:
-        return ("green", "DPDK: ready", tip)
-
-    # libdpdk + tx_worker present, but at least one of the "usually
-    # required" subsystems is missing. Mellanox / mlx5 NICs don't need
-    # the others — call it degraded, not unusable.
-    return ("amber", "DPDK: degraded",
-            tip + "\n\nSome NICs (Mellanox / mlx5) work without "
-                  "hugepages / vfio. Others won't — check the "
-                  "specific interface state in Tools → DPDK.")
+    if not hugepages:
+        return ("amber", "DPDK: degraded",
+                tip + "\n\nWithout hugepages no card can send with DPDK, "
+                      "NVIDIA/Mellanox cards included.")
+    if interfaces and not usable_cards(interfaces):
+        return ("amber", "DPDK: no usable card",
+                tip + "\n\nDPDK is installed, but it can use no card of "
+                      "this server.")
+    hint = card_hint(payload)
+    tip += f"\n\n{hint}" if hint else ""
+    if cards_wait:
+        return ("amber", "DPDK: degraded", tip)
+    return ("green", "DPDK: ready", tip)
 
 
 def _auth_headers() -> Dict[str, str]:

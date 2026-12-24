@@ -426,6 +426,10 @@ class AISettingsDialog(QDialog):
                         )
                         
                         if response.status_code == 200:
+                            answer = response.json()
+                            if answer.get("persisted") is False:
+                                failed_servers.append(f"TG {tg_id} ({server_url}): {answer.get('message')}")
+                                continue
                             logger.info(f"AI settings sent to TG {tg_id} ({server_url}) successfully")
                             success_count += 1
                         elif response.status_code == 404:

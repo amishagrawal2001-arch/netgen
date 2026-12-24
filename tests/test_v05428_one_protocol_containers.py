@@ -47,12 +47,14 @@ def _start_for_bgp(rig):
     _post(rig, "/api/device/start", protocols=["BGP"])
 
 
-@pytest.mark.parametrize("action", ["configure", "stop"])
+@pytest.mark.parametrize("action", ["configure", "start"])
 def test_isis_on_a_stopped_device_leaves_ospf_to_the_next_start(rig, action):
-    """Apply and Stop of IS-IS start the stopped container, without OSPF."""
+    """Apply and Start of IS-IS start the stopped container, without OSPF."""
+    rig.db.update_device_status(DEVICE_ID, "Stopped")
     rig.container.status = "exited"
     _post(rig, f"/api/device/isis/{action}", isis_config=ISIS)
     assert rig.container.status == "running" and not _ospf(rig)
+    assert rig.row()["status"] == "Running"
     _start_for_bgp(rig)
     assert _ospf(rig) == {"IPv4", "IPv6"}
     assert "IS-IS" not in rig.set_up     # as the user left it
@@ -60,6 +62,13 @@ def test_isis_on_a_stopped_device_leaves_ospf_to_the_next_start(rig, action):
     assert rig.toggle("stop").status_code == 200
     _start_for_bgp(rig)
     assert not _ospf(rig) and rig.set_up == ["BGP"]
+
+
+def test_isis_stop_does_not_start_a_stopped_device(rig):
+    rig.db.update_device_status(DEVICE_ID, "Stopped")
+    rig.container.status = "exited"
+    _post(rig, "/api/device/isis/stop", isis_config=ISIS)
+    assert not rig.container.start.called and rig.row()["status"] == "Stopped"
 
 
 def test_ospf_that_the_user_stopped_stays_stopped(rig):

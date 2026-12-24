@@ -97,16 +97,14 @@ def test_v0_3_1_get_pci_validates_iface_before_sysfs(src):
     assert body is not None
     text = body.group(0)
     safe_idx = text.find("_is_safe_iface_name")
-    # Match the actual f-string construction, NOT the docstring's
-    # explanatory mention of /sys/class/net/. Anchor on the
-    # f-string opener.
-    sysfs_idx = text.find('f"/sys/class/net/')
+    # The lookup itself, NOT the docstring's explanatory mention of
+    # /sys/class/net/.
+    sysfs_idx = text.find('return pci_of_iface(iface_name)')
     assert safe_idx != -1, (
         "_get_pci_from_interface bypasses the v0.3.1 whitelist"
     )
     assert sysfs_idx != -1, (
-        "couldn't find the f-string sysfs construction — refactor "
-        "changed the path syntax?"
+        "couldn't find the sysfs lookup — refactor changed it?"
     )
     assert safe_idx < sysfs_idx, (
         "_is_safe_iface_name check must precede sysfs path "
@@ -167,7 +165,8 @@ def test_v0_3_1_hugepages_subprocess_calls_have_timeouts(src):
 
 def test_v0_3_1_hugepages_rollback_on_mount_failure(src):
     """When mount fails, the sysfs allocation must be rolled back
-    (write '0' to nr_hugepages). Pre-v0.3.1 the operator saw
+    (to the number before this call; it was 0 at first, which took the
+    pages of running streams away). Pre-v0.3.1 the operator saw
     'success' but every subsequent stream-start failed with
     cryptic 'no free hugepages'."""
     body = re.search(
@@ -178,8 +177,8 @@ def test_v0_3_1_hugepages_rollback_on_mount_failure(src):
     assert "rolled back sysfs" in text or "rolled back" in text, (
         "dpdk_hugepages mount-failure path missing rollback log line"
     )
-    # The actual rollback writes "0" to the hugepage file.
     assert re.search(
-        r"open\(hugepage_file,\s*['\"]w['\"]\).*?write\(['\"]0['\"]\)",
+        r"open\(hugepage_file,\s*['\"]w['\"]\).*?"
+        r"write\(str\(_prev_hugepages\)\)",
         text, flags=re.DOTALL,
-    ), "rollback should write '0' to nr_hugepages on mount failure"
+    ), "rollback should write the old number to nr_hugepages"

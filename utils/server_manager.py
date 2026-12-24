@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import logging
 
+from utils import server_login
+
 logger = logging.getLogger(__name__)
 
 
@@ -49,6 +51,7 @@ class ServerManager:
         self.servers[server_id] = server_info
         self.server_by_tg_id[tg_id] = server_id
         self.server_by_url[address] = server_id
+        server_login.add(address)
         
         logger.info(f"Registered server: {server_id} (TG {tg_id}) at {address}")
         return server_info
@@ -63,6 +66,8 @@ class ServerManager:
             if server.address in self.server_by_url:
                 del self.server_by_url[server.address]
             del self.servers[server_id]
+            # The login stays: the id is only the host name, so this can be
+            # another server than the one that the user removes.
             logger.info(f"Unregistered server: {server_id}")
     
     def get_server_url(self, server_id: Optional[str] = None, 
@@ -166,6 +171,9 @@ class ServerManager:
         """
         # Clear existing servers if requested (prevents duplicates on re-initialization)
         if clear_existing:
+            kept = {str(s.get("address", "")).rstrip("/") for s in server_interfaces}
+            for address in set(self.server_by_url) - kept:
+                server_login.remove(address, others=kept)
             self.servers.clear()
             self.server_by_tg_id.clear()
             self.server_by_url.clear()

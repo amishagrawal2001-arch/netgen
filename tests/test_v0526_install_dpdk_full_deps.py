@@ -168,9 +168,9 @@ def test_dep_comment_explains_optional_rationale():
     each was added — otherwise a future refactor trims them without
     knowing what feature they enable."""
     src = _INSTALL_DPDK.read_text()
-    # Look for the comment block immediately preceding the apt cmd.
+    # Look for the comment block immediately preceding the package lists.
     m = re.search(
-        r"DPDK 23\.11 apt dependency catalog[\s\S]+?deps_install_cmd=",
+        r"DPDK 23\.11 apt dependency catalog[\s\S]+?\ndeps_required=",
         src,
     )
     assert m, (

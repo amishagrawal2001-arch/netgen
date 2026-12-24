@@ -15,6 +15,7 @@ import logging
 import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
+from utils.devices_tab_bgp import delete_rows, selected_families
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
 
@@ -337,36 +338,27 @@ class ISISHandler:
             QMessageBox.warning(self.parent, "No Selection", "Please select an ISIS configuration to delete.")
             return
 
-        row = selected_items[0].row()
-        device_name = self.parent.isis_table.item(row, 0).text()  # Device column
         # Column 2 is Neighbor Type (IPv4 / IPv6) — see
-        # `isis_headers` at line 39. A blank cell (older session
-        # / mid-rebuild race) falls through to full-removal so
-        # nothing gets silently orphaned.
-        protocol_type_item = self.parent.isis_table.item(row, 2)
-        protocol_type = protocol_type_item.text() if protocol_type_item else ""
+        # `isis_headers` at line 39.
+        delete_rows(self.parent, "IS-IS", selected_families(self.parent.isis_table, 2), self._delete_isis)
 
+    def _delete_isis(self, device_name, protocol_type, box):
+        """Delete one address family, or all of IS-IS with the last one, or
+        without a ``protocol_type``."""
         # Find the device in all_devices using safe helper
         device_info = self.parent._find_device_by_name(device_name)
 
         if not (device_info and self._has_isis_label(device_info)):
-            QMessageBox.warning(self.parent, "No ISIS Configuration",
-                                f"No ISIS configuration found for device '{device_name}'.")
+            box.warning(self.parent, "No ISIS Configuration",
+                        f"No ISIS configuration found for device '{device_name}'.")
             return
 
         # Check if ISIS is already marked for removal
         isis_config = self._isis_config(device_info)
         if self._is_isis_pending_removal(device_info):
-            QMessageBox.information(self.parent, "Already Marked for Removal",
-                                    f"ISIS configuration for '{device_name}' is already marked for removal. Click 'Apply ISIS Configuration' to finish the removal.")
+            box.information(self.parent, "Already Marked for Removal",
+                            f"ISIS configuration for '{device_name}' is already marked for removal. Click 'Apply ISIS Configuration' to finish the removal.")
             return
-
-        # Both rows of the device selected: delete IS-IS as a whole.
-        table = self.parent.isis_table
-        if {"IPv4", "IPv6"} <= {table.item(i.row(), 2).text() for i in selected_items
-                                if table.item(i.row(), 0).text() == device_name
-                                and table.item(i.row(), 2)}:
-            protocol_type = ""
 
         both_enabled = all(self._isis_families(device_info, isis_config))
         other = {"IPv4": "IPv6", "IPv6": "IPv4"}.get(protocol_type, "")
@@ -377,7 +369,7 @@ class ISISHandler:
         # an address the other one does not run, so it is no reason to
         # keep IS-IS.
         if both_enabled and addressed.get(other):
-            reply = QMessageBox.question(
+            reply = box.question(
                 self.parent, "Confirm Deletion",
                 f"Disable {protocol_type} IS-IS for '{device_name}'?\n\n"
                 f"{other} IS-IS is kept.\n"
@@ -404,7 +396,7 @@ class ISISHandler:
             if hasattr(self.parent.main_window, "save_session"):
                 self.parent.main_window.save_session()
 
-            QMessageBox.information(
+            box.information(
                 self.parent, f"{protocol_type} IS-IS Disabled",
                 f"{protocol_type} IS-IS for '{device_name}' is disabled in this "
                 f"client only. Click 'Apply ISIS Configuration' to disable it "
@@ -416,7 +408,7 @@ class ISISHandler:
         # a row with no AF scope info. Same shape as pre-fix.
         why = (f"\n\n{other} is enabled too, but the device has no {other} address, "
                f"so no IS-IS would be left running." if both_enabled and other else "")
-        reply = QMessageBox.question(
+        reply = box.question(
             self.parent, "Confirm Deletion",
             f"Are you sure you want to delete ISIS configuration for '{device_name}'?{why}",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
@@ -467,7 +459,7 @@ class ISISHandler:
             self.parent.main_window.save_session()
 
         if outcome == "failed":
-            QMessageBox.warning(
+            box.warning(
                 self.parent, "IS-IS Not Removed from Server",
                 f"Could not remove IS-IS for '{device_name}' from the server:\n{reason}\n\n"
                 f"IS-IS may still be running there. It is marked for removal: "
@@ -480,14 +472,14 @@ class ISISHandler:
                              f"remove it from this client only.")
             else:
                 next_step = "Select a server and click 'Apply ISIS Configuration' to remove it there."
-            QMessageBox.information(
+            box.information(
                 self.parent, "ISIS Configuration Marked for Removal",
                 f"IS-IS for '{device_name}' is only marked for removal in this client; "
                 f"the server was not contacted.\n\n{next_step}")
         else:
             done = ("was removed from the server" if outcome == "removed"
                     else "is already gone from the server")
-            QMessageBox.information(
+            box.information(
                 self.parent, "ISIS Configuration Removed from Server",
                 f"IS-IS for '{device_name}' {done}.\n\n"
                 f"Click 'Apply ISIS Configuration' to finish removing it from this client.")
@@ -593,11 +585,28 @@ class ISISHandler:
         """v0.5.428: IS-IS unticked in Edit Device is removed by Device Apply.
         When `answer` (HTTP 200) says that this failed, mark it for removal,
         so Apply on the ISIS table can try again, and leave the message in
-        `_isis_not_removed`. No Qt: also runs on the apply workers."""
+        `_isis_not_removed`. No Qt: also runs on the apply workers.
+
+        The other warnings go to `_apply_warnings`, for the results dialog.
+        BGP and OSPF are unticked in the same way."""
+        from utils.devices_tab_bgp import protocol_config, real_config, store_protocol_config
         warnings = answer.get("warnings") if isinstance(answer, dict) else None
-        message = next((w.get("message") for w in warnings or []
-                        if isinstance(w, dict) and w.get("code") == "isis_not_removed"), None)
+        warnings = [dict(w) for w in warnings or [] if isinstance(w, dict) and w.get("message")]
+        message = next((w["message"] for w in warnings if w.get("code") == "isis_not_removed"), None)
         with self.parent.device_mutate_lock:
+            for protocol in ("BGP", "OSPF"):
+                for warning in warnings:
+                    if (warning.get("code") == f"{protocol.lower()}_not_removed"
+                            and not real_config(protocol_config(device, protocol))):
+                        store_protocol_config(device, protocol, {"_marked_for_removal": True})
+                        protocols = self.parent._convert_protocols_to_array(device.get("protocols"))
+                        if protocol not in protocols:
+                            device["protocols"] = [*protocols, protocol]
+                        warning["message"] += (f". It is marked for removal: click "
+                                               f"'Apply {protocol} Configuration' to try again")
+            others = [w for w in warnings if w.get("code") != "isis_not_removed"]
+            if others:
+                device["_apply_warnings"] = [*(device.get("_apply_warnings") or []), *others]
             device.pop("_isis_unticked", None)
             device.pop("_isis_edited", None)
             # A config here: IS-IS was added again meanwhile.
@@ -874,11 +883,11 @@ class ISISHandler:
 
                 # Send ISIS configuration to server using configure endpoint
                 try:
-                    response = requests.post(post_url, json=isis_data, timeout=30)
+                    response = requests.post(post_url, json=isis_data, timeout=(10, 60))
                 except Exception as e:
                     logger.error(f"[ISIS POST] Exception posting to {post_url}: {e}")
                     results.append(
-                        f"❌ {device_name}: network error — {e}"
+                        f"❌ {device_name}: {request_error_reason(e)}"
                     )
                     failed_count += 1
                     continue
@@ -890,17 +899,8 @@ class ISISHandler:
                         device_name, "ISIS configuration applied", answer_warnings(response)))
                     success_count += 1
                 else:
-                    try:
-                        error_msg = response.json().get("error", response.text)
-                    except Exception:
-                        error_msg = response.text
-                    logger.error(f"Failed to apply ISIS configuration for {device_name} (status {response.status_code}): {error_msg}")
-                    # Cap error message at 200 chars so the dialog stays
-                    # readable; full text is in the server logs.
-                    short = (error_msg or "")[:200]
-                    results.append(
-                        f"❌ {device_name}: HTTP {response.status_code} — {short}"
-                    )
+                    logger.error(f"Failed to apply ISIS configuration for {device_name} (status {response.status_code}): {response.text}")
+                    results.append(f"❌ {device_name}: {response_reason(response)}")
                     failed_count += 1
 
             # Refresh ISIS table after applying configurations.
@@ -1028,10 +1028,10 @@ class ISISHandler:
 
             post_url = f"{per_device_server_url}/api/device/isis/configure"
             try:
-                response = requests.post(post_url, json=isis_data, timeout=30)
+                response = requests.post(post_url, json=isis_data, timeout=(10, 60))
             except Exception as e:
                 logger.error(f"[ISIS POST] Exception posting to {post_url}: {e}")
-                results.append(f"❌ {device_name}: network error — {e}")
+                results.append(f"❌ {device_name}: {request_error_reason(e)}")
                 failed_count += 1
                 continue
 
@@ -1041,13 +1041,7 @@ class ISISHandler:
                     device_name, "ISIS configuration applied", answer_warnings(response)))
                 success_count += 1
             else:
-                try:
-                    error_msg = response.json().get("error", response.text)
-                except Exception:
-                    error_msg = response.text
-                short = (error_msg or "")[:200]
-                results.append(
-                    f"❌ {device_name}: HTTP {response.status_code} — {short}")
+                results.append(f"❌ {device_name}: {response_reason(response)}")
                 failed_count += 1
 
         return {"results": results, "success_count": success_count,
@@ -1181,6 +1175,7 @@ class ISISHandler:
             self.parent.device_db_snapshot.refresh_after_write("isis", self.update_isis_table)
         except Exception as exc:
             logger.warning(f"[ISIS APPLY] table refresh failed: {exc}")
+        self.parent.refresh_stopped_devices()
         if hasattr(self.parent, "main_window") and hasattr(
                 self.parent.main_window, "save_session"):
             try:
@@ -1855,7 +1850,7 @@ class ISISHandler:
             }
             
             # Make synchronous request to the configure endpoint
-            response = requests.post(f"{server_url}/api/device/isis/configure", json=isis_payload, timeout=30)
+            response = requests.post(f"{server_url}/api/device/isis/configure", json=isis_payload, timeout=(10, 60))
             if response.status_code == 200:
                 self._isis_applied(device_info, isis_config)
                 keep_apply_warnings(device_info, response)
@@ -1882,7 +1877,7 @@ class ISISHandler:
 
         except Exception as e:
             logger.error(f"Exception in sync ISIS apply for '{device_name}': {e}")
-            device_info["_apply_error"] = f"ISIS configure exception: {e}"
+            device_info["_apply_error"] = f"ISIS configure: {request_error_reason(e)}"
             return False
     
     
@@ -2983,8 +2978,9 @@ class ISISHandler:
                 if device.get("Device Name") == device_name:
                     found_device = device
                     device_vlan = device.get("VLAN", "")
-                    # Use VLAN interface (e.g., vlan21) instead of physical interface
-                    if device_vlan:
+                    # Use VLAN interface (e.g., vlan21) instead of physical interface.
+                    # v0.5.428: "0" is no VLAN, as in the server.
+                    if str(device_vlan or "0") != "0":
                         device_interface = f"vlan{device_vlan}"
                     else:
                         device_interface = device.get("Interface", "")

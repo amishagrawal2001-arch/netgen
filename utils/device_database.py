@@ -3,11 +3,14 @@ Device Database Management for OSTG
 SQLite-based device database with comprehensive device tracking
 """
 
+import contextlib
 import sqlite3
 import json
 import logging
 import os
+import re
 import shutil
+import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Any, Tuple
@@ -33,6 +36,8 @@ logger = logging.getLogger(__name__)
 # ALTER TABLE via its own file lock).
 _MIGRATIONS_LOCK = threading.Lock()
 _MIGRATIONS_APPLIED_FOR_PATHS: set = set()
+# One restore at a time.
+_RESTORE_LOCK = threading.Lock()
 
 
 def _resolve_db_path():
@@ -83,6 +88,7 @@ class DeviceDatabase:
         # Use self.db_path (post-resolution) so the backup lives
         # next to the actual database file.
         self.backup_path = f"{self.db_path}.backup"
+        self.restore_note = ""      # what the last restore has to say
         self.ensure_db_directory()
         self.init_database()
         # v0.5.288 (log-spam fix): DEBUG (was INFO) — DeviceDatabase()
@@ -335,6 +341,7 @@ class DeviceDatabase:
                     dhcp_lease_ip6 TEXT,
                     dhcp_lease_prefix6 TEXT,
                     dhcp_lease_gateway6 TEXT,
+                    dhcp_left TEXT,  -- JSON: DHCP that is switched off but could not be stopped
                     dhcp_manual_override BOOLEAN DEFAULT FALSE,
                     dhcp_manual_override_time TIMESTAMP,
                     dhcp_last_error TEXT,
@@ -962,6 +969,12 @@ class DeviceDatabase:
                 conn.execute("ALTER TABLE devices ADD COLUMN dhcp_last_error TEXT")
                 conn.commit()
 
+            # v0.5.428: DHCP that is switched off but could not be stopped
+            if 'dhcp_left' not in columns_now:
+                logger.info("[DEVICE DB] Adding dhcp_left column to devices table")
+                conn.execute("ALTER TABLE devices ADD COLUMN dhcp_left TEXT")
+                conn.commit()
+
             # v0.5.302 (IPv6 DHCP client): add v6 lease surface for
             # existing DBs. New installs pick these up from the
             # CREATE TABLE above; older DBs need per-column ADDs so
@@ -1380,6 +1393,7 @@ class DeviceDatabase:
                     'last_isis_check': 'last_isis_check',
                     'isis_manual_override': 'isis_manual_override',
                     'isis_manual_override_time': 'isis_manual_override_time',
+                    'dhcp_left': 'dhcp_left',
                     # v0.5.217 (audit fix G): DHCP manual-override flag.
                     'dhcp_manual_override': 'dhcp_manual_override',
                     'dhcp_manual_override_time': 'dhcp_manual_override_time',
@@ -1509,7 +1523,8 @@ class DeviceDatabase:
             return None
     
     def get_all_devices(self, status_filter: Optional[str] = None,
-                        limit: int = 1000) -> List[Dict[str, Any]]:
+                        limit: int = 1000,
+                        strict: bool = False) -> List[Dict[str, Any]]:
         """
         Get all devices, optionally filtered by status.
 
@@ -1527,6 +1542,8 @@ class DeviceDatabase:
                 the load. Default 1000; callers that legitimately need
                 everything (admin exports) can pass None or a bigger
                 value.
+            strict: raise when the database can't be read. Without it
+                the answer is [], which looks like "no devices".
 
         Returns:
             List of device dictionaries
@@ -1576,6 +1593,8 @@ class DeviceDatabase:
                 
         except Exception as e:
             logger.error(f"[DEVICE DB] Failed to get all devices: {e}")
+            if strict:
+                raise
             return []
     
     def get_devices_by_interface(self, interface: str, include_vlans: bool = True) -> List[Dict[str, Any]]:
@@ -1613,6 +1632,16 @@ class DeviceDatabase:
                 devices = []
                 for row in cursor.fetchall():
                     device = dict(row)
+                    # LIKE finds "eth10" for eth1 too, and a reset of eth1
+                    # removes every device that is returned here. The label
+                    # can be "TG 0 - Port: eth1" or "vlan5@eth1".
+                    names = [device.get('interface') or ""]
+                    if include_vlans:
+                        names.append(names[0].rpartition("@")[2])
+                    names += re.split(r"[\s:@]+",
+                                      device.get('server_interface') or "")
+                    if interface not in names:
+                        continue
                     # Parse JSON fields
                     device['protocols'] = json.loads(device['protocols'] or '[]')
                     device['bgp_config'] = json.loads(device['bgp_config'] or '{}')
@@ -1631,9 +1660,9 @@ class DeviceDatabase:
                     device['vxlan_config'] = self._prepare_vxlan_config(device.get('vxlan_config'))
                     device['vxlan_enabled'] = bool(device.get('vxlan_enabled'))
                     devices.append(device)
-                
+
                 return devices
-                
+
         except Exception as e:
             logger.error(f"[DEVICE DB] Failed to get devices by interface {interface}: {e}")
             return []
@@ -2359,57 +2388,91 @@ class DeviceDatabase:
         """
         Restore database from backup.
 
-        v0.5.375 (audit db-restore-wal-inconsistency): pre-fix used
-        `shutil.copy2(backup, live)` while the DB was open in WAL
-        mode. The `-wal` / `-shm` sidecars from the previous state
-        stayed on disk, so on the next open SQLite rolled the OLD
-        WAL onto the RESTORED main file — producing an inconsistent
-        snapshot. Fix (mirrors v0.5.266 backup): use
-        `sqlite3.Connection.backup()`, which serializes the target
-        DB pages properly and reconciles WAL state at commit time.
+        The threads of the server read and write the database all the time,
+        so nothing here replaces or deletes a file: SQLite's own backup
+        function (sqlite3.Connection.backup) writes the content into the
+        open database, in one transaction. The -wal and -shm files belong to
+        SQLite. Deleting them by name (v0.5.375) threw the restored rows
+        away, and the server went on with disk I/O errors.
+
+        The backup is first copied to the side, checked, and given the
+        columns that were added since it was made. What the database holds
+        now is kept in ``<db>.before-restore.<time>``.
 
         Returns:
-            bool: True if successful, False otherwise
+            bool: True if successful, False otherwise. ``restore_note`` says
+            where the former content is, or what went wrong.
         """
         if not os.path.exists(self.backup_path):
             logger.warning("[DEVICE DB] Backup file does not exist for restore")
+            self.restore_note = "There is no backup yet."
             return False
         try:
-            # Reverse of v0.5.266: source is the backup, target is
-            # the live DB. Both are opened via sqlite3 so WAL /
-            # journal handling is coherent.
-            src_conn = sqlite3.connect(self.backup_path)
-            try:
-                dst_conn = sqlite3.connect(self.db_path)
-                try:
-                    src_conn.backup(dst_conn)
-                    dst_conn.commit()
-                    # v0.5.375: remove stale WAL / SHM sidecars if
-                    # any are still on disk (pre-fix restore left
-                    # them and the next open replayed the old WAL).
-                    for _side in (self.db_path + "-wal",
-                                  self.db_path + "-shm"):
-                        try:
-                            if os.path.exists(_side):
-                                os.remove(_side)
-                        except OSError as _rm_exc:
-                            logger.debug(
-                                f"[DEVICE DB] could not remove sidecar "
-                                f"{_side}: {_rm_exc}"
-                            )
-                finally:
-                    dst_conn.close()
-            finally:
-                src_conn.close()
+            with _RESTORE_LOCK, tempfile.TemporaryDirectory(
+                    prefix=".restore-",
+                    dir=os.path.dirname(os.path.abspath(self.db_path))) as tmp:
+                checked = os.path.join(tmp, "database.db")
+                self._copy_database(self.backup_path, checked)
+                self._make_ready_to_restore(checked)
+                expected = self._device_ids(checked)
+
+                now = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+                kept = f"{self.db_path}.before-restore.{now}"
+                self._copy_database(self.db_path, kept)
+                self._copy_database(checked, self.db_path)
+
+                missing = expected - self._device_ids(self.db_path)
+                if missing:
+                    raise sqlite3.DatabaseError(
+                        f"{len(missing)} of {len(expected)} devices are not "
+                        f"there afterwards")
+            self.restore_note = f"What it held before is in {kept}."
             logger.info(
-                f"[DEVICE DB] Database restored from {self.backup_path} "
-                f"(sqlite3 Connection.backup, WAL sidecars cleared)"
-            )
+                f"[DEVICE DB] Database restored from {self.backup_path}: "
+                f"{len(expected)} devices. {self.restore_note}")
             return True
         except Exception as e:
+            self.restore_note = str(e)
             logger.error(f"[DEVICE DB] Failed to restore database: {e}")
             return False
-    
+
+    @staticmethod
+    def _copy_database(source: str, target: str):
+        """Write the content of one database file into another one, which may
+        be in use."""
+        with contextlib.closing(sqlite3.connect(source)) as src_conn, \
+                contextlib.closing(sqlite3.connect(target)) as dst_conn:
+            src_conn.backup(dst_conn)
+
+    @staticmethod
+    def _device_ids(path: str) -> set:
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            return {row[0] for row in
+                    conn.execute("SELECT device_id FROM devices")}
+
+    @staticmethod
+    def _make_ready_to_restore(path: str):
+        """Raise unless this is a whole database with devices, then add what
+        a newer netgen expects in it."""
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            result = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            if result != "ok":
+                raise sqlite3.DatabaseError(f"the backup is damaged: {result}")
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE "
+                                "type='table' AND name='devices'").fetchone():
+                raise sqlite3.DatabaseError(
+                    "the backup holds no list of devices")
+        from utils.stream_database import StreamDatabase
+        DeviceDatabase(path)
+        StreamDatabase(path)
+        with _MIGRATIONS_LOCK:
+            # A migration that failed has taken its mark away again.
+            whole = path in _MIGRATIONS_APPLIED_FOR_PATHS
+            _MIGRATIONS_APPLIED_FOR_PATHS.discard(path)
+        if not whole:
+            raise sqlite3.DatabaseError(
+                "the backup is of an older version and could not be updated")
+
     def get_database_info(self) -> Dict[str, Any]:
         """
         Get database information and statistics.

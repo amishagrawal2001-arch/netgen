@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import re
 import select
 import shlex
@@ -12,6 +13,19 @@ import logging
 from typing import Optional, Dict, Any
 
 LOG = logging.getLogger("dpdk_tx_worker")
+
+# Where install_dpdk.sh puts netgen's DPDK when the usual place has one of
+# somebody else. pkg-config doesn't look there by itself.
+OWN_DPDK_PC_DIR = f"/opt/netgen-dpdk/lib/{platform.machine()}-linux-gnu/pkgconfig"
+
+
+def pkg_config_env() -> Dict[str, str]:
+    """The environment to ask pkg-config about DPDK with: it answers with
+    netgen's own DPDK if there is one, else with that of the server."""
+    env = os.environ.copy()
+    env["PKG_CONFIG_PATH"] = ":".join(
+        filter(None, [OWN_DPDK_PC_DIR, env.get("PKG_CONFIG_PATH")]))
+    return env
 
 
 def resolve_dpdk_ld_library_path(current_ld_path: str = "") -> str:
@@ -33,6 +47,7 @@ def resolve_dpdk_ld_library_path(current_ld_path: str = "") -> str:
     # Method 1: pkg-config
     try:
         pkg_config_paths = [
+            OWN_DPDK_PC_DIR,
             "/usr/local/lib/x86_64-linux-gnu/pkgconfig",
             "/usr/local/lib/pkgconfig",
             "/usr/lib/x86_64-linux-gnu/pkgconfig",
@@ -932,9 +947,9 @@ def _iface_to_bdf(iface: str) -> Optional[str]:
     original iface name at bind time; we consult it as a fallback.
     """
     try:
-        dev = os.path.realpath(f"/sys/class/net/{iface}/device")
-        bdf = os.path.basename(dev)
-        if ":" in bdf:
+        from utils.dpdk_bind_safety import pci_of_iface
+        bdf = pci_of_iface(iface)
+        if bdf:
             return bdf
     except Exception:
         pass

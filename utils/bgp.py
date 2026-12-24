@@ -10,6 +10,7 @@ import time
 import shutil
 from typing import Dict, List, Any, Optional
 
+from utils.docker_outage import docker_reason
 from utils.isis import _isis_config_dict as _config_dict   # decodes any stored protocol config
 
 BGP_INSTANCES = {}
@@ -1432,7 +1433,8 @@ def _exec_in_frr(container, command, timeout_sec: float):
     try:
         result = _exec_run_with_timeout(container, command, timeout_sec=timeout_sec)
     except Exception as exc:
-        raise BgpFrrError(f"no access to FRR: {' '.join(str(exc).split())[:160]}") from exc
+        logging.error(f"[BGP] no access to FRR: {exc}")
+        raise BgpFrrError(docker_reason(exc)) from exc
     if result is None:
         raise BgpFrrError("FRR did not answer")
     return result.exit_code, _exec_output(result)

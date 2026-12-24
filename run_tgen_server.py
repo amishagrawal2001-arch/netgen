@@ -1,6 +1,8 @@
 ## here is the server side code for a traffic generator app ##
-from flask import Flask, request, jsonify, send_file
-from flask_cors import CORS
+from flask import (
+    Flask, after_this_request, has_request_context, jsonify, request,
+    send_file,
+)
 from scapy.all import Ether, Dot1Q, IP, IPv6, TCP, UDP, ICMP, ARP, Raw, sendp, wrpcap, sendpfast, rdpcap, sniff
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
@@ -28,11 +30,21 @@ from utils.device_database import DeviceDatabase
 from utils.stream_database import StreamDatabase
 from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
-from utils.dhcp import ensure_dhcp_services, stop_dhcp_services
-from utils import vxlan as vxlan_utils
+from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
+from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
+from utils import docker_outage, vxlan as vxlan_utils
+from utils import admin_status
+from utils import host_packages as _host_packages
+from utils import hugepages as _hugepages
+from utils import own_calls
+from utils.other_sites import from_browser as _from_browser
+from utils.other_sites import other_site as _other_site
+from utils.other_sites import strange_name as _strange_name
+from utils.vlan_names import (
+    interface_of_device as _interface_of_device, own_name, second_vlan_name,
+    vlan_alt_name as _vlan_alt_name, vlan_interface)
 
 
-# Initialize Flask app and CORS
 app = Flask(__name__)
 # v0.5.68 (audit C4): cap request body size at 200 MB. Real
 # wheels are <30 MB; admin bind_history POSTs are <16 KB. With
@@ -507,7 +519,6 @@ def _bgp_router_clause(asn, device_id=None):
 #
 # Set the token on the server side via systemd EnvironmentFile or a
 # launch-script export. The client picks it up the same way.
-_AUTH_TOKEN = os.environ.get("NETGEN_AUTH_TOKEN", "").strip()
 _AUTH_EXEMPT_PREFIXES = ("/admin", "/api/health")
 
 # v0.5.370 (audit health-version-drift-lie): snapshot the on-disk
@@ -555,44 +566,73 @@ except Exception:
 #    @require_role("operator")
 #    def devices_import(): ...
 #
-# Annotated endpoints are the ONLY ones that get role-checked. Older
-# unannotated routes keep their pre-existing behaviour (token-required
-# when token is set, but no role discrimination). This is a deliberate
-# choice so the migration can be incremental — each PR can role-gate
-# a handful of routes without touching the rest.
+# Every route that changes something needs a role, and a test fails when a
+# new one has none. Routes that only read may leave it out: with a login
+# set they need a token, whatever its role.
 
 _ROLE_RANK = {"viewer": 0, "operator": 1, "admin": 2}
 
 
-def _load_token_map():
-    """Build the {token: role} mapping from env. The single-token case
-    collapses to {token: 'admin'} so legacy and multi-token paths share
-    a single lookup at request time."""
-    multi = os.environ.get("NETGEN_AUTH_TOKENS_JSON", "").strip()
-    if multi:
-        try:
-            parsed = json.loads(multi)
-            # Validate roles + normalise
-            cleaned = {}
-            for tok, role in parsed.items():
-                tok = str(tok).strip()
-                role = str(role).strip().lower()
-                if tok and role in _ROLE_RANK:
-                    cleaned[tok] = role
-                else:
-                    logging.warning(
-                        f"[AUTH] Dropping invalid token mapping (role={role!r} "
-                        f"not in {sorted(_ROLE_RANK)})"
-                    )
-            return cleaned
-        except Exception as exc:
-            logging.warning(f"[AUTH] NETGEN_AUTH_TOKENS_JSON parse failed: {exc}")
-    if _AUTH_TOKEN:
-        return {_AUTH_TOKEN: "admin"}
-    return {}
+def _token_fault(token):
+    """What is wrong with a token from the settings, or None."""
+    if not token:
+        return "is empty"
+    # systemd does not run commands or fill in names in Environment=, so
+    # everybody who has read the same guide would know this token.
+    if token.startswith(("$(", "${", "`")):
+        return "is a command that was not run, not a token"
+    return None
 
 
-_AUTH_TOKEN_MAP = _load_token_map()
+def _read_token_list(text):
+    """({token: role}, faults) of NETGEN_AUTH_TOKENS_JSON. The faults say
+    nothing of what is in the list: it may hold a token in the wrong place."""
+    name = "NETGEN_AUTH_TOKENS_JSON"
+    try:
+        listed = json.loads(text)
+    except ValueError as exc:
+        return {}, [f"{name} can't be read ({exc})"]
+    if not isinstance(listed, dict) or not listed:
+        return {}, [f"{name} is not a list of tokens with their roles"]
+    logins, faults = {}, []
+    for token, role in listed.items():
+        token, role = token.strip(), str(role).strip().lower()
+        fault = _token_fault(token)
+        if fault:
+            faults.append(f"a token in {name} {fault}")
+        elif role not in _ROLE_RANK:
+            faults.append(f"a role in {name} is not admin, operator or viewer")
+        else:
+            logins[token] = role
+    return logins, faults
+
+
+def _load_token_map(env=os.environ):
+    """({token: role}, faults) from the environment. A single token has
+    the admin role."""
+    logins, faults = {}, []
+    single, listed = (env.get(name) for name in
+                      ("NETGEN_AUTH_TOKEN", "NETGEN_AUTH_TOKENS_JSON"))
+    if listed is not None:
+        logins, faults = _read_token_list(listed.strip())
+    if single is not None and not logins:
+        fault = _token_fault(single.strip())
+        if fault:
+            faults.append(f"NETGEN_AUTH_TOKEN {fault}")
+        else:
+            logins = {single.strip(): "admin"}
+    return logins, faults
+
+
+_AUTH_TOKEN_MAP, _AUTH_FAULTS = _load_token_map()     # logged further down
+
+# Why nobody can sign in although a login was asked for. The server then
+# refuses its API instead of being open to everybody.
+_AUTH_PROBLEM = "" if _AUTH_TOKEN_MAP else "; ".join(_AUTH_FAULTS)
+
+
+def _login_needed():
+    return bool(_AUTH_TOKEN_MAP or _AUTH_PROBLEM)
 
 
 # ───────────────────────────────────────────────────────────────────
@@ -622,17 +662,21 @@ def _role_for_request():
          at all (legacy zero-friction mode — back-compat with 0.2.0)
        - None when auth is on but the token is missing/wrong
     """
-    if not _AUTH_TOKEN_MAP:
+    if not _login_needed():
         return "admin"   # auth disabled → everyone is admin
     auth = request.headers.get("Authorization", "")
     if not auth.startswith("Bearer "):
         return None
     presented = auth[len("Bearer "):].strip()
+    if own_calls.is_own(presented, request.remote_addr):
+        return own_calls.ROLE
     # Constant-time compare against every known token. With <10 tokens
-    # the cost is negligible and avoids dict-lookup timing leaks.
+    # the cost is negligible and avoids dict-lookup timing leaks. As bytes,
+    # because it takes text only when that is plain ASCII.
     import hmac as _hmac
+    presented = presented.encode("utf-8", "replace")
     for tok, role in _AUTH_TOKEN_MAP.items():
-        if _hmac.compare_digest(presented, tok):
+        if _hmac.compare_digest(presented, tok.encode("utf-8", "replace")):
             return role
     return None
 
@@ -666,9 +710,71 @@ def require_role(required: str):
                 }), 403
             return fn(*args, **kwargs)
 
+        _wrapped.required_role = required
         return _wrapped
 
     return _decorator
+
+
+def _changes_something():
+    """Can the current request change anything on this server?
+
+    A GET never may: browsers send it for a picture on any website, and
+    without https they do not say from where.
+    """
+    return request.method not in ("GET", "HEAD", "OPTIONS")
+
+
+_STRANGE_NAMES = set()      # those that are in the log already
+
+
+def _refuse_strange_name():
+    """A website that gave its own name this server's address must not even
+    read. With a login it can't anyway: it has none."""
+    if _login_needed() or not request.path.startswith("/api/"):
+        return None
+    name = _strange_name(request.headers,
+                         os.environ.get("NETGEN_ALLOWED_HOSTS", ""))
+    if name is None:
+        return None
+    if name not in _STRANGE_NAMES and len(_STRANGE_NAMES) < 100:
+        _STRANGE_NAMES.add(name)        # an open page asks all the time
+        logging.warning(
+            f"[OTHER SITE] refused {request.method} {request.path} from "
+            f"{request.remote_addr}, and all that follow: {name[:200]!r} is "
+            f"not known as a name of this server")
+    return jsonify({
+        "ok": False,
+        "error": f"This server does not know the name {name[:200]}, so it "
+                 f"does not answer: another website could be behind it. Open "
+                 f"the page with the server's address, or add the name to "
+                 f"NETGEN_ALLOWED_HOSTS in the settings of the netgen-server "
+                 f"service and restart netgen.",
+        "code": "UNKNOWN_NAME",
+    }), 403
+
+
+@app.before_request
+def _refuse_other_sites():
+    """A website that somebody has open must not control this server
+    through the browser."""
+    refused = _refuse_strange_name()
+    if refused or not _changes_something():
+        return refused
+    page = _other_site(request.headers)
+    if page is None:
+        return None
+    logging.warning(
+        f"[OTHER SITE] refused {request.method} {request.path} from "
+        f"{request.remote_addr}: sent by {page[:200]}, this server was called "
+        f"{request.headers.get('Host')}. A proxy in front of this server "
+        f"must pass on the name and port that the browser used.")
+    return jsonify({
+        "ok": False,
+        "error": "This was sent by another website and was not done. Use "
+                 "the admin page at this server's own address.",
+        "code": "OTHER_SITE",
+    }), 403
 
 
 @app.before_request
@@ -681,9 +787,9 @@ def _require_bearer_token():
 
     No-op when both NETGEN_AUTH_TOKEN and NETGEN_AUTH_TOKENS_JSON are
     unset (default), so this is fully backward-compatible until an
-    operator opts in. CORS preflight (OPTIONS) is always allowed.
+    operator opts in. OPTIONS is always allowed: it changes nothing.
     """
-    if not _AUTH_TOKEN_MAP:
+    if not _login_needed():
         return None
     if request.method == "OPTIONS":
         return None
@@ -693,16 +799,36 @@ def _require_bearer_token():
     if any(path.startswith(p) for p in _AUTH_EXEMPT_PREFIXES):
         return None
     role = _role_for_request()
+    if role is None and _AUTH_PROBLEM:
+        # Not 401: asking for a token again would not help.
+        return jsonify({
+            "ok": False,
+            "error": f"Nobody can sign in to this server: {_AUTH_PROBLEM}. "
+                     f"Correct the setting on the server and restart netgen.",
+            "code": "LOGIN_SETTINGS",
+        }), 503
     if role is None:
         return jsonify({"ok": False, "error": "Missing or invalid bearer token"}), 401
     return None
+
+
+app.before_request(docker_outage.begin_request)
+app.teardown_request(docker_outage.end_request)
+
+
+def _request_log_level(status=200):
+    """Clients read the state all the time. That fills the log and pushes
+    out what matters, and the web server writes a line for each request
+    anyway. Changes and failures always get their own lines."""
+    return (logging.INFO if _changes_something() or status >= 400
+            else logging.DEBUG)
 
 
 # Global request/response logging to help trace API calls (including ISIS)
 @app.before_request
 def _log_request_info():
     try:
-        logging.info(f"[REQUEST] {request.method} {request.path} from {request.remote_addr}")
+        logging.log(_request_log_level(), f"[REQUEST] {request.method} {request.path} from {request.remote_addr}")
         # For ISIS endpoints, include payload
         if request.method == 'POST' and request.path.startswith('/api/device/isis'):
             try:
@@ -715,11 +841,11 @@ def _log_request_info():
 @app.after_request
 def _log_response_info(response):
     try:
-        logging.info(f"[RESPONSE] {response.status_code} for {request.method} {request.path}")
+        logging.log(_request_log_level(response.status_code),
+                    f"[RESPONSE] {response.status_code} for {request.method} {request.path}")
     except Exception:
         pass
     return response
-CORS(app)
 
 # Initialize device database
 device_db = DeviceDatabase()
@@ -771,10 +897,12 @@ def validate_subnet(subnet_str):
 # on 5050 for a while, so every monitor request looped to a
 # connection refused (visible in the server log as repeated
 # "BGP MONITOR Request error ... [Errno 111] Connection refused").
-# Resolve from NETGEN_SERVER_PORT env var with a 5050 default; the
-# user can override if they actually run on a different port.
+# Resolve from NETGEN_SERVER_PORT env var with a 5050 default; main()
+# corrects it to the port that the server listens on.
+# The address and not "localhost": that can mean ::1, where this server
+# does not listen, so another program there would get the login.
 _SELF_PORT = int(os.environ.get("NETGEN_SERVER_PORT") or "5050")
-_SELF_URL = f"http://localhost:{_SELF_PORT}"
+_SELF_URL = f"http://127.0.0.1:{_SELF_PORT}"
 
 # Initialize BGP status monitor
 bgp_monitor = BGPStatusManager(device_db, server_url=_SELF_URL)
@@ -789,6 +917,17 @@ isis_monitor = ISISMonitor(device_db)
 
 # Initialize ARP status monitor
 arp_monitor = ARPStatusMonitor(device_db, server_url=_SELF_URL)
+
+
+def _call_self_on(port):
+    """Let the server's own calls go to the port that it listens on. On
+    another one they would tell their login to whatever program is there."""
+    global _SELF_PORT, _SELF_URL
+    _SELF_PORT, _SELF_URL = port, f"http://127.0.0.1:{port}"
+    for monitor in (bgp_monitor.monitor, ospf_monitor.monitor, arp_monitor):
+        if monitor is not None:
+            monitor.server_url = _SELF_URL
+
 
 # Initialize DHCP client monitor
 from utils.dhcp_monitor import DHCPClientMonitor
@@ -863,10 +1002,733 @@ def _is_safe_iface_name(name) -> bool:
         return False
     return bool(_IFACE_NAME_RE.match(name))
 
+
+# ---- Checks before something that can cut people off or stop tests ----
+#
+# Every refusal is a 409 with "error" (a sentence for the operator),
+# "code", "can_force" and "type_to_confirm". Sending "force": true goes on.
+# For the management card that is not enough: "confirm" must hold the
+# card's name too, so a client that always forces cannot cut people off.
+
+_RE_PCI_ADDRESS = re.compile(
+    r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+# Drivers that hand a card to DPDK; never the one to give it back to.
+_DPDK_KERNEL_DRIVERS = {None, "", *DPDK_DRIVERS}
+
+_CARD_ACTIONS = {
+    "bind": "Binding it to DPDK",
+    "unbind": "Unbinding it",
+    "down": "Turning it off",
+    "reset": "Resetting it",
+    "address": "Removing this address",
+    "cleanup": "Removing its addresses",
+    "remove": "Removing it",
+    "device": "Putting a device on it",
+}
+
+
+def _this_connection():
+    """(caller's address, this server's address) of the current request."""
+    if not has_request_context():
+        return None, None
+    try:
+        local = request.environ["werkzeug.socket"].getsockname()[0]
+    except Exception:
+        local = None
+    return request.remote_addr, local
+
+
+def _management_ifaces():
+    """{interface: why it is protected}. Raises when it can't be told."""
+    from utils.dpdk_bind_safety import collect_management_ifaces
+    remote, local = _this_connection()
+    return collect_management_ifaces(
+        remote_addr=remote, local_addr=local,
+        ssh_client_env=os.environ.get("SSH_CLIENT"),
+    )
+
+
+def _main_card_name(name):
+    """The kernel's own name of a card that a request may call by another
+    one. When it can't be told, `name`: the card check then refuses."""
+    from utils.dpdk_bind_safety import SafetyCheckError, main_name
+    try:
+        return main_name(name) or name
+    except SafetyCheckError:
+        return name
+
+
+def _management_card_refusal(action, interface=None, pci=None):
+    """Why `action` must not touch this card, or None.
+
+    Any name of the card counts, not only the kernel's own. Bind and
+    unbind take the whole device, so every port at its PCI address counts
+    there too; the other actions touch one port only. A check that does
+    not work counts as a no.
+    """
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_for_pci, main_name, protected_iface,
+    )
+    doing = _CARD_ACTIONS[action]
+    name = str(interface or "").strip().split("@", 1)[0]
+    try:
+        names = [main_name(name) or name]
+        if action in ("bind", "unbind"):
+            names += sorted(ifaces_for_pci(
+                pci or _get_pci_from_interface(names[0])))
+        management = _management_ifaces()
+    except SafetyCheckError as exc:
+        card = name or pci or ""
+        logging.warning(f"[CARD CHECK] {action} of {card} refused: {exc}")
+        return {
+            "error": (
+                f"The server could not check whether {card} is its "
+                f"management card. {doing} can cut you off from the server."
+            ),
+            "code": "MANAGEMENT_CARD", "can_force": True,
+            "type_to_confirm": card, "interface": card,
+        }
+    hit = protected_iface(names, management)
+    if not hit:
+        return None
+    return {
+        "error": (
+            f"{hit} is the management card: {management[hit]}. {doing} cuts "
+            f"you off until someone works at the server itself."
+        ),
+        "code": "MANAGEMENT_CARD", "can_force": True,
+        "type_to_confirm": hit, "interface": hit,
+    }
+
+
+def _device_card_refusal(card, vlan, device_id):
+    """Why a device must not go onto this card, or None.
+
+    A device without a VLAN takes the whole card: its MAC, the addresses of
+    its network, and a routing table of its own. With a VLAN it takes only
+    that, so the management card is fine unless the server is reached over
+    a VLAN of that name, on this card or on another one, or over the one
+    that the device gets here, see second_vlan_name().
+    """
+    whole = not vlan or vlan == "0"
+    name = card if whole else f"vlan{vlan}"
+    refusal = _management_card_refusal("device", name)
+    second = "" if whole or refusal else second_vlan_name(vlan, card)
+    if second:
+        name, refusal = second, _management_card_refusal("device", second)
+    if not refusal:
+        return None
+    # Already in the routing table of this device: nobody reaches the
+    # server over it. Its DHCP client can leave a default route behind,
+    # and that must not stop a second Apply.
+    from utils.frr_docker import is_in_table_of
+    if is_in_table_of(_main_card_name(name), device_id):
+        return None
+    refusal["error"] += (" Use another card, or a VLAN on this one." if whole
+                         else " Use another VLAN.")
+    return refusal
+
+
+def _device_refused(action, card, vlan, device_id, body):
+    """The answer when a device must not go onto this card, or None."""
+    refusal = _device_card_refusal(card, vlan, device_id)
+    if not refusal:
+        return None
+    # Everywhere else only an admin may cut the server off.
+    refusal["can_force"] = _role_for_request() == "admin"
+    if refusal["can_force"] and _confirmed(refusal, body):
+        _admin_audit(action, refusal["interface"], force=True)
+        return None
+    return _refused(action, [refusal], refusal["interface"])
+
+
+def _server_needs(names):
+    """Those of these interfaces that the server itself is reached over; all
+    of them when that can't be told."""
+    try:
+        management = _management_ifaces()
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] {', '.join(names)} kept: {exc}")
+        return set(names)
+    return {name for name in names if name in management}
+
+
+def _confirmed(refusal, body):
+    """Did the caller force this and, where needed, type the card name?"""
+    if not _strict_true(body.get("force", False)):
+        return False
+    typed = refusal.get("type_to_confirm") or ""
+    return not typed or str(body.get("confirm") or "").strip() == typed
+
+
+def _refused(action, refusals, target=None):
+    """409 with the first refusal; the text names all of them, so nobody
+    forces past a second danger without having read it."""
+    first = dict(refusals[0])
+    first["error"] = " ".join(r["error"] for r in refusals)
+    first.setdefault("can_force", True)
+    first.setdefault("type_to_confirm", "")
+    _admin_audit(action, target, rc="refused", code=first["code"])
+    return jsonify({"ok": False, "success": False, **first}), 409
+
+
+def _count(number, one, many=None):
+    return f"{number} {one if number == 1 else (many or one + 's')}"
+
+
+def _streams_on_card(names, pci=None):
+    """(stream ids, processes) that send or receive on a card.
+
+    A card that DPDK owns has no kernel name, so its traffic programs are
+    also looked up by PCI address. The processes are programs left over
+    from a stream that is not in the stream list any more. Raises when
+    the list can't be read.
+    """
+    names = {str(n).strip() for n in names if n}
+    ids, known, leftover = set(), set(), []
+    for row in stream_tracker.get_stream_stats() or []:
+        known.add(row.get("stream_id"))
+        cards = {str(row.get(k) or "").split(" - ")[-1].split(":")[-1].strip()
+                 for k in ("interface", "rx_interface")}
+        cards |= {row.get("interface"), row.get("rx_interface")}
+        if names & cards:
+            ids.add(row.get("stream_id"))
+    if pci:
+        from utils.dpdk_orphans import find_dpdk_workers
+        for worker in find_dpdk_workers():
+            if worker.bdf != pci:
+                continue
+            if worker.stream_id and worker.stream_id in known:
+                ids.add(worker.stream_id)
+            else:
+                leftover.append(worker.pid)
+    return ids, sorted(leftover)
+
+
+def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
+    """Refusal while streams use the card, or None."""
+    names = [n for n in names if n]
+    card = names[0] if names else pci
+    try:
+        running, leftover = _streams_on_card(names, pci)
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] streams on {card} not readable: {exc}")
+        return {
+            "error": (f"The server could not check whether streams are "
+                      f"running on {card}."),
+            "code": code, "can_force": True, "interface": card,
+        }
+    if not running and not leftover:
+        return None
+    parts = []
+    if running:
+        parts.append(
+            f"{_count(len(running), 'stream is', 'streams are')} "
+            f"running on {card}. Stop {'it' if len(running) == 1 else 'them'} "
+            f"first.")
+    if leftover:
+        one = len(leftover) == 1
+        pids = " ".join(str(pid) for pid in leftover)
+        parts.append(
+            f"{_count(len(leftover), 'traffic program')} of an earlier "
+            f"stream still {'uses' if one else 'use'} {card}. The stream "
+            f"list does not show {'it' if one else 'them'}. End "
+            f"{'it' if one else 'them'} with \"orphan\" at the bottom of the "
+            f"desktop client, or on the server with: sudo kill -9 {pids}")
+    return {
+        "error": " ".join(parts),
+        "code": code, "can_force": True, "interface": card,
+        "streams": len(running), "leftover_processes": leftover,
+    }
+
+
+def _not_a_network_card(action, pci):
+    """400 answer when bind or unbind must not touch this PCI device, or None.
+
+    Nothing overrides it: without its disk controller the server is gone. A
+    device that DPDK holds already may go back to Linux.
+    """
+    from utils.dpdk_bind_safety import held_by_dpdk, is_network_card
+    is_card = is_network_card(pci)
+    if is_card or (is_card is False and action == "unbind"
+                   and held_by_dpdk(pci)):
+        return None
+    if is_card is None:
+        code = "DEVICE_UNKNOWN"
+        error = (f"The server could not check whether the device at {pci} is "
+                 f"a network card. Nothing was changed.")
+    else:
+        code = "NOT_A_NETWORK_CARD"
+        error = (f"The device at {pci} is not a network card. Nothing was "
+                 f"changed.")
+    _admin_audit(action, pci, rc="refused", code=code)
+    return jsonify({"ok": False, "success": False, "error": error,
+                    "code": code, "can_force": False}), 400
+
+
+def _is_nvidia(pci):
+    try:
+        return _vendor_id(pci) == "15b3"
+    except Exception:
+        return False
+
+
+def _needs_no_bind(pci, card):
+    """The answer to a bind of an NVIDIA card. A saved bind would take the
+    card away from Linux at the next reboot, so an older one goes."""
+    from utils.dpdk_bind_safety import held_by_dpdk
+    _dpdk_unpersist_bind(pci)
+    _admin_audit("bind", card, rc="not_needed", pci=pci)
+    message = (f"{card} needs no bind: DPDK uses NVIDIA cards with their "
+               f"Linux driver. Nothing was changed.")
+    if held_by_dpdk(pci):
+        message += (f" At the moment Linux does not have {card}. Unbind it to "
+                    f"give it back.")
+    return jsonify({"success": True, "bound": False, "persisted": False,
+                    "message": message}), 200
+
+
+def _card_names(pci):
+    """Kernel names of the card at a PCI address; [] when it has none."""
+    from utils.dpdk_bind_safety import SafetyCheckError, ifaces_for_pci
+    try:
+        return sorted(ifaces_for_pci(pci))
+    except SafetyCheckError:
+        return []
+
+
+def _remember_kernel_driver(pci, name, driver):
+    """Keep the driver a card had, so unbind can give it back even when
+    the bind itself is not saved."""
+    if not (pci and driver):
+        return
+    try:
+        history = _load_bind_history()
+        if (history.get(pci) or {}).get("kernel_driver"):
+            return
+        history[pci] = {"name": name or "", "kernel_driver": driver,
+                        "bound_at": datetime.now().isoformat()}
+        _save_bind_history(history)
+    except Exception as exc:
+        logging.warning(f"[DPDK BIND] driver of {pci} not saved: {exc}")
+
+
+def _names_of_bound_card(pci):
+    """Names a card had before DPDK took it, from the two bind records."""
+    names = []
+    try:
+        with open(_DPDK_BIND_REGISTRY) as f:
+            for bind in (json.load(f) or {}).get("binds") or []:
+                if bind.get("pci") == pci:
+                    names.append(bind.get("iface_name"))
+    except Exception:
+        pass
+    try:
+        names.append((_load_bind_history().get(pci) or {}).get("name"))
+    except Exception:
+        pass
+    return [n for n in names if n]
+
+
+def _called_from_page():
+    """True for the admin page. Browsers name the page a request comes
+    from; the desktop client and scripts do not."""
+    headers = request.headers
+    return bool(headers.get("Origin") or headers.get("Sec-Fetch-Site"))
+
+
+def _running_work():
+    """{"streams": n, "devices": n}; None where it could not be read."""
+    out = {"streams": None, "devices": None}
+    try:
+        out["streams"] = len(stream_tracker.get_stream_stats() or [])
+    except Exception as exc:
+        logging.warning(f"[RUNNING] streams not readable: {exc}")
+    try:
+        out["devices"] = len(device_db.get_all_devices(
+            status_filter="Running", limit=None, strict=True))
+    except Exception as exc:
+        logging.warning(f"[RUNNING] devices not readable: {exc}")
+    return out
+
+
+def _running_work_refusal(work, device_text):
+    """Refusal for something that stops every stream, or None."""
+    streams, devices = work["streams"], work["devices"]
+    if streams == 0 and devices == 0:
+        return None
+    parts = []
+    if streams is None:
+        parts.append("The server could not check whether streams are running.")
+    elif streams:
+        parts.append(
+            f"This stops {_count(streams, 'running stream')}. "
+            f"{'It does' if streams == 1 else 'They do'} not start again "
+            f"by {'itself' if streams == 1 else 'themselves'}.")
+    if devices:
+        parts.append(f"{_count(devices, 'running device')} {device_text}.")
+    if not parts:
+        return None
+    return {"error": " ".join(parts), "code": "STREAMS_RUNNING",
+            "can_force": True, **work}
+
+
+def _refuse_stop(action, body, work, device_text, every_caller=False):
+    """409 answer when a restart, reboot or upgrade should wait, or None.
+
+    By default only the admin page is asked to wait. The desktop client
+    asks its user first and cannot send force: refusing it would leave no
+    way to restart a server whose install hangs. It goes on and finds what
+    was running in the answer.
+    """
+    if _strict_true(body.get("force", False)):
+        return None
+    if not every_caller and not _called_from_page():
+        return None
+    refusals = [r for r in (_busy_refusal(),
+                            _running_work_refusal(work, device_text)) if r]
+    return _refused(action, refusals) if refusals else None
+
+
+# ---- One install or upgrade at a time ----
+
+_JOB_NAMES = {
+    "dpdk": "DPDK install",
+    "rdma": "RDMA install",
+    "package": "package install",
+    "upgrade": "netgen upgrade",
+}
+
+# systemd-run answers before the unit of an upgrade can be asked about.
+# For this many seconds an unknown unit means "just started".
+_UPGRADE_START_SECONDS = 10
+
+
+def _busy(*kinds):
+    """The install or upgrade that runs now: {"kind", "text", "since"}.
+
+    All three are "" when nothing runs. `kinds` limits what is looked at.
+    """
+    for kind in kinds or _JOB_NAMES:
+        state = _job_states()[kind]
+        if _job_result(kind)[0]:
+            return {"kind": kind,
+                    "text": f"The {_JOB_NAMES[kind]} is running.",
+                    "since": _with_timezone(state.get("started_at"))}
+    return {"kind": "", "text": "", "since": ""}
+
+
+def _busy_refusal(*kinds, can_force=True):
+    """Refusal while an install or upgrade runs, or None."""
+    busy = _busy(*kinds)
+    if not busy["kind"]:
+        return None
+    return {"error": f"{busy['text']} Wait until it has finished.",
+            "code": "BUSY", "can_force": can_force, "busy": busy}
+
+
+def _job_states():
+    return {"dpdk": _ADMIN_INSTALL_STATE,
+            "rdma": _ADMIN_INSTALL_RDMA_STATE,
+            "package": _ADMIN_PACKAGE_STATE,
+            "upgrade": _ADMIN_UPGRADE_STATE}
+
+
+def _job_result(kind):
+    """(running, exit code) of an install or upgrade; the code is None
+    while it runs and when nobody knows it.
+
+    The systemd unit is what counts once there is no process to ask: the
+    upgrade always runs detached, and an install outlives a server restart.
+    """
+    state = _job_states()[kind]
+    if kind == "package":
+        # Runs inside its request, which clears this when it ends.
+        return state.get("started_at") is not None, None
+    if state.get("finished_at") and state.get("return_code") is not None:
+        return False, state["return_code"]
+    proc, unit = state.get("process"), state.get("systemd_unit")
+    if unit and kind == "upgrade":
+        return _upgrade_unit_result(state, proc, unit)
+    if unit and proc is None:
+        running, code = _systemd_unit_state(unit)
+        if not running and code is None:
+            code = _read_exit_code(state.get("exit_code_path"))
+        return running, code
+    if proc is None:
+        return False, None
+    code = proc.poll()
+    return code is None, code
+
+
+def _upgrade_unit_result(state, proc, unit):
+    """_job_result for an upgrade in its own unit; `proc` is systemd-run,
+    which only starts it."""
+    launcher = proc.poll() if proc is not None else 0
+    if launcher is None:
+        return True, None
+    running, code = _systemd_unit_state(unit)
+    if running or code is not None:
+        return running, code
+    # systemd does not know the unit: it has ended and is forgotten, it
+    # never started, or it is not there yet.
+    code = _infer_upgrade_rc_from_log(state.get("log_path") or "")
+    if code is None and launcher:
+        code = launcher
+    return code is None and _just_started(state), code
+
+
+def _just_started(state):
+    try:
+        started = datetime.fromisoformat(state.get("started_at"))
+        age = (datetime.now() - started).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age < _UPGRADE_START_SECONDS
+
+
+def _install_result(kind):
+    """Like _job_result for a DPDK or RDMA install; notes its end once."""
+    state = _job_states()[kind]
+    running, code = _job_result(kind)
+    if state.get("started_at") and not running and \
+            not state.get("finished_at"):
+        state["finished_at"] = (_log_end_time(state.get("log_path"))
+                                or datetime.now().isoformat())
+        state["return_code"] = code
+        _install_state_save()
+    return running, code
+
+
+def _log_end_time(log_path):
+    """When the last line was written, as an ISO time, or None."""
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(log_path)).isoformat()
+    except (OSError, TypeError):
+        return None
+
+
+def _keep_exit_code(cmd, path):
+    """`cmd`, with its exit code written to `path`.
+
+    systemd forgets a finished install, and a server that was restarted
+    meanwhile has no process to ask.
+    """
+    return ["sh", "-c", '"$@"; code=$?; echo "$code" > "$0"; exit "$code"',
+            path, *cmd]
+
+
+def _read_exit_code(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, TypeError, ValueError):
+        return None
+
+
+def _install_state_save():
+    """Keep the last DPDK and RDMA install across a server restart."""
+    data = {kind: {k: v for k, v in _job_states()[kind].items()
+                   if k != "process"} for kind in ("dpdk", "rdma")}
+    try:
+        os.makedirs(os.path.dirname(_ADMIN_INSTALL_STATE_FILE), exist_ok=True)
+        tmp = _ADMIN_INSTALL_STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, _ADMIN_INSTALL_STATE_FILE)
+    except Exception as exc:
+        logging.debug(f"[INSTALL STATE] not saved: {exc}")
+
+
+def _install_state_load():
+    try:
+        with open(_ADMIN_INSTALL_STATE_FILE) as f:
+            data = json.load(f)
+        for kind in ("dpdk", "rdma"):
+            state = _job_states()[kind]
+            for key, value in (data.get(kind) or {}).items():
+                if key in state and key != "process":
+                    state[key] = value
+    except Exception:
+        pass
+
+
+def _install_started(kind, proc, log_path, unit, exit_code_path, force=False):
+    """Record a new install; the caller holds _ADMIN_INSTALL_LOCK."""
+    _job_states()[kind].update({
+        "process": proc, "log_path": log_path, "systemd_unit": unit,
+        "exit_code_path": exit_code_path,
+        "started_at": datetime.now().isoformat(),
+        "finished_at": None, "return_code": None,
+    })
+    _install_state_save()
+    _admin_audit(f"install_{kind}", rc="ok", force=force)
+
+
+def _stop_install(kind):
+    """End a running install. Ending systemd-run alone leaves the unit,
+    and with it the install, running."""
+    state = _job_states()[kind]
+    if state.get("systemd_unit"):
+        try:
+            subprocess.run(["systemctl", "stop", state["systemd_unit"]],
+                           capture_output=True, timeout=30)
+        except Exception as exc:
+            logging.warning(f"[INSTALL] unit not stopped: {exc}")
+    proc = state.get("process")
+    if proc is not None and proc.poll() is None:
+        _stop_process_group(proc)
+    logging.warning(f"[INSTALL] stopped the running {_JOB_NAMES[kind]}")
+
+
+def _stop_process_group(proc, wait=5.0):
+    """End a process and everything it started. It leads its own group
+    (start_new_session); ending only the leader leaves the install script
+    and its apt-get running."""
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            return      # nobody is left
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            proc.poll()     # collects the leader, which would count as alive
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:
+                return
+            time.sleep(0.05)
+
+
+def _install_refusal(kind, force):
+    """409 answer when an install of `kind` can't start now, or None.
+
+    With force a running install of the same kind is stopped. Another
+    kind is never pushed aside: both wait for the same package lock.
+    The caller holds _ADMIN_INSTALL_LOCK.
+    """
+    others = [k for k in _JOB_NAMES if k != kind]
+    refusal = _busy_refusal(*others, can_force=False)
+    if refusal:
+        # Released clients read the other install's log from this field.
+        other = refusal["busy"]["kind"]
+        log_path = _job_states()[other].get("log_path")
+        if log_path:
+            refusal[f"{other}_log_path"] = log_path
+        return _refused(f"install_{kind}", [refusal])
+    refusal = _busy_refusal(kind)
+    if not refusal:
+        return None
+    if force:
+        _stop_install(kind)
+        return None
+    refusal["error"] = (f"The {_JOB_NAMES[kind]} is already running. Wait "
+                        f"until it has finished.")
+    refusal["log_path"] = _job_states()[kind].get("log_path")
+    return _refused(f"install_{kind}", [refusal])
+
+
+@contextlib.contextmanager
+def _package_install_turn(name="RDMA tools", wait=1800, poll=5):
+    """Around an install that the server starts by itself: waits until no
+    other one runs, then counts as the running one. A restart in between
+    would leave the packages half installed."""
+    until = time.monotonic() + wait
+    while True:
+        with _ADMIN_INSTALL_LOCK:
+            busy = _busy()
+            if not busy["kind"]:
+                _ADMIN_PACKAGE_STATE.update(
+                    name=name, started_at=datetime.now().isoformat())
+                break
+        if time.monotonic() >= until:
+            raise TimeoutError(busy["text"])
+        time.sleep(poll)
+    try:
+        _admin_audit("install_package", name, rc="ok")
+        yield
+    finally:
+        _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
+
+
+def _last_install():
+    """The install or upgrade that ended last, or None."""
+    done = []
+    for kind, state in _job_states().items():
+        if kind == "package" or not state.get("started_at"):
+            continue
+        running, code = (_job_result(kind) if kind == "upgrade"
+                         else _install_result(kind))
+        if running:
+            continue
+        ended = state.get("finished_at") or _log_end_time(
+            state.get("log_path")) or state["started_at"]
+        done.append((ended, kind, code, state))
+    if not done:
+        return None
+    ended, kind, code, state = max(done, key=lambda d: d[0])
+    return {
+        "kind": kind,
+        "started": _with_timezone(state["started_at"]),
+        "ended": _with_timezone(ended),
+        "ok": None if code is None else code in _JOB_OK_CODES[kind],
+        "text": _job_text(kind, code, state),
+        "log_path": state.get("log_path"),
+    }
+
+
+# install_dpdk.sh ends with 75 when it worked but needs a reboot.
+_JOB_OK_CODES = {"dpdk": (0, 75), "rdma": (0,), "upgrade": (0,)}
+
+
+def _job_text(kind, code, state):
+    name = _JOB_NAMES[kind]
+    name = name[0].upper() + name[1:]
+    if kind == "upgrade":
+        parts = str(state.get("wheel_name") or "").split("-")
+        if len(parts) > 1:
+            name += f" to {parts[1]}"
+    if code is None:
+        return f"{name} ended, but its result is not known. See the log."
+    if code == 75 and kind == "dpdk":
+        return f"{name} finished. A reboot is needed."
+    if code in _JOB_OK_CODES[kind]:
+        return f"{name} finished."
+    step = None
+    if kind == "dpdk":
+        try:
+            with open(state.get("log_path"), "rb") as f:
+                step = _parse_install_phase(
+                    f.read().decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+    if step:
+        return (f"{name} failed at step {step['current_step']} "
+                f"({step['step_name']}). See the log.")
+    return f"{name} failed. See the log."
+
+
+def _with_timezone(stamp):
+    """An ISO time of this server, with its time zone. "" when unknown."""
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromisoformat(stamp).astimezone().isoformat(
+            timespec="seconds")
+    except (TypeError, ValueError):
+        return ""
+
+
 # Set up logging
 log_level = os.environ.get('OSTG_LOG_LEVEL', 'INFO').upper()
 logging.basicConfig(level=getattr(logging, log_level, logging.INFO), format='%(asctime)s - %(levelname)s - %(message)s')
 logging.info(f"[SERVER] Starting OSTG server with log level: {log_level}")
+for _fault in _AUTH_FAULTS:
+    logging.error(f"[AUTH] The login settings are wrong: {_fault}.")
+if _AUTH_PROBLEM:
+    logging.error("[AUTH] Nobody can sign in. Correct the setting and "
+                  "restart netgen; until then only /api/health answers.")
 
 
 @app.route("/api/ping", methods=["GET"])
@@ -884,9 +1746,8 @@ def api_health():
     Returns:
         status         — always "ok" when the route fires (the process
                          is alive enough to handle a request)
-        auth_required  — informational; True when NETGEN_AUTH_TOKEN is
-                         set so /api/health probes survive even with
-                         auth on
+        auth_required  — informational; True when a token or a token
+                         list is set, also when that setting is wrong
         version        — API contract version; bumped on backwards-
                          incompatible response-shape changes (still 1)
         netgen_version — the actual ostg-trafficgen package version on
@@ -911,7 +1772,7 @@ def api_health():
         pass
     return jsonify({
         "status": "ok",
-        "auth_required": bool(_AUTH_TOKEN),
+        "auth_required": _login_needed(),
         "version": 1,
         "netgen_version": netgen_version,
         "running_version": _STARTUP_NETGEN_VERSION,
@@ -1316,16 +2177,12 @@ def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> None:
         )
 
 
-@app.route("/api/streams/save", methods=["GET"])
+@app.route("/api/streams/save", methods=["POST"])
 @require_role("operator")
 def save_session():
-    # v0.5.366 (audit route-auth-sweep, MP1): pre-fix, this GET
-    # endpoint wrote `stream_session.json` on disk with no role
-    # gate — a `<img src="…streams/save">` in a viewer's browser
-    # (or any CSRF vector) overwrote the session file. Operator-
-    # role gate closes the CSRF class of attack because the
-    # bearer token isn't automatically included on cross-site
-    # requests.
+    # v0.5.366 (audit route-auth-sweep, MP1): it writes a file, so it needs
+    # the operator role, and POST: a GET is sent for a picture on any
+    # website, which is enough on a server without a login.
     import json
     from utils.path_utils import get_ostg_data_directory
     
@@ -1337,7 +2194,7 @@ def save_session():
     return jsonify({"message": "Session saved.", "file": session_file})
 
 
-@app.route("/api/streams/load", methods=["GET"])
+@app.route("/api/streams/load", methods=["POST"])
 @require_role("operator")  # v0.5.396 (audit streams M5): mutates global STREAMS
 def load_session():
     import json
@@ -1916,7 +2773,7 @@ def api_streams_orphans_reap():
         logging.exception("[orphans] cannot import dpdk_orphans")
         return jsonify({"error": str(_imp_exc)}), 500
     try:
-        _worker_pids = {int(w.get("pid")) for w in (find_dpdk_workers() or []) if w.get("pid")}
+        _worker_pids = {w.pid for w in find_dpdk_workers()}
     except Exception:
         _worker_pids = set()
     _out_of_scope = [p for p in pids if p not in _worker_pids]
@@ -1935,6 +2792,8 @@ def api_streams_orphans_reap():
             f"terminated={result['terminated']} "
             f"killed={result['killed']} failed={result['failed']}"
         )
+        _admin_audit("orphans_reap", ", ".join(map(str, pids)),
+                     rc="fail" if result["failed"] else "ok")
         return jsonify(result)
     except Exception as exc:
         logging.exception("[orphans] reap failed")
@@ -3035,6 +3894,16 @@ _NOT_IN_CONTAINER: Dict = {}
 
 def _container_started_for(device_id, protocol):
     _NOT_IN_CONTAINER[device_id] = {"BGP", "OSPF", "IS-IS"} - {protocol}
+    # Its row said "Stopped" until the next Device Start, and the monitors
+    # ask no such device for its neighbors.
+    device_db.update_device_status(device_id, "Running")
+
+
+def _container_failure(what, device_config, **more):
+    """500 for a request whose start_frr_container() gave None."""
+    reason = device_config.get("container_error") or "see the server log"
+    logging.error(f"[FRR] {what}: container not started: {reason}")
+    return jsonify({"error": f"{what}: the device's container could not be started: {reason}", **more}), 500
 
 
 def _user_set_protocol(device_id, protocol):
@@ -3077,6 +3946,159 @@ def _ospf_config_unless_stopped(device_id, config, request):
     left = [f for f in scope if f not in stopped
             and (config.get(f"{f.lower()}_enabled") is not False or (f == "IPv4" and ipv4_forced))]
     return dict(config, _apply_address_families=left) if left else {}
+
+
+def _row_has_protocol(row, key, label):
+    labels = (row or {}).get("protocols") or []
+    return bool((row or {}).get(key)) or label in [str(p).upper() for p in labels]
+
+
+def _request_drops_protocol(request, key, label):
+    """v0.5.428: does a Device Apply say that the device has no BGP / OSPF?
+    Both keys are there, without a config or the label. (IS-IS: the same,
+    see utils.isis.)"""
+    protocols = request.get("protocols")
+    if isinstance(protocols, str):
+        protocols = protocols.split(",")
+    return (key in request and str(request[key] or "{}").strip() == "{}" and protocols is not None
+            and label not in [str(p).strip().upper() for p in protocols])
+
+
+def _is_removal_marker(config):
+    return isinstance(config, dict) and bool(config.get("_marked_for_removal"))
+
+
+def _drop_unticked_protocol(device_id, label):
+    """v0.5.428: take BGP or OSPF, which was unticked in Edit Device, out of
+    FRR and the database. Returns "", or why it may still be running."""
+    try:
+        body, status = (_ospf_delete_from_device(device_id) if label == "OSPF" else
+                        _bgp_delete_from_device(device_id, device_db.get_device(device_id) or {}))
+        # 404: the container is gone, and the protocol with it
+        return "" if status in (200, 404) else re.sub(r"^Failed to [\w ]+: ", "", body["error"])
+    except Exception as exc:
+        logging.error(f"[DEVICE APPLY] Removing {label} from {device_id} failed", exc_info=True)
+        from utils.docker_outage import docker_reason
+        return docker_reason(exc)
+
+
+def _dhcp_error(outcome):
+    """Why DHCP does not work, from what ensure_dhcp_services returned; ""
+    when it does."""
+    if not isinstance(outcome, dict) or outcome.get("success") is not False:
+        return ""
+    from utils.docker_outage import docker_reason
+    if "container_error" in outcome:    # its "error" is a page for the log
+        return ": ".join(filter(None, ["its DHCP container could not be started", outcome["container_error"]]))
+    if outcome.get("error"):
+        return docker_reason(outcome["error"])
+    failed = [f"{family}: {outcome[key]['error']}" for key, family in (("ipv4", "IPv4"), ("ipv6", "IPv6"))
+              if (outcome.get(key) or {}).get("error") and "skipped" not in outcome[key]["error"]]
+    return docker_reason(f"no address yet ({'; '.join(failed) or 'see the server log'})")
+
+
+def _dhcp_off_fields():
+    """The row of a device whose DHCP was switched off. With the lease
+    columns: the client went on showing the old lease (IPv4 and IPv6)."""
+    fields = dict.fromkeys((
+        "dhcp_mode", "dhcp_last_error", "dhcp_lease_ip", "dhcp_lease_mask", "dhcp_lease_gateway",
+        "dhcp_lease_server", "dhcp_lease_subnet", "dhcp_lease_ip6", "dhcp_lease_prefix6",
+        "dhcp_lease_gateway6"), "")
+    fields.update(dhcp_config={}, dhcp_state="Disabled", dhcp_running=False, dhcp_lease_expires=None,
+                  last_dhcp_check=datetime.now(timezone.utc).isoformat())
+    return fields
+
+
+def _dhcp_left(row):
+    """{mode: its interface and config} of the DHCP that was switched off but
+    could not be stopped. Not in dhcp_mode or dhcp_config: the DHCP monitor
+    and Device Start would start it again, and the client show it as on."""
+    try:
+        return json.loads((row or {}).get("dhcp_left") or "{}")
+    except ValueError:
+        return {}
+
+
+class _FormerDhcp:
+    """The device_db for stopping DHCP that the row no longer has: with its
+    config, which names the routes of a DHCP server. The row stays as it is."""
+
+    def __init__(self, config):
+        self.config = config
+
+    def get_device(self, device_id):
+        return {**(device_db.get_device(device_id) or {}), "dhcp_config": self.config}
+
+    def update_device(self, _device_id, _fields):
+        return True
+
+
+def _stop_former_dhcp(device_id, left, addresses=True, frr=True):
+    """v0.5.428: stop the DHCP in `left`, see _dhcp_left(), and remove its
+    container. Apply looked for it in the row it had just overwritten, so
+    dhclient or dnsmasq ran on. The row keeps what may still be running, for
+    the next try. Returns {mode: why}.
+
+    ``addresses=False``: the interface has the device's own by now, and
+    stopping a DHCP client takes them all away. ``frr``: remove the FRR
+    container of a DHCP client too, with its OSPF."""
+    from utils.docker_outage import docker_reason, try_docker
+    from utils.frr_docker import FRRDockerManager, remove_former_container
+
+    def _stop(mode, former):
+        manager = try_docker(FRRDockerManager)
+        if addresses or mode != "client":
+            stop_dhcp_services(_FormerDhcp(former.get("config") or {}), device_id, former.get("interface") or "",
+                               mode, remove_container=True)
+        name = f"dhcp-{mode}-{device_id}"
+        for container in manager.client.containers.list(all=True, filters={"name": name}):
+            if container.name == name:      # still there: the reason, or it works now
+                container.remove(force=True)
+        if mode == "client" and frr:
+            return remove_former_container(
+                manager, device_id, manager._get_container_name(device_id, None, dhcp_mode="static"))
+        return ""
+
+    errors = {}
+    for mode, former in left.items():
+        try:
+            error = _stop(mode, former)
+        except Exception as exc:
+            error = docker_reason(exc)
+        if error:
+            logging.error(f"[DHCP] Stopping the former DHCP {mode} of {device_id} failed: {error}")
+            errors[mode] = error
+    device_db.update_device(device_id, {"dhcp_left": json.dumps({mode: left[mode] for mode in errors})})
+    return errors
+
+
+def _and_list(words):
+    """"BGP, OSPF and IS-IS"."""
+    words = list(words)
+    return " and ".join(filter(None, [", ".join(words[:-1]), *words[-1:]]))
+
+
+def _container_warning(device_id, wanted, container_error, former_error=""):
+    """v0.5.428: the warning of a Device Apply whose container did not start,
+    or has no VRF; None when all is well. The answer was a plain success, and
+    BGP, OSPF and IS-IS never came up. ``wanted``: those of them the device has."""
+    from utils.frr_docker import vrf_error
+    no_vrf = vrf_error(device_id)
+    if container_error:
+        what = f", so {_and_list(wanted)} {'does' if len(wanted) == 1 else 'do'} not run" if wanted else ""
+        return {"code": "container_not_started",
+                "message": f"Its container could not be started{what}: {container_error}. "
+                           "Apply the device again to retry."}
+    if former_error:
+        return {"code": "former_container_left",
+                "message": "The container it had before the DHCP change could not be removed, so its BGP and "
+                           f"OSPF may still be running: {former_error}. Apply the device again to retry."}
+    if no_vrf:
+        blocked = [p for p in wanted if p != "BGP"]
+        what = (f"{_and_list(blocked)} cannot run" if blocked
+                else "The device is not kept apart from the others on this server")
+        return {"code": "no_vrf", "message": f"{what}: {no_vrf}"}
+    return None
 
 
 def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_config=None, isis_config=None,
@@ -3203,6 +4225,15 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
     
     return results
 
+def _start_failed(device_id, former_status):
+    """v0.5.428: a Device Start that failed left the device "Starting"."""
+    try:
+        if device_id:
+            device_db.update_device_status(
+                device_id, former_status if former_status and former_status != "Starting" else "Stopped")
+    except Exception as exc:
+        logging.warning(f"[DEVICE DB] Failed to update device {device_id} status: {exc}")
+
 @app.route("/api/device/start", methods=["POST"])
 @require_role("operator")
 def start_device():
@@ -3215,6 +4246,7 @@ def start_device():
     _no_config = [key for key in ("bgp_config", "ospf_config", "isis_config")
                   if not _sent_protocol_config(data.get(key))]
     data = {key: value for key, value in data.items() if key not in _no_config}
+    former_status = None
 
     try:
         logging.info(f"[DEVICE START] Function entry - starting device processing")
@@ -3239,14 +4271,6 @@ def start_device():
         
         logging.info(f"[DEVICE START] Extracted values: device_id={device_id}, iface={iface}, vlan={vlan}, ipv4={ipv4}, ipv6={ipv6}")
 
-        # Mark device as starting to indicate in-progress lifecycle
-        try:
-            if device_id:
-                device_db.update_device_status(device_id, "Starting")
-                logging.info(f"[DEVICE DB] Device {device_id} status updated to Starting")
-        except Exception as e:
-            logging.warning(f"[DEVICE DB] Failed to update device {device_id} status to Starting: {e}")
-
         # Normalize interface name (extract base interface from labels like "TG 0 - Port: ens4np0")
         def normalize_iface(iface_str):
             """Normalize interface name from UI label format."""
@@ -3259,15 +4283,30 @@ def start_device():
                 s = s.rsplit(":", 1)[-1].strip()
             parts = s.split()
             return parts[-1] if parts else ""
-        
+
         # Normalize interface name
         iface_normalized = normalize_iface(iface)
+
+        # A start sets the addresses too, and its DHCP client removes them.
+        refused = _device_refused("start_device", iface_normalized, vlan,
+                                  device_id, data)
+        if refused:
+            return refused
+
+        # Mark device as starting to indicate in-progress lifecycle
+        try:
+            if device_id:
+                former_status = (device_db.get_device(device_id) or {}).get("status")
+                device_db.update_device_status(device_id, "Starting")
+                logging.info(f"[DEVICE DB] Device {device_id} status updated to Starting")
+        except Exception as e:
+            logging.warning(f"[DEVICE DB] Failed to update device {device_id} status to Starting: {e}")
 
         # Light start: enable interface and configure IP addresses if provided
         result = {"device_id": device_id, "device": device_name, "interface": iface_normalized}
         # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
         if vlan and vlan != "0":
-            iface_name = f"vlan{vlan}@{iface_normalized}"
+            iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
         else:
             iface_name = iface_normalized
         
@@ -3275,6 +4314,7 @@ def start_device():
         if not iface_name:
             error_msg = "Interface name is required when VLAN is not specified"
             logging.error(f"[DEVICE START] {error_msg}")
+            _start_failed(device_id, former_status)
             return jsonify({"error": error_msg}), 400
         
         # Prepare protocol and DHCP context before manipulating addresses
@@ -3491,23 +4531,27 @@ def start_device():
                             logging.info(f"[DEVICE START] Device {device_name} has protocol configs (BGP={has_bgp_config}, OSPF={has_ospf_config}, ISIS={has_isis_config}) - will restore FRR container")
                         
                         # Check if FRR container exists
-                        from utils.frr_docker import FRRDockerManager
-                        frr_manager = FRRDockerManager()
+                        from utils.docker_outage import try_docker
+                        from utils.frr_docker import FRRDockerManager, remove_former_container
+                        frr_manager = try_docker(FRRDockerManager)
                         container_name = frr_manager._get_container_name(device_id, device_name)
+                        remove_former_container(
+                            frr_manager, device_id, container_name, iface_name.split("@")[0])
                         
                         try:
-                            container = frr_manager.client.containers.get(container_name)
+                            container = try_docker(lambda: frr_manager.client.containers.get(container_name))
                             container_was_stopped = (container.status != "running")
                             
                             if container_was_stopped:
                                 logging.info(f"[DEVICE START] Container {container_name} exists but not running, starting it...")
-                                container.start()
+                                try_docker(container.start)
                                 # Wait for container to be ready
                                 import time
                                 time.sleep(5)
                             else:
                                 logging.info(f"[DEVICE START] Container {container_name} is already running, reconfiguring protocols with updated configs")
                             
+                            frr_manager.ensure_vrf(device_id, {"interface": iface_normalized, "vlan": vlan}, container)
                             try:
                                 interface_config = {
                                     "interface": iface_normalized,
@@ -3684,7 +4728,9 @@ def start_device():
                                 ospf_request=ospf_request
                             )
                             logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
-                        except Exception:
+                        except Exception as exc:
+                            if docker_outage.docker_is_away(exc):
+                                raise       # it may exist, and creating one fails as well
                             logging.info(f"[DEVICE START] Container {container_name} does not exist, creating it...")
                             # Create container with device configuration
                             # CRITICAL: Use normalized interface name (not the original iface from request)
@@ -3836,12 +4882,14 @@ def start_device():
                                 logging.info(f"[DEVICE START] Protocol configuration results: {protocol_results}")
                             else:
                                 logging.warning(f"[DEVICE START] Failed to create FRR container for device {device_name}")
-                                restore_error = "the FRR container could not be created"
+                                restore_error = (device_config.get("container_error")
+                                                 or "the FRR container could not be created")
         except Exception as e:
             logging.error(f"[DEVICE START] Failed to auto-restore protocols: {e}")
             import traceback
             logging.error(traceback.format_exc())
-            restore_error = str(e) or type(e).__name__
+            from utils.docker_outage import docker_reason
+            restore_error = docker_reason(e) or type(e).__name__
 
         # v0.5.428: the device runs, so this stays a 200; name the
         # protocols that do not. One deleted or stopped meanwhile is not wanted.
@@ -3852,6 +4900,9 @@ def start_device():
             error = protocol_results.get(protocol.lower().replace("-", ""), {}).get("error") or restore_error
             if has_config and error and error not in (_DELETED_MEANWHILE, _STOPPED_MEANWHILE):
                 protocol_errors[protocol] = error
+        dhcp_error = _dhcp_error(result.get("dhcp"))
+        if dhcp_error:
+            protocol_errors["DHCP"] = dhcp_error
         if protocol_errors:
             logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
             result["protocol_errors"] = protocol_errors
@@ -3881,6 +4932,7 @@ def start_device():
         return jsonify({"status": "started", "details": result}), 200
     except Exception as e:
         logging.error(f"[DEVICE ERROR] Failed to start device: {e}")
+        _start_failed(data.get("device_id"), former_status)
         return jsonify({"error": str(e)}), 500
 
 
@@ -4066,7 +5118,6 @@ def device_isis_start():
     """Start ISIS on a device."""
     data = request.get_json()
     logging.info(f"[ISIS START] Incoming request from {request.remote_addr}")
-    logging.debug(f"[ISIS START] Headers: {dict(request.headers)}")
     logging.info(f"[ISIS START] Payload: {data}")
     if not data:
         return jsonify({"error": "Missing ISIS configuration"}), 400
@@ -4138,13 +5189,21 @@ def device_isis_start():
             pass
 
         # Check if container exists, if not create it
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
         import docker.errors
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         container_name = frr_manager._get_container_name(device_id, device_name)
+        isisd_attempts = 5
         try:
-            container = frr_manager.client.containers.get(container_name)
+            container = try_docker(lambda: frr_manager.client.containers.get(container_name))
             container_id = container.name  # Use container name for consistency
+            if container.status != "running":
+                # v0.5.428: as Apply does. It ended in a raw Docker error.
+                logging.info(f"[ISIS START] Container {container_name} not running, starting it...")
+                try_docker(container.start)
+                _container_started_for(device_id, "IS-IS")
+                isisd_attempts = 20
         except docker.errors.NotFound:
             logging.info(f"[ISIS START] Container {container_name} not found, creating it...")
             # Normalize interface name (extract base interface from labels like "TG 0 - Port: ens4np0")
@@ -4178,18 +5237,18 @@ def device_isis_start():
                 "dhcp_mode": dhcp_mode,
             }
             container_name = frr_manager.start_frr_container(device_id, device_config)
+            if not container_name:
+                return _container_failure("Failed to start ISIS", device_config)
             container = frr_manager.client.containers.get(container_name)
             container_id = container_name
             _container_started_for(device_id, "IS-IS")
-            # Wait for FRR daemons to be fully initialized
-            import time
-            logging.info(f"[ISIS START] Waiting 5 seconds for FRR daemons to initialize...")
-            time.sleep(5)
+            isisd_attempts = 20
         
         # v0.5.428: Device Start may still be busy with this device. Not
-        # longer: the client gives a Start 10 s.
+        # longer: older clients give a Start 10 s. In a new container isisd
+        # comes up last, some 10 s after the rest.
         from utils.isis import wait_for_isisd
-        wait_for_isisd(device_id, device_name, attempts=5)
+        wait_for_isisd(device_id, device_name, attempts=isisd_attempts)
         
         # Start ISIS: if still minimal config, use full configure to ensure router/interface lines
         if not isis_config or not isis_config.get("area_id") or not isis_config.get("system_id"):
@@ -4270,7 +5329,8 @@ def device_isis_start():
             
     except Exception as e:
         logging.error(f"[ISIS START ERROR] Error starting ISIS: {e}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to start ISIS: {docker_reason(e)}"}), 500
 
 @app.route("/api/device/isis/stop", methods=["POST"])
 @require_role("operator")
@@ -4337,14 +5397,11 @@ def stop_isis():
         from utils.frr_docker import FRRDockerManager
         frr_manager = FRRDockerManager()
         
-        # Check if container exists (a removal does not need it running)
+        # Check if container exists. v0.5.428: a stopped one stays stopped;
+        # nothing runs IS-IS there. Stop used to start the device.
         container_name = frr_manager._get_container_name(device_id, device_name)
         try:
-            container = frr_manager.client.containers.get(container_name)
-            if container.status != "running" and not removal:
-                logging.info(f"[ISIS STOP] Container {container_name} not running, starting it...")
-                container.start()
-                _container_started_for(device_id, "IS-IS")
+            frr_manager.client.containers.get(container_name)
         except docker.errors.NotFound:
             logging.error(f"[ISIS STOP] Container {container_name} not found")
             if removal and not remove_isis(device_db, device_id, device_name, None, isis_config):
@@ -4353,8 +5410,9 @@ def stop_isis():
         except Exception as exc:
             # v0.5.428: a Docker outage is not "container missing": the
             # client reads 404 as "already gone" and drops the config.
-            logging.error(f"[ISIS STOP] Container {container_name} lookup/start failed: {exc}")
-            return jsonify({"error": f"Failed to reach container {container_name}: {exc}"}), 500
+            logging.error(f"[ISIS STOP] Container {container_name} lookup failed: {exc}")
+            from utils.docker_outage import docker_reason
+            return jsonify({"error": f"Failed to stop ISIS: {docker_reason(exc)}"}), 500
         
         # Stop ISIS using the updated function
         from utils.isis import stop_isis_neighbor
@@ -4438,17 +5496,20 @@ def _isis_device_container_name(device_id, device):
     from utils.frr_docker import FRRDockerManager
 
     device_name = device.get("device_name") or device.get("Device Name") or ""
-    frr_manager = FRRDockerManager()
-    container_name = frr_manager._get_container_name(device_id, device_name)
+    container_name = ""
     try:
+        frr_manager = FRRDockerManager()
+        container_name = frr_manager._get_container_name(device_id, device_name)
         frr_manager.client.containers.get(container_name)
     except docker.errors.NotFound:
         return device_name, None, (
             {"error": f"Device container not found: {container_name}"}, 404,
         )
     except Exception as exc:
+        from utils.docker_outage import docker_reason
+        logging.error(f"[FRR] Could not look up container {container_name} of {device_id}: {exc}")
         return device_name, None, (
-            {"error": f"Failed to look up container {container_name}: {exc}"}, 500,
+            {"error": f"Failed to look up the device's container: {docker_reason(exc)}"}, 500,
         )
     return device_name, container_name, None
 
@@ -4616,7 +5677,6 @@ def configure_isis():
     """Configure ISIS for a specific device using FRR."""
     data = request.get_json()
     logging.info(f"[ISIS CONFIGURE] Incoming request from {request.remote_addr}")
-    logging.debug(f"[ISIS CONFIGURE] Headers: {dict(request.headers)}")
     logging.info(f"[ISIS CONFIGURE] Payload: {data}")
     
     if not data:
@@ -4697,8 +5757,9 @@ def configure_isis():
         logging.info(f"ISIS Config Keys: {list(isis_config.keys())}")
         
         # Ensure FRR container exists before configuring ISIS
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         
         # Check if container exists, if not create it
         container_name = frr_manager._get_container_name(device_id, device_name)
@@ -4730,6 +5791,8 @@ def configure_isis():
                 "dhcp_mode": dhcp_mode,
             }
             container_name = frr_manager.start_frr_container(device_id, device_config)
+            if not container_name:
+                return _container_failure("Failed to configure ISIS", device_config)
             container = frr_manager.client.containers.get(container_name)
             _container_started_for(device_id, "IS-IS")
             # Wait for FRR daemons to be fully initialized
@@ -4942,7 +6005,8 @@ def configure_isis():
         logging.error(f"[ISIS CONFIGURE ERROR] Error configuring ISIS: {e}")
         import traceback
         logging.error(f"[ISIS CONFIGURE ERROR] Traceback: {traceback.format_exc()}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to configure ISIS: {docker_reason(e)}"}), 500
 # v0.5.231 (audit P server-12): per-device apply lock. Two rapid
 # Apply POSTs for the same device_id used to race through DHCP
 # config-write, pidfile kill, and dnsmasq relaunch — an orphan
@@ -5248,6 +6312,11 @@ def apply_device():
         # Normalize interface name
         interface_normalized = normalize_iface(interface)
 
+        refused = _device_refused("add_device", interface_normalized, vlan,
+                                  device_id, data)
+        if refused:
+            return refused
+
         # --- Multi-device-on-same-interface validation gate -------------
         # Two devices can share a physical NIC only via different VLAN
         # tags (each ends up on its own vlanN subinterface, which can
@@ -5475,6 +6544,19 @@ def apply_device():
         # in the row for the neighbors that are gone.
         if bgp_follows:
             marked_configs["bgp_config"] = "BGP"
+        # v0.5.428: unticked in Edit Device. Apply emptied the row and FRR ran
+        # on with a BGP or OSPF that no client could see. Removed below; the
+        # row keeps one that this request does not mention.
+        unticked = []
+        for key, label, config in (("bgp_config", "BGP", bgp_config or bgp_removed),
+                                   ("ospf_config", "OSPF", ospf_config or ospf_removed)):
+            if config or key in marked_configs or not _row_has_protocol(_stored_row, key, label):
+                continue
+            # (With a marker: only the BGP of a DHCP client gets here.)
+            if _request_drops_protocol(data, key, label) or _is_removal_marker(data.get(key)):
+                unticked.append((key, label))
+            else:
+                marked_configs[key] = label
         kept_protocols = [
             p for key, label in marked_configs.items() if (_stored_row or {}).get(key)
             for p in _stored_row.get("protocols") or []
@@ -5601,6 +6683,51 @@ def apply_device():
             logging.error(f"[DEVICE APPLY] {error_msg}")
             return jsonify({"error": error_msg}), 400
         
+        apply_warnings = []
+        # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
+        # is replaced below (vtysh may not answer yet in a new one) and before
+        # the row changes: its dhcp_mode names the container.
+        isis_kept = False
+        if device_id:
+            isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
+            isis_kept = isis_kept or bool(data.get("isis_config") and not isis_config)
+            if isis_error:
+                logging.error(f"[DEVICE APPLY] IS-IS of {device_name} ({device_id}) not removed: {isis_error}")
+                apply_warnings.append({
+                    "code": "isis_not_removed",
+                    "message": f"IS-IS could not be removed and may still be running: {isis_error}"})
+        for key, label in unticked:
+            error = _drop_unticked_protocol(device_id, label)
+            if error:
+                logging.error(f"[DEVICE APPLY] {label} of {device_name} ({device_id}) not removed: {error}")
+                marked_configs[key] = label     # the row keeps it, for the next try
+                kept_protocols.append(label)
+                apply_warnings.append({
+                    "code": f"{label.lower()}_not_removed",
+                    "message": f"{label} could not be removed and may still be running: {error}"})
+
+        needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
+
+        # Before the addresses: it takes those of the interface away.
+        former_dhcp = str((_stored_row or {}).get("dhcp_mode") or "").lower()
+        stored_dhcp_left = _dhcp_left(_stored_row)
+        dhcp_left = {mode: former for mode, former in stored_dhcp_left.items() if mode not in (dhcp_mode, former_dhcp)}
+        if former_dhcp in ("client", "server") and former_dhcp != dhcp_mode and (
+                dhcp_mode or _request_drops_protocol(data, "dhcp_config", "DHCP")):
+            _vlan = str(_stored_row.get("vlan") or "0")
+            dhcp_left[former_dhcp] = {
+                "interface": (vlan_interface(_vlan, _stored_row.get("interface"))
+                              if _vlan != "0" else _stored_row.get("interface")),
+                "config": _stored_row.get("dhcp_config")}
+            device_db.update_device(device_id, _dhcp_off_fields())
+        if dhcp_left or stored_dhcp_left:
+            # (Its FRR container goes below, when the device gets another one.)
+            for mode, error in _stop_former_dhcp(device_id, dhcp_left, frr=not needs_frr_container).items():
+                apply_warnings.append({
+                    "code": "dhcp_not_stopped",
+                    "message": f"The DHCP {mode} could not be stopped and may still be running: {error}. "
+                               "Apply the device again to retry."})
+
         # Step 1: Create VLAN interface if needed
         if vlan and vlan != "0":
             try:
@@ -5652,7 +6779,11 @@ def apply_device():
                         _self_heal_candidates = [vlan_name_only]
                         if _alt_cand not in _self_heal_candidates:
                             _self_heal_candidates.append(_alt_cand)
+                        # Not made by netgen, but by whoever set up the server.
+                        _needed = _server_needs(_self_heal_candidates)
                         for _cand in _self_heal_candidates:
+                            if _cand in _needed:
+                                continue
                             try:
                                 subprocess.run(
                                     ["ip", "link", "set", _cand, "down"],
@@ -5671,7 +6802,15 @@ def apply_device():
                             capture_output=True, text=True, timeout=5,
                         )
 
-                if check_result.returncode != 0:
+                # An Apply before this one can have made it under its second
+                # name. Linux makes no other one for the same VLAN and card.
+                made = second_vlan_name(vlan, interface_normalized)
+                if made and _iface_parent(made) == interface_normalized:
+                    iface_name_for_commands = made
+                    logging.info(f"[DEVICE APPLY] VLAN interface {made} already exists and linked to {interface_normalized}")
+                    result["vlan_created"] = True
+                    result["actual_vlan_interface"] = made
+                elif check_result.returncode != 0:
                     # VLAN interface doesn't exist - create new one
                     # CRITICAL: Use vlan{vlan} as the name, Linux will show it as vlan{vlan}@{parent}
                     # The @ format is only for our internal tracking, not for ip link add
@@ -6302,35 +7441,30 @@ def apply_device():
                 logging.warning(f"[DEVICE APPLY] Error adding host route to IPv6 gateway: {e}")
                 result["ipv6_gateway_route_added"] = False
         
-        # v0.5.428: IS-IS unticked in Edit Device. Before a stopped container
-        # is replaced below (vtysh may not answer yet in a new one) and before
-        # the row is written (its dhcp_mode names the container).
-        isis_kept, apply_warnings = False, []
-        if device_id:
-            isis_kept, isis_error = drop_unticked_isis(device_db, device_id, device_name, data)
-            isis_kept = isis_kept or bool(data.get("isis_config") and not isis_config)
-            if isis_error:
-                logging.error(f"[DEVICE APPLY] IS-IS of {device_name} ({device_id}) not removed: {isis_error}")
-                apply_warnings.append({
-                    "code": "isis_not_removed",
-                    "message": f"IS-IS could not be removed and may still be running: {isis_error}"})
-
         # Step 6: Ensure FRR container exists (even for VXLAN-only devices) and configure loopback IPs
-        needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
         container_exists = False
         container = None
         container_name = ""
         frr_manager = None
+        container_error = former_error = ""
         if needs_frr_container:
             try:
-                from utils.frr_docker import FRRDockerManager
-                frr_manager = FRRDockerManager()
-                container_name = frr_manager._get_container_name(device_id, device_name)
+                from utils.docker_outage import docker_reason, try_docker
+                from utils.frr_docker import FRRDockerManager, remove_former_container
+                frr_manager = try_docker(FRRDockerManager)
+                # v0.5.428: by the mode of this request. The row still has the
+                # former one, and DHCP switched on left the device in its old
+                # container, with BGP and OSPF, until the next Device Start.
+                container_name = frr_manager._get_container_name(
+                    device_id, device_name, dhcp_mode=dhcp_mode or "static")
+                former_error = remove_former_container(
+                    frr_manager, device_id, container_name, iface_name_for_commands)
                 try:
                     container = frr_manager.client.containers.get(container_name)
                     if container.status == "running":
                         container_exists = True
                         logging.info(f"[DEVICE APPLY] FRR container {container_name} exists and is running, will configure loopback inside container")
+                        frr_manager.ensure_vrf(device_id, {"interface": interface_normalized, "vlan": vlan}, container)
                     else:
                         logging.info(f"[DEVICE APPLY] FRR container {container_name} exists but is not running, recreating")
                         try:
@@ -6365,12 +7499,22 @@ def apply_device():
                             logging.info(f"[DEVICE APPLY] Created FRR container {created_container_name} for device {device_name}")
                         except Exception as retrieve_exc:
                             logging.warning(f"[DEVICE APPLY] FRR container {created_container_name} started but could not be inspected: {retrieve_exc}")
+                            container_error = docker_reason(retrieve_exc)
                     else:
                         logging.warning(f"[DEVICE APPLY] Failed to start FRR container for device {device_name}")
+                        container_error = container_device_config.get("container_error") or "see the server log"
             except Exception as e:
                 logging.warning(f"[DEVICE APPLY] Could not ensure FRR container: {e}, will configure loopback on host")
                 container_exists = False
                 container = None
+                container_error = docker_reason(e)
+            _warning = _container_warning(
+                device_id, [label for label, config in (
+                    ("BGP", bgp_config or bgp_follows), ("OSPF", ospf_config), ("IS-IS", isis_config)) if config],
+                container_error, former_error)
+            if _warning:
+                logging.error(f"[DEVICE APPLY] {device_name} ({device_id}): {_warning['message']}")
+                apply_warnings.append(_warning)
         else:
             logging.info(f"[DEVICE APPLY] Skipping FRR container provisioning (protocol-less host configuration)")
         
@@ -6598,9 +7742,9 @@ def apply_device():
                     "vxlan_enabled": vxlan_enabled,
                     "vxlan_last_error": vxlan_error,
                     "vxlan_updated_at": datetime.now(timezone.utc).isoformat(),
-                    # CRITICAL: Store actual VLAN interface name if unique-named interface was created
-                    "actual_vlan_interface": result.get("actual_vlan_interface", ""),
                 }
+                if mac_address and result.get("mac_configured"):
+                    device_data["mac_address"] = mac_address    # the one on the wire
                 # v0.5.428: IS-IS deleted or applied since this request came
                 # in: its copy of the config must not go into the row.
                 with isis_unless_removed(device_id, isis_removals) as isis_wanted:
@@ -6863,13 +8007,6 @@ def apply_device():
                     if vlan and vlan != existing_device.get("vlan", "0"):
                         update_data["vlan"] = vlan
                     
-                    # CRITICAL: Store the actual VLAN interface name if a unique-named interface was created
-                    # This is needed for OSPF/ISIS configuration when vlan20-ens4np0 is created instead of vlan20
-                    if result.get("actual_vlan_interface"):
-                        actual_vlan_iface = result["actual_vlan_interface"]
-                        update_data["actual_vlan_interface"] = actual_vlan_iface
-                        logging.info(f"[DEVICE APPLY] Storing actual VLAN interface name '{actual_vlan_iface}' in database for OSPF/ISIS configuration")
-                    
                     # Update protocol configs if provided
                     # v0.5.428: BGP, OSPF and the labels not once more. They are in
                     # the row since above, unless they were deleted in the meantime.
@@ -6908,91 +8045,7 @@ def apply_device():
                         update_data["dhcp_mode"] = dhcp_config.get("mode") if isinstance(dhcp_config, dict) else ""
                         logging.info(f"[DEVICE APPLY] Updating DHCP config for device {device_name}: mode={dhcp_config.get('mode')}")
                     elif existing_device.get("dhcp_mode") and ("DHCP" not in protocols):
-                        # v0.5.218 (audit fix N): pre-fix only cleared
-                        # dhcp_config/mode/state/running — the
-                        # dhcp_lease_* columns kept the stale lease
-                        # forever, so the UI showed a leased IP for
-                        # a disabled device. Explicitly wipe every
-                        # dhcp_lease_* column and the last_dhcp_check
-                        # timestamp so the disabled row renders clean.
-                        update_data["dhcp_config"] = {}
-                        update_data["dhcp_mode"] = ""
-                        update_data["dhcp_state"] = "Disabled"
-                        update_data["dhcp_running"] = False
-                        update_data["dhcp_last_error"] = ""
-                        update_data["dhcp_lease_ip"] = ""
-                        update_data["dhcp_lease_mask"] = ""
-                        update_data["dhcp_lease_gateway"] = ""
-                        update_data["dhcp_lease_server"] = ""
-                        update_data["dhcp_lease_expires"] = None
-                        update_data["dhcp_lease_subnet"] = ""
-                        # v0.5.302 (IPv6 DHCP client): also wipe v6
-                        # lease surface — pre-fix an operator who
-                        # unchecked DHCP after a v6 lease landed would
-                        # see the stale IPv6 lease persist in the UI.
-                        update_data["dhcp_lease_ip6"] = ""
-                        update_data["dhcp_lease_prefix6"] = ""
-                        update_data["dhcp_lease_gateway6"] = ""
-                        update_data["last_dhcp_check"] = datetime.now(timezone.utc).isoformat()
-                        # v0.5.229 (audit U server-8): actually STOP
-                        # the daemons. Pre-fix, this branch scrubbed
-                        # the DB row to look Disabled but never called
-                        # stop_dhcp_services — dnsmasq/dhclient kept
-                        # running in the container and clients kept
-                        # getting leases while the UI showed
-                        # "Disabled". Do it as best-effort; the row is
-                        # already scrubbed regardless.
-                        try:
-                            from utils import dhcp as _dhcp
-                            _prev_mode = str(existing_device.get("dhcp_mode") or "").lower()
-                            _prev_cfg = existing_device.get("dhcp_config") or {}
-                            if isinstance(_prev_cfg, str):
-                                try:
-                                    _prev_cfg = json.loads(_prev_cfg)
-                                except Exception:
-                                    _prev_cfg = {}
-                            if _prev_mode == "server":
-                                _dhcp.stop_dhcp_server(
-                                    device_db, device_id, interface_normalized,
-                                    container=_dhcp._ensure_dhcp_container(device_id, mode="server"),
-                                )
-                            elif _prev_mode == "client":
-                                _dhcp.stop_dhcp_client(
-                                    device_db, device_id, interface_normalized,
-                                    container=_dhcp._ensure_dhcp_container(device_id, mode="client"),
-                                    dhcp_config=_prev_cfg,
-                                )
-                            # v0.5.239 (audit U-teardown-1): remove the
-                            # DHCP container too. Pre-fix, this branch
-                            # (Edit → uncheck DHCP protocol) called
-                            # stop_dhcp_server/client to halt the
-                            # daemon but left the `dhcp-client-<uuid>`
-                            # / `dhcp-server-<uuid>` container running
-                            # forever. Operator on 2026-08-31 saw a
-                            # ``dhcp-client-0c70829b-...`` container
-                            # still ``(healthy)`` in ``docker ps`` an
-                            # hour after disabling DHCP on the device.
-                            # /api/device/remove already removes the
-                            # container via ``remove_container=True``;
-                            # match that behavior here so Edit and
-                            # Remove leave the same clean state.
-                            if _prev_mode in ("server", "client"):
-                                try:
-                                    _dhcp._stop_dhcp_container(
-                                        device_id, mode=_prev_mode, remove=True,
-                                    )
-                                except Exception as _ctr_exc:
-                                    logging.warning(
-                                        f"[DEVICE APPLY] Disable-DHCP: remove "
-                                        f"{_prev_mode} container for {device_id} "
-                                        f"raised: {_ctr_exc}"
-                                    )
-                        except Exception as _dhcp_stop_exc:
-                            logging.warning(
-                                f"[DEVICE APPLY] Disable-DHCP: stop daemons for "
-                                f"{device_id} raised: {_dhcp_stop_exc} "
-                                f"(DB row is still scrubbed to Disabled)"
-                            )
+                        update_data.update(_dhcp_off_fields())
                     
                     # Always update VXLAN fields if VXLAN protocol is present or config provided
                     if ("VXLAN" in protocols) or vxlan_config or existing_device.get("vxlan_config"):
@@ -7153,6 +8206,15 @@ def apply_device():
                 "interface": vxlan_interface,
                 "error": vxlan_error,
             }
+        # v0.5.428: these were in the details only, which no client shows.
+        for code, text, error in (
+                ("mac_not_set", "The MAC address could not be set", {
+                    "invalid_format": "it is not in the form 00:11:22:33:44:55"}.get(
+                        result.get("mac_reason"), result.get("mac_reason"))),
+                ("vxlan_failed", "VXLAN could not be set up", vxlan_error if vxlan_enabled else ""),
+                ("dhcp_failed", "DHCP does not work", _dhcp_error(result.get("dhcp")))):
+            if error:
+                apply_warnings.append({"code": code, "message": f"{text}: {error}"})
         
         _emit_event(
             "device_applied",
@@ -7304,8 +8366,9 @@ def configure_ospf():
             return parts[-1] if parts else ""
         
         # Ensure FRR container exists before configuring OSPF
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         
         # Check if container exists, if not create it
         container_name = frr_manager._get_container_name(device_id, device_name)
@@ -7347,45 +8410,10 @@ def configure_ospf():
             }
             
             logging.info(f"[OSPF CONFIGURE] Creating FRR container for device {device_name}")
-            # Same surface-real-reason pattern as the BGP path —
-            # capture the actual failure so the client sees something
-            # actionable instead of the generic "Failed to create FRR
-            # container" message.
-            ospf_frr_failure_reason = None
-            try:
-                created_container_name = frr_manager.start_frr_container(device_id, device_config)
-            except Exception as _frr_exc:
-                created_container_name = None
-                ospf_frr_failure_reason = str(_frr_exc)
+            created_container_name = frr_manager.start_frr_container(device_id, device_config)
             if not created_container_name:
-                logging.error(f"[OSPF CONFIGURE] Failed to create FRR container for device {device_name}")
-                if not ospf_frr_failure_reason:
-                    try:
-                        import subprocess as _sp
-                        ps = _sp.run(
-                            ["docker", "info"],
-                            capture_output=True, text=True, timeout=5,
-                        )
-                        if ps.returncode != 0:
-                            ospf_frr_failure_reason = (
-                                f"docker info exited {ps.returncode}: "
-                                f"{(ps.stderr or '').strip()[:200]}"
-                            )
-                    except FileNotFoundError:
-                        ospf_frr_failure_reason = "docker binary not in PATH on the server"
-                    except _sp.TimeoutExpired:
-                        ospf_frr_failure_reason = "docker info timed out — daemon hung?"
-                    except Exception as _probe_exc:
-                        ospf_frr_failure_reason = f"probe failed: {_probe_exc}"
-                if not ospf_frr_failure_reason:
-                    ospf_frr_failure_reason = (
-                        "FRR manager returned None — check the server "
-                        "log around [FRR] entries."
-                    )
-                return jsonify({
-                    "error": "Failed to create FRR container",
-                    "details": ospf_frr_failure_reason,
-                }), 500
+                return _container_failure("Failed to configure OSPF", device_config,
+                                          details="See the [FRR] lines of the server log.")
 
             logging.info(f"[OSPF CONFIGURE] Successfully created FRR container: {created_container_name}")
             _container_started_for(device_id, "OSPF")
@@ -7777,7 +8805,8 @@ def configure_ospf():
             
     except Exception as e:
         logging.error(f"[OSPF CONFIGURE ERROR] Failed to configure OSPF: {e}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to configure OSPF: {docker_reason(e)}"}), 500
 
 @app.route("/api/device/stop", methods=["POST"])
 @require_role("operator")
@@ -7811,37 +8840,28 @@ def stop_device():
         iface_normalized = normalize_iface(interface)
         # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
         if vlan and vlan != "0":
-            iface_name = f"vlan{vlan}@{iface_normalized}"
+            iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
         else:
             iface_name = iface_normalized
         
-        from utils.frr_docker import FRRDockerManager
-        frr_manager = None
-        container_name = None
-        if device_id:
-            try:
-                frr_manager = FRRDockerManager()
-                container_name = frr_manager._get_container_name(device_id, device_name)
-            except Exception as e:
-                logging.debug(f"[DEVICE STOP] Failed to resolve container name: {e}")
-                frr_manager = None
-
         dhcp_config = data.get("dhcp_config")
         if isinstance(dhcp_config, str):
             try:
                 dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
             except json.JSONDecodeError:
                 dhcp_config = {}
-        if (not dhcp_config) and device_id:
-            try:
-                existing_device = device_db.get_device(device_id)
-                if existing_device:
-                    dhcp_config = existing_device.get("dhcp_config", {}) or {}
-                    if isinstance(dhcp_config, str):
-                        dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
-            except Exception as e:
-                logging.debug(f"[DEVICE STOP] Failed to load DHCP config from database: {e}")
-                dhcp_config = {}
+        existing_device = None
+        try:
+            existing_device = device_db.get_device(device_id) if device_id else None
+        except Exception as e:
+            logging.debug(f"[DEVICE STOP] Failed to load the device from the database: {e}")
+        if (not dhcp_config) and existing_device:
+            dhcp_config = existing_device.get("dhcp_config", {}) or {}
+            if isinstance(dhcp_config, str):
+                try:
+                    dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
+                except json.JSONDecodeError:
+                    dhcp_config = {}
         dhcp_mode = ""
         if isinstance(dhcp_config, dict):
             dhcp_mode = (dhcp_config.get("mode") or "").lower()
@@ -7883,69 +8903,39 @@ def stop_device():
             except Exception as dhcp_error:
                 logging.warning(f"[DHCP] Failed to stop DHCP services: {dhcp_error}")
                 result["dhcp_stop_failures"] = [f"exception: {dhcp_error}"]
+        # v0.5.428: and DHCP that a Device Apply could not stop
+        former_dhcp = {mode: former for mode, former in _dhcp_left(existing_device).items() if mode != dhcp_mode}
+        if former_dhcp:
+            errors = _stop_former_dhcp(device_id, former_dhcp, addresses=False)
+            if errors:
+                result["dhcp_stop_failures"] = [*result.get("dhcp_stop_failures", []), *errors.values()]
         
         # Stop FRR container (this stops all protocols automatically)
+        from utils.docker_outage import docker_reason, try_docker
+        from utils.frr_docker import FRRDockerManager
+
+        def _stop_container():
+            report = {}
+            stopped = FRRDockerManager().stop_frr_container(device_id, device_name, report=report)
+            if report.get("error"):
+                raise report["error"]
+            return stopped
+
+        # One without a protocol needs no container, and a server without
+        # Docker can stop it too.
+        in_docker = bool(protocols or dhcp_mode or (existing_device or {}).get("protocols"))
         try:
-            if not frr_manager:
-                frr_manager = FRRDockerManager()
-            container_name = frr_manager._get_container_name(device_id, device_name)
-            
-            logging.info(f"[DEVICE STOP] Stopping FRR container {container_name} for device {device_name}")
-            
-            container_stopped = frr_manager.stop_frr_container(device_id, device_name)
-            if container_stopped:
-                logging.info(f"[DEVICE STOP] Successfully stopped FRR container for {device_name}")
-                result["container_stopped"] = True
-                
-                # Update all protocol statuses in database to reflect container stop
-                try:
-                    update_data = {
-                        # BGP status
-                        'bgp_established': False,
-                        'bgp_ipv4_established': False,
-                        'bgp_ipv4_state': 'Idle',
-                        'bgp_ipv6_established': False,
-                        'bgp_ipv6_state': 'Idle',
-                        # OSPF status
-                        'ospf_established': False,
-                        'ospf_state': 'Down',
-                        'ospf_ipv4_running': False,
-                        'ospf_ipv4_established': False,
-                        'ospf_ipv6_running': False,
-                        'ospf_ipv6_established': False,
-                        'ospf_neighbors': None,
-                        # ISIS status
-                        'isis_running': False,
-                        'isis_state': 'Down',
-                        'isis_established': False,
-                        'isis_neighbors': None,
-                        'isis_manual_override': False,
-                        'isis_manual_override_time': None,
-                        # Update timestamps
-                        'last_bgp_check': datetime.now(timezone.utc).isoformat(),
-                        'last_ospf_check': datetime.now(timezone.utc).isoformat(),
-                        'last_isis_check': datetime.now(timezone.utc).isoformat(),
-                        'dhcp_state': 'Stopped',
-                        'dhcp_running': False,
-                        'dhcp_lease_ip': None,
-                        'dhcp_lease_mask': None,
-                        'dhcp_lease_gateway': None,
-                        # v0.5.302 (IPv6 DHCP client): v6 lease surface
-                        'dhcp_lease_ip6': None,
-                        'dhcp_lease_prefix6': None,
-                        'dhcp_lease_gateway6': None,
-                        'last_dhcp_check': datetime.now(timezone.utc).isoformat(),
-                    }
-                    device_db.update_device(device_id, update_data)
-                    logging.info(f"[DEVICE STOP] Updated all protocol statuses to stopped in database for {device_name}")
-                except Exception as e:
-                    logging.warning(f"[DEVICE STOP] Failed to update protocol statuses in database: {e}")
-            else:
-                logging.warning(f"[DEVICE STOP] Failed to stop FRR container for {device_name}")
-                result["container_stopped"] = False
+            result["container_stopped"] = bool(try_docker(_stop_container) if in_docker else _stop_container())
+            logging.info(f"[DEVICE STOP] Successfully stopped FRR container for {device_name}")
         except Exception as e:
             logging.error(f"[DEVICE STOP] Error stopping FRR container for {device_name}: {e}")
             result["container_stopped"] = False
+            if in_docker:
+                # v0.5.428: this answered "stopped" and cleared the row, while
+                # BGP, OSPF and IS-IS ran on.
+                return jsonify({
+                    "error": f"Failed to stop the device, its protocols may still run: {docker_reason(e)}",
+                    "details": result}), 500
         
         # Interface shutdown is intentionally skipped; container stop is sufficient for light stop
         result["interface_shutdown"] = False
@@ -8001,43 +8991,15 @@ def stop_device():
             # Don't fail device stop if database operation fails
 
         _emit_event("device_stopped", device_id=device_id)
-        return jsonify({
-            "status": "stopped",
-            "details": result
-        }), 200
+        answer = {"status": "stopped", "details": result}
+        if result.get("dhcp_stop_failures"):
+            answer["warnings"] = [{
+                "code": "dhcp_not_stopped",
+                "message": f"DHCP may still run: {docker_reason('; '.join(result['dhcp_stop_failures']))}"}]
+        return jsonify(answer), 200
     except Exception as e:
         logging.error(f"[DEVICE ERROR] Failed to stop device: {e}")
         return jsonify({"error": str(e)}), 500
-
-
-def _vlan_alt_name(vlan_id, parent_iface):
-    """Compute the alt-name variant the Apply path would create for a
-    given (vlan, parent) pair, honoring Linux IFNAMSIZ (15 chars).
-
-    Extracted in v0.5.305 so Apply-create + Apply-self-heal + remove-
-    teardown all agree on the same truncated form. Pre-v0.5.305 the
-    teardown/self-heal loops in _teardown_stale_vlan_subif and the
-    Apply self-heal used the raw f"vlan{vlan}-{parent}" string, which
-    for parents longer than 8 chars (e.g. `ens2f0np0`) does NOT match
-    what the Apply create path actually put on the wire (`vlan20-
-    ens2f0np`, 15 chars) — so the sweep silently missed the truncated
-    alt-name interface. Operator hit this on srv06 with vlan20 leaked
-    as `vlan20-ens2f0np@ens2f0np0`.
-
-    Mirror of the truncation block at line ~4759-4770 in the Apply
-    create path — same math, same corner cases.
-    """
-    name = f"vlan{vlan_id}-{parent_iface}"
-    if len(name) <= 15:
-        return name
-    max_vlan_len = len(f"vlan{vlan_id}-")
-    max_parent_len = 15 - max_vlan_len
-    if max_parent_len <= 0:
-        # vlan id alone already fills the budget — no room for a
-        # meaningful alt-name suffix, so fall back to the simple
-        # name (matches Apply-create fallback at line ~4770).
-        return f"vlan{vlan_id}"
-    return f"vlan{vlan_id}-{parent_iface[:max_parent_len]}"
 
 
 def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
@@ -8109,7 +9071,7 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
                     f"still-in-use-by device_id={d.get('device_id')}"
                 ),
             }
-    deleted = []
+    deleted, kept = [], None
     # v0.5.305: use _vlan_alt_name so the alt candidate matches the
     # truncated form Apply-create actually put on the wire (was
     # naive f-string in v0.5.304 → missed leaks on parents > 8
@@ -8141,6 +9103,9 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
             )
             if not _parent_ok:
                 continue
+            if _server_needs([candidate]):
+                kept = f"the server is reached over {candidate}"
+                continue
             subprocess.run(
                 ["ip", "link", "set", candidate, "down"],
                 capture_output=True, text=True, timeout=5,
@@ -8153,7 +9118,7 @@ def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
                 deleted.append(candidate)
         except Exception:
             continue
-    return {"deleted": deleted, "kept_reason": None}
+    return {"deleted": deleted, "kept_reason": kept}
 
 
 # v0.5.428 (srv01 device-remove id guard): accepted device_id shape for
@@ -8250,7 +9215,7 @@ def remove_device():
 
                 # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
                 if vlan and vlan != "0":
-                    iface_name = f"vlan{vlan}@{iface_normalized}"
+                    iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
                 else:
                     iface_name = iface_normalized
 
@@ -8263,7 +9228,7 @@ def remove_device():
                 if isinstance(dhcp_cfg, dict):
                     iface_override = dhcp_cfg.get("interface")
                     if iface_override:
-                        iface_name = iface_override
+                        iface_name = own_name(iface_override, device_info)
                     dhcp_mode_remove = (dhcp_cfg.get("mode") or device_info.get("dhcp_mode") or "").lower()
                 else:
                     dhcp_mode_remove = (device_info.get("dhcp_mode") or "").lower()
@@ -8325,6 +9290,10 @@ def remove_device():
                     or device_info.get("dhcp_mode")
                     or ""
                 ).lower()
+                # v0.5.428: and DHCP that a Device Apply could not stop
+                former_dhcp = _dhcp_left(device_info)
+                if former_dhcp:
+                    dhcp_remove_failures.extend(_stop_former_dhcp(device_id, former_dhcp).values())
                 if dhcp_mode_remove in ("client", "server") and iface_name:
                     try:
                         logging.info(f"[DHCP] Stopping DHCP {dhcp_mode_remove} before removing device {device_id}")
@@ -8375,7 +9344,9 @@ def remove_device():
                     # have (may be empty — that's fine, the intersection
                     # gate in _remove_matching_ipv4_anchors makes this
                     # safe against overshooting).
-                    if dhcp_mode_remove == "server" and iface_name:
+                    from utils.frr_docker import is_the_servers
+                    if dhcp_mode_remove == "server" and iface_name and not is_the_servers(
+                            iface_name.split("@")[0], device_id):
                         try:
                             from utils import dhcp as _dhcp
                             _candidates = _dhcp._collect_ipv4_anchor_candidates(dhcp_cfg_for_remove)
@@ -8664,11 +9635,20 @@ def remove_device():
             # the sub-iface, kept it (still-in-use), or found it
             # already gone.
             _payload["vlan_teardown"] = vlan_teardown_report
+        if not already_absent:
+            _note_device_removal(device_name or device_id, db_removed)
         return jsonify(_payload), 200
 
     except Exception as e:
         logging.error(f"[REMOVE ERROR] {e}")
+        _note_device_removal(device_name or device_id, False)
         return jsonify({"error": str(e)}), 500
+
+
+def _note_device_removal(device, done):
+    """For the list of changes. Removing all devices is one entry there."""
+    if not request.environ.get("netgen.clear_all"):
+        _admin_audit("remove_device", device, rc="ok" if done else "fail")
 
 
 @app.route("/api/devices/clear_all", methods=["POST"])
@@ -8730,6 +9710,9 @@ def clear_all_devices():
                     "/api/device/remove",
                     json={"device_id": did, "device_name": dname},
                     headers=fwd_headers,
+                    # The log names who asked, and not this server.
+                    environ_base={"REMOTE_ADDR": request.remote_addr or "",
+                                  "netgen.clear_all": True},
                 )
                 body = {}
                 try:
@@ -8752,6 +9735,11 @@ def clear_all_devices():
                 })
 
     removed = sum(1 for r in results if r["status_code"] == 200)
+    done = removed == len(devices)
+    _admin_audit("remove_all_devices",
+                 ("" if done else f"{removed} of ")
+                 + _count(len(devices), "device"),
+                 rc="ok" if done else "fail")
     return jsonify({
         "total": len(devices),
         "removed": removed,
@@ -8942,7 +9930,7 @@ def restart_dhcp_service():
             "error": f"Device '{device.get('device_name') or device_id}' "
                      f"has no DHCP mode configured — nothing to restart."
         }), 400
-    interface = device.get("interface") or dhcp_cfg.get("interface") or ""
+    interface = _interface_of_device(device)
     if not interface:
         return jsonify({"error": "Device has no interface — cannot restart DHCP."}), 400
     try:
@@ -9076,6 +10064,7 @@ def restart_dhcp_service():
 
 
 @app.route("/api/device/dhcp/server/pool", methods=["POST"])
+@require_role("operator")
 def update_dhcp_server_pool():
     """Attach or replace a DHCP pool for an existing DHCP server device."""
     try:
@@ -9282,7 +10271,7 @@ def update_dhcp_server_pool():
         result = ensure_dhcp_services(
             device_db,
             device_id,
-            interface,
+            own_name(interface, device),
             dhcp_cfg,
         )
     except Exception as exc:
@@ -9315,6 +10304,7 @@ def update_dhcp_server_pool():
 
 
 @app.route("/api/device/dhcp/server/attach_pools", methods=["POST"])
+@require_role("operator")
 def attach_dhcp_pools_to_server():
     """Attach named DHCP pools from the database to a DHCP server device."""
     try:
@@ -9386,7 +10376,8 @@ def attach_dhcp_pools_to_server():
         # Save route metadata before clearing pool fields (needed for route cleanup)
         saved_pool_networks = dhcp_cfg.get("pool_networks")
         saved_gateway_routes = dhcp_cfg.get("gateway_route_normalized")
-        saved_interface = dhcp_cfg.get("interface") or device.get("server_interface") or device.get("interface")
+        saved_interface = own_name(
+            dhcp_cfg.get("interface") or device.get("server_interface") or device.get("interface"), device)
         saved_gateway = dhcp_cfg.get("gateway", "")
 
         # Stop DHCP server if no pools remain (before clearing config)
@@ -9656,7 +10647,7 @@ def attach_dhcp_pools_to_server():
         result = ensure_dhcp_services(
             device_db,
             device_id,
-            interface,
+            own_name(interface, device),
             dhcp_cfg,
         )
     except Exception as exc:
@@ -9794,6 +10785,7 @@ def _arp_vrf_prefix(device_id):
 
 
 @app.route("/api/device/arp/check", methods=["POST"])
+@require_role("viewer")
 def check_arp_resolution():
     """Check ARP resolution for a given IP address."""
     data = request.get_json()
@@ -9819,7 +10811,7 @@ def check_arp_resolution():
         if interface and vlan != "0" and vlan != "":
             # VLAN is configured - always use VLAN interface for ARP checks
             # Try new naming convention first (vlan20)
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
             
             # Check which interface actually exists
@@ -9898,6 +10890,7 @@ def check_arp_resolution():
 
 
 @app.route("/api/device/arp/check/batch", methods=["POST"])
+@require_role("viewer")
 def check_arp_resolution_batch():
     """Check ARP resolution for multiple IP addresses in a single request (batching optimization).
 
@@ -9979,6 +10972,7 @@ def check_arp_resolution_batch():
 
 
 @app.route("/api/device/ping", methods=["POST"])
+@require_role("operator")
 def ping_device():
     """Ping a given IP address (IPv4 or IPv6) from the server.
 
@@ -10058,6 +11052,7 @@ def ping_device():
 
 
 @app.route("/api/device/check", methods=["POST"])
+@require_role("viewer")
 def check_device_interface():
     """Check existing IP configuration on an interface."""
     data = request.get_json()
@@ -10072,7 +11067,7 @@ def check_device_interface():
         # Determine the actual interface name - check both old and new naming conventions
         if vlan != "0":
             # Try new naming convention first
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
             
             # Check which interface actually exists
@@ -10183,7 +11178,7 @@ def send_arp_request_internal(data):
         if vlan != "0" and vlan != "":
             # VLAN is configured - always use VLAN interface for ARP requests
             # Try new naming convention first (vlan20)
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
             
             # Check which interface actually exists
@@ -10303,6 +11298,7 @@ def send_arp_request_internal(data):
         return {"error": str(e)}
 
 @app.route("/api/device/arp/request", methods=["POST"])
+@require_role("operator")
 def send_arp_request():
     """Send proactive ARP request to populate ARP table."""
     data = request.get_json()
@@ -10691,6 +11687,18 @@ def _bgp_device_config_lock(device_id):
         return _lock
 
 
+def _log_route_pool_failure(tag, device_name, exc):
+    """v0.5.428: this work waits its turn, so the device may be stopped or
+    removed by then. Its FRR forgot the routes with that: nothing went wrong,
+    and it was logged as an error with a traceback."""
+    from utils.docker_outage import docker_reason
+    reason = docker_reason(exc)
+    if reason in ("the device is stopped", "the device has no container on the server"):
+        logging.info(f"[{tag}] Nothing to do for {device_name}: {reason}")
+        return
+    logging.error(f"[{tag}] The route pools of {device_name} failed: {reason}", exc_info=exc)
+
+
 def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip, route_pools, all_pools):
     """Configure BGP route advertisement using prefix-lists and route-maps in FRR."""
     try:
@@ -11022,9 +12030,7 @@ def configure_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_
         return True
         
     except Exception as e:
-        logging.error(f"[BGP ROUTE ADV] Error configuring route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("BGP ROUTE ADV", device_name, e)
         return False
 
 def configure_ospf_route_advertisement(device_id, device_name, area_id, route_pools, all_pools, af_type="IPv4"):
@@ -11228,9 +12234,7 @@ def configure_ospf_route_advertisement(device_id, device_name, area_id, route_po
         return True
         
     except Exception as e:
-        logging.error(f"[OSPF ROUTE ADV] Error configuring route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("OSPF ROUTE ADV", device_name, e)
         return False
 
 def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=None):
@@ -11373,9 +12377,7 @@ def cleanup_ospf_route_advertisement(device_id, device_name, area_id, af_type=No
         return True
         
     except Exception as e:
-        logging.error(f"[OSPF ROUTE CLEANUP] Error cleaning up route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("OSPF ROUTE CLEANUP", device_name, e)
         return False
 
 
@@ -11656,9 +12658,7 @@ def cleanup_bgp_route_advertisement(device_id, device_name, bgp_asn, neighbor_ip
         return True
         
     except Exception as e:
-        logging.error(f"[BGP ROUTE CLEANUP] Error cleaning up route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("BGP ROUTE CLEANUP", device_name, e)
         return False
 
 
@@ -11832,9 +12832,7 @@ def configure_isis_route_advertisement(device_id, device_name, area_id, route_po
         return True
         
     except Exception as e:
-        logging.error(f"[ISIS ROUTE ADV] Error configuring route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("ISIS ROUTE ADV", device_name, e)
         return False
 
 
@@ -11968,9 +12966,7 @@ def cleanup_isis_route_advertisement(device_id, device_name, area_id, af_type=No
         return True
         
     except Exception as e:
-        logging.error(f"[ISIS ROUTE CLEANUP] Error cleaning up route advertisement: {e}")
-        import traceback
-        logging.error(traceback.format_exc())
+        _log_route_pool_failure("ISIS ROUTE CLEANUP", device_name, e)
         return False
 
 
@@ -12082,8 +13078,9 @@ def configure_bgp():
         logging.info(f"IPv4 BGP enabled: {ipv4_enabled}, IPv6 BGP enabled: {ipv6_enabled}")
         
         # Ensure FRR container exists before configuring BGP
+        from utils.docker_outage import try_docker
         from utils.frr_docker import FRRDockerManager
-        frr_manager = FRRDockerManager()
+        frr_manager = try_docker(FRRDockerManager)
         
         # Check if container exists, if not create it
         container_name = frr_manager._get_container_name(device_id, device_name)
@@ -12135,54 +13132,10 @@ def configure_bgp():
             }
             
             logging.info(f"[BGP CONFIGURE] Creating FRR container for device {device_name}")
-            # Capture the actual failure reason so we can surface it
-            # to the client instead of the generic "Failed to create
-            # FRR container" message. start_frr_container catches
-            # exceptions internally and returns None — pull the
-            # exception out via a tiny wrapper so the client sees
-            # the real cause (docker daemon down, image missing,
-            # interface mismatch, etc.).
-            frr_failure_reason = None
-            try:
-                created_container_name = frr_manager.start_frr_container(device_id, device_config)
-            except Exception as _frr_exc:
-                created_container_name = None
-                frr_failure_reason = str(_frr_exc)
+            created_container_name = frr_manager.start_frr_container(device_id, device_config)
             if not created_container_name:
-                logging.error(f"[BGP CONFIGURE] Failed to create FRR container for device {device_name}")
-                # Best effort: probe docker daemon + image so we have
-                # something concrete in the JSON response even when
-                # the underlying exception was swallowed by the
-                # FRR manager.
-                if not frr_failure_reason:
-                    try:
-                        import subprocess as _sp
-                        ps = _sp.run(
-                            ["docker", "info"],
-                            capture_output=True, text=True, timeout=5,
-                        )
-                        if ps.returncode != 0:
-                            frr_failure_reason = (
-                                f"docker info exited {ps.returncode}: "
-                                f"{(ps.stderr or '').strip()[:200]}"
-                            )
-                    except FileNotFoundError:
-                        frr_failure_reason = "docker binary not in PATH on the server"
-                    except _sp.TimeoutExpired:
-                        frr_failure_reason = "docker info timed out — daemon hung?"
-                    except Exception as _probe_exc:
-                        frr_failure_reason = f"probe failed: {_probe_exc}"
-                if not frr_failure_reason:
-                    frr_failure_reason = (
-                        "FRR manager returned None — check the server "
-                        "log around [FRR] entries for the underlying "
-                        "exception (interface mismatch, bridge setup, "
-                        "permissions, etc.)"
-                    )
-                return jsonify({
-                    "error": "Failed to create FRR container",
-                    "details": frr_failure_reason,
-                }), 500
+                return _container_failure("Failed to configure BGP", device_config,
+                                          details="See the [FRR] lines of the server log.")
 
             logging.info(f"[BGP CONFIGURE] Successfully created FRR container: {created_container_name}")
             _container_started_for(device_id, "BGP")
@@ -12780,9 +13733,11 @@ def configure_bgp():
 
     except Exception as e:
         logging.error(f"[BGP CONFIGURE ERROR] {e}")
-        return jsonify({"error": str(e)}), 500
+        from utils.docker_outage import docker_reason
+        return jsonify({"error": f"Failed to configure BGP: {docker_reason(e)}"}), 500
 
 @app.route("/api/device/vxlan/remove", methods=["POST"])
+@require_role("operator")
 def remove_vxlan_tunnel():
     """Remove a single VXLAN tunnel from a device."""
     data = request.get_json()
@@ -12793,8 +13748,7 @@ def remove_vxlan_tunnel():
         device_id = data.get("device_id")
         device_name = data.get("device_name", "")
         vni = data.get("vni")
-        vxlan_config = data.get("vxlan_config", {})
-        
+
         if not device_id:
             return jsonify({"error": "Missing device_id"}), 400
         
@@ -12807,6 +13761,21 @@ def remove_vxlan_tunnel():
         device_info = device_db.get_device(device_id)
         if not device_info:
             return jsonify({"error": f"Device {device_name} not found in database"}), 404
+
+        # The tunnel as it was applied. The request could name any interface.
+        current_vxlan_config = device_info.get("vxlan_config") or {}
+        if isinstance(current_vxlan_config, str):
+            try:
+                current_vxlan_config = json.loads(current_vxlan_config)
+            except Exception:
+                current_vxlan_config = {}
+        if not isinstance(current_vxlan_config, dict):
+            current_vxlan_config = {}
+        vxlan_config = next(
+            (tunnel for tunnel in current_vxlan_config.get("tunnels", [current_vxlan_config])
+             if isinstance(tunnel, dict) and str(tunnel.get("vni")) == str(vni)), {})
+        if vxlan_config:
+            vni = vxlan_config["vni"]
         
         # Get FRR container info
         from utils.frr_docker import FRRDockerManager
@@ -12835,15 +13804,6 @@ def remove_vxlan_tunnel():
         
         # Remove tunnel from device's vxlan_config in database
         try:
-            current_vxlan_config = device_info.get("vxlan_config", {})
-            
-            # Parse if string
-            if isinstance(current_vxlan_config, str):
-                try:
-                    current_vxlan_config = json.loads(current_vxlan_config) if current_vxlan_config else {}
-                except Exception:
-                    current_vxlan_config = {}
-            
             # Handle multiple tunnels format
             if isinstance(current_vxlan_config, dict) and "tunnels" in current_vxlan_config:
                 tunnels = current_vxlan_config.get("tunnels", [])
@@ -13646,6 +14606,7 @@ def debug_mapping():
     }), 200
 
 @app.route("/api/debug/populate_mapping", methods=["POST"])
+@require_role("admin")   # says which addresses a cleanup may remove
 def populate_mapping():
     """Debug endpoint to manually populate device-to-IP mapping for existing IPs."""
     data = request.get_json()
@@ -13666,10 +14627,23 @@ def populate_mapping():
         "device_ip_mapping": DEVICE_IP_MAPPING
     }), 200
 
+def _address_is_gone(removal):
+    """Did this `ip addr del` leave the address off the card? The kernel
+    removes the other addresses of a network with its first one, and then
+    does not know them any more."""
+    return removal.returncode == 0 or bool(re.search(
+        "Cannot assign requested address|Address not found",
+        removal.stderr or ""))
+
+
 @app.route("/api/device/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_device_interface():
-    """Clean up IP addresses from an interface (remove all IPs) or remove entire VLAN interface."""
+    """Clean up IP addresses from an interface (remove all IPs) or remove entire VLAN interface.
+
+    Answers 409 for the management card unless "force" is true and
+    "confirm" holds its name. Removing the addresses of one device
+    ("device_specific" with "device_id") needs neither."""
     data = request.get_json()
     interface = data.get("interface")
     vlan = data.get("vlan", "0")
@@ -13678,21 +14652,23 @@ def cleanup_device_interface():
     device_specific = data.get("device_specific", False)
     device_id = data.get("device_id", "")
     device_name = data.get("device_name", "")
-    
+
     if not interface:
         return jsonify({"error": "Interface is required"}), 400
-    
+
+    # Nothing is changed, so nothing is noted, until the card is allowed.
+    whole_card, actual_interface, removed_ips = False, interface, []
     try:
         # Determine the actual interface name - check both old and new naming conventions
         if vlan != "0":
             # Try new naming convention first
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
-            
+
             # Check which interface actually exists
             new_exists = subprocess.run(["ip", "link", "show", new_interface], capture_output=True).returncode == 0
             old_exists = subprocess.run(["ip", "link", "show", old_interface], capture_output=True).returncode == 0
-            
+
             if new_exists:
                 actual_interface = new_interface
                 # Interface naming logic
@@ -13702,9 +14678,19 @@ def cleanup_device_interface():
                 actual_interface = new_interface
         else:
             actual_interface = interface
-        
+
+        whole_vlan = bool(remove_vlan and vlan != "0")
+        did = "vlan_remove" if whole_vlan else "address_remove"
+        forced = _strict_true(data.get("force", False))
+        if whole_vlan or not (device_specific and device_id):
+            management = _management_card_refusal(
+                "remove" if whole_vlan else "cleanup", actual_interface)
+            if management and not _confirmed(management, data):
+                return _refused(did, [management], actual_interface)
+            whole_card = True
+
         # Check if we should remove the entire VLAN interface
-        if remove_vlan and vlan != "0":
+        if whole_vlan:
             # First, bring down the interface
             down_result = subprocess.run(["ip", "link", "set", actual_interface, "down"], 
                                        capture_output=True, text=True, timeout=5)
@@ -13712,10 +14698,12 @@ def cleanup_device_interface():
             # Then remove the VLAN interface
             remove_result = subprocess.run(["ip", "link", "del", actual_interface], 
                                          capture_output=True, text=True, timeout=5)
-            
+
+            _admin_audit(did, actual_interface, force=forced,
+                         rc="ok" if remove_result.returncode == 0 else "fail")
             if remove_result.returncode == 0:
                 return jsonify({
-                    "success": True, 
+                    "success": True,
                     "message": f"VLAN interface {actual_interface} removed successfully",
                     "removed_vlan": actual_interface,
                     "interface": actual_interface
@@ -13733,16 +14721,19 @@ def cleanup_device_interface():
                               capture_output=True, text=True, timeout=10)
         
         if result.returncode != 0:
+            if whole_card:
+                _admin_audit(did, actual_interface, rc="fail", force=forced)
             return jsonify({
-                "success": False, 
+                "success": False,
                 "message": f"Interface {actual_interface} not found or error getting info",
                 "error": result.stderr
             }), 200
-        
+
         # Parse and remove IP addresses
         lines = result.stdout.split('\n')
         removed_ips = []
-        
+        failed = []     # (address, why)
+
         for line in lines:
             line = line.strip()
             if line.startswith('inet '):
@@ -13760,10 +14751,12 @@ def cleanup_device_interface():
                 remove_cmd = ["ip", "addr", "del", ip_part, "dev", actual_interface]
                 remove_result = subprocess.run(remove_cmd, capture_output=True, text=True, timeout=5)
                 
-                if remove_result.returncode == 0:
+                if _address_is_gone(remove_result):
                     removed_ips.append(ip_part)
                     # Remove from device mapping
                     _remove_ip_from_device_mapping(ip_addr, device_id, actual_interface)
+                else:
+                    failed.append((ip_part, remove_result.stderr.strip()))
             
             elif line.startswith('inet6 ') and not line.startswith('inet6 fe80:'):
                 # Extract IPv6 address with CIDR (skip link-local)
@@ -13780,25 +14773,48 @@ def cleanup_device_interface():
                 remove_cmd = ["ip", "addr", "del", ip_part, "dev", actual_interface]
                 remove_result = subprocess.run(remove_cmd, capture_output=True, text=True, timeout=5)
                 
-                if remove_result.returncode == 0:
+                if _address_is_gone(remove_result):
                     removed_ips.append(ip_part)
                     # Remove from device mapping
                     _remove_ip_from_device_mapping(ip_addr, device_id, actual_interface)
-        
+                else:
+                    failed.append((ip_part, remove_result.stderr.strip()))
+
+        if whole_card:
+            _admin_audit(did, actual_interface, force=forced,
+                         rc="fail" if failed else "ok",
+                         address=", ".join(removed_ips))
+        if failed:
+            left = ", ".join(address for address, _ in failed)
+            return jsonify({
+                "success": False,
+                "message": f"These addresses are still on {actual_interface}: "
+                           f"{left}",
+                "error": failed[0][1],
+                "removed_ips": removed_ips,
+                "failed_ips": [address for address, _ in failed],
+                "interface": actual_interface
+            }), 200
         return jsonify({
-            "success": True, 
+            "success": True,
             "message": f"Interface {actual_interface} cleaned up successfully",
             "removed_ips": removed_ips,
             "interface": actual_interface
         }), 200
-        
+
     except subprocess.TimeoutExpired:
+        if whole_card:
+            _admin_audit(did, actual_interface, rc="fail", force=forced,
+                         address=", ".join(removed_ips))
         return jsonify({
-            "success": False, 
+            "success": False,
             "message": f"Cleanup timeout for interface {actual_interface}",
             "error": "Command timed out"
         }), 200
     except Exception as e:
+        if whole_card:
+            _admin_audit(did, actual_interface, rc="fail", force=forced,
+                         address=", ".join(removed_ips))
         return jsonify({
             "success": False, 
             "message": f"Cleanup error for interface {actual_interface}: {str(e)}",
@@ -13806,10 +14822,22 @@ def cleanup_device_interface():
         }), 200
 
 
+def _vlan_card(link):
+    """The card below a VLAN, from what `ip link show` prints for it
+    ("5: vlan21@ens4np0: <..."), or None. Compared as a whole name: "eth1"
+    is also a part of "vlan5@eth10"."""
+    found = re.match(r"\s*\d+:\s+[^:@\s]+@([^:\s]+):", link)
+    return found.group(1) if found else None
+
+
 @app.route("/api/interface/reset", methods=["POST"])
+@require_role("admin")   # removes devices, as /api/device/remove does
 def reset_interface_with_vlans():
-    """Reset a physical interface and all its associated VLAN interfaces."""
-    data = request.get_json()
+    """Reset a physical interface and all its associated VLAN interfaces.
+
+    Answers 409 for the management card unless "force" is true and
+    "confirm" holds its name."""
+    data = request.get_json(silent=True) or {}
     interface = data.get("interface")
     remove_vlans = data.get("remove_vlans", True)  # Default to True - remove VLAN interfaces
     cleanup_physical = data.get("cleanup_physical", True)  # Default to True - cleanup physical interface IPs
@@ -13830,6 +14858,15 @@ def reset_interface_with_vlans():
         if parts:
             base_interface = parts[-1]
         
+        # Reset removes every address of the card, so the management card
+        # needs its name typed; force alone is not enough.
+        base_interface = _main_card_name(base_interface)
+        management = _management_card_refusal("reset", base_interface)
+        if management and not _confirmed(management, data):
+            return _refused("interface_reset", [management], base_interface)
+        _admin_audit("interface_reset", base_interface, rc="ok",
+                     force=_strict_true(data.get("force", False)))
+
         logging.info(f"[INTERFACE RESET] Resetting interface '{base_interface}' (normalized from '{interface}')")
         logging.info(f"[INTERFACE RESET] Looking for VLANs associated with base interface: {base_interface}")
         
@@ -13864,7 +14901,7 @@ def reset_interface_with_vlans():
                         # Format 1: vlan20@{base_interface} - directly associated
                         if '@' in current_iface:
                             # Extract the parent interface from vlanXX@parent
-                            if f"@{base_interface}" in current_iface:
+                            if _vlan_card(line) == base_interface:
                                 vlan_interfaces.append(current_iface)
                                 logging.info(f"[INTERFACE RESET] Found VLAN with @ format: {current_iface} (parent: {base_interface})")
                             else:
@@ -13878,9 +14915,7 @@ def reset_interface_with_vlans():
                                 link_check = subprocess.run(["ip", "-d", "link", "show", current_iface],
                                                           capture_output=True, text=True, timeout=5)
                                 if link_check.returncode == 0:
-                                    # Look for parent interface in output
-                                    # The output will contain something like "link/ether ... parent ens4np0" or similar
-                                    if base_interface in link_check.stdout:
+                                    if _vlan_card(link_check.stdout) == base_interface:
                                         vlan_interfaces.append(current_iface)
                                         logging.debug(f"[INTERFACE RESET] Found standalone VLAN: {current_iface} (parent: {base_interface})")
                             except Exception as e:
@@ -13900,7 +14935,7 @@ def reset_interface_with_vlans():
                             iface_name = parts[1].strip()
                             # Check if it matches our base interface
                             if iface_name.startswith('vlan'):
-                                if '@' in iface_name and f"@{base_interface}" in iface_name:
+                                if '@' in iface_name and _vlan_card(line) == base_interface:
                                     if iface_name not in vlan_interfaces:
                                         vlan_interfaces.append(iface_name)
                                         logging.debug(f"[INTERFACE RESET] Found VLAN via type vlan: {iface_name}")
@@ -13909,7 +14944,7 @@ def reset_interface_with_vlans():
                                     try:
                                         link_check = subprocess.run(["ip", "-d", "link", "show", iface_name],
                                                                   capture_output=True, text=True, timeout=5)
-                                        if link_check.returncode == 0 and base_interface in link_check.stdout:
+                                        if link_check.returncode == 0 and _vlan_card(link_check.stdout) == base_interface:
                                             if iface_name not in vlan_interfaces:
                                                 vlan_interfaces.append(iface_name)
                                                 logging.debug(f"[INTERFACE RESET] Found standalone VLAN via type vlan: {iface_name}")
@@ -14021,7 +15056,7 @@ def reset_interface_with_vlans():
                     # For standalone vlanXX format, verify parent interface matches using ip link
                     link_result = subprocess.run(["ip", "-d", "link", "show", vlan_iface],
                                                capture_output=True, text=True, timeout=5)
-                    if link_result.returncode != 0 or base_interface not in link_result.stdout:
+                    if link_result.returncode != 0 or _vlan_card(link_result.stdout) != base_interface:
                         logging.debug(f"[INTERFACE RESET] VLAN {vlan_iface} is not linked to {base_interface}, skipping")
                         continue
                 
@@ -14562,6 +15597,7 @@ def get_bgp_routes():
 
 
 @app.route("/api/bgp/routes/generate", methods=["POST"])
+@require_role("operator")
 def generate_bgp_test_routes():
     """Generate and advertise test BGP routes for a device."""
     data = request.get_json()
@@ -14868,6 +15904,7 @@ def get_device_bgp_status(device_id):
         }), 500
 
 @app.route("/api/bgp/status/batch", methods=["POST"])
+@require_role("viewer")
 def get_device_bgp_status_batch():
     """Get BGP status for multiple devices in a single request (batching optimization)."""
     data = request.get_json()
@@ -14992,6 +16029,48 @@ def cleanup_bgp_routes():
         return jsonify({"error": str(e)}), 500
 
 
+def _ospf_delete_from_device(device_id):
+    """v0.5.428: delete OSPF from a device: from its FRR, then from the
+    database. Returns ``(json_body, http_status)``, as _bgp_delete_from_device."""
+    from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_config
+    # Until the database knows, see _ospf_config_unless_deleted.
+    with _ospf_device_lock(device_id):
+        device = device_db.get_device(device_id)
+        if not device:
+            return {"error": "Device not found"}, 404
+
+        # v0.5.428: take OSPF out of the running FRR. Pre-fix this
+        # stopped the whole container, BGP and IS-IS with it, and
+        # answered 200 whatever happened.
+        _name, _container, err = _isis_device_container_name(device_id, device)
+        if err is not None and err[1] != 404:
+            return {"error": f"Failed to clean up OSPF: {err[0]['error']}"}, err[1]
+        if err is None and not remove_ospf_config(device_id):
+            return {"error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}, 500
+
+        # And out of the database, else the next Device Start or
+        # server restart configures it again.
+        _pool_keys = list(_ospf_pool_attachments(device_id))
+        if not device_db.update_device(device_id, {
+            "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
+            "ospf_config": {},
+            "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
+            "ospf_ipv4_running": False, "ospf_ipv6_running": False,
+            "ospf_ipv4_established": False, "ospf_ipv6_established": False,
+            "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
+        }):
+            return {"error": "Failed to clean up OSPF: the database was not updated"}, 500
+        for _key in _pool_keys:
+            device_db.remove_device_route_pools(device_id, _key)
+    if err is not None:
+        return err
+    return {
+        "message": f"Cleaned up OSPF configuration for device {device_id}",
+        "device_id": device_id,
+        "docker_cleanup": True,
+    }, 200
+
+
 @app.route("/api/ospf/cleanup", methods=["POST"])
 @require_role("admin")
 def cleanup_ospf_routes():
@@ -15003,45 +16082,8 @@ def cleanup_ospf_routes():
         if device_id:
             # Clean up specific device - use Docker FRR manager
             logging.info(f"[OSPF CLEANUP] Starting OSPF cleanup for device {device_id}")
-            from utils.ospf import _ospf_device_lock, pop_ospf_error, remove_ospf_config
-            # Until the database knows, see _ospf_config_unless_deleted.
-            with _ospf_device_lock(device_id):
-                device = device_db.get_device(device_id)
-                if not device:
-                    return jsonify({"error": "Device not found"}), 404
-
-                # v0.5.428: take OSPF out of the running FRR. Pre-fix this
-                # stopped the whole container, BGP and IS-IS with it, and
-                # answered 200 whatever happened.
-                _name, _container, err = _isis_device_container_name(device_id, device)
-                if err is not None and err[1] != 404:
-                    return jsonify({"error": f"Failed to clean up OSPF: {err[0]['error']}"}), err[1]
-                if err is None and not remove_ospf_config(device_id):
-                    return jsonify({
-                        "error": f"Failed to clean up OSPF: {pop_ospf_error() or 'see the server log'}"}), 500
-
-                # And out of the database, else the next Device Start or
-                # server restart configures it again.
-                _pool_keys = list(_ospf_pool_attachments(device_id))
-                if not device_db.update_device(device_id, {
-                    "protocols": [p for p in device.get("protocols") or [] if p != "OSPF"],
-                    "ospf_config": {},
-                    "ospf_established": False, "ospf_state": "Down", "ospf_neighbors": None,
-                    "ospf_ipv4_running": False, "ospf_ipv6_running": False,
-                    "ospf_ipv4_established": False, "ospf_ipv6_established": False,
-                    "ospf_ipv4_uptime": None, "ospf_ipv6_uptime": None,
-                }):
-                    return jsonify({"error": "Failed to clean up OSPF: the database was not updated"}), 500
-                for _key in _pool_keys:
-                    device_db.remove_device_route_pools(device_id, _key)
-            if err is not None:
-                return jsonify(err[0]), err[1]
-
-            return jsonify({
-                "message": f"Cleaned up OSPF configuration for device {device_id}",
-                "device_id": device_id,
-                "docker_cleanup": True
-            }), 200
+            body, status = _ospf_delete_from_device(device_id)
+            return jsonify(body), status
         else:
             # Clean up all devices - stop all FRR containers
             _stop_all_frr_containers()
@@ -15073,7 +16115,8 @@ def get_bgp_status():
         if bgp.DOCKER_FRR_AVAILABLE:
             try:
                 from utils.frr_docker import list_all_containers
-                result["docker_containers"] = list_all_containers()
+                result["docker_containers"] = []
+                result["docker_containers"] = list_all_containers(strict=True)
                 result["docker_available"] = True
             except Exception as e:
                 logging.warning(f"[BGP STATUS] Failed to get Docker status: {e}")
@@ -16029,7 +17072,7 @@ def import_devices():
 
     Accepts the same shape /api/devices/export emits: a top-level
     object with a `devices` array. Each entry is re-applied via the
-    existing /api/device/apply pipeline (one POST per device, in
+    existing /api/device/apply pipeline (one call per device, in
     sequence) so all the validation, VLAN provisioning, VRF wiring,
     FRR-container start, and DHCP lease acquisition happen exactly
     as they would for a manual add.
@@ -16048,12 +17091,7 @@ def import_devices():
         failed = 0
         errors = []
 
-        # We re-enter apply_device() in-process by POSTing to the
-        # local Flask server — avoids duplicating the apply pipeline
-        # but adds an HTTP hop. For typical batches this is fine.
-        import requests as _requests
-        self_url = f"http://127.0.0.1:{int(os.environ.get('NETGEN_SERVER_PORT', '5050'))}"
-
+        auth = request.headers.get("Authorization")
         for entry in devices:
             if not isinstance(entry, dict):
                 failed += 1
@@ -16063,27 +17101,32 @@ def import_devices():
             # others 'IPv4') to the /api/device/apply schema. Most
             # fields already match; we map the few that diverge.
             apply_payload = dict(entry)
+            # A file must not answer the questions that Apply has for people.
+            for answer in ("force", "confirm"):
+                apply_payload.pop(answer, None)
             apply_payload.setdefault("ipv4", entry.get("ipv4_address", ""))
             apply_payload.setdefault("ipv6", entry.get("ipv6_address", ""))
             try:
-                r = _requests.post(
-                    f"{self_url}/api/device/apply",
+                # As clear_all does it: Apply must see who asks, and which
+                # address of this server they use.
+                r = app.test_client().post(
+                    "/api/device/apply",
                     json=apply_payload,
-                    timeout=60,
+                    headers={"Authorization": auth} if auth else {},
+                    environ_base={
+                        "REMOTE_ADDR": request.remote_addr or "",
+                        "werkzeug.socket": request.environ.get("werkzeug.socket")},
                 )
+                answer = r.get_json(silent=True) or {}
                 if r.status_code == 200:
                     imported += 1
-                    for warning in (r.json() or {}).get("warnings") or []:
+                    for warning in answer.get("warnings") or []:
                         errors.append(f"{entry.get('device_name') or entry.get('device_id')}: "
                                       f"{warning.get('message')}")
                 else:
                     failed += 1
                     name = entry.get("device_name") or entry.get("device_id") or "?"
-                    msg = ""
-                    try:
-                        msg = (r.json() or {}).get("error") or r.text[:120]
-                    except Exception:
-                        msg = r.text[:120]
+                    msg = answer.get("error") or r.get_data(as_text=True)[:120]
                     errors.append(f"{name}: HTTP {r.status_code} {msg}")
             except Exception as exc:
                 failed += 1
@@ -16159,6 +17202,7 @@ except Exception as _bp_err:
 
 
 @app.route("/api/device/database/backup", methods=["POST"])
+@require_role("operator")
 def backup_database():
     """Create a backup of the database."""
     try:
@@ -16173,36 +17217,52 @@ def backup_database():
 
 
 @app.route("/api/device/database/restore", methods=["POST"])
+@require_role("admin")
 def restore_database():
     """Restore database from backup."""
     try:
         success = device_db.restore_database()
+        _admin_audit("restore_device_database", rc="ok" if success else "fail")
         if success:
-            return jsonify({"status": "success", "message": "Database restored successfully"}), 200
+            return jsonify({
+                "status": "success",
+                "message": f"Database restored successfully. "
+                           f"{device_db.restore_note}".strip()}), 200
         else:
-            return jsonify({"error": "Failed to restore database"}), 500
+            return jsonify({
+                "error": f"Failed to restore database. "
+                         f"{device_db.restore_note}".strip()}), 500
     except Exception as e:
+        _admin_audit("restore_device_database", rc="fail")
         logging.error(f"[DEVICE DB] Failed to restore database: {e}")
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/device/database/cleanup", methods=["POST"])
+@require_role("admin")
 def cleanup_database():
     """Clean up old data from database."""
+    target = ""
     try:
         data = request.get_json() or {}
         days = data.get('days', 30)
+        target = f"older than {days} days"
         success = device_db.cleanup_old_data(days)
+        _admin_audit("clean_device_database", target,
+                     rc="ok" if success else "fail")
         if success:
             return jsonify({"status": "success", "message": f"Cleaned up data older than {days} days"}), 200
         else:
             return jsonify({"error": "Failed to cleanup database"}), 500
     except Exception as e:
+        if target:
+            _admin_audit("clean_device_database", target, rc="fail")
         logging.error(f"[DEVICE DB] Failed to cleanup database: {e}")
         return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/bgp/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_bgp_monitoring():
     """Start BGP status monitoring."""
     try:
@@ -16214,6 +17274,7 @@ def start_bgp_monitoring():
 
 
 @app.route("/api/bgp/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_bgp_monitoring():
     """Stop BGP status monitoring."""
     try:
@@ -16388,6 +17449,7 @@ def force_bgp_check():
 
 
 @app.route("/api/bgp/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_bgp_monitor_config():
     """Update BGP monitoring configuration."""
     try:
@@ -16405,6 +17467,7 @@ def update_bgp_monitor_config():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/ospf/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_ospf_monitoring():
     """Start OSPF status monitoring."""
     try:
@@ -16416,6 +17479,7 @@ def start_ospf_monitoring():
 
 
 @app.route("/api/ospf/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_ospf_monitoring():
     """Stop OSPF status monitoring."""
     try:
@@ -16467,6 +17531,7 @@ def force_isis_check():
 
 
 @app.route("/api/ospf/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_ospf_monitor_config():
     """Update OSPF monitoring configuration."""
     try:
@@ -16653,6 +17718,7 @@ def delete_ospf_route_pool(pool_name):
 # ===== ARP MONITORING ENDPOINTS =====
 
 @app.route("/api/arp/monitor/start", methods=["POST"])
+@require_role("operator")
 def start_arp_monitor():
     """Start ARP status monitoring."""
     try:
@@ -16663,6 +17729,7 @@ def start_arp_monitor():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/arp/monitor/stop", methods=["POST"])
+@require_role("operator")
 def stop_arp_monitor():
     """Stop ARP status monitoring."""
     try:
@@ -16711,6 +17778,7 @@ def force_dhcp_check():
         return jsonify({"error": str(e)}), 500
 
 @app.route("/api/arp/monitor/config", methods=["POST"])
+@require_role("operator")
 def update_arp_monitor_config():
     """Update ARP monitoring configuration."""
     try:
@@ -17296,7 +18364,7 @@ def get_device_arp_status(device_id):
                         # re-check succeeds.
                         _vlan = str(device.get("vlan") or "0").strip()
                         if _vlan and _vlan != "0":
-                            _iface_for_ndp = f"vlan{_vlan}"
+                            _iface_for_ndp = vlan_interface(_vlan, device.get("interface"))
                         else:
                             _iface_for_ndp = device.get("server_interface") or ""
                         _v6_warm_kind = "skip"
@@ -17462,7 +18530,7 @@ def get_device_arp_status(device_id):
                     # keep the plain-NIC path.
                     _vlan = str(device.get("vlan") or "0").strip()
                     if _vlan and _vlan != "0":
-                        _iface_for_arp = f"vlan{_vlan}"
+                        _iface_for_arp = vlan_interface(_vlan, device.get("interface"))
                     else:
                         _iface_for_arp = device.get("server_interface") or ""
                     _warm_kind = "skip"
@@ -17895,6 +18963,7 @@ def get_dhcp_pools():
 
 
 @app.route("/api/dhcp/pools", methods=["POST"])
+@require_role("operator")
 def create_dhcp_pool():
     """Create a new DHCP pool definition."""
     try:
@@ -17977,6 +19046,7 @@ def get_dhcp_pool(pool_name):
 
 
 @app.route("/api/dhcp/pools/<pool_name>", methods=["PUT"])
+@require_role("operator")
 def update_dhcp_pool_endpoint(pool_name):
     """Update an existing DHCP pool definition."""
     try:
@@ -18009,6 +19079,7 @@ def update_dhcp_pool_endpoint(pool_name):
 
 
 @app.route("/api/dhcp/pools/<pool_name>", methods=["DELETE"])
+@require_role("operator")
 def delete_dhcp_pool(pool_name):
     """Delete a DHCP pool definition."""
     try:
@@ -18177,6 +19248,16 @@ def get_pool_usage(pool_name):
 # DPDK API Endpoints
 # ============================================================================
 
+def _part(what, read, unknown):
+    """One part of the DPDK status. A part that can't be read must not take
+    the whole answer with it: without that, no client can set DPDK up."""
+    try:
+        return read()
+    except Exception as exc:
+        logging.warning(f"[DPDK STATUS] {what} not known: {exc}")
+        return unknown
+
+
 @app.route("/api/dpdk/status", methods=["GET"])
 def dpdk_status():
     """Get DPDK installation and interface status."""
@@ -18198,10 +19279,12 @@ def dpdk_status():
         
         # Check for DPDK libraries
         try:
+            from utils.dpdk_tx_worker import pkg_config_env
             result = subprocess.run(
                 ["pkg-config", "--exists", "libdpdk"],
                 capture_output=True,
-                timeout=5
+                timeout=5,
+                env=pkg_config_env(),
             )
             dpdk_installed = result.returncode == 0
         except Exception:
@@ -18247,7 +19330,7 @@ def dpdk_status():
         try:
             r = subprocess.run(
                 ["pkg-config", "--modversion", "libdpdk"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=5, env=pkg_config_env(),
             )
             if r.returncode == 0:
                 dpdk_version = r.stdout.strip() or None
@@ -18263,14 +19346,9 @@ def dpdk_status():
             except Exception:
                 pass
         
-        # Check hugepages
-        try:
-            with open("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages", "r") as f:
-                hugepages_available = int(f.read().strip())
-            hugepages_configured = hugepages_available > 0
-            hugepage_size = "2MB"
-        except Exception:
-            pass
+        from utils import hugepages as _hp
+        hugepages_available, hugepage_size = _hp.for_dpdk()
+        hugepages_configured = hugepages_available > 0
 
         # v0.5.39: surface hugetlbfs mount state separately. Hugepages
         # can be allocated in sysfs but the /mnt/huge mount lost on
@@ -18291,28 +19369,15 @@ def dpdk_status():
         except Exception:
             pass
         
-        # Check IOMMU status
-        try:
-            with open("/proc/cmdline", "r") as f:
-                cmdline = f.read()
-            
-            # Check for Intel IOMMU
-            if "intel_iommu=on" in cmdline:
-                iommu_enabled = True
-                iommu_details = "Intel IOMMU enabled"
-                if "iommu=pt" in cmdline:
-                    iommu_details += " (passthrough mode)"
-            # Check for AMD IOMMU
-            elif "amd_iommu=on" in cmdline:
-                iommu_enabled = True
-                iommu_details = "AMD IOMMU enabled"
-                if "iommu=pt" in cmdline:
-                    iommu_details += " (passthrough mode)"
-            else:
-                iommu_details = "IOMMU not enabled in kernel (required for vfio-pci)"
-        except Exception as e:
-            iommu_details = f"Could not check IOMMU: {e}"
-        
+        # The same answer as on the admin page
+        _iommu = _part("IOMMU", admin_status.iommu_state, {})
+        # Released clients plan "Enable IOMMU" and a reboot for as long as
+        # this is false. That helps only when the boot option is missing;
+        # iommu_active is what the kernel really does.
+        iommu_active = bool(_iommu.get("enabled"))
+        iommu_enabled = iommu_active or bool(_iommu.get("requested"))
+        iommu_details = _iommu.get("details", "")
+
         # Check if vfio-pci module is loaded or builtin
         try:
             # First check if modules are builtin (always available)
@@ -18368,9 +19433,9 @@ def dpdk_status():
         
         # Get interface status using dpdk-devbind.py if available
         interfaces = []
-        dpdk_bind_script = _resolve_dpdk_bind_script()
-        if os.path.exists(dpdk_bind_script):
-            try:
+        try:
+            dpdk_bind_script = _resolve_dpdk_bind_script()
+            if os.path.exists(dpdk_bind_script):
                 result = subprocess.run(
                     _maybe_sudo([dpdk_bind_script, "status"]),
                     capture_output=True,
@@ -18380,29 +19445,19 @@ def dpdk_status():
                 if result.returncode == 0:
                     # Parse output (simplified - would need proper parsing)
                     interfaces = _parse_dpdk_devbind_status(result.stdout)
-            except Exception as e:
-                logging.debug(f"[DPDK STATUS] Failed to get interface status: {e}")
+        except Exception as e:
+            logging.debug(f"[DPDK STATUS] Failed to get interface status: {e}")
+        # Without the DPDK tools, the kernel's own list: a client needs
+        # the cards to know whether IOMMU and vfio matter here.
+        interfaces = interfaces or _part("cards", _get_interfaces_from_sys, [])
+        interfaces = _part("management card",
+                           lambda: _mark_cards(interfaces), interfaces)
         
-        # v0.5.51: surface the install_dpdk.sh reboot-required
-        # marker so the admin chip can warn even after the install
-        # log has scrolled off. The shell writes this file via
-        # netgen_mark_reboot_required() when it edits GRUB or the
-        # sysctl reload fails.
-        reboot_needed = False
-        reboot_reasons = []
-        for marker_path in ("/run/netgen-reboot-required",
-                            "/var/run/netgen-reboot-required"):
-            if os.path.isfile(marker_path):
-                reboot_needed = True
-                try:
-                    with open(marker_path) as f:
-                        for ln in f:
-                            ln = ln.strip()
-                            if ln.startswith("#   - "):
-                                reboot_reasons.append(ln[len("#   - "):])
-                except Exception:
-                    pass
-                break
+        # /run/netgen-reboot-required, from the DPDK install or the IOMMU
+        # button: the page can warn also after the install log is gone.
+        _reasons = _part("reboot", admin_status.reboot_reasons, None)
+        reboot_needed = _reasons is not None
+        reboot_reasons = _reasons or []
         return jsonify({
             "dpdk_installed": dpdk_installed,
             "tx_worker_exists": tx_worker_exists,
@@ -18412,6 +19467,7 @@ def dpdk_status():
             "hugepages_mounted": hugepages_mounted,
             "hugepages_mount_point": hugepages_mount_point,
             "iommu_enabled": iommu_enabled,
+            "iommu_active": iommu_active,
             "iommu_details": iommu_details,
             "vfio_pci_loaded": vfio_pci_loaded,
             "vfio_loaded": vfio_loaded,
@@ -18431,12 +19487,9 @@ def dpdk_status():
 
 @app.route("/api/dpdk/interfaces", methods=["GET"])
 def dpdk_interfaces():
-    """Get available interfaces for DPDK operations."""
+    """The network cards of this server. A card looks the same whether the
+    DPDK tools or the kernel's own files found it."""
     try:
-        import subprocess
-        import os
-        import glob
-        
         interfaces = []
         
         # Method 1: Try dpdk-devbind.py directly (most reliable)
@@ -18490,28 +19543,7 @@ def dpdk_interfaces():
             if interfaces:
                 logging.info(f"[DPDK INTERFACES] Found {len(interfaces)} interfaces via /sys filesystem")
         
-        # Method 4: Fallback to ip link (minimal info)
-        if not interfaces:
-            try:
-                result = subprocess.run(
-                    ["ip", "link", "show"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                if result.returncode == 0:
-                    interfaces = _parse_ip_link_output(result.stdout)
-                    # Enhance with PCI info from /sys
-                    for iface in interfaces:
-                        pci = _get_pci_from_interface(iface["name"])
-                        if pci:
-                            iface["pci"] = pci
-                            iface["driver"] = _get_driver_from_pci(pci) or "unknown"
-                            iface["vendor"] = _get_vendor_from_pci(pci) or "unknown"
-            except Exception as e:
-                logging.debug(f"[DPDK INTERFACES] Failed to get system interfaces: {e}")
-        
-        return jsonify({"interfaces": interfaces}), 200
+        return jsonify({"interfaces": _mark_cards(interfaces)}), 200
         
     except Exception as e:
         logging.error(f"[DPDK INTERFACES] Error: {e}")
@@ -18543,8 +19575,9 @@ _DPDK_BIND_REGISTRY = "/etc/netgen/dpdk-interfaces.json"
 def _ensure_dpdk_rebind_unit_installed():
     """Create the systemd oneshot unit + helper script that re-binds
     NICs from /etc/netgen/dpdk-interfaces.json on boot. Idempotent —
-    safe to call on every bind. Returns True if the unit is in
-    place (created or pre-existing), False on failure."""
+    safe to call on every bind. A script of an older version is replaced.
+    Returns True if the unit is in place (created or pre-existing), False
+    on failure."""
     # v0.5.63 (audit M11): drop Wants=systemd-modules-load.service
     # (After= alone is the right ordering edge — Wants would add
     # nothing because systemd-modules-load is already WantedBy=
@@ -18631,6 +19664,29 @@ def main():
                   file=sys.stderr)
             missing.append(pci)
             continue
+        # The numbers change with the hardware. What is at this one now can
+        # be the disk that the server starts from.
+        try:
+            with open(f"{sysfs_path}/class") as f:
+                kind = f.read().strip()
+            with open(f"{sysfs_path}/vendor") as f:
+                vendor = f.read().strip().lower()
+        except OSError:
+            kind = vendor = ""
+        if not kind or not vendor:
+            print(f"netgen-dpdk-rebind: SKIP {pci} (could not check whether "
+                  f"it is a network card)", file=sys.stderr)
+            failed.append(pci)
+            continue
+        wrong = ("not a network card" if not kind.startswith("0x02") else
+                 # Older versions saved them, although nothing was bound.
+                 "DPDK uses NVIDIA cards with their Linux driver"
+                 if vendor == "0x15b3" else "")
+        if wrong:
+            print(f"netgen-dpdk-rebind: SKIP {pci} ({wrong}) — "
+                  f"will be cleaned from registry", file=sys.stderr)
+            missing.append(pci)
+            continue
         try:
             r = subprocess.run(
                 [devbind, "--bind=" + driver, pci],
@@ -18657,7 +19713,7 @@ def main():
             with open(tmp, "w") as f:
                 json.dump(data, f, indent=2)
             os.replace(tmp, REGISTRY)
-            print(f"netgen-dpdk-rebind: pruned {len(missing)} missing "
+            print(f"netgen-dpdk-rebind: pruned {len(missing)} wrong "
                   f"entries from registry: {', '.join(missing)}")
         except Exception as e:
             print(f"netgen-dpdk-rebind: registry prune failed: {e}",
@@ -18677,13 +19733,20 @@ if __name__ == "__main__":
 """
     try:
         # Helper script
-        if not os.path.isfile(_DPDK_REBIND_SCRIPT_PATH):
+        try:
+            with open(_DPDK_REBIND_SCRIPT_PATH, encoding="utf-8") as f:
+                current = f.read()
+        except (OSError, UnicodeDecodeError):
+            current = None
+        if current != script_content:
             os.makedirs(
                 os.path.dirname(_DPDK_REBIND_SCRIPT_PATH), exist_ok=True
             )
-            with open(_DPDK_REBIND_SCRIPT_PATH, "w") as f:
+            tmp = f"{_DPDK_REBIND_SCRIPT_PATH}.new"
+            with open(tmp, "w", encoding="utf-8") as f:
                 f.write(script_content)
-            os.chmod(_DPDK_REBIND_SCRIPT_PATH, 0o755)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, _DPDK_REBIND_SCRIPT_PATH)
             logging.info(
                 f"[DPDK BIND PERSIST] Wrote helper: "
                 f"{_DPDK_REBIND_SCRIPT_PATH}"
@@ -18831,7 +19894,14 @@ def _dpdk_unpersist_bind(pci):
 @app.route("/api/dpdk/bind", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1): bind can disconnect the management NIC
 def dpdk_bind():
-    """Bind an interface to DPDK."""
+    """Bind an interface to DPDK.
+
+    Answers 400 for anything that is not a network card. Answers 409 when
+    the card is the management card, when DPDK cannot use it, while an
+    install runs or while streams use it. "force": true goes on; the
+    management card also needs its name in "confirm". An NVIDIA card is
+    left as it is, with "bound": false.
+    """
     try:
         import subprocess
         import os
@@ -18863,105 +19933,63 @@ def dpdk_bind():
         # If PCI is invalid, try to get it from interface name
         if not pci and interface:
             pci = _get_pci_from_interface(interface)
+        refused = pci and _not_a_network_card("bind", pci)
+        if refused:
+            return refused
+        if pci and _is_nvidia(pci):
+            return _needs_no_bind(pci, interface or pci)
 
-        # v0.5.75: refuse bind when the current kernel driver has no
-        # matching DPDK PMD. tg3 (BCM5719/5720/5717), e1000, e1000e,
-        # r8169 etc. — vfio-pci will mechanically claim the device
-        # but DPDK apps can't use it. Pre-fix the operator clicked
-        # Bind on a tg3 card, watched the screen "hang" for the 30s
-        # subprocess.run window, then saw the card still not enabled
-        # for DPDK. ens10f3 (BCM5719) is the canonical bite. The
-        # operator can still force the bind with force=true — they
-        # may have a custom DPDK build with an out-of-tree PMD.
+        # The management card comes first and is checked even with force:
+        # forcing past another warning must not skip it.
+        management = _management_card_refusal("bind", interface, pci)
+        refusals = []
+        if management and not _confirmed(management, data):
+            refusals.append(management)
+
+        kernel_drv = None
+        if pci:
+            try:
+                kernel_drv = _get_driver_from_pci(pci)
+            except Exception:
+                pass
+
+        # v0.5.75: tg3, e1000, r8169 ... have no DPDK driver: vfio-pci
+        # takes the card, but no DPDK program can use it. Force stays
+        # possible for people with their own DPDK build.
         if not force and interface:
-            _drv = None
-            if pci:
-                try:
-                    # /sys/bus/pci/devices/<bdf>/driver is a symlink
-                    # to the driver module dir; basename = driver name.
-                    _drv = os.path.basename(
-                        os.readlink(f"/sys/bus/pci/devices/{pci}/driver")
-                    )
-                except Exception:
-                    pass
-            # v0.5.80: use the module-scope _NO_PMD_DRIVERS set
-            # (formerly duplicated inline here).
-            if _drv and _drv.lower() in _NO_PMD_DRIVERS:
-                logging.warning(
-                    f"[DPDK BIND] refused bind of '{interface}' on "
-                    f"{pci}: kernel driver '{_drv}' has no DPDK PMD"
-                )
-                return jsonify({
+            if kernel_drv and kernel_drv.lower() in _NO_PMD_DRIVERS:
+                refusals.append({
                     "error": (
-                        f"{_drv}-driven NIC has no DPDK PMD in stock "
-                        f"DPDK. vfio-pci will claim it but DPDK apps "
-                        f"won't recognise the device. Use force=true "
-                        f"to override (for out-of-tree PMDs)."
+                        f"{interface} uses the {kernel_drv} driver, which "
+                        f"DPDK does not support. DPDK programs could not "
+                        f"use the card."
                     ),
                     "code": "NO_PMD",
                     "interface": interface,
-                    "driver": _drv,
+                    "driver": kernel_drv,
                     "can_force": True,
-                }), 409
+                })
+        if not force:
+            # BIND_UNSAFE is the code released clients offer force for.
+            refusals += filter(None, [
+                _busy_refusal(),
+                _card_streams_refusal(
+                    [interface, *_card_names(pci)], pci, code="BIND_UNSAFE"),
+            ])
+        if refusals:
+            return _refused("bind", refusals, interface or pci)
 
-        # v0.2.76: pre-flight safety guard. Binding the management
-        # interface locks the operator out of the host; binding a NIC
-        # with an active stream kills the test mid-flight. Refuse with
-        # 409 unless force=true (the GUI offers a "Bind anyway" button
-        # that re-posts with force=true after the operator acknowledges).
-        if interface and not force:
-            try:
-                from utils.dpdk_bind_safety import (
-                    check_bind_safe,
-                    collect_default_route_iface,
-                    collect_ssh_client_iface,
-                )
-                default_iface = collect_default_route_iface()
-                ssh_iface = collect_ssh_client_iface(
-                    os.environ.get("SSH_CLIENT")
-                )
-                active_ifaces = set()
-                try:
-                    for s in stream_tracker.get_stream_stats() or []:
-                        iface_val = s.get("interface")
-                        if iface_val:
-                            active_ifaces.add(iface_val)
-                except Exception:
-                    pass
-                refusal = check_bind_safe(
-                    interface,
-                    default_route_iface=default_iface,
-                    ssh_client_iface=ssh_iface,
-                    active_stream_ifaces=active_ifaces,
-                )
-                if refusal:
-                    logging.warning(
-                        f"[DPDK BIND] refused bind of '{interface}': {refusal}"
-                    )
-                    return jsonify({
-                        "error": refusal,
-                        "code": "BIND_UNSAFE",
-                        "interface": interface,
-                        "can_force": True,
-                    }), 409
-            except Exception as _e:
-                # Safety check failure is itself non-fatal — log and
-                # proceed (don't lock out a user because we couldn't
-                # parse `ip route`).
-                logging.debug(f"[DPDK BIND] safety check skipped: {_e}")
-        
         dpdk_bind_script = _resolve_dpdk_bind_script()
         if not os.path.exists(dpdk_bind_script):
             return jsonify({"error": "dpdk_bind.sh not found"}), 404
         
         # Build command - dpdk_bind.sh expects PCI as positional argument
-        # If we have interface name but no PCI, convert interface to PCI
-        if not pci and interface:
-            pci = _get_pci_from_interface(interface)
-        
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
         
+        # The name is gone afterwards, and unbind and the streams go by it.
+        interface = interface or next(iter(_card_names(pci)), "")
+
         # dpdk_bind.sh expects: bind <PCI> [--force]
         cmd = _maybe_sudo([dpdk_bind_script, "bind", pci])
         if force:
@@ -18981,6 +20009,17 @@ def dpdk_bind():
                 timeout=30
             )
         
+        from utils.dpdk_bind_safety import held_by_dpdk
+        if result.returncode == 0 and not held_by_dpdk(pci):
+            # Saved, it would be taken from Linux at the next reboot.
+            _admin_audit("bind", interface or pci, force=force, rc="failed",
+                         pci=pci)
+            return jsonify({
+                "success": False,
+                "message": (f"DPDK did not take the card. Its driver is "
+                            f"{_get_driver_from_pci(pci) or 'not known'}."),
+                "output": result.stdout,
+            }), 500
         if result.returncode == 0:
             # v0.5.39: persist the bind so it survives reboot.
             # Best-effort — the runtime bind has already succeeded.
@@ -18999,20 +20038,42 @@ def dpdk_bind():
                 _orig_drv = (_hist.get(pci) or {}).get("kernel_driver")
             except Exception:
                 pass
-            persisted = _dpdk_persist_bind(
-                pci, "vfio-pci", interface or "",
-                original_driver=_orig_drv,
-            )
+            if not _orig_drv and kernel_drv not in _DPDK_KERNEL_DRIVERS:
+                _orig_drv = kernel_drv
+            if management:
+                # A reboot must give the management card back, so this
+                # bind is not saved, and an older saved one goes too.
+                _remember_kernel_driver(pci, interface, _orig_drv)
+                _dpdk_unpersist_bind(pci)
+                persisted = False
+            else:
+                persisted = _dpdk_persist_bind(
+                    pci, "vfio-pci", interface or "",
+                    original_driver=_orig_drv,
+                )
+            _admin_audit("bind", interface or pci, force=force, rc="ok",
+                         pci=pci)
+            if management:
+                return jsonify({
+                    "success": True,
+                    "message": ("Interface bound. This is the management "
+                                "card, so a reboot gives it back."),
+                    "output": result.stdout,
+                    "persisted": False,
+                }), 200
             return jsonify({
                 "success": True,
-                "message": f"Interface {'bound' if result.returncode == 0 else 'binding attempted'}",
+                "message": "Interface bound",
                 "output": result.stdout,
                 "persisted": persisted,
             }), 200
         else:
+            _admin_audit("bind", interface or pci, force=force, rc="failed",
+                         pci=pci)
             return jsonify({
                 "success": False,
-                "message": result.stderr or "Binding failed",
+                "message": (script_errors(result.stdout)
+                            or result.stderr or "Binding failed"),
                 "output": result.stdout
             }), 500
 
@@ -19024,7 +20085,13 @@ def dpdk_bind():
 @app.route("/api/dpdk/unbind", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1)
 def dpdk_unbind():
-    """Unbind an interface from DPDK."""
+    """Unbind an interface from DPDK.
+
+    Answers 400 for a device that is not a network card, unless DPDK holds
+    it: the kernel then chooses its driver. Answers 409 while streams use
+    the card, while an install runs, or when the card is in use by Linux
+    and is the management card.
+    """
     try:
         import subprocess
         import os
@@ -19054,6 +20121,32 @@ def dpdk_unbind():
 
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
+        refused = _not_a_network_card("unbind", pci)
+        if refused:
+            return refused
+
+        # The name ends up in modprobe and rmmod, so only a plain driver
+        # name is passed on; anything else is looked up below instead.
+        if kernel_driver and not re.match(
+                r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$", str(kernel_driver)):
+            logging.warning(
+                f"[DPDK UNBIND] ignoring driver name {kernel_driver!r}")
+            kernel_driver = ""
+
+        force = _strict_true(data.get("force", False))
+        refusals = []
+        management = _management_card_refusal("unbind", interface, pci)
+        if management and not _confirmed(management, data):
+            refusals.append(management)
+        streams = _card_streams_refusal(
+            [interface, *_card_names(pci), *_names_of_bound_card(pci)], pci)
+        if not force:
+            # The desktop client has already asked whether the traffic may
+            # stop, and it cannot send force: it gets the number instead.
+            refusals += filter(None, [
+                _busy_refusal(), streams if _called_from_page() else None])
+        if refusals:
+            return _refused("unbind", refusals, interface or pci)
 
         # v0.5.53 (audit H3): when the request body didn't include
         # kernel_driver (typical — admin UI doesn't always send it),
@@ -19140,15 +20233,28 @@ def dpdk_unbind():
             # unbound.
             if pci:
                 _dpdk_unpersist_bind(pci)
+            _admin_audit("unbind", interface or pci, force=force, rc="ok",
+                         pci=pci)
+            # The card can be free of DPDK and still have no driver.
+            reboot_needed = "a server reboot is needed" in output_lower
             return jsonify({
                 "success": True,
-                "message": "Interface unbound from DPDK successfully",
+                "message": (
+                    "DPDK no longer uses the card, but Linux could not take "
+                    "it back. A server reboot is needed."
+                    if reboot_needed else
+                    "Interface unbound from DPDK successfully"),
+                "reboot_needed": reboot_needed,
+                "streams": (streams or {"streams": 0}).get("streams"),
                 "output": result.stdout
             }), 200
         else:
+            _admin_audit("unbind", interface or pci, force=force,
+                         rc="failed", pci=pci)
             return jsonify({
                 "success": False,
-                "message": result.stderr or "Unbinding failed",
+                "message": (script_errors(result.stdout)
+                            or result.stderr or "Unbinding failed"),
                 "output": result.stdout
             }), 500
         
@@ -19172,10 +20278,12 @@ def dpdk_verify():
         
         # Check DPDK libraries
         try:
+            from utils.dpdk_tx_worker import pkg_config_env
             result = subprocess.run(
                 ["pkg-config", "--exists", "libdpdk"],
                 capture_output=True,
-                timeout=5
+                timeout=5,
+                env=pkg_config_env(),
             )
             dpdk_libraries = result.returncode == 0
             if dpdk_libraries:
@@ -19183,7 +20291,8 @@ def dpdk_verify():
                     ["pkg-config", "--modversion", "libdpdk"],
                     capture_output=True,
                     text=True,
-                    timeout=5
+                    timeout=5,
+                    env=pkg_config_env(),
                 )
                 if version_result.returncode == 0:
                     messages.append(f"DPDK version: {version_result.stdout.strip()}")
@@ -19215,17 +20324,13 @@ def dpdk_verify():
         if not tx_worker_binary:
             messages.append("tx_worker binary not found (resolver path missing)")
         
-        # Check hugepages
-        try:
-            with open("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages", "r") as f:
-                nr_hugepages = int(f.read().strip())
-            if nr_hugepages > 0:
-                hugepages = True
-                messages.append(f"Hugepages configured: {nr_hugepages} x 2MB")
-            else:
-                messages.append("Hugepages not configured")
-        except Exception as e:
-            messages.append(f"Error checking hugepages: {e}")
+        from utils import hugepages as _hp
+        nr_hugepages, _size = _hp.for_dpdk()
+        if nr_hugepages > 0:
+            hugepages = True
+            messages.append(f"Hugepages configured: {nr_hugepages} x {_size}")
+        else:
+            messages.append("Hugepages not configured")
         
         # Check kernel modules (including builtin modules)
         try:
@@ -19316,6 +20421,7 @@ def dpdk_hugepages():
         }), 409
     try:
         import subprocess
+        from utils import hugepages as _hp
 
         data = request.get_json() or {}
         num_pages = data.get("num_pages")
@@ -19342,7 +20448,8 @@ def dpdk_hugepages():
                     f"Supported: {', '.join(_HUGEPAGE_LEAVES)}"
                 ),
             }), 400
-        hugepage_file = "/sys/kernel/mm/hugepages/" + leaf
+        page_kb = _hp.SIZES_KB[page_size]
+        hugepage_file = _hp.pages_file(page_kb)
         _hp_sysfs_leaf = leaf
 
         # v0.5.59 (audit M2 cont): validate num_pages is a non-
@@ -19357,7 +20464,7 @@ def dpdk_hugepages():
             return jsonify({
                 "error": f"num_pages must be a non-negative integer; got {data.get('num_pages')!r}",
             }), 400
-        # v0.5.70 (audit M7): upper bound. 32 GiB of 2MB pages or
+        # v0.5.70 (audit M7): upper bound. 128 GiB of 2MB pages or
         # 64 TiB of 1GB pages — well above any real workload. Pre-
         # fix `num_pages: 999999999` was accepted; the kernel
         # mostly clamps but huge ints trip surprising int-truncation
@@ -19367,9 +20474,18 @@ def dpdk_hugepages():
             return jsonify({
                 "error": (
                     f"num_pages {num_pages} exceeds maximum 65536 "
-                    f"(32 GiB of 2MB pages / 64 TiB of 1GB pages)"
+                    f"(128 GiB of 2MB pages / 64 TiB of 1GB pages)"
                 ),
             }), 400
+
+        _target = f"{num_pages} pages of {page_size}"
+        _forced = _strict_true(data.get("force", False))
+        _why, _can_force = _hp.why_too_many(num_pages, page_kb) or ("", True)
+        if _why and not (_can_force and _forced):
+            return _refused("hugepages", [{
+                "code": "NOT_ENOUGH_MEMORY", "error": _why,
+                "can_force": _can_force}], _target)
+        _prev_hugepages = _hp.pages_now(page_kb) or 0
 
         # v0.5.54 (audit H5): NUMA-aware allocation. Pre-fix wrote
         # to the global `/sys/kernel/mm/hugepages/.../nr_hugepages`
@@ -19461,15 +20577,8 @@ def dpdk_hugepages():
                 # the response while the hugepages stayed reserved
                 # but unmounted — every subsequent stream start
                 # then failed with the cryptic "no free hugepages"
-                # even though `cat nr_hugepages` said N. Zero the
-                # sysfs back to whatever it was before so the next
-                # attempt starts from a clean baseline.
-                _prev_hugepages = 0
-                try:
-                    with open(hugepage_file, "r") as _f:
-                        _prev_hugepages = int(_f.read().strip())
-                except Exception:
-                    pass
+                # even though `cat nr_hugepages` said N. Set the
+                # sysfs back to what it was before this call.
                 try:
                     subprocess.run(
                         ["mkdir", "-p", mount_point],
@@ -19600,17 +20709,18 @@ def dpdk_hugepages():
                     # actionable than a doubled-up traceback).
                     try:
                         with open(hugepage_file, "w") as _f:
-                            _f.write("0")
+                            _f.write(str(_prev_hugepages))
                         logging.warning(
                             f"[DPDK HUGEPAGES] mount failed ({mount_exc}); "
-                            f"rolled back sysfs from {num_pages} to 0 "
-                            f"(was {_prev_hugepages} before this call)"
+                            f"rolled back sysfs from {num_pages} to "
+                            f"{_prev_hugepages}"
                         )
                     except Exception as rb_exc:
                         logging.error(
                             f"[DPDK HUGEPAGES] mount failed AND rollback "
                             f"failed: mount={mount_exc} rollback={rb_exc}"
                         )
+                    _admin_audit("hugepages", _target, rc="fail")
                     return jsonify({
                         "success": False,
                         "message": (
@@ -19630,6 +20740,13 @@ def dpdk_hugepages():
                     actual_allocated = int(f.read().strip())
             except Exception:
                 pass
+            if num_pages and not actual_allocated:
+                _admin_audit("hugepages", _target, rc="fail")
+                _none = (f"Not one page of {page_size} could be set aside. "
+                         f"The free memory is in too small pieces. Try again "
+                         f"after a reboot.")
+                return jsonify({"success": False, "message": _none,
+                                "error": _none}), 500
 
             # v0.5.37: persist the allocation to /etc/sysctl.d/ so
             # systemd-sysctl reapplies it on every boot. Pre-v0.5.37
@@ -19643,41 +20760,41 @@ def dpdk_hugepages():
             # via the v0.5.34 button, Diagnostics flipped to
             # ✗ Hugepages and ✗ vfio-pci.
             #
-            # The file lives at /etc/sysctl.d/99-netgen-hugepages.conf
-            # so it loads AFTER any other sysctl-d files (the
-            # `99-` prefix). Same path used by install_dpdk.sh's
-            # standalone hugepages step.
-            persist_path = "/etc/sysctl.d/99-netgen-hugepages.conf"
+            # Pages of the standard size go to
+            # /etc/sysctl.d/99-netgen-hugepages.conf, which loads AFTER
+            # any other sysctl-d files (the `99-` prefix) and which
+            # install_dpdk.sh uses too; other sizes to a file that names
+            # the size.
+            persist_path = None
             persist_written = False
             try:
-                with open(persist_path, "w") as pf:
-                    pf.write(
-                        "# /etc/sysctl.d/99-netgen-hugepages.conf\n"
-                        "# Written by netgen-server /api/dpdk/hugepages\n"
-                        "# (v0.5.37). Lets the kernel restore the "
-                        "DPDK hugepage\n"
-                        "# allocation on reboot via systemd-sysctl.\n"
-                        f"vm.nr_hugepages = {int(actual_allocated)}\n"
-                    )
+                persist_path = _hp.keep_at_start(
+                    int(actual_allocated), page_kb)
                 persist_written = True
                 logging.info(
-                    f"[DPDK HUGEPAGES] Persisted "
-                    f"vm.nr_hugepages={actual_allocated} → "
-                    f"{persist_path}"
+                    f"[DPDK HUGEPAGES] Persisted {actual_allocated} "
+                    f"pages of {page_size} → {persist_path}"
                 )
             except Exception as pe:
                 # Best-effort. Runtime allocation already succeeded.
                 # Log loudly so operator can SSH-add the file by
                 # hand if needed.
                 logging.warning(
-                    f"[DPDK HUGEPAGES] Failed to persist to "
-                    f"{persist_path}: {pe}. Hugepages will be lost "
-                    f"on next reboot."
+                    f"[DPDK HUGEPAGES] Failed to persist: {pe}. "
+                    f"Hugepages will be lost on next reboot."
                 )
 
+            _admin_audit("hugepages", _target, rc="ok", force=_forced,
+                         got=int(actual_allocated))
+            _message = f"Configured {num_pages} x {page_size} hugepages"
+            if actual_allocated < num_pages:
+                _message = (
+                    f"Only {actual_allocated} of {num_pages} pages of "
+                    f"{page_size} could be set aside. The free memory is in "
+                    f"too small pieces. After a reboot more may fit.")
             return jsonify({
                 "success": True,
-                "message": f"Configured {num_pages} x {page_size} hugepages",
+                "message": _message,
                 "requested": int(num_pages),
                 "actual_allocated": int(actual_allocated),
                 "page_size": page_size,
@@ -19786,182 +20903,127 @@ def _parse_dpdk_devbind_status(output):
                     else:
                         driver = "unknown"
                 
-                # Determine status: bound to DPDK driver, kernel driver, or unbound
-                is_bound_to_dpdk = driver in ["vfio-pci", "uio_pci_generic"]
-                is_bound_to_kernel = driver and driver != "unknown" and not is_bound_to_dpdk
-                is_unbound = not driver or driver == "unknown" or driver == ""
-                
-                # Extract kernel driver from unused_drivers for unbound devices
-                kernel_driver = None
-                # For unbound devices (not bound to DPDK), extract kernel driver from unused list
-                if is_unbound and unused_drivers:
-                    # For unbound devices, find the kernel driver (not a DPDK driver)
-                    dpdk_drivers = ["vfio-pci", "uio_pci_generic", "igb_uio"]
-                    for unused_drv in unused_drivers:
-                        if unused_drv not in dpdk_drivers:
-                            kernel_driver = unused_drv
-                            break
-                elif is_bound_to_kernel:
-                    # For kernel-bound devices, the driver itself is the kernel driver
-                    kernel_driver = driver
-                
-                # Include interface even if no interface name (for DPDK-bound devices)
-                # Use PCI address as display name if no interface name
-                display_name = iface if iface else f"{pci} (no interface)"
-                
-                # Determine status string
-                if is_bound_to_dpdk:
-                    status_str = "dpdk-bound"
-                elif is_bound_to_kernel:
-                    status_str = "kernel-bound"
-                else:
-                    status_str = "unbound"
-                
-                # v0.5.76: PCI base-class filter. Operator on srv06
-                # saw 16 ioatdma DMA-engine rows in the iface table
-                # because dpdk-devbind's "Other DMA devices" header
-                # didn't match our network-section regex → state
-                # leaked from the prior network section. Real fix is
-                # the sysfs class read: PCI base-class 0x02 =
-                # Network controller (0x0200 Ethernet, 0x0207 IB);
-                # anything else gets routed to the accelerator
-                # list. Per-device sysfs read is ~20 µs.
-                _cls = _detect_pci_class(pci)
-                _drv_lc = (driver or "").lower()
-                _kdrv_lc = (kernel_driver or "").lower()
-                _accel_drv = _drv_lc if _drv_lc in _DPDK_ACCELERATOR_CLASSES else (
-                    _kdrv_lc if _kdrv_lc in _DPDK_ACCELERATOR_CLASSES else None
-                )
-                # v0.5.78 (audit LOW endpoint #8): tighten from
-                # `startswith("02")` to whitelist Ethernet (0200) +
-                # InfiniBand (0207) only. Pre-fix class 0280 ("Other
-                # network controller" — sometimes onboard management
-                # controllers) leaked through. NICs the operator
-                # actually traffic-generates with are always 0200/0207.
-                _is_network = _cls and _cls[:4] in ("0200", "0207")
-                if _accel_drv or (_cls and not _is_network):
-                    # Route to accelerators bucket. We don't have a
-                    # local var for it here in the parser (the func
-                    # only returns NICs); the accelerator list is
-                    # rebuilt in /api/dpdk/accelerators directly via
-                    # the parallel scan. Just skip silently — the
-                    # endpoint surfaces them.
-                    continue
-                interfaces.append({
-                    "name": display_name,
-                    "pci": pci,
-                    "driver": driver or "unknown",
-                    "vendor": vendor or "unknown",
-                    "status": status_str,
-                    "kernel_driver": kernel_driver or "",
-                    "has_interface": iface is not None,  # Track if interface name exists
-                    # v0.5.73: marketing model (ConnectX-7, Thor 2,
-                    # Pollara 400, etc.). None when the device ID
-                    # isn't in our database OR sysfs entry missing
-                    # (vfio-bound + sysfs hidden). Front-end falls
-                    # back to vendor.
-                    "card_model": _detect_nic_model(pci),
-                    "pci_class": _cls,  # v0.5.76: surface for transparency
-                    # v0.5.91 (Diagnostics+ID): driver + firmware
-                    # version from `ethtool -i`. Operator on srv06:
-                    # "show driver/fw version column". Empty dict
-                    # on rows with no kernel netdev (vfio-bound).
-                    "drvinfo": _ethtool_drvinfo(iface) if iface else {},
-                    # v0.5.77: link status (carrier + speed + duplex).
-                    # Operator on srv06: "also show the link status of
-                    # interface on admin console". Sysfs read; None on
-                    # vfio-bound rows where the kernel netdev is gone.
-                    "link": _get_link_info(iface) if iface else {
-                        "carrier": None, "speed_mbps": None, "duplex": None,
-                    },
-                    # v0.5.80 (audit LOW endpoint #12): preemptively
-                    # flag drivers with no DPDK PMD so the GUI can
-                    # disable the Bind button without round-tripping.
-                    # Mirrors the v0.5.75 /api/dpdk/bind 409 guard.
-                    "pmd_supported": (
-                        (driver or "").lower() not in _NO_PMD_DRIVERS
-                        and (kernel_driver or "").lower() not in _NO_PMD_DRIVERS
-                    ),
-                    # v0.5.82: operator-requested LLDP neighbor
-                    # ("admin console should see the lldp neighbor in
-                    # the network interface table"). None when lldpd
-                    # isn't installed/running OR no neighbor on this
-                    # port. Cached 30s; lldpcli runs at most ~once
-                    # per refresh cycle.
-                    "lldp_neighbor": _get_lldp_neighbor(iface) if iface else None,
-                })
-    
+                # An unbound card: the first driver that is not for DPDK is
+                # the one to give it back to.
+                kernel_driver = next(
+                    (d for d in unused_drivers
+                     if d not in _DPDK_KERNEL_DRIVERS), "")
+                row = _card_row(pci, iface, driver, kernel_driver, vendor)
+                if row:
+                    interfaces.append(row)
+
     return interfaces
 
 
-def _parse_ip_link_output(output):
-    """Parse ip link show output to get basic interface info."""
-    interfaces = []
-    lines = output.split('\n')
-    
-    for line in lines:
-        line = line.strip()
-        if ':' in line and not line.startswith(' '):
-            # Extract interface name
-            parts = line.split(':')
-            if len(parts) >= 2:
-                iface_name = parts[1].strip().split()[0]
-                # Skip loopback and virtual interfaces
-                if iface_name.startswith('lo') or iface_name.startswith('docker') or iface_name.startswith('veth'):
-                    continue
-                interfaces.append({
-                    "name": iface_name,
-                    "pci": "N/A",
-                    "driver": "unknown",
-                    "vendor": "unknown",
-                    "status": "unknown",
-                    "kernel_driver": ""
-                })
-    
-    return interfaces
+def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
+    """One row of /api/dpdk/interfaces, the same however the card was found.
+    None for what is not a network card.
+
+    `iface` is None for a card without a kernel name, for example because
+    DPDK owns it. `kernel_driver` counts only for an unbound card.
+    """
+    driver = driver or "unknown"
+    if driver == "unknown":
+        status = "unbound"
+    elif driver in _DPDK_KERNEL_DRIVERS:
+        status, kernel_driver = "dpdk-bound", ""
+    else:
+        status, kernel_driver = "kernel-bound", driver
+    drivers = {driver.lower(), kernel_driver.lower()}
+    # The tools also list DMA engines and the like among the network cards.
+    # Test cards are always Ethernet (0200) or InfiniBand (0207); 0280 can
+    # be an onboard management controller.
+    _cls = _detect_pci_class(pci)
+    _is_network = _cls and _cls[:4] in ("0200", "0207")
+    if drivers & set(_DPDK_ACCELERATOR_CLASSES) or (_cls and not _is_network):
+        return None
+    row = {
+        "name": iface if iface else f"{pci} (no interface)",
+        "pci": pci,
+        "driver": driver,
+        "vendor": vendor or _get_vendor_from_pci(pci) or "unknown",
+        "status": status,
+        "kernel_driver": kernel_driver,
+        "has_interface": iface is not None,
+        # None when the model is not in our list; the vendor is shown then.
+        "card_model": _detect_nic_model(pci),
+        "pci_class": _cls,
+        # Driver and firmware version; {} without a kernel name.
+        "drvinfo": _ethtool_drvinfo(iface) if iface else {},
+        "link": _get_link_info(iface) if iface else {
+            "carrier": None, "speed_mbps": None, "duplex": None,
+        },
+        # False for cards that DPDK has no driver for, so that Bind can be
+        # off before anyone tries. /api/dpdk/bind refuses them too.
+        "pmd_supported": not drivers & _NO_PMD_DRIVERS,
+        # None without lldpd or without a neighbor on this port.
+        "lldp_neighbor": _get_lldp_neighbor(iface) if iface else None,
+    }
+    row.update(model=row["card_model"], link_state=_link_state(row["link"]),
+               speed_mbps=row["link"].get("speed_mbps"))
+    return row
+
+
+def _link_state(link):
+    """"up", "down" or "unknown" from what _get_link_info read."""
+    if link.get("carrier") is not None:
+        return "up" if link["carrier"] else "down"
+    state = link.get("operstate")
+    return state if state in ("up", "down") else "unknown"
+
+
+_SYS_PCI_DEVICES = "/sys/bus/pci/devices"
 
 
 def _get_interfaces_from_sys():
-    """Get interface information from /sys filesystem."""
-    import os
-    import glob
-    
+    """The network cards without any DPDK tool, also those that DPDK owns
+    and that have no kernel name."""
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_by_pci, pci_of_iface)
     interfaces = []
-    
-    # Find all network interfaces in /sys/class/net
-    net_dir = "/sys/class/net"
-    if not os.path.exists(net_dir):
+    try:
+        addresses = sorted(os.listdir(_SYS_PCI_DEVICES))
+        known = ifaces_by_pci()
+    except (OSError, SafetyCheckError):
         return interfaces
-    
-    for iface_name in os.listdir(net_dir):
-        # Skip loopback and virtual interfaces
-        if iface_name.startswith('lo') or iface_name.startswith('docker') or iface_name.startswith('veth'):
+    for pci in addresses:
+        if (_detect_pci_class(pci) or "")[:4] not in ("0200", "0207"):
             continue
-        
-        # Get PCI address from /sys/class/net/<iface>/device
-        device_link = os.path.join(net_dir, iface_name, "device")
-        if os.path.exists(device_link):
-            pci = os.path.basename(os.readlink(device_link))
-            
-            # Get driver
-            driver = _get_driver_from_pci(pci)
-            
-            # Get vendor
-            vendor = _get_vendor_from_pci(pci)
-            
-            # Determine status
-            status = "bound" if driver in ["vfio-pci", "uio_pci_generic"] else "unbound"
-            
-            interfaces.append({
-                "name": iface_name,
-                "pci": pci,
-                "driver": driver or "unknown",
-                "vendor": vendor or "unknown",
-                "status": status,
-                "kernel_driver": driver if driver not in ["vfio-pci", "uio_pci_generic"] else ""
-            })
-    
+        # A slice of a card is not one that can be bound.
+        names = [n for n in sorted(known.get(pci, ())) if pci_of_iface(n)]
+        for name in names or [None]:
+            row = _card_row(pci, name, _get_driver_from_pci(pci))
+            if row:
+                interfaces.append(row)
     return interfaces
+
+
+def _mark_cards(rows):
+    """Say which cards are for tests and which one keeps the server
+    reachable, by the same rule that bind and unbind go by."""
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_by_pci, ifaces_for_pci, protected_iface)
+    not_known = "The server could not check whether this is its management card."
+    try:
+        management, unknown = _management_ifaces(), ""
+    except Exception as exc:
+        logging.warning(f"[DPDK INTERFACES] management card unknown: {exc}")
+        management, unknown = {}, not_known
+    try:
+        known = ifaces_by_pci()
+    except SafetyCheckError:
+        known = {}
+    for row in rows:
+        names, reason = [row["name"]] if row["has_interface"] else [], unknown
+        try:
+            names += sorted(ifaces_for_pci(row["pci"], known))
+        except SafetyCheckError:
+            reason = reason if names else not_known
+        hit = protected_iface(names, management)
+        row["management"] = bool(hit)
+        row["management_reason"] = management[hit] if hit else reason
+        row["usable"] = bool(row["pmd_supported"] and not hit)
+    return rows
 
 
 def _get_pci_from_interface(iface_name):
@@ -19977,55 +21039,59 @@ def _get_pci_from_interface(iface_name):
     + makes the failure mode "explicit refusal" instead of
     "silently None on weird paths."
     """
-    import os
+    from utils.dpdk_bind_safety import pci_of_iface
 
     if not _is_safe_iface_name(iface_name):
         return None
-    device_link = f"/sys/class/net/{iface_name}/device"
-    if os.path.exists(device_link):
-        return os.path.basename(os.readlink(device_link))
-    return None
+    return pci_of_iface(iface_name)
 
 
 def _get_driver_from_pci(pci):
     """Get driver name from PCI address."""
     import os
     
-    driver_link = f"/sys/bus/pci/devices/{pci}/driver"
+    driver_link = f"{_SYS_PCI_DEVICES}/{pci}/driver"
     if os.path.exists(driver_link):
         return os.path.basename(os.readlink(driver_link))
     return None
 
 
-def _get_vendor_from_pci(pci):
-    """Get vendor name from PCI address using lspci."""
-    import subprocess
-    
+def _vendor_id(pci):
+    """The vendor number of a card, like "15b3", or None."""
     try:
-        result = subprocess.run(
-            ["lspci", "-n", "-s", pci],
-            capture_output=True,
-            text=True,
-            timeout=5
-        )
-        if result.returncode == 0 and result.stdout.strip():
-            parts = result.stdout.strip().split()
-            if len(parts) >= 3:
-                vendor_id = parts[2].split(':')[0]
-                vendor_map = {
-                    "15b3": "NVIDIA/Mellanox",
-                    "14e4": "Broadcom",
-                    "8086": "Intel",
-                    "1022": "AMD",
-                    "1023": "AMD",
-                    "1002": "AMD",
-                    "1dd8": "AMD/Pensando",
-                }
-                return vendor_map.get(vendor_id, f"Unknown ({vendor_id})")
-    except Exception:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/vendor") as f:
+            return f.read().strip().lower().removeprefix("0x") or None
+    except OSError:
         pass
-
+    result = subprocess.run(
+        ["lspci", "-n", "-s", pci],
+        capture_output=True,
+        text=True,
+        timeout=5
+    )
+    parts = (result.stdout or "").split()
+    if result.returncode == 0 and len(parts) >= 3:
+        return parts[2].split(':')[0]
     return None
+
+
+def _get_vendor_from_pci(pci):
+    """Get vendor name from PCI address."""
+    try:
+        vendor_id = _vendor_id(pci)
+    except Exception:
+        return None
+    if not vendor_id:
+        return None
+    return {
+        "15b3": "NVIDIA/Mellanox",
+        "14e4": "Broadcom",
+        "8086": "Intel",
+        "1022": "AMD",
+        "1023": "AMD",
+        "1002": "AMD",
+        "1dd8": "AMD/Pensando",
+    }.get(vendor_id, f"Unknown ({vendor_id})")
 
 
 # v0.5.73: NIC model database. Operator on srv06 asked the admin
@@ -20120,9 +21186,9 @@ def _detect_nic_model(pci):
     if not pci:
         return None
     try:
-        with open(f"/sys/bus/pci/devices/{pci}/vendor") as _vf:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/vendor") as _vf:
             vendor = _vf.read().strip().lower().removeprefix("0x")
-        with open(f"/sys/bus/pci/devices/{pci}/device") as _df:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/device") as _df:
             device = _df.read().strip().lower().removeprefix("0x")
     except Exception:
         return None
@@ -20151,7 +21217,7 @@ def _detect_pci_class(pci):
     if not pci:
         return None
     try:
-        with open(f"/sys/bus/pci/devices/{pci}/class") as _cf:
+        with open(f"{_SYS_PCI_DEVICES}/{pci}/class") as _cf:
             return _cf.read().strip().lower().removeprefix("0x")
     except Exception:
         return None
@@ -20683,18 +21749,28 @@ def admin_list_containers():
             list_all_containers as _list_all,
             frr_manager as _fm,
         )
-        _raw = _list_all()
+        try:
+            _raw = _list_all(strict=True)
+        except Exception:
+            # An empty list would say that there are no containers.
+            return jsonify({
+                "error": "Docker is not answering, so the containers can't "
+                         "be listed.",
+                "containers": [],
+            }), 503
         # Build a set of device_ids known to the DB so we can flag
         # orphans in one lookup instead of N.
         _db_ids = set()
         try:
-            for _d in device_db.get_all_devices():
+            for _d in device_db.get_all_devices(limit=None, strict=True):
                 if isinstance(_d, dict):
                     _did = _d.get("device_id") or _d.get("Device ID")
                     if _did:
                         _db_ids.add(str(_did))
+            _db_read = True
         except Exception as _db_exc:
-            logging.debug(f"[ADMIN CONTAINERS] DB device-id fetch: {_db_exc}")
+            _db_read = False
+            logging.warning(f"[ADMIN CONTAINERS] DB device-id fetch: {_db_exc}")
 
         _out = []
         for _row in _raw:
@@ -20723,7 +21799,9 @@ def admin_list_containers():
                 **_row,
                 "vrf": _vrf,
                 "interface": _iface,
-                "has_db_row": _did in _db_ids,
+                # None: the device list could not be read. False would call
+                # a running device "left over, safe to remove".
+                "has_db_row": (_did in _db_ids) if _db_read else None,
             })
         return jsonify({
             "containers": _out,
@@ -20784,12 +21862,21 @@ def admin_remove_containers():
                     _did = _name_str[len(_p):]
                     break
             try:
-                _ok = _fm.stop_frr_container(_did, None, remove=True)
-                _results.append({
+                # The bool says only that the cleanup ran to its end.
+                _report = {}
+                _fm.stop_frr_container(_did, None, remove=True,
+                                       report=_report, only=_name_str)
+                _row = {
                     "name": _name_str,
                     "device_id": _did,
-                    "ok": bool(_ok),
-                })
+                    "ok": bool(_report.get("container_removed")),
+                }
+                if not _row["ok"]:
+                    _row["error"] = (
+                        f"Docker did not remove it: {docker_outage.docker_reason(_report['error'])}"
+                        if _report.get("error") else
+                        "There is no container with this name any more.")
+                _results.append(_row)
             except Exception as _stop_exc:
                 logging.warning(
                     f"[ADMIN CONTAINERS] stop failed for "
@@ -20799,10 +21886,13 @@ def admin_remove_containers():
                     "name": _name_str,
                     "device_id": _did,
                     "ok": False,
-                    "error": str(_stop_exc),
+                    "error": docker_outage.docker_reason(_stop_exc),
                 })
         _succ = sum(1 for r in _results if r.get("ok"))
         _fail = len(_results) - _succ
+        for _row in _results:
+            _admin_audit("container_remove", _row["name"],
+                         rc="ok" if _row["ok"] else "fail")
         return jsonify({
             "results": _results,
             "success_count": _succ,
@@ -20840,12 +21930,9 @@ def admin_lldp_raw():
 
 
 # v0.5.92 (audit M11): redact bearer tokens before returning
-# journal text. If OSTG_LOG_LEVEL=DEBUG ever gets set, two
-# `logging.debug(dict(request.headers))` sites would dump live
-# `Authorization: Bearer <token>` lines into the journal. The
-# /api/admin/journal endpoint reads journal verbatim, so a
-# viewer with admin-token-after-rotation could exfil the
-# old-but-still-valid token.
+# journal text. Older versions wrote the headers of some requests to the
+# log, with live `Authorization: Bearer <token>` lines, and the journal
+# keeps those. A viewer could read a token that still works there.
 _RE_BEARER_TOKEN = re.compile(
     r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE,
 )
@@ -20853,25 +21940,132 @@ _RE_AUTH_HEADER = re.compile(
     r"(Authorization['\":\s]+)['\"]?Bearer\s+[^'\",\s]+",
     re.IGNORECASE,
 )
+# Everything to the end of the line goes, and the lines it continues on: a
+# list of tokens has quotes and spaces inside.
 _RE_AUTH_TOKEN_ENV = re.compile(
-    r"(NETGEN_AUTH_TOKEN[S]?(?:_JSON)?\s*=\s*)['\"]?[^'\"\s]+",
+    r"(NETGEN_AUTH_TOKENS?(?:_JSON)?\s*=)(?:[^\n]*\\\n)*[^\n]*",
     re.IGNORECASE,
 )
+# name=value, name: value and "name": "value", for names that say secret.
+_RE_NAMED_SECRET = re.compile(
+    r"((?:token|secret|password|passwd|passphrase|api[_-]?key"
+    r"|private[_-]?key|access[_-]?key)s?\\?[\"']?\s*[=:]\s*)"
+    r"(\\\"[^\"\\]*\\\"|\"(?:[^\"\\]|\\.)*\"|'[^'\n]*'"
+    # true, null and numbers in JSON say nothing
+    r"|(?!(?:true|false|null|[\d.]+)\s*[,}\]])(?:[^\s\"'\\]|\\.)+)",
+    re.IGNORECASE,
+)
+_RE_URL_PASSWORD = re.compile(r"(://[^/\s:@]+:)[^/\s@]+@")
+_RE_KNOWN_KEYS = re.compile(
+    r"\b(?:sk-[\w-]{16,}|gh[a-z]_\w{20,}|github_pat_\w{20,})")
+
+
+def _known_secrets():
+    """The secrets this server was started with. Very short ones are left
+    to the patterns: replacing "admin" everywhere would spoil the text."""
+    known = list(_AUTH_TOKEN_MAP) + [os.environ.get("OPENAI_API_KEY") or ""]
+    return sorted((s for s in known if len(s) >= 8), key=len, reverse=True)
+
+
+def _hidden_value(found):
+    """The name stays, and the quotes, so that JSON is still JSON."""
+    name, value = found.groups()
+    quote = next((q for q in ('\\"', '"', "'") if value.startswith(q)), "")
+    return f"{name}{quote}[REDACTED]{quote}"
 
 
 def _redact_journal_secrets(text):
-    """Strip auth tokens out of journal text. Best-effort; the
-    first time an unknown shape leaks we add another regex.
-    Idempotent — safe to apply twice."""
+    """`text` without passwords, keys and login tokens. Safe to apply twice.
+    Text that cannot be cleaned is left out, never passed on as it is."""
     if not text:
         return text
     try:
+        text = own_calls.hide(text)
+        for secret in _known_secrets():
+            text = text.replace(secret, "[REDACTED]")
         text = _RE_BEARER_TOKEN.sub(r"\1[REDACTED]", text)
         text = _RE_AUTH_HEADER.sub(r"\1Bearer [REDACTED]", text)
         text = _RE_AUTH_TOKEN_ENV.sub(r"\1[REDACTED]", text)
-        return text
-    except Exception:
-        return text
+        text = _RE_NAMED_SECRET.sub(_hidden_value, text)
+        text = _RE_URL_PASSWORD.sub(r"\1[REDACTED]@", text)
+        return _RE_KNOWN_KEYS.sub("[REDACTED]", text)
+    except Exception as e:
+        logging.warning("[REDACT] could not clean a text: %s", e)
+        return "[left out: the secrets in this text could not be removed]"
+
+
+# The level is in the text: everything that netgen prints has the same
+# priority in the journal.
+_RE_LOG_LEVEL = re.compile(r" - (DEBUG|INFO|WARNING|ERROR|CRITICAL) - ")
+_RE_SERVICE_FAILED = re.compile(
+    r" systemd\[\d+\]: .*(?:exited|killed|[Ff]ailed|timed out|core-dump)")
+_JOURNAL_LEVELS = {"warning": {"WARNING", "ERROR", "CRITICAL"},
+                   "error": {"ERROR", "CRITICAL"}}
+_JOURNAL_SEARCH_SEC = 8
+
+
+def _journal_problems(newest_first, level, limit):
+    """The newest `limit` lines of this level or worse, oldest first.
+
+    Tracebacks stay whole: their lines have no level of their own, and in
+    this order they come before the line that they belong to."""
+    wanted = _JOURNAL_LEVELS[level]
+    found, without_level = [], []
+
+    def end_block():
+        if any("Traceback (most recent call last)" in line
+               for line in without_level):
+            found.extend(without_level)
+        without_level.clear()
+
+    for line in newest_first:
+        line = line.rstrip("\n")
+        match = _RE_LOG_LEVEL.search(line)
+        if match or _RE_SERVICE_FAILED.search(line):
+            end_block()
+            if not match or match.group(1) in wanted:
+                found.append(line)
+            if len(found) >= limit:
+                break
+        elif len(without_level) < 200:
+            without_level.append(line)
+    else:
+        end_block()
+    return found[:limit][::-1]
+
+
+def _search_journal(level, hours, limit):
+    """(lines, None), or (lines, time) when the search had to stop at that
+    time: a busy server writes millions of lines a day."""
+    proc = subprocess.Popen(
+        ["journalctl", "-u", "netgen-server", "--reverse", "--no-pager",
+         "--output=short", "--since", f"{hours} hours ago"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        errors="replace")
+    stopped = threading.Event()
+
+    def stop():
+        stopped.set()
+        proc.kill()
+    timer = threading.Timer(_JOURNAL_SEARCH_SEC, stop)
+    timer.daemon = True
+    timer.start()
+    last = [""]
+
+    def read():
+        for line in proc.stdout:
+            last[0] = line
+            yield line
+    try:
+        lines = _journal_problems(read(), level, limit)
+    finally:
+        timer.cancel()
+        proc.kill()         # it may have more lines than were wanted
+        _, error = proc.communicate()
+    if not last[0] and not stopped.is_set() and (error or "").strip():
+        raise RuntimeError(error.strip())
+    # "Dec 24 10:00:01"
+    return lines, (last[0][:15].strip() or "now") if stopped.is_set() else None
 
 
 @app.route("/api/admin/journal", methods=["GET"])
@@ -20886,16 +22080,39 @@ def admin_journal():
     Output is verbatim journal text; the admin console renders
     it in a <pre> with monospace + scroll. No structured
     parsing — operator reads raw.
+
+    ?level=warning (or error) searches the whole time for such lines
+    instead of the newest ones; ?since_hours=24 says how far back.
     """
     try:
         lines = int(request.args.get("lines", 50))
     except (TypeError, ValueError):
         lines = 50
     lines = max(1, min(500, lines))
+    level = (request.args.get("level") or "").strip().lower()
+    if level and level not in _JOURNAL_LEVELS:
+        return jsonify({"error": "level must be warning or error",
+                        "lines": []}), 400
+    since = request.args.get("since_hours")
+    if since is not None and not re.fullmatch(r"[1-9]\d{0,3}", since):
+        return jsonify({"error": "since_hours must be a whole number of hours",
+                        "lines": []}), 400
+    if level:
+        try:
+            _found, _until = _search_journal(level, int(since or 24), lines)
+        except Exception as _e:
+            return jsonify({"error": str(_e), "lines": []}), 500
+        if _until:
+            _found.insert(0, f"(The log is very long. It was searched back "
+                             f"to {_until}.)")
+        _split = [_redact_journal_secrets(line) for line in _found]
+        return jsonify({"lines": _split, "count": len(_split),
+                        "complete": not _until})
     try:
         _r = subprocess.run(
             ["journalctl", "-u", "netgen-server",
-             "-n", str(lines), "--no-pager", "--output=short"],
+             "-n", str(lines), "--no-pager", "--output=short",
+             *(["--since", f"{since} hours ago"] if since else [])],
             capture_output=True, text=True, timeout=5,
         )
         if _r.returncode != 0:
@@ -20915,6 +22132,29 @@ def admin_journal():
         return jsonify({"error": "journalctl timed out (5s)", "lines": []}), 504
     except Exception as _e:
         return jsonify({"error": str(_e), "lines": []}), 500
+
+
+def _login_of_request():
+    """The caller's token, for calls that this server makes to itself.
+    Without it they are refused as soon as a login is set."""
+    token = request.headers.get("Authorization")
+    return {"Authorization": token} if token else {}
+
+
+def _report_interfaces(interfaces, cards):
+    """Rows for the report: what Linux says about each interface, with the
+    driver and model of its card, and the cards that DPDK has."""
+    by_name = {card.get("name"): card for card in cards}
+    rows = []
+    for row in interfaces:
+        card = by_name.pop(row.get("name"), None) or {}
+        rows.append({**row,
+                     "driver": card.get("driver"),
+                     "nic_model": card.get("card_model")})
+    rows.extend({"name": card.get("name"), "driver": card.get("driver"),
+                 "nic_model": card.get("card_model")}
+                for card in by_name.values())
+    return rows
 
 
 @app.route("/api/admin/report.html", methods=["GET"])
@@ -20946,33 +22186,38 @@ def admin_report_html():
     # GET runs through the same Flask routing + auth + serialisers
     # as a real request.
     client = app.test_client()
+    login = _login_of_request()
+    unreadable = []
 
-    def _get_json(path: str, default):
+    def _get_json(path: str, what: str) -> Any:
+        """The answer, or {} when there is none; the report then says
+        that `what` could not be read."""
         try:
-            r = client.get(path)
-            if r.status_code != 200:
-                return default
-            return r.get_json(force=True) or default
+            r = client.get(path, headers=login)
+            if r.status_code == 200:
+                return r.get_json(force=True) or {}
+            logger.warning(f"[admin-report] {path}: HTTP {r.status_code}")
         except Exception as exc:
-            logger.debug(f"[admin-report] {path}: {exc}")
-            return default
+            logger.warning(f"[admin-report] {path}: {exc}")
+        unreadable.append(what)
+        return {}
 
-    health = _get_json("/api/admin/health", {})
-    interfaces = (_get_json("/api/interfaces", {}) or {}
-                  ).get("interfaces", [])
-    rdma_devices = (_get_json("/api/rdma/devices", {}) or {}
-                    ).get("devices", [])
-    bind_history = (_get_json("/api/admin/bind_history", {}) or {}
-                    ).get("history", [])
-    orphans = (_get_json("/api/streams/orphans", {}) or {}
-               ).get("orphans", [])
-
+    health = _get_json("/api/admin/health", "server health")
+    interfaces = _get_json("/api/interfaces", "network interfaces") or []
+    cards = _get_json("/api/dpdk/interfaces", "network cards")
     snapshot = {
         "health": health,
-        "interfaces": interfaces,
-        "rdma_devices": rdma_devices,
-        "bind_history": bind_history,
-        "orphans": orphans,
+        "interfaces": _report_interfaces(
+            interfaces, cards.get("interfaces") or []),
+        "rdma_devices": _get_json(
+            "/api/rdma/devices", "RDMA cards").get("devices") or [],
+        "bind_history": _get_json(
+            "/api/admin/bind_history",
+            "cards bound to DPDK").get("history") or {},
+        "orphans": _get_json(
+            "/api/streams/orphans",
+            "leftover traffic programs").get("orphans") or [],
+        "unreadable": unreadable,
     }
 
     # Best-effort server version — read from pyproject.toml that
@@ -20986,11 +22231,15 @@ def admin_report_html():
 
     generated_at = datetime.now(timezone.utc).strftime(
         "%Y-%m-%d %H:%M:%S UTC")
-    html = build_admin_report_html(
-        snapshot=snapshot,
-        generated_at=generated_at,
-        server_version=server_version,
-    )
+    try:
+        html = build_admin_report_html(
+            snapshot=snapshot,
+            generated_at=generated_at,
+            server_version=server_version,
+        )
+    except Exception as exc:
+        logger.exception("[admin-report] build failed")
+        return jsonify({"error": f"The report could not be made: {exc}"}), 500
     host = (health.get("hostname") or "netgen").replace(".", "-")
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     fname = f"netgen-admin-report-{host}-{ts}.html"
@@ -21031,7 +22280,7 @@ def admin_diag_bundle():
         (filtered to network-relevant lines)
       - netgen: pip-show + netgen-upgrade head
 
-    The journal is passed through _redact_journal_secrets()
+    Every file is passed through _redact_journal_secrets()
     before inclusion. Returned as a tar.gz with a filename
     that includes the hostname + UTC timestamp so operators
     don't accidentally overwrite a previous capture.
@@ -21048,9 +22297,10 @@ def admin_diag_bundle():
     # Uses test_client() so we run through the same Flask
     # routing/auth/serialization as a real request.
     client = app.test_client()
+    login = _login_of_request()
 
     def _fetch(path: str) -> dict:
-        r = client.get(path)
+        r = client.get(path, headers=login)
         # Some endpoints return non-JSON on error; tolerate.
         try:
             return r.get_json(force=True) or {"_status": r.status_code,
@@ -21163,50 +22413,19 @@ def dpdk_accelerators():
     })
 
 
+_CPU_NAMES = {"intel": "Intel", "amd": "AMD"}
+
+
 @app.route("/api/dpdk/cpu-vendor", methods=["GET"])
 def dpdk_cpu_vendor():
     """Detect CPU vendor (Intel or AMD) for IOMMU configuration."""
-    try:
-        import subprocess
-        
-        vendor = "intel"  # default
-        
-        # Check /proc/cpuinfo for vendor
-        try:
-            with open("/proc/cpuinfo", "r") as f:
-                cpuinfo = f.read()
-                if "AuthenticAMD" in cpuinfo or "amd" in cpuinfo.lower():
-                    vendor = "amd"
-                elif "GenuineIntel" in cpuinfo or "intel" in cpuinfo.lower():
-                    vendor = "intel"
-        except Exception:
-            pass
-        
-        # Also check lscpu output
-        try:
-            result = subprocess.run(
-                ["lscpu"],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                output = result.stdout.lower()
-                if "amd" in output or "authenticamd" in output:
-                    vendor = "amd"
-                elif "intel" in output or "genuineintel" in output:
-                    vendor = "intel"
-        except Exception:
-            pass
-        
-        return jsonify({
-            "vendor": vendor,
-            "iommu_param": "amd_iommu=on" if vendor == "amd" else "intel_iommu=on"
-        }), 200
-        
-    except Exception as e:
-        logging.error(f"[DPDK CPU VENDOR] Error: {e}")
-        return jsonify({"error": str(e)}), 500
+    # Released clients go on with "intel" and "amd" only, and tell the user
+    # to look at the server for any other answer.
+    vendor = admin_status.cpu_vendor() or "unknown"
+    return jsonify({
+        "vendor": vendor,
+        "iommu_param": f"{vendor}_iommu=on" if vendor in _CPU_NAMES else "",
+    })
 
 
 @app.route("/api/dpdk/load_modules", methods=["POST"])
@@ -21600,6 +22819,7 @@ def dpdk_load_modules():
             error_message += "\n\nTry manually: sudo modprobe vfio && sudo modprobe vfio-pci"
             
             logging.error(f"[DPDK LOAD MODULES] {error_message}")
+            _admin_audit("load_modules", "vfio, vfio-pci", rc="fail")
             return jsonify({
                 "success": False,
                 "message": error_message,
@@ -21646,6 +22866,7 @@ def dpdk_load_modules():
                 f"next reboot."
             )
 
+        _admin_audit("load_modules", "vfio, vfio-pci", rc="ok")
         return jsonify({
             "success": True,
             "message": f"Successfully loaded modules: {', '.join(loaded_modules)}",
@@ -21672,16 +22893,28 @@ def dpdk_configure_iommu():
         
         data = request.get_json() or {}
         enable = data.get("enable", True)
-        cpu_vendor = data.get("cpu_vendor", "intel").lower()
-        # v0.5.60 (audit M3 cont): allowlist cpu_vendor — pre-fix
-        # any string other than "amd" silently fell through to
-        # the Intel branch, so a typo like "intl" wrote Intel
-        # IOMMU params on an AMD box (which the AMD kernel
-        # quietly ignores → IOMMU stays off → vfio-pci fails).
-        if cpu_vendor not in ("intel", "amd"):
+        # The admin page can't tell the processor, but this server can. The
+        # wrong setting does nothing, so a wrong guess would not be noticed.
+        detected = admin_status.cpu_vendor()
+        cpu_vendor = str(data.get("cpu_vendor") or detected or "").lower()
+        if not cpu_vendor and enable:
+            return jsonify({
+                "success": False,
+                "error": ("This server's processor is not known to netgen, so "
+                          "it can't choose the IOMMU setting. Nothing was "
+                          "changed."),
+            }), 400
+        if cpu_vendor and cpu_vendor not in ("intel", "amd"):
             return jsonify({
                 "success": False,
                 "error": f"Invalid cpu_vendor {cpu_vendor!r}; supported: 'intel', 'amd'",
+            }), 400
+        if detected and cpu_vendor != detected:
+            return jsonify({
+                "success": False,
+                "error": (f"This server has an {_CPU_NAMES[detected]} "
+                          f"processor, not {_CPU_NAMES[cpu_vendor]}. Nothing "
+                          f"was changed."),
             }), 400
         # v0.5.68 (audit C2): strict bool. Pre-fix `reboot: "false"`
         # (a truthy string!) triggered `sh -c "sleep 10 && reboot"`.
@@ -21697,7 +22930,18 @@ def dpdk_configure_iommu():
                     "the same JSON body. Refusing to reboot."
                 ),
             }), 400
-        
+        target = "on" if enable else "off"
+        if reboot and enable:
+            # Before anything is written. Every caller is asked: no
+            # released client can start this reboot, so none is locked out.
+            work = _running_work()
+            refused = _refuse_stop(
+                "reboot", data, work,
+                "goes down" if work["devices"] == 1 else "go down",
+                every_caller=True)
+            if refused:
+                return refused
+
         grub_file = "/etc/default/grub"
         
         # Check if GRUB file exists
@@ -21789,7 +23033,19 @@ def dpdk_configure_iommu():
         
         # Update the line
         lines[cmdline_line_index] = f'GRUB_CMDLINE_LINUX="{new_cmdline}"'
-        
+        if not enable:
+            # The DPDK install writes the same options into the _DEFAULT line.
+            for i, line in enumerate(lines):
+                if line.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
+                    lines[i] = re.sub(
+                        r'[ ]*\b((intel_iommu|amd_iommu)=on|iommu=pt)\b',
+                        '', line)
+        # Whether the running kernel already has what is asked for.
+        options = {iommu_param, "iommu=pt"} if enable else {
+            "intel_iommu=on", "amd_iommu=on", "iommu=pt"}
+        booted = options & set(admin_status.boot_options())
+        reboot_needed = booted != (options if enable else set())
+
         # Write back to file
         try:
             # Create backup
@@ -21817,27 +23073,54 @@ def dpdk_configure_iommu():
                 # v0.5.92 (audit M12): timeout on restore too.
                 subprocess.run(["cp", backup_file, grub_file],
                                check=True, timeout=10)
+                _admin_audit("iommu", target, rc="fail")
                 return jsonify({
                     "success": False,
                     "message": f"Failed to update GRUB: {result.stderr}"
                 }), 500
-            
+
+            admin_status.set_reboot_reason(
+                "IOMMU ", f"IOMMU was turned {target} in the boot settings"
+                if reboot_needed else "")
+            forced = _strict_true(data.get("force", False))
+            if enable and not reboot_needed and not (
+                    admin_status.iommu_state()["enabled"]):
+                # Another reboot changes nothing, so none is started.
+                _admin_audit("iommu", target, rc="fail", force=forced)
+                why = (f"{admin_status.IOMMU_OFF_IN_BIOS} netgen can't do "
+                       f"that. The boot settings of this server are right.")
+                return jsonify({
+                    "success": False, "error": why, "message": why,
+                    "backup_file": backup_file, "cpu_vendor": cpu_vendor,
+                    "reboot_needed": False,
+                }), 200
+            _admin_audit("iommu", target, rc="ok", force=forced,
+                         reboot=reboot and enable)
             # Reboot if requested
             if reboot and enable:
                 # Schedule reboot in 10 seconds
-                subprocess.Popen(["sh", "-c", "sleep 10 && reboot"], 
-                              stdout=subprocess.DEVNULL, 
+                subprocess.Popen(["sh", "-c", "sleep 10 && reboot"],
+                              stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL)
+                _admin_audit("reboot", rc="ok", force=forced)
                 return jsonify({
                     "success": True,
                     "message": f"IOMMU configured successfully. Server will reboot in 10 seconds.",
-                    "backup_file": backup_file
+                    "backup_file": backup_file,
+                    "cpu_vendor": cpu_vendor,
+                    "reboot_needed": reboot_needed,
                 }), 200
             else:
                 return jsonify({
                     "success": True,
-                    "message": f"IOMMU configuration updated. Reboot required to apply changes.",
-                    "backup_file": backup_file
+                    "message": (
+                        "IOMMU configuration updated. Reboot required to "
+                        "apply changes." if reboot_needed else
+                        f"IOMMU was already set to {target} when the server "
+                        f"started. No reboot is needed."),
+                    "backup_file": backup_file,
+                    "cpu_vendor": cpu_vendor,
+                    "reboot_needed": reboot_needed,
                 }), 200
                 
         except Exception as e:
@@ -21878,11 +23161,19 @@ def dpdk_configure_iommu():
 
 _ADMIN_INSTALL_STATE = {
     "process": None,     # subprocess.Popen of the running install (None when idle)
+    "systemd_unit": None,    # the install's own unit; outlives this process
+    "exit_code_path": None,  # file the install leaves its exit code in
     "log_path": None,    # path to the captured install log
     "started_at": None,  # ISO timestamp
     "finished_at": None,
     "return_code": None,
 }
+
+# The package that the dependency table installs right now. Only in memory:
+# apt-get ends with this process.
+_ADMIN_PACKAGE_STATE = {"name": None, "started_at": None}
+
+_ADMIN_INSTALL_STATE_FILE = "/var/lib/netgen-server/install-state.json"
 
 # v0.5.77 (audit endpoint #1): mutex around the check-then-spawn
 # of install_dpdk.sh / install_rdma.sh / wheel upgrade. Pre-fix
@@ -22325,6 +23616,40 @@ def _ensure_netgen_upgrade_script_deployed():
         )
 
 
+def _ensure_dpdk_bind_script_current():
+    """Replace the deployed dpdk_bind.sh by the one of this version.
+
+    A package upgrade does not touch /opt/netgen, so bind and unbind went
+    on with the script of the version that last installed DPDK. Only this
+    file is replaced: next to it lie the programs built on this host. A
+    host without the script gets it with the DPDK install.
+    """
+    deployed = _resolve_dpdk_bind_script()
+    if not os.path.isfile(deployed):
+        return
+    try:
+        import resources.dpdk as package
+        source = os.path.join(
+            os.path.dirname(os.path.abspath(package.__file__)),
+            "dpdk_bind.sh")
+        with open(source, "rb") as f:
+            new = f.read()
+        with open(deployed, "rb") as f:
+            if f.read() == new:
+                return
+        # A running script reads on in the old file.
+        tmp = f"{deployed}.new"
+        with open(tmp, "wb") as f:
+            f.write(new)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, deployed)
+        logging.info(f"[DPDK BIND] updated {deployed}")
+    except Exception as exc:
+        logging.warning(
+            f"[DPDK BIND] {deployed} is still the one of an older version, "
+            f"it could not be replaced: {exc}")
+
+
 def _ensure_dpdk_tree_deployed():
     """Sync /opt/netgen/resources/dpdk/ from the wheel's pip-install
     location. Always overwrites — wheel is the canonical source.
@@ -22549,18 +23874,16 @@ _NETGEN_HOST_DEPS = [
     {
         "name": "iputils-arping",
         "binary": "arping",
-        "purpose": "ARP monitor arp-warm primitive. Without it the "
-                   "gateway ARP status can incorrectly show orange "
-                   "on hosts where the VRF routing table populates "
-                   "late (v0.5.278 ARP-H3 → v0.5.310 auto-install).",
+        "purpose": "Checks that a device can reach its gateway. Without it "
+                   "the gateway of a new device can look unreachable for "
+                   "some time.",
         "criticality": "recommended",
         "since_version": "v0.5.278",
     },
     {
         "name": "lldpd",
         "binary": "lldpcli",
-        "purpose": "LLDP neighbor discovery — per-interface Neighbor "
-                   "column in the admin console (v0.5.82).",
+        "purpose": "Shows which switch port each card is connected to.",
         "criticality": "recommended",
         "since_version": "v0.5.82",
     },
@@ -22569,45 +23892,37 @@ _NETGEN_HOST_DEPS = [
         "binary": None,  # library, not a binary
         "check_cmd": ["ldconfig", "-p"],
         "check_grep": "libpcap.so",
-        "purpose": "Scapy runtime dependency. Missing it means "
-                   "netgen-server can't import scapy → traffic-gen "
-                   "features fail at import time.",
+        "purpose": "Lets netgen send and capture packets.",
         "criticality": "critical",
         "since_version": "v0.4.0",
     },
     {
         "name": "ethtool",
         "binary": "ethtool",
-        "purpose": "Interface stat + link parameter probes (line "
-                   "speed, ring size, driver) in the Network "
-                   "Interfaces table + Down/Up buttons.",
+        "purpose": "Reads the speed, driver and counters of the cards.",
         "criticality": "recommended",
         "since_version": "v0.4.0",
     },
     {
         "name": "iproute2",
         "binary": "ip",
-        "purpose": "Core interface management (ip link/addr/route/"
-                   "neigh). Universally preinstalled but checked "
-                   "for completeness — a broken install without "
-                   "this breaks every device apply.",
+        "purpose": "Sets up cards, addresses and routes. No device works "
+                   "without it.",
         "criticality": "critical",
         "since_version": "v0.4.0",
     },
     {
         "name": "iputils-ping",
         "binary": "ping",
-        "purpose": "Health-check ping for self-check and gateway "
-                   "reachability probes.",
+        "purpose": "Checks whether an address answers.",
         "criticality": "recommended",
         "since_version": "v0.4.0",
     },
     {
         "name": "dnsmasq",
         "binary": "dnsmasq",
-        "purpose": "DHCP server backend. Optional on the host — "
-                   "the FRR-container flow (default) spins dnsmasq "
-                   "inside the container, not on the host.",
+        "purpose": "Gives out addresses (DHCP). Usually runs inside a "
+                   "container instead.",
         "criticality": "optional",
         "since_version": "v0.5.222",
     },
@@ -22638,24 +23953,111 @@ def _dep_installed(dep):
     return False
 
 
+# What the table can't install itself, and what to do instead.
+_DEPS_INSTALLED_ELSEWHERE = {
+    "Docker": "Docker can't be installed from here. Install Docker Engine on "
+              "the server (docs.docker.com/engine/install), then restart "
+              "netgen.",
+    "FRR image": "The FRR image is made by itself when the first device "
+                 "starts.",
+    "DPDK": "Use the Install DPDK button on this page.",
+    "RDMA tools": "Use the Install RDMA tools button on this page.",
+    "Ollama": "Ollama can't be installed from here. It is only needed for the "
+              "AI assistant without a cloud service (ollama.com/download).",
+}
+
+
+def _local_ollama_version():
+    """Its version when it runs on this server, else ""."""
+    from urllib.request import ProxyHandler, build_opener
+    try:
+        # Never through the proxy of a company network.
+        with build_opener(ProxyHandler({})).open(
+                "http://127.0.0.1:11434/api/version", timeout=1) as r:
+            return str(json.load(r).get("version") or "")
+    except Exception:
+        return ""
+
+
+def _big_deps():
+    """Rows for what is not one system package: (name, criticality, purpose,
+    installed, version, note). "installed" is None when it is not known."""
+    import shutil
+    found, late = _ADMIN_CHECKS.run({
+        "engine": (admin_status.engine_state, _ENGINE_LIMIT),
+        "dpdk": (_dpdk_libraries, 2),
+        "ollama": (_local_ollama_version, 1.5),
+        "perftest": (lambda: _host_packages.where_from(
+            [{"name": "perftest", "binary": "ib_send_bw"}]), 2),
+    })
+    engine = found["engine"] or admin_status.no_engine("")
+    docker = engine["docker_ok"]
+    image = engine["frr_image"]
+    dpdk = found["dpdk"] or {}
+    vendor = dpdk.get("vendor_copy")
+    rdma = bool(shutil.which("ib_send_bw"))
+    return [
+        ("Docker", "critical",
+         "Runs the devices. Each device that uses BGP, OSPF, IS-IS or DHCP "
+         "has its own container.",
+         docker or bool(shutil.which("docker")), engine["docker_version"],
+         "" if docker else "It does not answer." if shutil.which("docker")
+         else ""),
+        # Not critical: a server without it starts devices all the same.
+        ("FRR image", "recommended",
+         "The program for BGP, OSPF, IS-IS and DHCP. It is made when the "
+         "first device starts.",
+         image["present"], image["created"][:10],
+         "Not known, because Docker does not answer."
+         if image["present"] is None else ""),
+        ("DPDK", "optional", "Sends traffic at the full speed of the card.",
+         bool(dpdk.get("installed")), dpdk.get("version") or "",
+         f"DPDK {vendor['version']} from NVIDIA is in {vendor['path']}, but "
+         f"netgen can't use it. It needs its own copy."
+         if vendor and not dpdk.get("installed") else ""),
+        ("RDMA tools", "optional", "Tests RDMA cards (bandwidth and delay).",
+         rdma, ((found["perftest"] or {}).get("perftest") or {}).get(
+             "version", "") if rdma else "", ""),
+        ("Ollama", "optional",
+         "Answers in the AI assistant without a cloud service.",
+         bool(found["ollama"] or shutil.which("ollama")),
+         found["ollama"] or "", ""),
+    ]
+
+
 @app.route("/api/admin/deps", methods=["GET"])
 @require_role("viewer")
 def api_admin_deps():
-    """v0.5.312: enumerate netgen host-side apt packages with
-    installed status. UI card drives off this."""
-    return jsonify({
-        "packages": [
-            {
-                "name": dep["name"],
-                "binary": dep.get("binary"),
-                "purpose": dep["purpose"],
-                "criticality": dep["criticality"],
-                "since_version": dep["since_version"],
-                "installed": _dep_installed(dep),
-            }
-            for dep in _NETGEN_HOST_DEPS
-        ],
-    })
+    """What netgen needs on this server, and what is there."""
+    installed = {dep["name"]: _dep_installed(dep) for dep in _NETGEN_HOST_DEPS}
+    sources = _host_packages.where_from(
+        [dep for dep in _NETGEN_HOST_DEPS if installed[dep["name"]]])
+    rows = [
+        {
+            "name": dep["name"],
+            "binary": dep.get("binary"),
+            "purpose": dep["purpose"],
+            "criticality": dep["criticality"],
+            "since_version": dep["since_version"],
+            "installed": installed[dep["name"]],
+            "installable": True,
+            **sources.get(dep["name"],
+                          {"package": "", "version": "", "note": ""}),
+        }
+        for dep in _NETGEN_HOST_DEPS
+    ]
+    rows += [
+        {
+            "name": name, "binary": None, "purpose": purpose,
+            "criticality": criticality, "since_version": "",
+            # The desktop client reads "installed" as yes or no.
+            "installed": bool(present), "known": present is not None,
+            "installable": False, "package": "",
+            "version": version, "note": note,
+        }
+        for name, criticality, purpose, present, version, note in _big_deps()
+    ]
+    return jsonify({"packages": rows})
 
 
 @app.route("/api/admin/deps/install", methods=["POST"])
@@ -22676,6 +24078,8 @@ def api_admin_deps_install():
     """
     data = request.get_json(silent=True) or {}
     name = str(data.get("name") or "").strip()
+    if name in _DEPS_INSTALLED_ELSEWHERE:
+        return jsonify({"error": _DEPS_INSTALLED_ELSEWHERE[name]}), 400
     dep = next((d for d in _NETGEN_HOST_DEPS if d["name"] == name), None)
     if not dep:
         return jsonify({
@@ -22689,6 +24093,14 @@ def api_admin_deps_install():
             "installed": True,
             "message": f"{name} already installed",
         })
+    # apt-get is a child of this service: a restart would stop it half
+    # way, and it holds the lock that the other installs need.
+    with _ADMIN_INSTALL_LOCK:
+        busy = _busy_refusal(can_force=False)
+        if busy:
+            return _refused("install_package", [busy], name)
+        _ADMIN_PACKAGE_STATE.update(
+            name=name, started_at=datetime.now().isoformat())
     try:
         res = subprocess.run(
             [
@@ -22701,6 +24113,7 @@ def api_admin_deps_install():
         )
         installed_now = _dep_installed(dep)
         ok = res.returncode == 0 and installed_now
+        _admin_audit("install_package", name, rc="ok" if ok else "fail")
         payload = {
             "success": ok,
             "installed": installed_now,
@@ -22713,6 +24126,7 @@ def api_admin_deps_install():
         }
         return jsonify(payload), (200 if ok else 500)
     except subprocess.TimeoutExpired:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
@@ -22723,17 +24137,326 @@ def api_admin_deps_install():
             ),
         }), 504
     except FileNotFoundError:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
             "error": "apt-get not found — this host isn't Debian/Ubuntu.",
         }), 500
     except Exception as exc:
+        _admin_audit("install_package", name, rc="fail")
         return jsonify({
             "success": False,
             "installed": False,
             "error": str(exc),
         }), 500
+    finally:
+        _ADMIN_PACKAGE_STATE.update(name=None, started_at=None)
+
+
+# ---- The parts of /api/admin/health that can hang ----
+#
+# Every client asks for the health all the time and gives up after 4
+# seconds. These run side by side, each with its own limit.
+
+_ADMIN_CHECKS = admin_status.Checks()
+_ENGINE_LIMIT = 2.5
+
+# (card, what to say) when a check has no answer.
+_CHECK_FAILED = {
+    "jobs": ("server", "It is not known whether an install or upgrade is "
+                       "running: the server did not answer in time."),
+    "service": ("server", "The state of the netgen service could not be "
+                          "read."),
+    "services": ("engine", "The state of the Docker services could not be "
+                           "read."),
+    "dpdk": ("dpdk", "It could not be read whether DPDK is installed."),
+    "rdma": ("rdma", "The RDMA cards could not be read."),
+    "disks": ("disk", "The free disk space could not be read."),
+    "mounts": ("disk", "A disk does not answer. It may be a network disk "
+                       "whose server is down."),
+    "block_devices": ("disk", "The list of disks could not be read."),
+}
+
+
+def _dpdk_libraries():
+    """The DPDK that netgen can use, and a copy that came with the card."""
+    out = {"installed": False, "version": None}
+    try:
+        from utils.dpdk_tx_worker import pkg_config_env
+        result = subprocess.run(
+            ["pkg-config", "--modversion", "libdpdk"],
+            capture_output=True, text=True, timeout=2, env=pkg_config_env(),
+        )
+        if result.returncode == 0:
+            out = {"installed": True, "version": (result.stdout or "").strip()}
+    except FileNotFoundError:
+        pass
+    out["vendor_copy"] = admin_status.vendor_dpdk()
+    return out
+
+
+def _jobs_now():
+    """What is being installed, and what was installed last."""
+    return {
+        **{kind: _job_result(kind)[0] for kind in ("dpdk", "rdma", "upgrade")},
+        "busy": _busy(),
+        "last_install": _last_install(),
+    }
+
+
+def _netgen_service():
+    """The netgen service itself, as systemd sees it."""
+    service = {
+        "active": None, "since_iso": None, "pid": None,
+        "uptime_sec": None, "mem_mb": None,
+    }
+    try:
+        _r = subprocess.run(
+            ["systemctl", "show", "netgen-server",
+             "--property=ActiveState,ActiveEnterTimestamp,MainPID,MemoryCurrent"],
+            capture_output=True, text=True, timeout=2,
+        )
+    except FileNotFoundError:
+        return service      # a server without systemd
+    if _r.returncode == 0:
+        _kv = {}
+        for _line in _r.stdout.splitlines():
+            if "=" in _line:
+                _k, _v = _line.split("=", 1)
+                _kv[_k.strip()] = _v.strip()
+        service["active"] = (_kv.get("ActiveState") == "active")
+        service["since_iso"] = _kv.get("ActiveEnterTimestamp") or None
+        try:
+            service["pid"] = int(_kv.get("MainPID") or 0) or None
+        except ValueError:
+            pass
+        try:
+            _mem = int(_kv.get("MemoryCurrent") or 0)
+            service["mem_mb"] = round(_mem / 1024 / 1024, 1) if _mem else None
+        except ValueError:
+            pass    # "[not set]"
+    # Uptime from /proc/<pid>/stat if we found the PID.
+    if service.get("pid"):
+        try:
+            with open("/proc/uptime") as _uf:
+                _sys_uptime = float(_uf.read().split()[0])
+            with open(f"/proc/{service['pid']}/stat") as _sf:
+                _starttime_jiffies = int(_sf.read().split()[21])
+            _hz = os.sysconf("SC_CLK_TCK")
+            service["uptime_sec"] = max(
+                0, int(_sys_uptime - _starttime_jiffies / _hz)
+            )
+        except Exception:
+            pass
+    return service
+
+
+def _netgen_folders():
+    """Free space where installs and netgen's own files go. A full /tmp
+    stops the DPDK install half way."""
+    disk = {}
+    import shutil as _shutil
+    for _label, _path in (
+        ("tmp", "/tmp"),
+        ("var_lib_netgen", "/var/lib/netgen"),
+        ("opt_netgen", "/opt/netgen-server"),
+    ):
+        try:
+            _u = _shutil.disk_usage(_path)
+            disk[_label] = {
+                # The text about a nearly full disk needs less than a MB.
+                "free_bytes": _u.free,
+                "free_mb": _u.free // (1024 * 1024),
+                "total_mb": _u.total // (1024 * 1024),
+            }
+        except Exception:
+            disk[_label] = None
+    return disk
+
+
+def _netgen_disks():
+    """The disks that netgen needs, each one once."""
+    return admin_status.disks([
+        ("Program", os.path.dirname(os.path.abspath(__file__))),
+        ("Program", "/opt/netgen-server"),
+        ("Data", "/var/lib/netgen-server"),
+        ("Data", "/var/lib/netgen"),
+        ("Data", os.path.dirname(os.path.abspath(device_db.db_path))),
+        ("Docker", admin_status.docker_root()),
+        ("Temporary files", "/tmp"),
+    ])
+
+
+def _mounted_disks():
+    """Every mounted disk with its free space. Asking a network disk whose
+    server is down never ends."""
+    import shutil as _shutil
+    mounts = []
+    try:
+        # Skip pseudo-FS types — they're not "disks" in the
+        # operator's mental model.
+        _skip_types = {
+            "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup",
+            "cgroup2", "pstore", "bpf", "tracefs", "debugfs",
+            "securityfs", "configfs", "fusectl", "mqueue",
+            "hugetlbfs", "ramfs", "rpc_pipefs", "autofs",
+            "binfmt_misc", "selinuxfs", "fuse.snapfuse",
+            "fuse.gvfsd-fuse", "nsfs", "overlay", "squashfs",
+        }
+        _seen_devices = set()
+        with open("/proc/mounts") as _mf:
+            for line in _mf:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                device, mountpoint, fstype = parts[0], parts[1], parts[2]
+                if fstype in _skip_types:
+                    continue
+                # Dedupe bind mounts pointing at the same device.
+                if device.startswith("/dev/") and device in _seen_devices:
+                    continue
+                _seen_devices.add(device)
+                # Filter to mountpoints rooted in / (skip
+                # /var/lib/docker/overlay2/* containers).
+                if "/docker/" in mountpoint or "/containers/" in mountpoint:
+                    continue
+                try:
+                    _u = _shutil.disk_usage(mountpoint)
+                except Exception:
+                    continue
+                mounts.append({
+                    "mountpoint": mountpoint,
+                    "device": device,
+                    "fstype": fstype,
+                    "total_mb": _u.total // (1024 * 1024),
+                    "free_mb": _u.free // (1024 * 1024),
+                    "used_pct": (
+                        int(100 * (_u.total - _u.free) / _u.total)
+                        if _u.total else 0
+                    ),
+                })
+        # Sort largest-first so the boot disk floats to the top.
+        mounts.sort(key=lambda m: -m["total_mb"])
+        # Cap to 16 entries — enterprise boxes with many LUNs
+        # don't need to spam the dashboard.
+        if len(mounts) > 16:
+            mounts = mounts[:16]
+    except Exception as _de:
+        logging.debug(f"[DISK] /proc/mounts read failed: {_de}")
+    return mounts
+
+
+def _block_devices():
+    """All disks and their partitions, mounted or not. lsblk -J gives a
+    tree; this is a flat list where each entry names its parent."""
+    block_devices = []
+    try:
+        _r = subprocess.run(
+            ["lsblk", "-J", "-b",
+             "-o", "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,SERIAL"],
+            capture_output=True, text=True, timeout=4,
+        )
+        if _r.returncode == 0 and _r.stdout.strip():
+            _bd = json.loads(_r.stdout)
+            def _walk(nodes, parent=None):
+                for n in nodes or []:
+                    if not isinstance(n, dict):
+                        continue
+                    name = n.get("name") or ""
+                    if not name:
+                        continue
+                    # Skip loop devices + ramdisks — operator
+                    # cares about real disks + partitions.
+                    if name.startswith("loop") or name.startswith("ram"):
+                        continue
+                    try:
+                        size = int(n.get("size") or 0)
+                    except (TypeError, ValueError):
+                        size = 0
+                    entry = {
+                        "name": name,
+                        "parent": parent,
+                        "type": n.get("type") or "",
+                        "size_bytes": size,
+                        "fstype": n.get("fstype") or "",
+                        "mountpoint": n.get("mountpoint") or "",
+                        "model": (n.get("model") or "").strip(),
+                        "serial": (n.get("serial") or "").strip(),
+                    }
+                    block_devices.append(entry)
+                    _walk(n.get("children"), parent=name)
+            _walk(_bd.get("blockdevices"))
+    except FileNotFoundError:
+        pass
+    # Cap to a sane upper bound.
+    return block_devices[:64]
+
+
+def _rdma_state():
+    """RDMA test tools, kernel modules and ports. Reading a port asks the
+    card, and a card that hangs does not answer."""
+    rdma = {
+        "perftest_installed": False,
+        "tools": {},
+        "modules_loaded": {},
+        "hca_count": 0,
+        "ports_active": 0,
+        "ports_total": 0,
+        "usable": True,
+    }
+    import shutil as _sh
+    # perftest CLI tools — same list install_rdma.sh installs.
+    for tool in ("ib_send_bw", "ib_write_bw", "ib_read_bw",
+                 "ib_send_lat", "rping"):
+        rdma["tools"][tool] = bool(_sh.which(tool))
+    rdma["perftest_installed"] = rdma["tools"].get("ib_send_bw", False)
+    # RDMA kernel modules — same list install_rdma.sh writes
+    # to /etc/modules-load.d/netgen-rdma.conf.
+    rdma["modules_loaded"] = admin_status.loaded_modules((
+        "ib_uverbs", "rdma_cm", "rdma_ucm", "ib_umad", "iw_cm"))
+    # HCA + port count from /sys/class/infiniband.
+    _ib_root = "/sys/class/infiniband"
+    if os.path.isdir(_ib_root):
+        _hcas = [
+            h for h in os.listdir(_ib_root)
+            if os.path.isdir(os.path.join(_ib_root, h))
+        ]
+        rdma["hca_count"] = len(_hcas)
+        for hca in _hcas:
+            _ports_dir = os.path.join(_ib_root, hca, "ports")
+            if not os.path.isdir(_ports_dir):
+                continue
+            for port in os.listdir(_ports_dir):
+                rdma["ports_total"] += 1
+                try:
+                    with open(os.path.join(_ports_dir, port, "state")) as _sf:
+                        state = _sf.read().strip()
+                    # State format: "4: ACTIVE" / "1: DOWN"
+                    if "ACTIVE" in state.upper():
+                        rdma["ports_active"] += 1
+                except Exception:
+                    pass
+    try:
+        rdma["usable"] = admin_status.can_do_rdma(
+            [(_detect_pci_class(pci), _get_driver_from_pci(pci))
+             for pci in os.listdir(_SYS_PCI_DEVICES)
+             if (_detect_pci_class(pci) or "").startswith("02")],
+            rdma["hca_count"])
+    except OSError:
+        pass            # not known: then what is missing is still shown
+    return rdma
+
+
+# The program that runs does not change, so it is read once.
+_NETGEN_BUILD = {}
+
+
+def _netgen_build():
+    if not _NETGEN_BUILD:
+        _NETGEN_BUILD["build"] = admin_status.build_stamp(
+            os.path.dirname(os.path.abspath(__file__)))
+    return _NETGEN_BUILD["build"]
 
 
 @app.route("/api/admin/health", methods=["GET"])
@@ -22788,80 +24511,36 @@ def api_admin_health():
             ),
         },
     }
-    # DPDK libs presence
-    try:
-        result = subprocess.run(
-            ["pkg-config", "--modversion", "libdpdk"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode == 0:
-            out["dpdk"] = {"installed": True, "version": (result.stdout or "").strip()}
-        else:
-            out["dpdk"] = {"installed": False, "version": None}
-    except Exception:
-        out["dpdk"] = {"installed": False, "version": None}
+    checks, late = _ADMIN_CHECKS.run({
+        "engine": (admin_status.engine_state, _ENGINE_LIMIT),
+        "services": (lambda: admin_status.service_states(
+            ("containerd", "docker")), 2),
+        "service": (_netgen_service, 2),
+        "jobs": (_jobs_now, 2.5),
+        "dpdk": (_dpdk_libraries, 2),
+        "rdma": (_rdma_state, 2),
+        "folders": (_netgen_folders, 1.5),
+        "disks": (_netgen_disks, 1.5),
+        "mounts": (_mounted_disks, 1.5),
+        "block_devices": (_block_devices, 2),
+        "build": (_netgen_build, 2),
+        "memory": (_hugepages.why_next_start_fails, 1),
+    })
+    # A check that hangs keeps its last answer for some time; say so before
+    # that answer is old.
+    not_read = [("warn", *_CHECK_FAILED[name]) for name in _CHECK_FAILED
+                if checks[name] is None or late.get(name, 0) > 30]
 
-    # IOMMU
-    try:
-        with open("/proc/cmdline", "r") as f:
-            cmdline = f.read()
-        out["iommu"] = {
-            "enabled": ("intel_iommu=on" in cmdline) or ("amd_iommu=on" in cmdline),
-            "cmdline_excerpt": cmdline.strip()[:200],
-        }
-    except Exception:
-        out["iommu"] = {"enabled": False, "cmdline_excerpt": ""}
+    libraries = dict(checks["dpdk"] or {"installed": False, "version": None})
+    vendor_copy = libraries.pop("vendor_copy", None)
+    out["dpdk"] = libraries
 
-    # VFIO modules — check both `modinfo` for "(builtin)" AND `lsmod` for
-    # loadable modules. Ubuntu kernels often ship vfio_pci as builtin, in
-    # which case it never appears in lsmod but is still always-available.
-    # v0.5.72 (audit M6): memoize lsmod + modinfo for 10 s.
-    # Pre-fix the admin polling loop (every 30 s) ran 4 subprocs
-    # each call: 2× modinfo + 2× lsmod, up to 5 s timeout each.
-    # On a host where lsmod hangs (kdump-contended /proc) the
-    # Flask worker stalled for 25 s. Cache stays consistent
-    # within a single response, plus survives across the 30 s
-    # poll cycle.
-    import time as _time
-    _now_ts = _time.time()
-    _MODULE_CACHE_TTL = 10.0
-    if not hasattr(api_admin_health, "_module_cache"):
-        api_admin_health._module_cache = {}  # type: ignore[attr-defined]
+    out["iommu"] = admin_status.iommu_state()
 
-    def _module_loaded(name):
-        cache = api_admin_health._module_cache  # type: ignore[attr-defined]
-        ent = cache.get(name)
-        if ent and (_now_ts - ent[0]) < _MODULE_CACHE_TTL:
-            return ent[1]
-        result = False
-        try:
-            mi = subprocess.run(["modinfo", name], capture_output=True, text=True, timeout=5)
-            if mi.returncode == 0:
-                # v0.5.72 (audit H5-class): mirror /api/dpdk/verify's
-                # two-clause builtin check. Some kernels' modinfo
-                # doesn't emit the "(builtin)" literal but omits the
-                # `filename:` line for built-in modules.
-                if "(builtin)" in mi.stdout or "filename:" not in mi.stdout:
-                    result = True
-        except Exception:
-            pass
-        if not result:
-            try:
-                ls = subprocess.run(["lsmod"], capture_output=True, text=True, timeout=5)
-                if ls.returncode == 0:
-                    import re as _re
-                    # lsmod uses underscores in names regardless of how they're written
-                    # in modinfo (vfio-pci → vfio_pci); normalise for the regex match.
-                    normalised = name.replace("-", "_")
-                    result = bool(_re.search(rf"^{normalised}\s", ls.stdout, _re.MULTILINE))
-            except Exception:
-                pass
-        cache[name] = (_now_ts, result)
-        return result
-
+    modules = admin_status.loaded_modules(("vfio", "vfio-pci"))
     out["vfio"] = {
-        "vfio_loaded": _module_loaded("vfio"),
-        "vfio_pci_loaded": _module_loaded("vfio-pci"),
+        "vfio_loaded": modules["vfio"],
+        "vfio_pci_loaded": modules["vfio-pci"],
     }
 
     # Hugepages
@@ -22999,105 +24678,25 @@ def api_admin_health():
     # in-flight (the v0.5.22 srv06 wedge ancestor) — operator
     # might queue a destructive action against a half-upgraded
     # site-packages tree.
-    proc = _ADMIN_INSTALL_STATE.get("process")
-    out["install_running"] = bool(proc and proc.poll() is None)
+    # The same answer that bind and restart go by: an install goes on in
+    # its own unit when this server restarts and has no process to ask.
+    jobs = checks["jobs"] or {}
+    out["install_running"] = bool(jobs.get("dpdk"))
     out["install_log_path"] = _ADMIN_INSTALL_STATE.get("log_path")
+    out["rdma_install_running"] = bool(jobs.get("rdma"))
+    out["upgrade_running"] = bool(jobs.get("upgrade"))
+    out["busy"] = jobs.get("busy") or {"kind": "", "text": "", "since": ""}
+    out["last_install"] = jobs.get("last_install")
 
-    try:
-        _rdma_proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        out["rdma_install_running"] = bool(
-            _rdma_proc and _rdma_proc.poll() is None
-        )
-    except Exception:
-        out["rdma_install_running"] = False
+    # /run/netgen-reboot-required, from the DPDK install or the IOMMU button.
+    _reasons = admin_status.reboot_reasons()
+    out["reboot_needed"] = _reasons is not None
+    out["reboot_reasons"] = _reasons or []
 
-    try:
-        _upg_proc = _ADMIN_UPGRADE_STATE.get("process")
-        # Match api_admin_upgrade_wheel_log: even after proc
-        # exits, the detached systemd unit may still be running.
-        # Use the per-unit state probe if we have a unit name.
-        _unit = _ADMIN_UPGRADE_STATE.get("systemd_unit")
-        _upg_running = bool(_upg_proc and _upg_proc.poll() is None)
-        if _unit and not _upg_running:
-            try:
-                _upg_running = (
-                    _systemd_unit_state(_unit).get("active") is True
-                )
-            except Exception:
-                pass
-        out["upgrade_running"] = _upg_running
-    except Exception:
-        out["upgrade_running"] = False
-
-    # v0.5.69 (audit H1): surface the reboot-required marker that
-    # /api/dpdk/status has read since v0.5.51. Pre-fix an operator
-    # who edited IOMMU via /api/dpdk/iommu got `health: healthy`
-    # back from the admin chip and never knew the reboot was
-    # required to activate `intel_iommu=on`.
-    _reboot_needed = False
-    _reboot_reasons = []
-    for _marker_path in ("/run/netgen-reboot-required",
-                          "/var/run/netgen-reboot-required"):
-        if os.path.isfile(_marker_path):
-            _reboot_needed = True
-            try:
-                with open(_marker_path) as _mf:
-                    for _ln in _mf:
-                        _ln = _ln.strip()
-                        if _ln.startswith("#   - "):
-                            _reboot_reasons.append(_ln[len("#   - "):])
-            except Exception:
-                pass
-            break
-    out["reboot_needed"] = _reboot_needed
-    out["reboot_reasons"] = _reboot_reasons
-
-    # v0.5.78 (audit HIGH #4): service status. The admin console is
-    # SERVED BY the netgen-server unit but displays nothing about
-    # it — operators can't see "active since X" or "last journal
-    # line" without SSH. Best-effort: systemctl show + journal tail.
-    service = {
+    service = checks["service"] or {
         "active": None, "since_iso": None, "pid": None,
         "uptime_sec": None, "mem_mb": None,
     }
-    try:
-        _r = subprocess.run(
-            ["systemctl", "show", "netgen-server",
-             "--property=ActiveState,ActiveEnterTimestamp,MainPID,MemoryCurrent"],
-            capture_output=True, text=True, timeout=3,
-        )
-        if _r.returncode == 0:
-            _kv = {}
-            for _line in _r.stdout.splitlines():
-                if "=" in _line:
-                    _k, _v = _line.split("=", 1)
-                    _kv[_k.strip()] = _v.strip()
-            service["active"] = (_kv.get("ActiveState") == "active")
-            service["since_iso"] = _kv.get("ActiveEnterTimestamp") or None
-            try:
-                service["pid"] = int(_kv.get("MainPID") or 0) or None
-            except Exception:
-                pass
-            try:
-                _mem = int(_kv.get("MemoryCurrent") or 0)
-                service["mem_mb"] = round(_mem / 1024 / 1024, 1) if _mem else None
-            except Exception:
-                pass
-    except Exception:
-        pass
-    # Uptime from /proc/<pid>/stat if we found the PID.
-    if service.get("pid"):
-        try:
-            with open("/proc/uptime") as _uf:
-                _sys_uptime = float(_uf.read().split()[0])
-            with open(f"/proc/{service['pid']}/stat") as _sf:
-                _starttime_jiffies = int(_sf.read().split()[21])
-            _hz = os.sysconf("SC_CLK_TCK")
-            service["uptime_sec"] = max(
-                0, int(_sys_uptime - _starttime_jiffies / _hz)
-            )
-        except Exception:
-            pass
     out["service"] = service
 
     # Operator-requested (Jun 10 2026): expose host hardware in the
@@ -23193,137 +24792,12 @@ def api_admin_health():
         pass
     out["system"] = system
 
-    # v0.5.78 (audit MEDIUM #9): disk-space visibility on the install
-    # + log paths. A full /tmp silently aborts install_dpdk.sh step
-    # 5; a full /var/lib/netgen corrupts bind_history.json's atomic
-    # rename. Operator has no warning until something fails.
-    disk = {}
-    import shutil as _shutil
-    for _label, _path in (
-        ("tmp", "/tmp"),
-        ("var_lib_netgen", "/var/lib/netgen"),
-        ("opt_netgen", "/opt/netgen-server"),
-    ):
-        try:
-            _u = _shutil.disk_usage(_path)
-            disk[_label] = {
-                # v0.5.330: stash raw bytes so the "Disk critical:
-                # X MB free" formatter can drop to KB/bytes when
-                # free < 1 MB (integer-divide otherwise floors to 0
-                # → operator can't tell 0-bytes from 900-KB).
-                "free_bytes": _u.free,
-                "free_mb": _u.free // (1024 * 1024),
-                "total_mb": _u.total // (1024 * 1024),
-            }
-        except Exception:
-            disk[_label] = None
-    # Operator-requested (Jun 10): enumerate every real mounted
-    # filesystem so the dashboard shows per-disk free/total, not
-    # just the three netgen-relevant paths.
-    mounts = []
-    try:
-        # Skip pseudo-FS types — they're not "disks" in the
-        # operator's mental model.
-        _skip_types = {
-            "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup",
-            "cgroup2", "pstore", "bpf", "tracefs", "debugfs",
-            "securityfs", "configfs", "fusectl", "mqueue",
-            "hugetlbfs", "ramfs", "rpc_pipefs", "autofs",
-            "binfmt_misc", "selinuxfs", "fuse.snapfuse",
-            "fuse.gvfsd-fuse", "nsfs", "overlay", "squashfs",
-        }
-        _seen_devices = set()
-        with open("/proc/mounts") as _mf:
-            for line in _mf:
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                device, mountpoint, fstype = parts[0], parts[1], parts[2]
-                if fstype in _skip_types:
-                    continue
-                # Dedupe bind mounts pointing at the same device.
-                if device.startswith("/dev/") and device in _seen_devices:
-                    continue
-                _seen_devices.add(device)
-                # Filter to mountpoints rooted in / (skip
-                # /var/lib/docker/overlay2/* containers).
-                if "/docker/" in mountpoint or "/containers/" in mountpoint:
-                    continue
-                try:
-                    _u = _shutil.disk_usage(mountpoint)
-                except Exception:
-                    continue
-                mounts.append({
-                    "mountpoint": mountpoint,
-                    "device": device,
-                    "fstype": fstype,
-                    "total_mb": _u.total // (1024 * 1024),
-                    "free_mb": _u.free // (1024 * 1024),
-                    "used_pct": (
-                        int(100 * (_u.total - _u.free) / _u.total)
-                        if _u.total else 0
-                    ),
-                })
-        # Sort largest-first so the boot disk floats to the top.
-        mounts.sort(key=lambda m: -m["total_mb"])
-        # Cap to 16 entries — enterprise boxes with many LUNs
-        # don't need to spam the dashboard.
-        if len(mounts) > 16:
-            mounts = mounts[:16]
-    except Exception as _de:
-        logging.debug(f"[DISK] /proc/mounts read failed: {_de}")
-    disk["mounts"] = mounts
-    # Operator-requested (Jun 10): show ALL block devices on the
-    # server, not just mounted partitions. lsblk -J emits a JSON
-    # tree of devices + their children (partitions). We flatten
-    # to a list with name / size / type / fstype / mountpoint /
-    # parent so the dashboard can group partitions under their
-    # parent disk.
-    block_devices = []
-    try:
-        _r = subprocess.run(
-            ["lsblk", "-J", "-b",
-             "-o", "NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,SERIAL"],
-            capture_output=True, text=True, timeout=4,
-        )
-        if _r.returncode == 0 and _r.stdout.strip():
-            import json as _json
-            _bd = _json.loads(_r.stdout)
-            def _walk(nodes, parent=None):
-                for n in nodes or []:
-                    if not isinstance(n, dict):
-                        continue
-                    name = n.get("name") or ""
-                    if not name:
-                        continue
-                    # Skip loop devices + ramdisks — operator
-                    # cares about real disks + partitions.
-                    if name.startswith("loop") or name.startswith("ram"):
-                        continue
-                    try:
-                        size = int(n.get("size") or 0)
-                    except (TypeError, ValueError):
-                        size = 0
-                    entry = {
-                        "name": name,
-                        "parent": parent,
-                        "type": n.get("type") or "",
-                        "size_bytes": size,
-                        "fstype": n.get("fstype") or "",
-                        "mountpoint": n.get("mountpoint") or "",
-                        "model": (n.get("model") or "").strip(),
-                        "serial": (n.get("serial") or "").strip(),
-                    }
-                    block_devices.append(entry)
-                    _walk(n.get("children"), parent=name)
-            _walk(_bd.get("blockdevices"))
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
-    except Exception as _be:
-        logging.debug(f"[DISK] lsblk failed: {_be}")
-    # Cap to a sane upper bound.
-    disk["block_devices"] = block_devices[:64]
+    disk = dict(checks["folders"] or {
+        "tmp": None, "var_lib_netgen": None, "opt_netgen": None})
+    disk["mounts"] = checks["mounts"] or []
+    disk["block_devices"] = checks["block_devices"] or []
     out["disk"] = disk
+    out["disks"] = checks["disks"] or []
     # Stash disk warnings — the main `issues` list isn't created
     # until later in the function. Merged in below.
     # v0.5.85 hot-fix: `disk` now has a "mounts" key (list) too,
@@ -23364,64 +24838,10 @@ def api_admin_health():
                 f"Disk low: {_label} only {_info['free_mb']} MB free"
             )
 
-    # v0.5.74 (audit F6): RDMA stack status.
-    # Pre-fix /api/admin/health surfaced DPDK / vfio / hugepages /
-    # tx_worker / IOMMU but NOTHING about RDMA. The admin console
-    # couldn't tell the operator if perftest was installed, if the
-    # RDMA modules were loaded, or if any HCA ports were active —
-    # they had to poll /api/rdma/devices + something we didn't have
-    # for module state.
-    rdma = {
-        "perftest_installed": False,
-        "tools": {},
-        "modules_loaded": {},
-        "hca_count": 0,
-        "ports_active": 0,
-        "ports_total": 0,
+    out["rdma"] = checks["rdma"] or {
+        "perftest_installed": False, "tools": {}, "modules_loaded": {},
+        "hca_count": 0, "ports_active": 0, "ports_total": 0,
     }
-    try:
-        # perftest CLI tools — same list install_rdma.sh installs.
-        for tool in ("ib_send_bw", "ib_write_bw", "ib_read_bw",
-                     "ib_send_lat", "rping"):
-            import shutil as _sh
-            rdma["tools"][tool] = bool(_sh.which(tool))
-        rdma["perftest_installed"] = rdma["tools"].get(
-            "ib_send_bw", False
-        )
-        # RDMA kernel modules — same list install_rdma.sh writes
-        # to /etc/modules-load.d/netgen-rdma.conf (v0.5.62 sync'd
-        # this to the canonical set).
-        for mod in ("ib_uverbs", "rdma_cm", "rdma_ucm",
-                    "ib_umad", "iw_cm"):
-            rdma["modules_loaded"][mod] = _module_loaded(mod)
-        # HCA + port count from /sys/class/infiniband.
-        try:
-            _ib_root = "/sys/class/infiniband"
-            if os.path.isdir(_ib_root):
-                _hcas = [
-                    h for h in os.listdir(_ib_root)
-                    if os.path.isdir(os.path.join(_ib_root, h))
-                ]
-                rdma["hca_count"] = len(_hcas)
-                for hca in _hcas:
-                    _ports_dir = os.path.join(_ib_root, hca, "ports")
-                    if not os.path.isdir(_ports_dir):
-                        continue
-                    for port in os.listdir(_ports_dir):
-                        rdma["ports_total"] += 1
-                        try:
-                            with open(os.path.join(_ports_dir, port, "state")) as _sf:
-                                state = _sf.read().strip()
-                            # State format: "4: ACTIVE" / "1: DOWN"
-                            if "ACTIVE" in state.upper():
-                                rdma["ports_active"] += 1
-                        except Exception:
-                            pass
-        except Exception:
-            pass
-    except Exception as _re:
-        logging.debug(f"[ADMIN HEALTH] RDMA probe failed: {_re}")
-    out["rdma"] = rdma
 
     # v0.5.69 (audit H1): version-vs-target match for libdpdk.
     # The install_dpdk.sh script targets 23.11 (v0.5.61 added the
@@ -23462,7 +24882,9 @@ def api_admin_health():
         # vfio is deliberately NOT checked here: vfio_pci is
         # frequently a builtin the module probe can't see, which would
         # produce spurious amber on a perfectly healthy DPDK host.
-        if int(out["hugepages"].get("total", 0) or 0) == 0:
+        # "total" counts only pages of the server's standard size.
+        if not (out["hugepages"].get("total")
+                or any((out["hugepages"].get("per_size") or {}).values())):
             issues.append("DPDK installed but no hugepages allocated")
         elif not out["hugepages"].get("mounted"):
             # v0.5.69 (audit H1): hugepages allocated but mount
@@ -23472,7 +24894,8 @@ def api_admin_health():
         if not out["tx_worker"].get("present"):
             issues.append("DPDK installed but tx_worker binary missing")
     # v0.5.74 (audit F6): RDMA degraded-state checks.
-    if out["rdma"].get("perftest_installed"):
+    if out["rdma"].get("perftest_installed") and \
+            out["rdma"].get("usable", True):
         _miss_mods = [
             m for m, loaded in out["rdma"]["modules_loaded"].items()
             if not loaded
@@ -23499,6 +24922,26 @@ def api_admin_health():
     out["issues"] = issues
     out["degraded"] = bool(issues)
     out["health"] = "degraded" if issues else "healthy"
+
+    # The same things in words, for the page. `issues` stays as released
+    # clients know it.
+    services = checks["services"] or {}
+    out["engine"] = {
+        **(checks["engine"] or admin_status.no_engine(
+            "Docker did not answer in time.")),
+        "containerd": services.get("containerd"),
+        "docker_service": services.get("docker"),
+    }
+    out["dpdk"]["vendor_copy"] = vendor_copy
+    out["hugepages"]["saved"] = _hugepages.saved_for_next_start()
+    out["dpdk"]["ready"], out["dpdk"]["next_step"] = (
+        admin_status.dpdk_next_step(out, vendor_copy))
+    out["build"] = checks["build"]
+    out["auth_required"] = _login_needed()
+    if checks["memory"]:
+        not_read.append(("bad", "dpdk", checks["memory"]))
+    out["problems"] = admin_status.problems(out, late, not_read)
+    out["summary"] = admin_status.summary(out["problems"])
 
     return jsonify(out)
 
@@ -23607,6 +25050,7 @@ def api_rdma_probe():
 
 
 @app.route("/api/rdma/test_ifaces/validate", methods=["POST"])
+@require_role("viewer")
 def api_rdma_test_ifaces_validate():
     """Validate operator-proposed (iface, CIDR) entries WITHOUT
     applying. Returns the same shape `apply` would refuse —
@@ -23630,6 +25074,7 @@ def api_rdma_test_ifaces_validate():
 
 
 @app.route("/api/rdma/test_ifaces/configure", methods=["POST"])
+@require_role("operator")
 def api_rdma_test_ifaces_configure():
     """Apply runtime test IPs. Always validates first; refuses
     apply on any error-severity issue. On success returns the
@@ -23664,6 +25109,7 @@ def api_rdma_test_ifaces_configure():
 
 
 @app.route("/api/rdma/test_ifaces/cleanup", methods=["POST"])
+@require_role("operator")
 def api_rdma_test_ifaces_cleanup():
     """Undo a configure. `state_id` cleans one record; omit it to
     clean ALL netgen-applied test IPs (operator-triggered
@@ -24009,44 +25455,11 @@ def api_admin_install_dpdk():
         or (request.get_json(silent=True) or {}).get("force") is True
     )
     with _ADMIN_INSTALL_LOCK:
-        proc = _ADMIN_INSTALL_STATE.get("process")
-        if proc and proc.poll() is None:
-            if force:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                logging.warning(
-                    "[ADMIN INSTALL DPDK] force-killed previous "
-                    "install process (was wedged?)"
-                )
-            else:
-                return jsonify({
-                    "error": "DPDK install is already running",
-                    "log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-                    "hint": "pass ?force=1 to terminate the wedged install",
-                }), 409
-
-        # v0.5.71 (audit M3): mutual exclusion with install_rdma.
-        # Both invoke apt-get install which contends on dpkg lock;
-        # parallel runs block each other for minutes and the
-        # progress UI looks frozen. Now inside the same lock so
-        # the check is coherent with the RDMA spawn site (also
-        # gated by _ADMIN_INSTALL_LOCK in v0.5.93+).
-        rdma_proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        if rdma_proc and rdma_proc.poll() is None:
-            return jsonify({
-                "error": (
-                    "RDMA install is in progress; both install paths "
-                    "contend on the dpkg lock. Wait for RDMA to "
-                    "finish, then retry."
-                ),
-                "rdma_log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-            }), 409
+        # One at a time, RDMA and the netgen upgrade included: they all
+        # wait for the same package lock (v0.5.71).
+        refused = _install_refusal("dpdk", force)
+        if refused:
+            return refused
 
     # v0.5.71 (audit M5): prune /tmp install logs older than 7
     # days. Pre-fix one log file per install accumulated forever
@@ -24162,6 +25575,10 @@ def api_admin_install_dpdk():
         # use --wait (server stays alive during install, no need
         # for detached state tracking).
         cmd = ["bash", script, "--auto"]
+        unit_name = None
+        exit_code_path = _exit_code_path("dpdk")
+        if exit_code_path:
+            cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
         if systemd_run:
             # v0.5.370 (audit systemd-run-unit-name-collision):
@@ -24182,6 +25599,10 @@ def api_admin_install_dpdk():
                 "--setenv=DEBIAN_PRIORITY=critical",
                 "--",
             ] + cmd
+        # The script keeps a DPDK that is already here. The page asks for a
+        # new build when the user wants one or the version does not fit.
+        if (request.get_json(silent=True) or {}).get("rebuild") is True:
+            cmd.append("--rebuild")
         # v0.5.77 (audit endpoint #1): re-check + spawn + commit
         # state under _ADMIN_INSTALL_LOCK to close the check-then-
         # set TOCTOU window. Pre-fix two parallel POSTs both saw
@@ -24189,26 +25610,18 @@ def api_admin_install_dpdk():
         # this point, both spawned — second overwrote first's
         # state dict, orphaning the first process.
         with _ADMIN_INSTALL_LOCK:
-            _proc_now = _ADMIN_INSTALL_STATE.get("process")
-            if _proc_now and _proc_now.poll() is None:
-                return jsonify({
-                    "error": (
-                        "another install began while we were "
-                        "preparing this one"
-                    ),
-                    "log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-                }), 409
+            refused = _install_refusal("dpdk", False)
+            if refused:
+                return refused
             new_proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh, stderr=subprocess.STDOUT,
                 env=env, start_new_session=True,
             )
-            _ADMIN_INSTALL_STATE["process"] = new_proc
-            _ADMIN_INSTALL_STATE["log_path"] = log_path
-            _ADMIN_INSTALL_STATE["started_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_STATE["finished_at"] = None
-            _ADMIN_INSTALL_STATE["return_code"] = None
+            _install_started("dpdk", new_proc, log_path, unit_name,
+                             exit_code_path, force)
     except Exception as e:
+        _admin_audit("install_dpdk", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch install: {e}"}), 500
 
     return jsonify({
@@ -24342,15 +25755,7 @@ def api_admin_install_dpdk_log():
             "log_size": 0, "phase": None,
         })
 
-    proc = _ADMIN_INSTALL_STATE.get("process")
-    running = bool(proc and proc.poll() is None)
-    return_code = None
-    if proc is not None and not running:
-        return_code = proc.poll()
-        if _ADMIN_INSTALL_STATE.get("finished_at") is None:
-            import datetime as _dt
-            _ADMIN_INSTALL_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_STATE["return_code"] = return_code
+    running, return_code = _install_result("dpdk")
 
     # Incremental fetch: ?offset=N returns just the new bytes.
     try:
@@ -24536,6 +25941,10 @@ _ADMIN_UPGRADE_STATE = {
 # write thread) could double-Popen pip.
 _ADMIN_UPGRADE_LOCK = threading.Lock()
 
+# An upgrade that ended before this has nothing to restart: this process
+# already runs its version.
+_PROCESS_STARTED = psutil.Process().create_time()
+
 # v0.5.23: state file the server reloads on startup. We need this
 # because the upgrade now intentionally restarts the server (via
 # netgen-upgrade's own systemctl call) — the post-restart server's
@@ -24582,7 +25991,9 @@ def _admin_upgrade_load():
         for k in (
             "log_path", "wheel_path", "wheel_name", "started_at",
             "finished_at", "return_code", "restart_scheduled",
-            "systemd_unit",
+            # Without the mode, the restarted server took a finished
+            # tarball upgrade for a plain one and restarted once more.
+            "systemd_unit", "upgrade_mode",
         ):
             if k in data:
                 _ADMIN_UPGRADE_STATE[k] = data[k]
@@ -24644,6 +26055,12 @@ def _infer_upgrade_rc_from_log(log_path: str) -> Optional[int]:
             _tail = f.read().decode("utf-8", errors="replace")
     except Exception:
         return None
+    # netgen-upgrade says so itself when all its steps worked. pip's own
+    # success line comes before steps that can still fail.
+    if "netgen-server upgrade complete." in _tail:
+        return 0
+    if re.search(r"^\[ERROR\] ", _tail, re.MULTILINE):
+        return 1
     if "Successfully installed ostg-trafficgen" in _tail or \
        "Successfully installed ostg_trafficgen" in _tail or \
        "[upgrade] verify: ok" in _tail:
@@ -24682,20 +26099,81 @@ def _systemd_unit_state(unit: str):
         return (False, None)
     if is_active in ("active", "activating", "reloading"):
         return (True, None)
-    # Unit has exited (inactive / failed / collected). Pull
-    # ExecMainStatus for the actual rc. After --collect the unit
-    # is gone — that's still "not running" with unknown rc.
+    # The unit has ended. systemd forgets it at once (--collect) and then
+    # answers ExecMainStatus=0 for the unknown name, which is no result.
     try:
-        rc_str = subprocess.run(
-            ["systemctl", "show", unit, "--property=ExecMainStatus"],
+        shown = subprocess.run(
+            ["systemctl", "show", unit, "--property=ExecMainStatus",
+             "--property=LoadState"],
             capture_output=True, text=True, timeout=4,
-        ).stdout.strip()
-        if "=" in rc_str:
-            rc = int(rc_str.split("=", 1)[1])
-            return (False, rc)
+        ).stdout
+        props = dict(line.split("=", 1) for line in shown.splitlines()
+                     if "=" in line)
+        if props.get("LoadState") == "not-found":
+            return (False, None)
+        if "ExecMainStatus" in props:
+            return (False, int(props["ExecMainStatus"]))
     except Exception:
         pass
     return (False, None)
+
+
+_UPGRADE_UPLOAD_DIR = "/var/lib/netgen-server/upgrade"
+
+# Folders of the uploads that are being received or checked right now.
+_UPGRADE_UPLOADS = set()
+
+
+def _new_upgrade_dir():
+    """A new private folder for one uploaded package.
+
+    Older folders stay: a running upgrade may install from one of them.
+    """
+    import tempfile
+    # Under the lock: an upgrade that starts now must not find the folder
+    # before it is on the list.
+    with _ADMIN_UPGRADE_LOCK:
+        try:
+            os.makedirs(_UPGRADE_UPLOAD_DIR, mode=0o700, exist_ok=True)
+            os.chmod(_UPGRADE_UPLOAD_DIR, 0o700)
+            folder = tempfile.mkdtemp(dir=_UPGRADE_UPLOAD_DIR)
+        except OSError:
+            # Not running as root. mkdtemp makes a private folder here too.
+            folder = tempfile.mkdtemp(prefix="netgen_upgrade_")
+        _UPGRADE_UPLOADS.add(folder)
+    return folder
+
+
+def _delete_folder(path):
+    import shutil
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _delete_old_upgrades(keep):
+    """Delete the packages of earlier upgrades. The caller holds
+    _ADMIN_UPGRADE_LOCK and has just started the upgrade in `keep`, so no
+    other one is running."""
+    try:
+        names = os.listdir(_UPGRADE_UPLOAD_DIR)
+    except OSError:
+        return
+    for name in names:
+        folder = os.path.join(_UPGRADE_UPLOAD_DIR, name)
+        if folder != keep and folder not in _UPGRADE_UPLOADS:
+            _delete_folder(folder)
+
+
+def _exit_code_path(kind):
+    """File for the exit code of an install, or None if it can't be kept."""
+    folder = os.path.dirname(_ADMIN_INSTALL_STATE_FILE)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"install-{kind}.exit-code")
+        if os.path.exists(path):
+            os.unlink(path)
+        return path
+    except OSError:
+        return None
 
 
 def _allowed_wheel_name(name: str) -> bool:
@@ -24723,11 +26201,17 @@ def _allowed_wheel_name(name: str) -> bool:
 
 _ADMIN_INSTALL_RDMA_STATE = {
     "process": None,
+    "systemd_unit": None,
+    "exit_code_path": None,
     "log_path": None,
     "started_at": None,
     "finished_at": None,
     "return_code": None,
 }
+
+
+# Both install states exist from here on; bring back the last results.
+_install_state_load()
 
 
 @app.route("/api/admin/install_rdma", methods=["POST"])
@@ -24756,38 +26240,9 @@ def api_admin_install_rdma():
         or (request.get_json(silent=True) or {}).get("force") is True
     )
     with _ADMIN_INSTALL_LOCK:
-        proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-        if proc and proc.poll() is None:
-            if force:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                logging.warning(
-                    "[ADMIN INSTALL RDMA] force-killed previous install"
-                )
-            else:
-                return jsonify({
-                    "error": "RDMA install is already running",
-                    "log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-                    "hint": "pass ?force=1 to terminate the wedged install",
-                }), 409
-
-        # Mutual exclusion with install_dpdk (dpkg-lock contention).
-        dpdk_proc = _ADMIN_INSTALL_STATE.get("process")
-        if dpdk_proc and dpdk_proc.poll() is None:
-            return jsonify({
-                "error": (
-                    "DPDK install is in progress; both install paths "
-                    "contend on the dpkg lock. Wait for DPDK to "
-                    "finish, then retry."
-                ),
-                "dpdk_log_path": _ADMIN_INSTALL_STATE.get("log_path"),
-            }), 409
+        refused = _install_refusal("rdma", force)
+        if refused:
+            return refused
 
     # Same self-heal pattern as install_dpdk — wheel is the canonical
     # source for resources/dpdk/install_rdma.sh.
@@ -24827,6 +26282,10 @@ def api_admin_install_rdma():
         # systemd-run --wait --pipe --collect so install_rdma.sh
         # runs in a fresh transient unit with vanilla defaults.
         cmd = ["bash", script, "--auto"]
+        unit_name = None
+        exit_code_path = _exit_code_path("rdma")
+        if exit_code_path:
+            cmd = _keep_exit_code(cmd, exit_code_path)
         systemd_run = _systemd_run_available()
         if systemd_run:
             # v0.5.370 (audit systemd-run-unit-name-collision):
@@ -24857,27 +26316,19 @@ def api_admin_install_rdma():
             # lock-protected check then blocked on log_fh.open
             # could be racing another POST through. Re-verify
             # that no install is now running before spawning.
-            _existing = _ADMIN_INSTALL_RDMA_STATE.get("process")
-            if _existing and _existing.poll() is None and not force:
-                try:
-                    log_fh.close()
-                except Exception:
-                    pass
-                return jsonify({
-                    "error": "RDMA install is already running",
-                    "log_path": _ADMIN_INSTALL_RDMA_STATE.get("log_path"),
-                }), 409
+            refused = _install_refusal("rdma", False)
+            if refused:
+                log_fh.close()
+                return refused
             new_proc = subprocess.Popen(
                 cmd,
                 stdout=log_fh, stderr=subprocess.STDOUT,
                 env=env, start_new_session=True,
             )
-            _ADMIN_INSTALL_RDMA_STATE["process"] = new_proc
-            _ADMIN_INSTALL_RDMA_STATE["log_path"] = log_path
-            _ADMIN_INSTALL_RDMA_STATE["started_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_RDMA_STATE["finished_at"] = None
-            _ADMIN_INSTALL_RDMA_STATE["return_code"] = None
+            _install_started("rdma", new_proc, log_path, unit_name,
+                             exit_code_path, force)
     except Exception as e:
+        _admin_audit("install_rdma", rc="fail", force=force)
         return jsonify({"error": f"Failed to launch RDMA install: {e}"}), 500
 
     return jsonify({
@@ -24904,15 +26355,7 @@ def api_admin_install_rdma_log():
             "running": False, "log": "", "log_path": None, "log_size": 0,
         })
 
-    proc = _ADMIN_INSTALL_RDMA_STATE.get("process")
-    running = bool(proc and proc.poll() is None)
-    return_code = None
-    if proc is not None and not running:
-        return_code = proc.poll()
-        if _ADMIN_INSTALL_RDMA_STATE.get("finished_at") is None:
-            import datetime as _dt
-            _ADMIN_INSTALL_RDMA_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_INSTALL_RDMA_STATE["return_code"] = return_code
+    running, return_code = _install_result("rdma")
 
     # Read entire log — install_rdma logs are tiny (a few KB).
     log_size = 0
@@ -24951,13 +26394,24 @@ def api_admin_upgrade_wheel():
     # window. The Popen and state mutation further down also
     # re-acquire it. Same pattern as install_dpdk's mutex.
     with _ADMIN_UPGRADE_LOCK:
-        proc = _ADMIN_UPGRADE_STATE.get("process")
-        if proc is not None and proc.poll() is None:
-            return jsonify({
-                "ok": False,
-                "error": "Upgrade already in progress",
-                "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-            }), 409
+        # Force does not push a running upgrade aside: two at once leave
+        # a half installed server.
+        busy = _busy_refusal("upgrade", can_force=False)
+        if busy:
+            busy["error"] = "Upgrade already in progress"
+            busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
+            return _refused("upgrade", [busy])
+    work, other_job = _running_work(), _busy()
+    options = {"force": (request.form.get("force") or
+                         request.args.get("force") or "").lower()
+               in ("1", "true")}
+    refused = _refuse_stop(
+        "upgrade", options, work,
+        "shows no new status until the server is back"
+        if work["devices"] == 1 else
+        "show no new status until the server is back")
+    if refused:
+        return refused
 
     if "wheel" not in request.files:
         return jsonify({"ok": False, "error": "Missing 'wheel' file field"}), 400
@@ -24989,9 +26443,19 @@ def api_admin_upgrade_wheel():
 
     # Persist the wheel to a stable path before kicking pip — pip needs a
     # filesystem path, not a Werkzeug file stream.
-    wheel_dir = "/tmp/netgen_upgrade"
-    os.makedirs(wheel_dir, exist_ok=True)
+    # The folder is private and new each time: in a shared one another
+    # user could swap the file between the check and the install.
+    wheel_dir = _new_upgrade_dir()
     wheel_path = os.path.join(wheel_dir, safe_name)
+
+    @after_this_request
+    def _upload_done(response):
+        _UPGRADE_UPLOADS.discard(wheel_dir)
+        if _ADMIN_UPGRADE_STATE.get("wheel_path") != wheel_path:
+            # Refused or not a netgen package: nobody installs from here.
+            _delete_folder(wheel_dir)
+        return response
+
     f.save(wheel_path)
 
     # v0.5.68 (audit C4): cheap zipfile sanity check + project-
@@ -25018,6 +26482,11 @@ def api_admin_upgrade_wheel():
                 raise ValueError(
                     f"wheel is for project {_project!r}, expected 'ostg-trafficgen'"
                 )
+            # From the package: the file name is whatever was typed.
+            wheel_version = next(
+                (_ln.split(":", 1)[1].strip()
+                 for _ln in _metadata.splitlines()
+                 if _ln.lower().startswith("version:")), "")
     except Exception as _ze:
         try:
             os.unlink(wheel_path)
@@ -25028,13 +26497,17 @@ def api_admin_upgrade_wheel():
             "error": f"Wheel content validation failed: {_ze}",
         }), 400
 
+    import hashlib as _hashlib
+    with open(wheel_path, "rb") as _wf:
+        wheel_sha256 = _hashlib.sha256(_wf.read()).hexdigest()
+
+    # Emptied further down, once it is sure that no upgrade writes to it.
     log_path = "/var/log/netgen-upgrade.log"
     try:
-        log_fh = open(log_path, "wb", buffering=0)
+        open(log_path, "ab").close()
     except PermissionError:
         # Fallback when /var/log isn't writable (non-root run, container, ...)
         log_path = os.path.join(wheel_dir, "upgrade.log")
-        log_fh = open(log_path, "wb", buffering=0)
 
     # v0.5.6: prefer the v0.5.0+ tarball's bundled netgen-upgrade
     # script if it exists — it runs pip inside the bundled venv,
@@ -25130,30 +26603,23 @@ def api_admin_upgrade_wheel():
         ] + cmd
         upgrade_mode = upgrade_mode + "+detached"
 
-    log_fh.write(f"[upgrade] {_dt.datetime.now().isoformat()} cmd: {' '.join(cmd)}\n".encode())
-    log_fh.write(f"[upgrade] wheel: {wheel_path} ({os.path.getsize(wheel_path)} bytes)\n".encode())
-    log_fh.write(f"[upgrade] mode: {upgrade_mode}\n".encode())
-    log_fh.write(f"[upgrade] python: {sys.executable}\n".encode())
-    if systemd_unit:
-        log_fh.write(f"[upgrade] systemd_unit: {systemd_unit}\n".encode())
-    log_fh.flush()
-
     # v0.5.93 (audit M5): re-take the lock for Popen + state
     # update so a concurrent POST can't slip between our
     # original check and this point.
     with _ADMIN_UPGRADE_LOCK:
-        # Defense-in-depth re-check.
-        _existing = _ADMIN_UPGRADE_STATE.get("process")
-        if _existing is not None and _existing.poll() is None:
-            try:
-                log_fh.close()
-            except Exception:
-                pass
-            return jsonify({
-                "ok": False,
-                "error": "Upgrade already in progress",
-                "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-            }), 409
+        # Another upload may have started an upgrade meanwhile.
+        busy = _busy_refusal("upgrade", can_force=False)
+        if busy:
+            busy["error"] = "Upgrade already in progress"
+            busy["started_at"] = _ADMIN_UPGRADE_STATE.get("started_at")
+            return _refused("upgrade", [busy])
+        log_fh = open(log_path, "wb", buffering=0)
+        log_fh.write(f"[upgrade] {_dt.datetime.now().isoformat()} cmd: {' '.join(cmd)}\n".encode())
+        log_fh.write(f"[upgrade] wheel: {wheel_path} ({os.path.getsize(wheel_path)} bytes)\n".encode())
+        log_fh.write(f"[upgrade] mode: {upgrade_mode}\n".encode())
+        log_fh.write(f"[upgrade] python: {sys.executable}\n".encode())
+        if systemd_unit:
+            log_fh.write(f"[upgrade] systemd_unit: {systemd_unit}\n".encode())
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -25163,6 +26629,9 @@ def api_admin_upgrade_wheel():
             )
         except Exception as e:
             log_fh.close()
+            _admin_audit("upgrade", safe_name, rc="fail",
+                         version=wheel_version, sha256=wheel_sha256,
+                         force=options["force"])
             return jsonify({"ok": False, "error": f"Failed to spawn pip: {e}"}), 500
 
         _ADMIN_UPGRADE_STATE.update({
@@ -25183,9 +26652,18 @@ def api_admin_upgrade_wheel():
             "upgrade_mode": upgrade_mode,
         })
         _admin_upgrade_persist()
+        _delete_old_upgrades(keep=wheel_dir)
+    _watch_upgrade()
+    _admin_audit("upgrade", safe_name, rc="ok",
+                 version=wheel_version, sha256=wheel_sha256,
+                 force=options["force"], busy=other_job["kind"] or "-",
+                 **work)
 
     return jsonify({
         "ok": True,
+        "sha256": wheel_sha256,
+        **work,
+        "busy": other_job,
         "pid": proc.pid,
         "log_path": log_path,
         "wheel_name": f.filename,
@@ -25194,109 +26672,95 @@ def api_admin_upgrade_wheel():
     })
 
 
+def _note_upgrade_end():
+    """Keep the result of an upgrade that has ended, and restart this
+    server when nothing else does. False while it runs."""
+    # The lock is held from the question to the note, so that the end of
+    # one upgrade is never noted for the next one.
+    with _ADMIN_UPGRADE_LOCK:
+        state = _ADMIN_UPGRADE_STATE
+        if state.get("finished_at") or not (
+                state.get("process") is not None
+                or state.get("systemd_unit")):
+            return True
+        running, return_code = _job_result("upgrade")
+        if running:
+            return False
+        log_path = state.get("log_path") or ""
+        try:
+            already_new = os.path.getmtime(log_path) < _PROCESS_STARTED
+        except OSError:
+            already_new = False
+        state["finished_at"] = datetime.now().isoformat()
+        state["return_code"] = return_code
+
+        # v0.5.368 (audit upgrade-wheel-legacy-no-restart): only the
+        # tarball helper (/opt/netgen-server/bin/netgen-upgrade) restarts
+        # the server itself. Every other way runs plain pip, which leaves
+        # the old code in memory while /api/health already reads the new
+        # version from disk.
+        _upgrade_mode = state.get("upgrade_mode") or ""
+        _helper_restarts = _upgrade_mode.startswith("tarball:")
+        restart = return_code == 0 and not _helper_restarts and \
+            not already_new and not state.get("restart_scheduled")
+        if return_code == 0:
+            # The client now waits for /api/health, not for more log lines.
+            state["restart_scheduled"] = True
+        _admin_upgrade_persist()
+        if restart:
+            try:
+                with open(log_path, "ab") as lf:
+                    lf.write(b"[upgrade] pip ok; scheduling systemctl restart in 2s\n")
+                # Detached shell so the restart survives this process dying
+                subprocess.Popen(
+                    ["sh", "-c", "sleep 2 && systemctl restart netgen-server"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except Exception as e:
+                logging.error(f"[UPGRADE] restart not started: {e}")
+    return True
+
+
+def _watch_upgrade():
+    """Wait for the end of the upgrade. In its own thread and not when
+    somebody reads the log: reading must not restart the server."""
+    def watch():
+        while True:
+            try:
+                if _note_upgrade_end():
+                    return
+            except Exception as exc:
+                logging.warning(f"[UPGRADE] its state is not known: {exc}")
+            time.sleep(1)
+    threading.Thread(target=watch, name="upgrade-watch", daemon=True).start()
+
+
 @app.route("/api/admin/upgrade_wheel/log", methods=["GET"])
 # v0.5.370 (audit upgrade-wheel-log-viewer-role-elevation): pre-fix
 # this GET was `@require_role("viewer")` because the response body
 # leaks wheel paths / pip output that a viewer role documented for
-# observability could see. But the SAME handler ALSO schedules a
-# `systemctl restart netgen-server` when it detects pip
-# completion (v0.5.368 legacy-path fix). Viewer role → viewer can
-# trigger a service restart just by polling the log. Bump to
-# operator; viewer's read-only observability is best served by
-# /api/health which we now also emit `running_version` +
-# `restart_pending` on (v0.5.370 B8) so they can tell whether an
-# upgrade landed without needing the pip log at all.
+# observability could see. Bump to operator; viewer's read-only
+# observability is best served by /api/health which we now also emit
+# `running_version` + `restart_pending` on (v0.5.370 B8) so they can
+# tell whether an upgrade landed without needing the pip log at all.
 @require_role("operator")
 def api_admin_upgrade_wheel_log():
-    """Tail the upgrade log + report status. Triggers restart when pip done."""
+    """Tail the upgrade log + report status. Changes nothing:
+    _watch_upgrade notes the end and restarts the server."""
     log_path = _ADMIN_UPGRADE_STATE.get("log_path")
     if not log_path or not os.path.isfile(log_path):
         return jsonify({"running": False, "log": "", "log_path": None})
 
-    # v0.5.23: when the upgrade was spawned via systemd-run, track
-    # status via systemctl (the Popen handle reflects only
-    # systemd-run's dispatcher exit, not the actual pip process).
-    # When systemd_unit is None we fall back to proc.poll() — both
-    # the legacy code path and the not-as-root code path land here.
-    systemd_unit = _ADMIN_UPGRADE_STATE.get("systemd_unit")
-    proc = _ADMIN_UPGRADE_STATE.get("process")
-    if systemd_unit:
-        running, return_code = _systemd_unit_state(systemd_unit)
-        # v0.5.370 (audit upgrade-wheel-legacy-detached-restart):
-        # `systemd-run --no-block --collect` reaps the unit as
-        # soon as it exits, so ExecMainStatus is gone by the
-        # time we poll — `_systemd_unit_state` returns
-        # (False, None). Pre-fix the v0.5.368 restart branch then
-        # never fired (`return_code == 0` was False on None),
-        # and the legacy+detached path reproduced the exact
-        # v0.5.368 lie. Fall back to a log-body inspection —
-        # pip's "Successfully installed" line is definitive.
-        if not running and return_code is None:
-            _log_rc = _infer_upgrade_rc_from_log(log_path)
-            if _log_rc is not None:
-                return_code = _log_rc
-    else:
-        running = bool(proc and proc.poll() is None)
-        return_code = None
-        if proc is not None and not running:
-            return_code = proc.poll()
-
-    if not running and _ADMIN_UPGRADE_STATE.get("finished_at") is None:
-        # Only stamp finished_at once we genuinely have a tracked
-        # exit (proc handle, or systemd_unit set). If both are
-        # absent we're in the post-reload "no upgrade ever
-        # started" state — leave finished_at None.
-        if proc is not None or systemd_unit:
-            import datetime as _dt
-            _ADMIN_UPGRADE_STATE["finished_at"] = _dt.datetime.now().isoformat()
-            _ADMIN_UPGRADE_STATE["return_code"] = return_code
-
-            # v0.5.368 (audit upgrade-wheel-legacy-no-restart):
-            # pre-fix, the restart-decision keyed off `systemd_unit`:
-            # if set, we assumed "the netgen-upgrade helper script
-            # will restart the server itself" and did nothing. That's
-            # only true for the tarball path
-            # (`upgrade_mode = "tarball:netgen-upgrade"`, which
-            # actually runs `/opt/netgen-server/bin/netgen-upgrade`).
-            # For the legacy path (`upgrade_mode = "legacy:system-
-            # pip+…"`, which srv04's system-pip layout uses), the
-            # systemd-run wrap runs RAW pip — pip installs the wheel
-            # to disk and exits. NO restart. The running process
-            # keeps the old code in memory; `/api/health` LIES about
-            # the version because it reads on-disk metadata; the
-            # client polls health, sees the new version, declares
-            # "upgrade verified", and hands control back to a
-            # server still running the pre-upgrade code.
-            # Fix: schedule the restart whenever `upgrade_mode`
-            # starts with `legacy:` — the raw-pip path has no
-            # helper, so netgen-server must trigger its own restart.
-            # Skip only when the tarball helper is in charge.
-            _upgrade_mode = _ADMIN_UPGRADE_STATE.get("upgrade_mode") or ""
-            _helper_restarts = _upgrade_mode.startswith("tarball:")
-            if return_code == 0 and not _helper_restarts and \
-                    not _ADMIN_UPGRADE_STATE.get("restart_scheduled"):
-                _ADMIN_UPGRADE_STATE["restart_scheduled"] = True
-                try:
-                    with open(log_path, "ab") as lf:
-                        lf.write(b"[upgrade] pip ok; scheduling systemctl restart in 2s\n")
-                    # Detached shell so the restart survives this process dying
-                    subprocess.Popen(
-                        ["sh", "-c", "sleep 2 && systemctl restart netgen-server"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except Exception as e:
-                    with open(log_path, "ab") as lf:
-                        lf.write(f"[upgrade] restart scheduling failed: {e}\n".encode())
-            elif return_code == 0 and _helper_restarts:
-                # The netgen-upgrade tarball script issues its own
-                # restart when pip + import-check + verify succeed.
-                # Flag restart_scheduled so the client knows to
-                # wait for /api/health instead of expecting more
-                # log output.
-                _ADMIN_UPGRADE_STATE["restart_scheduled"] = True
-            _admin_upgrade_persist()
+    # The same answer that a second upload goes by. An upgrade that was
+    # just started counts as running, so it is not reported as ended.
+    running, return_code = _job_result("upgrade")
+    finished_at = _ADMIN_UPGRADE_STATE.get("finished_at")
+    if not running and finished_at is None and (
+            _ADMIN_UPGRADE_STATE.get("process") is not None
+            or _ADMIN_UPGRADE_STATE.get("systemd_unit")):
+        finished_at = _log_end_time(log_path)
 
     try:
         with open(log_path, "rb") as f:
@@ -25316,8 +26780,11 @@ def api_admin_upgrade_wheel_log():
         "log_path": log_path,
         "wheel_name": _ADMIN_UPGRADE_STATE.get("wheel_name"),
         "started_at": _ADMIN_UPGRADE_STATE.get("started_at"),
-        "finished_at": _ADMIN_UPGRADE_STATE.get("finished_at"),
-        "restart_scheduled": _ADMIN_UPGRADE_STATE.get("restart_scheduled", False),
+        "finished_at": finished_at,
+        # A restart follows every upgrade that worked.
+        "restart_scheduled": bool(
+            _ADMIN_UPGRADE_STATE.get("restart_scheduled")
+            or not running and return_code == 0),
         "log": data,
     })
 
@@ -25326,3408 +26793,2262 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>Netgen Admin</title>
+  <title>Netgen server</title>
+  <link rel="icon" href="data:,">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <style>
     :root {
-      --bg: #f3f4f6; --card: #ffffff; --ink: #1f2937; --muted: #6b7280;
-      --ok: #10b981; --warn: #f59e0b; --bad: #ef4444; --accent: #2563eb;
-      --border: #d1d5db;
+      --bg: #f3f4f6; --card: #ffffff; --ink: #1f2937; --muted: #4b5563;
+      --ok: #047857; --warn: #b45309; --bad: #b91c1c; --accent: #1d4ed8;
+      --border: #d1d5db; --soft: #f9fafb;
+      --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
-      font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-      margin: 0; padding: 24px; background: var(--bg); color: var(--ink);
+      font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      margin: 0 auto; padding: 20px 24px 40px; max-width: 1500px;
+      background: var(--bg); color: var(--ink);
     }
-    /* v0.5.87 professional refresh: cleaner typography, subtle
-       depth, refined collapsibles. Stays compact but reads more
-       deliberate. */
-    h1 { margin: 0 0 2px; font-size: 19px; font-weight: 600; letter-spacing: -0.2px; }
-    .sub { color: var(--muted); margin-bottom: 14px; font-size: 12px; }
-    .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+    header { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+    .wide { grid-column: 1 / -1; }
+    .col { display: grid; gap: 12px; min-width: 0; }
     .card {
       background: var(--card); border: 1px solid var(--border); border-radius: 8px;
-      padding: 12px 14px; box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.03);
+      padding: 12px 16px; min-width: 0; scroll-margin-top: 12px;
     }
-    .card h2 {
-      margin: 0 0 8px; font-size: 13px; font-weight: 600;
-      color: #1e293b; letter-spacing: -0.1px;
-      padding-bottom: 6px; border-bottom: 1px solid #f1f5f9;
-    }
-    .card h3 { margin: 10px 0 4px; font-size: 12px; font-weight: 600; color: #334155; letter-spacing: -0.05px; }
-    /* v0.5.87 collapsible section pattern (operator-requested):
-       <details class="collapse"><summary>...</summary>...</details>
-       Renders a clickable header that expands/collapses native-
-       style with a chevron. No JS needed. */
-    details.collapse { margin-top: 6px; }
-    details.collapse > summary {
-      cursor: pointer; list-style: none;
-      padding: 6px 8px; margin: 0 -8px; border-radius: 5px;
-      font-size: 12px; font-weight: 600; color: #334155;
-      display: flex; align-items: center; gap: 6px;
-      transition: background 0.15s;
-    }
-    details.collapse > summary::-webkit-details-marker { display: none; }
-    details.collapse > summary::before {
-      content: '▸'; font-size: 10px; color: var(--muted);
-      transition: transform 0.15s; display: inline-block;
-    }
-    details.collapse[open] > summary::before { transform: rotate(90deg); }
-    details.collapse > summary:hover { background: #f8fafc; }
-    details.collapse[open] > summary { color: #1e293b; }
-    details.collapse .meta { color: var(--muted); font-weight: 500; font-size: 11px; margin-left: auto; }
-    .row { display: flex; justify-content: space-between; align-items: center; padding: 3px 0; border-bottom: 1px dashed var(--border); font-size: 12px; }
-    .row:last-child { border-bottom: 0; }
-    .row .label { color: var(--muted); }
-    .pill { padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 600; }
+    .card:target { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(29, 78, 216, 0.25); }
+    .card h2 { margin: 0; font-size: 15px; font-weight: 600; }
+    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 6px; }
+    .card h3 { margin: 14px 0 4px; font-size: 13px; font-weight: 600; }
+    .note { color: var(--muted); font-size: 13px; margin: 4px 0 8px; overflow-wrap: anywhere; }
+    .row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; padding: 5px 0; border-bottom: 1px solid #eef0f3; font-size: 13px; }
+    .row:last-of-type { border-bottom: 0; }
+    .row .label { color: var(--muted); flex: none; }
+    .row .value { text-align: right; min-width: 0; overflow-wrap: anywhere; }
+    .small { font-size: 12px; color: var(--muted); }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    .t-ok { color: var(--ok); } .t-warn { color: var(--warn); } .t-bad { color: var(--bad); }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #e5e7eb; color: #374151; }
     .pill.ok { background: #d1fae5; color: #065f46; }
-    .pill.bad { background: #fee2e2; color: #991b1b; }
     .pill.warn { background: #fef3c7; color: #92400e; }
-    .actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+    .pill.bad { background: #fee2e2; color: #991b1b; }
+    .pill.info { background: #dbeafe; color: #1e40af; }
+    .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
     button {
-      background: var(--accent); color: white; border: 0; border-radius: 5px;
-      padding: 5px 11px; font-size: 12px; font-weight: 500; cursor: pointer;
+      font: inherit; font-size: 13px; font-weight: 500; min-height: 32px; padding: 4px 12px;
+      border: 1px solid var(--accent); border-radius: 6px; background: var(--accent); color: #fff; cursor: pointer;
     }
-    button.secondary { background: #6b7280; }
-    button.danger { background: var(--bad); }
-    button:hover { filter: brightness(0.95); }
-    button:disabled { background: #9ca3af; cursor: not-allowed; }
+    button.secondary { background: #fff; color: #1f2937; border-color: #9ca3af; }
+    button.danger { background: #fff; color: var(--bad); border-color: var(--bad); }
+    button.danger.solid:enabled { background: var(--bad); color: #fff; }
+    button.link { background: none; border: 0; color: var(--accent); padding: 0; min-height: 0; text-decoration: underline; font-size: inherit; }
+    button:hover:not(:disabled) { filter: brightness(0.94); }
+    button:disabled { background: #e5e7eb; color: #6b7280; border-color: #d1d5db; cursor: not-allowed; }
+    :focus-visible { outline: 3px solid #f59e0b; outline-offset: 2px; }
+    a { color: var(--accent); }
+    input, select { font: inherit; font-size: 13px; max-width: 100%; min-height: 32px; padding: 3px 8px; border: 1px solid #9ca3af; border-radius: 6px; background: #fff; color: inherit; }
+    input[type=checkbox] { min-height: 0; margin: 0 4px 0 0; vertical-align: middle; }
+    input[type=file] { border: 0; padding: 0; min-width: 0; }
+    label { font-size: 13px; }
     pre.log {
-      background: #111827; color: #e5e7eb; padding: 12px;
-      border-radius: 6px; max-height: 400px; overflow: auto;
-      font: 12px/1.5 ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
-      white-space: pre-wrap; word-wrap: break-word;
+      background: #111827; color: #e5e7eb; padding: 12px; margin: 8px 0 0; border-radius: 6px;
+      max-height: 400px; overflow: auto; font: 12px/1.5 var(--mono);
+      white-space: pre-wrap; overflow-wrap: anywhere;
     }
-    input[type=number] { padding: 4px 6px; border: 1px solid var(--border); border-radius: 4px; width: 80px; font-size: 12px; }
-    .install-status { font-size: 11px; color: var(--muted); margin-top: 6px; }
-    table.iface { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 4px; }
-    table.iface th, table.iface td {
-      text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border);
-      vertical-align: middle;
+    .banner { padding: 10px 14px; border-radius: 8px; border: 1px solid; margin-bottom: 12px; }
+    .banner.warn { background: #fffbeb; border-color: #f59e0b; color: #78350f; }
+    .banner.bad { background: #fef2f2; border-color: #dc2626; color: #7f1d1d; }
+    .banner.info { background: #eff6ff; border-color: #60a5fa; color: #1e3a8a; }
+    #card-status { border-left: 6px solid #9ca3af; }
+    #card-status.ok { border-left-color: #10b981; }
+    #card-status.warn { border-left-color: #f59e0b; }
+    #card-status.bad { border-left-color: #dc2626; }
+    #status-line { font-size: 17px; font-weight: 600; margin: 0; }
+    #status-list { margin: 8px 0 0; padding: 0; list-style: none; }
+    #status-list li { display: flex; gap: 4px 10px; align-items: baseline; flex-wrap: wrap; padding: 3px 0; }
+    .meter { height: 8px; border-radius: 4px; background: #e5e7eb; overflow: hidden; margin: 4px 0 10px; }
+    .meter > div { height: 100%; background: #6b7280; }
+    .meter.warn > div { background: #f59e0b; } .meter.bad > div { background: #dc2626; }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e5e7eb; vertical-align: top; overflow-wrap: anywhere; }
+    th { background: var(--soft); color: var(--muted); font-weight: 600; font-size: 12px; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .empty { padding: 10px 0; color: var(--muted); }
+    .mgmt { background: #fffbeb; }
+    .row-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .more-actions > summary { cursor: pointer; color: var(--accent); padding: 5px 0; font-size: 13px; }
+    .more-actions .apart { margin-left: 14px; }
+    details.collapse { border-top: 1px solid #e5e7eb; }
+    details.collapse:first-of-type { border-top: 0; }
+    details.collapse > summary { cursor: pointer; padding: 10px 0; font-weight: 600; font-size: 14px; }
+    details.collapse > summary .meta { color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 8px; }
+    details.collapse > .body { padding: 0 0 14px; }
+    .cols { display: grid; gap: 0 24px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
+    dialog { border: 0; border-radius: 10px; padding: 18px 20px; width: min(560px, calc(100vw - 24px)); max-height: 85vh; box-shadow: 0 10px 30px rgba(0,0,0,0.3); color: var(--ink); }
+    dialog::backdrop { background: rgba(0,0,0,0.45); }
+    dialog h2 { margin: 0 0 8px; font-size: 17px; overflow-wrap: anywhere; }
+    dialog p, dialog li { margin: 0 0 8px; overflow-wrap: anywhere; }
+    dialog ul { margin: 0 0 8px; padding-left: 20px; }
+    dialog .actions { justify-content: flex-end; margin-top: 14px; }
+    .ip-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid #e5e7eb; }
+    .ip-row .cidr { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 13px; }
+    #signin { max-width: 460px; }
+    #signin input { width: 100%; }
+    #toast-host { position: fixed; bottom: 16px; right: 16px; left: 16px; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; z-index: 50; pointer-events: none; }
+    .toast { background: #1f2937; color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 13px; max-width: 480px; pointer-events: auto; display: flex; gap: 12px; align-items: flex-start; overflow-wrap: anywhere; }
+    .toast.bad { background: #7f1d1d; }
+    .toast button { background: none; border: 1px solid rgba(255,255,255,0.6); min-height: 0; padding: 0 8px; flex: none; white-space: nowrap; }
+
+    /* Narrow screens: every table row becomes a small block with named values. */
+    @media (max-width: 760px) {
+      body { padding: 12px 12px 32px; }
+      .grid { grid-template-columns: minmax(0, 1fr); }
+      button { min-height: 40px; }
+      button.link, .toast button { min-height: 0; }
+      input, select { min-height: 40px; }
+      input[type=checkbox] { width: 18px; height: 18px; }
+      table.stack thead { display: none; }
+      table.stack, table.stack tbody, table.stack tr, table.stack td { display: block; width: 100%; }
+      table.stack tr { border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; margin-bottom: 10px; }
+      table.stack td { border: 0; padding: 4px 0; text-align: left; }
+      table.stack td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: 12px; }
+      .more-actions .apart { margin-left: 0; }
+      .more-actions > summary { padding: 10px 0; }
     }
-    table.iface th { background: #f9fafb; color: var(--muted); font-weight: 600; font-size: 10px; text-transform: uppercase; letter-spacing: 0.4px; }
-    table.iface td.mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace; font-size: 11px; }
-    table.iface tr:hover td { background: #f9fafb; }
-    table.iface button { padding: 3px 8px; font-size: 11px; }
-    .iface-empty { padding: 16px; color: var(--muted); text-align: center; font-style: italic; }
-    .ip-cell { font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.5; max-width: 240px; }
-    .ip-cell .ip-line { display: block; }
-    .ip-cell .ip-none {
-      display: block; color: var(--muted); font-style: italic;
-      font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 11px;
-    }
-    .ip-cell button.ip-manage {
-      display: inline-block; margin-top: 8px; padding: 2px 10px; font-size: 11px;
-      background: transparent; color: var(--accent); border: 1px solid var(--accent);
-      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
-    }
-    .ip-cell button.ip-manage:hover { background: var(--accent); color: white; }
-    .modal-backdrop {
-      position: fixed; inset: 0; background: rgba(0,0,0,0.45); display: none;
-      align-items: center; justify-content: center; z-index: 1000;
-    }
-    .modal-backdrop.show { display: flex; }
-    .modal {
-      background: var(--card); border-radius: 8px; padding: 20px 22px;
-      width: min(560px, 92vw); max-height: 80vh; overflow: auto;
-      box-shadow: 0 8px 24px rgba(0,0,0,0.18);
-    }
-    .modal h3 { margin: 0 0 4px; font-size: 16px; }
-    .modal .iface-sub { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
-    .modal .ip-row {
-      display: flex; align-items: center; gap: 10px;
-      padding: 6px 0; border-bottom: 1px dashed var(--border);
-      font-family: ui-monospace, monospace; font-size: 12px;
-    }
-    .modal .ip-row .fam {
-      display: inline-block; min-width: 36px; padding: 1px 6px;
-      border-radius: 4px; font-size: 10px; font-weight: 600;
-      background: #e5e7eb; color: #374151; text-transform: uppercase;
-    }
-    .modal .ip-row .fam.v6 { background: #ddd6fe; color: #5b21b6; }
-    .modal .ip-row .cidr { flex: 1; }
-    .modal .add-form { display: flex; gap: 8px; margin-top: 14px; align-items: center; flex-wrap: wrap; }
-    .modal .add-form input[type=text] {
-      padding: 6px 10px; border: 1px solid var(--border); border-radius: 4px;
-      font-family: ui-monospace, monospace; font-size: 12px; flex: 1; min-width: 180px;
-    }
-    .modal .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-    .modal .hint { color: var(--muted); font-size: 11px; margin-top: 6px; }
-    .toast {
-      position: fixed; bottom: 24px; right: 24px; background: #1f2937; color: white;
-      padding: 10px 14px; border-radius: 6px; font-size: 12px; opacity: 0;
-      transition: opacity 0.2s; pointer-events: none;
-    }
-    .toast.show { opacity: 1; }
   </style>
 </head>
 <body>
-  <h1>Netgen Admin</h1>
-  <div class="sub" id="hostname">Loading…</div>
+  <header>
+    <div>
+      <h1 id="hostname">Netgen server</h1>
+      <div class="sub" id="subline">Loading…</div>
+    </div>
+    <div class="actions" style="margin-top: 0;">
+      <button type="button" class="secondary" id="btn-sign-out" hidden>Sign out</button>
+      <button type="button" class="secondary" id="btn-refresh">Refresh</button>
+    </div>
+  </header>
 
-  <div class="grid">
-    <!-- v0.5.87: collapsible sections for System Info / Disks
-         (mounted) / Block devices (operator-requested). Native
-         <details>/<summary> with refined CSS in .collapse. -->
-    <div class="card" style="grid-column: 1 / -1;" id="card-system-info">
-      <h2 style="margin-top: 0;">System Info</h2>
-      <details class="collapse" open>
-        <summary>Host hardware <span class="meta" id="p-sys-summary">…</span></summary>
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; padding: 6px 0 4px;">
-          <div>
-            <div class="row"><span class="label">Distro</span><span id="p-sys-distro">…</span></div>
-            <div class="row"><span class="label">Kernel</span><span id="p-sys-kernel">…</span></div>
-            <div class="row"><span class="label">Architecture</span><span id="p-sys-arch">…</span></div>
-            <div class="row"><span class="label">Host uptime</span><span id="p-sys-uptime">…</span></div>
-          </div>
-          <div>
-            <div class="row"><span class="label">CPU</span><span id="p-sys-cpu-model" style="font-size: 11px;">…</span></div>
-            <div class="row"><span class="label">Cores (physical / logical)</span><span id="p-sys-cores">…</span></div>
-            <div class="row"><span class="label">Load avg (1m / 5m / 15m)</span><span id="p-sys-load">…</span></div>
-          </div>
-          <div>
-            <div class="row"><span class="label">Memory total</span><span id="p-sys-mem-total">…</span></div>
-            <div class="row"><span class="label">Memory used</span><span id="p-sys-mem-used">…</span></div>
-            <div class="row"><span class="label">Memory free</span><span id="p-sys-mem-free">…</span></div>
-            <div class="row"><span class="label">Swap (used / total)</span><span id="p-sys-swap">…</span></div>
-          </div>
-        </div>
-      </details>
-      <details class="collapse">
-        <summary>Disks (mounted) <span class="meta" id="p-sys-disks-meta">…</span></summary>
-        <div id="p-sys-disks" style="overflow-x: auto;">…</div>
-      </details>
-      <details class="collapse">
-        <summary>Block devices <span class="meta" id="p-sys-blockdev-meta">…</span></summary>
-        <div id="p-sys-blockdev" style="overflow-x: auto;">…</div>
-      </details>
+  <div class="banner warn" id="banner-no-login" role="note" hidden>
+    <b>No login is set.</b> Anyone on this network can change this server.
+  </div>
+  <div class="banner bad" id="banner-conn-lost" role="alert" hidden></div>
+  <div class="banner info" id="banner-inflight" role="status" hidden>
+    <b id="inflight-text"></b>
+    <span id="inflight-note">Buttons that change this server are off until it ends.</span>
+    <a href="#card-log">Show the log</a>
+    <button type="button" class="link" id="btn-ignore-busy">Turn the buttons on anyway</button>
+  </div>
+  <div class="banner warn" id="banner-reboot" role="status" hidden></div>
+
+  <form class="card" id="signin" hidden>
+    <h2>Sign in to see this server</h2>
+    <p class="note" id="signin-text">This server asks for a login token. It is kept until you close this tab.</p>
+    <label for="signin-token">Login token</label>
+    <input type="password" id="signin-token" autocomplete="off" spellcheck="false">
+    <p class="t-bad" id="signin-error" role="alert"></p>
+    <div class="actions"><button type="submit" id="btn-sign-in">Sign in</button></div>
+  </form>
+
+  <main id="content" class="grid">
+    <section class="card wide" id="card-status" tabindex="-1" aria-live="polite">
+      <p id="status-line">Checking this server…</p>
+      <ul id="status-list"></ul>
+    </section>
+
+    <section class="card wide" id="card-streams" tabindex="-1">
+      <div class="card-head">
+        <h2>Running traffic</h2>
+        <span id="streams-count" class="small">Loading…</span>
+      </div>
+      <div id="streams-table-wrap"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="card" id="card-engine" tabindex="-1">
+      <div class="card-head"><h2>Protocol engine</h2><span class="pill" id="p-engine">…</span></div>
+      <p class="note">Runs BGP, OSPF, IS-IS and DHCP for the emulated devices.</p>
+      <div id="engine-rows"><div class="empty">Not known yet.</div></div>
+    </section>
+
+    <section class="card" id="card-disks" tabindex="-1">
+      <div class="card-head"><h2>Disks</h2><span class="pill" id="p-disks">…</span></div>
+      <div id="disk-rows"><div class="empty">Not known yet.</div></div>
+    </section>
+
+    <section class="card wide" id="card-nics" tabindex="-1">
+      <div class="card-head">
+        <h2>Network cards</h2>
+        <button type="button" class="secondary" id="btn-refresh-ifaces">Refresh cards</button>
+      </div>
+      <div id="iface-table-wrap"><div class="empty iface-empty">Loading…</div></div>
+    </section>
+
+    <section class="card" id="card-dpdk" tabindex="-1">
+      <div class="card-head"><h2>DPDK (fast traffic)</h2><span class="pill" id="p-dpdk">…</span></div>
+      <p class="note" id="dpdk-line">Not known yet.</p>
+      <div class="row"><span class="label">Libraries</span><span class="value" id="dpdk-libs">…</span></div>
+      <div class="row"><span class="label">Traffic program</span><span class="value" id="p-txworker">…</span></div>
+      <div class="row"><span class="label">Memory set aside (hugepages)</span><span class="value" id="p-hugepages">…</span></div>
+      <div class="row"><span class="label">IOMMU</span><span class="value" id="p-iommu">…</span></div>
+      <div class="row"><span class="label">Card driver for DPDK (vfio)</span><span class="value" id="p-vfio">…</span></div>
+      <div class="actions">
+        <button type="button" id="btn-install-dpdk" data-change>Install DPDK</button>
+        <button type="button" id="btn-load-modules" class="secondary" data-change hidden>Load the card driver</button>
+        <button type="button" id="btn-config-iommu" class="secondary" data-change hidden>Turn on IOMMU (needs a reboot later)</button>
+      </div>
+      <h3 id="hp-title">Memory for DPDK</h3>
+      <form class="actions" id="hp-form" style="margin-top: 0;">
+        <label for="hp-pages">Pages of 2 MB</label>
+        <input type="number" id="hp-pages" min="64" max="65536" step="1" style="width: 110px;" aria-describedby="hp-size">
+        <button type="submit" id="btn-config-hp" class="secondary" data-change>Set</button>
+      </form>
+      <p class="note" id="hp-size"></p>
+    </section>
+
+    <div class="col">
+    <section class="card" id="card-rdma" tabindex="-1">
+      <div class="card-head"><h2>RDMA</h2><span class="pill" id="p-rdma">…</span></div>
+      <div class="row"><span class="label">Cards working</span><span class="value" id="p-rdma-ports">…</span></div>
+      <div class="row"><span class="label">Test tools</span><span class="value" id="p-rdma-perftest">…</span></div>
+      <div class="row"><span class="label">Kernel modules</span><span class="value" id="p-rdma-mods">…</span></div>
+      <div class="actions">
+        <button type="button" id="btn-install-rdma" data-change hidden>Install RDMA tools</button>
+      </div>
+    </section>
+
+    <section class="card" id="card-server" tabindex="-1">
+      <div class="card-head"><h2>Version</h2><span class="pill" id="p-svc-state">…</span></div>
+      <div class="row"><span class="label">Running</span><span class="value" id="p-svc-running-ver">…</span></div>
+      <div class="row"><span class="label">Up for</span><span class="value" id="p-svc-uptime">…</span></div>
+      <div class="row"><span class="label">Memory used by netgen</span><span class="value" id="p-svc-pid">…</span></div>
+      <div class="actions">
+        <button type="button" id="btn-restart-server" class="secondary" data-change>Restart netgen</button>
+      </div>
+      <h3>Upgrade netgen</h3>
+      <p class="note">Choose a netgen package (.whl). The server installs it and restarts by itself.</p>
+      <div class="actions" style="margin-top: 0;">
+        <input type="file" id="upgrade-wheel-file" accept=".whl" aria-label="Netgen package file">
+        <button type="button" id="btn-upgrade-wheel" class="secondary" data-change>Upload and upgrade</button>
+      </div>
+      <p class="note" id="upgrade-state" role="status"></p>
+    </section>
+
     </div>
 
-    <!-- v0.5.104: Diagnostic bundle — one-click export of
-         everything support needs (uname, dpkg, lspci, ethtool,
-         /proc/<pid>/limits, journal, /api/* snapshots). Drops
-         a tar.gz the operator can attach to a bug report. -->
-    <div class="card" id="support-card">
-      <h2>Support</h2>
-      <p style="color: var(--muted); font-size: 12px; margin-top: 0;">
-        Capture system state into a tar.gz: NIC drivers, hugepages,
-        firmware, journal, /proc/&lt;pid&gt;/limits, API snapshots.
-        Safe to share — tokens redacted from journal.
+    <section class="card wide" id="support-card" tabindex="-1">
+      <div class="card-head"><h2>Support files</h2></div>
+      <p class="note">
+        Contain host names, IP addresses, hardware details, logs and the service settings. Login
+        tokens are taken out. Share them only with support all the same.
       </p>
       <div class="actions">
-        <button id="btn-diag-bundle">⬇ Export Diagnostics</button>
-        <button id="btn-export-report">📄 Export Report</button>
+        <button type="button" id="btn-diag-bundle" class="secondary">Download diagnostics</button>
+        <button type="button" id="btn-export-report" class="secondary">Download report</button>
       </div>
-      <div id="diag-status" style="color: var(--muted); font-size: 11px; margin-top: 8px;"></div>
-    </div>
+      <p class="note" id="diag-status" role="status"></p>
+    </section>
 
-    <div class="card" id="dpdk-card">
-      <h2>DPDK Runtime</h2>
-      <div class="row"><span class="label">DPDK libraries</span><span class="pill" id="p-dpdk">…</span></div>
-      <div class="row"><span class="label">tx_worker binary</span><span class="pill" id="p-txworker">…</span></div>
-      <div class="row"><span class="label">Hugepages (total / free)</span><span id="p-hugepages">…</span></div>
-      <div class="actions">
-        <button id="btn-install-dpdk">Install DPDK</button>
-        <button class="secondary" id="btn-refresh">Refresh</button>
-      </div>
-      <div class="install-status" id="install-status"></div>
-    </div>
-
-    <div class="card">
-      <h2>Kernel Prereqs</h2>
-      <div class="row"><span class="label">IOMMU</span><span class="pill" id="p-iommu">…</span></div>
-      <div class="row"><span class="label">vfio module</span><span class="pill" id="p-vfio">…</span></div>
-      <div class="row"><span class="label">vfio_pci module</span><span class="pill" id="p-vfiopci">…</span></div>
-      <div class="actions">
-        <button id="btn-load-modules" class="secondary">Load VFIO Modules</button>
-        <!-- v0.5.72 (audit LOW): glyph prefix + aria-label for color-blind operators -->
-        <button id="btn-config-iommu" class="danger" aria-label="Danger: configure IOMMU and reboot host">⚠ Configure IOMMU (reboots host)</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Hugepages</h2>
-      <p style="color: var(--muted); font-size: 12px; margin-top: 0;">
-        Reserve 2 MiB hugepages required by DPDK packet buffers. System-wide setting; affects other workloads on this host.
-      </p>
-      <label>Pages: <input type="number" id="hp-pages" value="1024" min="64" max="65536"></label>
-      <div class="actions">
-        <button id="btn-config-hp">Configure Hugepages</button>
-      </div>
-    </div>
-
-    <!-- v0.5.74 (audit F6): RDMA stack card. Operator-requested
-         "admin console should show the status of RDMA". Mirrors
-         the DPDK Runtime + Kernel Prereqs cards. -->
-    <!-- v0.5.78 (audit HIGH #4): netgen-server service status. The
-         admin console is served by the very systemd unit it claims
-         to administer; pre-fix it surfaced nothing about it. -->
-    <div class="card">
-      <!-- v0.5.374 (audit admin-server-card-restart-button): add
-           Restart button + running-version row. /api/system/restart_service
-           was gated to admin in v0.5.370 B2 but had no UI — operators
-           had to open the desktop client's chassis window to restart.
-           Running-version row surfaces the v0.5.370 B8 running_version
-           + restart_pending fields so operators can spot the drift
-           lie (pip installed X, process still running Y) at a glance. -->
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">Server</h2>
-        <button id="btn-restart-server" class="secondary">Restart…</button>
-      </div>
-      <div class="row"><span class="label">Service</span><span class="pill" id="p-svc-state">…</span></div>
-      <div class="row"><span class="label">Running version</span><span id="p-svc-running-ver">…</span></div>
-      <div class="row"><span class="label">PID / RSS</span><span id="p-svc-pid">…</span></div>
-      <div class="row"><span class="label">Uptime</span><span id="p-svc-uptime">…</span></div>
-      <div class="row"><span class="label">Disk free (/tmp)</span><span id="p-disk-tmp">…</span></div>
-    </div>
-
-    <!-- v0.5.374 (audit admin-upgrade-wheel-card): Upgrade Wheel
-         card. /api/admin/upgrade_wheel + /log endpoints have
-         existed since v0.5.23 but nothing in _ADMIN_HTML posted to
-         them — operators had to use the desktop client. This card
-         gives out-of-band upgrade capability. Progress bar tied to
-         /api/admin/upgrade_wheel/log poll; restart-pending pill
-         surfaces v0.5.370 B8's `restart_pending` (on-disk vs
-         running version drift) so the operator sees when the auto-
-         restart is still catching up. -->
-    <div class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">Upgrade Wheel</h2>
-        <span class="pill" id="p-upgrade-state">idle</span>
-      </div>
-      <div class="row">
-        <input type="file" id="upgrade-wheel-file" accept=".whl" style="flex: 1;">
-        <button id="btn-upgrade-wheel">Upload &amp; Install</button>
-      </div>
-      <div id="upgrade-progress" style="margin-top: 8px; display: none;">
-        <div class="row"><span class="label">Started</span><span id="p-upgrade-started">—</span></div>
-        <div class="row"><span class="label">Wheel</span><span id="p-upgrade-wheel-name">—</span></div>
-        <div class="row"><span class="label">Restart</span><span class="pill" id="p-upgrade-restart">—</span></div>
-      </div>
-      <p style="color: var(--muted); font-size: 11px; margin: 8px 0 0;">
-        Uploads a Netgen wheel (`.whl`) and runs `pip install --upgrade` under a systemd-run cgroup so the running server can safely be restarted mid-install. Log streams into the shared Install Log card below. v0.5.368 auto-restarts on completion; the Running version row in the Server card confirms the swap.
-      </p>
-    </div>
-
-    <!-- v0.5.367 (audit admin-rdma-install-button): pre-fix, the
-         RDMA card showed missing modules with a footnote that said
-         "Run 'Setup RDMA…' from the desktop client or set up
-         manually with install_rdma.sh" — but there was no
-         one-click Install action in the admin console itself.
-         `POST /api/admin/install_rdma` already existed (v0.5.27);
-         this ship just wires a button to it and pipes the log
-         into the shared Install Log card below. Button is hidden
-         until we know something is actually missing, so a
-         healthy host isn't tempted by a re-run. -->
-    <div class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">RDMA Stack</h2>
-        <button id="btn-install-rdma" hidden>Install RDMA…</button>
-      </div>
-      <div class="row"><span class="label">perftest CLI</span><span class="pill" id="p-rdma-perftest">…</span></div>
-      <div class="row"><span class="label">Kernel modules</span><span class="pill" id="p-rdma-mods">…</span></div>
-      <div class="row"><span class="label">HCA devices</span><span id="p-rdma-hca-count">…</span></div>
-      <div class="row"><span class="label">Active ports</span><span id="p-rdma-ports">…</span></div>
-      <p style="color: var(--muted); font-size: 11px; margin: 8px 0 0;">
-        Required modules: ib_uverbs, rdma_cm, rdma_ucm, ib_umad, iw_cm. The Install button above runs install_rdma.sh (apt packages + modprobe + rdma-core service); a full install takes 1–3 minutes and the log streams into the Install Log card below.
-      </p>
-    </div>
-
-    <!-- v0.5.312 (audit admin-console-deps): host-side apt-package
-         dependency dashboard. Historically only lldpd + libpcap +
-         (v0.5.310) iputils-arping were auto-installed by the
-         tarball installer, and only on FRESH installs. Operators
-         upgrading from older builds silently missed newer deps.
-         This card is the source of truth: enumerates every dep,
-         shows installed state, offers a one-click Install button
-         backed by /api/admin/deps/install (which only accepts
-         whitelisted names from the same manifest). -->
-    <div class="card" style="grid-column: 1 / -1;" id="card-deps">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">System Dependencies</h2>
-        <button class="secondary" id="btn-refresh-deps">Refresh</button>
-      </div>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Host-side apt packages netgen relies on. Auto-provisioned by the tarball installer on fresh installs — this table lets you catch and install anything missing after an upgrade.
-      </p>
-      <div id="deps-table-wrap"><div class="iface-empty">Loading…</div></div>
-    </div>
-
-    <!-- v0.5.76: DPDK Accelerators card. Operator on srv06 asked
-         what the 16 "Intel PCI not associated with interface"
-         entries (state: DPDK accelerator kernel ioatdma) were.
-         These are Crystal Beach DMA engines built into Xeon CPUs
-         (8 per socket). Surfacing them in their own card with a
-         count + driver explanation, and filtering them out of
-         the Network Interfaces table where they had no business
-         being. -->
-    <div class="card" style="grid-column: 1 / -1;" id="card-accelerators" hidden>
-      <h2 style="margin: 0 0 4px;">DPDK Accelerators</h2>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Non-NIC PCI devices DPDK can use via its dmadev / cryptodev / rawdev APIs while the kernel driver stays loaded. No bind needed.
-      </p>
-      <div id="accel-list"><div class="iface-empty">Loading…</div></div>
-    </div>
-
-    <div class="card" style="grid-column: 1 / -1;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-        <h2 style="margin: 0;">Network Interfaces</h2>
-        <button class="secondary" id="btn-refresh-ifaces">Refresh</button>
-      </div>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Bind a kernel-driven NIC to <code>vfio-pci</code> so DPDK can drive it,
-        or release a DPDK-bound NIC back to its kernel driver. Binding the
-        management NIC will disconnect this server.
-      </p>
-      <div id="iface-table-wrap"><div class="iface-empty">Loading…</div></div>
-    </div>
-
-    <!-- v0.5.378 (audit admin-cache-flush-card): wire the
-         /api/admin/caches/flush endpoint (v0.5.365 era) that
-         had no UI. Operators hitting stale LLDP / ethtool /
-         drvinfo state had to `curl` from a shell — one class
-         of bug that bit twice per audit comments. -->
-    <div class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">Diagnostic Caches</h2>
-        <button class="secondary" id="btn-cache-flush">Flush All</button>
-      </div>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Per-iface sysfs / ethtool / lldpcli / driver-info caches.
-        Flush after out-of-band NIC changes (driver reload, bringup)
-        so the iface table re-queries everything from the wire.
-      </p>
-      <div class="row"><label style="font-size: 12px;"><input type="checkbox" id="cache-which-ethtool" checked> ethtool</label></div>
-      <div class="row"><label style="font-size: 12px;"><input type="checkbox" id="cache-which-drvinfo" checked> drvinfo</label></div>
-      <div class="row"><label style="font-size: 12px;"><input type="checkbox" id="cache-which-iface_details" checked> iface_details</label></div>
-      <div class="row"><label style="font-size: 12px;"><input type="checkbox" id="cache-which-lldp" checked> lldp</label></div>
-      <div id="cache-flush-result" style="font-size: 11px; color: var(--muted); margin-top: 6px;"></div>
-    </div>
-
-    <!-- v0.5.378 (audit admin-journal-card): wire the
-         /api/admin/journal endpoint (v0.5.80). Operators triaging
-         a runtime issue previously had to SSH + journalctl. This
-         card gives out-of-band access to the last 200 lines of
-         netgen-server's systemd journal, with a Refresh button
-         and simple filter chips. -->
-    <div class="card" style="grid-column: 1 / -1;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">Server Journal</h2>
-        <div>
-          <label style="font-size: 12px; color: var(--muted); margin-right: 8px;">
-            Lines:
-            <select id="journal-lines" style="margin-left: 4px;">
-              <option value="50">50</option>
-              <option value="200" selected>200</option>
-              <option value="500">500</option>
-            </select>
-          </label>
-          <label style="font-size: 12px; color: var(--muted); margin-right: 8px;">
-            <input type="checkbox" id="journal-only-warn"> WARN+ only
-          </label>
-          <button class="secondary" id="btn-refresh-journal">Refresh</button>
-        </div>
-      </div>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Tail of <code>journalctl -u netgen-server</code>. Tokens are
-        server-side redacted. Not live — click Refresh (or use
-        Ctrl+R while the card is focused) to re-pull.
-      </p>
-      <pre class="log" id="journal-view" style="max-height: 300px;">Click Refresh to load…</pre>
-    </div>
-
-    <!-- v0.5.379 (audit admin-lldp-raw-card): wires /api/admin/
-         lldp_raw. Renders raw lldpcli JSON so operators can
-         inspect the actual neighbor frames when the parsed LLDP
-         column in the iface table looks wrong. Useful for
-         diagnosing per-vendor field-name differences. -->
-    <div class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">LLDP Raw</h2>
-        <button class="secondary" id="btn-lldp-raw">Show</button>
-      </div>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Raw JSON from <code>lldpcli -f json show neighbors</code>.
-        For when the parsed LLDP column looks wrong and you need
-        to see the actual protocol frame. Capped at 64 KB.
-      </p>
-      <pre class="log" id="lldp-raw-view" style="max-height: 240px; font-size: 11px;">Click Show to load…</pre>
-    </div>
-
-    <!-- v0.5.379 (audit admin-streams-card): wires /api/streams/
-         stats. Read-only overview of currently-running streams
-         so the operator can see WHAT traffic is actually
-         active without needing to open the desktop client. -->
-    <div class="card" style="grid-column: 1 / -1;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">Running Streams</h2>
-        <div>
-          <span id="streams-count" style="font-size: 12px; color: var(--muted); margin-right: 12px;">—</span>
-          <button class="secondary" id="btn-refresh-streams">Refresh</button>
-        </div>
-      </div>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Read-only view of streams the server considers Running.
-        To start/stop streams, use the desktop client. Auto-
-        refreshes with the health poll.
-      </p>
-      <div id="streams-table-wrap"><div class="iface-empty">Click Refresh to load…</div></div>
-    </div>
-
-    <!-- v0.5.390 (audit admin-containers-card): FRR + DHCP
-         container listing with selective remove. Backed by
-         /api/admin/containers (GET, viewer) and
-         /api/admin/containers/remove (POST, admin). Each row
-         shows the container name, device_id, status, VRF and
-         iface it enslaves, and whether a DB device row still
-         exists (has_db_row=false → orphan). Operator picks a
-         subset via checkboxes; Remove Selected calls the
-         admin endpoint which delegates to
-         stop_frr_container(remove=True) — that helper (via
-         v0.5.382 W1+W2+W3) does the full teardown chain:
-         container stop + remove + VRF detach + interface
-         nomaster + VRF-table release, safely for both
-         `ostg-frr-*` and `dhcp-frr-*` prefixes. -->
-    <div class="card" style="grid-column: 1 / -1;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">Containers</h2>
-        <div>
-          <span id="containers-count" style="font-size: 12px; color: var(--muted); margin-right: 12px;">—</span>
-          <button class="secondary" id="btn-refresh-containers">Refresh</button>
-          <button class="danger" id="btn-remove-containers" disabled>Remove Selected</button>
-        </div>
-      </div>
-      <p style="color: var(--muted); font-size: 12px; margin: 4px 0 8px;">
-        Every FRR / DHCP container this server manages. Select
-        rows and click Remove Selected to stop the container,
-        detach its interface from the per-device VRF, delete
-        the VRF, and release the VRF table id. Rows tagged
-        "orphan" have no matching device in the DB (typically
-        left over from a crash or a stale CLI removal) and are
-        safe to sweep.
-      </p>
-      <div id="containers-remove-result" style="font-size: 12px; color: var(--muted); margin-bottom: 6px;"></div>
-      <div id="containers-table-wrap"><div class="iface-empty">Click Refresh to load…</div></div>
-    </div>
-
-    <div class="card" style="grid-column: 1 / -1;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-        <h2 style="margin: 0;">Install Log</h2>
-        <div>
-          <!-- v0.5.378 (audit admin-log-source-header): a per-log-
-               source label so the operator knows WHICH install owns
-               the current buffer. Pre-fix, DPDK / RDMA / Upgrade
-               all wrote to the shared <pre id="log"> and stomped
-               each other's output — this header at least surfaces
-               which stream the current content belongs to.
-               v0.5.379 (audit admin-log-tab-dedupe): now also
-               drives a per-source tab bar so the operator can
-               switch between DPDK / RDMA / Upgrade panes and each
-               keeps its own buffer. -->
-          <span id="log-tabs" style="display: inline-block; margin-right: 12px;">
-            <button class="secondary log-tab" data-source="dpdk" style="padding: 2px 8px; font-size: 11px;">DPDK</button>
-            <button class="secondary log-tab" data-source="rdma" style="padding: 2px 8px; font-size: 11px;">RDMA</button>
-            <button class="secondary log-tab" data-source="upgrade" style="padding: 2px 8px; font-size: 11px;">Upgrade</button>
+    <section class="card wide" id="card-log" tabindex="-1">
+      <div class="card-head">
+        <h2>Install log</h2>
+        <div class="actions" style="margin-top: 0;">
+          <span role="group" aria-label="Which log to show" class="row-actions">
+            <button type="button" class="secondary log-tab" data-source="dpdk" aria-pressed="false">DPDK</button>
+            <button type="button" class="secondary log-tab" data-source="rdma" aria-pressed="false">RDMA</button>
+            <button type="button" class="secondary log-tab" data-source="upgrade" aria-pressed="false">Upgrade</button>
           </span>
-          <span id="log-source" style="font-size: 12px; color: var(--muted); margin-right: 12px;">idle</span>
-          <label style="font-size: 12px; color: var(--muted); user-select: none;">
-            <input type="checkbox" id="log-autoscroll" checked> Auto-scroll
-          </label>
+          <label><input type="checkbox" id="log-autoscroll" checked>Follow new lines</label>
         </div>
       </div>
-      <!-- Phase indicator: hidden until first poll returns a phase -->
-      <div id="phase-wrap" style="display: none; margin-bottom: 8px;">
-        <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px;">
+      <p class="note" id="last-install" hidden></p>
+      <p id="install-status" role="status">No install is running.</p>
+      <div id="phase-wrap" hidden>
+        <div class="card-head" style="margin: 0;">
+          <span><b id="phase-step"></b> <span id="phase-name" class="small"></span></span>
+          <span class="small"><span id="phase-elapsed"></span> <span id="phase-eta"></span></span>
+        </div>
+        <div class="meter" id="phase-meter" role="progressbar" aria-label="Install progress" aria-valuemin="0" aria-valuemax="100"><div id="phase-bar" style="width: 0; background: var(--accent);"></div></div>
+        <div id="phase-substep" class="small"></div>
+      </div>
+      <pre class="log" id="log" tabindex="0" aria-label="Install log text" hidden></pre>
+    </section>
+
+    <section class="card wide" id="card-details" tabindex="-1">
+      <h2>Details</h2>
+
+      <details class="collapse" id="card-containers">
+        <summary>Device containers <span class="meta" id="containers-count"></span></summary>
+        <div class="body">
+          <p class="note">
+            One per emulated device. "Left over" means no device uses it any more, so it is safe to remove.
+          </p>
+          <div id="containers-table-wrap"><div class="empty">Loading…</div></div>
+          <div class="actions">
+            <button type="button" class="danger" id="btn-remove-containers" data-change data-off="1" disabled>Remove selected</button>
+            <button type="button" class="secondary" id="btn-refresh-containers">Refresh containers</button>
+          </div>
+          <p class="note" id="containers-remove-result" role="status"></p>
+        </div>
+      </details>
+
+      <details class="collapse" id="card-deps">
+        <summary>Basic tools <span class="meta" id="deps-summary"></span></summary>
+        <div class="body">
+          <p class="note">Small Linux programs netgen calls. Docker, DPDK and RDMA have their own cards above.</p>
+          <div id="deps-table-wrap"><div class="empty">Loading…</div></div>
+          <div id="deps-install-log" role="status"></div>
+          <div class="actions"><button type="button" class="secondary" id="btn-refresh-deps">Check again</button></div>
+        </div>
+      </details>
+
+      <details class="collapse" id="card-journal">
+        <summary>Server log <span class="meta" id="journal-meta"></span></summary>
+        <div class="body">
+          <div class="actions" style="margin-top: 0;">
+            <label><input type="checkbox" id="journal-only-warn" checked>Only warnings and errors, last 24 hours</label>
+            <label>Newest lines
+              <select id="journal-lines">
+                <option value="50">50</option>
+                <option value="200" selected>200</option>
+                <option value="500">500</option>
+              </select>
+            </label>
+            <button type="button" class="secondary" id="btn-refresh-journal">Refresh log</button>
+          </div>
+          <p class="note" id="journal-note" role="status"></p>
+          <pre class="log" id="journal-view" tabindex="0" aria-label="Server log text"></pre>
+        </div>
+      </details>
+
+      <details class="collapse" id="card-actions">
+        <summary>Recent changes <span class="meta">who changed what</span></summary>
+        <div class="body"><div id="actions-wrap"><div class="empty">Loading…</div></div></div>
+      </details>
+
+      <details class="collapse" id="card-system-info">
+        <summary>Hardware <span class="meta" id="p-sys-summary"></span></summary>
+        <div class="body cols">
           <div>
-            <span id="phase-step" style="font-weight: 600; font-size: 13px;">Step ? of 10</span>
-            <span id="phase-name" style="color: var(--muted); margin-left: 6px;">…</span>
+            <div class="row"><span class="label">System</span><span class="value" id="p-sys-distro">…</span></div>
+            <div class="row"><span class="label">Kernel</span><span class="value" id="p-sys-kernel">…</span></div>
+            <div class="row"><span class="label">Processor type</span><span class="value" id="p-sys-arch">…</span></div>
+            <div class="row"><span class="label">Server up for</span><span class="value" id="p-sys-uptime">…</span></div>
           </div>
-          <div style="font-size: 12px; color: var(--muted);">
-            <span id="phase-elapsed">0s elapsed</span>
-            <span id="phase-eta" style="margin-left: 12px;"></span>
+          <div>
+            <div class="row"><span class="label">Processor</span><span class="value" id="p-sys-cpu-model">…</span></div>
+            <div class="row"><span class="label">Cores (real / logical)</span><span class="value" id="p-sys-cores">…</span></div>
+            <div class="row"><span class="label">Load (1 / 5 / 15 min)</span><span class="value" id="p-sys-load">…</span></div>
+          </div>
+          <div>
+            <div class="row"><span class="label">Memory</span><span class="value" id="p-sys-mem-total">…</span></div>
+            <div class="row"><span class="label">Used</span><span class="value" id="p-sys-mem-used">…</span></div>
+            <div class="row"><span class="label">Free</span><span class="value" id="p-sys-mem-free">…</span></div>
+            <div class="row"><span class="label">Swap (used / all)</span><span class="value" id="p-sys-swap">…</span></div>
           </div>
         </div>
-        <div style="background:#e2e8f0; border-radius:4px; height:8px; overflow:hidden;">
-          <div id="phase-bar" style="background: var(--accent); height:100%; width:0%; transition: width 0.4s ease;"></div>
+      </details>
+
+      <details class="collapse" id="card-mounts">
+        <summary>All mounted disks <span class="meta" id="p-sys-disks-meta"></span></summary>
+        <div class="body scroll" id="p-sys-disks"></div>
+      </details>
+
+      <details class="collapse" id="card-blockdev">
+        <summary>All drives and partitions <span class="meta" id="p-sys-blockdev-meta"></span></summary>
+        <div class="body scroll" id="p-sys-blockdev"></div>
+      </details>
+
+      <details class="collapse" id="card-accelerators">
+        <summary>DPDK helper devices <span class="meta" id="accel-meta"></span></summary>
+        <div class="body">
+          <p class="note">Parts of the processor that DPDK can use for copying data. Nothing to set up.</p>
+          <div id="accel-list" class="scroll"><div class="empty">Loading…</div></div>
         </div>
-        <div id="phase-substep" style="font-size: 11px; color: var(--muted); margin-top: 4px;"></div>
-      </div>
-      <pre class="log" id="log">No install in progress.</pre>
-    </div>
-  </div>
+      </details>
 
-  <div class="toast" id="toast"></div>
+      <details class="collapse" id="card-lldp">
+        <summary>Raw neighbour data (LLDP)</summary>
+        <div class="body">
+          <p class="note">What the switches on the other end of each cable sent. Useful when "Connected to" looks wrong.</p>
+          <button type="button" class="secondary" id="btn-lldp-raw">Load neighbour data</button>
+          <pre class="log" id="lldp-raw-view" tabindex="0" aria-label="Raw neighbour data" hidden></pre>
+        </div>
+      </details>
 
-  <!-- IP management modal -->
-  <div class="modal-backdrop" id="ip-modal-backdrop">
-    <div class="modal">
-      <h3>Manage IP addresses</h3>
-      <div class="iface-sub" id="ip-modal-iface">…</div>
-      <div id="ip-modal-list"><div class="iface-empty">Loading…</div></div>
-      <div class="add-form">
-        <input type="text" id="ip-modal-input" placeholder="e.g. 10.0.0.5/24 or 2001:db8::1/64" autocomplete="off">
-        <button id="ip-modal-add">Add</button>
-      </div>
-      <p class="hint">
-        Changes are applied via <code>ip addr add/del</code> and persist only until the next host reboot.
-      </p>
-      <div class="modal-actions">
-        <button class="secondary" id="ip-modal-close">Close</button>
-      </div>
+      <details class="collapse" id="card-caches">
+        <summary>Refresh card details</summary>
+        <div class="body">
+          <p class="note">The server remembers card details for a short time. After you changed a card or its driver by hand, make it read them again.</p>
+          <div class="actions" style="margin-top: 0;">
+            <label><input type="checkbox" id="cache-which-ethtool" checked>Link and speed</label>
+            <label><input type="checkbox" id="cache-which-drvinfo" checked>Driver and firmware</label>
+            <label><input type="checkbox" id="cache-which-iface_details" checked>Card details</label>
+            <label><input type="checkbox" id="cache-which-lldp" checked>Neighbours</label>
+            <button type="button" class="secondary" id="btn-cache-flush">Read again</button>
+          </div>
+          <p class="note" id="cache-flush-result" role="status"></p>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <dialog id="ask" aria-labelledby="ask-title">
+    <h2 id="ask-title"></h2>
+    <div id="ask-body"></div>
+    <div id="ask-type" hidden>
+      <label for="ask-input" style="display: block; margin: 4px 0;">Type <b id="ask-word"></b> to confirm</label>
+      <input type="text" id="ask-input" autocomplete="off" autocapitalize="off" spellcheck="false" style="width: 100%;">
     </div>
-  </div>
+    <div class="actions">
+      <button type="button" class="secondary" id="ask-cancel">Cancel</button>
+      <button type="button" id="ask-ok">OK</button>
+    </div>
+  </dialog>
+
+  <dialog id="ip-modal" aria-labelledby="ip-modal-title">
+    <h2 id="ip-modal-title">Addresses</h2>
+    <div id="ip-modal-list"><div class="empty">Loading…</div></div>
+    <form class="actions" id="ip-modal-form" style="justify-content: flex-start;">
+      <label for="ip-modal-input">New address</label>
+      <input type="text" id="ip-modal-input" placeholder="10.0.0.5/24 or 2001:db8::1/64" autocomplete="off" autocapitalize="off" spellcheck="false" style="flex: 1; min-width: 180px;">
+      <button type="submit" id="ip-modal-add" data-change>Add</button>
+    </form>
+    <p class="note">Changes last until the server reboots.</p>
+    <div class="actions"><button type="button" class="secondary" id="ip-modal-close">Close</button></div>
+  </dialog>
+
+  <div id="toast-host" aria-live="polite"></div>
 
   <script>
+    // ---------- small helpers ----------
     const $ = (id) => document.getElementById(id);
-    const pill = (el, ok, okText, badText) => {
-      el.classList.remove('ok', 'bad', 'warn');
-      if (ok === true) { el.classList.add('ok'); el.textContent = okText || '✓'; }
-      else { el.classList.add('bad'); el.textContent = badText || '✗'; }
-    };
-    // v0.5.79 (audit MEDIUM #5): toast queue. Pre-fix toast() used
-    // a single fixed DOM node with one clearTimeout slot — two
-    // rapid calls (e.g. `Binding…` then `Bind failed: ...`)
-    // overwrote each other before the operator could read the
-    // first. Now each call creates a child node in a stacked
-    // container; auto-dismiss 2.5s for success, sticky-until-click
-    // for failure (text starts with "Failed:" or "✗ ").
-    const toast = (msg) => {
-      let host = $('toast-host');
-      if (!host) {
-        host = document.createElement('div');
-        host.id = 'toast-host';
-        host.style.cssText = 'position: fixed; bottom: 24px; right: 24px; display: flex; flex-direction: column-reverse; gap: 8px; z-index: 9999; pointer-events: none;';
-        document.body.appendChild(host);
-      }
-      const n = document.createElement('div');
-      // v0.5.94 (audit H9): the pre-fix regex only matched
-      // messages STARTING with "Failed:" / "✗ " / "⚠ ", so all
-      // the natural-language `toast('X request failed: ' + e)`
-      // call sites auto-dismissed in 3s. Operators walked away
-      // thinking the action succeeded. New regex matches
-      // " failed:" anywhere (case-insensitive) plus the original
-      // prefixes — covers "Bind request failed:", "Flash request
-      // failed:", "Health fetch failed:", etc.
-      const sticky = /(^(failed:|✗ |⚠ |error[:.]))|(\s(failed|error)[:.])/i
-        .test(msg || '');
-      n.className = 'toast show' + (sticky ? ' toast-sticky' : '');
-      n.style.cssText = 'background:#222; color:#fff; padding:10px 14px; border-radius:6px; font-size:13px; max-width: 480px; box-shadow: 0 4px 12px rgba(0,0,0,0.3); pointer-events: auto; cursor: pointer;';
-      if (sticky) n.style.background = '#722';
-      n.textContent = msg;
-      n.addEventListener('click', () => n.remove());
-      host.appendChild(n);
-      if (!sticky) {
-        setTimeout(() => { try { n.remove(); } catch (_) {} }, 3000);
-      }
-    };
 
-    let pollLogTimer = null;
-
-    // v0.5.57 (audit H9): in-flight guards. Pre-fix, every
-    // bind/unbind/load-modules click fired refreshInterfaces() +
-    // refreshHealth() in their .finally; on a multi-NIC box the
-    // operator clicking several actions in quick succession (or
-    // the 30 s setInterval colliding with an action) had 8+
-    // parallel fetches racing. The slower response's
-    // innerHTML-overwrite won, occasionally showing stale data
-    // for a few seconds. Guard with simple flags + a rerun
-    // re-entry so a queued call only fires after the in-flight
-    // one settles.
-    let _healthInFlight = false;
-    let _healthRerun = false;
-    let _ifacesInFlight = false;
-    let _ifacesRerun = false;
-
-    // v0.5.78 (audit MEDIUM #6): connection-lost banner. Pre-fix a
-    // single fetch failure flashed a toast that dismissed in 2.5s
-    // — operator returning to a stale-green page had no signal
-    // the data was 10 minutes old. Track lastSuccessfulFetch; show
-    // sticky red banner if >90s (3× the 30s poll).
-    let _lastHealthOkMs = Date.now();
-    function _renderConnLost() {
-      let b = $('banner-conn-lost');
-      if (!b) {
-        b = document.createElement('div');
-        b.id = 'banner-conn-lost';
-        b.style.cssText = 'grid-column: 1 / -1; padding: 10px 14px; background: #f8d7da; color: #58151c; border: 1px solid #ea868f; border-radius: 6px; margin-bottom: 12px; font-weight: 500; display: none;';
-        const g = document.querySelector('.grid');
-        if (g) g.insertBefore(b, g.firstChild);
-      }
-      const elapsed = (Date.now() - _lastHealthOkMs) / 1000;
-      if (elapsed > 90) {
-        const mins = Math.floor(elapsed / 60);
-        b.textContent = `⚠ Connection lost — last update ${mins ? mins + 'm ' : ''}${Math.floor(elapsed % 60)}s ago. Reconnecting…`;
-        b.style.display = 'block';
-      } else {
-        b.style.display = 'none';
-      }
-    }
-    setInterval(_renderConnLost, 5000);
-
-    async function refreshHealth() {
-      if (_healthInFlight) { _healthRerun = true; return; }
-      _healthInFlight = true;
-      try {
-        const r = await fetch('/api/admin/health');
-        const d = await r.json();
-        // v0.5.78 (audit MEDIUM #6): stamp last-successful so the
-        // connection-lost banner can compute staleness.
-        _lastHealthOkMs = Date.now();
-        $('hostname').textContent = `${d.hostname} — port ${d.netgen_server.port}`;
-        // v0.5.72 (audit LOW): set the document title to include
-        // the hostname so multi-tab operators can tell servers apart.
-        document.title = `Netgen admin — ${d.hostname}`;
-
-        // v0.5.77 (audit batch HIGH #1): reboot-required banner.
-        // /api/admin/health has reported reboot_needed since v0.5.69
-        // but the JS never rendered it. After "Configure IOMMU" the
-        // operator saw a green toast and walked away thinking it
-        // took effect — the IOMMU change actually needs a host
-        // reboot to activate.
-        let banner = $('banner-reboot');
-        if (!banner) {
-          banner = document.createElement('div');
-          banner.id = 'banner-reboot';
-          banner.style.cssText = 'grid-column: 1 / -1; padding: 10px 14px; background: #fff3cd; color: #664d03; border: 1px solid #ffc107; border-radius: 6px; margin-bottom: 12px; font-weight: 500; display: none;';
-          const g = document.querySelector('.grid');
-          if (g) g.insertBefore(banner, g.firstChild);
-        }
-        if (d.reboot_needed) {
-          const reasons = (d.reboot_reasons || []).join(', ') || 'pending kernel-level change';
-          banner.innerHTML = `⚠ <b>Host reboot required:</b> ${escapeHtml(reasons)}`;
-          banner.style.display = 'block';
-        } else {
-          banner.style.display = 'none';
-        }
-
-        // v0.5.77 (audit batch HIGH #2): install/upgrade-running
-        // indicator. /api/admin/health reports install_running,
-        // rdma_install_running, upgrade_running — JS only consumed
-        // install_running so operators clicking destructive actions
-        // mid-wheel-upgrade or mid-RDMA-install raced and lost.
-        let inflightBanner = $('banner-inflight');
-        if (!inflightBanner) {
-          inflightBanner = document.createElement('div');
-          inflightBanner.id = 'banner-inflight';
-          inflightBanner.style.cssText = 'grid-column: 1 / -1; padding: 10px 14px; background: #cfe2ff; color: #052c65; border: 1px solid #6ea8fe; border-radius: 6px; margin-bottom: 12px; font-weight: 500; display: none;';
-          const g = document.querySelector('.grid');
-          if (g) g.insertBefore(inflightBanner, g.firstChild);
-        }
-        const running = [];
-        if (d.install_running) running.push('DPDK install');
-        if (d.rdma_install_running) running.push('RDMA install');
-        if (d.upgrade_running) running.push('Wheel upgrade');
-        if (running.length) {
-          inflightBanner.innerHTML = `⟳ <b>${escapeHtml(running.join(', '))}</b> in progress — destructive actions are blocked until it finishes.`;
-          inflightBanner.style.display = 'block';
-        } else {
-          inflightBanner.style.display = 'none';
-        }
-        pill($('p-dpdk'), !!d.dpdk.installed,
-          d.dpdk.version ? `Installed (v${d.dpdk.version})` : 'Installed',
-          'Not installed');
-        // v0.5.99 (post-tag): show the resolved path next to the
-        // tx_worker pill — pre-fix the operator had no way to see
-        // WHERE the server thinks the binary is, vs WHERE it
-        // actually exists. On srv06 the two diverged and the
-        // bug took a full diagnosis cycle. Now: green pill +
-        // path on hover, OR red pill + "no resolved path" hint
-        // pointing at the install_dpdk.sh Step 6 docs.
-        pill($('p-txworker'), d.tx_worker.present, 'Built', 'Not built');
-        const _txwPath = (d.tx_worker || {}).path;
-        const _txwRow = $('p-txworker') && $('p-txworker').parentElement;
-        if (_txwRow) {
-          let _pathHint = _txwRow.querySelector('.txw-path-hint');
-          if (!_pathHint) {
-            _pathHint = document.createElement('span');
-            _pathHint.className = 'meta txw-path-hint';
-            _pathHint.style.cssText = 'font-size: 11px; margin-left: 6px;';
-            $('p-txworker').after(_pathHint);
-          }
-          if (d.tx_worker.present && _txwPath) {
-            _pathHint.textContent = '· ' + _txwPath;
-            _pathHint.style.color = 'var(--muted)';
-            _pathHint.title = (
-              'Resolved by utils/dpdk_tx_worker.py:' +
-              '_resolve_tx_worker_bin() — this is the SAME path ' +
-              '/api/traffic/start will exec. If the stream-launch ' +
-              'log says "binary not found at <X>" where X ≠ this ' +
-              'path, the resolver and the launcher have drifted.'
-            );
-          } else if (!d.tx_worker.present) {
-            _pathHint.textContent = '· not on any resolver path';
-            _pathHint.style.color = 'var(--bad)';
-            _pathHint.title = (
-              'No tx_worker found at /usr/local/bin/, /opt/netgen/' +
-              '..., /opt/OSTG/..., or the wheel resource. ' +
-              'Run install_dpdk.sh Step 6, or set $TX_WORKER_BIN ' +
-              'to override.'
-            );
-          }
-        }
-        $('p-hugepages').textContent = `${d.hugepages.total} / ${d.hugepages.free}`;
-        // v0.5.64 (audit M13): tri-state. Pre-fix only red (total
-        // == 0) vs default — when all pages are exhausted (free == 0
-        // with total > 0, typical sign of a leaked DPDK process)
-        // the operator saw normal text and missed it. Now: red
-        // when 0 allocated, orange/warn when allocated but 0 free,
-        // ink otherwise.
-        $('p-hugepages').style.color = (
-          d.hugepages.total === 0 ? 'var(--bad)' :
-          (d.hugepages.free === 0 ? 'var(--warn)' : 'var(--ink)')
-        );
-        pill($('p-iommu'), !!d.iommu.enabled, 'Enabled', 'Disabled');
-        pill($('p-vfio'), !!d.vfio.vfio_loaded, 'Loaded', 'Not loaded');
-        pill($('p-vfiopci'), !!d.vfio.vfio_pci_loaded, 'Loaded', 'Not loaded');
-        // v0.5.74 (audit F6): render the RDMA card.
-        const rdma = d.rdma || {};
-        pill($('p-rdma-perftest'), !!rdma.perftest_installed, 'Installed', 'Missing');
-        const mods = rdma.modules_loaded || {};
-        const modKeys = Object.keys(mods);
-        const modOk = modKeys.length > 0 && modKeys.every(k => mods[k]);
-        const missing = modKeys.filter(k => !mods[k]);
-        if (modOk) {
-          pill($('p-rdma-mods'), true, `All ${modKeys.length} loaded`, '');
-        } else if (modKeys.length === 0) {
-          pill($('p-rdma-mods'), false, '', 'Unknown');
-        } else {
-          const p = $('p-rdma-mods');
-          p.textContent = `Missing: ${missing.join(', ')}`;
-          p.className = 'pill bad';
-          p.setAttribute('aria-label', `RDMA modules missing: ${missing.join(', ')}`);
-        }
-        // v0.5.367 (audit admin-rdma-install-button): reveal the
-        // Install button only when something is actually missing —
-        // perftest CLI absent, module list Unknown, or any required
-        // module unloaded. On a healthy host the button stays
-        // hidden so operators aren't tempted to re-run.
-        const _btnRdmaInstall = $('btn-install-rdma');
-        if (_btnRdmaInstall) {
-          const _rdmaHealthy = (
-            !!rdma.perftest_installed
-            && modKeys.length > 0
-            && modKeys.every(k => mods[k])
-          );
-          _btnRdmaInstall.hidden = _rdmaHealthy;
-        }
-        $('p-rdma-hca-count').textContent = String(rdma.hca_count ?? 0);
-        const portsTotal = rdma.ports_total ?? 0;
-        const portsActive = rdma.ports_active ?? 0;
-        const portsEl = $('p-rdma-ports');
-        portsEl.textContent = `${portsActive} / ${portsTotal}`;
-        portsEl.style.color = (
-          portsTotal === 0 ? 'var(--muted)' :
-          (portsActive === 0 ? 'var(--bad)' :
-          (portsActive < portsTotal ? 'var(--warn)' : 'var(--ink)'))
-        );
-
-        // v0.5.78 (audit HIGH #4): render the Server card with
-        // systemctl + disk info from /api/admin/health.
-        const svc = d.service || {};
-        pill($('p-svc-state'), svc.active === true, 'active', svc.active === false ? 'inactive' : 'unknown');
-        $('p-svc-pid').textContent = svc.pid
-          ? `${svc.pid}${svc.mem_mb != null ? ' • ' + svc.mem_mb + ' MB' : ''}`
-          : '—';
-        if (svc.uptime_sec != null) {
-          const u = svc.uptime_sec;
-          const d_ = Math.floor(u / 86400);
-          const h = Math.floor((u % 86400) / 3600);
-          const m = Math.floor((u % 3600) / 60);
-          $('p-svc-uptime').textContent = d_ ? `${d_}d ${h}h` : (h ? `${h}h ${m}m` : `${m}m`);
-        } else {
-          $('p-svc-uptime').textContent = '—';
-        }
-
-        // v0.5.374 (audit admin-server-card-restart-button):
-        // running-version pill from /api/admin/health's netgen +
-        // running_version fields (v0.5.370 B8). When they differ,
-        // pip installed a new wheel but the process hasn't
-        // restarted yet — the pill goes amber with "restart
-        // pending" so operators aren't misled by the on-disk
-        // version report.
-        const _rv = d.netgen_running_version || d.running_version || null;
-        const _iv = d.netgen_version || null;
-        const _rvEl = $('p-svc-running-ver');
-        if (_rvEl) {
-          if (_rv && _iv && _rv !== _iv) {
-            _rvEl.textContent = `${_rv} → ${_iv}`;
-            _rvEl.style.color = 'var(--warn)';
-            _rvEl.title = 'On-disk version differs from running process — restart pending.';
-          } else if (_rv) {
-            _rvEl.textContent = _rv;
-            _rvEl.style.color = 'var(--ink)';
-            _rvEl.title = 'Running process matches on-disk version.';
-          } else {
-            _rvEl.textContent = _iv || '—';
-            _rvEl.style.color = 'var(--muted)';
-          }
-        }
-        const _diskTmp = (d.disk || {}).tmp;
-        const _diskEl = $('p-disk-tmp');
-        if (_diskTmp && _diskTmp.free_mb != null) {
-          const _gb = (_diskTmp.free_mb / 1024).toFixed(1);
-          _diskEl.textContent = `${_gb} GB`;
-          _diskEl.style.color = (
-            _diskTmp.free_mb < 100 ? 'var(--bad)' :
-            (_diskTmp.free_mb < 1024 ? 'var(--warn)' : 'var(--ink)')
-          );
-        } else {
-          _diskEl.textContent = '—';
-        }
-
-        // Operator-requested (Jun 10): system info card render.
-        // CPU / memory / kernel / per-mount disk usage.
-        const sys = d.system || {};
-        const fmtUptime = (s) => {
-          if (!Number.isFinite(s)) return '—';
-          const d_ = Math.floor(s / 86400);
-          const h = Math.floor((s % 86400) / 3600);
-          const m = Math.floor((s % 3600) / 60);
-          return d_ ? `${d_}d ${h}h ${m}m` : (h ? `${h}h ${m}m` : `${m}m`);
-        };
-        const fmtMb = (mb) => {
-          if (mb == null) return '—';
-          if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GiB`;
-          return `${mb} MiB`;
-        };
-        // v0.5.87: one-line summary next to the collapsed header
-        // so operators can see key state without expanding.
-        const sumEl = $('p-sys-summary');
-        if (sumEl) {
-          const parts = [];
-          if (sys.cpu && sys.cpu.cores_logical) parts.push(`${sys.cpu.cores_logical} cores`);
-          if (sys.memory && sys.memory.total_mb) parts.push(`${(sys.memory.total_mb / 1024).toFixed(0)} GiB RAM`);
-          if (sys.distro) parts.push(sys.distro.split(' ')[0]);
-          sumEl.textContent = parts.length ? parts.join(' · ') : '';
-        }
-        $('p-sys-distro').textContent = sys.distro || '—';
-        $('p-sys-kernel').textContent = sys.kernel || '—';
-        $('p-sys-arch').textContent = sys.arch || '—';
-        $('p-sys-uptime').textContent = fmtUptime(sys.host_uptime_sec);
-        const cpu = sys.cpu || {};
-        const cpuEl = $('p-sys-cpu-model');
-        cpuEl.textContent = cpu.model || '—';
-        cpuEl.title = cpu.model || '';
-        $('p-sys-cores').textContent =
-          (cpu.cores_physical != null && cpu.cores_logical != null)
-            ? `${cpu.cores_physical} / ${cpu.cores_logical}`
-            : (cpu.cores_logical != null ? `— / ${cpu.cores_logical}` : '—');
-        $('p-sys-load').textContent = Array.isArray(cpu.load_avg)
-          ? cpu.load_avg.map(v => v.toFixed(2)).join(' / ')
-          : '—';
-        const mem = sys.memory || {};
-        $('p-sys-mem-total').textContent = fmtMb(mem.total_mb);
-        $('p-sys-mem-used').textContent =
-          (mem.used_mb != null && mem.total_mb)
-            ? `${fmtMb(mem.used_mb)} (${Math.round(100 * mem.used_mb / mem.total_mb)}%)`
-            : '—';
-        $('p-sys-mem-free').textContent = fmtMb(mem.available_mb != null ? mem.available_mb : mem.free_mb);
-        $('p-sys-swap').textContent =
-          (mem.swap_total_mb != null && mem.swap_free_mb != null && mem.swap_total_mb > 0)
-            ? `${fmtMb(mem.swap_total_mb - mem.swap_free_mb)} / ${fmtMb(mem.swap_total_mb)}`
-            : 'none';
-        // Disks table.
-        const mounts = ((d.disk || {}).mounts) || [];
-        const disksEl = $('p-sys-disks');
-        const disksMetaEl = $('p-sys-disks-meta');
-        if (disksMetaEl) {
-          disksMetaEl.textContent = mounts.length ? `${mounts.length} mount${mounts.length === 1 ? '' : 's'}` : 'none';
-        }
-        if (mounts.length) {
-          const rows = mounts.map(m => {
-            const usedColor = m.used_pct >= 95 ? 'var(--bad)'
-                            : (m.used_pct >= 85 ? 'var(--warn)' : 'inherit');
-            return `<tr>
-              <td class="mono">${escapeHtml(m.mountpoint)}</td>
-              <td class="mono" style="color: var(--muted);">${escapeHtml(m.device || '')}</td>
-              <td class="mono" style="color: var(--muted);">${escapeHtml(m.fstype || '')}</td>
-              <td style="text-align: right;">${fmtMb(m.total_mb)}</td>
-              <td style="text-align: right;">${fmtMb(m.free_mb)}</td>
-              <td style="text-align: right; color: ${usedColor};">${m.used_pct}%</td>
-            </tr>`;
-          }).join('');
-          disksEl.innerHTML = `<table class="iface" style="margin-top: 4px;">
-            <thead><tr><th>Mount</th><th>Device</th><th>FS</th><th style="text-align: right;">Total</th><th style="text-align: right;">Free</th><th style="text-align: right;">Used</th></tr></thead>
-            <tbody>${rows}</tbody>
-          </table>`;
-        } else {
-          disksEl.textContent = '—';
-        }
-
-        // Operator-requested (Jun 10): block devices table — shows
-        // ALL disks and partitions (mounted or not).
-        const blockDevs = ((d.disk || {}).block_devices) || [];
-        const bdEl = $('p-sys-blockdev');
-        const bdMetaEl = $('p-sys-blockdev-meta');
-        if (bdMetaEl) {
-          const disksCount = blockDevs.filter(b => !b.parent).length;
-          bdMetaEl.textContent = blockDevs.length
-            ? `${disksCount} disk${disksCount === 1 ? '' : 's'}, ${blockDevs.length} device${blockDevs.length === 1 ? '' : 's'}`
-            : 'none';
-        }
-        if (blockDevs.length) {
-          const fmtSize = (b) => {
-            if (!b) return '—';
-            if (b >= (1024 ** 4)) return (b / (1024 ** 4)).toFixed(1) + ' TiB';
-            if (b >= (1024 ** 3)) return (b / (1024 ** 3)).toFixed(1) + ' GiB';
-            if (b >= (1024 ** 2)) return (b / (1024 ** 2)).toFixed(1) + ' MiB';
-            return b + ' B';
-          };
-          const rows = blockDevs.map(b => {
-            // Indent partitions under their parent disk.
-            const indent = b.parent ? '<span style="color: var(--muted);">└─ </span>' : '';
-            const nameCol = b.parent ? `${indent}${escapeHtml(b.name)}` : `<b>${escapeHtml(b.name)}</b>`;
-            const modelStr = b.model ? `${b.model}${b.serial ? ' · ' + b.serial.substring(0, 16) : ''}` : '';
-            return `<tr>
-              <td class="mono">/dev/${nameCol}</td>
-              <td class="mono" style="color: var(--muted);">${escapeHtml(b.type || '')}</td>
-              <td style="text-align: right;">${fmtSize(b.size_bytes)}</td>
-              <td class="mono" style="color: var(--muted);">${escapeHtml(b.fstype || '')}</td>
-              <td class="mono">${escapeHtml(b.mountpoint || '—')}</td>
-              <td style="color: var(--muted); font-size: 11px;" title="${escapeHtml(modelStr)}">${escapeHtml(modelStr.substring(0, 32))}</td>
-            </tr>`;
-          }).join('');
-          bdEl.innerHTML = `<table class="iface" style="margin-top: 4px;">
-            <thead><tr><th>Device</th><th>Type</th><th style="text-align: right;">Size</th><th>FS</th><th>Mountpoint</th><th>Model / Serial</th></tr></thead>
-            <tbody>${rows}</tbody>
-          </table>`;
-        } else {
-          bdEl.textContent = '—';
-        }
-
-        if (d.install_running && !pollLogTimer) {
-          // Auto-resume polling — operator just loaded the page mid-install,
-          // or refreshed it. Reset incremental-fetch state so we get the
-          // full current log on the first poll (one-time ~300 KB hit;
-          // subsequent polls are bytes-since-offset).
-          logOffset = 0;
-          $('btn-install-dpdk').disabled = true;
-          $('install-status').textContent = 'Install running… (resuming log)';
-          startLogPoll();
-        } else if (!d.install_running) {
-          $('btn-install-dpdk').disabled = false;
-        }
-      } catch (e) {
-        toast('Health fetch failed: ' + e);
-      } finally {
-        _healthInFlight = false;
-        if (_healthRerun) { _healthRerun = false; refreshHealth(); }
-      }
-    }
-
-    // Track byte offset into the install log so each poll only fetches
-    // new bytes (avoids ~300 KB transfers + DOM thrash on 20 min ninja
-    // builds). Reset to 0 on every fresh Install DPDK click.
-    let logOffset = 0;
-    // In-flight poll guard — prevents two parallel polls from racing
-    // each other and appending out-of-order chunks (Finding #6).
-    let pollInFlight = false;
-    // Cap log.textContent at this many bytes to keep DOM responsive
-    // after 20-min builds with multi-MB output (Finding #7). When the
-    // log grows past this, we keep the most recent half plus an
-    // ellipsis marker — operators scrolling up looking for "what
-    // happened at Step 3" can still read /tmp/netgen_install_dpdk_*.log
-    // directly on the host for the full record.
-    const LOG_DOM_CAP_BYTES = 2 * 1024 * 1024;
-    const LOG_DOM_TRIM_TO   = 1 * 1024 * 1024;
-    // Polished `secs → "Xm Ys"` formatter for the elapsed / ETA labels
-    const fmtDuration = (secs) => {
-      if (secs == null || secs < 0) return '?';
-      if (secs < 60) return `${secs}s`;
-      const m = Math.floor(secs / 60);
-      const s = secs % 60;
-      return s > 0 ? `${m}m ${s}s` : `${m}m`;
-    };
-
-    function renderPhase(phase, elapsed_sec) {
-      if (!phase) {
-        $('phase-wrap').style.display = 'none';
-        return;
-      }
-      $('phase-wrap').style.display = '';
-      $('phase-step').textContent = `Step ${phase.current_step} of ${phase.total_steps}`;
-      $('phase-name').textContent = phase.step_name;
-      $('phase-bar').style.width = `${phase.overall_pct}%`;
-      $('phase-elapsed').textContent = `${fmtDuration(elapsed_sec)} elapsed`;
-      // ETA from overall_pct + elapsed (linear extrapolation).
-      // Suppress when the extrapolation would produce nonsense
-      // (Finding #5):
-      //   • elapsed < 30s → too noisy, single slow poll skews it
-      //   • overall_pct < 5 → division by tiny number blows up
-      //   • overall_pct >= 100 → nothing meaningful to project
-      // Operators see "~5m remaining" once we have a reasonable
-      // extrapolation base.
-      const haveEnoughData = (
-        elapsed_sec != null && elapsed_sec >= 30 &&
-        phase.overall_pct >= 5 && phase.overall_pct < 100
-      );
-      if (haveEnoughData) {
-        const projected_total = Math.round(elapsed_sec * 100 / phase.overall_pct);
-        const remaining = Math.max(0, projected_total - elapsed_sec);
-        $('phase-eta').textContent = `~${fmtDuration(remaining)} remaining`;
-      } else {
-        $('phase-eta').textContent = '';
-      }
-      // Sub-step (ninja) line for the long Step 5
-      if (phase.ninja_progress) {
-        const n = phase.ninja_progress;
-        const pct = Math.round(100 * n.done / Math.max(1, n.total));
-        $('phase-substep').textContent =
-          `Compiling DPDK: ${n.done} / ${n.total} units (${pct}%)`;
-      } else {
-        $('phase-substep').textContent = '';
-      }
-    }
-
-    // "Near bottom" check — within 20px of scroll bottom counts as
-    // "still following the live tail". Used so auto-scroll respects
-    // an operator who deliberately scrolls up to read earlier output
-    // (Finding #8). Without this, every 2-s poll yanks them back
-    // to the bottom mid-read.
-    function isNearBottom(el) {
-      return (el.scrollHeight - el.clientHeight - el.scrollTop) < 20;
-    }
-
-    async function pollLogOnce() {
-      // In-flight guard: skip if a previous poll hasn't returned
-      // (sshd lagging, slow log read on a busy box). Without this,
-      // two parallel polls would race + double-append.
-      if (pollInFlight) return;
-      pollInFlight = true;
-      try {
-        // ?offset= asks the server to return only the bytes appended
-        // since our last poll. Saves us re-fetching the full ~300 KB
-        // log every 2 s during a 20-min ninja compile.
-        const r = await fetch(`/api/admin/install_dpdk/log?offset=${logOffset}`);
-        const d = await r.json();
-        const log = $('log');
-
-        if (d.tail !== undefined) {
-          // Guard against out-of-order responses or a server log_size
-          // that's somehow behind our local offset — only append
-          // when the server's log_size has actually advanced.
-          const advanced = (d.log_size != null && d.log_size > logOffset) ||
-                           (logOffset === 0);
-          if (logOffset === 0) {
-            // First poll of this install: replace the "No install in
-            // progress." placeholder
-            log.textContent = d.tail || '(no output yet)';
-          } else if (d.tail && advanced) {
-            log.textContent += d.tail;
-          }
-          if (advanced && d.log_size != null) {
-            logOffset = d.log_size;
-          }
-          // Cap the in-DOM log size — keep last LOG_DOM_TRIM_TO bytes
-          if (log.textContent.length > LOG_DOM_CAP_BYTES) {
-            const trimmed = log.textContent.slice(-LOG_DOM_TRIM_TO);
-            log.textContent =
-              `[...earlier ${Math.round((log.textContent.length - trimmed.length) / 1024)} KB trimmed; full log on host at ${d.log_path || '/tmp/netgen_install_dpdk_*.log'}...]\n` +
-              trimmed;
-          }
-        } else {
-          // Fallback if server doesn't support offset (older version)
-          log.textContent = d.log || '(no output yet)';
-        }
-        // Auto-scroll only if operator is already at the bottom
-        // (or the checkbox forces it). This way, scrolling up to
-        // read an earlier error doesn't get interrupted by every poll.
-        if ($('log-autoscroll').checked && isNearBottom(log)) {
-          log.scrollTop = log.scrollHeight;
-        }
-
-        // v0.5.379 (audit admin-log-tab-dedupe): mirror current
-        // DPDK log DOM state into the per-source buffer so tab
-        // switches restore correctly. Existing chunked-append
-        // + trim logic stays; this just captures the result.
-        if (window._logBuffers) window._logBuffers.dpdk = log.textContent;
-
-        // Phase + progress bar
-        renderPhase(d.phase, d.elapsed_sec);
-
-        if (!d.running) {
-          stopLogPoll();
-          $('btn-install-dpdk').disabled = false;
-          if (d.return_code === 0) {
-            $('install-status').textContent =
-              `Install completed successfully (${fmtDuration(d.elapsed_sec)})`;
-            $('phase-wrap').style.display = '';
-            $('phase-bar').style.width = '100%';
-            $('phase-bar').style.background = 'var(--ok, #15803d)';
-            $('phase-step').textContent = 'Completed';
-            $('phase-name').textContent = '';
-            $('phase-eta').textContent = '';
-            $('phase-substep').textContent = '';
-            toast('DPDK install completed');
-          } else if (d.return_code !== null) {
-            $('install-status').textContent =
-              `Install exited with code ${d.return_code} after ${fmtDuration(d.elapsed_sec)}`;
-            $('phase-wrap').style.display = '';
-            $('phase-bar').style.background = 'var(--bad, #dc2626)';
-            $('phase-step').textContent = `Failed (rc=${d.return_code})`;
-            toast('Install failed (rc=' + d.return_code + ')');
-          }
-          refreshHealth();
-        } else {
-          $('install-status').textContent = `Install running… (started ${d.started_at || '?'})`;
-        }
-      } catch (e) {
-        toast('Log poll failed: ' + e);
-      } finally {
-        pollInFlight = false;
-      }
-    }
-    function startLogPoll() {
-      stopLogPoll();
-      pollLogOnce();
-      pollLogTimer = setInterval(pollLogOnce, 2000);
-    }
-    function stopLogPoll() {
-      if (pollLogTimer) { clearInterval(pollLogTimer); pollLogTimer = null; }
-    }
-
-    // v0.5.72 (audit M11): wrap btn-refresh in withButtonBusy so
-    // triple-clicks don't fire concurrent fetches.
-    $('btn-refresh').addEventListener('click', async () => {
-      await withButtonBusy('btn-refresh', refreshHealth);
-    });
-
-    // v0.5.104: Export Diagnostics. Fetches /api/admin/diag_bundle
-    // (returns tar.gz) and triggers a browser download via a
-    // temporary <a download>. ~3-10 seconds to build server-side
-    // depending on iface count + journal length.
-    $('btn-diag-bundle').addEventListener('click', async () => {
-      const btn = $('btn-diag-bundle');
-      const status = $('diag-status');
-      btn.disabled = true;
-      const oldText = btn.textContent;
-      btn.textContent = 'Building bundle…';
-      status.textContent = 'Capturing system state — typically 5-10s';
-      try {
-        const r = await fetch('/api/admin/diag_bundle');
-        if (!r.ok) {
-          // Try to parse JSON error; fall back to status text.
-          let msg = r.statusText;
-          try { const j = await r.json(); msg = j.error || msg; } catch (_) {}
-          throw new Error(msg);
-        }
-        const blob = await r.blob();
-        // Pull filename from Content-Disposition; fall back to ts.
-        let fname = 'netgen-diag.tar.gz';
-        const cd = r.headers.get('Content-Disposition') || '';
-        const m = cd.match(/filename="?([^"]+)"?/);
-        if (m) fname = m[1];
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url; a.download = fname;
-        document.body.appendChild(a); a.click(); a.remove();
-        URL.revokeObjectURL(url);
-        const sizeKB = Math.round(blob.size / 1024);
-        status.textContent = `✓ Downloaded ${fname} (${sizeKB} KB)`;
-        toast(`Diagnostics bundle: ${fname} (${sizeKB} KB)`);
-      } catch (e) {
-        status.textContent = '⚠ Failed: ' + e.message;
-        toast('Diag bundle failed: ' + e.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
-      }
-    });
-
-    // v0.5.171: human-readable HTML report companion to the
-    // tar.gz diag bundle. Same download mechanics — pull blob
-    // out of fetch, create object URL, trigger anchor click.
-    $('btn-export-report').addEventListener('click', async () => {
-      const btn = $('btn-export-report');
-      const status = $('diag-status');
-      btn.disabled = true;
-      const oldText = btn.textContent;
-      btn.textContent = 'Building report…';
-      status.textContent = 'Rendering current admin-portal state';
-      try {
-        const r = await fetch('/api/admin/report.html');
-        if (!r.ok) {
-          let msg = r.statusText;
-          try { const j = await r.json(); msg = j.error || msg; } catch (_) {}
-          throw new Error(msg);
-        }
-        const blob = await r.blob();
-        let fname = 'netgen-admin-report.html';
-        const cd = r.headers.get('Content-Disposition') || '';
-        const m = cd.match(/filename="?([^"]+)"?/);
-        if (m) fname = m[1];
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url; a.download = fname;
-        document.body.appendChild(a); a.click(); a.remove();
-        URL.revokeObjectURL(url);
-        const sizeKB = Math.round(blob.size / 1024);
-        status.textContent = `✓ Downloaded ${fname} (${sizeKB} KB)`;
-        toast(`Admin report: ${fname} (${sizeKB} KB)`);
-      } catch (e) {
-        status.textContent = '⚠ Failed: ' + e.message;
-        toast('Report export failed: ' + e.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
-      }
-    });
-
-    $('btn-install-dpdk').addEventListener('click', async () => {
-      if (!confirm('Run install_dpdk.sh on this server? Takes 10–20 minutes.')) return;
-      $('btn-install-dpdk').disabled = true;
-      $('install-status').textContent = 'Starting…';
-      $('log').textContent = 'Starting install…';
-      // v0.5.378 (audit admin-log-source-header): mark buffer.
-      if (window._setLogSource) window._setLogSource('DPDK install');
-      // Reset incremental-fetch state + phase UI for the new install
-      logOffset = 0;
-      $('phase-wrap').style.display = 'none';
-      $('phase-bar').style.background = 'var(--accent)';
-      try {
-        const r = await fetch('/api/admin/install_dpdk', { method: 'POST' });
-        const d = await r.json();
-        if (!r.ok) {
-          toast('Install failed to start: ' + (d.error || r.status));
-          $('btn-install-dpdk').disabled = false;
-          return;
-        }
-        $('install-status').textContent = `Started (pid ${d.pid}). Log: ${d.log_path}`;
-        startLogPoll();
-      } catch (e) {
-        toast('Request failed: ' + e);
-        $('btn-install-dpdk').disabled = false;
-      }
-    });
-
-    // v0.5.367 (audit admin-rdma-install-button): wire the new
-    // RDMA install button. Runs install_rdma.sh --auto via the
-    // existing POST /api/admin/install_rdma endpoint, then polls
-    // /api/admin/install_rdma/log every 2s until `running` flips
-    // false. Log is streamed into the same <pre id="log"> element
-    // the DPDK installer uses so the operator sees output in the
-    // existing Install Log card without a second scroll target.
-    // On completion, refresh the health cards so the RDMA Stack
-    // card re-renders and hides its own Install button when
-    // everything is now installed.
-    let _rdmaPollTimer = null;
-    function _stopRdmaPoll() {
-      if (_rdmaPollTimer) { clearInterval(_rdmaPollTimer); _rdmaPollTimer = null; }
-    }
-    async function _pollRdmaLog() {
-      try {
-        const r = await fetch('/api/admin/install_rdma/log');
-        const d = await r.json();
-        const log = $('log');
-        if (d.log !== undefined) {
-          log.textContent = d.log || '(no output yet)';
-          if ($('log-autoscroll').checked && isNearBottom(log)) {
-            log.scrollTop = log.scrollHeight;
-          }
-          // v0.5.379 (audit admin-log-tab-dedupe): mirror RDMA
-          // log into its buffer so a DPDK-tab-switch restores.
-          if (window._logBuffers) window._logBuffers.rdma = log.textContent;
-        }
-        if (!d.running) {
-          _stopRdmaPoll();
-          const _rc = d.return_code;
-          if (_rc === 0) {
-            $('install-status').textContent = 'RDMA install complete (rc=0).';
-          } else if (_rc !== null && _rc !== undefined) {
-            $('install-status').textContent = `RDMA install failed (rc=${_rc}). See log.`;
-            toast(`install_rdma.sh exited rc=${_rc}. See log below.`);
-          }
-          $('btn-install-rdma').disabled = false;
-          // Refresh admin state so the RDMA card + button visibility
-          // update to reflect the new module state.
-          // v0.5.370 (audit rdma-card-no-refresh-after-install):
-          // v0.5.367 called `loadHealth()` which does not exist;
-          // the actual function is `refreshHealth`. The typeof
-          // guard swallowed the ReferenceError, so the RDMA card
-          // silently stayed stale after Install completed — the
-          // "3/5 modules loaded" state didn't update to "5/5"
-          // until the operator hit Cmd+R.
-          if (typeof refreshHealth === 'function') refreshHealth();
-        }
-      } catch (e) {
-        _stopRdmaPoll();
-        toast('RDMA log poll failed: ' + e);
-        $('btn-install-rdma').disabled = false;
-      }
-    }
-    if ($('btn-install-rdma')) {
-      $('btn-install-rdma').addEventListener('click', async () => {
-        if (!confirm(
-          'Run install_rdma.sh on this server?\n\n' +
-          'apt installs libibverbs-dev, rdma-core, perftest, ibverbs-utils, ' +
-          'infiniband-diags; modprobes ib_uverbs / rdma_cm / ib_umad and ' +
-          'persists in /etc/modules-load.d/. Typically 1–3 minutes.'
-        )) return;
-        $('btn-install-rdma').disabled = true;
-        $('install-status').textContent = 'Starting RDMA install…';
-        $('log').textContent = 'Starting install_rdma.sh…';
-        // v0.5.378 (audit admin-log-source-header): mark buffer.
-        if (window._setLogSource) window._setLogSource('RDMA install');
-        try {
-          const r = await fetch('/api/admin/install_rdma', { method: 'POST' });
-          const d = await r.json();
-          if (!r.ok) {
-            toast('RDMA install failed to start: ' + (d.error || r.status));
-            $('btn-install-rdma').disabled = false;
-            $('install-status').textContent = 'RDMA install could not start.';
-            return;
-          }
-          $('install-status').textContent = `RDMA install started (pid ${d.pid}). Log: ${d.log_path}`;
-          _stopRdmaPoll();
-          _pollRdmaLog();
-          _rdmaPollTimer = setInterval(_pollRdmaLog, 2000);
-        } catch (e) {
-          toast('Request failed: ' + e);
-          $('btn-install-rdma').disabled = false;
-        }
-      });
-    }
-
-    // v0.5.374 (audit admin-server-card-restart-button): Restart
-    // Server button. Posts to /api/system/restart_service which
-    // v0.5.370 B2 gated to admin role. Confirm dialog covers the
-    // "you'll lose /admin for ~5 s" case. Poll /api/health after
-    // 3s to catch the server coming back up.
-    if ($('btn-restart-server')) {
-      $('btn-restart-server').addEventListener('click', async () => {
-        if (!confirm(
-          'Restart the netgen-server systemd unit?\n\n' +
-          'The service drops for ~2–5 seconds while systemctl ' +
-          'stops + starts it. All active sessions (this console, ' +
-          'desktop client, in-flight installs) will need to ' +
-          'reconnect. In-progress RFC 2544 / RDMA blast tests ' +
-          'will be cancelled server-side.'
-        )) return;
-        $('btn-restart-server').disabled = true;
-        try {
-          const r = await fetch('/api/system/restart_service', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({delay_s: 2}),
-          });
-          const d = await r.json();
-          if (!r.ok || d.ok === false) {
-            toast('Restart failed: ' + (d.error || r.status));
-            $('btn-restart-server').disabled = false;
-            return;
-          }
-          toast(`Restart scheduled in ${d.delay_s}s. Reconnecting…`);
-          // Poll /api/health until it responds — the server is
-          // down for a few seconds then comes back at the same
-          // port/PID. Once we see a fresh netgen_version, refresh
-          // the whole card.
-          let _attempts = 0;
-          const _maxAttempts = 30;  // 60s cap at 2s intervals
-          const _reconnect = async () => {
-            _attempts += 1;
-            try {
-              const _h = await fetch('/api/health', {cache: 'no-store'});
-              if (_h.ok) {
-                toast('Server is back up.');
-                $('btn-restart-server').disabled = false;
-                if (typeof refreshHealth === 'function') refreshHealth();
-                return;
-              }
-            } catch (_e) {
-              // still restarting — retry.
-            }
-            if (_attempts < _maxAttempts) {
-              setTimeout(_reconnect, 2000);
-            } else {
-              toast('Server did not respond within 60 s. Check systemctl status.');
-              $('btn-restart-server').disabled = false;
-            }
-          };
-          setTimeout(_reconnect, 3500);
-        } catch (e) {
-          toast('Request failed: ' + e);
-          $('btn-restart-server').disabled = false;
-        }
-      });
-    }
-
-    // v0.5.378 (audit admin-cache-flush-card): Cache Flush handler.
-    // Reads the 4 checkbox toggles + POSTs `which` per toggle (or
-    // omit for `all`). Renders the returned `cleared` array in
-    // the small result line under the checkboxes.
-    if ($('btn-cache-flush')) {
-      $('btn-cache-flush').addEventListener('click', async () => {
-        const _kinds = [];
-        for (const _k of ['ethtool', 'drvinfo', 'iface_details', 'lldp']) {
-          const _cb = $('cache-which-' + _k);
-          if (_cb && _cb.checked) _kinds.push(_k);
-        }
-        if (!_kinds.length) {
-          toast('Select at least one cache to flush.');
-          return;
-        }
-        $('btn-cache-flush').disabled = true;
-        $('cache-flush-result').textContent = 'flushing…';
-        try {
-          // Multi-flush: hit the endpoint once per checked kind.
-          // (The endpoint accepts `which: "all"` too, but the
-          // per-kind loop lets us render exactly what the operator
-          // asked for even if they unchecked one.)
-          const _cleared = [];
-          for (const _k of _kinds) {
-            const _r = await fetch('/api/admin/caches/flush', {
-              method: 'POST',
-              headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({which: _k}),
-            });
-            const _d = await _r.json();
-            if (_r.ok && _d && Array.isArray(_d.cleared)) {
-              _cleared.push(..._d.cleared);
-            }
-          }
-          $('cache-flush-result').textContent =
-            `cleared: ${_cleared.join(', ') || '(nothing)'}`;
-          toast(`Flushed ${_cleared.length} cache(s).`);
-        } catch (e) {
-          toast('Cache flush failed: ' + e);
-          $('cache-flush-result').textContent = 'failed';
-        } finally {
-          $('btn-cache-flush').disabled = false;
-        }
-      });
-    }
-
-    // v0.5.378 (audit admin-journal-card): Journal viewer.
-    // Fetches /api/admin/journal?lines=<N> and renders in the
-    // <pre id="journal-view">. Optional client-side WARN+ filter
-    // (WARNING / ERROR / SEVERE lines only).
-    async function _loadJournal() {
-      const _lines = ($('journal-lines') && $('journal-lines').value) || '200';
-      const _onlyWarn = $('journal-only-warn') && $('journal-only-warn').checked;
-      $('journal-view').textContent = 'loading…';
-      try {
-        const _r = await fetch('/api/admin/journal?lines=' + encodeURIComponent(_lines));
-        const _d = await _r.json();
-        if (!_r.ok) {
-          $('journal-view').textContent = `error: ${_d.error || _r.status}`;
-          return;
-        }
-        let _out = _d.lines || [];
-        if (_onlyWarn) {
-          _out = _out.filter(l =>
-            /\bWARNING\b|\bERROR\b|\bCRITICAL\b|\bSEVERE\b/.test(l)
-          );
-        }
-        $('journal-view').textContent = _out.join('\n')
-          || (_onlyWarn ? '(no WARN+ lines in the last ' + _lines + ')' : '(empty)');
-        // Auto-scroll to bottom (freshest first is a systemd
-        // convention, but journalctl -n <N> emits oldest-first —
-        // so bottom = most recent).
-        $('journal-view').scrollTop = $('journal-view').scrollHeight;
-      } catch (e) {
-        $('journal-view').textContent = 'request failed: ' + e;
-      }
-    }
-    if ($('btn-refresh-journal')) {
-      $('btn-refresh-journal').addEventListener('click', _loadJournal);
-    }
-    // Auto-load journal on first health render so operators see
-    // recent activity without clicking Refresh.
-    let _journalLoadedOnce = false;
-    document.addEventListener('DOMContentLoaded', () => {
-      if (!_journalLoadedOnce && $('journal-view')) {
-        _journalLoadedOnce = true;
-        // Small delay so the initial health load completes first
-        // and doesn't fight for the fetch queue.
-        setTimeout(_loadJournal, 1500);
-      }
-    });
-
-    // v0.5.378 (audit admin-log-source-header): helper to update
-    // the log-source label. Each install handler calls this so
-    // the operator knows which install owns the buffer.
-    //
-    // v0.5.379 (audit admin-log-tab-dedupe): extended to drive
-    // a full per-source buffer store. Pre-fix each install
-    // handler wrote directly to `$('log').textContent`, so DPDK
-    // + RDMA + Upgrade running in parallel stomped each other
-    // (the label helped identify which stomp was last, but the
-    // other buffers were lost). Now `_logBuffers` retains each
-    // source's content across writes, and `_setLogText(source,
-    // text)` routes to the right buffer, only updating the
-    // visible `<pre>` when that source is the active tab.
-    // Existing pollers gain a small adapter shim so they don't
-    // need per-site rewrites.
-    const _logBuffers = {dpdk: '', rdma: '', upgrade: ''};
-    // Map of source-key → button element for styling.
-    const _logTabs = {};
-    let _activeLogSource = null;
-
-    function _renderActiveLog() {
-      const _pre = $('log');
-      if (!_pre) return;
-      if (_activeLogSource && _logBuffers.hasOwnProperty(_activeLogSource)) {
-        _pre.textContent = _logBuffers[_activeLogSource]
-          || `(${_activeLogSource} log is empty)`;
-      } else {
-        _pre.textContent = 'No install in progress.';
-      }
-      // Auto-scroll to bottom only if operator hasn't scrolled up.
-      const _asEl = $('log-autoscroll');
-      if (_asEl && _asEl.checked && isNearBottom(_pre)) {
-        _pre.scrollTop = _pre.scrollHeight;
-      }
-    }
-
-    function _setLogSource(source) {
-      // Update label chrome.
-      const _el = $('log-source');
-      if (_el) {
-        _el.textContent = source ? `source: ${source}` : 'idle';
-        _el.style.color = source ? 'var(--accent)' : 'var(--muted)';
-        _el.style.fontWeight = source ? '600' : 'normal';
-      }
-      // v0.5.379: also flip the active tab + render that buffer.
-      // Translate the human-friendly labels the install-start
-      // handlers pass ("DPDK install", "RDMA install", "Upgrade
-      // wheel") into the short tab keys the buffer store uses.
-      let _key = null;
-      if (source) {
-        const _s = source.toLowerCase();
-        if (_s.indexOf('dpdk') !== -1) _key = 'dpdk';
-        else if (_s.indexOf('rdma') !== -1) _key = 'rdma';
-        else if (_s.indexOf('upgrade') !== -1 || _s.indexOf('wheel') !== -1) _key = 'upgrade';
-      }
-      if (_key) {
-        _activeLogSource = _key;
-        _renderActiveLog();
-        // Highlight the active tab.
-        for (const _k in _logTabs) {
-          const _btn = _logTabs[_k];
-          if (!_btn) continue;
-          if (_k === _key) {
-            _btn.style.background = 'var(--accent)';
-            _btn.style.color = 'white';
-            _btn.style.borderColor = 'var(--accent)';
-          } else {
-            _btn.style.background = '';
-            _btn.style.color = '';
-            _btn.style.borderColor = '';
-          }
-        }
-      }
-    }
-    window._setLogSource = _setLogSource;
-
-    // v0.5.379 (audit admin-log-tab-dedupe): write into a
-    // named source buffer. Only updates the visible <pre> if
-    // that source is currently active (so operator can watch
-    // one install without another stomping the view).
-    function _setLogText(source, text) {
-      if (!_logBuffers.hasOwnProperty(source)) return;
-      _logBuffers[source] = text;
-      if (_activeLogSource === source) {
-        _renderActiveLog();
-      }
-    }
-    window._setLogText = _setLogText;
-    // v0.5.379: expose the buffer object so existing pollers
-    // that write directly to $('log').textContent can mirror
-    // their state without a full rewrite.
-    window._logBuffers = _logBuffers;
-
-    // Tab click handlers. Wire on DOMContentLoaded so buttons
-    // exist. Clicking a tab shows that source's buffer.
-    document.addEventListener('DOMContentLoaded', () => {
-      const _tabButtons = document.querySelectorAll('.log-tab');
-      _tabButtons.forEach(_btn => {
-        const _key = _btn.getAttribute('data-source');
-        _logTabs[_key] = _btn;
-        _btn.addEventListener('click', () => {
-          _activeLogSource = _key;
-          _renderActiveLog();
-          _setLogSource(_key === 'dpdk' ? 'DPDK install'
-                        : _key === 'rdma' ? 'RDMA install'
-                        : 'Upgrade wheel');
-        });
-      });
-    });
-
-    // v0.5.379 (audit admin-lldp-raw-card): LLDP raw viewer.
-    if ($('btn-lldp-raw')) {
-      $('btn-lldp-raw').addEventListener('click', async () => {
-        $('lldp-raw-view').textContent = 'loading…';
-        try {
-          const r = await fetch('/api/admin/lldp_raw');
-          const d = await r.json();
-          if (!r.ok) {
-            $('lldp-raw-view').textContent = `error: ${d.error || r.status}`;
-            return;
-          }
-          if (d.error) {
-            $('lldp-raw-view').textContent = `error: ${d.error}`;
-            return;
-          }
-          // Pretty-print if the stdout is JSON; else show raw.
-          try {
-            const _parsed = JSON.parse(d.stdout);
-            $('lldp-raw-view').textContent =
-              `[rc=${d.returncode}]\n` +
-              JSON.stringify(_parsed, null, 2);
-          } catch (_je) {
-            $('lldp-raw-view').textContent =
-              `[rc=${d.returncode}]\n` +
-              (d.stdout || '(empty)') +
-              (d.stderr ? '\n\n--- stderr ---\n' + d.stderr : '');
-          }
-        } catch (e) {
-          $('lldp-raw-view').textContent = 'request failed: ' + e;
-        }
-      });
-    }
-
-    // v0.5.379 (audit admin-streams-card): Streams overview.
-    async function _refreshStreams() {
-      const _wrap = $('streams-table-wrap');
-      const _count = $('streams-count');
-      if (!_wrap) return;
-      try {
-        const r = await fetch('/api/streams/stats?status=Running', {cache: 'no-store'});
-        const d = await r.json();
-        if (!r.ok) {
-          _wrap.innerHTML = `<div class="iface-empty">error: ${d.error || r.status}</div>`;
-          return;
-        }
-        const _streams = Array.isArray(d) ? d
-                        : Array.isArray(d.streams) ? d.streams
-                        : [];
-        if (_count) _count.textContent = `${_streams.length} running`;
-        if (_streams.length === 0) {
-          _wrap.innerHTML = '<div class="iface-empty">No running streams.</div>';
-          return;
-        }
-        // Render a compact table.
-        const _rows = _streams.slice(0, 200).map(s => {
-          const _name = s.stream_name || s.name || s.stream_id || '?';
-          const _iface = s.interface || s.port || s.iface || '—';
-          const _engine = s.engine || s.stream_type || (s.dpdk_requested ? 'DPDK' : 'Scapy');
-          const _rate = s.tx_rate != null
-            ? Number(s.tx_rate).toLocaleString(undefined, {maximumFractionDigits: 0}) + ' pps'
-            : '—';
-          const _tx = s.tx_count != null
-            ? Number(s.tx_count).toLocaleString()
-            : '—';
-          const _rx = s.rx_count != null
-            ? Number(s.rx_count).toLocaleString()
-            : '—';
-          return (
-            '<tr>' +
-              '<td>' + _escapeHtml(_name) + '</td>' +
-              '<td>' + _escapeHtml(_iface) + '</td>' +
-              '<td>' + _escapeHtml(_engine) + '</td>' +
-              '<td style="text-align: right;">' + _rate + '</td>' +
-              '<td style="text-align: right;">' + _tx + '</td>' +
-              '<td style="text-align: right;">' + _rx + '</td>' +
-            '</tr>'
-          );
-        }).join('');
-        _wrap.innerHTML =
-          '<table style="width: 100%; font-size: 12px; border-collapse: collapse;">' +
-            '<thead><tr style="border-bottom: 1px solid var(--muted);">' +
-              '<th style="text-align: left;">Stream</th>' +
-              '<th style="text-align: left;">Interface</th>' +
-              '<th style="text-align: left;">Engine</th>' +
-              '<th style="text-align: right;">TX rate</th>' +
-              '<th style="text-align: right;">TX count</th>' +
-              '<th style="text-align: right;">RX count</th>' +
-            '</tr></thead>' +
-            '<tbody>' + _rows + '</tbody>' +
-          '</table>';
-      } catch (e) {
-        _wrap.innerHTML = `<div class="iface-empty">request failed: ${e}</div>`;
-      }
-    }
-    function _escapeHtml(s) {
-      return String(s == null ? '' : s)
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-    }
-    if ($('btn-refresh-streams')) {
-      $('btn-refresh-streams').addEventListener('click', _refreshStreams);
-    }
-    // Kick a first load once the DOM is ready.
-    document.addEventListener('DOMContentLoaded', () => {
-      if ($('streams-table-wrap')) {
-        setTimeout(_refreshStreams, 2000);
-      }
-    });
-
-    // v0.5.390 (audit admin-containers-card): FRR + DHCP
-    // container listing + selective remove. Fetch, render with
-    // per-row checkboxes, and POST the selected names to
-    // /api/admin/containers/remove on confirm.
-    async function _refreshContainers() {
-      const _wrap = $('containers-table-wrap');
-      const _count = $('containers-count');
-      const _btn = $('btn-remove-containers');
-      const _result = $('containers-remove-result');
-      if (_result) _result.textContent = '';
-      if (!_wrap) return;
-      try {
-        const r = await fetch('/api/admin/containers', {cache: 'no-store'});
-        const d = await r.json();
-        if (!r.ok) {
-          _wrap.innerHTML = `<div class="iface-empty">error: ${d.error || r.status}</div>`;
-          if (_btn) _btn.disabled = true;
-          return;
-        }
-        const _list = Array.isArray(d.containers) ? d.containers : [];
-        if (_count) _count.textContent = _list.length + ' container(s)';
-        if (_list.length === 0) {
-          _wrap.innerHTML = '<div class="iface-empty">No FRR / DHCP containers found.</div>';
-          if (_btn) _btn.disabled = true;
-          return;
-        }
-        // Row shape:
-        //   [ ] name  device_id  status  image  vrf  iface  [orphan?]
-        const _rows = _list.slice(0, 500).map(c => {
-          const _name = c.name || '';
-          const _did = c.device_id || '';
-          const _status = c.status || '';
-          const _image = c.image || '';
-          const _vrf = c.vrf || '—';
-          const _iface = c.interface || '—';
-          const _orphan = c.has_db_row === false
-            ? '<span style="color: #b45309; font-weight: 600;">orphan</span>'
-            : '';
-          const _statusHtml = _status === 'running'
-            ? '<span style="color: #059669;">' + _escapeHtml(_status) + '</span>'
-            : '<span style="color: var(--muted);">' + _escapeHtml(_status) + '</span>';
-          return (
-            '<tr>' +
-              '<td><input type="checkbox" class="container-select" data-name="' + _escapeHtml(_name) + '"></td>' +
-              '<td style="font-family: monospace; font-size: 11px;">' + _escapeHtml(_name) + '</td>' +
-              '<td style="font-family: monospace; font-size: 11px;">' + _escapeHtml(_did) + '</td>' +
-              '<td>' + _statusHtml + '</td>' +
-              '<td style="font-size: 11px; color: var(--muted);">' + _escapeHtml(_image) + '</td>' +
-              '<td style="font-family: monospace; font-size: 11px;">' + _escapeHtml(_vrf) + '</td>' +
-              '<td style="font-family: monospace; font-size: 11px;">' + _escapeHtml(_iface) + '</td>' +
-              '<td>' + _orphan + '</td>' +
-            '</tr>'
-          );
-        }).join('');
-        _wrap.innerHTML =
-          '<table style="width: 100%; font-size: 12px; border-collapse: collapse;">' +
-            '<thead><tr style="border-bottom: 1px solid var(--muted);">' +
-              '<th style="text-align: left; width: 30px;"><input type="checkbox" id="container-select-all"></th>' +
-              '<th style="text-align: left;">Container</th>' +
-              '<th style="text-align: left;">device_id</th>' +
-              '<th style="text-align: left;">Status</th>' +
-              '<th style="text-align: left;">Image</th>' +
-              '<th style="text-align: left;">VRF</th>' +
-              '<th style="text-align: left;">Interface</th>' +
-              '<th style="text-align: left;"></th>' +
-            '</tr></thead>' +
-            '<tbody>' + _rows + '</tbody>' +
-          '</table>';
-        // Wire the select-all checkbox
-        const _all = $('container-select-all');
-        if (_all) {
-          _all.addEventListener('change', () => {
-            document.querySelectorAll('.container-select').forEach(_cb => {
-              _cb.checked = _all.checked;
-            });
-            _updateRemoveButtonState();
-          });
-        }
-        document.querySelectorAll('.container-select').forEach(_cb => {
-          _cb.addEventListener('change', _updateRemoveButtonState);
-        });
-        _updateRemoveButtonState();
-      } catch (e) {
-        _wrap.innerHTML = '<div class="iface-empty">request failed: ' + _escapeHtml(String(e)) + '</div>';
-        if (_btn) _btn.disabled = true;
-      }
-    }
-
-    function _updateRemoveButtonState() {
-      const _btn = $('btn-remove-containers');
-      if (!_btn) return;
-      const _any = document.querySelectorAll('.container-select:checked').length > 0;
-      _btn.disabled = !_any;
-    }
-
-    async function _removeSelectedContainers() {
-      const _names = Array.from(
-        document.querySelectorAll('.container-select:checked')
-      ).map(_cb => _cb.getAttribute('data-name')).filter(Boolean);
-      if (_names.length === 0) return;
-      const _lines = _names.slice(0, 20).join('\n  • ');
-      const _more = _names.length > 20 ? '\n  … and ' + (_names.length - 20) + ' more' : '';
-      const _confirm = window.confirm(
-        'Remove ' + _names.length + ' container(s)?\n\n  • ' + _lines + _more +
-        '\n\nEach will be stopped + removed; its VRF will be torn down; ' +
-        'the enslaved interface will be freed; the VRF table id will be ' +
-        'released. This is not reversible from /admin — the operator ' +
-        'must re-Apply the device from the desktop client to bring it back.'
-      );
-      if (!_confirm) return;
-      const _result = $('containers-remove-result');
-      if (_result) _result.textContent = 'Removing ' + _names.length + '…';
-      try {
-        const r = await fetch('/api/admin/containers/remove', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({names: _names}),
-        });
-        const d = await r.json();
-        if (!r.ok) {
-          if (_result) _result.textContent = 'error: ' + (d.error || r.status);
-          return;
-        }
-        const _succ = d.success_count || 0;
-        const _fail = d.failure_count || 0;
-        let _msg = 'Removed ' + _succ + ' / ' + _names.length + '.';
-        if (_fail > 0) {
-          const _failed = (d.results || []).filter(x => !x.ok)
-            .map(x => x.name + (x.error ? ' (' + x.error + ')' : '')).slice(0, 3);
-          _msg += ' Failed: ' + _failed.join(', ');
-          if (_fail > 3) _msg += ' + ' + (_fail - 3) + ' more';
-        }
-        if (_result) _result.textContent = _msg;
-        // Refresh the table
-        setTimeout(_refreshContainers, 500);
-      } catch (e) {
-        if (_result) _result.textContent = 'request failed: ' + e;
-      }
-    }
-
-    if ($('btn-refresh-containers')) {
-      $('btn-refresh-containers').addEventListener('click', _refreshContainers);
-    }
-    if ($('btn-remove-containers')) {
-      $('btn-remove-containers').addEventListener('click', _removeSelectedContainers);
-    }
-    // Kick a first load once the DOM is ready (deferred so it
-    // doesn't block the initial /admin paint).
-    document.addEventListener('DOMContentLoaded', () => {
-      if ($('containers-table-wrap')) {
-        setTimeout(_refreshContainers, 2500);
-      }
-    });
-
-    // v0.5.374 (audit admin-upgrade-wheel-card): Upgrade Wheel
-    // handler. Multipart-uploads the selected .whl to
-    // /api/admin/upgrade_wheel (v0.5.23 endpoint), then polls
-    // /api/admin/upgrade_wheel/log every 2 s until running goes
-    // false. Log streams into the shared #log <pre>. The
-    // restart-pending pill goes amber via refreshHealth's
-    // running-version drift detection.
-    let _upgradePollTimer = null;
-    function _stopUpgradePoll() {
-      if (_upgradePollTimer) { clearInterval(_upgradePollTimer); _upgradePollTimer = null; }
-    }
-    async function _pollUpgradeLog() {
-      try {
-        const r = await fetch('/api/admin/upgrade_wheel/log', {cache: 'no-store'});
-        const d = await r.json();
-        const log = $('log');
-        if (d.log !== undefined) {
-          log.textContent = d.log || '(no output yet)';
-          if ($('log-autoscroll') && $('log-autoscroll').checked && isNearBottom(log)) {
-            log.scrollTop = log.scrollHeight;
-          }
-          // v0.5.379 (audit admin-log-tab-dedupe): mirror upgrade
-          // log into its buffer so a DPDK/RDMA-tab-switch restores.
-          if (window._logBuffers) window._logBuffers.upgrade = log.textContent;
-        }
-        if (d.wheel_name) $('p-upgrade-wheel-name').textContent = d.wheel_name;
-        if (d.started_at) $('p-upgrade-started').textContent = d.started_at;
-        const _rp = $('p-upgrade-restart');
-        if (_rp) {
-          if (d.restart_scheduled) {
-            _rp.textContent = 'scheduled';
-            _rp.style.color = 'var(--warn)';
-          } else if (d.running) {
-            _rp.textContent = 'installing';
-          } else {
-            _rp.textContent = '—';
-          }
-        }
-        const _st = $('p-upgrade-state');
-        if (_st) {
-          if (d.running) {
-            _st.textContent = 'running';
-            _st.style.color = 'var(--warn)';
-          } else if (d.return_code === 0) {
-            _st.textContent = 'complete';
-            _st.style.color = 'var(--ink)';
-          } else if (d.return_code != null) {
-            _st.textContent = `failed (rc=${d.return_code})`;
-            _st.style.color = 'var(--bad)';
-          } else {
-            _st.textContent = 'idle';
-            _st.style.color = 'var(--muted)';
-          }
-        }
-        if (!d.running) {
-          _stopUpgradePoll();
-          $('btn-upgrade-wheel').disabled = false;
-          if (typeof refreshHealth === 'function') refreshHealth();
-        }
-      } catch (e) {
-        _stopUpgradePoll();
-        toast('Upgrade log poll failed: ' + e);
-        $('btn-upgrade-wheel').disabled = false;
-      }
-    }
-    if ($('btn-upgrade-wheel')) {
-      $('btn-upgrade-wheel').addEventListener('click', async () => {
-        const _fileEl = $('upgrade-wheel-file');
-        const _file = _fileEl && _fileEl.files && _fileEl.files[0];
-        if (!_file) {
-          toast('Choose a .whl file first.');
-          return;
-        }
-        if (!_file.name.endsWith('.whl')) {
-          toast('Selected file is not a wheel (.whl).');
-          return;
-        }
-        if (!confirm(
-          `Upload ${_file.name} (${(_file.size/1024).toFixed(0)} KB) and pip-install ` +
-          `it on this server?\n\nThe running netgen-server will restart automatically ` +
-          `on completion (~10–30 seconds).`
-        )) return;
-        $('btn-upgrade-wheel').disabled = true;
-        $('upgrade-progress').style.display = 'block';
-        $('log').textContent = `Uploading ${_file.name}…`;
-        // v0.5.378 (audit admin-log-source-header): mark buffer.
-        if (window._setLogSource) window._setLogSource('Upgrade wheel');
-        const _fd = new FormData();
-        _fd.append('wheel', _file);
-        try {
-          const r = await fetch('/api/admin/upgrade_wheel', {
-            method: 'POST', body: _fd,
-          });
-          const d = await r.json();
-          if (!r.ok || d.ok === false) {
-            toast('Upgrade start failed: ' + (d.error || r.status));
-            $('btn-upgrade-wheel').disabled = false;
-            return;
-          }
-          toast(`Upgrade started (${d.wheel_name}).`);
-          _stopUpgradePoll();
-          _pollUpgradeLog();
-          _upgradePollTimer = setInterval(_pollUpgradeLog, 2000);
-        } catch (e) {
-          toast('Upload failed: ' + e);
-          $('btn-upgrade-wheel').disabled = false;
-        }
-      });
-    }
-
-    // v0.5.64 (audit M14 + M15): error toast that includes the
-    // full server-reported text — message/error/output/stderr —
-    // and stays visible until clicked when it's an error. Plus a
-    // button-disable helper so triple-clicks don't trigger
-    // concurrent installs.
-    function toastFailDetailed(d, status) {
-      const reason = d?.message || d?.error || d?.output || d?.stderr
-                  || ('HTTP ' + status);
-      // The base toast() helper auto-dismisses after a couple
-      // seconds; for errors prefix with "Failed:" so the operator
-      // searches the right thing if it scrolls off.
-      toast('Failed: ' + reason);
-    }
-
-    async function withButtonBusy(btnId, fn) {
-      const b = $(btnId);
-      if (!b || b.disabled) return;
-      b.disabled = true;
-      try { return await fn(); }
-      finally { b.disabled = false; }
-    }
-
-    $('btn-load-modules').addEventListener('click', async () => {
-      await withButtonBusy('btn-load-modules', async () => {
-        try {
-          const r = await fetch('/api/dpdk/load_modules', { method: 'POST' });
-          const d = await r.json();
-          if (d.success) {
-            toast('VFIO modules loaded');
-          } else {
-            toastFailDetailed(d, r.status);
-          }
-          refreshHealth();
-        } catch (e) { toast('Load failed: ' + e); }
-      });
-    });
-
-    $('btn-config-iommu').addEventListener('click', async () => {
-      if (!confirm('Configure IOMMU? This edits GRUB and requires a host reboot.\n\nProceed?')) return;
-      await withButtonBusy('btn-config-iommu', async () => {
-        try {
-          const r = await fetch('/api/dpdk/iommu', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ enable: true, reboot_after: false }),
-          });
-          const d = await r.json();
-          if (d.success) {
-            toast('IOMMU configured (reboot required)');
-          } else {
-            toastFailDetailed(d, r.status);
-          }
-        } catch (e) { toast('Request failed: ' + e); }
-      });
-    });
-
-    $('btn-config-hp').addEventListener('click', async () => {
-      const n = parseInt($('hp-pages').value, 10);
-      // v0.5.78 (audit LOW #15): mirror the server's upper bound
-      // in JS. Pre-fix the `<input max=65536>` only constrained
-      // spinner clicks — typed values like 100000 passed through
-      // and the server-side 400 came back as a generic "Failed:".
-      if (!Number.isFinite(n) || n < 64 || n > 65536) { toast('Pages must be 64..65536'); return; }
-      await withButtonBusy('btn-config-hp', async () => {
-        try {
-          const r = await fetch('/api/dpdk/hugepages', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({ num_pages: n }),
-          });
-          const d = await r.json();
-          if (d.success) {
-            toast(`Hugepages configured: ${n}`);
-          } else {
-            toastFailDetailed(d, r.status);
-          }
-          refreshHealth();
-        } catch (e) { toast('Request failed: ' + e); }
-      });
-    });
-
-    // ----- Interface table (bind / unbind) -----
-    function ifaceState(iface) {
-      // Returns { label, pillClass, action, hint? } where action is
-      //   'bind'   — show "Bind to DPDK" button
-      //   'unbind' — show "Unbind" button
-      //   null     — no button (e.g. Mellanox, where binding is the wrong move)
-      const driver = (iface.driver || '').toLowerCase();
-      const status = (iface.status || '').toLowerCase();
-
-      // Drivers that DPDK can use *while* the kernel driver stays loaded.
-      // For these, "Bind to DPDK" would actually break the device — surface
-      // them as DPDK-ready with no action button.
-      //   mlx5_core / mlx4_core — Mellanox / NVIDIA NICs (mlx5 PMD via libibverbs)
-      //   idxd                  — Intel Data Streaming Accelerator (DSA), used
-      //                           by DPDK's dmadev API for fast memcpy. Not a
-      //                           NIC; lives on the on-CPU PCI bus.
-      //   ioatdma               — Older Intel I/OAT DMA, same dmadev story.
-      const KERNEL_DRIVER_OK = {
-        'mlx5_core': {
-          label: 'DPDK-ready (kernel mlx5_core)',
-          hint: 'Mellanox / NVIDIA NIC. mlx5 PMD uses libibverbs over the kernel driver — no bind required.',
-        },
-        'mlx4_core': {
-          label: 'DPDK-ready (kernel mlx4_core)',
-          hint: 'Older Mellanox NIC. mlx4 PMD uses libibverbs over the kernel driver — no bind required.',
-        },
-        'idxd': {
-          label: 'DPDK accelerator (kernel idxd)',
-          hint: 'Intel Data Streaming Accelerator (DSA), not a NIC. Used via DPDK\'s dmadev API while the kernel idxd driver stays loaded. No vfio-pci bind required.',
-        },
-        'ioatdma': {
-          label: 'DPDK accelerator (kernel ioatdma)',
-          hint: 'Intel I/OAT DMA engine. Used via DPDK\'s dmadev API alongside the kernel driver — no bind required.',
-        },
-      };
-      if (KERNEL_DRIVER_OK[driver]) {
-        const k = KERNEL_DRIVER_OK[driver];
-        return { label: k.label, pillClass: 'ok', action: null, hint: k.hint };
-      }
-
-      if (driver === 'vfio-pci' || driver === 'uio_pci_generic' || status === 'dpdk-bound') {
-        return { label: 'DPDK (' + driver + ')', pillClass: 'ok', action: 'unbind' };
-      }
-      // v0.5.47: kernel-driven NICs (tg3, e1000e, bnxt_en, ixgbe,
-      // i40e, etc.) take priority over the `status === 'unbound'`
-      // check below. /api/dpdk/interfaces returns status='unbound'
-      // for ANY NIC not bound to vfio-pci/uio_pci_generic — that
-      // includes kernel-bound NICs, which obviously ARE bound, just
-      // not to DPDK. Pre-fix the operator on srv06 saw Broadcom
-      // tg3-driven management NICs labelled "Unbound" with an
-      // "Unbind" button — confusing AND dangerous, since clicking
-      // it would detach the NIC from tg3 and break the interface.
-      //
-      // A kernel driver is "real" when `driver` (or `kernel_driver`
-      // as a fallback) is set to anything other than the DPDK
-      // userspace shims handled above. For these, the action is
-      // "Bind to DPDK" (server-side handler does the
-      // unbind-from-current-driver + bind-to-vfio-pci dance).
-      //
-      // PMD-support caveat: not every kernel driver has a matching
-      // DPDK PMD. tg3-era Broadcom chips don't (only newer bnxt_en
-      // ones do). vfio-pci will claim them mechanically but no
-      // DPDK PMD will recognise them, so apps can't use them.
-      // We surface the button anyway — the operator may know
-      // something we don't (PMD updates, custom builds) — but the
-      // tooltip warns.
-      // v0.5.78 (audit HIGH #3): driver-name allowlist. Pre-fix
-      // server-supplied driver strings flowed into label-string
-      // interpolation (`'Kernel (' + driver + ')'`). The values
-      // come from `/sys/bus/pci/.../driver` symlinks — defense-
-      // in-depth says whitelist before string-interpolating in
-      // case a future kernel exposes an unusual name.
-      const _VALID_DRIVER_RE = /^[A-Za-z0-9_-]{1,32}$/;
-      const _safeDriver = (s) =>
-        (typeof s === 'string' && _VALID_DRIVER_RE.test(s)) ? s : 'unknown';
-
-      const effectiveKDriver = _safeDriver(driver) !== 'unknown'
-        ? _safeDriver(driver)
-        : _safeDriver((iface.kernel_driver || '').toLowerCase());
-      if (effectiveKDriver && effectiveKDriver !== 'unknown') {
-        // v0.5.75: expanded NO_PMD set + mark unbindable, not just
-        // tooltipped. Pre-fix the Bind button stayed clickable on tg3
-        // cards; click triggered a 30s subprocess that "succeeded" at
-        // sysfs but DPDK couldn't use the card. Operator-bite: ens10f3
-        // (BCM5719) on srv06 — clicked Bind, screen hung, no DPDK.
-        const NO_PMD = new Set([
-          'tg3',       // BCM5717/19/20 NetXtreme (bnxt only covers NetXtreme-E)
-          'e1000',     // legacy 82540/82573
-          'e1000e',    // I219/I218
-          'e100',      // ancient 82557/8/9
-          'r8169',     // Realtek
-          'atlantic',  // Aquantia
-        ]);
-        const noPmd = NO_PMD.has(effectiveKDriver);
-        const hint = noPmd
-          ? `${effectiveKDriver} has no DPDK PMD in stock DPDK. vfio-pci will claim the device but DPDK apps won't recognise it.`
-          : null;
-        return {
-          label: 'Kernel (' + effectiveKDriver + ')',
-          pillClass: 'bad',
-          action: 'bind',
-          hint: hint,
-          noPmd: noPmd,  // v0.5.75: surface flag for renderer
-        };
-      }
-      // Truly unbound — no driver attached at all (rare; usually
-      // means PCI hot-remove or a kernel driver crashed). Offer
-      // bind, NOT unbind (can't unbind what isn't bound).
-      if (status === 'unbound') {
-        return { label: 'Unbound (no driver)', pillClass: 'warn', action: 'bind' };
-      }
-      // Last-resort fallback: shouldn't reach here given the
-      // checks above, but keep the legacy "Kernel (unknown)" so
-      // the row still gets a sensible button.
-      return { label: 'Kernel (unknown)', pillClass: 'bad', action: 'bind' };
-    }
-
+    // Every value that ends up in innerHTML goes through this.
     function escapeHtml(s) {
       return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
+    const setText = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
+    // Writes only real changes, so a 30 second update does not steal focus or selection.
+    const setHtml = (el, html) => { if (el && el._html !== html) { el.innerHTML = html; el._html = html; } };
+    // level: ok | warn | bad | info | '' (grey). Red is for real faults only.
+    const setPill = (el, level, text) => { if (el) { el.className = 'pill' + (level ? ' ' + level : ''); setText(el, text); } };
+    const pillHtml = (level, text) => `<span class="pill${level ? ' ' + level : ''}">${escapeHtml(text)}</span>`;
+    const tone = (level, text) => level ? `<span class="t-${level}">${escapeHtml(text)}</span>` : escapeHtml(text);
+    const num = (n) => Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 0 });
+    const plural = (n, one, many) => `${num(n)} ${n === 1 ? one : (many || one + 's')}`;
 
-    let _ifaceIPs = {};  // {ifname: {ipv4: [...], ipv6: [...]}} cache for the modal
+    function sizeMb(mb) {
+      if (mb == null || !Number.isFinite(Number(mb))) return 'unknown';
+      if (mb < 1024) return `${Math.round(mb)} MB`;
+      const gb = mb / 1024;
+      if (gb >= 1024) return `${(gb / 1024).toFixed(1)} TB`;
+      return `${gb < 10 ? Number(gb.toFixed(1)) : Math.round(gb)} GB`;
+    }
+    function duration(s) {
+      if (s == null || !Number.isFinite(Number(s)) || s < 0) return 'unknown';
+      s = Math.floor(s);
+      const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+      if (d) return `${d} d ${h} h`;
+      if (h) return `${h} h ${m} min`;
+      return m ? `${m} min${s % 60 ? ' ' + s % 60 + ' s' : ''}` : `${s} s`;
+    }
+    const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    // Shows the time as the server wrote it and names the zone; never converts silently.
+    function when(value) {
+      if (value == null || value === '') return '';
+      if (typeof value === 'number') value = new Date(value * 1000).toISOString();
+      const m = String(value).match(/(\d{4})-(\d\d)-(\d\d)(?:[T ](\d\d):(\d\d)(?::\d\d(?:\.\d+)?)?\s*(Z|[+-]\d\d:?\d\d|[A-Z]{2,5})?)?/);
+      if (!m) return String(value);
+      const year = Number(m[1]) === new Date().getFullYear() ? '' : ' ' + m[1];
+      const day = `${Number(m[3])} ${MONTHS[m[2] - 1] || m[2]}${year}`;
+      if (!m[4]) return day;
+      const zone = !m[6] ? 'server time' : (/^(Z|[+-]00:?00)$/.test(m[6]) ? 'UTC' : m[6].replace(/^(?=[+-])/, 'UTC'));
+      return `${day} ${m[4]}:${m[5]} ${zone}`;
+    }
+
+    // Messages. Errors stay until closed; at most four are kept.
+    function toast(msg, isError) {
+      const host = $('toast-host');
+      const n = document.createElement('div');
+      n.className = 'toast' + (isError ? ' bad' : '');
+      n.setAttribute('role', isError ? 'alert' : 'status');
+      const text = document.createElement('span');
+      text.textContent = msg;
+      n.appendChild(text);
+      if (isError) {
+        const close = document.createElement('button');
+        close.type = 'button';
+        close.textContent = 'Close';
+        close.addEventListener('click', () => n.remove());
+        n.appendChild(close);
+      } else {
+        setTimeout(() => n.remove(), 5000);
+      }
+      host.appendChild(n);
+      while (host.children.length > 4) host.children[0].remove();
+    }
+
+    // ---------- login ----------
+    // The token lives in this tab only and is sent with every call, downloads included.
+    const TOKEN_KEY = 'netgen.token';
+    const UPGRADE_KEY = 'netgen.upgrade';
+    const store = {
+      get(k) { try { return sessionStorage.getItem(k) || ''; } catch (_) { return ''; } },
+      set(k, v) { try { if (v) sessionStorage.setItem(k, v); else sessionStorage.removeItem(k); } catch (_) {} },
+    };
+    let token = store.get(TOKEN_KEY);
+    let loginAsked = !!token;   // this server wanted a token at least once
+
+    class SignInNeeded extends Error {}
+    class NoAnswer extends Error {}
+
+    // A stuck server neither answers nor refuses, so every call ends after a while.
+    // Seconds; longer where the server itself takes long.
+    const READ_LIMIT = 30, CHANGE_LIMIT = 60;
+    const LIMITS = {
+      '/api/dpdk/interfaces': 60, '/api/admin/containers': 60, '/api/admin/report.html': 120, '/api/admin/diag_bundle': 300,
+      '/api/dpdk/bind': 120, '/api/dpdk/unbind': 120, '/api/dpdk/hugepages': 120, '/api/dpdk/load_modules': 120, '/api/dpdk/iommu': 120,
+      '/api/admin/deps/install': 240, '/api/admin/upgrade_wheel': 1200,
+    };
+    // Reads the whole answer inside the limit: a server can also stop in the middle of one.
+    async function send(path, { limit, file, ...opts } = {}) {
+      const change = !!opts.method && opts.method !== 'GET';
+      const secs = limit || LIMITS[path.split('?')[0]] || (change ? CHANGE_LIMIT : READ_LIMIT);
+      const stop = new AbortController(), timer = setTimeout(() => stop.abort(), secs * 1000);
+      try {
+        const r = await fetch(path, { ...opts, cache: 'no-store', signal: stop.signal });
+        return { ok: r.ok, status: r.status, headers: r.headers, body: r.ok && file ? await r.blob() : await r.text() };
+      } catch (e) {
+        if (!stop.signal.aborted) throw e;
+        throw new NoAnswer(change ? `The server has not answered for ${duration(secs)}, so it is not known whether this was done. Look before you try again.`
+          : 'The server does not answer.');
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function showSignIn(refused) {
+      loginAsked = true;
+      token = '';
+      store.set(TOKEN_KEY, '');
+      for (const id of ['ask', 'ip-modal']) if ($(id).open) $(id).close();
+      $('content').hidden = true;
+      $('btn-sign-out').hidden = true;
+      for (const id of ['banner-no-login', 'banner-conn-lost', 'banner-inflight', 'banner-reboot']) $(id).hidden = true;
+      setText($('subline'), 'Sign in to see this server.');
+      setText($('signin-error'), refused ? 'The server did not accept this token. Try again.' : '');
+      if ($('signin').hidden) { $('signin').hidden = false; $('signin-token').focus(); }
+    }
+
+    async function api(path, opts = {}) {
+      const sent = token;
+      const headers = Object.assign({}, opts.headers);
+      if (sent) headers.Authorization = 'Bearer ' + sent;
+      let body = opts.body;
+      if (opts.json !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(opts.json); }
+      const r = await send(path, { method: opts.method || 'GET', headers, body, limit: opts.limit, file: opts.file });
+      if (r.status === 401) {
+        // A late answer to a call made before signing in must not sign the user out again.
+        if (sent === token) showSignIn(!!sent);
+        throw new SignInNeeded('Sign in first.');
+      }
+      return r;
+    }
+    async function readJson(r) {
+      try { return JSON.parse(r.body) || {}; } catch (_) { return {}; }
+    }
+    // For extra data the page can live without: null when it is not there.
+    async function optional(path) {
+      try { const r = await api(path); return r.ok ? await readJson(r) : null; } catch (_) { return null; }
+    }
+    // One plain sentence for any refusal or error.
+    function reason(data, status) {
+      const text = data.error || data.message || data.stderr || data.output || '';
+      if (status === 403 && /insufficient role/.test(text)) return 'Your login may only look, not change this. Sign in with an admin token.';
+      return String(text).replace(/\s*Use force=true to override(?: \([^)]*\))?\.?/i, '').trim()
+        || `The server answered with an error (HTTP ${status}).`;
+    }
+    const problem = (e) => e instanceof SignInNeeded ? e.message
+      : (e instanceof TypeError ? 'The server does not answer.' : (e && e.message) || String(e));
+
+    $('signin').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const value = $('signin-token').value.trim();
+      if (!value) { setText($('signin-error'), 'Type the token first.'); return; }
+      await busyWhile($('btn-sign-in'), async () => {
+        let r;
+        try {
+          r = await send('/api/admin/health', { headers: { Authorization: 'Bearer ' + value } });
+        } catch (_) {
+          setText($('signin-error'), 'The server does not answer, or the token holds characters that cannot be sent.');
+          return;
+        }
+        if (!r.ok) {
+          setText($('signin-error'), r.status === 401 ? 'The server did not accept this token. Try again.' : reason(await readJson(r), r.status));
+          return;
+        }
+        token = value;
+        store.set(TOKEN_KEY, value);
+        $('signin-token').value = '';
+        $('signin').hidden = true;
+        $('content').hidden = false;
+        refreshAll();
+      });
+    });
+    $('btn-sign-out').addEventListener('click', () => showSignIn(false));
+
+    // ---------- questions ----------
+    let askDone = null, askWait = 0;
+    // Resolves true or false. `type` asks for a word that has to be typed first. `wait` is for a
+    // question that takes the place of another one: a second click must not answer it unread.
+    function ask({ title, lines = [], ok = 'OK', danger = false, type = '', wait = false }) {
+      const d = $('ask');
+      if (!d.showModal) {   // very old browser
+        const text = [title, ...lines].join('\n\n');
+        return Promise.resolve(type ? prompt(`${text}\n\nType ${type} to confirm`) === type : confirm(text));
+      }
+      if (askDone) askDone(false);
+      setText($('ask-title'), title);
+      $('ask-body').innerHTML = lines.filter(Boolean).map(l => Array.isArray(l)
+        ? `<ul>${l.map(x => `<li>${escapeHtml(x)}</li>`).join('')}</ul>`
+        : `<p>${escapeHtml(l)}</p>`).join('');
+      $('ask-type').hidden = !type;
+      setText($('ask-word'), type);
+      $('ask-input').value = '';
+      setText($('ask-ok'), ok);
+      $('ask-ok').className = danger ? 'danger solid' : '';
+      const allow = () => { $('ask-ok').disabled = wait || (!!type && $('ask-input').value.trim() !== type); };
+      allow();
+      $('ask-input').oninput = allow;
+      clearTimeout(askWait);
+      if (wait) askWait = setTimeout(() => { wait = false; allow(); }, 600);
+      return new Promise((resolve) => {
+        askDone = (yes) => { askDone = null; if (d.open) d.close(); resolve(yes); };
+        d.showModal();
+        (type ? $('ask-input') : danger ? $('ask-cancel') : $('ask-ok')).focus();
+      });
+    }
+    $('ask-ok').addEventListener('click', (ev) => { if (askDone && !(ev.detail > 1)) askDone(true); });
+    $('ask-cancel').addEventListener('click', () => { if (askDone) askDone(false); });
+    $('ask-input').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !$('ask-ok').disabled && askDone) { ev.preventDefault(); askDone(true); }
+    });
+    // Escape closes the dialog without the buttons. This event comes late, so make
+    // sure that it is not about an earlier question.
+    $('ask').addEventListener('close', () => { if (askDone && !$('ask').open) askDone(false); });
+
+    // ---------- changes on the server ----------
+    // What to ask when the server refuses, by its code and never by words in its text.
+    const REFUSALS = {
+      MANAGEMENT_CARD: { title: 'This card connects you to the server', ok: 'Do it anyway' },
+      BUSY: { title: 'Something is still running', ok: 'Do it anyway' },
+      NOT_ENOUGH_MEMORY: { title: 'This leaves little memory for everything else', ok: 'Set it anyway' },
+      STREAMS_RUNNING: { title: 'Traffic is running', ok: 'Stop the traffic' },
+      NO_DPDK_DRIVER: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
+      NO_PMD: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
+      BIND_UNSAFE: { title: 'This card is in use', ok: 'Bind anyway' },
+      IFACE_DOWN_UNSAFE: { title: 'This card is in use', ok: 'Turn off anyway' },
+      IFACE_RESET_UNSAFE: { title: 'This card is in use', ok: 'Reset anyway' },
+    };
+    // A traffic program of an earlier stream is in no list on this page, so the user cannot know it.
+    const leftover = (answer) => (answer.leftover_processes || []).length > 0;
+    // Sends one change. When the server refuses but allows an override, asks and sends it again.
+    // opts.card: name to type for the management card. opts.accepted(answer): true when the
+    // user has already said yes to exactly this. opts.busyOk: button text for a running install.
+    // opts.limit: seconds to wait for the answer. opts.ended: gets the reason when the login has
+    // ended, so that no "Starting…" stays on the page.
+    async function change(url, body, opts = {}) {
+      let extra = opts.extra || {};
+      const asked = new Set();
+      for (;;) {
+        let r;
+        try {
+          if (opts.form) {
+            for (const k of Object.keys(extra)) opts.form.set(k, String(extra[k]));
+            r = await api(url + (extra.force ? '?force=1' : ''), { method: 'POST', body: opts.form, limit: opts.limit });
+          } else {
+            r = await api(url, { method: 'POST', json: Object.assign({}, body, extra), limit: opts.limit });
+          }
+        } catch (e) {
+          if (e instanceof SignInNeeded) {
+            if (opts.ended) opts.ended(problem(e));
+            throw e;
+          }
+          return { done: false, data: {}, text: problem(e) };
+        }
+        const data = await readJson(r);
+        if (r.ok && data.success !== false && data.ok !== false) return { done: true, data };
+        const code = data.code || '';
+        const managed = code === 'MANAGEMENT_CARD' || !!data.type_to_confirm;
+        const type = managed ? (data.type_to_confirm || opts.card || data.interface || '') : (opts.typed || '');
+        // Asked once per reason: a second refusal for the same reason is a real no.
+        if (!data.can_force || asked.has(code) || (managed && !type)) return { done: false, data, text: reason(data, r.status) };
+        asked.add(code);
+        const q = leftover(data) ? { title: 'This card is in use', ok: 'Do it anyway' }
+          : REFUSALS[code] || { title: 'The server refused', ok: 'Do it anyway' };
+        // Always the server's own text: it can name more than one danger.
+        const yes = (!type && opts.accepted && opts.accepted(data))
+          || await ask({ title: q.title, lines: [reason(data, r.status)], ok: (code === 'BUSY' && opts.busyOk) || q.ok, danger: true, type, wait: true });
+        if (!yes) return { done: false, cancelled: true, data, text: 'Nothing was changed.' };
+        extra = Object.assign({}, extra, { force: true }, type ? { confirm: type } : {});
+      }
+    }
+    const report = (res, good) => {
+      if (res.done) toast(good); else toast(res.text, !res.cancelled);
+      return res.done;
+    };
+
+    let health = null;          // last good answer of /api/admin/health
+    let ignoreBusy = false;
+    const follows = {};         // installs whose log this page is following
+    const pausedUntil = {};     // do not pick a log up again before this time
+
+    // Switches a button off while its work runs and always back on after it, also after an error.
+    async function busyWhile(btn, fn) {
+      if (!btn || btn.dataset.working === '1') return;
+      btn.dataset.working = '1';
+      btn.disabled = true;
+      try { return await fn(); }
+      catch (e) { toast(problem(e), true); }
+      finally { delete btn.dataset.working; btn.disabled = false; refreshButtons(); }
+    }
+    // Buttons that change the server (data-change) wait while an install or upgrade runs.
+    function refreshButtons() {
+      const wait = ignoreBusy ? '' : busyText(health);
+      for (const b of document.querySelectorAll('button[data-change]')) {
+        b.disabled = !!wait || b.dataset.working === '1' || b.dataset.off === '1';
+        b.title = wait ? `${wait}. Wait until it ends.` : (b.dataset.hint || '');
+      }
+    }
+
+    const INSTALLS = {
+      dpdk: { title: 'DPDK install', log: '/api/admin/install_dpdk/log', flag: 'install_running' },
+      rdma: { title: 'RDMA install', log: '/api/admin/install_rdma/log', flag: 'rdma_install_running' },
+      upgrade: { title: 'Upgrade', log: '/api/admin/upgrade_wheel/log', flag: 'upgrade_running' },
+    };
+    function runningInstalls(d) {
+      const out = new Set(Object.keys(follows));
+      if (d) for (const k of Object.keys(INSTALLS)) if (d[INSTALLS[k].flag] || (d.busy || {}).kind === k) out.add(k);
+      return [...out];
+    }
+    function busyText(d) {
+      const b = (d || {}).busy || {};
+      if (b.kind) return String(b.text || `${(INSTALLS[b.kind] || { title: 'An install' }).title} is running`).replace(/\.$/, '');
+      const kinds = runningInstalls(d);
+      return kinds.length ? `${kinds.map(k => INSTALLS[k].title).join(' and ')} is running` : '';
+    }
+
+    // ---------- what the health answer means ----------
+    const RANK = { ok: 0, warn: 1, bad: 2 };
+    const CARDS = {
+      engine: ['card-engine', 'protocol engine'], disk: ['card-disks', 'disks'], dpdk: ['card-dpdk', 'DPDK'],
+      rdma: ['card-rdma', 'RDMA'], nics: ['card-nics', 'network cards'], server: ['card-server', 'version'],
+    };
+    const diskLevel = (d) => {
+      const pct = d.free_percent != null ? d.free_percent : 100 * d.free_mb / d.total_mb;
+      return pct < 10 || d.free_mb < 1024 ? 'bad' : pct < 15 ? 'warn' : 'ok';
+    };
+    // The disks netgen needs. An older server only lists all mounts, so find the right ones there.
+    function disksOf(d) {
+      if (Array.isArray(d.disks)) return d.disks;
+      const old = d.disk || {}, out = [];
+      const mounts = (old.mounts || []).filter(m => m && m.mountpoint && m.total_mb > 0);
+      for (const [name, path] of [['Main disk', '/'], ['Program', '/opt/netgen-server'], ['Data', '/var/lib/netgen-server'], ["Docker's data", '/var/lib/docker']]) {
+        const m = mounts.filter(x => x.mountpoint === '/' || path === x.mountpoint || path.startsWith(x.mountpoint + '/'))
+          .sort((a, b) => b.mountpoint.length - a.mountpoint.length)[0];
+        if (m && !out.some(x => x.path === m.mountpoint)) out.push({ name, path: m.mountpoint, free_mb: m.free_mb, total_mb: m.total_mb });
+      }
+      if (!out.length && old.opt_netgen) out.push(Object.assign({ name: 'Main disk', path: '/opt/netgen-server' }, old.opt_netgen));
+      return out.map(x => Object.assign(x, { free_percent: 100 * x.free_mb / x.total_mb, level: diskLevel(x) }));
+    }
+    const diskText = (x) => `${x.name} (${x.path}): ${sizeMb(x.free_mb)} free of ${sizeMb(x.total_mb)}, ${Math.round(x.free_percent != null ? x.free_percent : 100 * x.free_mb / x.total_mb)}%`;
+
+    // An older server sends its problems as short technical texts without a card.
+    const OLD_TEXTS = [
+      [/tx_worker binary missing/, 'dpdk', 'DPDK is installed, but netgen\'s traffic program for it is missing.'],
+      [/no hugepages allocated/, 'dpdk', 'DPDK is installed, but no memory is set aside for it.'],
+      [/hugetlbfs not mounted/, 'dpdk', 'Memory is set aside for DPDK, but it is not mounted.'],
+      [/!= target/, 'dpdk', 'The DPDK version does not match netgen. Repair DPDK.'],
+      [/^RDMA installed but kernel modules/, 'rdma', 'Some RDMA kernel modules are not loaded.'],
+      [/^RDMA: 0\//, 'rdma', 'No RDMA port is active. Check the cables.'],
+      [/host reboot required/, 'server', 'The server needs a reboot to finish a change.'],
+      [/in progress$/, '', ''],
+      [/^Disk (critical|low): (tmp|var_lib_netgen|opt_netgen) only/, 'disk', null],
+    ];
+    function problemsOf(d) {
+      const given = Array.isArray(d.problems) ? d.problems : (Array.isArray(d.issues) ? d.issues : []);
+      const out = [];
+      for (const p of given) {
+        if (p && typeof p === 'object') {
+          if (p.text) out.push({ level: p.level === 'bad' ? 'bad' : 'warn', text: String(p.text), card: p.card || '' });
+        } else if (p) {
+          const known = OLD_TEXTS.find(([re]) => re.test(p));
+          if (known && known[2] === '') continue;   // running installs have their own line
+          out.push({ level: /critical/i.test(p) ? 'bad' : 'warn', text: (known && known[2]) || String(p), card: known ? known[1] : '' });
+        }
+      }
+      // An older server does not judge these itself.
+      if (!Array.isArray(d.problems)) {
+        const has = (card) => out.some(p => p.card === card);
+        for (const x of disksOf(d)) if (x.level !== 'ok' && !has('disk')) out.push({ level: x.level, text: `Little space left. ${diskText(x)}.`, card: 'disk' });
+        const e = d.engine;
+        if (e && e.docker_ok === false && !has('engine')) out.push({ level: 'bad', text: 'Docker does not answer, so devices cannot run protocols.', card: 'engine' });
+        if (d.netgen_restart_pending) out.push({ level: 'warn', text: 'A new version is installed but not running yet. Restart netgen.', card: 'server' });
+      }
+      return out.sort((a, b) => RANK[b.level] - RANK[a.level]);
+    }
+    function statusOf(d) {
+      const problems = problemsOf(d);
+      const s = d.summary || {};
+      // The worse of the two counts: a listed fault must never sit under "Ready".
+      const level = [s.level in RANK ? s.level : 'ok', ...problems.map(p => p.level)].sort((a, b) => RANK[b] - RANK[a])[0];
+      const word = { ok: 'Ready', warn: 'Ready, with warnings', bad: 'Not ready' }[level];
+      const text = String(s.text || '').trim();
+      // With a list below, one word is enough; the list says the rest.
+      if (problems.length || s.level !== level || !text) return { level, problems, text: word };
+      return { level, problems, text: /^(not )?ready/i.test(text) ? text : `${word}. ${text}` };
+    }
+
+    function dpdkState(d) {
+      const k = d.dpdk || {}, h = d.hugepages || {};
+      const libs = !!k.installed, program = !!(d.tx_worker || {}).present, m = setAside(h), memory = (m.small || m.giant || h.total || 0) > 0;
+      const ready = typeof k.ready === 'boolean' ? k.ready : libs && program && memory && h.mounted !== false;
+      const missing = [!libs && 'libraries', !program && 'the traffic program', !memory && 'memory'].filter(Boolean);
+      const list = missing.length > 1 ? `: ${missing.slice(0, -1).join(', ')} and ${missing[missing.length - 1]} are missing`
+        : missing.length ? `: ${missing[0]} ${missing[0] === 'libraries' ? 'are' : 'is'} missing` : '';
+      const next = k.next_step || (!libs || !program ? 'Install DPDK below.' : !memory ? 'Set memory aside below.' : 'Repair DPDK below.');
+      return {
+        ready, libs, program, memory,
+        level: ready ? 'ok' : (libs ? 'warn' : ''),
+        pill: ready ? 'Ready' : (libs ? 'Not finished' : 'Not set up'),
+        line: ready ? 'Ready for fast traffic.' : `${libs ? 'DPDK is not finished' : 'DPDK is not set up'}${list}. ${next}`,
+        button: !libs ? 'Install DPDK' : (!program || k.version_mismatch ? 'Repair DPDK' : 'Rebuild DPDK'),
+      };
+    }
+
+    // ---------- drawing the health answer ----------
+    let _healthInFlight = false, _healthRerun = false;
+    let _lastHealthOkMs = 0;      // only a good answer moves this
+    let lastHealthError = '';
+    let restarting = false;       // a restart or upgrade started from this page is under way
+
+    function renderConnLost() {
+      const b = $('banner-conn-lost');
+      if (!lastHealthError || !$('signin').hidden) { b.hidden = true; return; }
+      const ago = _lastHealthOkMs ? `Last answer ${duration((Date.now() - _lastHealthOkMs) / 1000)} ago. ` : '';
+      setText(b, restarting ? `The server is restarting. ${ago}This page reconnects by itself.`
+        : `${lastHealthError} ${ago}${_lastHealthOkMs ? 'The values below may be old. ' : ''}Trying again…`);
+      b.className = 'banner ' + (restarting ? 'info' : 'bad');
+      b.hidden = false;
+      if (health) renderStatus(health);
+    }
+
+    async function refreshHealth() {
+      if (_healthInFlight) { _healthRerun = true; return; }
+      _healthInFlight = true;
+      try {
+        const r = await api('/api/admin/health');
+        const d = await readJson(r);
+        if (!r.ok) throw Object.assign(new Error(reason(d, r.status)), { refused: r.status < 500 || !!d.code });
+        if (d.auth_required == null) d.auth_required = ((await optional('/api/health')) || {}).auth_required;
+        health = d;
+        _lastHealthOkMs = Date.now();
+        lastHealthError = '';
+        renderHealth(d);
+      } catch (e) {
+        if (!(e instanceof SignInNeeded)) lastHealthError = problem(e);
+        if (!_lastHealthOkMs && $('signin').hidden) {
+          setText($('status-line'), 'The state of this server is not known.');
+          setText($('subline'), e instanceof TypeError || e instanceof NoAnswer ? 'No answer from the server yet.'
+            : e.refused ? 'It answers, but does not let this page read it.' : 'It answers with an error.');
+        }
+      } finally {
+        _healthInFlight = false;
+        renderConnLost();
+        if (_healthRerun) { _healthRerun = false; refreshHealth(); }
+      }
+    }
+
+    // One card that cannot be drawn must not stop the others.
+    function renderHealth(d) {
+      for (const draw of [renderTop, renderStatus, renderEngine, renderDisks, renderDpdk, renderRdma, renderServer, renderLastInstall, renderHardware, redrawLists]) {
+        try { draw(d); } catch (e) { console.warn(`Could not draw ${draw.name}:`, e); }
+      }
+      if (!busyText(d)) ignoreBusy = false;
+      refreshButtons();
+      for (const kind of runningInstalls(d)) if (!(Date.now() < pausedUntil[kind])) follow(kind);
+    }
+
+    // Two lists show a part of the health answer too. They can be older than it, or come before the first one.
+    function redrawLists(d) {
+      if (cardsDrawnFor !== null && cardsDrawnFor !== dpdkState(d).ready) drawCards();
+      if (containersDrawnFor !== null && containersDrawnFor !== dockerDown()) drawContainers();
+    }
+
+    function renderTop(d) {
+      const host = d.hostname || location.hostname;
+      const port = location.port || (d.netgen_server || {}).port || '';
+      setText($('hostname'), host);
+      document.title = `netgen: ${host}`;
+      setText($('subline'), [port && `Port ${port}`, versionText(d)].filter(Boolean).join(', '));
+      $('banner-no-login').hidden = loginAsked || d.auth_required !== false;
+      $('btn-sign-out').hidden = !token;
+
+      const wait = busyText(d);
+      const since = (d.busy || {}).since ? ` Since ${when(d.busy.since)}.` : '';
+      $('banner-inflight').hidden = !wait;
+      setText($('inflight-text'), wait ? `${wait}.${since}` : '');
+      setText($('inflight-note'), ignoreBusy ? '' : 'Buttons that change this server are off until it ends.');
+      $('btn-ignore-busy').hidden = ignoreBusy;
+
+      const why = (d.reboot_reasons || []).join(', ');
+      $('banner-reboot').hidden = !d.reboot_needed;
+      setText($('banner-reboot'), d.reboot_needed ? `This server needs a reboot to finish a change${why ? ': ' + why : ''}. All users of the server are affected, so pick a good moment.` : '');
+    }
+
+    function renderStatus(d) {
+      const s = statusOf(d), lost = !!lastHealthError;
+      // Old news must not look like the state of now.
+      $('card-status').className = lost ? 'card wide' : `card wide ${s.level}`;
+      setText($('status-line'), !lost ? s.text : restarting ? 'Restarting' : `Not known now. The last answer was: ${s.text}`);
+      const word = { warn: 'Warning', bad: 'Fault' };
+      setHtml($('status-list'), s.problems.map(p => {
+        const c = CARDS[p.card];
+        return `<li>${pillHtml(p.level, word[p.level])}<span>${escapeHtml(p.text)}</span>${c ? `<a href="#${c[0]}">Show ${escapeHtml(c[1])}</a>` : ''}</li>`;
+      }).join(''));
+    }
+
+    const rowHtml = (label, html) => `<div class="row"><span class="label">${escapeHtml(label)}</span><span class="value">${html}</span></div>`;
+    function serviceHtml(s) {
+      if (!s) return 'not known';
+      const since = s.since ? `, last start ${when(s.since)}` : '';
+      if (s.active === false) return tone('bad', 'Not running') + escapeHtml(since);
+      if (s.restarting) return tone('warn', `Keeps restarting: ${plural(s.restarts, 'time')}${since}`);
+      return `Running${s.restarts ? escapeHtml(`, restarted ${plural(s.restarts, 'time')}${since}`) : ''}`;
+    }
+    function renderEngine(d) {
+      const e = d.engine;
+      if (!e) {
+        setPill($('p-engine'), '', 'Not known');
+        setHtml($('engine-rows'), rowHtml('Docker', 'This server version does not report it.') + rowHtml('Device containers', containerSummaryHtml(null)));
+        return;
+      }
+      const image = e.frr_image || {}, shaky = (e.containerd || {}).restarting || (e.docker_service || {}).restarting;
+      // Without the image devices still start: the first one makes it.
+      setPill($('p-engine'), e.docker_ok === false ? 'bad' : image.present === false || shaky ? 'warn' : 'ok', e.docker_ok === false ? 'Not working' : image.present === false ? 'Image missing' : shaky ? 'Unstable' : 'Working');
+      const docker = e.docker_ok === false
+        ? tone('bad', 'Not answering') + (e.docker_error ? `<br><span class="small">${escapeHtml(e.docker_error)}</span>` : '')
+        : `Answers${e.docker_version ? escapeHtml(`, version ${e.docker_version}`) : ''}`;
+      // With Docker down nobody can say whether the image or the containers are there.
+      const img = e.docker_ok === false ? 'not known'
+        : image.present === false ? tone('warn', 'Missing. The first device that starts makes it. That takes a few minutes and may need internet access.')
+        : image.present ? `Present${image.created ? escapeHtml(`, built ${when(image.created)}`) : ''}` : 'not known';
+      setHtml($('engine-rows'),
+        rowHtml('Docker', docker) + rowHtml('Protocol image', img) +
+        rowHtml('Device containers', e.docker_ok === false ? 'not known' : containerSummaryHtml(e.containers)) +
+        rowHtml('Docker service', serviceHtml(e.docker_service)) +
+        rowHtml('Container service (containerd)', serviceHtml(e.containerd)));
+    }
+
+    function renderDisks(d) {
+      const list = disksOf(d);
+      const worst = list.map(x => x.level in RANK ? x.level : diskLevel(x)).sort((a, b) => RANK[b] - RANK[a])[0];
+      setPill($('p-disks'), worst || '', { ok: 'Enough space', warn: 'Low', bad: 'Very low' }[worst] || 'Not known');
+      setHtml($('disk-rows'), !list.length ? '<div class="empty">This server did not report its disks.</div>'
+        : list.map(x => {
+          const level = x.level in RANK ? x.level : diskLevel(x);
+          const used = Math.min(100, Math.max(0, 100 - (x.free_percent != null ? x.free_percent : 100 * x.free_mb / x.total_mb)));
+          return `<div>${level === 'ok' ? escapeHtml(diskText(x)) : tone(level, diskText(x))}</div>
+            <div class="meter ${level === 'ok' ? '' : level}"><div style="width: ${used.toFixed(1)}%;"></div></div>`;
+        }).join('') + (worst && worst !== 'ok' ? '<p class="note">If this server also runs Kubernetes, it may delete images or stop work when a disk is this full.</p>' : ''));
+    }
+
+    const isNvidia = (i) => /^mlx[45]_core$/i.test(i.driver || i.kernel_driver || '');
+    // Only cards that must leave their Linux driver need vfio and IOMMU. null: cards not loaded yet.
+    const needsVfio = () => !cards.length ? null : cards.some(i => !isNvidia(i) && !isManagement(i) && !hasNoDpdkDriver(i));
+    // Why DPDK can take no such card, or ''. The software can be complete all the same.
+    function iommuMissing(d, inBox) {
+      const io = (d || {}).iommu || {};
+      if (io.enabled !== false) return '';
+      return io.requested ? 'IOMMU is asked for at boot, but it is off. Turn on VT-d or AMD-Vi in the BIOS.'
+        : `IOMMU is off on this server. Turn it on ${inBox ? 'below' : 'under "DPDK (fast traffic)"'}, then reboot the server.`;
+    }
+
+    function renderDpdk(d) {
+      const s = dpdkState(d), k = d.dpdk || {}, h = d.hugepages || {}, vendor = k.vendor_copy;
+      // A card that somebody gave to DPDK by hand works without IOMMU too.
+      const blocked = s.ready && needsVfio() && !cards.some(hasDpdk) ? iommuMissing(d, true) : '';
+      setPill($('p-dpdk'), blocked ? 'warn' : s.level, blocked ? 'Needs IOMMU' : s.pill);
+      setText($('dpdk-line'), blocked ? `The software is ready, but DPDK cannot take ${cards.some(isNvidia) ? 'every' : 'a'} card yet. ${blocked}` : s.line);
+      const versionNote = k.version_mismatch ? tone('warn', `, netgen needs ${k.target_version || 'another version'}`) : '';
+      setHtml($('dpdk-libs'), (s.libs ? `Version ${escapeHtml(k.version || 'not known')}${versionNote}` : 'Not installed')
+        + (vendor ? `<br><span class="small">Also here: version ${escapeHtml(vendor.version || 'not known')} from the card maker (${escapeHtml(vendor.path)})</span>` : ''));
+      const path = (d.tx_worker || {}).path;
+      setHtml($('p-txworker'), s.program ? `Installed${path ? `<br><span class="small mono">${escapeHtml(path)}</span>` : ''}`
+        : s.libs ? tone('warn', 'Missing') : 'Not installed');
+
+      setHtml($('p-hugepages'), !s.memory ? (s.libs ? tone('warn', 'None') : 'None')
+        : pagesHtml(h) + (h.mounted === false ? ', ' + tone('warn', 'not mounted') : ''));
+      const box = $('hp-pages');
+      if (!box.dataset.edited && document.activeElement !== box) box.value = String(setAside(h).small || 1024);
+      hugepagesNote();
+
+      const need = needsVfio(), other = need === false ? 'Not needed for these cards' : '';
+      const iommu = d.iommu || {}, io = !!iommu.enabled, vfio = !!(d.vfio || {}).vfio_loaded && !!(d.vfio || {}).vfio_pci_loaded;
+      const off = (text) => s.libs && need ? tone('warn', text) : text;
+      const why = io ? '' : iommu.details;
+      setHtml($('p-iommu'), io ? 'On' : other || off('Off') + (need && why ? `<br><span class="small">${escapeHtml(why)}</span>` : ''));
+      setHtml($('p-vfio'), vfio ? 'Loaded' : other || off('Not loaded'));
+      // Asked for at the last start and still off: that is a BIOS setting, no button helps.
+      $('btn-config-iommu').hidden = io || need === false || !!iommu.requested;
+      $('btn-load-modules').hidden = vfio || need === false;
+      setText($('btn-install-dpdk'), s.button);
+      $('btn-install-dpdk').className = s.button === 'Rebuild DPDK' ? 'secondary' : '';
+    }
+    // Memory pages have 2 MB or 1 GB. total and free count only the standard size of the server,
+    // which can be either. giantStandard: it is 1 GB.
+    function setAside(h) {
+      const per = h.per_size || {}, total = h.total || 0, giant = per['1GB'] || 0;
+      const small = Number.isFinite(per['2MB']) ? per['2MB'] : giant && giant === total ? 0 : total;
+      return { small, giant, giantStandard: giant > 0 && giant === total && small !== total };
+    }
+    const giantText = (n) => `${plural(n, 'page')} of 1 GB (${sizeMb(n * 1024)})`;
+    function pagesHtml(h) {
+      const { small, giant, giantStandard } = setAside(h);
+      const free = h.free === 0 ? tone('warn', 'all in use') : escapeHtml(`${num(h.free)} free`);
+      const smallText = `${plural(small, 'page')}${giantStandard ? ' of 2 MB' : ''} (${sizeMb(small * 2)})`;
+      if (!h.total) return escapeHtml([small && smallText, giant && giantText(giant)].filter(Boolean).join(', and '));
+      if (giantStandard) return `${free} of ${escapeHtml(giantText(giant))}${small ? escapeHtml(`, and ${smallText}`) : ''}`;
+      // Neither size fits the total: the size of these pages is not known.
+      if (!small && !giant) return `${free} of ${escapeHtml(plural(h.total, 'page'))}`;
+      return `${free} of ${escapeHtml(smallText)}${giant ? escapeHtml(`, and ${giantText(giant)}`) : ''}`;
+    }
+    const totalMemory = () => (((health || {}).system || {}).memory || {}).total_mb;
+    function hugepagesNote() {
+      const n = Number($('hp-pages').value), all = totalMemory();
+      const now = setAside((health || {}).hugepages || {});
+      setText($('hp-size'), `${num(n)} pages = ${sizeMb(n * 2)}${all ? ` of ${sizeMb(all)}` : ''}. Now: ${num(now.small)}${now.giant ? `, and ${giantText(now.giant)}` : ''}. 1,024 pages suit most tests.`);
+    }
+
+    function renderRdma(d) {
+      const r = d.rdma || {}, mods = r.modules_loaded || {}, names = Object.keys(mods), missing = names.filter(k => !mods[k]);
+      const tools = !!r.perftest_installed, cardsSeen = r.hca_count || 0, up = r.ports_active || 0, all = r.ports_total || 0;
+      const usable = r.usable !== false;       // an older server does not say
+      setText($('p-rdma-ports'), !cardsSeen ? 'No RDMA card found' : `${plural(cardsSeen, 'card')}, ${up} of ${plural(all, 'port')} active`);
+      setText($('p-rdma-perftest'), tools ? 'Installed' : 'Not installed');
+      setHtml($('p-rdma-mods'), !names.length ? 'Not known' : !missing.length ? 'All loaded'
+        : tools && usable ? tone('warn', `Not loaded: ${missing.join(', ')}`) : escapeHtml(`Not loaded: ${missing.join(', ')}`));
+      const idle = tools && cardsSeen && !up;
+      setPill($('p-rdma'), !tools || !usable ? '' : (missing.length || idle ? 'warn' : 'ok'),
+        !usable ? 'Not used here' : !tools ? 'Test tools not installed' : missing.length ? 'Not finished' : idle ? 'No active port' : 'Ready');
+      setText($('btn-install-rdma'), tools ? 'Repair RDMA tools' : 'Install RDMA tools');
+      $('btn-install-rdma').hidden = tools && (!usable || (names.length > 0 && !missing.length));
+    }
+
+    function versionText(d) {
+      const v = d.netgen_running_version || d.netgen_version, b = d.build;
+      if (!v || v === 'unknown') return '';
+      return `Version ${v}${b && b.commit ? `, build ${String(b.commit).slice(0, 8)}` : ''}${b && b.date ? `, ${when(b.date)}` : ''}`;
+    }
+    function renderServer(d) {
+      const s = d.service || {}, running = d.netgen_running_version, disk = d.netgen_version;
+      const pending = !!d.netgen_restart_pending || !!(running && disk && running !== disk);
+      setPill($('p-svc-state'), pending ? 'warn' : s.active === false ? 'bad' : s.active ? 'ok' : '', pending ? 'Restart needed' : s.active === false ? 'Not a running service' : s.active ? 'Running' : 'Not known');
+      setHtml($('p-svc-running-ver'), escapeHtml(versionText(d) || 'not known')
+        + (pending ? '<br>' + tone('warn', disk && disk !== running ? `${disk} is installed. Restart netgen to use it.` : 'A new build is installed. Restart netgen to use it.') : ''));
+      setText($('p-svc-uptime'), s.uptime_sec != null ? duration(s.uptime_sec) : 'not known');
+      setText($('p-svc-pid'), `${s.mem_mb != null ? sizeMb(s.mem_mb) : 'not known'}${s.pid ? ` (process ${s.pid})` : ''}`);
+    }
+
+    function renderLastInstall(d) {
+      const l = d.last_install, el = $('last-install');
+      el.hidden = !l || !l.kind;
+      if (el.hidden) return;
+      const title = (INSTALLS[l.kind] || { title: l.kind }).title;
+      const text = l.text || `${title} ${l.ok === true ? 'finished' : l.ok === false ? 'failed' : 'ended, but its result is not known'}.`;
+      setHtml(el, `${l.ok === false ? pillHtml('bad', 'Failed') : 'Last:'} ${escapeHtml(text)} ${escapeHtml(when(l.ended || l.started))}.
+        ${INSTALLS[l.kind] ? `<button type="button" class="link" data-show-log="${escapeHtml(l.kind)}">Show its log</button>` : ''}${l.log_path ? ` <span class="small mono">${escapeHtml(l.log_path)}</span>` : ''}`);
+    }
+
+    function renderHardware(d) {
+      const sys = d.system || {}, cpu = sys.cpu || {}, mem = sys.memory || {}, none = 'not known';
+      setText($('p-sys-summary'), [cpu.cores_logical && `${cpu.cores_logical} cores`, mem.total_mb && `${sizeMb(mem.total_mb)} memory`, sys.distro].filter(Boolean).join(', '));
+      setText($('p-sys-distro'), sys.distro || none);
+      setText($('p-sys-kernel'), sys.kernel || none);
+      setText($('p-sys-arch'), sys.arch || none);
+      setText($('p-sys-uptime'), sys.host_uptime_sec != null ? duration(sys.host_uptime_sec) : none);
+      setText($('p-sys-cpu-model'), cpu.model || none);
+      setText($('p-sys-cores'), `${cpu.cores_physical != null ? cpu.cores_physical : '?'} / ${cpu.cores_logical != null ? cpu.cores_logical : '?'}`);
+      setText($('p-sys-load'), Array.isArray(cpu.load_avg) ? cpu.load_avg.map(v => Number(v).toFixed(2)).join(' / ') : none);
+      setText($('p-sys-mem-total'), sizeMb(mem.total_mb));
+      setText($('p-sys-mem-used'), mem.used_mb != null && mem.total_mb ? `${sizeMb(mem.used_mb)} (${Math.round(100 * mem.used_mb / mem.total_mb)}%)` : none);
+      setText($('p-sys-mem-free'), sizeMb(mem.available_mb != null ? mem.available_mb : mem.free_mb));
+      setText($('p-sys-swap'), mem.swap_total_mb > 0 ? `${sizeMb(mem.swap_total_mb - mem.swap_free_mb)} / ${sizeMb(mem.swap_total_mb)}` : 'none');
+
+      const mounts = ((d.disk || {}).mounts || []).filter(m => m.total_mb > 0), drives = (d.disk || {}).block_devices || [];
+      setText($('p-sys-disks-meta'), mounts.length ? String(mounts.length) : 'none reported');
+      setHtml($('p-sys-disks'), !mounts.length ? '' : `<table><thead><tr><th>Folder</th><th>Drive</th><th>Type</th><th class="num">Size</th><th class="num">Free</th><th class="num">Used</th></tr></thead><tbody>${mounts.map(m =>
+        `<tr><td class="mono">${escapeHtml(m.mountpoint)}</td><td class="mono">${escapeHtml(m.device)}</td><td>${escapeHtml(m.fstype)}</td><td class="num">${escapeHtml(sizeMb(m.total_mb))}</td><td class="num">${escapeHtml(sizeMb(m.free_mb))}</td><td class="num">${escapeHtml(m.used_pct)}%</td></tr>`).join('')}</tbody></table>`);
+      setText($('p-sys-blockdev-meta'), drives.length ? plural(drives.filter(b => !b.parent).length, 'drive') : 'none reported');
+      setHtml($('p-sys-blockdev'), !drives.length ? '' : `<table><thead><tr><th>Name</th><th>Kind</th><th class="num">Size</th><th>Type</th><th>Folder</th><th>Model and serial number</th></tr></thead><tbody>${drives.map(b =>
+        `<tr><td class="mono">${b.parent ? '&nbsp;&nbsp;' : ''}/dev/${escapeHtml(b.name)}</td><td>${escapeHtml(b.type)}</td><td class="num">${escapeHtml(sizeMb((b.size_bytes || 0) / 1048576))}</td><td>${escapeHtml(b.fstype)}</td><td class="mono">${escapeHtml(b.mountpoint)}</td><td>${escapeHtml([b.model, b.serial].filter(Boolean).join(', '))}</td></tr>`).join('')}</tbody></table>`);
+    }
+
+    // ---------- running traffic ----------
+    let streams = null;   // null: not known, which is not the same as none
+
+    const isRunning = (s) => !!s && String(s.status || '').toLowerCase() === 'running';
+    // The answer also holds streams that stopped a moment ago.
+    async function loadStreams() {
+      const r = await api('/api/streams/stats?status=Running');
+      const d = await readJson(r);
+      if (!r.ok) throw new Error(reason(d, r.status));
+      if (!Array.isArray(d.active_streams)) throw new Error('The server did not send its list of streams.');
+      return d.active_streams.filter(isRunning);
+    }
+    const engineText = (s) => (s.dpdk_enable ? 'DPDK' + (s.dpdk_tx_cores > 1 ? ` ×${s.dpdk_tx_cores}` : '') : 'Scapy');
+
+    let _streamsRead = null;   // one at a time, or a stuck server collects requests
+    const refreshStreams = () => _streamsRead || (_streamsRead = readStreams().finally(() => { _streamsRead = null; }));
+    async function readStreams() {
+      let error = '';
+      try { streams = await loadStreams(); } catch (e) { streams = null; error = problem(e); }
+      setText($('streams-count'), streams ? `${num(streams.length)} running` : 'Not known');
+      const show = (streams || []).slice(0, 200);
+      setHtml($('streams-table-wrap'), !streams ? `<div class="empty">Could not read the running streams. ${escapeHtml(error)}</div>`
+        : !show.length ? '<div class="empty">No stream is running.</div>'
+        : `<table class="stack"><thead><tr><th>Stream</th><th>Card</th><th>Engine</th><th class="num">Packets per second</th><th class="num">Sent</th><th class="num">Received</th></tr></thead><tbody>${show.map(s =>
+          `<tr><td><b>${escapeHtml(s.stream_name || s.stream_id || 'unnamed')}</b></td>
+          <td data-label="Card" class="mono">${escapeHtml(s.interface || 'not known')}</td>
+          <td data-label="Engine">${escapeHtml(engineText(s))}</td>
+          <td data-label="Packets per second" class="num">${escapeHtml(num(s.tx_rate))}</td>
+          <td data-label="Sent" class="num">${escapeHtml(num(s.tx_count))}</td>
+          <td data-label="Received" class="num">${s.flow_tracking_enabled === false && s.rx_engine !== 'dpdk' ? 'not counted' : escapeHtml(num(s.rx_count))}</td></tr>`).join('')}</tbody></table>${
+          streams.length > show.length ? `<p class="note">Showing the first ${show.length} of ${num(streams.length)}.</p>` : ''}`);
+      for (const td of document.querySelectorAll('td[data-traffic]')) setText(td, trafficText(td.dataset.traffic));
+    }
+    // A stream uses the card it sends on and the one it receives on ("TG 0 - Port: eth0").
+    const portName = (text) => String(text || '').split(' - ').pop().split(':').pop().trim();
+    const streamsOn = (name) => (streams || []).filter(s => name && [s.interface, portName(s.interface), portName(s.rx_interface)].includes(name));
+    function trafficText(name) {
+      if (!streams) return 'not known';
+      const on = streamsOn(name);
+      return on.length ? `${plural(on.length, 'stream')} (${[...new Set(on.map(engineText))].join(', ')})` : 'none';
+    }
+
+    // Fresh numbers for a question; null when the server could not say.
+    async function liveCounts() {
+      const [s, d] = await Promise.all([loadStreams().catch(() => null), optional('/api/device/database/devices')]);
+      return { streams: s, devices: d && Array.isArray(d.devices) ? d.devices.filter(isRunning).length : null };
+    }
+    // The server refuses while traffic runs. Go on without a second question only when
+    // it counts no more streams than the user was told.
+    const toldStreams = (count) => (answer) => ['STREAMS_RUNNING', 'BIND_UNSAFE'].includes(answer.code) && !leftover(answer)
+      && (count === null || (answer.streams != null && answer.streams <= count));
+    const toldCounts = (n) => toldStreams(n.streams && n.streams.length);
+    function stopLines(n) {
+      const names = (n.streams || []).slice(0, 5).map(s => s.stream_name || s.stream_id).filter(Boolean).join(', ');
+      return [
+        !n.streams ? 'The server could not say whether traffic is running. Any running stream will stop.'
+          : !n.streams.length ? 'No stream is running.'
+          : `This stops ${plural(n.streams.length, 'running stream')}${names ? ` (${names}${n.streams.length > 5 ? ', …' : ''})` : ''}. ${n.streams.length === 1 ? 'It does' : 'They do'} not start again by ${n.streams.length === 1 ? 'itself' : 'themselves'}.`,
+        n.devices ? `The status of ${plural(n.devices, 'running device')} is not updated for about 10 seconds.` : '',
+      ];
+    }
+
+    // ---------- network cards ----------
+    let _ifacesInFlight = false, _ifacesRerun = false;
+    let cards = [];          // real network cards, test cards first, management last
+    let otherDevices = [];   // network devices that are not in a slot
+    let cardsDrawnFor = null;   // was DPDK ready when the cards were drawn; null: not drawn yet
+    let ifaceIps = {};
+    let bindHistory = {};    // what a card was called before DPDK took it
+    const openDetails = new Set(), openMore = new Set();
+
+    const PCI_RE = /^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/i;
+    const hasName = (i) => !!i.name && i.name !== 'N/A' && !/\(no interface\)/.test(i.name);
+    const cardName = (i) => hasName(i) ? i.name : ((bindHistory[i.pci] || {}).name || '');
+    const cardLabel = (i) => cardName(i) || i.pci || 'this card';
+    const addressesOf = (name) => { const a = ifaceIps[name] || {}; return [...(a.ipv4 || []), ...(a.ipv6 || [])]; };
+    // The address in this page's own URL: its card carries this very connection.
+    const isOwnAddress = (cidr) => String(cidr).split('/')[0].toLowerCase() === location.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const isManagement = (i) => i.management === true || (hasName(i) && addressesOf(i.name).some(isOwnAddress));
+
+    const NO_DPDK_DRIVER = new Set(['tg3', 'e1000', 'e1000e', 'e100', 'r8169', 'atlantic']);
+    const DPDK_DRIVERS = ['vfio-pci', 'uio_pci_generic', 'igb_uio'];
+    const hasDpdk = (i) => DPDK_DRIVERS.includes(String(i.driver || '').toLowerCase()) || ['dpdk-bound', 'bound'].includes(String(i.status || '').toLowerCase());
+    const linuxDriver = (i) => [i.driver, i.kernel_driver].map(x => String(x || '').toLowerCase()).find(x => x && x !== 'unknown') || '';
+    const hasNoDpdkDriver = (i) => i.pmd_supported === false || NO_DPDK_DRIVER.has(linuxDriver(i));
+
+    // One card -> what to show and which button it gets: 'bind', 'unbind' or none.
+    function ifaceState(i, dpdkReady) {
+      if (hasDpdk(i)) {
+        return { level: dpdkReady ? 'ok' : '', label: 'Given to DPDK', action: 'unbind' };
+      }
+      if (isManagement(i)) return { level: 'warn', label: 'Management - do not touch', action: null };
+      if (isNvidia(i)) {
+        return dpdkReady
+          ? { level: 'ok', label: 'Ready for DPDK', action: null, note: 'Stays with its Linux driver.' }
+          : { level: '', label: 'Works with DPDK once it is set up', action: null };
+      }
+      if (hasNoDpdkDriver(i)) return { level: '', label: 'In use by Linux', action: null, note: 'Cannot be used with DPDK.' };
+      if (linuxDriver(i)) return { level: '', label: 'In use by Linux', action: 'bind' };
+      return hasName(i) ? { level: '', label: 'Driver not known', action: 'bind' } : { level: '', label: 'No driver', action: 'bind' };
+    }
+
+    // The link comes as a word, as an object, or not at all, depending on the server.
+    function linkOf(i) {
+      const l = i.link, o = l && typeof l === 'object' ? l : {};
+      const speed = i.speed_mbps != null ? i.speed_mbps : o.speed_mbps;
+      let state = typeof l === 'string' ? l.toLowerCase() : '';
+      if (!state && (o.carrier === true || (o.carrier == null && speed > 0))) state = 'up';
+      if (!state && o.carrier === false) state = 'down';
+      if (!state) state = String(o.operstate || (ifaceIps[i.name] || {}).operstate || '').toLowerCase();
+      return { state: ['up', 'down'].includes(state) ? state : 'unknown', speed: speed > 0 ? speed : null };
+    }
+    const speedText = (mb) => !mb ? '' : mb >= 1000 ? `${Number((mb / 1000).toFixed(1))} Gb/s` : `${mb} Mb/s`;
+
+    function neighbourHtml(i) {
+      const n = i.lldp_neighbor || i.lldp;
+      if (typeof n === 'string' && n) return escapeHtml(n);
+      if (n && (n.sys_name || n.chassis_id || n.port_id)) {
+        const ip = (n.mgmt_ips || [])[0];
+        return `${escapeHtml(n.sys_name || n.chassis_id || 'unnamed switch')}<br><span class="small">${escapeHtml([n.port_descr || n.port_id, ip].filter(Boolean).join(', '))}</span>`;
+      }
+      // Nothing sent at all differs from "looked and saw nobody".
+      return `<span class="small">${i.lldp_neighbor === undefined && i.lldp === undefined ? 'not known' : 'nobody seen'}</span>`;
+    }
+
+    function cardRowHtml(i, idx) {
+      const s = ifaceState(i, cardsDrawnFor), name = cardName(i), named = hasName(i), mgmt = isManagement(i);
+      const link = linkOf(i), n = escapeHtml(cardLabel(i));
+      const model = i.card_model || i.model || '', vendor = i.vendor && i.vendor !== 'unknown' ? i.vendor : (i.vendor_name || '');
+      const drv = linuxDriver(i), fw = (i.drvinfo || {}).fw_version;
+      const btn = (act, text, cls, extra = '') =>
+        `<button type="button" class="${cls}" data-idx="${idx}" data-act="${act}" data-key="${n}:${act}" aria-label="${escapeHtml(text)}: ${n}"${extra}>${escapeHtml(text)}</button>`;
+      const linkHtml = !named ? '' : `<br>${link.state === 'up' ? `<span class="t-ok">Link up</span>${link.speed ? ', ' + speedText(link.speed) : ''}`
+        : `<span class="small">${link.state === 'down' ? 'Link down' : 'Link state unknown'}</span>`}`;
+      const ips = named ? addressesOf(i.name) : [];
+      // Turning off and resetting sit last and apart, and never on the management card.
+      const more = !named ? '' : `<details class="more-actions" data-more="${n}"${openMore.has(cardLabel(i)) ? ' open' : ''}><summary aria-label="More for ${n}">More</summary>
+          <span class="row-actions">${btn('flash', 'Blink its light', 'secondary')}${btn('up', 'Turn on', 'secondary', link.state === 'up' ? ' disabled' : '')}${mgmt ? '' :
+            `<span class="row-actions apart">${btn('down', 'Turn off', 'danger', ` data-change${link.state === 'down' ? ' data-off="1" disabled' : ''}`)}${btn('reset', 'Reset', 'danger', ' data-change')}</span>`}</span></details>`;
+      return `<tr class="${mgmt ? 'mgmt' : ''}">
+        <td><b>${n}</b>${!named && name ? ' <span class="small">(with DPDK)</span>' : ''}<br><span class="small">${escapeHtml([vendor, model].filter(Boolean).join(' '))}</span>
+          <br><span class="small mono">${escapeHtml(i.pci)}</span></td>
+        <td data-label="State">${pillHtml(s.level, s.label)}${linkHtml}${mgmt ? `<br><span class="small">${escapeHtml(i.management_reason || 'You reach this server through this card.')}</span>` : ''}${s.note ? `<br><span class="small">${escapeHtml(s.note)}</span>` : ''}
+          ${drv ? `<br><span class="small">Driver ${escapeHtml(drv)}${fw ? `, firmware ${escapeHtml(fw)}` : ''}</span>` : ''}</td>
+        <td data-label="Addresses">${named ? `${ips.length ? ips.map(a => `<div class="mono">${escapeHtml(a)}</div>`).join('') : '<div class="small">none</div>'}
+          ${btn('ips', 'Change addresses', 'link')}` : '<span class="small">none while DPDK has the card</span>'}</td>
+        <td data-label="Connected to">${neighbourHtml(i)}</td>
+        <td data-label="Traffic" data-traffic="${escapeHtml(name)}">${escapeHtml(trafficText(name))}</td>
+        <td><span class="row-actions">${s.action === 'bind' ? btn('bind', 'Bind to DPDK', '', ' data-change') : ''}${s.action === 'unbind' ? btn('unbind', 'Give back to Linux', '', ' data-change') : ''}${named ? btn('details', 'Details', 'secondary', ` aria-expanded="${openDetails.has(name)}"`) : ''}</span>${more}</td>
+      </tr>`;
+    }
 
     async function refreshInterfaces() {
-      // v0.5.57 (audit H9): in-flight guard mirroring refreshHealth.
       if (_ifacesInFlight) { _ifacesRerun = true; return; }
       _ifacesInFlight = true;
       const wrap = $('iface-table-wrap');
-      // v0.5.98 (audit polish): only show "Loading…" on the
-      // initial render. Subsequent refreshes keep the existing
-      // table visible until the new render is ready — no more
-      // jarring 700ms-after-action flicker.
-      if (!wrap.firstChild || wrap.querySelector('.iface-empty')) {
-        wrap.innerHTML = '<div class="iface-empty">Loading…</div>';
-      }
       try {
-        // Four parallel fetches:
-        //   /api/dpdk/interfaces      — base list
-        //   /api/admin/bind_history   — original names for vfio-pci bound rows
-        //   /api/admin/interface_ips  — per-iface IP addresses
-        //   /api/streams/stats        — running streams (for TX queues badge)
-        const [r, hr, ipr, sr] = await Promise.all([
-          fetch('/api/dpdk/interfaces'),
-          fetch('/api/admin/bind_history'),
-          fetch('/api/admin/interface_ips'),
-          fetch('/api/streams/stats?status=Running'),
+        const [r, history, ips] = await Promise.all([
+          api('/api/dpdk/interfaces'), optional('/api/admin/bind_history'), optional('/api/admin/interface_ips'),
         ]);
-        if (!r.ok) {
-          wrap.innerHTML = '<div class="iface-empty">Failed to load interfaces (HTTP ' + r.status + ')</div>';
-          return;
-        }
-        const d = await r.json();
-        const history = hr.ok ? ((await hr.json()).history || {}) : {};
-        _ifaceIPs = ipr.ok ? ((await ipr.json()).interfaces || {}) : {};
-        // Build a per-iface summary of running streams: counts and max
-        // dpdk_tx_cores so the table can show e.g. "DPDK ×8 (2 streams)".
-        const streamSummary = {};
-        if (sr.ok) {
-          try {
-            const sd = (await sr.json()).active_streams || [];
-            for (const s of sd) {
-              if (!s || s.status !== 'Running' || !s.interface) continue;
-              const k = s.interface;
-              if (!streamSummary[k]) {
-                streamSummary[k] = { count: 0, dpdk: 0, maxCores: 0 };
-              }
-              streamSummary[k].count += 1;
-              if (s.dpdk_enable) {
-                streamSummary[k].dpdk += 1;
-                const c = parseInt(s.dpdk_tx_cores || 1, 10);
-                if (c > streamSummary[k].maxCores) streamSummary[k].maxCores = c;
-              }
-            }
-          } catch (_) { /* tolerate stats failures */ }
-        }
-        const list = d.interfaces || [];
-        if (!list.length) {
-          wrap.innerHTML = '<div class="iface-empty">No interfaces reported.</div>';
-          return;
-        }
-        const rows = list.map((i, idx) => {
-          const s = ifaceState(i);
-          const pci = i.pci || '—';
-          const vendor = i.vendor || i.vendor_name || '—';
-          // If the row has no kernel name (vfio-pci bound), look up bind
-          // history for the original. Show "<original> (DPDK)" when found
-          // so the user can identify which physical port was bound.
-          let name;
-          let kdrv = i.kernel_driver || '—';
-          // v0.5.91 (Diagnostics+ID): firmware version badge,
-          // rendered inline next to the kernel-driver cell.
-          // Operator-requested. We build the badge HTML separately
-          // (kdrv stays a plain string so the existing
-          // escapeHtml(kdrv) at the cell render still works).
-          let fwBadge = '';
-          if (i.drvinfo && i.drvinfo.fw_version) {
-            const _fw = escapeHtml(i.drvinfo.fw_version);
-            const _drv = escapeHtml(i.drvinfo.driver || '');
-            const _ver = escapeHtml(i.drvinfo.version || '');
-            const _title = `driver: ${_drv}${_ver ? '\nversion: ' + _ver : ''}\nfirmware: ${_fw}`;
-            fwBadge = ` <span class="meta" title="${_title}" style="font-weight: 400;">· fw ${_fw}</span>`;
-          }
-          const looksHeadless = !i.name || i.name === 'N/A' || /\(no interface\)/.test(i.name);
-          if (looksHeadless && history[pci] && history[pci].name) {
-            // v0.5.57 (audit H10): escape history[pci].name —
-            // operator-POSTed value going into innerHTML. Pre-fix
-            // a bind_history record with name=`<img onerror=...>`
-            // would inject raw. Admin-token gated so the risk is
-            // bounded, but defense-in-depth costs nothing here.
-            name = `${escapeHtml(history[pci].name)} <span style="color: var(--muted); font-weight: normal;">(DPDK)</span>`;
-            if (kdrv === '—' && history[pci].kernel_driver) kdrv = history[pci].kernel_driver;
-          } else if (looksHeadless) {
-            name = '<span style="color: var(--muted);">(no interface)</span>';
-          } else {
-            name = escapeHtml(i.name);
-          }
-          let actionBtn = '';
-          if (s.action === 'bind') {
-            // v0.5.47: pass through the no-PMD warning (tg3 et al)
-            // as the button tooltip so the operator sees it BEFORE
-            // clicking.
-            // v0.5.75: also DISABLE the button for no-PMD drivers
-            // and render a visible "no PMD" pill — pre-fix only the
-            // tooltip warned, but the button still clickable triggered
-            // a 30s subprocess that produced no usable DPDK result.
-            const tip = s.hint ? ` title="${escapeHtml(s.hint)}"` : '';
-            if (s.noPmd) {
-              actionBtn = `<button data-idx="${idx}" data-action="bind" disabled${tip} style="opacity: 0.5; cursor: not-allowed;">Bind (no PMD)</button>`;
-            } else {
-              actionBtn = `<button data-idx="${idx}" data-action="bind"${tip}>Bind to DPDK</button>`;
-            }
-          } else if (s.action === 'unbind') {
-            actionBtn = `<button data-idx="${idx}" data-action="unbind" class="secondary">Unbind</button>`;
-          } else if (s.hint) {
-            actionBtn = `<span style="color: var(--muted); font-size: 11px;" title="${escapeHtml(s.hint)}">no bind needed</span>`;
-          }
-          // v0.5.88: per-row iface control buttons (Up / Down /
-          // Reset). Operator-requested. Only shown for rows that
-          // have a kernel netdev name (vfio-bound rows can't be
-          // controlled via `ip link set`). Compact button group.
-          // v0.5.89 hot-fix: do NOT reference the `link` const
-          // declared further down — TDZ ReferenceError. Read
-          // i.link directly here.
-          // v0.5.90 hot-fix: add type="button" on every button to
-          // prevent default <button>='submit' behavior. Operator
-          // reported "entire page is getting refreshed" on click.
-          // Also collapse the disabled-state into a single style
-          // attribute (duplicate style="" was being dropped by
-          // the HTML parser so disabled rows weren't dimmed).
-          let lifecycleBtn = '';
-          if (i.name && i.name !== 'N/A' && !/\(no interface\)/.test(i.name)) {
-            const up = (i.link || {}).carrier === true;
-            const _name = escapeHtml(i.name);
-            const _baseStyle = 'padding: 2px 6px; font-size: 11px;';
-            const _dimStyle = _baseStyle + ' opacity: 0.4; cursor: not-allowed;';
-            // v0.5.94 (audit M8): aria-label mirrors title for
-            // screen readers. Pre-fix the glyph-only buttons
-            // were announced as "up arrow button" with no
-            // context.
-            // v0.5.98 (audit polish): flex-wrap so the 5
-            // buttons drop to a second line gracefully at
-            // narrow viewport widths instead of forcing the
-            // whole action column off-screen.
-            lifecycleBtn = `<span class="iface-ctl" style="display: inline-flex; gap: 3px; margin-left: 4px; flex-wrap: wrap;">
-              <button type="button" data-idx="${idx}" data-iface-action="up"    title="Bring ${_name} up"                   aria-label="Bring ${_name} up"                   style="${up ? _dimStyle : _baseStyle}"${up ? ' disabled' : ''}>↑</button>
-              <button type="button" data-idx="${idx}" data-iface-action="down"  title="Bring ${_name} down"                 aria-label="Bring ${_name} down"                 style="${!up ? _dimStyle : _baseStyle}" class="secondary"${!up ? ' disabled' : ''}>↓</button>
-              <button type="button" data-idx="${idx}" data-iface-action="reset" title="Reset ${_name} (down → 1s → up)"     aria-label="Reset ${_name} (down then up)"       style="${_baseStyle}" class="secondary">↻</button>
-              <button type="button" data-idx="${idx}" data-iface-action="flash" title="Flash ${_name} link LED (5s)"        aria-label="Flash ${_name} link LED for 5 seconds" style="${_baseStyle}" class="secondary">💡</button>
-              <button type="button" data-idx="${idx}" data-iface-action="details" title="Show full ethtool dump for ${_name}" aria-label="Show full ethtool dump for ${_name}" style="${_baseStyle}" class="secondary">ℹ️</button>
-            </span>`;
-            actionBtn = actionBtn + lifecycleBtn;
-          }
-          // IP cell: show IPv4/IPv6 lines + a Manage button. Only kernel-
-          // visible interfaces have IPs; vfio-pci rows show "—".
-          let ipCell = '<span style="color: var(--muted);">—</span>';
-          const kernelName = i.name && !looksHeadless ? i.name : null;
-          if (kernelName) {
-            const ips = _ifaceIPs[kernelName] || { ipv4: [], ipv6: [] };
-            const all = [...ips.ipv4, ...ips.ipv6];
-            // Both populated and "no IPs" placeholders are block-level so the
-            // Manage button sits cleanly on its own line below — previously
-            // the placeholder was an inline <span> and ran into the button.
-            const lines = all.length
-              ? all.map(c => `<span class="ip-line">${escapeHtml(c)}</span>`).join('')
-              : '<span class="ip-none">no addresses</span>';
-            ipCell = `<div class="ip-cell">${lines}<button class="ip-manage" data-iface="${escapeHtml(kernelName)}">Manage</button></div>`;
-          }
-
-          // v0.5.82: LLDP neighbor cell. Operator-requested. Shows
-          // a 2-line summary: "<switch> / <port>" with mgmt-IP and
-          // full chassis/port detail in the title tooltip. Falls
-          // back to muted "—" when lldpd hasn't seen a neighbor on
-          // this port (or isn't installed/running).
-          let lldpCell = '<span style="color: var(--muted);" title="No LLDP neighbor seen on this port (or lldpd not running). Verify with: lldpcli show neighbors">—</span>';
-          const lldp = i.lldp_neighbor;
-          if (lldp && (lldp.sys_name || lldp.port_id)) {
-            const sysName = lldp.sys_name || lldp.chassis_id || '?';
-            const portId = lldp.port_descr || lldp.port_id || '?';
-            const mgmtIp = (lldp.mgmt_ips && lldp.mgmt_ips.length) ? lldp.mgmt_ips[0] : '';
-            const tipParts = [
-              lldp.sys_name ? `Switch: ${lldp.sys_name}` : null,
-              lldp.chassis_id ? `Chassis: ${lldp.chassis_id}` : null,
-              lldp.port_id ? `Port: ${lldp.port_id}` : null,
-              lldp.port_descr ? `Port descr: ${lldp.port_descr}` : null,
-              lldp.sys_descr ? `Sys: ${lldp.sys_descr}` : null,
-              mgmtIp ? `Mgmt IP: ${mgmtIp}` : null,
-            ].filter(Boolean).join('\\n');
-            lldpCell = `<div class="lldp-cell" title="${escapeHtml(tipParts)}">
-              <div style="font-weight: 500;">${escapeHtml(sysName)}</div>
-              <div style="color: var(--muted); font-size: 11px;">${escapeHtml(portId)}${mgmtIp ? ' · ' + escapeHtml(mgmtIp) : ''}</div>
-            </div>`;
-          }
-
-          // TX queues badge: shows "DPDK ×N" when this interface has at least
-          // one active multi-queue tx_worker stream; "DPDK" for single-queue;
-          // "—" otherwise. Uses the kernel name for lookup (vfio-bound rows
-          // don't have a kernel name, and they don't appear in stream stats
-          // by design — DPDK streams record by iface name they were started
-          // with).
-          let queuesCell = '<span style="color: var(--muted);">—</span>';
-          const summaryName = kernelName || (i.name && i.name !== 'N/A' ? i.name : null);
-          if (summaryName && streamSummary[summaryName]) {
-            const sm = streamSummary[summaryName];
-            if (sm.dpdk > 0) {
-              const label = sm.maxCores > 1 ? `DPDK ×${sm.maxCores}` : 'DPDK';
-              const suffix = sm.count > 1 ? ` <span style="color: var(--muted); font-size: 11px;">(${sm.count} streams)</span>` : '';
-              queuesCell = `<span class="pill" style="background: #dbeafe; color: #1d4ed8; font-weight: 600;">${label}</span>${suffix}`;
-            } else if (sm.count > 0) {
-              queuesCell = `<span style="color: var(--muted); font-size: 11px;">Scapy (${sm.count})</span>`;
-            }
-          }
-
-          // `name` is already html-safe (built above; either escapeHtml output
-          // or controlled inline markup). Don't double-escape.
-          // v0.5.73: surface the NIC model (ConnectX-7, Thor 2,
-          // Pollara 400, etc.) as a muted second line under the
-          // vendor. Operator-requested for fleet inventory +
-          // DPDK PMD compatibility at a glance. Falls through to
-          // empty when card_model is null (unknown device ID or
-          // sysfs hidden).
-          const cardModel = i.card_model || '';
-          const vendorCell = cardModel
-            ? `${escapeHtml(vendor)}<br><span style="color: var(--muted); font-size: 11px;">${escapeHtml(cardModel)}</span>`
-            : escapeHtml(vendor);
-          // v0.5.77: operator-requested link status. Sysfs carrier
-          // + speed + duplex. Renders as a muted second line under
-          // the state pill so the table column count is unchanged.
-          // Format: "↑ 25 Gb/s full" / "↓ link down" / "—" when
-          // unknown (vfio-bound device, sub-iface mid-flap).
-          const link = i.link || {};
-          let linkLine = '';
-          // Operator-bite (Jun 10 2026): Mellanox ConnectX-7 ports on
-          // srv06 had carrier=null + speed=null while the link was
-          // visibly up. v0.5.84 added ethtool fallback so speed comes
-          // through even when sysfs carrier file EINVALs. If carrier
-          // is still null but we got a speed back, render it as up.
-          const _spd = link.speed_mbps;
-          const _dpx = link.duplex;
-          const _hasSpeed = _spd != null && _spd > 0;
-          if (link.carrier === true || (link.carrier == null && _hasSpeed)) {
-            const spdStr = _spd == null ? ''
-              : (_spd >= 1000 ? `${(_spd / 1000).toFixed(0)} Gb/s` : `${_spd} Mb/s`);
-            const dpxStr = _dpx ? ` ${_dpx}` : '';
-            linkLine = `<span style="color: var(--ok, #2a8); font-size: 11px;" title="link up${_spd? ', ' + _spd + ' Mbps':''}${dpxStr}">↑ ${escapeHtml(spdStr + dpxStr).trim() || 'link up'}</span>`;
-          } else if (link.carrier === false) {
-            linkLine = `<span style="color: var(--bad, #c44); font-size: 11px;" title="link down (no carrier)">↓ link down</span>`;
-          } else if (link.operstate === 'unknown') {
-            // sysfs + ethtool both inconclusive — Mellanox in IB
-            // mode, bonded slave, etc.
-            linkLine = `<span style="color: var(--muted); font-size: 11px;" title="operstate=unknown — likely bonded, IB-mode, or driver doesn't report carrier">link state unknown</span>`;
-          } else if (i.has_interface === false || !i.name || /\(no interface\)/.test(i.name || '')) {
-            // vfio-bound or netdev gone — no link info available.
-            linkLine = `<span style="color: var(--muted); font-size: 11px;" title="device has no kernel netdev — link status unavailable">— no netdev</span>`;
-          }
-          return `
-            <tr>
-              <td><b>${name}</b></td>
-              <td class="mono">${escapeHtml(pci)}</td>
-              <td>${vendorCell}</td>
-              <td><span class="pill ${s.pillClass}" aria-label="${escapeHtml(s.pillClass + ': ' + s.label)}">${({ok:'✓ ',bad:'✗ ',warn:'! '})[s.pillClass]||''}${escapeHtml(s.label)}</span>${linkLine ? '<br>' + linkLine : ''}</td>
-              <td class="mono">${escapeHtml(kdrv)}${fwBadge}</td>
-              <td>${ipCell}</td>
-              <td>${lldpCell}</td>
-              <td>${queuesCell}</td>
-              <td>${actionBtn}</td>
-            </tr>`;
-        }).join('');
-        wrap.innerHTML = `
-          <div style="overflow-x:auto">
-          <table class="iface">
-            <thead><tr><th>Interface</th><th>PCI</th><th>Vendor</th><th>State</th><th>Kernel driver</th><th>IP addresses</th><th>LLDP neighbor</th><th>TX queues</th><th></th></tr></thead>
-            <tbody>${rows}</tbody>
-          </table>
-          </div>`;
-        // Stash the list so click handlers can look up by index.
-        wrap._ifaces = list;
-        // v0.5.79 (audit MEDIUM #12): also stash streamSummary so
-        // the bind-confirm dialog can show "N running streams will
-        // be disrupted" before the operator commits.
-        wrap._streamSummary = streamSummary;
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        bindHistory = (history || {}).history || {};
+        ifaceIps = (ips || {}).interfaces || {};
+        const all = d.interfaces || [];
+        const rank = (i) => isManagement(i) ? 1 : 0;
+        cards = all.filter(i => i && PCI_RE.test(i.pci || ''))
+          .sort((a, b) => rank(a) - rank(b) || cardLabel(a).localeCompare(cardLabel(b), 'en', { numeric: true }));
+        otherDevices = all.filter(i => i && !PCI_RE.test(i.pci || ''));
+        drawCards();
+        if (health) { renderDpdk(health); refreshButtons(); }   // what DPDK needs depends on the cards
       } catch (e) {
-        wrap.innerHTML = '<div class="iface-empty">Error: ' + escapeHtml(String(e)) + '</div>';
+        // Keep the last table; an error must not look like "no cards".
+        if (!cards.length) setHtml(wrap, `<div class="empty iface-empty">Could not read the network cards. ${escapeHtml(problem(e))}</div>`);
+        else if (!(e instanceof SignInNeeded)) toast(`Could not read the network cards. ${problem(e)}`, true);
       } finally {
         _ifacesInFlight = false;
         if (_ifacesRerun) { _ifacesRerun = false; refreshInterfaces(); }
-        // v0.5.94 (audit H10): re-open any ℹ️ drawers that
-        // were expanded before this refresh blew away the
-        // <tbody>. Lookup uses the in-memory _ifaceDetailsCache
-        // so it's a zero-network restore.
-        if (_openIfaceDrawers && _openIfaceDrawers.size) {
-          for (const _name of Array.from(_openIfaceDrawers)) {
-            const _btn = document.querySelector(
-              `button[data-iface-action="details"][title*="${_name}"]`
-            );
-            if (_btn) {
-              const _idx = parseInt(_btn.dataset.idx, 10);
-              const _wrap = $('iface-table-wrap');
-              const _iface = (_wrap._ifaces || [])[_idx];
-              if (_iface) {
-                // Drop from set first so toggle re-adds it.
-                _openIfaceDrawers.delete(_name);
-                ifaceDetailsToggle(_iface, _btn);
-              }
-            }
-          }
-        }
       }
     }
 
-    // v0.5.76: render the DPDK Accelerators card (ioatdma /
-    // idxd / qat / NTB). Polled with the iface table so they
-    // share the visibility-aware refresh cadence (v0.5.65).
-    async function refreshAccelerators() {
-      const card = $('card-accelerators');
-      const wrap = $('accel-list');
-      if (!card || !wrap) return;
-      try {
-        const r = await fetch('/api/dpdk/accelerators');
-        if (!r.ok) {
-          // v0.5.80 (audit LOW #13): differentiate fetch failure
-          // (hide card; console.warn) from genuine empty list
-          // (show card with informational note).
-          card.hidden = true;
-          console.warn('Accelerators endpoint failed:', r.status);
-          return;
-        }
-        const d = await r.json();
-        const list = d.accelerators || [];
-        if (!list.length) {
-          card.hidden = false;
-          // v0.5.81: avoid the JS apostrophe-escape trap. The
-          // previous wording used a backslash-escaped apostrophe.
-          // The Python source (regular non-raw triple-quoted
-          // string) collapsed the double backslash, and the
-          // browser saw a backslash-apostrophe pair inside a
-          // single-quoted JS string. JS read the backslash as
-          // an escape, then the apostrophe terminated the string
-          // prematurely. Result: SyntaxError, all admin JS dead,
-          // console stuck on Loading. Operator-bite on srv06.
-          // Fix: backtick template literal sidesteps escaping.
-          wrap.innerHTML = `<div class="iface-empty" style="color: var(--muted); font-style: italic;">No DPDK accelerators detected on this host. Intel I/OAT DMA and DSA are CPU-internal — AMD CPUs and most non-Xeon Intel CPUs do not expose them.</div>`;
-          return;
-        }
-        card.hidden = false;
-        // Aggregated count row by label, then a compact per-device
-        // table for the curious operator.
-        const counts = d.counts_by_label || {};
-        const summary = Object.entries(counts)
-          .map(([lbl, n]) => `<span style="margin-right: 16px;"><b>${n}×</b> ${escapeHtml(lbl)}</span>`)
-          .join('');
-        const rows = list.map(a => `
-          <tr>
-            <td class="mono">${escapeHtml(a.pci || '—')}</td>
-            <td>${escapeHtml(a.vendor || '—')}</td>
-            <td class="mono">${escapeHtml(a.driver || '—')}</td>
-            <td title="${escapeHtml(a.hint || '')}">${escapeHtml(a.label || '—')}</td>
-            <td class="mono" style="color: var(--muted);">${escapeHtml(a.class || '—')}</td>
-          </tr>`).join('');
-        wrap.innerHTML = `
-          <div style="margin-bottom: 8px;">${summary}</div>
-          <details>
-            <summary style="cursor: pointer; color: var(--muted); font-size: 12px;">Show per-device list (${list.length})</summary>
-            <div style="overflow-x: auto; margin-top: 8px;">
-            <table class="iface">
-              <thead><tr><th>PCI</th><th>Vendor</th><th>Driver</th><th>Class</th><th>PCI class</th></tr></thead>
-              <tbody>${rows}</tbody>
-            </table>
-            </div>
-          </details>`;
-      } catch (e) {
-        card.hidden = true;
+    function drawCards() {
+      const wrap = $('iface-table-wrap'), others = otherDevices;
+      cardsDrawnFor = !!health && dpdkState(health).ready;
+      const focused = (document.activeElement && document.activeElement.dataset || {}).key;
+      wrap._html = null;   // open detail rows live inside, so always draw anew
+      setHtml(wrap, (!cards.length ? '<div class="empty">No network card was found.</div>'
+        : `<div class="scroll"><table class="stack"><thead><tr><th>Card</th><th>State</th><th>Addresses</th><th>Connected to</th><th>Traffic</th><th>Actions</th></tr></thead>
+          <tbody>${cards.map(cardRowHtml).join('')}</tbody></table></div>`)
+        + (others.length ? `<details class="collapse"><summary>Not usable for tests <span class="meta">${others.length}</span></summary><div class="body small">${others.map(i =>
+          `<div><b>${escapeHtml(i.name || 'unnamed')}</b>: not a network card in a slot of this server (${escapeHtml(i.pci && i.pci !== 'N/A' ? i.pci : 'no slot address')}).</div>`).join('')}</div></details>` : ''));
+      for (const name of [...openDetails]) {
+        const b = [...wrap.querySelectorAll('button[data-act="details"]')].find(x => cardName(cards[x.dataset.idx]) === name);
+        openDetails.delete(name);
+        if (b) toggleDetails(cards[b.dataset.idx], b);
       }
+      for (const m of wrap.querySelectorAll('details[data-more]')) {
+        m.addEventListener('toggle', () => { if (m.open) openMore.add(m.dataset.more); else openMore.delete(m.dataset.more); });
+      }
+      if (focused) { const b = [...wrap.querySelectorAll('button[data-key]')].find(x => x.dataset.key === focused); if (b) b.focus(); }
+      refreshButtons();
     }
 
-    async function bindInterface(iface, force) {
-      // Record the original kernel name + driver before binding. After the
-      // bind succeeds the kernel netdev disappears and we lose this info,
-      // so capture it now while the iface object still has it.
-      if (!force && iface.pci && iface.pci.includes(':')) {
+    // What is lost when the card goes away.
+    function lossLines(i) {
+      const name = cardName(i), ips = addressesOf(name).length, on = streamsOn(name).length;
+      return [[
+        ips && `${plural(ips, 'address', 'addresses')} on it ${ips === 1 ? 'goes' : 'go'} away.`,
+        on && `${plural(on, 'running stream')} on it ${on === 1 ? 'stops' : 'stop'}.`,
+        !streams && 'The server could not say whether traffic is running on it.',
+      ].filter(Boolean)].filter(l => l.length);
+    }
+
+    async function bindInterface(i) {
+      const n = cardLabel(i), told = toldStreams(streamsOn(cardName(i)).length);
+      const blocked = isNvidia(i) ? '' : iommuMissing(health);
+      if (blocked) { toast(`DPDK cannot take ${n} yet. ${blocked}`, true); return; }
+      if (!await ask({
+        title: `Bind ${n} to DPDK?`, ok: 'Bind to DPDK', danger: true,
+        lines: ['Linux cannot use this card until you give it back. This stays so after a reboot.', ...lossLines(i),
+                health && !dpdkState(health).ready ? 'DPDK is not ready on this server, so nothing can use the card until it is.' : ''],
+      })) return;
+      // DPDK hides the card's name and driver, so note them first. A card without a driver has
+      // lost them already: then keep the older note and never write an empty one over it.
+      const name = cardName(i), own = linuxDriver(i);
+      const driver = own && !DPDK_DRIVERS.includes(own) ? own : (bindHistory[i.pci] || {}).kernel_driver || '';
+      if (name && driver) {
         try {
-          await fetch('/api/admin/bind_history', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              pci: iface.pci,
-              name: iface.name || '',
-              kernel_driver: iface.driver || iface.kernel_driver || '',
-            }),
-          });
-        } catch (_) { /* non-fatal — bind still works without the record */ }
+          await api('/api/admin/bind_history', { method: 'POST', json: { pci: i.pci, name, kernel_driver: driver } });
+        } catch (_) { /* the bind works without the note */ }
       }
-
-      const payload = { interface: iface.name, force: !!force };
-      if (iface.pci && iface.pci !== 'N/A' && iface.pci.includes(':')) {
-        payload.pci = iface.pci;
-      }
-      // v0.5.75: immediate feedback toast so the screen doesn't feel
-      // "hung" during the 5-30s subprocess. Operator on srv06
-      // reported this exact symptom.
-      toast(`Binding ${iface.name || iface.pci}…`);
-      // v0.5.75: try/catch wraps the fetch. Pre-fix a network error
-      // (the bind disconnected the management NIC, or the server
-      // restarted mid-bind) threw out of the function with no toast
-      // — the .finally re-enabled the button silently, looking
-      // exactly like a "hang then nothing".
-      let r, text;
-      try {
-        r = await fetch('/api/dpdk/bind', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(payload),
-        });
-        text = await r.text();
-      } catch (e) {
-        toast(`Bind request failed: ${e} (server may have lost connectivity if the bound iface was the management NIC)`);
-        refreshInterfaces();
-        refreshHealth();
-        return;
-      }
-      let data = {};
-      try { data = JSON.parse(text); } catch (_) {}
-      // v0.5.75: surface the NO_PMD 409 with a tailored message
-      // and offer the force=true override before the generic
-      // active-routes path.
-      if (!force && r.status === 409 && data.code === 'NO_PMD') {
-        const proceed = confirm(
-          `${data.error}\n\nForce bind anyway?`
-        );
-        if (proceed) {
-          return bindInterface(iface, true);
-        }
-        toast('Bind cancelled');
-        return;
-      }
-      const all = ((data.message || '') + ' ' + (data.output || '') + ' ' + text).toLowerCase();
-
-      // Mirror the desktop client's safety prompt: if the server warns about
-      // active routes (would disrupt connectivity), ask the user before
-      // re-trying with force=true.
-      if (!force && (all.includes('active routes') || all.includes('disrupt network connectivity'))) {
-        const proceed = confirm(
-          `Interface ${iface.name} has active routes. Binding will disrupt network connectivity.\n\n` +
-          `Force bind anyway?`
-        );
-        if (proceed) {
-          return bindInterface(iface, true);
-        }
-        toast('Bind cancelled');
-        return;
-      }
-
-      if (r.ok && data.success) {
-        toast(`Bound ${iface.name} to DPDK`);
-      } else {
-        toastFailDetailed(data, r.status);  // v0.5.72 (audit M8)
-      }
-      refreshInterfaces();
-      refreshHealth();
+      toast(`Binding ${n}. This can take half a minute.`);
+      const res = await change('/api/dpdk/bind', { interface: i.name, pci: i.pci }, { card: n, typed: isManagement(i) ? n : '', accepted: told });
+      report(res, `${n} is bound to DPDK.${(res.data || {}).persisted === false ? ' A reboot gives it back to Linux.' : ''}`);
+      afterCardChange(0);
     }
 
-    async function unbindInterface(iface) {
-      const payload = {
-        interface: iface.name && iface.name !== 'N/A' ? iface.name : null,
-        pci: iface.pci && iface.pci !== 'N/A' ? iface.pci : null,
-        kernel_driver: iface.kernel_driver || '',
-      };
-      try {
-        const r = await fetch('/api/dpdk/unbind', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(payload),
-        });
-        const data = await r.json();
-        if (r.ok && data.success) {
-          toast(`Unbound ${iface.name || iface.pci}`);
-        } else {
-          toastFailDetailed(data, r.status);  // v0.5.72 (audit M8)
-        }
-      } catch (e) {
-        toast('Unbind request failed: ' + e);
+    async function unbindInterface(i) {
+      const n = cardLabel(i), saved = (bindHistory[i.pci] || {}).kernel_driver || i.kernel_driver || '';
+      // The server loads this driver, so send nothing that is not a plain driver name.
+      const back = /^[A-Za-z0-9_-]{1,32}$/.test(saved) && saved !== 'vfio-pci' ? saved : '';
+      const told = toldStreams(streamsOn(cardName(i)).length);
+      // A driver is shared by all its cards. Two cards of one maker can have different ones.
+      const driver = (back || (/broadcom/i.test(i.vendor || '') ? 'bnxt_en' : '')).toLowerCase();
+      const same = driver ? cards.filter(x => x !== i && hasName(x) && linuxDriver(x) === driver).map(x => x.name) : [];
+      if (!await ask({
+        title: `Give ${n} back to Linux?`, ok: 'Give back', danger: true,
+        lines: ['DPDK traffic on this card stops.', ...lossLines(i),
+                same.length ? `If Linux cannot take the card back at once, its driver has to be loaded again or the server restarted. That also interrupts ${same.join(', ')}.`
+                  : 'If Linux cannot take the card back, the server needs a reboot.'],
+      })) return;
+      const res = await change('/api/dpdk/unbind', { interface: hasName(i) ? i.name : null, pci: i.pci, kernel_driver: back }, { card: n, accepted: told });
+      if (res.done && res.data.reboot_needed) toast(res.data.message || 'Linux could not take the card back. The server needs a reboot.', true);
+      else report(res, `${n} is back with Linux.`);
+      afterCardChange(0);
+    }
+
+    const LIFE = {
+      up: { doing: 'Turning on', done: 'is on' },
+      down: { doing: 'Turning off', done: 'is off', title: (n) => `Turn off ${n}?`, ok: 'Turn off' },
+      reset: { doing: 'Resetting', done: 'was reset', title: (n) => `Reset ${n}?`, ok: 'Reset' },
+    };
+    async function ifaceLifecycle(i, action) {
+      const t = LIFE[action], told = toldStreams(streamsOn(i.name).length);
+      if (t.title && !await ask({ title: t.title(i.name), ok: t.ok, danger: true,
+        lines: [action === 'reset' ? 'The card goes off for about a second and comes back.' : 'The card stays off until you turn it on or the server reboots.', ...lossLines(i)] })) return;
+      toast(`${t.doing} ${i.name}…`);
+      const res = await change(`/api/admin/iface/${encodeURIComponent(i.name)}/${action}`, {}, { card: i.name, typed: isManagement(i) ? i.name : '', accepted: told });
+      if (res.data.code === 'IFACE_RESET_HALF_DONE') {
+        openMore.add(cardLabel(i));
+        res.text = `${i.name} went off but did not come back on. Press "Turn on" under "More". ${res.text.replace(/ Click the .*$/, '')}`;
       }
-      refreshInterfaces();
-      refreshHealth();
+      report(res, `${i.name} ${t.done}.`);
+      delete detailsCache[i.name];
+      afterCardChange(700);   // the link needs a moment to settle
+    }
+    const afterCardChange = (ms) => setTimeout(() => { refreshInterfaces(); refreshHealth(); }, ms);
+
+    async function flashLight(i) {
+      const r = await api(`/api/admin/iface/${encodeURIComponent(i.name)}/flash`, { method: 'POST', json: { seconds: 5 } });
+      const d = await readJson(r);
+      if (r.ok && d.success) toast(`The light of ${i.name} blinks for 5 seconds.`); else toast(reason(d, r.status), true);
     }
 
     document.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('button[data-action]');
+      const btn = ev.target.closest && ev.target.closest('button[data-act]');
       if (!btn) return;
-      const wrap = $('iface-table-wrap');
-      const idx = parseInt(btn.dataset.idx, 10);
-      const iface = (wrap._ifaces || [])[idx];
-      if (!iface) return;
-      const action = btn.dataset.action;
-      if (action === 'bind') {
-        // v0.5.79 (audit MEDIUM #12): enrich the confirm with what
-        // the bind will actually break — IPs configured, running
-        // streams, default-route status. Pre-fix the operator only
-        // saw "It will become invisible to the kernel"; the server-
-        // side safety guard caught route conflicts with a 409 after
-        // the click, but other surprises (running streams, IPs that
-        // would vanish) had to be discovered the hard way.
-        const ips = (_ifaceIPs || {})[iface.name] || { ipv4: [], ipv6: [] };
-        const ipCount = (ips.ipv4 || []).length + (ips.ipv6 || []).length;
-        // Streams summary is rebuilt every refreshInterfaces() —
-        // safe to look up directly.
-        const wrapEl = $('iface-table-wrap');
-        const summary = (wrapEl && wrapEl._streamSummary) || {};
-        const sCount = (summary[iface.name] || {}).count || 0;
-        const lines = [`Bind ${iface.name || iface.pci} to vfio-pci? It will become invisible to the kernel.`];
-        if (ipCount) lines.push(`• ${ipCount} IP address${ipCount === 1 ? '' : 'es'} configured — will vanish`);
-        if (sCount) lines.push(`• ${sCount} running stream${sCount === 1 ? '' : 's'} — will be disrupted`);
-        if (!confirm(lines.join('\n'))) return;
-        btn.disabled = true;
-        bindInterface(iface, false).finally(() => { btn.disabled = false; });
-      } else if (action === 'unbind') {
-        const target = iface.kernel_driver || '(no kernel driver — device will remain unbound)';
-        if (!confirm(`Unbind ${iface.name || iface.pci} and restore to ${target}?`)) return;
-        btn.disabled = true;
-        unbindInterface(iface).finally(() => { btn.disabled = false; });
-      }
+      const i = cards[btn.dataset.idx], act = btn.dataset.act;
+      if (!i) return;
+      if (act === 'details') toggleDetails(i, btn);
+      else if (act === 'ips') openIpModal(i);
+      else if (act === 'bind') busyWhile(btn, () => bindInterface(i));
+      else if (act === 'unbind') busyWhile(btn, () => unbindInterface(i));
+      else if (act === 'flash') busyWhile(btn, () => flashLight(i));
+      else busyWhile(btn, () => ifaceLifecycle(i, act));
     });
+    $('btn-refresh-ifaces').addEventListener('click', () => busyWhile($('btn-refresh-ifaces'), refreshInterfaces));
 
-    // v0.5.88: separate click handler for the Up/Down/Reset
-    // per-row buttons (data-iface-action attribute). Wraps fetch
-    // in try/catch + immediate-feedback toast pattern from v0.5.75.
-    async function ifaceLifecycle(iface, action, force) {
-      const url = `/api/admin/iface/${encodeURIComponent(iface.name)}/${action}`;
-      const verbing = {up: 'Bringing up', down: 'Bringing down', reset: 'Resetting'}[action];
-      toast(`${verbing} ${iface.name}…`);
-      let r, text;
+    // ---------- details of one card ----------
+    const detailsCache = {};   // name -> {data, at}; short, so a changed link shows up
+    const SECTIONS = {
+      link: 'Link settings', drvinfo: 'Driver', features: 'Features', coalesce: 'Interrupt grouping',
+      ring: 'Buffers', stats: 'Driver counters', perm_addr: 'Built-in MAC address',
+    };
+    async function toggleDetails(i, btn) {
+      const tr = btn.closest('tr'), next = tr.nextElementSibling;
+      if (next && next.classList.contains('details-row')) {
+        next.remove();
+        openDetails.delete(i.name);
+        btn.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      openDetails.add(i.name);
+      btn.setAttribute('aria-expanded', 'true');
+      const row = document.createElement('tr'), td = document.createElement('td');
+      row.className = 'details-row';
+      td.colSpan = tr.children.length;
+      td.textContent = `Reading the details of ${i.name}…`;
+      row.appendChild(td);
+      tr.after(row);
+      let data;
       try {
-        r = await fetch(url, {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ force: !!force }),
-        });
-        text = await r.text();
+        const kept = detailsCache[i.name];
+        if (kept && Date.now() - kept.at < 15000) data = kept.data;
+        else {
+          const r = await api(`/api/admin/iface/${encodeURIComponent(i.name)}/details`);
+          data = await readJson(r);
+          if (!r.ok) throw new Error(reason(data, r.status));
+          detailsCache[i.name] = { data, at: Date.now() };
+        }
       } catch (e) {
-        toast(`${action} request failed: ${e}`);
-        refreshInterfaces();
+        td.innerHTML = tone('bad', `Could not read the details. ${problem(e)}`);
         return;
       }
-      let data = {};
-      try { data = JSON.parse(text); } catch (_) {}
-      // 409 IFACE_DOWN_UNSAFE / IFACE_RESET_UNSAFE → operator confirm.
-      if (!force && r.status === 409 && (
-        data.code === 'IFACE_DOWN_UNSAFE' || data.code === 'IFACE_RESET_UNSAFE'
-      )) {
-        // v0.5.94 (audit L5): pre-fix used `\\n\\n` which is a
-        // literal `\n` text in the raw-string-served template
-        // — confirm() showed the operator `IFACE_DOWN_UNSAFE:
-        // ...\n\nForce down anyway?` on one line.
-        const proceed = confirm(`${data.error}\n\nForce ${action} anyway?`);
-        if (proceed) return ifaceLifecycle(iface, action, true);
-        toast(`${action} cancelled`);
-        return;
-      }
-      if (r.ok && data.success) {
-        toast(`${iface.name}: ${action} OK`);
-        // v0.5.93 (audit M4): drop the client-side details
-        // cache for this iface so the next ℹ️ open re-fetches
-        // — server-side _invalidate_iface_caches dropped the
-        // ethtool cache already.
-        _invalidateIfaceDetails(iface.name);
-      } else {
-        toastFailDetailed(data, r.status);
-      }
-      // Brief delay so the kernel commits the link state before
-      // we re-render.
-      setTimeout(() => { refreshInterfaces(); refreshHealth(); }, 700);
-    }
-
-    document.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('button[data-iface-action]');
-      if (!btn) return;
-      // v0.5.90 hot-fix: belt-and-braces — also stop the click
-      // here in case some ancestor is intercepting it for nav.
-      ev.preventDefault();
-      ev.stopPropagation();
-      const wrap = $('iface-table-wrap');
-      const idx = parseInt(btn.dataset.idx, 10);
-      const iface = (wrap._ifaces || [])[idx];
-      if (!iface || !iface.name) return;
-      // dataset converts kebab to camel: data-iface-action → ifaceAction.
-      const realAction = btn.dataset.ifaceAction;
-      if (!realAction) return;
-      // v0.5.91: Flash LED — short-circuit before the
-      // up/down/reset lifecycle handler runs. Different
-      // endpoint shape (no force flow).
-      if (realAction === 'flash') {
-        btn.disabled = true;
-        toast(`Flashing ${iface.name} LED for 5s…`);
-        fetch(`/api/admin/iface/${encodeURIComponent(iface.name)}/flash`, {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ seconds: 5 }),
-        }).then(r => r.json()).then(d => {
-          if (d.success) toast(`${iface.name}: LED blinking (5s)`);
-          else toastFailDetailed(d, 500);
-        }).catch(e => toast(`Flash request failed: ${e}`))
-          .finally(() => { btn.disabled = false; });
-        return;
-      }
-      // v0.5.91: Details drawer — toggle expand/collapse for
-      // this row. Fetched lazily on first open + cached.
-      if (realAction === 'details') {
-        ifaceDetailsToggle(iface, btn);
-        return;
-      }
-      // Confirm for the destructive ones (down/reset).
-      // v0.5.94 (audit M7): enrich the confirm with the same
-      // IP-count + stream-count summary the Bind confirm
-      // already shows. Bringing down a NIC carrying running
-      // streams is just as disruptive as binding it.
-      if (realAction === 'down' || realAction === 'reset') {
-        const verb = realAction === 'reset' ? 'Reset (down → 1s → up)' : 'Bring down';
-        const ips = (_ifaceIPs || {})[iface.name] || { ipv4: [], ipv6: [] };
-        const ipCount = (ips.ipv4 || []).length + (ips.ipv6 || []).length;
-        const wrapEl = $('iface-table-wrap');
-        const summary = (wrapEl && wrapEl._streamSummary) || {};
-        const sCount = (summary[iface.name] || {}).count || 0;
-        const lines = [`${verb} ${iface.name}?`];
-        if (ipCount) lines.push(`• ${ipCount} IP address${ipCount === 1 ? '' : 'es'} on this port`);
-        if (sCount) lines.push(`• ${sCount} running stream${sCount === 1 ? '' : 's'} will be disrupted`);
-        lines.push('(reverts on reboot)');
-        if (!confirm(lines.join('\n'))) return;
-      }
-      btn.disabled = true;
-      ifaceLifecycle(iface, realAction, false).finally(() => { btn.disabled = false; });
-    });
-
-    // v0.5.91 Diagnostics drawer: click ℹ️ on a row to fetch and
-    // display the full ethtool dump in a collapsible panel below
-    // the row. Cached per iface (in-memory) so repeated toggles
-    // are instant. The drawer is a sibling row inserted after the
-    // clicked one — keeps layout simple.
-    // v0.5.93 (audit M4): cache entries TTL after 15 seconds
-    // so an iface that just went down doesn't keep showing
-    // the pre-down `Link detected: yes` on re-open. Also
-    // invalidated by lifecycle actions via _invalidateIfaceDetails.
-    const _ifaceDetailsCache = {};  // { name: {data, ts} }
-    const _IFACE_DETAILS_TTL_MS = 15000;
-    function _invalidateIfaceDetails(name) {
-      if (name) delete _ifaceDetailsCache[name];
-    }
-    // v0.5.94 (audit H10): track which ℹ️ drawers were open so
-    // refreshInterfaces() can restore them after the table
-    // re-renders. Pre-fix the operator's diagnostic drawer was
-    // destroyed on every 700ms post-action refresh — the tool
-    // built for diagnosing the problem blew itself away mid-
-    // diagnosis.
-    const _openIfaceDrawers = new Set();
-    async function ifaceDetailsToggle(iface, btn) {
-      const tr = btn.closest('tr');
-      if (!tr) return;
-      const existing = tr.nextElementSibling;
-      if (existing && existing.classList.contains('iface-details-drawer')) {
-        existing.remove();
-        btn.textContent = 'ℹ️';
-        _openIfaceDrawers.delete(iface.name);  // v0.5.94 (audit H10)
-        return;
-      }
-      _openIfaceDrawers.add(iface.name);  // v0.5.94 (audit H10)
-      const drawer = document.createElement('tr');
-      drawer.className = 'iface-details-drawer';
-      const td = document.createElement('td');
-      const colCount = tr.children.length;
-      td.colSpan = colCount;
-      td.style.cssText = 'background: #f8fafc; padding: 12px 16px; border-top: 1px solid #e2e8f0;';
-      td.innerHTML = `<div style="color: var(--muted); font-size: 11px;">Loading ethtool dump for <code>${escapeHtml(iface.name)}</code>…</div>`;
-      drawer.appendChild(td);
-      tr.parentNode.insertBefore(drawer, tr.nextSibling);
-      btn.textContent = '✕';
-      // v0.5.93 (audit M4): TTL-aware cache lookup.
-      const _entry = _ifaceDetailsCache[iface.name];
-      const _fresh = _entry && (Date.now() - _entry.ts < _IFACE_DETAILS_TTL_MS);
-      let data = _fresh ? _entry.data : null;
-      if (!data) {
-        try {
-          const r = await fetch(`/api/admin/iface/${encodeURIComponent(iface.name)}/details`);
-          data = await r.json();
-          _ifaceDetailsCache[iface.name] = { data, ts: Date.now() };
-        } catch (e) {
-          // v0.5.98 (audit polish): use var(--bad) instead of
-          // raw hex so the error tone matches the rest of the
-          // admin's red elements.
-          td.innerHTML = `<div style="color: var(--bad);">Failed: ${escapeHtml(String(e))}</div>`;
-          return;
-        }
-      }
-      // Render: header with drvinfo + a <details> per section.
-      const dv = data.drvinfo || {};
-      const sections = data.sections || {};
-      let html = '';
-      html += `<div style="font-size: 12px; color: #1e293b; margin-bottom: 10px;">
-        <strong>Driver:</strong> ${escapeHtml(dv.driver || '—')} ·
-        <strong>Version:</strong> ${escapeHtml(dv.version || '—')} ·
-        <strong>Firmware:</strong> ${escapeHtml(dv.fw_version || '—')} ·
-        <strong>Bus:</strong> ${escapeHtml(dv.bus_info || '—')}
-      </div>`;
-      // v0.5.104: Live counters section — works even when iface
-      // is vfio-bound (Mellanox sysfs fallback). Polls every 2s
-      // while the drawer is open; cleaned up on drawer close.
-      const ctrId = `counters-${iface.name.replace(/[^A-Za-z0-9]/g, '_')}`;
-      html += `<div id="${ctrId}" style="margin: 8px 0 10px; padding: 8px;
-                 background: #fff; border: 1px solid #cbd5e1; border-radius: 4px;
-                 font-size: 12px;">
-        <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 4px;">
-          <strong style="color: #1e293b;">Live counters</strong>
-          <span class="ctr-source" style="font-size: 11px; color: var(--muted);">sampling…</span>
+      const v = data.drvinfo || {}, sections = data.sections || {};
+      const cell = (label, cls) => `<div class="row"><span class="label">${label}</span><span class="value ${cls}">…</span></div>`;
+      td.innerHTML = `
+        <div class="small">Driver ${escapeHtml(v.driver || 'not known')} ${escapeHtml(v.version || '')}, firmware ${escapeHtml(v.fw_version || 'not known')}</div>
+        <h3>Counters now</h3>
+        <div class="cols">
+          <div>${cell('Receiving', 'c-rxpps')}${cell('Received packets', 'c-rxpkt')}${cell('Receive errors', 'c-rxerr')}</div>
+          <div>${cell('Sending', 'c-txpps')}${cell('Sent packets', 'c-txpkt')}${cell('Send drops', 'c-txdrop')}</div>
+          <div>${cell('Receive drops', 'c-rxdrop')}${cell('Dropping now', 'c-rxdroppps')}</div>
         </div>
-        <div class="ctr-grid" style="display: grid; grid-template-columns: auto auto auto auto; gap: 4px 14px;">
-          <span style="color: var(--muted);">RX pps</span><span class="ctr-rxpps">—</span>
-          <span style="color: var(--muted);">TX pps</span><span class="ctr-txpps">—</span>
-          <span style="color: var(--muted);">RX bps</span><span class="ctr-rxbps">—</span>
-          <span style="color: var(--muted);">TX bps</span><span class="ctr-txbps">—</span>
-          <span style="color: var(--muted);">RX packets</span><span class="ctr-rxpkt">—</span>
-          <span style="color: var(--muted);">TX packets</span><span class="ctr-txpkt">—</span>
-          <span style="color: var(--muted);">RX errors</span><span class="ctr-rxerr">—</span>
-          <span style="color: var(--muted);">TX dropped</span><span class="ctr-txdrop">—</span>
-          <span style="color: var(--muted);">RX dropped</span><span class="ctr-rxdrop" title="Packets reached the NIC but dropped at the netdev — usually kernel backlog overflow at high pps">—</span>
-          <span style="color: var(--muted);">RX drop pps</span><span class="ctr-rxdroppps" title="Delta rate of rx_dropped; non-zero means TX is overwhelming the kernel netdev">—</span>
-        </div>
-        <div class="ctr-warn" style="font-size: 11px; color: var(--bad); margin-top: 6px;"></div>
-        <!-- v0.5.105: one-click rx_worker for line-rate visibility -->
-        <div style="margin-top: 8px; display: flex; gap: 8px; align-items: center;">
-          <button class="rxw-start" style="font-size: 11px; padding: 3px 10px;">▶ Start rx_worker (60s)</button>
-          <button class="rxw-stop" style="font-size: 11px; padding: 3px 10px; display: none;" disabled>■ Stop</button>
-          <span class="rxw-status" style="font-size: 11px; color: var(--muted);"></span>
-        </div>
-      </div>`;
-      const _labels = {
-        link: 'Link settings (ethtool)',
-        drvinfo: 'Driver info (ethtool -i)',
-        features: 'Feature flags (ethtool -k)',
-        coalesce: 'Interrupt coalescing (ethtool -c)',
-        ring: 'Ring parameters (ethtool -g)',
-        stats: 'Driver statistics (ethtool -S)',
-        perm_addr: 'Permanent address (ethtool -P)',
-      };
-      for (const k of ['link', 'drvinfo', 'features', 'coalesce', 'ring', 'stats', 'perm_addr']) {
-        const _sec = sections[k];
-        if (!_sec) continue;
-        // v0.5.95 (audit H5): sections are now {stdout, error}.
-        // Backward-compat: if a server still returns a raw string,
-        // treat it as stdout.
-        const _stdout = (typeof _sec === 'string') ? _sec : (_sec.stdout || '');
-        const _error = (typeof _sec === 'string') ? null : (_sec.error || null);
-        if (!_stdout && !_error) continue;
-        const isOpen = (k === 'link') ? ' open' : '';
-        if (_error) {
-          html += `<details class="collapse"${isOpen} style="margin-top: 6px;">
-            <summary style="cursor: pointer; font-size: 12px; color: var(--muted); padding: 4px 0;">${_labels[k]} <span style="color: var(--bad);">· ${escapeHtml(_error)}</span></summary>
-          </details>`;
-        } else {
-          html += `<details class="collapse"${isOpen} style="margin-top: 6px;">
-            <summary style="cursor: pointer; font-size: 12px; color: #334155; padding: 4px 0;">${_labels[k]}</summary>
-            <pre style="background: #fff; border: 1px solid #e2e8f0; border-radius: 4px; padding: 8px; font-size: 11px; max-height: 280px; overflow: auto; margin: 4px 0 0 0;">${escapeHtml(_stdout)}</pre>
-          </details>`;
-        }
-      }
-      td.innerHTML = html;
-      // v0.5.104: kick off counter polling. Lives in a closure
-      // so the timer ID can be cleared when the drawer closes.
-      const ctrWrap = td.querySelector(`#counters-${iface.name.replace(/[^A-Za-z0-9]/g, '_')}`);
-      if (ctrWrap) startCounterPoll(iface.name, ctrWrap, drawer);
-      // v0.5.105: wire rx_worker start/stop buttons.
-      if (ctrWrap) wireRxWorkerButtons(iface, ctrWrap);
+        <p class="note c-warn"></p>
+        ${isManagement(i) ? '' : `<div class="actions" style="margin-top: 0;">
+          <button type="button" class="secondary rxw-start" data-change>Count received packets with DPDK for 60 s</button>
+          <button type="button" class="secondary rxw-stop" hidden>Stop counting</button>
+          <span class="small rxw-status" role="status"></span>
+        </div>`}
+        ${!ifaceState(i).action && !isNvidia(i) ? `<div class="actions" style="margin-top: 0;">
+          <button type="button" class="danger bind-anyway" data-change>Bind to DPDK anyway</button>
+          <span class="small">${isManagement(i) ? 'This cuts you off from the server.' : 'Only for a DPDK of your own that has a driver for this card.'}</span>
+        </div>` : ''}
+        ${Object.keys(SECTIONS).filter(k => sections[k]).map(k => {
+          const sec = typeof sections[k] === 'string' ? { stdout: sections[k] } : sections[k];
+          if (!sec.stdout && !sec.error) return '';
+          return `<details class="collapse"${k === 'link' ? ' open' : ''}><summary>${SECTIONS[k]}${sec.error ? ` <span class="meta">${escapeHtml(sec.error)}</span>` : ''}</summary>${sec.stdout ? `<pre class="log" tabindex="0">${escapeHtml(sec.stdout)}</pre>` : ''}</details>`;
+        }).join('')}`;
+      watchCounters(i.name, td, row);
+      wireRxWorkerButtons(i, td);
+      const anyway = td.querySelector('.bind-anyway');
+      if (anyway) anyway.addEventListener('click', () => busyWhile(anyway, () => bindInterface(i)));
     }
 
-    // v0.5.105: one-click rx_worker control from the iface drawer.
-    // Stream-id naming: "iface-rxw-<iface>" so the manager registers
-    // a deterministic key — operator hitting Start twice from the
-    // same drawer collapses to a 409 (handled below).
-    function wireRxWorkerButtons(iface, ctrWrap) {
-      const startBtn = ctrWrap.querySelector('.rxw-start');
-      const stopBtn = ctrWrap.querySelector('.rxw-stop');
-      const status = ctrWrap.querySelector('.rxw-status');
-      if (!startBtn) return;
-      const sid = `iface-rxw-${iface.name}`;
-      startBtn.addEventListener('click', async () => {
-        startBtn.disabled = true;
-        status.textContent = 'starting…';
-        try {
-          // Resolve iface → PCI BDF via the counters response we
-          // just rendered. If still unknown (no kernel netdev,
-          // operator didn't set explicit pci_bdf), surface an
-          // actionable error.
-          const cr = await fetch(`/api/admin/iface/${encodeURIComponent(iface.name)}/counters`);
-          const cd = await cr.json();
-          if (!cd.pci_bdf) {
-            status.textContent = 'no pci_bdf available for this iface';
-            status.style.color = 'var(--bad)';
-            startBtn.disabled = false;
-            return;
-          }
-          const r = await fetch('/api/admin/dpdk/rx/start', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-              stream_id: sid, pci_bdf: cd.pci_bdf, duration_s: 60,
-            }),
-          });
-          const d = await r.json();
-          if (!r.ok) {
-            status.textContent = 'failed: ' + (d.error || r.status);
-            status.style.color = 'var(--bad)';
-            startBtn.disabled = false;
-            return;
-          }
-          status.textContent = `running (pid ${d.pid}, auto-stops in 60s)`;
-          status.style.color = '';
-          startBtn.style.display = 'none';
-          stopBtn.style.display = '';
-          stopBtn.disabled = false;
-        } catch (e) {
-          status.textContent = 'request failed: ' + String(e);
-          status.style.color = 'var(--bad)';
-          startBtn.disabled = false;
-        }
-      });
-      stopBtn.addEventListener('click', async () => {
-        stopBtn.disabled = true;
-        status.textContent = 'stopping…';
-        try {
-          const r = await fetch('/api/admin/dpdk/rx/stop', {
-            method: 'POST', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({stream_id: sid}),
-          });
-          const d = await r.json();
-          status.textContent = (d.status === 'stopped' ? 'stopped' : d.status);
-          status.style.color = '';
-          stopBtn.style.display = 'none';
-          startBtn.style.display = '';
-          startBtn.disabled = false;
-        } catch (e) {
-          status.textContent = 'stop failed: ' + String(e);
-          status.style.color = 'var(--bad)';
-          stopBtn.disabled = false;
-        }
-      });
+    // Counts received packets with DPDK, which keeps up where Linux drops packets.
+    function wireRxWorkerButtons(i, td) {
+      const start = td.querySelector('.rxw-start'), stop = td.querySelector('.rxw-stop'), status = td.querySelector('.rxw-status');
+      if (!start) return;
+      const id = `iface-rxw-${i.name}`;
+      const show = (running) => { start.hidden = running; stop.hidden = !running; };
+      start.addEventListener('click', () => busyWhile(start, async () => {
+        const r = await api('/api/admin/dpdk/rx/start', { method: 'POST', json: { stream_id: id, pci_bdf: i.pci, duration_s: 60 } });
+        const d = await readJson(r);
+        if (!r.ok) { setText(status, `Could not start. ${reason(d, r.status)}`); return; }
+        setText(status, 'Counting. It stops by itself after 60 seconds.');
+        show(true);
+        setTimeout(() => show(false), 62000);
+      }));
+      stop.addEventListener('click', () => busyWhile(stop, async () => {
+        const r = await api('/api/admin/dpdk/rx/stop', { method: 'POST', json: { stream_id: id } });
+        const d = await readJson(r);
+        if (!r.ok) { setText(status, `Could not stop. ${reason(d, r.status)}`); return; }
+        setText(status, 'Stopped.');
+        show(false);
+      }));
     }
 
-    // v0.5.104: counter polling — one interval per open drawer.
-    // Stops when the drawer is removed (MutationObserver tracks
-    // detachment; cheaper than per-drawer ID bookkeeping).
-    const _fmtCount = (n) => {
-      if (n === null || n === undefined) return '—';
-      if (n < 1000) return String(n);
-      if (n < 1e6)  return (n / 1e3).toFixed(1) + 'K';
-      if (n < 1e9)  return (n / 1e6).toFixed(2) + 'M';
-      return (n / 1e9).toFixed(2) + 'G';
-    };
-    const _fmtBps = (bps) => {
-      if (bps === null || bps === undefined) return '—';
-      if (bps < 1000) return bps.toFixed(0) + ' bps';
-      if (bps < 1e6)  return (bps / 1e3).toFixed(1) + ' Kbps';
-      if (bps < 1e9)  return (bps / 1e6).toFixed(2) + ' Mbps';
-      return (bps / 1e9).toFixed(2) + ' Gbps';
-    };
-    async function startCounterPoll(ifaceName, ctrWrap, drawer) {
+    const rate = (bits) => bits >= 1e9 ? `${(bits / 1e9).toFixed(2)} Gb/s` : bits >= 1e6 ? `${(bits / 1e6).toFixed(1)} Mb/s` : `${num(bits / 1e3)} kb/s`;
+    async function watchCounters(name, td, row) {
       let prev = null;
-      const tick = async () => {
-        if (!document.body.contains(drawer)) return;  // drawer closed
+      const put = (cls, text) => setText(td.querySelector('.' + cls), text);
+      const perSecond = (d, key) => {
+        const secs = prev ? (d.ts_ns - prev.ts_ns) / 1e9 : 0;
+        return secs > 0 && d[key] != null && prev[key] != null && d[key] >= prev[key] ? (d[key] - prev[key]) / secs : null;
+      };
+      const flow = (packets, bytes) => packets == null ? '…' : `${num(packets)} packets/s${bytes == null ? '' : `, ${rate(bytes * 8)}`}`;
+      while (document.body.contains(row)) {   // ends when the row is closed or redrawn
         try {
-          const r = await fetch(`/api/admin/iface/${encodeURIComponent(ifaceName)}/counters`);
-          const d = await r.json();
-          // Update source label + warnings
-          const src = ctrWrap.querySelector('.ctr-source');
-          if (src) src.textContent = d.source
-            ? `source: ${d.source}${d.binding === 'vfio-pci' ? ' (vfio-bound)' : ''}`
-            : 'no counter source';
-          const warn = ctrWrap.querySelector('.ctr-warn');
-          if (warn) {
-            warn.textContent = (d.warnings || []).join(' · ');
+          const r = await api(`/api/admin/iface/${encodeURIComponent(name)}/counters`);
+          const d = await readJson(r);
+          if (!r.ok) throw new Error(reason(d, r.status));
+          put('c-warn', (d.warnings || []).join(' '));
+          for (const [cls, key] of [['c-rxpkt', 'rx_packets'], ['c-txpkt', 'tx_packets'], ['c-rxerr', 'rx_errors'], ['c-txdrop', 'tx_dropped'], ['c-rxdrop', 'rx_dropped']]) {
+            put(cls, d[key] == null ? 'not known' : num(d[key]));
           }
-          // Raw integers (always shown — useful before delta lands)
-          const setText = (cls, val) => {
-            const el = ctrWrap.querySelector('.' + cls);
-            if (el) el.textContent = val;
-          };
-          setText('ctr-rxpkt', _fmtCount(d.rx_packets));
-          setText('ctr-txpkt', _fmtCount(d.tx_packets));
-          setText('ctr-rxerr', _fmtCount(d.rx_errors));
-          setText('ctr-txdrop', _fmtCount(d.tx_dropped));
-          // v0.5.105: rx_dropped surfaced after srv06 saga revealed
-          // 250M cumulative drops were hiding behind the existing
-          // counters. Big rx_drop_pps = kernel netdev overflow,
-          // need DPDK RX or lower TX rate.
-          setText('ctr-rxdrop', _fmtCount(d.rx_dropped));
-          // Delta-based rates (requires two samples)
-          if (prev && prev.ts_ns && d.ts_ns) {
-            const elapsed = (d.ts_ns - prev.ts_ns) / 1e9;
-            if (elapsed > 0) {
-              const safeRate = (a, b) => (a !== null && b !== null && b >= a)
-                ? (b - a) / elapsed : null;
-              const rxPps = safeRate(prev.rx_packets, d.rx_packets);
-              const txPps = safeRate(prev.tx_packets, d.tx_packets);
-              const rxBps = safeRate(prev.rx_bytes, d.rx_bytes);
-              const txBps = safeRate(prev.tx_bytes, d.tx_bytes);
-              const rxDropPps = safeRate(prev.rx_dropped, d.rx_dropped);
-              setText('ctr-rxpps', rxPps === null ? '—' : _fmtCount(Math.round(rxPps)) + '/s');
-              setText('ctr-txpps', txPps === null ? '—' : _fmtCount(Math.round(txPps)) + '/s');
-              setText('ctr-rxbps', _fmtBps(rxBps === null ? null : rxBps * 8));
-              setText('ctr-txbps', _fmtBps(txBps === null ? null : txBps * 8));
-              // v0.5.105: rx drop rate. Non-zero = kernel netdev
-              // overflow — operator should know to either drop the
-              // TX rate or switch to DPDK RX engine.
-              const rxDropEl = ctrWrap.querySelector('.ctr-rxdroppps');
-              if (rxDropEl) {
-                if (rxDropPps === null || rxDropPps === 0) {
-                  rxDropEl.textContent = rxDropPps === 0 ? '0/s' : '—';
-                  rxDropEl.style.color = '';
-                } else {
-                  rxDropEl.textContent = _fmtCount(Math.round(rxDropPps)) + '/s';
-                  // Red when actively dropping — operator-visible
-                  // alarm without needing to read the number.
-                  rxDropEl.style.color = 'var(--bad)';
-                }
-              }
-            }
+          if (prev) {
+            put('c-rxpps', flow(perSecond(d, 'rx_packets'), perSecond(d, 'rx_bytes')));
+            put('c-txpps', flow(perSecond(d, 'tx_packets'), perSecond(d, 'tx_bytes')));
+            const drops = perSecond(d, 'rx_dropped');
+            const el = td.querySelector('.c-rxdroppps');
+            setText(el, drops == null ? '…' : `${num(drops)} packets/s`);
+            el.className = `value c-rxdroppps${drops ? ' t-bad' : ''}`;
           }
           prev = d;
         } catch (e) {
-          const warn = ctrWrap.querySelector('.ctr-warn');
-          if (warn) warn.textContent = 'fetch failed: ' + String(e);
+          if (e instanceof SignInNeeded) return;
+          put('c-warn', `Could not read the counters. ${problem(e)}`);
         }
-      };
-      await tick();
-      const id = setInterval(async () => {
-        if (!document.body.contains(drawer)) {
-          clearInterval(id);
-          return;
-        }
-        await tick();
-      }, 2000);
+        await new Promise(done => setTimeout(done, 2000));
+      }
     }
 
-    // ----- IP management modal -----
-    let _modalIface = null;
-    // v0.5.79 (audit MEDIUM #7): a11y. Remember where focus came
-    // from so we can restore it on close. Track a keydown handler
-    // so Escape closes; Tab cycles within the modal.
-    let _modalReturnFocus = null;
-    let _modalKeyHandler = null;
-
-    function openIpModal(ifname) {
-      _modalIface = ifname;
-      _modalReturnFocus = document.activeElement;
-      $('ip-modal-iface').textContent = ifname;
+    // ---------- addresses of one card ----------
+    let ipCard = null;
+    function openIpModal(i) {
+      ipCard = i;
+      setText($('ip-modal-title'), `Addresses of ${i.name}`);
       $('ip-modal-input').value = '';
-      const backdrop = $('ip-modal-backdrop');
-      backdrop.classList.add('show');
-      // Focus the input so screen readers and keyboard users land
-      // somewhere useful immediately.
-      setTimeout(() => { try { $('ip-modal-input').focus(); } catch (_) {} }, 0);
-      // Trap focus + Escape close.
-      _modalKeyHandler = (ev) => {
-        if (ev.key === 'Escape') { ev.preventDefault(); closeIpModal(); return; }
-        if (ev.key === 'Tab') {
-          const focusables = backdrop.querySelectorAll(
-            'button, input, [href], select, textarea, [tabindex]:not([tabindex="-1"])'
-          );
-          if (!focusables.length) return;
-          const first = focusables[0];
-          const last = focusables[focusables.length - 1];
-          if (ev.shiftKey && document.activeElement === first) {
-            ev.preventDefault(); last.focus();
-          } else if (!ev.shiftKey && document.activeElement === last) {
-            ev.preventDefault(); first.focus();
-          }
-        }
-      };
-      document.addEventListener('keydown', _modalKeyHandler);
-      renderModalIPs();
+      // showModal keeps the focus inside, closes on Escape and gives the focus back.
+      $('ip-modal').showModal();
+      $('ip-modal-input').focus();
+      drawModalIps();
     }
-    function closeIpModal() {
-      $('ip-modal-backdrop').classList.remove('show');
-      _modalIface = null;
-      if (_modalKeyHandler) {
-        document.removeEventListener('keydown', _modalKeyHandler);
-        _modalKeyHandler = null;
-      }
-      // Restore focus to the element that opened the modal.
-      if (_modalReturnFocus && _modalReturnFocus.focus) {
-        try { _modalReturnFocus.focus(); } catch (_) {}
-      }
-      _modalReturnFocus = null;
-    }
-    async function renderModalIPs() {
-      const list = $('ip-modal-list');
-      list.innerHTML = '<div class="iface-empty">Loading…</div>';
+    async function drawModalIps() {
+      const list = $('ip-modal-list'), i = ipCard;
       try {
-        const r = await fetch('/api/admin/interface_ips');
-        const d = await r.json();
-        const ips = (d.interfaces || {})[_modalIface] || { ipv4: [], ipv6: [] };
-        const rows = [];
-        ips.ipv4.forEach(c => rows.push(`
-          <div class="ip-row">
-            <span class="fam">v4</span>
-            <span class="cidr">${escapeHtml(c)}</span>
-            <button class="danger" data-cidr="${escapeHtml(c)}">Remove</button>
-          </div>`));
-        ips.ipv6.forEach(c => rows.push(`
-          <div class="ip-row">
-            <span class="fam v6">v6</span>
-            <span class="cidr">${escapeHtml(c)}</span>
-            <button class="danger" data-cidr="${escapeHtml(c)}">Remove</button>
-          </div>`));
-        list.innerHTML = rows.length
-          ? rows.join('')
-          : '<div class="iface-empty">No addresses configured.</div>';
+        const r = await api('/api/admin/interface_ips');
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        ifaceIps = d.interfaces || {};
+        const all = addressesOf(i.name);
+        list._html = null;
+        setHtml(list, (isManagement(i) ? '<p class="t-warn">You reach this server through this card. Removing an address can cut you off.</p>' : '')
+          + (all.length ? all.map(a => `<div class="ip-row"><span class="cidr">${escapeHtml(a)}${isOwnAddress(a) ? ' <span class="small">you are connected here</span>' : ''}</span>
+            <button type="button" class="danger" data-change data-cidr="${escapeHtml(a)}" aria-label="Remove ${escapeHtml(a)}">Remove</button></div>`).join('')
+            : '<div class="empty">This card has no address.</div>'));
+        refreshButtons();
       } catch (e) {
-        list.innerHTML = '<div class="iface-empty">Error: ' + escapeHtml(String(e)) + '</div>';
+        setHtml(list, `<div class="empty">Could not read the addresses. ${escapeHtml(problem(e))}</div>`);
       }
     }
-    async function modifyIp(action, cidr) {
-      const m = String(cidr).match(/^([^/]+)\/(\d+)$/);
-      if (!m) { toast('Invalid format. Use address/prefix, e.g. 10.0.0.5/24'); return; }
-      const address = m[1].trim();
-      const prefix = parseInt(m[2], 10);
-      try {
-        const r = await fetch('/api/admin/interface_ip', {
-          method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ iface: _modalIface, action, address, prefix_len: prefix }),
-        });
-        const d = await r.json();
-        if (r.ok && d.success) {
-          toast(`${action === 'add' ? 'Added' : 'Removed'} ${cidr} on ${_modalIface}`);
-          renderModalIPs();
-          refreshInterfaces();  // refresh the main table cell too
-        } else {
-          toast(`Failed: ${d.error || 'HTTP ' + r.status}`);
-        }
-      } catch (e) {
-        toast('Request failed: ' + e);
-      }
+    async function modifyIp(action, cidr, extra) {
+      const i = ipCard, m = String(cidr).match(/^([^/\s]+)\/(\d+)$/);
+      if (!m) { toast('Write the address with its length, for example 10.0.0.5/24.', true); return false; }
+      const res = await change('/api/admin/interface_ip', { iface: i.name, action, address: m[1], prefix_len: parseInt(m[2], 10) }, { card: i.name, extra });
+      report(res, `${action === 'add' ? 'Added' : 'Removed'} ${cidr} on ${i.name}.`);
+      await drawModalIps();
+      refreshInterfaces();
+      return res.done;
     }
-
-    $('ip-modal-close').addEventListener('click', closeIpModal);
-    $('ip-modal-backdrop').addEventListener('click', (ev) => {
-      if (ev.target === $('ip-modal-backdrop')) closeIpModal();
+    async function removeIp(cidr) {
+      const i = ipCard, own = isOwnAddress(cidr), guarded = own || isManagement(i), on = streamsOn(i.name).length;
+      const yes = await ask({
+        title: `Remove ${cidr} from ${i.name}?`, ok: 'Remove', danger: true, type: guarded ? i.name : '',
+        lines: [own ? 'You are connected through this address. Removing it cuts you off until someone uses the server console.'
+          : guarded ? 'You reach this server through this card. Removing its address can cut you off until someone uses the server console.' : '',
+          on ? `${plural(on, 'running stream')} ${on === 1 ? 'uses' : 'use'} this card.` : ''],
+      });
+      // The name was typed here already, so the server does not have to ask for it again.
+      if (yes) await modifyIp('remove', cidr, guarded ? { force: true, confirm: i.name } : undefined);
+    }
+    $('ip-modal-close').addEventListener('click', () => $('ip-modal').close());
+    // The table was drawn again after a change, so the browser cannot give the focus back itself.
+    $('ip-modal').addEventListener('close', () => {
+      const back = [...document.querySelectorAll('button[data-act="ips"]')].find(b => ipCard && cardName(cards[b.dataset.idx]) === ipCard.name);
+      if (back) back.focus();
     });
-    $('ip-modal-add').addEventListener('click', () => {
+    $('ip-modal-form').addEventListener('submit', (ev) => {
+      ev.preventDefault();
       const v = $('ip-modal-input').value.trim();
-      if (!v) { toast('Enter address/prefix'); return; }
-      modifyIp('add', v);
-      $('ip-modal-input').value = '';
-    });
-    $('ip-modal-input').addEventListener('keydown', (ev) => {
-      if (ev.key === 'Enter') $('ip-modal-add').click();
+      busyWhile($('ip-modal-add'), async () => { if (await modifyIp('add', v)) $('ip-modal-input').value = ''; });
     });
     $('ip-modal-list').addEventListener('click', (ev) => {
       const btn = ev.target.closest('button[data-cidr]');
-      if (!btn) return;
-      const cidr = btn.dataset.cidr;
-      if (!confirm(`Remove ${cidr} from ${_modalIface}?`)) return;
-      modifyIp('remove', cidr);
+      if (btn) busyWhile(btn, () => removeIp(btn.dataset.cidr));
     });
 
-    // Open modal when user clicks a Manage button in the interface table.
-    document.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('button.ip-manage');
-      if (!btn) return;
-      const ifname = btn.dataset.iface;
-      if (ifname) openIpModal(ifname);
+    // ---------- device containers ----------
+    let containers = null;      // null: not known
+    let deviceNames = {};
+    let devicesKnown = false;   // the server sent its whole list of devices
+    let containersDrawnFor = null;   // was Docker down when they were drawn; null: not drawn yet
+    const containerLabel = (c) => deviceNames[c.device_id] || c.device_name || c.name;
+    const dockerDown = () => ((health || {}).engine || {}).docker_ok === false;
+    // Only a stopped container without a device is safe to remove, and only when the devices are known.
+    const isLeftOver = (c) => c.has_db_row === false && devicesKnown && /^(exited|dead|created)$/i.test(c.status || '');
+
+    function containerSummaryHtml(counts) {
+      const list = containers || [];
+      const run = counts ? counts.running : list.filter(isRunning).length, stopped = counts ? counts.stopped : list.length - run;
+      if (!counts && !containers) return 'not known';
+      const left = list.filter(isLeftOver).length;
+      return `${escapeHtml(num(run))} running, ${escapeHtml(num(stopped))} stopped${left ? `, ${left} left over` : ''}${list.length ? ' <a href="#card-containers">Show</a>' : ''}`;
+    }
+
+    async function refreshContainers() {
+      const wrap = $('containers-table-wrap');
+      try {
+        const [r, dev] = await Promise.all([api('/api/admin/containers'), optional('/api/device/database/devices')]);
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        if (d.error) throw new Error(d.error);
+        const devices = (dev || {}).devices || [];
+        // A damaged database gives an empty list, and the list ends at 1,000. Both make containers look left over.
+        devicesKnown = devices.length > 0 && devices.length < 1000;
+        for (const x of devices) if (x.device_id && x.device_name) deviceNames[x.device_id] = x.device_name;
+        containers = Array.isArray(d.containers) ? d.containers : [];
+      } catch (e) {
+        containers = containersDrawnFor = null;
+        setText($('containers-count'), 'not known');
+        setHtml(wrap, `<div class="empty">Could not read the containers. ${escapeHtml(problem(e))}</div>`);
+        updateRemoveButton();
+        return;
+      }
+      drawContainers();
+    }
+    function drawContainers() {
+      const wrap = $('containers-table-wrap');
+      containersDrawnFor = dockerDown();
+      // Docker down gives an empty list too, so do not call that "none".
+      const down = !containers.length && containersDrawnFor;
+      setText($('containers-count'), down ? 'not known, Docker does not answer' : num(containers.length));
+      const ticked = new Set([...document.querySelectorAll('.container-select:checked')].map(b => b.dataset.name));
+      setHtml(wrap, !containers.length ? `<div class="empty">${down ? 'Docker does not answer, so the containers are not known.' : 'There is no device container.'}</div>`
+        : `<table class="stack"><thead><tr><th><input type="checkbox" id="container-select-all" aria-label="Select all"></th><th>Device</th><th>State</th><th>Card</th><th>Container</th></tr></thead><tbody>${containers.slice(0, 500).map(c =>
+          `<tr><td><input type="checkbox" class="container-select" data-name="${escapeHtml(c.name)}" aria-label="Select ${escapeHtml(containerLabel(c))}"${ticked.has(c.name) ? ' checked' : ''}></td>
+          <td data-label="Device"><b>${escapeHtml(containerLabel(c))}</b></td>
+          <td data-label="State">${pillHtml(isRunning(c) ? 'ok' : '', c.status || 'not known')}${c.has_db_row === false ? ' ' + pillHtml('warn', isLeftOver(c) ? 'Left over, safe to remove' : 'No matching device found') : ''}</td>
+          <td data-label="Card" class="mono">${escapeHtml(c.interface || 'none')}</td>
+          <td data-label="Container"><span class="small mono">${escapeHtml(c.name)}</span><br><span class="small">${escapeHtml([c.image, c.vrf].filter(Boolean).join(', '))}</span></td></tr>`).join('')}</tbody></table>`);
+      updateRemoveButton();
+      if (health) renderEngine(health);
+    }
+    function updateRemoveButton() {
+      const n = document.querySelectorAll('.container-select:checked').length, b = $('btn-remove-containers');
+      b.dataset.off = n ? '' : '1';
+      setText(b, n ? `Remove ${plural(n, 'container')}` : 'Remove selected');
+      refreshButtons();
+    }
+    async function removeContainers() {
+      const names = [...document.querySelectorAll('.container-select:checked')].map(b => b.dataset.name);
+      const chosen = (containers || []).filter(c => names.includes(c.name));
+      if (!chosen.length) return;
+      const run = chosen.filter(isRunning), rest = chosen.filter(c => !isRunning(c));
+      const some = (list) => list.length > 15 ? [...list.slice(0, 15).map(containerLabel), `and ${list.length - 15} more`] : list.map(containerLabel);
+      if (!await ask({
+        title: `Remove ${plural(chosen.length, 'container')}?`, ok: 'Remove', danger: true,
+        lines: [run.length ? `${run.length === 1 ? 'This device is running and drops its' : `These ${run.length} devices are running and drop their`} BGP, OSPF and IS-IS sessions:` : 'None of them is running.', run.length ? some(run) : '',
+                rest.length ? 'Not running:' : '', rest.length ? some(rest) : '', 'To get a device back, apply it again from the netgen client.'],
+      })) return;
+      setText($('containers-remove-result'), `Removing ${plural(chosen.length, 'container')}…`);
+      // They are stopped one after the other, each in up to half a minute.
+      const res = await change('/api/admin/containers/remove', { names: chosen.map(c => c.name) }, {
+        limit: 60 + 30 * chosen.length, ended: (why) => setText($('containers-remove-result'), `Nothing was removed. ${why}`),
+      });
+      if (!res.done) { setText($('containers-remove-result'), res.text); return; }
+      await refreshContainers();
+      const results = res.data.results || [], after = containers;
+      // Trust the list, not only the answer: a container that is still there was not removed.
+      const failed = chosen.filter(c => (results.find(x => x.name === c.name) || {}).ok === false || (after || []).some(x => x.name === c.name));
+      const why = (c) => (results.find(x => x.name === c.name) || {}).error || 'it is still there';
+      setText($('containers-remove-result'), `Removed ${chosen.length - failed.length} of ${chosen.length}.${failed.length ? ` Not removed: ${failed.slice(0, 5).map(c => `${containerLabel(c)} (${why(c)})`).join(', ')}.` : ''}`);
+      refreshHealth();
+    }
+    $('containers-table-wrap').addEventListener('change', (ev) => {
+      if (ev.target.id === 'container-select-all') for (const b of document.querySelectorAll('.container-select')) b.checked = ev.target.checked;
+      updateRemoveButton();
     });
+    $('btn-remove-containers').addEventListener('click', () => busyWhile($('btn-remove-containers'), removeContainers).then(updateRemoveButton));
+    $('btn-refresh-containers').addEventListener('click', () => busyWhile($('btn-refresh-containers'), refreshContainers));
 
-    $('btn-refresh-ifaces').addEventListener('click', refreshInterfaces);
+    // ---------- basic tools ----------
+    const TOOL_USE = {
+      'iputils-arping': 'Checks that a device can reach its gateway.', lldpd: 'Shows which switch port each card is connected to.',
+      'libpcap0.8': 'Lets netgen send and capture packets.', ethtool: 'Reads speed, driver and counters of the cards.',
+      iproute2: 'Sets up cards, addresses and routes.', 'iputils-ping': 'Checks whether an address answers.',
+      dnsmasq: 'Gives out addresses (DHCP). Usually runs inside a container instead.',
+    };
+    const NEED = { critical: 'required', recommended: 'recommended', optional: 'optional' };
 
-    // v0.5.312 (audit admin-console-deps): host-side apt-package
-    // dependency dashboard. Fetches /api/admin/deps → renders one
-    // row per manifest package with an Install button on missing
-    // ones. Install POSTs /api/admin/deps/install {name} which
-    // runs apt-get install synchronously (max 3 min) with a
-    // whitelist gate on the server so this endpoint can't be
-    // abused to install arbitrary packages.
     async function refreshDeps() {
       const wrap = $('deps-table-wrap');
-      if (!wrap) return;
       try {
-        const r = await fetch('/api/admin/deps');
-        if (!r.ok) {
-          wrap.innerHTML = `<div class="iface-empty">Failed to load: HTTP ${r.status}</div>`;
-          return;
-        }
-        const d = await r.json();
-        const pkgs = (d && d.packages) || [];
-        if (!pkgs.length) {
-          wrap.innerHTML = '<div class="iface-empty">No packages declared.</div>';
-          return;
-        }
-        const missing = pkgs.filter(p => !p.installed).length;
-        const missingBanner = missing
-          ? `<div style="padding: 8px 10px; margin: 0 0 8px; background: #fef3c7; border: 1px solid #fbbf24; border-radius: 6px; color: #78350f; font-size: 12px;">
-               <strong>${missing}</strong> package(s) missing. Click Install to add them (idempotent — safe to re-click).
-             </div>`
-          : `<div style="padding: 8px 10px; margin: 0 0 8px; background: #d1fae5; border: 1px solid #6ee7b7; border-radius: 6px; color: #065f46; font-size: 12px;">
-               All ${pkgs.length} declared packages are installed.
-             </div>`;
-        const rows = pkgs.map(p => {
-          const statusPill = p.installed
-            ? '<span class="pill" style="background: #d1fae5; color: #065f46;">installed</span>'
-            : '<span class="pill" style="background: #fee2e2; color: #991b1b;">missing</span>';
-          const critPill = ({
-            critical:    '<span class="pill" style="background: #fee2e2; color: #991b1b;">critical</span>',
-            recommended: '<span class="pill" style="background: #fef3c7; color: #78350f;">recommended</span>',
-            optional:    '<span class="pill" style="background: #e5e7eb; color: #374151;">optional</span>',
-          })[p.criticality] || '';
-          const installCell = p.installed
-            ? '<span style="color: var(--muted); font-size: 11px;">—</span>'
-            : `<button class="secondary btn-dep-install" data-pkg="${p.name}" style="padding: 3px 10px; font-size: 11px;">Install</button>`;
-          return `<tr>
-            <td style="font-family: ui-monospace, monospace; font-size: 12px; padding: 6px 8px;">${p.name}</td>
-            <td style="font-family: ui-monospace, monospace; font-size: 12px; padding: 6px 8px; color: var(--muted);">${p.binary || '—'}</td>
-            <td style="padding: 6px 8px;">${critPill}</td>
-            <td style="padding: 6px 8px;">${statusPill}</td>
-            <td style="padding: 6px 8px; color: var(--muted); font-size: 12px;">${p.purpose}</td>
-            <td style="padding: 6px 8px; text-align: right;">${installCell}</td>
-          </tr>`;
-        }).join('');
-        wrap.innerHTML = missingBanner + `
-          <table style="width: 100%; border-collapse: collapse;">
-            <thead>
-              <tr style="text-align: left; border-bottom: 1px solid var(--border); background: #f9fafb;">
-                <th style="padding: 6px 8px; font-weight: 600; font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.05em;">Package</th>
-                <th style="padding: 6px 8px; font-weight: 600; font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.05em;">Binary</th>
-                <th style="padding: 6px 8px; font-weight: 600; font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.05em;">Criticality</th>
-                <th style="padding: 6px 8px; font-weight: 600; font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.05em;">Status</th>
-                <th style="padding: 6px 8px; font-weight: 600; font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.05em;">Purpose</th>
-                <th style="padding: 6px 8px; text-align: right;"></th>
-              </tr>
-            </thead>
-            <tbody>${rows}</tbody>
-          </table>
-          <div id="deps-install-log" style="margin-top: 8px;"></div>
-        `;
+        const r = await api('/api/admin/deps');
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        const list = d.packages || [], missing = list.filter(p => !p.installed && p.known !== false), must = missing.some(p => p.criticality === 'critical');
+        setHtml($('deps-summary'), !list.length ? 'not known' : !missing.length ? 'All basic tools are present.'
+          : tone(must ? 'bad' : 'warn', `${missing.length} missing: ${missing.map(p => p.name).join(', ')}`));
+        if (must) $('card-deps').open = true;
+        setHtml(wrap, !list.length ? '<div class="empty">The server did not send its list of tools.</div>'
+          : `<table class="stack"><thead><tr><th>Tool</th><th>State</th><th>Used for</th><th></th></tr></thead><tbody>${list.map(p =>
+            `<tr><td><b>${escapeHtml(p.name)}</b> <span class="small">${escapeHtml(NEED[p.criticality] || p.criticality)}</span></td>
+            <td data-label="State">${p.installed ? 'Present' : p.known === false ? pillHtml('', 'Not known') : pillHtml(p.criticality === 'critical' ? 'bad' : p.criticality === 'optional' ? '' : 'warn', 'Missing')}${p.version ? ` <span class="small">${escapeHtml(p.version)}</span>` : ''}</td>
+            <td data-label="Used for">${escapeHtml(TOOL_USE[p.name] || p.purpose)}${p.note ? `<br><span class="small">${escapeHtml(p.note)}</span>` : ''}</td>
+            <td>${p.installed || p.installable === false ? '' : `<button type="button" class="secondary btn-dep-install" data-change data-pkg="${escapeHtml(p.name)}" aria-label="Install ${escapeHtml(p.name)}">Install</button>`}</td></tr>`).join('')}</tbody></table>`);
+        refreshButtons();
       } catch (e) {
-        wrap.innerHTML = `<div class="iface-empty">Error loading deps: ${e}</div>`;
+        setText($('deps-summary'), 'not known');
+        $('deps-summary')._html = null;
+        setHtml(wrap, `<div class="empty">Could not read the list of tools. ${escapeHtml(problem(e))}</div>`);
       }
     }
-    async function installDep(name, btn) {
+    async function installDep(name) {
+      if (!await ask({ title: `Install ${name}?`, ok: 'Install', lines: ['This installs the package on the server. It takes up to 3 minutes and needs the package sources of the server to be reachable.'] })) return;
       const log = $('deps-install-log');
-      btn.disabled = true;
-      const origLabel = btn.textContent;
-      btn.textContent = 'Installing…';
-      log.innerHTML = `<div style="padding: 8px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; color: #1e40af; font-size: 12px;">
-        Running <code>apt-get install ${name}</code>…
-      </div>`;
+      setHtml(log, `<p class="note">Installing ${escapeHtml(name)}…</p>`);
+      const res = await change('/api/admin/deps/install', { name }, {
+        ended: (why) => setHtml(log, `<p>${tone('bad', `${name} was not installed. ${why}`)}</p>`),
+      });
+      const detail = res.data.stderr || res.data.stdout || '';
+      setHtml(log, `<p>${res.done ? tone('ok', `${name} is installed.`) : tone('bad', `Could not install ${name}. ${res.data.error || res.data.message || (detail ? 'See below.' : res.text)}`)}</p>${!res.done && detail ? `<pre class="log" tabindex="0">${escapeHtml(detail)}</pre>` : ''}`);
+      await refreshDeps();
+    }
+    $('deps-table-wrap').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button.btn-dep-install');
+      if (btn) busyWhile(btn, () => installDep(btn.dataset.pkg));
+    });
+    $('btn-refresh-deps').addEventListener('click', () => busyWhile($('btn-refresh-deps'), refreshDeps));
+
+    // ---------- server log, recent changes, raw data ----------
+    async function loadJournal() {
+      const warn = $('journal-only-warn').checked, lines = $('journal-lines').value;
+      const view = $('journal-view'), note = $('journal-note');
       try {
-        const r = await fetch('/api/admin/deps/install', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({name}),
-        });
-        const d = await r.json();
-        const ok = r.ok && d.success;
-        const bg = ok ? '#d1fae5' : '#fee2e2';
-        const brd = ok ? '#6ee7b7' : '#fca5a5';
-        const ink = ok ? '#065f46' : '#991b1b';
-        const detail = d.stderr || d.stdout || d.error || d.message || '';
-        log.innerHTML = `<div style="padding: 8px; background: ${bg}; border: 1px solid ${brd}; border-radius: 6px; color: ${ink}; font-size: 12px;">
-          <strong>${ok ? '✓ Installed' : '✗ Failed'}: ${name}</strong>
-          ${detail ? `<pre style="margin: 6px 0 0; padding: 6px; background: rgba(0,0,0,0.05); border-radius: 4px; overflow-x: auto; white-space: pre-wrap; font-size: 11px;">${detail.replace(/[<>&]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))}</pre>` : ''}
-        </div>`;
+        const r = await api(`/api/admin/journal?lines=${encodeURIComponent(warn ? 500 : lines)}${warn ? '&level=warning&since_hours=24' : ''}`);
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        let out = d.lines || [];
+        // An older server ignores the filter and sends its newest lines, whatever they are.
+        const unfiltered = warn && out.filter(l => /\b(INFO|DEBUG)\b/.test(l)).length > out.length / 2;
+        if (unfiltered) out = out.filter(l => /\b(WARNING|ERROR|CRITICAL)\b/.test(l));
+        view.textContent = out.join('\n');
+        view.hidden = !out.length;
+        setText(note, out.length ? (unfiltered ? 'Only the newest 500 lines were searched. Older problems may be missing.' : '')
+          : unfiltered ? 'No warning or error in the newest 500 lines. Older ones were not searched.'
+          : warn ? 'No warning or error in the last 24 hours.' : 'The log is empty.');
+        view.scrollTop = view.scrollHeight;   // newest lines are at the end
       } catch (e) {
-        log.innerHTML = `<div style="padding: 8px; background: #fee2e2; border: 1px solid #fca5a5; border-radius: 6px; color: #991b1b; font-size: 12px;">
-          Network error: ${e}
-        </div>`;
-      } finally {
-        btn.disabled = false;
-        btn.textContent = origLabel;
-        // Re-fetch to reflect new state (row status pill flips
-        // installed / Install button disappears).
-        refreshDeps();
+        view.hidden = true;
+        setText(note, `Could not read the server log. ${problem(e)}`);
       }
     }
-    const _btnRefreshDeps = $('btn-refresh-deps');
-    if (_btnRefreshDeps) _btnRefreshDeps.addEventListener('click', refreshDeps);
-    document.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('button.btn-dep-install');
-      if (!btn) return;
-      const pkg = btn.dataset.pkg;
-      if (pkg) installDep(pkg, btn);
-    });
-    refreshDeps();
+    for (const id of ['journal-only-warn', 'journal-lines']) $(id).addEventListener('change', loadJournal);
+    $('btn-refresh-journal').addEventListener('click', () => busyWhile($('btn-refresh-journal'), loadJournal));
 
-    // Initial render + auto-refresh every 30s. Interface list refreshes on
-    // demand only (bind/unbind triggers a refresh; otherwise the user can
-    // hit the Refresh button) — avoid hammering the server every 30s for
-    // a list that rarely changes.
-    refreshHealth();
-    refreshInterfaces();
-    // v0.5.76: accelerators don't change at runtime (CPU-internal
-    // DMA engines, NTB bridges). Fetch once on load.
-    refreshAccelerators();
-    // v0.5.65 (audit LOW): skip the polling refresh when the
-    // tab is hidden. Cheap on battery, less wasteful when an
-    // operator parks the admin page in a background tab while
-    // doing other work. Resumes immediately on visibilitychange.
-    setInterval(() => {
-      if (document.visibilityState === 'visible') refreshHealth();
-    }, 30000);
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') refreshHealth();
+    // Says what was asked for, not that it worked: the list also holds what was refused.
+    const ACTION_WORDS = {
+      iface_up: 'Turn on card', iface_down: 'Turn off card', iface_reset: 'Reset card', interface_reset: 'Reset card',
+      iface_flash: 'Blink light', iface_details: 'Read card details', caches_flush: 'Read cards again',
+      bind: 'Bind to DPDK', unbind: 'Give back to Linux', address_add: 'Add address', address_remove: 'Remove address',
+      hugepages: 'Set memory aside', iommu: 'Change IOMMU', install_dpdk: 'Install DPDK', install_rdma: 'Install RDMA tools',
+      upgrade: 'Upgrade netgen', restart: 'Restart netgen', reboot: 'Reboot server',
+      load_modules: 'Load the card driver', install_package: 'Install tool', orphans_reap: 'End left-over DPDK programs',
+      add_device: 'Apply device', start_device: 'Start device', remove_device: 'Remove device',
+      remove_all_devices: 'Remove all devices', container_remove: 'Remove container',
+      clean_device_database: 'Clean up the device list', restore_device_database: 'Restore the device list',
+    };
+    async function loadActions() {
+      const wrap = $('actions-wrap');
+      try {
+        const r = await api('/api/admin/actions?limit=20');
+        if (r.status === 404) { setHtml(wrap, '<div class="empty">This server version does not keep a list of changes.</div>'); return; }
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        const list = d.actions || [];
+        setHtml(wrap, !list.length ? '<div class="empty">No change was made yet.</div>'
+          : `<table class="stack"><thead><tr><th>Time</th><th>Change</th><th>On</th><th>From</th></tr></thead><tbody>${list.map(a =>
+            `<tr><td>${escapeHtml(when(a.time))}</td><td data-label="Change">${escapeHtml(ACTION_WORDS[a.action] || String(a.action || '').replace(/_/g, ' '))}${a.rc === 'refused' ? ' ' + pillHtml('', 'Refused') : /^fail/.test(a.rc || '') ? ' ' + pillHtml('', 'Failed') : ''}${a.forced ? ' ' + pillHtml('warn', 'Forced') : ''}</td>
+            <td data-label="On">${escapeHtml([a.target, a.address, a.version && `version ${a.version}`].filter(Boolean).join(', '))}</td><td data-label="From" class="mono">${escapeHtml(a.caller || '')}</td></tr>`).join('')}</tbody></table>`);
+      } catch (e) {
+        setHtml(wrap, `<div class="empty">Could not read the list of changes. ${escapeHtml(problem(e))}</div>`);
+      }
+    }
+
+    async function refreshAccelerators() {
+      const wrap = $('accel-list');
+      try {
+        const r = await api('/api/dpdk/accelerators');
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        const list = d.accelerators || [];
+        setText($('accel-meta'), Object.entries(d.counts_by_label || {}).map(([k, n]) => `${n} ${k}`).join(', ') || String(list.length));
+        setHtml(wrap, !list.length ? '<div class="empty">This server has none. Only some Intel processors do.</div>'
+          : `<table><thead><tr><th>Device</th><th>Slot</th><th>Driver</th></tr></thead><tbody>${list.map(a =>
+            `<tr><td>${escapeHtml(String(a.label || '').startsWith(a.vendor || ' ') ? a.label : [a.vendor, a.label].filter(Boolean).join(' '))}</td><td class="mono">${escapeHtml(a.pci)}</td><td class="mono">${escapeHtml(a.driver)}</td></tr>`).join('')}</tbody></table>`);
+      } catch (e) {
+        setHtml(wrap, `<div class="empty">Could not read them. ${escapeHtml(problem(e))}</div>`);
+      }
+    }
+
+    $('btn-lldp-raw').addEventListener('click', () => busyWhile($('btn-lldp-raw'), async () => {
+      const view = $('lldp-raw-view');
+      const r = await api('/api/admin/lldp_raw');
+      const d = await readJson(r);
+      let text = d.stdout || '';
+      try { text = JSON.stringify(JSON.parse(text), null, 2); } catch (_) { /* show it as it came */ }
+      view.textContent = !r.ok || d.error ? `Could not read it. ${reason(d, r.status)}` : [text, d.stderr].filter(Boolean).join('\n\n') || 'No neighbour data.';
+      view.hidden = false;
+    }));
+
+    $('btn-cache-flush').addEventListener('click', () => busyWhile($('btn-cache-flush'), async () => {
+      const kinds = ['ethtool', 'drvinfo', 'iface_details', 'lldp'].filter(k => $('cache-which-' + k).checked);
+      if (!kinds.length) { setText($('cache-flush-result'), 'Tick at least one box.'); return; }
+      for (const which of kinds) {
+        const r = await api('/api/admin/caches/flush', { method: 'POST', json: { which } });
+        const d = await readJson(r);
+        if (!r.ok) { setText($('cache-flush-result'), `Not done. ${reason(d, r.status)}`); return; }
+      }
+      for (const k of Object.keys(detailsCache)) delete detailsCache[k];
+      setText($('cache-flush-result'), 'Done. The cards are read again now.');
+      refreshInterfaces();
+    }));
+
+    // ---------- support files ----------
+    async function download(btn, path, fallback, what) {
+      const status = $('diag-status');
+      await busyWhile(btn, async () => {
+        setText(status, `Preparing the ${what}. This can take 10 seconds…`);
+        try {
+          const r = await api(path, { file: true });
+          if (!r.ok) throw new Error(reason(await readJson(r), r.status));
+          const blob = r.body;
+          const name = ((r.headers.get('Content-Disposition') || '').match(/filename="?([^";]+)"?/) || [])[1] || fallback;
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = name;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+          setText(status, `Downloaded ${name} (${sizeMb(blob.size / 1048576) === '0 MB' ? Math.ceil(blob.size / 1024) + ' kB' : sizeMb(blob.size / 1048576)}).`);
+        } catch (e) {
+          setText(status, `Could not make the ${what}. ${problem(e)}`);
+        }
+      });
+    }
+    $('btn-diag-bundle').addEventListener('click', () => download($('btn-diag-bundle'), '/api/admin/diag_bundle', 'netgen-diag.tar.gz', 'diagnostics file'));
+    $('btn-export-report').addEventListener('click', () => download($('btn-export-report'), '/api/admin/report.html', 'netgen-admin-report.html', 'report'));
+
+    // ---------- install and upgrade logs ----------
+    const GIVE_UP_MS = 90000;       // a restart can take this long
+    const LOG_KEEP = 1024 * 1024, LOG_MAX = 2 * LOG_KEEP;
+    const logText = { dpdk: '', rdma: '', upgrade: '' };
+    let shownLog = null;
+
+    const isNearBottom = (el) => el.scrollHeight - el.clientHeight - el.scrollTop < 30;
+    // Follows new lines only for a reader who is at the end. The position has to be
+    // read before the text is added: afterwards the end has already moved away.
+    function writeLog(pre, text) {
+      const follow = $('log-autoscroll').checked && (pre.hidden || isNearBottom(pre));
+      const at = pre.scrollTop, old = pre.textContent;
+      pre.hidden = !text;
+      if (text === old) return;
+      if (old && text.startsWith(old)) pre.append(text.slice(old.length));
+      else pre.textContent = text;
+      pre.scrollTop = follow ? pre.scrollHeight : at;
+    }
+    // The installers colour their lines for a terminal. Here the codes are only noise,
+    // also one that is cut off at the end of the text.
+    const HALF_CODE = /\x1b(?:\[[0-?]*[ -\/]*)?$/;
+    const noColour = (text) => String(text || '').replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, '').replace(HALF_CODE, '');
+    // Two logs come as "the last 64 KB". Keeps the earlier lines when the end of the old text is
+    // the start of the new one. Anything else is another run, even if both end with the same words.
+    function joinLog(old, fresh) {
+      if (!old || fresh.startsWith(old)) return fresh;
+      // The first line of a shortened log can be cut in the middle.
+      const text = fresh.replace(/^\[\.\.\.log truncated[^\n]*\n[^\n]*\n/, ''), start = text.slice(0, 200);
+      for (let at = start ? old.indexOf(start) : -1; at >= 0; at = old.indexOf(start, at + 1)) {
+        if (text.startsWith(old.slice(at))) return old.slice(0, at) + text;
+      }
+      return fresh;
+    }
+    function keepLog(kind, text) {
+      // Drop the oldest part of a very long log, but not while someone reads it.
+      const reading = shownLog === kind && !$('log').hidden && !isNearBottom($('log'));
+      if (text.length > LOG_MAX && !reading) text = '[Earlier lines were left out here. The full log is on the server.]\n' + text.slice(-LOG_KEEP);
+      logText[kind] = text;
+      if (shownLog === kind) writeLog($('log'), text);
+    }
+    function showLog(kind) {
+      const changed = shownLog !== kind;
+      shownLog = kind;
+      for (const b of document.querySelectorAll('.log-tab')) {
+        const on = b.dataset.source === kind;
+        b.setAttribute('aria-pressed', String(on));
+        b.className = `log-tab${on ? '' : ' secondary'}`;
+      }
+      if (!changed) return;
+      const pre = $('log');
+      pre.textContent = '';
+      pre.hidden = true;
+      writeLog(pre, logText[kind]);
+      pre.scrollTop = pre.scrollHeight;
+      $('phase-wrap').hidden = !(follows[kind] && follows[kind].phase);
+      setText($('install-status'), note[kind] || (follows[kind] ? `${INSTALLS[kind].title} is running.` : 'No install is running.'));
+    }
+    const note = {};   // last status line of each install
+    function setNote(kind, text) {
+      note[kind] = text;
+      if (shownLog === kind) setText($('install-status'), text);
+      if (kind === 'upgrade') setText($('upgrade-state'), text);
+    }
+
+    function follow(kind) {
+      if (follows[kind] || !INSTALLS[kind]) return;
+      const f = follows[kind] = { offset: 0, busy: false, failedSince: 0, endedAt: 0, phase: null };
+      showLog(kind);
+      setNote(kind, `${INSTALLS[kind].title} is running.`);
+      f.timer = setInterval(() => pollInstall(kind), 2000);
+      if (health) renderTop(health);
+      refreshButtons();
+      pollInstall(kind);
+    }
+    function unfollow(kind, text, failed, pauseMs = 60000) {
+      const f = follows[kind];
+      if (!f) return;
+      clearInterval(f.timer);
+      delete follows[kind];
+      // The health answer can still say "running" for a moment.
+      pausedUntil[kind] = Date.now() + pauseMs;
+      if (kind === 'upgrade') { restarting = false; store.set(UPGRADE_KEY, ''); }
+      if (text) { setNote(kind, text); toast(text, failed); }
+      if (shownLog === kind) $('phase-wrap').hidden = true;
+      // The last health answer still says "running"; a new one follows at once.
+      if (health) { health[INSTALLS[kind].flag] = false; if ((health.busy || {}).kind === kind) health.busy = null; renderTop(health); }
+      refreshButtons();
+      refreshHealth();
+      if (kind !== 'upgrade') refreshInterfaces();
+    }
+
+    async function pollInstall(kind) {
+      const f = follows[kind];
+      if (!f || f.busy) return;
+      f.busy = true;
+      try {
+        const r = await api(INSTALLS[kind].log + (kind === 'dpdk' ? `?offset=${f.offset}` : ''));
+        const d = await readJson(r);
+        if (r.status === 403 || r.status === 404) { unfollow(kind, `Cannot read this log. ${reason(d, r.status)}`, true, Infinity); return; }
+        if (!r.ok) throw new Error(reason(d, r.status));
+        f.failedSince = 0;
+        if (kind === 'upgrade') restarting = false;
+        takeLog(kind, d, f);
+        showPhase(kind, d, f);
+        if (d.running) { f.endedAt = 0; setNote(kind, `${INSTALLS[kind].title} is running.${d.started_at ? ` Started ${when(d.started_at)}.` : ''}`); return; }
+        if (kind === 'upgrade') await judgeUpgrade(d, f);
+        else unfollow(kind, ...installResult(kind, d));
+      } catch (e) {
+        if (e instanceof SignInNeeded) { clearInterval(f.timer); delete follows[kind]; return; }   // picked up again after signing in
+        // The server restarts itself during an upgrade, so one missing answer means nothing.
+        f.failedSince = f.failedSince || Date.now();
+        if (Date.now() - f.failedSince > GIVE_UP_MS) {
+          unfollow(kind, `The server has not answered for ${duration(GIVE_UP_MS / 1000)}. The ${INSTALLS[kind].title} may still be running there.`, true);
+        } else {
+          if (kind === 'upgrade') restarting = true;
+          setNote(kind, kind === 'upgrade' ? 'The server is restarting…' : 'The server does not answer. Trying again…');
+        }
+      } finally {
+        f.busy = false;
+        renderConnLost();
+      }
+    }
+    function takeLog(kind, d, f) {
+      if (d.tail === undefined) { if (d.log) keepLog(kind, joinLog(logText[kind], noColour(d.log))); return; }
+      const size = d.log_size || 0, another = !!(f.path && d.log_path && f.path !== d.log_path);
+      f.path = d.log_path || f.path;
+      const first = f.offset === 0 || size < f.offset || another;   // first answer, or a new log
+      if (!first && size === f.offset) return;
+      // The tail counts from the old log's end, so take the whole text when another run has begun.
+      const piece = another ? d.log || '' : (first ? '' : f.half || '') + (d.tail || '');
+      f.half = (piece.match(HALF_CODE) || [''])[0];
+      const text = noColour(piece);
+      if (first) keepLog(kind, text); else if (text) keepLog(kind, logText[kind] + text);
+      f.offset = size;
+    }
+    function installResult(kind, d) {
+      const t = INSTALLS[kind].title, took = d.elapsed_sec ? ` after ${duration(d.elapsed_sec)}` : '', rc = d.return_code;
+      // The last line of the DPDK installer has a reason: why it failed, or which card cannot use DPDK yet.
+      const why = kind === 'dpdk' ? ((logText.dpdk.match(/^DPDK-RESULT .*$/gm) || []).pop() || '').replace(/^.*? reason=/, '').trim() : '';
+      if (d.reboot_required || rc === 75) return [`${t} finished${took}. The server needs a reboot before DPDK works.`, false];
+      if (d.success === true || rc === 0) return [`${t} finished${took}.${why && ' ' + why}`, false];
+      if (rc == null) return [`${t} has ended, but the server did not keep the result. Read the end of the log.`, true];
+      return [`${t} failed${took}. ${why || 'The reason is at the end of the log.'}`, true];
+    }
+    function showPhase(kind, d, f) {
+      const p = f.phase = d.running ? d.phase : null;
+      if (shownLog !== kind) return;
+      $('phase-wrap').hidden = !p;
+      if (!p) return;
+      const pct = Math.max(0, Math.min(100, p.overall_pct || 0)), secs = d.elapsed_sec;
+      setText($('phase-step'), `Step ${p.current_step} of ${p.total_steps}`);
+      setText($('phase-name'), p.step_name || '');
+      $('phase-bar').style.width = `${pct}%`;
+      $('phase-meter').setAttribute('aria-valuenow', String(pct));
+      setText($('phase-elapsed'), secs != null ? `${duration(secs)} so far.` : '');
+      // Too little progress gives wild guesses, so wait a little before showing one.
+      setText($('phase-eta'), secs >= 30 && pct >= 5 && pct < 100 ? `About ${duration(Math.round(secs * 100 / pct) - secs)} left.` : '');
+      const n = p.ninja_progress;
+      setText($('phase-substep'), n ? `Building DPDK: ${num(n.done)} of ${num(n.total)} parts` : '');
+    }
+
+    for (const b of document.querySelectorAll('.log-tab')) b.addEventListener('click', () => openLog(b.dataset.source));
+    // Shows a log that is not running: read it once.
+    async function openLog(kind) {
+      showLog(kind);
+      if (follows[kind]) return;
+      try {
+        const r = await api(INSTALLS[kind].log);
+        const d = await readJson(r);
+        if (!r.ok) throw new Error(reason(d, r.status));
+        if (d.running) { follow(kind); return; }
+        if (d.log) keepLog(kind, joinLog(logText[kind], noColour(d.log)));
+        const last = (health || {}).last_install || {};
+        setNote(kind, logText[kind] ? `Log of the last ${INSTALLS[kind].title}.` : `No log of a ${INSTALLS[kind].title} here.${last.kind === kind && last.log_path ? ` Look in ${last.log_path} on the server.` : ''}`);
+      } catch (e) {
+        setNote(kind, `Could not read this log. ${problem(e)}`);
+      }
+    }
+    document.addEventListener('click', (ev) => {
+      const b = ev.target.closest && ev.target.closest('button[data-show-log]');
+      if (b) { openLog(b.dataset.showLog); $('card-log').scrollIntoView({ block: 'start' }); }
     });
+    $('log-autoscroll').addEventListener('change', () => { if ($('log-autoscroll').checked) $('log').scrollTop = $('log').scrollHeight; });
+
+    // Starts an install and follows its log. `what` is the POST address.
+    async function startInstall(kind, what, title, lines, ok, body = {}) {
+      if (!await ask({ title, lines, ok })) return;
+      setNote(kind, 'Starting…');
+      const res = await change(what, body, {
+        busyOk: 'Stop it and start again', ended: (why) => setNote(kind, `Not started. ${why}`),
+      });
+      if (!res.done) { setNote(kind, res.text); report(res); return; }
+      logText[kind] = '';
+      if (shownLog === kind) shownLog = null;
+      follow(kind);
+      $('card-log').scrollIntoView({ block: 'start' });
+    }
+    $('btn-install-dpdk').addEventListener('click', () => busyWhile($('btn-install-dpdk'), () => {
+      const s = dpdkState(health || {}), all = totalMemory(), iommu = ((health || {}).iommu || {}).enabled;
+      const vfio = (health || {}).vfio || {}, { small, giant } = setAside((health || {}).hugepages || {});
+      // The installer keeps the DPDK that is here. When only the traffic program is missing, it builds just that.
+      const rebuild = s.libs && (s.program || !!((health || {}).dpdk || {}).version_mismatch);
+      return startInstall('dpdk', '/api/admin/install_dpdk', `${s.button} on this server?`, [
+        `It takes ${s.libs && !rebuild ? 'a few minutes, or 10 to 20 if DPDK itself has to be built too,' : '10 to 20 minutes'} and changes these things for everyone on this server:`,
+        [`Installs building tools and libraries from the package sources${s.libs && !rebuild ? '' : ', and about 2 GB of files'}.`,
+         small >= 1024 ? `Leaves the memory set aside for DPDK as it is: ${num(small)} pages (${sizeMb(small * 2)}).`
+           : !small && giant >= 2 ? 'Leaves the memory set aside for DPDK as it is.'
+           : `Sets up to 1,024 memory pages (2 GB${all ? ` of ${sizeMb(all)}` : ''}) aside for DPDK, at most a quarter of the free memory. Other programs cannot use them, also after a reboot.`,
+         `Binds no card, does not change the start settings of the server and does not reboot it.${iommu ? '' : ' IOMMU stays off. If your cards need it, turn it on afterwards.'}`],
+        needsVfio() && !(vfio.vfio_loaded && vfio.vfio_pci_loaded)
+          ? 'Cards that are not from NVIDIA also need their card driver for DPDK (vfio). If it says "Not loaded" after the install, press "Load the card driver".' : '',
+        s.libs ? 'DPDK traffic that runs now can stop.' : '',
+      ], s.button, rebuild ? { rebuild: true } : {});
+    }));
+    $('btn-install-rdma').addEventListener('click', () => busyWhile($('btn-install-rdma'), () =>
+      startInstall('rdma', '/api/admin/install_rdma', `${$('btn-install-rdma').textContent} on this server?`, [
+        'It takes 1 to 3 minutes and changes these things for everyone on this server:',
+        ['Installs rdma-core, perftest, ibverbs-utils, infiniband-diags and their libraries.',
+         'Loads the RDMA kernel modules now and at every start.',
+         'Turns off the InfiniBand manager (opensm) if it is on.'],
+        'Do not go on if the card maker\'s own network package (NVIDIA DOCA or OFED) is installed here: the two can break each other.',
+      ], 'Install')));
+
+    // ---------- upgrade ----------
+    const wheelVersion = (name) => (String(name || '').match(/^ostg_trafficgen-([0-9][^-]*)-/i) || [])[1] || '';
+    function compareVersions(a, b) {
+      const x = String(a).split('.').map(Number), y = String(b).split('.').map(Number);
+      for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+      return 0;
+    }
+    // Judges an upgrade by the version that runs, not by the lost connection.
+    // state: ok | wait (the restart is still to come) | failed. restarted: null when not known.
+    function upgradeVerdict({ code, expected, before, running, installed, restarted }) {
+      if (code != null && code !== 0) return { state: 'failed', text: `The upgrade failed. The server still runs ${running || 'the old version'}. The reason is at the end of the log.` };
+      if (!running) return { state: 'wait', text: 'Waiting for the server…', late: 'The upgrade has ended, but the server does not say which version it runs.' };
+      const restart = { state: 'wait', text: `${installed || expected} is installed. Waiting for the restart…`, late: `${installed || expected} is installed, but the server has not restarted. Restart netgen.` };
+      if (installed && installed !== running) return restart;
+      const wrong = `The upgrade did not work. The server still runs ${running}, not ${expected}.`;
+      if (expected && running !== expected) return code === 0 ? { state: 'wait', text: 'Waiting for the restart…', late: wrong } : { state: 'failed', text: wrong };
+      // The same version again: only a new process shows that the restart is over.
+      if (code === 0 && restarted === false) return restart;
+      if (expected && before === expected) return { state: 'ok', text: `Version ${running} was installed again and runs.` };
+      if (expected || code === 0) return { state: 'ok', text: `Upgraded to ${running}.` };
+      return { state: 'failed', text: `The upgrade has ended, but its result is not known. The server runs ${running}. Read the end of the log.` };
+    }
+    async function judgeUpgrade(d, f) {
+      let mine = {};
+      try { mine = JSON.parse(store.get(UPGRADE_KEY) || '{}'); } catch (_) { /* not started from this tab */ }
+      f.endedAt = f.endedAt || Date.now();
+      const h = await readJson(await send('/api/health'));
+      const pid = ((await optional('/api/admin/health') || {}).service || {}).pid;
+      const v = upgradeVerdict({
+        code: d.return_code, expected: mine.expected || wheelVersion(d.wheel_name), before: mine.before,
+        running: h.running_version || h.netgen_version, installed: h.netgen_version,
+        restarted: pid && mine.pid ? pid !== mine.pid : null,
+      });
+      const waited = Date.now() - f.endedAt;
+      // Right after the start the job may not be visible yet, so an early "old version" is no verdict.
+      const early = v.state === 'failed' && d.return_code == null && waited < 15000;
+      if (early || (v.state === 'wait' && waited < GIVE_UP_MS)) { setNote('upgrade', early ? 'Checking the result…' : v.text); return; }
+      unfollow('upgrade', v.late || v.text, v.state !== 'ok');
+    }
+    $('btn-upgrade-wheel').addEventListener('click', () => busyWhile($('btn-upgrade-wheel'), async () => {
+      const file = ($('upgrade-wheel-file').files || [])[0];
+      if (!file) { toast('Choose a netgen package first.', true); return; }
+      if (!/\.whl$/i.test(file.name)) { toast('This is not a netgen package. Its name must end with .whl.', true); return; }
+      const now = (health || {}).netgen_running_version || (health || {}).netgen_version || '', to = wheelVersion(file.name);
+      const n = await liveCounts(), step = to && now ? compareVersions(to, now) : 1;
+      if (!await ask({
+        title: to ? `Upgrade netgen${now ? ` from ${now}` : ''} to ${to}?` : `Install ${file.name}?`,
+        ok: (n.streams || []).length ? 'Stop traffic and upgrade' : 'Upgrade', danger: true,
+        lines: [!to ? 'The file name does not look like a netgen package.' : step < 0 ? `Careful: ${to} is older than what runs now.` : step === 0 ? 'This is the same version number as what runs now.' : '',
+                ...stopLines(n), `The file has ${sizeMb(file.size / 1048576)}. The server installs it and restarts by itself, which takes 10 to 30 seconds.`],
+      })) return;
+      setNote('upgrade', `Uploading ${file.name}…`);
+      const form = new FormData();
+      form.append('wheel', file);
+      const res = await change('/api/admin/upgrade_wheel', null, {
+        form, accepted: toldCounts(n), ended: (why) => setNote('upgrade', `The upload failed. ${why}`),
+      });
+      if (!res.done) { setNote('upgrade', res.text); report(res); return; }
+      store.set(UPGRADE_KEY, JSON.stringify({ expected: to, before: now, pid: ((health || {}).service || {}).pid, at: Date.now() }));
+      logText.upgrade = '';
+      if (shownLog === 'upgrade') shownLog = null;
+      follow('upgrade');
+      $('card-log').scrollIntoView({ block: 'start' });
+    }));
+
+    // ---------- restart, memory and driver settings ----------
+    $('btn-restart-server').addEventListener('click', () => busyWhile($('btn-restart-server'), async () => {
+      const n = await liveCounts(), busy = (n.streams || []).length;
+      if (!await ask({
+        title: 'Restart netgen?', ok: busy ? 'Stop traffic and restart' : 'Restart', danger: true,
+        lines: [...stopLines(n), 'This page and the netgen client reconnect by themselves after about 10 seconds.'],
+      })) return;
+      const before = ((health || {}).service || {}).pid;
+      const res = await change('/api/system/restart_service', { delay_s: 2 }, { accepted: toldCounts(n) });
+      if (!res.done) { report(res); return; }
+      toast('netgen restarts now.');
+      restarting = true;
+      const start = Date.now();
+      try {
+        while (Date.now() - start < GIVE_UP_MS) {
+          await new Promise(done => setTimeout(done, 2000));
+          const d = await optional('/api/admin/health');
+          if (!d) { lastHealthError = 'The server does not answer.'; renderConnLost(); continue; }
+          // The old process answers for a moment; a new process number proves the restart.
+          const pid = (d.service || {}).pid;
+          if (pid && before ? pid !== before : Date.now() - start > 8000) { toast('netgen runs again.'); return; }
+        }
+        toast(`The server did not come back within ${duration(GIVE_UP_MS / 1000)}. Look at it from its console.`, true);
+      } finally {
+        restarting = false;
+        refreshAll();
+      }
+    }));
+
+    $('hp-pages').addEventListener('input', () => { $('hp-pages').dataset.edited = '1'; hugepagesNote(); });
+    $('hp-form').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      busyWhile($('btn-config-hp'), async () => {
+        const n = Number($('hp-pages').value), h = (health || {}).hugepages || {}, { small: now, giant, giantStandard } = setAside(h);
+        if (!Number.isInteger(n) || n < 64 || n > 65536) { toast('Write a whole number from 64 to 65536.', true); return; }
+        const all = totalMemory(), free = (((health || {}).system || {}).memory || {}).available_mb;
+        const inUse = giantStandard ? 0 : Math.max(0, (h.total || 0) - (h.free || 0));
+        if (!await ask({
+          title: `Set ${num(n)} pages (${sizeMb(n * 2)}) aside for DPDK?`, ok: `Set ${num(n)} pages`, danger: true,
+          lines: [`Now it is ${num(now)} (${sizeMb(now * 2)}).${giant ? ` Also set aside: ${giantText(giant)}.` : ''}`,
+            `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server. It stays so after a reboot.`,
+            n < inUse ? `${num(inUse)} pages are in use now. With fewer, running DPDK traffic can stop.` : '',
+            free != null && (n - now) * 2 > free ? `Only ${sizeMb(free)} is free, so other programs can fail.` : ''],
+        })) return;
+        const res = await change('/api/dpdk/hugepages', { num_pages: n });
+        const got = (res.data || {}).actual_allocated, unsaved = res.done && res.data.persisted === false;
+        const lost = unsaved ? ' The server could not save this, so a reboot takes it back.' : '';
+        if (res.done && got != null && got < n) toast(`Only ${num(got)} of ${num(n)} pages could be set aside. Free some memory or reboot, then try again.${lost}`, true);
+        else if (unsaved) toast(`${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.${lost}`, true);
+        else report(res, `${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.`);
+        if (res.done) delete $('hp-pages').dataset.edited;
+        refreshHealth();
+      });
+    });
+
+    $('btn-load-modules').addEventListener('click', () => busyWhile($('btn-load-modules'), async () => {
+      report(await change('/api/dpdk/load_modules', {}), 'The card driver for DPDK is loaded.');
+      refreshHealth();
+    }));
+    $('btn-config-iommu').addEventListener('click', () => busyWhile($('btn-config-iommu'), async () => {
+      if (!await ask({
+        title: 'Turn on IOMMU?', ok: 'Turn on',
+        lines: ['This changes the start settings of the server. Nothing happens until someone reboots it; this button does not reboot.', 'DPDK needs it to take over cards that are not from NVIDIA.'],
+      })) return;
+      // The server knows whether it has an Intel or an AMD processor.
+      const res = await change('/api/dpdk/iommu', { enable: true, reboot: false });
+      report(res, res.data.message || 'IOMMU will be on after the next reboot.');
+      refreshHealth();
+    }));
+
+    // ---------- start and refresh ----------
+    // Closed sections are read when they are opened, and again with Refresh.
+    const SECTION_LOAD = { 'card-journal': loadJournal, 'card-actions': loadActions, 'card-accelerators': refreshAccelerators };
+    for (const [id, load] of Object.entries(SECTION_LOAD)) $(id).addEventListener('toggle', () => { if ($(id).open) load(); });
+
+    function refreshAll() {
+      const work = [refreshHealth(), refreshStreams(), refreshInterfaces(), refreshContainers(), refreshDeps()];
+      for (const [id, load] of Object.entries(SECTION_LOAD)) if ($(id).open) work.push(load());
+      return Promise.all(work);
+    }
+    $('btn-refresh').addEventListener('click', () => busyWhile($('btn-refresh'), refreshAll));
+    $('btn-ignore-busy').addEventListener('click', () => { ignoreBusy = true; if (health) renderTop(health); refreshButtons(); });
+    // A link to a closed section opens it.
+    document.addEventListener('click', (ev) => {
+      const a = ev.target.closest && ev.target.closest('a[href^="#"]');
+      const target = a && $(a.getAttribute('href').slice(1));
+      if (target && target.tagName === 'DETAILS') target.open = true;
+    });
+
+    let lastTry = 0;
+    function tick(force) {
+      if (document.visibilityState !== 'visible' || !$('signin').hidden) return;
+      renderConnLost();
+      // Every 30 seconds, and sooner while the server does not answer.
+      if (!force && Date.now() - lastTry < (lastHealthError ? 5000 : 30000)) return;
+      lastTry = Date.now();
+      refreshHealth();
+      refreshStreams();
+    }
+    setInterval(tick, 5000);
+    document.addEventListener('visibilitychange', () => tick(true));
+
+    lastTry = Date.now();
+    refreshAll();
+    // An upgrade started in this tab goes on after a reload; older servers do not report it.
+    try {
+      const mine = JSON.parse(store.get(UPGRADE_KEY) || 'null');
+      if (mine && Date.now() - mine.at < 30 * 60000) follow('upgrade'); else store.set(UPGRADE_KEY, '');
+    } catch (_) { store.set(UPGRADE_KEY, ''); }
   </script>
 </body>
 </html>
@@ -28786,65 +29107,18 @@ def api_admin_interface_ips():
 # already have _RE_IFACE_NAME at module scope.
 
 
-def _iface_action_safety_check(iface, action):
-    """v0.5.88: refuse iface up/down/reset on the management NIC
-    OR an iface with active streams unless force=true.
-
-    Returns (refusal_str, status_code) when unsafe, else (None, 0).
-    The check shape mirrors the v0.2.76 bind-safety guard so the
-    GUI's force=true confirm dialog pattern can be reused.
-
-    Down + reset are the destructive operations — up is harmless
-    so we skip the check for it (only flagged for symmetry in
-    case a future operator wants up-time UX consistency).
-    """
-    if action == "up":
-        return None, 0
-    try:
-        from utils.dpdk_bind_safety import (
-            collect_default_route_iface,
-            collect_ssh_client_iface,
-        )
-        default_iface = collect_default_route_iface()
-        ssh_iface = collect_ssh_client_iface(
-            os.environ.get("SSH_CLIENT")
-        )
-        if iface in (default_iface, ssh_iface):
-            return (
-                f"{iface} carries the default route or this SSH "
-                f"session. {action} would disconnect the management "
-                f"plane. Use force=true to override."
-            ), 409
-        # v0.5.95 (audit H4): pre-fix this was `except Exception:
-        # pass`. If the stream-tracker is broken (transient state
-        # corruption, unrelated import-time failure), the safety
-        # check silently reported "no active streams" and allowed
-        # a down on a NIC with running streams. Fail SAFE — refuse
-        # the action and tell the operator to use force=true.
-        try:
-            _streams = stream_tracker.get_stream_stats() or []
-        except Exception as _se:
-            logging.warning(
-                f"[IFACE-SAFETY] stream-tracker query failed: "
-                f"{_se}; refusing {action} without force"
-            )
-            return (
-                f"stream tracker unavailable, can't verify "
-                f"{iface} is idle. Use force=true to override."
-            ), 503
-        for s in _streams:
-            if s.get("interface") == iface:
-                return (
-                    f"{iface} has an active stream. {action} "
-                    f"would disrupt the test. Use force=true "
-                    f"to override."
-                ), 409
-    except Exception as _e:
-        # Safety check failure is itself non-fatal — log and
-        # proceed (don't lock out a user because we couldn't
-        # parse `ip route`).
-        logging.debug(f"[IFACE-SAFETY] check skipped: {_e}")
-    return None, 0
+def _iface_refusals(iface, action, body, code):
+    """Everything that speaks against `action` on this card right now."""
+    refusals = []
+    management = _management_card_refusal(action, iface)
+    if management and not _confirmed(management, body):
+        refusals.append(management)
+    if not _strict_true(body.get("force", False)):
+        streams = _card_streams_refusal(
+            [iface], _get_pci_from_interface(iface), code=code)
+        if streams:
+            refusals.append(streams)
+    return refusals
 
 
 # v0.5.97 (audit H11/M9): per-iface lock for lifecycle actions.
@@ -28913,6 +29187,76 @@ def _invalidate_iface_caches(iface):
 # of their own — operators couldn't reconstruct who issued
 # what action from journalctl. This helper standardises the
 # format so all admin mutations grep cleanly.
+# The last changes, for the admin page. A file, so that a restart (often
+# the change itself) does not empty the list.
+_ADMIN_ACTIONS_FILE = "/var/lib/netgen-server/admin-actions.jsonl"
+_ADMIN_ACTIONS_KEEP = 200
+_ADMIN_ACTIONS_KEEP_DEVICES = 50
+_ADMIN_ACTIONS_LOCK = threading.Lock()
+
+
+def _saved_actions():
+    """The saved changes, oldest first."""
+    rows = []
+    try:
+        with open(_ADMIN_ACTIONS_FILE, encoding="utf-8",
+                  errors="replace") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except FileNotFoundError:
+        pass
+    return rows
+
+
+def _save_action(action, target, fields):
+    rc = str(fields.get("rc") or "")
+    if action == "iface_details" or rc == "invalid_name":
+        return              # nothing was changed or tried
+    try:
+        caller = request.remote_addr or ""
+    except RuntimeError:    # not in a request
+        caller = "this server"
+    row = {
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "action": str(action), "target": str(target or "")[:200],
+        "caller": caller, "forced": fields.get("force") is True,
+        "rc": "refused" if rc == "busy" else rc[:40],
+        # Only these: error texts and the like can hold anything.
+        **{key: str(fields[key])[:100] for key in
+           ("address", "version", "sha256") if fields.get(key)},
+    }
+    with _ADMIN_ACTIONS_LOCK:
+        os.makedirs(os.path.dirname(_ADMIN_ACTIONS_FILE), exist_ok=True)
+        rows = [*_saved_actions(), row]
+        # Devices come and go in normal work. They must not push out the rest.
+        devices = [r for r in rows if r.get("action") == "remove_device"]
+        old = {id(r) for r in devices[:-_ADMIN_ACTIONS_KEEP_DEVICES]}
+        rows = [r for r in rows if id(r) not in old][-_ADMIN_ACTIONS_KEEP:]
+        tmp = _ADMIN_ACTIONS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        os.replace(tmp, _ADMIN_ACTIONS_FILE)
+
+
+@app.route("/api/admin/actions", methods=["GET"])
+@require_role("viewer")
+def admin_actions():
+    """The last changes made to this server, newest first."""
+    limit = request.args.get("limit", 20, type=int)
+    limit = max(1, min(_ADMIN_ACTIONS_KEEP, limit))
+    try:
+        rows = _saved_actions()
+    except OSError as exc:
+        return jsonify({"error": f"The list of changes can't be read: {exc}",
+                        "actions": []}), 500
+    return jsonify({"actions": rows[::-1][:limit]})
+
+
 def _admin_audit(action, iface=None, **fields):
     """Emit one INFO line per admin mutation. Format:
 
@@ -28937,6 +29281,7 @@ def _admin_audit(action, iface=None, **fields):
         for k, v in fields.items():
             parts.append(f"{k}={v}")
         logging.info("[ADMIN] " + " ".join(parts))
+        _save_action(action, iface, fields)
     except Exception as _e:
         # Audit logging is best-effort — must NEVER crash the
         # handler. Print to stderr if logging is broken.
@@ -28990,26 +29335,19 @@ def api_admin_iface_up(iface):
 def api_admin_iface_down(iface):
     """v0.5.88: bring an iface down via `ip link set <n> down`.
 
-    Refuses with 409 + can_force=true when the iface carries the
-    default route, the SSH session, or has an active stream.
-    Body `{"force": true}` overrides.
+    Refuses with 409 on the management card and while streams use the
+    card. `{"force": true}` overrides; the management card also needs
+    its name in `confirm`.
     """
     if not _RE_IFACE_NAME.match(iface or ""):
         _admin_audit("iface_down", iface, rc="invalid_name")
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
-    if not force:
-        refusal, code = _iface_action_safety_check(iface, "down")
-        if refusal:
-            _admin_audit("iface_down", iface, force=False,
-                         rc="refused_unsafe")
-            return jsonify({
-                "error": refusal,
-                "code": "IFACE_DOWN_UNSAFE",
-                "interface": iface,
-                "can_force": True,
-            }), code
+    iface = _main_card_name(iface)
+    refusals = _iface_refusals(iface, "down", body, "IFACE_DOWN_UNSAFE")
+    if refusals:
+        return _refused("iface_down", refusals, iface)
     # v0.5.97 (audit H11/M9): per-iface lock — see iface_up.
     _lock = _iface_lifecycle_lock(iface)
     if not _lock.acquire(blocking=False):
@@ -29044,8 +29382,7 @@ def api_admin_iface_reset(iface):
     """v0.5.88: cycle an iface — `ip link set <n> down`, brief
     sleep so the kernel sees the carrier change, then `up`.
 
-    Same safety guard as `down`: refuses on management iface or
-    active stream unless force=true. Useful for clearing stuck
+    Same safety guard as `down`. Useful for clearing stuck
     link states, re-negotiating speed, etc.
     """
     if not _RE_IFACE_NAME.match(iface or ""):
@@ -29053,17 +29390,10 @@ def api_admin_iface_reset(iface):
         return jsonify({"error": "invalid iface name"}), 400
     body = request.get_json(silent=True) or {}
     force = _strict_true(body.get("force", False))
-    if not force:
-        refusal, code = _iface_action_safety_check(iface, "reset")
-        if refusal:
-            _admin_audit("iface_reset", iface, force=False,
-                         rc="refused_unsafe")
-            return jsonify({
-                "error": refusal,
-                "code": "IFACE_RESET_UNSAFE",
-                "interface": iface,
-                "can_force": True,
-            }), code
+    iface = _main_card_name(iface)
+    refusals = _iface_refusals(iface, "reset", body, "IFACE_RESET_UNSAFE")
+    if refusals:
+        return _refused("iface_reset", refusals, iface)
     # v0.5.97 (audit H11/M9): per-iface lock around the entire
     # down→sleep→up sequence — pre-fix two concurrent resets
     # could interleave (one's down, the other's up). Hold the
@@ -29863,17 +30193,31 @@ def api_admin_interface_ip():
     if any(c in address for c in (";", "&", "|", "`", "$", "(", ")", "<", ">", "\n", "\r", "\t")):
         return jsonify({"error": "invalid characters in address"}), 400
 
+    if action == "remove":
+        iface = _main_card_name(iface)
+        management = _management_card_refusal("address", iface)
+        if management and not _confirmed(management, data):
+            return _refused("address_remove", [management], iface)
+
     cmd = ["ip", "addr", "add" if action == "add" else "del", f"{address}/{prefix}", "dev", iface]
+
+    def _record(rc):
+        _admin_audit(f"address_{action}", iface, rc=rc,
+                     address=f"{address}/{prefix}",
+                     force=_strict_true(data.get("force", False)))
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
     except Exception as e:
+        _record("fail")
         return jsonify({"error": f"ip command failed: {e}"}), 500
     if result.returncode != 0:
+        _record("fail")
         return jsonify({
             "error": (result.stderr or result.stdout or "ip command exited non-zero").strip(),
             "cmd": " ".join(cmd),
             "rc": result.returncode,
         }), 500
+    _record("ok")
     return jsonify({
         "success": True, "iface": iface, "action": action,
         "address": f"{address}/{prefix}",
@@ -29935,7 +30279,8 @@ def api_admin_bind_history():
             return jsonify({
                 "error": f"invalid name: {_name!r} (alphanumeric + ._:- only)",
             }), 400
-        if _kdrv and not re.match(r"^[A-Za-z0-9_]+$", _kdrv):
+        # virtio-pci has a hyphen.
+        if _kdrv and not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$", _kdrv):
             return jsonify({
                 "error": f"invalid kernel_driver: {_kdrv!r}",
             }), 400
@@ -29946,11 +30291,14 @@ def api_admin_bind_history():
         # lose each other's writes.
         with _BIND_REGISTRY_LOCK:
             history = {}
-            try:
-                with open(_ADMIN_BIND_HISTORY_PATH, "r") as _f:
-                    history = json.load(_f)
-            except Exception:
-                pass
+            for _path in (_ADMIN_BIND_HISTORY_PATH,
+                          _ADMIN_BIND_HISTORY_FALLBACK):
+                try:
+                    with open(_path, "r") as _f:
+                        history = json.load(_f)
+                    break
+                except Exception:
+                    continue
             # Cap the total registry size so a runaway client
             # can't bloat the JSON file.
             if len(history) >= 256 and pci not in history:
@@ -29961,25 +30309,34 @@ def api_admin_bind_history():
                     ),
                 }), 409
             import datetime as _dt
+            # A card that DPDK already has shows no name and a DPDK
+            # driver. That must not replace what unbind needs to give the
+            # card back.
+            _before = history.get(pci) or {}
+            if _kdrv in _DPDK_KERNEL_DRIVERS:
+                _kdrv = _before.get("kernel_driver") or ""
             history[pci] = {
-                "name": _name,
+                "name": _name or _before.get("name") or "",
                 "kernel_driver": _kdrv,
                 "bound_at": _dt.datetime.now().isoformat(),
             }
+            _saved = True
             # Atomic write inside the same locked window — pulled
             # from _save_bind_history but inline so we don't drop
             # the lock between the in-memory mutation and the
             # disk write.
             try:
-                _tmp = _ADMIN_BIND_HISTORY_PATH + ".tmp"
+                _target = _admin_bind_history_path()
+                _tmp = _target + ".tmp"
                 with open(_tmp, "w") as _f:
                     json.dump(history, _f, indent=2)
-                os.replace(_tmp, _ADMIN_BIND_HISTORY_PATH)
+                os.replace(_tmp, _target)
             except Exception as _se:
+                _saved = False
                 logging.warning(
                     f"[ADMIN BIND HISTORY] save failed: {_se}"
                 )
-        return jsonify({"recorded": True, "pci": pci, "history_size": len(history)})
+        return jsonify({"recorded": _saved, "pci": pci, "history_size": len(history)})
     # GET
     history = _load_bind_history()
     return jsonify({"history": history})
@@ -29989,7 +30346,10 @@ def api_admin_bind_history():
 def admin_portal():
     """Serve the single-page admin portal."""
     from flask import Response
-    return Response(_ADMIN_HTML, mimetype="text/html")
+    # Not inside another website's page, which could lay its own buttons
+    # over the ones here.
+    return Response(_ADMIN_HTML, mimetype="text/html",
+                    headers={"X-Frame-Options": "DENY"})
 @app.route("/api/dpdk/recommend", methods=["GET"])
 def dpdk_recommend_tx_cores():
     """
@@ -30160,9 +30520,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
     — see _rfc2544_decide_step)."""
     import time as _t
     import uuid as _uuid
-    import requests as _req
 
-    base_url = "http://127.0.0.1:5050"
+    base_url = _SELF_URL
     attempts = []
     lo_pps = 0
     hi_pps = max(int(link_pps), 1)
@@ -30259,9 +30618,9 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # start→stop window and hand THAT to `_decide_step`.
         tx_window_start = _t.monotonic()
         try:
-            _req.post(f"{base_url}/api/traffic/start",
-                      json={"streams": {f"Port:{tx_iface}": [stream_data]}},
-                      timeout=10)
+            own_calls.post(f"{base_url}/api/traffic/start",
+                           json={"streams": {f"Port:{tx_iface}": [stream_data]}},
+                           timeout=10)
         except Exception as e:
             logging.warning(f"[RFC 2544] start failed: {e}")
 
@@ -30293,10 +30652,10 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
 
         # Stop and read final counters
         try:
-            _req.post(f"{base_url}/api/traffic/stop",
-                      json={"streams": [{"interface": tx_iface,
-                                          "stream_id": stream_id}]},
-                      timeout=15)
+            own_calls.post(f"{base_url}/api/traffic/stop",
+                           json={"streams": [{"interface": tx_iface,
+                                              "stream_id": stream_id}]},
+                           timeout=15)
         except Exception as e:
             logging.warning(f"[RFC 2544] stop failed: {e}")
         tx_window_end = _t.monotonic()
@@ -30312,8 +30671,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         # capped at 3 s so a truly-dead stream doesn't wedge us.
         def _read_stats_once():
             try:
-                _r = _req.get(f"{base_url}/api/streams/stats",
-                              params={"status": "all"}, timeout=10)
+                _r = own_calls.get(f"{base_url}/api/streams/stats",
+                                   params={"status": "all"}, timeout=10)
                 _streams = _r.json().get("active_streams", []) if _r.ok else []
                 _ours = next((s for s in _streams if s.get("stream_id") == stream_id), None)
                 if _ours is None:
@@ -30632,6 +30991,7 @@ def rfc2544_start():
 
 
 @app.route("/api/rfc2544/stop", methods=["POST"])
+@require_role("operator")
 def rfc2544_stop():
     """Cooperatively cancel a running RFC 2544 test.
 
@@ -30643,7 +31003,6 @@ def rfc2544_stop():
     Idempotent — calling on an already-stopped test returns ok=True
     with `was_running=False`.
     """
-    import requests as _req
     with _RFC2544_LOCK:
         was_running = bool(_RFC2544_STATE.get("running"))
         sid = _RFC2544_STATE.get("active_stream_id")
@@ -30655,8 +31014,8 @@ def rfc2544_stop():
     # instead of waiting duration_per_step+1.5s to time out.
     if was_running and sid and iface:
         try:
-            _req.post(
-                "http://127.0.0.1:5050/api/traffic/stop",
+            own_calls.post(
+                f"{_SELF_URL}/api/traffic/stop",
                 json={"streams": [{"interface": iface, "stream_id": sid}]},
                 timeout=5,
             )
@@ -30785,6 +31144,35 @@ def evpn_type2_list():
 # Type-5. We inject the prefixes; FRR does the BGP advertisement.
 
 
+def _routes_that_cut_us_off(base_prefix, prefix_len, count, vrf_table):
+    """Why these routes must not go into the table that the server answers
+    with, or "". In the table of a device's VRF they may be anything."""
+    # none, default, main and local; True counts as a number in Python
+    if type(vrf_table) is int and vrf_table not in (0, 253, 254, 255):
+        return ""
+    import ipaddress
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, _clean_address, collect_default_gateways)
+    from utils.evpn_inject import generate_prefix_range_v4
+    first = generate_prefix_range_v4(base_prefix, prefix_len, 1)[0]
+    start = int(ipaddress.ip_network(first).network_address)
+    end = start + count * 2 ** (32 - prefix_len)
+    ours = {_clean_address(request.remote_addr): "the address you are connected from"}
+    try:
+        for gateway in collect_default_gateways():
+            ours.setdefault(gateway, "the router that this server answers through")
+    except SafetyCheckError as exc:
+        logging.warning(f"[EVPN TYPE-5 INJECT] the router is not known: {exc}")
+    for address, what in ours.items():
+        ip = ipaddress.ip_address(address) if address else None
+        if ip is not None and ip.version == 4 and not ip.is_loopback \
+                and start <= int(ip) < end:
+            return (f"These routes would cover {address}, {what}, and cut it "
+                    f"off. Give the table of a device's VRF, or use other "
+                    f"prefixes.")
+    return ""
+
+
 @app.route("/api/evpn/type5/inject", methods=["POST"])
 @require_role("operator")
 def evpn_type5_inject():
@@ -30813,6 +31201,12 @@ def evpn_type5_inject():
                                   "prefix_len, or count"}), 400
     try:
         from utils.evpn_inject import inject_type5
+        reason = _routes_that_cut_us_off(
+            base_prefix, prefix_len, count, body.get("vrf_table"))
+        if reason:
+            return _refused("evpn_type5_inject", [{
+                "error": reason, "code": "CUTS_SERVER_OFF",
+                "can_force": False}], dev)
         result = inject_type5(
             dev=dev,
             base_prefix=base_prefix,
@@ -30915,6 +31309,31 @@ def preflight_check():
 
 _LATENCY_SAMPLERS = {}            # {(iface_name, udp_port): LatencySampler}
 _LATENCY_SAMPLERS_LOCK = __import__("threading").Lock()
+# Each one is a thread that reads a card, and it does not end by itself.
+_LATENCY_SAMPLERS_MAX = 64
+
+
+def _too_many_latency_samplers():
+    if len(_LATENCY_SAMPLERS) >= _LATENCY_SAMPLERS_MAX:
+        return ("The delay is measured in too many places already. Stop one "
+                "first."), 503
+    return None
+
+
+def _why_no_latency_sampler(iface):
+    """(text, status) when this request may not start one, else None.
+
+    It is started by a read, because released clients only read. So the
+    caller is looked at: no viewer, and no picture on a website.
+    """
+    if (_ROLE_RANK.get(_role_for_request(), 0) < _ROLE_RANK["operator"]
+            or _from_browser(request.headers)):
+        return (f"The delay on {iface} is not measured yet. The netgen client "
+                f"of an operator starts that."), 404
+    from utils.latency_sampler import _iface_exists
+    if not _iface_exists(iface):
+        return f"This server has no network card named {iface}.", 404
+    return _too_many_latency_samplers()
 
 
 def _get_or_start_latency_sampler(iface, udp_port=4791):
@@ -30934,6 +31353,10 @@ def _get_or_start_latency_sampler(iface, udp_port=4791):
         s = _LATENCY_SAMPLERS.get(key)
         if s is not None:
             return s
+        # Asked again here: many requests can come at the same time.
+        if _too_many_latency_samplers():
+            logging.warning(f"[LATENCY] no sampler on {iface}: too many")
+            return None
         try:
             from utils.latency_sampler import LatencySampler
         except Exception as e:
@@ -30976,14 +31399,20 @@ def latency_stats():
         udp_port = int(request.args.get("udp_port") or 4791)
     except Exception:
         udp_port = 4791
+    if not 0 < udp_port < 65536:
+        udp_port = 4791
 
-    s = _get_or_start_latency_sampler(iface, udp_port=udp_port)
+    s = _LATENCY_SAMPLERS.get((iface, udp_port))
     if s is None:
-        return jsonify({
-            "ok": False,
-            "error": "latency sampler unavailable (scapy/libpcap missing?)",
-            "iface": iface,
-        }), 503
+        refused = _why_no_latency_sampler(iface)
+        if refused:
+            return jsonify({
+                "ok": False, "error": refused[0], "iface": iface}), refused[1]
+        s = _get_or_start_latency_sampler(iface, udp_port=udp_port)
+    if s is None:
+        error, status = _too_many_latency_samplers() or (
+            "latency sampler unavailable (scapy/libpcap missing?)", 503)
+        return jsonify({"ok": False, "error": error, "iface": iface}), status
 
     stats = s.stats()
     # v0.3.5: add per-stream latency buckets to the response. The
@@ -31011,6 +31440,7 @@ def latency_stats():
 
 
 @app.route("/api/latency/stop", methods=["POST"])
+@require_role("operator")
 def latency_stop():
     """Stop the latency sampler for an interface (or all if no iface)."""
     data = request.get_json(silent=True) or {}
@@ -31096,6 +31526,10 @@ def interface_admin(iface):
                 "ok": False,
                 "error": "state must be 'up' or 'down'",
             }), 400
+        if state == "down":
+            management = _management_card_refusal("down", iface)
+            if management and not _confirmed(management, data):
+                return _refused("iface_down", [management], iface)
         # Step 3 — apply via `ip link set`.
         #
         # v0.5.38: dropped the `--` end-of-options separator. iproute2
@@ -31117,6 +31551,9 @@ def interface_admin(iface):
             ["ip", "link", "set", "dev", iface, state],
             capture_output=True, text=True, timeout=10,
         )
+        _admin_audit(f"iface_{state}", iface,
+                     rc="ok" if r.returncode == 0 else "fail",
+                     force=_strict_true(data.get("force", False)))
         if r.returncode != 0:
             return jsonify({
                 "ok": False,
@@ -31184,6 +31621,14 @@ def system_restart_service():
             delay_s = max(1, min(30, int(data.get("delay_s", 2))))
         except (TypeError, ValueError):
             delay_s = 2
+        work, busy = _running_work(), _busy()
+        refused = _refuse_stop(
+            "restart", data, work,
+            "shows no new status until the server is back"
+            if work["devices"] == 1 else
+            "show no new status until the server is back")
+        if refused:
+            return refused
         # Try the canonical netgen-server unit first; fall back to
         # the legacy ostg-server unit so unmigrated hosts work too.
         # The shell does the existence check at restart time so
@@ -31205,14 +31650,19 @@ def system_restart_service():
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
+        _admin_audit("restart", force=_strict_true(data.get("force", False)),
+                     rc="ok", busy=busy["kind"] or "-", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "unit": "netgen-server (fallback: ostg-server)",
             "hostname": socket.gethostname(),
+            **work,
+            "busy": busy,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM RESTART] failed to schedule: {exc}")
+        _admin_audit("restart", rc="fail")
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
@@ -31267,6 +31717,12 @@ def system_reboot():
             delay_s = max(1, min(60, int(data.get("delay_s", 5))))
         except (TypeError, ValueError):
             delay_s = 5
+        work, busy = _running_work(), _busy()
+        refused = _refuse_stop(
+            "reboot", data, work,
+            "goes down" if work["devices"] == 1 else "go down")
+        if refused:
+            return refused
         # Single-shot detached subprocess. Mirrors the
         # /api/dpdk/iommu reboot pattern (same file, line ~14146).
         # `systemctl reboot` first; if not available (e.g. some
@@ -31280,14 +31736,19 @@ def system_reboot():
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
+        _admin_audit("reboot", force=_strict_true(data.get("force", False)),
+                     rc="ok", busy=busy["kind"] or "-", **work)
         return jsonify({
             "ok": True,
             "delay_s": delay_s,
             "reboot_at_unix": int(_t.time()) + delay_s,
             "hostname": socket.gethostname(),
+            **work,
+            "busy": busy,
         }), 200
     except Exception as exc:
         logger.error(f"[SYSTEM REBOOT] failed to schedule: {exc}")
+        _admin_audit("reboot", rc="fail")
         return jsonify({
             "ok": False,
             "error": str(exc),
@@ -31310,6 +31771,62 @@ def _resolve_ai_settings_path():
     if (not os.path.exists(new_default)) and os.path.exists(legacy_default):
         return legacy_default
     return new_default
+
+
+# Older versions wrote the key here too, readable for every user.
+_OLD_AI_SCRIPT = "/opt/OSTG/source_ai_settings.sh"
+
+
+_AI_SETTINGS_LOCK = threading.Lock()
+
+
+def _save_ai_settings(settings):
+    """Keep the AI key and address for the next start, in a file that only
+    its owner can read and that a shell can source. Returns its path."""
+    path = _resolve_ai_settings_path()
+    # The settings are read under the lock as well: of two people who save
+    # at once, the second one writes what both have set.
+    with _AI_SETTINGS_LOCK:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        text = ""
+        for name in ("openai_api_key", "openai_api_base"):
+            if settings.get(name):
+                value = settings[name].replace("'", "'\"'\"'")
+                text += f"export {name.upper()}='{value}'\n"
+        # A new file, so that it is private before the key is in it.
+        new = path + ".new"
+        if os.path.lexists(new):
+            os.remove(new)
+        with os.fdopen(os.open(
+                new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write(text)
+        os.replace(new, path)
+        if os.path.lexists(_OLD_AI_SCRIPT):
+            os.remove(_OLD_AI_SCRIPT)
+    return path
+
+
+def _persist_ai_settings(settings):
+    """(were they saved, what to tell the person who set them)"""
+    try:
+        path = _save_ai_settings(settings)
+    except Exception as exc:
+        logging.warning(
+            f"[AI SETTINGS] Could not persist settings to file: {exc}")
+        return False, (f"The server uses these AI settings now, but could not "
+                       f"save them: {exc}. They are gone after a restart.")
+    logging.info(f"[AI SETTINGS] Settings persisted to {path}")
+    return True, "AI settings updated successfully and persisted to server"
+
+
+def _hide_old_ai_script():
+    """The key that an older version left readable for every user."""
+    try:
+        if os.path.isfile(_OLD_AI_SCRIPT):
+            os.chmod(_OLD_AI_SCRIPT, 0o600)
+    except OSError as exc:
+        logging.warning(f"[AI SETTINGS] {_OLD_AI_SCRIPT} holds the AI key "
+                        f"and every user can read it: {exc}")
 
 
 def _prune_vrf_table_map_at_startup() -> None:
@@ -31364,7 +31881,8 @@ def main(argv=None):
     parser.add_argument("--host", default=os.environ.get("HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "5050")))
     args = parser.parse_args(argv)
-    
+    _call_self_on(args.port)
+
     # Orphan tx_worker sweep on startup. If the previous netgen-server
     # was SIGKILL'd (or this host rebooted into a fresh process while
     # tx_worker was still alive), the launcher's atexit/finally block
@@ -31454,6 +31972,17 @@ def main(argv=None):
             f"[NETGEN-UPGRADE SELFHEAL] Unexpected error: {e}"
         )
 
+    # Bind and unbind run a script that a package upgrade does not touch, and
+    # the cards that come back after a reboot another one.
+    _ensure_dpdk_bind_script_current()
+    if os.path.isfile(_DPDK_REBIND_SCRIPT_PATH) \
+            and os.path.isfile(_DPDK_REBIND_UNIT_PATH):
+        _ensure_dpdk_rebind_unit_installed()
+
+    # An upgrade that was running when the server before this one ended.
+    _watch_upgrade()
+    _hide_old_ai_script()
+
     # v0.5.56 (audit H8): self-heal the systemd caps drop-in so
     # existing tarball installs get the expanded capability set
     # without a tarball reinstall.
@@ -31530,7 +32059,7 @@ def main(argv=None):
         def _rdma_userspace_autoinstall():
             try:
                 from utils.system_deps import ensure_rdma_userspace_installed
-                ensure_rdma_userspace_installed()
+                ensure_rdma_userspace_installed(turn=_package_install_turn)
             except Exception as e:
                 logging.warning(f"[STARTUP RDMA AUTO-INSTALL] failed: {e}")
 
@@ -31739,7 +32268,7 @@ def main(argv=None):
         
         # Debug logging (warn only once per process to avoid log spam)
         if key:
-            logging.debug(f"[AI SETTINGS] API key found: length={len(key)}, source={'ai_settings' if ai_settings.get('openai_api_key') else 'environment'}")
+            logging.debug(f"[AI SETTINGS] API key found: source={'ai_settings' if ai_settings.get('openai_api_key') else 'environment'}")
         else:
             if not getattr(get_ai_api_key, '_warned', False):
                 logging.warning("[AI SETTINGS] API key not found. Cloud AI features will be disabled. Set OPENAI_API_KEY or configure via client Settings. Local Ollama can still be used.")
@@ -31961,49 +32490,11 @@ def main(argv=None):
                     logging.info("[AI SETTINGS] API base URL cleared")
             
             # Persist settings to file for server restarts
-            try:
-                # Ensure directory exists
-                settings_dir = "/opt/OSTG"
-                if not os.path.exists(settings_dir):
-                    os.makedirs(settings_dir, mode=0o755)
-                
-                # Save to .env file (can be sourced)
-                settings_file = _resolve_ai_settings_path()
-                with open(settings_file, 'w') as f:
-                    if ai_settings.get("openai_api_key"):
-                        # Escape single quotes in the value
-                        api_key_escaped = ai_settings['openai_api_key'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_KEY='{api_key_escaped}'\n")
-                    if ai_settings.get("openai_api_base"):
-                        api_base_escaped = ai_settings['openai_api_base'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_BASE='{api_base_escaped}'\n")
-                
-                # Make file readable only by owner
-                os.chmod(settings_file, 0o600)
-                
-                # Also create a shell script that can be sourced
-                script_file = "/opt/OSTG/source_ai_settings.sh"
-                with open(script_file, 'w') as f:
-                    f.write("#!/bin/bash\n")
-                    f.write("# OSTG AI Settings - Source this file to export AI environment variables\n")
-                    f.write(f"# Generated automatically by OSTG server\n\n")
-                    if ai_settings.get("openai_api_key"):
-                        api_key_escaped = ai_settings['openai_api_key'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_KEY='{api_key_escaped}'\n")
-                    if ai_settings.get("openai_api_base"):
-                        api_base_escaped = ai_settings['openai_api_base'].replace("'", "'\"'\"'")
-                        f.write(f"export OPENAI_API_BASE='{api_base_escaped}'\n")
-                
-                os.chmod(script_file, 0o755)
-                
-                logging.info(f"[AI SETTINGS] Settings persisted to {settings_file} and {script_file}")
-                logging.info(f"[AI SETTINGS] To use these settings, run: source {_resolve_ai_settings_path()}")
-            except Exception as e:
-                logging.warning(f"[AI SETTINGS] Could not persist settings to file: {e}")
-            
+            persisted, message = _persist_ai_settings(ai_settings)
             return jsonify({
                 "status": "success",
-                "message": "AI settings updated successfully and persisted to server",
+                "message": message,
+                "persisted": persisted,
                 "has_api_key": bool(ai_settings.get("openai_api_key")),
                 "has_api_base": bool(ai_settings.get("openai_api_base"))
             }), 200
@@ -32144,6 +32635,7 @@ def main(argv=None):
     
     # External Device Management API Endpoints
     @app.route("/api/device/add-external", methods=["POST"])
+    @require_role("operator")
     def add_external_device():
         """Add external network device"""
         try:
@@ -34553,9 +35045,8 @@ If off-topic, ask for clarification."""
             
             # Log API key status for debugging
             api_key_present = bool(api_key)
-            api_key_length = len(api_key) if api_key else 0
-            api_key_preview = f"{api_key[:10]}..." if api_key and len(api_key) > 10 else "(empty)"
-            logging.info(f"[AI TEST PLAN] API Key Status: present={api_key_present}, length={api_key_length}, preview={api_key_preview}")
+            # No part of the key: viewers can read the log.
+            logging.info(f"[AI TEST PLAN] API Key Status: present={api_key_present}")
             logging.info(f"[AI TEST PLAN] API Base: {api_base or '(default - OpenAI)'}")
             logging.info(f"[AI TEST PLAN] AI Mode Preference: {ai_mode_preference}, cloud_only={use_cloud_only}, local_only={use_local_only}")
             

@@ -1,5 +1,5 @@
 #menu_actions.py#
-import json, os, requests
+import html, json, os, requests
 import subprocess
 from urllib.parse import urlparse
 from PyQt5.QtWidgets import QMessageBox, QInputDialog, QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QListWidget, QListWidgetItem, QAbstractItemView, QLabel
@@ -7,6 +7,8 @@ from PyQt5.QtWidgets import QTableWidgetItem
 import uuid
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import logging
+from utils import server_login
+from utils.server_errors import response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -213,13 +215,19 @@ class TrafficGenClientMenuAction():
             return
 
         existing = {server["address"] for server in self.server_interfaces}
-        added, skipped, added_offline = [], [], []
+        added, skipped, added_offline, new_login = [], [], [], []
         for entry in targets:
             full_url = entry.get("url")
             if not full_url:
                 continue
             if full_url in existing:
-                skipped.append(full_url)
+                # Tokens are not saved, so after a start of the client this
+                # is where the user enters them.
+                if entry.get("auth_token"):
+                    server_login.add(full_url, token=entry["auth_token"])
+                    new_login.append(full_url)
+                else:
+                    skipped.append(full_url)
                 continue
 
             # connect_now=False entries come from the dialog's "Add to
@@ -240,38 +248,12 @@ class TrafficGenClientMenuAction():
             self.server_interfaces.append(server_entry)
             existing.add(full_url)
 
-            # v0.5.372 (audit client-auth-token-leak-monkey-patch):
-            # register this server's host as trusted so the module-
-            # level requests wrapper injects the bearer token for
-            # its URLs. Non-registered hosts (Ollama, LLM, GitHub)
-            # continue to get NO token forwarded.
-            #
-            # v0.5.373 (audit client-multi-server-auth-token-routing):
-            # also forward the per-server auth_token from the Add-
-            # Server dialog so multi-server labs with distinct
-            # bearers per server actually route correctly. Fallback
-            # to env-var NETGEN_AUTH_TOKEN when no per-server token
-            # was entered.
-            try:
-                import requests as _rq
-                from urllib.parse import urlparse as _urlparse
-                _host = (_urlparse(full_url).hostname or "").lower()
-                _tok = entry.get("auth_token") or None
-                if _host and hasattr(_rq, "_netgen_register_server_host"):
-                    _rq._netgen_register_server_host(_host, token=_tok)
-            except Exception:
-                pass
+            # The token is kept until the client closes, not on disk.
+            server_login.add(full_url, token=entry.get("auth_token"))
             if connect_now:
                 added.append(full_url)
             else:
                 added_offline.append(full_url)
-
-            # Auth token (session-only — not persisted to disk) for /api/*
-            auth = entry.get("auth_token", "")
-            if auth:
-                if not hasattr(self, "_server_auth_tokens"):
-                    self._server_auth_tokens = {}
-                self._server_auth_tokens[full_url] = auth
 
             # Forgive a prior remove
             if full_url in self.removed_servers:
@@ -315,6 +297,15 @@ class TrafficGenClientMenuAction():
                     self._check_dpdk_and_suggest_setup(url)
             except Exception as e:
                 logger.debug(f"[ADD SERVER] DPDK auto-detect failed: {e}")
+        for server in self.server_interfaces:
+            if server["address"] in new_login:
+                self.retry_server_connection(server)
+        if new_login:
+            QMessageBox.information(
+                self, "Login updated",
+                "These chassis were already in your active list. Their login "
+                "was updated:\n\n• " + "\n• ".join(dict.fromkeys(new_login)),
+            )
         if skipped:
             QMessageBox.information(
                 self, "Already connected",
@@ -366,47 +357,64 @@ class TrafficGenClientMenuAction():
                 f"[DPDK AUTODETECT] probe failed for {server_url}: {err}"
             )
             return
-        data = data or {}
-        # Use the same is_dpdk_ready() helper the wizard uses.
-        try:
-            from utils.dpdk_orchestrator import is_dpdk_ready
-            if is_dpdk_ready(data):
-                logger.debug(
-                    f"[DPDK AUTODETECT] {server_url} is DPDK-ready — no "
-                    f"banner needed."
-                )
-                return
-        except Exception as e:
-            logger.debug(f"[DPDK AUTODETECT] is_dpdk_ready check failed: {e}")
+        # The same conditions as the setup dialog, the wizard and the chip.
+        from utils.dpdk_orchestrator import (
+            card_hint, missing_software, reboot_note, status_error,
+        )
+        refused = status_error(data)
+        if refused:
+            logger.debug(
+                f"[DPDK AUTODETECT] {server_url} did not answer the probe: "
+                f"{refused}"
+            )
             return
-        # Not ready — surface the suggestion. List what's missing for
-        # context (operator can decide if they care).
-        missing = []
-        if not data.get("dpdk_installed"):
-            missing.append("DPDK libraries")
-        if not data.get("tx_worker_exists"):
-            missing.append("tx_worker binary")
-        if not data.get("hugepages_configured"):
-            missing.append("hugepages")
-        if not data.get("iommu_enabled"):
-            missing.append("IOMMU")
-        if not data.get("vfio_pci_loaded"):
-            missing.append("vfio-pci")
-        missing_str = ", ".join(missing) if missing else "(unknown)"
+        name = server_url.split("://", 1)[-1].rstrip("/")
+        missing = missing_software(data)
+        waits = reboot_note(data)
+        if not missing:
+            # DPDK is complete. What a card may still need is a later
+            # choice of the user, so it is only mentioned.
+            hint = " ".join(filter(None, (card_hint(data), waits)))
+            text = f"DPDK is installed on {name}. {hint}".strip()
+            logger.info(f"[DPDK AUTODETECT] {text}")
+            status_bar = getattr(self, "statusBar", None)
+            if callable(status_bar) and status_bar() is not None:
+                status_bar().showMessage(text, 15000)
+            return
 
+        installed = data.get("dpdk_installed") and data.get("tx_worker_exists")
+        slower = (
+            "DPDK is needed to send at line rate. Without it, streams are "
+            "sent by Scapy, which is slower."
+        )
         msg = QMessageBox(self)
         msg.setIcon(QMessageBox.Information)
+        if installed and waits:
+            # Another setup would not help: the reboot is what is missing.
+            msg.setWindowTitle("Reboot Needed for DPDK")
+            msg.setText(f"<b>{html.escape(name)}</b> needs a reboot "
+                        f"before DPDK works.")
+            msg.setInformativeText(
+                f"Missing until then: {', '.join(missing)}.\n{waits}\n\n"
+                f"{slower}\n\n"
+                f"Reboot the server when nobody is using it."
+            )
+            msg.addButton(QMessageBox.Ok)
+            msg.exec_()
+            return
         msg.setWindowTitle("DPDK Setup Suggested")
-        msg.setText(
-            f"<b>{server_url}</b> isn't configured for DPDK yet."
-        )
+        if not data.get("dpdk_installed"):
+            msg.setText(f"DPDK is not installed on <b>{html.escape(name)}"
+                        f"</b>.")
+        else:
+            msg.setText(f"DPDK is not complete on <b>{html.escape(name)}"
+                        f"</b>.")
+        takes = ("It takes a few seconds." if installed
+                 else "It takes 5 to 15 minutes, mostly for building DPDK.")
         msg.setInformativeText(
-            f"Missing: {missing_str}\n\n"
-            f"DPDK is required for line-rate stream generation. "
-            f"Without it, streams fall back to Scapy / kernel path "
-            f"(slower).\n\n"
-            f"Run ★ Setup DPDK now? Takes ~5-15 min on a fresh "
-            f"host, mostly building the DPDK source. You can also "
+            f"Missing: {', '.join(missing)}.\n\n"
+            f"{slower}\n\n"
+            f"Run ★ Setup DPDK now? {takes} You can also "
             f"skip and run it later from Tools → DPDK → ★ Setup DPDK."
         )
         setup_btn = msg.addButton("Setup Now", QMessageBox.AcceptRole)
@@ -597,6 +605,8 @@ class TrafficGenClientMenuAction():
                 self.server_interfaces = [
                     server for server in self.server_interfaces if server["address"] != server_address
                 ]
+                server_login.remove(
+                    server_address, others=[s["address"] for s in self.server_interfaces])
 
                 # Remove related entries from removed_interfaces
                 self.removed_interfaces = {
@@ -720,19 +730,8 @@ class TrafficGenClientMenuAction():
             self.server_interfaces = [{"tg_id": i, "address": server} for i, server in enumerate(servers)]
             logger.info(f"Loaded servers: {self.server_interfaces}")
 
-            # v0.5.372 (audit client-auth-token-leak-monkey-patch):
-            # register each loaded server host so the requests
-            # wrapper injects the bearer token for its URLs.
-            try:
-                import requests as _rq
-                from urllib.parse import urlparse as _urlparse
-                if hasattr(_rq, "_netgen_register_server_host"):
-                    for _s in self.server_interfaces:
-                        _host = (_urlparse(_s.get("address", "")).hostname or "").lower()
-                        if _host:
-                            _rq._netgen_register_server_host(_host)
-            except Exception:
-                pass
+            for server in servers:
+                server_login.add(server)
         except FileNotFoundError:
             logger.info("server_interfaces.txt not found. Starting with an empty server list.")
             self.server_interfaces = []
@@ -3542,7 +3541,7 @@ class TrafficGenClientMenuAction():
                 )
                 return (
                     f"❌ TG {tg_id} ({hostname}): HTTP reboot failed "
-                    f"(HTTP {r.status_code} — {r.text[:120]})"
+                    f"(HTTP {r.status_code} — {response_reason(r)})"
                 )
         except requests.exceptions.RequestException as exc:
             logger.info(

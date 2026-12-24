@@ -67,92 +67,28 @@ def test_all_edited_files_ast_parse():
         ast.parse(_read(_f))
 
 
-# ─── C1 SEC: auth token URL-guard ───
+# ─── C1 SEC: the token goes only to servers of the user ───
+# What is sent is tested in tests/test_client_login_token.py.
 
 
-def test_c1_marker_present():
+def test_c1_client_installs_the_login_once():
     src = _read("run_tgen_client.py")
-    assert "v0.5.372 (audit client-auth-token-leak-monkey-patch)" in src
+    assert "server_login.install()" in src
+    assert "setattr(_rq" not in src         # no second place that adds it
 
 
-def test_c1_url_guard_function_defined():
-    """The wrapper must consult a URL-guard function before
-    injecting the header."""
-    src = _read("run_tgen_client.py")
-    assert "def _netgen_url_allowed(url):" in src
-    assert "_NETGEN_ALLOWED_HOSTS" in src
-
-
-def test_c1_default_allowed_hosts_include_loopback():
-    """The client trusts loopback out of the box (server on same
-    host is the desktop-in-a-lab pattern)."""
-    src = _read("run_tgen_client.py")
-    m = re.search(
-        r"_NETGEN_ALLOWED_HOSTS\s*=\s*\{([^}]+)\}",
-        src,
-    )
-    assert m
-    inits = m.group(1)
-    for _h in ("localhost", "127.0.0.1", "::1"):
-        assert _h in inits, (
-            f"Loopback host {_h!r} missing from default allowed set"
-        )
-
-
-def test_c1_wrapper_gates_on_url_allowed():
-    """The `_patched` wrapper must call `_netgen_url_allowed(url)`
-    BEFORE setting the Authorization header."""
-    src = _read("run_tgen_client.py")
-    # Extract the wrapper body.
-    m = re.search(
-        r"def _wrap_request_fn\(fn\):[\s\S]+?return _patched",
-        src,
-    )
-    assert m
-    body = m.group(0)
-    assert "_netgen_url_allowed(url)" in body, (
-        "Wrapper doesn't URL-guard the header injection — every "
-        "requests.* call still leaks the token"
-    )
-
-
-def test_c1_register_hook_exposed():
-    """The register function must be exposed on the requests
-    module namespace so Add Server / load_server_interfaces can
-    grow the allowed set."""
-    src = _read("run_tgen_client.py")
-    assert "def _netgen_register_server_host(host):" in src
-    assert "_rq._netgen_register_server_host = _netgen_register_server_host" in src
-
-
-def test_c1_add_server_calls_register():
+def test_c1_add_server_makes_the_server_known():
     src = _read("traffic_client/menu_actions.py")
-    m = re.search(
-        r"def add_server_interface\([\s\S]+?self\.server_interfaces\.append",
-        src,
-    )
-    assert m
-    # The register call must be reachable inside add_server_interface.
-    fn_end = src.index("def save_server_interfaces", m.start())
-    body = src[m.start():fn_end]
-    assert "_netgen_register_server_host" in body, (
-        "add_server_interface doesn't grow the allowed-hosts set"
-    )
+    start = src.index("def add_server_interface(")
+    body = src[start:src.index("def save_server_interfaces", start)]
+    assert 'server_login.add(full_url, token=entry.get("auth_token"))' in body
 
 
-def test_c1_load_server_interfaces_calls_register():
+def test_c1_load_server_interfaces_makes_them_known():
     src = _read("traffic_client/menu_actions.py")
-    m = re.search(
-        r"def load_server_interfaces\([\s\S]+?def save_server_interfaces",
-        src,
-    )
-    assert m
-    body = m.group(0)
-    assert "_netgen_register_server_host" in body, (
-        "load_server_interfaces doesn't grow the allowed-hosts set "
-        "— servers restored from disk get their token stripped by "
-        "the wrapper"
-    )
+    start = src.index("def load_server_interfaces(")
+    body = src[start:src.index("def save_server_interfaces", start)]
+    assert "server_login.add(server)" in body
 
 
 # ─── C2: device_database rollback-after-commit ───

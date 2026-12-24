@@ -46,6 +46,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -177,33 +179,28 @@ def test_admin_html_includes_accelerators_card():
 
 
 def test_admin_js_renders_accelerators_card():
-    src = _src()
-    # The render function must exist and call the new endpoint.
-    assert "async function refreshAccelerators(" in src
-    assert "/api/dpdk/accelerators" in src
-    # And it must show counts_by_label as an aggregate.
-    assert "counts_by_label" in src or "counts" in src
-    # Initial load wires it up.
-    assert "refreshAccelerators();" in src
+    """The list is read when its section is opened."""
+    out = run_page("""
+        await t.open('#card-accelerators');
+        return [t.text('#accel-meta'), t.text('#accel-list tbody tr')];
+    """, extra={"GET /api/dpdk/accelerators": {"json": {
+        "accelerators": [{"pci": "0000:75:01.0", "driver": "idxd",
+                          "vendor": "Intel", "label": "Intel DSA"}],
+        "counts_by_label": {"Intel DSA": 1}}}})
+    assert out == ["1 Intel DSA", "Intel DSA0000:75:01.0idxd"]
 
 
-def test_admin_js_hides_card_when_no_accelerators():
-    """v0.5.80 changed the behavior: on empty list, the card now
-    SHOWS with an informational message (so AMD users know it's
-    not just missing). The card is still hidden on a fetch error
-    so we don't render anything when the endpoint is down."""
-    src = _src()
-    idx = src.find("async function refreshAccelerators(")
-    body = src[idx:idx + 3000]
-    # The fetch-error path still hides the card.
-    assert "card.hidden = true" in body, (
-        "Accelerators card not hidden on fetch error"
-    )
-    # And the empty-list path now shows an informational message
-    # (v0.5.80 audit LOW #13).
-    assert "No DPDK accelerators detected" in body, (
-        "Empty-state doesn't surface a message"
-    )
+def test_admin_js_tells_none_from_not_readable():
+    """"This server has none" is only said when the server said so."""
+    for answer, text in (
+            ({"json": {"accelerators": [], "counts_by_label": {}}},
+             "This server has none."),
+            ({"status": 500, "json": {"error": "sysfs"}},
+             "Could not read them. sysfs")):
+        out = run_page("""
+            await t.open('#card-accelerators'); return t.text('#accel-list');
+        """, extra={"GET /api/dpdk/accelerators": answer})
+        assert out.startswith(text)
 
 
 def test_pyproject_version_at_least_0576():

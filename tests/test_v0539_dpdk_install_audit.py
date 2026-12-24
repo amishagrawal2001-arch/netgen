@@ -213,7 +213,7 @@ def test_already_ready_path_shows_summary_not_empty():
     src = _MAKE_READY.read_text()
     # Locate the is_dpdk_ready branch.
     m = re.search(
-        r"if\s+is_dpdk_ready\(data\):[\s\S]+?return",
+        r"if\s+is_dpdk_ready\(data\b[^:]*\):[\s\S]+?\n\s+return\b",
         src,
     )
     assert m, "is_dpdk_ready branch not found in dialog"
@@ -232,7 +232,7 @@ def test_already_ready_run_button_stays_enabled():
     Pre-fix it was 'Nothing to do' + disabled."""
     src = _MAKE_READY.read_text()
     m = re.search(
-        r"if\s+is_dpdk_ready\(data\):[\s\S]+?return",
+        r"if\s+is_dpdk_ready\(data\b[^:]*\):[\s\S]+?\n\s+return\b",
         src,
     )
     block = m.group(0)

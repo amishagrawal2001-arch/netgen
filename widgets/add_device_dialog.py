@@ -1795,7 +1795,9 @@ class AddDeviceDialog(QDialog):
 
     def _apply_default_vxlan_endpoints(self):
         """Populate VXLAN local/remote endpoints from loopback IPv4 and default remote loopback (192.168.250.1)."""
-        self._refresh_vxlan_defaults_from_ipv4(force=True)
+        # v0.5.428: not with force: this runs whenever the VXLAN fields are
+        # shown, and Edit Device put the default in place of the device's own.
+        self._refresh_vxlan_defaults_from_ipv4()
 
     def _apply_default_vxlan_bridge_svi(self, force=False):
         """Populate default Bridge SVI IP when VXLAN is enabled."""
@@ -2394,9 +2396,14 @@ class AddDeviceDialog(QDialog):
 
     def set_vxlan_values(self, vxlan_config):
         """Populate VXLAN fields when editing device."""
-        # v0.5.428: the server's database has a config without a VNI for a
-        # device without VXLAN. Ticked with that, the dialog cannot be saved.
-        if not vxlan_config or not (vxlan_config.get("vni") or vxlan_config.get("tunnels")):
+        # v0.5.428: every VXLAN added in the client is stored as {"tunnels":
+        # [...]}. The fields have room for the first; they stayed empty.
+        tunnels = (vxlan_config or {}).get("tunnels")
+        if tunnels:
+            vxlan_config = tunnels[0]
+        # The server's database has a config without a VNI for a device
+        # without VXLAN. Ticked with that, the dialog cannot be saved.
+        if not vxlan_config or not vxlan_config.get("vni"):
             self.vxlan_enable_checkbox.setChecked(False)
             self.vxlan_vni_input.clear()
             self.vxlan_remote_input.clear()

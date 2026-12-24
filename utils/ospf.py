@@ -6,6 +6,7 @@ import subprocess
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
+from utils.docker_outage import docker_reason
 from utils.isis import (
     _isis_config_dict, isis_config_or_stored, normalize_isis_interface, resolve_isis_interface)
 
@@ -110,7 +111,7 @@ class OspfConfigError(RuntimeError):
 
 
 def _note_ospf_error(reason: Any) -> None:
-    _OSPF_LAST_ERROR.reason = " ".join(str(reason).split())[:200]
+    _OSPF_LAST_ERROR.reason = docker_reason(reason)
 
 
 def pop_ospf_error() -> str:
@@ -195,7 +196,8 @@ def _ospf_exec(container, cmd, timeout_sec: float, what: str) -> str:
     try:
         result = container_exec_with_timeout(container, cmd, timeout_sec)
     except Exception as exc:
-        raise OspfConfigError(f"{what}: {exc}") from exc
+        logging.error(f"[OSPF] {what}: {exc}")
+        raise OspfConfigError(docker_reason(f"{what}: {exc}")) from exc
     if result is None:
         raise OspfConfigError(f"{what}: no answer within {timeout_sec} s")
     output = result.output
@@ -447,25 +449,18 @@ def _ospf_vrf_suffix(device_id: Optional[str]) -> str:
             ["ip", "-o", "link", "show", vrf_name],
             capture_output=True, text=True, timeout=5,
         )
-    except subprocess.TimeoutExpired as _te:
-        raise OspfVrfProbeError(
-            f"[OSPF VRF] `ip link show {vrf_name}` timed out for device "
-            f"{device_id} after 5 s — refusing to configure in the wrong "
-            f"routing instance."
-        ) from _te
     except Exception as _exc:
-        raise OspfVrfProbeError(
-            f"[OSPF VRF] probe for {vrf_name} on device {device_id} "
-            f"raised {type(_exc).__name__}: {_exc} — refusing to fall "
-            f"back to default VRF."
-        ) from _exc
+        logging.error(f"[OSPF VRF] `ip link show {vrf_name}` of device {device_id} failed: "
+                      f"{type(_exc).__name__}: {_exc}")
+        if isinstance(_exc, subprocess.TimeoutExpired):
+            raise OspfVrfProbeError("the server took too long to look for the device's VRF") from _exc
+        raise OspfVrfProbeError(f"could not look for the device's VRF: {_exc}") from _exc
     if check.returncode != 0 or not (check.stdout or "").strip():
-        raise OspfVrfProbeError(
-            f"[OSPF VRF] VRF {vrf_name!r} was registered for device "
-            f"{device_id} but `ip link show` returned rc={check.returncode}, "
-            f"stdout={(check.stdout or '')!r}, stderr={(check.stderr or '')!r} — "
-            f"refusing to fall back to default VRF."
-        )
+        logging.error(f"[OSPF VRF] {vrf_name} was registered for device {device_id}, but `ip link show` "
+                      f"gave rc={check.returncode}, stdout={(check.stdout or '')!r}, "
+                      f"stderr={(check.stderr or '')!r}; not using the default VRF instead")
+        from utils.frr_docker import missing_vrf_reason
+        raise OspfVrfProbeError(missing_vrf_reason(device_id))
     return f" vrf {vrf_name}"
 
 

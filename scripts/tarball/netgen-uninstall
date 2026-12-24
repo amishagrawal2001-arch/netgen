@@ -95,14 +95,15 @@ def main() -> int:
             _run(["docker", "image", "rm", "-f", "netgen-frr:latest", "ostg-frr:latest"])
             # Best effort; the user might not have built it.
 
-        # 3b. Install log.
-        log_path = Path("/var/log/netgen-install.log")
-        if log_path.exists():
-            try:
-                log_path.unlink()
-                logger.info(f"[LOG] ✓ Removed {log_path}")
-            except Exception as exc:
-                logger.warning(f"[LOG] Failed to remove {log_path}: {exc}")
+        # 3b. Install logs.
+        for name in ("netgen-install.log", "netgen-install-dpdk.log"):
+            log_path = Path(f"/var/log/{name}")
+            if log_path.exists():
+                try:
+                    log_path.unlink()
+                    logger.info(f"[LOG] ✓ Removed {log_path}")
+                except Exception as exc:
+                    logger.warning(f"[LOG] Failed to remove {log_path}: {exc}")
 
         # 3c. The install tree itself. Be defensive about /opt/netgen-server
         # specifically — if the operator passed --install-root pointing at
@@ -115,10 +116,15 @@ def main() -> int:
                 f"to purge this path, do it manually."
             )
             return 2
-        if install_root.exists():
-            logger.info(f"[TREE] Removing {install_root}...")
-            shutil.rmtree(install_root)
-            logger.info(f"[TREE] ✓ Removed {install_root}")
+        # The version before (.bak) and data that an installation put aside
+        # (.data-<time>) hold devices and settings too.
+        name = install_root.name
+        for tree in [install_root, *(install_root.with_name(name + end) for end in (".bak", ".new", ".deleting")),
+                     *sorted(install_root.parent.glob(f"{name}.data-*"))]:
+            if tree.exists():
+                logger.info(f"[TREE] Removing {tree}...")
+                shutil.rmtree(tree)
+                logger.info(f"[TREE] ✓ Removed {tree}")
     else:
         logger.info(
             f"[TREE] Install tree at {install_root} preserved. "

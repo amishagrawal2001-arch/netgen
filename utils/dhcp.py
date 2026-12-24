@@ -19,6 +19,10 @@ from docker.errors import NotFound
 
 import ipaddress
 
+from utils.docker_outage import docker_reason
+from utils.dpdk_bind_safety import CLIENT_ROUTE_METRIC
+from utils.vlan_names import own_name
+
 logger = logging.getLogger(__name__)
 
 DHCLIENT_PID_DIR = "/run"
@@ -676,6 +680,49 @@ def _migrate_dhcp_route_to_vrf(
         device_id, family, gateway, vrf_name,
     )
     return True
+
+
+def move_late_default_route(device_id: str, interface: str) -> None:
+    """Move the default route of a lease that came when start_dhcp_client no
+    longer waited for it. dhclient put it into the server's own table, where
+    it can take the server's answers away over the device's card."""
+    from utils.dpdk_bind_safety import IF_INET6, collect_default_gateways
+    from utils.frr_docker import is_in_table_of
+    interface = _normalize_iface_name(interface)
+    if not is_in_table_of(interface, device_id):
+        return
+    families = [("ipv4", "-4")]
+    if os.path.exists(IF_INET6):
+        families.append(("ipv6", "-6"))
+    for family, flag in families:
+        for gateway in collect_default_gateways(interface, flag):
+            _migrate_dhcp_route_to_vrf(
+                device_id, interface, gateway, family=family)
+
+
+def _drop_unmarked_client_route(device_db, device_id: str, interface: str) -> None:
+    """Take away the default route of a client that an older version started.
+
+    It has no CLIENT_ROUTE_METRIC, so the server seems to be reached over it
+    and nothing on this interface would be touched. The lease tells which
+    route it is. It stays when it is the only way out."""
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, collect_default_gateways, collect_default_route_ifaces)
+    from utils.frr_docker import is_in_table_of
+    gateway = ((device_db.get_device(device_id) if device_db else None)
+               or {}).get("dhcp_lease_gateway")
+    if not gateway or is_in_table_of(interface, device_id):
+        return
+    try:
+        over = set(collect_default_route_ifaces())
+        if interface not in over or over == {interface} \
+                or gateway not in collect_default_gateways(interface):
+            return
+        _run_command(["ip", "-4", "route", "del", "default",
+                      "via", gateway, "dev", interface], timeout=5)
+    except SafetyCheckError as exc:
+        logger.warning("[DHCP] default route over %s not checked: %s",
+                       interface, exc)
 
 
 def _resolve_device_vrf(device_id: str) -> Optional[str]:
@@ -3133,13 +3180,17 @@ def _get_dhcp_container(device_id: str, mode: Optional[str] = None):
         return None
 
 
-def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
-    """Ensure a dedicated DHCP container exists and is running for the device."""
+def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None, report: Optional[Dict] = None):
+    """Ensure a dedicated DHCP container exists and is running for the device.
+
+    None when it does not; ``report["reason"]`` then says why, if known."""
+    report = {} if report is None else report
     try:
         # v0.5.420 (audit stream-HH15): HTTP timeout — see note above.
         client = docker.from_env(timeout=30)
     except Exception as docker_exc:
         logger.error("[DHCP] Failed to connect to Docker daemon: %s", docker_exc, exc_info=True)
+        report["reason"] = docker_reason(docker_exc)
         return None
     
     name = _get_dhcp_container_name(device_id, mode=mode)
@@ -3166,6 +3217,7 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
                 logger.info(f"[DHCP] Container {name} started, new status: {container.status}")
             except Exception as start_exc:
                 logger.error("[DHCP] Failed to start existing container %s: %s", name, start_exc, exc_info=True)
+                report["reason"] = docker_reason(start_exc)
                 return None
         return container
     except NotFound:
@@ -3196,6 +3248,7 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
             except Exception as build_exc:
                 logger.error("[DHCP] Auto-build failed: %s", build_exc, exc_info=True)
             if not built:
+                report["reason"] = docker_reason(f"No such image: {DHCP_DOCKER_IMAGE}")
                 logger.error(
                     "[DHCP] Image %s not found and auto-build failed. Build manually: "
                     "docker build --network=host -t netgen-frr:latest "
@@ -3219,6 +3272,7 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
                 return None
         except Exception as img_exc:
             logger.error("[DHCP] Failed to check Docker image %s: %s", DHCP_DOCKER_IMAGE, img_exc, exc_info=True)
+            report["reason"] = docker_reason(img_exc)
             return None
         
         try:
@@ -3251,15 +3305,19 @@ def _ensure_dhcp_container(device_id: str, mode: Optional[str] = None):
             return container
         except docker.errors.ImageNotFound as img_not_found:
             logger.error("[DHCP] Docker image %s not found: %s", DHCP_DOCKER_IMAGE, img_not_found)
+            report["reason"] = docker_reason(img_not_found)
             return None
         except docker.errors.APIError as api_err:
             logger.error("[DHCP] Docker API error creating container %s: %s", name, api_err, exc_info=True)
+            report["reason"] = docker_reason(api_err)
             return None
         except Exception as exc:
             logger.error("[DHCP] Failed to create DHCP container for device %s: %s", device_id, exc, exc_info=True)
+            report["reason"] = docker_reason(exc)
             return None
     except Exception as exc:
         logger.error("[DHCP] Error ensuring DHCP container for device %s: %s", device_id, exc, exc_info=True)
+        report["reason"] = docker_reason(exc)
         return None
 
 
@@ -3498,7 +3556,9 @@ def start_dhcp_client(
         # it accumulates. See _kill_stale_dhclients() for detail.
         _kill_stale_dhclients(interface, container=container)
 
-        cmd_v4 = ["dhclient", "-4", "-nw", "-pf", pidfile_v4, "-lf", leasefile_v4]
+        # The script that dhclient runs gives its default route this metric.
+        cmd_v4 = ["dhclient", "-4", "-nw", "-pf", pidfile_v4, "-lf", leasefile_v4,
+                  "-e", f"IF_METRIC={CLIENT_ROUTE_METRIC}"]
         if dhcp_config and "timeout" in dhcp_config:
             cmd_v4.extend(["-timeout", str(lease_timeout)])
         cmd_v4.append(interface)
@@ -3869,6 +3929,23 @@ def stop_dhcp_client(device_db, device_id: str, interface: str, container=None) 
     """
     # v0.5.221: normalize display form vlan200@ens2f0np0 → vlan200.
     interface = _normalize_iface_name(interface)
+    # Every way to stop a client ends here. Its container goes; the server
+    # keeps its address.
+    from utils.frr_docker import is_the_servers
+    _drop_unmarked_client_route(device_db, device_id, interface)
+    if is_the_servers(interface, device_id):
+        logger.error(
+            "[DHCP] %s keeps its addresses: the server is reached over it",
+            interface,
+        )
+        _update_device_db(device_db, device_id, {
+            "dhcp_state": "Stopped", "dhcp_running": False,
+            "dhcp_lease_expires": None,
+            **dict.fromkeys((
+                "dhcp_last_error", "dhcp_lease_ip", "dhcp_lease_mask",
+                "dhcp_lease_gateway", "dhcp_lease_subnet", "dhcp_lease_ip6",
+                "dhcp_lease_prefix6", "dhcp_lease_gateway6"), "")})
+        return {"success": True}
     # v0.5.229 (audit B2): pidfile shape mismatch. start_dhcp_client
     # writes `dhclient-{iface}-ipv4.pid` (line 1399); the release
     # here previously read `dhclient-{iface}.pid` (no suffix), so
@@ -5482,13 +5559,23 @@ def stop_dhcp_server(device_db, device_id: str, interface: str, container=None) 
         logger.warning("[DHCP] Failed to remove dnsmasq config: %s", exc)
         failures.append(f"remove dnsmasq config: {exc}")
 
+    from utils.frr_docker import is_the_servers
+    if is_the_servers(interface, device_id):
+        # Its address or its network can be one of those below.
+        logger.error(
+            "[DHCP] %s keeps its addresses and routes: the server is "
+            "reached over it", interface,
+        )
+        networks, ipv6_gateway_routes, ipv6_subnets = None, [], []
+        ipv6_server_ip, dhcp_cfg = "", {}
+
     # v0.5.219 (audit fix C1): resolve the device's VRF once so the
     # route removals below can also clean up the VRF-scoped mirror
     # copies that ``_add_route_and_vrf_copy`` installed in v0.5.218.
     # Pre-fix, ``stop_dhcp_server`` only touched the main table, so
     # every VRF-scoped route leaked past Stop / Remove.
     vrf_name = _resolve_device_vrf(device_id)
-    interface_from_cfg = (dhcp_cfg.get("interface") if device else None) or interface
+    interface_from_cfg = own_name(dhcp_cfg.get("interface") or interface, device) if device else interface
 
     # Remove IPv4 routes from container (regardless of gateway, since gateway_routes may not have gateway)
     if networks and container:
@@ -5605,7 +5692,7 @@ def stop_dhcp_server(device_db, device_id: str, interface: str, container=None) 
             # keeps this safe: only removes addresses that both match
             # a candidate AND currently exist on the parent.
             _parent6 = _iface_parent(interface, container=container)
-            if _parent6:
+            if _parent6 and not is_the_servers(_parent6):
                 _parent6_removed = _remove_matching_ipv6_anchors(
                     _parent6, _v6_candidates, container=container,
                 )
@@ -5667,7 +5754,7 @@ def stop_dhcp_server(device_db, device_id: str, interface: str, container=None) 
         # the parent (management, etc.) is not a candidate and
         # stays put.
         _parent = _iface_parent(interface, container=container)
-        if _parent:
+        if _parent and not is_the_servers(_parent):
             _parent_removed = _remove_matching_ipv4_anchors(
                 _parent, _candidate_anchors, container=container,
             )
@@ -5877,6 +5964,19 @@ def _ensure_dhcp_services_locked(
         return {"success": False, "error": "No DHCP configuration provided"}
     mode = (dhcp_config.get("mode") or "").lower()
 
+    # Every way to start DHCP ends here. A client takes the addresses off
+    # the interface, a server replaces the routes to its pools.
+    from utils.frr_docker import is_the_servers
+    _drop_unmarked_client_route(device_db, device_id, _normalize_iface_name(interface))
+    if is_the_servers(_normalize_iface_name(interface), device_id):
+        error_msg = (f"the server itself is reached over {interface}, so no "
+                     f"DHCP {mode} runs there")
+        logger.error(f"[DHCP] {device_id}: {error_msg}")
+        _update_device_db(device_db, device_id, {
+            "dhcp_state": "Failed", "dhcp_running": False,
+            "dhcp_last_error": error_msg})
+        return {"success": False, "error": error_msg}
+
     # v0.5.229 (audit U server-6): stop the OTHER mode's daemons
     # before starting this mode. Pre-fix, flipping server→client
     # called start_dhcp_client but never stopped the still-running
@@ -5923,6 +6023,8 @@ def _ensure_dhcp_services_locked(
     except Exception as _prev_exc:
         logger.debug("[DHCP] Mode-transition gate: prev-mode lookup failed: %s", _prev_exc)
 
+    report: Dict = {}
+
     # For server mode, always create a separate DHCP container (don't use passed container)
     # This allows DHCP server devices to have both FRR and DHCP containers
     # For client mode, use passed container if available, otherwise create one
@@ -5931,7 +6033,7 @@ def _ensure_dhcp_services_locked(
     # Server mode: always create separate DHCP container (ignore passed container)
     if mode == "server":
         logger.info(f"[DHCP] Server mode detected for device {device_id}, creating separate DHCP container")
-        managed_container = _ensure_dhcp_container(device_id, mode=mode)
+        managed_container = _ensure_dhcp_container(device_id, mode=mode, report=report)
         if managed_container is None:
             error_msg = (
                 f"Failed to create/start DHCP container for server mode device {device_id}. "
@@ -5939,7 +6041,7 @@ def _ensure_dhcp_services_locked(
                 f"3) Check server logs for detailed error messages."
             )
             logger.error(f"[DHCP] {error_msg}")
-            return {"success": False, "error": error_msg}
+            return {"success": False, "error": error_msg, "container_error": report.get("reason", "")}
         logger.info(f"[DHCP] Successfully created/retrieved DHCP container {managed_container.name} for server mode device {device_id}")
         return start_dhcp_server(
             device_db,
@@ -5955,7 +6057,7 @@ def _ensure_dhcp_services_locked(
     
     # At this point, mode must be "client" (we validated above)
     if managed_container is None:
-        managed_container = _ensure_dhcp_container(device_id, mode=mode)
+        managed_container = _ensure_dhcp_container(device_id, mode=mode, report=report)
     if managed_container is None:
         error_msg = (
             f"Failed to create/start DHCP container for client mode device {device_id}. "
@@ -5963,7 +6065,7 @@ def _ensure_dhcp_services_locked(
             f"3) Check server logs for detailed error messages."
         )
         logger.error(f"[DHCP] {error_msg}")
-        return {"success": False, "error": error_msg}
+        return {"success": False, "error": error_msg, "container_error": report.get("reason", "")}
     
     # Client mode logic
     if not force_client_restart:

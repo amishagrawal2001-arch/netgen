@@ -26,6 +26,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
 
 _SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
 
@@ -140,26 +142,15 @@ def test_refresh_interfaces_uses_guard_pattern():
 
 
 def test_bind_history_name_is_escaped():
-    """`history[pci].name` going into innerHTML must be wrapped
-    in escapeHtml. Pre-fix the operator-controlled name was raw."""
-    src = _src()
-    # The pre-fix pattern was `${history[pci].name} <span...`.
-    forbidden = re.search(
-        r"\$\{history\[pci\]\.name\}\s+<span",
-        src,
-    )
-    assert not forbidden, (
-        "Raw `${history[pci].name}` interpolation into innerHTML "
-        "still present — XSS surface unfixed."
-    )
-    # The fix uses escapeHtml(history[pci].name).
-    assert re.search(
-        r"escapeHtml\(history\[pci\]\.name\)",
-        src,
-    ), (
-        "history[pci].name not wrapped in escapeHtml — XSS via "
-        "POST /api/admin/bind_history with malicious name"
-    )
+    """The saved name of a card comes from a POST anyone can send, so it is
+    escaped. Pre-fix it went into the page raw."""
+    out = run_page("return t.$('#iface-table-wrap').innerHTML", cards=[
+        card(name="N/A (no interface)", driver="vfio-pci",
+             status="dpdk-bound")], extra={
+        "GET /api/admin/bind_history": {"json": {"history": {
+            "0000:3b:00.0": {"name": "<img src=x onerror=a()>"}}}}})
+    assert "<img" not in out
+    assert "&lt;img src=x onerror=a()&gt;" in out
 
 
 def test_pyproject_version_at_least_0557():

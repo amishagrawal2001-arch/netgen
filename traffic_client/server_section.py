@@ -16,6 +16,7 @@ from PyQt5.QtCore import Qt, QSize, QTimer
 
 
 from utils.qicon_loader import qicon, r_icon
+from utils.server_errors import body_reason, response_reason
 
 
 def _is_internal_iface(name: str) -> bool:
@@ -557,10 +558,10 @@ class TrafficGenClientServerSection():
                     )
                     return
                 if not ok_flag:
-                    _txt = body if isinstance(body, str) else str(body)[:300]
                     QMessageBox.warning(
                         self, "Interface admin failed",
-                        f"HTTP {status_code} from {server_addr}:\n\n{_txt}",
+                        f"{iface} on {server_addr} was not set {'online' if state == 'up' else 'offline'}.\n\n"
+                        f"{body_reason(body, status_code)}",
                     )
                     return
                 body_dict = body if isinstance(body, dict) else {}
@@ -2806,7 +2807,7 @@ class TrafficGenClientServerSection():
                         errors.append(f"{base_interface}: {error_msg}")
                         logger.warning(f"Interface '{base_interface}' reset failed: {error_msg}")
                 else:
-                    error_msg = f"HTTP {response.status_code}: {response.text}"
+                    error_msg = response_reason(response)
                     errors.append(f"{base_interface}: {error_msg}")
                     logger.error(f"Interface '{base_interface}' reset failed: {error_msg}")
 

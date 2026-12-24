@@ -234,11 +234,10 @@ def test_journal_redactor_is_called_when_provided(monkeypatch):
         assert "secret_token_AAAA" not in content
 
 
-def test_journal_redactor_exception_falls_back_to_unredacted(monkeypatch):
-    """If the redactor crashes, we'd rather include the raw
-    journal than skip it entirely (operator can still find the
-    bug, support can scrub by hand). But the failure must be
-    logged."""
+def test_a_text_that_cannot_be_cleaned_is_left_out(monkeypatch):
+    """If the redactor crashes the bundle is still built, and the file is
+    there with a note. The raw text is not: the bundle is sent around, and
+    the text may hold a login token."""
     def fake_run(cmd, *a, **kw):
         if cmd and cmd[0] == "journalctl":
             return mock.Mock(
@@ -252,11 +251,13 @@ def test_journal_redactor_exception_falls_back_to_unredacted(monkeypatch):
         raise RuntimeError("boom")
 
     blob = diag_bundle.build_bundle(journal_redactor=bad_redactor)
-    # Bundle still builds, journal still included.
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
         journal_members = [n for n in tf.getnames()
                            if "journal" in n and "netgen-server" in n]
         assert journal_members
+        text = tf.extractfile(journal_members[0]).read().decode("utf-8")
+    assert "Left out" in text
+    assert "log content" not in text
 
 
 # ─── Collector resilience ───

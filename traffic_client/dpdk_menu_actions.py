@@ -10,6 +10,9 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
+from utils.dpdk_bind_safety import DPDK_DRIVERS
+from utils.dpdk_orchestrator import is_nvidia_card, with_true_iommu
+from utils.server_errors import body_reason, response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -97,7 +100,7 @@ class _DpdkApiWorker(QThread):
                 self.done.emit(None, f"Unsupported HTTP method: {self.method}")
                 return
             try:
-                data = resp.json()
+                data = with_true_iommu(resp.json())
                 if not isinstance(data, dict):
                     data = {"_value": data}
             except Exception:
@@ -467,10 +470,18 @@ class TrafficGenClientDPDKMenuActions():
 
             # IOMMU fix banner — kick off CPU-vendor lookup async so the
             # exact GRUB params are accurate (defaults to "intel" until that returns).
+            from utils.dpdk_orchestrator import part_state
             if not data.get("iommu_enabled", False):
+                # Only a warning when a card here needs it.
+                needed = part_state(data, "iommu_enabled") is False
                 warning_layout = QHBoxLayout()
-                warning_label = QLabel("WARNING: IOMMU is not enabled. Enable in GRUB:")
-                warning_label.setStyleSheet("color: red; font-weight: bold;")
+                warning_label = QLabel(
+                    "WARNING: IOMMU is not enabled. Enable in GRUB:" if needed
+                    else "IOMMU is off. For cards from Intel, Broadcom or "
+                         "AMD, enable in GRUB:")
+                warning_label.setStyleSheet(
+                    "color: red; font-weight: bold;" if needed
+                    else "color: #475569;")
                 warning_layout.addWidget(warning_label)
                 params_label = QLabel("intel_iommu=on iommu=pt")
                 params_label.setFont(QFont("Courier"))
@@ -506,8 +517,14 @@ class TrafficGenClientDPDKMenuActions():
                 
                 # Warning message with Read More button
                 warning_layout = QHBoxLayout()
-                warning_label = QLabel("⚠ VFIO modules are not loaded")
-                warning_label.setStyleSheet("color: orange; font-weight: bold; font-size: 11px;")
+                needed = part_state(data, "vfio_pci_loaded") is False
+                warning_label = QLabel(
+                    "⚠ VFIO modules are not loaded" if needed
+                    else "VFIO modules are not loaded. Only cards from Intel, "
+                         "Broadcom or AMD need them.")
+                warning_label.setStyleSheet(
+                    "color: orange; font-weight: bold; font-size: 11px;"
+                    if needed else "color: #475569; font-size: 11px;")
                 warning_layout.addWidget(warning_label)
                 
                 # Read More button
@@ -831,7 +848,7 @@ class TrafficGenClientDPDKMenuActions():
         try:
             response = requests.get(f"{address}/api/dpdk/status", timeout=3)
             if response.status_code == 200:
-                status_data = response.json()
+                status_data = with_true_iommu(response.json())
                 current_iommu_enabled = status_data.get('iommu_enabled', False)
                 iommu_details = status_data.get('iommu_details', '')
                 
@@ -884,11 +901,17 @@ class TrafficGenClientDPDKMenuActions():
         lines.append(f"\nIOMMU Status: {iommu_status}")
         lines.append(f"  - {iommu_details}")
         
+        # NVIDIA/Mellanox cards need neither IOMMU nor vfio: a warning only
+        # when a card of this server does.
+        from utils.dpdk_orchestrator import vfio_needed
+        prefix = "WARNING: " if vfio_needed(status_data) else ""
         if not iommu_enabled:
             lines.append(f"")
-            lines.append(f"  WARNING: IOMMU is required for vfio-pci binding (Broadcom/Intel/AMD NICs)")
-            lines.append(f"  WARNING: Enable in GRUB: intel_iommu=on iommu=pt (Intel) or amd_iommu=on iommu=pt (AMD)")
-            lines.append(f"  WARNING: Then reboot the server")
+            lines.append(f"  {prefix}IOMMU is required for vfio-pci binding (Broadcom/Intel/AMD NICs)")
+            if not prefix:
+                lines.append(f"  NVIDIA/Mellanox NICs do not need it")
+            lines.append(f"  {prefix}Enable in GRUB: intel_iommu=on iommu=pt (Intel) or amd_iommu=on iommu=pt (AMD)")
+            lines.append(f"  {prefix}Then reboot the server")
         
         # VFIO module status
         vfio_pci_loaded = status_data.get('vfio_pci_loaded', False)
@@ -899,7 +922,7 @@ class TrafficGenClientDPDKMenuActions():
         
         if not vfio_pci_loaded and iommu_enabled:
             lines.append(f"")
-            lines.append(f"  WARNING: VFIO modules are not loaded")
+            lines.append(f"  {prefix}VFIO modules are not loaded")
             lines.append(f"  Manual command (SSH to server):")
             lines.append(f"    sudo modprobe vfio")
             lines.append(f"    sudo modprobe vfio-pci")
@@ -975,7 +998,9 @@ class TrafficGenClientDPDKMenuActions():
                 msg.setWindowTitle("IOMMU Not Enabled")
                 msg.setText("DPDK binding requires IOMMU, which is not enabled on this server.")
                 msg.setInformativeText(
-                    "Use Tools → DPDK → Configure IOMMU... to enable it. The server will need a reboot.\n\n"
+                    "NVIDIA/Mellanox cards need neither IOMMU nor a bind: use them as they are.\n\n"
+                    "For any other card, use Tools → DPDK → ★ Setup DPDK to turn IOMMU on. "
+                    "The server will need a reboot.\n\n"
                     "After IOMMU is on, retry Bind Interface."
                 )
                 msg.setStandardButtons(QMessageBox.Ok)
@@ -997,16 +1022,20 @@ class TrafficGenClientDPDKMenuActions():
                     QMessageBox.warning(self, "Error", f"Failed to get interfaces: HTTP {istatus}")
                     return
                 all_interfaces = idata.get("interfaces", [])
-                # Exclude already-bound interfaces; kernel + unbound devices are bindable.
+                # Exclude already-bound interfaces; kernel + unbound devices are
+                # bindable. NVIDIA cards stay with their Linux driver.
                 bindable = [
                     iface for iface in all_interfaces
-                    if iface.get("driver", "") not in ("vfio-pci", "uio_pci_generic")
+                    if iface.get("driver", "") not in DPDK_DRIVERS
+                    and not is_nvidia_card(iface)
                 ]
                 if not bindable:
                     QMessageBox.information(
                         self, "No Interfaces",
-                        "No interfaces available for DPDK binding.\n\n"
-                        "All interfaces are already bound to DPDK, or no interfaces are available.",
+                        "No interface here has to be bound to DPDK.\n\n"
+                        + ("NVIDIA/Mellanox cards need no bind: use them as they are."
+                           if any(map(is_nvidia_card, all_interfaces)) else
+                           "All interfaces are already bound to DPDK, or no interfaces are available."),
                     )
                     return
 
@@ -1282,7 +1311,7 @@ class TrafficGenClientDPDKMenuActions():
         try:
             response = requests.get(f"{address}/api/dpdk/status", timeout=3)
             if response.status_code == 200:
-                status_data = response.json()
+                status_data = with_true_iommu(response.json())
                 current_iommu_enabled = status_data.get('iommu_enabled', False)
                 iommu_details = status_data.get('iommu_details', '')
                 
@@ -1699,6 +1728,14 @@ If DPDK still fails:
         reboot_checkbox.setCurrentIndex(0)  # Default to reboot
         layout.addWidget(QLabel(""))
         layout.addWidget(reboot_checkbox)
+
+        def offer_reboot(action):
+            # The server restarts only after turning IOMMU on.
+            reboot_checkbox.setCurrentIndex(action)
+            reboot_checkbox.setEnabled(action == 0)
+
+        enable_iommu_checkbox.currentIndexChanged.connect(offer_reboot)
+        offer_reboot(enable_iommu_checkbox.currentIndex())
         
         warning_label = QLabel(
             "WARNING: Server will reboot if you choose to enable IOMMU and reboot.\n"
@@ -1742,12 +1779,6 @@ If DPDK still fails:
         result handler that distinguishes network vs server-side
         errors.
         """
-        payload = {
-            "enable": enable_iommu,
-            "cpu_vendor": cpu_vendor,
-            "reboot": reboot_after,
-        }
-
         # Show confirmation dialog (unchanged — same modal, same wording)
         action = "enable" if enable_iommu else "disable"
         reboot_msg = " and reboot the server" if reboot_after else ""
@@ -1765,7 +1796,19 @@ If DPDK still fails:
 
         if reply != QMessageBox.Yes:
             return
+        self._send_configure_iommu(server_address, enable_iommu, cpu_vendor, reboot_after)
 
+    def _send_configure_iommu(self, server_address, enable_iommu, cpu_vendor,
+                              reboot_after, force=False):
+        payload = {
+            "enable": enable_iommu,
+            "cpu_vendor": cpu_vendor,
+            "reboot": reboot_after,
+        }
+        if reboot_after:
+            payload["confirm"] = "REBOOT"   # the user said yes to exactly this
+        if force:
+            payload["force"] = True
         progress = self._make_dpdk_progress(
             "Configuring IOMMU",
             f"Writing GRUB configuration on {server_address}...",
@@ -1780,6 +1823,17 @@ If DPDK still fails:
 
         def _cb(data, err):
             progress.close()
+            if (not force and isinstance(data, dict)
+                    and data.get("_status_code") == 409 and data.get("can_force")):
+                # Something still runs there. Nothing was changed so far.
+                reply = QMessageBox.question(
+                    self, "The server is in use",
+                    f"{body_reason(data, 409)}\n\nReboot anyway?",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if reply == QMessageBox.Yes:
+                    self._send_configure_iommu(
+                        server_address, enable_iommu, cpu_vendor, reboot_after, force=True)
+                return
             self._handle_iommu_result(server_address, enable_iommu, reboot_after, data, err)
 
         worker.done.connect(_cb)
@@ -1811,20 +1865,17 @@ If DPDK still fails:
             except (TypeError, ValueError):
                 _status = 0
         if _status < 200 or _status >= 300:
-            _body = ""
-            if isinstance(data, dict):
-                _body = str(data.get("_full_text") or "")[:400]
             QMessageBox.warning(
                 self,
                 "IOMMU configure failed (server)",
                 f"Server {server_address} returned HTTP {_status}:\n\n"
-                f"{_body or '(empty body)'}",
+                f"{body_reason(data, _status)}",
             )
             return
         if not (isinstance(data, dict) and data.get("success")):
             _msg = "Unknown error"
             if isinstance(data, dict):
-                _msg = str(data.get("message") or _msg)
+                _msg = str(data.get("error") or data.get("message") or _msg)
             QMessageBox.warning(
                 self,
                 "IOMMU configure failed",
@@ -1842,9 +1893,11 @@ If DPDK still fails:
                 f"After reboot, check DPDK Status to verify IOMMU is enabled.",
             )
         else:
+            # The server knows whether a reboot is still needed.
             QMessageBox.information(
                 self,
                 "Success",
+                data.get("message") or
                 f"IOMMU configuration updated successfully.\n\n"
                 f"GRUB configuration has been modified.\n\n"
                 f"Please reboot the server manually to apply changes:\n"
@@ -1922,8 +1975,9 @@ If DPDK still fails:
             )
             yes_btn = msg_box.addButton("Bind anyway",
                                         QMessageBox.DestructiveRole)
-            msg_box.addButton("Cancel", QMessageBox.RejectRole)
-            msg_box.setDefaultButton(msg_box.buttons()[-1])  # Cancel
+            # buttons() sorts by role, so its last one is "Bind anyway".
+            msg_box.setDefaultButton(
+                msg_box.addButton("Cancel", QMessageBox.RejectRole))
             msg_box.activateWindow()
             msg_box.raise_()
             msg_box.exec()
@@ -1946,6 +2000,10 @@ If DPDK still fails:
             msg_box.raise_()
             if msg_box.exec() == QMessageBox.Yes:
                 self._perform_bind(server_address, interface, force=True)
+            return
+
+        if status_code == 200 and result.get('bound') is False:
+            QMessageBox.information(self, "Not Bound", error_msg)
             return
 
         if status_code == 200 and result.get('success'):
@@ -1984,7 +2042,16 @@ If DPDK still fails:
                 self, "Failed", f"Failed to bind interface: {error_msg}\n\nOutput:\n{output}"
             )
         else:
-            QMessageBox.warning(self, "Error", f"HTTP {status_code}: {full_response}")
+            # A refusal, for example for the management card: the server's
+            # sentence, not its raw answer.
+            from utils.dpdk_orchestrator import answer_error
+            text = f"{interface.get('name')} was not bound. {answer_error(data)}"
+            if result.get("can_force") and result.get("code") in (
+                    "MANAGEMENT_CARD", "NO_PMD"):
+                text += (f"\n\nIf you are sure that you want this, bind it on "
+                         f"the admin page of the server: "
+                         f"{server_address.rstrip('/')}/admin")
+            QMessageBox.warning(self, "Not Bound", text)
     
     def _perform_unbind(self, server_address, interface):
         """Perform unbind operation via API — async; the 60s timeout used to freeze the UI."""
@@ -2080,7 +2147,6 @@ If DPDK still fails:
             return
 
         status_code = (data or {}).get("_status_code", 0)
-        full_text = (data or {}).get("_full_text", "")
         result = {k: v for k, v in (data or {}).items() if not k.startswith("_")}
 
         if status_code == 200:
@@ -2224,7 +2290,10 @@ If DPDK still fails:
                     full_msg += f"\n\nOutput:\n{output}"
                 QMessageBox.warning(self, "Failed", full_msg)
         else:
-            QMessageBox.warning(self, "Error", f"HTTP {status_code}: {full_text}")
+            QMessageBox.warning(
+                self, "Not Unbound" if not is_unbound else "Not Restored",
+                f"{interface_name or pci} was not {'restored' if is_unbound else 'unbound'}.\n\n"
+                f"{body_reason(result, status_code)}")
     
     def _perform_load_modules(self, server_address, refresh_callback=None):
         """Perform VFIO module loading via API."""
@@ -2348,7 +2417,7 @@ If DPDK still fails:
                 else:
                     QMessageBox.warning(self, "Failed", f"Failed to configure hugepages: {result.get('message', 'Unknown error')}")
             else:
-                QMessageBox.warning(self, "Error", f"HTTP {response.status_code}: {response.text}")
+                QMessageBox.warning(self, "Hugepages", f"The hugepages were not set.\n\n{response_reason(response)}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to configure hugepages: {str(e)}")
 

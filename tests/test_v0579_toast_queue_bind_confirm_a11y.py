@@ -16,6 +16,10 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, page, run_page, stream
+
+_ASK_BIND = "await t.click('button[data-act=\"bind\"]'); return t.question();"
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -29,116 +33,74 @@ def _src() -> str:
 
 
 def test_toast_uses_host_container():
-    src = _src()
-    # The new toast() must create/append into a host element.
-    assert "'toast-host'" in src or "id = 'toast-host'" in src
-    idx = src.find("const toast = (msg) =>")
-    assert idx > 0
-    # v0.5.94: window grown from 1500 → 2500 to accommodate the
-    # comment block added to the sticky regex.
-    body = src[idx:idx + 2500]
-    assert "appendChild" in body
-    assert "document.createElement" in body, (
-        "toast() doesn't create individual child nodes"
-    )
+    """Two messages stand next to each other; the second does not replace
+    the first."""
+    assert run_page("toast('one'); toast('two'); return t.toasts();") == \
+        ["one", "two"]
 
 
 def test_toast_sticky_pattern_for_failures():
-    src = _src()
-    idx = src.find("const toast = (msg) =>")
-    # v0.5.94: window grown from 1500 → 2500 to accommodate the
-    # comment block added to the sticky regex.
-    body = src[idx:idx + 2500]
-    # Failures detected by the leading "Failed:" / "✗ " / "⚠ ".
-    assert re.search(r"\^.*failed:.*\|", body, re.IGNORECASE), (
-        "Toast doesn't detect failure-leading patterns"
-    )
-    assert "sticky" in body, "No sticky path for failure toasts"
+    """An error stays until it is closed, and only four are kept."""
+    out = run_page("""
+        toast('it broke', true); await t.advance(600000);
+        const kept = t.toasts(); await t.click('.toast button');
+        const closed = t.toasts();
+        for (let i = 0; i < 9; i++) toast('e' + i, true);
+        return {kept, closed, many: t.toasts().length};
+    """)
+    assert out == {"kept": ["it brokeClose"], "closed": [], "many": 4}
 
 
 def test_toast_auto_dismiss_for_success():
-    src = _src()
-    idx = src.find("const toast = (msg) =>")
-    # v0.5.94: window grown from 1500 → 2500 to accommodate the
-    # comment block added to the sticky regex.
-    body = src[idx:idx + 2500]
-    # 3s timeout on the non-sticky path.
-    assert re.search(r"setTimeout\([^,]+,\s*3000\)", body), (
-        "Success toasts don't auto-dismiss after 3s"
-    )
+    out = run_page("""
+        toast('done'); const a = t.toasts().length; await t.advance(5000);
+        return [a, t.toasts().length];
+    """)
+    assert out == [1, 0]
 
 
 # ─── Bind confirm enrichment (MEDIUM #12) ───
 
 
 def test_bind_confirm_includes_ip_count():
-    src = _src()
-    # The confirm builder reads _ifaceIPs and counts.
-    idx = src.find("if (action === 'bind')")
-    assert idx > 0
-    body = src[idx:idx + 2000]
-    assert "_ifaceIPs" in body
-    assert "ipv4" in body and "ipv6" in body
-    assert "IP address" in body, (
-        "Bind confirm doesn't mention IP addresses"
-    )
+    """The question says how many addresses go away with the card."""
+    out = run_page(_ASK_BIND, cards=[card()], ips={"ens2f0": {
+        "ipv4": ["10.0.0.1/24"], "ipv6": ["2001:db8::1/64"]}})
+    assert "2 addresses on it go away." in out
 
 
 def test_bind_confirm_includes_running_streams_count():
-    src = _src()
-    idx = src.find("if (action === 'bind')")
-    body = src[idx:idx + 2000]
-    assert "_streamSummary" in body or "streamSummary" in body
-    assert "running stream" in body, (
-        "Bind confirm doesn't mention running streams"
-    )
-
-
-def test_stream_summary_stashed_on_wrap():
-    src = _src()
-    # The refreshInterfaces() path must stash streamSummary on
-    # wrap so the click handler can read it.
-    assert "wrap._streamSummary" in src, (
-        "streamSummary not stashed on wrap"
-    )
+    """Streams that send or receive on the card count; one that has already
+    stopped does not."""
+    out = run_page(_ASK_BIND, cards=[card()], streams=[
+        stream("a"), stream("b", interface="ens9", rx_interface="ens2f0"),
+        stream("c", status="Stopped"), stream("d", interface="ens9")])
+    assert "2 running streams on it stop." in out
 
 
 # ─── IP modal a11y (MEDIUM #7) ───
 
 
 def test_ip_modal_escape_closes():
-    src = _src()
-    idx = src.find("function openIpModal(")
-    assert idx > 0
-    body = src[idx:idx + 2500]
-    assert "Escape" in body, (
-        "IP modal doesn't handle Escape"
-    )
-    assert "closeIpModal()" in body
-
-
-def test_ip_modal_focus_trap():
-    src = _src()
-    idx = src.find("function openIpModal(")
-    body = src[idx:idx + 2500]
-    assert "Tab" in body, "No Tab trap in IP modal"
-    # Cycles between first + last focusable.
-    assert "focusables" in body
+    """The window is a <dialog> opened with showModal(): the browser closes
+    it on Escape and keeps the focus inside."""
+    assert '<dialog id="ip-modal"' in page()
+    out = run_page("""
+        const d = t.$('#ip-modal'); let modal = 0;
+        const show = d.showModal; d.showModal = function () { modal++; show.call(this); };
+        await t.click('button[data-act="ips"]'); return [modal, d.open];
+    """, cards=[card()])
+    assert out == [1, True]
 
 
 def test_ip_modal_restores_focus_on_close():
-    src = _src()
-    assert "_modalReturnFocus" in src, (
-        "Modal doesn't track focus to restore"
-    )
-    # close path calls .focus() on the saved element.
-    idx = src.find("function closeIpModal(")
-    # v0.5.94: window grown from 1500 → 2500 to accommodate the
-    # comment block added to the sticky regex.
-    body = src[idx:idx + 2500]
-    assert "_modalReturnFocus" in body and "focus()" in body, (
-        "closeIpModal doesn't restore focus"
-    )
+    """Back to the button of that card, also when the table was drawn again
+    meanwhile."""
+    out = run_page("""
+        await t.click('button[data-key="ens2f1:ips"]'); await refreshInterfaces();
+        await t.click('#ip-modal-close'); return document.activeElement.dataset.key;
+    """, cards=[card(), card("ens2f1", "0000:3b:00.1")])
+    assert out == "ens2f1:ips"
 
 
 def test_ip_modal_input_auto_focused_on_open():

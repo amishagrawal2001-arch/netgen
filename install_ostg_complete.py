@@ -5,6 +5,7 @@ Installs the Netgen traffic generator with all dependencies including Docker and
 """
 
 import os
+import re
 import sys
 import subprocess
 import platform
@@ -109,6 +110,8 @@ class NetgenInstaller:
         # useful when DPDK is already installed system-wide.
         self.install_dpdk = install_dpdk
         self.skip_dpdk_build = skip_dpdk_build
+        # (ok | failed | no-internet | skipped, reason), for the summary.
+        self.dpdk_result = ("skipped", "The install didn't get that far.")
         # Pre-built wheel path (--wheel). When set, _build_wheel skips
         # the `python -m build` step and uses this file. Required for
         # the in-GUI install dialog flow where there's no source tree
@@ -555,7 +558,6 @@ class NetgenInstaller:
                     "work via libibverbs-dev; this only affects "
                     "Mellanox-specific build flags. Add MOFED repo "
                     "and re-run install for full Mellanox dev headers.",
-                    "WARNING",
                 )
         elif pm in ("dnf", "yum"):
             self.run_command(
@@ -570,7 +572,6 @@ class NetgenInstaller:
                 self.log(
                     "libmlx5-devel not available — skipping (no MOFED "
                     "repo configured). Core RDMA install proceeded.",
-                    "WARNING",
                 )
         elif pm == "apk":
             # Alpine bundles libmlx5 into rdma-core; nothing optional.
@@ -591,7 +592,6 @@ class NetgenInstaller:
                 self.log(
                     "libmlx5-devel not available — skipping (no MOFED "
                     "repo configured). Core RDMA install proceeded.",
-                    "WARNING",
                 )
         else:
             self.log(
@@ -650,7 +650,7 @@ class NetgenInstaller:
             if result.returncode == 0:
                 packages_to_install.append(package)
             else:
-                self.log(f"Package {package} not available, skipping", "WARNING")
+                self.log(f"Package {package} not available, skipping")
         
         if packages_to_install:
             # Pre-configure packages to avoid interactive prompts
@@ -662,21 +662,26 @@ class NetgenInstaller:
             try:
                 update_result = self.run_command(f"apt-get update", check=False)
                 if update_result.returncode != 0:
-                    self.log("apt-get update had some issues, but continuing...", "WARNING")
+                    self._log_apt_update_trouble()
                 self._apt_install(" ".join(packages_to_install))
             except subprocess.CalledProcessError as e:
-                self.log(f"Package installation encountered issues: {e}", "WARNING")
+                self.log(f"Package installation failed ({e}); repairing and trying again")
                 # Try to fix broken packages
                 fix_result = self.run_command("apt-get --fix-broken install -y", check=False)
                 if fix_result.returncode != 0:
-                    self.log("Some packages may have dependency issues (e.g., NVIDIA drivers)", "WARNING")
-                    self.log("This is usually non-critical. Continuing with installation...", "WARNING")
+                    self.log("The repair did not solve everything; trying the packages again anyway")
                 # Try installation again, but don't fail if it still has issues
                 retry_result = self._apt_install(" ".join(packages_to_install), check=False)
                 if retry_result.returncode != 0:
                     self.log("Some system packages could not be installed due to dependency conflicts", "WARNING")
                     self.log("This may be due to NVIDIA driver conflicts. Continuing with OSTG installation...", "WARNING")
                 
+    def _log_apt_update_trouble(self):
+        """Nearly always a package source that netgen doesn't need. If one that
+        it does need is broken, installing the package fails and is reported."""
+        self.log("One of this server's package sources did not answer correctly. "
+                 "Continuing with the others.")
+
     def _wait_for_apt_lock(self):
         """Wait for any existing apt/dpkg processes to release the lock.
 
@@ -837,12 +842,12 @@ class NetgenInstaller:
             self._fix_apt_gpg_keys()
             update_result = self.run_command("apt-get update", check=False)
             if update_result.returncode != 0:
-                self.log("apt-get update had some issues, but continuing...", "WARNING")
+                self._log_apt_update_trouble()
             self._apt_install("software-properties-common")
             self.run_command("add-apt-repository -y ppa:deadsnakes/ppa")
             update_result = self.run_command("apt-get update", check=False)
             if update_result.returncode != 0:
-                self.log("apt-get update had some issues after adding PPA, but continuing...", "WARNING")
+                self._log_apt_update_trouble()
             self._apt_install("python3.10 python3.10-venv python3.10-dev python3.10-distutils")
             self._bootstrap_pip_for_python310()
         elif self.system_info["package_manager"] == "dnf":
@@ -970,7 +975,7 @@ class NetgenInstaller:
                 self.log("✓ InfluxData GPG key added successfully")
             except subprocess.CalledProcessError:
                 # Try legacy method as fallback (for older Ubuntu versions)
-                self.log("Trying legacy method for InfluxData GPG key...", "WARNING")
+                self.log("Trying legacy method for InfluxData GPG key...")
                 legacy_cmd = "curl -fsSL https://repos.influxdata.com/influxdb.key | apt-key add -"
                 self.run_command(legacy_cmd, check=False)
         
@@ -1008,7 +1013,7 @@ class NetgenInstaller:
             # Try apt-get update, but continue even if there are warnings
             update_result = self.run_command("apt-get update", check=False)
             if update_result.returncode != 0:
-                self.log("apt-get update had some issues, but continuing...", "WARNING")
+                self._log_apt_update_trouble()
                 # Try to fix GPG keys again and retry
                 self._fix_apt_gpg_keys()
                 self.run_command("apt-get update", check=False)
@@ -1189,7 +1194,7 @@ class NetgenInstaller:
             )
             if result.returncode != 0:
                 # `build` not installed → use legacy bdist_wheel.
-                self.log("python -m build failed; falling back to setup.py bdist_wheel", "WARNING")
+                self.log("python -m build failed; falling back to setup.py bdist_wheel")
                 result = _sp.run(
                     [sys.executable, "setup.py", "bdist_wheel"],
                     cwd=script_dir, capture_output=True, text=True, timeout=300,
@@ -1325,7 +1330,6 @@ class NetgenInstaller:
                     "Pip refused install due to PEP 668 / "
                     "externally-managed-environment; retrying with "
                     "--break-system-packages",
-                    "WARNING",
                 )
                 pip_result = self.run_command(
                     f"{PIP} install --break-system-packages "
@@ -1334,7 +1338,7 @@ class NetgenInstaller:
                 )
                 err = (pip_result.stderr or "") + (pip_result.stdout or "")
             if "uninstall-distutils-installed-package" in err or "Cannot uninstall" in err:
-                self.log("Pip failed due to distutils-installed package conflict; retrying with --ignore-installed", "WARNING")
+                self.log("Pip failed due to distutils-installed package conflict; retrying with --ignore-installed")
                 pip_result = self.run_command(
                     f"{PIP} install {pep668}--force-reinstall --no-deps --ignore-installed {remote_wheel_path}",
                     check=False, capture_output=True,
@@ -1397,7 +1401,6 @@ class NetgenInstaller:
                 self.log(
                     "Deps pass blocked by distutils-installed conflict; "
                     "retrying with --ignore-installed",
-                    "WARNING",
                 )
                 deps_result = self.run_command(
                     f"{PIP} install {pep668}--force-reinstall "
@@ -1764,98 +1767,91 @@ class NetgenInstaller:
         self.log(f"✓ {PRODUCT_NAME} installed successfully")
 
     def install_dpdk_runtime(self):
-        """Install DPDK runtime: apt prereqs + (optionally) build DPDK and tx_worker.
+        """Install DPDK and netgen's DPDK sender with install_dpdk.sh, the same
+        script that the admin console starts.
 
-        Runs the same install_dpdk.sh that the /admin portal's "Install DPDK"
-        button kicks off, just from the install path. Skipped entirely when
-        --no-dpdk was passed; build step skipped (apt-only) when
-        --skip-dpdk-build was passed.
+        netgen works without DPDK, so a failure here doesn't stop the install.
+        The outcome is kept in dpdk_result for the summary at the end: a failed
+        DPDK step used to be one line in the middle of a "successful" install.
 
-        Tolerant of failures — DPDK build can take 15+ min and depends on
-        kernel headers and libibverbs versions. If install_dpdk.sh exits
-        non-zero, we log a clear WARNING and continue. The /admin portal's
-        "Install DPDK" button remains as the operator's manual recourse.
+        --no-dpdk skips this step. With --skip-dpdk-build the script installs
+        the packages, but doesn't compile DPDK.
         """
         if not self.install_dpdk:
+            self.dpdk_result = ("skipped", "The install was started with --no-dpdk.")
             self.log("DPDK install skipped (--no-dpdk).")
             return
 
         script = f"{INSTALL_DIR}/resources/dpdk/install_dpdk.sh"
+        log_path = "/var/log/netgen-install-dpdk.log"
 
-        # Verify the script exists on the target — install_ostg() should have
-        # already deployed it, but guard against partial installs.
+        # install_ostg() should have put the script there.
         check = self.run_command(
-            f"test -x {shlex.quote(script)} && echo OK || echo MISSING",
+            f"test -f {shlex.quote(script)} && echo OK || echo MISSING",
             check=False, capture_output=True,
         )
-        out = (check.stdout or "") if hasattr(check, "stdout") else ""
-        if "OK" not in out:
-            self.log(
-                f"DPDK install skipped: {script} not deployed. "
-                f"Re-run after fixing install_ostg() or use the /admin portal.",
-                "WARNING",
-            )
+        if "OK" not in (check.stdout or ""):
+            self._dpdk_not_installed(f"The script {script} is missing on the server.")
             return
 
+        settings = "AUTO_MODE=1"
+        time_limit = 90 * 60
         if self.skip_dpdk_build:
-            self.log("Installing DPDK apt prerequisites only (--skip-dpdk-build)...")
-            env_prefix = "AUTO_MODE=1 SKIP_BUILD=1"
-            phase_label = "DPDK prereqs"
-            timeout_sec = 600  # 10 min for apt
+            settings += " SKIP_BUILD=1"
+            time_limit = 30 * 60
+            self.log("Installing only the packages that DPDK needs (--skip-dpdk-build)...")
         else:
-            self.log("Installing DPDK runtime (apt prereqs + DPDK build + tx_worker)...")
-            self.log("This will take 10-20 minutes on a fresh box. Tail progress with:")
-            self.log(f"  ssh root@{self.remote_host or '<host>'} 'tail -f /var/log/netgen-install-dpdk.log'")
-            env_prefix = "AUTO_MODE=1"
-            phase_label = "DPDK runtime"
-            timeout_sec = 1800  # 30 min cap
+            self.log("Installing DPDK. This takes 10-40 minutes on a new server.")
+        self.log(f"Complete output on the server: {log_path}")
 
-        # Run the script with stdout+stderr → log file on the target. We use
-        # `script -qc ...` rather than > redirection so install_dpdk.sh's
-        # color/progress output flushes line-by-line into the log even when
-        # not on a TTY. AUTO_MODE=1 makes prompts non-interactive.
-        log_path = "/var/log/netgen-install-dpdk.log"
-        cmd = (
-            f"{env_prefix} bash {shlex.quote(script)} --auto "
-            f"> {shlex.quote(log_path)} 2>&1"
-        )
-        rc = self.run_command(cmd, check=False, timeout=timeout_sec)
-        rc_code = rc.returncode if hasattr(rc, "returncode") else 1
-
-        if rc_code == 0:
-            self.log(f"✓ {phase_label} install completed (log: {log_path})")
-            # Quick sanity check: confirm tx_worker was built (only if we
-            # asked for the build).
-            if not self.skip_dpdk_build:
-                tx_bin = f"{INSTALL_DIR}/resources/dpdk/tx_worker/build/tx_worker"
-                check = self.run_command(
-                    f"test -x {shlex.quote(tx_bin)} && echo OK || echo MISSING",
-                    check=False, capture_output=True,
-                )
-                out = (check.stdout or "") if hasattr(check, "stdout") else ""
-                if "OK" in out:
-                    self.log(f"✓ tx_worker binary present at {tx_bin}")
-                else:
-                    self.log(
-                        f"DPDK install reported success but tx_worker binary "
-                        f"missing at {tx_bin}. Check {log_path} for details.",
-                        "WARNING",
-                    )
+        # The limit is on the server too: ending only our side would leave a
+        # compiler running there. The script says itself how it ended, in its
+        # last line, so the exit code of the pipe doesn't matter.
+        try:
+            self.run_command(
+                f"timeout --kill-after=60 {time_limit} env {settings} "
+                f"bash {shlex.quote(script)} --auto 2>&1 | tee {shlex.quote(log_path)}",
+                check=False, timeout=time_limit + 120,
+            )
+        except subprocess.TimeoutExpired:
+            self._dpdk_not_installed(f"The DPDK installation took longer than {time_limit // 60} minutes and was stopped.")
+            return
+        answer = self.run_command(
+            f"grep -a ^DPDK-RESULT {shlex.quote(log_path)}", check=False, capture_output=True)
+        lines = (answer.stdout or "").strip().splitlines()
+        match = re.match(r"DPDK-RESULT (ok|failed|no-internet|skipped) reason=(.*)", lines[-1]) if lines else None
+        if match is None:
+            self._dpdk_not_installed(f"The DPDK script ended without a result. See {log_path} on the server.")
+        elif match.group(1) == "ok":
+            self.dpdk_result = ("ok", match.group(2).strip())
+            self.log("✓ DPDK is installed")
+        elif match.group(1) == "skipped":
+            # Asked for: the packages are there, DPDK itself is not.
+            self.dpdk_result = ("skipped", "The install was started with --skip-dpdk-build. "
+                                + match.group(2).strip())
+            self.log(match.group(2).strip())
         else:
-            self.log(
-                f"DPDK install exited rc={rc_code}. Continuing with the rest "
-                f"of the install — netgen-server will start fine without DPDK; "
-                f"streams that need it will fall back to the Scapy/kernel path.",
-                "WARNING",
-            )
-            self.log(
-                f"Diagnose with:  ssh root@{self.remote_host or '<host>'} 'tail -200 {log_path}'",
-                "WARNING",
-            )
-            self.log(
-                f"Or retry from the /admin portal once netgen-server is up.",
-                "WARNING",
-            )
+            self._dpdk_not_installed(match.group(2).strip(), match.group(1))
+
+    def _dpdk_not_installed(self, reason: str, state: str = "failed"):
+        self.dpdk_result = (state, reason)
+        self.log(f"DPDK is not installed: {reason}", "WARNING")
+        self.log("The install goes on. netgen works without DPDK, only slower.")
+
+    def _log_dpdk_summary(self, step: int):
+        state, reason = self.dpdk_result
+        if state == "ok":
+            self.log(f"{step}. ✓ DPDK is installed")
+            if reason:      # a card that it can't use yet
+                self.log(f"   {reason}", "WARNING")
+            return
+        self.log(f"{step}. DPDK is NOT installed: {reason}",
+                 "INFO" if state == "skipped" else "WARNING")
+        self.log("   netgen works without it, but can't send at the highest rates.")
+        if state == "no-internet":
+            self.log("   Give the server internet access first.")
+        self.log("   To install it: admin console > Install DPDK, or on the server:")
+        self.log(f"   sudo bash {INSTALL_DIR}/resources/dpdk/install_dpdk.sh --auto")
 
     def install_ai_dependencies(self):
         """Install AI/ML dependencies for AI-powered features"""
@@ -1875,7 +1871,9 @@ class NetgenInstaller:
         pep668 = self._detect_pep668_break_flag()
         for package in ai_packages:
             try:
-                self.run_command(f"pip3 install {pep668}{package}")
+                # In quotes: the shell reads ">=1.24.0" as "write into the
+                # file =1.24.0", and any version was installed.
+                self.run_command(f'pip3 install {pep668}"{package}"')
                 self.log(f"✓ Installed {package}")
             except subprocess.CalledProcessError as e:
                 self.log(f"Failed to install {package}: {e}", "WARNING")
@@ -1884,8 +1882,21 @@ class NetgenInstaller:
         
         # Create AI directories
         self.run_command(f"mkdir -p {INSTALL_DIR}/ai_models")
-        self.log("✓ AI dependencies installed successfully")
+        self.log("AI dependencies done")
     
+    def _pull_ollama_model(self, model: str):
+        """Download one model. A slow line is no reason to say that Ollama
+        itself failed, and the other models may still come through."""
+        try:
+            done = self.run_command(f"ollama pull {model}", check=False, timeout=600).returncode == 0
+            why = "could not be downloaded"
+        except subprocess.TimeoutExpired:
+            done, why = False, "was not downloaded within 10 minutes"
+        if done:
+            self.log(f"✓ {model} downloaded")
+        else:
+            self.log(f"{model} {why}. It is optional; to get it later: ollama pull {model}")
+
     def install_ollama(self):
         """Install Ollama for local LLM support"""
         self.log("Installing Ollama (local LLM)...")
@@ -1921,11 +1932,7 @@ class NetgenInstaller:
                 for model in essential_models:
                     if model not in installed_models:
                         self.log(f"Installing missing model: {model}...")
-                        pull_result = self.run_command(f"ollama pull {model}", check=False, timeout=600)
-                        if pull_result.returncode == 0:
-                            self.log(f"✓ {model} installed successfully")
-                        else:
-                            self.log(f"⚠ Could not install {model} (optional)", "WARNING")
+                        self._pull_ollama_model(model)
                     else:
                         self.log(f"✓ {model} already installed")
                 
@@ -1969,11 +1976,7 @@ class NetgenInstaller:
                 
                 for model in essential_models:
                     self.log(f"Downloading {model}...")
-                    pull_result = self.run_command(f"ollama pull {model}", check=False, timeout=600)
-                    if pull_result.returncode == 0:
-                        self.log(f"✓ {model} downloaded successfully")
-                    else:
-                        self.log(f"⚠ Could not download {model} (this is optional)", "WARNING")
+                    self._pull_ollama_model(model)
                 
                 # Inform about optional larger models
                 self.log("")
@@ -2042,7 +2045,7 @@ class NetgenInstaller:
             if result.returncode == 0:
                 break
             if idx < len(alpine_mirrors) - 1:
-                self.log("Build failed, trying next mirror...", "WARNING")
+                self.log("Build failed, trying next mirror...")
 
         if result and result.returncode != 0:
             self.log("FRR Docker image build failed. OSTG will work but BGP/OSPF/ISIS device containers will be unavailable.", "WARNING")
@@ -2256,10 +2259,10 @@ WantedBy=timers.target
             self.docker_frr_available = False
 
         # Check systemd services
+        # Only these two start by themselves. The client is started by hand and
+        # the cleanup service by its timer, so "not enabled" is right for them.
         services_to_check = [
             "netgen-server.service",
-            "netgen-client.service",
-            "netgen-cleanup.service",
             "netgen-cleanup.timer",
         ]
         for service in services_to_check:
@@ -2294,7 +2297,8 @@ WantedBy=timers.target
             
             # Test FRR functionality
             result = self.run_command(f"docker exec {test_container_name} vtysh -c 'show version'", check=False, capture_output=True)
-            if result.returncode == 0:
+            frr_answers = result.returncode == 0
+            if frr_answers:
                 self.log("✓ FRR daemons are running")
             else:
                 self.log("FRR daemons may not be running properly", "WARNING")
@@ -2327,7 +2331,7 @@ WantedBy=timers.target
                 if isisd_count > 0:
                     daemon_status.append(f"isisd: {isisd_count}")
                 self.log(f"✓ {daemons_running} FRR daemons running ({', '.join(daemon_status)})")
-            else:
+            elif not frr_answers:   # an answer above is the better proof
                 self.log("Could not verify FRR daemons are running", "WARNING")
             
             # Test host networking connectivity
@@ -2335,7 +2339,8 @@ WantedBy=timers.target
             if result.returncode == 0:
                 self.log("✓ Host networking is working (can reach external IPs)")
             else:
-                self.log("Host networking may not be working properly", "WARNING")
+                self.log("The test container can't reach the internet. That is normal on a "
+                         "server without internet access.")
                 
         finally:
             # Cleanup test container
@@ -2574,7 +2579,9 @@ WantedBy=timers.target
             self.install_local()
 
         self.log("=" * 60)
-        self.log(f"{PRODUCT_NAME} installation completed successfully!")
+        self.log(f"{PRODUCT_NAME} installation completed"
+                 + (", but without DPDK (see below)" if self.dpdk_result[0] in ("failed", "no-internet")
+                    else " successfully!"))
         self.log("=" * 60)
         self.log("")
         # Re-check server status so "Next steps" reflects current state (e.g. if server crashed after start)
@@ -2593,7 +2600,8 @@ WantedBy=timers.target
             self.log("3. ✓ Docker FRR image is ready")
         else:
             self.log("3. Docker FRR image not built; BGP/OSPF/ISIS devices unavailable until built.")
-        self.log("4. You can now create devices and configure BGP")
+        self._log_dpdk_summary(4)
+        self.log("5. You can now create devices and configure BGP")
         self.log("")
         self.log("To monitor logs:")
         self.log("  journalctl -u netgen-server -f")

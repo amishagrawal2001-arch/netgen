@@ -239,8 +239,8 @@ def test_allowlist_covers_default_providers():
 
 
 def test_db_restore_uses_connection_backup_not_shutil():
-    """restore_database must call sqlite3 Connection.backup() and
-    remove the WAL/SHM sidecars — not shutil.copy2 (pre-fix). The
+    """restore_database must call sqlite3 Connection.backup() — not
+    shutil.copy2 (pre-fix). The
     string 'shutil.copy2' still appears in the docstring as
     historical context; check the actual call form
     `shutil.copy2(` doesn't occur in executable code."""
@@ -258,8 +258,9 @@ def test_db_restore_uses_connection_backup_not_shutil():
     )
     # The right call.
     assert "src_conn.backup(dst_conn)" in body
-    # And sidecar cleanup.
-    assert "-wal" in body and "-shm" in body
+    # The WAL/SHM files are SQLite's: deleting them loses the rows that
+    # were just restored (tests/test_restore_device_database.py).
+    assert "os.remove" not in body and "os.unlink" not in body
 
 
 # ─── DB F2 migration mark ───
@@ -339,11 +340,6 @@ def test_pyproject_version_at_least_0575():
 
 
 # ─── regression guards ───
-
-
-def test_v0374_admin_upgrade_wheel_card_intact():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.374 (audit admin-upgrade-wheel-card)" in src
 
 
 def test_v0370_health_running_version_intact():

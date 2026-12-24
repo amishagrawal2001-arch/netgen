@@ -48,3 +48,52 @@ def test_worker_there_reports_when_it_was_built(status, tmp_path):
     code, body = status(lambda: str(worker))
     assert code == 200 and body["tx_worker_exists"] is True
     assert body["tx_worker_built"].startswith("2023-11-1")
+
+
+@pytest.fixture
+def client(monkeypatch, tmp_path):
+    import run_tgen_server as srv
+    from utils import hugepages
+    monkeypatch.setattr(hugepages, "SYS_DIR", str(tmp_path))
+    return srv, srv.app.test_client(), tmp_path
+
+
+@pytest.mark.parametrize("part", [
+    "_resolve_dpdk_bind_script", "_get_interfaces_from_sys", "_mark_cards",
+    "admin_status.iommu_state", "admin_status.reboot_reasons"])
+def test_one_missing_part_does_not_take_the_answer_with_it(client, monkeypatch, part):
+    """A client that gets an error here can't set the server up at all."""
+    srv, c, _ = client
+
+    def broken(*_a, **_k):
+        raise RuntimeError("not on this server")
+    monkeypatch.setattr(f"run_tgen_server.{part}", broken)
+    answer = c.get("/api/dpdk/status")
+    assert answer.status_code == 200, answer.get_json()
+    assert {"dpdk_installed", "iommu_enabled", "interfaces", "reboot_needed"} <= set(answer.get_json())
+
+
+@pytest.mark.parametrize("pages, says", [
+    ({2048: 0, 1048576: 16}, (True, 16, "1GB")),
+    ({2048: 1024, 1048576: 16}, (True, 1024, "2MB")),
+    ({2048: 0, 1048576: 0}, (False, 0, "2MB")),
+    ({}, (False, 0, "N/A"))])
+def test_memory_in_pages_of_1_gb_counts(client, pages, says):
+    """The installer and the admin page take them; the client asked for more."""
+    _, c, sys_dir = client
+    for size, n in pages.items():
+        (sys_dir / f"hugepages-{size}kB").mkdir()
+        (sys_dir / f"hugepages-{size}kB" / "nr_hugepages").write_text(f"{n}\n")
+    d = c.get("/api/dpdk/status").get_json()
+    assert (d["hugepages_configured"], d["hugepages_available"], d["hugepage_size"]) == says
+
+
+def test_the_cards_say_which_one_is_the_management_card(client, monkeypatch):
+    srv, c, _ = client
+    card = {"name": "eno1", "pci": "0000:01:00.0", "driver": "tg3",
+            "has_interface": True, "pmd_supported": False}
+    monkeypatch.setattr(srv, "_resolve_dpdk_bind_script", lambda: "/nowhere")
+    monkeypatch.setattr(srv, "_get_interfaces_from_sys", lambda: [dict(card)])
+    monkeypatch.setattr(srv, "_management_ifaces", lambda: {"eno1": "it has the default route"})
+    row = c.get("/api/dpdk/status").get_json()["interfaces"][0]
+    assert row["management"] is True and row["usable"] is False

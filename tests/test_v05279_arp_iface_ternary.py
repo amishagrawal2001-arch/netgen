@@ -34,11 +34,11 @@ def test_vlan_devices_prefer_vlan_subif_over_server_interface():
     body = _endpoint_body()
     # The v0.5.279 rewrite uses a clear if-block.
     assert 'if _vlan and _vlan != "0":' in body
-    # In the vlan-set branch, only vlan<id> is used.
+    # In the vlan-set branch, only the VLAN of the device is used.
     idx = body.find('if _vlan and _vlan != "0":')
     end = body.find("else:", idx)
     vlan_branch = body[idx:end]
-    assert '_iface_for_arp = f"vlan{_vlan}"' in vlan_branch
+    assert '_iface_for_arp = vlan_interface(_vlan, device.get("interface"))' in vlan_branch
     # `server_interface` must NOT appear in the vlan-set branch
     # (that was the pre-fix regression path).
     live_lines = [

@@ -32,6 +32,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, health, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -92,64 +94,50 @@ def test_iface_response_includes_link_field():
 
 
 def test_admin_js_renders_link_under_state_pill():
-    src = _src()
-    # The JS must reference i.link and render carrier states.
-    assert "i.link" in src, (
-        "Admin JS doesn't read i.link from interfaces"
-    )
-    # Up + down + unknown branches all present.
-    assert "link.carrier === true" in src
-    assert "link.carrier === false" in src
-    # Speed conversion: Mbps → Gb/s for >=1000.
-    assert "1000" in src and "Gb/s" in src, (
-        "JS doesn't convert Mbps to Gb/s for fast links"
-    )
-    # Glyph for visual scan.
-    assert "↑" in src and "↓" in src, (
-        "Missing link up/down glyphs"
-    )
+    """Up with its speed, down, and "unknown" are three different things."""
+    def shown(link):
+        return run_page("return t.text('#iface-table-wrap td[data-label=\"State\"]')",
+                        cards=[card(link=link)])
+    assert "Link up, 100 Gb/s" in shown({"carrier": True, "speed_mbps": 100000})
+    assert "Link up, 100 Mb/s" in shown({"carrier": True, "speed_mbps": 100})
+    assert "Link down" in shown({"carrier": False, "speed_mbps": None})
+    assert "Link state unknown" in shown({"carrier": None, "speed_mbps": None})
 
 
 # ─────── Banner: reboot_needed ───────
 
 
 def test_admin_js_renders_reboot_needed_banner():
-    src = _src()
-    # Banner element created dynamically.
-    assert "banner-reboot" in src, (
-        "No reboot banner element"
-    )
-    # Reads d.reboot_needed from /api/admin/health.
-    assert re.search(
-        r"d\.reboot_needed",
-        src,
-    ), "JS doesn't consume d.reboot_needed"
-    # Surfaces the reasons list.
-    assert "reboot_reasons" in src, (
-        "JS doesn't render reboot_reasons"
-    )
-    # Banner has 'reboot required' visible text.
-    assert "reboot required" in src.lower() or "Host reboot required" in src
+    """The banner says why, and that everybody on the server is affected."""
+    show = "return [t.$('#banner-reboot').hidden, t.text('#banner-reboot')];"
+    assert run_page(show) == [True, ""]
+    out = run_page(show, health_answer=health(
+        reboot_needed=True, reboot_reasons=["kernel update", "IOMMU"]))
+    assert out[0] is False
+    assert "needs a reboot to finish a change: kernel update, IOMMU" in out[1]
+    assert "All users of the server are affected" in out[1]
 
 
 # ─────── Banner: install/upgrade in progress ───────
 
 
 def test_admin_js_renders_inflight_banner_for_three_flags():
-    src = _src()
-    # All three in-flight flags from /api/admin/health.
-    assert "d.install_running" in src
-    assert "d.rdma_install_running" in src, (
-        "JS doesn't consume d.rdma_install_running"
-    )
-    assert "d.upgrade_running" in src, (
-        "JS doesn't consume d.upgrade_running"
-    )
-    # Renders the inflight banner.
-    assert "banner-inflight" in src
-    # Mentions destructive blocking.
-    assert "destructive actions are blocked" in src or \
-           "in progress" in src.lower()
+    """While something is installed the page says what, and its buttons that
+    change the server are off, as the text claims."""
+    for flag, text in (("install_running", "DPDK install is running."),
+                       ("rdma_install_running", "RDMA install is running."),
+                       ("upgrade_running", "Upgrade is running.")):
+        out = run_page("""
+            const on = () => t.all('button[data-change]').filter(b => !b.disabled).length;
+            const first = [t.$('#banner-inflight').hidden, t.text('#banner-inflight'), on()];
+            await t.click('#btn-ignore-busy');
+            return [...first, on()];
+        """, health_answer=health(**{flag: True}), extra={
+            f"GET /api/admin/{p}/log": {"json": {"running": True, "log": ""}}
+            for p in ("install_dpdk", "install_rdma", "upgrade_wheel")})
+        assert out[0] is False and text in out[1], flag
+        assert "are off until it ends" in out[1]
+        assert out[2] == 0 and out[3] > 0
 
 
 # ─────── Install lock (HIGH TOCTOU) ───────
@@ -180,7 +168,7 @@ def test_install_dpdk_holds_lock_around_spawn():
     )
     # Inside the lock, re-check the state.
     assert re.search(
-        r"with _ADMIN_INSTALL_LOCK:\s*\n[\s\S]{0,500}?_ADMIN_INSTALL_STATE\.get\([\"']process[\"']\)",
+        r"with _ADMIN_INSTALL_LOCK:\s*\n\s*refused = _install_refusal\(\"dpdk\", False\)",
         body,
     ), "Lock doesn't wrap a re-check of _ADMIN_INSTALL_STATE"
     # Popen is INSIDE the lock context.
@@ -191,7 +179,7 @@ def test_install_dpdk_holds_lock_around_spawn():
     # State set is INSIDE the lock context (must precede the
     # final `return jsonify(...)` AND be after the Popen).
     assert re.search(
-        r'with _ADMIN_INSTALL_LOCK:[\s\S]{0,2000}?_ADMIN_INSTALL_STATE\[[\"\']process[\"\']\]\s*=\s*new_proc',
+        r'with _ADMIN_INSTALL_LOCK:[\s\S]{0,2000}?\n            _install_started\("dpdk", new_proc',
         body,
     ), "_ADMIN_INSTALL_STATE['process'] assignment not under lock"
 

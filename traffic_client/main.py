@@ -44,6 +44,7 @@ from traffic_client.stream_control import TrafficGenClientStreamControl
 from traffic_client.dpdk_menu_actions import TrafficGenClientDPDKMenuActions
 from traffic_client.rdma_menu_actions import TrafficGenClientRDMAMenuActions
 from traffic_client.server_retry_workers import ServerRetryWorker, HealthCheckWorker, ConnectionManager
+from utils import server_login
 from utils.server_manager import ServerManager
 from utils.device_server_migration import DeviceServerMigration
 
@@ -474,6 +475,7 @@ class TrafficGeneratorClient(
             # Create server entry with initial online status (will be updated when tree fetches interfaces)
             server_entry = {"tg_id": tg_id, "address": self.server_url, "online": True}
             self.server_interfaces.append(server_entry)
+            server_login.add(self.server_url)   # load_session() asks it already
             logger.info(f"Using server from command line: {self.server_url} (TG {tg_id})")
             logger.info(f"Skipped loading servers from session.json (only connecting to {self.server_url})")
         
@@ -946,6 +948,13 @@ class TrafficGeneratorClient(
                     )
             # Discard / Save (success or failed) → fall through to
             # the normal close path.
+
+        # The install window may be in the middle of something that ends
+        # with the client; it asks. It has no parent, so it has to be told.
+        install_window = getattr(self, "_install_window", None)
+        if install_window is not None and not install_window.prepare_quit():
+            event.ignore()
+            return
 
         # v0.5.388 (audit devices-tab D4): persist window layout
         # BEFORE the shutdown teardown starts destroying widgets.
@@ -1556,7 +1565,8 @@ class TrafficGeneratorClient(
         dpdk_setup_action.setToolTip(
             "One-click DPDK setup. Surveys the server, runs install → "
             "IOMMU → VFIO → hugepages → NIC bind in sequence. Skips "
-            "already-completed steps. Pauses on reboot.\n\n"
+            "already-completed steps, and IOMMU / VFIO / bind for "
+            "NVIDIA/Mellanox cards. Pauses on reboot.\n\n"
             "Total time: ~5-15 min on a fresh host (most of it is the "
             "DPDK source build).\n\n"
             "First-time / guided alternative: Advanced → Quick Start "
@@ -1888,9 +1898,8 @@ class TrafficGeneratorClient(
         # full install_ostg_complete.py provisioning flow.
         install_server_action = QAction("Install / Upgrade Server...", self)
         install_server_action.setToolTip(
-            "Upload a wheel to upgrade a running netgen-server, OR SSH "
-            "into a fresh Linux host and run install_ostg_complete.py "
-            "(apt + Docker + FRR + DPDK + systemd)."
+            "Upgrade a running netgen server, or install netgen on a "
+            "Linux server over SSH."
         )
         install_server_action.triggered.connect(self.show_install_server_dialog)
         help_menu.addAction(install_server_action)
@@ -1920,11 +1929,13 @@ class TrafficGeneratorClient(
             QMessageBox.warning(self, "Help unavailable", f"Could not open guide: {e}")
 
     def show_install_server_dialog(self):
-        """Open the Install / Upgrade Server dialog (Help menu).
+        """Open the Install / Upgrade Server window (Help menu), or bring
+        it forward. There is one, and it does not block this window: an
+        install goes on while it is closed, and is there again here.
 
-        Pre-fills the Server URL field from the currently-connected server
-        and the auth token from NETGEN_AUTH_TOKEN env, so the common
-        'upgrade the server I'm pointed at' case is one click.
+        Pre-fills the Server URL field from the currently-connected server;
+        the window finds the login for it. So the common 'upgrade the server
+        I'm pointed at' case is one click.
         """
         try:
             from widgets.install_server_dialog import InstallServerDialog
@@ -1952,14 +1963,33 @@ class TrafficGeneratorClient(
         except Exception:
             pass
 
-        default_token = os.environ.get("NETGEN_AUTH_TOKEN", "")
+        window = getattr(self, "_install_window", None)
+        if window is None:
+            window = InstallServerDialog(
+                owner=self,
+                default_server_url=default_url,
+            )
+            window.install_state.connect(self._show_install_state)
+            self._install_window = window
+        else:
+            window.update_defaults(default_url)
+        window.bring_forward()
 
-        dlg = InstallServerDialog(
-            parent=self,
-            default_server_url=default_url,
-            default_auth_token=default_token,
-        )
-        dlg.exec_()
+    def _show_install_state(self, text: str):
+        """"Installing netgen on <host>..." in the status bar while an
+        install runs; a click opens its window."""
+        chip = getattr(self, "_install_chip", None)
+        if chip is None:
+            from PyQt5.QtWidgets import QPushButton
+            chip = QPushButton(self)
+            chip.setFlat(True)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.setToolTip("Show the install")
+            chip.clicked.connect(self.show_install_server_dialog)
+            self.statusBar().addPermanentWidget(chip)
+            self._install_chip = chip
+        chip.setText(text)
+        chip.setVisible(bool(text))
 
     def clear_all_devices_on_server(self):
         """Tools → Clear All Devices — bulk cleanup on the selected server.

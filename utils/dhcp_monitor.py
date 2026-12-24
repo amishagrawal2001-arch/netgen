@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from . import dhcp as dhcp_utils
 from .dhcp import ensure_dhcp_services
+from .vlan_names import own_name
 
 logger = logging.getLogger(__name__)
 
@@ -672,11 +673,10 @@ class DHCPClientMonitor:
                     )
                     dhcp_config = {}
 
-            interface = (
+            interface = own_name(
                 dhcp_config.get("interface")
                 or device.get("server_interface")
-                or device.get("interface")
-            )
+                or device.get("interface"), device)
 
             if not interface:
                 logger.debug("[DHCP MONITOR] No interface found for device %s", device_id)
@@ -756,6 +756,12 @@ class DHCPClientMonitor:
 
                     if snapshot.get("dhcp_state") == "Leased" and snapshot.get("dhcp_running"):
                         self._note_leased(device_id)
+                        try:
+                            dhcp_utils.move_late_default_route(device_id, interface)
+                        except Exception as exc:
+                            logger.warning(
+                                "[DHCP MONITOR] default route of %s not checked: %s",
+                                device_id, exc)
                         continue
 
                     # v0.5.229 (audit B1): don't tear down a dhclient

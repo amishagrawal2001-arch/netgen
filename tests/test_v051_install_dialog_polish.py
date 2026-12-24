@@ -111,27 +111,20 @@ def test_install_mode_indicator_method_exists():
     )
 
 
-# ─────────────────────────── #3 — DPDK flags stripped ─────────────────
+# ─────────────────────────── #3 — DPDK options per kind of package ────
 
 
-def test_dpdk_flags_stripped_for_tarball_install():
-    """--no-dpdk and --skip-dpdk-build are install_ostg_complete.py-
-    specific. bin/netgen-install doesn't recognise them. The click
-    handler must NOT pass them through in tarball mode, and must
-    log a 'ignored' note so the operator knows their checkbox
-    didn't carry forward."""
+def test_dpdk_options_reach_the_installer_that_knows_them():
+    """--no-dpdk / --skip-dpdk-build used to be dropped for a tarball. Now
+    there is one DPDK option for both, each installer gets the flags it
+    knows, and the option only the wheel has is hidden for a tarball.
+    The real worker arguments: test_v05428_github_install_dialog.py
+    (file option) and test_install_window_dpdk.py (the shell)."""
     src = _DIALOG.read_text()
-    # The flags loop must branch on is_tarball_mode
-    assert "is_tarball_mode" in src, (
-        "Click handler doesn't compute is_tarball_mode — no way "
-        "to gate flag-stripping logic on install path."
-    )
-    # And the strip-with-warning must be explicit
-    assert "ignored on tarball install" in src, (
-        "DPDK flags are silently dropped instead of explicitly "
-        "logged as 'ignored on tarball install'. Operator wouldn't "
-        "know their checkbox state didn't carry forward."
-    )
+    m = re.search(r"if not is_tarball:\n([\s\S]+?)self\._launch_install\(", src)
+    assert m, "the wheel's DPDK flags are not limited to the wheel"
+    assert '"--no-dpdk"' in m.group(1) and '"--skip-dpdk-build"' in m.group(1)
+    assert "dpdk=(plan.dpdk if is_tarball else None)" in src
 
 
 # ─────────────────────────── #4 — installer field disabled ────────────
@@ -150,11 +143,9 @@ def test_installer_field_disabled_for_tarball_mode():
         "_refresh_install_mode_indicator doesn't disable "
         "ssh_installer when tarball is selected"
     )
-    # And the DPDK flag widgets — same logic, same UX win.
-    assert "flag_no_dpdk" in method and "flag_skip_dpdk_build" in method, (
-        "_refresh_install_mode_indicator doesn't grey out the DPDK "
-        "flag checkboxes when in tarball mode — operators could "
-        "tick them expecting them to take effect"
+    # And the option that only the wheel installer has.
+    assert "applies = is_wheel and self.pkg_file_rb.isChecked()" in method, (
+        "--skip-dpdk-build is offered for a tarball, where it does nothing"
     )
 
 

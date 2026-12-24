@@ -15,10 +15,38 @@ Covers the bits we can test without spinning up a real server:
 from unittest.mock import MagicMock
 
 import pytest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtCore import QThread
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from widgets.rfc2544_dialog import (RFC2544_FRAME_SIZES, Rfc2544Dialog,
                                     build_rfc2544_html_report)
+
+
+_OWNERS = []
+
+
+@pytest.fixture(autouse=True)
+def _dialog_has_an_owner(qapp, monkeypatch):
+    """The client opens it from its main window. Without one Python cleans it
+    up while its last request still runs, and Qt then calls a function that is
+    gone: PyQt ends the whole test run for that, in a later test file."""
+    if not _OWNERS:
+        _OWNERS.append(QWidget())
+    build, built = Rfc2544Dialog.__init__, []
+
+    def with_owner(self, parent=None, **kwargs):
+        built.append(self)
+        build(self, parent or _OWNERS[0], **kwargs)
+
+    monkeypatch.setattr(Rfc2544Dialog, "__init__", with_owner)
+    yield
+    # An answer that is still to come must not open a message box in a later
+    # test file, where nobody closes it.
+    monkeypatch.setattr("widgets.rfc2544_dialog.QMessageBox", MagicMock())
+    for dialog in built:
+        for thread in dialog.findChildren(QThread):
+            thread.wait(15000)
+    qapp.processEvents()
 
 
 # ────────────────────────────────────────────────────── dialog construction

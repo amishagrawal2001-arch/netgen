@@ -155,3 +155,19 @@ def test_menu_action_class_loads_into_main_window():
     assert hasattr(TrafficGeneratorClient, "show_rdma_blast_flow_dialog")
     assert hasattr(TrafficGeneratorClient, "show_rdma_devices_dialog")
     assert hasattr(TrafficGeneratorClient, "show_rdma_jobs_dialog")
+
+
+def test_closing_the_window_right_after_output_does_not_end_the_client(
+        monkeypatch):
+    """The last line was scrolled to a moment later, by a call that Qt makes
+    also when the text box is gone. PyQt ends the program then."""
+    from PyQt5 import sip
+    from widgets.rdma_blast_flow_dialog import RdmaBlastFlowDialog
+    failed = []
+    monkeypatch.setattr(sys, "excepthook", lambda *a: failed.append(a[1]))
+    d = RdmaBlastFlowDialog("http://10.0.0.1:5050")
+    d._stats_view.append("BW 97 Gb/s")
+    sip.delete(d)
+    for _ in range(3):
+        _app.processEvents()
+    assert failed == []

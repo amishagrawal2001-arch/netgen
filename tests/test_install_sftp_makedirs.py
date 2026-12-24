@@ -34,8 +34,12 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PyQt5")
 
 # Some PyQt5 imports indirectly pull paramiko which isn't available on
-# every test box. Stub it so the import chain doesn't fail.
-sys.modules.setdefault("paramiko", MagicMock())
+# every test box. Stub it so the import chain doesn't fail, but only there:
+# the stub stays for all test files that come after this one.
+try:
+    import paramiko  # noqa: F401
+except ImportError:
+    sys.modules["paramiko"] = MagicMock()
 
 from widgets.install_server_dialog import SshInstallWorker
 

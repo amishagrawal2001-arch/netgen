@@ -27,6 +27,8 @@ if str(REPO) not in sys.path:
 
 from utils.admin_report import build_admin_report_html
 
+from tests._admin_page import run_page
+
 
 # ───── builder fixtures ──────────────────────────────────────────
 
@@ -38,13 +40,14 @@ SAMPLE_HEALTH = {
     "iommu": {"enabled": True,
               "cmdline_excerpt":
                   "BOOT_IMAGE=/vmlinuz intel_iommu=on iommu=pt"},
-    "vfio": {"vfio_pci": True, "vfio_iommu_type1": True},
-    "hugepages": {"by_node": [
-        {"node": 0, "nr_hugepages": 1024,
-         "free_hugepages": 1024, "size_kb": 2048},
-        {"node": 1, "nr_hugepages": 1024,
-         "free_hugepages": 1020, "size_kb": 2048},
-    ]},
+    # As /api/admin/health sends them.
+    "vfio": {"vfio_loaded": True, "vfio_pci_loaded": True},
+    "hugepages": {
+        "total": 2048, "free": 2044,
+        "mounted": True, "mount_point": "/mnt/huge",
+        "per_size": {"2MB": 2048, "1GB": 0},
+        "per_node": {"node0": {"2MB": 1024, "1GB": 0},
+                     "node1": {"2MB": 1024, "1GB": 0}}},
     "tx_worker": {"present": True,
                   "path": "/usr/local/bin/tx_worker"},
     "install_running": False,
@@ -86,12 +89,11 @@ SAMPLE_RDMA = [
 ]
 
 
-SAMPLE_BIND_HISTORY = [
-    {"timestamp": "2026-06-16T22:00:00Z",
-     "pci": "0000:2b:00.0",
-     "from_driver": "mlx5_core", "to_driver": "vfio-pci",
-     "action": "bind"},
-]
+# As /api/admin/bind_history sends it.
+SAMPLE_BIND_HISTORY = {
+    "0000:2b:00.0": {"name": "ens2f0np0", "kernel_driver": "mlx5_core",
+                     "bound_at": "2026-06-16T22:00:00.123456"},
+}
 
 
 SAMPLE_ORPHANS = [
@@ -192,7 +194,8 @@ def test_hugepages_section_renders_per_node_rows():
     assert "node 0" in html
     assert "node 1" in html
     assert "1024" in html
-    assert "2048 kB" in html
+    assert "2MB" in html and "1GB" not in html
+    assert "mounted at /mnt/huge" in html
 
 
 def test_interfaces_section_renders_pcie_and_numa():
@@ -232,7 +235,8 @@ def test_bind_history_section_renders_recent():
         snapshot=_build_full_snapshot(), generated_at="x")
     assert "bind history" in html.lower()
     assert "0000:2b:00.0" in html
-    assert "vfio-pci" in html
+    assert "2026-06-16T22:00:00<" in html
+    assert "ens2f0np0" in html and "mlx5_core" in html
 
 
 def test_orphans_section_renders_when_present_and_skipped_when_empty():
@@ -309,22 +313,16 @@ def test_report_route_fetches_expected_apis():
     assert "/api/streams/orphans" in body
 
 
-def test_admin_page_has_export_report_button():
-    src = (REPO / "run_tgen_server.py").read_text()
-    # Button is in the diagnostics card next to the existing
-    # Export Diagnostics button.
-    assert 'id="btn-export-report"' in src
-    assert "📄 Export Report" in src
-
-
-def test_admin_page_has_export_report_click_handler():
-    src = (REPO / "run_tgen_server.py").read_text()
-    assert "btn-export-report" in src
-    handler_idx = src.find("$('btn-export-report').addEventListener")
-    assert handler_idx > 0
-    handler_body = src[handler_idx:handler_idx + 2000]
-    assert "/api/admin/report.html" in handler_body
-    # Must use the standard download-blob pattern so the operator
-    # actually gets a file in their Downloads dir.
-    assert "URL.createObjectURL" in handler_body
-    assert "a.download" in handler_body
+def test_admin_page_report_button_downloads_the_report():
+    """The operator gets a file, with the name the server gave it, and is
+    told what is in it before sharing it."""
+    out = run_page("""
+        await t.click('#btn-export-report');
+        return {files: t.downloads, note: t.text('#support-card'),
+                got: t.calls.some(c => c.path === '/api/admin/report.html')};
+    """, extra={"GET /api/admin/report.html": {
+        "text": "<html>", "headers": {
+            "Content-Disposition": 'attachment; filename="srv-report.html"'}}})
+    assert out["got"] and out["files"] == ["srv-report.html"]
+    assert "Downloaded srv-report.html" in out["note"]
+    assert "IP addresses" in out["note"]

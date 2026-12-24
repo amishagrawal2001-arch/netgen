@@ -91,10 +91,76 @@ get_binding_recommendation() {
     esac
 }
 
-# Get interface name from PCI address
-get_iface_from_pci() {
-    local pci="$1"
-    ls /sys/bus/pci/devices/"$pci"/net 2>/dev/null | head -n1 || echo ""
+# Names of the interfaces of the card at a PCI address, one per line. In a
+# virtual machine they are one level below it, at <address>/virtio0/net. A
+# card behind a PCI bridge is not at the address of the bridge.
+get_ifaces_from_pci() {
+    local pci="$1" link path
+    for link in /sys/class/net/*/device; do
+        path="$(readlink -f "$link" 2>/dev/null || true)/"
+        [[ "$path" == */"$pci"/* ]] || continue
+        [[ "${path##*/"$pci"/}" =~ [0-9a-f]:[0-9a-f]{2}\.[0-7]/ ]] && continue
+        link="${link%/device}"
+        echo "${link##*/}"
+    done
+}
+
+# 0 for a network card (PCI class 02), 1 for anything else, 2 when nobody can
+# say.
+is_network_card() {
+    local class
+    class=$(cat "/sys/bus/pci/devices/$1/class" 2>/dev/null || true)
+    [[ -n "$class" ]] || return 2
+    [[ "$class" == 0x02* ]]
+}
+
+# Nothing but a network card is touched, also not with --force: without its
+# disk controller the server is gone.
+network_card_only() {
+    local kind=0
+    is_network_card "$1" || kind=$?
+    case "$kind" in
+        0) return 0 ;;
+        1) log_error "$1 is not a network card. Nothing was changed." ;;
+        *) log_error "Could not check whether $1 is a network card. Nothing was changed." ;;
+    esac
+    return 1
+}
+
+# Somebody gave DPDK a device that is not a network card. It goes back to the
+# driver that the kernel chooses, whatever driver the caller names.
+give_back_to_kernel() {
+    local pci="$1" driver="$2" dev="/sys/bus/pci/devices/$1" now
+    log_warning "$pci is not a network card. The kernel chooses its driver."
+    echo "" > "$dev/driver_override" 2>/dev/null || true
+    echo "$pci" > "/sys/bus/pci/drivers/$driver/unbind" 2>/dev/null || true
+    sleep 1
+    # Its driver may not be loaded yet. This is what loads it at boot.
+    modprobe -b "$(cat "$dev/modalias" 2>/dev/null || true)" 2>/dev/null || true
+    echo "$pci" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+    sleep 1
+    now=$(get_kernel_driver "$pci")
+    if [[ "$now" == "$driver" ]]; then
+        log_error "$pci still uses $driver. End the program that uses it, then try again."
+        return 1
+    fi
+    if [[ -z "$now" ]]; then
+        log_warning "Could not return this device. A server reboot is needed."
+        return 0
+    fi
+    log_success "$pci uses $now again"
+}
+
+# Give a card back to the driver it had before a bind that did not work.
+restore_driver() {
+    local pci="$1" driver="$2" iface
+    [[ -n "$driver" ]] || return 0
+    log_info "Trying to restore original driver..."
+    echo "$pci" > /sys/bus/pci/drivers/"$driver"/bind 2>/dev/null || true
+    sleep 1
+    for iface in $(get_ifaces_from_pci "$pci"); do
+        ip link set "$iface" up 2>/dev/null || true
+    done
 }
 
 # Get kernel driver from PCI address
@@ -184,12 +250,14 @@ bind_to_dpdk() {
         log_error "Invalid PCI address format: '$pci' (expected NNNN:NN:NN.N hex)"
         return 1
     fi
+    network_card_only "$pci" || return 1
     
     # Detect NIC type
     local nic_type=$(detect_nic_type "$pci")
     local vendor_id=$(lspci -n -s "$pci" 2>/dev/null | awk '{print $3}' | cut -d: -f1)
     local vendor_name=$(get_nic_vendor_name "$vendor_id")
-    local iface=$(get_iface_from_pci "$pci")
+    local ifaces iface
+    ifaces=$(get_ifaces_from_pci "$pci")
     local current_driver=$(get_kernel_driver "$pci")
     
     log_info "Binding $pci ($vendor_name) to DPDK..."
@@ -204,7 +272,8 @@ bind_to_dpdk() {
     fi
     
     # Check for active routes
-    if [[ -n "$iface" ]] && has_active_routes "$iface"; then
+    for iface in $ifaces; do
+        has_active_routes "$iface" || continue
         if [[ "$force" != "1" ]]; then
             log_warning "Interface $iface has active routes"
             log_error "Binding would disrupt network connectivity"
@@ -213,14 +282,34 @@ bind_to_dpdk() {
         else
             log_warning "Force binding despite active routes..."
         fi
+    done
+    
+    # vfio-pci only takes a card that is in an IOMMU group. Checked before the
+    # card is touched, so it keeps its driver and its addresses.
+    local iommu_group=""
+    if [[ -e "/sys/bus/pci/devices/$pci/iommu_group" ]]; then
+        iommu_group=$(readlink -f "/sys/bus/pci/devices/$pci/iommu_group" 2>/dev/null | xargs basename 2>/dev/null || echo "")
+    fi
+    
+    if [[ -z "$iommu_group" ]]; then
+        if [[ -n "$(ls -A /sys/class/iommu 2>/dev/null)" ]]; then
+            log_error "DPDK cannot take $pci: it is not in an IOMMU group. Nothing was changed."
+        else
+            log_error "DPDK cannot take $pci yet: it is not in an IOMMU group, because IOMMU is off on this server. Turn IOMMU on, reboot the server and bind the card again. Nothing was changed."
+        fi
+        log_info "Check IOMMU status: grep -i iommu /proc/cmdline"
+        log_info "Check IOMMU groups: find /sys/kernel/iommu_groups/ -name \"$pci\""
+        return 1
+    else
+        log_info "Device $pci is in IOMMU group $iommu_group"
     fi
     
     # Bring interface down
-    if [[ -n "$iface" ]]; then
+    for iface in $ifaces; do
         log_info "Bringing interface $iface down..."
         ip link set "$iface" down 2>/dev/null || true
         ip addr flush dev "$iface" 2>/dev/null || true
-    fi
+    done
     
     # Unbind from current driver (if bound)
     local current_bound_driver=$(readlink -f /sys/bus/pci/devices/"$pci"/driver 2>/dev/null | xargs basename 2>/dev/null || echo "")
@@ -303,26 +392,6 @@ bind_to_dpdk() {
         fi
     else
         log_info "vfio-pci module is already loaded"
-    fi
-    
-    # Check if device is in an IOMMU group (required for vfio-pci)
-    local iommu_group=""
-    if [[ -e "/sys/bus/pci/devices/$pci/iommu_group" ]]; then
-        iommu_group=$(readlink -f "/sys/bus/pci/devices/$pci/iommu_group" 2>/dev/null | xargs basename 2>/dev/null || echo "")
-    fi
-    
-    if [[ -z "$iommu_group" ]]; then
-        log_error "Device $pci is not in an IOMMU group"
-        log_error "This usually means IOMMU is not properly enabled or device is not supported"
-        log_info "Check IOMMU status: grep -i iommu /proc/cmdline"
-        log_info "Check IOMMU groups: find /sys/kernel/iommu_groups/ -name \"$pci\""
-        log_info "Trying to restore original driver..."
-        if [[ -n "$current_driver" ]]; then
-            echo "$pci" > /sys/bus/pci/drivers/"$current_driver"/bind 2>/dev/null || true
-        fi
-        return 1
-    else
-        log_info "Device $pci is in IOMMU group $iommu_group"
     fi
     
     # Set driver override before binding (helps with some devices)
@@ -411,10 +480,7 @@ bind_to_dpdk() {
         # Clear driver override on failure
         echo "" > /sys/bus/pci/devices/"$pci"/driver_override 2>/dev/null || true
         
-        log_info "Trying to restore original driver..."
-        if [[ -n "$current_driver" ]]; then
-            echo "$pci" > /sys/bus/pci/drivers/"$current_driver"/bind 2>/dev/null || true
-        fi
+        restore_driver "$pci" "$current_driver"
         return 1
     else
         # Bind command succeeded - verify it actually worked
@@ -435,19 +501,45 @@ bind_to_dpdk() {
             # Clear driver override on failure
             echo "" > /sys/bus/pci/devices/"$pci"/driver_override 2>/dev/null || true
             
-            log_info "Trying to restore original driver..."
-            if [[ -n "$current_driver" ]]; then
-                echo "$pci" > /sys/bus/pci/drivers/"$current_driver"/bind 2>/dev/null || true
-            fi
+            restore_driver "$pci" "$current_driver"
             return 1
         fi
     fi
+}
+
+# Other cards that run on this driver. Unloading it takes them down too,
+# and one of them may be the card everybody is connected through.
+other_cards_on_driver() {
+    local driver="$1" pci="$2" entry
+    for entry in "${NETGEN_SYSFS:-/sys}/bus/pci/drivers/$driver/"*:*:*.*; do
+        if [[ -e "$entry" ]] && [[ "${entry##*/}" != "$pci" ]]; then
+            echo "${entry##*/}"
+        fi
+    done
+    return 0
+}
+
+# Unload and load a driver. Returns 1 without touching it when other cards
+# use it, unless force is 1.
+reload_kernel_driver() {
+    local driver="$1" pci="$2" force="${3:-0}" others
+    others=$(other_cards_on_driver "$driver" "$pci" | tr '\n' ' ')
+    if [[ -n "$others" ]] && [[ "$force" -ne 1 ]]; then
+        log_warning "Not reloading $driver, these cards use it too: $others"
+        return 1
+    fi
+    rmmod "$driver" 2>/dev/null || true
+    sleep 2
+    modprobe "$driver" || log_warning "Failed to reload driver $driver"
+    return 0
 }
 
 # Unbind NIC from DPDK (return to kernel driver)
 unbind_from_dpdk() {
     local pci="$1"
     local kernel_driver="${2:-}"
+    local force="${3:-0}"
+    local reload_skipped=false
 
     check_root
 
@@ -471,6 +563,14 @@ unbind_from_dpdk() {
     if [[ "$current_driver" == "vfio-pci" ]] || [[ "$current_driver" == "uio_pci_generic" ]] || [[ "$current_driver" == "igb_uio" ]]; then
         was_dpdk_bound=true
     fi
+
+    local kind=0
+    is_network_card "$pci" || kind=$?
+    if [[ "$kind" -eq 1 && "$was_dpdk_bound" == true ]]; then
+        give_back_to_kernel "$pci" "$current_driver"
+        return
+    fi
+    network_card_only "$pci" || return 1
     
     log_info "Unbinding $pci ($vendor_name) from DPDK..."
     
@@ -587,11 +687,7 @@ unbind_from_dpdk() {
         # If binding failed and this is a Broadcom NIC, try more aggressive recovery
         if [[ $bind_retry -eq 0 ]] && [[ "$is_broadcom" == true ]] && [[ -z "$bound_driver" ]]; then
             log_info "First bind attempt failed for Broadcom NIC, trying driver reload..."
-            rmmod "$kernel_driver" 2>/dev/null || true
-            sleep 2
-            modprobe "$kernel_driver" || {
-                log_warning "Failed to reload driver, continuing with next attempt..."
-            }
+            reload_kernel_driver "$kernel_driver" "$pci" "$force" || reload_skipped=true
             sleep 2
         elif [[ $bind_retry -eq 1 ]] && [[ "$is_broadcom" == true ]] && [[ -z "$bound_driver" ]]; then
             log_info "Second bind attempt failed for Broadcom NIC, trying PCI reset..."
@@ -635,11 +731,7 @@ unbind_from_dpdk() {
             fi
             
             # Reload driver after PCI reset (give it more time)
-            rmmod "$kernel_driver" 2>/dev/null || true
-            sleep 2
-            modprobe "$kernel_driver" || {
-                log_warning "Failed to reload driver after PCI reset..."
-            }
+            reload_kernel_driver "$kernel_driver" "$pci" "$force" || reload_skipped=true
             sleep 3  # Wait longer for driver to be ready
             
             # Check dmesg for firmware errors before retrying
@@ -674,7 +766,7 @@ unbind_from_dpdk() {
         local iface=""
         local retry_count=0
         while [[ $retry_count -lt 5 ]] && [[ -z "$iface" ]]; do
-            iface=$(ls /sys/bus/pci/devices/"$pci"/net/ 2>/dev/null | head -1 || echo "")
+            iface=$(get_ifaces_from_pci "$pci" | sed -n 1p)
             if [[ -z "$iface" ]]; then
                 sleep 0.5
                 retry_count=$((retry_count + 1))
@@ -741,7 +833,7 @@ unbind_from_dpdk() {
             local iface_retry=0
             while [[ $iface_retry -lt 10 ]] && [[ -z "$iface" ]]; do
                 sleep 1
-                iface=$(ls /sys/bus/pci/devices/"$pci"/net/ 2>/dev/null | head -1 || echo "")
+                iface=$(get_ifaces_from_pci "$pci" | sed -n 1p)
                 if [[ -n "$iface" ]]; then
                     log_info "Interface $iface detected after $((iface_retry + 1)) second(s)"
                     ip link set "$iface" up 2>/dev/null || true
@@ -785,6 +877,9 @@ unbind_from_dpdk() {
         
         return 0
     else
+        if [[ "$reload_skipped" == true ]]; then
+            log_warning "Could not return this card. A server reboot is needed."
+        fi
         # Bind failed or device not bound to expected driver
         # If we successfully unbound from DPDK, consider it a partial success
         if [[ "$was_dpdk_bound" == true ]] && [[ -z "$bound_driver" ]]; then
@@ -966,7 +1061,9 @@ Commands:
   show                    Alias for status
 
 Options:
-  --force                 Force binding even if routes exist
+  --force                 bind: go on even if routes exist
+                          unbind: reload the driver even if that takes
+                          other cards down
   --kernel-driver <drv>   Specify kernel driver for unbind (auto-detected if not specified)
   --help, -h              Show this help
 
@@ -1031,12 +1128,17 @@ main() {
             shift
             local pci=""
             local kernel_driver=""
+            local force=0
             
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --kernel-driver)
                         kernel_driver="$2"
                         shift 2
+                        ;;
+                    --force)
+                        force=1
+                        shift
                         ;;
                     --help|-h)
                         usage
@@ -1057,7 +1159,7 @@ main() {
                 exit 1
             fi
             
-            unbind_from_dpdk "$pci" "$kernel_driver"
+            unbind_from_dpdk "$pci" "$kernel_driver" "$force"
             ;;
             
         status|show)

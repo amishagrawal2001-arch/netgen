@@ -33,6 +33,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
 
 _SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
 
@@ -116,31 +118,19 @@ def test_interfaces_response_includes_card_model():
     """The /api/dpdk/interfaces response items must include a
     `card_model` field."""
     src = _src()
-    # Look for the dpdk_interfaces handler's append call.
+    # Every row is made in one place, however the card was found.
     m = re.search(
-        r"interfaces\.append\(\{[\s\S]+?\"card_model\":\s*_detect_nic_model\(pci\)",
+        r"def _card_row\([\s\S]+?\"card_model\":\s*_detect_nic_model\(pci\)",
         src,
     )
-    assert m, (
-        "interfaces.append() doesn't include card_model field"
-    )
+    assert m, "_card_row() doesn't include card_model field"
 
 
 def test_admin_html_renders_card_model_under_vendor():
-    """The iface table's vendor cell renders `card_model` as a
-    second muted line."""
-    src = _src()
-    assert "i.card_model" in src, (
-        "Admin JS doesn't reference i.card_model"
-    )
-    # The cell uses a muted span when card_model is present.
-    assert re.search(
-        r"cardModel\s*\?\s*`\$\{escapeHtml\(vendor\)\}<br>",
-        src,
-    ), (
-        "Vendor cell doesn't fold card_model in as a muted "
-        "second line"
-    )
+    """Maker and model are shown for each card."""
+    out = run_page("return t.text('#iface-table-wrap tbody td')",
+                   cards=[card(card_model="BCM57508")])
+    assert "Broadcom BCM57508" in out
 
 
 def test_pyproject_version_at_least_0573():

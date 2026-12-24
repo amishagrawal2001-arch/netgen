@@ -2,14 +2,14 @@
 
 From the v0.5.91 admin-console audit:
 
-  H4 — `_iface_action_safety_check` had
+  H4 — the check before "down" and "reset" had
         `except Exception: pass` around the stream-tracker
         query. If the tracker was broken, the safety check
         silently reported "no active streams" and allowed a
         down on a NIC with running streams.
 
-        Fix: fail SAFE — return 503 + "use force=true to
-        override" so the operator gets an explicit signal.
+        Fix: fail SAFE — refuse, and let force go on, so the
+        operator gets an explicit signal.
 
   H5 — `_ethtool_full_dump` returned text-with-error-marker
         (`"(ethtool returned rc=2: ...)"`) as the stdout value.
@@ -41,6 +41,8 @@ from unittest import mock
 
 import pytest
 
+from tests._admin_page import card, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -53,25 +55,25 @@ def _src() -> str:
 # ─── Source-level checks (H4, H5, H7) ───
 
 
-def test_safety_check_fails_safe_on_tracker_error():
-    src = _src()
-    m = re.search(
-        r"def _iface_action_safety_check[\s\S]+?(?=\ndef [a-z_])",
-        src,
-    )
-    body = m.group(0)
-    # Pre-fix had `except Exception: pass`; new code returns
-    # 503 + "use force=true".
-    assert re.search(
-        r"return\s*\(\s*$\s*f?\"stream tracker unavailable",
-        body,
-        re.MULTILINE,
-    ) or "stream tracker unavailable" in body, (
-        "safety check still silently passes on tracker errors"
-    )
-    assert "503" in body
-    # Logs the warning so operator can see in journal.
-    assert "logging.warning" in body or "logging.info" in body
+def test_safety_check_fails_safe_on_tracker_error(
+        client, monkeypatch, caplog):
+    """Not knowing whether streams run is not the same as none running."""
+    c, server = client
+
+    class Broken:
+        def get_stream_stats(self):
+            raise RuntimeError("tracker is broken")
+
+    monkeypatch.setattr(server, "stream_tracker", Broken())
+    monkeypatch.setattr(server, "_management_card_refusal",
+                        lambda *a, **k: None)
+    with mock.patch.object(server, "_run_ip_link",
+                           side_effect=AssertionError("not to be called")):
+        r = c.post("/api/admin/iface/eth0/down")
+    assert r.status_code == 409
+    assert "could not check" in r.get_json()["error"]
+    # The journal says why.
+    assert "tracker is broken" in caplog.text
 
 
 def test_full_dump_returns_structured_section():
@@ -90,18 +92,34 @@ def test_full_dump_returns_structured_section():
 
 
 def test_drawer_handles_structured_sections():
-    src = _src()
-    idx = src.find("async function ifaceDetailsToggle(")
-    assert idx > 0
-    # v0.5.105: the drawer body grew (Live counters tile + RX-drop
-    # surfacing). Widen the window so the test sees the entire
-    # function, not a truncated slice.
-    body = src[idx:idx + 12000]
-    # JS reads either {stdout, error} or backward-compat raw string.
-    assert "_sec.stdout" in body
-    assert "_sec.error" in body
-    # Error sections render with a different color hint.
-    assert "var(--bad)" in body or "color: #b91c1c" in body or "muted" in body
+    """A part of the details that failed says why; the others are shown."""
+    out = run_page("""
+        await t.click('button[data-act="details"]'); return t.text('.details-row');
+    """, cards=[card()], extra={
+        "GET /api/admin/iface/ens2f0/details": {"json": {"sections": {
+            "link": {"stdout": "Speed: 100G", "error": None},
+            "ring": {"stdout": "", "error": "timed out"},
+            "stats": "plain text of older servers"}}}})
+    for text in ("Speed: 100G", "Buffers timed out",
+                 "plain text of older servers"):
+        assert text in out
+
+
+def test_half_done_reset_points_at_the_button_that_helps():
+    """The card is off now. The page names the button that turns it on and
+    opens the menu it is in."""
+    out = run_page("""
+        await t.click('button[data-act="reset"]'); await t.click('#ask-ok');
+        const says = t.toasts().pop(); await t.advance(700);
+        return [says, t.$('details[data-more="ens2f0"]').open];
+    """, cards=[card()], extra={"POST /api/admin/iface/ens2f0/reset": {
+        "status": 500, "json": {
+            "code": "IFACE_RESET_HALF_DONE", "recoverable_via": "iface_up",
+            "error": "ens2f0 is now down but `up` failed: x. Click the "
+                     "\u2191 button in the row to retry."}}})
+    assert 'Press "Turn on" under "More".' in out[0]
+    assert "Click the" not in out[0]
+    assert out[1] is True
 
 
 def test_reset_failure_points_at_up_button():
@@ -144,6 +162,9 @@ def client(tmp_path_factory):
     server = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(server)
     server.app.config["TESTING"] = True
+    # The management card check runs `ip`; it has its own tests.
+    server._management_card_refusal = lambda *_a, **_k: None
+    server._main_card_name = lambda name: name
     return server.app.test_client(), server
 
 
@@ -167,8 +188,9 @@ def test_iface_down_refuses_without_force_on_default_route(client):
     # Mock the safety check to claim eth0 carries the default
     # route.
     with mock.patch.object(
-        server, "_iface_action_safety_check",
-        return_value=("eth0 carries the default route. ...", 409),
+        server, "_card_streams_refusal",
+        return_value={"error": "A stream uses eth0.",
+                      "code": "IFACE_DOWN_UNSAFE", "can_force": True},
     ), mock.patch.object(
         server, "_run_ip_link",
         return_value=(True, "", ""),
@@ -189,12 +211,12 @@ def test_iface_down_force_true_skips_safety_check(client):
     # the check entirely.
     safety_called = []
 
-    def _fake_safety(iface, action):
-        safety_called.append((iface, action))
-        return ("would refuse", 409)
+    def _fake_safety(names, *_a, **_k):
+        safety_called.append(names)
+        return {"error": "would refuse", "code": "IFACE_DOWN_UNSAFE"}
 
     with mock.patch.object(
-        server, "_iface_action_safety_check",
+        server, "_card_streams_refusal",
         side_effect=_fake_safety,
     ), mock.patch.object(
         server, "_run_ip_link",
@@ -218,8 +240,8 @@ def test_iface_reset_runs_down_then_up(client):
         return (True, "", "")
 
     with mock.patch.object(
-        server, "_iface_action_safety_check",
-        return_value=(None, 0),
+        server, "_card_streams_refusal",
+        return_value=None,
     ), mock.patch.object(
         server, "_run_ip_link",
         side_effect=_fake_link,
@@ -246,8 +268,8 @@ def test_iface_reset_down_ok_up_failed_returns_recovery_hint(client):
         return (False, "", "RTNETLINK answers: Device or resource busy")
 
     with mock.patch.object(
-        server, "_iface_action_safety_check",
-        return_value=(None, 0),
+        server, "_card_streams_refusal",
+        return_value=None,
     ), mock.patch.object(
         server, "_run_ip_link",
         side_effect=_fake_link,

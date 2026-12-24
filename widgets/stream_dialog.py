@@ -87,8 +87,9 @@ backend to saturate 100G / 400G line rate.</p>
       if missing; tail the log inline.</li>
   <li><b>Hugepages allocated</b> — Card "Hugepages". Allocate 4–8 GB on the NIC's
       NUMA node (1G pages preferred).</li>
-  <li><b>IOMMU enabled</b> — required for <code>vfio-pci</code> binding. The portal
-      detects and offers a one-click GRUB toggle (reboot needed).</li>
+  <li><b>IOMMU enabled</b> — required for <code>vfio-pci</code> binding, so not for
+      Mellanox cards. The portal detects and offers a one-click GRUB toggle
+      (reboot needed).</li>
   <li><b>NIC ready:</b>
     <ul>
       <li><b>Mellanox (mlx5):</b> no bind needed — DPDK uses <code>mlx5_core</code>
@@ -506,8 +507,8 @@ the IOMMU GRUB cmdline. Reboot if prompted.</p>
 <tr><td>Server OS</td><td>Ubuntu 22.04 / 24.04</td></tr>
 <tr><td>Server disk</td><td>4 GB</td></tr>
 <tr><td>Server RAM</td><td>4 GB (8 GB recommended)</td></tr>
-<tr><td>Server NIC</td><td>Any with DPDK PMD. Mellanox / Broadcom / AMD
-    bifurcate (no bind). Intel needs vfio bind.</td></tr>
+<tr><td>Server NIC</td><td>Any with DPDK PMD. NVIDIA/Mellanox: no bind,
+    no IOMMU. Intel / Broadcom / AMD: vfio bind and IOMMU.</td></tr>
 <tr><td>Client OS</td><td>macOS 12+ / Windows 10+ / any modern Linux</td></tr>
 <tr><td>Network</td><td>Outbound HTTPS for apt + DPDK source
     (only during DPDK install step)</td></tr>
@@ -534,7 +535,8 @@ DPDK Ready</b>. The wizard:</p>
     + sysctl)</li>
 <li>Builds <code>tx_worker</code> + installs to
     <code>/usr/local/bin/tx_worker</code></li>
-<li>Configures IOMMU GRUB cmdline if missing → prompts reboot</li>
+<li>Configures IOMMU GRUB cmdline if missing → prompts reboot
+    (not for NVIDIA/Mellanox cards)</li>
 </ol>
 
 <p>Total time on a fresh Ubuntu 24.04 box: 10–15 minutes (most
@@ -592,17 +594,22 @@ rm -rf ~/.config/netgen-client
 
 <h2>Auth (optional)</h2>
 
-<p>By default the server is open. To require a bearer token, drop
-in a systemd override:</p>
+<p>By default the server is open. To require a token, run this on the
+server:</p>
 
-<pre>sudo mkdir -p /etc/systemd/system/netgen-server.service.d
-sudo tee /etc/systemd/system/netgen-server.service.d/auth.conf &lt;&lt;EOF
-[Service]
-Environment=NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)
-EOF
+<pre>DROPIN=/etc/systemd/system/netgen-server.service.d
+sudo mkdir -p /etc/netgen $DROPIN
+sudo install -m 600 /dev/null /etc/netgen/auth.env          # only root can read it
+echo "NETGEN_AUTH_TOKEN=$(openssl rand -hex 32)" | sudo tee /etc/netgen/auth.env
+printf '[Service]\nEnvironmentFile=/etc/netgen/auth.env\n' | sudo tee $DROPIN/auth.conf
 sudo systemctl daemon-reload &amp;&amp; sudo systemctl restart netgen-server</pre>
 
-<p>Clients pass <code>Authorization: Bearer &lt;token&gt;</code> headers.
+<p>The fourth line prints the token. Enter it under <b>Auth token</b> when
+you add the server, or set the same <code>NETGEN_AUTH_TOKEN</code> on the
+computer where you start the client. Do not write <code>$(...)</code> into
+the systemd file itself: systemd does not run it.</p>
+
+<p>Other callers pass <code>Authorization: Bearer &lt;token&gt;</code> headers.
 Per-endpoint role gating (admin / operator / viewer) is enforced
 by <code>@require_role</code>.</p>
 
@@ -751,9 +758,9 @@ companion — see §20.</p>
       <td>Stop + start a stream in one call.</td></tr>
   <tr><td class="method">GET</td> <td><code>/api/streams/stats</code></td>
       <td>Live per-stream stats (tx/rx counts, rates, status).</td></tr>
-  <tr><td class="method">GET</td> <td><code>/api/streams/load</code></td>
+  <tr><td class="method">POST</td><td><code>/api/streams/load</code></td>
       <td>Persisted streams from the SQLite stream database.</td></tr>
-  <tr><td class="method">GET</td> <td><code>/api/streams/save</code></td>
+  <tr><td class="method">POST</td><td><code>/api/streams/save</code></td>
       <td>Force a sync of the in-memory stream tracker to disk.</td></tr>
   <tr><td class="method">GET</td> <td><code>/api/interfaces</code></td>
       <td>Per-interface kernel netdev counters + link state.</td></tr>
@@ -770,9 +777,8 @@ companion — see §20.</p>
       <td>Confirm a NIC is functionally usable by DPDK (EAL probe).</td></tr>
   <tr><td class="method">POST</td><td><code>/api/dpdk/hugepages</code></td>
       <td>Allocate hugepages. Schema:
-          <code>{"num_pages": N, "page_size": "2MB"}</code>. <b>v0.3.11:</b>
-          server accepts <code>"2MB"</code> only; <code>"1GB"</code>
-          requires kernel boot-time reservation.</td></tr>
+          <code>{"num_pages": N, "page_size": "2MB"}</code>, or
+          <code>"1GB"</code> where the server has pages of that size.</td></tr>
   <tr><td class="method">POST</td><td><code>/api/dpdk/iommu</code></td>
       <td>Enable IOMMU on the host (reboot required to take effect).</td></tr>
   <tr><td class="method">POST</td><td><code>/api/dpdk/load_modules</code></td>
@@ -1412,8 +1418,8 @@ curl -X POST http://&lt;server&gt;:5050/api/dpdk/unbind \
 <code>"2MB"</code> or <code>"1GB"</code>). Earlier clients sent
 <code>count</code>/<code>size_kb</code> which the server silently
 ignored — hugepages never allocated, DPDK init failed downstream.
-Server currently allocates <code>"2MB"</code> only at runtime;
-<code>"1GB"</code> needs a kernel boot-time reservation.</p>
+Pages of <code>"1GB"</code> need a free piece of memory of that size,
+so ask for them soon after a start of the server.</p>
 
 <h3>Bind history <span class="muted">(GUI helper for vfio-bound NICs)</span></h3>
 <pre>curl http://&lt;server&gt;:5050/api/admin/bind_history
@@ -1844,10 +1850,10 @@ endpoints still gate on token presence but don't role-check yet
      http://&lt;server&gt;:5050/api/interfaces</code></pre>
 
 <h3>Client (GUI)</h3>
-<p>Set <code>NETGEN_AUTH_TOKEN</code> in the environment before launching
-the client; a bootstrap hook in <code>run_tgen_client.py</code> auto-
-injects the header into every <code>requests.{get,post,put,…}</code>
-call so the existing 100+ HTTP sites Just Work.</p>
+<p>Enter the token under <b>Auth token</b> when you add the server, or set
+<code>NETGEN_AUTH_TOKEN</code> in the environment before launching the
+client. The client sends it with every request to the servers in its list,
+and to no other address.</p>
 
 <h3>What's still not handled</h3>
 <p>No CORS preflight handling. No rate limiting. Tokens are shared
@@ -3149,7 +3155,7 @@ need both.</p>
       <td>~15 min</td><td>Yes — IOMMU</td></tr>
   <tr><td>DPDK on Mellanox</td>
       <td>Setup RDMA <b>first</b>, then Setup DPDK</td>
-      <td>~17 min</td><td>Yes — IOMMU</td></tr>
+      <td>~17 min</td><td>No</td></tr>
   <tr><td>Just packet emulation (scapy / Flask)</td>
       <td>— skip Phase 3</td><td>0</td><td>No</td></tr>
 </table>
@@ -4341,7 +4347,8 @@ inside the container:</p>
       <td>UDP + IPv4 only (TCP / ICMP / IPv6 / MPLS / QinQ fall
           back to Scapy — <em>surfaced explicitly</em> since 0.2.75
           as a Start-time warning + Engine column annotation). Needs
-          hugepages + IOMMU + NIC bound to <code>vfio-pci</code>
+          hugepages, and for cards other than Mellanox also IOMMU + NIC
+          bound to <code>vfio-pci</code>
           (Mellanox uses <code>mlx5</code> direct). One-click admin
           UI handles all of this.</td></tr>
 </table>
@@ -6569,11 +6576,27 @@ class AddStreamDialog(QDialog):
                 mw = mw.parent() if hasattr(mw, "parent") else None
             chip = getattr(mw, "dpdk_chip", None) if mw else None
             state = chip.state() if chip and hasattr(chip, "state") else "gray"
+            payload = (chip.last_payload()
+                       if chip and hasattr(chip, "last_payload") else {})
         except Exception:
-            state = "gray"
+            state, payload = "gray", {}
 
         if state == "green":
-            self._dpdk_not_ready_banner.hide()
+            # DPDK itself is complete. The card of this stream may still
+            # need more, and the dialog must not hide that.
+            from utils.dpdk_orchestrator import card_hint
+            hint = card_hint(payload) if payload else ""
+            if not hint:
+                self._dpdk_not_ready_banner.hide()
+                return
+            self._dpdk_not_ready_banner.setText(
+                f"<b>DPDK is installed</b> on the selected server. {hint} "
+                f"Without that, a stream on such a card falls back to "
+                f"Scapy.<br/>"
+                f"<a href='make-ready'>Open Make DPDK Ready…</a> to set up "
+                f"such a card."
+            )
+            self._dpdk_not_ready_banner.show()
             return
         if state == "gray":
             # No server selected / poll failed — don't shout. The
@@ -6582,12 +6605,13 @@ class AddStreamDialog(QDialog):
             return
 
         if state == "amber":
+            from utils.dpdk_orchestrator import missing_parts
+            missing = ", ".join(missing_parts(payload)) or "not known"
             msg = (
-                "<b>⚠ DPDK is partially set up</b> on the selected "
-                "server (missing one or more of hugepages / IOMMU / "
-                "vfio-pci). Some NICs (Mellanox mlx5) work anyway, "
-                "but Intel/Broadcom NICs will fall back to Scapy.<br/>"
-                "<a href='make-ready'>Open Make DPDK Ready…</a> to fix."
+                f"<b>⚠ DPDK is partially set up</b> on the selected "
+                f"server. Missing: {missing}. Streams on its cards will "
+                f"fall back to Scapy.<br/>"
+                f"<a href='make-ready'>Open Make DPDK Ready…</a> to fix."
             )
         else:  # red
             msg = (

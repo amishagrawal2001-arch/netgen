@@ -32,6 +32,7 @@ Design rules:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -109,40 +110,317 @@ def recommended_hugepages(total_ram_bytes: Optional[int] = None) -> int:
     return DEFAULT_HUGEPAGES_2MB
 
 
-def is_dpdk_ready(status: Dict[str, Any]) -> bool:
-    """True iff ``/api/dpdk/status`` reports that every prerequisite
-    is satisfied AND at least one NIC is bound. The 'at least one
-    bound NIC' is the gate that lets a stream actually transmit;
-    everything else is necessary-but-not-sufficient.
+def with_true_iommu(answer: Any) -> Any:
+    """An answer of /api/dpdk/status in which iommu_enabled is what the
+    kernel does. A server says there also "enabled" when it was only asked
+    for at boot, for released clients, and the truth in iommu_active."""
+    if isinstance(answer, dict) and "iommu_active" in answer:
+        answer["iommu_enabled"] = answer["iommu_active"]
+    return answer
 
-    Used by the orchestrator UIs to short-circuit the wizard when
-    the operator clicks 'Make Ready' on a server that's already
-    set up. Returns immediately with a 'You're good to go' message
-    instead of opening an empty progress dialog.
-    """
-    if not status:
-        return False
-    must_be_true = [
-        "dpdk_installed",
-        "tx_worker_exists",
-        "hugepages_configured",
-        "iommu_enabled",
-        "vfio_pci_loaded",
-        "vfio_loaded",
-    ]
-    for key in must_be_true:
-        if not status.get(key):
-            return False
-    # At least one interface bound to vfio-pci. The status payload's
-    # interfaces list is whatever the server's dpdk-devbind parser
-    # returned — each entry's `driver` field tells us the binding.
-    interfaces = status.get("interfaces") or []
-    bound = [
-        i for i in interfaces
+
+# What DPDK itself needs on a server, whatever card is used: the key of
+# /api/dpdk/status and the words for people.
+_SOFTWARE_PARTS = (
+    ("dpdk_installed", "the DPDK libraries"),
+    ("tx_worker_exists", "the DPDK sender (tx_worker)"),
+    ("hugepages_configured", "reserved memory (hugepages)"),
+)
+# What only a card needs that must leave its Linux driver. NVIDIA/Mellanox
+# cards keep theirs and need none of it.
+_VFIO_PARTS = (
+    ("iommu_enabled", "IOMMU"),
+    ("vfio_loaded", "vfio"),
+    ("vfio_pci_loaded", "vfio-pci"),
+)
+VFIO_PART_KEYS = tuple(key for key, _ in _VFIO_PARTS)
+ONLY_VFIO_CARDS = "only cards from Intel, Broadcom or AMD need it"
+
+
+def missing_software(status: Optional[Dict[str, Any]]) -> List[str]:
+    """What DPDK itself still needs on this server, in plain words. Empty:
+    the software is complete. Cards do not count: binding one is a later
+    choice of the user, not a missing install."""
+    status = status or {}
+    return [words for key, words in _SOFTWARE_PARTS if not status.get(key)]
+
+
+def missing_for_vfio_cards(status: Optional[Dict[str, Any]]) -> List[str]:
+    """What a card that DPDK takes over (Intel, Broadcom, AMD) still needs
+    from this server."""
+    status = status or {}
+    return [words for key, words in _VFIO_PARTS if not status.get(key)]
+
+
+def card_needs_vfio(iface: Dict[str, Any]) -> bool:
+    """Must this card leave its Linux driver before DPDK can use it?"""
+    return classify_iface_driver(iface) in ("bindable", "bound")
+
+
+def is_management_card(iface: Dict[str, Any],
+                       management_iface: Optional[str] = None) -> bool:
+    """The card that keeps the server reachable: the server says so, or the
+    user named it."""
+    name = _bare(iface.get("name") or iface.get("interface") or "")
+    return bool(iface.get("management")
+                or (management_iface and name == _bare(management_iface)))
+
+
+def usable_cards(
+    interfaces: Optional[List[Dict[str, Any]]],
+    management_iface: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """The cards that DPDK can use at all: no software interfaces, not the
+    management card, none without a DPDK driver."""
+    return [
+        i for i in interfaces or []
         if isinstance(i, dict)
-        and "vfio" in str(i.get("driver", "")).lower()
+        and classify_iface_driver(i) != "virtual"
+        and has_dpdk_driver(i)
+        and not is_management_card(i, management_iface)
     ]
-    return len(bound) > 0
+
+
+def _known_cards(status, interfaces, management_iface):
+    """The usable cards, or None when nobody knows them. An empty list in
+    the status answer means "not known": servers without the DPDK tools
+    could not list their cards there."""
+    if interfaces is None:
+        interfaces = (status or {}).get("interfaces") or None
+    if interfaces is None:
+        return None
+    return usable_cards(interfaces, management_iface)
+
+
+def vfio_needed(
+    status: Optional[Dict[str, Any]],
+    interfaces: Optional[List[Dict[str, Any]]] = None,
+    *,
+    card: Optional[Dict[str, Any]] = None,
+    management_iface: Optional[str] = None,
+) -> Optional[bool]:
+    """Must this server have IOMMU and vfio? None: its cards are not known.
+
+    With `card`, that card decides. Without one: only if no card can send
+    without them. With both kinds of cards it is asked for once the user
+    picks a card that needs it, so nobody reboots a server for nothing.
+    """
+    if card is not None:
+        return card_needs_vfio(card)
+    cards = _known_cards(status, interfaces, management_iface)
+    if cards is None:
+        return None
+    return bool(cards) and all(card_needs_vfio(c) for c in cards)
+
+
+def missing_parts(
+    status: Optional[Dict[str, Any]],
+    interfaces: Optional[List[Dict[str, Any]]] = None,
+    *,
+    card: Optional[Dict[str, Any]] = None,
+    management_iface: Optional[str] = None,
+) -> List[str]:
+    """Everything this server still needs, in plain words. The one answer
+    that the chip, the dialogs and the wizard go by."""
+    missing = missing_software(status)
+    if vfio_needed(status, interfaces, card=card,
+                   management_iface=management_iface):
+        missing += missing_for_vfio_cards(status)
+    driver = missing_linux_driver(card) if card else ""
+    if driver:
+        missing.append(f"the Linux driver of the card ({driver})")
+    return missing
+
+
+def part_state(
+    status: Dict[str, Any],
+    key: str,
+    interfaces: Optional[List[Dict[str, Any]]] = None,
+    *,
+    card: Optional[Dict[str, Any]] = None,
+    management_iface: Optional[str] = None,
+) -> Optional[bool]:
+    """For a line with a tick or a cross: True there, False missing, None
+    off but no card here is known to need it."""
+    if status.get(key):
+        return True
+    if key in VFIO_PART_KEYS and not vfio_needed(
+            status, interfaces, card=card, management_iface=management_iface):
+        return None
+    return False
+
+
+def missing_linux_driver(card: Dict[str, Any]) -> str:
+    """The Linux driver that this card needs for DPDK and does not have, or
+    "". Only NVIDIA/Mellanox cards need one: DPDK sends through it, so
+    without it, or bound to vfio-pci, they cannot send."""
+    driver = str(card.get("driver") or "").strip().lower()
+    if not is_nvidia_card(card) or not driver \
+            or driver in _BIFURCATED_DRIVERS:
+        return ""
+    kernel = str(card.get("kernel_driver") or card.get("previous_driver")
+                 or "").strip().lower()
+    return kernel if kernel in _BIFURCATED_DRIVERS else "mlx5_core"
+
+
+def why_not_usable(card: Dict[str, Any],
+                   management_iface: Optional[str] = None) -> str:
+    """Why DPDK can never use this card, whatever is set up, or "". Asked
+    before the steps for a card, so nobody reboots a server for nothing."""
+    if not has_dpdk_driver(card):
+        return "DPDK has no driver for it"
+    if card_needs_vfio(card) and classify_iface_driver(card) != "bound" \
+            and is_management_card(card, management_iface):
+        return ("it is the management card: binding it to DPDK would cut "
+                "you off from the server")
+    return ""
+
+
+def can_send(status: Optional[Dict[str, Any]], card: Dict[str, Any]) -> bool:
+    """Can DPDK send on this card right now?"""
+    if missing_software(status) or missing_linux_driver(card):
+        return False
+    if not card_needs_vfio(card):
+        return classify_iface_driver(card) == "bifurcated"
+    return (classify_iface_driver(card) == "bound"
+            and not missing_for_vfio_cards(status))
+
+
+def is_dpdk_ready(
+    status: Optional[Dict[str, Any]],
+    interfaces: Optional[List[Dict[str, Any]]] = None,
+    *,
+    card: Optional[Dict[str, Any]] = None,
+    management_iface: Optional[str] = None,
+) -> bool:
+    """True when DPDK is complete on this server and a card can send.
+
+    ``card`` asks about that card only. ``interfaces`` is the answer of
+    ``/api/dpdk/interfaces``; without it the list in ``status`` counts. An
+    NVIDIA/Mellanox card can send with its Linux driver. Any other card must
+    be bound to vfio-pci, with IOMMU on. When nobody knows the cards, the
+    software alone decides.
+    """
+    if missing_software(status):
+        return False
+    if card is not None:
+        return can_send(status, card)
+    cards = _known_cards(status, interfaces, management_iface)
+    return cards is None or any(can_send(status, c) for c in cards)
+
+
+def card_hint(
+    status: Optional[Dict[str, Any]],
+    interfaces: Optional[List[Dict[str, Any]]] = None,
+    *,
+    management_iface: Optional[str] = None,
+) -> str:
+    """One sentence about what a card may still need although DPDK itself is
+    complete, or "" when no card here needs more."""
+    missing = ", ".join(missing_for_vfio_cards(status))
+    if not missing:
+        return ""
+    cards = _known_cards(status, interfaces, management_iface)
+    if cards is not None and not any(card_needs_vfio(c) for c in cards):
+        return ""
+    if cards and all(card_needs_vfio(c) for c in cards):
+        return f"The cards of this server also need: {missing}."
+    return (f"Cards from Intel, Broadcom or AMD also need: {missing}. "
+            f"NVIDIA/Mellanox cards work as they are.")
+
+
+def reboot_note(status: Optional[Dict[str, Any]]) -> str:
+    """Says that the server waits for a reboot, and why, or ""."""
+    status = status or {}
+    if not status.get("reboot_needed"):
+        return ""
+    reasons = [str(r).strip() for r in status.get("reboot_reasons") or []]
+    reasons = "; ".join(r for r in reasons if r)
+    return ("The server waits for a reboot"
+            + (f": {reasons}." if reasons else "."))
+
+
+def answer_error(data: Optional[Dict[str, Any]], err: Any = "") -> str:
+    """Why a request did not work, in the server's own words, or "".
+
+    The HTTP worker reports only lost connections as ``err``. A server that
+    says no (409 for the management card, 401, 500 ...) answers normally:
+    its status code is in ``_status_code`` and its reason in ``error`` or
+    ``message``.
+    """
+    if err:
+        return str(err)
+    if not isinstance(data, dict):
+        return "The server did not answer."
+    code = data.get("_status_code")
+    refused = isinstance(code, int) and not 200 <= code < 300
+    if not refused and data.get("success") is not False \
+            and data.get("ok") is not False:
+        return ""
+    reason = str(data.get("error") or data.get("message") or "").strip()
+    # The scripts of the server write what went wrong to their output.
+    said = [line.strip() for line in _COLOURS.sub(
+        "", str(data.get("output") or "")).splitlines() if line.strip()]
+    wrong = [line.split("]", 1)[1].strip() for line in said
+             if line.startswith(("[✗]", "[!]"))]
+    said = [line for line in wrong or said[-3:] if line and line not in reason]
+    if said:
+        reason = "\n".join(filter(None, [reason, *said]))
+    if reason:
+        return reason
+    return (f"The server answered with error {code}." if refused
+            else "The server could not do it and gave no reason.")
+
+
+def status_error(data: Optional[Dict[str, Any]], err: Any = "") -> str:
+    """Why an answer of /api/dpdk/status can't be used, or "".
+
+    Servers up to 0.5.427 answer 500 with this name in the text as long as
+    tx_worker is missing. That is a server without DPDK, not an error.
+    """
+    error = answer_error(data, err)
+    return "" if "tx_worker_path_found" in error else error
+
+
+def install_error(data: Optional[Dict[str, Any]], err: Any = "") -> str:
+    """Why the install could not be asked about, or "". "success" is left
+    out: there it says how the install ended, not how the request went."""
+    if isinstance(data, dict):
+        data = {k: v for k, v in data.items() if k not in ("success", "ok")}
+    return answer_error(data, err)
+
+
+def install_runs_already(data: Optional[Dict[str, Any]]) -> bool:
+    """Was a new install refused because this same install is running? The
+    answer names its log then; for another install it names no "log_path"."""
+    return (isinstance(data, dict) and data.get("_status_code") == 409
+            and bool(data.get("log_path")))
+
+
+# install_dpdk.sh ends with this when it worked and the server must reboot.
+INSTALL_NEEDS_REBOOT = 75
+_COLOURS = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def set_hugepages(actions: List[Action], count: int,
+                  size_kb: int = 2048) -> bool:
+    """Use this number of hugepages in the step for them. The user can still
+    change it after the plan was made, or when the server refused a number.
+    False when these steps have none."""
+    size = "1GB" if size_kb == 1048576 else "2MB"
+    steps = [a for a in actions if a.kind == ActionKind.ALLOCATE_HUGEPAGES]
+    for step in steps:
+        step.label = f"Allocate {count} × {size} hugepages"
+        step.body = {"num_pages": count, "page_size": size}
+    return bool(steps)
+
+
+def hugepages_set(status: Dict[str, Any]) -> str:
+    """What stands in place of the number when there is no step for it."""
+    count = status.get("hugepages_available")
+    there = f"{count} × {status.get('hugepage_size') or '2MB'}, " \
+        if count else ""
+    return f"{there}set already (change it on the admin page of the server)"
 
 
 def plan(
@@ -152,6 +430,9 @@ def plan(
     hugepage_size_kb: Optional[int] = None,
     iommu_mode: str = DEFAULT_IOMMU_MODE,
     cpu_vendor: Optional[str] = None,
+    interfaces: Optional[List[Dict[str, Any]]] = None,
+    card: Optional[Dict[str, Any]] = None,
+    management_iface: Optional[str] = None,
 ) -> List[Action]:
     """Return the ordered list of actions needed to make DPDK ready.
 
@@ -175,10 +456,19 @@ def plan(
     :param cpu_vendor: "intel" / "amd" — server discovers this via
         ``/api/dpdk/cpu-vendor``. When None, the IOMMU action's
         endpoint payload omits the vendor and lets the server pick.
+    :param interfaces: the answer of ``GET /api/dpdk/interfaces``. IOMMU
+        and vfio are planned only if no card here can send without them.
+        When the cards are not known, both are planned.
+    :param card: the card the user picked; it alone decides about IOMMU
+        and vfio then.
+    :param management_iface: the card that must stay with Linux.
     """
     if status is None:
         status = {}
     out: List[Action] = []
+    with_vfio = vfio_needed(
+        status, interfaces, card=card, management_iface=management_iface,
+    ) is not False
 
     # 1. Install DPDK runtime + tx_worker. The install_dpdk.sh
     # script handles both — and runs apt-get if libdpdk-dev is
@@ -201,7 +491,7 @@ def plan(
     # 2. IOMMU. Required for vfio-pci to attach NICs. Touches the
     # kernel cmdline (update-grub) — REQUIRES REBOOT to take effect.
     # The orchestrator pauses here and the GUI prompts the operator.
-    if not status.get("iommu_enabled"):
+    if with_vfio and not status.get("iommu_enabled"):
         iommu_body: Dict[str, Any] = {
             "enable": True,
             "mode": iommu_mode,
@@ -225,7 +515,8 @@ def plan(
     # 3. Load vfio + vfio-pci modules. modprobe-based; takes effect
     # immediately. No-op if the modules are builtin (some custom
     # kernels), but the server-side handler is idempotent.
-    if not (status.get("vfio_loaded") and status.get("vfio_pci_loaded")):
+    if with_vfio and not (
+            status.get("vfio_loaded") and status.get("vfio_pci_loaded")):
         out.append(Action(
             kind=ActionKind.LOAD_VFIO,
             label="Load vfio + vfio-pci kernel modules",
@@ -255,25 +546,19 @@ def plan(
     # support lands. We still accept hugepage_size_kb=1048576
     # here so when the server is upgraded, no client change is
     # needed.
-    hp_size_kb = (hugepage_size_kb if hugepage_size_kb else 2048)
-    page_size_str = "1GB" if hp_size_kb == 1048576 else "2MB"
-    hp_count = hugepages or recommended_hugepages()
     if not status.get("hugepages_configured"):
-        out.append(Action(
+        memory = Action(
             kind=ActionKind.ALLOCATE_HUGEPAGES,
-            label=(
-                f"Allocate {hp_count} × {page_size_str} hugepages"
-            ),
+            label="",
             endpoint="/api/dpdk/hugepages",
             method="POST",
-            body={
-                "num_pages": hp_count,
-                "page_size": page_size_str,
-            },
             needs_reboot=False,
             satisfies_keys=["hugepages_configured"],
             eta="<2 sec (write /sys + persist to /etc/sysctl.d)",
-        ))
+        )
+        set_hugepages([memory], hugepages or recommended_hugepages(),
+                      hugepage_size_kb or 2048)
+        out.append(memory)
 
     # 5. Bind interface. ALWAYS included — even if there are bound
     # NICs already, the GUI may want to bind another one. The bind
@@ -285,7 +570,7 @@ def plan(
     # GUI's post-run re-poll computes that from the interfaces list.
     out.append(Action(
         kind=ActionKind.BIND_INTERFACE,
-        label="Bind a NIC to vfio-pci (GUI prompts for which one)",
+        label="Choose a card and bind it if it needs that",
         endpoint="/api/dpdk/bind",
         method="POST",
         body={},  # GUI fills in "interface" before running
@@ -339,6 +624,11 @@ _VIRTUAL_NAME_PREFIXES = (
 _BIFURCATED_DRIVERS = frozenset({
     "mlx4_core", "mlx5_core",
 })
+# Linux drivers whose cards DPDK cannot use. The server refuses to bind them
+# with the same list (_NO_PMD_DRIVERS in run_tgen_server.py).
+_NO_DPDK_DRIVERS = frozenset({
+    "tg3", "e1000", "e1000e", "e100", "r8169", "atlantic",
+})
 # PCI vendor ID for Mellanox/NVIDIA — fallback signal when the
 # server's interfaces payload reports the vendor but not the
 # driver name (older /api/dpdk/interfaces parsers did this).
@@ -347,6 +637,33 @@ _BIFURCATED_VENDOR_IDS = frozenset({"15b3"})
 
 def _bare(name: str) -> str:
     return (name or "").strip().lstrip("• ").strip()
+
+
+def has_dpdk_driver(iface: Dict[str, Any]) -> bool:
+    """False for cards that no DPDK program can use, bound or not."""
+    drivers = {str(iface.get(k) or "").strip().lower()
+               for k in ("driver", "kernel_driver", "previous_driver")}
+    return (iface.get("pmd_supported") is not False
+            and not drivers & _NO_DPDK_DRIVERS)
+
+
+def link_text(iface: Dict[str, Any]) -> str:
+    """"up", "down" or "?". Newer servers send the link as a dict."""
+    link = iface.get("link")
+    if isinstance(link, dict):
+        carrier = link.get("carrier")
+        link = iface.get("link_state") or (
+            "?" if carrier is None else "up" if carrier else "down")
+    return str(link or iface.get("link_state") or "?").strip().lower()
+
+
+def is_nvidia_card(iface: Dict[str, Any]) -> bool:
+    """NVIDIA/Mellanox, by driver or vendor."""
+    if str(iface.get("driver") or "").strip().lower() in _BIFURCATED_DRIVERS:
+        return True
+    vendor = str(iface.get("vendor_id") or iface.get("vendor") or "") \
+        .strip().lower().lstrip("0x")
+    return vendor in _BIFURCATED_VENDOR_IDS or "mellanox" in vendor
 
 
 def classify_iface_driver(iface: Dict[str, Any]) -> str:
@@ -379,7 +696,7 @@ def classify_iface_driver(iface: Dict[str, Any]) -> str:
     # Bifurcated Mellanox/NVIDIA — by driver OR vendor ID.
     if driver in _BIFURCATED_DRIVERS:
         return "bifurcated"
-    if vendor and vendor in _BIFURCATED_VENDOR_IDS:
+    if vendor and (vendor in _BIFURCATED_VENDOR_IDS or "mellanox" in vendor):
         return "bifurcated"
 
     # Virtual / software ifaces — by driver OR name prefix. The name
@@ -520,8 +837,8 @@ def pick_default_bind_target(
         # Rule 2: skip virtual.
         if cls == "virtual":
             continue
-        # Rule 3: skip management.
-        if mgmt and name == mgmt:
+        # Rule 3: skip management, and cards that DPDK cannot use.
+        if is_management_card(i, mgmt) or not has_dpdk_driver(i):
             continue
         candidates.append(i)
 
@@ -530,7 +847,7 @@ def pick_default_bind_target(
 
     # Rule 5: prefer up + no-IP.
     for i in candidates:
-        link_up = str(i.get("link", "")).lower() == "up"
+        link_up = link_text(i) == "up"
         has_ip = bool(i.get("ipv4") or i.get("ipv6") or i.get("address"))
         if link_up and not has_ip:
             return _bare(i.get("name") or i.get("interface") or "")

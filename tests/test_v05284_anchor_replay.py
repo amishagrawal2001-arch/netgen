@@ -60,7 +60,7 @@ def test_replay_prefers_vlan_subif_over_server_interface():
     end = ARP_MON.find("\n    def ", idx + 1)
     body = ARP_MON[idx:end]
     assert 'if _vlan and _vlan != "0":' in body
-    assert '_iface = f"vlan{_vlan}"' in body
+    assert '_iface = vlan_interface(_vlan, _dev.get("interface"))' in body
 
 
 def test_replay_skips_devices_without_pool_range():

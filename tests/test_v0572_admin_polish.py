@@ -20,8 +20,11 @@ danger Configure IOMMU button gets a ⚠ glyph + aria-label.
 """
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
+
+from tests._admin_page import card, health, run_page
 
 
 _SERVER = Path(__file__).resolve().parents[1] / "run_tgen_server.py"
@@ -31,103 +34,79 @@ def _src() -> str:
     return _SERVER.read_text()
 
 
-def test_module_loaded_memoized():
-    src = _src()
-    health = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
-        src,
-    ).group(0)
-    # Cache attribute attached to the function.
-    assert re.search(
-        r"api_admin_health\._module_cache",
-        health,
-    ), (
-        "_module_loaded doesn't attach a cache to the endpoint"
-    )
-    # TTL constant exists.
-    assert re.search(
-        r"_MODULE_CACHE_TTL\s*=\s*\d+",
-        health,
-    ), "No TTL constant on the module cache"
+def test_kernel_modules_are_read_without_a_program(monkeypatch, tmp_path):
+    """Clients ask for the health all the time. modinfo and lsmod for each
+    module used to hold the answer up; the kernel's own files say the same.
+    A module that is built in is never in the list of loaded ones."""
+    from utils import admin_status
+    release = tmp_path / "lib" / os.uname().release
+    release.mkdir(parents=True)
+    (release / "modules.builtin").write_text(
+        "kernel/drivers/vfio/vfio.ko\nkernel/drivers/vfio/pci/vfio-pci.ko\n")
+    loaded = tmp_path / "modules"
+    loaded.write_text("ib_uverbs 163840 2 rdma_ucm,mlx5_ib, Live 0x0\n"
+                      "vfio_pci_core 90112 1 pds_vfio_pci, Live 0x0\n")
+    monkeypatch.setattr(admin_status, "LIB_MODULES", str(tmp_path / "lib"))
+    monkeypatch.setattr(admin_status, "PROC_MODULES", str(loaded))
+    monkeypatch.setattr(admin_status.subprocess, "run", None)
+    names = ("vfio", "vfio-pci", "ib_uverbs", "rdma_ucm")
+    assert admin_status.loaded_modules(names) == {
+        "vfio": True, "vfio-pci": True, "ib_uverbs": True, "rdma_ucm": False}
+    (release / "modules.builtin").unlink()
+    assert not any(admin_status.loaded_modules(("vfio", "vfio-pci")).values())
 
 
-def test_module_loaded_uses_two_clause_builtin_check():
-    """The improvement-class fix: builtin detection now mirrors
-    /api/dpdk/verify's two clauses ((builtin) literal OR no
-    `filename:` line). Pre-fix /api/admin/health disagreed with
-    /api/dpdk/verify on builtin-vfio_pci kernels."""
-    src = _src()
-    health = re.search(
-        r"def api_admin_health\(\)[\s\S]+?return\s+jsonify\(out\)",
-        src,
-    ).group(0)
-    assert re.search(
-        r'"\(builtin\)"\s+in\s+mi\.stdout\s+or\s+"filename:"\s+not\s+in',
-        health,
-    ), (
-        "_module_loaded doesn't use the two-clause builtin check; "
-        "/api/admin/health will disagree with /api/dpdk/verify"
-    )
+def test_per_row_bind_shows_the_real_reason():
+    """The output of the failed bind reaches the operator."""
+    out = run_page("""
+        await t.click('button[data-act="bind"]'); await t.click('#ask-ok');
+        return t.toasts().join(' ');
+    """, cards=[card()], extra={"POST /api/dpdk/bind": {
+        "status": 500, "json": {"success": False, "stderr": "no IOMMU"}}})
+    assert "no IOMMU" in out
 
 
-def test_per_row_bind_handler_uses_toast_fail_detailed():
-    src = _src()
-    # The per-row handler is in the JS. Look for the click handler
-    # context around 'Bind failed' or the toastFailDetailed call.
-    # Pre-fix had `toast('Bind failed: ...')`; fix replaces with
-    # toastFailDetailed(data, r.status).
-    assert "Bind failed" not in src or src.count("Bind failed") < src.count("toastFailDetailed"), (
-        "Bind handler still uses bare `Bind failed:` toast — "
-        "stderr lost"
-    )
+def test_per_row_unbind_shows_the_real_reason():
+    out = run_page("""
+        await t.click('button[data-act="unbind"]'); await t.click('#ask-ok');
+        return t.toasts().join(' ');
+    """, cards=[card(name="N/A", driver="vfio-pci", status="dpdk-bound")],
+        extra={"POST /api/dpdk/unbind": {
+            "status": 500, "json": {"success": False, "output": "busy"}}})
+    assert "busy" in out
 
 
-def test_per_row_unbind_handler_uses_toast_fail_detailed():
-    src = _src()
-    assert "Unbind failed" not in src or src.count("Unbind failed") < src.count("toastFailDetailed"), (
-        "Unbind handler still uses bare `Unbind failed:` toast"
-    )
-
-
-def test_btn_refresh_uses_with_button_busy():
-    src = _src()
-    # Find the btn-refresh handler and ensure it's wrapped.
-    idx = src.find("$('btn-refresh').addEventListener(")
-    assert idx >= 0
-    body = src[idx:idx + 400]
-    assert "withButtonBusy" in body, (
-        "btn-refresh handler doesn't wrap in withButtonBusy — "
-        "triple-clicks still race"
-    )
+def test_btn_refresh_reads_once_per_click():
+    """The button is off while it reads, so a triple click reads once."""
+    out = run_page("""
+        const n = () => t.calls.filter(c => c.path === '/api/dpdk/interfaces').length;
+        const before = n(), b = t.$('#btn-refresh');
+        b.click(); const off = b.disabled; b.click(); b.click();
+        await t.settle(); return [off, n() - before, b.disabled];
+    """)
+    assert out == [True, 1, False]
 
 
 def test_document_title_includes_hostname():
-    src = _src()
-    assert re.search(
-        r"document\.title\s*=\s*`Netgen admin\s*—\s*\$\{d\.hostname\}`",
-        src,
-    ), (
-        "document.title isn't updated to include hostname — "
-        "multi-tab operators can't distinguish servers"
-    )
+    """People keep one tab per server open."""
+    assert run_page("return document.title",
+                    health_answer=health(hostname="srv-7")) == "netgen: srv-7"
 
 
-def test_danger_button_has_glyph_and_aria_label():
-    src = _src()
-    # Find the Configure IOMMU button line.
-    m = re.search(
-        r'<button[^>]*id="btn-config-iommu"[^>]*>([^<]+)</button>',
-        src,
-    )
-    assert m, "btn-config-iommu element not found"
-    btn_html = m.group(0)
-    assert "aria-label" in btn_html, (
-        "Configure IOMMU button missing aria-label"
-    )
-    # Warning glyph in the visible text.
-    assert "⚠" in m.group(1), (
-        "Configure IOMMU button missing visible warning glyph"
-    )
+def test_iommu_button_says_that_it_needs_a_reboot():
+    """The button changes the start settings and never reboots by itself;
+    its label and the question say so."""
+    out = run_page("""
+        const label = t.text('#btn-config-iommu');
+        await t.click('#btn-config-iommu'); const q = t.question();
+        await t.click('#ask-ok');
+        return {label, q, body: t.posts('/api/dpdk/iommu')[0].body};
+    """, cards=[card()], health_answer=health(iommu={"enabled": False}),
+        extra={"POST /api/dpdk/iommu": {"json": {"success": True}}})
+    assert "needs a reboot later" in out["label"]
+    assert "this button does not reboot" in out["q"]
+    # The server knows its processor itself.
+    assert out["body"] == {"enable": True, "reboot": False}
 
 
 def test_pyproject_version_at_least_0572():

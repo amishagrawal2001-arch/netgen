@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import requests
 
-MAX_REASON = 200
+MAX_REASON = 200    # an error can be the whole output of a program
+MAX_REFUSAL = 600   # a refusal is written for people and can name two dangers
 
 
-def _short(text) -> str:
+def _short(text, limit=MAX_REASON) -> str:
     text = " ".join(str(text).split())
-    return text if len(text) <= MAX_REASON else text[:MAX_REASON - 1].rstrip() + "…"
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 def response_reason(response) -> str:
@@ -16,10 +17,17 @@ def response_reason(response) -> str:
     Never raises (a proxy or crash page is not JSON)."""
     try:
         body = response.json()
-        text = body.get("error") if isinstance(body, dict) else None
     except Exception:  # noqa: BLE001
-        text = None
-    return _short(text) if text else f"the server returned HTTP {response.status_code}"
+        body = None
+    return body_reason(body, response.status_code)
+
+
+def body_reason(body, status) -> str:
+    """The same for an answer that is already read."""
+    text = (body.get("error") or body.get("message")) if isinstance(body, dict) else None
+    if not text:
+        return f"the server returned HTTP {status}"
+    return _short(text, MAX_REFUSAL if body.get("code") else MAX_REASON)
 
 
 def protocol_errors(response) -> dict:

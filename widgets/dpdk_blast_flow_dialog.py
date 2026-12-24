@@ -34,6 +34,7 @@ from PyQt5.QtWidgets import (
     QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from utils.dpdk_orchestrator import answer_error
 from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
 
 
@@ -180,6 +181,10 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         a Stop button and the stream's tracking ID.
     """
 
+    READY_BUTTON = "Choose a card and start…"
+    READY_NEXT = ("Click <b>Choose a card and start…</b>: the sample flow "
+                  "starts as soon as you have chosen a card.")
+
     def __init__(self, server_url: str, **kw):
         super().__init__(server_url, **kw)
         self.setWindowTitle("Blast a DPDK Flow")
@@ -195,6 +200,7 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         # dialog still issues the stop request via closeEvent.
         self.setWindowModality(Qt.NonModal)
         self._active_stream_id: Optional[str] = None
+        self._starting = None       # the start request that still runs
         self._active_iface: Optional[str] = None
         # v0.3.11 multi-dialog safety: the menu handler sets this
         # to a callable that returns the set of ifaces already
@@ -556,10 +562,13 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         )
         w.setParent(self)
         w.done.connect(self._on_blast_started)
+        self._starting = w
         self._workers.append(w)
         w.start()
 
     def _on_blast_started(self, data, err) -> None:
+        self._starting = None
+        err = answer_error(data, err)
         if err:
             self._detail.setText(
                 f"<span style='color:#b91c1c;'>Sample flow failed to "
@@ -863,6 +872,20 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
     # ─────────────────────────────── window close cleanup
 
     def closeEvent(self, ev):
+        if not self.isVisible():        # else done() does it
+            self._stop_flow_on_close()
+        super().closeEvent(ev)
+
+    def done(self, result) -> None:
+        """Escape and the Close button end here without a closeEvent."""
+        starting = self._starting
+        stop = self._stop_flow_on_close()
+        super().done(result)
+        if starting is not None and stop is not None:
+            # A stop that overtakes the start would stop nothing.
+            starting.done.connect(lambda *_: stop())
+
+    def _stop_flow_on_close(self):
         """If the operator closes the dialog mid-flow, send a Stop
         on the way out so we don't leak server-side traffic.
 
@@ -910,10 +933,15 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
                         f"[BLAST FLOW] stop-on-close failed: {exc}"
                     )
 
-            import threading
-            threading.Thread(
-                target=_send_stop,
-                name="blast-flow-stop-on-close",
-                daemon=True,
-            ).start()
-        super().closeEvent(ev)
+            def _stop():
+                import threading
+                threading.Thread(
+                    target=_send_stop,
+                    name="blast-flow-stop-on-close",
+                    daemon=True,
+                ).start()
+
+            _stop()
+            self._active_stream_id = None
+            return _stop
+        return None

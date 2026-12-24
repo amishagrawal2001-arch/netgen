@@ -32,152 +32,64 @@ v0.5.30 converts the failure mode:
                         surfaces as its 'last 30 log lines'
                         view automatically)
 
-Pin: anyone reverting this gate earns a test failure here, not
-the next srv06 retry.
+The tests run the script (see test_install_dpdk_unattended.py for the
+make-believe server) instead of comparing its text.
 """
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+import pytest
 
-_INSTALL_DPDK = (
-    Path(__file__).resolve().parents[1]
-    / "resources" / "dpdk" / "install_dpdk.sh"
-)
-
-
-def _step_install_deps_body() -> str:
-    src = _INSTALL_DPDK.read_text()
-    m = re.search(
-        r"step_install_dependencies\(\)\s*\{([\s\S]+?)\n\}",
-        src,
-    )
-    assert m
-    return m.group(1)
+from tests.test_install_dpdk_unattended import (  # noqa: F401  (fixtures)
+    assert_ready, pytestmark, server, stubs)
 
 
-def test_post_apt_elftools_check_exists():
-    """After the apt install block, there must be a `python3 -c
-    "import elftools"` probe + exit 1 on failure. This is the hard
-    gate that turns the silent-continuation failure mode into a
-    Step-4-loud failure."""
-    body = _step_install_deps_body()
-    # Find the `python3 -c "import elftools"` probe.
-    probe_match = re.search(
-        r"python3\s+-c\s+[\"']import\s+elftools[\"']",
-        body,
-    )
-    assert probe_match, (
-        "step_install_dependencies doesn't probe `python3 -c "
-        "\"import elftools\"` after apt — the silent continuation "
-        "into Step 5 meson failure can recur."
-    )
-    # The probe MUST be followed by `exit 1` in the failure branch.
-    after_probe = body[probe_match.end():]
-    # Look for the negated-probe pattern (if ! python3 -c... ; then
-    # ... exit 1 ; fi) — match within ~30 lines.
-    assert re.search(
-        r"exit\s+1",
-        after_probe[:2000],
-    ), (
-        "Elftools probe doesn't `exit 1` on failure — silent "
-        "continuation still possible."
-    )
+@pytest.fixture
+def no_pyelftools(server):
+    """apt can't deliver the one package."""
+    (server.state / "unavailable/python3-pyelftools").write_text("")
+    return server, server.run("--auto")
 
 
-def test_post_apt_check_is_negated():
-    """The probe must be in a negated condition (`if !
-    python3 -c ...; then exit 1`). A non-negated check would exit
-    on success, which is exactly backwards."""
-    body = _step_install_deps_body()
-    assert re.search(
-        r"if\s+!\s+python3\s+-c\s+[\"']import\s+elftools[\"']",
-        body,
-    ), (
-        "Elftools probe isn't a negated condition — would exit on "
-        "the SUCCESS path, leaving the failure path uncovered."
-    )
+def test_without_elftools_it_stops_in_step_4(no_pyelftools):
+    server, run = no_pyelftools
+    assert run.rc not in (0, 3, 75), run
+    assert "Step 4" in run.out and "Step 5" not in run.out, "the build can't work without it"
+    assert not run.called("ninja")
 
 
-def test_failure_branch_does_not_rm_apt_log():
-    """The original code did `rm -f /tmp/dpdk_deps_install.log` at
-    the end of the function unconditionally — destroying the
-    apt-failure evidence on every run. The v0.5.30 fix must keep
-    the log around when the elftools probe fails so the operator
-    has something to diagnose with."""
-    body = _step_install_deps_body()
-    # Find the elftools probe + exit-1 block.
-    m = re.search(
-        r"if\s+!\s+python3\s+-c[\s\S]+?exit\s+1\s*\n\s*fi",
-        body,
-    )
-    assert m, "elftools probe + exit block not located"
-    block = m.group(0)
-    # The probe block must NOT contain `rm -f /tmp/dpdk_deps_install.log`.
-    assert "rm -f /tmp/dpdk_deps_install.log" not in block, (
-        "Elftools-fail branch deletes /tmp/dpdk_deps_install.log "
-        "before exiting — destroys the apt-failure evidence. "
-        "Operator has nothing to diagnose with."
-    )
+def test_the_reason_names_the_package_and_the_command(no_pyelftools):
+    _, run = no_pyelftools
+    assert run.last.startswith("DPDK-RESULT failed reason="), run
+    assert "apt-get install python3-pyelftools" in run.last
 
 
-def test_failure_branch_inlines_apt_log_tail():
-    """The GUI's failure dialog shows the last ~30 lines of the
-    install_dpdk log. To make the apt failure visible there, the
-    Step 4 hard-gate failure must `tail` the apt install log and
-    echo it through the same logger so it ends up in the
-    install_dpdk log too."""
-    body = _step_install_deps_body()
-    m = re.search(
-        r"if\s+!\s+python3\s+-c[\s\S]+?exit\s+1\s*\n\s*fi",
-        body,
-    )
-    block = m.group(0)
-    # Must reference both `tail` and `/tmp/dpdk_deps_install.log`.
-    assert "tail" in block and "dpdk_deps_install.log" in block, (
-        "Hard-gate failure branch doesn't inline the apt install "
-        "log tail — operator's GUI shows the elftools error but "
-        "not the apt error that caused it."
-    )
+def test_the_log_says_why_the_package_is_missing(no_pyelftools):
+    """The window that shows the log is all that the user has."""
+    _, run = no_pyelftools
+    assert "python3-pyelftools is not available from the package sources" in run.out
 
 
-def test_failure_message_includes_manual_recovery_command():
-    """The error message must include the literal recovery command
-    so an operator who can't / won't ship a new release can
-    apt-install pyelftools by hand and retry. Without a paste-able
-    command we're forcing operators to think under stress."""
-    body = _step_install_deps_body()
-    m = re.search(
-        r"if\s+!\s+python3\s+-c[\s\S]+?exit\s+1\s*\n\s*fi",
-        body,
-    )
-    block = m.group(0)
-    assert "apt-get install" in block and "python3-pyelftools" in block, (
-        "Hard-gate failure branch doesn't show the manual recovery "
-        "command — operator has to figure it out themselves."
-    )
+def test_the_words_of_apt_are_in_the_log(server):
+    server.set("dpkg_broken")
+    run = server.run("--auto")
+    assert run.out.index("E: dpkg was interrupted") < run.out.index("DPDK-RESULT failed")
 
 
-def test_success_path_logs_verification():
-    """The success path must log a positive signal so the operator
-    log shows `elftools verified` rather than just silently
-    advancing to Step 5. Helps confirm the probe actually ran."""
-    body = _step_install_deps_body()
-    # Must have a log_success call mentioning pyelftools / elftools
-    # AFTER the probe.
-    probe_match = re.search(
-        r"python3\s+-c\s+[\"']import\s+elftools[\"']",
-        body,
-    )
-    after_probe = body[probe_match.end():]
-    assert re.search(
-        r"log_success.*(pyelftools|elftools)",
-        after_probe[:2000],
-    ), (
-        "Hard-gate success path doesn't log_success on elftools "
-        "presence — operator can't confirm the probe even ran."
-    )
+def test_a_module_from_pip_is_enough(server):
+    """DPDK's build needs the module, not the package."""
+    (server.state / "unavailable/python3-pyelftools").write_text("")
+    (server.bin / "python3").unlink()
+    server._tool(server.bin / "python3", "exit 0")
+    assert_ready(server, server.run("--auto"))
+
+
+def test_with_elftools_step_4_says_so(server):
+    run = server.run("--auto")
+    assert_ready(server, run)
+    assert "All essential DPDK build deps installed" in run.out
 
 
 def test_pyproject_version_at_least_0530():

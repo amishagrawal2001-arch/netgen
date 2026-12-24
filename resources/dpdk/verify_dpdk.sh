@@ -11,6 +11,8 @@ echo ""
 
 # 1. Check DPDK library installation
 echo "1. DPDK Library Status:"
+# Beside another DPDK on this server, netgen's own is in this folder.
+export PKG_CONFIG_PATH="/opt/netgen-dpdk/lib/$(uname -m)-linux-gnu/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 if pkg-config --exists libdpdk 2>/dev/null; then
     DPDK_VERSION=$(pkg-config --modversion libdpdk)
     echo "   ✅ DPDK library found: version $DPDK_VERSION"
@@ -34,7 +36,13 @@ echo ""
 
 # 3. Check tx_worker binary
 echo "3. DPDK Applications:"
-TX_WORKER="/opt/OSTG/resources/dpdk/tx_worker/build/tx_worker"
+# The same order as the server: the installed one first.
+TX_WORKER="/usr/local/bin/tx_worker"
+for candidate in /usr/local/bin/tx_worker \
+                 /opt/netgen/resources/dpdk/tx_worker/build/tx_worker \
+                 /opt/OSTG/resources/dpdk/tx_worker/build/tx_worker; do
+    if [ -x "$candidate" ]; then TX_WORKER="$candidate"; break; fi
+done
 if [ -f "$TX_WORKER" ]; then
     echo "   ✅ tx_worker binary: $TX_WORKER"
     echo "   Size: $(ls -lh "$TX_WORKER" | awk '{print $5}')"
@@ -235,11 +243,13 @@ check_module() {
 }
 
 # Check VFIO modules (try both hyphen and underscore variants)
-check_module "vfio-pci" "vfio-pci" || check_module "vfio_pci" "vfio-pci"
-check_module "vfio" "vfio"
-check_module "vfio_iommu_type1" "vfio_iommu_type1"
-check_module "uio_pci_generic" "uio_pci_generic"
-check_module "igb_uio" "igb_uio"
+# '|| true': a missing module is a line in the report, not the end of it.
+# Without it 'set -e' stopped the report here on nearly every server.
+check_module "vfio_pci" "vfio-pci" || true
+check_module "vfio" "vfio" || true
+check_module "vfio_iommu_type1" "vfio_iommu_type1" || true
+check_module "uio_pci_generic" "uio_pci_generic" || true
+check_module "igb_uio" "igb_uio" || true
 echo ""
 
 # 6. Check hugepages

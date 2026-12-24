@@ -99,7 +99,13 @@ The GUI client and `netgen-cli` auto-inject the bearer header when `NETGEN_AUTH_
 {"ok": false, "error": "insufficient role: this endpoint requires 'operator'"}
 ```
 
-Older unannotated endpoints (everything pre-0.2.1) still gate on token presence but don't role-check yet. Migration is incremental; see CHANGELOG for which endpoints currently enforce roles.
+Every endpoint that changes something has a role. Reading needs any valid token. These need **admin**, because they remove things or act on the whole server: removing or cleaning up devices, resetting an interface, turning a card on or off, binding cards to DPDK, hugepages, installs and upgrades, restart, reboot, and restoring or cleaning the device database.
+
+**A setting with a mistake** (unreadable JSON, an unknown role, an empty token, or `$(...)` that nobody ran) does not open the server. If no usable token is left, every call except `/api/health` returns HTTP 503 with `"code": "LOGIN_SETTINGS"` until the setting is corrected and the server is restarted.
+
+### Names of the server (`NETGEN_ALLOWED_HOSTS`)
+
+Without a login, a **browser** that opens the server under a full name the server does not know gets HTTP 403 with `"code": "UNKNOWN_NAME"`, because another website could be behind that name. Addresses, short names and the server's own full name always work, and so do `curl`, scripts and the client. For another name, such as a DNS alias, set `NETGEN_ALLOWED_HOSTS=tgen.example.com` (more names with a comma) for the `netgen-server` service and restart it.
 
 ---
 
@@ -192,8 +198,8 @@ Aggregated status of every background monitor (ARP / BGP / OSPF / ISIS / DHCP). 
 | POST | `/api/traffic/stop` | Stop traffic streams. |
 | POST | `/api/traffic/restart` | Restart traffic. |
 | POST | `/api/traffic/rx_monitor` | Start/control RX monitoring. |
-| GET | `/api/streams/save` | Save stream session to file. |
-| GET | `/api/streams/load` | Load stream session from file. |
+| POST | `/api/streams/save` | Save stream session to file. |
+| POST | `/api/streams/load` | Load stream session from file. |
 | GET | `/api/streams/stats` | Get stream statistics. Query: `tg_id`, `status`. |
 | POST | `/api/streams/register` | Register streams. |
 | POST | `/api/streams/update` | Update stream configuration. |
@@ -228,6 +234,15 @@ Aggregated status of every background monitor (ARP / BGP / OSPF / ISIS / DHCP). 
 **Apply device (POST `/api/device/apply`):**
 - **Body:** `device_id`, `device_name`, `interface`, `vlan`, `mtu`, `ipv4`, `ipv6`, `ipv4_mask`, `ipv6_mask`, `ipv4_gateway`, `ipv6_gateway`, `loopback_ipv4`, `loopback_ipv6`, `protocols` (e.g. BGP, OSPF, ISIS, DHCP, VXLAN), `bgp_config`, `dhcp_config`, `vxlan_config`, etc.
 - **Optional:** `force: true` (or `force_apply: true`) — v0.5.242. Skips the duplicate-(iface, VLAN) and duplicate-loopback/IP gates by PURGING the conflicting peer row from the DB and continuing. See §5 "Force Apply" for the full recovery-from-stale-peer workflow and the 409 response shape when `force` is absent.
+
+**Start and Apply refuse the management card.** A device without a VLAN takes the whole card, and a device on `vlanN` takes that VLAN. If the server itself is reached over it, both answer HTTP 409 and change nothing:
+
+```json
+{"ok": false, "success": false, "code": "MANAGEMENT_CARD", "interface": "eno1",
+ "error": "eno1 is the management card: …", "can_force": true, "type_to_confirm": "eno1"}
+```
+
+Use another card, or a VLAN on this one. With the **admin** role (`can_force` is true) you can send the request again with `"force": true` and `"confirm": "<type_to_confirm>"`. This can cut you off from the server. The device then gets no routing table of its own on that card, so OSPF and IS-IS do not run there. In an Apply, `force` also has the effect described above.
 
 ---
 

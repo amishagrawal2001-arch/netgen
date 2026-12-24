@@ -1246,10 +1246,14 @@ class RdmaBlastFlowDialog(QDialog):
             cur = self._stats_view.textCursor()
             cur.movePosition(QTextCursor.End)
             self._stats_view.setTextCursor(cur)
-            QTimer.singleShot(
-                0, self._stats_view.ensureCursorVisible)
+            # Not ensureCursorVisible itself: when the window is closed before
+            # the timer fires, Qt still calls it, and that ends the client.
+            QTimer.singleShot(0, self._show_stats_end)
         except Exception:
             pass
+
+    def _show_stats_end(self) -> None:
+        self._stats_view.ensureCursorVisible()
 
     # ───────── v0.5.164 live progress widget
 

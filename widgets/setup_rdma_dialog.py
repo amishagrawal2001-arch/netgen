@@ -25,6 +25,8 @@ from PyQt5.QtWidgets import (
     QTextEdit, QVBoxLayout,
 )
 
+from utils.server_errors import body_reason, response_reason
+
 
 class _InstallRdmaWorker(QThread):
     """POSTs /api/admin/install_rdma, then signals 'kicked off'."""
@@ -55,14 +57,18 @@ class _InstallRdmaWorker(QThread):
                 body = r.json()
             except Exception:
                 body = {}
+            # Every server names "log_path" only for a running RDMA install.
+            # Another install (DPDK, an upgrade) has to end first, and there
+            # is nothing to follow here.
+            if not body.get("log_path"):
+                self.failed.emit(body_reason(body, r.status_code))
+                return
             # Already running — that's fine, we'll just start polling.
             self.started_ok.emit({"started": False, "already_running": True,
                                   "log_path": body.get("log_path")})
             return
         if r.status_code != 200:
-            self.failed.emit(
-                f"server returned HTTP {r.status_code}: {r.text[:300]}"
-            )
+            self.failed.emit(response_reason(r))
             return
         try:
             self.started_ok.emit(r.json())

@@ -84,16 +84,13 @@ def _load_modules_body() -> str:
 def test_hugepages_writes_sysctl_d_persistence_file():
     """After runtime sysfs allocation succeeds, the endpoint must
     write the canonical /etc/sysctl.d/99-netgen-hugepages.conf so
-    systemd-sysctl reapplies vm.nr_hugepages on every boot."""
-    body = _hugepages_body()
-    assert "/etc/sysctl.d/99-netgen-hugepages.conf" in body, (
-        "/api/dpdk/hugepages doesn't write to "
-        "/etc/sysctl.d/99-netgen-hugepages.conf. Hugepages are "
+    systemd-sysctl reapplies vm.nr_hugepages on every boot. What is
+    written there: tests/test_admin_console_answers.py."""
+    from utils import hugepages
+    assert hugepages.SYSCTL_FILE == "/etc/sysctl.d/99-netgen-hugepages.conf"
+    assert "keep_at_start(" in _hugepages_body(), (
+        "/api/dpdk/hugepages doesn't save the pages. Hugepages are "
         "lost on reboot."
-    )
-    # Pin the canonical sysctl key.
-    assert "vm.nr_hugepages" in body, (
-        "Persistence file doesn't set `vm.nr_hugepages` — wrong key."
     )
 
 
@@ -103,8 +100,8 @@ def test_hugepages_persistence_after_runtime_success():
     couldn't allocate. Match the order: hugepage_file write happens
     BEFORE the sysctl.d write."""
     body = _hugepages_body()
-    sysfs_pos = body.find("nr_hugepages")
-    persist_pos = body.find("/etc/sysctl.d/99-netgen-hugepages.conf")
+    sysfs_pos = body.find('with open(hugepage_file, "w")')
+    persist_pos = body.find("keep_at_start(")
     assert sysfs_pos >= 0 and persist_pos >= 0, "Required tokens not found"
     assert sysfs_pos < persist_pos, (
         "Persistence write to /etc/sysctl.d/ happens BEFORE the "
@@ -123,7 +120,7 @@ def test_hugepages_persistence_is_best_effort():
     body = _hugepages_body()
     # Look for try/except around the persistence write.
     persist_block = re.search(
-        r"persist_path\s*=\s*[\"']/etc/sysctl\.d/99-netgen-hugepages\.conf[\"']"
+        r"persist_path\s*=\s*None"
         r"[\s\S]+?return\s+jsonify",
         body,
     )

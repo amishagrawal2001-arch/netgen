@@ -33,6 +33,7 @@ paramiko = pytest.importorskip("paramiko")
 
 from PyQt5.QtCore import Qt  # noqa: E402
 
+from utils import install_log  # noqa: E402
 from utils import server_release as sr  # noqa: E402
 import widgets.install_server_dialog as isd  # noqa: E402
 
@@ -41,12 +42,13 @@ NAME = f"netgen-server-{VERSION}-linux-x86_64.tar.gz"
 URL = f"https://github.com/amishagrawal2001-arch/netgen/releases/download/v{VERSION}/{NAME}"
 STORE = "https://release-assets.githubusercontent.com/x?sig=1"
 TOOLS = ["cat", "rm", "sleep", "mktemp", "wc", "tr", "sed", "tail", "df", "awk", "head",
-         "mkdir", "mv", "nohup", "gzip", "dirname", "find", "id", "du"]
+         "mkdir", "mv", "nohup", "gzip", "dirname", "find", "id", "du", "grep", "date",
+         "stat"]
 
 
-def _package(rc=0) -> bytes:
+def _package(rc=0, takes=0) -> bytes:
     """A tiny server package whose netgen-install records that it ran."""
-    script = (f"#!/bin/sh\necho '[INFO] installing {VERSION}'\n"
+    script = (f"#!/bin/sh\nsleep {takes}\necho '[INFO] installing {VERSION}, rc {rc}'\n"
               f"echo \"args:$*\" >\"$(dirname \"$0\")/../installed\"\nexit {rc}\n").encode()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as t:
@@ -380,10 +382,26 @@ def test_server_downloads_checks_and_installs(lab, user):
     _no_package_left(lab)
     assert "/tmp/netgen_install" not in " ".join(lab.server.commands)
     sudo = (lab.root / "sudo.log").read_text()
-    assert ("sudo sh -c nohup" in sudo) == (user != "root")
+    # The whole detached start, clearing the last install's files included.
+    assert bool(re.search(r"^sudo sh -c rm -f .*\bnohup\b", sudo, re.M)) == (user != "root"), sudo
     assert "[INFO] installing 0.5.428" in got.log
     assert any(s.startswith("The server is downloading v0.5.428: ") for s in got.status), got.status
     assert got.worker.failure_reason == "" and got.worker.spawned and not got.worker.fetching
+
+
+@pytest.mark.parametrize("user", ["root", "lab"])
+def test_a_second_install_does_not_report_the_first_ones_result(lab, user):
+    data = _package(rc=3)
+    (lab.root / "payload").write_bytes(data)
+    first = lab.run(user=user, release=_release(data))
+    assert first.ok == [False] and "installer exit rc=3" in first.log
+    # Still working while the client looks for the first time.
+    data = _package(rc=0, takes=1)
+    (lab.root / "payload").write_bytes(data)
+    second = lab.run(user=user, release=_release(data))
+    assert second.ok == [True], second.log
+    assert "rc=3" not in second.log and "rc 3" not in second.log
+    assert f"[INFO] installing {VERSION}, rc 0" in second.log
 
 
 def test_failed_install_still_removes_the_package(lab):
@@ -418,7 +436,7 @@ def test_this_computer_steps_in_when_the_server_cannot(lab, break_it, why, user)
     assert len(said) == 1 and why in said[0], got.log
     assert "This computer will download it and copy it over" in said[0]
     # Not an error: the install goes on.
-    assert not isd._ERROR_RX.search(said[0])
+    assert install_log.level_of(said[0]) == install_log.WARNING
     for text in ("This computer is downloading v0.5.428", "Copying v0.5.428 to the server"):
         assert any(s.startswith(text) for s in got.status), got.status
     _no_package_left(lab)

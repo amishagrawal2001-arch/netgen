@@ -11,6 +11,17 @@ import re
 import sys
 from pathlib import Path
 
+from tests._admin_page import page, run_page
+
+_DEVICE = {"name": "ostg-frr-a", "device_id": "a", "status": "running",
+           "image": "netgen-frr:latest", "vrf": "vrf-a", "interface": "e1",
+           "has_db_row": True}
+_LEFT_OVER = {**_DEVICE, "name": "ostg-frr-b", "device_id": "b",
+              "status": "exited", "has_db_row": False}
+_CONTAINERS = {"containers": [_DEVICE, _LEFT_OVER],
+               "devices": [{"device_id": "a", "device_name": "leaf-a",
+                            "status": "Running"}]}
+
 _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
@@ -63,7 +74,7 @@ def test_f1_db_ids_precomputed_not_per_row_query():
     _idx = src.index("def admin_list_containers():")
     body = src[_idx:_idx + 3500]
     assert "_db_ids = set()" in body
-    assert "for _d in device_db.get_all_devices():" in body
+    assert "for _d in device_db.get_all_devices(" in body
 
 
 # ─── F2: remove endpoint ───
@@ -88,7 +99,7 @@ def test_f2_uses_stop_frr_container():
     src = _read("run_tgen_server.py")
     _idx = src.index("def admin_remove_containers():")
     body = src[_idx:_idx + 3500]
-    assert "_fm.stop_frr_container(_did, None, remove=True)" in body
+    assert "_fm.stop_frr_container(_did, None, remove=True," in body
 
 
 def test_f2_whitelist_prefixes():
@@ -121,13 +132,6 @@ def test_f2_empty_names_returns_400():
 # ─── F3: UI card ───
 
 
-def test_f3_marker_present():
-    src = _read("run_tgen_server.py")
-    assert "v0.5.390 (audit admin-containers-card)" in src
-    # HTML block + JS block
-    assert src.count("v0.5.390 (audit admin-containers-card)") >= 2
-
-
 def test_f3_html_elements_present():
     src = _read("run_tgen_server.py")
     for _id in ("btn-refresh-containers", "btn-remove-containers",
@@ -139,51 +143,63 @@ def test_f3_html_elements_present():
 
 
 def test_f3_remove_button_starts_disabled():
-    """The Remove Selected button must render disabled until
-    the operator checks at least one row."""
-    src = _read("run_tgen_server.py")
-    assert 'id="btn-remove-containers" disabled' in src
+    """Off until at least one row is ticked, also before the script runs."""
+    tag = page().split('id="btn-remove-containers"')[1].split(">")[0]
+    assert "disabled" in tag
+    out = run_page("""
+        const b = t.$('#btn-remove-containers'), off = [b.disabled];
+        await t.click(t.all('.container-select')[0]); off.push(b.disabled);
+        await t.click(t.all('.container-select')[0]); off.push(b.disabled);
+        return off;
+    """, **_CONTAINERS)
+    assert out == [True, False, True]
 
 
 def test_f3_js_refresh_fetches_endpoint():
-    src = _read("run_tgen_server.py")
-    _idx = src.index("async function _refreshContainers()")
-    body = src[_idx:_idx + 4500]
-    assert "/api/admin/containers" in body
-    # Renders checkbox per row
-    assert 'class="container-select"' in body
-    # Select-all wired
-    assert 'id="container-select-all"' in body
+    """One row with a tick box for each container; the first box ticks all.
+    Devices are shown by their name."""
+    out = run_page("""
+        await t.click('#container-select-all');
+        return {rows: t.all('#containers-table-wrap tbody tr').map(r => r.textContent.replace(/\\s+/g, ' ')),
+                ticked: t.all('.container-select:checked').length,
+                button: t.text('#btn-remove-containers')};
+    """, **_CONTAINERS)
+    assert len(out["rows"]) == 2 and out["ticked"] == 2
+    assert "leaf-a" in out["rows"][0]
+    assert "Left over, safe to remove" in out["rows"][1]
+    assert "Left over" not in out["rows"][0]
+    assert out["button"] == "Remove 2 containers"
 
 
 def test_f3_js_remove_confirms_and_posts():
-    src = _read("run_tgen_server.py")
-    _idx = src.index("async function _removeSelectedContainers()")
-    body = src[_idx:_idx + 4500]
-    # Confirmation prompt
-    assert "window.confirm(" in body
-    # POST to remove endpoint
-    assert "'/api/admin/containers/remove'" in body
-    assert "method: 'POST'" in body
-    # Refreshes table after remove
-    assert "_refreshContainers" in body
+    """The question names the running devices first. The result is checked
+    against the new list: "ok" for a container that is still there is wrong."""
+    out = run_page("""
+        await t.click('#container-select-all'); await t.click('#btn-remove-containers');
+        const q = t.question(), before = t.posts('/api/admin/containers/remove').length;
+        t.routes['GET /api/admin/containers'].json.containers.splice(0, 1);
+        await t.click('#ask-ok');
+        return {q, before, names: t.posts('/api/admin/containers/remove')[0].body.names,
+                says: t.text('#containers-remove-result')};
+    """, extra={"POST /api/admin/containers/remove": {"json": {
+        "results": [{"name": "ostg-frr-a", "ok": True},
+                    {"name": "ostg-frr-b", "ok": True}],
+        "success_count": 2, "failure_count": 0}}}, **_CONTAINERS)
+    assert out["before"] == 0
+    assert out["names"] == ["ostg-frr-a", "ostg-frr-b"]
+    running, rest = out["q"].split("Not running:")
+    assert "leaf-a" in running and "drops its BGP" in running
+    assert "ostg-frr-b" in rest
+    assert out["says"] == ("Removed 1 of 2. Not removed: ostg-frr-b (it is "
+                           "still there).")
 
 
-def test_f3_js_button_state_helper():
-    src = _read("run_tgen_server.py")
-    assert "function _updateRemoveButtonState()" in src
-    _idx = src.index("function _updateRemoveButtonState()")
-    body = src[_idx:_idx + 800]
-    assert ".container-select:checked" in body
-
-
-def test_f3_dom_ready_auto_loads():
-    src = _read("run_tgen_server.py")
-    _idx = src.index("async function _refreshContainers()")
-    _end = _idx + 8000
-    body = src[_idx:_end]
-    assert "'containers-table-wrap'" in body
-    assert "DOMContentLoaded" in body
+def test_f3_loads_with_the_page():
+    out = run_page("""
+        return [t.calls.some(c => c.path === '/api/admin/containers'),
+                t.text('#containers-count')];
+    """, **_CONTAINERS)
+    assert out == [True, "2"]
 
 
 # ─── version guard ───
@@ -222,9 +238,3 @@ def test_v0382_w2_find_existing_container_still_present():
     containers regardless of current dhcp_mode."""
     src = _read("utils/frr_docker.py")
     assert "def _find_existing_container(self, device_id: str" in src
-
-
-def test_v0379_streams_card_intact():
-    """Sibling admin card — must not be affected by F3 insertion."""
-    src = _read("run_tgen_server.py")
-    assert 'id="btn-refresh-streams"' in src

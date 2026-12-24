@@ -30,6 +30,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -39,22 +41,16 @@ def _src() -> str:
     return _SERVER.read_text()
 
 
-def test_accelerators_empty_state_uses_backtick():
-    """The accelerators empty-state innerHTML assignment must use
-    a backtick template literal — single quotes around an English
-    apostrophe blew up admin JS in v0.5.80."""
-    src = _src()
-    idx = src.find("No DPDK accelerators detected on this host")
-    assert idx > 0
-    # Walk backwards to find the opening quote.
-    pre = src[max(0, idx - 200):idx]
-    # The assignment must start with a backtick, not single quote.
-    m = re.search(r"wrap\.innerHTML\s*=\s*(['`])<div", pre)
-    assert m, "Couldn't find the innerHTML assignment opener"
-    assert m.group(1) == "`", (
-        "Accelerators empty-state still uses single-quoted JS — "
-        "an English apostrophe will re-break admin JS"
-    )
+def test_page_script_runs_to_its_end():
+    """One syntax error leaves the whole page on "Loading". The last thing
+    the script does is to read every card, so a value there proves that all
+    of it was parsed and ran."""
+    out = run_page("""
+        return [t.text('#hostname'), t.text('#streams-count'),
+                t.text('#iface-table-wrap'), t.text('#deps-summary'), t.warnings];
+    """)
+    assert out == ["srv", "0 running", "No network card was found.",
+                   "All basic tools are present.", []]
 
 
 def test_no_apostrophe_inside_single_quoted_js_strings():

@@ -153,6 +153,30 @@ def test_isis_alternative_key_is_is_config_also_recognised():
     assert pf.check_isis_has_area(d) == []
 
 
+@pytest.mark.parametrize("protocols", [["ISIS"], "BGP, ISIS", ["BGP", "IS-IS"], {"ISIS": {}}])
+def test_isis_is_checked_whatever_its_label(protocols):
+    """v0.5.428: an older server writes "ISIS": such a device was skipped."""
+    d = {"Device Name": "R", "protocols": protocols, "isis_config": {}}
+    assert [f["code"] for f in pf.check_isis_has_area(d)] == ["ISIS_NO_AREA"]
+    d["isis_config"] = {"area_id": "49.0001"}
+    assert pf.check_isis_has_area(d) == []
+
+
+def test_config_in_an_old_protocols_dict_counts():
+    d = {"Device Name": "R", "Loopback IPv4": "1.1.1.1", "protocols": {
+        "IS-IS": {"area_id": "49.0001"}, "OSPF": {"area_id": "0"}, "BGP": {"bgp_remote_asn": 1}}}
+    assert pf.check_isis_has_area(d) == pf.check_ospf_has_area(d) == pf.check_bgp_has_remote_asn(d) == []
+
+
+@pytest.mark.parametrize("protocol,key,check", [
+    ("IS-IS", "isis_config", pf.check_isis_has_area), ("OSPF", "ospf_config", pf.check_ospf_has_area),
+    ("BGP", "bgp_config", pf.check_bgp_has_remote_asn)])
+def test_a_protocol_that_is_about_to_be_removed_is_not_checked(protocol, key, check):
+    """Delete leaves a marker in place of the config until Apply."""
+    d = {"Device Name": "R", "protocols": [protocol], key: {"_marked_for_removal": True}}
+    assert check(d) == []
+
+
 def test_ospf_without_area_warns():
     d = {"Device Name": "R", "protocols": ["OSPF"], "ospf_config": {}}
     findings = pf.check_ospf_has_area(d)

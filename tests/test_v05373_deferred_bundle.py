@@ -209,52 +209,6 @@ def test_d4_stops_timer_after_threshold():
     assert "self.start_btn.setEnabled(True)" in body
 
 
-# ─── D5: per-server auth token routing ───
-
-
-def test_d5_marker_present():
-    src = _read("run_tgen_client.py")
-    assert "v0.5.373 (audit client-multi-server-auth-token-routing)" in src
-
-
-def test_d5_host_tokens_map_exists():
-    src = _read("run_tgen_client.py")
-    assert "_NETGEN_HOST_TOKENS" in src
-
-
-def test_d5_register_takes_token_kwarg():
-    src = _read("run_tgen_client.py")
-    assert "def _netgen_register_server_host(host, token=None):" in src
-
-
-def test_d5_wrapper_prefers_per_host_over_env():
-    """Lookup order: per-host token → env-var → none."""
-    src = _read("run_tgen_client.py")
-    assert "def _netgen_token_for_url(url):" in src
-    fn_start = src.index("def _netgen_token_for_url(url):")
-    _end = src.index("\n    _env_auth_token", fn_start + 1) \
-        if "\n    _env_auth_token" in src[fn_start:] else fn_start + 800
-    body = src[fn_start:_end]
-    assert "_NETGEN_HOST_TOKENS" in body
-    # Falls back to env-var when not in the per-host map.
-    assert 'os.environ.get("NETGEN_AUTH_TOKEN"' in body
-
-
-def test_d5_add_server_passes_token():
-    src = _read("traffic_client/menu_actions.py")
-    m = re.search(
-        r"def add_server_interface\([\s\S]+?def save_server_interfaces",
-        src,
-    )
-    assert m
-    body = m.group(0)
-    assert 'token=_tok' in body, (
-        "add_server_interface doesn't forward per-server auth_token"
-    )
-    # And the token comes from the dialog entry.
-    assert 'entry.get("auth_token")' in body
-
-
 # ─── D6: query_device_database CLI timeouts ───
 
 
@@ -295,15 +249,6 @@ def test_pyproject_version_at_least_0573():
 
 
 # ─── regression guards ───
-
-
-def test_v0372_c1_url_guard_still_intact():
-    """v0.5.372 C1 URL-guard survives — D5 extended it, not
-    replaced."""
-    src = _read("run_tgen_client.py")
-    assert "v0.5.372 (audit client-auth-token-leak-monkey-patch)" in src
-    assert "_NETGEN_ALLOWED_HOSTS" in src
-    assert "_netgen_url_allowed" in src
 
 
 def test_v0371_install_dpdk_marker_intact():

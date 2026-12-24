@@ -30,11 +30,14 @@ both platforms."""
 from __future__ import annotations
 
 import ast
+from pathlib import Path
+
+_REPO = str(Path(__file__).resolve().parent.parent)
 
 
 _SPECS = (
-    "/Users/surajsharma/dev/netgen/ostg_client.spec",
-    "/Users/surajsharma/dev/netgen/ostg_client_windows.spec",
+    f"{_REPO}/ostg_client.spec",
+    f"{_REPO}/ostg_client_windows.spec",
 )
 
 
@@ -129,7 +132,7 @@ def test_install_ostg_complete_py_exists_at_repo_root():
     presence too."""
     import os
     assert os.path.isfile(
-        "/Users/surajsharma/dev/netgen/install_ostg_complete.py"
+        f"{_REPO}/install_ostg_complete.py"
     ), "install_ostg_complete.py missing from repo root"
 
 
@@ -170,7 +173,7 @@ def test_build_dmg_sh_builds_wheel_before_pyinstaller():
     PyInstaller so the spec's _discover_bundled_wheel() has a wheel
     to find in dist/. Order matters — running PyInstaller first means
     the spec returns empty wheel data and the .dmg ships without it."""
-    src = open("/Users/surajsharma/dev/netgen/build_dmg.sh").read()
+    src = open(f"{_REPO}/build_dmg.sh").read()
     # Find positions of the two key commands
     build_wheel_pos = src.find("python -m build --wheel")
     pyinstaller_pos = src.find("pyinstaller -y ostg_client.spec")
@@ -192,7 +195,7 @@ def test_build_dmg_sh_clears_stale_wheels_first():
     building the fresh one. Otherwise a leftover wheel from a prior
     version + a build failure would silently bundle the WRONG version
     (mtime-by-most-recent picks the leftover)."""
-    src = open("/Users/surajsharma/dev/netgen/build_dmg.sh").read()
+    src = open(f"{_REPO}/build_dmg.sh").read()
     rm_pos = src.find("rm -f dist/ostg_trafficgen-")
     build_pos = src.find("python -m build --wheel")
     assert rm_pos != -1, (
@@ -213,7 +216,7 @@ def test_install_dialog_has_guess_wheel_path_helper():
     of the auto-fill chain — without it the bundled wheel exists but
     the Wheel field stays empty."""
     src = open(
-        "/Users/surajsharma/dev/netgen/widgets/install_server_dialog.py"
+        f"{_REPO}/widgets/install_server_dialog.py"
     ).read()
     assert "def _guess_wheel_path(self)" in src, \
         "_guess_wheel_path() helper missing from install_server_dialog.py"
@@ -231,7 +234,10 @@ def test_guess_wheel_path_picks_most_recent_across_dirs(monkeypatch, tmp_path):
     fresh build in dist/."""
     import sys, os, time, importlib
     from unittest.mock import MagicMock
-    sys.modules.setdefault("paramiko", MagicMock())
+    try:
+        import paramiko  # noqa: F401
+    except ImportError:
+        sys.modules["paramiko"] = MagicMock()
 
     from widgets.install_server_dialog import InstallServerDialog
 

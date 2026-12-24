@@ -54,7 +54,8 @@ def build_admin_report_html(
     head = _render_head()
     intro = _render_intro(snapshot, generated_at, server_version)
     body = (
-        _render_health_section(snapshot)
+        _render_problems_section(snapshot)
+        + _render_health_section(snapshot)
         + _render_tools_section(snapshot)
         + _render_hugepages_section(snapshot)
         + _render_interfaces_section(snapshot)
@@ -188,7 +189,29 @@ def _render_intro(
     )
 
 
+# ───── PROBLEMS ─────────────────────────────────────────────────────
+
+
+def _render_problems_section(snapshot: Dict[str, Any]) -> str:
+    """What is wrong, and what this report could not find out."""
+    items = [p.get("text") or "" for p in
+             (snapshot.get("health") or {}).get("problems") or []]
+    unreadable = snapshot.get("unreadable") or []
+    if unreadable:
+        items.append("This report is not complete. Could not be read: "
+                     + ", ".join(unreadable) + ".")
+    if not items:
+        return ""
+    return ("<h2>Needs attention</h2><ul>"
+            + "".join(f"<li>{escape(str(text))}</li>" for text in items)
+            + "</ul>")
+
+
 # ───── HEALTH ───────────────────────────────────────────────────────
+
+
+def _loaded(value: Any) -> str:
+    return "—" if value is None else "loaded" if value else "missing"
 
 
 def _render_health_section(snapshot: Dict[str, Any]) -> str:
@@ -196,7 +219,6 @@ def _render_health_section(snapshot: Dict[str, Any]) -> str:
     dpdk = health.get("dpdk") or {}
     iommu = health.get("iommu") or {}
     vfio = health.get("vfio") or {}
-    hp = health.get("hugepages") or {}
     tx = health.get("tx_worker") or {}
     rows = [
         ("DPDK installed",
@@ -205,13 +227,10 @@ def _render_health_section(snapshot: Dict[str, Any]) -> str:
         ("IOMMU enabled",
          _ok_pill(iommu.get("enabled")),
          _short(iommu.get("cmdline_excerpt") or "", 80)),
-        ("vfio-pci",
-         _ok_pill(vfio.get("vfio_pci")),
-         "loaded" if vfio.get("vfio_pci") else "missing"),
-        ("vfio_iommu_type1",
-         _ok_pill(vfio.get("vfio_iommu_type1")),
-         "loaded" if vfio.get("vfio_iommu_type1")
-         else "missing"),
+        ("vfio", _ok_pill(vfio.get("vfio_loaded")),
+         _loaded(vfio.get("vfio_loaded"))),
+        ("vfio-pci", _ok_pill(vfio.get("vfio_pci_loaded")),
+         _loaded(vfio.get("vfio_pci_loaded"))),
         ("tx_worker binary",
          _ok_pill(tx.get("present")),
          tx.get("path") or "—"),
@@ -284,36 +303,30 @@ def _render_tools_section(snapshot: Dict[str, Any]) -> str:
 def _render_hugepages_section(snapshot: Dict[str, Any]) -> str:
     health = snapshot.get("health") or {}
     hp = health.get("hugepages") or {}
-    by_node = hp.get("by_node") or []
-    if not by_node and not hp:
+    if not hp:
         return ""
-    if not by_node:
-        # Older /api/admin/health surfaced a single global count;
-        # render it as a one-row table for visual consistency.
-        body = (
-            f"<tr><td>—</td>"
-            f"<td class='num'>{hp.get('nr_hugepages') or 0}</td>"
-            f"<td class='num'>{hp.get('free_hugepages') or 0}</td>"
-            f"<td class='code'>"
-            f"{escape(str(hp.get('size_kb') or '—'))} kB"
-            f"</td></tr>"
-        )
-    else:
-        body = "".join(
-            f"<tr><td>node {escape(str(n.get('node')))}</td>"
-            f"<td class='num'>{escape(str(n.get('nr_hugepages') or 0))}</td>"
-            f"<td class='num'>{escape(str(n.get('free_hugepages') or 0))}</td>"
-            f"<td class='code'>"
-            f"{escape(str(n.get('size_kb') or '—'))} kB"
-            f"</td></tr>"
-            for n in by_node
-        )
+    # Whole server first, then each NUMA node.
+    groups = [("all", hp.get("per_size") or {})]
+    groups += [(name.replace("node", "node ", 1), sizes or {})
+               for name, sizes in sorted((hp.get("per_node") or {}).items())]
+    body = "".join(
+        f"<tr><td>{escape(where)}</td>"
+        f"<td class='num'>{'—' if pages is None else pages}</td>"
+        f"<td class='code'>{escape(size)}</td></tr>"
+        for where, sizes in groups
+        for size, pages in sorted(sizes.items(), reverse=True)
+        if pages != 0
+    ) or "<tr><td>all</td><td class='num'>0</td><td>—</td></tr>"
+    where = (f"mounted at {hp['mount_point']}" if hp.get("mount_point")
+             else "mounted" if hp.get("mounted") else "not mounted")
     return (
         "<h2>Hugepages</h2>"
+        f"<p class='meta'>{escape(where)}. "
+        f"{escape(str(hp.get('free') or 0))} pages of the standard size "
+        f"are free.</p>"
         f"<table><thead><tr>"
         f"<th>NUMA</th>"
-        f"<th class='num'>Total</th>"
-        f"<th class='num'>Free</th>"
+        f"<th class='num'>Pages</th>"
         f"<th>Page size</th>"
         f"</tr></thead><tbody>{body}</tbody></table>"
     )
@@ -405,9 +418,13 @@ def _first_ipv4(i: Dict[str, Any]) -> str:
     ip = i.get("ipv4") or i.get("ip") or i.get("address")
     if isinstance(ip, str) and "." in ip:
         return ip
-    ips = i.get("ips") or i.get("addresses") or []
+    ips = (i.get("ips") or i.get("addresses")
+           or i.get("ip_addresses") or [])
     if isinstance(ips, list):
         for entry in ips:
+            # psutil gives [family, address, netmask, ...].
+            if isinstance(entry, list) and len(entry) > 1:
+                entry = entry[1]
             if isinstance(entry, str) and "." in entry:
                 return entry
             if isinstance(entry, dict):
@@ -515,25 +532,24 @@ def _render_hca_row(d: Dict[str, Any]) -> str:
 
 
 def _render_bind_history_section(snapshot: Dict[str, Any]) -> str:
-    history = snapshot.get("bind_history") or []
+    # {pci address: {"name", "kernel_driver", "bound_at"}}
+    history = snapshot.get("bind_history") or {}
     if not history:
         return ""
+    rows = sorted(((str((card or {}).get("bound_at") or ""), pci, card or {})
+                   for pci, card in history.items()),
+                  key=lambda row: row[:2])[-40:]
     header = (
-        "<th>Timestamp</th><th>PCI BDF</th>"
-        "<th>From driver</th><th>To driver</th>"
-        "<th>Action</th>"
+        "<th>Bound at</th><th>PCI address</th>"
+        "<th>Name in Linux</th><th>Linux driver</th>"
     )
     body = "".join(
-        f"<tr><td class='code'>"
-        f"{escape(str(h.get('timestamp') or '—'))}</td>"
-        f"<td class='code'>{escape(str(h.get('pci') or '—'))}</td>"
+        f"<tr><td class='code'>{escape(when[:19] or '—')}</td>"
+        f"<td class='code'>{escape(str(pci))}</td>"
+        f"<td class='code'>{escape(str(card.get('name') or '—'))}</td>"
         f"<td class='code'>"
-        f"{escape(str(h.get('from_driver') or '—'))}</td>"
-        f"<td class='code'>"
-        f"{escape(str(h.get('to_driver') or '—'))}</td>"
-        f"<td class='code'>"
-        f"{escape(str(h.get('action') or '—'))}</td></tr>"
-        for h in history[-40:]
+        f"{escape(str(card.get('kernel_driver') or '—'))}</td></tr>"
+        for when, pci, card in rows
     )
     return (
         "<h2>DPDK bind history (last 40)</h2>"

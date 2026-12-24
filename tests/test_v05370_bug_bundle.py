@@ -78,42 +78,6 @@ def test_netgen_upgrade_ast_parses():
     ast.parse(_upgrade_src())
 
 
-# ─── B1: loadHealth typo ───
-
-
-def test_b1_loadhealth_typo_fixed():
-    """Pre-fix: `if (typeof loadHealth === 'function') loadHealth();`
-    at the RDMA install completion path. `loadHealth` doesn't
-    exist (real name is `refreshHealth`) so the typeof guard
-    swallowed the error and the RDMA card silently stayed
-    stale. Post-fix must call `refreshHealth`."""
-    src = _server_src()
-    # Locate _pollRdmaLog through to its click handler.
-    start = src.index("async function _pollRdmaLog")
-    end = src.index("if ($('btn-install-rdma'))", start)
-    body = src[start:end]
-    # Strip JS/Python comment lines so a comment REFERENCING
-    # `loadHealth()` for context doesn't trip us — the actual
-    # call must be gone but the historical note is fine.
-    non_comment = "\n".join(
-        _l for _l in body.splitlines()
-        if not _l.lstrip().startswith("//")
-        and not _l.lstrip().startswith("#")
-    )
-    assert "loadHealth()" not in non_comment, (
-        "v0.5.367 loadHealth() typo not cleaned up in _pollRdmaLog"
-    )
-    # The corrected call must be there.
-    assert "refreshHealth()" in body, (
-        "_pollRdmaLog doesn't call refreshHealth after Install"
-    )
-
-
-def test_b1_marker():
-    assert "v0.5.370 (audit rdma-card-no-refresh-after-install)" \
-        in _server_src()
-
-
 # ─── B2: SEC — restart/reboot role gate ───
 
 
@@ -154,24 +118,10 @@ def test_b3_dpdk_install_preflight_under_lock():
     fn_start = src.index("def api_admin_install_dpdk():")
     # First lock acquisition inside the handler.
     lock_pos = src.index("with _ADMIN_INSTALL_LOCK:", fn_start)
-    # 1. force-kill logging must appear AFTER lock acquire.
-    #    The msg is Python string-concat across two source lines
-    #    (`"... force-killed previous "` + `"install process ..."`),
-    #    so search for the first half token.
-    force_kill_pos = src.index(
-        "ADMIN INSTALL DPDK] force-killed previous",
-        fn_start,
-    )
-    assert force_kill_pos > lock_pos, (
-        "DPDK install force-kill still outside _ADMIN_INSTALL_LOCK "
-        "— TOCTOU parity with RDMA v0.5.93 not applied"
-    )
-    # 2. RDMA-mutex 409 message must appear AFTER lock too.
-    rdma_mutex_pos = src.index(
-        "RDMA install is in progress; both install paths",
-        fn_start,
-    )
-    assert rdma_mutex_pos > lock_pos, (
+    # One helper now does all three; it must run inside the lock.
+    # (tests/test_admin_console_guards.py checks what it answers.)
+    check_pos = src.index('_install_refusal("dpdk", force)', fn_start)
+    assert check_pos > lock_pos, (
         "DPDK install RDMA mutex check still outside "
         "_ADMIN_INSTALL_LOCK — race window with RDMA install"
     )
@@ -248,19 +198,20 @@ def test_b5_log_rc_inference_helper_exists():
 def test_b5_completion_branch_uses_log_fallback():
     """When systemd_unit is set AND `_systemd_unit_state`
     returns (False, None), the completion branch must fall
-    back to log-body inspection."""
+    back to log-body inspection. It asks _job_result, which does."""
     src = _server_src()
     fn_pos = src.index("def api_admin_upgrade_wheel_log(")
     end_pos = src.index("\n@app.route", fn_pos + 1)
-    body = src[fn_pos:end_pos]
+    assert '_job_result("upgrade")' in src[fn_pos:end_pos]
+    fn_pos = src.index("def _upgrade_unit_result(")
+    body = src[fn_pos:src.index("\ndef ", fn_pos + 1)]
     assert "_infer_upgrade_rc_from_log" in body, (
-        "api_admin_upgrade_wheel_log doesn't call "
-        "_infer_upgrade_rc_from_log — legacy+detached path "
-        "still hits v0.5.368 lie"
+        "the result of an upgrade is not read from its log — "
+        "legacy+detached path still hits v0.5.368 lie"
     )
-    # And the fallback must be gated on the exact reap-unknown
-    # condition (return_code is None + not running).
-    assert "return_code is None" in body
+    # And only when systemd itself has no answer.
+    assert body.index("if running or code is not None:") < \
+        body.index("_infer_upgrade_rc_from_log")
 
 
 def test_b5_marker():
@@ -432,16 +383,6 @@ def test_v0368_upgrade_wheel_restart_marker_intact():
     branch."""
     src = _server_src()
     assert "v0.5.368 (audit upgrade-wheel-legacy-no-restart)" in src
-
-
-def test_v0367_rdma_install_button_still_wired():
-    """v0.5.367 button + click handler must survive since
-    v0.5.370 touched the same _pollRdmaLog function."""
-    src = _server_src()
-    assert 'id="btn-install-rdma"' in src
-    assert "_pollRdmaLog" in src
-    # Regression guard: click handler still exists.
-    assert "btn-install-rdma').addEventListener" in src
 
 
 def test_v093_rdma_install_toctou_fix_still_intact():

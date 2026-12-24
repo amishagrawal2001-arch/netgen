@@ -227,6 +227,17 @@ def _remote_in_local_subnet(local_ip: str, remote_ip: str, prefix_len: Any) -> b
         return False
 
 
+def _names_of_the_server(device_id: str, config: Dict[str, Any]) -> List[str]:
+    """Which of the names that this tunnel makes and deletes are the server's
+    own way in. The containers use the server's network, so a tunnel with the
+    number of the management VLAN would take that one over."""
+    from utils.frr_docker import is_the_servers
+    vni, vlan_id = config.get("vni"), config.get("vlan_id")
+    names = [config.get("vxlan_interface"), vni and f"br{vni}",
+             vni and f"veth{vni}", vlan_id and f"vlan{vlan_id}"]
+    return [name for name in names if name and is_the_servers(name, device_id)]
+
+
 def ensure_vxlan_interface(
     device_id: str,
     device_name: str,
@@ -256,6 +267,11 @@ def ensure_vxlan_interface(
         return {"success": False, "error": "Local endpoint is required"}
     if not underlay:
         return {"success": False, "error": "Underlay interface is required"}
+    taken = _names_of_the_server(device_id, config)
+    if taken:
+        return {"success": False, "error": (
+            f"the server itself is reached over {taken[0]}. Use another "
+            f"VNI, VLAN or interface name")}
 
     if container_name and frr_manager:
         # Configure inside container using iproute2 (FRR 10 no longer exposes 'vxlan id' under interface)
@@ -405,7 +421,13 @@ def tear_down_vxlan_interface(
     iface = config.get("vxlan_interface")
     vni = config.get("vni")
     vlan_id = config.get("vlan_id")
-    
+    kept = _names_of_the_server(device_id, config)
+    if kept:
+        logger.error("[VXLAN CLEANUP] %s stays: the server is reached over it",
+                     ", ".join(kept))
+        iface = None if iface in kept else iface
+        vlan_id = None if f"vlan{vlan_id}" in kept else vlan_id
+
     if not iface and vni:
         # Interface name format: vx{vni}-{device_id_prefix}
         # e.g., vx5000-35f9e0 (where 35f9e0 is first 6 chars of device_id without dashes)
@@ -414,6 +436,8 @@ def tear_down_vxlan_interface(
     
     # Bridge name format: br{vni} (e.g., br5000)
     bridge_name = f"br{vni}" if vni else None
+    if bridge_name in kept:
+        bridge_name = None
     
     if container_name and frr_manager:
         try:
@@ -489,6 +513,8 @@ def tear_down_vxlan_interface(
                     
                     # Remove all found veth interfaces
                     for veth_iface in veth_interfaces:
+                        if veth_iface in kept:
+                            continue
                         try:
                             # Remove from bridge first
                             _container_ip(frr_manager, container_name, ["ip", "link", "set", veth_iface, "nomaster"])
@@ -714,7 +740,7 @@ def tear_down_vxlan_interface(
     # space eventually exhausted AND the veth's IP address
     # (see VXLAN-4) stayed reserved so re-apply's `ip addr add`
     # failed with "File exists" (silently swallowed).
-    if vni:
+    if vni and f"veth{vni}" not in kept:
         for _veth in (f"veth{vni}", f"veth{vni}-peer"):
             try:
                 if _interface_exists(_veth):

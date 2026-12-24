@@ -25,6 +25,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from tests._admin_page import card, run_page
+
 
 _REPO = Path(__file__).resolve().parents[1]
 _SERVER = _REPO / "run_tgen_server.py"
@@ -81,21 +83,13 @@ def test_iface_name_validation_regex_defined():
     ), "Iface-name regex doesn't restrict to IFNAMSIZ"
 
 
-def test_iface_action_safety_check_defined():
-    src = _src()
-    assert "def _iface_action_safety_check(" in src
-    m = re.search(
-        r"def _iface_action_safety_check[\s\S]+?(?=\ndef [a-z_])",
-        src,
-    )
-    body = m.group(0)
-    # Reads default-route + ssh-client iface.
-    assert "collect_default_route_iface" in body
-    assert "collect_ssh_client_iface" in body
-    # And checks active-stream conflicts.
-    assert "stream_tracker.get_stream_stats" in body
-    # Up is harmless — skipped.
-    assert 'action == "up"' in body
+def test_iface_refusals_check_streams_and_the_management_card():
+    # Force alone does not skip the management card.
+    # tests/test_admin_console_guards.py runs both.
+    refusals = re.search(
+        r"def _iface_refusals[\s\S]+?(?=\n# )", _src()).group(0)
+    assert "_card_streams_refusal(" in refusals
+    assert "_management_card_refusal(" in refusals
 
 
 def test_down_endpoint_supports_force_override():
@@ -108,8 +102,7 @@ def test_down_endpoint_supports_force_override():
     assert "_strict_true" in body, (
         "down endpoint not parsing force boolean strictly"
     )
-    assert '"IFACE_DOWN_UNSAFE"' in body
-    assert '"can_force": True' in body
+    assert '_iface_refusals(iface, "down", body, "IFACE_DOWN_UNSAFE")' in body
 
 
 def test_reset_endpoint_uses_down_sleep_up_sequence():
@@ -143,24 +136,43 @@ def test_run_ip_link_helper_caps_timeout():
 
 
 def test_iface_row_renders_lifecycle_buttons():
-    src = _src()
-    assert 'data-iface-action="up"' in src
-    assert 'data-iface-action="down"' in src
-    assert 'data-iface-action="reset"' in src
+    """Each card has them, with the two that cut a link at the end."""
+    out = run_page("return t.all('button[data-act]').map(b => b.dataset.act)",
+                   cards=[card()])
+    assert out[-2:] == ["down", "reset"] and "up" in out
 
 
-def test_iface_lifecycle_buttons_have_titles():
-    src = _src()
-    assert 'title="Bring' in src
-    assert 'title="Reset' in src
+def test_iface_lifecycle_question_says_what_happens():
+    for action, text in (("down", "stays off until you turn it on"),
+                         ("reset", "goes off for about a second")):
+        out = run_page("""
+            await t.click('button[data-act="%s"]'); const q = t.question();
+            await t.click('#ask-cancel');
+            return [q, t.calls.filter(c => c.method === 'POST').length];
+        """ % action, cards=[card()])
+        assert text in out[0]
+        assert out[1] == 0
 
 
-def test_iface_lifecycle_click_handler_defined():
-    src = _src()
-    assert "ifaceLifecycle" in src
-    # Handles 409 force flow.
-    assert "IFACE_DOWN_UNSAFE" in src or "IFACE_RESET_UNSAFE" in src
-    assert "Force ${action} anyway" in src or "force ${action}" in src.lower()
+def test_iface_lifecycle_asks_before_force():
+    """The server refuses and allows force: the page shows its reason and
+    sends force only after a second yes. 503 means "could not check"."""
+    for status in (409, 503):
+        out = run_page("""
+            await t.click('button[data-act="down"]'); await t.click('#ask-ok');
+            const q = t.question(), first = t.posts('/api/admin/iface/ens2f0/down');
+            await t.clickAgain();
+            return {q, first: first.length, last: t.posts('/api/admin/iface/ens2f0/down').pop().body,
+                    says: t.toasts().pop()};
+        """, cards=[card()], extra={"POST /api/admin/iface/ens2f0/down": [
+            {"status": status, "json": {
+                "error": "A stream uses it.", "code": "IFACE_DOWN_UNSAFE",
+                "can_force": True}},
+            {"json": {"success": True}}]})
+        assert "A stream uses it." in out["q"]
+        assert out["first"] == 1
+        assert out["last"] == {"force": True}
+        assert out["says"] == "ens2f0 is off."
 
 
 def test_iface_lifecycle_refreshes_after_action():
