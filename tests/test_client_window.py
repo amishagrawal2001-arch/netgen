@@ -4,7 +4,7 @@ import os
 import pytest
 
 pytest.importorskip("PyQt5")
-from tests.client_window import run_client  # noqa: E402
+from tests.client_window import ROOT, run_client  # noqa: E402
 
 
 def test_the_window_fits_a_laptop_and_shows_whole_port_names():
@@ -113,3 +113,26 @@ def test_a_session_with_several_servers_shows_the_ports_of_each():
     """)
     assert out["ports"] == [["eth0"], ["eth1"], ["eth2"]]
     assert out["online"] == [True, True, True]
+
+
+def test_an_error_in_a_click_does_not_end_the_client():
+    """PyQt aborts the program for it, and the work was gone."""
+    out = run_client("""
+    told = []; w.statusBar().messageChanged.connect(told.append)
+    def broken(): raise RuntimeError("made up")
+    b = QPushButton("x"); b.clicked.connect(broken)
+    for _ in range(12): b.click()
+    timer = QTimer(); timer.timeout.connect(broken); timer.start(10)
+    pump(.3); timer.stop()
+    log = open(uncaught.log_path()).read()
+    say(alive=w.isVisible(), told=[t for t in told if 'goes on' in t],
+        path=uncaught.log_path(), times=log.count("RuntimeError: made up"))
+    """)
+    assert out["alive"]
+    assert out["told"] and out["path"] in out["told"][0]
+    assert 1 < out["times"] <= 4, "each tick of the timer was written down"
+
+
+def test_the_client_starts_with_this_safety_net():
+    with open(os.path.join(ROOT, "run_tgen_client.py")) as f:
+        assert "uncaught.install()" in f.read()

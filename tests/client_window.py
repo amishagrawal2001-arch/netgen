@@ -159,6 +159,8 @@ from utils.qthread_keepalive import install as _keep
 _keep()
 import utils.path_utils as _paths
 _paths.get_ostg_data_directory = lambda: TMP
+from utils import uncaught
+uncaught.install()
 from traffic_client.main import TrafficGeneratorClient
 SERVERS = [Server()]
 '''
