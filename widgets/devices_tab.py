@@ -16,6 +16,8 @@ import contextlib, os, json,logging,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from utils.address_increment import (
+    increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
     BGPHandler, CONFIG_KEYS, active_families, config_to_send, families_on_server,
@@ -2747,14 +2749,9 @@ class DevicesTab(QWidget):
                             ip_address = ipaddress.IPv4Address(base_svi_ip)
                             prefix = 24  # Default prefix
                         
-                        # Determine octet index
-                        octet_map = {"1st": 0, "2nd": 1, "3rd": 2, "4th": 3}
-                        octet_index = octet_map.get(svi_ip_octet, 2)
-                        
-                        # Increment the specified octet
-                        ip_parts = str(ip_address).split(".")
-                        ip_parts[octet_index] = str(int(ip_parts[octet_index]) + i)
-                        new_ip = ".".join(ip_parts)
+                        # Increment the specified octet, counted from the right
+                        octet_map = {"1st": 3, "2nd": 2, "3rd": 1, "4th": 0}
+                        new_ip = self._increment_ipv4(str(ip_address), i, octet_map.get(svi_ip_octet, 1))
                         
                         tunnel_config["bridge_svi_ip"] = f"{new_ip}/{prefix}"
                     except Exception as e:
@@ -11658,28 +11655,10 @@ class DevicesTab(QWidget):
         return parts[-1] if parts else ""
 
     def _increment_mac(self, mac, step, byte_index=0):
-        """Increment MAC address by step in the specified byte.
-        
-        Args:
-            mac: MAC address string (e.g., "00:11:22:33:44:55")
-            step: Number to increment by
-            byte_index: Which byte to increment (0=6th/last, 1=5th, ..., 5=1st)
-        """
-        try:
-            mac_parts = mac.split(":")
-            bytes_list = [int(b, 16) for b in mac_parts]
-            incremented = bytes_list[:]
-            target_byte = 5 - byte_index  # 0 -> last byte, 5 -> first byte
-            incremented[target_byte] += step
-            # Handle overflow from right to left
-            for j in range(5, -1, -1):
-                if incremented[j] > 255:
-                    incremented[j] -= 256
-                    if j > 0:
-                        incremented[j - 1] += 1
-            return ":".join(f"{b:02x}" for b in incremented)
-        except Exception:
-            return mac
+        """Count up the MAC address, byte_index 0 = 6th/last ... 5 = 1st.
+        Raises ValueError where the addresses end."""
+        return increment_mac(mac, step, byte_index)
+
     def _convert_protocols_to_array(self, protocols):
         """Convert protocols string to array format for database storage."""
         if not protocols:
@@ -11697,71 +11676,14 @@ class DevicesTab(QWidget):
         
         return []
     def _increment_ipv4(self, ipv4, step, octet_index=0):
-        """Increment IPv4 address by step in the specified octet.
-        
-        Args:
-            ipv4: IPv4 address string (e.g., "192.168.0.1")
-            step: Number to increment by
-            octet_index: Which octet to increment (0=4th/last, 1=3rd, 2=2nd, 3=1st)
-        """
-        try:
-            octets = list(map(int, ipv4.split(".")))
-            incremented = octets[:]
-            
-            # Map octet_index to array index (0=4th -> index 3, 1=3rd -> index 2, etc.)
-            target_octet = 3 - octet_index
-            
-            # Increment the specified octet
-            incremented[target_octet] += step
-            
-            # Handle overflow from right to left
-            for j in range(3, -1, -1):
-                if incremented[j] > 255:
-                    incremented[j] -= 256
-                    if j > 0:
-                        incremented[j - 1] += 1
-                        
-            return ".".join(map(str, incremented))
-        except Exception:
-            return ipv4
+        """Count up the IPv4 address, octet_index 0 = 4th/last ... 3 = 1st.
+        Raises ValueError where the addresses end."""
+        return increment_ipv4(ipv4, step, octet_index)
 
     def _increment_ipv6(self, ipv6, step, hextet_index=0):
-        """Increment IPv6 address by step in the specified hextet.
-        
-        Args:
-            ipv6: IPv6 address string (e.g., "fe80::1" or "2001:db8::1")
-            step: Number to increment by
-            hextet_index: Which hextet to increment (0=8th/last, 1=7th, ..., 7=1st)
-        """
-        try:
-            import ipaddress
-            
-            # Expand the IPv6 address to full form
-            addr = ipaddress.IPv6Address(ipv6)
-            exploded = addr.exploded  # e.g., "2001:0db8:0000:0000:0000:0000:0000:0001"
-            
-            # Split into hextets
-            hextets = exploded.split(":")
-            hextets_int = [int(h, 16) for h in hextets]
-            
-            # Map hextet_index to array index (0=8th/last -> index 7, 1=7th -> index 6, etc.)
-            target_hextet = 7 - hextet_index
-            
-            # Increment the specified hextet
-            hextets_int[target_hextet] += step
-            
-            # Handle overflow from right to left
-            for j in range(7, -1, -1):
-                if hextets_int[j] > 0xFFFF:
-                    hextets_int[j] -= 0x10000
-                    if j > 0:
-                        hextets_int[j - 1] += 1
-            
-            # Convert back to IPv6 address string
-            ipv6_str = ":".join(f"{h:04x}" for h in hextets_int)
-            return str(ipaddress.IPv6Address(ipv6_str))
-        except Exception as e:
-            return ipv6
+        """Count up the IPv6 address, hextet_index 0 = 8th/last ... 7 = 1st.
+        Raises ValueError where the addresses end."""
+        return increment_ipv6(ipv6, step, hextet_index)
 
     def apply_bgp_configurations(self):
         """Apply BGP configurations to the server for selected BGP table rows."""
