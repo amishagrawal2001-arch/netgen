@@ -7228,6 +7228,14 @@ class AddStreamDialog(QDialog):
 
     # ----------------------------- RX ports -----------------------------
 
+    def _is_tx_port(self, rx_port):
+        """Is this stored RX port the TX port, in any of its spellings:
+        "TG 0 - Port: eth0", "TG 0 - eth0", "Port: eth0" or "eth0"?"""
+        def bare(label):
+            return label.replace("Port:", "").split()
+        tx, rx = bare(self.tx_port), bare(rx_port)
+        return rx == tx or rx == tx[-1:]
+
     def populate_rx_ports(self, tx_port_name):
         try:
             if not hasattr(self, 'rx_port_dropdown'):
@@ -7255,6 +7263,11 @@ class AddStreamDialog(QDialog):
                 rx_port = self.stream_data.get("rx_port")
                 if rx_port:
                     idx = self.rx_port_dropdown.findText(rx_port)
+                    if idx == -1 and not self._is_tx_port(rx_port):
+                        # Its server is away, or the port is gone. Without it
+                        # Save would store the TX port.
+                        self.rx_port_dropdown.addItem(rx_port)
+                        idx = self.rx_port_dropdown.count() - 1
                     if idx != -1:
                         self.rx_port_dropdown.setCurrentIndex(idx)
         except Exception as e:
@@ -8846,6 +8859,41 @@ class AddStreamDialog(QDialog):
                 # Don't let a single field's wiring break the dialog.
                 continue
 
+        # These carry a QIntValidator, which stops letters but not an empty
+        # field or a number that is out of range.
+        for attr in ("stream_pps_rate", "stream_bit_rate",
+                     "stream_load_percentage", "stream_duration_field",
+                     "vlan_id_field"):
+            line = getattr(self, attr, None)
+            if line is None:
+                continue
+            def _on_number(_text="", _l=line):
+                _l.setStyleSheet(_LIVE_OK_QSS if _l.hasAcceptableInput()
+                                 else _LIVE_BAD_QSS)
+            line.textChanged.connect(_on_number)
+            _on_number()
+
+    def _number_errors(self) -> list:
+        """(label, error) for each rate, duration and VLAN field that this
+        stream uses and that is empty or out of range."""
+        rate = self.rate_type_dropdown.currentText()
+        errors = []
+        for label, field, used in [
+            ("Packets Per Second (PPS)", self.stream_pps_rate,
+             rate == "Packets Per Second (PPS)"),
+            ("Bit Rate (Mbps)", self.stream_bit_rate, rate == "Bit Rate"),
+            ("Load (%)", self.stream_load_percentage, rate == "Load (%)"),
+            ("Duration (Seconds)", self.stream_duration_field,
+             self.duration_mode_dropdown.currentText() == "Seconds"),
+            ("VLAN ID", self.vlan_id_field,
+             not self.vlan_untagged.isChecked()),
+        ]:
+            if used and not field.hasAcceptableInput():
+                v = field.validator()
+                errors.append((label, f"must be a number from {v.bottom()} "
+                                      f"to {v.top()}"))
+        return errors
+
     def accept(self):
         """v0.2.96: gate Save behind a full-form validation pass.
 
@@ -8920,6 +8968,8 @@ class AddStreamDialog(QDialog):
         except Exception:
             # Frame-section absent in some dialog modes — skip.
             pass
+
+        errors.extend(self._number_errors())
 
         if errors:
             lines = ["The following fields need attention:", ""]
@@ -9431,16 +9481,16 @@ class AddStreamDialog(QDialog):
 
         # Rate/Duration
         self.rate_type_dropdown.setCurrentText(stream_data.get("stream_rate_type", "Packets Per Second (PPS)"))
-        self.stream_pps_rate.setText(stream_data.get("stream_pps_rate", "1000"))
-        self.stream_bit_rate.setText(stream_data.get("stream_bit_rate", "100"))
-        self.stream_load_percentage.setText(stream_data.get("stream_load_percentage", "50"))
+        self.stream_pps_rate.setText(str(stream_data.get("stream_pps_rate", "1000")))
+        self.stream_bit_rate.setText(str(stream_data.get("stream_bit_rate", "100")))
+        self.stream_load_percentage.setText(str(stream_data.get("stream_load_percentage", "50")))
 
         duration_mode = stream_data.get("stream_duration_mode", "Continuous")
         self.duration_mode_dropdown.setCurrentText(duration_mode)
         if duration_mode == "Seconds":
-            self.stream_duration_field.setText(stream_data.get("stream_duration_seconds", "10"))
+            self.stream_duration_field.setText(str(stream_data.get("stream_duration_seconds") or "10"))
         else:
-            self.stream_duration_field.clear()
+            self.stream_duration_field.setText("10")
 
         # RX port
         rx_port_value = stream_data.get("rx_port", "Same as TX Port")
@@ -9786,16 +9836,15 @@ class AddStreamDialog(QDialog):
                 if on_err:
                     on_err(str(_sync_exc))
             return
+        from utils.qthread_keepalive import keep
         _w = _DpdkApiWorker("GET", url, timeout=timeout)
+        keep(_w)
         _live = self._stream_dialog_workers_set()
 
         def _on_done(data, err):
+            # The thread still runs here: deleting it would end the client.
             try:
                 _live.discard(_w)
-            except Exception:
-                pass
-            try:
-                _w.deleteLater()
             except Exception:
                 pass
             if err:
@@ -10300,14 +10349,14 @@ class AddStreamDialog(QDialog):
         L3 = chosen([("None", "l3_none"), ("ARP", "l3_arp"), ("IPv4", "l3_ipv4"), ("IPv6", "l3_ipv6")])
         # Check both L4 groups
         L4 = None
-        for name, attr in [("ICMP", "l4_icmp"), ("IGMP", "l4_igmp"), ("TCP", "l4_tcp"), ("UDP", "l4_udp")]:
+        for l4_label, attr in [("ICMP", "l4_icmp"), ("IGMP", "l4_igmp"), ("TCP", "l4_tcp"), ("UDP", "l4_udp")]:
             if getattr(self, attr).isChecked():
-                L4 = name
+                L4 = l4_label
                 break
         if not L4:
-            for name, attr in [("RoCEv2", "l4_rocev2"), ("UEC", "l4_uec")]:
+            for l4_label, attr in [("RoCEv2", "l4_rocev2"), ("UEC", "l4_uec")]:
                 if getattr(self, attr).isChecked():
-                    L4 = name
+                    L4 = l4_label
                     break
         if not L4:
             L4 = "None"
@@ -10591,6 +10640,8 @@ class AddStreamDialog(QDialog):
                                                                                   "override_udp_destination_port_checkbox") else False,
             "override_udp_checksum": getattr(self, "override_udp_checksum_checkbox", None).isChecked() if hasattr(self,
                                                                                                                   "override_udp_checksum_checkbox") else False,
+            "override_vlan_tpid": self.override_tpid_checkbox.isChecked() if hasattr(
+                self, "override_tpid_checkbox") else False,
         }
 
         # rate controls (flat, plus a nested summary)

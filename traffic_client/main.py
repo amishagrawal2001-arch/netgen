@@ -600,6 +600,9 @@ class TrafficGeneratorClient(
             self.server_health_timer.timeout.connect(_poll_server_health_safe)
             self.server_health_timer.setSingleShot(False)
             self.server_health_timer.start(30000)  # every 30s
+            # The first one soon: tokens are not saved, so a server can need
+            # its login again.
+            QTimer.singleShot(3000, _poll_server_health_safe)
     
     def _update_tables_after_startup(self):
         """Update device and stream tables after startup when servers are selected."""

@@ -279,6 +279,7 @@ class TrafficGenClientMenuAction():
             self.save_server_interfaces()
             if added:
                 logger.info(f"[ADD SERVER] Added {len(added)} chassis (online): {', '.join(added)}")
+                self.poll_server_health()  # says at once when a login is needed
             if added_offline:
                 logger.info(
                     f"[ADD SERVER] Added {len(added_offline)} chassis (offline, no connect): "
@@ -2988,10 +2989,6 @@ class TrafficGenClientMenuAction():
 
     def make_failed_servers_online(self):
         """Retry connection to offline servers manually via menu - only for selected servers."""
-        if not hasattr(self, "failed_servers") or not self.failed_servers:
-            QMessageBox.information(self, "No Servers Recovered", "No offline servers were recorded as failed.")
-            return
-        
         # Get selected servers from checkboxes
         selected_servers = getattr(self, "selected_servers", [])
         selected_tg_ids = self.get_selected_tg_ids()
@@ -3002,11 +2999,7 @@ class TrafficGenClientMenuAction():
             QMessageBox.information(self, "No Servers Selected", "Please select servers using the checkboxes to retry connections.")
             return
         
-        # Filter failed servers to only include selected ones
-        selected_failed_servers = []
-        for server in self.failed_servers:
-            if server in selected_servers:
-                selected_failed_servers.append(server)
+        selected_failed_servers = [s for s in selected_servers if not s.get("online")]
         
         if not selected_failed_servers:
             QMessageBox.information(self, "No Selected Servers Failed", "None of the selected servers are currently offline.")
@@ -3075,7 +3068,12 @@ class TrafficGenClientMenuAction():
                     self.update_server_tree()
                     self.fetch_and_update_statistics()
                 else:
-                    QMessageBox.information(self, "No Servers Recovered", "No offline servers could be brought online.")
+                    text = "No offline servers could be brought online."
+                    login = [s["address"] for s in selected_failed_servers if s.get("needs_login")]
+                    if login:
+                        text += ("\n\nThese need a login. Use Server > Add TGEN Chassis "
+                                 "and enter the token:\n\n• " + "\n• ".join(login))
+                    QMessageBox.information(self, "No Servers Recovered", text)
 
         conn_mgr = getattr(self, "connection_manager", None)
         for server in selected_failed_servers[:]:

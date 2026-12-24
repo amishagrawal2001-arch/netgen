@@ -63,8 +63,10 @@ def test_helper_pins_worker_and_strips_meta_status():
     # Worker pinned + released
     assert "_live.add(_w)" in body
     assert "_live.discard(_w)" in body
-    # deleteLater on completion
-    assert "_w.deleteLater()" in body
+    # Its signal comes while the thread still runs, so deleteLater there ends
+    # the client. The keepalive lets go of it later.
+    assert "keep(_w)" in body
+    assert "deleteLater" not in body
     # Reads _status_code from worker metadata
     assert '_status_code' in body
 

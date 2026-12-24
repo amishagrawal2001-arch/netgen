@@ -415,6 +415,7 @@ class StatisticsFetchWorker(QThread):
 
             # Fetch stream stats if needed
             if self.fetch_type in ("streams", "both"):
+                asked_at = _time.monotonic()
                 try:
                     if self.connection_manager:
                         response = self.connection_manager.get(f"{server_address}/api/streams/stats", timeout=3)
@@ -453,6 +454,7 @@ class StatisticsFetchWorker(QThread):
                                 # rather than failing the whole stats poll.
                                 pass
                         for s in stream_stats:
+                            s["_asked_at"] = asked_at
                             iface = s.get("interface")
                             if iface and iface in latency_by_iface:
                                 iface_blob = latency_by_iface[iface]
@@ -1251,6 +1253,8 @@ class TrafficGenClientStatisticsSection():
         if interfaces:
             self._live_ports = {**(getattr(self, "_live_ports", None) or {}),
                                 server_address: interfaces}
+            if hasattr(self, "show_port_states"):
+                self.show_port_states(server, interfaces)
     
     def _on_stream_stats_fetched(self, server, stream_stats):
         """Handle stream stats fetched from background worker."""
@@ -1758,9 +1762,10 @@ class TrafficGenClientStatisticsSection():
                            if self._should_poll_server(s)]
 
         if not servers_to_poll:
-            if hasattr(self, "update_stream_table"):
-                from PyQt5.QtCore import QTimer
-                QTimer.singleShot(0, lambda: self.update_stream_table())
+            # Only the dots can change. A rebuild every 2 s would be slow and
+            # lose the place in the table.
+            if hasattr(self, "_refresh_stream_status_in_place"):
+                self._refresh_stream_status_in_place()
             return
 
         # Start background worker to fetch stream stats
@@ -1914,6 +1919,10 @@ class TrafficGenClientStatisticsSection():
             logger.debug(f"[STATS B5] index build skipped: {_idx_exc}")
             _stream_id_index = {}
 
+        # A server that is away says nothing about its streams.
+        offline_tg_ids = {f"TG {s.get('tg_id')}" for s in getattr(self, "server_interfaces", [])
+                          if not s.get("online", True)}
+
         # Track if any stream status changed
         status_changed = False
 
@@ -1980,6 +1989,8 @@ class TrafficGenClientStatisticsSection():
                 logger.info(f"[UPDATE STATS] No match found for interface '{interface}' in streams (available keys: {list(self.streams.keys())[:3]}...)")
                 continue
 
+            if matched_iface.split(" - ")[0] in offline_tg_ids:
+                continue
             matched_streams = self.streams.get(matched_iface, [])
 
             # stream_id_from_table was already read above for the iface
@@ -2625,6 +2636,14 @@ class TrafficGenClientStatisticsSection():
 
     def update_stream_statistics_table(self, stream_stats_list):
         """Update the stream statistics table with detailed per-stream information."""
+        # Clear Stats counts from these values. By stream, because one of the
+        # two polls brings only the streams that the table shows.
+        if not getattr(self, "_last_stream_stats", None):
+            self._last_stream_stats = {}
+        for s in stream_stats_list or []:
+            if s.get("stream_id"):
+                self._last_stream_stats[s["stream_id"]] = s
+
         if not hasattr(self, "stream_statistics_table") or self.stream_statistics_table is None:
             logger.debug(f"[DEBUG STREAM STATS] stream_statistics_table not found or not initialized")
             return
@@ -2732,11 +2751,13 @@ class TrafficGenClientStatisticsSection():
             # long-running client doesn't leak entries for streams
             # that were stopped-then-deleted.
             _pinned_dict = getattr(self, "_client_stopped_streams", None)
+            _last_dict = self._last_stream_stats
             _need_prune = (
                 (isinstance(_baselines_dict, dict) and len(_baselines_dict) > _STREAM_CACHE_SOFT_CAP)
                 or (isinstance(_latched_dict, dict) and len(_latched_dict) > _STREAM_CACHE_SOFT_CAP)
                 or (isinstance(_counter_hist_dict, dict) and len(_counter_hist_dict) > _STREAM_CACHE_SOFT_CAP)
                 or (isinstance(_pinned_dict, dict) and len(_pinned_dict) > _STREAM_CACHE_SOFT_CAP)
+                or len(_last_dict) > _STREAM_CACHE_SOFT_CAP
             )
             if _need_prune:
                 _evict_before = _now - _STREAM_CACHE_TTL_S
@@ -2751,6 +2772,7 @@ class TrafficGenClientStatisticsSection():
                         _counter_hist_dict.pop(_sid_e, None)
                     if isinstance(_pinned_dict, dict):
                         _pinned_dict.pop(_sid_e, None)
+                    _last_dict.pop(_sid_e, None)
                     _last_seen.pop(_sid_e, None)
                 if _stale:
                     logger.debug(
@@ -2817,21 +2839,17 @@ class TrafficGenClientStatisticsSection():
                 raw_rx = int(stream.get("rx_count", 0) or 0)
             except (ValueError, TypeError):
                 raw_rx = 0
-            # Subtract Clear Stats baseline. If the tracker reset (stream
-            # stop/start, server restart) made the current count drop below
-            # the captured baseline, re-baseline to the new low so the
-            # display starts climbing from 0 again instead of staying
-            # stuck at zero forever.
+            # Subtract the Clear Stats baseline. A count below it started again
+            # from 0, unless it is only the late answer of the slower poll.
             base_tx = int(sb.get("tx_count", 0) or 0)
             base_rx = int(sb.get("rx_count", 0) or 0)
-            if raw_tx < base_tx:
-                sb["tx_count"] = raw_tx
-                base_tx = raw_tx
-            if raw_rx < base_rx:
-                sb["rx_count"] = raw_rx
-                base_rx = raw_rx
-            tx_count = raw_tx - base_tx
-            rx_count = raw_rx - base_rx
+            if stream.get("_asked_at", 0) >= sb.get("_asked_at", 0):
+                if raw_tx < base_tx:
+                    sb["tx_count"] = base_tx = 0
+                if raw_rx < base_rx:
+                    sb["rx_count"] = base_rx = 0
+            tx_count = max(0, raw_tx - base_tx)
+            rx_count = max(0, raw_rx - base_rx)
             # Handle tx_rate and rx_rate - they may be None, 0.0, or a float
             tx_rate = stream.get("tx_rate")
             if tx_rate is None:
@@ -3580,7 +3598,9 @@ class TrafficGenClientStatisticsSection():
         for c in range(table.columnCount()):
             hi = table.horizontalHeaderItem(c)
             headers.append(hi.text() if hi else f"col{c}")
-        writer.writerow(headers)
+        # Interface Statistics has its names at the side: "Sent Frames", ...
+        named = table.verticalHeaderItem(0) is not None
+        writer.writerow(([""] if named else []) + headers)
         n_rows = table.rowCount()
         if n_rows == 0:
             writer.writerow([f"# (no rows)"])
@@ -3589,6 +3609,9 @@ class TrafficGenClientStatisticsSection():
             if table.isRowHidden(r):
                 continue
             row = []
+            if named:
+                side = table.verticalHeaderItem(r)
+                row.append(side.text() if side else "")
             for c in range(table.columnCount()):
                 item = table.item(r, c)
                 if item is not None:
@@ -3654,15 +3677,14 @@ class TrafficGenClientStatisticsSection():
 
         # Per-stream baselines for the Stream Statistics tab.
         self._stream_baselines = {}
-        last_stream = getattr(self, "_last_stream_stats", None) or []
-        for s in last_stream:
-            if not isinstance(s, dict):
-                continue
+        last_stream = getattr(self, "_last_stream_stats", None) or {}
+        for s in last_stream.values():
             sid = s.get("stream_id")
             if sid:
                 self._stream_baselines[sid] = {
                     "tx_count": int(s.get("tx_count", 0) or 0),
                     "rx_count": int(s.get("rx_count", 0) or 0),
+                    "_asked_at": s.get("_asked_at", 0),
                 }
 
         # Visual immediate reset — overwrite each numeric cell with its
