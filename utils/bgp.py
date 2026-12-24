@@ -131,6 +131,7 @@ def execute_vtysh_command(device_id, vtysh_commands, timeout=10, device_name=Non
                                     if remove_result.exit_code != 0:
                                         remove_output = remove_result.output.decode('utf-8') if isinstance(remove_result.output, bytes) else str(remove_result.output)
                                         logging.warning(f"[BGP] Failed to remove '{header}': {remove_output}")
+                                    keep_the_peers(container)
                                     stopped += [line.split()[1] for line in lines if re.fullmatch(
                                         r"neighbor \S+ shutdown", line.strip())]
                                 # A neighbor that was stopped stays so

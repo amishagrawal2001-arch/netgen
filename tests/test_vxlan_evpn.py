@@ -22,6 +22,7 @@ def host(running, monkeypatch):  # noqa: F811
     monkeypatch.setattr(vxlan, "_run_vtysh",
                         lambda _m, _c, lines: running.vtysh.append(list(lines)))
     running.where = {"container_name": "c", "frr_manager": running.frr}
+    monkeypatch.setattr(vxlan, "_made", {})
     return running
 
 
@@ -222,7 +223,9 @@ def test_one_peer_whose_routes_zebra_did_not_take(host, monkeypatch):
     assert "bridge fdb replace 52:54:00:00:00:0b dev vx5000-d1 dst 192.0.2.3 self permanent" in wrote
 
 
-def test_the_tunnel_step_does_not_guess_between_peers(host):
+@pytest.mark.parametrize("peers", [["192.0.2.3"], ["192.0.2.2", "192.0.2.3"]])
+def test_the_tunnel_step_does_not_guess_the_peer_of_a_mac(host, peers):
+    """Also with one peer: another endpoint that EVPN knew was taken for it."""
     run = host.container.exec_run
 
     def exec_run(cmd, **kw):
@@ -231,9 +234,9 @@ def test_the_tunnel_step_does_not_guess_between_peers(host):
                 b"*>i[2]:[0]:[48]:[52:54:00:00:00:0b]:[32]:[10.0.19.137]\n 192.0.2.3 from 192.0.2.3\n"))
         return run(cmd, **kw)
     host.container.exec_run = exec_run
-    peers = ["192.0.2.2", "192.0.2.3"]
     make(host, {**PLAIN, "remote_peers": peers}, **host.where)
     assert not [c for c in ran(host) if "permanent" in c]
+    assert len([c for c in ran(host) if c.startswith("ip route replace")]) == 1
     # the MACs in the settings, each at its own peer
     make(host, {**TUNNEL, "remote_peers": peers, "vxlan_interface": "vx5000-d1",
                 "remote_peer_macs": {"192.0.2.3": "52:54:00:00:00:0b"},
@@ -248,11 +251,15 @@ TWO_PEERS = {**PLAIN, "vxlan_interface": "vx5000-d1", "remote_peers": ["192.0.2.
 
 @pytest.mark.parametrize("config, again", [
     (TWO_PEERS, True), ({**TWO_PEERS, "multicast_group": "239.1.1.1"}, False), ({}, False)])
-def test_the_peers_still_get_broadcasts_when_bgp_stops(host, monkeypatch, config, again):
+@pytest.mark.parametrize("made", [False, True])
+def test_the_peers_still_get_broadcasts_when_bgp_stops(host, monkeypatch, config, again, made):
     """zebra takes the entry of a peer away with its Type-3 route, and it is
     the one of the tunnel. FRR 8.5: gone 1 s after `neighbor ... shutdown`."""
     in_the_rows(host, d1=config)
     monkeypatch.setattr(vxlan, "time", SimpleNamespace(sleep=lambda _s: None))
+    if made and config:     # by an Apply with one other peer, which has not written the row yet
+        assert make(host, {**config, "remote_peers": ["192.0.2.9"]}, **host.where)["success"]
+        host.host.commands.clear()
     monkeypatch.setattr(vxlan, "threading", SimpleNamespace(
         Thread=lambda target, daemon: SimpleNamespace(start=target)))
     host.container.name = "ostg-frr-d1"
@@ -261,7 +268,7 @@ def test_the_peers_still_get_broadcasts_when_bgp_stops(host, monkeypatch, config
     bgp.apply_bgp_lines(host.container, ["router bgp 65000", "neighbor 192.0.2.2 shutdown", "exit"])
     entry = "bridge fdb append 00:00:00:00:00:00 dev vx5000-d1 dst 192.0.2."
     assert [c for c in ran(host) if c.startswith("bridge")] == (
-        [entry + "2", entry + "3"] * 4 if again else [])
+        [] if not again else [entry + "9"] * 4 if made else [entry + "2", entry + "3"] * 4)
 
 
 def test_apply_names_the_vlan_of_the_device_whatever_the_request_says(rig, monkeypatch):  # noqa: F811
@@ -303,7 +310,7 @@ def on_the_server(host, monkeypatch, tunnels=(), **macs):
     macs = {**{tunnel["name"]: "02:00:00:00:00:01" for tunnel in tunnels}, **macs}
     monkeypatch.setattr(vxlan, "_list_vxlan_interfaces", lambda: list(tunnels))
     monkeypatch.setattr(vxlan, "_mac_of", lambda name: macs.get(name, ""))
-    host.vlans.update({name: "x" for name in ("br5000", "veth5000")})
+    host.vlans.update({name: "x" for name in ("br5000", "veth5000", *macs)})
 
 
 OURS_MAC = "aa:bb:00:13:88:01"
@@ -311,6 +318,8 @@ THEIRS = {"name": "vx5000-d2", "vni": 5000, "local": "192.0.2.77"}
 OWN = {"name": "vx5000-d1", "vni": 5000, "local": "192.0.2.1"}
 NAMED = {**TUNNEL, "vxlan_interface": "vx5000-d1"}
 OF_D2 = {**TUNNEL, "vxlan_interface": "vx5000-d2"}
+FLANNEL = {"name": "flannel.1", "vni": 5000, "local": "10.0.0.5", "dstport": 4789}
+ADMINS = {"name": "vxlan5000", "vni": 5000, "remote": "198.51.100.7", "dstport": 4789}
 
 
 @pytest.mark.parametrize("tunnels, rows, mac, by", [
@@ -318,6 +327,13 @@ OF_D2 = {**TUNNEL, "vxlan_interface": "vx5000-d2"}
     # the same address on both devices
     ([{**THEIRS, "local": "192.0.2.1"}], {"d2": OF_D2}, OURS_MAC, "the tunnel vx5000-d2 of name-d2"),
     ([{**THEIRS, "local": "192.0.2.1"}], {"d2": TUNNEL, "d1": NAMED}, OURS_MAC, "the tunnel vx5000-d2 of name-d2"),
+    # the interface says whose it is, and the rows not, or something else
+    ([{**THEIRS, "name": "mytun", "device": "d2"}], {"d2": {**TUNNEL, "vxlan_interface": ""}, "d1": {
+        **TUNNEL, "vxlan_interface": "mytun"}}, OURS_MAC, "the tunnel mytun of name-d2"),
+    # none of netgen's, with and without an address
+    ([FLANNEL], {}, OURS_MAC, "the tunnel flannel.1 from 10.0.0.5"),
+    ([ADMINS], {}, OURS_MAC, "the tunnel vxlan5000 of the server"),
+    ([{**ADMINS, "dstport": 8472}], {}, "52:54:00:12:34:56", "the bridge br5000 of the server"),
     ([], {}, "52:54:00:12:34:56", "the bridge br5000 of the server")])
 @pytest.mark.parametrize("container", [True, False])
 def test_the_names_of_another_one_are_left_alone(host, monkeypatch, tunnels, rows, mac, by, container):
@@ -331,14 +347,16 @@ def test_the_names_of_another_one_are_left_alone(host, monkeypatch, tunnels, row
     assert made == {"success": False, "error": f"VNI 5000 is in use by {by}. Use another VNI"}
     assert changes(host) == []
     vxlan.tear_down_vxlan_interface("d1", NAMED, **where)
-    for name in ("br5000", "veth5000", "svi5000", "vx5000-d2"):
+    for name in ("br5000", "veth5000", "svi5000", *(tunnel["name"] for tunnel in tunnels)):
         assert touched(host, name) == []
 
 
 @pytest.mark.parametrize("name, there, why", [
     ("vx5000-d2", [THEIRS], "vx5000-d2 is the tunnel of name-d2"),
     ("vx6000-d2", [{**THEIRS, "name": "vx6000-d2", "vni": 6000}], "vx6000-d2 is the tunnel of name-d2"),
-    ("docker0", [], "docker0 is an interface of the server")])
+    ("docker0", [], "docker0 is an interface of the server"),
+    ("wg0", [], "wg0 is an interface of the server"),          # without a MAC
+    ("flannel.1", [{**FLANNEL, "vni": 1}], "flannel.1 is an interface of the server")])
 @pytest.mark.parametrize("container", [True, False])
 def test_a_request_cannot_name_the_interface_of_another_one(host, monkeypatch, name, there, why, container):
     """It was deleted and made again as the tunnel of this device."""
@@ -354,7 +372,7 @@ def test_a_request_cannot_name_the_interface_of_another_one(host, monkeypatch, n
     vxlan.tear_down_vxlan_interface("d1", wrong, **where)
     assert touched(host, name) == []
     # and it is still the one of d2
-    assert vxlan._name_taken("d2", name) == ("" if there else why)
+    assert vxlan._name_taken("d2", name) == ("" if name.startswith("vx") else why)
 
 
 @pytest.mark.parametrize("tunnels", [[], [OWN], [{**OWN, "local": "192.0.2.9"}],
@@ -366,6 +384,72 @@ def test_its_own_tunnel_is_made_again_and_goes(host, monkeypatch, tunnels, known
     assert make(host, NAMED, **host.where)["success"]
     vxlan.tear_down_vxlan_interface("d1", NAMED, **host.where)
     assert "ip link del br5000" in changes(host)
+
+
+@pytest.mark.parametrize("port", [8472, 4789])
+def test_a_tunnel_of_the_server_on_another_port_is_no_obstacle(host, monkeypatch, port):
+    """Linux allows both. The device could not be applied after an upgrade,
+    and its removal left the bridge."""
+    on_the_server(host, monkeypatch, [OWN, {**FLANNEL, "dstport": port}], br5000=OURS_MAC)
+    in_the_rows(host, d1=NAMED)
+    assert make(host, NAMED, **host.where)["success"] is (port == 8472)
+    vxlan.tear_down_vxlan_interface("d1", NAMED, **host.where)
+    assert ("ip link del br5000" in changes(host)) is (port == 8472)
+    assert "ip link del vx5000-d1" in changes(host) and touched(host, "flannel.1") == []
+
+
+@pytest.mark.parametrize("vni, name, device", [
+    (5000, "vx5000-49ee734", ""), (1000000, "vx1000000-49ee7", ""), (5000, "mytun", "49ee734a-11")])
+def test_the_device_knows_its_tunnel_after_a_refused_apply(host, monkeypatch, vni, name, device):
+    """The row had no name then, and neither an Apply nor a removal found it."""
+    there = {"name": name, "vni": vni, "local": "192.0.2.1", "device": device}
+    on_the_server(host, monkeypatch, [there], **{f"br{vni}": "aa:bb:0f:42:40:01"})
+    asked = {**TUNNEL, "vni": vni, "local_ip": "198.51.100.1"}
+    in_the_rows(host, **{"49ee734a-11": {**asked, "vxlan_interface": ""}})
+    made = vxlan.ensure_vxlan_interface("49ee734a-11", "n", asked, **host.where)
+    assert (made["success"], made["interface"]) == (True, name)
+    host.host.commands.clear()
+    host.vlans[f"br{vni}"] = "x"
+    vxlan.tear_down_vxlan_interface("49ee734a-11", asked, **host.where)
+    assert f"ip link del {name}" in changes(host) and f"ip link del br{vni}" in changes(host)
+
+
+def test_a_tunnel_with_the_old_number_in_its_name_stays(host, monkeypatch):
+    """vx5000-d2 has VNI 6000 now. d1 with VNI 5000 goes, without a container."""
+    kept = {"name": "vx5000-abcdef", "vni": 6000, "local": "192.0.2.77"}
+    on_the_server(host, monkeypatch, [OWN, kept], br5000=OURS_MAC)
+    in_the_rows(host, d1=NAMED, d2={**OF_D2, "vni": 6000, "vxlan_interface": "vx5000-abcdef"})
+    vxlan.tear_down_vxlan_interface("d1", NAMED)
+    assert "ip link del vx5000-d1" in changes(host) and touched(host, "vx5000-abcdef") == []
+
+
+def test_the_interface_says_whose_it_is(host, monkeypatch):
+    assert make(host, NAMED, **host.where)["success"]
+    first = [c for c in changes(host) if "vx5000-d1" in c]
+    assert "type vxlan" in first[0] and first[1] == "ip link set vx5000-d1 alias netgen:d1"
+    monkeypatch.setattr(vxlan.subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=(
+        "9: vx5000-d1: <UP> mtu 1450 qdisc noqueue master br5000 state UNKNOWN\n"
+        "    link/ether 4a:1c:3f:00:00:01 brd ff:ff:ff:ff:ff:ff promiscuity 1\n"
+        "    vxlan id 5000 local 192.0.2.1 dev ens2f0 srcport 0 0 dstport 4789 ttl auto ageing 300\n"
+        "    alias netgen:35f9e0aa-1111\n10: vxlan7: <UP> mtu 1450\n    vxlan id 7 dstport 8472\n")))
+    assert [(t["name"], t["vni"], t["dstport"], t.get("device")) for t in vxlan._list_vxlan_interfaces()] == [
+        ("vx5000-d1", 5000, 4789, "35f9e0aa-1111"), ("vxlan7", 7, 8472, None)]
+
+
+@pytest.mark.parametrize("rows, there", [
+    ({}, True),                                         # first Apply: d1 has no row yet
+    ({"d1": {"vxlan_state": "Running"}}, True),
+    ({}, False)])
+def test_two_devices_that_ask_at_the_same_time(host, monkeypatch, rows, there):
+    """The second one took the tunnel, and both were "Configured"."""
+    assert make(host, NAMED, **host.where)["success"]
+    in_the_rows(host, **rows)
+    on_the_server(host, monkeypatch, [{**OWN, "device": "d1"}], br5000=OURS_MAC)
+    if not there:                                       # another process made it, for a device that is gone
+        vxlan._made.clear()
+    made = vxlan.ensure_vxlan_interface("d2", "n", TUNNEL, **host.where)
+    assert made["success"] is not there
+    assert ("in use by the tunnel vx5000-d1 of" in made.get("error", "")) is there
 
 
 @pytest.mark.parametrize("now", ["192.0.2.9", "192.0.2.1"])
@@ -510,8 +594,42 @@ def test_a_tunnel_that_is_not_mentioned_moves_with_its_device(rig, monkeypatch, 
     _apply(rig, interface="ngt1", vlan="30", ipv4_gateway="10.77.0.253", ipv4_mask="25")
     assert [c["vni"] for c in asked] == ([5000, 6000] if wrapped else [5000])
     for config in asked:
-        assert [config[k] for k in ("underlay_interface", "underlay_route_interface", "underlay_gateway",
-                                    "local_prefix_len")] == [chosen or "ngt1", "vlan30@ngt1", "10.77.0.253", "25"]
+        assert [config[k] for k in ("underlay_interface", "underlay_route_interface", "device_gateway",
+                                    "device_prefix_len")] == [chosen or "ngt1", "vlan30@ngt1", "10.77.0.253", "25"]
+
+
+@pytest.mark.parametrize("stored, asked_for", [
+    ({}, (None, None)),
+    ({"underlay_gateway": "10.77.0.9", "local_prefix_len": "28"}, ("10.77.0.9", "28")),
+    # by an older version, which noted those of the device under these names
+    ({"underlay_gateway": "10.77.0.254", "local_prefix_len": "24", "underlay_route_interface": "ngt0"}, (None, None))])
+@pytest.mark.parametrize("sent", ["back", "not"])
+def test_the_gateway_is_the_one_that_the_device_has_now(rig, monkeypatch, stored, asked_for, sent):  # noqa: F811
+    """The client sends the settings back as it read them, and an Apply without
+    them takes the stored. Both kept the former gateway, or failed without one."""
+    asked = []
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
+                        asked.append(dict(config)) or {"success": True, "interface": "vx", "config": config})
+    _apply(rig, ipv4_gateway=None, ipv6_gateway=None, ipv4_mask="24", vxlan_config={**PLAIN, **stored})
+    row = rig.srv.device_db.get_device("d1") or rig.srv.device_db.get_all_devices()[0]
+    _apply(rig, ipv4_gateway="10.77.0.253", ipv4_mask="25", **(
+        {"vxlan_config": row["vxlan_config"]} if sent == "back" else {}))
+    config = asked[-1]
+    assert (config["device_gateway"], config["device_prefix_len"]) == ("10.77.0.253", "25")
+    assert (config.get("underlay_gateway"), config.get("local_prefix_len")) == asked_for
+
+
+def test_a_forced_apply_takes_the_tunnel_of_the_former_device_along(rig, monkeypatch):  # noqa: F811
+    """Its row went, and the VNI was in use for good."""
+    gone = []
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
+                        {"success": True, "interface": "vx", "config": config})
+    monkeypatch.setattr(vxlan, "tear_down_vxlan_interface", lambda device, config, **_k: gone.append(
+        (device, config["vni"])))
+    _apply(rig, vxlan_config=PLAIN)
+    former = rig.srv.device_db.get_all_devices()[0]["device_id"]
+    _apply(rig, device_id="another-one", device_name="other", ipv4="10.77.0.99", loopback_ipv4="", force=True)
+    assert gone == [(former, 5000)]
 
 
 @pytest.mark.parametrize("local_ip, gateway, mask", [
@@ -522,7 +640,7 @@ def test_the_way_to_the_peers_is_of_their_ip_version(rig, monkeypatch, local_ip,
                         asked.append(dict(config)) or {"success": True, "interface": "vx", "config": config})
     _apply(rig, ipv4_gateway="10.77.0.254", ipv4_mask="24", ipv6_gateway="2001:db8:77::fe", ipv6_mask="64",
            vxlan_config={**PLAIN, "local_ip": local_ip})
-    assert (asked[0]["underlay_gateway"], asked[0]["local_prefix_len"]) == (gateway, mask)
+    assert (asked[0]["device_gateway"], asked[0]["device_prefix_len"]) == (gateway, mask)
 
 
 # ---- BGP ----

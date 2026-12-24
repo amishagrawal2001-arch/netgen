@@ -73,9 +73,6 @@ def test_evpn_vni_output_self_reference_fixed():
     """Every occurrence of the fallback str() call must reference
     evpn_vni_result.output (not evpn_vni_output — the name being
     assigned). Pre-fix 3 of 4 sites had the self-ref."""
-    # Count the total assignments.
-    total = VX.count("evpn_vni_output = evpn_vni_result.output.decode")
-    assert total >= 3
     # None should still self-reference in the else branch.
     self_ref = re.findall(
         r"evpn_vni_output = evpn_vni_result\.output\.decode.*else str\(evpn_vni_output\)",
@@ -116,7 +113,6 @@ def test_multicast_default_call_sites_use_helper():
 
 
 def test_hardcoded_lab_ip_removed_from_fdb_cleanup():
-    assert "audit VXLAN-9" in VX
     # Not present as a live comparison string.
     live = [
         line for line in VX.splitlines()

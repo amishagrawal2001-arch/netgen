@@ -3954,17 +3954,14 @@ def _row_has_protocol(row, key, label):
 
 
 def _vxlan_config_of(row):
-    """The VXLAN settings in the row, without what Apply took from the device
-    itself: its card, gateway and mask may be others in the new request."""
+    """The VXLAN settings in the row, for a request that has none. The card is
+    left out when it was the device's own: the request may have another."""
     tunnels = vxlan_utils.tunnels_of(row.get("vxlan_config"))
     for tunnel in tunnels:
-        for key, taken in (("underlay_interface", ["interface"]),
-                           ("underlay_gateway", ["ipv4_gateway", "ipv6_gateway"]),
-                           ("local_prefix_len", ["ipv4_mask", "ipv6_mask"])):
-            if str(tunnel.get(key)) in [str(row.get(column)) for column in taken]:
-                del tunnel[key]
-        for key in ("overlay_interface", "underlay_route_interface"):
-            tunnel.pop(key, None)
+        card = str(tunnel.get("underlay_route_interface") or "").split("@")[-1]
+        if tunnel["underlay_interface"] in (card, row.get("interface")):
+            tunnel["underlay_interface"] = ""
+        tunnel["overlay_interface"] = ""
     return {"tunnels": tunnels} if len(tunnels) > 1 else (tunnels or [{}])[0]
 
 
@@ -6419,6 +6416,7 @@ def apply_device():
                         # v0.5.241 root cause; we only need the DB
                         # slot free). If the operator wants full
                         # cleanup they should still use Remove.
+                        vxlan_utils.tear_down_the_tunnels_of(DeviceDatabase().get_device(_stale_id) or {})
                         _rem = DeviceDatabase().remove_device(_stale_id)
                         logging.warning(
                             "[DEVICE APPLY] force=true: DB delete for stale "
@@ -6665,13 +6663,13 @@ def apply_device():
                     tunnel["underlay_interface"] = interface_normalized
                 if not tunnel.get("overlay_interface"):
                     tunnel["overlay_interface"] = iface_name
+                if "underlay_route_interface" in tunnel and "device_gateway" not in tunnel:
+                    # Stored by an older version, with those of the device as if asked for
+                    tunnel.pop("underlay_gateway", None)
+                    tunnel.pop("local_prefix_len", None)
                 tunnel["underlay_route_interface"] = iface_name
-                gateway, mask = (ipv6_gateway, ipv6_mask) if ":" in tunnel.get("local_ip", "") else (
-                    ipv4_gateway, ipv4_mask)
-                if gateway:
-                    tunnel.setdefault("underlay_gateway", gateway)
-                if mask:
-                    tunnel.setdefault("local_prefix_len", mask)
+                tunnel["device_gateway"], tunnel["device_prefix_len"] = (
+                    (ipv6_gateway, ipv6_mask) if ":" in tunnel["local_ip"] else (ipv4_gateway, ipv4_mask))
                 validation_errors = vxlan_utils.validate_config(tunnel)
                 if validation_errors:
                     error_msg = f"Invalid VXLAN configuration: {validation_errors[0]}"
@@ -13035,13 +13033,23 @@ def configure_bgp():
         bgp_config = _bgp_config_in_scope(
             device_id, bgp_config, removed_families,
             apply_address_families if is_partial_apply else ["ipv4", "ipv6"])
-        if (apply_address_families and bgp_config.get("bgp_asn")
-                and not _bgp_runs_as(device_id, bgp_config["bgp_asn"])):
-            # Another AS, or a BGP that FRR does not have: it is made anew,
-            # and needs both families. The other one's settings are the stored.
-            is_partial_apply = False
+        if apply_address_families and bgp_config.get("bgp_asn"):
             from utils.isis import _isis_config_dict
-            bgp_config = {**_isis_config_dict((device_db.get_device(device_id) or {}).get("bgp_config")), **bgp_config}
+            stored = _isis_config_dict((device_db.get_device(device_id) or {}).get("bgp_config"))
+            theirs = [
+                ip for family in ("ipv4", "ipv6")
+                if family not in apply_address_families and bgp_config.get(f"{family}_enabled")
+                for ip in split_bgp_neighbors(stored.get(f"bgp_neighbor_{family}"))]
+            if theirs and not _bgp_runs_as(device_id, bgp_config["bgp_asn"]):
+                # Another AS, or a BGP that FRR does not have: it is made anew,
+                # and needs both families. The other one's settings are the
+                # stored, its pools also those attached without the settings.
+                is_partial_apply = False
+                pools = bgp_config.get("route_pools") or {}
+                named = {normalize_neighbor_ip(n) for n in pools}
+                bgp_config = {**stored, **bgp_config, "route_pools": {**pools, **{
+                    n: attached for n, attached in device_db.get_device_route_pools(device_id).items()
+                    if normalize_neighbor_ip(n) in theirs and normalize_neighbor_ip(n) not in named}}}
         # The client keeps the pools of a neighbor it deleted or gave
         # another address; applied, they would bring its routes back.
         if isinstance(bgp_config.get("route_pools"), dict):
@@ -15233,6 +15241,7 @@ def reset_interface_with_vlans():
                 except Exception as e:
                     logging.warning(f"[INTERFACE RESET] Failed to cleanup route pools for device {device_name}: {e}")
                 
+                vxlan_utils.tear_down_the_tunnels_of(device_info)
                 # Remove device from database (this will cascade delete device_stats, device_events, device_route_pools)
                 if device_db.remove_device(device_id):
                     removed_devices.append({

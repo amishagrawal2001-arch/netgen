@@ -1781,6 +1781,33 @@ def test_another_as_for_one_family_takes_the_other_one_along(rig, family, other,
     assert stored["bgp_neighbor_ipv4"] == A4 and stored["bgp_neighbor_ipv6"] == A6
 
 
+@pytest.mark.parametrize("family, on, off", [("ipv4", A4, A6), ("ipv6", A6, A4)])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_the_first_apply_of_one_family_is_for_that_one_only(rig, family, on, off, deleted):
+    """The client sends all of its settings and which family was selected. The
+    other one was configured too, and announced its pools."""
+    pools = {A4: ["p4"], A6: ["p6"]}
+    if deleted:
+        assert rig.configure(config(pools=pools)) == 200 and rig.delete() == 200
+    assert rig.configure(config(pools=pools, _apply_address_families=[family])) == 200, rig.last
+    lines = rig.bgp()
+    assert any(f"neighbor {on} remote-as" in line for line in lines)
+    assert not any(off in line for line in lines)
+
+
+@pytest.mark.parametrize("change", ["as", "lost"])
+def test_pools_attached_without_the_settings_come_along(rig, change):
+    """By POST /api/device/<id>/route-pools: in the table of the pools only."""
+    assert rig.configure(config(pools={A4: ["p4"]})) == 200, rig.last
+    assert rig.db.attach_route_pools_to_device(DEVICE_ID, A6, ["p6"])
+    if change == "lost":
+        rig.frr.exec_run(["bash", "-c", f"vtysh << 'EOF'\nconfigure terminal\nno {CLAUSE}\nend\nEOF"])
+    asn = "65010" if change == "as" else "65001"
+    assert rig.configure(config(pools={A4: ["p4"]}, bgp_asn=asn, _apply_address_families=["ipv4"])) == 200
+    attached = rig.db.get_device_route_pools(DEVICE_ID)
+    assert (attached.get(A4), attached.get(A6)) == (["p4"], ["p6"])
+
+
 def test_a_deleted_family_goes_under_the_as_number_frr_runs(rig):
     assert rig.configure(config()) == 200
     rig.db.update_device(DEVICE_ID, {"bgp_config": config(bgp_asn="65010")})
