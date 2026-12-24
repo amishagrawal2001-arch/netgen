@@ -29,7 +29,7 @@ import pytest
 
 os.environ.setdefault("NETGEN_DB_PATH", "/tmp/netgen-test-counters.db")
 
-from utils import nic_counters
+from utils import dpdk_bind_safety, nic_counters
 
 
 # ─── Fixtures: synthetic /sys tree ───
@@ -109,6 +109,9 @@ def fake_sys(tmp_path, monkeypatch):
 
     # For ens2f0np0 (vfio-bound), the kernel netdev is GONE —
     # don't create /sys/class/net/ens2f0np0/
+
+    monkeypatch.setattr(dpdk_bind_safety, "SYS_NET",
+                        str(sysroot / "class/net"))
 
     # Patch module-internal path constants. The module reads
     # `/sys/...` literal strings; redirect via path-rewrite

@@ -31,6 +31,7 @@ from utils.stream_database import StreamDatabase
 from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import ensure_dhcp_services, stop_dhcp_services
+from utils.dpdk_bind_safety import DPDK_DRIVERS
 from utils import docker_outage, vxlan as vxlan_utils
 from utils import admin_status
 from utils import host_packages as _host_packages
@@ -1010,7 +1011,7 @@ _RE_PCI_ADDRESS = re.compile(
     r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 
 # Drivers that hand a card to DPDK; never the one to give it back to.
-_DPDK_KERNEL_DRIVERS = {None, "", "vfio-pci", "igb_uio", "uio_pci_generic"}
+_DPDK_KERNEL_DRIVERS = {None, "", *DPDK_DRIVERS}
 
 _CARD_ACTIONS = {
     "bind": "Binding it to DPDK",
@@ -19889,9 +19890,7 @@ def dpdk_bind():
         kernel_drv = None
         if pci:
             try:
-                kernel_drv = os.path.basename(
-                    os.readlink(f"/sys/bus/pci/devices/{pci}/driver")
-                )
+                kernel_drv = _get_driver_from_pci(pci)
             except Exception:
                 pass
 
@@ -19933,6 +19932,9 @@ def dpdk_bind():
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
         
+        # The name is gone afterwards, and unbind and the streams go by it.
+        interface = interface or next(iter(_card_names(pci)), "")
+
         # dpdk_bind.sh expects: bind <PCI> [--force]
         cmd = _maybe_sudo([dpdk_bind_script, "bind", pci])
         if force:
@@ -20903,24 +20905,20 @@ _SYS_PCI_DEVICES = "/sys/bus/pci/devices"
 def _get_interfaces_from_sys():
     """The network cards without any DPDK tool, also those that DPDK owns
     and that have no kernel name."""
-    import glob
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_by_pci, pci_of_iface)
     interfaces = []
     try:
         addresses = sorted(os.listdir(_SYS_PCI_DEVICES))
-    except OSError:
+        known = ifaces_by_pci()
+    except (OSError, SafetyCheckError):
         return interfaces
     for pci in addresses:
         if (_detect_pci_class(pci) or "")[:4] not in ("0200", "0207"):
             continue
-        base = f"{_SYS_PCI_DEVICES}/{pci}"
-        names = []
-        # The card of a virtual machine has its name one folder below.
-        for folder in (f"{base}/net", *glob.glob(f"{base}/virtio*/net")):
-            try:
-                names += os.listdir(folder)
-            except OSError:
-                pass
-        for name in sorted(names) or [None]:
+        # A slice of a card is not one that can be bound.
+        names = [n for n in sorted(known.get(pci, ())) if pci_of_iface(n)]
+        for name in names or [None]:
             row = _card_row(pci, name, _get_driver_from_pci(pci))
             if row:
                 interfaces.append(row)
@@ -20930,23 +20928,27 @@ def _get_interfaces_from_sys():
 def _mark_cards(rows):
     """Say which cards are for tests and which one keeps the server
     reachable, by the same rule that bind and unbind go by."""
-    from utils.dpdk_bind_safety import ifaces_for_pci, protected_iface
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, ifaces_by_pci, ifaces_for_pci, protected_iface)
+    not_known = "The server could not check whether this is its management card."
     try:
         management, unknown = _management_ifaces(), ""
     except Exception as exc:
         logging.warning(f"[DPDK INTERFACES] management card unknown: {exc}")
-        management = {}
-        unknown = ("The server could not check whether this is its "
-                   "management card.")
+        management, unknown = {}, not_known
+    try:
+        known = ifaces_by_pci()
+    except SafetyCheckError:
+        known = {}
     for row in rows:
-        names = [row["name"]] if row["has_interface"] else []
+        names, reason = [row["name"]] if row["has_interface"] else [], unknown
         try:
-            names += sorted(ifaces_for_pci(row["pci"]))
-        except Exception:
-            pass
+            names += sorted(ifaces_for_pci(row["pci"], known))
+        except SafetyCheckError:
+            reason = reason if names else not_known
         hit = protected_iface(names, management)
         row["management"] = bool(hit)
-        row["management_reason"] = management[hit] if hit else unknown
+        row["management_reason"] = management[hit] if hit else reason
         row["usable"] = bool(row["pmd_supported"] and not hit)
     return rows
 
@@ -20964,14 +20966,11 @@ def _get_pci_from_interface(iface_name):
     + makes the failure mode "explicit refusal" instead of
     "silently None on weird paths."
     """
-    import os
+    from utils.dpdk_bind_safety import pci_of_iface
 
     if not _is_safe_iface_name(iface_name):
         return None
-    device_link = f"/sys/class/net/{iface_name}/device"
-    if os.path.exists(device_link):
-        return os.path.basename(os.readlink(device_link))
-    return None
+    return pci_of_iface(iface_name)
 
 
 def _get_driver_from_pci(pci):
@@ -30184,7 +30183,8 @@ def api_admin_bind_history():
             return jsonify({
                 "error": f"invalid name: {_name!r} (alphanumeric + ._:- only)",
             }), 400
-        if _kdrv and not re.match(r"^[A-Za-z0-9_]+$", _kdrv):
+        # virtio-pci has a hyphen.
+        if _kdrv and not re.match(r"^[A-Za-z0-9_][A-Za-z0-9_-]*$", _kdrv):
             return jsonify({
                 "error": f"invalid kernel_driver: {_kdrv!r}",
             }), 400

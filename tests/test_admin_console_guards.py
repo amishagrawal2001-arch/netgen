@@ -313,19 +313,7 @@ def test_switching_the_management_card_on_is_never_refused(
 
 # ---- bind ----
 
-@pytest.fixture
-def drivers(server, monkeypatch):
-    real = os.readlink
-
-    def readlink(path, *a, **k):
-        m = re.match(r"/sys/bus/pci/devices/([^/]+)/driver$", str(path))
-        if m:
-            return "/x/" + (server.host.pci / m[1] / "driver-name").read_text()
-        return real(path, *a, **k)
-    monkeypatch.setattr(os, "readlink", readlink)
-
-
-def test_a_forced_bind_of_the_management_card_is_not_saved(server, drivers):
+def test_a_forced_bind_of_the_management_card_is_not_saved(server):
     typed = {"interface": "eno1", "force": True, "confirm": "eno1"}
     r = post(server, "/api/dpdk/bind", typed)
     assert r.status_code == 200
@@ -337,21 +325,20 @@ def test_a_forced_bind_of_the_management_card_is_not_saved(server, drivers):
     assert server.host.commands[-1][-2:] == ["--kernel-driver", "tg3"]
 
 
-def test_an_older_saved_bind_of_the_management_card_goes(server, drivers):
+def test_an_older_saved_bind_of_the_management_card_goes(server):
     server.srv._dpdk_persist_bind("0000:01:00.0", "vfio-pci", "eno1")
     post(server, "/api/dpdk/bind",
          {"interface": "eno1", "force": True, "confirm": "eno1"})
     assert saved_binds(server) == []
 
 
-def test_a_normal_bind_is_saved_with_its_driver(server, drivers):
+def test_a_normal_bind_is_saved_with_its_driver(server):
     r = post(server, "/api/dpdk/bind", {"interface": "ens2f0"})
     assert r.get_json()["persisted"] is True
     assert saved_binds(server)[0]["original_driver"] == "ice"
 
 
-def test_forcing_past_no_driver_does_not_skip_the_management_check(
-        server, drivers):
+def test_forcing_past_no_driver_does_not_skip_the_management_check(server):
     r = post(server, "/api/dpdk/bind", {"interface": "eno1"})
     # Both reasons are in the text, so none comes as a surprise later.
     assert r.get_json()["code"] == "MANAGEMENT_CARD"
@@ -374,8 +361,7 @@ def test_bind_with_a_running_stream_keeps_the_code_clients_know(server):
 def bound(server, name="ens2f0", pci="0000:2b:00.0"):
     """DPDK owns the card: Linux has no name for it, only our record."""
     server.srv._dpdk_persist_bind(pci, "vfio-pci", name, "ice")
-    (server.host.pci / pci / "net" / name).rmdir()
-    (server.host.pci / pci / "net").rmdir()
+    server.host.bind_to_dpdk(name, pci)
 
 
 def test_unbind_from_the_page_waits_for_the_streams_on_the_card(server):

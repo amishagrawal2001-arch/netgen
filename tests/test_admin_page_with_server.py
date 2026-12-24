@@ -70,12 +70,8 @@ def test_an_admin_can_bind_the_management_card_after_typing_its_name(server):
     assert last["status"] == 200 and server.host.ran("dpdk_bind", "0000:01:00.0")
 
 
-def test_an_admin_can_bind_a_card_without_a_dpdk_driver(server, monkeypatch):
+def test_an_admin_can_bind_a_card_without_a_dpdk_driver(server):
     server.host.card("ens9", "0000:09:00.0", "tg3")
-    real = os.readlink
-    monkeypatch.setattr(os, "readlink", lambda p, *a, **k: (
-        "/sys/bus/pci/drivers/tg3" if str(p).endswith("0000:09:00.0/driver")
-        else real(p, *a, **k)))
     refused, out, last = talk(
         server, "/api/dpdk/bind", {"interface": "ens9", "pci": "0000:09:00.0"},
         BIND_ANYWAY % "ens9" + "await t.click('#ask-ok');",

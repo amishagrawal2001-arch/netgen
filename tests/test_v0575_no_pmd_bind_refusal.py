@@ -100,10 +100,13 @@ def test_dpdk_bind_reads_driver_from_sysfs():
         src,
     )
     body = m.group(0)
-    assert "os.readlink(f\"/sys/bus/pci/devices/{pci}/driver\")" in body or \
-           "os.readlink" in body and "/driver" in body, (
+    assert "_get_driver_from_pci(pci)" in body
+    lookup = re.search(
+        r"def _get_driver_from_pci\(pci\)[\s\S]+?(?=\ndef )", src).group(0)
+    assert "os.readlink" in lookup and "/driver" in lookup, (
         "dpdk_bind doesn't read driver from sysfs symlink"
     )
+    assert "subprocess" not in lookup
 
 
 def test_dpdk_bind_no_pmd_returns_409_with_code():

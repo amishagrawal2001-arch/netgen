@@ -699,8 +699,6 @@ def cards(server, monkeypatch):
     network port of the server's own management."""
     pci = server.host.pci
     server.host.card("ens3np0", "0000:3b:00.0", "mlx5_core")
-    (pci / "0000:2c:00.0").mkdir()
-    (pci / "0000:00:04.0").mkdir()
     server.host.on_top("idrac")
     for address, kind, vendor, device, driver in (
             ("0000:01:00.0", "020000", "14e4", "165f", "tg3"),
@@ -708,19 +706,15 @@ def cards(server, monkeypatch):
             ("0000:2c:00.0", "020000", "8086", "1593", "vfio-pci"),
             ("0000:3b:00.0", "020700", "15b3", "1021", "mlx5_core"),
             ("0000:00:04.0", "088000", "8086", "2021", "ioatdma")):
+        server.host.pci_device(address, driver)
         (pci / address / "class").write_text(f"0x{kind}\n")
         (pci / address / "vendor").write_text(f"0x{vendor}\n")
         (pci / address / "device").write_text(f"0x{device}\n")
-        (server.host.root / "drivers" / driver).mkdir(parents=True,
-                                                      exist_ok=True)
-        (pci / address / "driver").symlink_to(
-            server.host.root / "drivers" / driver)
     # The first port of a card names its virtual cards; those are not its own.
     (pci / "0000:2b:00.0" / "virtfn0").symlink_to(pci / "0000:01:00.0")
     links = {"eno1": (True, 1000), "ens2f0": (False, None),
              "ens3np0": (None, None)}
     srv = server.srv
-    monkeypatch.setattr(srv, "_SYS_PCI_DEVICES", str(pci), raising=False)
     monkeypatch.setattr(srv, "_get_link_info", lambda name: {
         "carrier": links[name][0], "speed_mbps": links[name][1],
         "duplex": None, "operstate": "down"})
@@ -789,9 +783,8 @@ def test_the_link_of_a_card(cards):
 
 
 def test_the_card_of_a_virtual_machine_has_its_name(cards):
-    net = cards.host.pci / "0000:3b:00.0" / "virtio0" / "net" / "ens3np0"
-    net.mkdir(parents=True)
-    (cards.host.pci / "0000:3b:00.0" / "net" / "ens3np0").rmdir()
+    cards.host.bind_to_dpdk("ens3np0", "0000:3b:00.0")
+    cards.host.card("ens3np0", "0000:3b:00.0", "virtio-pci", below="virtio0")
     assert rows(cards)["0000:3b:00.0"]["name"] == "ens3np0"
 
 

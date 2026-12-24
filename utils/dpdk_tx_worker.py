@@ -947,9 +947,9 @@ def _iface_to_bdf(iface: str) -> Optional[str]:
     original iface name at bind time; we consult it as a fallback.
     """
     try:
-        dev = os.path.realpath(f"/sys/class/net/{iface}/device")
-        bdf = os.path.basename(dev)
-        if ":" in bdf:
+        from utils.dpdk_bind_safety import pci_of_iface
+        bdf = pci_of_iface(iface)
+        if bdf:
             return bdf
     except Exception:
         pass

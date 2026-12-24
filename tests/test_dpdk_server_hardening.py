@@ -97,16 +97,14 @@ def test_v0_3_1_get_pci_validates_iface_before_sysfs(src):
     assert body is not None
     text = body.group(0)
     safe_idx = text.find("_is_safe_iface_name")
-    # Match the actual f-string construction, NOT the docstring's
-    # explanatory mention of /sys/class/net/. Anchor on the
-    # f-string opener.
-    sysfs_idx = text.find('f"/sys/class/net/')
+    # The lookup itself, NOT the docstring's explanatory mention of
+    # /sys/class/net/.
+    sysfs_idx = text.find('return pci_of_iface(iface_name)')
     assert safe_idx != -1, (
         "_get_pci_from_interface bypasses the v0.3.1 whitelist"
     )
     assert sysfs_idx != -1, (
-        "couldn't find the f-string sysfs construction — refactor "
-        "changed the path syntax?"
+        "couldn't find the sysfs lookup — refactor changed it?"
     )
     assert safe_idx < sysfs_idx, (
         "_is_safe_iface_name check must precede sysfs path "

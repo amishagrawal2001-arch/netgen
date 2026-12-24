@@ -24,11 +24,15 @@ from __future__ import annotations
 
 import ipaddress
 import os
-from typing import Dict, Iterable, List, Optional, Set
+import re
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 SYS_NET = "/sys/class/net"
 SYS_PCI = "/sys/bus/pci/devices"
 IF_INET6 = "/proc/net/if_inet6"
+
+# These hand a card to DPDK; Linux has no name for it then.
+DPDK_DRIVERS = ("vfio-pci", "igb_uio", "uio_pci_generic")
 
 
 class SafetyCheckError(Exception):
@@ -143,20 +147,74 @@ def _direct_lower_ifaces(iface: str) -> Set[str]:
     return out
 
 
-def ifaces_for_pci(pci: Optional[str]) -> Set[str]:
-    """Names the kernel gives the card at this PCI address.
+_PCI_ADDRESS = re.compile(r"[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
-    Empty when the card has none, for example because DPDK owns it.
+
+def _where_it_sits(iface: str) -> Tuple[Optional[str], List[str]]:
+    """The PCI device that carries a card, and what lies between them.
+
+    An ordinary card is that device. The card of a virtual machine is one
+    level below, at .../0000:00:03.0/virtio0, and a USB one is further down.
+    PCI bridges come before it in the path, so the last address counts.
+    """
+    path = os.path.realpath(f"{SYS_NET}/{iface}/device").split(os.sep)
+    for i in range(len(path) - 1, -1, -1):
+        if _PCI_ADDRESS.fullmatch(path[i]):
+            return path[i], path[i + 1:]
+    return None, []
+
+
+def pci_of_iface(iface: str) -> Optional[str]:
+    """PCI address of a card that DPDK can take. None for one that is only a
+    part of the device there: a USB port, or a slice of a bigger card."""
+    pci, below = _where_it_sits(iface)
+    whole = not below or len(below) == 1 and below[0].startswith("virtio")
+    return pci if whole else None
+
+
+def ifaces_by_pci() -> Dict[str, Set[str]]:
+    """{PCI address: names of the cards at it or on it}."""
+    try:
+        names = os.listdir(SYS_NET)
+    except OSError as exc:
+        raise SafetyCheckError(
+            f"the network cards could not be read: {exc}") from exc
+    out: Dict[str, Set[str]] = {}
+    for name in names:
+        pci = _where_it_sits(name)[0]
+        if pci:
+            out.setdefault(pci, set()).add(name)
+    return out
+
+
+def _linux_uses(pci: str) -> bool:
+    """Has this network device a driver that is not one for DPDK?"""
+    link = f"{SYS_PCI}/{pci}/driver"
+    if not os.path.lexists(link) or \
+            os.path.basename(os.path.realpath(link)) in DPDK_DRIVERS:
+        return False
+    try:
+        with open(f"{SYS_PCI}/{pci}/class") as f:
+            return f.read().strip().startswith("0x02")
+    except OSError:
+        return True         # then nobody can say that it is none
+
+
+def ifaces_for_pci(pci: Optional[str],
+                   known: Optional[Dict[str, Set[str]]] = None) -> Set[str]:
+    """Names the kernel gives the card at this PCI address. ``known``: what
+    ifaces_by_pci() said, for a caller that asks about many cards.
+
+    Empty when the card has none, for example because DPDK owns it. Raises
+    when it must have one, and it was not found.
     """
     if not pci:
         return set()
-    try:
-        return set(os.listdir(f"{SYS_PCI}/{pci}/net"))
-    except FileNotFoundError:
-        return set()
-    except OSError as exc:
+    names = (ifaces_by_pci() if known is None else known).get(pci, set())
+    if not names and _linux_uses(pci):
         raise SafetyCheckError(
-            f"the interface name of {pci} could not be read: {exc}") from exc
+            f"Linux uses the card at {pci}, but its name was not found")
+    return set(names)
 
 
 def collect_default_route_ifaces(run=None) -> Dict[str, str]:

@@ -107,17 +107,8 @@ def iface_to_pci_bdf(iface: str) -> Optional[str]:
     BEFORE the bind happened (or pass it explicitly into
     read_counters).
     """
-    sym = f"/sys/class/net/{iface}/device"
-    try:
-        target = os.readlink(sym)
-    except (OSError, FileNotFoundError):
-        return None
-    # Target is a relative path like "../../bus/pci/devices/0000:2b:00.0"
-    bdf = os.path.basename(target)
-    # Sanity check: BDF format is DDDD:BB:DD.F
-    if len(bdf.split(":")) == 3 and "." in bdf:
-        return bdf
-    return None
+    from utils.dpdk_bind_safety import pci_of_iface
+    return pci_of_iface(iface)
 
 
 def pci_bdf_to_infiniband(pci_bdf: str) -> Optional[str]:

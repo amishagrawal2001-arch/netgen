@@ -116,8 +116,9 @@ require_root() { [[ "$(id -u)" -eq 0 ]] || { echo "Run as root/sudo."; exit 1; }
 cmd_exists() { command -v "$1" &>/dev/null; }
 default_iface() { ip route show default 2>/dev/null | awk '/default/ {print $5; exit}'; }
 iface_is_default() { local d; d="$(default_iface || true)"; [[ -n "$d" && "$d" == "$1" ]]; }
-iface_to_bdf() { local p; p="$(readlink -f "/sys/class/net/$1/device" || true)"; [[ -n "$p" ]] || return 1; basename "$p"; }
-bdf_to_iface() { local n; n=$(ls /sys/bus/pci/devices/"$1"/net 2>/dev/null | head -n1 || true); [[ -n "$n" ]] && echo "$n"; }
+# The card of a virtual machine is one level below its address, at <bdf>/virtio0.
+iface_to_bdf() { local p; p="$(readlink -f "/sys/class/net/$1/device" || true)"; p="${p%/virtio*}"; [[ -n "$p" ]] || return 1; basename "$p"; }
+bdf_to_iface() { local p; for p in /sys/class/net/*; do [[ "$(iface_to_bdf "${p##*/}")" == "$1" ]] && { echo "${p##*/}"; return 0; }; done; return 1; }
 bdf_vendor() { [[ -f /sys/bus/pci/devices/"$1"/vendor ]] && awk '{print tolower($0)}' "/sys/bus/pci/devices/$1/vendor" | sed 's/0x//'; }
 bdf_numa_node() { local f="/sys/bus/pci/devices/$1/numa_node"; [[ -f "$f" ]] && cat "$f" || echo "-1"; }
 pick_two_cores_on_node() { local n="$1"; cmd_exists lscpu || { echo "0,1"; return; }; lscpu -e=CPU,NODE | awk -v n="$n" '$2==n{print $1}' | head -n2 | paste -sd, -; }
@@ -300,7 +301,6 @@ revert_kernel() {
   local ifn=""
   for i in {1..10}; do
     ifn="$(bdf_to_iface "$BDF" || true)"
-    [[ -z "$ifn" ]] && ifn="$(basename $(readlink -f /sys/bus/pci/devices/$BDF/net/* 2>/dev/null) 2>/dev/null || true)"
     if [[ -n "$ifn" && -e "/sys/class/net/$ifn" ]]; then
       echo "[revert] Bringing $ifn up ..."
       ip link set "$ifn" up || true

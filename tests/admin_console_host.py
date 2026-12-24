@@ -5,6 +5,7 @@ an unknown one fails the test, so nothing real is ever run.
 """
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -43,22 +44,47 @@ class Host:
                                   ("ens2f0", "0000:2b:00.0", "ice")):
             self.card(name, pci, driver)
 
-    def card(self, name, pci, driver):
-        (self.net / name).mkdir(parents=True)
-        (self.pci / pci / "net" / name).mkdir(parents=True)
-        (self.net / name / "pci").write_text(pci)
-        (self.pci / pci / "driver-name").write_text(driver)
+    def pci_device(self, pci, driver="", behind=""):
+        """A device in the tree below /sys/devices, linked as Linux does it.
+        ``behind``: the PCI bridge that it sits below."""
+        folder = self.root / "devices/pci0000:00" / behind / pci
+        folder.mkdir(parents=True, exist_ok=True)
+        self.pci.mkdir(exist_ok=True)
+        if not (self.pci / pci).exists():
+            (self.pci / pci).symlink_to(folder)
+        (folder / "class").write_text("0x020000\n")
+        self.give(pci, driver)
+        return folder
+
+    def give(self, pci, driver):
+        """This driver has the PCI device now."""
+        link = self.pci / pci / "driver"
+        if link.is_symlink():
+            link.unlink()
+        if driver:
+            (self.root / "drivers" / driver).mkdir(parents=True,
+                                                   exist_ok=True)
+            link.symlink_to(self.root / "drivers" / driver)
+
+    def card(self, name, pci, driver, below="", behind=""):
+        """``below``: "virtio0" for the card of a virtual machine, whose
+        name is one level further down."""
+        device = self.pci_device(pci, driver, behind) / below
+        (device / "net" / name).mkdir(parents=True)
+        (device / "net" / name / "device").symlink_to(device)
+        self.net.mkdir(exist_ok=True)
+        (self.net / name).symlink_to(device / "net" / name)
+
+    def bind_to_dpdk(self, name, pci):
+        """Linux has no name for a card that DPDK owns."""
+        shutil.rmtree((self.net / name).resolve())
+        (self.net / name).unlink()
+        self.give(pci, "vfio-pci")
 
     def on_top(self, name, *below):
         (self.net / name).mkdir()
         for lower in below:
             (self.net / name / f"lower_{lower}").mkdir()
-
-    def pci_of(self, name):
-        try:
-            return (self.net / str(name) / "pci").read_text()
-        except OSError:
-            return None
 
     def run(self, cmd, **_kw):
         cmd = [str(c) for c in cmd]
@@ -164,7 +190,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(srv.device_db, "get_all_devices",
                         lambda *a, **k: list(host.devices))
     host.devices = []
-    monkeypatch.setattr(srv, "_get_pci_from_interface", host.pci_of)
+    monkeypatch.setattr(srv, "_SYS_PCI_DEVICES", str(host.pci), raising=False)
 
     script = tmp_path / "dpdk_bind.sh"
     script.write_text("")
