@@ -76,6 +76,7 @@ It is safe to run again: it writes the service file again and restarts it.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -873,8 +874,10 @@ CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SYS_ADMIN CAP_SYS_MODULE CAP
 LimitMEMLOCK=infinity
 LimitNOFILE=1048576
 LimitNPROC=infinity
-# v0.5.0 install root — independent of system Python.
-WorkingDirectory={install_root}
+# Captures and uploaded pcaps go below this folder, and the server's own
+# drop-in sets it to / from the second start on. {install_root} is
+# replaced by the next version.
+WorkingDirectory=/
 # Forward stdout/stderr to journalctl so `journalctl -u netgen-server`
 # shows the server log inline with systemd events.
 StandardOutput=journal
@@ -912,7 +915,9 @@ DATA_FILES = (".netgen_ai_server_settings.env", "share/netgen/.ostg_ai_server_se
               "stream_session.json", "database.db.backup", "database.db.backup.*",
               # What the database held before somebody restored a backup
               "database.db.before-restore.*")
-DATA_FOLDERS = ("share/netgen/ai_models", "share/netgen/pytest_scripts", "pytest_scripts")
+DATA_FOLDERS = ("share/netgen/ai_models", "share/netgen/pytest_scripts", "pytest_scripts",
+                # Up to 0.5.427, until the server was started again
+                "uploads/pcaps", "captures")
 # What people made themselves. The other tables fill up without them.
 OWN_TABLES = ("devices", "streams", "route_pools", "dhcp_pools")
 REMOVED_DEVICES = "device_events_archive"
@@ -985,25 +990,46 @@ def _folders_before(install_root: Path) -> list:
             when = time.mktime(time.strptime(path.name.rpartition(".data-")[2], "%Y%m%d-%H%M%S"))
         except ValueError:
             continue
-        if path.is_dir():
+        if os.path.isdir(path):     # False for a disk that doesn't answer, too
             found.append((when, path))
     found.sort(reverse=True)
-    if (last / "netgen-venv").is_dir():
+    # A folder that was put aside has no netgen-venv any more, and people can
+    # make it the server again.
+    if any(os.path.exists(last / n) for n in ("netgen-venv", "bin/netgen-install", DEVICES)):
         # Renaming a folder, or a link to one, sets this time. So does a new
-        # file in it, but writing into its files does not.
-        found.insert(0, (last.lstat().st_ctime, last))
+        # file in it, and sqlite makes one for everybody who only looks. But
+        # its successor was there within moments.
+        found.insert(0, (min(last.lstat().st_ctime, _unpacked(install_root)), last))
     return found
+
+
+def _was_the_server_again(when: float, path: Path, install_root: Path) -> bool:
+    """Since it got its mark? Then it was renamed later than that."""
+    if path.name.endswith(".bak"):
+        st = path.lstat()
+        when = st.st_ctime
+        # Whoever looks into its database changes both times. A new name
+        # changes one, and the client gives it after unpacking the next one.
+        if st.st_ctime_ns <= st.st_mtime_ns and when < _unpacked(install_root):
+            return False
+    return when > (path / TAKEN_OVER).stat().st_mtime + SERVER_AGAIN_S
 
 
 def _was_a_try(folder: Path, since: float, until: float, install_root: Path,
                unfinished: bool) -> bool:
     """Was this folder, which came after another one, no real successor? Then
     the data of the other one still belongs to the server."""
+    # It was unpacked right before the other one was renamed. If that is said
+    # to be later, somebody has looked into the other one since then.
+    since = min(since, _unpacked(folder))
     if until - since < SHORT_LIVED_S:
         return True
-    if folder != install_root:
-        if not unfinished and _unpacked(folder) - since > GAP_S:
+    if not unfinished and _unpacked(folder) - since > GAP_S:
+        if folder != install_root:
             return False        # there was one more in between, which is gone
+        if not os.path.lexists(folder / DEVICES):
+            return False        # a clean start, long after
+    if folder != install_root:
         try:
             if not (folder / TAKEN_FROM).exists() and \
                     TAKEN_OVER[1:].encode() in (folder / "bin/netgen-install").read_bytes():
@@ -1011,9 +1037,25 @@ def _was_a_try(folder: Path, since: float, until: float, install_root: Path,
         except OSError:
             pass
     try:                    # did anybody use it?
-        return not _rows(folder / DEVICES).keys() & {*OWN_TABLES, REMOVED_DEVICES}
+        return not (_rows(folder / DEVICES).keys() & {*OWN_TABLES, REMOVED_DEVICES}
+                    or _had_traffic(folder / DEVICES))
     except sqlite3.Error:
         return False
+
+
+def _had_traffic(path: Path) -> bool:
+    """The server forgets a stream a day after it was stopped. The last
+    running number of its counters stays."""
+    if not path.is_file():
+        return False
+    con = _open(path)
+    try:
+        return bool(con.execute("select 1 from sqlite_master where name = 'sqlite_sequence'")
+                    .fetchone() and
+                    con.execute("select seq from sqlite_sequence where name = 'stream_stats' "
+                                "and seq > 0").fetchone())
+    finally:
+        con.close()
 
 
 def _unpacked(folder: Path) -> float:
@@ -1033,23 +1075,33 @@ def _whose_data_to_take(install_root: Path) -> tuple:
     after, until = install_root, _unpacked(install_root)
     for when, path in _folders_before(install_root):
         mark, (number, _names) = _read(path / TAKEN_OVER), _still_missing(path)
-        if mark and mark not in has and when > (path / TAKEN_OVER).stat().st_mtime + SERVER_AGAIN_S:
-            mark = ""           # it was the server again since then
-        if mark and mark in has:
-            over.append(path)
-        elif number and number in has:
-            take.append((when, path))
-        elif not mark and after and _was_a_try(after, when, until, install_root, bool(number)):
-            number = uuid.uuid4().hex
-            (path / TAKEN_OVER).unlink(missing_ok=True)
-            _write_missing(path, number, _parts(path))
-            take.append((when, path))
-        else:
-            _leave_alone(when, path, install_root)
-            if mark and mark != NOT_USED:       # its data went into a version that is gone
-                after, until = path, when
+        try:
+            if mark and mark not in has and _was_the_server_again(when, path, install_root):
+                mark = ""
+            if mark and mark in has:
+                over.append(path)
+            elif number and number in has:
+                take.append((when, path))
+            elif not mark and after and _was_a_try(after, when, until, install_root, bool(number)):
+                number = uuid.uuid4().hex
+                (path / TAKEN_OVER).unlink(missing_ok=True)
+                _write_missing(path, number, _parts(path))
+                take.append((when, path))
             else:
-                after = None    # what came before it is not wanted either
+                _leave_alone(when, path, install_root)
+                if mark and mark != NOT_USED:   # its data went into a version that is gone
+                    after, until = path, when
+                else:
+                    after = None    # what came before it is not wanted either
+                continue
+        except OSError as exc:
+            if path.name.endswith(".bak"):
+                raise
+            # Such as a link to a disk that is full or can't be written. The
+            # others must not wait for it.
+            logger.error(f"[DATA] Nothing could be taken over from {path}: {exc}. "
+                         f"It stays there.")
+            after, until = after and path, when
             continue
         has += [number, *_read(path / TAKEN_FROM).split("\n")]
         after, until = path, when
@@ -1060,10 +1112,12 @@ def _whose_data_to_take(install_root: Path) -> tuple:
 
 def _leave_alone(when: float, path: Path, install_root: Path) -> None:
     mark = path / TAKEN_OVER
-    if not mark.exists():
-        mark.write_text(f"{NOT_USED}\n")
+    with contextlib.suppress(OSError):
+        if not mark.exists():
+            mark.write_text(f"{NOT_USED}\n")
     holds_data = _holds_data(path)
-    mark.touch()            # that look has changed the folder's time
+    with contextlib.suppress(OSError):
+        mark.touch()        # that look has changed the folder's time
     if holds_data:
         logger.warning(f"[DATA] {path} still has devices or settings from "
                        f"{time.strftime('%d %b %Y', time.localtime(when))}. They are not "
@@ -1266,7 +1320,8 @@ def _take_over_data(old: Path, install_root: Path) -> tuple:
     Returns (names of what came over, {name: error})."""
     taken, errors, parts = [], {}, _parts(old)
     number, names = _still_missing(old)
-    left = [name for name in parts if name in set(names)]
+    wanted = set(names)
+    left = [name for name in parts if name in wanted]
 
     def note():
         """For the next installation if this one ends. On a full disk the
@@ -1334,7 +1389,12 @@ def _bring_data_over(last: Path, install_root: Path) -> dict:
     failed = {}
     for when, path in take:
         had = _devices(install_root)
-        taken, errors = _take_over_data(path, install_root)
+        try:
+            taken, errors = _take_over_data(path, install_root)
+        except OSError as exc:
+            if path == last:
+                raise
+            taken, errors = [], {"": str(exc)}
         if path == last:
             failed = errors
             if DEVICES in taken:
