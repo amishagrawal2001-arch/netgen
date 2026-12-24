@@ -9509,11 +9509,9 @@ class DevicesTab(QWidget):
             if not running_devices:
                 return
 
-            # Snapshot the (device_name → row) map now; the user may
-            # click another TG while the worker is running, which
-            # rebuilds the table and shifts rows. We won't paint stale
-            # rows after a rebuild — the per-result slot re-matches by
-            # device_name defensively.
+            # The user may click another TG while the worker is running,
+            # which rebuilds the table and shifts rows. So each result
+            # looks for the row of its device again.
             jobs = []
             for device in running_devices:
                 device_name = device.get("Device Name")
@@ -9521,6 +9519,7 @@ class DevicesTab(QWidget):
                     continue
                 jobs.append({
                     "device_name": device_name,
+                    "key": device.get("device_id") or device_name,
                     "device_status": device.get("Status", "Running"),
                     "device": device,
                 })
@@ -9542,7 +9541,7 @@ class DevicesTab(QWidget):
                     pass
 
             class _ArpInitWorker(QThread):
-                # (device_name, overall_resolved, overall_status, device_status)
+                # (see _device_in_row(), overall_resolved, overall_status, device_status)
                 result = pyqtSignal(str, bool, str, str)
 
                 def __init__(self, outer, jobs):
@@ -9566,7 +9565,7 @@ class DevicesTab(QWidget):
                         if self.cancelled:
                             return
                         self.result.emit(
-                            _j["device_name"],
+                            _j["key"],
                             bool(_res.get("overall_resolved", False)),
                             str(_res.get("overall_status", "Unknown")),
                             _j["device_status"],
@@ -9574,13 +9573,12 @@ class DevicesTab(QWidget):
 
             worker = _ArpInitWorker(self, jobs)
 
-            def _on_result(device_name, resolved, status_text, device_status, _w=worker):
+            def _on_result(key, resolved, status_text, device_status, _w=worker):
                 if getattr(_w, "cancelled", False):
                     return
                 try:
                     for row in range(self.devices_table.rowCount()):
-                        name_item = self.devices_table.item(row, self.COL["Device Name"])
-                        if name_item and name_item.text() == device_name:
+                        if self._device_in_row(row) == key:
                             self.set_status_icon(
                                 row,
                                 resolved=resolved,
@@ -9589,7 +9587,7 @@ class DevicesTab(QWidget):
                             )
                             break
                 except Exception as _ex:
-                    logging.debug(f"[ARP INIT] paint failed for {device_name}: {_ex}")
+                    logging.debug(f"[ARP INIT] paint failed for {key}: {_ex}")
 
             worker.result.connect(_on_result)
             # Permanent keepalive (dodges the PyQt5 5.15 GC race, see

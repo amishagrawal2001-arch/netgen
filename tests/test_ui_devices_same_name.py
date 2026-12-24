@@ -173,3 +173,15 @@ def test_a_pasted_device_belongs_to_the_server_it_is_pasted_to():
         kept=[k for k in ("server_url", "server_id", "tg_id", "interface_key") if k in new])
     ''', TWINS)
     assert out["place"].startswith("TG 0 - ") and out["own"] and out["kept"] == []
+
+
+def test_the_status_is_shown_in_the_row_of_its_own_device():
+    out = run_devices('''
+    d.update_device_table(w.all_devices); pump(1)
+    say(shown=[cell(i, d.COL["Status"]).toolTip() for i in ("a1", "b2")])
+    ''', '''
+    has(SERVERS[0], row("a1", "edge", status="Stopped"))
+    has(SERVERS[1], row("b2", "edge", arp_status="Resolved", arp_ipv4_resolved=1,
+                        arp_ipv6_resolved=1, arp_gateway_resolved=1))
+    ''')
+    assert out["shown"] == ["Device Stopped", "ARP resolved"]
