@@ -34,6 +34,8 @@ What this script does, in order:
      install is said with what to do about it.
   3. Use the folder the package was unpacked to. It isn't moved, so unpack
      it to its final place first: /opt/netgen-server.
+     If the folder that was there before has just been renamed to
+     /opt/netgen-server.bak, take its devices, streams and settings over.
   4. Install lldpd (neighbours in the admin console) and arping with apt,
      if they are missing. Both are small and not essential: without
      internet they are left out with a note.
@@ -82,8 +84,10 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -894,6 +898,117 @@ WantedBy=multi-user.target
     logger.info(f"[SYSTEMD] ✓ {SYSTEMD_UNIT_NAME} restarted")
 
 
+# ─────────────────────────────────────────────────── the data of the version before
+
+
+# What a server writes into its own folder, seen from that folder. The
+# device list, the streams and the settings are here and not in /var/lib,
+# so a new folder starts empty unless they are taken over.
+DATABASES = ("database.db", "user_test_cases.db", "share/netgen/device_database.db",
+             "share/netgen/ai_knowledge_base.db", "share/netgen/test_reports.db")
+DATA_FILES = (".netgen_ai_server_settings.env", "share/netgen/.ostg_ai_server_settings.env",
+              "stream_session.json", "database.db.backup")
+DATA_FOLDERS = ("share/netgen/ai_models", "share/netgen/pytest_scripts", "pytest_scripts")
+OLD_FOLDER_AGE_S = 3600
+
+
+def _tables(path: Path) -> dict:
+    """{table: number of rows} of an sqlite file; empty when it has none."""
+    if not path.is_file() or not path.stat().st_size:
+        return {}
+    con = sqlite3.connect(path, timeout=20)
+    try:
+        names = [r[0] for r in con.execute(
+            "select name from sqlite_master where type='table' and name not like 'sqlite_%'")]
+        return {n: con.execute(f'select count(*) from "{n}"').fetchone()[0] for n in names}
+    finally:
+        con.close()
+
+
+def _folder_before(install_root: Path) -> Optional[Path]:
+    """The folder of the version that this one replaces, or None.
+
+    Whoever unpacks the package renames it to <folder>.bak just before. An
+    old one that was left behind once is not the server of today."""
+    old = install_root.with_name(install_root.name + ".bak")
+    if not (old / "netgen-venv").is_dir():
+        return None
+    # Renaming a folder sets this time, writing into its files does not.
+    if time.time() - old.stat().st_ctime < OLD_FOLDER_AGE_S:
+        return old
+    if (old / "database.db").exists():
+        logger.info(f"[DATA] {old} is from an earlier installation; its devices "
+                    f"and settings are not used.")
+    return None
+
+
+def _copy_whole(src: Path, dst: Path, copy) -> None:
+    """copy(src, file) and then put the file in place, so that a stop in the
+    middle leaves no half of it. Only root can read it until it is complete."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".taking-over-", dir=dst.parent)
+    os.close(fd)
+    try:
+        copy(src, Path(name))
+        shutil.copystat(src, name)
+        os.chown(name, src.stat().st_uid, src.stat().st_gid)
+        os.replace(name, dst)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _copy_database(src: Path, dst: Path) -> None:
+    # Not the file: the newest changes can still be in the -wal file.
+    a, b = sqlite3.connect(src, timeout=20), sqlite3.connect(dst)
+    try:
+        a.backup(b)
+        fault = b.execute("pragma integrity_check").fetchone()[0]
+    finally:
+        a.close()
+        b.close()
+    if fault != "ok":
+        raise OSError(f"{src} is damaged: {fault}")
+
+
+def _take_over_data(old: Path, install_root: Path) -> None:
+    """Copy devices, streams and settings of the version before into the new
+    folder. What is there already stays."""
+    for name in DATABASES:
+        src, dst = old / name, install_root / name
+        # Until it is restarted, the old server looks for its database in the
+        # new folder, and that alone makes an empty one there.
+        if _tables(src) and not _tables(dst):
+            for ending in ("-wal", "-shm"):     # these belong to the empty one
+                Path(f"{dst}{ending}").unlink(missing_ok=True)
+            _copy_whole(src, dst, _copy_database)
+    files = [old / name for name in DATA_FILES]
+    files += [f for name in DATA_FOLDERS for f in sorted((old / name).rglob("*"))]
+    for src in files:
+        dst = install_root / src.relative_to(old)
+        if src.is_file() and not dst.exists():
+            _copy_whole(src, dst, shutil.copyfile)
+
+
+def _keep_data(install_root: Path) -> None:
+    """Take the data of the version before over. This is the first step: a
+    stop later on loses nothing, and what the old server still writes until
+    it is restarted goes into the new folder already."""
+    old = _folder_before(install_root)
+    if old is None or _tables(install_root / "database.db"):
+        return
+    try:
+        _take_over_data(old, install_root)
+        devices = _tables(install_root / "database.db").get("devices", 0)
+        logger.info(f"[DATA] ✓ Kept from the version before: {devices} device(s), "
+                    f"the streams and the settings.")
+    except Exception as exc:
+        # The next installation removes <folder>.bak.
+        safe = old.with_name(f"{install_root.name}.data-{time.strftime('%Y%m%d-%H%M%S')}")
+        old.rename(safe)
+        logger.error(f"[DATA] The devices, streams and settings of the version before could "
+                     f"not all be taken over: {exc}. They are not lost: they are in {safe}.")
+
+
 # ─────────────────────────────────────────────────── PATH symlinks
 
 
@@ -1318,6 +1433,7 @@ def _main(argv: list[str], results: dict) -> int:
 
     if with_dpdk:
         results["reason"] = "The netgen server was not installed, so DPDK was not tried."
+    _keep_data(install_root)
     _preflight(install_root, force=force)
     _setup_lldpd()  # v0.5.82: install + enable lldpd for neighbor discovery
     _setup_arping()  # v0.5.310: iputils-arping for ARP monitor arp-warm (ARP-H3)
