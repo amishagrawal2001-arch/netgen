@@ -25,6 +25,7 @@ from utils.devices_tab_ospf import OSPFHandler
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
+from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
@@ -434,6 +435,7 @@ class DatabaseQueryWorker(QThread):
                 result_data = {
                     "success": True,
                     "device_name": device_name,
+                    "device_id": (payload or {}).get("device_id"),
                     "response": response.json()
                 }
                 self.query_result.emit(self.operation_type, result_data)
@@ -592,6 +594,7 @@ class MultiDeviceApplyWorker(QThread):
                 result_data = {
                     "success": True,
                     "device_name": device_name,
+                    "device_id": (payload or {}).get("device_id"),
                     "response": response.json()
                 }
                 self.query_result.emit(self.operation_type, result_data)
@@ -2653,6 +2656,7 @@ class DevicesTab(QWidget):
             return
 
         row = selected_items[0].row()
+        device = self._device_in_row(row)       # another row can be there after the dialog
         device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
 
         device_ipv4 = self.devices_table.item(row, self.COL["IPv4"]).text() if self.devices_table.item(row, self.COL["IPv4"]) else ""
@@ -2673,7 +2677,7 @@ class DevicesTab(QWidget):
             return
 
         bgp_config = dialog.get_values()
-        self._update_device_protocol(row, "BGP", bgp_config)
+        self._update_device_protocol(device, "BGP", bgp_config)
 
     def prompt_add_vxlan(self):
         """Add VXLAN configuration to the currently selected device."""
@@ -2683,6 +2687,7 @@ class DevicesTab(QWidget):
             return
 
         row = selected_items[0].row()
+        added_to = self._device_in_row(row)     # another row can be there after the dialog
         device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
 
         device_ipv4 = self.devices_table.item(row, self.COL["IPv4"]).text() if self.devices_table.item(row, self.COL["IPv4"]) else ""
@@ -2766,15 +2771,7 @@ class DevicesTab(QWidget):
                 logging.debug(f"[VXLAN ADD] Generated tunnel {i+1}/{count}, VNI: {tunnel_config.get('vni')}")
             
             # Now merge all generated tunnels with existing tunnels
-            device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-            device = None
-            for iface, devices in self.main_window.all_devices.items():
-                for d in devices:
-                    if d.get("Device Name") == device_name:
-                        device = d
-                        break
-                if device:
-                    break
+            device = self._find_device(added_to)
             
             if device:
                 # Get existing vxlan_config
@@ -2859,15 +2856,7 @@ class DevicesTab(QWidget):
             logging.debug(f"[VXLAN ADD] Adding single tunnel to device, VNI: {vxlan_config.get('vni')}")
             
             # Get the device
-            device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-            device = None
-            for iface, devices in self.main_window.all_devices.items():
-                for d in devices:
-                    if d.get("Device Name") == device_name:
-                        device = d
-                        break
-                if device:
-                    break
+            device = self._find_device(added_to)
             
             if device:
                 # Get existing vxlan_config
@@ -2929,84 +2918,54 @@ class DevicesTab(QWidget):
             return
 
         devices_to_apply = []
-        selected_device_names = set()
+        selected_devices = {}       # by _device_in_row()
         
         # PRIORITY 1: Check if rows are selected in the VXLAN table
         if hasattr(self, "vxlan_table") and self.vxlan_table:
             selected_vxlan_items = self.vxlan_table.selectedItems()
             if selected_vxlan_items:
-                # Get unique device names from selected VXLAN table rows
-                device_col_idx = self.VXLAN_COL.get("Device", 0)
-                unique_rows = set()
-                
-                for item in selected_vxlan_items:
-                    row = item.row()
-                    if row in unique_rows:
-                        continue
-                    unique_rows.add(row)
-                    
-                    # Get device name from the Device column
-                    device_item = self.vxlan_table.item(row, device_col_idx)
-                    if device_item:
-                        device_name = device_item.text().strip()
-                        # Remove "(Tunnel X/Y)" suffix if present (e.g., "device1 (Tunnel 1/3)" -> "device1")
-                        if " (Tunnel " in device_name:
-                            device_name = device_name.split(" (Tunnel ")[0].strip()
-                        if device_name:
-                            selected_device_names.add(device_name)
-                            logger.info(f"Selected device from VXLAN table: {device_name}")
-                
-                if selected_device_names:
-                    logger.info(f"Found {len(selected_device_names)} device(s) selected in VXLAN table: {selected_device_names}")
+                for row in sorted({item.row() for item in selected_vxlan_items}):
+                    key = self._device_in_row(row, self.vxlan_table)
+                    selected_devices[key] = self._find_device(key)
+                logger.info(f"Found {len(selected_devices)} device(s) selected in VXLAN table: {list(selected_devices)}")
         
         # PRIORITY 2: If no VXLAN table selection, check devices table selection
-        if not selected_device_names:
-            selected_items = self.devices_table.selectedItems()
-            if selected_items:
-                # Get unique device names from selected rows
-                for item in selected_items:
-                    row = item.row()
-                    device_name_item = self.devices_table.item(row, self.COL["Device Name"])
-                    if device_name_item:
-                        device_name = device_name_item.text()
-                        selected_device_names.add(device_name)
-                        logger.info(f"Selected device from devices table: {device_name}")
+        if not selected_devices:
+            for row in sorted({item.row() for item in self.devices_table.selectedItems()}):
+                key = self._device_in_row(row)
+                selected_devices[key] = self._find_device(key)
         
         # Find the devices in all_devices that have VXLAN config
-        if selected_device_names:
+        if selected_devices:
             # Apply only to selected devices
-            for device_name in selected_device_names:
-                for iface, devices in self.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            vxlan_config = device.get("vxlan_config", {})
-                            # If local config is empty, try to load from database
-                            if not vxlan_config or (isinstance(vxlan_config, dict) and len(vxlan_config) == 0):
-                                device_id = device.get("device_id")
-                                if device_id:
-                                    try:
-                                        import requests
-                                        server_url = self.get_server_url()
-                                        if server_url:
-                                            response = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=5)
-                                            if response.status_code == 200:
-                                                db_device_data = response.json()
-                                                db_vxlan = db_device_data.get("vxlan_config", {})
-                                                if isinstance(db_vxlan, str):
-                                                    import json
-                                                    try:
-                                                        db_vxlan = json.loads(db_vxlan)
-                                                    except Exception:
-                                                        db_vxlan = {}
-                                                if db_vxlan and (isinstance(db_vxlan, dict) and len(db_vxlan) > 0):
-                                                    device["vxlan_config"] = db_vxlan
-                                                    vxlan_config = db_vxlan
-                                                    logger.info(f"Loaded VXLAN config from database for {device_name}")
-                                    except Exception as db_load_exc:
-                                        logger.error(f"Failed to load VXLAN config from database: {db_load_exc}")
-                            if vxlan_config:
-                                devices_to_apply.append(device)
-                            break
+            for device in filter(None, selected_devices.values()):
+                vxlan_config = device.get("vxlan_config", {})
+                # If local config is empty, try to load from database
+                if not vxlan_config or (isinstance(vxlan_config, dict) and len(vxlan_config) == 0):
+                    device_id = device.get("device_id")
+                    if device_id:
+                        try:
+                            import requests
+                            own_server = self._server_of(device)
+                            if own_server:
+                                response = requests.get(f"{own_server}/api/device/database/devices/{device_id}", timeout=5)
+                                if response.status_code == 200:
+                                    db_device_data = response.json()
+                                    db_vxlan = db_device_data.get("vxlan_config", {})
+                                    if isinstance(db_vxlan, str):
+                                        import json
+                                        try:
+                                            db_vxlan = json.loads(db_vxlan)
+                                        except Exception:
+                                            db_vxlan = {}
+                                    if db_vxlan and (isinstance(db_vxlan, dict) and len(db_vxlan) > 0):
+                                        device["vxlan_config"] = db_vxlan
+                                        vxlan_config = db_vxlan
+                                        logger.info(f"Loaded VXLAN config from database for {device.get('Device Name')}")
+                        except Exception as db_load_exc:
+                            logger.error(f"Failed to load VXLAN config from database: {db_load_exc}")
+                if vxlan_config:
+                    devices_to_apply.append(device)
         else:
             # If no devices selected in either table, show message asking to select
             QMessageBox.information(
@@ -3158,13 +3117,13 @@ class DevicesTab(QWidget):
             return
 
         row = next(iter(selected_rows))
-        device_name = self.bgp_table.item(row, 0).text()
+        device_info = self._device_of_row(row, self.bgp_table)
+        device_name = device_info.get("Device Name", "") if device_info else self.bgp_table.item(row, 0).text()
 
         neighbor_type_item = self.bgp_table.item(row, 2)
         protocol_type = neighbor_type_item.text().strip() if neighbor_type_item else "IPv4"
         is_ipv6 = protocol_type == "IPv6"
 
-        device_info = self._find_device_by_name(device_name)
         if device_info and is_pending_removal(device_info, "BGP"):
             say_marked_for_removal(self, "BGP", device_name)
             return
@@ -3231,8 +3190,8 @@ class DevicesTab(QWidget):
         if "route_pools" in current_bgp:
             merged_config["route_pools"] = current_bgp["route_pools"]
 
-        self._update_device_protocol(device_name, "BGP", merged_config)
-        self.update_bgp_table()
+        self._update_device_protocol(device_info, "BGP", merged_config)
+        select_again(self.bgp_table, device_info, 2, protocol_type)
         if hasattr(self.main_window, "save_session"):
             self.main_window.save_session()
 
@@ -3241,109 +3200,6 @@ class DevicesTab(QWidget):
         # v0.5.428: this was an older copy that always deleted every neighbor
         # and hid a failed cleanup from the user.
         self.bgp_handler.prompt_delete_bgp()
-    def prompt_attach_route_pools(self):
-        """Attach route pools to the selected BGP neighbors."""
-        selected_items = self.bgp_table.selectedItems()
-        if not selected_items:
-            total_rows = self.bgp_table.rowCount()
-            if total_rows > 0:
-                self.bgp_table.selectAll()
-                logger.info(f"All {total_rows} rows selected")
-            else:
-                QMessageBox.warning(self, "No BGP Neighbors", "No BGP neighbors are configured. Please add BGP neighbors first.")
-            return
-
-        if not hasattr(self.main_window, 'bgp_route_pools'):
-            self.main_window.bgp_route_pools = []
-        available_pools = self.main_window.bgp_route_pools
-
-        if not available_pools:
-            QMessageBox.warning(
-                self,
-                "No Route Pools",
-                "No route pools have been defined.\n\nUse 🗂️ 'Manage Route Pools' on the Devices tab to create pools first.",
-            )
-            return
-
-        selected_neighbors = []
-        processed = set()
-        for item in selected_items:
-            row = item.row()
-            device_name = self.bgp_table.item(row, 0).text()
-            neighbor_ip = self.bgp_table.item(row, 3).text()
-
-            clean_device_name = device_name.split(" (")[0].strip()
-            neighbor_key = f"{clean_device_name}:{neighbor_ip}"
-            if neighbor_key in processed:
-                continue
-            processed.add(neighbor_key)
-
-            device_info = self._find_device_by_name(clean_device_name)
-            if not isinstance(device_info, dict) or "BGP" not in device_info.get("protocols", []):
-                continue
-
-            bgp_config = device_info.get("bgp_config", {})
-            if not bgp_config:
-                continue
-
-            selected_neighbors.append(
-                {
-                    "device_name": clean_device_name,
-                    "neighbor_ip": neighbor_ip,
-                    "device_info": device_info,
-                    "bgp_config": bgp_config,
-                }
-            )
-
-        if not selected_neighbors:
-            QMessageBox.warning(self, "No Valid BGP Neighbors", "No valid BGP neighbors found in the selection.")
-            return
-
-        if len(selected_neighbors) == 1:
-            neighbor = selected_neighbors[0]
-            device_name = neighbor["device_name"]
-            neighbor_ip = neighbor["neighbor_ip"]
-            bgp_config = neighbor["bgp_config"]
-
-            if "route_pools" not in bgp_config:
-                bgp_config["route_pools"] = {}
-            attached_pool_names = bgp_config["route_pools"].get(neighbor_ip, [])
-
-            dialog = AttachRoutePoolsDialog(
-                self,
-                device_name=f"{device_name} → {neighbor_ip}",
-                available_pools=available_pools,
-                attached_pools=attached_pool_names,
-                bgp_config=bgp_config,
-            )
-            if dialog.exec_() != dialog.Accepted:
-                return
-
-            bgp_config["route_pools"][neighbor_ip] = dialog.get_attached_pools()
-            neighbor["device_info"]["_needs_apply"] = True
-            if hasattr(self.main_window, "save_session"):
-                self.main_window.save_session()
-            self.update_bgp_table()
-            return
-
-        # Multiple neighbors selected: use multi-selection dialog
-        dialog = AttachRoutePoolsDialog.multi_select(
-            parent=self,
-            neighbors=selected_neighbors,
-            available_pools=available_pools,
-        )
-        if dialog and dialog.exec_() == dialog.Accepted:
-            updated_configs = dialog.get_updated_configs()
-            for device_name, updates in updated_configs.items():
-                device_info = self._find_device_by_name(device_name)
-                if device_info:
-                    device_info["bgp_config"]["route_pools"].update(updates)
-                    device_info["_needs_apply"] = True
-
-            if hasattr(self.main_window, "save_session"):
-                self.main_window.save_session()
-            self.update_bgp_table()
-
     # v0.2.85: removed three dead wrappers (apply_bgp_configurations,
     # start_bgp_protocol, stop_bgp_protocol). Each was redefined later
     # in the class body (the v0.2.74 versions with the kick_refresh
@@ -3510,30 +3366,16 @@ class DevicesTab(QWidget):
         thread, in _apply_device_status_row, via the worker's signal.
         """
         try:
-            server_url = self.get_server_url(silent=True)
-            if not server_url:
-                return
-
-            # Build the (row, device_id) job list on the MAIN thread —
-            # this reads widgets/all_devices, which must not be touched
-            # off-thread. The worker only does HTTP + emits plain data.
+            # Build the (row, device_id, its server) job list on the MAIN
+            # thread — this reads widgets/all_devices, which must not be
+            # touched off-thread. The worker only does HTTP + emits plain data.
             jobs = []
             for row in selected_rows:
                 try:
-                    name_item = self.devices_table.item(row, self.COL["Device Name"])
-                    if not name_item:
-                        continue
-                    device_name = name_item.text()
-                    device_id = None
-                    for iface, devices in self.main_window.all_devices.items():
-                        for device in devices:
-                            if device.get("Device Name") == device_name:
-                                device_id = device.get("device_id")
-                                break
-                        if device_id:
-                            break
-                    if device_id:
-                        jobs.append((row, device_id))
+                    device = self._device_of_row(row)
+                    server_url = device and device.get("device_id") and self._server_of(device)
+                    if server_url:
+                        jobs.append((row, device["device_id"], server_url))
                 except Exception as e:
                     logger.debug(f"[DEVICE POLL] job build error row {row}: {e}")
             if not jobs:
@@ -3550,17 +3392,16 @@ class DevicesTab(QWidget):
                 # device_data).
                 row_data = pyqtSignal(int, str, dict)
 
-                def __init__(self, url, jobs):
+                def __init__(self, jobs):
                     super().__init__()
-                    self._url = url
                     self._jobs = jobs
 
                 def run(self):
                     import requests as _rq
-                    for _row, _dev_id in self._jobs:
+                    for _row, _dev_id, _url in self._jobs:
                         try:
                             r = _rq.get(
-                                f"{self._url}/api/device/database/devices/{_dev_id}",
+                                f"{_url}/api/device/database/devices/{_dev_id}",
                                 timeout=3,
                             )
                             if r.status_code == 200:
@@ -3571,7 +3412,7 @@ class DevicesTab(QWidget):
                             # Unreachable/slow device — skip; next poll retries.
                             pass
 
-            worker = _DeviceStatusFetchWorker(server_url, jobs)
+            worker = _DeviceStatusFetchWorker(jobs)
             # Pin a strong ref so the QThread can't be GC'd mid-run
             # (the global QThread.start hook also covers this, but be
             # explicit so the Devices tab is safe standalone too).
@@ -3591,8 +3432,7 @@ class DevicesTab(QWidget):
         the ones that run."""
         rows = []
         for row in range(self.devices_table.rowCount()):
-            item = self.devices_table.item(row, self.COL["Device Name"])
-            device = self.get_device_info_by_name(item.text()) if item else None
+            device = self._device_of_row(row)
             if device and device.get("Status") != "Running" and device.get("protocols"):
                 rows.append(row)
         if rows:
@@ -3655,7 +3495,7 @@ class DevicesTab(QWidget):
                 status_item.setText(device_status)
             # Keep all_devices in sync so other paths see the fresh status.
             try:
-                info = self.get_device_info_by_name(device_name)
+                info = self._find_device(device_id)
                 if info is not None:
                     info["Status"] = device_status
                     # v0.5.314 (audit dhcp-lease-lost-on-nav): sync
@@ -4011,29 +3851,16 @@ class DevicesTab(QWidget):
         protocols = set()
         try:
             for row in selected_rows:
-                name_item = self.devices_table.item(row, self.COL["Device Name"])
-                if not name_item:
+                device = self._device_of_row(row)
+                if not device:
                     continue
-                device_name = name_item.text()
-                found = False
-                for iface, devices in self.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            device_protocols = device.get("protocols", {})
-                            if isinstance(device_protocols, dict):
-                                protocols.update(device_protocols.keys())
-                                has_protocols = bool(device_protocols)
-                            else:
-                                has_protocols = False
-
-                            if not has_protocols:
-                                legacy = device.get("Protocols")
-                                if isinstance(legacy, str) and legacy:
-                                    protocols.update({p.strip() for p in legacy.split(",") if p.strip()})
-                            found = True
-                            break
-                    if found:
-                        break
+                device_protocols = device.get("protocols", {})
+                if isinstance(device_protocols, dict) and device_protocols:
+                    protocols.update(device_protocols)
+                else:
+                    legacy = device.get("Protocols")
+                    if isinstance(legacy, str) and legacy:
+                        protocols.update({p.strip() for p in legacy.split(",") if p.strip()})
         except Exception as e:
             logging.error(f"[PROTOCOL COLLECT ERROR] {e}")
         return protocols
@@ -5083,24 +4910,14 @@ class DevicesTab(QWidget):
         
         for row in selected_rows:
             device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-            
-            # Find device in all_devices data structure
-            device_info = None
-            for iface, devices in self.main_window.all_devices.items():
-                for device in devices:
-                    if device.get("Device Name") == device_name:
-                        device_info = device
-                        break
-                if device_info:
-                    break
-            
+            device_info = self._device_of_row(row)
             if not device_info:
                 results.append(f"❌ {device_name}: Device not found in data structure")
                 failed_count += 1
                 continue
 
             # Get server URL from device_info (using ServerManager if available)
-            server_url = self.get_server_url(device_info=device_info)
+            server_url = self._server_of(device_info)
             if not server_url:
                 results.append(f"❌ {device_name}: No server URL found for device")
                 failed_count += 1
@@ -5174,15 +4991,7 @@ class DevicesTab(QWidget):
         if successful_count > 0:
             for row in selected_rows:
                 device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-                # Find device in all_devices data structure
-                device_info = None
-                for iface, devices in self.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            device_info = device
-                            break
-                    if device_info:
-                        break
+                device_info = self._device_of_row(row)
                 if device_info:
                     protocols = device_info.get("protocols", [])
                     vxlan_config = device_info.get("vxlan_config", {})
@@ -5251,11 +5060,10 @@ class DevicesTab(QWidget):
             if not name_item:
                 continue
             device_name = name_item.text()
-            device_info = self._find_device_by_name(device_name)
+            device_info = self._device_of_row(row)
             server_url = None
             if device_info:
-                server_url = self._get_server_url_from_interface(
-                    device_info.get("Interface", ""), device_info=device_info)
+                server_url = self._server_of(device_info)
             jobs.append({
                 "row": row,
                 "device_name": device_name,
@@ -5514,22 +5322,11 @@ class DevicesTab(QWidget):
         # Collect devices to apply
         devices_to_apply = []
         for row in selected_rows:
-            device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-            
-            # Find device in all_devices data structure
-            device_info = None
-            for iface, devices in self.main_window.all_devices.items():
-                for device in devices:
-                    if device.get("Device Name") == device_name:
-                        device_info = device
-                        break
-                if device_info:
-                    break
-            
+            device_info = self._device_of_row(row)
             if device_info:
                 self._set_device_status_starting(row, device_info, status_text="Starting configuration...")
                 devices_to_apply.append((row, device_info))
-                logger.debug(f"Will apply device '{device_name}' (selected by user)")
+                logger.debug(f"Will apply device '{device_info.get('Device Name')}' (selected by user)")
 
         if not devices_to_apply:
             logger.info("No valid devices found to apply")
@@ -5961,22 +5758,11 @@ class DevicesTab(QWidget):
             # Collect devices to process for ARP
             devices_to_process = []
             for row in self._pending_arp_rows:
-                device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-                
-                # Find device in all_devices data structure
-                device_info = None
-                for iface, devices in self.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            device_info = device
-                            break
-                    if device_info:
-                        break
-                
+                device_info = self._device_of_row(row)
                 if device_info:
-                    devices_to_process.append((row, device_name, device_info))
+                    devices_to_process.append((row, device_info.get("Device Name", ""), device_info))
                 else:
-                    logger.info(f"Device {device_name} not found in data structure")
+                    logger.info(f"The device in row {row} was not found in data structure")
 
             if devices_to_process:
                 # Store the pending ARP rows in a local variable for the lambda
@@ -6237,15 +6023,12 @@ class DevicesTab(QWidget):
             import requests
             # Use the first selected device's row to discover the
             # server URL — all rows are typically on the same server.
-            first_row = next(iter(selected_rows))
-            first_name_item = self.devices_table.item(first_row, self.COL["Device Name"])
+            first_dev = self._device_of_row(next(iter(selected_rows)))
             server_url = None
-            if first_name_item:
-                first_dev = self._find_device_by_name(first_name_item.text())
-                if first_dev:
-                    iface_label = first_dev.get("Interface", "")
-                    if iface_label:
-                        server_url = self._get_server_url_from_interface(iface_label)
+            if first_dev:
+                iface_label = first_dev.get("Interface", "")
+                if iface_label:
+                    server_url = self._get_server_url_from_interface(iface_label)
             if not server_url:
                 server_url = self.get_server_url(silent=True)
             if server_url:
@@ -6269,7 +6052,7 @@ class DevicesTab(QWidget):
                 if not name_item:
                     continue
                 device_name = name_item.text()
-                device_info = self._find_device_by_name(device_name)
+                device_info = self._device_of_row(row)
                 if not device_info:
                     continue
 
@@ -6965,7 +6748,7 @@ class DevicesTab(QWidget):
             if iface_label in self.main_window.all_devices:
                 self.main_window.all_devices[iface_label] = [
                     d for d in self.main_window.all_devices[iface_label] 
-                    if d.get("device_id") != device_id
+                    if d is not device_info and (not device_id or d.get("device_id") != device_id)
                 ]
                 
                 # Remove empty interface
@@ -8066,7 +7849,9 @@ class DevicesTab(QWidget):
             # NOT be carried over into the paste:
             for k in (
                 "device_id", "Status",
-                "_is_new", "_needs_apply", "_needs_cleanup",
+                # of the server and card it was copied from
+                "server_url", "server_id", "tg_id", "interface_key",
+                "_is_new", "_needs_apply", "_edits", "_needs_cleanup",
                 "_was_running", "_old_config",
                 "arp_resolved", "ping_status",
                 "last_apply_at", "last_status_check",
@@ -8155,7 +7940,7 @@ class DevicesTab(QWidget):
             device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
             
             # Find device info
-            device_info = self.get_device_info_by_name(device_name)
+            device_info = self._device_of_row(row)
             if not device_info:
                 QMessageBox.warning(
                     self,
@@ -8238,13 +8023,13 @@ class DevicesTab(QWidget):
             QMessageBox.warning(self, "Error", "Could not find device name in table.")
             return
 
-        device_name = name_item.text()
-        device_info = self.get_device_info_by_name(device_name)
+        device_info = self._device_of_row(row)
         
         if not device_info:
             QMessageBox.warning(self, "Device Not Found", 
-                              f"Could not find device '{device_name}' in data structure.")
+                              f"Could not find device '{name_item.text()}' in data structure.")
             return
+        device_name = device_info.get("Device Name") or name_item.text()
 
         with self.device_mutate_lock:
             self._protocols_dict_to_list(device_info)
@@ -8961,7 +8746,7 @@ class DevicesTab(QWidget):
             if not name_item:
                 continue
             device_name = name_item.text()
-            device_info = self.get_device_info_by_name(device_name)
+            device_info = self._device_of_row(row)
             if not device_info:
                 QMessageBox.warning(self, "Device Not Found", f"Could not find device '{device_name}' in data structure.")
                 return
@@ -9471,10 +9256,32 @@ class DevicesTab(QWidget):
                 if self._port_key(port) == iface:
                     port.setSelected(True)
 
-    def _device_in_row(self, row):
-        """The id of the device in this row, or its name when it has none."""
-        item = self.devices_table.item(row, self.COL["Device Name"])
-        return (item.data(Qt.UserRole) or item.text()) if item else None
+    def _device_in_row(self, row, table=None):
+        """The id of the device in this row, or its name when it has none.
+        `table`: of a protocol, instead of the devices."""
+        if table is None or table is self.devices_table:
+            return device_key(self.devices_table, row, self.COL["Device Name"])
+        return device_key(table, row)
+
+    def _find_device(self, key):
+        """The device with this id, or with this name when no id is known."""
+        for devices in (getattr(self.main_window, "all_devices", None) or {}).values():
+            for device in devices if key and isinstance(devices, list) else ():
+                if isinstance(device, dict) and device.get("device_id") == key:
+                    return device
+        return self._find_device_by_name(key) if key else None
+
+    def _device_of_row(self, row, table=None):
+        """The device in this row. Two servers can have one of the same name,
+        so never look for the text of the row."""
+        return self._find_device(self._device_in_row(row, table))
+
+    def _server_of(self, device):
+        """The address of the server that has this device, None when that
+        server is not in this client."""
+        if self.isis_handler._isis_missing_tg(device):
+            return None
+        return self._get_server_url_from_interface(device.get("Interface", ""))
 
     def _selected_cells(self):
         """{device: its selected columns}, and (device, column) of the current cell"""
@@ -9906,7 +9713,7 @@ class DevicesTab(QWidget):
             if not name_item:
                 continue
             device_name = name_item.text()
-            device_info = self.get_device_info_by_name(device_name)
+            device_info = self._device_of_row(row)
             if not device_info:
                 logging.warning(f"[DEVICE START] Device '{device_name}' not found in data model")
                 continue
@@ -9948,7 +9755,7 @@ class DevicesTab(QWidget):
             if not name_item:
                 continue
             device_name = name_item.text()
-            device_info = self.get_device_info_by_name(device_name)
+            device_info = self._device_of_row(row)
             if not device_info:
                 logging.warning(f"[DEVICE STOP] Device '{device_name}' not found in data model")
                 continue
@@ -10288,9 +10095,9 @@ class DevicesTab(QWidget):
         
         return None
 
-    def _set_bgp_interim_stopping_state(self, device_name, selected_neighbors):
+    def _set_bgp_interim_stopping_state(self, device_id, selected_neighbors):
         """Set interim 'Stopping' state for selected BGP neighbors."""
-        return self.bgp_handler._set_bgp_interim_stopping_state(device_name, selected_neighbors)
+        return self.bgp_handler._set_bgp_interim_stopping_state(device_id, selected_neighbors)
     def prompt_attach_route_pools(self):
         """Open dialog to attach route pools to selected BGP neighbors (Step 2: Attach to BGP)."""
         return self.bgp_handler.prompt_attach_route_pools()
@@ -10694,16 +10501,7 @@ class DevicesTab(QWidget):
         """Update the status column to show an in-progress state while apply is running."""
         try:
             if device_info is None:
-                device_name_item = self.devices_table.item(row, self.COL["Device Name"])
-                if device_name_item:
-                    device_name = device_name_item.text()
-                    for iface, devices in self.main_window.all_devices.items():
-                        for device in devices:
-                            if device.get("Device Name") == device_name:
-                                device_info = device
-                                break
-                        if device_info:
-                            break
+                device_info = self._device_of_row(row)
             if isinstance(device_info, dict):
                 device_info["Status"] = "Starting"
         except Exception as exc:
@@ -10751,10 +10549,7 @@ class DevicesTab(QWidget):
                 for row in list(new_rows):
                     if row >= self.devices_table.rowCount():
                         continue
-                    name_item = self.devices_table.item(row, self.COL["Device Name"])
-                    if not name_item:
-                        continue
-                    device_info = self.get_device_info_by_name(name_item.text())
+                    device_info = self._device_of_row(row)
                     if device_info:
                         devices_to_process.append((row, device_info))
 
@@ -10772,7 +10567,7 @@ class DevicesTab(QWidget):
         try:
             device_name = result_data.get("device_name", "Unknown")
             logger.info(f"✅ Successfully applied device configuration for '{device_name}'")
-            device = self._find_device_by_name(device_name)
+            device = self._find_device(result_data.get("device_id") or device_name)
             if device:
                 self.isis_handler.read_device_apply_answer(device, result_data.get("response"))
                 self._show_isis_not_removed(self._take_isis_not_removed([device]))
@@ -10788,13 +10583,8 @@ class DevicesTab(QWidget):
             # Proactive ARP refresh after device apply
             try:
                 # Find the device row to refresh ARP for
-                device_row = None
-                for row in range(self.devices_table.rowCount()):
-                    if self.devices_table.item(row, self.COL["Device Name"]):
-                        table_device_name = self.devices_table.item(row, self.COL["Device Name"]).text()
-                        if table_device_name == device_name:
-                            device_row = row
-                            break
+                device_row = next((row for row in range(self.devices_table.rowCount())
+                                   if device and self._device_of_row(row) is device), None)
                 
                 if device_row is not None:
                     # Defer the refresh — give the server a moment to
@@ -10909,23 +10699,17 @@ class DevicesTab(QWidget):
             if hasattr(self, "dhcp_handler") and self.dhcp_handler:
                 QTimer.singleShot(200, self.dhcp_handler.refresh_dhcp_status)
 
-            # Find the row for this device (cheap — small table)
-            device_row = None
-            for row in range(self.devices_table.rowCount()):
-                name_item = self.devices_table.item(row, self.COL["Device Name"])
-                if name_item and name_item.text() == device_name:
-                    device_row = row
-                    break
-
-            if device_row is None:
+            # The rows of this device (two servers can have one of this name)
+            shown = {row: self._device_of_row(row) for row in range(self.devices_table.rowCount())}
+            shown = {row: device for row, device in shown.items()
+                     if device and device.get("Device Name") == device_name}
+            if not shown:
                 logger.info(f"Could not find device row for {device_name}")
                 return
 
-            server_url = self.get_server_url(silent=True)
-
             # Fire-and-forget force-check from a worker thread so the
             # UI thread isn't blocked on requests.post().
-            if server_url:
+            for server_url in {self._server_of(device) for device in shown.values()} - {None}:
                 from PyQt5.QtCore import QThread, pyqtSignal
 
                 class _ForceCheckWorker(QThread):
@@ -10972,8 +10756,8 @@ class DevicesTab(QWidget):
             # rendering.
             QTimer.singleShot(
                 3000,
-                lambda row=device_row, name=device_name: (
-                    self._refresh_device_table_from_database([row]),
+                lambda rows=list(shown), name=device_name: (
+                    self._refresh_device_table_from_database(rows),
                     logger.info(f"Triggered ARP refresh for {name}"),
                 ),
             )
@@ -11408,189 +11192,163 @@ class DevicesTab(QWidget):
             except Exception as exc:
                 logger.error(f"Failed to stop VXLAN monitoring: {exc}")
 
-    def _update_device_protocol(self, row_or_device_name, protocol, config):
-        """Update device with protocol configuration.
-        
-        Args:
-            row_or_device_name: Either a row index (int) from devices_table or a device_name (str)
-            protocol: Protocol name (e.g., "OSPF", "BGP", "IS-IS")
-            config: Protocol configuration dictionary
+    def _update_device_protocol(self, device, protocol, config):
+        """Update a device with a protocol configuration.
+
+        `device`: the device, its id or name, or its row in devices_table.
+        protocol: Protocol name (e.g., "OSPF", "BGP", "IS-IS")
         """
-        # Store protocol configuration in device data for protocol-specific tabs
-        # Support both row index (int) and device_name (str)
-        if isinstance(row_or_device_name, str):
-            device_name = row_or_device_name
-        else:
-            # It's a row index from devices_table
-            device_name_item = self.devices_table.item(row_or_device_name, self.COL["Device Name"])
-            if device_name_item is None:
-                # If row doesn't exist in devices_table, try to get device_name from protocol tables
-                # This handles the case where we're editing from OSPF/BGP/ISIS tables
-                QMessageBox.warning(self, "Error", f"Could not find device name for row {row_or_device_name}. Please try again.")
-                return
-            device_name = device_name_item.text()
-        
-        # Find the device in all_devices and update its protocol configuration
-        device_found = False
-        for iface, devices in self.main_window.all_devices.items():
-            for device in devices:
-                if device.get("Device Name") == device_name:
-                    device_found = True
-                    # Store protocol configuration in device data
-                    flatten_protocols(device)
-                    # v0.5.428: the server has to remove the address families
-                    # that `config` takes away
-                    families_before = (families_on_server(device, protocol)
-                                       if protocol in ("BGP", "OSPF") else ())
-                    # Handle both list and dict formats for protocols
-                    if "protocols" not in device:
-                        device["protocols"] = []
+        if isinstance(device, int):
+            device = self._device_of_row(device)
+        elif isinstance(device, str):
+            device = self._find_device(device)
+        if device is None:
+            QMessageBox.warning(self, "Error", "The device was not found. Refresh the table and try again.")
+            return
+        device_name = device.get("Device Name", "")
+        # Store protocol configuration in device data
+        flatten_protocols(device)
+        # v0.5.428: the server has to remove the address families
+        # that `config` takes away
+        families_before = (families_on_server(device, protocol)
+                           if protocol in ("BGP", "OSPF") else ())
+        # Handle both list and dict formats for protocols
+        if "protocols" not in device:
+            device["protocols"] = []
                     
-                    has_label = protocol in device["protocols"]
-                    if protocol in ISISHandler.ISIS_LABELS:
-                        has_label = ISISHandler._has_isis_label(device)
-                        if ISISHandler._is_isis_pending_removal(device):
-                            config = ISISHandler._isis_added_again(config)
-                        device["_isis_edited"] = True      # see keep_unapplied_isis
+        has_label = protocol in device["protocols"]
+        if protocol in ISISHandler.ISIS_LABELS:
+            has_label = ISISHandler._has_isis_label(device)
+            if ISISHandler._is_isis_pending_removal(device):
+                config = ISISHandler._isis_added_again(config)
+            device["_isis_edited"] = True      # see keep_unapplied_isis
                     
-                    # If protocols is a list, add the protocol name to the list
-                    if isinstance(device["protocols"], list):
-                        if not has_label:
-                            device["protocols"].append(protocol)
-                        # Merge with existing config to preserve fields not in the update
-                        config_key = f"{protocol.lower().replace('-', '_')}_config"
-                        # print(f"[UPDATE PROTOCOL] Updating {device_name} with {protocol} config, key: {config_key}")
-                        logging.debug(f"[UPDATE PROTOCOL] Updating {device_name} with {protocol} config, key: {config_key}")
-                        # For ISIS, check both is_is_config and isis_config for backward compatibility
-                        if protocol in ["IS-IS", "ISIS"]:
-                            # The mirror can be older: only isis_config is always updated.
-                            existing_config = device.get("isis_config") or device.get(config_key) or {}
-                        else:
-                            existing_config = device.get(config_key, {})
-                        # v0.5.428: it was deleted here and the server refused
-                        # that. Adding it again cancels the removal and starts
-                        # clean: nothing deleted is merged in.
-                        label = "IS-IS" if protocol == "ISIS" else protocol
-                        if label in CONFIG_KEYS and is_pending_removal(device, label):
-                            existing_config = {}
-                        if existing_config:
-                            # Merge: new values override existing, but preserve missing fields
-                            merged_config = existing_config.copy()
-                            merged_config.update(config)  # Update with new values
-                            # For ISIS config, ensure ipv4_enabled and ipv6_enabled are preserved if not in update
-                            if protocol in ["IS-IS", "ISIS"]:
-                                if "ipv4_enabled" not in config and "ipv4_enabled" in existing_config:
-                                    merged_config["ipv4_enabled"] = existing_config["ipv4_enabled"]
-                                if "ipv6_enabled" not in config and "ipv6_enabled" in existing_config:
-                                    merged_config["ipv6_enabled"] = existing_config["ipv6_enabled"]
-                                # v0.5.213: preserve route_pools attachments when editing config —
-                                # parity with the OSPF branch below. Without this the Attach Route
-                                # Pools dialog's pool selections get silently wiped whenever the
-                                # operator edits any other ISIS field (system_id, area_id, hello…)
-                                # via Add/Edit dialog or inline cell edit.
-                                if "route_pools" not in config and "route_pools" in existing_config:
-                                    merged_config["route_pools"] = existing_config["route_pools"]
-                                # v0.5.209: additive Add — a fresh
-                                # Add IS-IS call must not silently
-                                # disable an AF that's already up.
-                                # Pre-fix: user opens Add IS-IS,
-                                # unchecks IPv4 (to indicate "only
-                                # add v6, please"), clicks Add — and
-                                # the merged_config.update(config)
-                                # above set ipv4_enabled=False,
-                                # losing the existing IPv4 IS-IS
-                                # topology. Now: if existing had it
-                                # enabled, it stays enabled — to
-                                # remove an AF, use the Delete
-                                # button on that row (v0.5.207).
-                                if existing_config.get("ipv4_enabled"):
-                                    merged_config["ipv4_enabled"] = True
-                                if existing_config.get("ipv6_enabled"):
-                                    merged_config["ipv6_enabled"] = True
-                            # For OSPF config, ensure area_id_ipv4 and area_id_ipv6 are preserved if not in update
-                            elif protocol == "OSPF":
-                                # CRITICAL: Only preserve fields that are NOT being updated
-                                # This ensures that when updating graceful_restart_ipv4, we don't overwrite graceful_restart_ipv6
-                                if "area_id_ipv4" not in config and "area_id_ipv4" in existing_config:
-                                    merged_config["area_id_ipv4"] = existing_config["area_id_ipv4"]
-                                if "area_id_ipv6" not in config and "area_id_ipv6" in existing_config:
-                                    merged_config["area_id_ipv6"] = existing_config["area_id_ipv6"]
-                                # CRITICAL: Preserve graceful_restart_ipv4 and graceful_restart_ipv6 separately
-                                # Only preserve if NOT being updated (not in config)
-                                if "graceful_restart_ipv4" not in config and "graceful_restart_ipv4" in existing_config:
-                                    merged_config["graceful_restart_ipv4"] = existing_config["graceful_restart_ipv4"]
-                                if "graceful_restart_ipv6" not in config and "graceful_restart_ipv6" in existing_config:
-                                    merged_config["graceful_restart_ipv6"] = existing_config["graceful_restart_ipv6"]
-                                # CRITICAL: Also preserve generic graceful_restart if not being updated
-                                # But only if address-family-specific flags are not present
-                                if "graceful_restart" not in config and "graceful_restart" in existing_config:
-                                    # Only preserve generic graceful_restart if address-family-specific flags are not being set
-                                    if "graceful_restart_ipv4" not in config and "graceful_restart_ipv6" not in config:
-                                        merged_config["graceful_restart"] = existing_config["graceful_restart"]
-                                # CRITICAL: Preserve route_pools to prevent accidental removal when editing config
-                                if "route_pools" not in config and "route_pools" in existing_config:
-                                    merged_config["route_pools"] = existing_config["route_pools"]
-                                # CRITICAL: Preserve P2P settings to prevent accidental removal when editing config
-                                if "p2p_ipv4" not in config and "p2p_ipv4" in existing_config:
-                                    merged_config["p2p_ipv4"] = existing_config["p2p_ipv4"]
-                                if "p2p_ipv6" not in config and "p2p_ipv6" in existing_config:
-                                    merged_config["p2p_ipv6"] = existing_config["p2p_ipv6"]
-                                if "p2p" not in config and "p2p" in existing_config:
-                                    merged_config["p2p"] = existing_config["p2p"]  # For backward compatibility
-                                # v0.5.209: additive Add — same
-                                # shape as the ISIS branch above.
-                                # Operator report on JNPR-MAC-
-                                # HWXVX1 2026-08-23: "tried to add
-                                # ospf ipv6, it overwritten the
-                                # existing ipv4 ospf in the ospf
-                                # table". Root cause: the
-                                # `merged_config.update(config)`
-                                # above overwrites `ipv4_enabled`
-                                # with the dialog's False when the
-                                # operator only checks IPv6 for the
-                                # new Add. Additive-preserve keeps
-                                # the existing True sticky — Add
-                                # only adds AFs, never removes them.
-                                # To remove an AF, use the per-AF
-                                # Delete on that row (v0.5.205).
-                                if existing_config.get("ipv4_enabled"):
-                                    merged_config["ipv4_enabled"] = True
-                                if existing_config.get("ipv6_enabled"):
-                                    merged_config["ipv6_enabled"] = True
-                                # v0.5.428: older configs have no flags.
-                                # One that is on stays without, or Apply
-                                # would turn it off on the server.
-                                for af in active_families(device, "OSPF", existing_config):
-                                    if not merged_config.get(f"{af}_enabled"):
-                                        merged_config.pop(f"{af}_enabled", None)
-                            device[config_key] = merged_config
-                            # For ISIS, also update isis_config for backward compatibility
-                            if protocol in ["IS-IS", "ISIS"]:
-                                device["isis_config"] = merged_config
-                        else:
-                            # No existing config, use new config as-is
-                            device[config_key] = config
-                            # print(f"[UPDATE PROTOCOL] Stored new {protocol} config for {device_name}: {list(config.keys())}")
-                            # print(f"[UPDATE PROTOCOL] Config content: {config}")
-                            logging.debug(f"[UPDATE PROTOCOL] Stored new {protocol} config for {device_name}: {list(config.keys())}")
-                            # For ISIS, also update isis_config for backward compatibility
-                            if protocol in ["IS-IS", "ISIS"]:
-                                device["isis_config"] = config
-                    if families_before:
-                        list_removed_families(device, protocol, protocol_config(device, protocol),
-                                              families_before)
-                    
-                    # print(f"[UPDATE PROTOCOL] Device {device_name} now has vxlan_config: {bool(device.get('vxlan_config'))}")
-                    # if device.get('vxlan_config'):
-                    #     print(f"[UPDATE PROTOCOL] vxlan_config content: {device.get('vxlan_config')}")
-                    # print(f"[UPDATE PROTOCOL] Device protocols: {device.get('protocols')}")
-                    logging.debug(f"[UPDATE PROTOCOL] Device {device_name} now has vxlan_config: {bool(device.get('vxlan_config'))}")
-                    break
-        
-        if not device_found:
-            # print(f"[UPDATE PROTOCOL] WARNING: Device '{device_name}' not found in all_devices")
-            # print(f"[UPDATE PROTOCOL] Available devices: {[d.get('Device Name') for iface, devices in self.main_window.all_devices.items() for d in devices]}")
-            logging.warning(f"[UPDATE PROTOCOL] Device '{device_name}' not found in all_devices")
+        # If protocols is a list, add the protocol name to the list
+        if isinstance(device["protocols"], list):
+            if not has_label:
+                device["protocols"].append(protocol)
+            # Merge with existing config to preserve fields not in the update
+            config_key = f"{protocol.lower().replace('-', '_')}_config"
+            # print(f"[UPDATE PROTOCOL] Updating {device_name} with {protocol} config, key: {config_key}")
+            logging.debug(f"[UPDATE PROTOCOL] Updating {device_name} with {protocol} config, key: {config_key}")
+            # For ISIS, check both is_is_config and isis_config for backward compatibility
+            if protocol in ["IS-IS", "ISIS"]:
+                # The mirror can be older: only isis_config is always updated.
+                existing_config = device.get("isis_config") or device.get(config_key) or {}
+            else:
+                existing_config = device.get(config_key, {})
+            # v0.5.428: it was deleted here and the server refused
+            # that. Adding it again cancels the removal and starts
+            # clean: nothing deleted is merged in.
+            label = "IS-IS" if protocol == "ISIS" else protocol
+            if label in CONFIG_KEYS and is_pending_removal(device, label):
+                existing_config = {}
+            if existing_config:
+                # Merge: new values override existing, but preserve missing fields
+                merged_config = existing_config.copy()
+                merged_config.update(config)  # Update with new values
+                # For ISIS config, ensure ipv4_enabled and ipv6_enabled are preserved if not in update
+                if protocol in ["IS-IS", "ISIS"]:
+                    if "ipv4_enabled" not in config and "ipv4_enabled" in existing_config:
+                        merged_config["ipv4_enabled"] = existing_config["ipv4_enabled"]
+                    if "ipv6_enabled" not in config and "ipv6_enabled" in existing_config:
+                        merged_config["ipv6_enabled"] = existing_config["ipv6_enabled"]
+                    # v0.5.213: preserve route_pools attachments when editing config —
+                    # parity with the OSPF branch below. Without this the Attach Route
+                    # Pools dialog's pool selections get silently wiped whenever the
+                    # operator edits any other ISIS field (system_id, area_id, hello…)
+                    # via Add/Edit dialog or inline cell edit.
+                    if "route_pools" not in config and "route_pools" in existing_config:
+                        merged_config["route_pools"] = existing_config["route_pools"]
+                    # v0.5.209: additive Add — a fresh
+                    # Add IS-IS call must not silently
+                    # disable an AF that's already up.
+                    # Pre-fix: user opens Add IS-IS,
+                    # unchecks IPv4 (to indicate "only
+                    # add v6, please"), clicks Add — and
+                    # the merged_config.update(config)
+                    # above set ipv4_enabled=False,
+                    # losing the existing IPv4 IS-IS
+                    # topology. Now: if existing had it
+                    # enabled, it stays enabled — to
+                    # remove an AF, use the Delete
+                    # button on that row (v0.5.207).
+                    if existing_config.get("ipv4_enabled"):
+                        merged_config["ipv4_enabled"] = True
+                    if existing_config.get("ipv6_enabled"):
+                        merged_config["ipv6_enabled"] = True
+                # For OSPF config, ensure area_id_ipv4 and area_id_ipv6 are preserved if not in update
+                elif protocol == "OSPF":
+                    # CRITICAL: Only preserve fields that are NOT being updated
+                    # This ensures that when updating graceful_restart_ipv4, we don't overwrite graceful_restart_ipv6
+                    if "area_id_ipv4" not in config and "area_id_ipv4" in existing_config:
+                        merged_config["area_id_ipv4"] = existing_config["area_id_ipv4"]
+                    if "area_id_ipv6" not in config and "area_id_ipv6" in existing_config:
+                        merged_config["area_id_ipv6"] = existing_config["area_id_ipv6"]
+                    # CRITICAL: Preserve graceful_restart_ipv4 and graceful_restart_ipv6 separately
+                    # Only preserve if NOT being updated (not in config)
+                    if "graceful_restart_ipv4" not in config and "graceful_restart_ipv4" in existing_config:
+                        merged_config["graceful_restart_ipv4"] = existing_config["graceful_restart_ipv4"]
+                    if "graceful_restart_ipv6" not in config and "graceful_restart_ipv6" in existing_config:
+                        merged_config["graceful_restart_ipv6"] = existing_config["graceful_restart_ipv6"]
+                    # CRITICAL: Also preserve generic graceful_restart if not being updated
+                    # But only if address-family-specific flags are not present
+                    if "graceful_restart" not in config and "graceful_restart" in existing_config:
+                        # Only preserve generic graceful_restart if address-family-specific flags are not being set
+                        if "graceful_restart_ipv4" not in config and "graceful_restart_ipv6" not in config:
+                            merged_config["graceful_restart"] = existing_config["graceful_restart"]
+                    # CRITICAL: Preserve route_pools to prevent accidental removal when editing config
+                    if "route_pools" not in config and "route_pools" in existing_config:
+                        merged_config["route_pools"] = existing_config["route_pools"]
+                    # CRITICAL: Preserve P2P settings to prevent accidental removal when editing config
+                    if "p2p_ipv4" not in config and "p2p_ipv4" in existing_config:
+                        merged_config["p2p_ipv4"] = existing_config["p2p_ipv4"]
+                    if "p2p_ipv6" not in config and "p2p_ipv6" in existing_config:
+                        merged_config["p2p_ipv6"] = existing_config["p2p_ipv6"]
+                    if "p2p" not in config and "p2p" in existing_config:
+                        merged_config["p2p"] = existing_config["p2p"]  # For backward compatibility
+                    # v0.5.209: additive Add — same
+                    # shape as the ISIS branch above.
+                    # Operator report on JNPR-MAC-
+                    # HWXVX1 2026-08-23: "tried to add
+                    # ospf ipv6, it overwritten the
+                    # existing ipv4 ospf in the ospf
+                    # table". Root cause: the
+                    # `merged_config.update(config)`
+                    # above overwrites `ipv4_enabled`
+                    # with the dialog's False when the
+                    # operator only checks IPv6 for the
+                    # new Add. Additive-preserve keeps
+                    # the existing True sticky — Add
+                    # only adds AFs, never removes them.
+                    # To remove an AF, use the per-AF
+                    # Delete on that row (v0.5.205).
+                    if existing_config.get("ipv4_enabled"):
+                        merged_config["ipv4_enabled"] = True
+                    if existing_config.get("ipv6_enabled"):
+                        merged_config["ipv6_enabled"] = True
+                    # v0.5.428: older configs have no flags.
+                    # One that is on stays without, or Apply
+                    # would turn it off on the server.
+                    for af in active_families(device, "OSPF", existing_config):
+                        if not merged_config.get(f"{af}_enabled"):
+                            merged_config.pop(f"{af}_enabled", None)
+                device[config_key] = merged_config
+                # For ISIS, also update isis_config for backward compatibility
+                if protocol in ["IS-IS", "ISIS"]:
+                    device["isis_config"] = merged_config
+            else:
+                # No existing config, use new config as-is
+                device[config_key] = config
+                # print(f"[UPDATE PROTOCOL] Stored new {protocol} config for {device_name}: {list(config.keys())}")
+                # print(f"[UPDATE PROTOCOL] Config content: {config}")
+                logging.debug(f"[UPDATE PROTOCOL] Stored new {protocol} config for {device_name}: {list(config.keys())}")
+                # For ISIS, also update isis_config for backward compatibility
+                if protocol in ["IS-IS", "ISIS"]:
+                    device["isis_config"] = config
+        if families_before:
+            list_removed_families(device, protocol, protocol_config(device, protocol),
+                                  families_before)
         
         # Update the protocol-specific tables based on the protocol
         # Temporarily disconnect cellChanged signals to prevent infinite loops
@@ -11844,8 +11602,8 @@ class DevicesTab(QWidget):
             return
 
         # Check if there are selected rows in the protocol table
-        selected_device_names = set()
-        selected_bgp_neighbors = {}  # device_name -> set of neighbor_ips
+        selected_devices = set()        # see _device_in_row()
+        selected_bgp_neighbors = {}     # the same key -> set of neighbor_ips
         
         if protocol == "BGP":
             selected_items = self.bgp_table.selectedItems()
@@ -11853,25 +11611,15 @@ class DevicesTab(QWidget):
                 # Get unique device names and neighbor IPs from selected rows
                 for item in selected_items:
                     row = item.row()
-                    device_name_item = self.bgp_table.item(row, 0)  # Device column
+                    key = self._device_in_row(row, self.bgp_table)
                     neighbor_ip_item = self.bgp_table.item(row, 3)  # Neighbor IP column
                     
-                    if device_name_item and neighbor_ip_item:
-                        device_name = device_name_item.text()
-                        neighbor_ip = neighbor_ip_item.text()
-                        
-                        # Remove "(Pending Removal)" suffix if present
-                        if " (Pending Removal)" in device_name:
-                            device_name = device_name.replace(" (Pending Removal)", "")
-                        
-                        selected_device_names.add(device_name)
-                        
+                    if key and neighbor_ip_item:
+                        selected_devices.add(key)
                         # Track specific neighbors for each device
-                        if device_name not in selected_bgp_neighbors:
-                            selected_bgp_neighbors[device_name] = set()
-                        selected_bgp_neighbors[device_name].add(neighbor_ip)
+                        selected_bgp_neighbors.setdefault(key, set()).add(neighbor_ip_item.text())
                 
-                logger.info(f"Selected devices from BGP table: {selected_device_names}")
+                logger.info(f"Selected devices from BGP table: {selected_devices}")
                 logger.info(f"Selected neighbors: {selected_bgp_neighbors}")
                 logger.info(f"selected_bgp_neighbors type: {type(selected_bgp_neighbors)}")
                 logger.info(f"selected_bgp_neighbors length: {len(selected_bgp_neighbors)}")
@@ -11879,17 +11627,8 @@ class DevicesTab(QWidget):
             protocol_table = self.ospf_table if protocol == "OSPF" else self.isis_table
             selected_items = protocol_table.selectedItems()
             if selected_items:
-                # Get unique device names from selected rows
-                for item in selected_items:
-                    row = item.row()
-                    device_name_item = protocol_table.item(row, 0)  # Device column
-                    if device_name_item:
-                        device_name = device_name_item.text()
-                        # Remove "(Pending Removal)" suffix if present
-                        if " (Pending Removal)" in device_name:
-                            device_name = device_name.replace(" (Pending Removal)", "")
-                        selected_device_names.add(device_name)
-                logger.info(f"Selected devices from {protocol} table: {selected_device_names}")
+                selected_devices = {self._device_in_row(item.row(), protocol_table) for item in selected_items}
+                logger.info(f"Selected devices from {protocol} table: {selected_devices}")
 
         # Find devices that have this protocol configured
         devices_with_protocol = []
@@ -11900,8 +11639,8 @@ class DevicesTab(QWidget):
                 if protocol in device_protocols or (
                         protocol == "IS-IS" and ISISHandler._has_isis_label(device)):
                     # If there are selected rows, only include selected devices
-                    if selected_device_names:
-                        if device.get("Device Name") in selected_device_names:
+                    if selected_devices:
+                        if (device.get("device_id") or device.get("Device Name")) in selected_devices:
                             devices_with_protocol.append(device)
                             logger.info(f"[{protocol} TOGGLE] Including selected device: {device.get('Device Name')}")
                     else:
@@ -11909,7 +11648,7 @@ class DevicesTab(QWidget):
                         devices_with_protocol.append(device)
 
         if not devices_with_protocol:
-            if selected_device_names:
+            if selected_devices:
                 QMessageBox.information(self, f"No {protocol} Devices", 
                                       f"Selected devices don't have {protocol} protocol configured.")
             else:
@@ -11940,7 +11679,7 @@ class DevicesTab(QWidget):
         # worker (traffic_client/main.py).
         _jobs = []
         unreachable = []
-        no_own_server = {}   # {device name: its "TG n"}
+        no_own_server = {}   # {device name: its "TG n"}  (its result goes by name)
         for device_info in devices_with_protocol:
             device_name = device_info.get("Device Name", "Unknown")
             device_id = device_info.get("device_id")
@@ -11973,7 +11712,7 @@ class DevicesTab(QWidget):
                 payload["bgp" if protocol == "BGP" else CONFIG_KEYS[protocol]] = real_config(
                     protocol_config(device_info, protocol))
             # A "Pending Removal" row has no neighbor
-            neighbors = [n for n in selected_bgp_neighbors.get(device_name, ()) if n]
+            neighbors = [n for n in selected_bgp_neighbors.get(device_id or device_name, ()) if n]
             if neighbors:
                 payload["selected_neighbors"] = neighbors
 
@@ -11982,7 +11721,7 @@ class DevicesTab(QWidget):
                 # Interim "Stopping" paint happens on the UI thread
                 # BEFORE the worker fires so the operator sees
                 # immediate feedback on a slow / unreachable server.
-                self._set_bgp_interim_stopping_state(device_name, payload.get("selected_neighbors", []))
+                self._set_bgp_interim_stopping_state(device_id or device_name, payload.get("selected_neighbors", []))
             elif protocol == "BGP" and action == "start":
                 url = f"{device_url}/api/device/bgp/start"
             elif protocol == "OSPF" and action == "stop":
@@ -12305,18 +12044,10 @@ class DevicesTab(QWidget):
     def poll_device_status(self):
         """Periodic status poll invoked by status_timer."""
         try:
-            server_url = self.get_server_url(silent=True)
-            if not server_url:
-                return
-
             rows_to_refresh = []
             running_count = 0
             for row in range(self.devices_table.rowCount()):
-                name_item = self.devices_table.item(row, self.COL.get("Device Name"))
-                if not name_item:
-                    continue
-                device_name = name_item.text()
-                device_info = self.get_device_info_by_name(device_name)
+                device_info = self._device_of_row(row)
                 if not device_info:
                     continue
 
@@ -12403,8 +12134,9 @@ class DevicesTab(QWidget):
                 )
                 return
             device_name = (name_item.text() or device_id)[:40]
-            server_url = self.get_server_url(silent=True)
+            server_url = self._server_of(self._device_of_row(row) or {})
             if not server_url:
+                QMessageBox.warning(self, "State history", "The server of this device is not in this client.")
                 return
             dlg = _DeviceStateHistoryDialog(
                 self, server_url, device_id, device_name,
@@ -12572,26 +12304,38 @@ class DevicesTab(QWidget):
                 )
                 return
             device_name = (name_item.text() or device_id)[:40]
-            server_url = self.get_server_url(silent=True)
+            server_url = self._server_of(self._device_of_row(row) or {})
             if not server_url:
+                QMessageBox.warning(self, "Device config", "The server of this device is not in this client.")
                 return
-            try:
-                r = requests.get(
-                    f"{server_url}/api/device/database/devices/{device_id}",
-                    timeout=5,
-                )
-            except Exception as exc:
-                QMessageBox.warning(self, "Device config", f"Request failed: {exc}")
-                return
-            if r.status_code != 200:
-                QMessageBox.warning(
-                    self, "Device config",
-                    f"HTTP {r.status_code}: {r.text[:200]}",
-                )
-                return
-            payload = r.json()
-            dlg = _DeviceConfigViewerDialog(self, device_name, device_id, payload)
-            dlg.exec_()
+            if getattr(self, "_config_worker", None):
+                return      # the one before has not answered yet
+
+            class _ConfigFetchWorker(QThread):
+                answered = pyqtSignal(object, str)      # the config, or why there is none
+
+                def run(self):
+                    try:
+                        r = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=5)
+                        if r.status_code == 200:
+                            self.answered.emit(r.json(), "")
+                        else:
+                            self.answered.emit(None, response_reason(r))
+                    except Exception as exc:
+                        self.answered.emit(None, request_error_reason(exc))
+
+            def _show(payload, problem):
+                self._config_worker = None
+                if problem:
+                    QMessageBox.warning(self, "Device config", f"No config of '{device_name}': {problem}")
+                else:
+                    _DeviceConfigViewerDialog(self, device_name, device_id, payload).exec_()
+
+            self._config_worker = _ConfigFetchWorker()
+            from utils.qthread_keepalive import keep
+            keep(self._config_worker)
+            self._config_worker.answered.connect(_show)
+            self._config_worker.start()
         except Exception as exc:
             logging.error(f"[VIEW CONFIG] open failed: {exc}")
 

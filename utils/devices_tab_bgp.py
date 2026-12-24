@@ -14,6 +14,7 @@ import requests
 import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
+from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, protocol_errors, request_error_reason, response_reason)
 logger = logging.getLogger(__name__)
@@ -285,25 +286,29 @@ class _DeleteNotes:
 
 
 def selected_families(table, family_column):
-    """[(device name, "IPv4" / "IPv6")] of the selected rows, in their order.
+    """[(device id, "IPv4" / "IPv6")] of the selected rows, in their order.
     With both rows of a device: "", all of it. So is a blank cell, of an
     older session or while the table is built: nothing is left behind."""
     families = {}
     for row in sorted({item.row() for item in table.selectedItems()}):
         family = table.item(row, family_column)
-        families.setdefault(table.item(row, 0).text(), set()).add(family.text() if family else "")
-    return [(name, "" if len(found) > 1 else found.pop()) for name, found in families.items()]
+        families.setdefault(device_key(table, row), set()).add(family.text() if family else "")
+    return [(key, "" if len(found) > 1 else found.pop()) for key, found in families.items()]
 
 
 def delete_rows(tab, protocol, targets, delete_one):
     """v0.5.428: Delete took the first selected row only and said nothing of
-    the others. ``delete_one(*target, box)`` for each: (device name, address
+    the others. ``delete_one(*target, box)`` for each: (device id, address
     family or "" for all of it, ...)."""
     targets = list(dict.fromkeys(targets))
     if len(targets) == 1:
         delete_one(*targets[0], QMessageBox)
         return
-    shown = "\n".join("• " + " ".join(filter(None, target)) for target in targets[:15])
+    def shown_name(device_id):
+        device = tab._find_device(device_id)
+        return device.get("Device Name") if device else device_id
+    shown = "\n".join("• " + " ".join(filter(None, (shown_name(device), *what)))
+                      for device, *what in targets[:15])
     if len(targets) > 15:
         shown += f"\n… and {len(targets) - 15} more"
     if QMessageBox.question(
@@ -395,17 +400,18 @@ def remove_protocol_from_devices(tab, protocol, devices, server_url):
 
 def split_apply(tab, table, protocol, type_column):
     """What an Apply covers: (devices to configure, devices to remove
-    `protocol` from, {device name: types of its selected rows}). No row
-    selected means every device."""
-    selected = {}
-    for index in table.selectedIndexes():
-        name, kind = table.item(index.row(), 0), table.item(index.row(), type_column)
-        if name:
-            selected.setdefault(name.text(), set()).add(kind.text().strip() if kind else "")
+    `protocol` from, {device id: types of its selected rows}). No row
+    selected means every device: see agrees_to_all()."""
+    selected, chosen = {}, []
+    for row in sorted({index.row() for index in table.selectedIndexes()}):
+        device, kind = tab._device_of_row(row, table), table.item(row, type_column)
+        chosen.append(device)
+        if device:
+            selected.setdefault(device.get("device_id"), set()).add(kind.text().strip() if kind else "")
     to_apply, to_remove = [], []
     for devices in tab.main_window.all_devices.values():
         for device in devices:
-            if selected and device.get("Device Name") not in selected:
+            if chosen and not any(device is one for one in chosen):
                 continue
             if is_pending_removal(device, protocol):
                 to_remove.append(device)
@@ -462,13 +468,13 @@ def failed_apply_line(name, protocol, reason, removed):
     return line
 
 
-def add_pending_removal_row(table, name, protocol, type_column):
+def add_pending_removal_row(table, device, protocol, type_column):
     """Show a deleted `protocol` until the server confirmed. Nothing in the
-    row can be edited, and `name` stays as it is: Apply looks it up."""
+    row can be edited."""
     row = table.rowCount()
     table.insertRow(row)
     for column in range(table.columnCount()):
-        item = QTableWidgetItem({0: name, type_column: "Pending Removal"}.get(column, ""))
+        item = device_cell(device, {0: None, type_column: "Pending Removal"}.get(column, ""))
         item.setFlags(item.flags() & ~Qt.ItemIsEditable)
         item.setToolTip(f"{protocol} is marked for removal. Click 'Apply {protocol} "
                         f"Configuration' to finish removing it.")
@@ -731,23 +737,15 @@ class BGPHandler:
             if not server_url:
                 return
 
-            # Collect device_ids from selected BGP rows (column 0 is
-            # the Device-name cell; map name → device_id via the
-            # client-side device store).
-            selected_device_ids = set()
+            # The devices of the selected BGP rows, each on its own server.
+            selected_device_ids = {}
             try:
                 tbl = self.parent.bgp_table
-                for it in tbl.selectedItems():
-                    row = it.row()
-                    name_item = tbl.item(row, 0)
-                    if not name_item:
-                        continue
-                    name = name_item.text().strip()
-                    for iface, devs in self.parent.main_window.all_devices.items():
-                        for d in devs:
-                            if d.get("Device Name") == name and d.get("device_id"):
-                                selected_device_ids.add(d["device_id"])
-                                break
+                for row in {it.row() for it in tbl.selectedItems()}:
+                    device = self.parent._device_of_row(row, tbl)
+                    own_url = device and self.parent._server_of(device)
+                    if own_url and device.get("device_id"):
+                        selected_device_ids[device["device_id"]] = own_url
             except Exception as sel_exc:
                 logger.debug(f"[BGP REFRESH] selection scan failed: {sel_exc}")
 
@@ -771,10 +769,10 @@ class BGPHandler:
 
                 def run(self):
                     if self._sel:
-                        for did in self._sel:
+                        for did, own_url in self._sel.items():
                             try:
                                 r = requests.get(
-                                    f"{self._url}/api/bgp/status/{did}", timeout=10
+                                    f"{own_url}/api/bgp/status/{did}", timeout=10
                                 )
                                 if r.status_code == 200:
                                     logger.info(f"[BGP REFRESH] selective probe OK for {did}")
@@ -915,6 +913,7 @@ class BGPHandler:
         return self.parent._get_bgp_neighbor_state_from_database(device_id, neighbor_ip, device_info)
 
 
+    @keeps_view("bgp")
     def update_bgp_table(self, neighbors=None):
         """Update the BGP table with neighbor information - one row per neighbor IP."""
         # Don't rebuild while the user has an inline editor open in this
@@ -1002,7 +1001,7 @@ class BGPHandler:
                 bgp_status = neighbor.get("state", "Idle")
                 
                 # Device name (column 0)
-                self.parent.bgp_table.setItem(row, 0, QTableWidgetItem(device_name))
+                self.parent.bgp_table.setItem(row, 0, device_cell(neighbor, device_name))
                 
                 # BGP Status (column 1) - Icon only, no text or background color
                 bgp_status_item = QTableWidgetItem("")  # Empty text, icon only
@@ -1142,8 +1141,7 @@ class BGPHandler:
                         # v0.5.428: the marker has no neighbors, so the row
                         # used to vanish before the removal was finished.
                         if is_pending_removal(device, "BGP"):
-                            add_pending_removal_row(
-                                self.parent.bgp_table, device.get("Device Name", ""), "BGP", 2)
+                            add_pending_removal_row(self.parent.bgp_table, device, "BGP", 2)
                             continue
                         if "protocols" in device and "BGP" in device["protocols"]:
                             # Handle both old format (dict) and new format (list)
@@ -1152,7 +1150,6 @@ class BGPHandler:
                             else:
                                 bgp_config = device.get("bgp_config", {})
                             
-                            device_name = device.get("Device Name", "")
                             bgp_device_count += 1
                             
                             # Get IPv4 neighbor IPs
@@ -1169,7 +1166,7 @@ class BGPHandler:
                                 self.parent.bgp_table.insertRow(row)
                                 
                                 # Device name (column 0)
-                                self.parent.bgp_table.setItem(row, 0, QTableWidgetItem(device_name))
+                                self.parent.bgp_table.setItem(row, 0, device_cell(device))
                                 
                                 # BGP Status (column 1) - Icon only, no text or background color
                                 bgp_state = self.parent._get_bgp_neighbor_state(device.get("device_id"), ipv4_ip, device)
@@ -1241,7 +1238,7 @@ class BGPHandler:
                                 self.parent.bgp_table.insertRow(row)
                                 
                                 # Device name (column 0)
-                                self.parent.bgp_table.setItem(row, 0, QTableWidgetItem(device_name))
+                                self.parent.bgp_table.setItem(row, 0, device_cell(device))
                                 
                                 # BGP Status (column 1) - Icon only, no text or background color
                                 bgp_state = self.parent._get_bgp_neighbor_state(device.get("device_id"), ipv6_ip, device)
@@ -1423,9 +1420,9 @@ class BGPHandler:
             return False
     
 
-    def _set_bgp_interim_stopping_state(self, device_name, selected_neighbors):
+    def _set_bgp_interim_stopping_state(self, device_id, selected_neighbors):
         """Set interim 'Stopping' state for selected BGP neighbors."""
-        logger.info(f"[BGP INTERIM] Setting 'Stopping' state for device {device_name}, neighbors: {selected_neighbors}")
+        logger.info(f"[BGP INTERIM] Setting 'Stopping' state for device {device_id}, neighbors: {selected_neighbors}")
         
         # Find rows in BGP table that match the device and selected neighbors
         for row in range(self.parent.bgp_table.rowCount()):
@@ -1436,12 +1433,8 @@ class BGPHandler:
                 table_device_name = device_item.text()
                 table_neighbor_ip = neighbor_item.text()
                 
-                # Remove "(Pending Removal)" suffix if present
-                if " (Pending Removal)" in table_device_name:
-                    table_device_name = table_device_name.replace(" (Pending Removal)", "")
-                
                 # Check if this row matches our device
-                if table_device_name == device_name:
+                if device_key(self.parent.bgp_table, row) == device_id:
                     # If specific neighbors are selected, only set stopping for those
                     # If no specific neighbors, set stopping for all neighbors of this device
                     if not selected_neighbors or table_neighbor_ip in selected_neighbors:
@@ -1491,19 +1484,13 @@ class BGPHandler:
             device_name = self.parent.bgp_table.item(row, 0).text()  # Device column
             neighbor_ip = self.parent.bgp_table.item(row, 3).text()  # Neighbor IP column
             
-            # Clean device name - remove any suffixes like "(Pending Removal)"
-            clean_device_name = device_name.split(" (")[0].strip()
-            if clean_device_name != device_name:
-                device_name = clean_device_name
-            
             # Avoid duplicates
-            neighbor_key = f"{device_name}:{neighbor_ip}"
+            neighbor_key = (device_key(self.parent.bgp_table, row), neighbor_ip)
             if neighbor_key in processed_devices:
                 continue
             processed_devices.add(neighbor_key)
             
-            # Find device in all_devices using safe helper
-            device_info = self.parent._find_device_by_name(device_name)
+            device_info = self.parent._device_of_row(row, self.parent.bgp_table)
             
             if not device_info:
                 logger.warning(f"[BGP ROUTE POOLS] Warning: Could not find device '{device_name}'")
@@ -1730,6 +1717,7 @@ class BGPHandler:
             return
 
         row = selected_items[0].row()
+        device = self.parent._device_in_row(row)    # another row can be there after the dialog
         device_name = self.parent.devices_table.item(row, self.parent.COL["Device Name"]).text()
         
         # Get device IP addresses and gateway addresses from the table
@@ -1746,7 +1734,7 @@ class BGPHandler:
         bgp_config = dialog.get_values()
         
         # Update the device with BGP configuration
-        self.parent._update_device_protocol(row, "BGP", bgp_config)
+        self.parent._update_device_protocol(device, "BGP", bgp_config)
 
 
     def prompt_edit_bgp(self):
@@ -1777,8 +1765,7 @@ class BGPHandler:
             # Fallback: assume IPv4 if not found
             is_ipv6 = False
         
-        # Find the device in all_devices using safe helper
-        device_info = self.parent._find_device_by_name(device_name)
+        device_info = self.parent._device_of_row(row, self.parent.bgp_table)
         
         if device_info and is_pending_removal(device_info, "BGP"):
             say_marked_for_removal(self.parent, "BGP", device_name)
@@ -1888,10 +1875,9 @@ class BGPHandler:
         merged_bgp_config["bgp_hold_time"] = new_bgp_config.get("bgp_hold_time", merged_bgp_config.get("bgp_hold_time", "90"))
         
         # Update the device using the protocol update method
-        self.parent._update_device_protocol(device_name, "BGP", merged_bgp_config)
+        self.parent._update_device_protocol(device_info, "BGP", merged_bgp_config)
         
-        # Update the BGP table
-        self.parent.update_bgp_table()
+        select_again(self.parent.bgp_table, device_info, 2, "IPv6" if is_ipv6 else "IPv4")
         
         # Save session
         if hasattr(self.parent.main_window, "save_session"):
@@ -1938,15 +1924,15 @@ class BGPHandler:
         # See `bgp_headers` at line 41 of this file.
         table, targets = self.parent.bgp_table, []
         for row in sorted({item.row() for item in selected_items}):
-            targets.append(tuple(
+            targets.append((device_key(table, row), *(
                 item.text().strip() if item else ""
-                for item in (table.item(row, 0), table.item(row, 2), table.item(row, 3))))
+                for item in (table.item(row, 2), table.item(row, 3)))))
         delete_rows(self.parent, "BGP", targets, self._delete_bgp)
 
-    def _delete_bgp(self, device_name, neighbor_type, neighbor_ip, box):
+    def _delete_bgp(self, device_id, neighbor_type, neighbor_ip, box):
         """Delete one neighbor, or all of BGP with the last one."""
-        # Find the device in all_devices using safe helper
-        device_info = self.parent._find_device_by_name(device_name)
+        device_info = self.parent._find_device(device_id)
+        device_name = device_info.get("Device Name", "") if device_info else device_id
 
         if device_info and is_pending_removal(device_info, "BGP"):
             say_already_marked(self.parent, "BGP", device_name, box)
@@ -2052,17 +2038,7 @@ class BGPHandler:
         device_item = self.parent.bgp_table.item(row, 0)
         if not device_item:
             return
-        device_name = device_item.text()  # Device name column
-        
-        # Find the device in all_devices
-        device_info = None
-        for iface, devices in self.parent.main_window.all_devices.items():
-            for device in devices:
-                if device.get("Device Name") == device_name:
-                    device_info = device
-                    break
-            if device_info:
-                break
+        device_info = self.parent._device_of_row(row, self.parent.bgp_table)
         
         if device_info and "protocols" in device_info and "BGP" in device_info["protocols"]:
             # Handle both old format (dict) and new format (list)
@@ -2084,12 +2060,14 @@ class BGPHandler:
                     # v0.5.428: this device's other neighbors of the family, as
                     # the table shows them. The row was looked up by column 1,
                     # the status icon: every edit changed the first neighbor.
+                    table = self.parent.bgp_table
                     def neighbors(rows):
                         found = []
                         for i in rows:
-                            cells = [self.parent.bgp_table.item(i, c) for c in (0, 2, 3)]
-                            if all(cells) and [c.text() for c in cells[:2]] == [device_name, neighbor_type]:
-                                found.append(cells[2].text().strip())
+                            kind, ip = table.item(i, 2), table.item(i, 3)
+                            if (kind and ip and kind.text() == neighbor_type
+                                    and device_key(table, i) == device_key(table, row)):
+                                found.append(ip.text().strip())
                         return [ip for ip in found if ip]
                     above = neighbors(range(row))
                     below = neighbors(range(row + 1, self.parent.bgp_table.rowCount()))
@@ -2252,8 +2230,7 @@ class BGPHandler:
             rows_to_remove = []
             for row in range(self.parent.bgp_table.rowCount()):
                 # Check if this row belongs to the removed device
-                device_item = self.parent.bgp_table.item(row, 0)  # Assuming first column is device name
-                if device_item and device_item.text() == device_name:
+                if device_key(self.parent.bgp_table, row) == (device_id or device_name):
                     rows_to_remove.append(row)
                     logger.debug(f"[DEBUG BGP CLEANUP] Found BGP row {row} for device '{device_name}'")
             
@@ -2266,8 +2243,7 @@ class BGPHandler:
             # Remove BGP protocol from the device in all_devices
             for iface, devices in self.parent.main_window.all_devices.items():
                 for device in devices:
-                    if (device.get("device_id") == device_id or 
-                        device.get("Device Name") == device_name):
+                    if (device.get("device_id") or device.get("Device Name")) == (device_id or device_name):
                         # Remove BGP from protocols if it exists (handle both old and new formats)
                         if "protocols" in device:
                             if isinstance(device["protocols"], list) and "BGP" in device["protocols"]:
@@ -2357,14 +2333,14 @@ class BGPHandler:
                     try:
                         # Prepare BGP configuration payload
                         bgp_config = config_to_send(
-                            device_info, "BGP", self.device_address_families.get(device_name, ()))
+                            device_info, "BGP", self.device_address_families.get(device_id, ()))
                         removed_afs = bgp_config.get(REMOVED_FAMILIES, [])
                         
                         # If specific address families were selected, add flag to indicate partial apply
                         # v0.5.428: not after a family was deleted. Servers before v0.5.428
                         # took a partial apply as "leave the deleted family alone".
-                        if device_name in self.device_address_families and not removed_afs:
-                            selected_families = self.device_address_families[device_name]
+                        if device_id in self.device_address_families and not removed_afs:
+                            selected_families = self.device_address_families[device_id]
                             # Convert to list format expected by server
                             apply_families = []
                             if "IPv4" in selected_families:

@@ -256,28 +256,16 @@ def test_mm4_device_manager_start_stop_ospf_are_logged_noops():
 # ─── MM5: remove-selected UserRole walks dict buckets ───
 
 
-def test_mm5_marker_present():
-    assert "v0.5.425 (audit stream-MM5)" in _read("widgets/devices_tab.py")
-
-
-def test_mm5_remove_selected_walks_dict_buckets():
-    """The UserRole device_id fast-path in `remove_selected_device`
-    must walk `all_devices.values()` + nested buckets. Pre-fix
-    iterated the dict directly (yielding keys) with an
-    `isinstance(_d, dict)` guard that was always False — dead
-    code since the stash was introduced."""
-    src = _read("widgets/devices_tab.py")
-    _idx = src.index("def remove_selected_device(")
-    # Scan forward to the next method boundary.
-    _after = src[_idx:]
-    _end = _after.find("\n    def ", 100)
-    body = _after[: _end if _end > 0 else 20000]
-    assert 'getattr(self.main_window, "all_devices", {}) or {}' in body
-    assert "for _bucket in _cache.values():" in body
-    assert "isinstance(_bucket, list)" in body
-    _live = _strip_comments(body)
-    # Pre-fix pattern is gone from live code.
-    assert 'getattr(self.main_window, "all_devices", []) or []' not in _live
+def test_mm5_a_row_finds_its_device_in_the_dict_of_lists():
+    """`all_devices` is {port: [device, ...]}. Pre-fix the search by the id
+    in the row went over the keys of the dict and never found anything."""
+    from types import SimpleNamespace
+    from widgets.devices_tab import DevicesTab
+    wanted = {"device_id": "b", "Device Name": "same"}
+    tab = SimpleNamespace(main_window=SimpleNamespace(all_devices={
+        "TG 0 - p0": [{"device_id": "a", "Device Name": "same"}],
+        "TG 1 - p0": [wanted]}))
+    assert DevicesTab._find_device(tab, "b") is wanted
 
 
 # ─── Version guard ───

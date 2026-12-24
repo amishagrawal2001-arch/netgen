@@ -122,6 +122,8 @@ class _FakeItem:
         self._t = text
     def text(self):
         return self._t
+    def data(self, role):
+        return None
     def row(self):
         return 0
 
@@ -148,6 +150,7 @@ def _make_handler(device_dict, af_text):
     parent = MagicMock()
     parent.ospf_table = _FakeTable(device_dict["Device Name"], af_text)
     parent.main_window.all_devices = {"iface1": [device_dict]}
+    parent._find_device = MagicMock(return_value=device_dict)
     parent.get_server_url = MagicMock(return_value="http://fake")
     handler.parent = parent
     handler.update_ospf_table = MagicMock()
