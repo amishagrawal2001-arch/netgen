@@ -123,6 +123,26 @@ def test_build_is_shown_with_the_version():
         "Port 5050, Version 1.2.3, build abcdef12, 23 Dec 09:12 UTC"
 
 
+# ---- RDMA ----
+
+def _rdma(**changes):
+    return run_page("""
+        return [t.text('#p-rdma'), t.all('#card-rdma .t-warn, #card-rdma .pill.warn').length,
+                t.$('#btn-install-rdma').hidden];
+    """, health_answer=health(rdma={
+        "perftest_installed": True, "hca_count": 0, "ports_active": 0,
+        "ports_total": 0, "modules_loaded": {"ib_uverbs": False}, **changes}))
+
+
+def test_rdma_without_a_card_for_it_is_not_used_here():
+    assert _rdma(usable=False) == ["Not used here", 0, True]
+    assert _rdma(usable=False, perftest_installed=False) == [
+        "Not used here", 0, False]
+    # An older server does not say whether there is one.
+    for more in ({}, {"usable": True}):
+        assert _rdma(**more) == ["Not finished", 2, False]
+
+
 # ---- DPDK ----
 
 def _dpdk(**changes):

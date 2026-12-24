@@ -503,8 +503,23 @@ def _dpdk_problems(health):
                        f"streams do not start, run Install DPDK again.")
 
 
+# Linux drivers of network cards that can do RDMA. A card is known by them
+# also while the RDMA modules are not loaded; with these the kernel lists it
+# in /sys/class/infiniband.
+_RDMA_DRIVERS = {"mlx5_core", "mlx4_core", "bnxt_en", "ice", "cxgb4", "qede",
+                 "hns3", "ionic", "efa", "mana"}
+
+
+def can_do_rdma(cards, hca_count=0):
+    """Has the server a card for RDMA? ``cards``: (PCI class, driver) each."""
+    return bool(hca_count) or any(
+        str(kind or "").startswith("0207") or driver in _RDMA_DRIVERS
+        for kind, driver in cards)
+
+
 def _rdma_problems(rdma):
-    if not rdma.get("perftest_installed"):
+    # Without a card for it RDMA is not used, whatever is installed.
+    if not rdma.get("perftest_installed") or not rdma.get("usable", True):
         return
     missing = [name for name, loaded in
                (rdma.get("modules_loaded") or {}).items() if loaded is False]

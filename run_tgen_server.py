@@ -24330,6 +24330,7 @@ def _rdma_state():
         "hca_count": 0,
         "ports_active": 0,
         "ports_total": 0,
+        "usable": True,
     }
     import shutil as _sh
     # perftest CLI tools — same list install_rdma.sh installs.
@@ -24363,6 +24364,14 @@ def _rdma_state():
                         rdma["ports_active"] += 1
                 except Exception:
                     pass
+    try:
+        rdma["usable"] = admin_status.can_do_rdma(
+            [(_detect_pci_class(pci), _get_driver_from_pci(pci))
+             for pci in os.listdir(_SYS_PCI_DEVICES)
+             if (_detect_pci_class(pci) or "").startswith("02")],
+            rdma["hca_count"])
+    except OSError:
+        pass            # not known: then what is missing is still shown
     return rdma
 
 
@@ -24810,7 +24819,8 @@ def api_admin_health():
         if not out["tx_worker"].get("present"):
             issues.append("DPDK installed but tx_worker binary missing")
     # v0.5.74 (audit F6): RDMA degraded-state checks.
-    if out["rdma"].get("perftest_installed"):
+    if out["rdma"].get("perftest_installed") and \
+            out["rdma"].get("usable", True):
         _miss_mods = [
             m for m, loaded in out["rdma"]["modules_loaded"].items()
             if not loaded
@@ -27735,15 +27745,16 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function renderRdma(d) {
       const r = d.rdma || {}, mods = r.modules_loaded || {}, names = Object.keys(mods), missing = names.filter(k => !mods[k]);
       const tools = !!r.perftest_installed, cardsSeen = r.hca_count || 0, up = r.ports_active || 0, all = r.ports_total || 0;
+      const usable = r.usable !== false;       // an older server does not say
       setText($('p-rdma-ports'), !cardsSeen ? 'No RDMA card found' : `${plural(cardsSeen, 'card')}, ${up} of ${plural(all, 'port')} active`);
       setText($('p-rdma-perftest'), tools ? 'Installed' : 'Not installed');
       setHtml($('p-rdma-mods'), !names.length ? 'Not known' : !missing.length ? 'All loaded'
-        : tools ? tone('warn', `Not loaded: ${missing.join(', ')}`) : escapeHtml(`Not loaded: ${missing.join(', ')}`));
+        : tools && usable ? tone('warn', `Not loaded: ${missing.join(', ')}`) : escapeHtml(`Not loaded: ${missing.join(', ')}`));
       const idle = tools && cardsSeen && !up;
-      setPill($('p-rdma'), !tools ? '' : (missing.length || idle ? 'warn' : 'ok'),
-        !tools ? 'Test tools not installed' : missing.length ? 'Not finished' : idle ? 'No active port' : 'Ready');
+      setPill($('p-rdma'), !tools || !usable ? '' : (missing.length || idle ? 'warn' : 'ok'),
+        !usable ? 'Not used here' : !tools ? 'Test tools not installed' : missing.length ? 'Not finished' : idle ? 'No active port' : 'Ready');
       setText($('btn-install-rdma'), tools ? 'Repair RDMA tools' : 'Install RDMA tools');
-      $('btn-install-rdma').hidden = tools && names.length > 0 && !missing.length;
+      $('btn-install-rdma').hidden = tools && (!usable || (names.length > 0 && !missing.length));
     }
 
     function versionText(d) {

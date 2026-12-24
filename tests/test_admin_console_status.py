@@ -788,6 +788,35 @@ def test_the_card_of_a_virtual_machine_has_its_name(cards):
     assert rows(cards)["0000:3b:00.0"]["name"] == "ens3np0"
 
 
+# ---- RDMA ----
+
+def rdma_problems(server):
+    server.srv._ADMIN_CHECKS = admin_status.Checks()
+    health = get(server)
+    return (health["rdma"]["usable"], health["summary"]["text"],
+            health["issues"])
+
+
+def test_missing_rdma_modules_matter_only_with_a_card_for_them(
+        ready, monkeypatch):
+    """After a good install on a server without such a card the first line
+    of the page was a warning about them."""
+    monkeypatch.setattr(shutil, "which", lambda name, *a, **k: f"/bin/{name}")
+    monkeypatch.setattr(admin_status, "loaded_modules",
+                        lambda names: {name: False for name in names})
+    # ens2f0 is an Intel E810, and eno1 can't do it.
+    usable, text, issues = rdma_problems(ready)
+    assert usable is True and "ib_uverbs" in text
+    assert "kernel modules missing" in issues[0]
+    ready.host.bind_to_dpdk("ens2f0", "0000:2b:00.0")
+    ready.host.card("ens3", "0000:00:03.0", "virtio-pci", below="virtio0")
+    assert rdma_problems(ready) == (False, "Ready. No problems found.", [])
+    # An InfiniBand card needs no name that we know.
+    ready.host.pci_device("0000:5e:00.0", "other")
+    (ready.host.pci / "0000:5e:00.0" / "class").write_text("0x020700\n")
+    assert rdma_problems(ready)[0] is True
+
+
 # ---- login ----
 
 def test_a_list_of_logins_counts_as_a_login(server, monkeypatch):
