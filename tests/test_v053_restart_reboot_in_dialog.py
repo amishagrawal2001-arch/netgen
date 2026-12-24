@@ -91,9 +91,11 @@ def test_dialog_has_restart_and_reboot_buttons():
     assert 'self.reboot_btn = QPushButton("Reboot Physical Server")' in src, (
         "AddTGenDialog missing self.reboot_btn"
     )
-    # And both must be added to hist_btns (the button row).
-    assert "hist_btns.addWidget(self.restart_btn)" in src
-    assert "hist_btns.addWidget(self.reboot_btn)" in src
+    # And both must be added to hist_btns (the buttons under the list).
+    rows = src[src.index("hist_btns = "):src.index("hb.addLayout(hist_btns)")]
+    added = rows[rows.index("for n, button in"):]
+    assert "self.restart_btn" in added and "self.reboot_btn" in added
+    assert "hist_btns.addWidget(button" in added
 
 
 def test_dialog_buttons_wire_to_handlers():

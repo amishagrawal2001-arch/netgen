@@ -7,7 +7,7 @@ from PyQt5.QtWidgets import QTableWidgetItem
 import uuid
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 import logging
-from utils import server_login
+from utils import server_login, session_file as session_files
 from utils.server_errors import response_reason
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,19 @@ def _persist_current_session_path(path: str) -> None:
         logger.debug(
             f"[SESSION PATH] persist to QSettings failed: {exc}"
         )
+
+
+def _device_key(rows: dict, name: str, device: dict) -> str:
+    """The name of the device, with a number when another device has it: two
+    servers can have a device1 each. The load reads the name inside."""
+    def which(d):
+        return d.get("device_id"), str(d.get("Interface")).split(" - ")[0]
+    n, key = 1, name
+    while key in rows and (not device.get("device_id")
+                           or which(rows[key]) != which(device)):
+        n += 1
+        key = f"{name} [{n}]"
+    return key
 
 
 def _next_tg_id(server_interfaces) -> int:
@@ -157,6 +170,60 @@ class _ServerListActionWorker(QThread):
             pass
 
 
+# What a loaded session file replaces.
+_SESSION_STATE = ("_current_session_path", "_last_session_hash", "_kept_work",
+                  "_has_unsaved_edits", "server_interfaces", "removed_servers",
+                  "removed_interfaces", "original_session_servers",
+                  "selected_servers", "streams", "all_devices",
+                  "bgp_route_pools")
+
+# The settings of a stream that the user makes. The rest (state, counters, rate
+# and duration as they were sent) is written by the client itself.
+_STREAM_SETTINGS = ("name", "enabled", "rx_port", "engine", "rx_engine", "rdma",
+                    "protocol_selection", "protocol_data", "override_settings")
+
+
+# The stream table writes these into a stream that has none.
+_USUAL_FRAME = {"frame_type": "Fixed", "frame_min": "64",
+                "frame_max": "1518", "frame_size": "64"}
+
+
+def _stream_settings(stream) -> dict:
+    settings = {k: v for k, v in stream.items()
+                if k in _STREAM_SETTINGS or (k != "stream_id" and k.startswith(
+                    ("stream_", "dpdk_", "enable_")))}
+    selection = stream.get("protocol_selection") or {}
+    settings["protocol_selection"] = dict(selection, **{
+        k: selection.get(k) or stream.get(k) or usual
+        for k, usual in _USUAL_FRAME.items()})
+    return settings
+
+
+def _was_edited(before, now, uploaded) -> bool:
+    """Whether the user changed a value. A start replaces the PCAP file by the
+    one on the server: that is no edit. ``uploaded`` is {that one: the file of
+    the user}."""
+    if isinstance(before, dict) or isinstance(now, dict):
+        before, now = before or {}, now or {}
+        if not (isinstance(before, dict) and isinstance(now, dict)):
+            return True
+        return any(_was_edited(before.get(k), now.get(k), uploaded)
+                   for k in set(before) | set(now))
+    before, now = str(before or ""), str(now or "")
+    return before != now and before != uploaded.get(now)
+
+
+def _streams_edited(before: dict, now: dict, uploaded: dict) -> bool:
+    """Whether the user added, removed or changed a stream."""
+    def by_id(streams):
+        return {(port, s.get("stream_id")): _stream_settings(s)
+                for port, on_port in streams.items() for s in on_port}
+    before, now = by_id(before), by_id(now)
+    return set(before) != set(now) or any(
+        _was_edited(settings, now[key], uploaded)
+        for key, settings in before.items())
+
+
 class TrafficGenClientMenuAction():
     def _keepalive_worker(self, worker):
         """Thin instance-method shim over the process-global QThread
@@ -240,7 +307,7 @@ class TrafficGenClientMenuAction():
             connect_now = bool(entry.get("connect_now", True))
             online = connect_now
 
-            tg_id = _next_tg_id(self.server_interfaces)
+            tg_id = self._tg_id_for(full_url)
             server_entry = {"tg_id": tg_id, "address": full_url, "online": online}
             label = entry.get("label", "")
             if label:
@@ -277,6 +344,7 @@ class TrafficGenClientMenuAction():
         if added or added_offline:
             self.update_server_tree()
             self.save_server_interfaces()
+            self.save_session()
             if added:
                 logger.info(f"[ADD SERVER] Added {len(added)} chassis (online): {', '.join(added)}")
                 self.poll_server_health()  # says at once when a login is needed
@@ -512,7 +580,7 @@ class TrafficGenClientMenuAction():
             return
 
         if full_url not in [server["address"] for server in self.server_interfaces]:
-            tg_id = _next_tg_id(self.server_interfaces)
+            tg_id = self._tg_id_for(full_url)
             server_entry = {"tg_id": tg_id, "address": full_url, "online": True}
             self.server_interfaces.append(server_entry)
             if full_url in self.removed_servers:
@@ -525,8 +593,38 @@ class TrafficGenClientMenuAction():
                 )
             self.update_server_tree()
             self.save_server_interfaces()
+            self.save_session()
         else:
             QMessageBox.warning(self, "Duplicate Server", "This server is already added.")
+
+    def _servers_not_shown(self):
+        """Started with -s, the client shows only that server. The others of
+        the session file are kept for the next save."""
+        if not getattr(self, "server_url_from_cli", False):
+            return []
+        gone = {str(address).rstrip("/") for address in self.removed_servers}
+        gone |= {str(s.get("address")).rstrip("/") for s in self.server_interfaces}
+        return [s for s in getattr(self, "original_session_servers", [])
+                if str(s.get("address")).rstrip("/") not in gone]
+
+    def _session_tg_id(self, address):
+        """The number of the server from the command line."""
+        others = [s for s in self.original_session_servers
+                  if s.get("address") not in self.removed_servers]
+        for server in others:
+            if str(server.get("address")).rstrip("/") == str(address).rstrip("/"):
+                return server.get("tg_id", 0)
+        return _next_tg_id(others)
+
+    def _tg_id_for(self, address):
+        """The number for a server that is added: a free one, or its own one
+        when the session file has the server but it is not shown."""
+        not_shown = self._servers_not_shown()
+        for server in not_shown:
+            if str(server.get("address")).rstrip("/") == str(address).rstrip("/"):
+                return server.get("tg_id", 0)
+        return _next_tg_id(self.server_interfaces + not_shown)
+
     def remove_selected_server(self):
         """Remove the currently selected server(s) from the tree."""
         selected_items = self.server_tree.selectedItems()
@@ -609,9 +707,10 @@ class TrafficGenClientMenuAction():
                 server_login.remove(
                     server_address, others=[s["address"] for s in self.server_interfaces])
 
-                # Remove related entries from removed_interfaces
+                # Remove related entries from removed_interfaces. The text of
+                # the tree item is empty (the name is a widget), so by number.
                 self.removed_interfaces = {
-                    port for port in self.removed_interfaces if not port.startswith(f"{tg_id_text} - ")
+                    port for port in self.removed_interfaces if not port.startswith(f"TG {tg_id_numeric} - ")
                 }
 
                 # Remove the selected server from selected_servers if applicable
@@ -638,8 +737,8 @@ class TrafficGenClientMenuAction():
 
                 logger.info(f"Removed server: {server_address} and all associated ports.")
 
-        # Session save removed - only save on explicit user action (Save Session menu or Apply button)
         self.save_server_interfaces()
+        self.save_session()
 
         # QMessageBox.information(self, "Server Removed", "Selected server(s) and associated ports removed successfully.")
     
@@ -692,7 +791,7 @@ class TrafficGenClientMenuAction():
                 self.removed_servers.discard(server_address)
                 
                 # Add back to server_interfaces with a new TG ID
-                tg_id = _next_tg_id(self.server_interfaces)  # Assign the next available TG ID
+                tg_id = self._tg_id_for(server_address)
                 server_entry = {"tg_id": tg_id, "address": server_address, "online": True}
                 self.server_interfaces.append(server_entry)
                 
@@ -712,8 +811,8 @@ class TrafficGenClientMenuAction():
 
         if readded_servers:
             logger.info(f"Re-added servers: {readded_servers}")
-            # Session save removed - only save on explicit user action (Save Session menu or Apply button)
             self.update_server_tree()  # Update the server tree
+            self.save_session()
             QMessageBox.information(self, "Servers Re-added", f"Re-added servers: {', '.join(readded_servers)}")
         else:
             QMessageBox.information(self, "No Servers Selected", "No servers were selected to re-add.")
@@ -907,15 +1006,8 @@ class TrafficGenClientMenuAction():
         state (ARP / BGP / OSPF status, lease info, container_id) on
         the server side so the file represents intent."""
         from PyQt5.QtWidgets import QFileDialog
-        import requests, json as _json
-        server_url = None
-        # Prefer the active server URL; fall back to the first
-        # registered one.
-        if hasattr(self, "server_manager") and self.server_manager:
-            try:
-                server_url = self.server_manager.get_server_url()
-            except Exception:
-                server_url = None
+        from traffic_client.dpdk_menu_actions import _DpdkApiWorker
+        server_url = self.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(self, "No Server", "Select a server first.")
             return
@@ -924,23 +1016,37 @@ class TrafficGenClientMenuAction():
         )
         if not path:
             return
-        try:
-            r = requests.get(f"{server_url}/api/devices/export", timeout=15)
-            if r.status_code != 200:
+
+        def _on_export_done(data, err):
+            if getattr(self, "_is_closing", False):
+                return
+            status = data.pop("_status_code", 0) if data else 0
+            text = data.pop("_full_text", "") if data else ""
+            if err or status != 200 or "devices" not in data:
                 QMessageBox.critical(
                     self, "Export Failed",
-                    f"Server returned HTTP {r.status_code}:\n{r.text[:300]}",
+                    f"The devices of {server_url} could not be exported:\n"
+                    + (err or f"HTTP {status}: {text[:300] or '(empty answer)'}"),
                 )
                 return
-            payload = r.json()
-            with open(path, "w") as f:
-                _json.dump(payload, f, indent=2)
+            try:
+                session_files.write_text(path, json.dumps(data, indent=2))
+            except OSError as exc:
+                QMessageBox.critical(
+                    self, "Export Failed",
+                    f"{path}\ncould not be written: {session_files.reason(exc)}.")
+                return
             QMessageBox.information(
                 self, "Export Complete",
-                f"Exported {payload.get('count', 0)} device(s) to:\n{path}",
+                f"Exported {data.get('count', len(data['devices']))} device(s) "
+                f"of {server_url} to:\n{path}",
             )
-        except Exception as exc:
-            QMessageBox.critical(self, "Export Error", str(exc))
+
+        _worker = _DpdkApiWorker("GET", f"{server_url}/api/devices/export", timeout=15)
+        self._keepalive_worker(_worker)
+        _worker.done.connect(_on_export_done)
+        _worker.start()
+        self.statusBar().showMessage(f"Exporting the devices of {server_url}…", 5000)
 
     def import_devices_from_file(self):
         """File → Import Devices: read a JSON file produced by Export
@@ -960,12 +1066,7 @@ class TrafficGenClientMenuAction():
         """
         from PyQt5.QtWidgets import QFileDialog
         import json as _json
-        server_url = None
-        if hasattr(self, "server_manager") and self.server_manager:
-            try:
-                server_url = self.server_manager.get_server_url()
-            except Exception:
-                server_url = None
+        server_url = self.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(self, "No Server", "Select a server first.")
             return
@@ -1058,6 +1159,8 @@ class TrafficGenClientMenuAction():
                     self.update_server_tree()
                 except Exception as _tree_exc:
                     logger.debug(f"[IMPORT] server tree refresh skipped: {_tree_exc}")
+            if imported and not getattr(self, "_is_closing", False):
+                self.devices_tab.reload_devices_from_server()
 
         _worker.done.connect(_on_import_done)
         _worker.start()
@@ -1163,6 +1266,7 @@ class TrafficGenClientMenuAction():
                 # auto-start, multi-cell edits, etc. collapse into at
                 # most two writes regardless of how many triggers fire.
                 self._save_pending = True
+                self._pending_manual = manual or getattr(self, "_pending_manual", False)
                 return
 
         # Throttle rapid save calls (only for non-blocking saves).
@@ -1175,12 +1279,14 @@ class TrafficGenClientMenuAction():
         if not blocking:
             if hasattr(self, '_last_save_time') and (current_time - self._last_save_time) < SAVE_THROTTLE_S:
                 self._save_pending = True
+                self._pending_manual = manual or getattr(self, "_pending_manual", False)
                 self._schedule_trailing_save()
                 return
         # Update timestamp for throttling (both blocking and non-blocking)
         self._last_save_time = current_time
         # Clear pending — we're about to satisfy it.
         self._save_pending = False
+        self._pending_manual = False
         
         # Re-evaluate worker flags after potential cleanup above
         with self._save_lock:
@@ -1254,6 +1360,7 @@ class TrafficGenClientMenuAction():
             return success, message
 
         self._save_in_progress = True
+        self._save_is_manual = manual
         # v0.3.11: title bar shows the dirty marker (`*`) for the
         # duration of the in-flight save. _on_save_finished clears it
         # when the worker reports done.
@@ -1345,6 +1452,12 @@ class TrafficGenClientMenuAction():
             self._has_unsaved_edits = False
         else:
             logger.error(f"[SAVE SESSION ERROR] {message}")
+            self._has_unsaved_edits = True
+            if getattr(self, "_save_is_manual", False):
+                self._show_save_error(message)
+            else:       # an auto-save tries again with every edit
+                self.statusBar().showMessage(
+                    f"The session could not be saved: {message}", 10000)
         # v0.3.11: dirty marker reflects in-flight/pending saves +
         # the unsaved-edits flag — refresh here on completion so the
         # title-bar asterisk re-renders against the new state.
@@ -1383,7 +1496,6 @@ class TrafficGenClientMenuAction():
         # request now by scheduling exactly one follow-up. The throttle
         # window in save_session() prevents a tight loop here.
         if getattr(self, "_save_pending", False):
-            self._save_pending = False
             self._schedule_trailing_save()
 
     def _schedule_trailing_save(self, delay_ms: int = 2100):
@@ -1404,11 +1516,13 @@ class TrafficGenClientMenuAction():
 
         def _fire():
             self._trailing_save_armed = False
-            # _is_closing may have flipped while the timer was pending.
-            if getattr(self, "_is_closing", False):
+            # _is_closing may have flipped while the timer was pending, or
+            # another save has done it.
+            if (getattr(self, "_is_closing", False)
+                    or not getattr(self, "_save_pending", False)):
                 return
             try:
-                self.save_session()
+                self.save_session(manual=getattr(self, "_pending_manual", False))
             except Exception as exc:
                 logger.debug(f"[SAVE SESSION] trailing-save fired with error: {exc}")
 
@@ -1446,13 +1560,9 @@ class TrafficGenClientMenuAction():
         if not path.lower().endswith(".json"):
             path = path + ".json"
 
+        before = (getattr(self, "_current_session_path", None),
+                  getattr(self, "_last_session_hash", None))
         self._current_session_path = path
-        # v0.4.7: persist the active session path to QSettings so
-        # the next launch reopens it. Without this, Save As is a
-        # one-shot — restarting the app silently snaps back to the
-        # default ~/Documents/OSTG/session.json (which is usually
-        # empty), and the operator's work appears to vanish.
-        _persist_current_session_path(path)
         # Force a fresh write: the content-hash short-circuit in
         # _save_session_impl would otherwise treat this as a no-op
         # if the in-memory state matches the previous saved hash
@@ -1462,14 +1572,19 @@ class TrafficGenClientMenuAction():
         # list updated → title refreshed. async would race. Marked
         # manual=True so the auto-save-disabled gate doesn't suppress
         # this — Save As is always a deliberate user action.
-        try:
-            self.save_session(blocking=True, manual=True)
-        except Exception as exc:
-            logger.error(f"[SAVE AS] save failed: {exc}")
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(self, "Save Session As",
-                                f"Failed to save session:\n{exc}")
+        saved, message = self.save_session(blocking=True, manual=True)
+        if not saved:
+            # The open session stays the one that it was.
+            self._current_session_path, self._last_session_hash = before
+            self._update_window_title()
+            self._show_save_error(message, path)
             return
+        # v0.4.7: persist the active session path to QSettings so
+        # the next launch reopens it. Without this, Save As is a
+        # one-shot — restarting the app silently snaps back to the
+        # default ~/Documents/OSTG/session.json (which is usually
+        # empty), and the operator's work appears to vanish.
+        _persist_current_session_path(path)
 
         # Update recent list + menu + title bar.
         try:
@@ -1510,12 +1625,28 @@ class TrafficGenClientMenuAction():
         if not path:
             return  # user cancelled
 
+        self._open_session_file(path)
+
+    def _open_session_file(self, path):
+        """Load From and Recent Sessions: ask about unsaved work, load the
+        file and make it the active one. The open session stays as it is
+        when the user cancels or the file can't be read."""
+        if not self._ask_about_unsaved():
+            return
+        open_now = {name: getattr(self, name, None) for name in _SESSION_STATE}
         try:
             self.load_session(session_file_path=path)
         except Exception as exc:
             logger.error(f"[LOAD FROM] load failed: {exc}")
-            QMessageBox.warning(self, "Load Session From",
-                                f"Failed to load session:\n{exc}")
+            self._put_session_back(open_now)
+            why = ("the file is not there any more"
+                   if isinstance(exc, FileNotFoundError)
+                   else session_files.reason(exc))
+            QMessageBox.warning(
+                self, "Session Not Loaded",
+                f"{path}\ncould not be loaded: {why}.\n\n"
+                f"The session that is open was not changed.")
+            self._rebuild_recent_sessions_menu()
             return
 
         try:
@@ -1531,6 +1662,68 @@ class TrafficGenClientMenuAction():
             self._update_window_title()
         except Exception:
             pass
+
+    def _put_session_back(self, state):
+        """A load failed on the way: the session of before is open again."""
+        for name, value in state.items():
+            setattr(self, name, value)
+        self.devices_tab.all_devices = self.all_devices.copy()
+        self.devices_tab.update_device_table(self.all_devices)
+        self.update_server_tree()
+        self.update_stream_table()
+        self._update_window_title()
+
+    def _has_unsaved_work(self) -> bool:
+        """Whether something is not in the session file yet. An edit of a
+        stream or a hidden port leaves no mark, so these are compared with
+        what was last saved or loaded."""
+        if getattr(self, "_has_unsaved_edits", False):
+            return True
+        kept = getattr(self, "_kept_work", None)
+        return kept is not None and (
+            set(kept["hidden"]) != self.removed_interfaces
+            or _streams_edited(kept["streams"], self.streams,
+                               self._uploaded_pcaps))
+
+    def _ask_about_unsaved(self) -> bool:
+        """Before the open session is left: save what is not saved yet, or
+        ask about it. False when the user wants to stay."""
+        asked_for = (getattr(self, "_save_in_progress", False)
+                     or getattr(self, "_pending_manual", False))
+        if not asked_for and not self._has_unsaved_work():
+            return True
+        if asked_for or getattr(self, "_auto_save_enabled", False):
+            saved, message = self.save_session(blocking=True, manual=True)
+            if saved:
+                return True
+            self._show_save_error(message)
+        path = getattr(self, "_current_session_path", None)
+        name = os.path.basename(path) if path else "session.json"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Unsaved Edits")
+        box.setText("You have unsaved edits in this session.")
+        box.setInformativeText(
+            f"Save them to {name} first? Discard loses them.")
+        box.setStandardButtons(
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+        box.setDefaultButton(QMessageBox.Save)
+        choice = box.exec_()
+        if choice == QMessageBox.Save:
+            saved, message = self.save_session(blocking=True, manual=True)
+            if not saved:
+                self._show_save_error(message)
+            return saved
+        return choice == QMessageBox.Discard
+
+    def _show_save_error(self, message, path=None):
+        """A save that the user asked for did not work."""
+        path = path or getattr(self, "_current_session_path", None) or "session.json"
+        QMessageBox.warning(
+            self, "Session Not Saved",
+            f"The session could not be saved to\n{path}\n\n{message}.\n\n"
+            f"Your work is still open here. Use File → Save Session As to "
+            f"save it in another place.")
 
     def _rebuild_recent_sessions_menu(self):
         """Repopulate the File → Recent Sessions submenu from the
@@ -1564,29 +1757,7 @@ class TrafficGenClientMenuAction():
             # without this every menu item would load whichever path
             # the loop variable happens to hold when it fires.
             def _load():
-                try:
-                    self.load_session(session_file_path=p)
-                except Exception as exc:
-                    logger.error(f"[RECENT] load {p!r} failed: {exc}")
-                    from PyQt5.QtWidgets import QMessageBox
-                    QMessageBox.warning(
-                        self, "Recent Sessions",
-                        f"Failed to load:\n{p}\n\n{exc}",
-                    )
-                    return
-                try:
-                    from utils.recent_sessions import add_recent
-                    add_recent(p)
-                except Exception:
-                    pass
-                try:
-                    self._rebuild_recent_sessions_menu()
-                except Exception:
-                    pass
-                try:
-                    self._update_window_title()
-                except Exception:
-                    pass
+                self._open_session_file(p)
             return _load
 
         for p in paths:
@@ -1823,7 +1994,7 @@ class TrafficGenClientMenuAction():
                         else:
                             device["Interface"] = iface
                         # Use device name as key instead of MAC address
-                        device_rows[device_name] = device
+                        device_rows[_device_key(device_rows, device_name, device)] = device
             
             # Use pre-extracted protocol data (extracted in main thread to avoid PyQt widget access from worker thread)
             if protocol_data is None:
@@ -1833,18 +2004,16 @@ class TrafficGenClientMenuAction():
             if protocol_data is None:
                 protocol_data = {}
 
-        # Track removed devices for session synchronization
-        removed_devices = getattr(self, 'removed_devices', [])
-        # Found removed devices to save
+        # Track removed devices for session synchronization. Not the id of a
+        # device that is there: the same one can be on another server.
+        present = {device.get("device_id") for device in device_rows.values()}
+        removed_devices = [device_id for device_id in getattr(self, 'removed_devices', [])
+                           if device_id not in present]
 
         # Get BGP route pools if defined
         bgp_route_pools = getattr(self, 'bgp_route_pools', [])
         
-        # Determine which servers to save:
-        # - If server was provided via CLI, check if servers were modified
-        # - If servers were added/removed via UI, save current server_interfaces
-        # - Otherwise, preserve original servers from session.json (CLI mode)
-        # - Ensure ServerManager is in sync before saving
+        # Ensure ServerManager is in sync before saving
         if hasattr(self, "server_manager") and self.server_interfaces:
             # Fingerprint the server list so we only rebuild the
             # ServerManager when something actually changed. Previously
@@ -1869,52 +2038,18 @@ class TrafficGenClientMenuAction():
             # Else: silently skip — same servers, same TG ids, same
             # online flags as last save.
         
-        # Check if we should preserve original servers (CLI mode without modifications)
-        preserve_original = False
-        if getattr(self, 'server_url_from_cli', False) and hasattr(self, 'original_session_servers'):
-            # In CLI mode, only preserve original if server count hasn't changed
-            # This allows saving when user adds/removes servers via UI
-            original_count = len(self.original_session_servers)
-            current_count = len(self.server_interfaces)
-            if original_count == current_count:
-                # Count matches, check if addresses are the same
-                original_addresses = {s.get("address") for s in self.original_session_servers}
-                current_addresses = {s.get("address") for s in self.server_interfaces}
-                if original_addresses == current_addresses:
-                    preserve_original = True
-        
-        if preserve_original:
-            # CLI mode: preserve original servers from session.json (no changes made)
-            servers_to_save = self.original_session_servers
-        else:
-            # Normal mode or CLI mode with modifications: save current servers
-            # Clean server_interfaces to remove PyQt widget objects before saving
-            servers_to_save = []
-            for server in self.server_interfaces:
-                # Create a clean copy without PyQt objects
-                clean_server = {
-                    "tg_id": server.get("tg_id", 0),
-                    "address": server.get("address", ""),
-                    "online": server.get("online", True),
-                    "interfaces": server.get("interfaces", [])
-                }
-                # Only include interfaces if it's a list/dict (not a PyQt object)
-                if isinstance(clean_server["interfaces"], (list, dict)):
-                    servers_to_save.append(clean_server)
-                else:
-                    clean_server["interfaces"] = []
-                    servers_to_save.append(clean_server)
-            
-            # Demoted to debug. The "Saving N current server(s)" line
-            # used to fire on every save — including the trailing-edge
-            # no-op saves that follow real ones — making it look like
-            # the GUI was thrashing. The actual "✅ Session saved"
-            # log below is now the single user-visible signal that a
-            # write occurred.
-            if getattr(self, 'server_url_from_cli', False):
-                logger.debug(f"[SAVE SESSION] Saving {len(servers_to_save)} current server(s) (CLI mode, servers modified)")
-            else:
-                logger.debug(f"[SAVE SESSION] Saving {len(servers_to_save)} current server(s)")
+        # The servers on the screen, without PyQt widget objects, and with -s
+        # the others of the session file, which are not shown.
+        servers_to_save = []
+        for server in self.server_interfaces:
+            interfaces = server.get("interfaces", [])
+            servers_to_save.append({
+                "tg_id": server.get("tg_id", 0),
+                "address": server.get("address", ""),
+                "online": server.get("online", True),
+                "interfaces": interfaces if isinstance(interfaces, (list, dict)) else [],
+            })
+        servers_to_save += self._servers_not_shown()
 
         # Clean up removed_servers - remove any servers that are currently in server_interfaces
         # This ensures that if a server was previously removed but then re-added, it won't be in removed_servers
@@ -1956,7 +2091,9 @@ class TrafficGenClientMenuAction():
         try:
             payload = json.dumps(session_data, indent=2, sort_keys=True, default=str)
         except Exception as exc:
-            return False, f"[❌] Failed to serialize session: {exc}"
+            return False, f"its content can't be written ({exc})"
+        kept_work = {"hidden": session_data["removed_interfaces"],
+                     "streams": session_data["streams"]}
         import hashlib
         current_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         if getattr(self, "_last_session_hash", None) == current_hash:
@@ -1964,6 +2101,7 @@ class TrafficGenClientMenuAction():
             # Return success so callers don't think the save failed,
             # but skip the disk I/O and the "✅ Session saved" log so
             # the user-visible noise floor stays at zero.
+            self._kept_work = kept_work
             return True, "no changes — skipped"
 
         # Save to disk. v0.3.11: write to `_current_session_path` so
@@ -1979,12 +2117,14 @@ class TrafficGenClientMenuAction():
             # If a Save As pointed us at a directory that doesn't
             # exist yet (e.g. ~/sessions/), create it. Mirrors the
             # behaviour of the data-dir default which auto-creates.
-            import os
+            if session_file == getattr(self, "_unread_session_file", None):
+                return False, ("This file could not be read at the start, so "
+                               "it is not replaced")
             os.makedirs(os.path.dirname(session_file) or ".",
                         exist_ok=True)
-            with open(session_file, "w") as f:
-                f.write(payload)
+            session_files.write_text(session_file, payload)
             self._last_session_hash = current_hash
+            self._kept_work = kept_work
             # Stash counts so the post-save toast can quote them
             # without re-walking the structures (the worker thread
             # already iterated them above).
@@ -1995,7 +2135,7 @@ class TrafficGenClientMenuAction():
             }
             return True, "✅ Session saved successfully"
         except Exception as e:
-            return False, f"[❌] Failed to save session: {e}"
+            return False, session_files.reason(e)
 
     def _cleanup_removed_devices_from_server(self, removed_device_ids, all_loaded_devices):
         """Clean up removed devices from server during session loading."""
@@ -2025,7 +2165,7 @@ class TrafficGenClientMenuAction():
                     for name, info in all_loaded_devices.items():
                         if info.get("device_id") == device_id:
                             device_info = info
-                            device_name = name
+                            device_name = info.get("Device Name") or name
                             break
                     
                     # If device info not found, it means the device was already removed from session
@@ -2097,7 +2237,8 @@ class TrafficGenClientMenuAction():
             if devices_to_remove_from_session:
                 try:
                     from utils.path_utils import get_session_file_path
-                    session_file = get_session_file_path()
+                    session_file = (getattr(self, "_current_session_path", None)
+                                    or get_session_file_path())
                     with open(session_file, "r") as f:
                         session_data = json.load(f)
                     
@@ -2111,8 +2252,8 @@ class TrafficGenClientMenuAction():
                     removed_count = original_count - len(session_data["removed_devices"])
                     
                     if removed_count > 0:
-                        with open(session_file, "w") as f:
-                            json.dump(session_data, f, indent=2)
+                        session_files.write_text(
+                            session_file, json.dumps(session_data, indent=2))
                         logger.debug(f"[DEBUG CLEANUP] Removed {removed_count} device(s) from session.json removed_devices list")
                 except Exception as e:
                     logger.error(f"Failed to update session.json: {e}")
@@ -2186,46 +2327,69 @@ class TrafficGenClientMenuAction():
                     item = QTableWidgetItem(str(row_data[header]))
                     table.setItem(row, col, item)
 
-    def _sanitize_loaded_streams(self, valid_ports: set):
+    @staticmethod
+    def _name_streams(streams: dict) -> str:
+        """For a message: a line for each port, with the names of its streams."""
+        lines = [f"{port}: " + ", ".join(
+                     str(s.get("name") or (s.get("protocol_selection") or {}).get("name"))
+                     for s in on_port)
+                 for port, on_port in streams.items()]
+        more = f"\n... and {len(lines) - 10} more ports" if len(lines) > 10 else ""
+        return "\n".join(lines[:10]) + more
+
+    def _tell_missing_ports(self, server):
+        """After a load, when the server has answered: name the streams on
+        ports that it does not list. They stay, the port can come back."""
+        if not any(s is server for s in self.server_interfaces):
+            return      # another session is open by now
+        tg_id = f"TG {server.get('tg_id', '0')}"
+        there = {i if isinstance(i, str) else i.get("name")
+                 for i in server["interfaces"]}
+        missing = {}
+        for port, on_port in self.streams.items():
+            tg, _, name = port.replace("Port: ", "").partition(" - ")
+            if on_port and tg == tg_id and name not in there:
+                missing[name] = missing.get(name, []) + on_port
+        if missing:
+            text = (f"{tg_id} does not list these ports now, but the session "
+                    f"has streams on them:\n\n{self._name_streams(missing)}\n\n"
+                    f"The streams are kept. Check the cards of the server, or "
+                    f"delete the streams.")
+            logger.warning(text)
+            QTimer.singleShot(0, lambda: QMessageBox.information(
+                self, "Ports Not Found", text))
+
+    def _sanitize_loaded_streams(self):
         """
         In-place cleanup on self.streams after JSON load:
-          - Drop ports not in valid_ports (if valid_ports is non-empty)
+          - Drop the ports that the user deleted from the list, and those of
+            removed servers, and say so. The ports that a server has now are
+            not known before it has answered: see _tell_missing_ports.
           - Ensure each stream has protocol_selection + name
           - Ensure unique stream_id (create if missing; repair if dup)
         """
-        # 1) Filter ports to only valid_ports (if we were able to discover any)
-        # Handle both formats: "TG 0 - ens5np0" and "TG 0 - Port: ens5np0"
-        if valid_ports:
-            # Create normalized set that includes both formats
-            normalized_valid_ports = set(valid_ports)
-            for p in valid_ports:
-                if " - " in p:
-                    parts = p.split(" - ", 1)
-                    if len(parts) == 2:
-                        # Add format with "Port:" prefix
-                        normalized_valid_ports.add(f"{parts[0]} - Port: {parts[1]}")
-                        # Add format without "Port:" prefix (if it has "Port:")
-                        if parts[1].startswith("Port: "):
-                            normalized_valid_ports.add(f"{parts[0]} - {parts[1].replace('Port: ', '')}")
-            
-            # Filter streams, matching against normalized port names
-            filtered_streams = {}
-            for port_key, stream_list in self.streams.items():
-                # Check if port_key matches any normalized valid port
-                if port_key in normalized_valid_ports:
-                    filtered_streams[port_key] = stream_list
-                else:
-                    # Try to normalize port_key and match
-                    if " - " in port_key:
-                        parts = port_key.split(" - ", 1)
-                        if len(parts) == 2:
-                            # Create normalized versions
-                            key_with_port = f"{parts[0]} - Port: {parts[1].replace('Port: ', '')}"
-                            key_without_port = f"{parts[0]} - {parts[1].replace('Port: ', '')}"
-                            if key_with_port in normalized_valid_ports or key_without_port in normalized_valid_ports:
-                                filtered_streams[port_key] = stream_list
-            
-            self.streams = filtered_streams
+        # 1) A port can be "TG 0 - ens5np0" or "TG 0 - Port: ens5np0"
+        servers = {f"TG {s.get('tg_id', '0')}" for s in
+                   self.server_interfaces + self._servers_not_shown()}
+        shown = {f"TG {s.get('tg_id', '0')}" for s in self.server_interfaces}
+        deleted = {port.replace("Port: ", "") for port in self.removed_interfaces}
+        left_out = {}
+        for port, on_port in list(self.streams.items()):
+            tg_id = port.split(" - ")[0]
+            if (servers and tg_id not in servers
+                    or tg_id in shown and port.replace("Port: ", "") in deleted):
+                del self.streams[port]
+                if on_port:
+                    left_out[port] = on_port
+        if left_out:
+            text = ("The session has streams on ports that you deleted from "
+                    "the list, or of servers that you removed. They were left "
+                    f"out:\n\n{self._name_streams(left_out)}\n\n"
+                    "They stay in the file until the session is saved, by you "
+                    "or by Auto-save.")
+            logger.warning(text)
+            QTimer.singleShot(0, lambda: QMessageBox.information(
+                self, "Streams Left Out", text))
 
         # 2) Normalize structure + IDs
         seen_ids = set()
@@ -2323,11 +2487,16 @@ class TrafficGenClientMenuAction():
 
         def _on_done(ok, status, ifaces, err, srv=server, addr=address):
             if ok:
+                was_online = srv.get("online")
                 srv["interfaces"] = ifaces
                 srv["online"] = True
                 if hasattr(self, "update_server_tree"):
                     QTimer.singleShot(0, self.update_server_tree)
+                if not was_online and hasattr(self, "update_stream_table"):
+                    # Only now its streams can be shown.
+                    QTimer.singleShot(0, self.update_stream_table)
                 logger.info(f"Fetched {len(ifaces)} interfaces from {addr} (async)")
+                self._tell_missing_ports(srv)
             else:
                 srv["online"] = False
                 if hasattr(self, "failed_servers"):
@@ -2372,12 +2541,13 @@ class TrafficGenClientMenuAction():
             # ghosts from the previous one (server list keeps the
             # stale entries because the loader below only appends new
             # ones; same hazard for the removed_* sets).
-            is_replace_load = bool(session_file_path)
+            #
+            # The file is read first: when that fails, the open session
+            # stays as it is.
+            session_data = session_files.read_session(session_file)
+            self._unread_session_file = None
             if session_file_path:
                 self._current_session_path = session_file_path
-                # v0.4.7: persist so the next launch reopens this
-                # file instead of snapping back to the default.
-                _persist_current_session_path(session_file_path)
                 # Wipe state that the startup merge path would
                 # otherwise leave dangling. Streams + all_devices
                 # already get cleared further down, but the server
@@ -2393,9 +2563,7 @@ class TrafficGenClientMenuAction():
                 # active file) doesn't get short-circuited by a
                 # stale hash from the previous session.
                 self._last_session_hash = None
-            with open(session_file, "r") as f:
-                session_data = json.load(f)
-            
+
             logger.debug(f"[DEBUG SESSION] Loaded session.json with {len(session_data.get('devices', {}))} devices")
 
             # Load removed servers and removed interfaces
@@ -2444,6 +2612,10 @@ class TrafficGenClientMenuAction():
                     elif server_address in self.removed_servers:
                         logger.debug(f"[DEBUG LOAD] Skipped removed server {server_address}")
             else:
+                # The server from the command line has its own number, or the
+                # streams and devices of another server would become its own.
+                for server in self.server_interfaces:
+                    server["tg_id"] = self._session_tg_id(server.get("address"))
                 logger.debug(f"[DEBUG LOAD] Skipped loading servers from session.json (server provided via CLI)")
                 logger.debug(f"[DEBUG LOAD] Preserved {len(self.original_session_servers)} original server(s) from session.json for future saves")
             
@@ -2455,50 +2627,20 @@ class TrafficGenClientMenuAction():
             self.failed_servers = []
             self.all_devices = {}  # Initialize all_devices
 
-            # Discover valid interfaces from online servers (deferred to avoid blocking startup)
-            # Use cached interfaces from session.json if available, otherwise fetch asynchronously
-            valid_ports = set()
+            # The ports of the last save are shown at once, and each server is
+            # asked for the ones that it has now, without blocking the start.
             for server in self.server_interfaces:
-                tg_id = f"TG {server.get('tg_id', '0')}"
-                address = server.get("address")
-                
-                # First, try to use cached interfaces from session.json (fast, no network call)
-                cached_interfaces = server.get("interfaces", [])
-                if cached_interfaces:
-                    # Use cached interfaces immediately (non-blocking)
-                    server["online"] = True
-                    for iface in cached_interfaces:
-                        iface_name = iface if isinstance(iface, str) else iface.get('name', '')
-                        if iface_name:
-                            port_name_simple = f"{tg_id} - {iface_name}"
-                            port_name_with_port = f"{tg_id} - Port: {iface_name}"
-                            if port_name_simple not in self.removed_interfaces and port_name_with_port not in self.removed_interfaces:
-                                valid_ports.add(port_name_simple)
-                                valid_ports.add(port_name_with_port)
-                    # Schedule async refresh of interfaces (non-blocking)
-                    from PyQt5.QtCore import QTimer
-                    # The two values belong to this turn of the loop: with
-                    # several servers only the last one was asked, for all.
-                    QTimer.singleShot(100, lambda a=address, s=server:
-                                      self._fetch_interfaces_async(a, s))
-                else:
-                    # No cached interfaces - mark as offline for now, will be fetched asynchronously
-                    server["online"] = False
-                    # Schedule async fetch (non-blocking)
-                    from PyQt5.QtCore import QTimer
-                    QTimer.singleShot(100, lambda a=address, s=server:
-                                      self._fetch_interfaces_async(a, s))
+                server["online"] = bool(server.get("interfaces"))
+                # The two values belong to this turn of the loop: with
+                # several servers only the last one was asked, for all.
+                QTimer.singleShot(100, lambda a=server.get("address"), s=server:
+                                  self._fetch_interfaces_async(a, s))
 
             # Load streams (raw)
-            loaded_streams = session_data.get("streams", {})
-            if not isinstance(loaded_streams, dict):
-                logger.warning("Session 'streams' malformed; starting with empty.")
-                loaded_streams = {}
-
-            self.streams = loaded_streams
+            self.streams = session_data.get("streams", {})
 
             # 🔧 Sanitize + filter + de-dup IDs
-            self._sanitize_loaded_streams(valid_ports)
+            self._sanitize_loaded_streams()
 
             # Extra safety sweep (your existing guard)
             if hasattr(self, "ensure_unique_stream_ids"):
@@ -2556,6 +2698,9 @@ class TrafficGenClientMenuAction():
                             ).add(_canon)
 
                 for device_name, device_info in loaded_devices.items():
+                    # The key can have a number, the name is inside.
+                    device_name = device_info.get("Device Name") or device_name
+                    device_info["Device Name"] = device_name
                     device_id = device_info.get("device_id", "")
 
                     # Skip devices that were marked as removed
@@ -2716,14 +2861,17 @@ class TrafficGenClientMenuAction():
 
             # Session save removed - only save on explicit user action (Save Session menu or Apply button)
             # Note: Repairs are done in memory only, user can save manually if needed
+            self._nothing_unsaved()
+            if session_file_path:
+                # v0.4.7: persist so the next launch reopens this
+                # file instead of snapping back to the default.
+                _persist_current_session_path(session_file_path)
 
             stream_count = sum(len(v) for v in self.streams.values())
             port_count = len(self.streams)
             logger.info(f"Session loaded: {stream_count} streams across {port_count} ports.")
             if stream_count > 0:
                 logger.debug(f"[DEBUG LOAD] Stream port keys: {list(self.streams.keys())}")
-            if valid_ports:
-                logger.debug(f"[DEBUG LOAD] Valid ports discovered: {sorted(valid_ports)}")
             
             # v0.5.183: auto-start on launch is OFF by default. The
             # client used to auto-fire every enabled/running stream
@@ -2740,7 +2888,7 @@ class TrafficGenClientMenuAction():
             #     defaults write com.netgen.netgen-client \
             #       auto_start_streams_on_launch -bool true
             if stream_count > 0 and hasattr(self, "start_all_streams"):
-                from PyQt5.QtCore import QSettings, QTimer
+                from PyQt5.QtCore import QSettings
                 auto_start_enabled = QSettings(
                     "Netgen", "netgen-client"
                 ).value(
@@ -2786,9 +2934,56 @@ class TrafficGenClientMenuAction():
                         lambda: self._auto_start_streams_from_session())
         
         except FileNotFoundError:
+            if session_file_path:
+                raise
             logger.info("No session file found. Starting fresh.")
             self._initialize_empty_session()
-    
+            self._nothing_unsaved()
+
+    def _nothing_unsaved(self):
+        """What is open now is what the session file has."""
+        self._kept_work = {"hidden": sorted(self.removed_interfaces),
+                           "streams": sanitize_for_json(self.streams)}
+        self._has_unsaved_edits = False
+        self._save_pending = self._pending_manual = False
+        self._update_window_title()
+
+    def load_session_at_start(self):
+        """The client always starts. A session file that can't be loaded is
+        kept under another name, and the client starts with nothing."""
+        try:
+            self.load_session(skip_servers=self.server_url_from_cli)
+            return
+        except Exception as exc:
+            logger.exception("[LOAD SESSION] the client starts without its session")
+            error = exc
+        path = self._current_session_path
+        why = session_files.reason(error)
+        kept = None
+        if not isinstance(error, OSError):
+            try:
+                kept = session_files.set_aside(path)
+            except OSError as exc:
+                logger.error(f"[LOAD SESSION] could not rename {path}: {exc}")
+        if kept:
+            what = (f"The client starts with an empty session. The file was "
+                    f"not deleted, it is now\n{kept}")
+        else:
+            self._unread_session_file = path
+            what = ("The client starts with an empty session. The file was not "
+                    "changed. Use File → Save Session As to save a new one.")
+        # What the load may have left behind; a server from the command line stays.
+        if not self.server_url_from_cli:
+            self.server_interfaces = []
+        self.all_devices = {}
+        self.devices_tab.all_devices = {}
+        self._initialize_empty_session()
+        self._nothing_unsaved()
+        # After the window is there.
+        QTimer.singleShot(0, lambda: QMessageBox.warning(
+            self, "Session Not Loaded",
+            f"{path}\ncould not be loaded: {why}.\n\n{what}"))
+
     def _auto_start_streams_from_session(self):
         """Auto-start enabled streams that were loaded from session.json."""
         # Safety checks: ensure UI is fully initialized before attempting auto-start

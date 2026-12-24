@@ -66,11 +66,11 @@ def test_spinbox_widths_shrunk():
 
 
 def test_live_stats_minheight_bumped():
-    """Live stats panel was minHeight=160 → 280 (v0.5.152) →
-    320 (v0.5.159) — operator wanted the [client] done row
-    visible after the ~270 running-tick lines. Stretch=1 still
-    intact so the panel claims any freed vertical room."""
-    assert "self._stats_view.setMinimumHeight(320)" in SRC_BLAST
+    """The operator wanted the [client] done row visible after the ~270
+    running-tick lines: the window opens high enough for 320 px of stats
+    if the screen has them (tests/test_ui_menus_sizes.py looks at the
+    window). Stretch=1 so the panel claims any freed vertical room."""
+    assert "self.resize(self.minimumWidth(), 950)" in SRC_BLAST
     assert "root.addWidget(stats_box, 1)" in SRC_BLAST
 
 

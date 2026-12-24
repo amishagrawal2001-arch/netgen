@@ -179,6 +179,8 @@ class Client:
     add_server_interface = menu_actions.TrafficGenClientMenuAction.add_server_interface
     remove_selected_server = menu_actions.TrafficGenClientMenuAction.remove_selected_server
     readd_servers = menu_actions.TrafficGenClientMenuAction.readd_servers
+    _servers_not_shown = menu_actions.TrafficGenClientMenuAction._servers_not_shown
+    _tg_id_for = menu_actions.TrafficGenClientMenuAction._tg_id_for
 
     def __init__(self, monkeypatch, *addresses):
         self.server_interfaces = [{"tg_id": i, "address": a, "online": True}
@@ -198,7 +200,7 @@ class Client:
     def save_server_interfaces(self):
         pass
 
-    update_server_tree = save_server_interfaces
+    update_server_tree = save_session = save_server_interfaces
 
     def _check_dpdk_and_suggest_setup(self, _url):
         pass

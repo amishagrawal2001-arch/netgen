@@ -155,7 +155,8 @@ print('OK')
 def test_default_height_for_screen():
     _run(r"""
 h = InstallServerDialog._default_height
-assert h(600) == 780 and h(0) == 780 and h(None) == 780
+assert h(600) == 600 and h(0) == 600 and h(None) == 600
+assert h(720) == 680
 assert h(900) == 860
 assert h(1020) == 980 and h(1440) == 980
 # The constructor uses it (offscreen's screen is too small to show it).
@@ -182,7 +183,7 @@ def test_log_box_never_squeezed_and_grows_on_both_tabs():
     _run(r"""
 from PyQt5.QtWidgets import QDialogButtonBox
 logs = {}
-for h in (780, 860, 980, 1080):
+for h in (600, 780, 860, 980, 1080):
     # The longest form; the shorter GitHub one is checked below.
     dlg = open_fresh(h, from_file=True)
     box = dlg.log_view.parentWidget()

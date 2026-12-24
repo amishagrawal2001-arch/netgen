@@ -132,6 +132,7 @@ class TrafficGeneratorClient(
         # asterisk also reads it. NOT persisted — a fresh launch is
         # always clean.
         self._has_unsaved_edits = False
+        self._uploaded_pcaps = {}   # {path on the server: file of the user}
         self._base_window_title = "Netgen Traffic Generator"
         # _update_window_title() bakes the session basename into
         # _base_window_title; called here so the first paint shows
@@ -476,7 +477,7 @@ class TrafficGeneratorClient(
         if self.server_url_from_cli and self.server_url:
             # Clear any default servers and add only the CLI-provided server
             self.server_interfaces = []
-            tg_id = 0  # Always use TG 0 for CLI-provided server
+            tg_id = 0  # load_session() gives it another one when TG 0 is taken
             # Create server entry with initial online status (will be updated when tree fetches interfaces)
             server_entry = {"tg_id": tg_id, "address": self.server_url, "online": True}
             self.server_interfaces.append(server_entry)
@@ -487,7 +488,7 @@ class TrafficGeneratorClient(
         # Load devices from session.json on startup (after all UI components are set up)
         # If server was provided via CLI, skip loading servers from session.json
         # If no server was provided via CLI, load all TGs from session.json
-        self.load_session(skip_servers=self.server_url_from_cli)
+        self.load_session_at_start()
         
         # Log summary of loaded servers
         if not self.server_url_from_cli:
@@ -911,63 +912,11 @@ class TrafficGeneratorClient(
             event.accept()
             return
 
-        # v0.3.11: unsaved-edits guard. When auto-save is OFF and the
-        # user has pending edits, prompt before quitting so they
-        # don't silently lose work. Auto-save ON means edits have
-        # already been written, so no prompt is needed. The prompt
-        # offers three outcomes:
-        #
-        #   * Save → blocking save, then close. Failure still allows
-        #     close (with an error message) since refusing to close
-        #     after a save error would trap the operator.
-        #   * Discard → close without saving. Edits are lost; explicit
-        #     user choice.
-        #   * Cancel → ignore the close event; the app keeps running.
-        #
-        # The check uses _is_closing as a once-per-app guard so we
-        # never re-prompt after the user has answered.
-        if (getattr(self, "_has_unsaved_edits", False)
-                and not getattr(self, "_auto_save_enabled", False)):
-            from PyQt5.QtWidgets import QMessageBox
-            import os as _os
-            _path = getattr(self, "_current_session_path", None)
-            _name = _os.path.basename(_path) if _path else "session.json"
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Warning)
-            box.setWindowTitle("Unsaved Edits")
-            box.setText("You have unsaved edits in this session.")
-            box.setInformativeText(
-                f"Auto-save is OFF. Closing now will lose changes "
-                f"that haven't been written to {_name}."
-            )
-            box.setStandardButtons(
-                QMessageBox.Save | QMessageBox.Discard
-                | QMessageBox.Cancel,
-            )
-            box.setDefaultButton(QMessageBox.Save)
-            choice = box.exec_()
-            if choice == QMessageBox.Cancel:
-                # Operator changed their mind — abort the close.
-                event.ignore()
-                return
-            if choice == QMessageBox.Save:
-                try:
-                    success, msg = self.save_session(
-                        blocking=True, manual=True,
-                    )
-                except Exception as exc:
-                    success, msg = False, str(exc)
-                if not success:
-                    # Save failed — let them know but don't trap them
-                    # in the app. They explicitly chose Save and we
-                    # tried; the prompt is one-shot.
-                    QMessageBox.warning(
-                        self, "Save Failed",
-                        f"Failed to save session before closing:\n\n"
-                        f"{msg}\n\nClosing anyway. Edits are lost.",
-                    )
-            # Discard / Save (success or failed) → fall through to
-            # the normal close path.
+        # Unsaved work: Save, Discard or Cancel. Cancel, and a save that
+        # does not work, keep the client open.
+        if not self._ask_about_unsaved():
+            event.ignore()
+            return
 
         # The install window may be in the middle of something that ends
         # with the client; it asks. It has no parent, so it has to be told.
@@ -1443,15 +1392,18 @@ class TrafficGeneratorClient(
         edit_menu = QMenu("&Edit", self)
         menu_bar.addMenu(edit_menu)
 
-        copy_stream_action = QAction("Copy Stream", self)
-        copy_stream_action.setShortcut(QKeySequence.Copy)
-        copy_stream_action.triggered.connect(self.copy_selected_stream)
-        edit_menu.addAction(copy_stream_action)
+        # For what is in view: streams or devices.
+        copy_action = QAction("Copy", self)
+        copy_action.setShortcut(QKeySequence.Copy)
+        copy_action.triggered.connect(lambda: self._on_open_tab(
+            "Copy", self.copy_selected_stream, self.copy_selected_device))
+        edit_menu.addAction(copy_action)
 
-        paste_stream_action = QAction("Paste Stream", self)
-        paste_stream_action.setShortcut(QKeySequence.Paste)
-        paste_stream_action.triggered.connect(self.paste_stream_to_interface)
-        edit_menu.addAction(paste_stream_action)
+        paste_action = QAction("Paste", self)
+        paste_action.setShortcut(QKeySequence.Paste)
+        paste_action.triggered.connect(lambda: self._on_open_tab(
+            "Paste", self.paste_stream_to_interface, self.paste_device_to_interface))
+        edit_menu.addAction(paste_action)
 
         edit_menu.addSeparator()
 
@@ -1544,6 +1496,11 @@ class TrafficGeneratorClient(
         self.stop_capture_action.triggered.connect(self.stop_packet_capture)
         self.stop_capture_action.setEnabled(False)
         capture_menu.addAction(self.stop_capture_action)
+
+        self.save_capture_action = QAction("Save Last Capture…", self)
+        self.save_capture_action.triggered.connect(self.save_last_capture)
+        self.save_capture_action.setEnabled(False)
+        capture_menu.addAction(self.save_capture_action)
 
         # View menu — toggles for detachable/closable panes. Populated later
         # in __init__ once the dock widgets exist (via _wire_view_menu_dock_toggles).
@@ -2220,17 +2177,23 @@ class TrafficGeneratorClient(
         """Open the RFC 2544 throughput test dialog from Tools menu."""
         try:
             from widgets.rfc2544_dialog import Rfc2544Dialog
-            # Pick the first online server's address; bail if none.
-            srv = next((s for s in getattr(self, "server_interfaces", [])
+            # The selected server, else the first one that is online.
+            chosen = self._get_selected_servers()
+            srv = next((s for s in chosen or getattr(self, "server_interfaces", [])
                         if s.get("online", True)), None)
             if not srv:
                 from PyQt5.QtWidgets import QMessageBox
                 QMessageBox.warning(
                     self, "No server online",
+                    f"{chosen[0].get('address')} is offline. Select a server that is "
+                    f"online for the RFC 2544 test." if chosen else
                     "Connect to a TGEN server before running the RFC 2544 test."
                 )
                 return
-            dlg = Rfc2544Dialog(self, server_url=str(srv.get("address") or ""))
+            address = str(srv.get("address") or "")
+            port = next((item.text(0).strip() for item in self.server_tree.selectedItems()
+                         if item.parent() and item.parent().text(1) == address), "")
+            dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port)
             dlg.exec_()
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
@@ -2360,6 +2323,17 @@ class TrafficGeneratorClient(
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Help unavailable", f"Could not open guide: {e}")
+
+    def _on_open_tab(self, name, for_streams, for_devices):
+        """Edit > Copy and Paste act on the tab that is open."""
+        tab = self.tab_widget.currentWidget()
+        if tab is self.streams_tab:
+            for_streams()
+        elif tab is self.devices_tab:
+            for_devices()
+        else:
+            self.statusBar().showMessage(
+                f"{name} works on the Streams and Devices tabs.", 5000)
 
     def copy_selected_device(self):
         """Copy the selected device - delegate to devices tab."""

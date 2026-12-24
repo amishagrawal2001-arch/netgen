@@ -169,11 +169,10 @@ def test_blast_stats_view_auto_scrolls():
     assert "def _scroll_stats_to_bottom(" in SRC_BLAST
 
 
-def test_blast_stats_view_height_bumped():
-    """Bumped 280 → 320 so the [client] done row stays visible
-    after the running-tick spam."""
-    assert "self._stats_view.setMinimumHeight(280)" not in SRC_BLAST
-    assert "self._stats_view.setMinimumHeight(320)" in SRC_BLAST
+def test_blast_stats_view_scrolls_to_the_newest_line():
+    """So the [client] done row stays visible after the running-tick spam,
+    also where the screen has no room for a high view."""
+    assert "self._stats_view.textChanged.connect(self._scroll_stats_to_bottom)" in SRC_BLAST
 
 
 # ───── helpers ──────────────────────────────────────────────────────────

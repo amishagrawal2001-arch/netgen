@@ -22,6 +22,8 @@ import textwrap
 import ast
 import html
 
+from widgets.scroll_body import in_scroll_area
+
 logger = logging.getLogger(__name__)
 
 
@@ -947,8 +949,10 @@ class AIUnifiedDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("NetGenAI")
         # Make the unified chat window more compact by default
-        self.setMinimumSize(1200, 900)
-        self.resize(980, 700)
+        # Its pages scroll on a small screen.
+        self.setMinimumSize(900, 600)
+        room = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        self.resize(min(1200, room.width()), min(900, room.height() - 40))
         
         # Get server URL from parent, but ensure it's not None
         parent_url = getattr(parent, 'server_url', None) if parent else None
@@ -1302,23 +1306,23 @@ class AIUnifiedDialog(QDialog):
         tab_bar.setElideMode(Qt.ElideNone)  # Don't elide (truncate) text
         
         # 1. Chat Tab
-        self.tabs.addTab(self.create_chat_tab(), "💬 Chat")
+        self.tabs.addTab(in_scroll_area(self.create_chat_tab()), "💬 Chat")
         
         # 2. Troubleshooting Tab
-        self.tabs.addTab(self.create_troubleshooting_tab(), "🔍 Troubleshooting")
+        self.tabs.addTab(in_scroll_area(self.create_troubleshooting_tab()), "🔍 Troubleshooting")
         
         # 3. Test Framework Tab
-        self.test_framework_widget = self.create_test_framework_tab()
+        self.test_framework_widget = in_scroll_area(self.create_test_framework_tab())
         self.tabs.addTab(self.test_framework_widget, "🧪 Test Framework")
         
         # 4. Test Plan Generator Tab
-        self.tabs.addTab(self.create_test_plan_tab(), "📋 Test Plans")
+        self.tabs.addTab(in_scroll_area(self.create_test_plan_tab()), "📋 Test Plans")
         
         # 5. Code Generator Tab
-        self.tabs.addTab(self.create_code_generator_tab(), "💻 Code Generator")
+        self.tabs.addTab(in_scroll_area(self.create_code_generator_tab()), "💻 Code Generator")
         
         # 6. Device Testing Tab
-        self.tabs.addTab(self.create_device_testing_tab(), "🔧 Device Testing")
+        self.tabs.addTab(in_scroll_area(self.create_device_testing_tab()), "🔧 Device Testing")
         
         layout.addWidget(self.tabs)
         
