@@ -27649,7 +27649,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       try {
         const r = await api('/api/admin/health');
         const d = await readJson(r);
-        if (!r.ok) throw new Error(reason(d, r.status));
+        if (!r.ok) throw Object.assign(new Error(reason(d, r.status)), { refused: r.status < 500 || !!d.code });
         if (d.auth_required == null) d.auth_required = ((await optional('/api/health')) || {}).auth_required;
         health = d;
         _lastHealthOkMs = Date.now();
@@ -27659,7 +27659,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (!(e instanceof SignInNeeded)) lastHealthError = problem(e);
         if (!_lastHealthOkMs && $('signin').hidden) {
           setText($('status-line'), 'The state of this server is not known.');
-          setText($('subline'), e instanceof TypeError ? 'No answer from the server yet.' : 'It answers, but does not let this page read it.');
+          setText($('subline'), e instanceof TypeError || e instanceof NoAnswer ? 'No answer from the server yet.'
+            : e.refused ? 'It answers, but does not let this page read it.' : 'It answers with an error.');
         }
       } finally {
         _healthInFlight = false;
@@ -27775,7 +27776,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     function renderDpdk(d) {
       const s = dpdkState(d), k = d.dpdk || {}, h = d.hugepages || {}, vendor = k.vendor_copy;
-      const blocked = s.ready && needsVfio() ? iommuMissing(d, true) : '';
+      // A card that somebody gave to DPDK by hand works without IOMMU too.
+      const blocked = s.ready && needsVfio() && !cards.some(hasDpdk) ? iommuMissing(d, true) : '';
       setPill($('p-dpdk'), blocked ? 'warn' : s.level, blocked ? 'Needs IOMMU' : s.pill);
       setText($('dpdk-line'), blocked ? `The software is ready, but DPDK cannot take ${cards.some(isNvidia) ? 'every' : 'a'} card yet. ${blocked}` : s.line);
       const versionNote = k.version_mismatch ? tone('warn', `, netgen needs ${k.target_version || 'another version'}`) : '';
@@ -27974,13 +27976,13 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     const NO_DPDK_DRIVER = new Set(['tg3', 'e1000', 'e1000e', 'e100', 'r8169', 'atlantic']);
     const DPDK_DRIVERS = ['vfio-pci', 'uio_pci_generic', 'igb_uio'];
+    const hasDpdk = (i) => DPDK_DRIVERS.includes(String(i.driver || '').toLowerCase()) || ['dpdk-bound', 'bound'].includes(String(i.status || '').toLowerCase());
     const linuxDriver = (i) => [i.driver, i.kernel_driver].map(x => String(x || '').toLowerCase()).find(x => x && x !== 'unknown') || '';
     const hasNoDpdkDriver = (i) => i.pmd_supported === false || NO_DPDK_DRIVER.has(linuxDriver(i));
 
     // One card -> what to show and which button it gets: 'bind', 'unbind' or none.
     function ifaceState(i, dpdkReady) {
-      const driver = String(i.driver || '').toLowerCase(), status = String(i.status || '').toLowerCase();
-      if (DPDK_DRIVERS.includes(driver) || status === 'dpdk-bound' || status === 'bound') {
+      if (hasDpdk(i)) {
         return { level: dpdkReady ? 'ok' : '', label: 'Given to DPDK', action: 'unbind' };
       }
       if (isManagement(i)) return { level: 'warn', label: 'Management - do not touch', action: null };

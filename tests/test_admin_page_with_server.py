@@ -254,6 +254,15 @@ def test_dpdk_is_not_called_ready_while_no_card_can_be_bound():
     assert pill == "Needs IOMMU" and "BIOS" in line and "BIOS" in said
 
 
+@pytest.mark.parametrize("driver", ["igb_uio", "uio_pci_generic", "vfio-pci"])
+def test_a_server_whose_card_dpdk_has_already_needs_no_reboot(driver):
+    """Somebody gave it to DPDK by hand, without IOMMU, and traffic runs."""
+    given = card("ens9", "0000:5e:00.0", driver, status="dpdk-bound")
+    pill, line, said, sent = dpdk_part([card(), given], OFF)
+    assert (pill, line) == ("Ready", "Ready for fast traffic.")
+    assert said.startswith("DPDK cannot take ens2f0 yet.") and sent == 0
+
+
 def test_dpdk_is_ready_where_the_cards_need_no_iommu():
     nvidia = card("ens9", "0000:5e:00.0", "mlx5_core", vendor="Mellanox")
     out = run_page("return [t.text('#p-dpdk'), t.text('#dpdk-line')];",
