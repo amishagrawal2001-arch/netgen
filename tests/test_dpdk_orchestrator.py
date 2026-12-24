@@ -865,8 +865,9 @@ def test_blast_flow_dialog_grows_to_fit_sample_stream(qapp):
     the user's latest screenshot.
 
     Growing the dialog fixed that, but it became higher than a laptop's
-    screen. Now the rows are in a scroll area: whatever the size of the
-    dialog, each has the height it needs and none is on top of another."""
+    screen. Now the rows are in a scroll area, with the pane that says what
+    happens below it: whatever the size of the dialog, each has the height it
+    needs and none is on top of another."""
     from PyQt5.QtCore import QPoint, QRect
     from PyQt5.QtWidgets import QScrollArea
     from widgets.dpdk_blast_flow_dialog import DpdkBlastFlowDialog
@@ -876,12 +877,13 @@ def test_blast_flow_dialog_grows_to_fit_sample_stream(qapp):
         for height in (450, 640, 1000):
             dlg.resize(720, height)
             qapp.processEvents()
-            rows = dlg.findChild(QScrollArea).widget().layout()
-            shown = [rows.itemAt(n).geometry() for n in range(rows.count())
-                     if not rows.itemAt(n).isEmpty()]
-            assert len(shown) > 5
-            for n, above in enumerate(shown[:-1]):
-                assert above.bottom() < shown[n + 1].top(), (height, n)
+            page = dlg.findChild(QScrollArea).widget().layout()
+            for rows, count in ((page, 5), (dlg.layout(), 3)):
+                shown = [rows.itemAt(n).geometry() for n in range(rows.count())
+                         if not rows.itemAt(n).isEmpty()]
+                assert len(shown) == count
+                for n, above in enumerate(shown[:-1]):
+                    assert above.bottom() < shown[n + 1].top(), (height, n)
             assert dlg._src_ip.height() >= 24 and dlg._rate_pps.height() >= 24, height
             assert dlg._list.height() >= dlg._list.minimumSizeHint().height(), height
             rate = QRect(dlg._rate_pps.mapTo(dlg, QPoint(0, 0)), dlg._rate_pps.size())

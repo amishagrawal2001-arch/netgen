@@ -449,8 +449,10 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         # Insert just before the button box (last item).
         self.layout().insertWidget(self.layout().count() - 1, self._stats_label)
         # All of this is higher than a laptop's screen, and squeezed rows run
-        # into each other: what is above the buttons scrolls.
-        self._page = scroll_body(self)
+        # into each other: the fields and the steps scroll. What happens is
+        # told below them, always in view, in a lower pane when room is short.
+        self._detail.setMinimumHeight(112)
+        scroll_body(self, keep=3)
 
         # Listen for the parent's success signal — fires after the
         # full ready plan completes with a bound NIC.
@@ -590,7 +592,7 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         self._stats_label.setText(
             "Waiting for first stats sample (≤2 s)…"
         )
-        self._page.show_row(self._stats_label)
+        self._stats_label.show()
         self._last_tx_count = 0
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(2000)

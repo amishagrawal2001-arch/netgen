@@ -9,6 +9,11 @@ from widgets.l2_emulation_tab import _WheelScrolls
 
 
 class _PageArea(QScrollArea):
+    def sizeHint(self):  # noqa: N802 - Qt override
+        """The whole page, not only a few rows as in Qt: a pane below the
+        area gets lower first when the window is small."""
+        return self.widget().sizeHint()
+
     def focusNextPrevChild(self, forward):  # noqa: N802 - Qt override
         """Qt scrolls to the field that gets the focus: right for the Tab
         key, a jump nobody asked for when a button only got disabled."""
@@ -57,8 +62,8 @@ def in_scroll_area(page: QWidget) -> QScrollArea:
 
 def scroll_body(window: QWidget, keep: int = 1, least_height: int = 400) -> _PageArea:
     """Put the rows of the window into a scroll area, all but the last
-    ``keep`` ones: its buttons. The window opens as high as its rows need
-    it, or as the screen allows."""
+    ``keep`` ones: its buttons, and what must always be seen. The window opens
+    as high as its rows need it, or as the screen allows."""
     rows = window.layout()
     margins = rows.contentsMargins()
     body = QWidget()
@@ -75,7 +80,9 @@ def scroll_body(window: QWidget, keep: int = 1, least_height: int = 400) -> _Pag
         else:
             inner.addItem(row)
     area = in_scroll_area(body)
-    rows.insertWidget(0, area, 1)
+    rows.insertWidget(0, area)
+    for n in range(rows.count()):
+        rows.setStretch(n, 0)       # by the height that each one needs
 
     width = max(window.minimumWidth(),
                 body.minimumSizeHint().width() + margins.left() + margins.right()
@@ -84,9 +91,20 @@ def scroll_body(window: QWidget, keep: int = 1, least_height: int = 400) -> _Pag
     width = max(width, window.width())
     height = max(body.sizeHint().height(), body.heightForWidth(width))
     for n in range(1, rows.count()):
-        height += rows.spacing() + rows.itemAt(n).sizeHint().height()
+        if not rows.itemAt(n).isEmpty():    # a hidden row
+            height += rows.spacing() + rows.itemAt(n).sizeHint().height()
     height += margins.top() + margins.bottom()
     screen = window.screen() or QApplication.primaryScreen()
     room = screen.availableGeometry().height() - 40     # its title
     window.resize(width, max(least_height, min(max(height, window.height()), room)))
+
+    # The rows come after the buttons for the Tab key now, and the window
+    # would open with a button that Return presses.
+    field = body.nextInFocusChain()
+    while not (body.isAncestorOf(field) and field.isEnabled()
+               and field.focusPolicy() & Qt.TabFocus):
+        field = field.nextInFocusChain()
+        if field is body:
+            return area
+    field.setFocus()
     return area

@@ -236,3 +236,58 @@ bar.setValue(0)
 pump(0.2)
 assert bar.value() == 0, bar.value()
 """)
+
+
+@pytest.mark.parametrize("name, first, default", [
+    ("dpdk", "d._hugepages", "Run All Steps"),
+    ("rdma", "d.findChildren(QComboBox)[0]", "Start"),
+    ("topology", "d.findChildren(QRadioButton)[0]", "Start topology"),
+])
+def test_opens_in_its_first_field(name, first, default):
+    """Not on a button: Return would press it, such as Unbind NIC."""
+    windows(f"""
+d = {name}(); d.show(); d.activateWindow()
+def default():
+    return [b.text() for b in d.findChildren(QPushButton) if b.isDefault()]
+assert d.focusWidget() is {first}, d.focusWidget()
+assert default() == [{default!r}], default()
+pump(0.5)       # the server has answered
+assert not isinstance(d.focusWidget(), QPushButton), d.focusWidget().text()
+assert default() == [{default!r}], default()
+""")
+
+
+def test_dpdk_tells_in_view_what_went_wrong():
+    windows("""
+on_a_screen_of(695)
+def told(text):
+    assert wait(lambda: text in d._detail.toPlainText(), 5), d._detail.toPlainText()
+    pump(0.1)
+    assert seen(d._detail) and d._detail.verticalScrollBar().value() == 0
+    lines = d._detail.document().size().height()
+    assert lines <= d._detail.viewport().height(), (lines, d._detail.viewport().height())
+STATUS = SERVERS[0].answers
+STATUS["/api/dpdk/status"] = (500, {"error": "no answer from the cards"})
+d = shown(dpdk()); told("no answer from the cards"); d.close()
+STATUS["/api/dpdk/status"] = {"dpdk_installed": False, "interfaces": []}
+STATUS["/api/dpdk/interfaces"] = {"interfaces": []}
+STATUS["/api/dpdk/install"] = (500, {"error": "the disk is full"})
+d = shown(dpdk()); told("Survey complete")
+bar = d.findChild(QScrollArea).verticalScrollBar()
+assert bar.maximum() > 0 and bar.value() == 0
+assert seen(d._hugepages) and seen(d._rate_pps)     # the pane is low here
+d._run_btn.click(); told("failed")
+SERVERS[0].http.shutdown(); SERVERS[0].http.server_close()
+d.close(); d = shown(dpdk()); told("Could not connect")
+""")
+
+
+def test_dpdk_pane_has_its_height_when_there_is_room():
+    windows("""
+on_a_screen_of(1400)
+d = shown(dpdk())
+assert d._detail.height() >= 180 and d._list.height() >= 180
+low = d._detail.height()
+d.resize(d.width(), d.height() + 150); pump(0.2)
+assert d._detail.height() > low
+""")
