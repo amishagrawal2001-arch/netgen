@@ -1676,6 +1676,7 @@ class DevicesTab(QWidget):
         # the old 30s poll loop.
         self._sse_worker = None
         self._sse_refresh_pending = False
+        self._removed_at = {}       # {device id: when it was taken out of the list}
         self.selected_iface_name = ""
 
         # Create simple tab widget like main window
@@ -4339,6 +4340,16 @@ class DevicesTab(QWidget):
         for key, default in (("ipv4_mask", "24"), ("ipv6_mask", "64")):
             row[key] = str(row.get(key) or default)
 
+    @staticmethod
+    def _take_status(device, row):
+        """How the device runs, as its server says in `row`."""
+        for key in ("status", "last_arp_check", "arp_status", "arp_ipv4_resolved",
+                    "arp_ipv6_resolved", "arp_gateway_resolved"):
+            if key in row:
+                device[key] = row[key]
+        if row.get("status") and device.get("Status") not in ("Starting", "Stopping"):
+            device["Status"] = row["status"]
+
     def reload_devices_from_server(self):
         """Refresh the device list from the server-side database.
 
@@ -4437,6 +4448,8 @@ class DevicesTab(QWidget):
                 if not isinstance(dev, dict):
                     continue
                 dev_id = dev.get("device_id") or dev.get("id")
+                if self._removed_at.get(dev_id, 0) >= fetched_at:
+                    continue  # the row is of before that Remove
                 if dev_id:
                     merged_seen_ids.add(dev_id)
                 iface = dev.get("Interface") or dev.get("interface")
@@ -4473,10 +4486,11 @@ class DevicesTab(QWidget):
                         None,
                     ) if dev_id else None
                     if existing is not None:
-                        if existing.get("_needs_apply") or existing.get("_is_new"):
-                            continue  # Preserve user's pending edit
                         if existing.get("_applied_at", 0) >= fetched_at:
                             continue  # the row can be of before that Apply
+                        if existing.get("_needs_apply") or existing.get("_is_new"):
+                            self._take_status(existing, dev)
+                            continue  # Preserve user's pending edit
                         moved = not any(d is existing for d in lists.get(iface, []))
                         row = {
                             k: v for k, v in keep_pending_removals(existing, dev).items()
@@ -4486,8 +4500,7 @@ class DevicesTab(QWidget):
                         if "isis_config" in row:
                             existing.pop("is_is_config", None)     # an old copy of it
                         existing.update(row)
-                        if row.get("status") and existing.get("Status") not in ("Starting", "Stopping"):
-                            existing["Status"] = row["status"]
+                        self._take_status(existing, row)
                         if moved:
                             self._move_to_list(existing, iface)
                             existing["Interface"] = iface
@@ -9919,6 +9932,7 @@ class DevicesTab(QWidget):
                 if self._device_in_row(row) == (device_id or device_name):
                     self.devices_table.removeRow(row)
             self._remove_device_from_data_structure(device_info)
+            self._removed_at[device_id or device_name] = time.time()
 
         if not hasattr(self.main_window, "removed_devices"):
             self.main_window.removed_devices = []

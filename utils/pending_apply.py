@@ -70,10 +70,11 @@ def apply_ended(device: dict, applied: bool) -> bool:
     """Whether the device was changed while its Apply was running. That
     change still has to be applied, so the mark stays."""
     changed = device.get("_needs_apply") not in (_APPLYING, None, False)
-    if not applied:
+    if applied:
+        device["_applied_at"] = time.time()     # what was asked of the server earlier is outdated
+        if not changed:
+            device["_needs_apply"] = False
+    else:
         # All of it, also when only the OSPF was changed meanwhile.
         device["_needs_apply"] = True
-    elif not changed:
-        device["_applied_at"] = time.time()     # what was asked of the server earlier is outdated
-        device["_needs_apply"] = False
     return changed

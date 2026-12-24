@@ -98,3 +98,45 @@ has(SERVERS[0], row("a1"), row("a3")); has(SERVERS[1], row("b2"))
     # a3 is no longer on the server that did answer
     assert out["error"] == ["a1", "b2"] and out["gone"] == ["a1", "b2"]
     assert out["rows"] == ["a1", "b2"]
+
+
+def test_a_device_with_an_edit_still_follows_the_status_of_its_server():
+    out = run_devices(HELP + '''
+new = json.loads(json.dumps(SERVERS[0].answers[DEVICES]))["devices"]
+for one in new: one.update(status="Stopped", bgp_config=dict(BGP, bgp_hold_time="99"))
+type_in(d.bgp_table, "a1", 6, "65099")
+device("a4")["Status"] = "Starting"; device("a4")["_needs_apply"] = True
+has(SERVERS[0], *new); refresh()
+say(status=[device(i)["Status"] for i in ("a1", "a3", "a4")], tip=cell("a1", d.COL["Status"]).toolTip(),
+    kept=[device("a1")["bgp_config"][k] for k in ("bgp_remote_asn", "bgp_hold_time")], mark=device("a1").get("_needs_apply"))
+''', '''
+has(SERVERS[0], *[row(i, bgp_config=BGP, protocols=["BGP"]) for i in ("a1", "a3", "a4")]); has(SERVERS[1])
+''')
+    assert out["status"] == ["Stopped", "Stopped", "Starting"] and out["tip"] == "Device Stopped"
+    assert out["kept"] == ["65099", "30"] and out["mark"] == "BGP/ipv4"
+
+
+def test_a_late_answer_does_not_bring_a_removed_device_back():
+    out = run_devices(HELP + '''
+before = SERVERS[0].answers[DEVICES]
+def late(_request):
+    time.sleep(1)
+    return before
+SERVERS[0].answers[DEVICES] = late
+select("a1")
+QTimer.singleShot(200, d.remove_selected_device)
+d.reload_devices_from_server(); pump(.5)
+say(said=[title for _, title, _ in BOXES], left=[one["device_id"] for one in devices()], rows=[r[0] for r in rows(d.devices_table)])
+''', '''
+has(SERVERS[0], row("a1"), row("a3")); has(SERVERS[1])
+''')
+    assert out["said"] == ["Confirm Device Removal", "Device Removed"]
+    assert out["left"] == ["a3"] and out["rows"] == ["a3"]
+
+
+def test_a_row_of_before_an_apply_is_outdated_also_after_an_edit_during_it():
+    from utils.pending_apply import apply_begins, apply_ended, edited
+    device = {}
+    apply_begins(device)
+    edited(device, "BGP")
+    assert apply_ended(device, True) and device["_needs_apply"] and device["_applied_at"]
