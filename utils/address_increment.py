@@ -44,3 +44,10 @@ def increment_mac(mac, step, place=0):
 def is_multicast_mac(mac):
     """No device can have such an address. (The first byte is odd.)"""
     return int(mac.split(":")[0], 16) % 2 == 1
+
+
+def can_be_an_address(address):
+    """Not for a multicast address, 0.0.0.0, 127.0.0.1, 240.0.0.0 and up"""
+    address = ipaddress.ip_address(address)
+    return not (address.is_multicast or address.is_unspecified or address.is_loopback
+                or (address.version == 4 and address.is_reserved))

@@ -78,7 +78,7 @@ def test_a_batch_that_the_server_would_refuse_is_not_added():
     say(same_vlan=try_it(increment_count=3, increment_checkbox_vlan=False),
         last_vlan=try_it(increment_count=10, vlan_input="4090"),
         gateway=try_it(increment_count=3, increment_checkbox_gateway=False),
-        position=try_it(increment_count=3, ipv4_octet_combo="4th"),
+        position=try_it(increment_count=3, ipv4_octet_combo="4th", increment_checkbox_gateway=True),
         broadcast=try_it(increment_count=300, ipv4_octet_combo="4th", gateway_octet_combo="4th",
                          ipv4_gateway_input=""),
         end=try_it(increment_count=300, ipv4_octet_combo="1st", gateway_octet_combo="1st"),
@@ -95,8 +95,8 @@ def test_a_batch_that_the_server_would_refuse_is_not_added():
     for what, *parts in (
             ("same_vlan", "3 devices", "only one device for each port and VLAN", "Tick VLAN"),
             ("last_vlan", "up to 4099", "the last VLAN is 4094", "at most 5"),
-            ("gateway", "Device 2 of 3", "192.168.0.1 is not in the subnet of 192.168.1.2/24"),
-            ("position", "Device 2 of 3", "192.168.1.1 is not in the subnet of 192.168.0.3/24"),
+            ("gateway", "Device 2 of 3", "192.168.0.1 is not in the subnet of 192.168.1.2/24", "tick Gateway"),
+            ("position", "Device 2 of 3", "192.168.1.1 is not in the subnet of 192.168.0.3/24", "Untick Gateway"),
             ("broadcast", "Device 254 of 300", "192.168.0.255 is the broadcast address"),
             ("end", "Device 33 of 300", "224.168.0.2 is no address for a device"),
             ("loopback", "Device 2 of 3", "192.255.0.1 is already used by device 1", "Tick Loopback"),
@@ -107,6 +107,65 @@ def test_a_batch_that_the_server_would_refuse_is_not_added():
         for part in parts:
             assert part in out[what], (what, out[what])
     assert out["made"] == 1
+
+
+def test_each_template_makes_a_batch_too():
+    """A DHCP server is its own gateway, which was refused for a batch only."""
+    out = run("""
+    from utils.device_templates import list_templates
+    def three(key, **fields):
+        w.all_devices.clear()
+        def choose(dialog):
+            dialog.template_combo.setCurrentIndex(dialog.template_combo.findData(key))
+            dialog.increment_count.setValue(3)
+            for name, on in fields.items():
+                getattr(dialog, name).setChecked(on)
+            dialog.ok_button.click()
+        before = len(BOXES); add(choose)
+        said = " ".join(b[2] for b in BOXES[before:] if b[0] != "information")
+        return [said, [[d["VLAN"], d["IPv4"] or d["IPv6"], d["IPv4 Gateway"] or d["IPv6 Gateway"]] for d in devices()]]
+    say(all={t["key"]: three(t["key"]) for t in list_templates()},
+        one_address=three("dhcp_server", increment_checkbox_ipv4=False, increment_checkbox_gateway=False))
+    """)
+    assert len(out["all"]) > 10
+    assert {key: (said, len(made)) for key, (said, made) in out["all"].items()} == dict.fromkeys(out["all"], ("", 3))
+    assert out["all"]["dhcp_server"][1] == [[str(10 + i), f"172.16.{30 + i}.1", f"172.16.{30 + i}.1"] for i in range(3)]
+    assert out["one_address"] == ["", [[str(10 + i), "172.16.30.1", "172.16.30.1"] for i in range(3)]]
+
+
+def test_the_gateway_counts_only_when_the_devices_cannot_share_it():
+    out = run("""
+    def three(*fields):
+        w.all_devices.clear()
+        said = try_it(**{"increment_count": 3, **dict(fields)})
+        return [said, [d["IPv4 Gateway"] for d in devices()]]
+    fourth, gateway_4th = ("ipv4_octet_combo", "4th"), ("gateway_octet_combo", "4th")
+    ticked = ("increment_checkbox_gateway", True)
+    say(third=three(), last_octet=three(fourth),
+        wide=three(("ipv4_input", "10.0.0.2"), ("ipv4_mask_input", "16"), ("ipv4_gateway_input", "10.0.0.1")),
+        wide_first=three(("ipv4_mask_input", "16"), ("increment_count", 3)),
+        full=three(fourth, ("increment_count", 300)),
+        by_hand=three(("ipv4_mask_input", "16"), ticked),
+        of_another=three(fourth, gateway_4th, ticked),
+        ipv6=three(("ipv4_checkbox", False), ("ipv6_checkbox", True), ("ipv6_hextet_combo", "8th"), ticked),
+        position=three(gateway_4th),
+        from_the_start=three(("ipv4_input", "192.168.0.255")))
+    """)
+    assert out["third"] == ["", ["192.168.0.1", "192.168.1.1", "192.168.2.1"]]
+    assert out["last_octet"] == ["", ["192.168.0.1"] * 3]
+    assert out["wide"] == ["", ["10.0.0.1"] * 3]
+    assert out["wide_first"] == ["", ["192.168.0.1"] * 3]
+    assert out["by_hand"] == ["", ["192.168.0.1", "192.168.1.1", "192.168.2.1"]]
+    # What the message says to do has to work.
+    for what, problem, way_out in (
+            ("full", "Device 2 of 300: gateway 192.168.1.1", "count IPv4 at another position, or choose a lower"),
+            ("of_another", "Device 2 of 3: its gateway 192.168.0.2 is the address of device 1", "Untick Gateway"),
+            ("ipv6", "Device 2 of 3: its gateway 2001:db8::2 is the address of device 1", "Untick Gateway"),
+            ("position", "gateway 192.168.0.2 is not in the subnet of 192.168.1.2/24",
+             "count Gateway at the same position as IPv4"),
+            ("from_the_start", "Device 1 of 3: 192.168.0.255 is the broadcast address", "Choose another IPv4 address")):
+        said, made = out[what]
+        assert problem in said and way_out in said and not made, (what, said)
 
 
 def test_a_large_batch_has_only_addresses_that_exist():
