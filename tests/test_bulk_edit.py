@@ -7,8 +7,7 @@ dialog. These tests lock down:
 
 * Per-field auto-increment (VLAN, IPv4, IPv4 Gateway, Loopback, MAC)
 * Step=0 (every row gets the same value) — common 'set them all to X' case
-* Protocol overrides (Checked → enable, Unchecked → disable,
-  PartiallyChecked → leave alone)
+* Protocols (ticked → switched off, not ticked → left alone)
 * Empty plan when no field is enabled
 """
 
@@ -16,6 +15,8 @@ import sys
 import types
 
 import pytest
+
+from utils.address_increment import increment_ipv4, increment_mac
 
 
 # Same docker-mock pattern the VRF tests use — the rest of devices_tab
@@ -51,21 +52,12 @@ def _fake_parent(_qapp):
     from PyQt5.QtWidgets import QWidget
 
     class _P(QWidget):
-        def _increment_ipv4(self, ipv4, step, octet_index=3):
-            parts = ipv4.split(".")
-            try:
-                parts[octet_index] = str(int(parts[octet_index]) + step)
-            except (ValueError, IndexError):
-                return ipv4
-            return ".".join(parts)
+        # As in DevicesTab: the place counts from the right
+        def _increment_ipv4(self, ipv4, step, octet_index=0):
+            return increment_ipv4(ipv4, step, octet_index)
 
-        def _increment_mac(self, mac, step, byte_index=5):
-            parts = mac.split(":")
-            try:
-                parts[byte_index] = f"{(int(parts[byte_index], 16) + step) & 0xff:02x}"
-            except (ValueError, IndexError):
-                return mac
-            return ":".join(parts)
+        def _increment_mac(self, mac, step, byte_index=0):
+            return increment_mac(mac, step, byte_index)
 
     return _P()
 
@@ -102,16 +94,15 @@ def test_vlan_step_zero_repeats_value(_fake_parent):
     assert all(p[1]["VLAN"] == "777" for p in plans)
 
 
-def test_vlan_clamps_to_4094(_fake_parent):
-    """Past 4094 the value clamps; tests the safety net for big steps."""
+def test_vlan_past_4094_is_refused(_fake_parent):
+    """It was cut to 4094, so several devices got the same VLAN."""
     dlg = _make_dialog(_fake_parent, [0, 1, 2])
     chk, start, step = dlg._fields["vlan"]
     chk.setChecked(True)
     start.setText("4093")
     step.setValue(5)
-    plans = dlg.compute_plans()
-    # 4093, min(4094, 4098)=4094, min(4094, 4103)=4094
-    assert [p[1]["VLAN"] for p in plans] == ["4093", "4094", "4094"]
+    with pytest.raises(ValueError, match="device 2 of 3: the last VLAN is 4094"):
+        dlg.compute_plans()
 
 
 def test_ipv4_auto_increments_last_octet(_fake_parent):
@@ -135,41 +126,28 @@ def test_mac_auto_increments_last_byte(_fake_parent):
     assert macs == ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"]
 
 
-def test_protocol_checkbox_enable(_fake_parent):
-    """Checked → enable protocol. Verified by the _proto_BGP=True flag
-    in the plan that _apply_plan_to_device knows how to consume."""
-    from PyQt5.QtCore import Qt
+def test_protocol_checkbox_disable(_fake_parent):
+    """Ticked → switch it off, on every device. _apply_plan_to_device
+    knows the _proto_OSPF=False flag in the plan."""
     dlg = _make_dialog(_fake_parent, [0, 1])
-    dlg._proto_checks["BGP"].setCheckState(Qt.Checked)
+    dlg._proto_checks["OSPF"].setChecked(True)
     plans = dlg.compute_plans()
     assert len(plans) == 2
-    assert plans[0][1]["_proto_BGP"] is True
-    assert plans[1][1]["_proto_BGP"] is True
+    assert plans[0][1] == plans[1][1] == {"_proto_OSPF": False}
 
 
-def test_protocol_checkbox_disable(_fake_parent):
-    from PyQt5.QtCore import Qt
+def test_protocol_not_ticked_is_noop(_fake_parent):
+    """Not ticked = 'leave the per-device protocol setting alone'."""
     dlg = _make_dialog(_fake_parent, [0])
-    dlg._proto_checks["OSPF"].setCheckState(Qt.Unchecked)
-    plans = dlg.compute_plans()
-    assert plans[0][1]["_proto_OSPF"] is False
-
-
-def test_protocol_partial_check_is_noop(_fake_parent):
-    """Partial = 'leave the per-device protocol setting alone'."""
-    from PyQt5.QtCore import Qt
-    dlg = _make_dialog(_fake_parent, [0])
-    # No fields enabled; default protocol-check state is Partial.
     for cb in dlg._proto_checks.values():
-        assert cb.checkState() == Qt.PartiallyChecked
+        assert not cb.isChecked() and not cb.isTristate()
     plans = dlg.compute_plans()
-    assert plans == []   # no fields, no proto overrides → empty
+    assert plans == []   # no fields, no protocols → empty
 
 
 def test_multiple_fields_combined(_fake_parent):
-    """Realistic case: bulk-set VLAN, IPv4, and turn on BGP for 3
+    """Realistic case: bulk-set VLAN, IPv4, and switch off BGP for 3
     devices in one shot."""
-    from PyQt5.QtCore import Qt
     dlg = _make_dialog(_fake_parent, [10, 11, 12])
 
     chk, start, step = dlg._fields["vlan"]
@@ -178,7 +156,7 @@ def test_multiple_fields_combined(_fake_parent):
     chk, start, step = dlg._fields["ipv4"]
     chk.setChecked(True); start.setText("10.0.0.1"); step.setValue(1)
 
-    dlg._proto_checks["BGP"].setCheckState(Qt.Checked)
+    dlg._proto_checks["BGP"].setChecked(True)
 
     plans = dlg.compute_plans()
     assert len(plans) == 3
@@ -188,4 +166,4 @@ def test_multiple_fields_combined(_fake_parent):
     for _, p in plans:
         assert "VLAN" in p
         assert "IPv4" in p
-        assert p["_proto_BGP"] is True
+        assert p["_proto_BGP"] is False

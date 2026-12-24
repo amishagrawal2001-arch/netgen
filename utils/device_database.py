@@ -919,6 +919,12 @@ class DeviceDatabase:
                 conn.commit()
                 logger.info("[DEVICE DB] Successfully added loopback_ipv6 column to devices table")
             
+            # No default: empty means that this server never stored it
+            if 'mtu' not in columns:
+                logger.info("[DEVICE DB] Adding mtu column to devices table")
+                conn.execute("ALTER TABLE devices ADD COLUMN mtu INTEGER")
+                conn.commit()
+            
             # DHCP columns
             if 'dhcp_mode' not in columns:
                 logger.info("[DEVICE DB] Adding DHCP columns to devices table")
@@ -1185,6 +1191,7 @@ class DeviceDatabase:
                     'interface': device_data.get("interface", ""),
                     'server_interface': device_data.get("server_interface", ""),
                     'vlan': device_data.get("vlan", 0),
+                    'mtu': device_data.get("mtu"),
                     'ipv4_address': device_data.get("ipv4_address", ""),
                     'ipv4_mask': device_data.get("ipv4_mask", "24"),
                     'ipv6_address': device_data.get("ipv6_address", ""),
@@ -1323,6 +1330,7 @@ class DeviceDatabase:
                     'interface': 'interface',
                     'server_interface': 'server_interface',
                     'vlan': 'vlan',
+                    'mtu': 'mtu',
                     'ipv4_address': 'ipv4_address',
                     'ipv4_mask': 'ipv4_mask',
                     'ipv6_address': 'ipv6_address',

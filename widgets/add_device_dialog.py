@@ -16,8 +16,12 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtGui import QIntValidator, QRegExpValidator
 from PyQt5.QtCore import QRegExp, Qt
+import re
 import uuid
 import ipaddress
+
+from utils.address_increment import (
+    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
 
 
 class AddDeviceDialog(QDialog):
@@ -52,8 +56,10 @@ class AddDeviceDialog(QDialog):
             self.setWindowTitle("Edit Device")
         else:
             self.setWindowTitle("Add New Device")
-        self.setMinimumSize(1000, 700)  # Further increased width for better field spacing
-        self.resize(1000, 700)  # Set initial size with wider width
+        # Never larger than the screen: a small laptop would cut the buttons off.
+        screen = (parent or self).screen().availableGeometry()
+        self.setMinimumSize(800, 500)
+        self.resize(min(1020, screen.width() - 40), min(760, screen.height() - 80))
 
         self.default_iface = default_iface
         self._vxlan_local_default = ""
@@ -69,7 +75,7 @@ class AddDeviceDialog(QDialog):
         # Create scroll area
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         
         # Create scroll content widget
@@ -581,7 +587,7 @@ class AddDeviceDialog(QDialog):
         increment_layout = QFormLayout(increment_group)
         increment_layout.setSpacing(8)
         
-        # Checkboxes and count in a horizontal layout
+        # Checkboxes in a horizontal layout
         checkbox_count_layout = QHBoxLayout()
         
         # Enable All checkbox
@@ -604,10 +610,10 @@ class AddDeviceDialog(QDialog):
         # default than to warn. Operators who WANT shared identity
         # (rare) can un-tick.
         #
-        # Gateway + VLAN stay UNCHECKED — those are usually shared
-        # across a scale set (single upstream gateway; single VLAN
-        # per interface). VXLAN also stays UNCHECKED — VNI/UDP
-        # increment is scale-flow-specific.
+        # VLAN is ticked with the first Count above 1, Gateway when the
+        # batch needs it: see _on_count_changed, _tick_gateway_if_needed.
+        # VXLAN stays UNCHECKED — VNI/UDP increment is
+        # scale-flow-specific. _batch_problem asks for it.
         self.increment_checkbox_mac = QCheckBox("MAC")
         self.increment_checkbox_mac.setChecked(True)
         self.increment_checkbox_ipv4 = QCheckBox("IPv4")
@@ -642,6 +648,8 @@ class AddDeviceDialog(QDialog):
         # >= 2 to opt in.
         self.increment_count.setValue(1)  # Default to 1 (single device)
         self.increment_count.setFixedWidth(80)
+        self._count_was_raised = False
+        self.increment_count.valueChanged.connect(self._on_count_changed)
         
         # Add all to the same row
         checkbox_count_layout.addWidget(self.increment_enable_all)
@@ -652,26 +660,28 @@ class AddDeviceDialog(QDialog):
         checkbox_count_layout.addWidget(self.increment_checkbox_vlan)
         checkbox_count_layout.addWidget(self.increment_checkbox_loopback)
         checkbox_count_layout.addWidget(self.increment_checkbox_vxlan)
-        checkbox_count_layout.addSpacing(20)  # Add some space before count
-        checkbox_count_layout.addWidget(QLabel("Count:"))
-        checkbox_count_layout.addWidget(self.increment_count)
         checkbox_count_layout.addStretch()  # Push everything to the left
         
+        increment_layout.addRow("Count:", self.increment_count)
         increment_layout.addRow("Increment:", checkbox_count_layout)
         
-        # Address Increment Selection - Split into two rows for better layout
+        # Address Increment Selection - Split into rows that fit the window
         
-        # Create a vertical layout to hold both rows
+        # Create a vertical layout to hold the rows
         increment_selection_container = QVBoxLayout()
         increment_selection_container.setSpacing(5)
         
-        # First row: IP and Loopback fields (IPv4, IPv6, Loopback IPv4, Loopback IPv6, MAC, Gateway)
+        # First row: IPv4, Gateway, IPv6, MAC
         increment_selection_row1 = QHBoxLayout()
         increment_selection_row1.setSpacing(10)
         
-        # Second row: VXLAN fields only
+        # Second row: Loopback fields
         increment_selection_row2 = QHBoxLayout()
         increment_selection_row2.setSpacing(10)
+        
+        # Third row: VXLAN fields only
+        increment_selection_row3 = QHBoxLayout()
+        increment_selection_row3.setSpacing(10)
         
         # IPv4 Octet Selection
         ipv4_label = QLabel("IPv4:")
@@ -780,35 +790,35 @@ class AddDeviceDialog(QDialog):
         self.vxlan_udp_increment_combo.setFixedWidth(70)
         self.vxlan_udp_increment_combo.setToolTip("Increment step for UDP port (e.g., 4789, 4790, 4791...)")
         
-        # First row: IP and Loopback fields (IPv4, IPv6, Loopback IPv4, Loopback IPv6, MAC, Gateway)
-        increment_selection_row1.addWidget(ipv4_label)
-        increment_selection_row1.addWidget(self.ipv4_octet_combo)
-        increment_selection_row1.addWidget(ipv6_label)
-        increment_selection_row1.addWidget(self.ipv6_hextet_combo)
-        increment_selection_row1.addWidget(loopback_ipv4_label)
-        increment_selection_row1.addWidget(self.loopback_ipv4_octet_combo)
-        increment_selection_row1.addWidget(loopback_ipv6_label)
-        increment_selection_row1.addWidget(self.loopback_ipv6_hextet_combo)
-        increment_selection_row1.addWidget(mac_label)
-        increment_selection_row1.addWidget(self.mac_byte_combo)
-        increment_selection_row1.addWidget(gateway_label)
-        increment_selection_row1.addWidget(self.gateway_octet_combo)
-        increment_selection_row1.addStretch()
-        
-        # Second row: VXLAN fields only
-        increment_selection_row2.addWidget(vxlan_vni_label)
-        increment_selection_row2.addWidget(self.vxlan_vni_increment_combo)
-        increment_selection_row2.addWidget(vxlan_local_label)
-        increment_selection_row2.addWidget(self.vxlan_local_octet_combo)
-        increment_selection_row2.addWidget(vxlan_remote_label)
-        increment_selection_row2.addWidget(self.vxlan_remote_octet_combo)
-        increment_selection_row2.addWidget(vxlan_udp_label)
-        increment_selection_row2.addWidget(self.vxlan_udp_increment_combo)
-        increment_selection_row2.addStretch()
-        
-        # Add both rows to the container
-        increment_selection_container.addLayout(increment_selection_row1)
-        increment_selection_container.addLayout(increment_selection_row2)
+        for row, *fields in (
+            (increment_selection_row1,
+             ipv4_label, self.ipv4_octet_combo, gateway_label, self.gateway_octet_combo,
+             ipv6_label, self.ipv6_hextet_combo, mac_label, self.mac_byte_combo),
+            (increment_selection_row2,
+             loopback_ipv4_label, self.loopback_ipv4_octet_combo,
+             loopback_ipv6_label, self.loopback_ipv6_hextet_combo),
+            (increment_selection_row3,
+             vxlan_vni_label, self.vxlan_vni_increment_combo,
+             vxlan_local_label, self.vxlan_local_octet_combo,
+             vxlan_remote_label, self.vxlan_remote_octet_combo,
+             vxlan_udp_label, self.vxlan_udp_increment_combo),
+        ):
+            for field in fields:
+                row.addWidget(field)
+            row.addStretch()
+            increment_selection_container.addLayout(row)
+
+        self._gateway_tick = False      # what this dialog set, not the user
+        for changed in (
+            self.increment_count.valueChanged,
+            self.ipv4_octet_combo.currentIndexChanged, self.ipv6_hextet_combo.currentIndexChanged,
+            self.increment_checkbox_ipv4.toggled, self.increment_checkbox_ipv6.toggled,
+            self.ipv4_checkbox.toggled, self.ipv6_checkbox.toggled,
+            self.ipv4_input.textChanged, self.ipv6_input.textChanged,
+            self.ipv4_mask_input.textChanged, self.ipv6_mask_input.textChanged,
+            self.ipv4_gateway_input.textChanged, self.ipv6_gateway_input.textChanged,
+        ):
+            changed.connect(self._tick_gateway_if_needed)
         
         # Create a widget to hold the container layout
         increment_selection_widget = QWidget()
@@ -849,7 +859,8 @@ class AddDeviceDialog(QDialog):
         bgp_local_layout.setSpacing(8)
         self.bgp_local_as_input = QLineEdit("65000")
         self.bgp_local_as_input.setPlaceholderText("Local AS Number")
-        self.bgp_local_as_input.setValidator(QIntValidator(1, 2147483647, self))
+        # AS numbers go up to 4294967295, more than QIntValidator can check.
+        self.bgp_local_as_input.setValidator(QRegExpValidator(QRegExp("[0-9]{1,10}"), self))
         self.bgp_local_as_input.setEnabled(False)
         # Connect Local AS changes to sync Remote AS when VXLAN is enabled
         self.bgp_local_as_input.textChanged.connect(self._on_bgp_local_as_changed)
@@ -860,7 +871,7 @@ class AddDeviceDialog(QDialog):
         bgp_remote_as_layout.setSpacing(8)
         self.bgp_remote_as_input = QLineEdit("65001")
         self.bgp_remote_as_input.setPlaceholderText("Remote AS Number")
-        self.bgp_remote_as_input.setValidator(QIntValidator(1, 2147483647, self))
+        self.bgp_remote_as_input.setValidator(QRegExpValidator(QRegExp("[0-9]{1,10}"), self))
         self.bgp_remote_as_input.setEnabled(False)
         bgp_remote_as_layout.addRow("Remote AS:", self.bgp_remote_as_input)
         
@@ -1833,6 +1844,51 @@ class AddDeviceDialog(QDialog):
 
     def _on_ipv4_gateway_changed(self, _text):
         self._refresh_vxlan_defaults_from_ipv4()
+
+    def _on_count_changed(self, count):
+        """The devices of a batch share one port, so each needs its own VLAN.
+        Only once: what the user unticks after that stays so."""
+        if count > 1 and not self._count_was_raised:
+            self._count_was_raised = True
+            self.increment_checkbox_vlan.setChecked(True)
+
+    def _tick_gateway_if_needed(self):
+        """Tick Gateway when the last device is not in the subnet of the first
+        gateway, else all share that one. What the user ticked stays so."""
+        box = self.increment_checkbox_gateway
+        if box.isChecked() != self._gateway_tick:
+            return
+        last = self.increment_count.value() - 1
+        try:
+            needed = last > 0 and any(
+                gateway and ipaddress.ip_address(gateway) not in ipaddress.ip_network(
+                    f"{increment(address, last * counts, place)}/{mask}", strict=False)
+                for _, increment, address, mask, gateway, counts, place in self._fixed_addresses())
+        except ValueError:      # half typed
+            return
+        self._gateway_tick = needed
+        box.setChecked(needed)
+
+    def _fixed_addresses(self):
+        """What the dialog has for IPv4 and IPv6, where the devices have an
+        address of their own. counts, place: how the address counts up."""
+        # A DHCP client gets its address and gateway from the server.
+        if (self.dhcp_enable_checkbox.isChecked()
+                and self.dhcp_mode_combo.currentText().strip().lower() != "server"):
+            return []
+        found = []
+        for name, increment, any_mask, combo in (
+            ("IPv4", increment_ipv4, "24", self.ipv4_octet_combo),
+            ("IPv6", increment_ipv6, "64", self.ipv6_hextet_combo),
+        ):
+            ip = name.lower()
+            address, mask, gateway = (
+                getattr(self, f"{ip}_{field}").text().strip()
+                for field in ("input", "mask_input", "gateway_input"))
+            if address and getattr(self, f"{ip}_checkbox").isChecked():
+                counts = getattr(self, f"increment_checkbox_{ip}").isChecked()
+                found.append((name, increment, address, mask or any_mask, gateway, counts, combo.currentIndex()))
+        return found
 
     def _on_enable_all_toggled(self, checked):
         """Handle Enable All checkbox toggle."""
@@ -2818,6 +2874,25 @@ class AddDeviceDialog(QDialog):
         if not mac:
             QMessageBox.warning(self, "Validation Error", "MAC address is required.")
             return
+        if not self.mac_input.hasAcceptableInput():
+            QMessageBox.warning(
+                self, "Validation Error",
+                f"'{mac}' is no MAC address for a device. It has six bytes, like "
+                f"02:00:00:00:00:01, and is neither broadcast nor multicast (the "
+                f"first byte is even).")
+            return
+
+        # The fields also hold what is only half typed or too large.
+        numbers = [("VLAN-ID", self.vlan_input.text(), 0, 4094),
+                   ("MTU", self.mtu_input.text().strip() or "1500", 68, 9216)]
+        if self.bgp_enable_checkbox.isChecked():
+            numbers += [("BGP Local AS", self.bgp_local_as_input.text(), 1, 4294967295),
+                        ("BGP Remote AS", self.bgp_remote_as_input.text(), 1, 4294967295)]
+        for label, text, low, high in numbers:
+            if not (re.fullmatch("[0-9]+", text.strip()) and low <= int(text) <= high):
+                QMessageBox.warning(self, "Validation Error",
+                                    f"{label} must be a number from {low} to {high}.")
+                return
         
         # Get gateway values
         ipv4_gateway = self.ipv4_gateway_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
@@ -3241,5 +3316,177 @@ class AddDeviceDialog(QDialog):
                 QMessageBox.warning(self, *_isis_err)
                 return
 
+        problem = self._batch_problem()
+        if problem:
+            QMessageBox.warning(self, "Devices Not Added", problem)
+            return
+
         # All validations passed
         self.accept()
+
+    def _batch_problem(self):
+        """Why the server or the network could not take each device of a batch,
+        "" when all are fine. What is checked before only is the first one."""
+        count = self.increment_count.value()
+        if count < 2 or self.mode == "edit":
+            return ""
+
+        def text_of(field):
+            return field.text().strip()
+
+        vlan = int(text_of(self.vlan_input))
+        if not self.increment_checkbox_vlan.isChecked():
+            return (f"All {count} devices would use VLAN {vlan} on the same port. The server "
+                    f"takes only one device for each port and VLAN.\n\n"
+                    f"Tick VLAN under Increment Options, or set Count to 1.")
+        if vlan + count - 1 > 4094:
+            return (f"{count} devices from VLAN {vlan} on need VLANs up to {vlan + count - 1}, "
+                    f"but the last VLAN is 4094.\n\n"
+                    f"Choose a lower VLAN-ID, or a Count of at most {4095 - vlan}.")
+
+        from utils.address_collision import _canonical, _normalize_base_iface
+
+        def port(text):
+            return re.match(r"(TG \d+)?", text)[0], _normalize_base_iface(text)
+
+        iface = port(text_of(self.iface_input))
+        vlans_in_use = {str(d.get("vlan") or "0").strip(): d.get("device_name")
+                        for d in self._existing_devices if port(d.get("interface") or "") == iface}
+
+        def counted(ticked, increment, start, combo):
+            """The value of device i, for each i"""
+            place = combo.currentIndex()
+            return (lambda i: increment(start, i, place)) if ticked and start else (lambda i: start)
+
+        macs = counted(self.increment_checkbox_mac.isChecked(), increment_mac,
+                       text_of(self.mac_input), self.mac_byte_combo)
+        loopbacks = []
+        for ip, increment, part in (("ipv4", increment_ipv4, "octet"), ("ipv6", increment_ipv6, "hextet")):
+            field = f"loopback_{ip}"
+            loopback = text_of(getattr(self, f"{field}_input"))
+            if loopback and getattr(self, f"{ip}_checkbox").isChecked():
+                loopbacks.append((
+                    counted(self.increment_checkbox_loopback.isChecked(), increment, loopback,
+                            getattr(self, f"{field}_{part}_combo")),
+                    {_canonical(field, d.get(field)): f"'{d.get('device_name')}'"
+                     for d in self._existing_devices}))
+
+        endpoints = []
+        if self.vxlan_enable_checkbox.isChecked():
+            if not self.increment_checkbox_vxlan.isChecked():
+                return (f"All {count} devices would use VNI {text_of(self.vxlan_vni_input)}. The server "
+                        f"takes only one device for each VNI.\n\n"
+                        f"Tick VXLAN under Increment Options, which counts the VNI, the endpoints and "
+                        f"the UDP port up, or set Count to 1.")
+            for label, text, step, last in (
+                ("VNI", text_of(self.vxlan_vni_input), self.vxlan_vni_increment_combo, 16777215),
+                ("VXLAN UDP port", text_of(self.vxlan_udp_port_input) or "4789",
+                 self.vxlan_udp_increment_combo, 65535),
+            ):
+                needed = int(text) + (count - 1) * int(step.currentText())
+                if needed > last:
+                    return (f"{count} devices need a {label} up to {needed}, but the last one is "
+                            f"{last}.\n\nChoose a lower {label}, a smaller step or a lower Count.")
+            endpoints = [
+                counted(True, increment_ipv4, address.strip(), combo) for texts, combo in (
+                    (text_of(self.vxlan_local_ip_input), self.vxlan_local_octet_combo),
+                    (text_of(self.vxlan_remote_input), self.vxlan_remote_octet_combo),
+                ) for address in texts.replace(";", ",").split(",")]
+
+        problem = self._gateway_or_address_problem(count)
+        if problem:
+            return problem
+
+        for i in range(count):
+            here = f"Device {i + 1} of {count}: "
+            user = vlans_in_use.get(str(vlan + i))
+            if user:
+                return (f"{here}VLAN {vlan + i} on {iface[1]} is already used by '{user}'.\n\n"
+                        f"Choose another VLAN-ID or a lower Count.")
+            try:
+                mac = macs(i)
+                if is_multicast_mac(mac):
+                    return (f"{here}{mac} is a multicast address, which no device can have.\n\n"
+                            f"Count the MAC address at another position, or choose a lower Count.")
+                for endpoint in endpoints:
+                    endpoint(i)
+                for addresses, users in loopbacks:
+                    ip = ipaddress.ip_address(addresses(i))
+                    address = str(ip)
+                    if not can_be_an_address(ip):
+                        return (f"{here}{address} is no address for a loopback.\n\n"
+                                f"Count it at another position, or choose a lower Count.")
+                    if address in users:
+                        return (f"{here}loopback {address} is already used by {users[address]}.\n\n"
+                                f"Tick Loopback under Increment Options, or choose another one.")
+                    users[address] = f"device {i + 1}"
+            except ValueError as exc:
+                return f"{here}{exc}.\n\nChoose a lower Count, or count at another position."
+        return ""
+
+    def _gateway_or_address_problem(self, count):
+        """What is wrong with an address or gateway of the batch, and which way
+        out there really is. "" when all are fine."""
+        ticked, place = self.increment_checkbox_gateway.isChecked(), self.gateway_octet_combo.currentIndex()
+        ipv4_place = self.ipv4_octet_combo.currentIndex()
+        name, i, problem = self._first_misfit(count, ticked, place)
+        if not problem:
+            return ""
+        lower = "or choose a lower Count."
+        if i == 0:
+            way_out = f"Choose another {name} address."
+        elif ticked and not self._first_misfit(count, False, place)[2]:
+            way_out = f"Untick Gateway under Increment Options, so that all devices share one, {lower}"
+        elif not self._first_misfit(count, True, ipv4_place)[2]:
+            todo = [] if ticked else ["tick Gateway"]
+            if self.ipv4_checkbox.isChecked() and place != ipv4_place:
+                todo.append("count Gateway at the same position as IPv4")
+            way_out = f"Under Increment Options, {' and '.join(todo)}, {lower}"
+        else:
+            way_out = f"Under Increment Options, count {name} at another position, {lower}"
+        return f"Device {i + 1} of {count}: {problem}\n\n{way_out}"
+
+    def _first_misfit(self, count, gateway_ticked, gateway_place):
+        """The first device whose address or gateway cannot be, with Gateway
+        ticked or not and counted at this position: (IPv4 or IPv6, its number
+        from 0, why). The last is "" when all are fine."""
+        for name, increment, address, mask, gateway, counts, place in self._fixed_addresses():
+            # The IPv6 gateway has no position of its own.
+            gateway_at = gateway_place if name == "IPv4" else place
+            # One that is its own gateway, such as a DHCP server, is meant so.
+            own = increment(address, 0) == increment(gateway, 0)
+            addresses, gateways = {}, {}
+            for i in range(count):
+                try:
+                    ip = increment(address, i * counts, place)
+                    via = increment(gateway, i * gateway_ticked, gateway_at)
+                    problem = self._address_problem(ip, mask, via)
+                except ValueError as exc:
+                    problem = f"{exc}."
+                if not problem and via and not own:
+                    if ip == via:
+                        problem = f"{ip} is also its gateway."
+                    elif via in addresses:
+                        problem = f"its gateway {via} is the address of device {addresses[via] + 1}."
+                    elif ip in gateways:
+                        problem = f"{ip} is the gateway of device {gateways[ip] + 1}."
+                if problem:
+                    return name, i, problem
+                addresses.setdefault(ip, i)
+                gateways.setdefault(via, i)
+        return "", 0, ""
+
+    def _address_problem(self, address, mask, gateway):
+        """Why no device can have this address and gateway, "" when one can."""
+        interface = ipaddress.ip_interface(f"{address}/{mask}")
+        network = interface.network
+        if not can_be_an_address(interface.ip):
+            return f"{address} is no address for a device."
+        if network.version == 4 and network.prefixlen < 31:
+            for name, taken in (("network", network.network_address),
+                                ("broadcast", network.broadcast_address)):
+                if interface.ip == taken:
+                    return f"{address} is the {name} address of {network}."
+        if gateway and ipaddress.ip_address(gateway) not in network:
+            return f"gateway {gateway} is not in the subnet of {address}/{mask}."
+        return ""

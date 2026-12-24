@@ -12,10 +12,12 @@ from PyQt5.QtWidgets import (
 
 from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
 from PyQt5.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt, QTimer, pyqtSignal, QThread
-import contextlib, os, json,logging,requests,ipaddress,uuid,copy,time
+import contextlib, os, json,logging,re,requests,ipaddress,uuid,copy,time
 import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from utils.address_increment import (
+    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
     BGPHandler, CONFIG_KEYS, active_families, config_to_send, families_on_server,
@@ -2151,10 +2153,8 @@ class DevicesTab(QWidget):
         # underlying handlers already guard on that).
         _apply_shortcut = _QShortcut(_QKeySequence("Ctrl+Return"), self)
         _apply_shortcut.activated.connect(self.apply_selected_device_with_arp)
-        _start_shortcut = _QShortcut(_QKeySequence("Ctrl+S"), self)
-        _start_shortcut.activated.connect(self.start_selected_devices)
-        _stop_shortcut = _QShortcut(_QKeySequence("Ctrl+X"), self)
-        _stop_shortcut.activated.connect(self.stop_selected_devices)
+        # Start and Stop have none: Ctrl+S saves the session, and a cut key
+        # must not stop devices.
         _refresh_shortcut = _QShortcut(_QKeySequence("Ctrl+R"), self)
         _refresh_shortcut.activated.connect(self._on_arp_button_clicked)
         # Ctrl+F focuses the filter box.
@@ -2747,14 +2747,9 @@ class DevicesTab(QWidget):
                             ip_address = ipaddress.IPv4Address(base_svi_ip)
                             prefix = 24  # Default prefix
                         
-                        # Determine octet index
-                        octet_map = {"1st": 0, "2nd": 1, "3rd": 2, "4th": 3}
-                        octet_index = octet_map.get(svi_ip_octet, 2)
-                        
-                        # Increment the specified octet
-                        ip_parts = str(ip_address).split(".")
-                        ip_parts[octet_index] = str(int(ip_parts[octet_index]) + i)
-                        new_ip = ".".join(ip_parts)
+                        # Increment the specified octet, counted from the right
+                        octet_map = {"1st": 3, "2nd": 2, "3rd": 1, "4th": 0}
+                        new_ip = self._increment_ipv4(str(ip_address), i, octet_map.get(svi_ip_octet, 1))
                         
                         tunnel_config["bridge_svi_ip"] = f"{new_ip}/{prefix}"
                     except Exception as e:
@@ -4464,7 +4459,7 @@ class DevicesTab(QWidget):
             ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
             ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
             ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
-            ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"),
+            ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"), ("MTU", "mtu"),
         ):
             if again and key != "Device Name":
                 row.pop(key, None)
@@ -6667,6 +6662,12 @@ class DevicesTab(QWidget):
             logger.error(f"Exception starting device apply for '{device_name}': {e}")
             return False
     
+    @staticmethod
+    def _known_mtu(device_info):
+        """The MTU of the device, "" when this client does not know it.
+        "mtu" is what the server's database says."""
+        return str(device_info.get("MTU") or device_info.get("mtu") or "")
+
     def _apply_device_to_server_sync(self, server_url, device_info):
         """Apply device configuration synchronously (for use in background workers)."""
         import requests
@@ -6726,7 +6727,6 @@ class DevicesTab(QWidget):
                 "interface": iface_norm,
                 "vlan": device_info.get("VLAN", "0"),
                 "mac": device_info.get("MAC Address", ""),
-                "mtu": device_info.get("MTU", "1500"),  # MTU field, default to 1500
                 "ipv4": device_info.get("IPv4", ""),
                 "ipv6": device_info.get("IPv6", ""),
                 "ipv4_mask": device_info.get("ipv4_mask", "24"),
@@ -6742,6 +6742,10 @@ class DevicesTab(QWidget):
                 "protocol_data": device_info.get("protocol_data", {}),
                 "vxlan_config": device_info.get("vxlan_config", {}),
             }
+            # Not named when it is not known here: the server keeps its own.
+            mtu = self._known_mtu(device_info)
+            if mtu:
+                basic_payload["mtu"] = mtu
             # v0.5.242: propagate an operator "Force Apply" opt-in via
             # device_info["_force_apply"] into the request payload.
             # When true, the server-side (iface, vlan) collision gate
@@ -7651,6 +7655,7 @@ class DevicesTab(QWidget):
                 "ipv4_mask": ipv4_mask,
                 "ipv6_mask": ipv6_mask,
                 "VLAN": vlan,
+                "MTU": mtu or "1500",
                 "Gateway": ipv4_gateway,  # Keep for backward compatibility
                 "IPv4 Gateway": ipv4_gateway,
                 "IPv6 Gateway": ipv6_gateway,
@@ -8280,6 +8285,7 @@ class DevicesTab(QWidget):
         dialog.iface_input.setText(iface)
         dialog.mac_input.setText(mac)
         dialog.vlan_input.setText(vlan)
+        dialog.mtu_input.setText(self._known_mtu(device_info) or "1500")
         dialog.ipv4_input.setText(ipv4)
         dialog.ipv6_input.setText(ipv6)
         dialog.ipv4_mask_input.setText(ipv4_mask)
@@ -11081,6 +11087,10 @@ class DevicesTab(QWidget):
             # class of issue where a botched Remove left a DB row that
             # blocks re-Add. Only surfaces when the operator hasn't
             # already forced this batch (guards against a retry loop).
+            # Not for a device that this client shows, e.g. another one of the
+            # same batch: that one is not stale, and Yes would delete it.
+            _shown_ids = {d.get("device_id") for devices in self.main_window.all_devices.values()
+                          if isinstance(devices, list) for d in devices}
             _force_retry_candidates = []
             if failed_count > 0 and hasattr(self, "multi_device_apply_worker"):
                 try:
@@ -11089,6 +11099,8 @@ class DevicesTab(QWidget):
                         if not isinstance(_details, dict):
                             continue
                         if not _details.get("force_supported"):
+                            continue
+                        if _details.get("conflicting_device_id") in _shown_ids:
                             continue
                         if _dev_info.get("_force_apply"):
                             # Already forced — a second offer would loop.
@@ -11658,28 +11670,10 @@ class DevicesTab(QWidget):
         return parts[-1] if parts else ""
 
     def _increment_mac(self, mac, step, byte_index=0):
-        """Increment MAC address by step in the specified byte.
-        
-        Args:
-            mac: MAC address string (e.g., "00:11:22:33:44:55")
-            step: Number to increment by
-            byte_index: Which byte to increment (0=6th/last, 1=5th, ..., 5=1st)
-        """
-        try:
-            mac_parts = mac.split(":")
-            bytes_list = [int(b, 16) for b in mac_parts]
-            incremented = bytes_list[:]
-            target_byte = 5 - byte_index  # 0 -> last byte, 5 -> first byte
-            incremented[target_byte] += step
-            # Handle overflow from right to left
-            for j in range(5, -1, -1):
-                if incremented[j] > 255:
-                    incremented[j] -= 256
-                    if j > 0:
-                        incremented[j - 1] += 1
-            return ":".join(f"{b:02x}" for b in incremented)
-        except Exception:
-            return mac
+        """Count up the MAC address, byte_index 0 = 6th/last ... 5 = 1st.
+        Raises ValueError where the addresses end."""
+        return increment_mac(mac, step, byte_index)
+
     def _convert_protocols_to_array(self, protocols):
         """Convert protocols string to array format for database storage."""
         if not protocols:
@@ -11697,71 +11691,14 @@ class DevicesTab(QWidget):
         
         return []
     def _increment_ipv4(self, ipv4, step, octet_index=0):
-        """Increment IPv4 address by step in the specified octet.
-        
-        Args:
-            ipv4: IPv4 address string (e.g., "192.168.0.1")
-            step: Number to increment by
-            octet_index: Which octet to increment (0=4th/last, 1=3rd, 2=2nd, 3=1st)
-        """
-        try:
-            octets = list(map(int, ipv4.split(".")))
-            incremented = octets[:]
-            
-            # Map octet_index to array index (0=4th -> index 3, 1=3rd -> index 2, etc.)
-            target_octet = 3 - octet_index
-            
-            # Increment the specified octet
-            incremented[target_octet] += step
-            
-            # Handle overflow from right to left
-            for j in range(3, -1, -1):
-                if incremented[j] > 255:
-                    incremented[j] -= 256
-                    if j > 0:
-                        incremented[j - 1] += 1
-                        
-            return ".".join(map(str, incremented))
-        except Exception:
-            return ipv4
+        """Count up the IPv4 address, octet_index 0 = 4th/last ... 3 = 1st.
+        Raises ValueError where the addresses end."""
+        return increment_ipv4(ipv4, step, octet_index)
 
     def _increment_ipv6(self, ipv6, step, hextet_index=0):
-        """Increment IPv6 address by step in the specified hextet.
-        
-        Args:
-            ipv6: IPv6 address string (e.g., "fe80::1" or "2001:db8::1")
-            step: Number to increment by
-            hextet_index: Which hextet to increment (0=8th/last, 1=7th, ..., 7=1st)
-        """
-        try:
-            import ipaddress
-            
-            # Expand the IPv6 address to full form
-            addr = ipaddress.IPv6Address(ipv6)
-            exploded = addr.exploded  # e.g., "2001:0db8:0000:0000:0000:0000:0000:0001"
-            
-            # Split into hextets
-            hextets = exploded.split(":")
-            hextets_int = [int(h, 16) for h in hextets]
-            
-            # Map hextet_index to array index (0=8th/last -> index 7, 1=7th -> index 6, etc.)
-            target_hextet = 7 - hextet_index
-            
-            # Increment the specified hextet
-            hextets_int[target_hextet] += step
-            
-            # Handle overflow from right to left
-            for j in range(7, -1, -1):
-                if hextets_int[j] > 0xFFFF:
-                    hextets_int[j] -= 0x10000
-                    if j > 0:
-                        hextets_int[j - 1] += 1
-            
-            # Convert back to IPv6 address string
-            ipv6_str = ":".join(f"{h:04x}" for h in hextets_int)
-            return str(ipaddress.IPv6Address(ipv6_str))
-        except Exception as e:
-            return ipv6
+        """Count up the IPv6 address, hextet_index 0 = 8th/last ... 7 = 1st.
+        Raises ValueError where the addresses end."""
+        return increment_ipv6(ipv6, step, hextet_index)
 
     def apply_bgp_configurations(self):
         """Apply BGP configurations to the server for selected BGP table rows."""
@@ -12437,8 +12374,10 @@ class DevicesTab(QWidget):
             if sel_model is None:
                 return
             # Unique row indexes from the selection (selectItems may
-            # return one QModelIndex per cell, so dedup).
-            rows = sorted({idx.row() for idx in sel_model.selectedIndexes()})
+            # return one QModelIndex per cell, so dedup). Select All also
+            # selects the rows that the filter hides.
+            rows = sorted({idx.row() for idx in sel_model.selectedIndexes()
+                           if not tbl.isRowHidden(idx.row())})
             if not rows:
                 QMessageBox.information(
                     self, "Bulk-edit",
@@ -12498,9 +12437,10 @@ class DevicesTab(QWidget):
                     except Exception:
                         pass
 
-        # Repaint + persist.
+        # Repaint + persist. The tables of the protocols too: one may be off now.
         try:
             self.update_device_table(self.main_window.all_devices)
+            self.main_window._update_protocol_tables()
         except Exception as exc:
             logging.debug(f"[BULK EDIT] table repaint failed: {exc}")
         if hasattr(self.main_window, "save_session"):
@@ -12516,13 +12456,12 @@ class DevicesTab(QWidget):
         )
 
     def _apply_plan_to_device(self, device, plan):
-        """Write a single plan dict into one device record. Handles
-        the protocol-toggle special-case (_proto_XXX keys) separately
-        from regular field assignments."""
-        protocol_overrides = {}
+        """Write a single plan dict into one device record. _proto_XXX: False
+        switches that protocol off."""
         for k, v in plan.items():
             if k.startswith("_proto_"):
-                protocol_overrides[k[len("_proto_"):]] = bool(v)
+                if not v:
+                    self._switch_off_protocol(device, k[len("_proto_"):])
                 continue
             # Direct column → device-dict key mapping. The all_devices
             # dict uses the table-column names as keys (verified via
@@ -12531,26 +12470,34 @@ class DevicesTab(QWidget):
             if k == "IPv4 Gateway":
                 device["Gateway"] = v       # BGP Apply sends this one
 
-        if not protocol_overrides:
-            return
+    # What a device keeps of a protocol
+    PROTOCOL_KEYS = {
+        "BGP": ("bgp_config",),
+        "OSPF": ("ospf_config",),
+        "IS-IS": ("isis_config", "is_is_config", "_isis_edited"),
+        "DHCP": ("dhcp_config", "dhcp_mode", "dhcp_state", "dhcp_running", "dhcp_last_error",
+                 "dhcp_lease_ip", "dhcp_lease_mask", "dhcp_lease_gateway", "dhcp_lease_server",
+                 "dhcp_lease_expires", "dhcp_lease_subnet", "pool_names", "default_pool"),
+        "VXLAN": ("vxlan_config", "VXLAN"),
+    }
 
-        # Protocol-list mutation. The device's "protocols" can be a
-        # list ["BGP", "OSPF"] or older dict shape; handle both.
-        protos = device.get("protocols")
-        if isinstance(protos, dict):
-            # Legacy shape — convert to list while preserving any
-            # config blocks under the protocol-name keys.
-            protos = list(protos.keys())
-        if not isinstance(protos, list):
-            protos = []
-        proto_set = {p.upper() for p in protos if isinstance(p, str)}
-
-        for proto, want in protocol_overrides.items():
-            if want:
-                proto_set.add(proto.upper())
-            else:
-                proto_set.discard(proto.upper())
-        device["protocols"] = sorted(proto_set)
+    def _switch_off_protocol(self, device, protocol):
+        """Take the protocol off the device with its configuration, as Edit
+        Device does. The next Apply removes it from the server."""
+        with self.device_mutate_lock:
+            flatten_protocols(device)
+            # A removal that the server did not confirm yet stays pending.
+            if protocol in CONFIG_KEYS and is_pending_removal(device, protocol):
+                return
+            if protocol == "IS-IS" and ISISHandler._isis_config(device):
+                device["_isis_unticked"] = True
+            for key in self.PROTOCOL_KEYS[protocol]:
+                device.pop(key, None)
+            labels = ISISHandler.ISIS_LABELS if protocol == "IS-IS" else (protocol,)
+            device["protocols"] = [p for p in self._convert_protocols_to_array(device.get("protocols"))
+                                   if p not in labels]
+            if "Protocols" in device:
+                device["Protocols"] = ", ".join(device["protocols"])
 
     def _show_selected_device_config(self):
         try:
@@ -12791,8 +12738,8 @@ class _DeviceConfigViewerDialog(QDialog):
 #
 # Operator pattern this solves: "I added 8 routers in one batch via
 # the Add Device dialog. Now I need to bump each one's VLAN to a
-# unique tag, each one's loopback to a unique address, and toggle BGP
-# on for half of them." Previously that meant editing each row one by
+# unique tag, each one's loopback to a unique address, and switch BGP
+# off for half of them." Previously that meant editing each row one by
 # one — 8 dialogs, 8 saves. Now: select all 8, click bulk-edit, set
 # VLAN=100 step=1 + Loopback IPv4=192.255.0.1 step=1 → apply.
 
@@ -12802,8 +12749,11 @@ class _BulkEditDialog(QDialog):
     For each editable field, the operator picks a starting value and
     a step. The first selected row gets `start`; the second gets
     `increment(start, step)`; etc. IP/MAC use the existing increment
-    helpers so wrap-around, byte-position, and validation are
-    consistent with the Add Device dialog's batch mode.
+    helpers so wrap-around and byte-position are consistent with the
+    Add Device dialog's batch mode.
+
+    A protocol can only be switched off here: switched on, it would have
+    no configuration.
     """
 
     def __init__(self, parent_tab, selected_rows):
@@ -12860,17 +12810,15 @@ class _BulkEditDialog(QDialog):
         layout.addLayout(form)
 
         # ── Protocol-toggle override (independent of auto-inc) ────────
-        proto_box = QGroupBox("Protocol toggles (applied to every selected device)")
+        proto_box = QGroupBox("Switch off on every selected device")
         proto_layout = QHBoxLayout(proto_box)
         self._proto_checks = {}
-        for p in ("BGP", "OSPF", "ISIS", "DHCP", "VXLAN"):
+        for p in ("BGP", "OSPF", "IS-IS", "DHCP", "VXLAN"):
             cb = QCheckBox(p)
-            cb.setTristate(True)
-            cb.setCheckState(Qt.PartiallyChecked)  # default: leave as-is
             cb.setToolTip(
-                "Unchecked: disable on every selected device.\n"
-                "Checked: enable on every selected device.\n"
-                "Partial: leave the device's current setting."
+                f"Ticked: {p} and its configuration are removed from every\n"
+                f"selected device. Not ticked: {p} stays as it is.\n"
+                f"To switch it on, use the {p} tab or Edit Device."
             )
             proto_layout.addWidget(cb)
             self._proto_checks[p] = cb
@@ -12891,7 +12839,7 @@ class _BulkEditDialog(QDialog):
             start.textChanged.connect(self._refresh_preview)
             step.valueChanged.connect(self._refresh_preview)
         for cb in self._proto_checks.values():
-            cb.stateChanged.connect(self._refresh_preview)
+            cb.toggled.connect(self._refresh_preview)
         self._refresh_preview()
 
         # ── Buttons ───────────────────────────────────────────────────
@@ -12911,7 +12859,11 @@ class _BulkEditDialog(QDialog):
         """Render the first 3 + last 1 rows of what'll be applied so
         the operator can sanity-check the auto-increment before
         committing. Empty when no field is enabled."""
-        plans = self.compute_plans()
+        try:
+            plans = self.compute_plans()
+        except ValueError as exc:
+            self._preview.setPlainText(str(exc))
+            return
         if not plans:
             self._preview.setPlainText("(no fields enabled)")
             return
@@ -12924,71 +12876,71 @@ class _BulkEditDialog(QDialog):
             if i == n - 1 and n > 4 and i > idxs[-2]:
                 lines.append(f"  …")
             row_idx, plan = plans[i]
-            kv = ", ".join(f"{k}={v}" for k, v in plan.items())
+            kv = ", ".join(f"{k[len('_proto_'):]} off" if k.startswith("_proto_") else f"{k}={v}"
+                           for k, v in plan.items())
             lines.append(f"  row {row_idx}: {kv}")
         self._preview.setPlainText("\n".join(lines))
 
     # ------------------------------------------------------------------
+    def accept(self):
+        try:
+            self.compute_plans()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Bulk-edit", f"{exc}\n\nNothing was changed.")
+            return
+        super().accept()
+
     def compute_plans(self):
         """For each selected row, build the dict of {field: new_value}
         to apply. Returns list of (row_index, plan_dict) tuples in
-        selection order. Empty list when no fields are enabled."""
-        any_enabled = any(chk.isChecked() for (chk, _, _) in self._fields.values())
-        proto_active = any(
-            cb.checkState() != Qt.PartiallyChecked
-            for cb in self._proto_checks.values()
-        )
-        if not any_enabled and not proto_active:
-            return []
+        selection order. Empty list when no fields are enabled.
+        Raises ValueError, with a text for the user, for a value that
+        no device can have."""
+        # An empty start value clears the field on every device.
+        starts = {key: start.text().strip()
+                  for key, (chk, start, _) in self._fields.items() if chk.isChecked()}
+        if starts.get("vlan") and not starts["vlan"].isdecimal():
+            raise ValueError(f"'{starts['vlan']}' is not a VLAN.")
+        for key in ("ipv4", "ipv4_gw", "loopback"):
+            if starts.get(key):
+                try:
+                    ipaddress.IPv4Address(starts[key])
+                except ValueError:
+                    raise ValueError(f"'{starts[key]}' is not an IPv4 address.") from None
+        if starts.get("mac"):
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", starts["mac"]):
+                raise ValueError(f"'{starts['mac']}' is not a MAC address.")
 
+        columns = {"vlan": "VLAN", "ipv4": "IPv4", "ipv4_gw": "IPv4 Gateway",
+                   "loopback": "Loopback IPv4", "mac": "MAC Address"}
         plans = []
         for i, row_idx in enumerate(self._rows):
             plan = {}
-
-            # VLAN — integer increment, clamped to 1..4094
-            chk, start, step = self._fields["vlan"]
-            if chk.isChecked():
+            for key, start in starts.items():
+                step = i * self._fields[key][2].value()
                 try:
-                    base = int(start.text().strip() or "0")
-                    plan["VLAN"] = str(max(0, min(4094, base + i * step.value())))
-                except ValueError:
-                    pass
+                    if key == "vlan":
+                        vlan = int(start or "0") + step
+                        if vlan > 4094:
+                            raise ValueError("the last VLAN is 4094")
+                        value = str(vlan)
+                    elif key == "mac":
+                        value = self._parent_tab._increment_mac(start, step)
+                    else:
+                        value = self._parent_tab._increment_ipv4(start, step)
+                except ValueError as exc:
+                    raise ValueError(f"Not enough for device {i + 1} of {len(self._rows)}: {exc}.") from None
+                if start and key == "mac" and is_multicast_mac(value):
+                    raise ValueError(f"Device {i + 1} of {len(self._rows)}: {value} is a multicast "
+                                     f"address, which no device can have.")
+                if start and key in ("ipv4", "ipv4_gw", "loopback") and not can_be_an_address(value):
+                    raise ValueError(f"Device {i + 1} of {len(self._rows)}: {value} is no address for a device.")
+                plan[columns[key]] = value
 
-            # IPv4 / IPv4 gateway / Loopback IPv4 — last-octet increment
-            for key, col in (
-                ("ipv4",     "IPv4"),
-                ("ipv4_gw",  "IPv4 Gateway"),
-                ("loopback", "Loopback IPv4"),
-            ):
-                chk, start, step = self._fields[key]
-                if chk.isChecked():
-                    base = start.text().strip()
-                    try:
-                        new_v = self._parent_tab._increment_ipv4(
-                            base, i * step.value(), octet_index=3,
-                        )
-                        plan[col] = new_v
-                    except Exception:
-                        pass
-
-            # MAC — last-byte increment
-            chk, start, step = self._fields["mac"]
-            if chk.isChecked():
-                base = start.text().strip()
-                try:
-                    new_v = self._parent_tab._increment_mac(
-                        base, i * step.value(), byte_index=5,
-                    )
-                    plan["MAC Address"] = new_v
-                except Exception:
-                    pass
-
-            # Protocol toggles — applied uniformly, no per-row variation
+            # The same for every device
             for p, cb in self._proto_checks.items():
-                state = cb.checkState()
-                if state == Qt.PartiallyChecked:
-                    continue   # leave as-is
-                plan[f"_proto_{p}"] = (state == Qt.Checked)
+                if cb.isChecked():
+                    plan[f"_proto_{p}"] = False
 
             if plan:
                 plans.append((row_idx, plan))
