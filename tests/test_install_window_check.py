@@ -12,7 +12,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -585,6 +587,47 @@ class _Ssh:
 
     def close(self):
         self.closed += 1
+
+
+@pytest.mark.parametrize("behaviour, words", [
+    ("closed", "Connection refused. No SSH server answers on this port."),
+    ("hangs up", "The port is open, but no SSH server answers yet. If the "
+                 "server was just started, try again in a minute."),
+])
+def test_a_login_that_fails_says_why(behaviour, words):
+    """The real paramiko and a real port. A server that was still starting
+    gave "No existing session"."""
+    pytest.importorskip("paramiko")
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        if behaviour == "hangs up":
+            s.listen(5)
+
+            def hang_up():
+                try:
+                    while True:
+                        s.accept()[0].close()
+                except OSError:
+                    pass
+            threading.Thread(target=hang_up, daemon=True).start()
+        else:
+            s.close()
+        with pytest.raises(sp.ProbeError) as e:
+            sp.check("127.0.0.1", "lab", port, password="x")
+        assert str(e.value) == f"Can't log in to lab@127.0.0.1:{port}: {words}"
+
+
+def test_the_usual_login_problems_have_their_own_words():
+    paramiko = pytest.importorskip("paramiko")
+    for error, word in [
+            (paramiko.AuthenticationException("Authentication failed."), "refused the user"),
+            (paramiko.PasswordRequiredException("Private key file is encrypted"), "passphrase"),
+            (socket.gaierror(8, "nodename nor servname provided"), "that name"),
+            (TimeoutError("timed out"), "in time"),
+            (paramiko.SSHException("No existing session"), "just started"),
+            (paramiko.SSHException("Incompatible ssh peer"), "Incompatible ssh peer")]:
+        assert word in sp.login_problem(error), error
 
 
 def test_check_logs_in_once_and_out_again(monkeypatch):

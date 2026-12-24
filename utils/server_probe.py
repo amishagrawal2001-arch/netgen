@@ -360,6 +360,29 @@ def expect_host_key(client, known: list) -> None:
     client.set_missing_host_key_policy(First())
 
 
+def login_problem(error: Exception) -> str:
+    """Why an SSH login failed, in words that help. paramiko says for example
+    "No existing session" when the server is still starting."""
+    import paramiko
+    text = str(error) or repr(error)
+    if isinstance(error, paramiko.PasswordRequiredException):
+        return "The key file is locked with a passphrase."
+    if isinstance(error, paramiko.AuthenticationException):
+        return "The server refused the user, or the password or key."
+    if isinstance(error, socket.gaierror):
+        return "This computer can't find a server with that name."
+    if isinstance(error, TimeoutError):
+        return "It did not answer in time. Is it switched on and reachable?"
+    if isinstance(error, (ConnectionRefusedError,
+                          paramiko.ssh_exception.NoValidConnectionsError)):
+        return "Connection refused. No SSH server answers on this port."
+    if isinstance(error, (paramiko.SSHException, EOFError, ConnectionError)) \
+            and re.search(r"banner|No existing session|reset by peer", text):
+        return ("The port is open, but no SSH server answers yet. If the "
+                "server was just started, try again in a minute.")
+    return text
+
+
 def check(host: str, user: str, port: int = 22, password: Optional[str] = None,
           key_path: Optional[str] = None) -> ServerState:
     """Log in, run the script, log out. Blocks: call it off the UI thread.
@@ -381,8 +404,8 @@ def check(host: str, user: str, port: int = 22, password: Optional[str] = None,
         try:
             client.connect(**login)
         except Exception as e:
-            raise ProbeError(
-                f"Can't log in to {user}@{host}:{port}: {str(e) or repr(e)}") from e
+            raise ProbeError(f"Can't log in to {user}@{host}:{port}: "
+                             f"{login_problem(e)}") from e
         try:
             text = _run_limited(client, probe_command(), PROBE_LIMIT)
         except Exception as e:
