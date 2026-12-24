@@ -12437,9 +12437,10 @@ class DevicesTab(QWidget):
                     except Exception:
                         pass
 
-        # Repaint + persist.
+        # Repaint + persist. The tables of the protocols too: one may be off now.
         try:
             self.update_device_table(self.main_window.all_devices)
+            self.main_window._update_protocol_tables()
         except Exception as exc:
             logging.debug(f"[BULK EDIT] table repaint failed: {exc}")
         if hasattr(self.main_window, "save_session"):

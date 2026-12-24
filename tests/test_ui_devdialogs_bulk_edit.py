@@ -114,6 +114,31 @@ def test_switching_off_takes_the_configuration_along():
     assert out["pending"]
 
 
+def test_what_is_switched_off_leaves_the_protocol_tables():
+    """They kept their rows, also after an Apply."""
+    out = run("""
+    for n in (1, 2):
+        add(n, protocols=["BGP", "OSPF", "IS-IS", "VXLAN"], VXLAN=f"VNI {n}",
+            bgp_config={"bgp_asn": "65001", "ipv4_enabled": True, "bgp_neighbor_ipv4": "10.0.0.254"},
+            ospf_config={"area_id": "0.0.0.0", "ipv4_enabled": True},
+            isis_config={"area_id": "49.0001", "system_id": f"0000.0000.000{n}", "ipv4_enabled": True},
+            vxlan_config={"tunnels": [{"vni": n, "remote_peers": ["192.0.2.9"]}]})
+    def shown():
+        return [table.rowCount() for table in (dt.bgp_table, dt.ospf_table, dt.isis_table, dt.vxlan_table)]
+    dt.update_device_table(w.all_devices); w._update_protocol_tables(); pump(.5)
+    before = shown()
+    dt.devices_table.selectRow(0)
+    def todo(dialog):
+        for name in ("BGP", "OSPF", "IS-IS", "VXLAN"):
+            dialog._proto_checks[name].click()
+        click_apply(dialog)
+    in_the_dialog(todo)
+    say(before=before, after=shown(), left=rows(dt.bgp_table)[0][0])
+    """)
+    assert out["before"] == [2, 2, 2, 2]
+    assert out["after"] == [1, 1, 1, 1] and out["left"] == "device2"
+
+
 def test_what_is_not_ticked_stays_as_it_is():
     out = run("""
     d = add(1, protocols=["BGP"], bgp_config={"bgp_asn": "65001"})
