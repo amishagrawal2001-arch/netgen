@@ -476,6 +476,18 @@ def test_unbind_says_when_linux_did_not_get_the_card_back(server):
     assert "server reboot" in r.get_json()["message"]
 
 
+@pytest.mark.parametrize("action", ["bind", "unbind"])
+def test_a_failed_bind_or_unbind_names_the_reason(server, action):
+    """The page said only "Binding failed"."""
+    server.host.answer(
+        server.script, action, code=1,
+        out="\x1b[0;34m[INFO]\x1b[0m Working on it...\n"
+            "\x1b[0;31m[✗]\x1b[0m IOMMU is off on this server.\n")
+    r = post(server, f"/api/dpdk/{action}", {"pci": "0000:2b:00.0"})
+    assert r.status_code == 500 and r.get_json()["success"] is False
+    assert r.get_json()["message"] == "IOMMU is off on this server."
+
+
 # ---- the bind script must not drop other cards ----
 
 SCRIPT = os.path.join(os.path.dirname(os.path.dirname(__file__)),

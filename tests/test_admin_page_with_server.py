@@ -224,3 +224,55 @@ def test_a_second_dpdk_install_asks_and_still_builds_again(server, busy):
                 ([first] if busy else []) + [{"json": {"ok": True}}]})
     assert out[-1].get("rebuild") is True
     assert (out[-1].get("force") is True) is busy
+
+
+OFF = {"enabled": False, "requested": False,
+       "details": "IOMMU not enabled in kernel (required for vfio-pci)"}
+
+
+def dpdk_part(cards, iommu):
+    """What the page says about DPDK, and what pressing Bind does."""
+    return run_page("""
+        const said = [t.text('#p-dpdk'), t.text('#dpdk-line')];
+        await t.click('button[data-act="bind"]');
+        return [...said, t.$('#ask').open ? 'asks' : t.toasts().pop(),
+                t.posts('/api/dpdk/bind').length];
+    """, cards=cards, health_answer=health(iommu=iommu))
+
+
+def test_dpdk_is_not_called_ready_while_no_card_can_be_bound():
+    """A virtual machine, or a server with IOMMU off: the page said "Ready for
+    fast traffic", and Bind failed without a reason."""
+    pill, line, said, sent = dpdk_part([card()], OFF)
+    assert pill == "Needs IOMMU"
+    assert "The software is ready, but DPDK cannot take a card yet." in line
+    assert "Turn it on" in line and "Ready for fast traffic" not in line
+    assert said.startswith("DPDK cannot take ens2f0 yet. IOMMU is off")
+    assert sent == 0
+
+    pill, line, said, sent = dpdk_part([card()], dict(OFF, requested=True))
+    assert pill == "Needs IOMMU" and "BIOS" in line and "BIOS" in said
+
+
+def test_dpdk_is_ready_where_the_cards_need_no_iommu():
+    nvidia = card("ens9", "0000:5e:00.0", "mlx5_core", vendor="Mellanox")
+    out = run_page("return [t.text('#p-dpdk'), t.text('#dpdk-line')];",
+                   cards=[nvidia], health_answer=health(iommu=OFF))
+    assert out == ["Ready", "Ready for fast traffic."]
+    pill, line, said, _ = dpdk_part(
+        [card()], {"enabled": True, "requested": True, "details": "on"})
+    assert (pill, line, said) == ("Ready", "Ready for fast traffic.", "asks")
+    pill, line, said, _ = dpdk_part([card(), nvidia], OFF)
+    assert "cannot take every card yet" in line
+
+
+def test_a_failed_bind_says_why():
+    from utils.dpdk_bind_safety import script_errors
+    said = ("\x1b[0;34m[INFO]\x1b[0m Binding 0000:3b:00.0 (Broadcom)...\n"
+            "\x1b[0;31m[✗]\x1b[0m Failed to bind to vfio-pci\n"
+            "\x1b[0;31m[✗]\x1b[0m Recent kernel messages:\n"
+            "\x1b[0;31m[✗]\x1b[0m   vfio-pci: probe failed with error -22\n"
+            "\x1b[0;31m[✗]\x1b[0m Nothing was changed.\n")
+    assert script_errors(said) == ("Failed to bind to vfio-pci. "
+                                   "Nothing was changed.")
+    assert script_errors("") == script_errors(None) == ""

@@ -368,3 +368,18 @@ def protected_iface(names: Iterable[str],
         if name and name in management:
             return name
     return None
+
+
+def script_errors(output):
+    """The error lines of dpdk_bind.sh as one text for people, or "".
+
+    The script writes them to its normal output, between the steps that it
+    reports, and in colour."""
+    found = []
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", output or "").splitlines():
+        # Indented ones are kernel messages, which stay in the output.
+        m = re.match(r"\[✗\] (\S.*)", line.strip("\r"))
+        if m and not m.group(1).endswith(":"):
+            text = m.group(1).rstrip()
+            found.append(text if text[-1] in ".!?" else text + ".")
+    return " ".join(found)

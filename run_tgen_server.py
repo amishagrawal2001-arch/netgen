@@ -31,7 +31,7 @@ from utils.stream_database import StreamDatabase
 from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import ensure_dhcp_services, stop_dhcp_services
-from utils.dpdk_bind_safety import DPDK_DRIVERS
+from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
 from utils import docker_outage, vxlan as vxlan_utils
 from utils import admin_status
 from utils import host_packages as _host_packages
@@ -20065,7 +20065,8 @@ def dpdk_bind():
                          pci=pci)
             return jsonify({
                 "success": False,
-                "message": result.stderr or "Binding failed",
+                "message": (script_errors(result.stdout)
+                            or result.stderr or "Binding failed"),
                 "output": result.stdout
             }), 500
 
@@ -20245,7 +20246,8 @@ def dpdk_unbind():
                          rc="failed", pci=pci)
             return jsonify({
                 "success": False,
-                "message": result.stderr or "Unbinding failed",
+                "message": (script_errors(result.stdout)
+                            or result.stderr or "Unbinding failed"),
                 "output": result.stdout
             }), 500
         
@@ -27763,11 +27765,19 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const isNvidia = (i) => /^mlx[45]_core$/i.test(i.driver || i.kernel_driver || '');
     // Only cards that must leave their Linux driver need vfio and IOMMU. null: cards not loaded yet.
     const needsVfio = () => !cards.length ? null : cards.some(i => !isNvidia(i) && !isManagement(i) && !hasNoDpdkDriver(i));
+    // Why DPDK can take no such card, or ''. The software can be complete all the same.
+    function iommuMissing(d) {
+      const io = (d || {}).iommu || {};
+      if (io.enabled !== false) return '';
+      return io.requested ? 'IOMMU is asked for at boot, but it is off. Turn on VT-d or AMD-Vi in the BIOS.'
+        : 'IOMMU is off on this server. Turn it on under "DPDK (fast traffic)", then reboot the server.';
+    }
 
     function renderDpdk(d) {
       const s = dpdkState(d), k = d.dpdk || {}, h = d.hugepages || {}, vendor = k.vendor_copy;
-      setPill($('p-dpdk'), s.level, s.pill);
-      setText($('dpdk-line'), s.line);
+      const blocked = s.ready && needsVfio() ? iommuMissing(d) : '';
+      setPill($('p-dpdk'), blocked ? 'warn' : s.level, blocked ? 'Needs IOMMU' : s.pill);
+      setText($('dpdk-line'), blocked ? `The software is ready, but DPDK cannot take ${cards.some(isNvidia) ? 'every' : 'a'} card yet. ${blocked}` : s.line);
       const versionNote = k.version_mismatch ? tone('warn', `, netgen needs ${k.target_version || 'another version'}`) : '';
       setHtml($('dpdk-libs'), (s.libs ? `Version ${escapeHtml(k.version || 'not known')}${versionNote}` : 'Not installed')
         + (vendor ? `<br><span class="small">Also here: version ${escapeHtml(vendor.version || 'not known')} from the card maker (${escapeHtml(vendor.path)})</span>` : ''));
@@ -28097,6 +28107,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
 
     async function bindInterface(i) {
       const n = cardLabel(i), told = toldStreams(streamsOn(cardName(i)).length);
+      const blocked = isNvidia(i) ? '' : iommuMissing(health);
+      if (blocked) { toast(`DPDK cannot take ${n} yet. ${blocked}`, true); return; }
       if (!await ask({
         title: `Bind ${n} to DPDK?`, ok: 'Bind to DPDK', danger: true,
         lines: ['Linux cannot use this card until you give it back. This stays so after a reboot.', ...lossLines(i),

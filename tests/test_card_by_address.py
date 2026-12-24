@@ -228,7 +228,10 @@ def test_a_card_that_vfio_does_not_take_is_not_touched(linux):
     """A virtual machine without an IOMMU. The card used to be unbound first
     and came back without its addresses."""
     r, commands = script(linux, f"bind_to_dpdk {VM} --force")
-    assert "is not in an IOMMU group" in r.stdout + r.stderr
+    assert cards.script_errors(r.stdout) == (
+        f"DPDK cannot take {VM} yet: it is not in an IOMMU group, because "
+        f"IOMMU is off on this server. Turn IOMMU on, reboot the server and "
+        f"bind the card again. Nothing was changed.")
     assert r.returncode == 1
     assert [c for c in commands if not c.startswith("modprobe")] == []
 

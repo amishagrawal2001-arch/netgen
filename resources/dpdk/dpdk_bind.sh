@@ -292,8 +292,11 @@ bind_to_dpdk() {
     fi
     
     if [[ -z "$iommu_group" ]]; then
-        log_error "Device $pci is not in an IOMMU group"
-        log_error "This usually means IOMMU is not properly enabled or device is not supported"
+        if [[ -n "$(ls -A /sys/class/iommu 2>/dev/null)" ]]; then
+            log_error "DPDK cannot take $pci: it is not in an IOMMU group. Nothing was changed."
+        else
+            log_error "DPDK cannot take $pci yet: it is not in an IOMMU group, because IOMMU is off on this server. Turn IOMMU on, reboot the server and bind the card again. Nothing was changed."
+        fi
         log_info "Check IOMMU status: grep -i iommu /proc/cmdline"
         log_info "Check IOMMU groups: find /sys/kernel/iommu_groups/ -name \"$pci\""
         return 1
