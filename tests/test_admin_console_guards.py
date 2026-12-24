@@ -35,9 +35,37 @@ def test_default_routes_of_both_families_are_protected(server):
     server.host.default4 = (
         "default proto static metric 100 \\\tnexthop via 10.0.0.1 dev eno1 "
         "weight 1 \\\tnexthop via 10.1.0.1 dev eno2 weight 1\n")
-    server.host.default6 = "default via fe80::1 dev ens9 proto ra\n"
+    server.host.default6 = "default via fe80::1 dev ens9 proto static\n"
     cards = collect_management_ifaces()
     assert set(cards) == {"eno1", "eno2", "ens9"}
+
+
+RA = "default via fe80::{0} dev {1} proto ra metric 1024 pref medium\n"
+
+
+def test_a_route_that_a_router_announced_counts_only_alone(server):
+    """Every IPv6 router on a test network announces one, as soon as the test
+    card is up. The card could then no longer be used for anything."""
+    server.host.default6 = RA.format(1, "ens2f0") + RA.format(2, "ens9")
+    assert set(collect_management_ifaces()) == {"eno1"}
+    # One that somebody set counts, also when it is IPv6.
+    server.host.default4 = ""
+    server.host.default6 += "default via fe80::3 dev eno1 metric 1024\n"
+    assert set(collect_management_ifaces()) == {"eno1"}
+    # Nothing else is there: each of them can be the way to the server.
+    server.host.default6 = RA.format(1, "ens2f0") + RA.format(2, "ens9")
+    cards = collect_management_ifaces()
+    assert set(cards) == {"ens2f0", "ens9"}
+    assert "no other default route" in cards["ens2f0"]
+
+
+def test_who_comes_in_over_ipv6_keeps_that_card(server):
+    server.host.default6 = RA.format(1, "ens2f0")
+    server.host.addresses["2001:db8::6/64"] = "ens2f0"
+    server.host.routes["2001:db8::77"] = "ens2f0"
+    assert collect_management_ifaces(
+        remote_addr="2001:db8::77", local_addr="2001:db8::6")["ens2f0"] == (
+        "you are connected to the server through it")
 
 
 def test_the_card_of_this_connection_is_protected(server):
@@ -257,7 +285,10 @@ def test_the_other_port_of_the_management_card_is_a_test_port(server):
     assert r.get_json()["type_to_confirm"] == "eno1"
 
 
-def test_test_cards_work_without_force(server, sys_class_net):
+@pytest.mark.parametrize("router", ["", RA.format(1, "ens2f0")],
+                         ids=["ipv4", "ipv6-router"])
+def test_test_cards_work_without_force(server, sys_class_net, router):
+    server.host.default6 = router
     server.host.answer("ip", "link", "set")
     server.host.answer("ip", "addr", "del")
     assert post(server, "/api/dpdk/bind",
@@ -269,6 +300,8 @@ def test_test_cards_work_without_force(server, sys_class_net):
         "iface": "ens2f0", "action": "remove", "address": "10.0.0.6",
         "prefix_len": 24})
     assert r.status_code == 200
+    # What a stop of the traffic and a removed device clean up goes by this.
+    assert server.srv._server_needs(["ens2f0", "eno1"]) == {"eno1"}
 
 
 def test_switching_the_management_card_on_is_never_refused(

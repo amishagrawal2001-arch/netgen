@@ -277,7 +277,7 @@ def test_every_own_call_has_the_login():
                         called[-1] in ("get", "post", "put", "delete",
                                        "request")), (
                 f"{file.name}:{node.lineno}")
-    assert calls == 8
+    assert calls == 7
 
 
 def test_own_calls_do_not_go_to_the_proxy_of_the_company(

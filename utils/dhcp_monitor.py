@@ -756,6 +756,12 @@ class DHCPClientMonitor:
 
                     if snapshot.get("dhcp_state") == "Leased" and snapshot.get("dhcp_running"):
                         self._note_leased(device_id)
+                        try:
+                            dhcp_utils.move_late_default_route(device_id, interface)
+                        except Exception as exc:
+                            logger.warning(
+                                "[DHCP MONITOR] default route of %s not checked: %s",
+                                device_id, exc)
                         continue
 
                     # v0.5.229 (audit B1): don't tear down a dhclient

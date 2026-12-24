@@ -73,11 +73,11 @@ def test_names_from_a_form_may_be_empty_or_padded():
 # ───────────────────────────────────────────── default routes
 def test_default_route_card_is_read_from_ip_route():
     assert collect_default_route_ifaces(
-        run=ip(show_default=DEFAULT)) == {"eno1"}
+        run=ip(show_default=DEFAULT)) == {"eno1": DEFAULT_ROUTE}
 
 
 def test_a_server_without_a_default_route_has_none():
-    assert collect_default_route_ifaces(run=ip()) == set()
+    assert collect_default_route_ifaces(run=ip()) == {}
 
 
 def test_a_command_that_fails_is_not_the_same_as_no_route():

@@ -680,6 +680,24 @@ def _migrate_dhcp_route_to_vrf(
     return True
 
 
+def move_late_default_route(device_id: str, interface: str) -> None:
+    """Move the default route of a lease that came when start_dhcp_client no
+    longer waited for it. dhclient put it into the server's own table, where
+    it can take the server's answers away over the device's card."""
+    from utils.dpdk_bind_safety import IF_INET6, collect_default_gateways
+    from utils.frr_docker import is_in_table_of
+    interface = _normalize_iface_name(interface)
+    if not is_in_table_of(interface, device_id):
+        return
+    families = [("ipv4", "-4")]
+    if os.path.exists(IF_INET6):
+        families.append(("ipv6", "-6"))
+    for family, flag in families:
+        for gateway in collect_default_gateways(interface, flag):
+            _migrate_dhcp_route_to_vrf(
+                device_id, interface, gateway, family=family)
+
+
 def _resolve_device_vrf(device_id: str) -> Optional[str]:
     """Return the VRF name for a device if one exists on the host.
 
@@ -3882,6 +3900,22 @@ def stop_dhcp_client(device_db, device_id: str, interface: str, container=None) 
     """
     # v0.5.221: normalize display form vlan200@ens2f0np0 → vlan200.
     interface = _normalize_iface_name(interface)
+    # Every way to stop a client ends here. Its container goes; the server
+    # keeps its address.
+    from utils.frr_docker import is_the_servers
+    if is_the_servers(interface, device_id):
+        logger.error(
+            "[DHCP] %s keeps its addresses: the server is reached over it",
+            interface,
+        )
+        _update_device_db(device_db, device_id, {
+            "dhcp_state": "Stopped", "dhcp_running": False,
+            "dhcp_lease_expires": None,
+            **dict.fromkeys((
+                "dhcp_last_error", "dhcp_lease_ip", "dhcp_lease_mask",
+                "dhcp_lease_gateway", "dhcp_lease_subnet", "dhcp_lease_ip6",
+                "dhcp_lease_prefix6", "dhcp_lease_gateway6"), "")})
+        return {"success": True}
     # v0.5.229 (audit B2): pidfile shape mismatch. start_dhcp_client
     # writes `dhclient-{iface}-ipv4.pid` (line 1399); the release
     # here previously read `dhclient-{iface}.pid` (no suffix), so
@@ -5495,6 +5529,16 @@ def stop_dhcp_server(device_db, device_id: str, interface: str, container=None) 
         logger.warning("[DHCP] Failed to remove dnsmasq config: %s", exc)
         failures.append(f"remove dnsmasq config: {exc}")
 
+    from utils.frr_docker import is_the_servers
+    if is_the_servers(interface, device_id):
+        # Its address or its network can be one of those below.
+        logger.error(
+            "[DHCP] %s keeps its addresses and routes: the server is "
+            "reached over it", interface,
+        )
+        networks, ipv6_gateway_routes, ipv6_subnets = None, [], []
+        ipv6_server_ip, dhcp_cfg = "", {}
+
     # v0.5.219 (audit fix C1): resolve the device's VRF once so the
     # route removals below can also clean up the VRF-scoped mirror
     # copies that ``_add_route_and_vrf_copy`` installed in v0.5.218.
@@ -5618,7 +5662,7 @@ def stop_dhcp_server(device_db, device_id: str, interface: str, container=None) 
             # keeps this safe: only removes addresses that both match
             # a candidate AND currently exist on the parent.
             _parent6 = _iface_parent(interface, container=container)
-            if _parent6:
+            if _parent6 and not is_the_servers(_parent6):
                 _parent6_removed = _remove_matching_ipv6_anchors(
                     _parent6, _v6_candidates, container=container,
                 )
@@ -5680,7 +5724,7 @@ def stop_dhcp_server(device_db, device_id: str, interface: str, container=None) 
         # the parent (management, etc.) is not a candidate and
         # stays put.
         _parent = _iface_parent(interface, container=container)
-        if _parent:
+        if _parent and not is_the_servers(_parent):
             _parent_removed = _remove_matching_ipv4_anchors(
                 _parent, _candidate_anchors, container=container,
             )
@@ -5889,6 +5933,18 @@ def _ensure_dhcp_services_locked(
     if not dhcp_config:
         return {"success": False, "error": "No DHCP configuration provided"}
     mode = (dhcp_config.get("mode") or "").lower()
+
+    # Every way to start DHCP ends here. A client takes the addresses off
+    # the interface, a server replaces the routes to its pools.
+    from utils.frr_docker import is_the_servers
+    if is_the_servers(_normalize_iface_name(interface), device_id):
+        error_msg = (f"the server itself is reached over {interface}, so no "
+                     f"DHCP {mode} runs there")
+        logger.error(f"[DHCP] {device_id}: {error_msg}")
+        _update_device_db(device_db, device_id, {
+            "dhcp_state": "Failed", "dhcp_running": False,
+            "dhcp_last_error": error_msg})
+        return {"success": False, "error": error_msg}
 
     # v0.5.229 (audit U server-6): stop the OTHER mode's daemons
     # before starting this mode. Pre-fix, flipping server→client

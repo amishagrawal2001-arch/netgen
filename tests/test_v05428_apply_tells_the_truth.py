@@ -209,7 +209,8 @@ def test_device_apply_on_a_kernel_without_vrf(rig):
     def start(device_id, _config):
         manager = MagicMock(**{"_vrf_name.return_value": "vrf-x", "_vrf_table.return_value": 1000})
         refused = subprocess.CompletedProcess([], 2, "", "Error: Unknown device type.")
-        with patch.object(frr_docker.subprocess, "run", return_value=refused):
+        with patch.object(frr_docker.subprocess, "run", return_value=refused), \
+             patch.object(frr_docker, "_server_is_reached_over", return_value=False):
             assert CREATE_VRF(manager, device_id, "ngt0") is None
         rig.docker[STATIC] = rig.container
         return STATIC
@@ -217,6 +218,42 @@ def test_device_apply_on_a_kernel_without_vrf(rig):
     rig.mgr.start_frr_container.side_effect = start
     warnings, _body_ = _apply(rig)
     assert warnings == {"no_vrf": "OSPF and IS-IS cannot run: this server's kernel has no VRF support"}
+
+
+@pytest.mark.parametrize("docker_has_it", [False, True], ids=["new", "running"])
+def test_device_apply_says_that_the_card_stays_out_of_the_table(real, docker_has_it):
+    """The server is reached over the card, so the device gets no routing
+    table of its own. Each Apply says so, not only the first."""
+    ran = []
+
+    def run(cmd, **_kw):
+        ran.append(" ".join(cmd))
+        return subprocess.CompletedProcess(cmd, 1, "", "no such link")
+
+    if not docker_has_it:
+        real.docker.clear()
+        real.mgr.start_frr_container.side_effect = None
+    manager = MagicMock(**{"_vrf_name.return_value": "vrf-x", "_vrf_table.return_value": 1000})
+
+    def create_vrf(_self, device_id, iface, **_kw):
+        with patch.object(frr_docker.subprocess, "run", side_effect=run):
+            return CREATE_VRF(manager, device_id, iface)
+
+    def new_container(self, device_id, _config):
+        self._create_vrf(device_id, "ngt0")
+        real.docker[STATIC] = real.container
+        return STATIC
+
+    with patch.object(REAL_MANAGER, "_create_vrf", create_vrf), \
+         patch.object(REAL_MANAGER, "start_frr_container", new_container), \
+         patch.object(frr_docker, "_server_is_reached_over", return_value=True):
+        for _again in range(2):
+            warnings = _apply(real)[0]
+            assert warnings == {"no_vrf": (
+                "OSPF and IS-IS cannot run: the server itself is reached over ngt0, "
+                "so the device gets no routing table (VRF) of its own")}
+    # BGP and OSPF go into any VRF that is there, also into an empty one.
+    assert ran and not [c for c in ran if "add" in c.split()]
 
 
 def test_device_start_names_the_reason_in_plain_words(rig):

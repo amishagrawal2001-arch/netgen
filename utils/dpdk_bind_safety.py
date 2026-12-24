@@ -6,7 +6,9 @@ Operators have locked themselves out of a server this way more than once.
 
 A card is protected when
 
-  * the server's default route (IPv4 or IPv6) goes over it,
+  * the server's default route (IPv4 or IPv6) goes over it. One that an
+    IPv6 router announced counts only when the server has no other: every
+    router on a test network announces one,
   * the connection this request came in on goes over it, or
   * an SSH session that started the server goes over it,
 
@@ -157,14 +159,34 @@ def ifaces_for_pci(pci: Optional[str]) -> Set[str]:
             f"the interface name of {pci} could not be read: {exc}") from exc
 
 
-def collect_default_route_ifaces(run=None) -> Set[str]:
-    """Interfaces of every default route, IPv4 and IPv6."""
-    out = set(_devs(_ip(["-o", "route", "show", "default"], run)))
+def collect_default_route_ifaces(run=None) -> Dict[str, str]:
+    """{interface: why it counts} for the default routes, IPv4 and IPv6."""
+    set_here = _devs(_ip(["-o", "route", "show", "default"], run))
+    announced: List[str] = []
     # Without IPv6 in the kernel the second command fails, and there is
     # nothing to protect.
     if os.path.exists(IF_INET6):
-        out |= set(_devs(_ip(["-6", "-o", "route", "show", "default"], run)))
-    return out
+        for line in _ip(["-6", "-o", "route", "show", "default"],
+                        run).splitlines():
+            by_router = "proto ra" in " ".join(line.split())
+            (announced if by_router else set_here).extend(_devs(line))
+    if set_here:
+        return dict.fromkeys(set_here, DEFAULT_ROUTE)
+    return dict.fromkeys(announced, ANNOUNCED_ROUTE)
+
+
+def _gateways(text: str) -> List[str]:
+    words = text.replace("\\", " ").split()      # -o: one line for each route
+    return [words[i + 1] for i, word in enumerate(words[:-1]) if word == "via"]
+
+
+def collect_default_gateways(iface: Optional[str] = None, family: str = "-4",
+                             run=None) -> List[str]:
+    """The routers of every default route in the server's own table, or of
+    those that go over ``iface``."""
+    over = ["dev", iface] if iface else []
+    return _gateways(_ip([family, "-o", "route", "show", "default", *over],
+                         run))
 
 
 def _clean_address(address: Optional[str]) -> str:
@@ -220,6 +242,8 @@ def collect_ssh_client_iface(ssh_client_env: Optional[str],
 
 
 DEFAULT_ROUTE = "the server's default route goes over it"
+ANNOUNCED_ROUTE = ("the server has no other default route than the one that "
+                   "an IPv6 router announced on it")
 THIS_CONNECTION = "you are connected to the server through it"
 SSH_SESSION = "an SSH session goes over it"
 
@@ -253,8 +277,8 @@ def collect_management_ifaces(
     ssh = collect_ssh_client_iface(ssh_client_env, run)
     if ssh:
         tops.setdefault(ssh, SSH_SESSION)
-    for iface in sorted(collect_default_route_ifaces(run)):
-        tops.setdefault(iface, DEFAULT_ROUTE)
+    for iface, why in sorted(collect_default_route_ifaces(run).items()):
+        tops.setdefault(iface, why)
     tops.pop("lo", None)
 
     out = dict(tops)

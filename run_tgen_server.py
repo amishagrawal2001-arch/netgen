@@ -1107,27 +1107,19 @@ def _device_card_refusal(card, vlan, device_id):
     a VLAN of that name, on this card or on another one: the container of
     the device goes by the name.
     """
-    from utils.dpdk_bind_safety import SYS_NET
-    if not vlan or vlan == "0":
-        refusal = _management_card_refusal("device", card)
-        if not refusal:
-            return None
-        # Already in the routing table of this device: nobody reaches the
-        # server over it. Its DHCP client can leave a default route behind,
-        # and that must not stop a second Apply.
-        from utils.frr_docker import FRRDockerManager
-        try:
-            table = os.path.basename(os.readlink(
-                f"{SYS_NET}/{_main_card_name(card)}/master"))
-            if table == FRRDockerManager._vrf_name(None, device_id):
-                return None
-        except OSError:
-            pass
-        refusal["error"] += " Use another card, or a VLAN on this one."
-        return refusal
-    refusal = _management_card_refusal("device", f"vlan{vlan}")
-    if refusal:
-        refusal["error"] += " Use another VLAN."
+    whole = not vlan or vlan == "0"
+    name = card if whole else f"vlan{vlan}"
+    refusal = _management_card_refusal("device", name)
+    if not refusal:
+        return None
+    # Already in the routing table of this device: nobody reaches the
+    # server over it. Its DHCP client can leave a default route behind,
+    # and that must not stop a second Apply.
+    from utils.frr_docker import is_in_table_of
+    if is_in_table_of(_main_card_name(name), device_id):
+        return None
+    refusal["error"] += (" Use another card, or a VLAN on this one." if whole
+                         else " Use another VLAN.")
     return refusal
 
 
@@ -8986,6 +8978,19 @@ def _vlan_alt_name(vlan_id, parent_iface):
     return f"vlan{vlan_id}-{parent_iface[:max_parent_len]}"
 
 
+def _interface_of_device(device):
+    """The interface Apply made for this row, which holds the card and the
+    VLAN apart. Never the one in its dhcp_config: anybody can write there."""
+    from utils.dhcp import _iface_parent
+    card = str(device.get("interface") or "").strip().strip('"').rstrip(",")
+    card = (card.rsplit(":", 1)[-1].split() or [""])[-1]
+    vlan = str(device.get("vlan") or "0")
+    if not card or vlan == "0" or "@" in card:
+        return card
+    names = [f"vlan{vlan}", _vlan_alt_name(vlan, card)]
+    return next((n for n in names if _iface_parent(n) == card), names[0])
+
+
 def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
     """Delete leaked vlan<id>[-<parent>] sub-interfaces when no device
     still claims them.
@@ -9328,7 +9333,9 @@ def remove_device():
                     # have (may be empty — that's fine, the intersection
                     # gate in _remove_matching_ipv4_anchors makes this
                     # safe against overshooting).
-                    if dhcp_mode_remove == "server" and iface_name:
+                    from utils.frr_docker import is_the_servers
+                    if dhcp_mode_remove == "server" and iface_name and not is_the_servers(
+                            iface_name.split("@")[0], device_id):
                         try:
                             from utils import dhcp as _dhcp
                             _candidates = _dhcp._collect_ipv4_anchor_candidates(dhcp_cfg_for_remove)
@@ -9912,7 +9919,7 @@ def restart_dhcp_service():
             "error": f"Device '{device.get('device_name') or device_id}' "
                      f"has no DHCP mode configured — nothing to restart."
         }), 400
-    interface = device.get("interface") or dhcp_cfg.get("interface") or ""
+    interface = _interface_of_device(device)
     if not interface:
         return jsonify({"error": "Device has no interface — cannot restart DHCP."}), 400
     try:
@@ -13729,8 +13736,7 @@ def remove_vxlan_tunnel():
         device_id = data.get("device_id")
         device_name = data.get("device_name", "")
         vni = data.get("vni")
-        vxlan_config = data.get("vxlan_config", {})
-        
+
         if not device_id:
             return jsonify({"error": "Missing device_id"}), 400
         
@@ -13743,6 +13749,21 @@ def remove_vxlan_tunnel():
         device_info = device_db.get_device(device_id)
         if not device_info:
             return jsonify({"error": f"Device {device_name} not found in database"}), 404
+
+        # The tunnel as it was applied. The request could name any interface.
+        current_vxlan_config = device_info.get("vxlan_config") or {}
+        if isinstance(current_vxlan_config, str):
+            try:
+                current_vxlan_config = json.loads(current_vxlan_config)
+            except Exception:
+                current_vxlan_config = {}
+        if not isinstance(current_vxlan_config, dict):
+            current_vxlan_config = {}
+        vxlan_config = next(
+            (tunnel for tunnel in current_vxlan_config.get("tunnels", [current_vxlan_config])
+             if isinstance(tunnel, dict) and str(tunnel.get("vni")) == str(vni)), {})
+        if vxlan_config:
+            vni = vxlan_config["vni"]
         
         # Get FRR container info
         from utils.frr_docker import FRRDockerManager
@@ -13771,15 +13792,6 @@ def remove_vxlan_tunnel():
         
         # Remove tunnel from device's vxlan_config in database
         try:
-            current_vxlan_config = device_info.get("vxlan_config", {})
-            
-            # Parse if string
-            if isinstance(current_vxlan_config, str):
-                try:
-                    current_vxlan_config = json.loads(current_vxlan_config) if current_vxlan_config else {}
-                except Exception:
-                    current_vxlan_config = {}
-            
             # Handle multiple tunnels format
             if isinstance(current_vxlan_config, dict) and "tunnels" in current_vxlan_config:
                 tunnels = current_vxlan_config.get("tunnels", [])
@@ -17048,7 +17060,7 @@ def import_devices():
 
     Accepts the same shape /api/devices/export emits: a top-level
     object with a `devices` array. Each entry is re-applied via the
-    existing /api/device/apply pipeline (one POST per device, in
+    existing /api/device/apply pipeline (one call per device, in
     sequence) so all the validation, VLAN provisioning, VRF wiring,
     FRR-container start, and DHCP lease acquisition happen exactly
     as they would for a manual add.
@@ -17067,9 +17079,7 @@ def import_devices():
         failed = 0
         errors = []
 
-        # We re-enter apply_device() in-process by POSTing to the
-        # local Flask server — avoids duplicating the apply pipeline
-        # but adds an HTTP hop. For typical batches this is fine.
+        auth = request.headers.get("Authorization")
         for entry in devices:
             if not isinstance(entry, dict):
                 failed += 1
@@ -17079,27 +17089,32 @@ def import_devices():
             # others 'IPv4') to the /api/device/apply schema. Most
             # fields already match; we map the few that diverge.
             apply_payload = dict(entry)
+            # A file must not answer the questions that Apply has for people.
+            for answer in ("force", "confirm"):
+                apply_payload.pop(answer, None)
             apply_payload.setdefault("ipv4", entry.get("ipv4_address", ""))
             apply_payload.setdefault("ipv6", entry.get("ipv6_address", ""))
             try:
-                r = own_calls.post(
-                    f"{_SELF_URL}/api/device/apply",
+                # As clear_all does it: Apply must see who asks, and which
+                # address of this server they use.
+                r = app.test_client().post(
+                    "/api/device/apply",
                     json=apply_payload,
-                    timeout=60,
+                    headers={"Authorization": auth} if auth else {},
+                    environ_base={
+                        "REMOTE_ADDR": request.remote_addr or "",
+                        "werkzeug.socket": request.environ.get("werkzeug.socket")},
                 )
+                answer = r.get_json(silent=True) or {}
                 if r.status_code == 200:
                     imported += 1
-                    for warning in (r.json() or {}).get("warnings") or []:
+                    for warning in answer.get("warnings") or []:
                         errors.append(f"{entry.get('device_name') or entry.get('device_id')}: "
                                       f"{warning.get('message')}")
                 else:
                     failed += 1
                     name = entry.get("device_name") or entry.get("device_id") or "?"
-                    msg = ""
-                    try:
-                        msg = (r.json() or {}).get("error") or r.text[:120]
-                    except Exception:
-                        msg = r.text[:120]
+                    msg = answer.get("error") or r.get_data(as_text=True)[:120]
                     errors.append(f"{name}: HTTP {r.status_code} {msg}")
             except Exception as exc:
                 failed += 1
@@ -31033,6 +31048,35 @@ def evpn_type2_list():
 # Type-5. We inject the prefixes; FRR does the BGP advertisement.
 
 
+def _routes_that_cut_us_off(base_prefix, prefix_len, count, vrf_table):
+    """Why these routes must not go into the table that the server answers
+    with, or "". In the table of a device's VRF they may be anything."""
+    # none, default, main and local; True counts as a number in Python
+    if type(vrf_table) is int and vrf_table not in (0, 253, 254, 255):
+        return ""
+    import ipaddress
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, _clean_address, collect_default_gateways)
+    from utils.evpn_inject import generate_prefix_range_v4
+    first = generate_prefix_range_v4(base_prefix, prefix_len, 1)[0]
+    start = int(ipaddress.ip_network(first).network_address)
+    end = start + count * 2 ** (32 - prefix_len)
+    ours = {_clean_address(request.remote_addr): "the address you are connected from"}
+    try:
+        for gateway in collect_default_gateways():
+            ours.setdefault(gateway, "the router that this server answers through")
+    except SafetyCheckError as exc:
+        logging.warning(f"[EVPN TYPE-5 INJECT] the router is not known: {exc}")
+    for address, what in ours.items():
+        ip = ipaddress.ip_address(address) if address else None
+        if ip is not None and ip.version == 4 and not ip.is_loopback \
+                and start <= int(ip) < end:
+            return (f"These routes would cover {address}, {what}, and cut it "
+                    f"off. Give the table of a device's VRF, or use other "
+                    f"prefixes.")
+    return ""
+
+
 @app.route("/api/evpn/type5/inject", methods=["POST"])
 @require_role("operator")
 def evpn_type5_inject():
@@ -31061,6 +31105,12 @@ def evpn_type5_inject():
                                   "prefix_len, or count"}), 400
     try:
         from utils.evpn_inject import inject_type5
+        reason = _routes_that_cut_us_off(
+            base_prefix, prefix_len, count, body.get("vrf_table"))
+        if reason:
+            return _refused("evpn_type5_inject", [{
+                "error": reason, "code": "CUTS_SERVER_OFF",
+                "can_force": False}], dev)
         result = inject_type5(
             dev=dev,
             base_prefix=base_prefix,

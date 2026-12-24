@@ -153,17 +153,55 @@ def _server_is_reached_over(iface_name: str) -> bool:
     when that can't be told."""
     from flask import has_request_context, request
     from utils.dpdk_bind_safety import (
-        SafetyCheckError, collect_management_ifaces, main_name,
+        SafetyCheckError, collect_address_iface, collect_management_ifaces,
+        main_name,
     )
+    remote = local = None
+    if has_request_context():
+        remote = request.remote_addr
+        try:
+            local = request.environ["werkzeug.socket"].getsockname()[0]
+        except Exception:
+            pass
+    connections = [(remote, local)]
+    ssh = os.environ.get("SSH_CONNECTION", "").split()
+    if len(ssh) == 4:       # client, its port, this server, port
+        connections.append((ssh[0], ssh[2]))
     try:
-        return (main_name(iface_name) or iface_name) in \
-            collect_management_ifaces(
-                remote_addr=request.remote_addr if has_request_context()
-                else None,
-                ssh_client_env=os.environ.get("SSH_CLIENT"))
+        name = main_name(iface_name) or iface_name
+        for remote, local in connections:
+            # The device's address is on the card by now, so a caller in
+            # that network seems to come in over it. The address that was
+            # called tells the card; the caller's only when that is unknown.
+            known = collect_address_iface(local)
+            if name in collect_management_ifaces(
+                    remote_addr=None if known else remote,
+                    local_addr=local):
+                return True
+        return False
     except SafetyCheckError as exc:
         logger.warning(f"[VRF] could not check {iface_name}: {exc}")
         return True
+
+
+def is_in_table_of(iface_name: str, device_id: str) -> bool:
+    """Is the card or VLAN in this device's own routing table (VRF)? Then
+    nobody reaches the server over it, and a default route on it is one that
+    its DHCP client left behind."""
+    from utils import dpdk_bind_safety
+    try:
+        return os.path.basename(os.readlink(
+            f"{dpdk_bind_safety.SYS_NET}/{iface_name}/master"
+        )) == FRRDockerManager._vrf_name(None, device_id)
+    except OSError:
+        return False
+
+
+def is_the_servers(iface_name: str, device_id: str = "") -> bool:
+    """Must nothing be taken off this card or VLAN, because the server itself
+    is reached over it?"""
+    return not is_in_table_of(iface_name, device_id) \
+        and _server_is_reached_over(iface_name)
 
 
 def _strip_container_prefix(container_name: str) -> str:
@@ -1310,18 +1348,6 @@ class FRRDockerManager:
         vrf_name = self._vrf_name(device_id)
         vrf_table = self._vrf_table(device_id)
         try:
-            # 1. Create the VRF interface (idempotent)
-            create = subprocess.run(
-                ["ip", "link", "add", vrf_name, "type", "vrf", "table", str(vrf_table)],
-                capture_output=True, text=True,
-            )
-            if create.returncode != 0 and "File exists" not in create.stderr:
-                logger.error(f"[VRF] create {vrf_name} failed: {create.stderr.strip()}")
-                _VRF_ERRORS[device_id] = _vrf_reason(create.stderr)
-                return None
-            # 2. Bring the VRF up
-            subprocess.run(["ip", "link", "set", vrf_name, "up"],
-                           capture_output=True, text=True)
             # 3. Move the iface into the VRF (only if not already there)
             #    `ip link show <iface>` master field tells us current owner.
             show = subprocess.run(["ip", "-o", "link", "show", iface_name],
@@ -1340,6 +1366,20 @@ class FRRDockerManager:
                         f"the server itself is reached over {iface_name}, so "
                         f"the device gets no routing table (VRF) of its own")
                     return None
+            # 1. Create the VRF interface (idempotent). Not before the check:
+            #    BGP and OSPF go into any table that is there, also an empty one.
+            create = subprocess.run(
+                ["ip", "link", "add", vrf_name, "type", "vrf", "table", str(vrf_table)],
+                capture_output=True, text=True,
+            )
+            if create.returncode != 0 and "File exists" not in create.stderr:
+                logger.error(f"[VRF] create {vrf_name} failed: {create.stderr.strip()}")
+                _VRF_ERRORS[device_id] = _vrf_reason(create.stderr)
+                return None
+            # 2. Bring the VRF up
+            subprocess.run(["ip", "link", "set", vrf_name, "up"],
+                           capture_output=True, text=True)
+            if not already_in_vrf:
                 attach = subprocess.run(
                     ["ip", "link", "set", iface_name, "master", vrf_name],
                     capture_output=True, text=True,

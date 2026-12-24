@@ -173,16 +173,36 @@ def test_a_test_card_takes_a_device_as_before(lab, path, action):
 
 
 @BOTH
+@pytest.mark.parametrize("card, vlan", [("ens2f0", "0"), ("vlan30", "30")])
 def test_a_default_route_of_its_own_dhcp_client_stops_no_device(
-        lab, path, action):
+        lab, path, action, card, vlan):
     """dhclient puts it into the table of the server, not of the device."""
-    lab.host.default4 += "default via 192.0.2.254 dev ens2f0\n"
-    assert send(lab, path, OPERATOR, interface="ens2f0").status_code == 409
-    os.symlink("../vrf-d1", lab.host.net / "ens2f0" / "master")
-    assert send(lab, path, OPERATOR, interface="ens2f0").status_code != 409
+    more = {"interface": "ens2f0", "vlan": vlan, "ipv4": "192.0.2.1"}
+    if vlan != "0":
+        lab.host.on_top("vlan30", "ens2f0")
+        lab.vlans["vlan30"] = "ens2f0"
+    lab.host.default4 += f"default via 192.0.2.254 dev {card}\n"
+    assert send(lab, path, OPERATOR, **more).status_code == 409
+    os.symlink("../vrf-d1", lab.host.net / card / "master")
+    assert send(lab, path, OPERATOR, **more).status_code != 409
     # The table of another device says nothing about this one.
-    assert send(lab, path, OPERATOR, interface="ens2f0",
-                device_id="d2").status_code == 409
+    assert send(lab, path, OPERATOR, **more, device_id="d2").status_code == 409
+
+
+@BOTH
+def test_a_router_that_announces_itself_stops_no_device(lab, path, action):
+    """Every IPv6 router on a test network does that, and Linux then has a
+    default route over the test card."""
+    lab.host.default6 = "default via fe80::1 dev ens2f0 proto ra metric 1024\n"
+    more = {"interface": "ens2f0", "ipv4": "192.0.2.1"}
+    assert send(lab, path, OPERATOR, **more).status_code != 409
+    # Without an IPv4 one it can be the way to the server ...
+    v4, lab.host.default4 = lab.host.default4, ""
+    assert send(lab, path, OPERATOR, **more).status_code == 409
+    # ... and so can one that somebody set by hand.
+    lab.host.default4 = v4
+    lab.host.default6 = "default via fe80::1 dev ens2f0 proto static\n"
+    assert send(lab, path, OPERATOR, **more).status_code == 409
 
 
 def test_a_vlan_on_the_management_card_is_fine(lab):
@@ -231,6 +251,52 @@ def test_no_container_takes_the_way_to_the_server(lab, card, goes):
     assert (made, taken) == (
         ("vrf-d1", [f"ip link set {card} master vrf-d1"]) if goes
         else (None, []))
+
+
+def in_table(lab, card, remote="10.9.9.9", local="10.0.0.5"):
+    """Does the container's start take the card, for a caller at `remote`
+    who asked the server's address `local`?"""
+    lab.host.commands.clear()
+    manager = SimpleNamespace(_vrf_name=lambda _id: "vrf-d1",
+                              _vrf_table=lambda _id: 1001)
+    socket = SimpleNamespace(getsockname=lambda: (local, 5050))
+    with lab.srv.app.test_request_context(environ_base={
+            "REMOTE_ADDR": remote, "werkzeug.socket": socket}):
+        made = lab.manager._create_vrf(manager, "d1", card)
+    if not made:        # nor an empty table, that BGP would then go into
+        assert not [c for c in changes(lab) if "vrf-d1" in c]
+    return made == "vrf-d1"
+
+
+def test_the_address_that_was_called_tells_the_card(lab):
+    """The device's address is on the test card by then. A caller in the same
+    network seems to come in over that card, and the device got no table."""
+    lab.host.routes["10.0.0.77"] = "ens2f0"
+    assert in_table(lab, "ens2f0", remote="10.0.0.77")
+    assert not in_table(lab, "eno1", remote="10.0.0.77")
+    # When nobody knows the address that was called, the caller's counts.
+    assert not in_table(lab, "ens2f0", remote="10.0.0.77", local="10.0.0.99")
+
+
+def test_a_management_card_with_a_table_of_its_own_stays_out(lab):
+    """`ip rule` sends the answers of 172.16.0.5 back over eno2. No route in
+    the main table says so."""
+    lab.host.card("eno2", "0000:01:00.1", "tg3")
+    lab.host.addresses["172.16.0.5/24"] = "eno2"
+    assert not in_table(lab, "eno2", local="172.16.0.5")
+    assert in_table(lab, "ens2f0", local="172.16.0.5")
+
+
+def test_an_ssh_session_keeps_its_card(lab, monkeypatch):
+    lab.host.card("eno2", "0000:01:00.1", "tg3")
+    lab.host.addresses["172.16.0.5/24"] = "eno2"
+    monkeypatch.setenv("SSH_CONNECTION", "10.9.9.9 55555 172.16.0.5 22")
+    assert not in_table(lab, "eno2")
+
+
+def test_an_announced_route_does_not_keep_a_card_out(lab):
+    lab.host.default6 = "default via fe80::1 dev ens2f0 proto ra metric 1024\n"
+    assert in_table(lab, "ens2f0")
 
 
 def test_apply_says_why_the_device_has_no_routing_table(lab):
