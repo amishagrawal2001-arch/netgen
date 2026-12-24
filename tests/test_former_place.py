@@ -128,13 +128,40 @@ def test_a_vlan_with_something_on_top_stays(lab, tmp_path, monkeypatch):
     assert at(lab, "vlan30") == (VRF, [])
 
 
-def test_its_own_tunnel_on_top_keeps_nothing(lab, tmp_path, monkeypatch):
+def test_its_own_table_and_tunnel_on_top_keep_nothing(lab, tmp_path, monkeypatch):
     monkeypatch.setattr(former_place.dpdk_bind_safety, "SYS_NET", str(tmp_path))
-    (tmp_path / "vlan30" / "upper_vx5000").mkdir(parents=True)
+    for above in (VRF, "vx5000"):       # Linux shows the table of an interface so as well
+        (tmp_path / "vlan30" / f"upper_{above}").mkdir(parents=True)
     monkeypatch.setattr(vxlan, "is_tunnel_of", lambda device_id, name: (device_id, name) == (D1, "vx5000"))
     apply(lab)
     apply(lab, vlan="40")
     assert "vlan30" not in lab.kernel.links
+
+
+def test_the_new_vlan_on_the_former_card_does_not_keep_it(lab, tmp_path, monkeypatch):
+    monkeypatch.setattr(former_place.dpdk_bind_safety, "SYS_NET", str(tmp_path))
+    for above in (VRF, "vlan30"):
+        (tmp_path / "ens2f0" / f"upper_{above}").mkdir(parents=True)
+    apply(lab, vlan="0")
+    apply(lab)
+    assert at(lab, "ens2f0") == ("", []) and at(lab, "vlan30") == (VRF, [f"{IP}/24"])
+
+
+def test_a_vlan_that_the_row_of_another_device_names_stays(lab):
+    """That one can be stopped, or be about to start."""
+    apply(lab)
+    lab.db.add_device({"device_id": D2, "device_name": D2, "interface": "ens2f0", "vlan": "30"})
+    assert not left(apply(lab, vlan="40"))
+    assert at(lab, "vlan30") == (VRF, [])
+
+
+def test_a_vlan_of_another_card_with_the_name_of_the_former_one_stays(lab):
+    """The row is of before a restart of the server; the VLAN is somebody else's."""
+    lab.db.add_device({"device_id": D1, "device_name": D1, "interface": "ens2f0", "vlan": "30",
+                       "ipv4_address": IP, "ipv4_mask": "24"})
+    lab.kernel.run("ip link add link ens3f0 name vlan30 type vlan id 30".split())
+    assert not left(apply(lab, vlan="40"))
+    assert at(lab, "vlan30") == ("", [])
 
 
 def test_the_interface_of_another_device_is_left_alone(lab):
@@ -200,6 +227,46 @@ def test_the_former_address_is_left(lab, new, mask):
     assert (f"ip route del 192.0.2.0/24 dev vlan30 vrf {VRF}" in gone) is ((new, mask) != ("192.0.2.77", "24"))
 
 
+def test_the_former_address_goes_with_any_mask(lab):
+    """Linux can have it with another one than the row."""
+    apply(lab)
+    lab.kernel.links["vlan30"]["addresses"][:] = [f"{IP}/16"]
+    apply(lab, ipv4="203.0.113.1")
+    assert at(lab, "vlan30") == (VRF, ["203.0.113.1/24"])
+
+
+@pytest.mark.parametrize("after,where,there", [
+    ({"ipv4": "169.254.10.5"}, "ens2f0", (VRF, ["169.254.10.5/30"])),
+    ({"ipv4": "169.254.10.1", "interface": "ens3f0"}, "ens2f0", ("", []))])
+def test_a_former_address_in_169_254_goes_too(lab, after, where, there):
+    """People use those between two routers. fe80:: is Linux's own."""
+    apply(lab, vlan="0", ipv4="169.254.10.1", ipv4_mask="30")
+    lab.kernel.links["ens2f0"]["addresses"].append("fe80::1/64")
+    assert not left(apply(lab, vlan="0", ipv4_mask="30", **after))
+    master, addresses = at(lab, where)
+    assert (master, sorted(addresses)) == (there[0], sorted([*there[1], "fe80::1/64"]))
+
+
+def test_an_address_that_linux_took_along_is_no_failure(lab):
+    """An older version left both in one network, and Linux removes the second with the first."""
+    apply(lab)
+    apply(lab, D2)
+    lab.docker[NAME].attrs["Config"]["Env"] += ["IP_ADDRESS=192.0.2.7"]
+    lab.docker[NAME].attrs["Config"]["Env"].remove(f"IP_ADDRESS={IP}")
+    lab.kernel.links["vlan30"]["addresses"][:] = ["192.0.2.7/24", f"{IP}/24"]
+    assert not left(apply(lab, ipv4="192.0.2.9"))
+    assert at(lab, "vlan30") == (VRF, ["192.0.2.9/24"])
+
+
+def test_an_address_that_linux_does_not_remove_is_named(lab, monkeypatch):
+    apply(lab)
+    run = lab.kernel.run
+    monkeypatch.setattr(former_place.subprocess, "run", lambda cmd, *a, **k: run(
+        ["ip", "link", "show", "none"] if "del" in cmd and f"{IP}/24" in map(str, cmd) else cmd, *a, **k))
+    told, = left(apply(lab, ipv4="203.0.113.1"))
+    assert f"{IP}/24 could not be removed from vlan30: " in told
+
+
 def test_an_address_that_is_switched_off_goes(lab):
     apply(lab, ipv6="2001:db8::1", ipv6_mask="64")
     assert at(lab, "vlan30")[1] == [f"{IP}/24", "2001:db8::1/64"]
@@ -223,6 +290,24 @@ def test_a_new_gateway_needs_no_new_container(lab):
     assert lab.docker[NAME] is made
     assert "ip -4 route del 192.0.2.254/32 dev vlan30" in lab.kernel.commands
     assert at(lab, "vlan30") == (VRF, [f"{IP}/24"])
+
+
+@pytest.mark.parametrize("gateway,then", [("192.0.2.253", [f"ip route 0.0.0.0/0 192.0.2.253 vrf {VRF}"]), ("", [])])
+def test_the_default_route_of_frr_goes_over_the_new_gateway_only(lab, gateway, then):
+    """BGP sets it there. With both, half of the packets took the former one."""
+    apply(lab, ipv4_gateway="192.0.2.254")
+    frr = lab.docker[NAME]
+    ran, config = [], f"vrf {VRF}\n ip route 0.0.0.0/0 192.0.2.254\n ip route 10.0.0.0/8 192.0.2.254\nexit-vrf\n"
+    frr.exec_run = lambda cmd, *_a, **_k: ran.append(cmd) or types.SimpleNamespace(
+        exit_code=0, output=config.encode())
+    apply(lab, ipv4_gateway=gateway)
+    told = [cmd[4::2] for cmd in ran if "configure terminal" in cmd and "0.0.0.0/0" in str(cmd)]
+    assert told == [[f"no ip route 0.0.0.0/0 192.0.2.254 vrf {VRF}", *then]] and lab.docker[NAME] is frr
+    # and none is made where BGP had set none
+    ran.clear()
+    config = "!"
+    apply(lab, ipv4_gateway="192.0.2.252")
+    assert not [cmd for cmd in ran if "0.0.0.0/0" in str(cmd)]
 
 
 def test_an_address_that_a_tunnel_starts_at_stays(lab):
@@ -271,6 +356,17 @@ def test_a_loopback_that_something_else_needs_stays(lab, who):
     assert lab.kernel.links["lo"]["addresses"] == ["10.255.0.1/32"]
 
 
+@pytest.mark.parametrize("own", ["10.255.0.1", "::ffff:10.255.0.1"])      # listening on 0.0.0.0, on ::
+def test_the_loopback_this_connection_uses_stays(lab, monkeypatch, own):
+    lab.kernel.links["lo"]["addresses"][:] = ["10.255.0.1/32"]
+    apply(lab, loopback_ipv4="10.255.0.1")
+    monkeypatch.setattr(lab.srv, "_this_connection", lambda: ("10.9.9.9", own))
+    monkeypatch.setattr(lab.srv, "_server_needs", lambda names: set())
+    monkeypatch.setattr(lab.srv, "_device_refused", lambda *_a, **_k: None)
+    assert "10.255.0.1/32 stays on lo: the server is reached at it" in left(apply(lab, loopback_ipv4="10.255.0.2"))[0]
+    assert lab.kernel.links["lo"]["addresses"] == ["10.255.0.1/32"]
+
+
 # ---- the container ----
 
 def test_linux_is_left_alone_while_frr_still_has_it(lab):
@@ -286,15 +382,33 @@ def test_linux_is_left_alone_while_frr_still_has_it(lab):
     assert "vlan30" not in lab.kernel.links and container(lab)[0] == "vlan40"
 
 
-def test_nothing_changes_when_the_new_vlan_can_not_be_made(lab):
-    apply(lab)
-    apply(lab, D2, interface="ens3f0", vlan="40")
-    made = lab.docker[NAME]
-    # Under another name: Linux makes no second one.
-    lab.kernel.run("ip link add link ens2f0 name mine type vlan id 40".split())
-    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(D1, vlan="40"))
-    assert answer.status_code == 400
-    assert at(lab, "vlan30") == (VRF, [f"{IP}/24"]) and lab.docker[NAME] is made
+KINDS = {"BGP": {}, "plain": {"protocols": [], "bgp_config": {}}, **{mode: {
+    "dhcp_config": server_of(mode), "dhcp_mode": mode, "protocols": ["DHCP"], "bgp_config": {}}
+    for mode in ("client", "server")}}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("after,reason", [
+    ({"vlan": "40"},
+     "VLAN 40 could not be created on ens2f0: Error: 8021q: VLAN device already exists. The device stays on vlan30."),
+    ({"vlan": "41"}, "VLAN interface vlan41 exists but is linked to a different parent interface."),
+    ({"vlan": "42", "interface": "ens9f9"},
+     "VLAN 42 could not be created on ens9f9: Cannot find device 'ens9f9'. The device stays on vlan30."),
+    ({"vlan": "0", "interface": "ens9f9"}, "The server has no interface ens9f9. The device stays on vlan30.")])
+def test_nothing_changes_when_there_is_no_such_place(lab, kind, after, reason):
+    """The device was taken off its former place all the same, and ran nowhere."""
+    apply(lab, **KINDS[kind])
+    lab.kernel.run("ip link add link ens3f0 name vlan41 type vlan id 41".split())
+    lab.db.add_device({"device_id": D2, "device_name": D2, "interface": "ens3f0", "vlan": "41"})
+    for vlan in ("40", "41"):       # under another name: Linux makes no second one
+        lab.kernel.run(f"ip link add link ens2f0 name mine{vlan} type vlan id {vlan}".split())
+    before = lab.db.get_device(D1), dict(lab.docker), at(lab, "vlan30")
+    lab.dhcp.clear()
+    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(D1, **{**KINDS[kind], **after}))
+    assert answer.status_code == 400 and reason in answer.get_json()["error"]
+    after = lab.db.get_device(D1), dict(lab.docker), at(lab, "vlan30")
+    assert [k for k in after[0] if after[0][k] != before[0][k]] in ([], ["updated_at"])
+    assert after[1:] == before[1:] and not lab.dhcp
 
 
 @pytest.fixture
@@ -328,6 +442,30 @@ def test_the_new_container_gets_the_protocols_that_the_request_does_not_name(lab
         assert sent[key] == {**row[key], "interface": "ens3f0"} == after[key]
     assert after["protocols"] and after["bgp_config"] == row["bgp_config"]
     assert lab.restored == ["bgp", "ospf"]
+
+
+@pytest.mark.parametrize("mentioned", [True, False])
+def test_isis_leaves_the_vlan_with_the_device(lab, monkeypatch, mentioned):
+    """Its settings name the VLAN; Bulk Edit changes only that of the device."""
+    from utils.isis import resolve_isis_interface
+    isis = {**ISIS, "interface": "vlan30"}
+    apply(lab, protocols=["BGP", "IS-IS"], isis_config=isis)
+    ran_on = []
+    monkeypatch.setattr(lab.srv, "_configure_routing_protocols", lambda **kw: ran_on.append(
+        resolve_isis_interface(kw["isis_config"], lab.db.get_device(D1))) or {})
+    sent = body(D1, vlan="0", protocols=["BGP", "IS-IS"], isis_config=isis)
+    post(lab, "/api/device/apply", sent if mentioned else {
+        key: sent[key] for key in sent if key not in ("protocols", "bgp_config", "isis_config")})
+    assert ran_on == ["ens2f0"] and "vlan30" not in lab.kernel.links
+
+
+@pytest.mark.parametrize("gateway", ["192.0.2.254", ""])
+def test_the_new_container_gets_the_default_route_as_well(lab, configured, gateway):
+    """Only a BGP Apply sets it, and a script can do without one."""
+    apply(lab, ipv4_gateway=gateway)
+    post(lab, "/api/device/apply", {"device_id": D1, "device_name": D1, "interface": "ens2f0", "vlan": "40",
+                                    "ipv4": IP, "ipv4_mask": "24", "ipv4_gateway": gateway})
+    assert bool([c for c in lab.docker[NAME].ran if f"ip route 0.0.0.0/0 {gateway or ''}" in c]) is bool(gateway)
 
 
 def test_a_request_with_the_former_card_in_ospf_and_isis(lab, configured):
@@ -374,13 +512,20 @@ def test_dhcp_is_stopped_where_it_was(lab, mode):
 
 
 def test_the_lease_of_a_client_is_no_former_address(lab):
-    dhcp = {"dhcp_config": server_of("client"), "dhcp_mode": "client", "protocols": ["DHCP"], "bgp_config": {}}
+    dhcp = KINDS["client"]
+    lease = {"ipv4_address": "192.0.2.50", "ipv4_mask": "24", "ipv4_gateway": "192.0.2.254", "ipv6_gateway": "fe80::1"}
     apply(lab, **dhcp)
-    lab.db.update_device(D1, {"ipv4_address": "192.0.2.50", "ipv4_mask": "24"})
+    lab.db.update_device(D1, lease)
     lab.kernel.links["vlan30"]["addresses"].append("192.0.2.50/24")
     made = lab.docker[f"dhcp-frr-{D1}"]
+    lab.kernel.commands.clear()
     apply(lab, **dhcp)
     assert lab.docker[f"dhcp-frr-{D1}"] is made and at(lab, "vlan30")[1] == ["192.0.2.50/24"]
+    # The router says only now and then where the default route goes.
+    assert not [c for c in lab.kernel.commands if "route del" in c]
+    lab.db.update_device(D1, lease)
+    apply(lab)                          # no client any more
+    assert f"ip -6 route del default via fe80::1 dev vlan30 vrf {VRF}" in lab.kernel.commands
 
 
 @pytest.mark.parametrize("path", ["apply", "stop"])

@@ -95,8 +95,6 @@ def find(row: Dict[str, Any], containers: Iterable[Any], now: Place) -> List[Pla
     had = [was]
     for container in containers:
         made_for = of_container(container)
-        if not made_for.interface:
-            continue
         if made_for.interface != was.interface and _vlan_of(made_for.interface) and (
                 _vlan_of(made_for.interface) == _vlan_of(now.interface)):
             # Only the name: see remove_former_container()
@@ -127,7 +125,7 @@ def _ip(*args: Any) -> subprocess.CompletedProcess:
 
 
 def _why(done: subprocess.CompletedProcess) -> str:
-    return (done.stderr or "").strip() or "see the server log"
+    return (done.stderr or "").strip().rstrip(".") or "see the server log"
 
 
 def link_of(name: str) -> Any:
@@ -139,6 +137,10 @@ def link_of(name: str) -> Any:
     master = re.search(r" master (\S+)", shown.stdout)
     own, _, below = head[1].partition("@")
     return Link(own, below, master[1] if master else "")
+
+
+def is_missing(name: str) -> bool:
+    return bool(_ip("link", "show", name).returncode)
 
 
 def is_there_for(device_id: str, address: str) -> bool:
@@ -160,27 +162,26 @@ def is_there_for(device_id: str, address: str) -> bool:
 
 
 def _on(name: str) -> List[Any]:
-    """Its addresses, without the link-local ones."""
+    """Its addresses, without the fe80:: ones that Linux makes."""
     found = re.findall(r"\binet6? (\S+)", _ip("-o", "addr", "show", "dev", name).stdout or "")
-    return [address for address in (_with_mask(one, "") for one in found) if address and not address.is_link_local]
+    return [address for address in (_with_mask(one, "") for one in found)
+            if address and not (address.version == 6 and address.is_link_local)]
 
 
 def _take_off(name: str, gone: Set[Any]) -> str:
     """Remove these addresses. Returns why one is still there, or ""."""
     before, error = _on(name), ""
+    said = {address: _why(_ip("addr", "del", address, "dev", name)) for address in before if address in gone}
+    # With the first address of a network Linux removes the others in it.
+    there = _on(name) if said else before
     for address in before:
-        if address in gone:
-            done = _ip("addr", "del", address, "dev", name)
-            if done.returncode:
-                error = f"{address} could not be removed from {name}: {_why(done)}"
-            else:
-                logger.info("[FORMER PLACE] Removed %s from %s", address, name)
-    if gone and name != "lo":
-        # With the first address of a network Linux removes the others in it.
-        left = _on(name)
-        for address in before:
-            if address not in gone and address not in left:
-                _ip("addr", "add", address, *(["brd", "+"] if address.version == 4 else []), "dev", name)
+        if address in there:
+            if address in said:
+                error = f"{address} could not be removed from {name}: {said[address]}"
+        elif address in said:
+            logger.info("[FORMER PLACE] Removed %s from %s", address, name)
+        elif name != "lo":      # (there another request can have removed it)
+            _ip("addr", "add", address, *(["brd", "+"] if address.version == 4 else []), "dev", name)
     return error
 
 
@@ -199,6 +200,22 @@ def _drop_routes(name: str, gone: Set[Any], gateways: Iterable[Any], stays: Iter
             _ip(family, "route", "del", "default", "via", gateway, "dev", name, "vrf", vrf)
         _ip(family, "route", "del", f"{gateway}/{gateway.max_prefixlen}", "dev", name)
         _ip(family, "neigh", "del", gateway, "dev", name)
+
+
+def move_default_route(container: Any, device_id: str, former: Iterable[Any], gateway: str) -> None:
+    """The default route over the gateway is one of FRR, set with BGP: Linux
+    can't remove it, and with a second one the traffic is split."""
+    from utils.frr_docker import FRRDockerManager
+    from utils.ospf import container_exec_with_timeout
+    vrf = FRRDockerManager._vrf_name(None, device_id)
+    shown = container_exec_with_timeout(container, ["vtysh", "-c", "show running-config"], 10)
+    has = re.findall(r"(?m)^ *ip route 0\.0\.0\.0/0 (\S+)", (shown.output or b"").decode("utf-8", "replace") if shown else "")
+    lines = [f"no ip route 0.0.0.0/0 {one} vrf {vrf}" for one in former if str(one) in has]
+    if lines and gateway:
+        lines.append(f"ip route 0.0.0.0/0 {gateway} vrf {vrf}")
+    if lines:
+        container_exec_with_timeout(
+            container, ["vtysh", "-c", "configure terminal", *(part for line in lines for part in ("-c", line))], 10)
 
 
 def _user_of(name: str, device_id: str, now: str, others: Iterable[Dict[str, Any]], vrf: str) -> str:
@@ -279,7 +296,7 @@ def leave(device_id: str, found: List[Place], row: Dict[str, Any], now: Place, o
 
     theirs = {address_of(row.get(column)) for row in others for column in ("loopback_ipv4", "loopback_ipv6")}
     loopbacks = {ipaddress.ip_interface(address) for one in found for address in one.loopbacks
-                 if address not in theirs and not address.is_loopback and not address.is_unspecified}
+                 if address not in theirs and not address.is_loopback}
     if loopbacks:
         error = _take_off("lo", _split(loopbacks, "lo")[0])
         if error:

@@ -40,9 +40,11 @@ class Kernel:
         if words[:2] == ["link", "add"]:
             if words[2] == "link":
                 card, name, vlan = words[3], words[5], words[9]
+                if card not in self.links:
+                    return 1, f"Cannot find device '{card}'"
                 if name in self.links or any((link["below"], link["vlan"]) == (card, vlan)
                                              for link in self.links.values()):
-                    return 2, "RTNETLINK answers: File exists"
+                    return 2, "Error: 8021q: VLAN device already exists."
             else:
                 card, name, vlan = "", words[2], ""
                 if name in self.links:

@@ -4521,6 +4521,8 @@ class DevicesTab(QWidget):
                 except Exception as exc:
                     self.error = exc
 
+        from utils.device_server_migration import DeviceServerMigration
+        extract_tg = DeviceServerMigration.extract_tg_id_from_interface
         merged_seen_ids = set()
         # v0.5.424 (audit stream-LL1): track whether ANY server
         # returned 200 cleanly, separate from `merged_seen_ids`. A
@@ -4584,14 +4586,23 @@ class DevicesTab(QWidget):
                 # already have this device locally with _needs_apply
                 # set, skip it.
                 with self.device_mutate_lock:
-                    bucket = self.main_window.all_devices.setdefault(iface, [])
+                    lists = self.main_window.all_devices
+                    here = extract_tg(iface)
+                    # It can be under another card: by an edit here that is
+                    # not applied yet, or by one of another client.
                     existing = next(
-                        (d for d in bucket if d.get("device_id") == dev_id),
+                        (d for card in sorted(lists, key=lambda card: card != iface)
+                         for d in (lists[card] if isinstance(lists[card], list) else [])
+                         if isinstance(d, dict) and d.get("device_id") == dev_id and (
+                             extract_tg(card) == here or d.get("_needs_apply") or d.get("_is_new"))),
                         None,
-                    )
+                    ) if dev_id else None
                     if existing is not None:
                         if existing.get("_needs_apply") or existing.get("_is_new"):
                             continue  # Preserve user's pending edit
+                        if not any(d is existing for d in lists.get(iface, [])):
+                            self._move_to_list(existing, iface)
+                            existing["Interface"] = iface
                         row = {
                             k: v for k, v in keep_pending_removals(existing, dev).items()
                             if not k.startswith("_")
@@ -4607,7 +4618,7 @@ class DevicesTab(QWidget):
                         dev["Interface"] = iface
                         self._add_client_keys(dev)
                         dev.setdefault("Status", dev.get("Status") or "Stopped")
-                        bucket.append(dev)
+                        lists.setdefault(iface, []).append(dev)
 
         # v0.5.387 (audit devices-tab C5): prune ghost devices —
         # locally-cached rows for devices the server no longer
@@ -8199,16 +8210,22 @@ class DevicesTab(QWidget):
         return self._find_device_by_name(device_name)
 
     def _list_under_card(self, device_info, iface):
-        """List a device under the card that Edit Device gave it. A saved
-        session takes the card from the list the device is in: that put it
-        back on the former one, and the next Apply did the same on the
+        """List a device under the card that it has now. A saved session
+        takes the card from the list the device is in: after Edit Device that
+        put it back on the former one, and the next Apply did the same on the
         server. Returns the name of that list."""
         from utils.device_server_migration import DeviceServerMigration
-        from utils.iface_naming import canonical_iface_key
+        from utils.iface_naming import canonical_iface_key, looks_canonical
         former = device_info.get("Interface", "")
-        if not iface or iface == former:
+        card = self._normalize_iface_label(iface)       # also of "TG 0 - Port: ens1"
+        if not card or iface == former:
             return iface
-        iface = canonical_iface_key(iface, tg_id=DeviceServerMigration.extract_tg_id_from_interface(former))
+        iface = canonical_iface_key(card, tg_id=DeviceServerMigration.extract_tg_id_from_interface(
+            iface if looks_canonical(iface) else former))
+        self._move_to_list(device_info, iface)
+        return iface
+
+    def _move_to_list(self, device_info, iface):
         lists = self.main_window.all_devices
         for card in [card for card, devices in lists.items() if any(d is device_info for d in devices)]:
             lists[card] = [d for d in lists[card] if d is not device_info]
@@ -8217,7 +8234,6 @@ class DevicesTab(QWidget):
         lists.setdefault(iface, []).append(device_info)
         if "interface_key" in device_info:
             device_info["interface_key"] = iface
-        return iface
 
     def prompt_edit_device(self):
         """Open AddDeviceDialog with pre-filled values to edit an existing device."""

@@ -613,10 +613,12 @@ def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface
     given config has no usable one, try the stored config, the request's
     top-level ``interface`` and the device's own. "" when nothing is
     usable. Configure passes ``use_stored=False``: it replaces the
-    stored config, which may still name a port the device has left."""
+    stored config, which may still name a port the device has left.
+    An untagged device has left the VLAN that a config names."""
     vlan_if = _isis_vlan_interface(device_data)
     if vlan_if:
         return vlan_if
+    untagged = bool(device_data)
     device_data = device_data or {}
     stored = _isis_config_dict(device_data.get("isis_config")) if use_stored else {}
     for source, raw in (
@@ -626,6 +628,8 @@ def resolve_isis_interface(isis_config: Any, device_data: Any, request_interface
         ("device", device_data.get("interface")),
     ):
         name = normalize_isis_interface(raw)
+        if untagged and "isis_config" in source and re.match(r"vlan\d+(-|$)", name):
+            continue
         if name:
             return name
         if raw:
