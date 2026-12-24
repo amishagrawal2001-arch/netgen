@@ -4,6 +4,7 @@ The server keeps them in its own folder, and an installation replaces that
 folder: the new server started empty. The old data was in <folder>.bak, which
 the next installation removed."""
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -409,20 +410,28 @@ def dies(work):
     return run
 for name in ("_merge_database", "_copy_whole", "_new_file"):
     setattr(mod, name, dies(getattr(mod, name)))"""), ok=False)
-    old_server_opens(server.server) if not (server.server / "database.db").exists() else None
-    log = server.install(keeps())
-    assert devices(server.server / "database.db") == ["r1", "r2"], log
+    if step > 2:        # the devices come first; the user removes one now
+        assert devices(server.server / "database.db") == ["r1", "r2"]
+        con = sqlite3.connect(server.server / "database.db")
+        con.execute("delete from devices where device_id = 'r1'")
+        con.commit()
+        con.close()
+    else:
+        old_server_opens(server.server)
+    log = server.install(keeps("mod.SHORT_LIVED_S = 0"))        # some days later
+    assert devices(server.server / "database.db") == (["r2"] if step > 2 else ["r1", "r2"]), log
     assert everything(server.server), log
     assert not list(server.server.rglob(".taking-over-*"))
 
 
 def test_killed_between_the_two_renames(server):
-    """There is no server folder at all then, and the user may come back
-    the next day."""
+    """There is no server folder at all then, only the unpacked new one."""
     server.server.rename(server.server.with_name("netgen-server.bak"))
-    log = server.install(keeps("now = time.time; mod.time.time = lambda: now() + 7200"))
+    server.server.with_name("netgen-server.new").mkdir()
+    log = server.install(keeps())
     assert devices(server.server / "database.db") == ["r1", "r2"], log
     assert everything(server.server)
+    assert server.folders() == ["netgen-server", "netgen-server.bak"]
 
 
 def test_a_full_disk_and_then_again(server):
@@ -465,6 +474,13 @@ def test_devices_from_long_ago_do_not_come_back(server):
     aside = [n for n in server.folders() if ".data-" in n]
     assert len(aside) == 1
     assert devices(server.server.with_name(aside[0]) / "database.db") == ["r1", "r2"]
+    con = sqlite3.connect(server.server / "database.db")
+    con.execute("delete from devices")
+    con.commit()
+    con.close()
+    log = server.install(keeps())
+    assert devices(server.server / "database.db") == [], "they came back"
+    assert "still has devices or settings from" in log
 
 
 def test_after_going_back_to_the_version_before(server):
@@ -481,12 +497,18 @@ def test_after_going_back_to_the_version_before(server):
 
 
 def test_a_clean_start_after_the_server_was_removed(server):
+    """The version before is still there. Its devices must not come back, not
+    now and not with the upgrades that follow."""
     server.install(keeps())
-    import shutil
     shutil.rmtree(server.server)
-    log = server.install(keeps())
-    assert not devices(server.server / "database.db"), log
-    assert "still has devices or settings from" in log
+    server.install(keeps("now = time.time; mod.time.time = lambda: now() + 7200"))
+    assert not devices(server.server / "database.db")
+    for _ in range(2):
+        old_server_opens(server.server)
+        log = server.install(keeps())
+        assert devices(server.server / "database.db") == [], log
+        assert "still has devices or settings from" in log
+        time.sleep(1.1)
 
 
 def test_an_older_client_with_the_new_package(install):

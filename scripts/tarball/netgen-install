@@ -922,8 +922,9 @@ OWN_TABLES = ("devices", "streams", "route_pools", "dhcp_pools")
 # widgets/install_server_dialog.py. It renames a folder without them to
 # <folder>.data-<time>.
 TAKEN_OVER, TAKEN_FROM = ".data-taken-over", ".data-taken-from"
-# In a folder that was put aside: the names of what could not be taken over.
-# Without this file it is everything.
+NOT_USED = "not used"       # in TAKEN_OVER: people went on without it
+# In a folder from which something is still to be taken over: the names of
+# that. Without this file it is everything.
 MISSING = ".data-missing"
 PART_COPY = ".taking-over-"
 OLD_FOLDER_AGE_S = 3600
@@ -986,6 +987,7 @@ def _folder_before(install_root: Path) -> Optional[Path]:
     if (old / DEVICES).exists() and not _was_taken_over(old, install_root):
         logger.info(f"[DATA] {old} is from an earlier installation; its devices "
                     f"and settings are not used.")
+        (old / TAKEN_OVER).write_text(f"{NOT_USED}\n")
     return None
 
 
@@ -1115,10 +1117,19 @@ def _take_over_data(old: Path, install_root: Path, only=()):
     parts with these names. What is there already stays. One part that fails
     does not stop the others. Returns (names of what came over, {name: error})."""
     taken, errors = [], {}
+    data = {name: (_merge_database, old / name) for name in (DEVICES, *DATABASES)
+            if (old / name).is_file() and (old / name).stat().st_size}
+    data.update((str(f.relative_to(old)), (_copy_whole, f)) for f in _data_files(old))
+    left = [name for name in data if not only or name in only]
+
+    def note():
+        """What is still to do, for the next installation if this one ends."""
+        try:
+            (old / MISSING).write_text("\n".join([*left, *errors]))
+        except OSError:         # a full disk: then it is everything again
+            (old / MISSING).unlink(missing_ok=True)
 
     def part(name, work, *args):
-        if only and name not in only:
-            return
         for pause in (0.5, 2, 5, 0):
             try:
                 work(*args)
@@ -1131,21 +1142,19 @@ def _take_over_data(old: Path, install_root: Path, only=()):
                 errors[name] = str(exc) or repr(exc)
             return
 
-    def merge(name):
-        if (old / name).is_file() and (old / name).stat().st_size:
-            part(name, _merge_database, old / name, install_root / name)
-
-    for name in DATABASES:
-        merge(name)
-    for src in _data_files(old):
-        name = str(src.relative_to(old))
-        dst = install_root / name
-        if src.is_symlink() and dst.is_dir() and not dst.is_symlink() \
-                and not any(dst.iterdir()):
-            dst.rmdir()     # the package's empty folder
-        if not os.path.lexists(dst):
-            part(name, _copy_whole, src, dst)
-    merge(DEVICES)          # last: without devices, the next try begins again
+    note()
+    while left:                 # the devices first: the server is running
+        work, src = data[left[0]]
+        dst = install_root / left[0]
+        if work is _copy_whole and src.is_symlink() and dst.is_dir() \
+                and not dst.is_symlink() and not any(dst.iterdir()):
+            dst.rmdir()         # the package's empty folder
+        if work is _merge_database or not os.path.lexists(dst):
+            part(left[0], work, src, dst)
+        del left[0]
+        note()
+    if not errors:
+        (old / MISSING).unlink(missing_ok=True)
     return taken, errors
 
 
@@ -1197,6 +1206,7 @@ def _bring_data_over(before: Optional[Path], install_root: Path) -> None:
         # One that a version since removed had taken over is from before that.
         if (path / TAKEN_OVER).exists() or (
                 not only and _own_rows(install_root) and not (short_lived and when > recent)):
+            (path / TAKEN_OVER).write_text(f"{NOT_USED}\n")
             logger.warning(f"[DATA] {path} still has devices or settings from "
                            f"{time.strftime('%d %b %Y', time.localtime(when))}. They are not "
                            f"used. Delete the folder if nobody needs them.")
@@ -1204,7 +1214,6 @@ def _bring_data_over(before: Optional[Path], install_root: Path) -> None:
         had = _devices(install_root)
         taken, errors = _take_over_data(path, install_root, only)
         if errors:
-            (path / MISSING).write_text("\n".join(errors))
             logger.error(f"[DATA] Not everything in {path} could be taken over: "
                          f"{_listed(errors)}. It stays there.")
         else:
@@ -1241,11 +1250,6 @@ def _report_failure(before: Optional[Path], install_root: Path, errors: dict) ->
                 break
             when += 1
         before.rename(where)
-        if all(errors):
-            try:
-                (where / MISSING).write_text("\n".join(errors))
-            except OSError:     # a full disk: then it is everything again
-                (where / MISSING).unlink(missing_ok=True)
     logger.error(f"[DATA] The devices, streams and settings of the version before could not all "
                  f"be taken over: {_listed(errors)}. They are not lost: they are in {where}, "
                  f"and the next installation tries again.")
