@@ -4459,7 +4459,7 @@ class DevicesTab(QWidget):
             ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
             ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
             ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
-            ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"),
+            ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"), ("MTU", "mtu"),
         ):
             if again and key != "Device Name":
                 row.pop(key, None)
@@ -6662,6 +6662,12 @@ class DevicesTab(QWidget):
             logger.error(f"Exception starting device apply for '{device_name}': {e}")
             return False
     
+    @staticmethod
+    def _known_mtu(device_info):
+        """The MTU of the device, "" when this client does not know it.
+        "mtu" is what the server's database says."""
+        return str(device_info.get("MTU") or device_info.get("mtu") or "")
+
     def _apply_device_to_server_sync(self, server_url, device_info):
         """Apply device configuration synchronously (for use in background workers)."""
         import requests
@@ -6721,7 +6727,6 @@ class DevicesTab(QWidget):
                 "interface": iface_norm,
                 "vlan": device_info.get("VLAN", "0"),
                 "mac": device_info.get("MAC Address", ""),
-                "mtu": device_info.get("MTU", "1500"),  # MTU field, default to 1500
                 "ipv4": device_info.get("IPv4", ""),
                 "ipv6": device_info.get("IPv6", ""),
                 "ipv4_mask": device_info.get("ipv4_mask", "24"),
@@ -6737,6 +6742,10 @@ class DevicesTab(QWidget):
                 "protocol_data": device_info.get("protocol_data", {}),
                 "vxlan_config": device_info.get("vxlan_config", {}),
             }
+            # Not named when it is not known here: the server keeps its own.
+            mtu = self._known_mtu(device_info)
+            if mtu:
+                basic_payload["mtu"] = mtu
             # v0.5.242: propagate an operator "Force Apply" opt-in via
             # device_info["_force_apply"] into the request payload.
             # When true, the server-side (iface, vlan) collision gate
@@ -7646,6 +7655,7 @@ class DevicesTab(QWidget):
                 "ipv4_mask": ipv4_mask,
                 "ipv6_mask": ipv6_mask,
                 "VLAN": vlan,
+                "MTU": mtu or "1500",
                 "Gateway": ipv4_gateway,  # Keep for backward compatibility
                 "IPv4 Gateway": ipv4_gateway,
                 "IPv6 Gateway": ipv6_gateway,
@@ -8275,6 +8285,7 @@ class DevicesTab(QWidget):
         dialog.iface_input.setText(iface)
         dialog.mac_input.setText(mac)
         dialog.vlan_input.setText(vlan)
+        dialog.mtu_input.setText(self._known_mtu(device_info) or "1500")
         dialog.ipv4_input.setText(ipv4)
         dialog.ipv6_input.setText(ipv6)
         dialog.ipv4_mask_input.setText(ipv4_mask)

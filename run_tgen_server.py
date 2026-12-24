@@ -6343,7 +6343,8 @@ def apply_device():
         device_name = data.get("device_name", "")
         interface = data.get("interface", "")
         vlan = data.get("vlan", "0")
-        mtu = data.get("mtu", "1500")  # MTU field, default to 1500
+        # A client that does not know the MTU leaves it out: keep the stored one.
+        mtu = str(data.get("mtu") or (device_db.get_device(device_id) or {}).get("mtu") or "1500").strip()
         # v0.5.325 (audit mac-not-applied): operator entered a MAC
         # in the Add Device dialog, but the server never extracted
         # it — the payload's `mac` field (widgets/devices_tab.py:
@@ -7311,8 +7312,7 @@ def apply_device():
                     result["mac_configured"] = False
                     result["mac_reason"] = str(_mac_exc)
 
-        # Step 2: Configure MTU (if provided)
-        mtu = data.get("mtu", "1500")
+        # Step 2: Configure MTU
         if mtu:
             try:
                 mtu_value = str(mtu).strip()
@@ -8066,6 +8066,7 @@ def apply_device():
                     "device_name": device_name,
                     "interface": interface_normalized,  # CRITICAL: Use normalized interface name
                     "vlan": vlan,
+                    "mtu": int(mtu) if mtu.isdigit() else None,
                     "ipv4_address": ipv4,
                     "ipv6_address": ipv6,
                     "ipv4_mask": ipv4_mask,
@@ -8248,6 +8249,7 @@ def apply_device():
                         "device_name": device_name,
                         "interface": interface_normalized,  # CRITICAL: Use normalized interface name
                         "vlan": vlan,
+                        "mtu": int(mtu) if mtu.isdigit() else None,
                         "ipv4_address": ipv4,
                         "ipv6_address": ipv6,
                         "ipv4_mask": ipv4_mask,
