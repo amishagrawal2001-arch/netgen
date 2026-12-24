@@ -300,6 +300,24 @@ def test_remove_takes_only_the_second_device(lab):
     assert lab.kernel.links[FIRST]["addresses"] == ["192.0.2.1/24"]
 
 
+def test_remove_leaves_another_device_on_the_card_itself_alone(lab):
+    """It took the card below the VLAN out of its table, whoever's that was:
+    the other device then lost its neighbours."""
+    lab.kernel.links[CARDS[D1]] = {"below": "", "vlan": "", "master": "vrf-other", "addresses": []}
+    apply(lab, D1)
+    post(lab, "/api/device/remove", {"device_id": D1})
+    assert FIRST not in lab.kernel.links and f"vrf-{D1}" not in lab.kernel.links
+    assert lab.kernel.links[CARDS[D1]]["master"] == "vrf-other"
+
+
+def test_remove_takes_the_card_of_a_device_without_a_vlan_out_of_its_table(lab):
+    lab.kernel.links[CARDS[D1]] = {"below": "", "vlan": "", "master": "", "addresses": []}
+    apply(lab, D1, vlan="0")
+    assert lab.kernel.links[CARDS[D1]]["master"] == f"vrf-{D1}"
+    post(lab, "/api/device/remove", {"device_id": D1})
+    assert lab.kernel.links[CARDS[D1]]["master"] == ""
+
+
 def test_dhcp_that_is_switched_off_is_stopped_on_the_second_vlan(lab):
     apply(lab, D1)
     apply(lab, D2, dhcp_config=server_of("client"), dhcp_mode="client", protocols=["DHCP"], bgp_config={})

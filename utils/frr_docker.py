@@ -1706,8 +1706,13 @@ class FRRDockerManager:
         vrf_name = self._vrf_name(device_id)
         try:
             if iface_name:
-                subprocess.run(["ip", "link", "set", iface_name, "nomaster"],
-                               capture_output=True, text=True)
+                # The row of a VLAN device names the card below its VLAN, and
+                # that card can be in the VRF of another device.
+                link = subprocess.run(["ip", "-o", "link", "show", iface_name],
+                                      capture_output=True, text=True)
+                if f" master {vrf_name} " in f"{link.stdout or ''} ":
+                    subprocess.run(["ip", "link", "set", iface_name, "nomaster"],
+                                   capture_output=True, text=True)
             _del = subprocess.run(["ip", "link", "del", vrf_name],
                                   capture_output=True, text=True)
             if _del.returncode == 0:
