@@ -291,3 +291,18 @@ low = d._detail.height()
 d.resize(d.width(), d.height() + 150); pump(0.2)
 assert d._detail.height() > low
 """)
+
+
+def test_return_presses_neither_unbind_nor_reboot():
+    """While the steps run, Run All Steps is off and the focus moves on."""
+    windows("""
+d = shown(dpdk()); pump(0.3)
+pressed = []
+for b in (d._unbind_btn, d._reboot_btn):
+    b.clicked.disconnect(); b.clicked.connect(lambda _=0, b=b: pressed.append(b.text()))
+d.activateWindow(); d._run_btn.setEnabled(True); d._run_btn.setFocus()
+d._run_btn.setEnabled(False); pump(0.1)
+for b in (d.focusWidget(), d._unbind_btn, d._reboot_btn):
+    b.setFocus(); QTest.keyClick(b, Qt.Key_Return); pump(0.05)
+assert pressed == [], pressed
+""")

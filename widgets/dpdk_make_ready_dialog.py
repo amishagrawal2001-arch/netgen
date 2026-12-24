@@ -391,6 +391,10 @@ class MakeDpdkReadyDialog(QDialog):
         )
         self._reboot_btn.clicked.connect(self._on_reboot_request)
         btns.addButton(self._reboot_btn, QDialogButtonBox.ActionRole)
+        # Return must not press them. It did when Run All Steps was off,
+        # because the focus goes to the next button then.
+        self._unbind_btn.setAutoDefault(False)
+        self._reboot_btn.setAutoDefault(False)
         self._close_btn = QPushButton("Close")
         self._close_btn.clicked.connect(self.reject)
         btns.addButton(self._close_btn, QDialogButtonBox.RejectRole)

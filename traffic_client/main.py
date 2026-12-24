@@ -132,7 +132,6 @@ class TrafficGeneratorClient(
         # asterisk also reads it. NOT persisted — a fresh launch is
         # always clean.
         self._has_unsaved_edits = False
-        self._uploaded_pcaps = {}   # {path on the server: file of the user}
         self._base_window_title = "Netgen Traffic Generator"
         # _update_window_title() bakes the session basename into
         # _base_window_title; called here so the first paint shows

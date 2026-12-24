@@ -81,8 +81,10 @@ json.dump(data, open(SESSION, "w"))
 def test_streams_on_a_port_that_the_server_does_not_list_are_kept_and_named():
     """The port can come back, and a card that DPDK has is not in the list."""
     out = client("""
-    wait(lambda: BOXES, 3); pump(.2)
+    told = []; w.statusBar().messageChanged.connect(told.append)
+    wait(lambda: any("kept" in t for t in told), 3); pump(.2)
     say(shown=names(w.streams), boxes=BOXES, table=w.stream_table.rowCount(),
+        told=[t for t in told if "kept" in t],
         saved=w.save_session(blocking=True, manual=True)[0],
         file=names(read()["streams"]), asks=asks_at_the_end())
     """, """
@@ -93,9 +95,9 @@ write(streams={"TG 0 - Port: ens1f0np0": [stream("a1")],
             "TG 0 - Port: gone0": ["first one", "second"]}
     assert out["shown"] == want and out["saved"] and out["file"] == want
     assert out["table"] == 3 and not out["asks"]
-    (kind, title, text), = out["boxes"]
-    assert title == "Ports Not Found" and "gone0: first one, second" in text
-    assert "kept" in text and "a1" not in text
+    assert out["boxes"] == [], "it would open at every start"
+    told, = out["told"]
+    assert "gone0" in told and "2 stream(s)" in told and "ens1f0np0" not in told
 
 
 @pytest.mark.parametrize("auto_save", [False, True])

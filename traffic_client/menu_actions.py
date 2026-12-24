@@ -199,28 +199,25 @@ def _stream_settings(stream) -> dict:
     return settings
 
 
-def _was_edited(before, now, uploaded) -> bool:
-    """Whether the user changed a value. A start replaces the PCAP file by the
-    one on the server: that is no edit. ``uploaded`` is {that one: the file of
-    the user}."""
+def _was_edited(before, now) -> bool:
+    """Whether the user changed a value."""
     if isinstance(before, dict) or isinstance(now, dict):
         before, now = before or {}, now or {}
         if not (isinstance(before, dict) and isinstance(now, dict)):
             return True
-        return any(_was_edited(before.get(k), now.get(k), uploaded)
+        return any(_was_edited(before.get(k), now.get(k))
                    for k in set(before) | set(now))
-    before, now = str(before or ""), str(now or "")
-    return before != now and before != uploaded.get(now)
+    return str(before or "") != str(now or "")
 
 
-def _streams_edited(before: dict, now: dict, uploaded: dict) -> bool:
+def _streams_edited(before: dict, now: dict) -> bool:
     """Whether the user added, removed or changed a stream."""
     def by_id(streams):
         return {(port, s.get("stream_id")): _stream_settings(s)
                 for port, on_port in streams.items() for s in on_port}
     before, now = by_id(before), by_id(now)
     return set(before) != set(now) or any(
-        _was_edited(settings, now[key], uploaded)
+        _was_edited(settings, now[key])
         for key, settings in before.items())
 
 
@@ -1682,8 +1679,7 @@ class TrafficGenClientMenuAction():
         kept = getattr(self, "_kept_work", None)
         return kept is not None and (
             set(kept["hidden"]) != self.removed_interfaces
-            or _streams_edited(kept["streams"], self.streams,
-                               self._uploaded_pcaps))
+            or _streams_edited(kept["streams"], self.streams))
 
     def _ask_about_unsaved(self) -> bool:
         """Before the open session is left: save what is not saved yet, or
@@ -2338,8 +2334,10 @@ class TrafficGenClientMenuAction():
         return "\n".join(lines[:10]) + more
 
     def _tell_missing_ports(self, server):
-        """After a load, when the server has answered: name the streams on
-        ports that it does not list. They stay, the port can come back."""
+        """After a load, when the server has answered: name the ports that it
+        does not list and that have streams. These stay, the port can come
+        back. No window: a card that DPDK has is never in the list, so it
+        would open at every start."""
         if not any(s is server for s in self.server_interfaces):
             return      # another session is open by now
         tg_id = f"TG {server.get('tg_id', '0')}"
@@ -2351,13 +2349,14 @@ class TrafficGenClientMenuAction():
             if on_port and tg == tg_id and name not in there:
                 missing[name] = missing.get(name, []) + on_port
         if missing:
-            text = (f"{tg_id} does not list these ports now, but the session "
-                    f"has streams on them:\n\n{self._name_streams(missing)}\n\n"
-                    f"The streams are kept. Check the cards of the server, or "
-                    f"delete the streams.")
-            logger.warning(text)
-            QTimer.singleShot(0, lambda: QMessageBox.information(
-                self, "Ports Not Found", text))
+            logger.warning(
+                f"[LOAD SESSION] {tg_id} does not list these ports now, their "
+                f"streams are kept:\n{self._name_streams(missing)}")
+            count = sum(len(streams) for streams in missing.values())
+            ports = ", ".join(list(missing)[:3]) + (", ..." if len(missing) > 3 else "")
+            self.statusBar().showMessage(
+                f"{tg_id} does not list {ports} now. The {count} stream(s) on it are "
+                f"kept.", 20000)
 
     def _sanitize_loaded_streams(self):
         """
