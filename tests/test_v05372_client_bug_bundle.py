@@ -151,36 +151,29 @@ def test_c4_marker_present():
     assert "v0.5.372 (audit device-delete-ui-first-server-later)" in src
 
 
-def test_c4_server_delete_before_row_removal():
-    """Structural: `_remove_device_from_server` must be called
-    BEFORE `self.devices_table.removeRow(row)` inside the
-    remove-selected-devices loop."""
+def _on_devices_removed():
     src = _read("widgets/devices_tab.py")
-    # Anchor on our marker so we look at the fixed region.
-    marker_pos = src.index(
-        "v0.5.372 (audit device-delete-ui-first-server-later)",
-    )
-    tail = src[marker_pos:marker_pos + 2000]
-    _server_call_pos = tail.index("_remove_device_from_server(")
-    _removeRow_pos = tail.index("self.devices_table.removeRow(row)")
-    assert _server_call_pos < _removeRow_pos, (
-        "Server DELETE still happens AFTER removeRow — UI desync "
-        "on server failure"
-    )
+    start = src.index("def _on_devices_removed(self")
+    return src, src[start:src.index("\n    def ", start)]
+
+
+def test_c4_server_delete_before_row_removal():
+    """Structural: a row goes only in the answer to the worker that asked
+    the server, never where Remove starts."""
+    src, answered = _on_devices_removed()
+    start = src.index("def remove_selected_device(self")
+    asked = src[start:src.index("\n    def ", start)]
+    assert "DeviceRemoveWorker(jobs, self)" in asked and "removeRow" not in asked
+    assert "self.devices_table.removeRow(row)" in answered
 
 
 def test_c4_skips_ui_removal_on_server_false():
-    """When _remove_device_from_server returns False, the code
-    must NOT proceed to removeRow — the row must stay so the
-    next Refresh doesn't 'restore' a stale device."""
-    src = _read("widgets/devices_tab.py")
-    marker_pos = src.index(
-        "v0.5.372 (audit device-delete-ui-first-server-later)",
-    )
-    tail = src[marker_pos:marker_pos + 2000]
-    # `if _server_ok is False:` branch that then `continue`s.
-    assert "_server_ok is False" in tail
-    assert "continue" in tail
+    """Structural: a device that the server did not remove must stay in the
+    list, so the next Refresh doesn't 'restore' a stale device."""
+    _src, answered = _on_devices_removed()
+    assert answered.index("if not problem:") < answered.index("failed.append(")
+    loop = answered.index("for device_id, device_name, device_info in removed + only_here:")
+    assert loop < answered.index("self.devices_table.removeRow(row)")
 
 
 # ─── C5: BGP keepalive vs hold-time ───

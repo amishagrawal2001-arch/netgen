@@ -46,6 +46,8 @@ container path, same missing timeout.
 from pathlib import Path
 import re
 
+import requests
+
 REPO = Path(__file__).resolve().parents[1]
 DHCP = (REPO / "utils" / "dhcp.py").read_text()
 TAB = (REPO / "widgets" / "devices_tab.py").read_text()
@@ -92,63 +94,58 @@ def test_run_command_container_check_true_raises_on_timeout():
 # --- Client-side timeout + error surfacing ---------------------------
 
 
-def test_client_cleanup_timeout_bumped_to_60():
-    """/api/device/cleanup call: 10 → 60."""
-    idx = TAB.find("def _remove_device_from_server(")
-    end = TAB.find("\n    def ", idx + 1)
-    body = TAB[idx:end if end > 0 else idx + 6000]
-    # The pre-fix 10s timeout on cleanup is gone.
-    assert "cleanup_payload, timeout=10)" not in body
-    # 60s timeout is present.
-    assert "cleanup_payload, timeout=60)" in body
+def _remove(answer):
+    """What the client says about a Remove that the server answers with
+    `answer`, and [(path, timeout)] of its requests."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from widgets.devices_tab import DevicesTab
+    asked = []
+
+    def post(url, json=None, timeout=None):
+        asked.append((url.rsplit("/", 1)[1], timeout))
+        if url.endswith("/remove") and isinstance(answer, Exception):
+            raise answer
+        code, body = answer if url.endswith("/remove") else (200, {})
+        return SimpleNamespace(status_code=code, json=lambda: body, text=str(body))
+
+    with patch("widgets.devices_tab.requests.post", post):
+        try:
+            problem = DevicesTab._remove_device_from_server(
+                SimpleNamespace(_normalize_iface_label=lambda s: s), "http://127.0.0.1:1",
+                {"Interface": "TG 0 - p0", "protocols": ["DHCP"]}, "id-1", "dev1")
+        except requests.exceptions.RequestException as exc:
+            problem = exc
+    return problem, asked
 
 
-def test_client_remove_timeout_bumped_to_60():
-    """/api/device/remove call: 10 → 60."""
-    idx = TAB.find("def _remove_device_from_server(")
-    end = TAB.find("\n    def ", idx + 1)
-    body = TAB[idx:end if end > 0 else idx + 6000]
-    assert "remove_payload, timeout=10)" not in body
-    assert "remove_payload, timeout=60)" in body
+def test_client_waits_60_s_for_cleanup_and_remove():
+    """10 s was not enough: the server stops DHCP and containers first."""
+    problem, asked = _remove((200, {"status": "removed", "database_removed": True}))
+    assert problem == ""
+    assert [(path, limit[1]) for path, limit in asked] == [("cleanup", 60), ("remove", 60)]
 
 
 def test_client_remove_surfaces_partial_status():
-    """When server returns HTTP 200 but status:'partial' or
-    database_removed:False, the client must show a QMessageBox
-    explaining the DB row wasn't deleted."""
-    idx = TAB.find("def _remove_device_from_server(")
-    end = TAB.find("\n    def ", idx + 1)
-    body = TAB[idx:end if end > 0 else idx + 6000]
-    assert 'if _status == "removed" and _db_removed:' in body
-    assert '"Partial Removal"' in body
-    assert "database_removed=False" not in body  # Not a hardcoded check.
-    assert "database_removed={_db_removed}" in body
+    """HTTP 200 with status "partial" or database_removed False is no removal."""
+    for body in ({"status": "partial", "database_removed": True},
+                 {"status": "removed", "database_removed": False}):
+        assert "only a part" in _remove((200, body))[0]
 
 
 def test_client_remove_surfaces_timeout_explicitly():
-    """A requests.exceptions.Timeout must be caught separately and
-    shown to the operator with a clear "Remove Timed Out" dialog —
-    not swallowed into the generic Exception handler where it
-    lands in logger.error and vanishes."""
-    idx = TAB.find("def _remove_device_from_server(")
-    end = TAB.find("\n    def ", idx + 1)
-    body = TAB[idx:end if end > 0 else idx + 6000]
-    assert "except requests.exceptions.Timeout as exc:" in body
-    assert '"Remove Timed Out"' in body
+    """A timeout reaches the worker, which tells the user what happened."""
+    from widgets.devices_tab import request_error_reason
+    problem, _ = _remove(requests.exceptions.ReadTimeout("read timed out"))
+    assert request_error_reason(problem) == "the server did not answer in time"
+    worker = TAB[TAB.index("class DeviceRemoveWorker("):]
+    assert "problem = request_error_reason(exc)" in worker[:worker.index("\nclass ")]
 
 
 def test_client_remove_surfaces_non_200_error():
-    """A non-200 response must show QMessageBox instead of just
-    logger.debug — pre-fix, an operator had no way to know their
-    Remove failed at the server."""
-    idx = TAB.find("def _remove_device_from_server(")
-    end = TAB.find("\n    def ", idx + 1)
-    body = TAB[idx:end if end > 0 else idx + 6000]
-    # The old silent debug is gone for the HTTP-error path.
-    assert 'logger.debug(f"Remove API failed:' not in body
-    # The warning + QMessageBox path is present.
-    assert '"Remove Failed"' in body
-    assert "HTTP {remove_resp.status_code}" in body
+    """The user sees why the server refused, or at least its HTTP status."""
+    assert _remove((500, {"error": "the container does not stop"}))[0] == "the container does not stop"
+    assert "HTTP 502" in _remove((502, None))[0]
 
 
 # --- Metadata --------------------------------------------------------

@@ -386,6 +386,34 @@ class ArpCheckWorker(QThread):
         self.finished.emit()
 
 
+class DeviceRemoveWorker(QThread):
+    """Asks the servers to remove devices, one after the other."""
+
+    # [(device id, or name without one, what went wrong or "", whether its server was reached)]
+    answered = pyqtSignal(list)
+
+    def __init__(self, jobs, parent_tab):
+        super().__init__()
+        self._jobs = jobs       # [(server_url, device_info, device_id, device_name)]
+        self._tab = parent_tab
+
+    def run(self):
+        answers, silent = [], {}
+        for server_url, device_info, device_id, device_name in self._jobs:
+            problem = silent.get(server_url)
+            if problem is None:
+                try:
+                    problem = self._tab._remove_device_from_server(
+                        server_url, device_info, device_id, device_name)
+                except requests.exceptions.ConnectionError as exc:
+                    problem = silent[server_url] = request_error_reason(exc)
+                except Exception as exc:
+                    logger.error(f"Failed to remove device '{device_name}' from server: {exc}")
+                    problem = request_error_reason(exc)
+            answers.append((device_id or device_name, problem, server_url not in silent))
+        self.answered.emit(answers)
+
+
 class DatabaseQueryWorker(QThread):
     """Background worker for database queries and other blocking operations."""
     
@@ -6755,145 +6783,49 @@ class DevicesTab(QWidget):
         except Exception as e:
             logger.error(f"Failed to remove device from data structure: {e}")
 
-    def _remove_device_from_server(self, device_info, device_id, device_name):
-        """Invoke server APIs to clean up a removed device.
+    def _remove_device_from_server(self, server_url, device_info, device_id, device_name):
+        """Ask the server to remove a device. Runs in a DeviceRemoveWorker, so
+        no dialogs here. Returns "" when the device is gone there, else what
+        to tell the user."""
+        logger.debug(f"Removing device '{device_name}' from server")
+        iface_norm = self._normalize_iface_label(device_info.get("Interface", ""))
+        vlan = device_info.get("VLAN", "0")
 
-        Audit HIGH #5: this used to call `get_server_url(silent=True)`
-        WITHOUT passing `device_info`, so the priority-1
-        ServerManager-by-device lookup was skipped and resolution fell
-        through to "currently selected TG" (main_window.server_url).
-        Deleting a TG-1 device while a TG-0 port happened to be
-        selected sent cleanup + remove POSTs to TG-0 — the actual
-        TG-1 server kept the interface configured but the UI showed
-        the device gone. Forwarding device_info now so the
-        device-to-server affinity is honored.
-        """
+        cleanup_payload = {
+            "interface": iface_norm,
+            "vlan": vlan,
+            "cleanup_only": True,
+            "device_specific": True,
+            "device_id": device_id,
+            "device_name": device_name,
+        }
+        # 60 s each: the server stops containers and DHCP one after the other.
+        cleanup_resp = requests.post(f"{server_url}/api/device/cleanup", json=cleanup_payload, timeout=(5, 60))
+        if cleanup_resp.status_code != 200:
+            logger.debug(f"Cleanup failed: {cleanup_resp.status_code} - {cleanup_resp.text}")
+
+        remove_payload = {
+            "device_id": device_id,
+            "device_name": device_name,
+            "interface": iface_norm,
+            "vlan": vlan,
+            "ipv4": device_info.get("IPv4", ""),
+            "ipv6": device_info.get("IPv6", ""),
+            "protocols": list(device_info.get("protocols") or []),
+        }
+        remove_resp = requests.post(f"{server_url}/api/device/remove", json=remove_payload, timeout=(5, 60))
+        if remove_resp.status_code != 200:
+            logger.warning(f"Remove API failed for '{device_name}': {remove_resp.status_code} - {remove_resp.text}")
+            return response_reason(remove_resp)
+        # v0.5.241: "partial" comes with HTTP 200 too.
         try:
-            logger.debug(f"Removing device '{device_name}' from server")
-
-            server_url = self.get_server_url(silent=True, device_info=device_info)
-            if not server_url:
-                logger.debug("No server URL available")
-                return
-
-            iface_label = device_info.get("Interface", "")
-            iface_norm = self._normalize_iface_label(iface_label)
-            vlan = device_info.get("VLAN", "0")
-            ipv4 = device_info.get("IPv4", "")
-            ipv6 = device_info.get("IPv6", "")
-
-            cleanup_payload = {
-                "interface": iface_norm,
-                "vlan": vlan,
-                "cleanup_only": True,
-                "device_specific": True,
-                "device_id": device_id,
-                "device_name": device_name,
-            }
-            logger.debug(f"Calling cleanup API with payload: {cleanup_payload}")
-            # v0.5.241 (audit U remove-hang): timeout bumped 10 → 60.
-            # Cleanup can span multiple in-container `ip addr del`
-            # subprocess calls each with its own 5–10s guard; a
-            # 10s client-side ceiling times out spuriously the
-            # moment the server hits any hiccup.
-            cleanup_resp = requests.post(f"{server_url}/api/device/cleanup", json=cleanup_payload, timeout=60)
-            if cleanup_resp.status_code == 200:
-                removed_ips = cleanup_resp.json().get("removed_ips", [])
-                logger.debug(f"Successfully cleaned up IPs: {removed_ips}")
-            else:
-                logger.debug(f"Cleanup failed: {cleanup_resp.status_code} - {cleanup_resp.text}")
-
-            protocols = device_info.get("protocols", [])
-            if isinstance(protocols, dict):
-                protocol_list = list(protocols.keys())
-            elif isinstance(protocols, list):
-                protocol_list = protocols
-            else:
-                protocol_list = []
-
-            remove_payload = {
-                "device_id": device_id,
-                "device_name": device_name,
-                "interface": iface_norm,
-                "vlan": vlan,
-                "ipv4": ipv4,
-                "ipv6": ipv6,
-                "protocols": protocol_list,
-            }
-            logger.debug(f"Calling remove API with payload: {remove_payload}")
-            # v0.5.241 (audit U remove-hang): timeout bumped 10 → 60.
-            # /api/device/remove for a DHCP device runs stop_dhcp_*
-            # (which used to hang forever pre-v0.5.241 because
-            # container.exec_run had no timeout), plus FRR container
-            # stop, VXLAN cleanup, route-pool cleanup, and finally
-            # the DB delete. Even with the v0.5.241 exec-timeout fix,
-            # a slow docker daemon or a large device can push the
-            # total past 30s. Pre-fix, the operator saw the row
-            # DISAPPEAR from the table (optimistic UI removal), then
-            # REAPPEAR on the next DHCP-tab refresh because the DB
-            # row never got deleted server-side — silent data loss
-            # for the operator.
-            remove_resp = requests.post(f"{server_url}/api/device/remove", json=remove_payload, timeout=60)
-            if remove_resp.status_code == 200:
-                # v0.5.241: also verify status:"removed" (server sets
-                # "partial" when DB delete failed even if HTTP=200).
-                try:
-                    _body = remove_resp.json() or {}
-                except Exception:
-                    _body = {}
-                _status = _body.get("status")
-                _db_removed = bool(_body.get("database_removed"))
-                if _status == "removed" and _db_removed:
-                    logger.debug(f"Successfully removed device '{device_name}' from server")
-                else:
-                    logger.warning(
-                        f"Remove API returned HTTP 200 but server reported partial "
-                        f"removal for '{device_name}': status={_status!r}, "
-                        f"database_removed={_db_removed}. The row may reappear "
-                        f"in the DHCP tab on refresh — the DB row was not deleted."
-                    )
-                    from PyQt5.QtWidgets import QMessageBox
-                    QMessageBox.warning(
-                        self, "Partial Removal",
-                        f"Server reported partial removal for '{device_name}':\n"
-                        f"status={_status!r}, database_removed={_db_removed}\n\n"
-                        f"The DB row was not deleted — the device will reappear "
-                        f"on the next DHCP-tab refresh. Check server logs."
-                    )
-            else:
-                logger.warning(
-                    f"Remove API failed for '{device_name}': "
-                    f"{remove_resp.status_code} - {remove_resp.text}"
-                )
-                from PyQt5.QtWidgets import QMessageBox
-                QMessageBox.warning(
-                    self, "Remove Failed",
-                    f"Failed to remove '{device_name}' from server:\n"
-                    f"HTTP {remove_resp.status_code}: {remove_resp.text}\n\n"
-                    f"The row will reappear on refresh."
-                )
-
-        except requests.exceptions.Timeout as exc:
-            # v0.5.241: surface remove-hang timeouts. Pre-fix, a
-            # timeout landed in logger.error and vanished into a
-            # log file the operator never checks; the row silently
-            # reappeared on refresh with no explanation.
-            logger.error(f"Timeout removing device '{device_name}' from server: {exc}")
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self, "Remove Timed Out",
-                f"Server took longer than 60s to remove '{device_name}':\n{exc}\n\n"
-                f"The row will reappear on refresh — the DB row was likely not "
-                f"deleted. Check server logs for a hanging DHCP or container-stop step."
-            )
-        except Exception as exc:
-            logger.error(f"Failed to remove device '{device_name}' from server: {exc}")
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(
-                self, "Remove Failed",
-                f"Failed to remove '{device_name}' from server:\n{exc}\n\n"
-                f"The row may reappear on refresh."
-            )
+            _body = remove_resp.json() or {}
+        except Exception:
+            _body = {}
+        if _body.get("status") == "removed" and _body.get("database_removed"):
+            return ""
+        logger.warning(f"Partial removal of '{device_name}': {_body}")
+        return "the server removed only a part of it, see the server's log"
 
     def prompt_add_device(self):
         """Open AddDeviceDialog, persist to model, refresh table."""
@@ -9863,6 +9795,10 @@ class DevicesTab(QWidget):
 
     def remove_selected_device(self):
         """Remove selected devices from the UI, data structures, and server."""
+        if getattr(self, "_remove_worker", None):
+            QMessageBox.information(self, "Remove Still Running",
+                                    "Devices are still being removed. Try again when that is done.")
+            return
         selected_items = self.devices_table.selectedItems()
         if not selected_items:
             QMessageBox.warning(self, "No Selection", "Select one or more devices to remove.")
@@ -9882,53 +9818,18 @@ class DevicesTab(QWidget):
         # the confirm dialog, and delete by device_id lookup so
         # table rebuilds don't misdirect the delete.
         unique_rows = sorted({item.row() for item in selected_items}, reverse=True)
-        from PyQt5.QtCore import Qt as _Qt
         _targets = []  # [(device_id, device_name, device_info)]
         for row in unique_rows:
             name_item = self.devices_table.item(row, self.COL.get("Device Name"))
             if not name_item:
                 continue
             device_name = name_item.text()
-            # Prefer device_id from the row's UserRole stash
-            # (canonical); fall back to name lookup.
-            _row_id = name_item.data(_Qt.UserRole)
-            device_info = None
-            if _row_id:
-                # v0.5.425 (audit stream-MM5): walk `all_devices` as
-                # a dict (iface → [devices]). Pre-fix the default was
-                # `[]` and the loop iterated the dict directly — in
-                # Python that yields the KEYS (iface label strings),
-                # so `isinstance(_d, dict)` was always False and the
-                # UserRole fast-path was dead code. The explicit
-                # comment at :9759-9763 says the stash exists so
-                # table rebuilds don't misdirect the delete — but
-                # the stash was never consulted. After any rebuild
-                # (SSE event / 30s status poll) the row-shift could
-                # drop a Remove-Selected on the wrong device via
-                # the name-fallback at the next step. Same ghost-
-                # row-leak flavor as LL1: silent, not a crash.
-                try:
-                    _cache = getattr(self.main_window, "all_devices", {}) or {}
-                    for _bucket in _cache.values():
-                        if not isinstance(_bucket, list):
-                            continue
-                        for _d in _bucket:
-                            if isinstance(_d, dict) and (
-                                    _d.get("device_id") == _row_id
-                                    or _d.get("Device ID") == _row_id):
-                                device_info = _d
-                                break
-                        if device_info is not None:
-                            break
-                except Exception:
-                    device_info = None
-            if device_info is None:
-                device_info = self.get_device_info_by_name(device_name)
+            _row_id = name_item.data(Qt.UserRole)
+            device_info = self._device_of_row(row)
             if not device_info:
                 logging.warning(f"[REMOVE] Device '{device_name}' not found in data model")
                 continue
-            _did = device_info.get("device_id") or _row_id
-            _targets.append((_did, device_name, device_info))
+            _targets.append((device_info.get("device_id") or _row_id, device_info.get("Device Name", device_name), device_info))
 
         if not _targets:
             QMessageBox.warning(self, "No Devices Found", "Selected rows don't map to any known devices.")
@@ -9952,103 +9853,80 @@ class DevicesTab(QWidget):
         if confirm != QMessageBox.Yes:
             return
 
-        # Check if any device has VXLAN before removal (to determine if interface refresh is needed)
-        needs_interface_refresh = False
-        for _did, device_name, device_info in _targets:
-            vxlan_config = device_info.get("vxlan_config", {})
-            vxlan_interface = device_info.get("vxlan_interface", "")
-            # Check if device had VXLAN configuration or interface
-            if (vxlan_config and isinstance(vxlan_config, dict) and
-                (vxlan_config.get("tunnels") or vxlan_config.get("vni") or vxlan_interface)):
-                needs_interface_refresh = True
-                break
-
-        # v0.5.388 D1: re-lookup the current row by device_id at
-        # each removeRow. Any table rebuild during the previous
-        # iteration's blocking call is safe.
-        def _row_for_device_id(_did):
-            if not _did:
-                return None
-            for _r in range(self.devices_table.rowCount()):
-                _it = self.devices_table.item(_r, self.COL.get("Device Name"))
-                if _it is None:
-                    continue
-                if str(_it.data(_Qt.UserRole) or "") == str(_did):
-                    return _r
-            return None
-
-        removed_devices = []
-        # Iterate captured targets — NOT stale row indices.
+        jobs, no_server = [], []
         for device_id, device_name, device_info in _targets:
-
-            if hasattr(self, "bgp_handler") and self.bgp_handler:
-                try:
-                    self.bgp_handler._cleanup_bgp_table_for_device(device_id, device_name)
-                except Exception as exc:
-                    logging.debug(f"[REMOVE] BGP cleanup failed for {device_name}: {exc}")
-            if hasattr(self, "ospf_handler") and self.ospf_handler:
-                try:
-                    self.ospf_handler._cleanup_ospf_table_for_device(device_id, device_name)
-                except Exception as exc:
-                    logging.debug(f"[REMOVE] OSPF cleanup failed for {device_name}: {exc}")
-            if hasattr(self, "isis_handler") and self.isis_handler:
-                try:
-                    self.isis_handler._cleanup_isis_table_for_device(device_id, device_name)
-                except Exception as exc:
-                    logging.debug(f"[REMOVE] ISIS cleanup failed for {device_name}: {exc}")
-            if hasattr(self, "vxlan_handler") and self.vxlan_handler:
-                try:
-                    self.vxlan_handler._cleanup_vxlan_table_for_device(device_id, device_name)
-                except Exception as exc:
-                    logging.debug(f"[REMOVE] VXLAN cleanup failed for {device_name}: {exc}")
-
-            # v0.5.372 (audit device-delete-ui-first-server-later):
-            # pre-fix removed the row from the UI table FIRST, then
-            # called _remove_device_from_server. If the server DELETE
-            # failed (network drop, 500), the operator saw the row
-            # gone even though the device still existed server-side
-            # — next Refresh restored it, confusing everyone. Now:
-            # server call first, only mutate UI on success. If
-            # server fails, keep the row and surface the error.
-            _server_ok = self._remove_device_from_server(
-                device_info, device_id, device_name,
-            )
-            # Legacy callers of _remove_device_from_server may return
-            # None (best-effort logging path). Treat None as success
-            # to preserve back-compat with any subclass override, but
-            # skip the UI removal only on explicit False.
-            if _server_ok is False:
-                logging.warning(
-                    f"[REMOVE] server delete for {device_name} "
-                    f"returned False — keeping UI row so next "
-                    f"Refresh doesn't 'restore' a stale device"
-                )
-                continue
-
-            # v0.5.388 (audit devices-tab D1): re-lookup the row by
-            # device_id RIGHT before removeRow. Any table rebuild
-            # during the previous iteration's blocking server
-            # DELETE is safe — if the row is gone (SSE already
-            # removed it), just skip the UI removal step.
-            _cur_row = _row_for_device_id(device_id)
-            if _cur_row is None:
-                logging.debug(
-                    f"[REMOVE] row for device_id={device_id!r} "
-                    f"already gone (SSE removal) — skipping "
-                    f"removeRow, still cleaning data structure"
-                )
+            server_url = self._server_of(device_info)
+            if server_url:
+                jobs.append((server_url, dict(device_info), device_id, device_name))
             else:
-                self.devices_table.removeRow(_cur_row)
+                no_server.append((device_id or device_name, "its server is not in this client", False))
+        if not jobs:
+            self._on_devices_removed(_targets, no_server)
+            return
+
+        for row in range(self.devices_table.rowCount()):
+            if self._device_in_row(row) in {device_id or name for _, _, device_id, name in jobs}:
+                self.set_status_icon(row, resolved=False, status_text="Removing...", device_status="Removing")
+        self._remove_worker = DeviceRemoveWorker(jobs, self)
+        from utils.qthread_keepalive import keep
+        keep(self._remove_worker)
+        self._remove_worker.answered.connect(
+            lambda answers: self._on_devices_removed(_targets, no_server + answers))
+        self._remove_worker.start()
+
+    def _on_devices_removed(self, targets, answers):
+        """The servers have answered: take the removed devices out of the client.
+        `targets`: [(device_id, name, device)], `answers`: see DeviceRemoveWorker."""
+        self._remove_worker = None
+        answers = {key: (problem, reached) for key, problem, reached in answers}
+        removed, failed, unreachable = [], [], []
+        for target in targets:
+            device_id, device_name, device = target
+            problem, reached = answers[device_id or device_name]
+            if not problem:
+                removed.append(target)
+            elif reached:
+                failed.append(f"  • {device_name}: {problem}")
+            elif device.get("_is_new") and not device.get("_apply_error"):
+                removed.append(target)          # it never was on the server
+            else:
+                unreachable.append((target, problem))
+
+        only_here = []
+        if unreachable:
+            it, runs = ("it", "It keeps running") if len(unreachable) == 1 else ("them", "They keep running")
+            names = "\n".join(f"  • {target[1]}: {problem}" for target, problem in unreachable[:20])
+            more = f"\n  … and {len(unreachable) - 20} more" if len(unreachable) > 20 else ""
+            if QMessageBox.question(
+                self, "Server Not Reached",
+                f"The server cannot be reached:\n\n{names}{more}\n\n"
+                f"Remove {it} from this list only? {runs} on the server.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) == QMessageBox.Yes:
+                only_here = [target for target, _ in unreachable]
+
+        # v0.5.372 (audit device-delete-ui-first-server-later): the server
+        # first. What it did not remove stays here, with its protocols.
+        for device_id, device_name, device_info in removed + only_here:
+            for handler, cleanup in (("bgp_handler", "_cleanup_bgp_table_for_device"),
+                                     ("ospf_handler", "_cleanup_ospf_table_for_device"),
+                                     ("isis_handler", "_cleanup_isis_table_for_device"),
+                                     ("vxlan_handler", "_cleanup_vxlan_table_for_device")):
+                try:
+                    getattr(getattr(self, handler), cleanup)(device_id, device_name)
+                except Exception as exc:
+                    logging.debug(f"[REMOVE] {cleanup} failed for {device_name}: {exc}")
+            # By its id: the table can be another one since the question.
+            for row in reversed(range(self.devices_table.rowCount())):
+                if self._device_in_row(row) == (device_id or device_name):
+                    self.devices_table.removeRow(row)
             self._remove_device_from_data_structure(device_info)
 
-            if hasattr(self.main_window, "removed_devices"):
-                self.main_window.removed_devices.append(device_id)
-            else:
-                self.main_window.removed_devices = [device_id]
+        if not hasattr(self.main_window, "removed_devices"):
+            self.main_window.removed_devices = []
+        self.main_window.removed_devices.extend(device_id for device_id, _, _ in removed)
 
-            removed_devices.append(device_name)
-
-        if removed_devices:
+        if removed or only_here:
             if hasattr(self, "dhcp_handler") and self.dhcp_handler:
                 QTimer.singleShot(200, self.dhcp_handler.refresh_dhcp_status)
 
@@ -10057,11 +9935,19 @@ class DevicesTab(QWidget):
 
             if hasattr(self.main_window, "save_session"):
                 self.main_window.save_session()
-
+        if failed or len(only_here) < len(unreachable):
+            self.update_device_table(self.main_window.all_devices)      # they still say "Removing..."
+        if failed:
+            QMessageBox.warning(
+                self, "Remove Failed",
+                (f"Removed {len(removed)} device(s).\n\n" if removed else "")
+                + f"{len(failed)} device(s) could not be removed and stay in the list:\n\n" + "\n".join(failed[:20])
+                + (f"\n  … and {len(failed) - 20} more" if len(failed) > 20 else ""))
+        elif removed:
             QMessageBox.information(
                 self,
                 "Device Removed",
-                f"Removed {len(removed_devices)} device(s): {', '.join(removed_devices)}."
+                f"Removed {len(removed)} device(s): {', '.join(name for _, name, _ in removed)}."
             )
 
     def prompt_manage_route_pools(self):

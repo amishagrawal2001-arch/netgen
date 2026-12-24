@@ -13,6 +13,41 @@ has(SERVERS[0], row("a1", **FULL)); has(SERVERS[1], row("b2", **FULL))
 '''
 
 
+def test_device_table():
+    out = run_devices('''
+    say(names=[r[0] for r in rows(d.devices_table)])
+    edit("b2", lambda box: box.ipv4_input.setText("10.0.2.7"))
+    cell("b2", d.COL["VLAN"]).setText("7"); pump(.1)
+    say(edited=[device("b2")["IPv4"], device("b2")["VLAN"]],
+        other=[device("a1")["IPv4"], device("a1")["VLAN"], bool(device("a1").get("_needs_apply"))])
+
+    select("b2"); d.copy_selected_device()
+    copied = w.copied_device
+    say(copied=[c["device_id"] for c in (copied if isinstance(copied, list) else [copied])])
+
+    def sent(act, path):
+        """(server, device id) of the requests that `act` makes."""
+        for s in SERVERS: s.asked.clear()
+        select("b2"); act()
+        wait(lambda: any(posts(s, path) for s in SERVERS)); pump(.4)
+        return [(n, body["device_id"]) for n, s in enumerate(SERVERS) for _, body in posts(s, path)]
+    say(start=sent(d.start_selected_devices, "/start"), stop=sent(d.stop_selected_devices, "/stop"),
+        silent=sent(d.apply_selected_device_silent, "/apply"),
+        apply=sent(d.apply_selected_device_with_arp_chain, "/apply"))
+    pump(.5)
+    say(remove=sent(d.remove_selected_device, "/remove"))
+    wait(lambda: not device("b2"))
+    say(left=[one["device_id"] for one in devices()], rows=[r[0] for r in rows(d.devices_table)])
+    ''', TWINS)
+    assert out["names"] == ["router", "router"]
+    assert out["edited"] == ["10.0.2.7", "7"]
+    assert out["other"] == ["10.0.1.1", "0", False]
+    assert out["copied"] == ["b2"]
+    for action in ("start", "stop", "silent", "apply", "remove"):
+        assert set(map(tuple, out[action])) == {(1, "b2")}, action
+    assert out["left"] == ["a1"] and out["rows"] == ["router"]
+
+
 def test_protocol_tables():
     """The first cell has the name, so the row of the other device was found."""
     out = run_devices('''

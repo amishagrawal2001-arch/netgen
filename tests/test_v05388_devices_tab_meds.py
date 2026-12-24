@@ -56,7 +56,7 @@ def test_d1_snapshots_selection_upfront():
     body = src[_idx:_end]
     # Builds a tuple list up-front
     assert "_targets = []" in body
-    assert "_targets.append((_did, device_name, device_info))" in body
+    assert "_targets.append((device_info.get(\"device_id\") or _row_id," in body
 
 
 def test_d1_confirm_lists_names_and_count():
@@ -71,13 +71,12 @@ def test_d1_confirm_lists_names_and_count():
 
 def test_d1_row_relookup_by_device_id():
     src = _read("widgets/devices_tab.py")
-    _idx = src.index("def remove_selected_device(self)")
+    _idx = src.index("def _on_devices_removed(self")
     _end = src.index("\n    def prompt_manage_route_pools(", _idx)
     body = src[_idx:_end]
-    assert "def _row_for_device_id(_did):" in body
-    # removeRow uses re-looked-up index
-    assert "_cur_row = _row_for_device_id(device_id)" in body
-    assert "self.devices_table.removeRow(_cur_row)" in body
+    # The row is looked up by its device when the server has answered
+    assert "if self._device_in_row(row) == (device_id or device_name):\n" \
+           "                    self.devices_table.removeRow(row)" in body
 
 
 # ─── D2: AI discovery Cancel + leak ───
