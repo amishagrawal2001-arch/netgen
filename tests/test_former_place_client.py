@@ -210,6 +210,31 @@ def test_the_keys_act_on_the_device_that_is_selected(env, monkeypatch, by):     
     assert [name for name, device in devices.items() if device.get("_needs_apply")] == [mine]
 
 
+@pytest.mark.parametrize("moves", [True, False])
+def test_shift_selects_from_the_device_that_was_clicked(env, monkeypatch, moves):     # noqa: F811
+    """From its former row it selected all the others, and not the device."""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtTest import QTest
+    for number in "123456":
+        BGP.add(env, name=f"dev{number}", device_id=f"d-{number}")
+    env.tab.update_device_table()
+    table, column = env.tab.devices_table, env.tab.COL["Device Name"]
+    table.sortItems(column)
+    row = next(row for row in range(6) if env.tab._device_in_row(row) == "d-3")
+    QTest.mouseClick(table.viewport(), Qt.LeftButton, pos=table.visualItemRect(table.item(row, column)).center())
+    assert selected(env) == ["dev3"]
+    if moves:
+        table.setSortingEnabled(False)
+        lists = env.tab.main_window.all_devices
+        lists[CARD] = [lists[IFACE].pop(2)]
+    else:       # a range that was begun goes on
+        QTest.keyClick(table, Qt.Key_Down, Qt.ShiftModifier)
+    env.tab.update_device_table()
+    assert selected(env) == (["dev3"] if moves else ["dev3", "dev4"])
+    QTest.keyClick(table, *((Qt.Key_Up,) if moves else (Qt.Key_Down,)), Qt.ShiftModifier)
+    assert selected(env) == (["dev6", "dev3"] if moves else ["dev3", "dev4", "dev5"])
+
+
 def test_there_is_no_current_cell_when_its_device_is_gone(env):     # noqa: F811
     for number in "123":
         BGP.add(env, name=f"dev{number}", device_id=f"d-{number}")

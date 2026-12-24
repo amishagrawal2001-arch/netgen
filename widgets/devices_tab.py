@@ -9488,13 +9488,16 @@ class DevicesTab(QWidget):
             for column in columns if device in rows else ():
                 index = table.model().index(rows[device], column)
                 wanted.select(index, index)
-        table.selectionModel().select(wanted, QItemSelectionModel.ClearAndSelect)
         device, column = current
-        if device is not None:      # the keys act on it; the list does not scroll to it
+        cell = table.model().index(rows.get(device, -1), column)
+        if device is not None and cell != table.currentIndex():
+            # The keys act on it, and Shift selects from it. No scrolling.
             scrolls = table.hasAutoScroll()
             table.setAutoScroll(False)
-            table.setCurrentCell(rows.get(device, -1), column, QItemSelectionModel.NoUpdate)
+            table.setCurrentIndex(cell)
             table.setAutoScroll(scrolls)
+        # (Last: the current cell selects itself.)
+        table.selectionModel().select(wanted, QItemSelectionModel.ClearAndSelect)
 
     def update_device_table(self, all_devices=None):
         """Rebuild the device table based on selected interfaces.

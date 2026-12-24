@@ -497,6 +497,35 @@ def test_a_refused_move_leaves_no_new_vlan(lab, monkeypatch, card, name, already
     assert lab.db.get_device(D1)["vlan"] == before["vlan"] and at(lab, "vlan30") == (VRF, [f"{IP}/24"])
 
 
+@pytest.mark.parametrize("card", ["ens2f0", "ens3f0"])
+@pytest.mark.parametrize("kind", ["client", "plain"])
+def test_a_refused_move_leaves_the_vlan_that_another_device_took(lab, monkeypatch, kind, card):
+    """FRR hangs for 8 seconds, and a device without an address comes to the
+    same VLAN meanwhile, or to that of its own card."""
+    apply(lab)
+    def refuse(*_a):
+        monkeypatch.setattr(lab.srv, "_bgp_drop_neighbors", lambda *_a: None)
+        apply(lab, D2, **{**KINDS[kind], "interface": card, "vlan": "40", "ipv4": ""})
+        assert lab.kernel.links["vlan40"]["below"] == card
+        return {"error": "FRR did not answer"}, 500
+    monkeypatch.setattr(lab.srv, "_bgp_drop_neighbors", refuse)
+    answer = lab.srv.app.test_client().post("/api/device/apply", json=body(
+        D1, vlan="40", bgp_config={**body(D1)["bgp_config"], "bgp_neighbor_ipv4": "203.0.113.2"}))
+    assert (answer.status_code, answer.get_json()) == (500, {"error": "FRR did not answer"})
+    assert lab.kernel.links["vlan40"]["below"] == card and str(lab.db.get_device(D2)["vlan"]) == "40"
+
+
+def test_a_new_vlan_stays_when_the_devices_are_unknown(lab):
+    apply(lab)
+    lab.kernel.run("ip link add link ens2f0 name vlan40 type vlan id 40".split())
+    def broken():
+        raise RuntimeError("database is locked")
+    former_place.take_back("vlan40", D1, "ens2f0", broken)
+    assert "vlan40" in lab.kernel.links
+    former_place.take_back("vlan40", D1, "ens2f0", list)
+    assert "vlan40" not in lab.kernel.links
+
+
 def test_force_apply_removes_nobody_for_a_place_that_is_not_there(lab):
     apply(lab)
     lab.db.add_device({"device_id": D2, "device_name": D2, "interface": "ens9f9", "vlan": "40"})

@@ -7172,7 +7172,8 @@ def apply_device():
             _err = _bgp_drop_neighbors(device_id, _stored_row, _dropped, _kept) if _dropped else None
             if _err is not None:
                 if moves and new_vlan:
-                    former_place.take_back(new_vlan)
+                    former_place.take_back(
+                        new_vlan, device_id, interface_normalized, lambda: _other_devices(device_id))
                 return jsonify(_err[0]), _err[1]
 
         # Before the addresses: it takes those of the interface away.

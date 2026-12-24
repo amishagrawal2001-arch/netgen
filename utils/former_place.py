@@ -189,16 +189,6 @@ def _take_off(name: str, gone: Set[Any]) -> str:
     return error
 
 
-def take_back(name: str) -> None:
-    """Remove a VLAN interface that was just made for a device that does not
-    move after all, unless somebody has given it an address by now."""
-    try:
-        if not _on(name):
-            _ip("link", "del", name)
-    except (OSError, subprocess.SubprocessError) as exc:
-        logger.warning(f"[FORMER PLACE] {name} was made and is not used: {exc}")
-
-
 def _drop_routes(name: str, gone: Set[Any], gateways: Iterable[Any], stays: Iterable[Any], vrf: str) -> None:
     """The routes that netgen set by hand, see _create_vrf() and Step 5 of
     Device Apply. They stay when the address goes."""
@@ -249,6 +239,19 @@ def _user_of(name: str, device_id: str, now: str, others: Iterable[Dict[str, Any
         entries = []
     return next((above for above in (entry[len("upper_"):] for entry in entries if entry.startswith("upper_"))
                  if above not in (vrf, now) and not is_tunnel_of(device_id, above)), "")
+
+
+def take_back(name: str, device_id: str, card: str, others: Callable[[], Iterable[Dict[str, Any]]]) -> None:
+    """Remove a VLAN interface that was just made for a device that does not
+    move after all. FRR can take seconds to say so: it stays if another
+    device has it by now, or has made one of that name on its own card."""
+    try:
+        made, below = link_of(name), link_of(card)
+        if (made and below and made.below == below.name and not made.master and not _on(name)
+                and not _user_of(name, device_id, "", others(), "")):
+            _ip("link", "del", name)
+    except Exception as exc:
+        logger.warning(f"[FORMER PLACE] {name} was made and is not used: {exc}")
 
 
 def leave(device_id: str, found: List[Place], row: Dict[str, Any], now: Place, others: List[Dict[str, Any]],
