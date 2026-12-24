@@ -26,18 +26,19 @@ from __future__ import annotations
 import ipaddress as _ipaddress
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 import requests
 
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
-from PyQt5.QtGui import QColor, QFont
+from PyQt5.QtGui import QColor, QFont, QFontMetrics
 from PyQt5.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QRadioButton, QSpinBox, QStackedWidget, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QRadioButton, QSpinBox, QTableWidget, QTableWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 # v0.2.94: shared UX helpers landed for the Devices tab + L2 emulation
@@ -46,11 +47,15 @@ from PyQt5.QtWidgets import (
 #   * capture_sort_state / restore_sort_state — sort indicator survives
 #     the 3 s auto-refresh rebuild (otherwise the operator's "sort by
 #     uptime" choice resets every poll).
-#   * EmptyStateOverlay — centred "No sessions" placeholder when the
+#   * FilterOverlay — centred "No sessions" placeholder when the
 #     table is empty (otherwise blank table is ambiguous: empty,
 #     loading, or broken?).
 from utils.table_sort_state import capture_sort_state, restore_sort_state
-from widgets.empty_state_overlay import EmptyStateOverlay
+from widgets.l2_emulation_tab import (
+    FilterOverlay, StatusLine, _FitScroll, _FitStack,
+    _JsonPostWorker as _JsonStartWorker, _WheelScrolls, ask_again,
+    fetch_problem, server_name, start_problem,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -60,6 +65,13 @@ def _bold_font() -> QFont:
     """A semibold font for the role / protocol badge cells."""
     f = QFont()
     f.setBold(True)
+    return f
+
+
+def _mono_font() -> QFont:
+    f = QFont("Menlo")
+    f.setStyleHint(QFont.Monospace)
+    f.setPointSize(11)
     return f
 
 
@@ -166,7 +178,14 @@ class _JsonPostWorker(QThread):
         except Exception as exc:
             self.done.emit(0, f"{type(exc).__name__}: {exc}")
             return
-        self.done.emit(r.status_code, "" if r.status_code == 200 else f"HTTP {r.status_code}")
+        err = "" if r.status_code == 200 else f"HTTP {r.status_code}"
+        try:
+            # Said with a 200 as well.
+            if not err and r.json().get("stopped") is False:
+                err = "The server has no such session."
+        except Exception:
+            pass
+        self.done.emit(r.status_code, err)
 
 
 # ====================================================================
@@ -175,7 +194,7 @@ class _JsonPostWorker(QThread):
 
 
 class _StatefulTcpConfigDialog(QDialog):
-    """One dialog, two role-specific field sets via QStackedWidget.
+    """One dialog, two role-specific field sets, one shown at a time.
     Common settings (protocol, duration, TLS toggle) sit above; the
     matching client- or server-only form shows below. TLS expands an
     extra group inline. Returns the start-body dict via
@@ -192,7 +211,7 @@ class _StatefulTcpConfigDialog(QDialog):
         ("http", "HTTP/1.1 — POST framed, status-code binned"),
     ]
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, server: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Start stateful-TCP session")
         # v0.5.353 (audit ui-cramp): _cli_vrf placeholder is 82 chars
@@ -201,13 +220,16 @@ class _StatefulTcpConfigDialog(QDialog):
         # clipped. Bump so the longest field fits.
         self.setMinimumWidth(760)
         self._payload: Optional[Dict[str, Any]] = None
+        self._fitted = 0                # the height that _fit() gave
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 12, 14, 12)
         outer.setSpacing(10)
 
         # Header.
-        hdr = QLabel("Start stateful-TCP session")
+        hdr = QLabel("Start stateful-TCP session"
+                     + (f" on {server}" if server else ""))
+        hdr.setTextFormat(Qt.PlainText)
         hdr.setStyleSheet(
             "font-size: 15px; font-weight: 600; color: #0f172a;"
         )
@@ -220,6 +242,13 @@ class _StatefulTcpConfigDialog(QDialog):
         sub.setStyleSheet("color: #64748b; font-size: 11px;")
         sub.setWordWrap(True)
         outer.addWidget(sub)
+
+        # The fields scroll where the screen is too low for them; the
+        # buttons stay in view.
+        body = QWidget()
+        fields = QVBoxLayout(body)
+        fields.setContentsMargins(0, 0, 0, 0)
+        fields.setSpacing(10)
 
         # ── Role selector ────────────────────────────────────────────
         role_box = QGroupBox("Role")
@@ -235,7 +264,7 @@ class _StatefulTcpConfigDialog(QDialog):
         role_lay.addWidget(self._role_client)
         role_lay.addWidget(self._role_server)
         role_lay.addStretch(1)
-        outer.addWidget(role_box)
+        fields.addWidget(role_box)
 
         # ── Common settings ──────────────────────────────────────────
         common_box = QGroupBox("Common")
@@ -252,18 +281,27 @@ class _StatefulTcpConfigDialog(QDialog):
         self._tls_check.toggled.connect(self._on_tls_toggled)
         common_form.addRow("TLS:", self._tls_check)
 
-        outer.addWidget(common_box)
+        fields.addWidget(common_box)
 
         # ── Role-specific stack ──────────────────────────────────────
-        self._role_stack = QStackedWidget()
+        self._role_stack = _FitStack()
         self._role_stack.addWidget(self._build_client_panel())   # idx 0
         self._role_stack.addWidget(self._build_server_panel())   # idx 1
-        outer.addWidget(self._role_stack)
+        fields.addWidget(self._role_stack)
 
         # ── TLS group (hidden when checkbox is off) ──────────────────
         self._tls_group = self._build_tls_group()
         self._tls_group.setVisible(False)
-        outer.addWidget(self._tls_group)
+        fields.addWidget(self._tls_group)
+        fields.addStretch(1)
+        self._scroll = _FitScroll(body)
+        outer.addWidget(self._scroll, 1)
+        self._wheel = _WheelScrolls(self)
+        for kind in (QAbstractSpinBox, QComboBox):
+            for field in body.findChildren(kind):
+                # The usual policy gives the focus to what the wheel is over.
+                field.setFocusPolicy(Qt.StrongFocus)
+                field.installEventFilter(self._wheel)
 
         # ── Buttons ──────────────────────────────────────────────────
         btns = QDialogButtonBox(
@@ -428,7 +466,7 @@ class _StatefulTcpConfigDialog(QDialog):
         # Server-side TLS fields ----
         cert_row = QHBoxLayout()
         self._tls_cert = QLineEdit()
-        self._tls_cert.setPlaceholderText("/path/to/cert.pem  (required for server TLS)")
+        self._tls_cert.setPlaceholderText("/path/on/the/server/cert.pem  (required for server TLS)")
         cert_browse = QPushButton("Browse…")
         cert_browse.clicked.connect(
             lambda: self._browse_file(self._tls_cert, "Choose cert PEM")
@@ -441,7 +479,7 @@ class _StatefulTcpConfigDialog(QDialog):
 
         key_row = QHBoxLayout()
         self._tls_key = QLineEdit()
-        self._tls_key.setPlaceholderText("/path/to/key.pem  (required for server TLS)")
+        self._tls_key.setPlaceholderText("/path/on/the/server/key.pem  (required for server TLS)")
         key_browse = QPushButton("Browse…")
         key_browse.clicked.connect(
             lambda: self._browse_file(self._tls_key, "Choose key PEM")
@@ -455,6 +493,30 @@ class _StatefulTcpConfigDialog(QDialog):
         return box
 
     # ----- live UX wiring ---------------------------------------------
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        """As high as the fields need, but never higher than the screen. A
+        height that the user chose only grows."""
+        if not self.isVisible():
+            return
+        self._scroll.widget().layout().activate()
+        self._scroll.updateGeometry()
+        self.layout().activate()
+        screen = self._screen()
+        need = min(self.sizeHint().height(), screen.height() - 60)
+        if self.height() < need or self.height() == self._fitted:
+            self.resize(self.width(), need)
+            self._fitted = need
+        over = self.frameGeometry().bottom() - screen.bottom()
+        if over > 0:
+            self.move(self.x(), max(screen.top(), self.y() - over))
+
+    def _screen(self):
+        return QApplication.desktop().availableGeometry(self)
 
     def _on_role_changed(self, *_):
         is_client = self._role_client.isChecked()
@@ -477,6 +539,7 @@ class _StatefulTcpConfigDialog(QDialog):
             self._loopback_warn.setVisible(False)
         else:
             self._update_loopback_warning()
+        self._fit()
 
     def _on_protocol_changed(self, *_):
         proto = self._proto_combo.currentData()
@@ -505,6 +568,7 @@ class _StatefulTcpConfigDialog(QDialog):
             self._loopback_warn.setVisible(True)
         else:
             self._loopback_warn.setVisible(False)
+        self._fit()
 
     def _browse_file(self, target: QLineEdit, caption: str):
         path, _ = QFileDialog.getOpenFileName(
@@ -578,7 +642,7 @@ class _StatefulTcpConfigDialog(QDialog):
                 if not cert or not key:
                     _reject(
                         "Server TLS requires both a cert PEM and a key PEM "
-                        "path. Use the Browse… buttons to pick them."
+                        "path, as they are on the server."
                     )
                     return
                 # NOTE: we deliberately do NOT os.path.isfile() the
@@ -632,17 +696,21 @@ class StatefulTcpTab(QWidget):
 
     # Column order: glance-first (status / role / protocol / target),
     # then numerics aligned right, then long opaque SID, then per-row
-    # Stop. Last Error is intentionally NOT a column — it can be 200
-    # chars and would push everything else off-screen. It's surfaced
-    # via the Status cell's tooltip (matches the help-guide entry).
+    # Stop. An error can be 200 chars, so all of it is in the tooltips and
+    # the column is there only while a session has one.
     COLUMNS = [
         "Status", "Role", "Protocol", "Target",
         "Conns", "Bytes TX", "Bytes RX", "Avg RTT", "Uptime",
-        "Session ID", "",
+        "Session ID", "Last Error", "",
     ]
     COL_STATUS, COL_ROLE, COL_PROTO, COL_TARGET = 0, 1, 2, 3
     COL_CONNS, COL_TX, COL_RX, COL_RTT, COL_UPTIME = 4, 5, 6, 7, 8
-    COL_SID, COL_ACTION = 9, 10
+    COL_SID, COL_ERR, COL_ACTION = 9, 10, 11
+
+    _EMPTY_TEXT = (
+        "No stateful-TCP sessions running.\n\n"
+        "Click ‘Start session…’ to launch a client or server,\n"
+        "or open Help → Capabilities → Stateful TCP for the workflow guide.")
 
     # Two-tone role badge — client = blue, server = violet. Matches the
     # L2 tab's per-protocol colour convention without being noisy.
@@ -662,6 +730,8 @@ class StatefulTcpTab(QWidget):
         self._parent_window = parent_window
         self._fetch_worker: Optional[QThread] = None
         self._sessions_cache: List[Dict[str, Any]] = []
+        self._fetch_url = ""            # the server of the fetch under way
+        self._shown_url = ""            # the server whose rows are shown
         self._unsupported: bool = False
         self._unsupported_reason: str = ""
 
@@ -727,7 +797,7 @@ class StatefulTcpTab(QWidget):
         self._refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self._refresh_btn)
 
-        self._info_label = QLabel("")
+        self._info_label = StatusLine()
         self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         self._info_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         bar.addWidget(self._info_label, 1)
@@ -758,19 +828,31 @@ class StatefulTcpTab(QWidget):
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setSelectionMode(QTableWidget.ExtendedSelection)
         self._table.verticalHeader().setDefaultSectionSize(24)
-        self._table.horizontalHeader().setStretchLastSection(True)
         self._table.horizontalHeader().setHighlightSections(False)
-        self._table.setColumnWidth(self.COL_STATUS, 96)
-        self._table.setColumnWidth(self.COL_ROLE, 70)
-        self._table.setColumnWidth(self.COL_PROTO, 86)
-        self._table.setColumnWidth(self.COL_TARGET, 170)
-        self._table.setColumnWidth(self.COL_CONNS, 80)
-        self._table.setColumnWidth(self.COL_TX, 92)
-        self._table.setColumnWidth(self.COL_RX, 92)
-        self._table.setColumnWidth(self.COL_RTT, 84)
-        self._table.setColumnWidth(self.COL_UPTIME, 84)
-        self._table.setColumnWidth(self.COL_SID, 132)
+        # Qt starts with 0, as if the user had sorted by Status.
+        self._table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
+        # No wider than these texts need: the Stop button and the last error
+        # have to fit in as well.
+        plain, bold = self.font(), _bold_font()
+        for col, most, widest, font in (
+            (self.COL_STATUS, 96, "● Running", plain),
+            (self.COL_ROLE, 70, "SERVER", bold),
+            (self.COL_PROTO, 86, "HTTP+TLS", bold),
+            (self.COL_TARGET, 170, "192.168.100.100:5001", plain),
+            (self.COL_CONNS, 80, "999,999", plain),
+            (self.COL_TX, 92, "1023.9 MB", plain),
+            (self.COL_RX, 92, "1023.9 MB", plain),
+            (self.COL_RTT, 84, "999.99 ms", plain),
+            (self.COL_UPTIME, 84, "9h 59m 59s", plain),
+            (self.COL_SID, 132, "0a1b2c3d-4…", _mono_font()),
+        ):
+            self._table.setColumnWidth(col, min(
+                most, QFontMetrics(font).horizontalAdvance(widest) + 10))
         self._table.setColumnWidth(self.COL_ACTION, 60)
+        self._table.horizontalHeader().setMinimumSectionSize(60)
+        self._table.horizontalHeader().setSectionResizeMode(
+            self.COL_ERR, QHeaderView.Stretch)
+        self._show_errors(False)
         # Right-align numeric headers to sit over right-aligned values.
         for col in (self.COL_CONNS, self.COL_TX, self.COL_RX,
                     self.COL_RTT, self.COL_UPTIME):
@@ -790,12 +872,7 @@ class StatefulTcpTab(QWidget):
         # auto-hides as soon as the first session arrives and reappears
         # when the last session stops, driven by the table's model
         # signals. Matches the v0.2.89 pattern on Devices sub-tabs.
-        self._empty_overlay = EmptyStateOverlay(
-            self._table,
-            "No stateful-TCP sessions running.\n\n"
-            "Click ‘Start session…’ to launch a client or server,\n"
-            "or open Help → Capabilities → Stateful TCP for the workflow guide.",
-        )
+        self._empty_overlay = FilterOverlay(self._table, self._EMPTY_TEXT)
 
         # ── Poll timer ────────────────────────────────────────────────
         self._timer = QTimer()
@@ -816,10 +893,6 @@ class StatefulTcpTab(QWidget):
         return os.environ.get(
             "NETGEN_SERVER_URL", "http://localhost:5050"
         ).rstrip("/")
-
-    def _auth_headers(self) -> Dict[str, str]:
-        tok = os.environ.get("NETGEN_AUTH_TOKEN", "").strip()
-        return {"Authorization": f"Bearer {tok}"} if tok else {}
 
     # ------------------------------------------------------------------
     def refresh(self):
@@ -849,6 +922,7 @@ class StatefulTcpTab(QWidget):
         worker.failed.connect(self._on_refresh_failed)
         worker.finished.connect(self._on_worker_finished)
         self._fetch_worker = worker
+        self._fetch_url = url
         worker.start()
 
     def _on_worker_finished(self):
@@ -856,7 +930,23 @@ class StatefulTcpTab(QWidget):
         # registry. See L2 tab's note for why we don't deleteLater().
         self._fetch_worker = None
 
+    def _other_server(self) -> bool:
+        """True if another server was chosen while this one answered."""
+        if not self._fetch_url or self._fetch_url == self._get_server_url():
+            return False
+        QTimer.singleShot(0, self.refresh)
+        return True
+
+    def _rows_url(self) -> Optional[str]:
+        """The server whose rows are shown. After a click on another server
+        in the tree that is not the chosen one until its answer is there."""
+        return self._shown_url or self._get_server_url()
+
     def _on_refresh_ok(self, payload, _code: int):
+        if self._other_server():
+            return
+        self._shown_url = self._fetch_url
+        self._empty_overlay.set_message(self._EMPTY_TEXT)
         sessions = (payload or {}).get("sessions") or []
         self._sessions_cache = sessions
         self._render_sessions(sessions)
@@ -884,6 +974,18 @@ class StatefulTcpTab(QWidget):
         )
 
     def _on_refresh_failed(self, msg: str, http_code: int):
+        if self._other_server():
+            return
+        if self._shown_url != self._fetch_url:
+            # The rows are still those of the server shown before.
+            self._shown_url = self._fetch_url
+            self._sessions_cache = []
+            self._render_sessions([])
+            self._set_count_chip(0, 0)
+            self._exit_unsupported_mode()
+        self._empty_overlay.set_message(
+            "It is not known what runs on this server"
+            + (": it does not answer." if not http_code else "."))
         if http_code == 404:
             self._enter_unsupported_mode(
                 "Server doesn't expose /api/stateful_tcp/* — upgrade "
@@ -899,7 +1001,7 @@ class StatefulTcpTab(QWidget):
             )
             return
         self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
-        self._info_label.setText(f"Fetch failed: {msg[:120]}")
+        self._info_label.setText(fetch_problem(http_code), msg)
 
     def _enter_unsupported_mode(self, reason: str):
         if getattr(self, "_unsupported", False):
@@ -1033,10 +1135,28 @@ class StatefulTcpTab(QWidget):
             lines.append(f"last_error: {err}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _is_failing(sess: Dict[str, Any]) -> bool:
+        """Nothing worked so far. The error alone does not say that: a VRF
+        that could not be used is written there too, and the session runs."""
+        c = sess.get("counters") or {}
+        if c.get("conns_established"):
+            return False
+        err = str(c.get("last_error") or "")
+        return bool(c.get("conns_failed")) or (
+            not sess.get("running") and bool(err)
+            and not err.startswith("vrf="))
+
+    def _sid_at(self, row: int) -> str:
+        item = self._table.item(row, self.COL_STATUS)
+        return str(item.data(Qt.UserRole) or "") if item is not None else ""
+
+    def _selected_sids(self) -> set:
+        return {self._sid_at(i.row()) for i in
+                self._table.selectionModel().selectedRows()} - {""}
+
     def _render_sessions(self, sessions: List[Dict[str, Any]]):
-        mono = QFont("Menlo")
-        mono.setStyleHint(QFont.Monospace)
-        mono.setPointSize(11)
+        mono = _mono_font()
 
         was_sorting = self._table.isSortingEnabled()
         # v0.2.94: snapshot the operator's chosen sort column + order
@@ -1045,6 +1165,7 @@ class StatefulTcpTab(QWidget):
         # before the next poll wipes the indicator. Same pattern the
         # Devices tab adopted in v0.2.92.
         sort_state = capture_sort_state(self._table)
+        chosen = self._selected_sids()
         self._table.setSortingEnabled(False)
         self._table.setRowCount(len(sessions))
         for row, sess in enumerate(sessions):
@@ -1073,9 +1194,12 @@ class StatefulTcpTab(QWidget):
 
             # Status pill — coloured dot + word. Tooltip on this cell
             # carries the FULL counter dump (see _build_status_tooltip).
+            failing = self._is_failing(sess)
             _set(self.COL_STATUS,
+                 ("● Failing" if running else "● Failed") if failing else
                  ("● Running" if running else "● Stopped"),
-                 color=QColor("#16a34a") if running else QColor("#94a3b8"),
+                 color=QColor("#dc2626" if failing else
+                              "#16a34a" if running else "#94a3b8"),
                  align=Qt.AlignCenter, sid=True,
                  tooltip=self._build_status_tooltip(sess))
 
@@ -1099,7 +1223,7 @@ class StatefulTcpTab(QWidget):
                 if role == "client"
                 else f"vrf={cfg.get('vrf') or '—'}  mode={cfg.get('mode') or '—'}"
             )
-            _set(self.COL_TARGET, target, tooltip=target_tip)
+            _set(self.COL_TARGET, target, tooltip=f"{target}\n{target_tip}")
 
             _set(self.COL_CONNS,
                  self._fmt_count(counters.get("conns_established", 0)),
@@ -1125,6 +1249,13 @@ class StatefulTcpTab(QWidget):
             short_sid = (session_id[:10] + "…") if len(session_id) > 11 else session_id
             _set(self.COL_SID, short_sid, font=mono,
                  color=QColor("#64748b"), tooltip=session_id)
+
+            err = str(counters.get("last_error") or "")
+            # "ConnectionRefusedError: [Errno 111] Connection refused": the
+            # words come first, the rest is in the tooltip.
+            _set(self.COL_ERR,
+                 re.sub(r"^\w*[Ee]rror: (\[Errno -?\d+\] )?(?=.)", "", err),
+                 color=QColor("#dc2626"), tooltip=err)
 
             if running:
                 btn = QPushButton("Stop")
@@ -1157,6 +1288,16 @@ class StatefulTcpTab(QWidget):
         # Re-apply the captured sort indicator AFTER the rebuild.
         # No-op when the operator hasn't sorted yet (column == -1).
         restore_sort_state(self._table, sort_state)
+        if self._selected_sids() != chosen:
+            # Rows moved: select the same sessions, not the same places.
+            self._table.clearSelection()
+            model = self._table.selectionModel()
+            for row in range(self._table.rowCount()):
+                if self._sid_at(row) in chosen:
+                    model.select(self._table.model().index(row, 0),
+                                 model.Select | model.Rows)
+        self._show_errors(any(
+            (s.get("counters") or {}).get("last_error") for s in sessions))
         self._apply_session_filter()
         # Explicit overlay refresh — setRowCount fires model signals
         # the overlay already listens to, but a programmatic call is
@@ -1166,6 +1307,14 @@ class StatefulTcpTab(QWidget):
             self._empty_overlay.refresh()
         except Exception:
             pass
+
+    def _show_errors(self, on: bool) -> None:
+        """The error column takes the spare width while it is shown, else
+        the last column does."""
+        self._table.setColumnHidden(self.COL_ERR, not on)
+        self._table.horizontalHeader().setStretchLastSection(not on)
+        if on:
+            self._table.setColumnWidth(self.COL_ACTION, 60)
 
     def _apply_session_filter(self, *_args) -> None:
         needle = ""
@@ -1187,18 +1336,17 @@ class StatefulTcpTab(QWidget):
                     if isinstance(ud, str):
                         hay.append(ud.lower())
             self._table.setRowHidden(row, not any(needle in h for h in hay))
+        self._empty_overlay.refresh()
 
     # ----- stop paths --------------------------------------------------
 
-    def _spawn_stop_post(self, body: Dict[str, Any], *,
-                         timeout_s: float = 5.0,
+    def _spawn_stop_post(self, body: Dict[str, Any], url: Optional[str], *,
+                         timeout_s: float = 8.0,
                          tag: str = "stop") -> None:
-        """Async fire-and-forget POST to /api/stateful_tcp/stop. The
-        next refresh poll catches up the table; we only emit `done`
-        for logging. Used by all three stop paths (per-row, selected,
-        all) so the GUI thread never blocks on slow servers — bug
+        """Async POST to /api/stateful_tcp/stop on the server of the rows.
+        The next refresh poll catches up the table; `done` is for a stop
+        that failed. The GUI thread never blocks on slow servers — bug
         surfaced in v0.2.88 code-review finding #4."""
-        url = self._get_server_url()
         if not url:
             return
         worker = _JsonPostWorker(
@@ -1219,20 +1367,32 @@ class StatefulTcpTab(QWidget):
     def _on_stop_post_done(self, http_code: int, err: str, tag: str) -> None:
         if err:
             logger.debug(f"[STATEFUL TCP] {tag} POST failed: {err}")
+            QMessageBox.warning(self, "Stop failed", self._stop_problem(
+                http_code, err))
         # Schedule a refresh so the row flips from running→stopped
         # without waiting for the next 3 s poll.
         QTimer.singleShot(150, self.refresh)
+
+    @staticmethod
+    def _stop_problem(http_code: int, err: str) -> str:
+        if not http_code:
+            return ("The server did not answer. The table shows which "
+                    "sessions still run.")
+        if http_code in (401, 403):
+            return ("This login may not stop sessions; it needs the operator "
+                    f"or admin role (HTTP {http_code}).")
+        return err
 
     def _stop_session_by_id(self, session_id: str) -> None:
         if not session_id:
             return
         self._spawn_stop_post(
-            {"session_id": session_id},
+            {"session_id": session_id}, self._rows_url(),
             tag=f"per-row stop {session_id[:8]}",
         )
 
     def _on_stop_selected(self):
-        url = self._get_server_url()
+        url = self._rows_url()
         if not url:
             return
         # Filter out rows hidden by _apply_session_filter — a row
@@ -1277,7 +1437,7 @@ class StatefulTcpTab(QWidget):
         selected one row asked for explicit confirmation, and an empty
         per-row dialog is friendlier than a silent fire-and-forget.
         """
-        url = self._get_server_url()
+        url = self._rows_url()
         if not url:
             return
         expected = len(sids)
@@ -1291,13 +1451,11 @@ class StatefulTcpTab(QWidget):
 
         def _on_one_done(http_code: int, err: str, sid: str) -> None:
             label = _short(sid)
-            if err and http_code == 0:
-                collected.append(f"❌ {label}: {err[:120]}")
-            elif http_code and 200 <= http_code < 300:
-                collected.append(f"✅ {label}: stopped (HTTP {http_code})")
+            if err:
+                collected.append(
+                    f"❌ {label}: {self._stop_problem(http_code, err)}")
             else:
-                detail = err[:120] if err else "(no body)"
-                collected.append(f"❌ {label}: HTTP {http_code} — {detail}")
+                collected.append(f"✅ {label}: stopped (HTTP {http_code})")
             # Trigger a refresh per-completion — same cadence as
             # _spawn_stop_post.  Cheap; the timer coalesces.
             QTimer.singleShot(150, self.refresh)
@@ -1309,7 +1467,7 @@ class StatefulTcpTab(QWidget):
         for sid in sids:
             worker = _JsonPostWorker(
                 f"{url.rstrip('/')}/api/stateful_tcp/stop",
-                json_body={"session_id": sid}, timeout_s=5.0,
+                json_body={"session_id": sid}, timeout_s=8.0,
             )
             try:
                 from utils.qthread_keepalive import keep
@@ -1345,28 +1503,30 @@ class StatefulTcpTab(QWidget):
             )
 
     def _on_stop_all(self):
-        url = self._get_server_url()
+        url = self._rows_url()
         if not url:
             return
         confirm = QMessageBox.question(
             self, "Stop all stateful-TCP sessions",
-            "Stop every running stateful-TCP session on the server?\n"
+            "Stop every running stateful-TCP session on "
+            f"{server_name(self._parent_window, url)}?\n"
             "This affects every operator currently using the feature.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if confirm != QMessageBox.Yes:
             return
-        # Empty body → server fans out stop_all_sessions(). 10 s
-        # timeout is generous because the server might have many
-        # handlers to join; the worker carries it without blocking
-        # the GUI.
-        self._spawn_stop_post({}, timeout_s=10.0, tag="stop-all")
+        # Empty body → server fans out stop_all_sessions(), one after the
+        # other and up to 5 s each; the worker carries it without
+        # blocking the GUI.
+        self._spawn_stop_post({}, url, timeout_s=60.0, tag="stop-all")
 
     # ----- start path --------------------------------------------------
 
     def _on_start_clicked(self):
-        if getattr(self, "_unsupported", False):
+        url = self._get_server_url()
+        if (getattr(self, "_unsupported", False)
+                and url in (self._shown_url, "", None)):
             QMessageBox.information(
                 self, "Stateful TCP unavailable",
                 self._unsupported_reason or
@@ -1375,58 +1535,70 @@ class StatefulTcpTab(QWidget):
             )
             return
 
-        url = self._get_server_url()
         if not url:
             QMessageBox.warning(self, "No server", "No server URL configured.")
             return
 
-        dlg = _StatefulTcpConfigDialog(self)
+        self._ask_and_start(_StatefulTcpConfigDialog(
+            self, server=server_name(self._parent_window, url)), url)
+
+    def _ask_and_start(self, dlg: _StatefulTcpConfigDialog, url: str) -> None:
+        """Show the dialog and send what it says. After a refusal the same
+        dialog comes back, with everything that was typed."""
         if dlg.exec_() != QDialog.Accepted:
             return
         payload = dlg.accepted_payload()
         if not payload:
             return
-        body = payload["body"]
-
+        worker = _JsonStartWorker(
+            f"{url}/api/stateful_tcp/start",
+            json_body=payload["body"], timeout_s=15.0,
+        )
         try:
-            r = requests.post(
-                f"{url}/api/stateful_tcp/start",
-                json=body, headers=self._auth_headers(), timeout=15,
-            )
-        except Exception as exc:
-            QMessageBox.warning(
-                self, "Start failed", f"Request failed: {exc}"
-            )
-            return
+            from utils.qthread_keepalive import keep
+            keep(worker)
+        except Exception:
+            pass
+        worker.finished_ok.connect(lambda *_: self._on_start_ok())
+        worker.failed.connect(
+            lambda msg, code: self._on_start_failed(msg, code, dlg, url))
+        # A second click would start it twice. The button keeps its width,
+        # or "Stop selected" would move under the mouse.
+        self._start_btn.setMinimumWidth(self._start_btn.width())
+        self._start_btn.setEnabled(False)
+        self._start_btn.setText("Starting…")
+        worker.start()
 
-        if r.status_code == 200:
-            QTimer.singleShot(150, self.refresh)
-            return
+    def _start_answered(self) -> None:
+        self._start_btn.setEnabled(True)
+        self._start_btn.setText("Start session…")
 
-        if r.status_code == 404:
-            msg = (
+    def _on_start_ok(self) -> None:
+        self._start_answered()
+        QTimer.singleShot(150, self.refresh)
+
+    def _on_start_failed(self, msg: str, http_code: int,
+                         dlg: _StatefulTcpConfigDialog, url: str) -> None:
+        self._start_answered()
+        if http_code == 404:
+            full = (
                 "The server doesn't expose /api/stateful_tcp/* — upgrade "
                 "netgen-server to a build that includes the blueprint."
             )
-            self._enter_unsupported_mode(msg)
-            QMessageBox.information(self, "Stateful TCP unavailable", msg)
+            if url == self._rows_url():
+                self._enter_unsupported_mode(full)
+            QMessageBox.information(self, "Stateful TCP unavailable", full)
             return
-        if r.status_code in (401, 403):
+        if http_code in (401, 403):
             QMessageBox.warning(
                 self, "Authentication failed",
-                f"Server returned {r.status_code}. Set "
+                f"Server returned {http_code}. Set "
                 f"NETGEN_AUTH_TOKEN with operator-or-admin role and "
                 f"restart the client."
             )
             return
-        try:
-            err = r.json().get("error") or r.text[:200]
-        except Exception:
-            err = r.text[:200] if r.text else "(no body)"
-        QMessageBox.warning(
-            self, "Start failed",
-            f"HTTP {r.status_code}: {err}"
-        )
+        if ask_again(self, start_problem(msg, http_code)):
+            self._ask_and_start(dlg, url)
 
     # ------------------------------------------------------------------
     def cleanup_threads(self):
