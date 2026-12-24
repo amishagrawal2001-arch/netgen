@@ -30,7 +30,7 @@ def app():
 def said(monkeypatch):
     """What the message boxes said."""
     out = []
-    for kind in ("warning", "information", "critical"):
+    for kind in ("warning", "information", "critical", "question"):
         monkeypatch.setattr(QMessageBox, kind, staticmethod(
             lambda _p, title, text, *a, **k: out.append((title, text))))
     return out
@@ -835,7 +835,9 @@ def test_rows_of_the_server_before_go_when_the_new_one_is_silent(tab):
     assert tab._table.rowCount() == 2
     tab.win.server_url = tab._fetch_url = "http://other:5050"
     tab._on_refresh_failed("timeout", 0)
-    assert tab._table.rowCount() == 0 and "timeout" in tab._info_label.text()
+    assert tab._table.rowCount() == 0
+    assert "does not answer" in tab._info_label.text()
+    assert "timeout" in tab._info_label.toolTip()
 
 
 def test_the_empty_table_says_only_what_is_known(tab):

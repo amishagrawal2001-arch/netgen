@@ -706,6 +706,8 @@ class TrafficGenClientServerSection():
         except Exception:
             pass  # never break selection on a chip glitch
 
+        self._refresh_one_server_tabs()
+
         # OPTIMIZATION: Update device table immediately for instant feedback
         if hasattr(self, "devices_tab") and hasattr(self, "all_devices"):
             self.devices_tab.update_device_table(self.all_devices)
@@ -721,6 +723,14 @@ class TrafficGenClientServerSection():
         if hasattr(self, "fetch_and_update_statistics"):
             QTimer.singleShot(50, lambda: self.fetch_and_update_statistics())
     
+    def _refresh_one_server_tabs(self):
+        """Another server may be the chosen one now: the tabs that show one
+        server follow at once, not at their next refresh."""
+        for name in ("topology_tab", "l2_emulation_tab", "stateful_tcp_tab"):
+            tab = getattr(self, name, None)
+            if tab is not None and tab.isVisible():
+                tab.refresh()
+
     def _update_protocol_tables(self):
         """Update protocol tables in background after device table is shown."""
         if not hasattr(self, "devices_tab"):
@@ -3001,6 +3011,7 @@ class TrafficGenClientServerSection():
         def delayed_statistics_update():
             self.fetch_and_update_statistics()
         QTimer.singleShot(100, delayed_statistics_update)  # Small delay to prevent UI blocking
+        self._refresh_one_server_tabs()
     def mark_server_offline(self, server, reason="unknown"):
         """Mark a server as offline and update UI/status tracking."""
         server["online"] = False
