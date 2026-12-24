@@ -1491,6 +1491,11 @@ class TrafficGeneratorClient(
         self.stop_capture_action.setEnabled(False)
         capture_menu.addAction(self.stop_capture_action)
 
+        self.save_capture_action = QAction("Save Last Capture…", self)
+        self.save_capture_action.triggered.connect(self.save_last_capture)
+        self.save_capture_action.setEnabled(False)
+        capture_menu.addAction(self.save_capture_action)
+
         # View menu — toggles for detachable/closable panes. Populated later
         # in __init__ once the dock widgets exist (via _wire_view_menu_dock_toggles).
         self.view_menu = QMenu("&View", self)
