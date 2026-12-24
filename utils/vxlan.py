@@ -1053,9 +1053,9 @@ _WAY_METRIC = str(240 << 24)
 
 def _set_the_way(container: Any, config: Dict[str, Any], peer: str, card: str, vrf: List[str]) -> None:
     """The route to a remote endpoint: the VRF of a device with a tunnel has no
-    default route. None for one in a network of the card itself, and none
-    without a gateway when the device learns its routes: it would hide a
-    shorter one of OSPF, or the default route of the DHCP server."""
+    default route. None for one in the device's own network, and none without
+    a gateway when the device learns its routes: it would hide a shorter one
+    of OSPF, or the default route of the DHCP server."""
     def run(*cmd: str) -> str:
         done = container.exec_run(list(cmd))
         said = done.output.decode("utf-8", errors="ignore") if isinstance(done.output, bytes) else str(done.output)
@@ -1065,22 +1065,30 @@ def _set_the_way(container: Any, config: Dict[str, Any], peer: str, card: str, v
 
     address = ipaddress.ip_address(peer)
     host, prefix = f"{address}/{address.max_prefixlen}", config.get("local_prefix_len")
-    gateway = str(config.get("underlay_gateway") or "")
-    wanted = {"dev": card, "metric": _WAY_METRIC}
-    if not (gateway or prefix and _remote_in_local_subnet(config.get("local_ip") or "", peer, prefix)):
-        gateway = str(config.get("device_gateway") or "")   # nothing was asked for
-        if not gateway and config.get("device_learns_routes"):
+    near = [ipaddress.ip_interface(own) for own in re.findall(
+        r"\binet6? (\S+)", run("ip", "-o", "addr", "show", "dev", card))]
+    if config.get("device_address"):
+        # Apply leaves the former address on the card, so the others say
+        # nothing. A tunnel may start at one of the server, though.
+        device, local = (ipaddress.ip_interface(config[key]) for key in ("device_address", "local_ip"))
+        near = [device, *(own for own in near if own.ip == local.ip != device.ip)]
+
+    wanted, gateway = {"dev": card, "metric": _WAY_METRIC}, str(config.get("underlay_gateway") or "")
+    if not gateway:
+        if any(address in own.network for own in near):
             wanted = {}
-    if gateway:
+        elif not (prefix and _remote_in_local_subnet(config.get("local_ip") or "", peer, prefix)):
+            gateway = str(config.get("device_gateway") or "")   # nothing was asked for
+            if not gateway and config.get("device_learns_routes"):
+                wanted = {}
+    if gateway and ipaddress.ip_address(gateway.split("/")[0]) != address:
         wanted["via"] = str(ipaddress.ip_address(gateway.split("/")[0]))
-    if any(address in ipaddress.ip_interface(own).network for own in re.findall(
-            r"\binet6? (\S+)", run("ip", "-o", "addr", "show", "dev", card))):
-        wanted = {}
 
     # `proto boot`: made by hand or by netgen, not by zebra. Older versions set
     # no metric, and those routes would win. Without a VRF it is the server's
-    # table: a route that goes the same way stays.
-    for line in run("ip", "route", "show", *vrf, host, "proto", "boot").splitlines():
+    # table: a route that goes the same way stays. (Without -6, `ip` shows the
+    # routes of IPv4 only.)
+    for line in run("ip", f"-{address.version}", "route", "show", *vrf, host, "proto", "boot").splitlines():
         there = dict(re.findall(r"\b(via|dev|metric) (\S+)", line))
         if there == wanted or not vrf and {**there, "metric": _WAY_METRIC} == wanted:
             wanted = {}

@@ -3957,6 +3957,14 @@ def _row_has_protocol(row, key, label):
     return bool((row or {}).get(key)) or label in [str(p).upper() for p in labels]
 
 
+def _learns_routes(row, ospf_config, isis_config, ipv6):
+    """Does the device get routes of that IP version from OSPF or IS-IS?"""
+    ospf_config = ospf_config or (row or {}).get("ospf_config") or {}
+    return bool(isis_config or _row_has_protocol(row, "isis_config", "IS-IS")
+                or (ospf_config or _row_has_protocol(row, "ospf_config", "OSPF"))
+                and ospf_config.get("ipv6_enabled" if ipv6 else "ipv4_enabled") is not False)
+
+
 def _vxlan_config_of(row):
     """The VXLAN settings in the row, for a request that has none. The card is
     left out when it was the device's own: the request may have another."""
@@ -4244,26 +4252,56 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
 def _make_lost_tunnels(device_id, device_name, container_name, frr_manager):
     """For Device Start: a reboot of the server takes the tunnels away. (Stop
     leaves them.) Answers why one is still missing, or ""."""
-    row = device_db.get_device(device_id) or {}
-    if not row.get("vxlan_enabled"):
-        return ""
-    tunnels, errors, asked = vxlan_utils.tunnels_of(row.get("vxlan_config")), [], False
-    for at, tunnel in enumerate(tunnels):
-        if not tunnel["enabled"] or vxlan_utils._interface_exists(tunnel["vxlan_interface"]):
-            continue
-        asked, made = True, vxlan_utils.ensure_vxlan_interface(
-            device_id, device_name, tunnel, container_name=container_name, frr_manager=frr_manager)
-        if made.get("success"):
-            tunnels[at] = made.get("config") or tunnel
-        else:
-            errors.append(made.get("error") or "see the server log")
-    if asked:
-        device_db.update_device(device_id, {
-            "vxlan_config": {"tunnels": tunnels} if len(tunnels) > 1 else tunnels[0],
-            "vxlan_state": "Configured" if not errors else "Partial" if len(errors) < len(tunnels) else "Error",
-            "vxlan_interface": ", ".join(t["vxlan_interface"] for t in tunnels if t["vxlan_interface"]),
-            "vxlan_last_error": "; ".join(errors),
-            "vxlan_updated_at": datetime.now(timezone.utc).isoformat()})
+    def stored(vni=None):
+        row = device_db.get_device(device_id) or {}
+        tunnels = vxlan_utils.tunnels_of(row.get("vxlan_config")) if row.get("vxlan_enabled") else []
+        return row, tunnels, next((t for t in tunnels if t["vni"] == vni), None)
+
+    where, errors, asked = {"container_name": container_name, "frr_manager": frr_manager}, [], False
+    try:
+        for vni in [tunnel["vni"] for tunnel in stored()[1]]:
+            # It may be removed or changed by another request meanwhile.
+            row, _, tunnel = stored(vni)
+            if not tunnel or not tunnel["enabled"] or vxlan_utils._interface_exists(tunnel["vxlan_interface"]):
+                continue
+            # Refused before the reboot: the device that has the VNI may not
+            # be started yet.
+            owner = "" if row.get("vxlan_state") == "Configured" else next((
+                other.get("device_name") or other.get("device_id") for other in device_db.get_all_devices(limit=None)
+                if other.get("device_id") != device_id and other.get("vxlan_enabled")
+                and other.get("vxlan_state") == "Configured"
+                and vni in [t["vni"] for t in vxlan_utils.tunnels_of(other.get("vxlan_config"))]), "")
+            asked = True
+            if owner:
+                errors.append(f"VNI {vni} is in use by the tunnel of {owner}")
+                continue
+            try:
+                made = vxlan_utils.ensure_vxlan_interface(device_id, device_name, tunnel, **where)
+            except TimeoutError as exc:
+                made = {"error": str(exc)}
+            _, tunnels, now = stored(vni)
+            if not now:
+                if made.get("success"):
+                    vxlan_utils.tear_down_vxlan_interface(device_id, made.get("config") or tunnel, **where)
+            elif not made.get("success"):
+                errors.append(made.get("error") or "see the server log")
+            elif now == tunnel:
+                tunnels[tunnels.index(now)] = made.get("config") or tunnel
+                device_db.update_device(device_id, {
+                    "vxlan_config": {"tunnels": tunnels} if len(tunnels) > 1 else tunnels[0]})
+        tunnels = stored()[1]
+        if asked and tunnels:
+            device_db.update_device(device_id, {
+                "vxlan_state": "Configured" if not errors else "Partial" if len(errors) < len(tunnels) else "Error",
+                "vxlan_interface": ", ".join(t["vxlan_interface"] for t in tunnels if t["vxlan_interface"]),
+                "vxlan_last_error": "; ".join(errors),
+                "vxlan_updated_at": datetime.now(timezone.utc).isoformat()})
+    except Exception as exc:
+        if docker_outage.docker_is_away(exc):
+            raise
+        # The caller would take it for a missing container.
+        logging.error(f"[DEVICE START] The tunnels of {device_name} ({device_id})", exc_info=True)
+        errors.append(str(exc))
     return "; ".join(errors)
 
 
@@ -6702,11 +6740,9 @@ def apply_device():
                     tunnel.pop("underlay_gateway", None)
                     tunnel.pop("local_prefix_len", None)
                 tunnel["underlay_route_interface"] = iface_name
-                tunnel["device_gateway"] = ipv6_gateway if ":" in tunnel["local_ip"] else ipv4_gateway
-                tunnel["device_learns_routes"] = bool(
-                    dhcp_mode == "client" or ospf_config or isis_config
-                    or _row_has_protocol(_stored_row, "ospf_config", "OSPF")
-                    or _row_has_protocol(_stored_row, "isis_config", "IS-IS"))
+                _own, _mask, tunnel["device_gateway"] = (
+                    (ipv6, ipv6_mask, ipv6_gateway) if ":" in tunnel["local_ip"] else (ipv4, ipv4_mask, ipv4_gateway))
+                tunnel["device_address"] = f"{_own}/{_mask}" if _own and _mask and dhcp_mode != "client" else ""
                 validation_errors = vxlan_utils.validate_config(tunnel)
                 if validation_errors:
                     error_msg = f"Invalid VXLAN configuration: {validation_errors[0]}"
@@ -6741,6 +6777,11 @@ def apply_device():
                 apply_warnings.append({
                     "code": f"{label.lower()}_not_removed",
                     "message": f"{label} could not be removed and may still be running: {error}"})
+        if vxlan_enabled:       # without the protocols that just went
+            _row = device_db.get_device(device_id) if device_id else None
+            for tunnel in vxlan_config["tunnels"] if "tunnels" in vxlan_config else [vxlan_config]:
+                tunnel["device_learns_routes"] = dhcp_mode == "client" or _learns_routes(
+                    _row, stored_ospf_config, isis_config, ":" in tunnel["local_ip"])
 
         needs_frr_container = bool(protocols) or bool(dhcp_mode) or vxlan_enabled
 

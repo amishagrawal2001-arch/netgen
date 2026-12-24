@@ -26,6 +26,8 @@ class Ways:
         if cmd[:4] == ["ip", "-o", "addr", "show"]:
             return "".join(f"4: {cmd[-1]}    inet{'6' * (':' in a)} {a} scope global {cmd[-1]}\\  valid_lft forever\n"
                            for a in self.addresses.get(cmd[-1], ()))
+        family = cmd[1][1:] if cmd[1:2] in (["-4"], ["-6"]) else ""
+        cmd = ["ip", *cmd[2:]] if family else cmd
         if cmd[:2] != ["ip", "route"]:
             return None
         words = cmd[3:]
@@ -36,6 +38,8 @@ class Ways:
         mine = [r for r in self.routes if r[0] == words[0] and (not boot or "proto" not in r[1])
                 and said.items() <= r[1].items()]
         if cmd[2] == "show":
+            if ":" in words[0] and family != "6":
+                return ""       # iproute2 has IPv4 in mind, whatever the address is
             return "".join(r[0].split("/")[0] + "".join(f" {k} {v}" for k, v in r[1].items()) + "\n" for r in mine)
         if cmd[2] == "del":
             assert mine, cmd        # without a metric Linux takes the lowest
@@ -157,7 +161,10 @@ VIA = {"device_gateway": "10.1.0.1"}
 
 @pytest.mark.parametrize("config, peer, way", [
     # on the link: Linux knows the network
-    (VIA, "10.1.0.9", None), ({"underlay_gateway": "10.1.0.3"}, "10.1.0.9", None), ({}, "2001:db8:1::9", None),
+    (VIA, "10.1.0.9", None), ({}, "2001:db8:1::9", None),
+    # a router that gives no ARP answer for its loopback in that network
+    ({**VIA, "underlay_gateway": "10.1.0.3"}, "10.1.0.9", ["via", "10.1.0.3"]),
+    ({"underlay_gateway": "10.1.0.9"}, "10.1.0.9", []),
     # both ends are loopbacks of one /24, which is not the network of the card
     (VIA, "192.0.2.2", ["via", "10.1.0.1"]), ({**VIA, "underlay_gateway": "10.1.0.3"}, "192.0.2.2", ["via", "10.1.0.3"]),
     ({"device_gateway": "2001:db8:1::1"}, "2001:db8:2::2", ["via", "2001:db8:1::1"]),
@@ -187,6 +194,24 @@ def test_the_way_to_a_peer(host, monkeypatch, config, peer, way, vrf):
     make(host, sent, **host.where)
     left = [r for r in host.ways.routes if r != learned]
     assert learned in host.ways.routes and [r[1].get("metric") for r in left] == [OURS[1]] * len(want)
+
+
+@pytest.mark.parametrize("device, local_ip, peer, way", [
+    # the mask was 16, or the device had 10.1.0.2/24
+    ("10.1.0.2/24", "10.1.0.2", "10.1.5.9", ["via", "10.1.0.1"]), ("10.1.0.2/24", "192.0.2.1", "10.1.5.9", ["via", "10.1.0.1"]),
+    ("10.2.0.2/24", "192.0.2.1", "10.1.0.9", ["via", "10.1.0.1"]), ("10.1.0.2/24", "192.0.2.1", "10.1.0.9", None),
+    ("2001:db8:2::2/64", "2001:db8::1", "2001:db8:1::9", ["via", "2001:db8:1::1"]),
+    # from an address of the server on that card, or a DHCP client
+    ("10.2.0.2/24", "10.1.0.2", "10.1.0.9", None), ("", "192.0.2.1", "10.1.5.9", None)])
+def test_a_former_address_on_the_card_is_not_the_network_of_the_device(host, device, local_ip, peer, way):
+    """Apply leaves it there. A peer behind the gateway got no route, and the
+    packets went out on the link."""
+    host.ways.addresses = {"ens2f0": ["10.1.0.2/16", "10.1.0.2/24", "2001:db8:1::2/64"]}
+    gateway = "2001:db8:1::1" if ":" in peer else "10.1.0.1"
+    assert make(host, {**PLAIN, "local_ip": local_ip, "remote_peers": [peer], "device_gateway": gateway,
+                       "device_address": device}, **host.where)["success"]
+    assert [c.split()[4:-2] for c in changes(host) if c.startswith("ip route")] == (
+        [[*way, "dev", "ens2f0"]] if way else [])
 
 
 @pytest.mark.parametrize("card, gateway", [("vlan50", "10.1.0.10"), ("vlan10", "10.1.0.1"), ("vlan10", None)])
@@ -789,6 +814,7 @@ def test_the_way_to_the_peers_is_of_their_ip_version(rig, monkeypatch, local_ip,
 
 @pytest.mark.parametrize("sent, learns", [
     ({}, False), ({"ospf_config": {"area_id": "0.0.0.0"}}, True), ({"isis_config": {"area_id": "49.0001"}}, True),
+    ({"ospf_config": {"area_id": "0.0.0.0", "ipv4_enabled": False, "ipv6_enabled": True}}, False),
     ({"dhcp_mode": "client", "dhcp_config": {"mode": "client"}}, True)])
 def test_apply_says_whether_the_device_learns_routes(rig, monkeypatch, sent, learns):  # noqa: F811
     asked = []
@@ -797,6 +823,31 @@ def test_apply_says_whether_the_device_learns_routes(rig, monkeypatch, sent, lea
     rig.srv.device_db.update_device(DEVICE_ID, {"ospf_config": {}, "isis_config": {}, "protocols": ["BGP"]})
     _apply(rig, vxlan_config=PLAIN, **{"protocols": ["BGP"], "ospf_config": {}, "isis_config": {}, **sent})
     assert asked[-1]["device_learns_routes"] is learns
+
+
+def test_a_protocol_that_was_unticked_brings_no_routes(rig, monkeypatch):  # noqa: F811
+    """The first Apply without OSPF still counted on it, and set no route."""
+    asked = []
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
+                        asked.append(dict(config)) or {"success": True, "interface": "vx", "config": config})
+    monkeypatch.setattr(rig.srv, "_drop_unticked_protocol", lambda device, label: rig.srv.device_db.update_device(
+        device, {"ospf_config": {}, "protocols": ["BGP"]}) and "")
+    rig.srv.device_db.update_device(DEVICE_ID, {
+        "ospf_config": {"area_id": "0.0.0.0"}, "isis_config": {}, "protocols": ["BGP", "OSPF"]})
+    _apply(rig, vxlan_config=PLAIN, protocols=["BGP"], ospf_config={}, isis_config={})
+    assert asked[-1]["device_learns_routes"] is False
+
+
+@pytest.mark.parametrize("sent, local_ip, address", [
+    ({}, "192.0.2.1", "10.77.0.10/25"), ({}, "2001:db8::1", "2001:db8:77::10/64"),
+    ({"dhcp_mode": "client", "dhcp_config": {"mode": "client"}}, "192.0.2.1", "")])
+def test_apply_says_which_address_is_the_one_of_the_device(rig, monkeypatch, sent, local_ip, address):  # noqa: F811
+    asked = []
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
+                        asked.append(dict(config)) or {"success": True, "interface": "vx", "config": config})
+    _apply(rig, ipv4="10.77.0.10", ipv4_mask="25", ipv6="2001:db8:77::10", ipv6_mask="64",
+           vxlan_config={**PLAIN, "local_ip": local_ip}, **sent)
+    assert asked[-1]["device_address"] == address
 
 
 def test_start_makes_a_tunnel_that_a_reboot_took_away(rig, monkeypatch):  # noqa: F811
@@ -824,6 +875,64 @@ def test_start_makes_a_tunnel_that_a_reboot_took_away(rig, monkeypatch):  # noqa
     row = rig.srv.device_db.get_device(DEVICE_ID)
     assert (row["vxlan_state"], row["vxlan_last_error"]) == ("Partial", "Cannot find device vlan30")
     assert [t["vni"] for t in vxlan.tunnels_of(row["vxlan_config"])] == [5000, 6000]
+
+
+def test_start_blames_the_tunnel_only(rig, monkeypatch):  # noqa: F811
+    """A VNI that is busy counted as "the container does not exist": no
+    protocol was configured, and each was blamed."""
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k: {
+        "success": True, "interface": "vx5000", "config": {**config, "vxlan_interface": "vx5000"}})
+    monkeypatch.setattr(vxlan, "_interface_exists", lambda _n: False)
+    _apply(rig, vxlan_config=PLAIN)
+
+    def busy(*_a, **_k):
+        raise TimeoutError("VNI 5000 is busy with another request that does not end")
+    for step in ("ensure_vxlan_interface", "_interface_exists"):
+        monkeypatch.setattr(vxlan, step, busy)
+        assert _start(rig)["protocol_errors"] == {
+            "VXLAN": "VNI 5000 is busy with another request that does not end"}
+
+
+@pytest.mark.parametrize("own, other, made", [
+    ("Error", "Configured", False), ("Partial", "Configured", False),
+    ("Configured", "Configured", True), ("Error", "Error", True)])
+def test_start_leaves_a_vni_to_the_device_that_had_it(rig, monkeypatch, own, other, made):  # noqa: F811
+    """After a reboot the one that was refused could be started first."""
+    asked = []
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", lambda _i, _n, config, **_k:
+                        asked.append(config["vni"]) or {"success": True, "interface": "vx", "config": config})
+    monkeypatch.setattr(vxlan, "_interface_exists", lambda _n: False)
+    _apply(rig, vxlan_config=PLAIN)
+    asked.clear()
+    db = rig.srv.device_db
+    db.update_device(DEVICE_ID, {"vxlan_state": own})
+    db.add_device({"device_id": "d9", "device_name": "the-other", "interface": "ngt1", "vlan": "0"})
+    db.update_device("d9", {"vxlan_config": {**PLAIN, "enabled": True}, "vxlan_enabled": True, "vxlan_state": other})
+    said = _start(rig).get("protocol_errors") or {}
+    assert (asked, said.get("VXLAN")) == (([5000], None) if made else ([], "VNI 5000 is in use by the tunnel of the-other"))
+    assert db.get_device(DEVICE_ID)["vxlan_state"] == ("Configured" if made else "Error")
+
+
+@pytest.mark.parametrize("when", ["before", "while"])
+def test_a_tunnel_that_is_removed_while_the_device_starts_stays_away(rig, monkeypatch, when):  # noqa: F811
+    """Start wrote back the settings that it had read at the beginning."""
+    asked, gone = [], []
+
+    def ensure(_i, _n, config, **_k):
+        asked.append(config["vni"])
+        if config["vni"] == (5000 if when == "before" else 6000) and reboot:
+            rig.srv.device_db.update_device(DEVICE_ID, {"vxlan_config": {**PLAIN, "enabled": True}})
+        return {"success": True, "interface": "vx", "config": {**config, "vxlan_interface": f"vx{config['vni']}"}}
+    reboot = []
+    monkeypatch.setattr(vxlan, "ensure_vxlan_interface", ensure)
+    monkeypatch.setattr(vxlan, "tear_down_vxlan_interface", lambda _i, config, **_k: gone.append(config["vni"]))
+    monkeypatch.setattr(vxlan, "_interface_exists", lambda _n: False)
+    _apply(rig, vxlan_config={"tunnels": [PLAIN, {**PLAIN, "vni": 6000}]})
+    asked.clear(), gone.clear(), reboot.append(1)
+    assert "protocol_errors" not in _start(rig)
+    assert (asked, gone) == (([5000], []) if when == "before" else ([5000, 6000], [6000]))
+    row = rig.srv.device_db.get_device(DEVICE_ID)
+    assert [t["vni"] for t in vxlan.tunnels_of(row["vxlan_config"])] == [5000] and row["vxlan_state"] == "Configured"
 
 
 def test_the_vlan_is_given_back_before_it_gets_another_mac(rig, monkeypatch):  # noqa: F811
