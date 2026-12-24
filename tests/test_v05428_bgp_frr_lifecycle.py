@@ -1808,6 +1808,38 @@ def test_pools_attached_without_the_settings_come_along(rig, change):
     assert (attached.get(A4), attached.get(A6)) == (["p4"], ["p6"])
 
 
+@pytest.mark.parametrize("now", [["p5"], []])
+def test_pools_changed_without_the_settings_stay_so(rig, now):
+    """Also when the other family makes BGP anew, with another AS."""
+    pools = {A4: ["p4"], A6: ["p6"]}
+    assert rig.configure(config(pools=pools)) == 200, rig.last
+    if now:
+        assert rig.db.attach_route_pools_to_device(DEVICE_ID, A4, now)
+    else:
+        rig.db.remove_device_route_pools(DEVICE_ID, A4)
+    assert rig.configure(config(pools=pools, bgp_asn="65010", _apply_address_families=["ipv6"])) == 200
+    attached = rig.db.get_device_route_pools(DEVICE_ID)
+    assert (attached.get(A4) or [], attached.get(A6)) == (now, ["p6"])
+
+
+@pytest.mark.parametrize("how", ["apply", "start"])
+def test_another_as_by_device_apply_or_start_keeps_policies_and_pools(rig, how):
+    """BGP was made anew without the inbound route-maps, for which FRR drops
+    every route of an eBGP neighbor, and without the routes of the pools."""
+    pools = {A4: ["p4"]}
+    assert rig.configure(config(pools=pools)) == 200, rig.last
+    before = rig.bgp()
+    assert any(f"neighbor {A6} route-map NETGEN-IMPORT-ALL in" in line for line in before)
+    sent = config(pools=pools, bgp_asn="65010")
+    if how == "apply":
+        assert rig.device_apply(sent) == 200, rig.last
+    else:
+        assert rig.post("/api/device/start", interface="ngt0", vlan="0", bgp_config=sent) == 200, rig.last
+    rig.settle()
+    after = rig.bgp(CLAUSE.replace("65001", "65010"))
+    assert rig.bgp() is None and sorted(after) == sorted(before)
+
+
 def test_a_deleted_family_goes_under_the_as_number_frr_runs(rig):
     assert rig.configure(config()) == 200
     rig.db.update_device(DEVICE_ID, {"bgp_config": config(bgp_asn="65010")})

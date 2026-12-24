@@ -12,15 +12,27 @@ import ipaddress
 import threading
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from functools import wraps
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-# The tunnels that this process made, {VNI: (device id, interface, peers)}, and
-# one lock for each VNI: the names of a tunnel come from it.
-_made: Dict[int, Tuple[str, str, List[str]]] = {}
+# The tunnels that this process made, {VNI: (device id, interface, peers, when)},
+# and one lock for each VNI: the names of a tunnel come from it.
+_made: Dict[int, Tuple[str, str, List[str], float]] = {}
 _busy: Dict[Any, Any] = defaultdict(threading.RLock)
+
+
+@contextmanager
+def _alone_with(vni: Any) -> Any:
+    """Not for ever: FRR in the container of another request may hang."""
+    if not _busy[vni].acquire(timeout=60):
+        raise TimeoutError(f"VNI {vni} is busy with another request that does not end")
+    try:
+        yield
+    finally:
+        _busy[vni].release()
 
 
 def _alone(step: Any) -> Any:
@@ -28,7 +40,7 @@ def _alone(step: Any) -> Any:
     adds to a tunnel. The settings are the last positional argument."""
     @wraps(step)
     def alone(*args: Any, **kwargs: Any) -> Any:
-        with _busy[normalize_config(args[-1]).get("vni")]:
+        with _alone_with(normalize_config(args[-1]).get("vni")):
             return step(*args, **kwargs)
     return alone
 
@@ -302,14 +314,15 @@ def _owner_of(device_id: str, tunnel: Dict[str, Any]) -> Dict[str, Any]:
     named = _is_name_of(device_id, name, vni)
     try:
         from utils.device_database import DeviceDatabase
-        rows = DeviceDatabase().get_all_devices()
+        rows = DeviceDatabase().get_all_devices(limit=None, strict=True)
     except Exception as exc:
         logger.warning("[VXLAN] Could not look up whose tunnel %s is: %s", name, exc)
         return {"device_id": device_id if named and not marked else marked or "another device"}
     having = [(row, own) for row in rows for own in tunnels_of(row.get("vxlan_config")) if own["vni"] == vni]
     if marked:      # {}: the device was deleted, or has another tunnel now
+        in_the_making = here and time.monotonic() - made[3] < 600   # Apply writes the row later
         return next((row for row, _own in having if row.get("device_id") == marked),
-                    {"device_id": here} if here else {})
+                    {"device_id": here} if in_the_making else {})
     claims = [row for row, own in having
               if own["vxlan_interface"] == name or _is_name_of(row.get("device_id"), name, vni)]
     if claims:
@@ -337,8 +350,8 @@ def _name_taken(device_id: str, name: str) -> str:
 
 def _same_vni(device_id: str, config: Dict[str, Any]) -> Tuple[str, List[str], List[str]]:
     """What else on the server has this VNI and would suffer from the tunnel:
-    one of another device or of the server, or a bridge br<VNI> that no tunnel
-    made (those get a MAC aa:bb:...). Then the interfaces with this VNI that
+    one of another device or of the server, or a br<VNI> or veth<VNI> that no
+    tunnel made (a MAC aa:bb:..., and the pair of veth<VNI>-peer). Then the interfaces with this VNI that
     are the device's own, and those that a deleted device left."""
     vni, local_ip, port = config.get("vni"), config.get("local_ip"), config.get("udp_port")
     taken, own, left = "", [], []
@@ -358,6 +371,8 @@ def _same_vni(device_id: str, config: Dict[str, Any]) -> Tuple[str, List[str], L
     mac = _mac_of(f"br{vni}") if vni else ""
     if mac and not mac.startswith("aa:bb:"):
         taken = taken or f"the bridge br{vni} of the server"
+    if vni and _interface_exists(f"veth{vni}") and not _interface_exists(f"veth{vni}-peer"):
+        taken = taken or f"the interface veth{vni} of the server"
     return taken, own, left
 
 
@@ -407,8 +422,8 @@ def keep_the_peers(container: Any) -> None:
             time.sleep(wait)
             for tunnel in _tunnels_in_row(device_id):
                 # An Apply may have made it with other peers, and writes the row later
-                with _busy[tunnel["vni"]]:
-                    owner, iface, peers = _made.get(tunnel["vni"]) or (
+                with _alone_with(tunnel["vni"]):
+                    owner, iface, peers, *_when = _made.get(tunnel["vni"]) or (
                         device_id, tunnel["vxlan_interface"], [] if _group_of(tunnel) else tunnel["remote_peers"])
                     if owner == device_id and tunnel["enabled"] and iface:
                         try:
@@ -511,7 +526,7 @@ def ensure_vxlan_interface(
         for name in own + left:
             if name != vxlan_iface:
                 _safe_delete_interface(name)
-        _made[vni] = (device_id, vxlan_iface, [] if _group_of(config) else remote_peers)
+        _made[vni] = (device_id, vxlan_iface, [] if _group_of(config) else remote_peers, time.monotonic())
         try:
             _ensure_vxlan_in_container_iproute(
                 device_id=device_id,
@@ -1013,6 +1028,68 @@ def give_back_the_vlan(config: Dict[str, Any], container_name: Optional[str] = N
         logger.info("[VXLAN] Took the address %s of the tunnel off %s", address, name)
     except Exception as exc:
         logger.warning("[VXLAN] Could not take the address %s of the tunnel off %s: %s", address, name, exc)
+
+
+def give_back_the_vlan_to_its_device(vlan_id: Any) -> None:
+    """Before an Apply gives vlan<ID> the MAC of the device: after that,
+    nothing tells `give_back_the_vlan` that a tunnel had taken it."""
+    try:
+        from utils.device_database import DeviceDatabase
+        from utils.frr_docker import FRRDockerManager
+        users = [(row, tunnel) for row in DeviceDatabase().get_all_devices()
+                 for tunnel in tunnels_of(row.get("vxlan_config")) if str(tunnel.get("vlan_id")) == str(vlan_id)]
+        manager = FRRDockerManager() if users else None
+        for row, tunnel in users:
+            name = manager._get_container_name(row["device_id"], row.get("device_name"))
+            give_back_the_vlan(tunnel, name if _is_running(manager, name) else None, manager)
+    except Exception as exc:
+        logger.warning("[VXLAN] Could not look for a tunnel on vlan%s: %s", vlan_id, exc)
+
+
+# For zebra the first byte of a kernel route's metric is its distance. With 240
+# a route of OSPF, IS-IS or BGP to the same address wins, in Linux as well.
+_WAY_METRIC = str(240 << 24)
+
+
+def _set_the_way(container: Any, config: Dict[str, Any], peer: str, card: str, vrf: List[str]) -> None:
+    """The route to a remote endpoint: the VRF of a device with a tunnel has no
+    default route. None for one in a network of the card itself, and none
+    without a gateway when the device learns its routes: it would hide a
+    shorter one of OSPF, or the default route of the DHCP server."""
+    def run(*cmd: str) -> str:
+        done = container.exec_run(list(cmd))
+        said = done.output.decode("utf-8", errors="ignore") if isinstance(done.output, bytes) else str(done.output)
+        if done.exit_code != 0:
+            raise RuntimeError(said.strip() or " ".join(cmd))
+        return said
+
+    address = ipaddress.ip_address(peer)
+    host, prefix = f"{address}/{address.max_prefixlen}", config.get("local_prefix_len")
+    gateway = str(config.get("underlay_gateway") or "")
+    wanted = {"dev": card, "metric": _WAY_METRIC}
+    if not (gateway or prefix and _remote_in_local_subnet(config.get("local_ip") or "", peer, prefix)):
+        gateway = str(config.get("device_gateway") or "")   # nothing was asked for
+        if not gateway and config.get("device_learns_routes"):
+            wanted = {}
+    if gateway:
+        wanted["via"] = str(ipaddress.ip_address(gateway.split("/")[0]))
+    if any(address in ipaddress.ip_interface(own).network for own in re.findall(
+            r"\binet6? (\S+)", run("ip", "-o", "addr", "show", "dev", card))):
+        wanted = {}
+
+    # `proto boot`: made by hand or by netgen, not by zebra. Older versions set
+    # no metric, and those routes would win. Without a VRF it is the server's
+    # table: a route that goes the same way stays.
+    for line in run("ip", "route", "show", *vrf, host, "proto", "boot").splitlines():
+        there = dict(re.findall(r"\b(via|dev|metric) (\S+)", line))
+        if there == wanted or not vrf and {**there, "metric": _WAY_METRIC} == wanted:
+            wanted = {}
+        elif vrf or there.get("metric") == _WAY_METRIC or there.get("dev") == card:
+            run("ip", "route", "del", *vrf, host, "proto", "boot", *(word for pair in there.items() for word in pair))
+    if wanted:
+        run("ip", "route", "replace", *vrf, host, *(
+            word for key in ("via", "dev", "metric") if key in wanted for word in (key, wanted[key])))
+        logger.info("[VXLAN] Route to the remote endpoint %s: %s", peer, wanted)
 
 
 def _ensure_vxlan_in_container_iproute(
@@ -1518,101 +1595,13 @@ def _ensure_vxlan_in_container_iproute(
     except Exception as exc:
         logger.warning("[VXLAN] Failed to configure VXLAN interface in FRR (non-critical): %s", exc)
     
-    # Ensure reachability to remote endpoint: check if route exists via routing protocol (OSPF/BGP/etc)
-    # Only add static kernel route if no routing protocol route exists
-    # This allows OSPF/BGP to manage the route instead of forcing a static kernel route
-    try:
-        container = frr_manager.client.containers.get(container_name)
-        
-        # First, check FRR's routing table via vtysh to see if OSPF/BGP/ISIS has the route
-        has_protocol_route = False
+    container, vrf = frr_manager.client.containers.get(container_name), _device_vrf_args(container_name)
+    for peer in dict.fromkeys([remote_ip, *(vxlan_config.get("remote_peers") or [])]):
         try:
-            frr_route_result = container.exec_run(["vtysh", "-c", f"show {'ipv6' if ':' in remote_ip else 'ip'} route {remote_ip}"])
-            frr_route_output = frr_route_result.output.decode("utf-8", errors="ignore") if isinstance(frr_route_result.output, bytes) else str(frr_route_result.output)
-            
-            # Check if route exists via a routing protocol (not kernel/connected)
-            protocol_keywords = ['ospf', 'bgp', 'isis', 'rip', 'eigrp']
-            for keyword in protocol_keywords:
-                if f'via "{keyword}"' in frr_route_output.lower() or f'Known via "{keyword}"' in frr_route_output:
-                    has_protocol_route = True
-                    logger.debug("[VXLAN] Route to remote endpoint %s already exists via %s, skipping static route", remote_ip, keyword.upper())
-                    break
-        except Exception as frr_check_exc:
-            logger.debug("[VXLAN] Could not check FRR routing table for %s: %s", remote_ip, frr_check_exc)
-        
-        # Scope the kernel-route operations to the device's VRF when
-        # one exists. Without this, `ip route show/replace` runs
-        # against the main routing table, but the VXLAN underlay
-        # iface for a multi-device deployment lives in vrf-<id>, so
-        # the route lookup misses entirely and the underlay never
-        # resolves the remote VTEP.
-        vrf_args = _device_vrf_args(container_name)
+            _set_the_way(container, vxlan_config, peer, underlay, vrf)
+        except Exception as exc:
+            logger.warning("[VXLAN] No route to the remote endpoint %s: %s", peer, exc)
 
-        # If protocol route exists, remove any kernel route we might have added previously
-        if has_protocol_route:
-            try:
-                # Try to remove kernel route if it exists
-                _container_ip(frr_manager, container_name, ["ip", "route", "del", f"{remote_ip}/{128 if ':' in remote_ip else 32}"] + vrf_args)
-                logger.debug("[VXLAN] Removed kernel route to %s to allow %s route to be used", remote_ip, "protocol")
-            except Exception:
-                pass  # Route might not exist, ignore
-        else:
-            # No protocol route found, check kernel routing table and add static route if needed
-            # Check if kernel route already exists (in the device's VRF if applicable).
-            route_result = container.exec_run(["ip", "route", "show"] + vrf_args + [remote_ip])
-            route_output = route_result.output.decode("utf-8", errors="ignore") if isinstance(route_result.output, bytes) else str(route_result.output)
-
-            route_output = route_output.strip()
-            # device_...: of the device, noted by Apply. The others were asked for.
-            local_prefix = vxlan_config.get("local_prefix_len") or vxlan_config.get("device_prefix_len")
-            underlay_gateway = vxlan_config.get("underlay_gateway") or vxlan_config.get("device_gateway")
-            needs_route = True
-            if route_output:
-                if underlay_gateway and f"via {underlay_gateway}" in route_output:
-                    needs_route = False
-                elif (not underlay_gateway) and local_prefix and _remote_in_local_subnet(local_ip, remote_ip, local_prefix):
-                    needs_route = False
-
-            # Only add/replace static route if required
-            if needs_route:
-                route_iface = underlay
-                route_cmd = ["ip", "route", "replace", f"{remote_ip}/{128 if ':' in remote_ip else 32}"]
-                if local_prefix and _remote_in_local_subnet(local_ip, remote_ip, local_prefix):
-                    route_cmd.extend(["dev", route_iface])
-                elif underlay_gateway:
-                    route_cmd.extend(["via", underlay_gateway, "dev", route_iface])
-                else:
-                    route_cmd.extend(["dev", route_iface])
-                # Drop the route into the device's VRF table when applicable.
-                route_cmd.extend(vrf_args)
-                try:
-                    _container_ip(frr_manager, container_name, route_cmd)
-                    logger.debug("[VXLAN] Added host route to remote endpoint %s (%s)", remote_ip, " ".join(route_cmd))
-                except Exception as exc:
-                    # If provided gateway failed, fall back to default route lookup.
-                    # The default-route lookup also has to be VRF-scoped.
-                    try:
-                        route_result = container.exec_run(["ip", "route", "show"] + vrf_args + ["default"])
-                        route_output = route_result.output.decode("utf-8", errors="ignore") if isinstance(route_result.output, bytes) else str(route_result.output)
-                        gateway = None
-                        for line in route_output.split('\n'):
-                            if 'default via' in line:
-                                parts = line.split()
-                                if 'via' in parts:
-                                    idx = parts.index('via')
-                                    if idx + 1 < len(parts):
-                                        gateway = parts[idx + 1]
-                                        break
-                        if gateway:
-                            _container_ip(frr_manager, container_name, ["ip", "route", "replace", f"{remote_ip}/{128 if ':' in remote_ip else 32}", "via", gateway, "dev", route_iface] + vrf_args)
-                            logger.debug("[VXLAN] Added host route to remote endpoint %s via gateway %s (fallback)", remote_ip, gateway)
-                        else:
-                            logger.warning("[VXLAN] Could not determine gateway for remote endpoint %s: %s", remote_ip, exc)
-                    except Exception as route_exc:
-                        logger.warning("[VXLAN] Failed to add route to remote endpoint %s: %s", remote_ip, route_exc)
-    except Exception as check_exc:
-        logger.warning("[VXLAN] Could not check existing routes for remote endpoint %s: %s", remote_ip, check_exc)
-    
     # zebra knows the peer of each MAC from the Type-2 routes, and Linux learns
     # the others. The ones in the settings are set here.
     macs, addresses = ((vxlan_config.get(key) or {}) for key in ("remote_peer_macs", "remote_peer_svi_ips"))

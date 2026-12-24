@@ -1845,9 +1845,10 @@ def remove_bgp_neighbors_from_frr(container, vrf_name: str, neighbors: Any, spel
     return _remove_neighbors(container, vrf_name, gone.__contains__, spellings)
 
 
-def _neighbors_with_inbound_map(container, vrf_name: str) -> set:
-    """{(ipv4|ipv6, neighbor)} that have an inbound route-map in FRR.
-    Empty when the running config cannot be read."""
+def _neighbors_with_inbound_map(container, vrf_name: str, asn: Any) -> set:
+    """{(ipv4|ipv6, neighbor)} that have an inbound route-map in FRR. Empty
+    when the running config cannot be read, or has another AS: that instance
+    goes away with its neighbors."""
     try:
         running = read_bgp_running_config(container)
     except Exception as exc:
@@ -1856,7 +1857,7 @@ def _neighbors_with_inbound_map(container, vrf_name: str) -> set:
     defined = {header.split()[1] for header, _lines in _bgp_blocks(running) if header.startswith("route-map ")}
     bound = set()
     for inst in _device_bgp_blocks(running, vrf_name):
-        if inst["vrf"] != (vrf_name or ""):
+        if inst["vrf"] != (vrf_name or "") or inst["asn"] != str(asn):
             continue
         for family, lines in inst["unicast"].items():
             for words in (line.split() for line in lines):
@@ -2124,7 +2125,7 @@ def configure_bgp_for_device(device_id: str, bgp_config: Dict, ipv4: str = None,
         # through here for the address family that is not being applied, and
         # nothing would bind that map again.
         _has_inbound = _neighbors_with_inbound_map(
-            container, frr_manager.vrf_name_for_device(device_id) or "")
+            container, frr_manager.vrf_name_for_device(device_id) or "", local_as)
 
         def _inbound_policy(family, neighbors):
             return [bgp_inbound_permit_all_neighbor_line(n) for n in neighbors if (family, n) not in _has_inbound]

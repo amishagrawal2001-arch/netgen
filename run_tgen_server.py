@@ -3871,16 +3871,20 @@ def _restore_bgp_route_pools(device_id, device_name, bgp_asn, neighbors, job_seq
 
 
 def _restore_lost_bgp_route_pools(device_id, device_name, job_seq):
-    """For Device Start: only the neighbors without a pool in FRR. An Apply
-    of BGP starts the device too, and does its route pools itself."""
+    """For Device Start and Apply: only the neighbors without a pool in FRR.
+    An Apply of BGP starts the device too, and does its route pools itself.
+    (With another AS the neighbors are new, but the route-maps still there.)"""
     from utils.bgp import bgp_instance_in_frr, read_bgp_running_config
     try:
         container, vrf_name, err = _bgp_device_container(device_id, device_db.get_device(device_id))
         instance = bgp_instance_in_frr(container, vrf_name) if err is None else None
         if instance:
             running = read_bgp_running_config(container)
+            lines = {line for family in instance["unicast"].values() for line in family}
             lost = [n for n in instance["neighbors"]
-                    if not re.search(rf"^route-map {_bgp_pl_rm_names(n)['rm_export']} ", running, re.M)]
+                    if not re.search(rf"^route-map {_bgp_pl_rm_names(n)['rm_export']} ", running, re.M)
+                    or not {f"neighbor {n} route-map {_bgp_pl_rm_names(n)[key]} out"
+                            for key in ("rm_export", "rm_export_v6")} & lines]
             _restore_bgp_route_pools(device_id, device_name, instance["asn"], lost, job_seq)
     except Exception as e:
         logging.warning(f"[BGP ROUTE ADV] Failed to restore the route pools of {device_id}: {e}")
@@ -4237,6 +4241,32 @@ def _configure_routing_protocols(device_id, device_name, bgp_config=None, ospf_c
     
     return results
 
+def _make_lost_tunnels(device_id, device_name, container_name, frr_manager):
+    """For Device Start: a reboot of the server takes the tunnels away. (Stop
+    leaves them.) Answers why one is still missing, or ""."""
+    row = device_db.get_device(device_id) or {}
+    if not row.get("vxlan_enabled"):
+        return ""
+    tunnels, errors, asked = vxlan_utils.tunnels_of(row.get("vxlan_config")), [], False
+    for at, tunnel in enumerate(tunnels):
+        if not tunnel["enabled"] or vxlan_utils._interface_exists(tunnel["vxlan_interface"]):
+            continue
+        asked, made = True, vxlan_utils.ensure_vxlan_interface(
+            device_id, device_name, tunnel, container_name=container_name, frr_manager=frr_manager)
+        if made.get("success"):
+            tunnels[at] = made.get("config") or tunnel
+        else:
+            errors.append(made.get("error") or "see the server log")
+    if asked:
+        device_db.update_device(device_id, {
+            "vxlan_config": {"tunnels": tunnels} if len(tunnels) > 1 else tunnels[0],
+            "vxlan_state": "Configured" if not errors else "Partial" if len(errors) < len(tunnels) else "Error",
+            "vxlan_interface": ", ".join(t["vxlan_interface"] for t in tunnels if t["vxlan_interface"]),
+            "vxlan_last_error": "; ".join(errors),
+            "vxlan_updated_at": datetime.now(timezone.utc).isoformat()})
+    return "; ".join(errors)
+
+
 def _start_failed(device_id, former_status):
     """v0.5.428: a Device Start that failed left the device "Starting"."""
     try:
@@ -4490,7 +4520,7 @@ def start_device():
         # Recompute protocol context using latest database state (after potential DHCP refresh)
         dhcp_mode = (dhcp_config.get("mode") or "").lower() if isinstance(dhcp_config, dict) else ""
         # Auto-restore FRR container and protocols if device was previously configured
-        wanted, protocol_results, restore_error = {}, {}, ""
+        wanted, protocol_results, restore_error, tunnel_error = {}, {}, "", ""
         try:
             if device_id:
                 device_data = device_db.get_device(device_id)
@@ -4579,6 +4609,7 @@ def start_device():
                                 frr_manager._configure_interfaces(container_name, device_id, interface_config)
                             except Exception as iface_exc:
                                 logging.warning(f"[DEVICE START] Failed to sync interface config for container {container_name}: {iface_exc}")
+                            tunnel_error = _make_lost_tunnels(device_id, device_name, container_name, frr_manager)
                         
                             if dhcp_mode in ("client", "server") and dhcp_config:
                                 try:
@@ -4813,6 +4844,7 @@ def start_device():
                                 except Exception as container_exc:
                                     logging.warning(f"[DEVICE START] Unable to retrieve container object {container_name}: {container_exc}")
                                     container = None
+                                tunnel_error = _make_lost_tunnels(device_id, device_name, container_name, frr_manager)
                                 
                                 if dhcp_mode in ("client", "server") and dhcp_config:
                                     try:
@@ -4915,6 +4947,8 @@ def start_device():
         dhcp_error = _dhcp_error(result.get("dhcp"))
         if dhcp_error:
             protocol_errors["DHCP"] = dhcp_error
+        if tunnel_error:
+            protocol_errors["VXLAN"] = tunnel_error
         if protocol_errors:
             logging.error(f"[DEVICE START] Not restored on {device_name}: {protocol_errors}")
             result["protocol_errors"] = protocol_errors
@@ -6668,8 +6702,11 @@ def apply_device():
                     tunnel.pop("underlay_gateway", None)
                     tunnel.pop("local_prefix_len", None)
                 tunnel["underlay_route_interface"] = iface_name
-                tunnel["device_gateway"], tunnel["device_prefix_len"] = (
-                    (ipv6_gateway, ipv6_mask) if ":" in tunnel["local_ip"] else (ipv4_gateway, ipv4_mask))
+                tunnel["device_gateway"] = ipv6_gateway if ":" in tunnel["local_ip"] else ipv4_gateway
+                tunnel["device_learns_routes"] = bool(
+                    dhcp_mode == "client" or ospf_config or isis_config
+                    or _row_has_protocol(_stored_row, "ospf_config", "OSPF")
+                    or _row_has_protocol(_stored_row, "isis_config", "IS-IS"))
                 validation_errors = vxlan_utils.validate_config(tunnel)
                 if validation_errors:
                     error_msg = f"Invalid VXLAN configuration: {validation_errors[0]}"
@@ -6940,6 +6977,8 @@ def apply_device():
                 result["mac_configured"] = False
                 result["mac_reason"] = "invalid_format"
             else:
+                if vlan and vlan != "0":
+                    vxlan_utils.give_back_the_vlan_to_its_device(vlan)
                 try:
                     mac_result = subprocess.run(
                         ["ip", "link", "set", iface_name_for_commands,
@@ -7838,6 +7877,8 @@ def apply_device():
                         ospf_request=ospf_request
                     )
                     logging.info(f"[DEVICE APPLY] Protocol configuration results: {protocol_results}")
+                    if protocol_results.get("bgp", {}).get("success"):
+                        _restore_lost_bgp_route_pools(device_id, device_name, _job_seq)
                     
                     # Configure ARP and FDB entries from EVPN routes after BGP EVPN is configured
                     # This is critical for VXLAN connectivity - wait for EVPN routes to propagate
@@ -13043,13 +13084,13 @@ def configure_bgp():
             if theirs and not _bgp_runs_as(device_id, bgp_config["bgp_asn"]):
                 # Another AS, or a BGP that FRR does not have: it is made anew,
                 # and needs both families. The other one's settings are the
-                # stored, its pools also those attached without the settings.
+                # stored, its pools those that are attached now.
                 is_partial_apply = False
-                pools = bgp_config.get("route_pools") or {}
-                named = {normalize_neighbor_ip(n) for n in pools}
-                bgp_config = {**stored, **bgp_config, "route_pools": {**pools, **{
-                    n: attached for n, attached in device_db.get_device_route_pools(device_id).items()
-                    if normalize_neighbor_ip(n) in theirs and normalize_neighbor_ip(n) not in named}}}
+                bgp_config = {**stored, **bgp_config, "route_pools": {
+                    n: names for source, of_them in (
+                        (bgp_config.get("route_pools") or {}, False),
+                        (device_db.get_device_route_pools(device_id), True))
+                    for n, names in source.items() if (normalize_neighbor_ip(n) in theirs) is of_them}}
         # The client keeps the pools of a neighbor it deleted or gave
         # another address; applied, they would bring its routes back.
         if isinstance(bgp_config.get("route_pools"), dict):
