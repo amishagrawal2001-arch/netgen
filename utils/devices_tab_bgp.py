@@ -15,6 +15,7 @@ import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
+from utils.pending_apply import applied as edits_applied, edited, edits
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, protocol_errors, request_error_reason, response_reason)
 logger = logging.getLogger(__name__)
@@ -198,6 +199,13 @@ def forget_removed(tab, device, protocol, server_url, sent):
                                  if key not in detached}
     if families or detached:
         store_protocol_config(device, protocol, config)
+
+
+def protocol_applied(device, protocol, families):
+    """The server has these families of `protocol` as they are here. One that
+    is off is part of every apply."""
+    on = active_families(device, protocol, protocol_config(device, protocol))
+    edits_applied(device, protocol, {*families, *(set(FAMILIES) - on)})
 
 
 def protocols_to_send(device, protocols):
@@ -386,6 +394,7 @@ def remove_protocol_from_devices(tab, protocol, devices, server_url):
             failed_count += 1
             continue
         drop_protocol(device, protocol)
+        edits_applied(device, protocol)
         success_count += 1
         if outcome == "removed":
             results.append(f"✅ {name}: {protocol} removed (server + local)")
@@ -1572,7 +1581,7 @@ class BGPHandler:
             bgp_config["route_pools"][neighbor_ip] = selected_pools
             
             # Mark device as needing apply
-            neighbor["device_info"]["_needs_apply"] = True
+            edited(neighbor["device_info"], "BGP", ["ipv6" if ":" in neighbor_ip else "ipv4"])
             
             # Save to session
             self.parent.main_window.save_session()
@@ -1685,7 +1694,7 @@ class BGPHandler:
             bgp_config["route_pools"][neighbor_ip] = selected_pools
             
             # Mark device as needing apply
-            neighbor["device_info"]["_needs_apply"] = True
+            edited(neighbor["device_info"], "BGP", ["ipv6" if ":" in neighbor_ip else "ipv4"])
             
             total_neighbors += 1
             
@@ -2006,6 +2015,7 @@ class BGPHandler:
                     bgp_config["route_pools"] = {**bgp_config["route_pools"], neighbor_ip: []}
                 store_protocol_config(device_info, "BGP", list_removed_families(
                     device_info, "BGP", bgp_config, removed))
+                edited(device_info, "BGP", [af])
 
                 self.parent.update_bgp_table()
                 if hasattr(self.parent.main_window, "save_session"):
@@ -2046,6 +2056,7 @@ class BGPHandler:
                 bgp_config = device_info["protocols"]["BGP"]
             else:
                 bgp_config = device_info.get("bgp_config", {})
+            before_edit = dict(bgp_config)
             
             if column == 3:  # Neighbor IP changed (column 3 after adding BGP Status)
                 neighbor_ip_item = self.parent.bgp_table.item(row, 3)
@@ -2216,6 +2227,11 @@ class BGPHandler:
                     
                     bgp_config["bgp_hold_time"] = hold_time
             
+            if bgp_config != before_edit:       # not when only an icon changed
+                row_family = self.parent.bgp_table.item(row, 2)
+                edited(device_info, "BGP", [af for af, name in FAMILIES.items()
+                                            if row_family and row_family.text() == name])
+
             # Save session
             if hasattr(self.parent.main_window, "save_session"):
                 self.parent.main_window.save_session()
@@ -2309,7 +2325,8 @@ class BGPHandler:
             
             def run(self):
                 """Run BGP apply operations in background thread."""
-                applied = {"results": [], "success_count": 0, "failed_count": 0}
+                applied = {"results": [], "success_count": 0, "failed_count": 0,
+                           "devices": []}   # (device, families applied, its edits) of each success
                 tab = self.parent_handler.parent
 
                 def failed(device_name, reason, removed=()):
@@ -2330,6 +2347,7 @@ class BGPHandler:
                     server_url = (tab.isis_handler._isis_server_url(device_info, self.server_url)
                                   or self.server_url)
                     removed_afs = []
+                    edits_sent = edits(device_info)
                     try:
                         # Prepare BGP configuration payload
                         bgp_config = config_to_send(
@@ -2374,6 +2392,8 @@ class BGPHandler:
                         if response.status_code == 200:
                             applied["success_count"] += 1
                             problems = answer_warnings(response)
+                            applied["devices"].append(
+                                (device_info, bgp_config.get("_apply_address_families") or list(FAMILIES), edits_sent))
                             forget_removed(tab, device_info, "BGP", server_url, bgp_config)
                             logger.info(f"BGP configuration applied for {device_name}")
                             
@@ -2483,6 +2503,10 @@ class BGPHandler:
             
             self._bgp_apply_workers = [w for w in self._bgp_apply_workers if is_worker_running(w)]
         
+        for device, families, edits_sent in results["applied"]["devices"]:
+            if edits(device) == edits_sent:
+                protocol_applied(device, "BGP", families)
+
         # Re-render from a fetch made after the apply (off the UI thread).
         self.parent.device_db_snapshot.refresh_after_write("bgp", self.update_bgp_table)
         # A finished removal must not come back with the next session load.

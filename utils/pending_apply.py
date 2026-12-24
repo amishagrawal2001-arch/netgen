@@ -2,24 +2,64 @@
 server does not have that yet. As long as it is set, a reload from the server
 leaves the device alone; without it the change is overwritten.
 
-True is set by whatever changes the device. No Qt: also used by workers.
+True is set by whatever changes the device. When only protocols were changed it
+names them, "BGP/ipv4 OSPF/ipv6": the Apply of that protocol is enough then.
+No Qt: also used by workers.
 """
 from __future__ import annotations
 
 import time
 
-OSPF = "OSPF"               # only its OSPF was changed: Apply OSPF is enough
+BOTH = ("ipv4", "ipv6")
 _APPLYING = "applying"      # a Device Apply sends what is here now
 
 
-def ospf_edited(device: dict) -> None:
+def _parts(device: dict) -> set:
+    mark = device.get("_needs_apply")
+    if not isinstance(mark, str) or mark == _APPLYING:
+        return set()
+    # A name alone, as in an older session, is both families
+    return {part for name in mark.split()
+            for part in ([name] if "/" in name else [f"{name}/{af}" for af in BOTH])}
+
+
+def changed_families(before: dict, after: dict) -> tuple:
+    """The address families whose part of a protocol's config is different.
+    "area_id" is for the families without an "area_id_ipv4" of their own."""
+    keys = {key for key in {*before, *after} if before.get(key) != after.get(key)}
+    return tuple(af for af in BOTH if any(
+        af in key or not any(other in key for other in BOTH) and f"{key}_{af}" not in after
+        for key in keys))
+
+
+def edited(device: dict, protocol: str, families=BOTH) -> None:
+    device["_edits"] = edits(device) + 1
     if device.get("_needs_apply") is not True:
-        device["_needs_apply"] = OSPF
+        device["_needs_apply"] = " ".join(sorted(
+            _parts(device) | {f"{protocol}/{af}" for af in families or BOTH}))
 
 
-def ospf_applied(device: dict) -> None:
-    if device.get("_needs_apply") == OSPF:
+def edits(device: dict) -> int:
+    """Grows with every edit: an Apply sees if there was one while it ran."""
+    return device.get("_edits") or 0
+
+
+def applied(device: dict, protocol: str, families=BOTH) -> None:
+    """The server has these address families of `protocol` as they are here."""
+    before = _parts(device)
+    left = before - {f"{protocol}/{af}" for af in families}
+    if left:
+        device["_needs_apply"] = " ".join(sorted(left))
+    elif before:
         del device["_needs_apply"]
+
+
+def ospf_edited(device: dict, families=BOTH) -> None:
+    edited(device, "OSPF", families)
+
+
+def ospf_applied(device: dict, families=BOTH) -> None:
+    applied(device, "OSPF", families)
 
 
 def apply_begins(device: dict) -> None:

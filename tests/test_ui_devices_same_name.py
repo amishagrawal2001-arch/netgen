@@ -13,6 +13,46 @@ has(SERVERS[0], row("a1", **FULL)); has(SERVERS[1], row("b2", **FULL))
 '''
 
 
+def test_protocol_tables():
+    """The first cell has the name, so the row of the other device was found."""
+    out = run_devices('''
+    from widgets.add_bgp_dialog import AddBgpDialog
+    tables = {"bgp": (d.bgp_table, 6, "65099"), "ospf": (d.ospf_table, 2, "0.0.0.9"),
+              "isis": (d.isis_table, d.isis_table.columnCount() and 10, "7")}
+    key = {"bgp": "bgp_remote_asn", "ospf": "area_id_ipv4", "isis": "hello_multiplier"}
+    for name, (table, column, text) in tables.items():
+        cell("b2", column, table).setText(text); pump(.2)
+    say(edited=[device("b2")[n + "_config"].get(key[n]) for n in tables],
+        other=[device("a1")[n + "_config"].get(key[n]) for n in tables],
+        marks=[device(i).get("_needs_apply") for i in ("a1", "b2")])
+
+    asked = {}
+    for name, act in (("bgp", d.apply_bgp_configurations), ("ospf", d.apply_ospf_configurations),
+                      ("isis", d.apply_isis_configurations)):
+        for s in SERVERS: s.asked.clear()
+        select("b2", tables[name][0]); act()
+        wait(lambda: any(posts(s, name + "/configure") for s in SERVERS)); pump(.6)
+        asked[name] = [(n, b["device_id"]) for n, s in enumerate(SERVERS) for _, b in posts(s, name + "/configure")]
+    say(asked=asked)
+
+    gone = {}
+    for name, act in (("bgp", d.prompt_delete_bgp), ("ospf", d.ospf_handler.prompt_delete_ospf),
+                      ("isis", d.prompt_delete_isis)):
+        select("b2", tables[name][0]); act(); pump(.2)
+        gone[name] = [json.dumps(device(i)[name + "_config"], sort_keys=True) for i in ("a1", "b2")]
+    say(untouched=[gone[n][0] == json.dumps(dict(c), sort_keys=True) for n, c in
+                   (("bgp", BGP), ("ospf", OSPF), ("isis", ISIS))],
+        changed=[device("b2")["bgp_config"]["bgp_neighbor_ipv4"], device("b2")["ospf_config"]["ipv4_enabled"],
+                 device("b2")["isis_config"]["ipv4_enabled"]])
+    ''', TWINS)
+    assert out["edited"] == ["65099", "0.0.0.9", "7"]
+    assert out["other"] == ["65020", "0.0.0.1", "4"]
+    assert out["marks"][0] is None and "BGP/ipv4" in out["marks"][1]
+    assert out["asked"] == {name: [[1, "b2"]] for name in ("bgp", "ospf", "isis")}
+    assert out["untouched"] == [True, True, True]
+    assert out["changed"] == ["10.0.1.9", False, False]
+
+
 def test_add_and_edit_a_protocol():
     out = run_devices('''
     import widgets.add_bgp_dialog, widgets.add_ospf_dialog, widgets.add_isis_dialog
@@ -37,6 +77,31 @@ def test_add_and_edit_a_protocol():
     assert out["added"] == [False] * 3 + [True] * 3
     assert out["edited"] == ["65077", "10.0.2.99"] and out["other"] is None
     assert out["selected"] == [out["at"]]       # Apply goes to the edited row
+
+
+def test_status_config_and_history_come_from_its_own_server():
+    out = run_devices('''
+    seen = []
+    _tab._DeviceConfigViewerDialog.exec_ = lambda box: seen.append("shown")
+    _tab._DeviceStateHistoryDialog.exec_ = lambda box: seen.append("shown")
+    def asked(act, path):
+        for s in SERVERS: s.asked.clear()
+        select("b2"); d.devices_table.setCurrentCell(line("b2"), 0); act()
+        wait(lambda: any(p.startswith(path) for s in SERVERS for _, p, _ in s.asked), 3); pump(.3)
+        return [[n, p] for n, s in enumerate(SERVERS) for _, p, _ in s.asked if "/b2" in p or "/a1" in p]
+    say(config=asked(d._show_selected_device_config, DEVICES + "/b2"),
+        history=asked(d._show_selected_device_history, DEVICES + "/b2/history"), seen=seen)
+    SERVERS[1].answers[DEVICES + "/b2"] = dict(row("b2", "router"), status="Stopped")
+    polled = asked(d.poll_device_status, DEVICES + "/b2")
+    wait(lambda: device("b2")["Status"] == "Stopped", 4)
+    say(polled=sorted(polled), status=[device("a1")["Status"], device("b2")["Status"]])
+    ''', TWINS)
+    where = "/api/device/database/devices"
+    assert out["config"] == [[1, f"{where}/b2"]] and "shown" in out["seen"]
+    assert out["history"] and all(n == 1 and p.startswith(f"{where}/b2/history") for n, p in out["history"])
+    assert [0, f"{where}/a1"] in out["polled"] and [1, f"{where}/b2"] in out["polled"]
+    assert [0, f"{where}/b2"] not in out["polled"] and [1, f"{where}/a1"] not in out["polled"]
+    assert out["status"] == ["Running", "Stopped"]
 
 
 def test_vxlan_tunnels():

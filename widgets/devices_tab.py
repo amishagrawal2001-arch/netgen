@@ -26,7 +26,7 @@ from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
 from utils.devices_tab_rows import device_key, select_again
-from utils.pending_apply import apply_begins, apply_ended
+from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
@@ -2615,6 +2615,12 @@ class DevicesTab(QWidget):
                     from PyQt5.QtCore import QSignalBlocker
                     with QSignalBlocker(tbl):
                         item.setText(str(prev))
+                    if not new_value.startswith("●"):       # that is _apply_preflight_dots()
+                        why = ("is not in the subnet of this device"
+                               if "Gateway" in header_name and self.validate_cell_value(header_name, new_value)
+                               else "is not valid")
+                        self.main_window.statusBar().showMessage(
+                            f"{header_name}: '{new_value}' {why}, kept '{prev}'", 6000)
                 return
 
             # Persist + mark dirty.
@@ -2836,6 +2842,7 @@ class DevicesTab(QWidget):
                     device["protocols"] = []
                 if "VXLAN" not in device["protocols"]:
                     device["protocols"].append("VXLAN")
+                edited(device, "VXLAN")
                 
                 # Update device table to reflect changes immediately
                 self.update_device_table(self.main_window.all_devices)
@@ -2900,6 +2907,7 @@ class DevicesTab(QWidget):
                     device["protocols"] = []
                 if "VXLAN" not in device["protocols"]:
                     device["protocols"].append("VXLAN")
+                edited(device, "VXLAN")
         
         # Refresh device table first to ensure device data is updated
         self.update_device_table(self.main_window.all_devices)
@@ -4344,7 +4352,9 @@ class DevicesTab(QWidget):
             def run(self):
                 try:
                     r = _req.get(self._url, timeout=(3, 10))
-                    if r.ok:
+                    if not r.ok:
+                        self.error = f"HTTP {r.status_code}"
+                    else:
                         body = r.json() or {}
                         # Endpoint returns either a list or a dict
                         # with a "devices" key — handle both.
@@ -4370,6 +4380,8 @@ class DevicesTab(QWidget):
         # protocol tables (OSPF most visibly) kept their stale
         # "Up"/green rendering until the next monitor tick.
         any_server_ok = False
+        # Of these nothing is known now: their devices stay as they are.
+        silent = {str(srv.get("tg_id", "0")) for srv in servers}
         for srv in servers:
             if not srv.get("online", True):
                 continue
@@ -4391,6 +4403,7 @@ class DevicesTab(QWidget):
                 continue
             # Server answered cleanly (even if `worker.devices` is []).
             any_server_ok = True
+            silent.discard(str(tg_id))
 
             for dev in worker.devices:
                 if not isinstance(dev, dict):
@@ -4445,6 +4458,8 @@ class DevicesTab(QWidget):
                         if "isis_config" in row:
                             existing.pop("is_is_config", None)     # an old copy of it
                         existing.update(row)
+                        if row.get("status") and existing.get("Status") not in ("Starting", "Stopping"):
+                            existing["Status"] = row["status"]
                         if moved:
                             self._move_to_list(existing, iface)
                             existing["Interface"] = iface
@@ -4455,7 +4470,7 @@ class DevicesTab(QWidget):
                         dev.setdefault("device_id", dev_id or str(uuid.uuid4()))
                         dev["Interface"] = iface
                         self._add_client_keys(dev)
-                        dev.setdefault("Status", dev.get("Status") or "Stopped")
+                        dev["Status"] = dev.get("Status") or dev.get("status") or "Stopped"
                         lists.setdefault(iface, []).append(dev)
 
         # v0.5.387 (audit devices-tab C5): prune ghost devices —
@@ -4499,7 +4514,7 @@ class DevicesTab(QWidget):
                 _dropped = 0
                 _empty_ifaces = []
                 for _iface, _bucket in list(_cache.items()):
-                    if not isinstance(_bucket, list):
+                    if not isinstance(_bucket, list) or str(extract_tg(_iface)) in silent:
                         continue
                     _kept = []
                     for _dev in _bucket:
@@ -4544,6 +4559,8 @@ class DevicesTab(QWidget):
 
         # Refresh table after merge.
         self.update_device_table(self.main_window.all_devices)
+        self.device_db_snapshot.refresh_after_write_all({
+            "bgp": self.update_bgp_table, "ospf": self.update_ospf_table, "isis": self.update_isis_table})
         logger.info(
             f"[RELOAD] Synced from {len(servers)} server(s); "
             f"{len(merged_seen_ids)} device id(s) merged"
@@ -5801,7 +5818,7 @@ class DevicesTab(QWidget):
                 import re as _re
                 return bool(_re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", value))
 
-            if header_name == "IPv4":
+            if header_name in ("IPv4", "Loopback IPv4"):
                 if not value:
                     return True
                 try:
@@ -5810,7 +5827,7 @@ class DevicesTab(QWidget):
                 except ipaddress.AddressValueError:
                     return False
 
-            if header_name == "IPv6":
+            if header_name in ("IPv6", "Loopback IPv6"):
                 if not value:
                     return True
                 try:
@@ -5941,32 +5958,6 @@ class DevicesTab(QWidget):
         except Exception as exc:
             logging.error(f"[validate_cell_value] Error validating {header_name}: {exc}")
             return False
-
-    def mark_device_for_apply(self, device_id):
-        """Mark device as needing reapply after inline edits."""
-        try:
-            for iface, devices in self.main_window.all_devices.items():
-                for device in devices:
-                    if device.get("device_id") == device_id:
-                        device["_needs_apply"] = True
-                        device["_is_new"] = False
-                        self.update_device_name_indicator(device_id, device.get("Device Name", ""))
-                        return
-        except Exception as exc:
-            logging.error(f"[mark_device_for_apply] Error: {exc}")
-
-    def update_device_name_indicator(self, device_id, device_name):
-        """Add an asterisk to indicate pending apply."""
-        try:
-            for row in range(self.devices_table.rowCount()):
-                name_item = self.devices_table.item(row, self.COL["Device Name"])
-                if name_item and name_item.data(Qt.UserRole) == device_id:
-                    if not device_name.endswith(" *"):
-                        name_item.setText(f"{device_name} *")
-                        name_item.setForeground(QColor(255, 140, 0))
-                    return
-        except Exception as exc:
-            logging.error(f"[update_device_name_indicator] Error: {exc}")
 
     def highlight_edited_cell(self, row, column):
         """Temporarily highlight edited cells."""
@@ -11208,6 +11199,7 @@ class DevicesTab(QWidget):
         device_name = device.get("Device Name", "")
         # Store protocol configuration in device data
         flatten_protocols(device)
+        config_before = protocol_config(device, protocol) if protocol in ("BGP", "OSPF") else None
         # v0.5.428: the server has to remove the address families
         # that `config` takes away
         families_before = (families_on_server(device, protocol)
@@ -11349,6 +11341,10 @@ class DevicesTab(QWidget):
         if families_before:
             list_removed_families(device, protocol, protocol_config(device, protocol),
                                   families_before)
+        if config_before is not None:
+            changed = changed_families(config_before, protocol_config(device, protocol))
+            if changed:
+                edited(device, protocol, changed)
         
         # Update the protocol-specific tables based on the protocol
         # Temporarily disconnect cellChanged signals to prevent infinite loops
@@ -11996,6 +11992,10 @@ class DevicesTab(QWidget):
                 "IPv6": "IPv6",
                 "VLAN": "VLAN",
                 "Gateway": "Gateway",
+                "IPv4 Gateway": "IPv4 Gateway",
+                "IPv6 Gateway": "IPv6 Gateway",
+                "Loopback IPv4": "Loopback IPv4",
+                "Loopback IPv6": "Loopback IPv6",
                 "IPv4 Mask": "ipv4_mask",
                 "IPv6 Mask": "ipv6_mask",
                 "MAC Address": "MAC Address",
@@ -12011,6 +12011,8 @@ class DevicesTab(QWidget):
                         if key in ("IPv4", "IPv6") and new_value:
                             ISISHandler._isis_before_new_address(device, key)
                         device[key] = new_value
+                        if key == "IPv4 Gateway":
+                            device["Gateway"] = new_value
                         return
         except Exception as exc:
             logging.error(f"[update_device_data_in_memory] Error: {exc}")
@@ -12029,14 +12031,12 @@ class DevicesTab(QWidget):
             logging.error(f"[mark_device_for_apply] Error: {exc}")
     
     def update_device_name_indicator(self, device_id, device_name):
-        """Update the device name in the table to show it needs to be applied."""
+        """Show the device name in orange: it needs to be applied."""
         try:
             for row in range(self.devices_table.rowCount()):
                 name_item = self.devices_table.item(row, self.COL["Device Name"])
                 if name_item and name_item.data(Qt.UserRole) == device_id:
-                    if not device_name.endswith(" *"):
-                        name_item.setText(device_name + " *")
-                        name_item.setForeground(QColor(255, 140, 0))
+                    name_item.setForeground(QColor(255, 140, 0))
                     return
         except Exception as exc:
             logging.error(f"[update_device_name_indicator] Error: {exc}")

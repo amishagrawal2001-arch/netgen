@@ -18,11 +18,11 @@ from utils.device_db_snapshot import FRESH_SEC, PENDING, ospf_status_from_row
 from utils.devices_tab_bgp import (
     FAMILIES, REMOVED_FAMILIES, active_families, add_pending_removal_row, attached_pools,
     config_to_send, delete_protocol, delete_rows, failed_apply_line, forget_removed, is_pending_removal,
-    list_removed_families, protocol_config, real_config, remove_protocol_from_devices,
+    list_removed_families, protocol_applied, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
     store_protocol_config)
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
-from utils.pending_apply import ospf_applied, ospf_edited
+from utils.pending_apply import edits, ospf_edited
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
 
@@ -1060,7 +1060,7 @@ class OSPFHandler:
                 store_protocol_config(device_info, "OSPF",
                                       list_removed_families(device_info, "OSPF", ospf_config))
                 # Mark device as needing apply
-                ospf_edited(device_info)
+                ospf_edited(device_info, [protocol_type.lower()])
             
             # Update the OSPF table to reflect the changes
             # Temporarily disconnect cellChanged signal to prevent issues during refresh
@@ -1179,6 +1179,7 @@ class OSPFHandler:
                 new_config["route_pools"] = {**pools, protocol_type: []}
             store_protocol_config(device_info, "OSPF", list_removed_families(
                 device_info, "OSPF", new_config, [af]))
+            ospf_edited(device_info, [af])
 
             self.update_ospf_table()
             if hasattr(self.parent.main_window, "save_session"):
@@ -1236,7 +1237,7 @@ class OSPFHandler:
             
             # Update device_info
             device_info["ospf_config"] = ospf_config
-            ospf_edited(device_info)
+            ospf_edited(device_info, [str(protocol_type).lower()])
             
             # Mark as just edited to prevent database reload from overwriting
             device_info["_ospf_just_edited"] = True
@@ -1280,7 +1281,7 @@ class OSPFHandler:
             
             # Update device_info
             device_info["ospf_config"] = ospf_config
-            ospf_edited(device_info)
+            ospf_edited(device_info, [str(protocol_type).lower()])
             
             # Mark as just edited to prevent database reload from overwriting
             device_info["_ospf_just_edited"] = True
@@ -1639,7 +1640,7 @@ class OSPFHandler:
             ospf_config["route_pools"][address_family] = selected_pools
             
             # Mark device as needing apply
-            ospf_edited(device_data["device_info"])
+            ospf_edited(device_data["device_info"], [address_family.lower()])
             
             # Save to session
             self.parent.main_window.save_session()
@@ -1868,7 +1869,7 @@ class OSPFHandler:
                     
                     # Clear pools for this address family
                     ospf_config["route_pools"][address_family] = []
-                    ospf_edited(device_data["device_info"])
+                    ospf_edited(device_data["device_info"], [address_family.lower()])
             
             if removed_count > 0:
                 # Save to session
@@ -1945,7 +1946,7 @@ class OSPFHandler:
             ospf_config["route_pools"][address_family] = pools_for_this_af
             
             # Mark device as needing apply
-            ospf_edited(device_data["device_info"])
+            ospf_edited(device_data["device_info"], [address_family.lower()])
             
             # Track unique devices and address families
             if id(device_data["device_info"]) not in seen_devices:
@@ -2170,7 +2171,7 @@ class OSPFHandler:
                 logger.info(f"[OSPF ROUTE POOLS] Detached {pools_count} pool(s) from {device_name} ({address_family})")
             
             # Mark device as needing apply
-            ospf_edited(device_data["device_info"])
+            ospf_edited(device_data["device_info"], [address_family.lower()])
         
         # Save to session
         self.parent.main_window.save_session()
@@ -2228,7 +2229,7 @@ class OSPFHandler:
             def run(self):
                 """Run OSPF apply operations in background thread."""
                 applied = {"results": [], "success_count": 0, "failed_count": 0,
-                           "devices": []}   # (device, families applied) of each success
+                           "devices": []}   # (device, families applied, its edits) of each success
                 tab = self.parent_handler.parent
 
                 def failed(device_name, reason, removed=()):
@@ -2250,6 +2251,7 @@ class OSPFHandler:
                     server_url = (tab.isis_handler._isis_server_url(device_info, self.server_url)
                                   or self.server_url)
                     removed_afs = []
+                    edits_sent = edits(device_info)
                     try:
                         # Prepare OSPF configuration payload
                         # (a copy: device_info is the device in all_devices itself)
@@ -2382,7 +2384,7 @@ class OSPFHandler:
                                 applied_line(device_name, "OSPF applied", answer_warnings(response)))
                             applied["devices"].append((device_info, [
                                 af for af, name in FAMILIES.items() if af not in removed_afs
-                                and name in (selected_address_families or FAMILIES.values())]))
+                                and name in (selected_address_families or FAMILIES.values())], edits_sent))
                             forget_removed(tab, device_info, "OSPF", server_url, ospf_config)
                             logger.info(f"OSPF configuration applied for {device_name}")
                         else:
@@ -2479,8 +2481,11 @@ class OSPFHandler:
                 # Use API endpoint instead of direct database access (client can't access server database file)
                 # v0.5.428: only for those, and only the address families that were
                 # applied. The database still has the old values of everything else,
-                # so changes that are not applied yet were lost.
-                for device, families in results["applied"]["devices"]:
+                # so changes that are not applied yet were lost. Nor for one that
+                # was edited while the Apply ran.
+                applied_devices = [(device, families) for device, families, edits_sent
+                                   in results["applied"]["devices"] if edits(device) == edits_sent]
+                for device, families in applied_devices:
                     device_id = device.get("device_id")
                     server_url = self.parent.isis_handler._isis_server_url(
                         device, self.parent.get_server_url(silent=True))
@@ -2506,10 +2511,10 @@ class OSPFHandler:
                 # This prevents the periodic check from reloading stale data immediately after apply
                 current_time = time.time()
                 
-                for device, _ in results["applied"]["devices"]:
+                for device, families in applied_devices:
                     # Clear both flags - edits are now applied
                     device.pop("_ospf_just_edited", None)
-                    ospf_applied(device)
+                    protocol_applied(device, "OSPF", families)
                     # Mark device as just applied to prevent immediate reload
                     device["_ospf_just_applied"] = True
                     device["_ospf_apply_time"] = current_time
