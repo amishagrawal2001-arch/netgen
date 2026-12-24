@@ -2633,6 +2633,14 @@ class TrafficGenClientStatisticsSection():
 
     def update_stream_statistics_table(self, stream_stats_list):
         """Update the stream statistics table with detailed per-stream information."""
+        # Clear Stats counts from these values. By stream, because one of the
+        # two polls brings only the streams that the table shows.
+        if not getattr(self, "_last_stream_stats", None):
+            self._last_stream_stats = {}
+        for s in stream_stats_list or []:
+            if s.get("stream_id"):
+                self._last_stream_stats[s["stream_id"]] = s
+
         if not hasattr(self, "stream_statistics_table") or self.stream_statistics_table is None:
             logger.debug(f"[DEBUG STREAM STATS] stream_statistics_table not found or not initialized")
             return
@@ -2740,11 +2748,13 @@ class TrafficGenClientStatisticsSection():
             # long-running client doesn't leak entries for streams
             # that were stopped-then-deleted.
             _pinned_dict = getattr(self, "_client_stopped_streams", None)
+            _last_dict = self._last_stream_stats
             _need_prune = (
                 (isinstance(_baselines_dict, dict) and len(_baselines_dict) > _STREAM_CACHE_SOFT_CAP)
                 or (isinstance(_latched_dict, dict) and len(_latched_dict) > _STREAM_CACHE_SOFT_CAP)
                 or (isinstance(_counter_hist_dict, dict) and len(_counter_hist_dict) > _STREAM_CACHE_SOFT_CAP)
                 or (isinstance(_pinned_dict, dict) and len(_pinned_dict) > _STREAM_CACHE_SOFT_CAP)
+                or len(_last_dict) > _STREAM_CACHE_SOFT_CAP
             )
             if _need_prune:
                 _evict_before = _now - _STREAM_CACHE_TTL_S
@@ -2759,6 +2769,7 @@ class TrafficGenClientStatisticsSection():
                         _counter_hist_dict.pop(_sid_e, None)
                     if isinstance(_pinned_dict, dict):
                         _pinned_dict.pop(_sid_e, None)
+                    _last_dict.pop(_sid_e, None)
                     _last_seen.pop(_sid_e, None)
                 if _stale:
                     logger.debug(
@@ -3588,7 +3599,9 @@ class TrafficGenClientStatisticsSection():
         for c in range(table.columnCount()):
             hi = table.horizontalHeaderItem(c)
             headers.append(hi.text() if hi else f"col{c}")
-        writer.writerow(headers)
+        # Interface Statistics has its names at the side: "Sent Frames", ...
+        named = table.verticalHeaderItem(0) is not None
+        writer.writerow(([""] if named else []) + headers)
         n_rows = table.rowCount()
         if n_rows == 0:
             writer.writerow([f"# (no rows)"])
@@ -3597,6 +3610,9 @@ class TrafficGenClientStatisticsSection():
             if table.isRowHidden(r):
                 continue
             row = []
+            if named:
+                side = table.verticalHeaderItem(r)
+                row.append(side.text() if side else "")
             for c in range(table.columnCount()):
                 item = table.item(r, c)
                 if item is not None:
@@ -3662,10 +3678,8 @@ class TrafficGenClientStatisticsSection():
 
         # Per-stream baselines for the Stream Statistics tab.
         self._stream_baselines = {}
-        last_stream = getattr(self, "_last_stream_stats", None) or []
-        for s in last_stream:
-            if not isinstance(s, dict):
-                continue
+        last_stream = getattr(self, "_last_stream_stats", None) or {}
+        for s in last_stream.values():
             sid = s.get("stream_id")
             if sid:
                 self._stream_baselines[sid] = {
