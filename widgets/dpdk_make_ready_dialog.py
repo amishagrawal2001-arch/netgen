@@ -39,8 +39,8 @@ from utils.dpdk_orchestrator import (
     classify_iface_driver, has_dpdk_driver, install_error,
     install_runs_already, is_dpdk_ready, is_management_card, link_text,
     missing_for_vfio_cards, missing_parts, part_state,
-    pick_default_bind_target, plan, reboot_note, recommended_hugepages,
-    status_error, why_not_usable,
+    hugepages_set, pick_default_bind_target, plan, reboot_note,
+    recommended_hugepages, set_hugepages, status_error, why_not_usable,
 )
 
 
@@ -247,12 +247,17 @@ class MakeDpdkReadyDialog(QDialog):
         hp_row.addSpacing(8)
         hp_row.addWidget(self._hugepage_2mb)
         hp_row.addWidget(self._hugepage_1gb)
+        self._hugepages_there = QLabel("")
+        self._hugepages_there.hide()
+        hp_row.addWidget(self._hugepages_there)
         hp_row.addStretch(1)
         adv_layout.addLayout(hp_row)
         # When operator flips to 1 GB, default count to something
         # sensible (2 GB total = 2 × 1 GB). Reverting goes back to
         # the 2 MB recommendation.
         self._hugepage_1gb.toggled.connect(self._on_hp_size_changed)
+        self._hugepages.valueChanged.connect(self._use_hugepages)
+        self._hugepage_1gb.toggled.connect(self._use_hugepages)
 
         cores_row = QHBoxLayout()
         cores_lbl = QLabel("TX cores (0 = auto):")
@@ -470,18 +475,10 @@ class MakeDpdkReadyDialog(QDialog):
     def _show_plan(self) -> None:
         """Fill the list of steps from what is known about the server."""
         data = self._status
-        # Thread the operator's hugepage-size choice (1 GB vs 2 MB)
-        # through the planner so the allocate-hugepages action body
-        # uses the right size_kb.
-        hp_size_kb = (
-            1048576 if self._hugepage_1gb.isChecked() else 2048
-        )
         # Cards that can't be listed need nothing here: the user can only
         # pick a card from that list, and picking one adds its steps.
         self._actions = plan(
             data,
-            hugepages=self._hugepages.value(),
-            hugepage_size_kb=hp_size_kb,
             interfaces=self._cards or [],
             card=self._picked,
             management_iface=self._mgmt_iface,
@@ -493,6 +490,12 @@ class MakeDpdkReadyDialog(QDialog):
             row = _StepRow(action)
             self._list.addItem(row)
             self._rows.append(row)
+        there = not self._use_hugepages()
+        for box in (self._hugepages, self._hugepage_2mb, self._hugepage_1gb):
+            box.setHidden(there)
+        self._hugepages.setEnabled(True)
+        self._hugepages_there.setText(hugepages_set(data))
+        self._hugepages_there.setVisible(there)
         hint = " ".join(filter(None, (
             card_hint(data, self._cards, management_iface=self._mgmt_iface),
             reboot_note(data),
@@ -575,6 +578,10 @@ class MakeDpdkReadyDialog(QDialog):
 
     def _step_failed(self, row: _StepRow, short: str, text: str) -> None:
         """Mark a step as failed and say why, in the server's words."""
+        if row._action.kind == ActionKind.ALLOCATE_HUGEPAGES:
+            self._hugepages.setEnabled(True)
+            text += ("\nYou can change the number of hugepages above, then "
+                     "click Retry.")
         row.set_state("fail", " ".join(short.split())[:120])
         text = html.escape(text.strip()).replace("\n", "<br>")
         self._detail.setText(f"<span style='color:#b91c1c;'>{text}</span>")
@@ -602,6 +609,8 @@ class MakeDpdkReadyDialog(QDialog):
             self._run_bind_step(action, row)
             return
 
+        if action.kind == ActionKind.ALLOCATE_HUGEPAGES:
+            self._hugepages.setEnabled(False)   # too late to change it
         # All other actions: just POST to the endpoint with the body.
         Worker = _api_worker()
         # IOMMU + install can take a long time; bump the timeout.
@@ -1382,6 +1391,16 @@ class MakeDpdkReadyDialog(QDialog):
         self.finished_ready.emit(self._bound_iface)
 
     # ─────────────────────────────── v0.3.11 fixes
+
+    def _use_hugepages(self, *_) -> bool:
+        """Put the number that is in the box now into its step. False when
+        there is no such step."""
+        found = set_hugepages(
+            self._actions, self._hugepages.value(),
+            1048576 if self._hugepage_1gb.isChecked() else 2048)
+        for row in self._rows:
+            row._render()
+        return found
 
     def _on_hp_size_changed(self, using_1gb: bool) -> None:
         """When operator flips between 2 MB and 1 GB hugepages, reset

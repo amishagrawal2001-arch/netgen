@@ -37,8 +37,8 @@ from utils.dpdk_orchestrator import (
     classify_iface_driver, has_dpdk_driver, install_error,
     install_runs_already, is_dpdk_ready, is_management_card, link_text,
     missing_for_vfio_cards, missing_parts, part_state,
-    pick_default_bind_target, plan, reboot_note, recommended_hugepages,
-    status_error, why_not_usable,
+    hugepages_set, pick_default_bind_target, plan, reboot_note,
+    recommended_hugepages, set_hugepages, status_error, why_not_usable,
 )
 
 
@@ -282,7 +282,11 @@ class _PlanPage(QWizardPage):
         self._hugepages.setMaximum(16384)
         self._hugepages.setSingleStep(128)
         self._hugepages.setValue(recommended_hugepages())
+        self._hugepages.valueChanged.connect(self._use_hugepages)
         hp_row.addWidget(self._hugepages)
+        self._hugepages_there = QLabel("")
+        self._hugepages_there.hide()
+        hp_row.addWidget(self._hugepages_there)
         hp_row.addStretch(1)
         v.addLayout(hp_row)
 
@@ -296,10 +300,15 @@ class _PlanPage(QWizardPage):
         time the page is shown — handles back→tweak→next."""
         status = self.wizard().property("status_data") or {}
         self._actions = plan(
-            status, hugepages=self._hugepages.value(),
+            status,
             interfaces=self.wizard().property("cards") or [],
             management_iface=self._mgmt_iface,
         )
+
+        there = not set_hugepages(self._actions, self._hugepages.value())
+        self._hugepages.setHidden(there)
+        self._hugepages_there.setText(hugepages_set(status))
+        self._hugepages_there.setVisible(there)
 
         # Clear previous checkboxes (back→next case).
         while self._plan_layout.count():
@@ -339,10 +348,16 @@ class _PlanPage(QWizardPage):
             if cb.isChecked()
         ]
         self.wizard().setProperty("planned_actions", kept)
-        self.wizard().setProperty(
-            "hugepages_override", self._hugepages.value(),
-        )
         return True
+
+    def _use_hugepages(self, count: int) -> None:
+        """Another number: in its step, and that step has to run again."""
+        set_hugepages(self._actions, count)
+        for action, box in zip(self._actions, self._step_checks):
+            box.setText(action.label)
+        status = dict(self.wizard().property("status_data") or {})
+        status["hugepages_configured"] = False
+        self.wizard().setProperty("status_data", status)
 
 
 class _RunPage(QWizardPage):

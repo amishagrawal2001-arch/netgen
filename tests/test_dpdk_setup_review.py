@@ -369,3 +369,83 @@ def test_closing_blast_a_flow_stops_the_flow(
     assert before == 1 and sent[0].endswith("/api/traffic/stop")
     assert len(sent) == (1 if answered else 2)
     d.deleteLater()
+
+
+# ─────────────────────────────── the number of hugepages
+
+
+TOO_MANY = {
+    "_status_code": 409, "ok": False, "code": "NOT_ENOUGH_MEMORY",
+    "error": "1,024 pages of 2 MB need 2.0 GB memory, but the server has "
+             "only 1.0 GB free. Set at most 256.", "can_force": False}
+
+
+def _choose(d, count):
+    """Type a number, and in the wizard click Next after it."""
+    if d.kind == "dialog":
+        d.w._hugepages.setValue(count)
+        return
+    d.w.currentPage()._hugepages.setValue(count)
+    d.w.next()
+
+
+def _sent(server):
+    return [body for path, body in server.posts
+            if path == "/api/dpdk/hugepages"]
+
+
+def test_the_number_of_hugepages_counts(open_on, pick):
+    """It was read when the plan was made, and not again."""
+    pick.append("ens3f0np0")
+    server = FakeServer(NO_MEMORY, [NVIDIA])
+    d = open_on(server)
+    if d.kind == "wizard":
+        d.w.next()
+    _choose(d, 512)
+    assert "Allocate 512 × 2MB" in "".join(
+        d.rows() if d.kind == "dialog" else
+        [b.text() for b in d.w.page(d.w.pageIds()[2])._step_checks])
+    if d.kind == "dialog":
+        d.run()
+    assert _sent(server) == [{"num_pages": 512, "page_size": "2MB"}]
+
+
+def test_a_refused_number_can_be_changed(open_on, pick):
+    pick.append("ens3f0np0")
+    server = FakeServer(NO_MEMORY, [NVIDIA])
+    server.answers["/api/dpdk/hugepages"] = TOO_MANY
+    d = open_on(server)
+    d.run()
+    assert "Set at most 256." in d.text()
+    assert ("change the number" if d.kind == "dialog" else "Back") in d.text()
+    del server.answers["/api/dpdk/hugepages"]
+    if d.kind == "wizard":
+        d.w.back()
+    _choose(d, 256)
+    if d.kind == "dialog":
+        d.run()
+    assert [body["num_pages"] for body in _sent(server)] == [1024, 256]
+    assert "✓" in d.rows()[0] and "256" in d.rows()[0]
+
+
+def test_another_number_after_the_step_worked_is_set_too(
+        qapp, pick, monkeypatch):
+    server = FakeServer({**NO_MEMORY, "iommu_enabled": True}, [INTEL])
+    server.answers["/api/dpdk/bind"] = {
+        "_status_code": 409, "error": "A stream runs on ens1f0."}
+    d = Dialog("wizard", server, monkeypatch)
+    pick.extend(["ens1f0", "ens1f0"])
+    d.run()
+    d.w.back()
+    _choose(d, 2048)
+    assert [body["num_pages"] for body in _sent(server)] == [1024, 2048]
+    d.w.close()
+
+
+def test_no_box_for_a_number_that_would_not_be_used(open_on):
+    d = open_on(FakeServer(INSTALLED, [NVIDIA]))
+    if d.kind == "wizard":
+        d.w.next()
+    page = d.w if d.kind == "dialog" else d.w.currentPage()
+    assert page._hugepages.isHidden()
+    assert "1024 × 2MB, set already" in page._hugepages_there.text()

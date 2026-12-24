@@ -393,6 +393,27 @@ INSTALL_NEEDS_REBOOT = 75
 _COLOURS = re.compile(r"\x1b\[[0-9;]*m")
 
 
+def set_hugepages(actions: List[Action], count: int,
+                  size_kb: int = 2048) -> bool:
+    """Use this number of hugepages in the step for them. The user can still
+    change it after the plan was made, or when the server refused a number.
+    False when these steps have none."""
+    size = "1GB" if size_kb == 1048576 else "2MB"
+    steps = [a for a in actions if a.kind == ActionKind.ALLOCATE_HUGEPAGES]
+    for step in steps:
+        step.label = f"Allocate {count} × {size} hugepages"
+        step.body = {"num_pages": count, "page_size": size}
+    return bool(steps)
+
+
+def hugepages_set(status: Dict[str, Any]) -> str:
+    """What stands in place of the number when there is no step for it."""
+    count = status.get("hugepages_available")
+    there = f"{count} × {status.get('hugepage_size') or '2MB'}, " \
+        if count else ""
+    return f"{there}set already (change it on the admin page of the server)"
+
+
 def plan(
     status: Dict[str, Any],
     *,
@@ -516,25 +537,19 @@ def plan(
     # support lands. We still accept hugepage_size_kb=1048576
     # here so when the server is upgraded, no client change is
     # needed.
-    hp_size_kb = (hugepage_size_kb if hugepage_size_kb else 2048)
-    page_size_str = "1GB" if hp_size_kb == 1048576 else "2MB"
-    hp_count = hugepages or recommended_hugepages()
     if not status.get("hugepages_configured"):
-        out.append(Action(
+        memory = Action(
             kind=ActionKind.ALLOCATE_HUGEPAGES,
-            label=(
-                f"Allocate {hp_count} × {page_size_str} hugepages"
-            ),
+            label="",
             endpoint="/api/dpdk/hugepages",
             method="POST",
-            body={
-                "num_pages": hp_count,
-                "page_size": page_size_str,
-            },
             needs_reboot=False,
             satisfies_keys=["hugepages_configured"],
             eta="<2 sec (write /sys + persist to /etc/sysctl.d)",
-        ))
+        )
+        set_hugepages([memory], hugepages or recommended_hugepages(),
+                      hugepage_size_kb or 2048)
+        out.append(memory)
 
     # 5. Bind interface. ALWAYS included — even if there are bound
     # NICs already, the GUI may want to bind another one. The bind
