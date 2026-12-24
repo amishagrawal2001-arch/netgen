@@ -90,3 +90,26 @@ def test_the_l2_table_gives_its_room_to_the_names():
     assert out["rows"] == 2
     assert out["wide"] == [[], 0]
     assert out["mine"] == 90, "a width that the user chose was changed"
+
+
+def test_a_session_with_several_servers_shows_the_ports_of_each():
+    """Only the last server of the session was asked for its ports, once for
+    each server; the others had none."""
+    out = run_client("""
+    pump(2.5)
+    t = w.server_tree
+    say(ports=[[t.topLevelItem(i).child(j).text(0)
+                for j in range(t.topLevelItem(i).childCount())]
+               for i in range(t.topLevelItemCount())],
+        online=[s.get("online") for s in w.server_interfaces])
+    """, before="""
+    SERVERS += [Server(), Server()]
+    for n, s in enumerate(SERVERS):
+        s.answers["/api/interfaces"] = [port(f"eth{n}")]
+    json.dump({"servers": [{"tg_id": n, "address": s.url, "interfaces": [],
+                            "online": True} for n, s in enumerate(SERVERS)],
+               "streams": {}, "devices": {}}, open(TMP + "/session.json", "w"))
+    ARGS = {}
+    """)
+    assert out["ports"] == [["eth0"], ["eth1"], ["eth2"]]
+    assert out["online"] == [True, True, True]

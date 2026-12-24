@@ -20,6 +20,11 @@ import pytest
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# No test may reach the Docker of the computer that it runs on: with the
+# netgen-frr image there, one of them started a real privileged container.
+if not os.environ.get("NETGEN_TEST_DOCKER"):
+    os.environ["DOCKER_HOST"] = "unix:///nonexistent/docker.sock"
+
 
 # ──────────────────────────────────────────────────────────── path fixtures
 @pytest.fixture

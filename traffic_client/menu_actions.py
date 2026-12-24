@@ -2476,17 +2476,17 @@ class TrafficGenClientMenuAction():
                                 valid_ports.add(port_name_with_port)
                     # Schedule async refresh of interfaces (non-blocking)
                     from PyQt5.QtCore import QTimer
-                    def refresh_interfaces():
-                        self._fetch_interfaces_async(address, server)
-                    QTimer.singleShot(100, refresh_interfaces)
+                    # The two values belong to this turn of the loop: with
+                    # several servers only the last one was asked, for all.
+                    QTimer.singleShot(100, lambda a=address, s=server:
+                                      self._fetch_interfaces_async(a, s))
                 else:
                     # No cached interfaces - mark as offline for now, will be fetched asynchronously
                     server["online"] = False
                     # Schedule async fetch (non-blocking)
                     from PyQt5.QtCore import QTimer
-                    def fetch_interfaces():
-                        self._fetch_interfaces_async(address, server)
-                    QTimer.singleShot(100, fetch_interfaces)
+                    QTimer.singleShot(100, lambda a=address, s=server:
+                                      self._fetch_interfaces_async(a, s))
 
             # Load streams (raw)
             loaded_streams = session_data.get("streams", {})

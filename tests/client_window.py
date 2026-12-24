@@ -59,6 +59,8 @@ class Server:
             "/api/ping": {"status": "ok"},
             "/api/interfaces": [port("ens1f0np0"), port("enp160s0f0np0")],
             "/api/device/database/devices": {"count": 0, "devices": []},
+            "/api/streams/stats": {"active_streams": []},
+            "/api/streams/orphans": {"orphans": [], "count": 0},
             "/api/l2/sessions": {"sessions": []},
             "/api/l2/peers": {"supported": True, "management_known": True,
                               "reason": "", "ports": [], "peers": [],
@@ -162,8 +164,8 @@ SERVERS = [Server()]
 '''
 
 _WINDOW = r'''
-w = TrafficGeneratorClient(server_url=SERVERS[0].url,
-                           server_explicitly_provided=True)
+w = TrafficGeneratorClient(**globals().get("ARGS", dict(
+    server_url=SERVERS[0].url, server_explicitly_provided=True)))
 w.resize(1440, 900)
 w.show()
 wait(lambda: w.server_tree.topLevelItemCount()
@@ -173,7 +175,8 @@ wait(lambda: w.server_tree.topLevelItemCount()
 
 def run_client(code: str, before: str = "", timeout: float = 60) -> dict:
     """Run ``code`` beside the window; what it says with say() comes back.
-    ``before`` runs before the window is made, to change SERVERS or files."""
+    ``before`` runs before the window is made, to change SERVERS or files, or
+    to set ARGS: {} opens the session file of the folder TMP."""
     with tempfile.TemporaryDirectory(prefix="ngwin") as tmp:
         path = os.path.join(tmp, "run.py")
         with open(path, "w") as f:
