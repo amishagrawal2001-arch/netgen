@@ -92,6 +92,18 @@ def test_a_server_that_refuses_the_page_says_why(status, code, text):
                    "It answers, but does not let this page read it.", text]
 
 
+@pytest.mark.parametrize("answer, text", [
+    ("hang", "No answer from the server yet."),
+    ("down", "No answer from the server yet."),
+    ({"status": 500, "json": {"error": "boom"}}, "It answers with an error."),
+    ({"status": 502, "text": "Bad Gateway"}, "It answers with an error."),
+    ({"status": 403, "json": {"error": "No."}}, "It answers, but does not let this page read it."),
+])
+def test_a_first_answer_that_does_not_come_is_not_called_a_refusal(answer, text):
+    assert run_page("await t.advance(31000); return t.text('#subline');",
+                    extra={"GET /api/admin/health": answer}) == text
+
+
 def test_page_copes_with_an_empty_health_answer():
     out = run_page("""
         return {line: t.text('#status-line'), warnings: t.warnings};

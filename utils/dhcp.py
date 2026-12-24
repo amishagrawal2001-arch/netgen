@@ -30,6 +30,8 @@ DNSMASQ_LEASE_DIR = "/var/lib/misc"
 DNSMASQ_CONF_DIR = "/etc/dnsmasq.d"
 DNSMASQ_LOG_DIR = "/var/log"
 
+from utils.dpdk_bind_safety import CLIENT_ROUTE_METRIC
+
 DHCP_CONTAINER_PREFIX = "ostg-dhcp"
 DHCP_CLIENT_PREFIX = "dhcp-client"
 DHCP_SERVER_PREFIX = "dhcp-server"
@@ -696,6 +698,31 @@ def move_late_default_route(device_id: str, interface: str) -> None:
         for gateway in collect_default_gateways(interface, flag):
             _migrate_dhcp_route_to_vrf(
                 device_id, interface, gateway, family=family)
+
+
+def _drop_unmarked_client_route(device_db, device_id: str, interface: str) -> None:
+    """Take away the default route of a client that an older version started.
+
+    It has no CLIENT_ROUTE_METRIC, so the server seems to be reached over it
+    and nothing on this interface would be touched. The lease tells which
+    route it is. It stays when it is the only way out."""
+    from utils.dpdk_bind_safety import (
+        SafetyCheckError, collect_default_gateways, collect_default_route_ifaces)
+    from utils.frr_docker import is_in_table_of
+    gateway = ((device_db.get_device(device_id) if device_db else None)
+               or {}).get("dhcp_lease_gateway")
+    if not gateway or is_in_table_of(interface, device_id):
+        return
+    try:
+        over = set(collect_default_route_ifaces())
+        if interface not in over or over == {interface} \
+                or gateway not in collect_default_gateways(interface):
+            return
+        _run_command(["ip", "-4", "route", "del", "default",
+                      "via", gateway, "dev", interface], timeout=5)
+    except SafetyCheckError as exc:
+        logger.warning("[DHCP] default route over %s not checked: %s",
+                       interface, exc)
 
 
 def _resolve_device_vrf(device_id: str) -> Optional[str]:
@@ -3529,7 +3556,9 @@ def start_dhcp_client(
         # it accumulates. See _kill_stale_dhclients() for detail.
         _kill_stale_dhclients(interface, container=container)
 
-        cmd_v4 = ["dhclient", "-4", "-nw", "-pf", pidfile_v4, "-lf", leasefile_v4]
+        # The script that dhclient runs gives its default route this metric.
+        cmd_v4 = ["dhclient", "-4", "-nw", "-pf", pidfile_v4, "-lf", leasefile_v4,
+                  "-e", f"IF_METRIC={CLIENT_ROUTE_METRIC}"]
         if dhcp_config and "timeout" in dhcp_config:
             cmd_v4.extend(["-timeout", str(lease_timeout)])
         cmd_v4.append(interface)
@@ -3903,6 +3932,7 @@ def stop_dhcp_client(device_db, device_id: str, interface: str, container=None) 
     # Every way to stop a client ends here. Its container goes; the server
     # keeps its address.
     from utils.frr_docker import is_the_servers
+    _drop_unmarked_client_route(device_db, device_id, interface)
     if is_the_servers(interface, device_id):
         logger.error(
             "[DHCP] %s keeps its addresses: the server is reached over it",
@@ -5937,6 +5967,7 @@ def _ensure_dhcp_services_locked(
     # Every way to start DHCP ends here. A client takes the addresses off
     # the interface, a server replaces the routes to its pools.
     from utils.frr_docker import is_the_servers
+    _drop_unmarked_client_route(device_db, device_id, _normalize_iface_name(interface))
     if is_the_servers(_normalize_iface_name(interface), device_id):
         error_msg = (f"the server itself is reached over {interface}, so no "
                      f"DHCP {mode} runs there")

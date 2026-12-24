@@ -76,6 +76,16 @@ def test_default_route_card_is_read_from_ip_route():
         run=ip(show_default=DEFAULT)) == {"eno1": DEFAULT_ROUTE}
 
 
+def test_the_default_route_of_a_dhcp_client_is_not_the_servers():
+    """dhclient-script counts up from the metric for more than one router."""
+    client = ("default via 10.30.0.1 dev vlan30 metric 4242000\n"
+              "default via 10.30.0.2 dev vlan30 metric 4242001\n")
+    for own in ("", DEFAULT, "default via 10.1.0.1 dev eno1 metric 100\n",
+                "default via 10.1.0.1 dev eno1 metric 42420000\n"):
+        assert collect_default_route_ifaces(run=ip(show_default=client + own)) \
+            == ({"eno1": DEFAULT_ROUTE} if own else {})
+
+
 def test_a_server_without_a_default_route_has_none():
     assert collect_default_route_ifaces(run=ip()) == {}
 

@@ -477,6 +477,10 @@ class AddTGenDialog(QDialog):
         if i < 0 or i >= len(self._entries):
             return
         e = self._entries[i]
+        # A token typed for the server in the form is not for this one.
+        form = self._form_url()
+        if form and form != _entry_url(e):
+            self.auth_in.clear()
         self.address_in.setText(e.get("address", ""))
         try:
             self.port_in.setValue(int(e.get("port", 5050)))
@@ -524,38 +528,22 @@ class AddTGenDialog(QDialog):
             i = rows[0].row()
             if 0 <= i < len(self._entries):
                 e = self._entries[i]
-                scheme = e.get("scheme", "http")
                 addr = e.get("address", "")
-                port = int(e.get("port", 5050))
                 if addr:
-                    url = f"{scheme}://{addr}:{port}"
+                    url = _entry_url(e)
                 if len(rows) > 1:
                     self.status_lbl.setText(
                         f"Multiple rows selected — opening admin for {addr} only."
                     )
         if not url:
-            # Fall back to the form. Don't mutate _do_connect's parsing
-            # path — just do the minimal cleanup needed for a URL.
-            address = (self.address_in.text() or "").strip()
-            address = re.sub(r"^https?://", "", address, flags=re.I).rstrip("/")
-            if ":" in address and not address.endswith("]"):
-                host, _, port_str = address.rpartition(":")
-                try:
-                    port = int(port_str)
-                    address = host
-                except ValueError:
-                    port = int(self.port_in.value())
-            else:
-                port = int(self.port_in.value())
-            if not address:
+            url = self._form_url()
+            if not url:
                 QMessageBox.warning(
                     self, "No chassis",
                     "Select a row in the table above, or enter a chassis "
                     "address in the form below."
                 )
                 return
-            scheme = "https" if self.https_cb.isChecked() else "http"
-            url = f"{scheme}://{address}:{port}"
 
         admin_url = f"{url}/admin"
         ok = QDesktopServices.openUrl(QUrl(admin_url))
@@ -833,24 +821,33 @@ class AddTGenDialog(QDialog):
 
     # -- Form-side actions ---------------------------------------------------
 
-    def _parse_form(self) -> Optional[dict]:
-        """Validate + normalize the connection form. Returns a dict or None."""
+    def _form_server(self) -> tuple:
+        """(address, port) in the form. The address can be pasted with
+        http:// in front and the port behind."""
         address = (self.address_in.text() or "").strip()
-        if not address:
-            QMessageBox.warning(self, "Missing", "Enter a chassis address.")
-            return None
-        # Strip scheme if user pasted one
-        address = re.sub(r"^https?://", "", address, flags=re.I)
-        address = address.rstrip("/")
-        # Allow user-pasted "host:port" form
+        address = re.sub(r"^https?://", "", address, flags=re.I).rstrip("/")
+        port = int(self.port_in.value())
         if ":" in address and not address.endswith("]"):
             host, _, port_str = address.rpartition(":")
             try:
-                self.port_in.setValue(int(port_str))
+                port = int(port_str)
                 address = host
             except ValueError:
                 pass
+        return address, port
 
+    def _form_url(self) -> str:
+        address, port = self._form_server()
+        scheme = "https" if self.https_cb.isChecked() else "http"
+        return f"{scheme}://{address}:{port}" if address else ""
+
+    def _parse_form(self) -> Optional[dict]:
+        """Validate + normalize the connection form. Returns a dict or None."""
+        address, port = self._form_server()
+        if not address:
+            QMessageBox.warning(self, "Missing", "Enter a chassis address.")
+            return None
+        self.port_in.setValue(port)
         port = int(self.port_in.value())
         scheme = "https" if self.https_cb.isChecked() else "http"
         label = (self.label_in.text() or "").strip()
@@ -943,7 +940,8 @@ class AddTGenDialog(QDialog):
         self.accept()
 
     def _connect_selected_from_history(self) -> None:
-        """Connect to every row currently selected in the history table."""
+        """Connect to every row currently selected in the history table. A
+        token in the form goes to the row that the form shows."""
         rows = sorted(r.row() for r in self.table.selectionModel().selectedRows())
         if not rows:
             QMessageBox.warning(
@@ -951,32 +949,30 @@ class AddTGenDialog(QDialog):
                 "Select one or more rows in the table first."
             )
             return
-        chosen = list(self.chosen_connections)  # preserve any already-queued
-        existing_urls = {e.get("url") for e in chosen}
+        token = (self.auth_in.text() or "").strip()
+        fault = server_login.fault_in(token)
+        if fault:
+            QMessageBox.warning(self, "Auth token", fault)
+            return
+        form = self._form_url()
         for i in rows:
             if 0 <= i < len(self._entries):
                 e = self._entries[i]
-                url = f"{e.get('scheme', 'http')}://{e.get('address')}:{int(e.get('port', 5050))}"
-                if url in existing_urls:
-                    continue
-                chosen.append({
+                url = _entry_url(e)
+                self._queue({
                     "url": url,
                     "address": e.get("address", ""),
                     "port": int(e.get("port", 5050)),
                     "scheme": e.get("scheme", "http"),
                     "label": e.get("label", ""),
-                    # Auth tokens aren't persisted — operator either enters
-                    # one in the form (and uses Connect & Add) or leaves
-                    # bulk-connected chassis token-less.
-                    "auth_token": "",
+                    "auth_token": token if url == form else "",
                     "connect_now": True,
                 })
-                existing_urls.add(url)
                 record_connection(
                     e.get("address", ""), int(e.get("port", 5050)),
                     label=e.get("label", ""), scheme=e.get("scheme", "http"),
                 )
-        self._set_results(chosen)
+        self._set_results(self.chosen_connections)
         self.accept()
 
     def _close_with_queued(self) -> None:
@@ -1032,6 +1028,14 @@ class AddTGenDialog(QDialog):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _entry_url(entry: dict) -> str:
+    try:
+        port = int(entry.get("port", 5050))
+    except (TypeError, ValueError):
+        port = 5050
+    return f"{entry.get('scheme', 'http')}://{entry.get('address', '')}:{port}"
 
 
 def _pretty_age(iso: str) -> str:

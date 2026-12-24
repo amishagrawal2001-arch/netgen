@@ -303,6 +303,60 @@ assert entry['auth_token'] == 'typed' and entry['connect_now'] is True, entry
 """)
 
 
+HISTORY = WINDOW + """
+from PyQt5.QtCore import QItemSelectionModel as Pick
+from PyQt5.QtTest import QTest
+dlg._entries = [{'address': a, 'port': 5050, 'scheme': 'http'}
+                for a in ('10.0.0.5', '10.0.0.6')]
+dlg._populate_history_table()
+def pick(row, how=Pick.ClearAndSelect):
+    dlg.table.selectionModel().select(dlg.table.model().index(row, 0), how | Pick.Rows)
+def result():
+    return [(c['address'], c['auth_token'], c['connect_now']) for c in dlg.chosen_connections]
+"""
+
+
+@pytest.mark.parametrize("steps, connected", [
+    ("pick(0); dlg.auth_in.setText('tokA')", [("10.0.0.5", "tokA", True)]),
+    ("pick(0); dlg.auth_in.setText('tokA'); pick(1, Pick.Select)",
+     [("10.0.0.5", "tokA", True), ("10.0.0.6", "", True)]),
+    ("fill('tokA'); dlg._add_to_tree_only(); dlg._populate_history_table(); pick(0)",
+     [("10.0.0.5", "tokA", True)]),
+])
+def test_connect_selected_takes_the_token_and_the_server_of_the_form(steps, connected):
+    """The token was dropped without a word, and a server that was added to the
+    list just before was not connected."""
+    run_window(HISTORY.replace("dlg._entries =", "ROWS = dlg._entries =") + f"""
+window._load_history = lambda: ROWS
+{steps}
+dlg.connect_selected_btn.click()
+assert result() == {connected!r}, result()
+assert said == []
+""")
+
+
+def test_connect_selected_refuses_a_token_with_a_line_break():
+    run_window(HISTORY + r"""
+pick(0); dlg.auth_in.setText('abc12\ndef34'); dlg.connect_selected_btn.click()
+assert result() == [] and 'line break' in said[0]
+""")
+
+
+@pytest.mark.parametrize("steps, connected", [
+    ("pick(0); dlg.auth_in.setText('tokA'); pick(1)", ("10.0.0.6", "", True)),
+    ("pick(1); dlg.auth_in.setText('tokB'); pick(0); pick(1)", ("10.0.0.6", "", True)),
+    ("pick(1); dlg.auth_in.setText('tokB')", ("10.0.0.6", "tokB", True)),
+    ("dlg.auth_in.setText('tokB'); pick(1)", ("10.0.0.6", "tokB", True)),
+])
+def test_a_typed_token_does_not_go_to_another_row(steps, connected):
+    """A double click selects the row and connects to it."""
+    run_window(HISTORY + f"""
+{steps}
+dlg._on_row_double_clicked(None)
+assert result() == [{connected!r}], result()
+""")
+
+
 def test_the_windows_refuse_a_token_with_a_line_break():
     run_window(WINDOW + r"""
 fill('abc12\ndef34'); dlg._do_connect()
@@ -373,4 +427,42 @@ assert dlg.up_token.text() == 'newer'
 dlg.up_token.setText('typed')
 dlg.up_server.setCurrentText('http://other:5050')
 assert dlg.up_token.text() == 'typed'
+""")
+
+
+@pytest.mark.parametrize("worked", [True, False])
+def test_the_token_of_an_upgrade_is_not_sent_to_the_next_server(worked):
+    """After a failed one the user corrects the address: the token stays."""
+    run_window(f"""
+from utils import server_login
+from PyQt5.QtCore import QObject, pyqtSignal
+os.environ.pop('NETGEN_AUTH_TOKEN', None)
+server_login.add('http://srvb:5050', token='tokB')
+sent = []
+class Upload(QObject):
+    log_chunk = status = http_endpoint_broken = None
+    log_chunk, status = pyqtSignal(str), pyqtSignal(str)
+    http_endpoint_broken, finished_ok = pyqtSignal(str), pyqtSignal(bool)
+    finished = pyqtSignal()
+    def __init__(self, url, wheel, token):
+        super().__init__(); sent.append((url, token))
+    def start(self): pass
+    def isRunning(self): return False
+isd.WheelUploadWorker = Upload
+isd._keep_thread = lambda w: None
+dlg = open_window()
+dlg._tell_result = dlg._show_failure_dialog = lambda *a: None
+dlg.up_wheel.setText(sys.executable)
+def upgrade(url):
+    dlg.up_server.setCurrentText(url); dlg._start_upgrade()
+    dlg._worker.finished_ok.emit({worked})
+dlg.up_server.setCurrentText('http://srva:5050')
+dlg.up_token.setText('tokA')
+upgrade('http://srva:5050')
+upgrade('http://SRVA:5050/')
+upgrade('http://srvb:5050')
+assert [t for _u, t in sent] == ['tokA', 'tokA', {'tokB' if worked else 'tokA'!r}], sent
+if {worked}:
+    upgrade('http://srvc:5050')
+    assert sent[-1][1] == '', sent
 """)

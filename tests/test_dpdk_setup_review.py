@@ -1,6 +1,7 @@
 """DPDK setup: what a review of "ask a server only for what its cards need"
 found."""
 import sys
+from types import SimpleNamespace
 
 import pytest
 from PyQt5.QtCore import QObject, pyqtSignal
@@ -452,3 +453,38 @@ def test_no_box_for_a_number_that_would_not_be_used(open_on):
     page = d.w if d.kind == "dialog" else d.w.currentPage()
     assert page._hugepages.isHidden()
     assert "1024 × 2MB, set already" in page._hugepages_there.text()
+
+
+@pytest.mark.parametrize("cards, offered", [
+    ([NVIDIA, INTEL, {**INTEL, "name": "x", "driver": "igb_uio"}], ["ens1f0"]),
+    ([NVIDIA], None)])
+def test_the_bind_window_does_not_offer_an_nvidia_card(
+        menu, monkeypatch, cards, offered):
+    """It needs no bind, and one that was saved was gone after a reboot."""
+    import traffic_client.dpdk_menu_actions as mod
+    server = FakeServer(IOMMU_ON, cards)
+    monkeypatch.setattr(mod, "_DpdkApiWorker", server.worker())
+    menu._track_dpdk_worker = lambda _w: None
+    menu._get_selected_servers = lambda: [{"address": URL, "online": True}]
+    shown, said = [], []
+
+    def window(found, _title):
+        shown.append([c["name"] for c in found])
+        return SimpleNamespace(exec=lambda: QDialog.Rejected)
+    menu._create_interface_selection_dialog = window
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda _p, _t, text: said.append(text))
+    menu.bind_interface_to_dpdk()
+    assert shown == ([offered] if offered else [])
+    assert offered or "NVIDIA/Mellanox cards need no bind" in said[0]
+
+
+def test_an_answer_that_nothing_was_bound_is_not_called_success(
+        menu, monkeypatch):
+    said = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        lambda _p, title, text: said.append((title, text)))
+    menu._handle_bind_result(URL, {"name": "ens9"}, False, {
+        "_status_code": 200, "_full_text": "", "success": True,
+        "bound": False, "message": "ens9 needs no bind."}, "")
+    assert said == [("Not Bound", "ens9 needs no bind.")]

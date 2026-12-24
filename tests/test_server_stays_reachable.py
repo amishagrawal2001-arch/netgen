@@ -197,6 +197,106 @@ def test_nothing_is_moved_when_no_route_was_left(running, monkeypatch):
     assert late_lease(running, monkeypatch, route="") == []
 
 
+# ---- a kernel without VRF: the client's route stays in the server's table ----
+
+@pytest.fixture
+def no_vrf(running, monkeypatch):
+    """The route table of the server, with a DHCP client on vlan30."""
+    import subprocess
+    lab, before = running, subprocess.run
+    lab.vlans["vlan30"] = "ens2f0"
+    lab.host.on_top("vlan30", "ens2f0")
+    lab.leased = False
+
+    def client_routes(keep):
+        lab.host.default4 = "".join(
+            line for line in lab.host.default4.splitlines(True)
+            if "vlan30" not in line or keep(line))
+
+    def run(cmd, **kw):
+        cmd = [str(c) for c in cmd]
+        text = " ".join(cmd)
+        if text.startswith("dhclient -4 -nw") and cmd[-1] == "vlan30":
+            metric = re.search(r"IF_METRIC=(\d+)", text)
+            lab.leased = True
+            lab.host.default4 += "default via 10.30.0.1 dev vlan30" + (
+                f" metric {metric[1]}\n" if metric else "\n")
+        elif text == "ip -4 addr flush dev vlan30":
+            lab.leased = False      # Linux takes the routes away with it
+            client_routes(lambda line: False)
+        elif text == "ip -4 route del default via 10.30.0.1 dev vlan30":
+            client_routes(lambda line: "metric" in line)
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
+        elif text.startswith("ip -o -4 addr show dev vlan30"):
+            return SimpleNamespace(returncode=0, stderr="", stdout=(
+                "7: vlan30    inet 10.30.0.7/24 scope global vlan30\n"
+                if lab.leased else ""))
+        elif text in ("ip -4 -o route show default dev vlan30",
+                      "ip route show dev vlan30"):
+            return SimpleNamespace(returncode=0, stderr="", stdout="".join(
+                line for line in lab.host.default4.splitlines(True)
+                if "vlan30" in line))
+        return before(cmd, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    device = row(lab, interface="ens2f0", vlan="30", dhcp_mode="client",
+                 dhcp_config={**CLIENT, "interface": "vlan30", "timeout": 5})
+    lab.srv.device_db.update_device = lambda _id, new: device.update(new)
+    lab.device = device
+    return lab
+
+
+OWN = pytest.mark.parametrize("own", [
+    "default via 10.0.0.1 dev eno1 proto dhcp metric 100\n",
+    "default via 10.0.0.1 dev eno1 proto static\n", ""])
+
+
+@OWN
+def test_a_client_without_vrf_can_be_restarted_and_stopped(no_vrf, own):
+    """Its default route made its VLAN count as the way to the server."""
+    no_vrf.host.default4 = own
+    for _ in range(2):
+        r = post(no_vrf, "/api/device/dhcp/restart", device_id="d1")
+        assert r.status_code == 200, r.get_json()
+        assert no_vrf.device["dhcp_state"] == "Leased"
+        assert no_vrf.device["dhcp_lease_gateway"] == "10.30.0.1"
+        # Any route of the server wins over it.
+        assert no_vrf.host.default4 == (
+            own + "default via 10.30.0.1 dev vlan30 metric 4242000\n")
+    r = post(no_vrf, "/api/device/stop", device_id="d1", vlan="30",
+             interface="ens2f0")
+    assert r.status_code == 200
+    assert (no_vrf.leased, no_vrf.host.default4) == (False, own)
+    assert no_vrf.device["dhcp_state"] == "Stopped"
+
+
+@pytest.mark.parametrize("path", ["/api/device/stop", "/api/device/dhcp/restart"])
+def test_a_client_of_an_older_version_can_still_be_stopped(no_vrf, path):
+    """Its default route has no mark. The lease tells whose it is."""
+    old = "default via 10.30.0.1 dev vlan30\n"
+    own = "default via 10.0.0.1 dev eno1 metric 100\n"
+    no_vrf.host.default4 = old + own
+    no_vrf.leased = True
+    no_vrf.device.update(dhcp_state="Leased", dhcp_lease_gateway="10.30.0.1")
+    r = post(no_vrf, path, device_id="d1", vlan="30", interface="ens2f0")
+    assert r.status_code == 200, r.get_json()
+    assert old not in no_vrf.host.default4 and own in no_vrf.host.default4
+    assert no_vrf.leased is path.endswith("restart")
+
+
+@pytest.mark.parametrize("routes, gateway", [
+    ("default via 10.30.0.1 dev vlan30\n", "10.30.0.1"),
+    ("default via 10.30.0.1 dev vlan30\ndefault via 10.0.0.1 dev eno1\n", ""),
+    ("default via 10.30.0.1 dev vlan30\ndefault via 10.0.0.1 dev eno1\n", "10.30.0.9"),
+])
+def test_a_route_that_can_be_the_servers_own_stays(no_vrf, routes, gateway):
+    no_vrf.host.default4, no_vrf.leased = routes, True
+    no_vrf.device.update(dhcp_state="Leased", dhcp_lease_gateway=gateway)
+    post(no_vrf, "/api/device/stop", device_id="d1", vlan="30", interface="ens2f0")
+    assert no_vrf.host.default4 == routes and no_vrf.leased
+    assert post(no_vrf, "/api/device/dhcp/restart",
+                device_id="d1").status_code == 500
+
+
 # ---- tunnels ----
 
 TUNNEL = {"enabled": True, "vni": 5000, "vlan_id": 100,

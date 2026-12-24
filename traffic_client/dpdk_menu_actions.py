@@ -10,7 +10,8 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
-from utils.dpdk_orchestrator import with_true_iommu
+from utils.dpdk_bind_safety import DPDK_DRIVERS
+from utils.dpdk_orchestrator import is_nvidia_card, with_true_iommu
 from utils.server_errors import body_reason, response_reason
 
 logger = logging.getLogger(__name__)
@@ -1021,16 +1022,20 @@ class TrafficGenClientDPDKMenuActions():
                     QMessageBox.warning(self, "Error", f"Failed to get interfaces: HTTP {istatus}")
                     return
                 all_interfaces = idata.get("interfaces", [])
-                # Exclude already-bound interfaces; kernel + unbound devices are bindable.
+                # Exclude already-bound interfaces; kernel + unbound devices are
+                # bindable. NVIDIA cards stay with their Linux driver.
                 bindable = [
                     iface for iface in all_interfaces
-                    if iface.get("driver", "") not in ("vfio-pci", "uio_pci_generic")
+                    if iface.get("driver", "") not in DPDK_DRIVERS
+                    and not is_nvidia_card(iface)
                 ]
                 if not bindable:
                     QMessageBox.information(
                         self, "No Interfaces",
-                        "No interfaces available for DPDK binding.\n\n"
-                        "All interfaces are already bound to DPDK, or no interfaces are available.",
+                        "No interface here has to be bound to DPDK.\n\n"
+                        + ("NVIDIA/Mellanox cards need no bind: use them as they are."
+                           if any(map(is_nvidia_card, all_interfaces)) else
+                           "All interfaces are already bound to DPDK, or no interfaces are available."),
                     )
                     return
 
@@ -1995,6 +2000,10 @@ If DPDK still fails:
             msg_box.raise_()
             if msg_box.exec() == QMessageBox.Yes:
                 self._perform_bind(server_address, interface, force=True)
+            return
+
+        if status_code == 200 and result.get('bound') is False:
+            QMessageBox.information(self, "Not Bound", error_msg)
             return
 
         if status_code == 200 and result.get('success'):

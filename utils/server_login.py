@@ -38,6 +38,10 @@ def _origin(address):
     return url.scheme, url.host.lower(), url.port or _PORTS[url.scheme]
 
 
+def same_server(one, other) -> bool:
+    return _origin(one) == _origin(other)
+
+
 def fault_in(token) -> str:
     """Why this cannot be a token, or "". The answer does not repeat it."""
     if _NOT_IN_A_TOKEN.search(str(token or "").strip()):
