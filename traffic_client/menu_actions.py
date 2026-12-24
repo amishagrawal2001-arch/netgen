@@ -2315,64 +2315,69 @@ class TrafficGenClientMenuAction():
                     item = QTableWidgetItem(str(row_data[header]))
                     table.setItem(row, col, item)
 
-    def _sanitize_loaded_streams(self, valid_ports: set):
+    @staticmethod
+    def _name_streams(streams: dict) -> str:
+        """For a message: a line for each port, with the names of its streams."""
+        lines = [f"{port}: " + ", ".join(
+                     str(s.get("name") or (s.get("protocol_selection") or {}).get("name"))
+                     for s in on_port)
+                 for port, on_port in streams.items()]
+        more = f"\n... and {len(lines) - 10} more ports" if len(lines) > 10 else ""
+        return "\n".join(lines[:10]) + more
+
+    def _tell_missing_ports(self, server):
+        """After a load, when the server has answered: name the streams on
+        ports that it does not list. They stay, the port can come back."""
+        if not any(s is server for s in self.server_interfaces):
+            return      # another session is open by now
+        tg_id = f"TG {server.get('tg_id', '0')}"
+        there = {i if isinstance(i, str) else i.get("name")
+                 for i in server["interfaces"]}
+        missing = {}
+        for port, on_port in self.streams.items():
+            tg, _, name = port.replace("Port: ", "").partition(" - ")
+            if on_port and tg == tg_id and name not in there:
+                missing[name] = missing.get(name, []) + on_port
+        if missing:
+            text = (f"{tg_id} does not list these ports now, but the session "
+                    f"has streams on them:\n\n{self._name_streams(missing)}\n\n"
+                    f"The streams are kept. Check the cards of the server, or "
+                    f"delete the streams.")
+            logger.warning(text)
+            QTimer.singleShot(0, lambda: QMessageBox.information(
+                self, "Ports Not Found", text))
+
+    def _sanitize_loaded_streams(self):
         """
         In-place cleanup on self.streams after JSON load:
-          - Drop ports that a server does not have, and say so. The ports of
-            a server that did not answer yet are not known: these are kept.
+          - Drop the ports that the user deleted from the list, and those of
+            removed servers, and say so. The ports that a server has now are
+            not known before it has answered: see _tell_missing_ports.
           - Ensure each stream has protocol_selection + name
           - Ensure unique stream_id (create if missing; repair if dup)
         """
-        # 1) Filter ports to only valid_ports (if we were able to discover any)
-        # Handle both formats: "TG 0 - ens5np0" and "TG 0 - Port: ens5np0"
-        if valid_ports:
-            # Create normalized set that includes both formats
-            normalized_valid_ports = set(valid_ports)
-            for p in valid_ports:
-                if " - " in p:
-                    parts = p.split(" - ", 1)
-                    if len(parts) == 2:
-                        # Add format with "Port:" prefix
-                        normalized_valid_ports.add(f"{parts[0]} - Port: {parts[1]}")
-                        # Add format without "Port:" prefix (if it has "Port:")
-                        if parts[1].startswith("Port: "):
-                            normalized_valid_ports.add(f"{parts[0]} - {parts[1].replace('Port: ', '')}")
-            
-            # Filter streams, matching against normalized port names
-            filtered_streams = {}
-            asked = {p.split(" - ")[0] for p in valid_ports}
-            not_asked = {f"TG {s.get('tg_id', '0')}" for s in
-                         self.server_interfaces + self._servers_not_shown()} - asked
-            for port_key, stream_list in self.streams.items():
-                # Check if port_key matches any normalized valid port
-                if port_key in normalized_valid_ports or port_key.split(" - ")[0] in not_asked:
-                    filtered_streams[port_key] = stream_list
-                else:
-                    # Try to normalize port_key and match
-                    if " - " in port_key:
-                        parts = port_key.split(" - ", 1)
-                        if len(parts) == 2:
-                            # Create normalized versions
-                            key_with_port = f"{parts[0]} - Port: {parts[1].replace('Port: ', '')}"
-                            key_without_port = f"{parts[0]} - {parts[1].replace('Port: ', '')}"
-                            if key_with_port in normalized_valid_ports or key_without_port in normalized_valid_ports:
-                                filtered_streams[port_key] = stream_list
-            
-            left_out = [f"{port}: " + ", ".join(
-                            str(s.get("name") or (s.get("protocol_selection") or {}).get("name"))
-                            for s in on_port)
-                        for port, on_port in self.streams.items()
-                        if on_port and port not in filtered_streams]
-            self.streams = filtered_streams
-            if left_out:
-                more = f"\n... and {len(left_out) - 10} more ports" if len(left_out) > 10 else ""
-                text = ("The session has streams on ports that are hidden or not "
-                        "there any more. They were left out:\n\n"
-                        + "\n".join(left_out[:10]) + more
-                        + "\n\nThey stay in the file until you save the session.")
-                logger.warning(text)
-                QTimer.singleShot(0, lambda: QMessageBox.information(
-                    self, "Streams Left Out", text))
+        # 1) A port can be "TG 0 - ens5np0" or "TG 0 - Port: ens5np0"
+        servers = {f"TG {s.get('tg_id', '0')}" for s in
+                   self.server_interfaces + self._servers_not_shown()}
+        shown = {f"TG {s.get('tg_id', '0')}" for s in self.server_interfaces}
+        deleted = {port.replace("Port: ", "") for port in self.removed_interfaces}
+        left_out = {}
+        for port, on_port in list(self.streams.items()):
+            tg_id = port.split(" - ")[0]
+            if (servers and tg_id not in servers
+                    or tg_id in shown and port.replace("Port: ", "") in deleted):
+                del self.streams[port]
+                if on_port:
+                    left_out[port] = on_port
+        if left_out:
+            text = ("The session has streams on ports that you deleted from "
+                    "the list, or of servers that you removed. They were left "
+                    f"out:\n\n{self._name_streams(left_out)}\n\n"
+                    "They stay in the file until the session is saved, by you "
+                    "or by Auto-save.")
+            logger.warning(text)
+            QTimer.singleShot(0, lambda: QMessageBox.information(
+                self, "Streams Left Out", text))
 
         # 2) Normalize structure + IDs
         seen_ids = set()
@@ -2479,6 +2484,7 @@ class TrafficGenClientMenuAction():
                     # Only now its streams can be shown.
                     QTimer.singleShot(0, self.update_stream_table)
                 logger.info(f"Fetched {len(ifaces)} interfaces from {addr} (async)")
+                self._tell_missing_ports(srv)
             else:
                 srv["online"] = False
                 if hasattr(self, "failed_servers"):
@@ -2609,45 +2615,20 @@ class TrafficGenClientMenuAction():
             self.failed_servers = []
             self.all_devices = {}  # Initialize all_devices
 
-            # Discover valid interfaces from online servers (deferred to avoid blocking startup)
-            # Use cached interfaces from session.json if available, otherwise fetch asynchronously
-            valid_ports = set()
+            # The ports of the last save are shown at once, and each server is
+            # asked for the ones that it has now, without blocking the start.
             for server in self.server_interfaces:
-                tg_id = f"TG {server.get('tg_id', '0')}"
-                address = server.get("address")
-                
-                # First, try to use cached interfaces from session.json (fast, no network call)
-                cached_interfaces = server.get("interfaces", [])
-                if cached_interfaces:
-                    # Use cached interfaces immediately (non-blocking)
-                    server["online"] = True
-                    for iface in cached_interfaces:
-                        iface_name = iface if isinstance(iface, str) else iface.get('name', '')
-                        if iface_name:
-                            port_name_simple = f"{tg_id} - {iface_name}"
-                            port_name_with_port = f"{tg_id} - Port: {iface_name}"
-                            if port_name_simple not in self.removed_interfaces and port_name_with_port not in self.removed_interfaces:
-                                valid_ports.add(port_name_simple)
-                                valid_ports.add(port_name_with_port)
-                    # Schedule async refresh of interfaces (non-blocking)
-                    from PyQt5.QtCore import QTimer
-                    # The two values belong to this turn of the loop: with
-                    # several servers only the last one was asked, for all.
-                    QTimer.singleShot(100, lambda a=address, s=server:
-                                      self._fetch_interfaces_async(a, s))
-                else:
-                    # No cached interfaces - mark as offline for now, will be fetched asynchronously
-                    server["online"] = False
-                    # Schedule async fetch (non-blocking)
-                    from PyQt5.QtCore import QTimer
-                    QTimer.singleShot(100, lambda a=address, s=server:
-                                      self._fetch_interfaces_async(a, s))
+                server["online"] = bool(server.get("interfaces"))
+                # The two values belong to this turn of the loop: with
+                # several servers only the last one was asked, for all.
+                QTimer.singleShot(100, lambda a=server.get("address"), s=server:
+                                  self._fetch_interfaces_async(a, s))
 
             # Load streams (raw)
             self.streams = session_data.get("streams", {})
 
             # 🔧 Sanitize + filter + de-dup IDs
-            self._sanitize_loaded_streams(valid_ports)
+            self._sanitize_loaded_streams()
 
             # Extra safety sweep (your existing guard)
             if hasattr(self, "ensure_unique_stream_ids"):
@@ -2879,8 +2860,6 @@ class TrafficGenClientMenuAction():
             logger.info(f"Session loaded: {stream_count} streams across {port_count} ports.")
             if stream_count > 0:
                 logger.debug(f"[DEBUG LOAD] Stream port keys: {list(self.streams.keys())}")
-            if valid_ports:
-                logger.debug(f"[DEBUG LOAD] Valid ports discovered: {sorted(valid_ports)}")
             
             # v0.5.183: auto-start on launch is OFF by default. The
             # client used to auto-fire every enabled/running stream
@@ -2897,7 +2876,7 @@ class TrafficGenClientMenuAction():
             #     defaults write com.netgen.netgen-client \
             #       auto_start_streams_on_launch -bool true
             if stream_count > 0 and hasattr(self, "start_all_streams"):
-                from PyQt5.QtCore import QSettings, QTimer
+                from PyQt5.QtCore import QSettings
                 auto_start_enabled = QSettings(
                     "Netgen", "netgen-client"
                 ).value(

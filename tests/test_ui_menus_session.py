@@ -78,18 +78,78 @@ json.dump(data, open(SESSION, "w"))
     assert out["boxes"] == [] and out["table"]
 
 
-def test_streams_on_a_port_that_is_gone_are_named():
+def test_streams_on_a_port_that_the_server_does_not_list_are_kept_and_named():
+    """The port can come back, and a card that DPDK has is not in the list."""
     out = client("""
-    pump(.2)
+    wait(lambda: BOXES, 3); pump(.2)
+    say(shown=names(w.streams), boxes=BOXES, table=w.stream_table.rowCount(),
+        saved=w.save_session(blocking=True, manual=True)[0],
+        file=names(read()["streams"]), asks=asks_at_the_end())
+    """, """
+write(streams={"TG 0 - Port: ens1f0np0": [stream("a1")],
+               "TG 0 - Port: gone0": [stream("first one"), stream("second")]})
+""")
+    want = {"TG 0 - Port: ens1f0np0": ["a1"],
+            "TG 0 - Port: gone0": ["first one", "second"]}
+    assert out["shown"] == want and out["saved"] and out["file"] == want
+    assert out["table"] == 3 and not out["asks"]
+    (kind, title, text), = out["boxes"]
+    assert title == "Ports Not Found" and "gone0: first one, second" in text
+    assert "kept" in text and "a1" not in text
+
+
+@pytest.mark.parametrize("auto_save", [False, True])
+def test_a_port_that_was_away_at_the_last_save_keeps_its_streams(auto_save):
+    """The ports in the file are those of the last save."""
+    out = client("""
+    w.fetched = []; tell = w._tell_missing_ports
+    w._tell_missing_ports = lambda s: (w.fetched.append(1), tell(s))
+    wait(lambda: w.fetched, 3); pump(.2)
+    top = w.server_tree.topLevelItem(0)
+    ports = [top.child(i).text(0) for i in range(top.childCount())]
+    was = names(w.streams)
+    w.close()
+    say(ports=ports, was=was, boxes=BOXES, file=names(read()["streams"]),
+        written=len(read()["servers"][0]["interfaces"]))
+    """, f"""
+write(streams={{"TG 0 - ens1f0np0": [stream("a1")],
+               "TG 0 - enp160s0f0np0": [stream("b1"), stream("b2")]}})
+data = read(); data["servers"][0]["interfaces"].pop()
+json.dump(data, open(SESSION, "w"))
+QSettings().setValue("auto_save_enabled", {auto_save})
+""")
+    want = {"TG 0 - ens1f0np0": ["a1"], "TG 0 - enp160s0f0np0": ["b1", "b2"]}
+    assert out["ports"] == ["ens1f0np0", "enp160s0f0np0"]
+    assert out["was"] == want and out["file"] == want and out["boxes"] == []
+    assert out["written"] == (2 if auto_save else 1)
+
+
+def test_ports_of_a_server_that_does_not_answer_are_not_called_missing():
+    out = client("""
+    wait(lambda: not w.server_interfaces[0]["online"], 5); pump(.2)
+    say(shown=names(w.streams), boxes=BOXES)
+    """, """
+write(streams={"TG 0 - gone0": [stream("a1")]})
+SERVERS[0].answers["/api/interfaces"] = (500, {"error": "not now"})
+""")
+    assert out["shown"] == {"TG 0 - gone0": ["a1"]} and out["boxes"] == []
+
+
+def test_streams_on_deleted_ports_and_of_removed_servers_are_left_out():
+    out = client("""
+    pump(.5)
     say(shown=names(w.streams), file=names(read()["streams"]), boxes=BOXES)
     """, """
 write(streams={"TG 0 - Port: ens1f0np0": [stream("a1")],
-               "TG 0 - Port: gone0": [stream("lost one")]})
+               "TG 0 - Port: enp160s0f0np0": [stream("b1")],
+               "TG 7 - ens1f0np0": [stream("c1")]},
+      removed_interfaces=["TG 0 - enp160s0f0np0"])
 """)
     assert out["shown"] == {"TG 0 - Port: ens1f0np0": ["a1"]}
-    assert "TG 0 - Port: gone0" in out["file"]
+    assert len(out["file"]) == 3
     (kind, title, text), = out["boxes"]
-    assert title == "Streams Left Out" and "gone0: lost one" in text
+    assert title == "Streams Left Out" and "a1" not in text
+    assert "enp160s0f0np0: b1" in text and "TG 7 - ens1f0np0: c1" in text
 
 
 def test_devices_with_the_same_name_on_two_servers_are_all_saved():
