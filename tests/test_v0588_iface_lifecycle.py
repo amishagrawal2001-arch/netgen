@@ -171,7 +171,7 @@ def test_iface_lifecycle_asks_before_force():
         out = run_page("""
             await t.click('button[data-act="down"]'); await t.click('#ask-ok');
             const q = t.question(), first = t.posts('/api/admin/iface/ens2f0/down');
-            await t.click('#ask-ok');
+            await t.clickAgain();
             return {q, first: first.length, last: t.posts('/api/admin/iface/ens2f0/down').pop().body,
                     says: t.toasts().pop()};
         """, cards=[card()], extra={"POST /api/admin/iface/ens2f0/down": [

@@ -196,15 +196,15 @@ def test_D6_sweep_uses_the_same_candidate_set_as_the_subif_sweep():
 
 def test_D6_sweep_is_conditional_on_parent_present():
     """`_iface_parent` returns None for a plain physical iface
-    (nothing to sweep). Must guard `if _parent6:` — otherwise the
-    call raises on None."""
+    (nothing to sweep). Must guard `if _parent6` — otherwise the
+    call raises on None. The card of the server itself is not swept."""
     src = _dhcp_src()
     fn_idx = src.index("def stop_dhcp_server(")
     next_fn = src.index("\ndef ", fn_idx + 1)
     body = src[fn_idx:next_fn]
     marker_idx = body.index("v0.5.352 (audit stop-server-v6-parent-nic-sweep)")
     sweep_body = body[marker_idx:marker_idx + 2500]
-    assert "if _parent6:" in sweep_body
+    assert "if _parent6 and not is_the_servers(_parent6):" in sweep_body
 
 
 # --- Regression guards ---

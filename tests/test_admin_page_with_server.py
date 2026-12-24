@@ -58,7 +58,7 @@ def test_an_admin_can_bind_the_management_card_after_typing_its_name(server):
         server, "/api/dpdk/bind", {"interface": "eno1", "pci": "0000:01:00.0"},
         BIND_ANYWAY % "eno1" + """
             const off = t.$('#ask-ok').disabled;
-            await t.type('#ask-input', 'eno1'); await t.click('#ask-ok');
+            await t.type('#ask-input', 'eno1'); await t.clickAgain();
             if (!off) return 'the name was not asked for';
         """,
         cards=[card("eno1", "0000:01:00.0", "tg3", management=True,
@@ -74,7 +74,7 @@ def test_an_admin_can_bind_a_card_without_a_dpdk_driver(server):
     server.host.card("ens9", "0000:09:00.0", "tg3")
     refused, out, last = talk(
         server, "/api/dpdk/bind", {"interface": "ens9", "pci": "0000:09:00.0"},
-        BIND_ANYWAY % "ens9" + "await t.click('#ask-ok');",
+        BIND_ANYWAY % "ens9" + "await t.clickAgain();",
         cards=[card("ens9", "0000:09:00.0", "tg3", pmd_supported=False)])
     assert refused["json"]["code"] == "NO_PMD"
     assert "does not support" in out["shown"]
@@ -105,7 +105,7 @@ def test_a_number_that_leaves_little_memory_is_asked_again(server, pages):
     pages.meminfo()
     refused, out, last = talk(
         server, "/api/dpdk/hugepages", {"num_pages": 9216},
-        SET_PAGES % 9216 + "await t.click('#ask-ok');")
+        SET_PAGES % 9216 + "await t.clickAgain();")
     assert refused["json"]["code"] == "NOT_ENOUGH_MEMORY"
     assert "little memory for everything else" in out["shown"]
     assert "That leaves only" in out["shown"]
@@ -218,7 +218,7 @@ def test_a_second_dpdk_install_asks_and_still_builds_again(server, busy):
     out = run_page("""
         t.$('#btn-install-dpdk').disabled = false;
         await t.click('#btn-install-dpdk'); await t.click('#ask-ok');
-        if (t.question()) await t.click('#ask-ok');
+        if (t.question()) await t.clickAgain();
         return t.posts('/api/admin/install_dpdk').map(c => c.body);
     """, extra={"POST /api/admin/install_dpdk":
                 ([first] if busy else []) + [{"json": {"ok": True}}]})

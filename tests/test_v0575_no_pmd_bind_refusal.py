@@ -188,7 +188,7 @@ def test_bind_interface_handles_no_pmd_409():
         "error": "DPDK does not support tg3. Use force=true to override."}}
     out = run_page(_BIND + """
         const q = t.question(), sent = t.posts('/api/dpdk/bind').length;
-        await t.click('#ask-ok');
+        await t.clickAgain();
         return {q, sent, last: t.posts('/api/dpdk/bind').pop().body.force};
     """, cards=[card()], extra={"POST /api/dpdk/bind": [
         refusal, {"json": {"success": True}}]})
