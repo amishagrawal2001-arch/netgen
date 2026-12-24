@@ -165,7 +165,7 @@ def test_stop_all_uses_background_worker():
 
 
 def test_per_row_stop_uses_background_worker():
-    idx = TAB.find("def _stop_session_by_id(self, session_id: str)")
+    idx = TAB.find("def _stop_session_by_id(self, session_id: str")
     end = TAB.find("\n    def ", idx + 1)
     body = TAB[idx:end if end > 0 else idx + 2000]
     assert "audit L2-6" in body

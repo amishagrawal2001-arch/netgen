@@ -243,6 +243,25 @@ def test_the_own_port_is_known_with_find_peers_off(tab):
     assert tab._port_facts == {} and not tab._management_known
 
 
+def test_with_find_peers_off_the_tree_says_which_ports_have_link(tab):
+    """The last answer may be hours old then."""
+    tab._on_refresh_ok(answer(), 200)
+    tab._find_box.setChecked(False)
+    tab._on_refresh_ok({"sessions": []}, 200)
+    ports = tab.win.server_interfaces[0]["interfaces"]
+    for p in ports:
+        p["status"] = {"eth1": "down", "eth3": "up"}.get(p["name"], p["status"])
+    ports[:] = [p for p in ports if p["name"] != "eth2"]
+    dlg = dialog(tab)
+    {b.text(): b for b in dlg.findChildren(T.QPushButton)}["With link"].click()
+    assert dlg.chosen_ports() == ["eth3"]
+    assert "eth2" not in dlg._ports
+    assert dlg._ports["mgmt0"]["management"]
+    # Without any port in the tree the old answer is better than nothing.
+    ports[:] = []
+    assert "eth2" in dialog(tab)._ports
+
+
 def test_the_reason_is_told_at_the_port(tab):
     tab._on_refresh_ok(answer(ports=[port(
         "eth1", management=True, management_why="bond0 <runs> on it")]), 200)
@@ -398,6 +417,38 @@ def test_a_second_port_makes_room_for_its_row(tab, monkeypatch):
             QApplication.processEvents()
         assert dlg._per_port_combo.isVisible()
         assert dlg._scroll.verticalScrollBar().maximum() == 0
+    finally:
+        dlg.close()
+
+
+def test_a_size_and_place_of_the_user_are_kept(tab, monkeypatch):
+    from PyQt5.QtCore import QRect
+    screen = QRect(0, 0, 1600, 1000)
+    monkeypatch.setattr(T._L2ConfigDialog, "_screen", lambda self: screen)
+    dlg = shown(dialog(tab, "eth1", protocol="lldp"))
+
+    def after(change):
+        change()
+        for _ in range(4):
+            QApplication.processEvents()
+        return dlg.geometry()
+    try:
+        chosen = after(lambda: (dlg.resize(1132, 400), dlg.move(900, 300)))
+        assert after(lambda: dlg._scale_count_spin.setValue(3)) == chosen
+        assert after(lambda: dlg._iface_input.setText("bo")) != chosen
+        # The row "On several ports" is there now: a little higher, once.
+        bigger = dlg.geometry()
+        assert bigger.topLeft() == chosen.topLeft()
+        assert 0 < bigger.height() - chosen.height() < 60
+        assert after(lambda: dlg._iface_input.setText("bond")) == bigger
+        assert after(lambda: dlg._tick(lambda p: True)) == bigger
+        # At the lower edge of the screen it goes up by what it grew.
+        after(lambda: (dlg._tick(lambda p: False), dlg._iface_input.clear(),
+                       dlg._fit(), dlg.resize(1200, 400)))
+        low = after(lambda: dlg.move(100, 595))
+        after(lambda: dlg._tick(lambda p: True))
+        assert screen.contains(dlg.frameGeometry())
+        assert dlg.x() == 100 and dlg.y() < low.y()
     finally:
         dlg.close()
 
@@ -594,6 +645,27 @@ def test_the_rows_buttons_mean_the_server_of_the_rows(tab, monkeypatch, sent):
     assert sent[-1].body["iface"] == "eth7"
 
 
+@pytest.mark.parametrize("entry", ("Stop", "Start emulation on eth1…"))
+def test_the_menu_means_the_server_it_was_opened_for(
+        tab, monkeypatch, sent, entry):
+    tab._on_refresh_ok(answer([session("a")]), 200)
+    stops, opened = [], []
+    monkeypatch.setattr(tab, "_start_l2_stop_worker",
+                        lambda url, sids, all_flag: stops.append(url))
+    monkeypatch.setattr(T._L2ConfigDialog, "exec_", lambda self: (
+        self._on_accept(), self.result())[1])
+
+    def menu_open(menu, *_a):
+        # Meanwhile the answer of the server chosen since is there.
+        tab.win.server_url = tab._fetch_url = "http://other:5050"
+        tab._on_refresh_ok({"sessions": []}, 200)
+        [a for a in menu.actions() if a.text() == entry][0].trigger()
+    monkeypatch.setattr(T.QMenu, "exec_", menu_open)
+    tab._on_row_menu(tab._table.visualItemRect(tab._table.item(0, 0)).center())
+    urls = stops + [w.url for w in sent if w.body]
+    assert len(urls) == 1 and urls[0].startswith(URL)
+
+
 def test_a_large_selection_is_quick_to_restore(tab):
     many = [session(f"s{n}") for n in range(500)]
     tab._on_refresh_ok(answer(many), 200)
@@ -721,6 +793,22 @@ def test_an_old_server_does_not_block_the_next_one(tab, monkeypatch, said):
     assert tab._timer.interval() == tab.POLL_INTERVAL_MS
     tab._on_refresh_failed("nope", 404)
     assert tab._count_chip.text() == "unavailable"
+
+
+def test_a_flooded_port_is_told(tab):
+    ports = [port("eth1", busy=True), port("eth2")]
+    got = answer([session("a", "pim", iface="eth1"),
+                  session("b", "pim", iface="eth2")],
+                 [heard("lldp", "eth1")], ports=ports)
+    for f in got["peers"]["ports"]:
+        f["busy"] = f["iface"] == "eth1"
+    tab._on_refresh_ok(got, 200)
+    cells = [(tab._table.item(r, tab.COL_IFACE).text(),
+              tab._table.item(r, tab.COL_PEER_STATE).text(),
+              tab._table.item(r, tab.COL_PEER_STATE).toolTip())
+             for r in range(tab._table.rowCount())]
+    assert "more frames" in cells[0][1] and "more frames" not in cells[1][1]
+    assert "look lost" in cells[2][2]
 
 
 def test_a_server_without_peers_still_works(tab):

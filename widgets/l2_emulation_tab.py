@@ -393,6 +393,7 @@ class _L2ConfigDialog(QDialog):
         self._ports = {p["iface"]: p for p in (ports or [])}
         self._management_known = management_known
         self._per_port_choice: Dict[str, str] = {}      # {protocol: chosen}
+        self._needed = 0                # the height at the last _fit()
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
@@ -698,7 +699,7 @@ class _L2ConfigDialog(QDialog):
         self._per_port_combo.setVisible(n > 1)
         if self.isVisible():
             # The row above, or a longer summary, may need more room.
-            QTimer.singleShot(0, lambda: self._fit(shrink=False))
+            QTimer.singleShot(0, lambda: self._fit(again=True))
         self._ok_btn.setText(f"Start on {n} ports" if n > 1 else "Start")
         self._ok_btn.setEnabled(n > 0)
         name = self._proto_combo.currentData().upper()
@@ -773,20 +774,32 @@ class _L2ConfigDialog(QDialog):
         super().showEvent(event)
         self._fit()
 
-    def _fit(self, shrink: bool = True) -> None:
+    def _fit(self, again: bool = False) -> None:
         """As high as the content needs, but never higher than the screen,
-        and with all of it on the screen."""
+        and with all of it on the screen. `again`: only the room that is
+        newly needed; the user may have chosen the size and the place."""
         try:
             self._scroll.widget().layout().activate()
             self._scroll.updateGeometry()
             self.layout().activate()
             # Wide enough for this page: it scrolls up and down only.
             self.setMinimumWidth(max(880, self.minimumSizeHint().width()))
-            height = min(self.sizeHint().height(), self._room())
-            self.resize(max(self.width(), 1060),
-                        height if shrink else max(height, self.height()))
+            need = self.sizeHint().height()
+            more, self._needed = need - self._needed, need
+            screen = self._screen()
+            if again:
+                room = min(more, self._room() - self.height())
+                if room <= 0:
+                    return
+                below = screen.bottom() - self.frameGeometry().bottom()
+                self.resize(self.width(), self.height() + room)
+                if 0 <= below < room:   # it fitted, and does not any more
+                    self.move(self.x(), max(
+                        screen.top(), self.y() - (room - below)))
+                return
+            self.resize(max(self.width(), 1060), min(need, self._room()))
             if self.isVisible():
-                screen, me = self._screen(), self.frameGeometry()
+                me = self.frameGeometry()
                 self.move(
                     max(screen.left(), min(
                         me.left(), screen.right() + 1 - me.width())),
@@ -2594,14 +2607,22 @@ class L2EmulationTab(QWidget):
                      if q.get("frames") is not None]
             frames = sum(heard) if heard else None
             tip = "<hr>".join(self._peer_html(q) for q in peers[:8])
+            if any(f.get("busy") and f.get("iface") == p.get("iface")
+                   for f in (self._peers_cache or {}).get("ports") or ()):
+                tip += ("<hr>More frames come in on this port than can be "
+                        "read, so a device may be missing or look lost.")
         elif session is not None and session.get("running") and (
                 self._peers_cache or {}).get("supported"):
             iface = session.get("iface") or ""
             proto = str(session.get("protocol") or "").upper()
             state, color = f"No {proto} device heard yet", "#94a3b8"
             for f in self._peers_cache.get("ports") or ():
-                if f.get("iface") == iface and f.get("error"):
-                    state, color = f["error"], "#b45309"
+                if f.get("iface") == iface and (f.get("error")
+                                                or f.get("busy")):
+                    state = f.get("error") or (
+                        f"No {proto} device heard yet; more frames come in "
+                        "than can be read")
+                    color = "#b45309"
             near = self._neighbor(iface)
             if near:
                 device, port = near.get("name") or "", near.get("port") or ""
@@ -2700,15 +2721,17 @@ class L2EmulationTab(QWidget):
         row = self._rows[index.row()]
         session = row["session"]
         iface = (session or row["peers"][0]).get("iface") or ""
+        # While the menu is open the rows may become those of another server.
+        url = self._rows_url()
         menu = QMenu(self)
         menu.addAction("Details…", lambda k=row["key"]: self._show_details_of(k))
         menu.addAction(f"Start emulation on {iface}…",
-                       lambda: self._on_start_clicked([iface]))
+                       lambda: self._on_start_clicked([iface], url=url))
         if session is not None:
             menu.addSeparator()
             if session.get("running"):
                 menu.addAction("Stop", lambda s=row["sid"]:
-                               self._stop_session_by_id(s))
+                               self._stop_session_by_id(s, url))
             menu.addAction("Copy session ID", lambda s=row["sid"]:
                            QApplication.clipboard().setText(s))
         menu.exec_(self._table.viewport().mapToGlobal(pos))
@@ -2791,26 +2814,27 @@ class L2EmulationTab(QWidget):
             self._table.setRowHidden(row, not any(needle in h for h in hay))
         self._update_buttons()
 
-    def _stop_session_by_id(self, session_id: str) -> None:
+    def _stop_session_by_id(self, session_id: str,
+                            url: Optional[str] = None) -> None:
         """Stop one specific session — invoked by the per-row Stop
         button (v0.2.84). v0.5.252 (audit L2-6): now uses the shared
         `_start_l2_stop_worker` so the click doesn't block the UI
         thread on a slow / unreachable server."""
         if not session_id:
             return
-        url = self._rows_url()
+        url = url or self._rows_url()
         if not url:
             return
         self._start_l2_stop_worker(url.rstrip("/"), [session_id], all_flag=False)
 
     # ------------------------------------------------------------------
     def _on_start_clicked(self, ports: Optional[List[str]] = None,
-                          protocol: str = ""):
+                          protocol: str = "", url: Optional[str] = None):
         # If the refresh path has already flagged this server as not
         # supporting L2, short-circuit BEFORE opening the dialog. No
         # point filling out 8 fields just to fail at POST time.
         # The rows' own buttons mean the server of the rows.
-        url = self._rows_url() if ports else self._get_server_url()
+        url = url or (self._rows_url() if ports else self._get_server_url())
         if (getattr(self, "_unsupported", False)
                 and url in (self._shown_url, "", None)):
             QMessageBox.information(
@@ -3044,12 +3068,16 @@ class L2EmulationTab(QWidget):
         for ent in entry.get("interfaces") or ():
             if isinstance(ent, dict):
                 name = ent.get("name") or ""
-                add(name, facts.get(name) or {
-                    "up": ent.get("status") != "down",
-                    "speed_mbps": ent.get("speed"),
-                    "mac": ent.get("mac_address")})
-        for name, f in facts.items():
-            add(name, f)
+                now = {"up": ent.get("status") != "down",
+                       "speed_mbps": ent.get("speed"),
+                       "mac": ent.get("mac_address")}
+                fact = facts.get(name) or {}
+                # With "Find peers" off the facts are old: only what the
+                # tree does not know is taken from them.
+                add(name, fact if fact and cache else {**fact, **now})
+        if cache or not out:
+            for name, f in facts.items():
+                add(name, f)
         return sorted(out.values(), key=lambda p: (
             p["virtual"], p["management"], not p["up"]))
 

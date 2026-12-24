@@ -296,6 +296,7 @@ def stop_session(session_id: str) -> Optional[Dict[str, Any]]:
 # How often all sessions were stopped. A start on many ports can take a while
 # and looks at it, so that "stop all" ends it as well.
 _STOPS = 0
+_STOPPED_MEANWHILE = "All L2 sessions were stopped during the start."
 
 
 def stop_all_sessions() -> int:
@@ -1524,8 +1525,10 @@ def start_scaled(protocol: str, iface: str, count: int,
     base_kwargs = {k: v for k, v in base_kwargs.items()
                    if v is not None or k not in defaults}
     if n_want > 1 or first:
+        # An LLDP name may be empty on purpose; the others are needed.
         base_kwargs.update((k, v) for k, v in defaults.items()
-                           if base_kwargs.get(k) in (None, "", []))
+                           if base_kwargs.get(k) in (None, "", [])
+                           and not (k == "system_name" and k in base_kwargs))
     if stops is None:
         stops = _STOPS
     sids: List[str] = []
@@ -1548,7 +1551,7 @@ def start_scaled(protocol: str, iface: str, count: int,
                 proto, n + 1, n_want, exc,
             )
     if _STOPS != stops:
-        raise RuntimeError("All L2 sessions were stopped during the start.")
+        raise RuntimeError(_STOPPED_MEANWHILE)
     if not sids:
         raise RuntimeError(
             f"start_scaled({protocol}, count={n_want}) — every "
@@ -1643,7 +1646,11 @@ def start_on_ports(protocol: str, ifaces: List[str], count: int,
 
     # At the same time: BFD may wait seconds for the address of its peer.
     with ThreadPoolExecutor(max_workers=min(16, len(ports))) as pool:
-        return list(pool.map(one, enumerate(ports)))
+        results = list(pool.map(one, enumerate(ports)))
+    if _STOPS != stops:
+        # Those that had started already are stopped, too.
+        raise RuntimeError(_STOPPED_MEANWHILE)
+    return results
 
 
 def _port_exists(iface: str) -> bool:

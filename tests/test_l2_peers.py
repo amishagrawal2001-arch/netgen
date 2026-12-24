@@ -7,6 +7,7 @@ sockets and the clock are fakes. The addresses and names are made up.
 
 import random
 import struct
+import threading
 import sys
 import time
 from pathlib import Path
@@ -302,6 +303,52 @@ def test_as_many_peers_as_sessions_and_still_the_switch():
     assert all(len(v["peers"]) == 1 for v in out["sessions"].values())
 
 
+def test_peers_that_restarted_take_the_place_of_the_lost():
+    """After a restart of BFD every session has another discriminator. The
+    old ones kept a full table for two minutes, and living peers out."""
+    table, clock = table_with(*map(bfd_frame, range(500)))
+    ours = [session("bfd", f"s{n}", my_discriminator=1,
+                    dst_ip=f"10.0.{n // 250}.{n % 250 + 1}")
+            for n in range(500)]
+    again = []
+    for n in range(500):
+        raw = bytearray(bfd_frame(n))
+        raw[14 + 20 + 8 + 4:14 + 20 + 8 + 8] = struct.pack("!I", n + 5001)
+        again.append(P.parse_frame(bytes(raw)))
+    for _ in range(6):
+        clock.now += 1
+        for peer in again:
+            table.heard("eth1", peer)
+    living = {p["address"] for p in table.peers() if not p["lost"]}
+    assert len(living) == 500
+    out = P.describe(ours, table.peers())
+    alive = {p["id"] for p in out["peers"] if not p["lost"]}
+    assert all(alive & set(s["peers"]) for s in out["sessions"].values())
+
+
+def test_a_flood_against_a_full_table_costs_little():
+    """Each refused peer looked at all the others twice."""
+    table, clock = table_with(*(named(f"x{n}") for n in range(P._MAX_PEERS)))
+    new = [P.parse_frame(named(f"y{n}")) for n in range(5000)]
+    began = time.monotonic()
+    for peer in new:
+        table.heard("eth1", peer)
+    assert time.monotonic() - began < 0.2
+    assert {p["name"][0] for p in table.peers()} == {"x"}
+    # A place is free with the first goodbye, and when some are lost.
+    left = named("x3")
+    table.heard("eth1", {**P.parse_frame(left), "left": True})
+    table.heard("eth1", new[0])
+    table.heard("eth1", new[1])
+    names = {p["name"] for p in table.peers()}
+    assert "y0" in names and not {"x3", "y1"} & names
+    clock.now += 125
+    table.heard("eth1", new[2])
+    assert "y2" in {p["name"] for p in table.peers()}
+    table.drop_port("eth1")
+    assert table._full == {}
+
+
 def igmp3(*records, src="10.0.0.3"):
     """An IGMPv3 report: (record type, group, source, ...)."""
     import socket
@@ -330,6 +377,12 @@ def test_igmpv3_a_group_is_left_with_its_last_source():
     assert groups_after(igmp3((4, g)), igmp3((6, g, a))) == [g]
     assert groups_after(igmp3((4, g)), igmp3((5, g, a)), igmp3((6, g, a))) == [g]
     assert groups_after(igmp3((6, g, a))) == []
+    # A router asked about one source: the answer names only that one.
+    assert groups_after(igmp3((5, g, a, b)), igmp3((1, g, a)),
+                        igmp3((6, g, a))) == [g]
+    assert groups_after(igmp3((4, g)), igmp3((1, g, a)),
+                        igmp3((6, g, a))) == [g]
+    assert groups_after(igmp3((5, g, a)), igmp3((1, g))) == []
     assert groups_after(igmp3((5, g, a)), igmp3((1, g, a), (2, "239.1.1.1"))
                         ) == [g, "239.1.1.1"]
 
@@ -813,6 +866,39 @@ def test_stop_all_ends_a_start_that_is_still_going_on(monkeypatch):
     assert len(L.start_scaled("igmp", "eth1", 2, {"group": "239.1.1.1"})) == 2
 
 
+def test_stop_all_is_told_for_the_whole_start(monkeypatch):
+    """It said "started on 1 of 3 ports" for sessions that were stopped."""
+    monkeypatch.setattr(L, "_port_exists", lambda i: True)
+    monkeypatch.setattr(L, "_iface_mac", lambda i: MAC)
+    monkeypatch.setattr(L, "stop_session", lambda s: None)
+    ready = threading.Barrier(3, timeout=5)
+
+    def slow(iface, **_kw):
+        if iface != "eth1":
+            ready.wait()
+            time.sleep(0.05)
+        return iface
+
+    def stop():
+        ready.wait()
+        L.stop_all_sessions()
+    monkeypatch.setattr(L, "start_lldp", slow)
+    t = threading.Thread(target=stop)
+    t.start()
+    with pytest.raises(RuntimeError, match="stopped during the start"):
+        L.start_on_ports("lldp", ["eth1", "eth2", "eth3"], 1, {})
+    t.join()
+
+
+def test_an_lldp_name_may_be_empty_on_purpose(started):
+    L.start_scaled("lldp", "eth1", 3, {"chassis_id": "sw", "system_name": ""})
+    assert {s.config["system_name"] for s in started} == {""}
+    started.clear()
+    L.start_scaled("lldp", "eth1", 2, {"chassis_id": ""})
+    assert len({s.config["chassis_id"] for s in started}) == 2
+    assert all(s.config["chassis_id"] for s in started)
+
+
 def test_the_reason_of_a_failed_start_is_told(started, monkeypatch):
     def broken(**_kw):
         raise ValueError("no route to it")
@@ -941,6 +1027,27 @@ def test_the_servers_own_ports_are_marked(api, monkeypatch):
     # Another client may come in over another port.
     api.get("/api/l2/peers", environ_base={"REMOTE_ADDR": "192.0.2.77"})
     assert len(asked) == 2
+
+
+def test_the_marks_belong_to_the_address_the_client_used(api, monkeypatch):
+    """The same client over a second address of the server comes in over
+    another port."""
+    class Sock:
+        def __init__(self, ip):
+            self.ip = ip
+
+        def getsockname(self):
+            return self.ip, 5050
+
+    def own():
+        from flask import request
+        return {{"10.0.0.5": "eth1", "10.20.0.5": "eth2"}[
+            request.environ["werkzeug.socket"].getsockname()[0]]: "yours"}
+    monkeypatch.setattr(l2_routes, "_management_ports", own)
+    for ip, port in (("10.0.0.5", "eth1"), ("10.20.0.5", "eth2")) * 2:
+        d = api.get("/api/l2/peers", environ_overrides={
+            "werkzeug.socket": Sock(ip)}).get_json()
+        assert [p["iface"] for p in d["ports"] if p["management"]] == [port]
 
 
 def test_not_known_is_not_the_same_as_none(api, monkeypatch):

@@ -201,8 +201,11 @@ def _parse_igmp(p: bytes, src: str) -> Optional[Dict[str, Any]]:
             end = at + 8 + count * 4
             if end > len(p):
                 break
+            # "Is from these" (1) may name only the sources that a router
+            # asked about: an addition. Without any, the host has left.
             reports.append((
-                {3: _ONLY, 4: _ALL_BUT}.get(mode, mode),
+                {1: _MORE if count else _ONLY, 3: _ONLY,
+                 4: _ALL_BUT}.get(mode, mode),
                 str(ipaddress.IPv4Address(p[at + 4:at + 8])),
                 [str(ipaddress.IPv4Address(p[i:i + 4]))
                  for i in range(at + 8, end, 4)]))
@@ -344,6 +347,8 @@ class PeerTable:
         self._clock = clock
         self._lock = threading.Lock()
         self._ports: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        # {(port, protocol): when} for the full ones: nobody is lost before.
+        self._full: Dict[Tuple[str, str], float] = {}
 
     def heard(self, iface: str, peer: Dict[str, Any]) -> None:
         now = self._clock()
@@ -353,20 +358,18 @@ class PeerTable:
             rec = here.get(key)
             if peer.get("left") and rec is None:
                 return              # it says goodbye before we knew it
+            full = iface, peer["protocol"]
             if rec is None:
-                def full():
-                    return sum(r["protocol"] == peer["protocol"]
-                               for r in here.values()) >= _MAX_PEERS
-                if full():
-                    self._forget(here, now)
-                    if full():
-                        return
+                if not self._make_room(full, here, now):
+                    return
                 rec = here[key] = {"id": f"{iface}|{key}", "iface": iface,
                                    "first": now, "frames": 0, "groups": {},
                                    "asked": None}
             life = min(max(float(peer.get("life_s") or 0), 0.0), _MAX_LIFE_S)
             rec["last"] = now
             rec["until"] = now if peer.get("left") else now + life
+            if rec["until"] < self._full.get(full, 0.0):
+                del self._full[full]
             rec["frames"] += 1
             rec["left"] = bool(peer.get("left"))
             if rec["left"] and peer["protocol"] == "lldp":
@@ -412,6 +415,25 @@ class PeerTable:
                     have = None
                 groups[g] = (now, have)
 
+    def _make_room(self, full: Tuple[str, str],
+                   here: Dict[str, Dict[str, Any]], now: float) -> bool:
+        """Whether one more peer fits. The one that is lost longest goes for
+        it: a BFD peer that restarted comes back as another one. Quick for a
+        flood of made-up peers on a port that is full."""
+        if now <= self._full.get(full, now - 1):
+            return False
+        self._full.pop(full, None)
+        mine = [(r["until"], k) for k, r in here.items()
+                if r["protocol"] == full[1]]
+        if len(mine) < _MAX_PEERS:
+            return True
+        until, key = min(mine)
+        if now > until or here[key]["left"]:
+            del here[key]
+            return True
+        self._full[full] = until
+        return False
+
     def _forget(self, here: Dict[str, Dict[str, Any]], now: float) -> None:
         for key in [k for k, r in here.items()
                     if now > r["until"] + _LOST_KEEP_S]:
@@ -445,6 +467,8 @@ class PeerTable:
     def drop_port(self, iface: str) -> None:
         with self._lock:
             self._ports.pop(iface, None)
+            for full in [f for f in self._full if f[0] == iface]:
+                del self._full[full]
 
 
 # ----------------------------------------------------------------- the filter
@@ -601,7 +625,8 @@ class PeerFinder:
     RETRY_S = 5.0
     # Frames of one port that are read in one tick. A traffic test may send
     # these protocols at line rate, and this thread must not eat the server.
-    PER_TICK = 400
+    # 500 BFD peers send 600 a second.
+    PER_TICK = 2000
 
     def __init__(self, session_ports: Callable[[], Iterable[str]] = lambda: (),
                  table: Optional[PeerTable] = None,

@@ -247,17 +247,22 @@ def l2_peers():
     return _require_role("viewer")(_l2_peers_impl)()
 
 
-_protected_cache: Dict[Optional[str], Tuple[float, Optional[dict]]] = {}
+_protected_cache: Dict[tuple, Tuple[float, Optional[dict]]] = {}
 _PROTECTED_TTL = 15.0
 
 
 def _protected_ports() -> Optional[Dict[str, str]]:
     """{port: why}, or None when the server can't tell. Asked with every
     refresh of every client, and it runs a few commands: kept for a while,
-    for each client, as each may come in over another port."""
+    for each client and each address of the server that it uses, as each may
+    come in over another port."""
     if _management_ports is None:
         return None
-    who, now = request.remote_addr, time.monotonic()
+    try:
+        local = request.environ["werkzeug.socket"].getsockname()[0]
+    except Exception:
+        local = None
+    who, now = (request.remote_addr, local), time.monotonic()
     at, ports = _protected_cache.get(who, (0.0, None))
     if at and now - at < _PROTECTED_TTL:
         return ports
