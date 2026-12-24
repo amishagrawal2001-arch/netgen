@@ -1529,8 +1529,6 @@ class TrafficGenClientStreamControl:
             tx_port_name = tx_port.split(" - Port:")[-1].strip()
             server_interfaces = []
             for srv in self.server_interfaces:
-                if not srv.get("online", True):
-                    continue
                 tid = srv.get("tg_id", "0")
                 try:
                     # Fast path: cached interfaces. Avoids the per-TG GET
@@ -1544,6 +1542,8 @@ class TrafficGenClientStreamControl:
                         ]
                         rx_ports = [n for n in rx_ports if n and n != "lo" and n != tx_port_name]
                         server_interfaces.append({"tg_id": tid, "ports": rx_ports})
+                        continue
+                    if not srv.get("online", True):
                         continue
                     # Cold path: fetch via _get_async (QThread + local
                     # event loop) so the UI keeps repainting while we

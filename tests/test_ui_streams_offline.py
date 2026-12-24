@@ -55,3 +55,42 @@ say(rows=T.rowCount())
     assert out["dots"] == ["Server offline"] * 2
     assert "<b>0</b> running · 35 total" in out["chip"]
     assert out["rows"] == 34
+
+
+def test_edit_keeps_an_rx_port_whose_server_is_away():
+    """The list had only the ports of online servers, so Save stored the TX
+    port."""
+    out = run("""
+say(gone=offline(1))
+shown = {}
+def edit(sid, change=lambda d: None):
+    def look(d):
+        box = d.rx_port_dropdown
+        shown[sid] = box.currentText(), [box.itemText(i) for i in range(box.count())]
+        change(d)
+    save(look); T.selectRow(row(sid)); w.edit_selected_stream(); pump(.7)
+for s in ("a1", "a2", "b1", "b2", "b3"):
+    edit(s)
+say(shown=shown, kept={s: model(s).get("rx_port") for s in shown}, boxes=BOXES)
+edit("b1", lambda d: d.rx_port_dropdown.setCurrentText("Same as TX Port"))
+say(chosen=model("b1")["rx_port"])
+""", OFFLINE + """
+rx = {"a1": "TG 1 - Port: ens3f0np0", "a2": "TG 1 - Port: ens1f0np0",
+      "b1": "TG 1 - Port: ens3f0np0", "b2": "TG 1 - Port: gone0",
+      "b3": "TG 1 - Port: ens2f0np0"}
+for l in STREAMS.values():
+    for s in l:
+        s["rx_port"] = rx[s["stream_id"]]
+write_session()
+""")
+    rx = {"a1": "TG 1 - Port: ens3f0np0", "a2": "TG 1 - Port: ens1f0np0",
+          "b1": "TG 1 - Port: ens3f0np0", "b2": "TG 1 - Port: gone0",
+          "b3": "TG 1 - Port: ens2f0np0"}
+    assert out["gone"] and out["kept"] == rx and out["boxes"] == []
+    assert {s: v[0] for s, v in out["shown"].items()} == dict(
+        rx, b3="Same as TX Port")
+    for text, items in out["shown"].values():
+        assert items.count(text) == 1
+        assert "TG 0 - Port: ens3f0np0" in items
+    assert "TG 1 - Port: ens2f0np0" in out["shown"]["b1"][1]
+    assert out["chosen"] == "TG 1 - Port: ens1f0np0"

@@ -7228,6 +7228,14 @@ class AddStreamDialog(QDialog):
 
     # ----------------------------- RX ports -----------------------------
 
+    def _is_tx_port(self, rx_port):
+        """Is this stored RX port the TX port, in any of its spellings:
+        "TG 0 - Port: eth0", "TG 0 - eth0", "Port: eth0" or "eth0"?"""
+        def bare(label):
+            return label.replace("Port:", "").split()
+        tx, rx = bare(self.tx_port), bare(rx_port)
+        return rx == tx or rx == tx[-1:]
+
     def populate_rx_ports(self, tx_port_name):
         try:
             if not hasattr(self, 'rx_port_dropdown'):
@@ -7255,6 +7263,11 @@ class AddStreamDialog(QDialog):
                 rx_port = self.stream_data.get("rx_port")
                 if rx_port:
                     idx = self.rx_port_dropdown.findText(rx_port)
+                    if idx == -1 and not self._is_tx_port(rx_port):
+                        # Its server is away, or the port is gone. Without it
+                        # Save would store the TX port.
+                        self.rx_port_dropdown.addItem(rx_port)
+                        idx = self.rx_port_dropdown.count() - 1
                     if idx != -1:
                         self.rx_port_dropdown.setCurrentIndex(idx)
         except Exception as e:
