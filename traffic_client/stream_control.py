@@ -6,7 +6,7 @@ logger = logging.getLogger(__name__)
 from PyQt5.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, QComboBox, QTableWidget,
     QTableWidgetItem, QAbstractItemView, QHeaderView, QMessageBox, QDialog, QLabel,
-    QFrame
+    QFrame, QMenu
 )
 from PyQt5.QtGui import QIcon
 from PyQt5.QtCore import Qt, QSize
@@ -108,6 +108,11 @@ class TrafficGenClientStreamControl:
         self.stream_table.horizontalHeader().setHighlightSections(False)
 
         self.stream_table.itemChanged.connect(self.handle_inline_edit)
+        self.stream_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.stream_table.customContextMenuRequested.connect(
+            self._on_stream_table_context_menu)
+        self.stream_table.cellDoubleClicked.connect(
+            self._on_stream_table_double_click)
         layout.addWidget(self.stream_table)
 
         # Empty-state overlay shown when there are no streams to display.
@@ -238,7 +243,7 @@ class TrafficGenClientStreamControl:
         self.all_streams_toggle_btn.setIconSize(QSize(ICON_PX, ICON_PX))
         self.all_streams_toggle_btn.setFixedSize(BTN_W + 6, BTN_H)
         self.all_streams_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.all_streams_toggle_btn.setToolTip("Start ALL enabled streams")
+        self.all_streams_toggle_btn.setToolTip("Start all enabled streams in the table")
         self.all_streams_toggle_btn.setStyleSheet(BTN_BASE)
         self.all_streams_toggle_btn.clicked.connect(self._toggle_all_streams)
         # Both states use the same neutral style — kept as separate names
@@ -514,9 +519,8 @@ class TrafficGenClientStreamControl:
             if not port_item:
                 logger.warning(f"[INLINE EDIT] row={row} stream_id={stream_id!r} not found, no port_item either")
                 return
-            from traffic_client.stream_logic import find_port_key
             port_text = port_item.text().strip()
-            port = find_port_key(self.streams, port_text) or port_text
+            port = self._port_key_of_row(name_item, port_text) or port_text
             current_name = name_item.text().strip()
             for s in self.streams.get(port, []):
                 if s.get("protocol_selection", {}).get("name") == current_name or s.get("name") == current_name:
@@ -706,17 +710,9 @@ class TrafficGenClientStreamControl:
         # "ens5np0", never the canonical "TG 0 - Port: ens5np0" key. So
         # the loop body never matched any stream, the model was never
         # updated, and the inline-update POST never fired. Audit MED #7.
-        from traffic_client.stream_logic import find_port_key
         stream_name = name_item.text().strip()
         stream_id = name_item.data(Qt.UserRole)
-        port = None
-        if stream_id:
-            for p, lst in (self.streams or {}).items():
-                if any(s.get("stream_id") == stream_id for s in lst):
-                    port = p
-                    break
-        if not port:
-            port = find_port_key(self.streams, interface_item.text().strip())
+        port = self._port_key_of_row(name_item, interface_item.text().strip())
         if not port:
             logger.warning(
                 f"[ENABLED-TOGGLE] Could not resolve port for row={row} "
@@ -860,6 +856,7 @@ class TrafficGenClientStreamControl:
         status_item = QTableWidgetItem()
         status_item.setIcon(status_dot_icon(color, 14))
         status_item.setFlags(Qt.ItemIsEnabled)  # read-only
+        status_item.setToolTip(self._COLOR_TO_LABEL.get(color, ""))
         self.stream_table.setItem(_target_row, 0, status_item)
 
     # ---------- copy/paste & CRUD ----------
@@ -899,7 +896,46 @@ class TrafficGenClientStreamControl:
         if not rows:
             # Fallback in case selection behavior changes to cells
             rows = {i.row() for i in self.stream_table.selectionModel().selectedIndexes()}
-        return sorted(rows)
+        # Ctrl+A also selects the rows that the filter hides.
+        return sorted(r for r in rows if not self.stream_table.isRowHidden(r))
+
+    def _on_stream_table_context_menu(self, pos):
+        """Right-click on the stream table: the actions for the selected
+        streams, or for the one under the mouse when it is not selected."""
+        row = self.stream_table.rowAt(pos.y())
+        if row >= 0 and row not in self._collect_selected_table_rows():
+            self.stream_table.selectRow(row)
+        menu = QMenu(self.stream_table)
+        slots = {}
+        for text, slot, needs_row in (
+            ("Start", self.start_stream, True),
+            ("Stop", self.stop_stream, True),
+            (None, None, None),
+            ("Edit...", self.edit_selected_stream, True),
+            ("Copy", self.copy_selected_stream, True),
+            ("Paste", self.paste_stream_to_interface, False),
+            (None, None, None),
+            ("Delete...", self.remove_selected_stream, True),
+        ):
+            if text is None:
+                menu.addSeparator()
+                continue
+            action = menu.addAction(text)
+            action.setEnabled(row >= 0 if needs_row else bool(
+                getattr(self, "copied_streams", None)))
+            slots[text] = slot
+        chosen = menu.exec_(self.stream_table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        if chosen is not None:
+            slots[chosen.text()]()
+
+    def _on_stream_table_double_click(self, row, column):
+        """A double-click opens Edit, except on a cell that can be typed in."""
+        item = self.stream_table.item(row, column)
+        if item is None or item.flags() & Qt.ItemIsEditable:
+            return
+        self.stream_table.selectRow(row)
+        self.edit_selected_stream()
 
     def _next_global_str_number(self, used_numbers: set) -> int:
         """Find the next available integer for names 'str<N>' across ALL ports."""
@@ -958,7 +994,7 @@ class TrafficGenClientStreamControl:
                             break
                     if src:
                         break
-            if src is None:
+            if src is None and not sid:
                 src = self._get_stream_by_port_and_name(port, stream_name)
             if src:
                 c = copy.deepcopy(src)
@@ -1406,13 +1442,13 @@ class TrafficGenClientStreamControl:
             self.update_stream_table()
 
     def edit_selected_stream(self):
-        selected_rows = self.stream_table.selectionModel().selectedRows()
+        selected_rows = self._collect_selected_table_rows()
         if not selected_rows:
             QMessageBox.warning(self, "No Selection", "Please select a stream to edit.")
             return
 
         try:
-            row = selected_rows[0].row()
+            row = selected_rows[0]
             interface_item = self.stream_table.item(row, 1)
             stream_name_item = self.stream_table.item(row, 2)
             if not interface_item or not stream_name_item:
@@ -1449,7 +1485,8 @@ class TrafficGenClientStreamControl:
                     if original:
                         break
 
-            if not tx_port:
+            # Not for a row with an id: another server can have the same names.
+            if not tx_port and not stream_id:
                 resolve_text = tx_port_text
                 if resolve_text == "↳":
                     # Continuation row: tooltip has the real iface name.
@@ -1591,6 +1628,10 @@ class TrafficGenClientStreamControl:
                     if k not in updated["protocol_selection"]:
                         updated["protocol_selection"][k] = v
 
+                # Start looks for the PCAP file at the top level.
+                if "pcap_stream" in edited:
+                    updated["pcap_stream"] = edited["pcap_stream"]
+
                 if "flow_tracking_enabled" in edited:
                     updated["protocol_selection"]["flow_tracking_enabled"] = edited["flow_tracking_enabled"]
                 updated["flow_tracking_enabled"] = edited.get("flow_tracking_enabled", False)
@@ -1653,7 +1694,7 @@ class TrafficGenClientStreamControl:
             QMessageBox.critical(self, "Error", f"Failed to edit the stream: {e}")
 
     def remove_selected_stream(self):
-        selected_rows = self.stream_table.selectionModel().selectedRows()
+        selected_rows = self._collect_selected_table_rows()
         if not selected_rows:
             QMessageBox.warning(self, "No Selection", "Please select a stream to remove.")
             return
@@ -1689,8 +1730,7 @@ class TrafficGenClientStreamControl:
         #       on the snapshot afterwards.
         from traffic_client.stream_logic import find_port_key
         _targets = []  # [(stream_id, name, port_key)]
-        for _row in selected_rows:
-            _r = _row.row()
+        for _r in selected_rows:
             _iface_item = self.stream_table.item(_r, 1)
             _name_item = self.stream_table.item(_r, 2)
             if not _iface_item or not _name_item:

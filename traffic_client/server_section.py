@@ -762,74 +762,6 @@ class TrafficGenClientServerSection():
             pass  # Error updating server URL
 
 
-
-
-
-    def handle_enabled_combo_change(self, value, row):
-        """Handle change in Enabled combo box with safety checks to prevent segfaults."""
-        # Safety checks: validate row and table state
-        if not hasattr(self, "stream_table") or not self.stream_table:
-            return
-        if row < 0 or row >= self.stream_table.rowCount():
-            return
-        
-        # Don't block during table population - allow user changes
-        # The other safety checks (row bounds, streams existence) are sufficient
-        
-        # Safety check: ensure self.streams exists
-        if not hasattr(self, "streams") or not self.streams:
-            return
-        
-        port_item = self.stream_table.item(row, 1)
-        name_item = self.stream_table.item(row, 2)
-        if not port_item or not name_item:
-            return
-
-        port_text = port_item.text().strip()
-        name = name_item.text().strip()
-        if not name:  # Empty name is invalid
-            return
-        
-        new_flag = value == "Yes"
-
-        # Normalize port_text (remove "Port: " prefix if present)
-        normalized_port_text = port_text
-        if ":" in normalized_port_text:
-            normalized_port_text = normalized_port_text.rsplit(":", 1)[-1].strip()
-        if "Port:" in normalized_port_text:
-            normalized_port_text = normalized_port_text.replace("Port:", "").strip()
-
-        # Find the matching port key in self.streams (e.g., "TG 0 - Port: ens5np0")
-        port_key = None
-        try:
-            for key in self.streams.keys():
-                # Extract interface name from key
-                key_interface = key.split(" - ")[-1].replace("Port: ", "").strip()
-                if key_interface == normalized_port_text:
-                    port_key = key
-                    break
-        except (AttributeError, RuntimeError) as e:
-            # streams dict might be modified during iteration
-            return
-
-        if not port_key:
-            return
-
-        # Update matching stream in self.streams
-        try:
-            for stream in self.streams.get(port_key, []):
-                if not isinstance(stream, dict):
-                    continue
-                stream_name = stream.get("name") or stream.get("protocol_selection", {}).get("name")
-                if stream_name == name:
-                    stream["enabled"] = new_flag
-                    if "protocol_selection" in stream:
-                        stream["protocol_selection"]["enabled"] = new_flag
-                    return
-        except (AttributeError, RuntimeError, KeyError) as e:
-            # streams dict might be modified during iteration or key might be deleted
-            return
-
     def sync_ui_to_stream_model(self):
         """Force sync of stream table UI values (ComboBoxes) back into self.streams model."""
         for row in range(self.stream_table.rowCount()):
@@ -921,6 +853,35 @@ class TrafficGenClientServerSection():
             return
         
         self._do_update_stream_table()
+
+    def _selected_port_names(self):
+        """The ports that are selected in the server tree, as "TG n - port"."""
+        selected_ports = []
+        if getattr(self, "server_tree", None):
+            for item in self.server_tree.selectedItems():
+                parent = item.parent()
+                if parent:
+                    # Extract TG ID from the custom widget in column 0
+                    tg_id_widget = self.server_tree.itemWidget(parent, 0)
+                    tg_id = None
+                    if tg_id_widget:
+                        tg_id_label = tg_id_widget.findChild(QLabel)
+                        if tg_id_label:
+                            tg_id = tg_id_label.text()
+
+                    # Fallback: get from server_interfaces based on parent item index
+                    if not tg_id:
+                        parent_index = self.server_tree.indexOfTopLevelItem(parent)
+                        if parent_index >= 0 and parent_index < len(self.server_interfaces):
+                            server = self.server_interfaces[parent_index]
+                            tg_id = f"TG {server.get('tg_id', '0')}"
+
+                    if not tg_id:
+                        continue  # Skip if we can't determine TG ID
+
+                    port_name = item.text(0).strip()  # Interface name (no bullet prefix since we use icons)
+                    selected_ports.append(f"{tg_id} - {port_name}")
+        return selected_ports
 
     def _do_update_stream_table(self):
         """Internal method to actually update the stream table."""
@@ -1042,33 +1003,7 @@ class TrafficGenClientServerSection():
             ])
 
             # Step 1: Get selected ports (if any)
-            selected_ports = []
-            if hasattr(self, "server_tree") and self.server_tree:
-                selected_items = self.server_tree.selectedItems()
-                for item in selected_items:
-                    parent = item.parent()
-                    if parent:
-                        # Extract TG ID from the custom widget in column 0
-                        tg_id_widget = self.server_tree.itemWidget(parent, 0)
-                        tg_id = None
-                        if tg_id_widget:
-                            tg_id_label = tg_id_widget.findChild(QLabel)
-                            if tg_id_label:
-                                tg_id = tg_id_label.text()
-                        
-                        # Fallback: get from server_interfaces based on parent item index
-                        if not tg_id:
-                            parent_index = self.server_tree.indexOfTopLevelItem(parent)
-                            if parent_index >= 0 and parent_index < len(self.server_interfaces):
-                                server = self.server_interfaces[parent_index]
-                                tg_id = f"TG {server.get('tg_id', '0')}"
-                        
-                        if not tg_id:
-                            continue  # Skip if we can't determine TG ID
-                        
-                        port_name = item.text(0).strip()  # Interface name (no bullet prefix since we use icons)
-                        full_port_name = f"{tg_id} - {port_name}"
-                        selected_ports.append(full_port_name)
+            selected_ports = self._selected_port_names()
 
             # Step 2: Filter online servers
             online_tg_ids = {f"TG {server['tg_id']}" for server in getattr(self, "server_interfaces", [])
