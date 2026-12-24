@@ -11076,6 +11076,10 @@ class DevicesTab(QWidget):
             # class of issue where a botched Remove left a DB row that
             # blocks re-Add. Only surfaces when the operator hasn't
             # already forced this batch (guards against a retry loop).
+            # Not for a device that this client shows, e.g. another one of the
+            # same batch: that one is not stale, and Yes would delete it.
+            _shown_ids = {d.get("device_id") for devices in self.main_window.all_devices.values()
+                          if isinstance(devices, list) for d in devices}
             _force_retry_candidates = []
             if failed_count > 0 and hasattr(self, "multi_device_apply_worker"):
                 try:
@@ -11084,6 +11088,8 @@ class DevicesTab(QWidget):
                         if not isinstance(_details, dict):
                             continue
                         if not _details.get("force_supported"):
+                            continue
+                        if _details.get("conflicting_device_id") in _shown_ids:
                             continue
                         if _dev_info.get("_force_apply"):
                             # Already forced — a second offer would loop.
