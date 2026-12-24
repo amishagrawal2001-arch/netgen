@@ -119,6 +119,11 @@ iface_is_default() { local d; d="$(default_iface || true)"; [[ -n "$d" && "$d" =
 # The card of a virtual machine is one level below its address, at <bdf>/virtio0.
 iface_to_bdf() { local p; p="$(readlink -f "/sys/class/net/$1/device" || true)"; p="${p%/virtio*}"; [[ -n "$p" ]] || return 1; basename "$p"; }
 bdf_to_iface() { local p; for p in /sys/class/net/*; do [[ "$(iface_to_bdf "${p##*/}")" == "$1" ]] && { echo "${p##*/}"; return 0; }; done; return 1; }
+# Nothing but a network card (PCI class 02) is touched: --bdf can be a disk.
+network_card_only() {
+  [[ "$(cat "/sys/bus/pci/devices/$1/class" 2>/dev/null || true)" == 0x02* ]] && return 0
+  echo "$1 is not a network card, or nobody can say. Nothing was changed."; exit 1
+}
 bdf_vendor() { [[ -f /sys/bus/pci/devices/"$1"/vendor ]] && awk '{print tolower($0)}' "/sys/bus/pci/devices/$1/vendor" | sed 's/0x//'; }
 bdf_numa_node() { local f="/sys/bus/pci/devices/$1/numa_node"; [[ -f "$f" ]] && cat "$f" || echo "-1"; }
 pick_two_cores_on_node() { local n="$1"; cmd_exists lscpu || { echo "0,1"; return; }; lscpu -e=CPU,NODE | awk -v n="$n" '$2==n{print $1}' | head -n2 | paste -sd, -; }
@@ -210,6 +215,7 @@ alloc_hugepages_for_node() {
 bind_vfio() {
   [[ -z "$BDF" && -n "$IFACE" ]] && BDF="$(iface_to_bdf "$IFACE")"
   [[ -n "$BDF" ]] || { echo "[bind] Provide --bdf or --iface"; exit 1; }
+  network_card_only "$BDF"
 
   local vendor; vendor=$(bdf_vendor "$BDF")
   local ifn; ifn="$(bdf_to_iface "$BDF" || true)"
@@ -259,6 +265,7 @@ revert_kernel() {
 
   [[ -z "$BDF" && -n "$IFACE" ]] && BDF="$(iface_to_bdf "$IFACE")"
   [[ -n "$BDF" ]] || { echo "[revert] Provide --bdf or --iface"; exit 1; }
+  network_card_only "$BDF"
 
   # Detect kernel driver
   local drv="$KERNEL_DRIVER"

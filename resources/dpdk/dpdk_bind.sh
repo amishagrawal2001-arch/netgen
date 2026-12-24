@@ -105,6 +105,52 @@ get_ifaces_from_pci() {
     done
 }
 
+# 0 for a network card (PCI class 02), 1 for anything else, 2 when nobody can
+# say.
+is_network_card() {
+    local class
+    class=$(cat "/sys/bus/pci/devices/$1/class" 2>/dev/null || true)
+    [[ -n "$class" ]] || return 2
+    [[ "$class" == 0x02* ]]
+}
+
+# Nothing but a network card is touched, also not with --force: without its
+# disk controller the server is gone.
+network_card_only() {
+    local kind=0
+    is_network_card "$1" || kind=$?
+    case "$kind" in
+        0) return 0 ;;
+        1) log_error "$1 is not a network card. Nothing was changed." ;;
+        *) log_error "Could not check whether $1 is a network card. Nothing was changed." ;;
+    esac
+    return 1
+}
+
+# Somebody gave DPDK a device that is not a network card. It goes back to the
+# driver that the kernel chooses, whatever driver the caller names.
+give_back_to_kernel() {
+    local pci="$1" driver="$2" dev="/sys/bus/pci/devices/$1" now
+    log_warning "$pci is not a network card. The kernel chooses its driver."
+    echo "" > "$dev/driver_override" 2>/dev/null || true
+    echo "$pci" > "/sys/bus/pci/drivers/$driver/unbind" 2>/dev/null || true
+    sleep 1
+    # Its driver may not be loaded yet. This is what loads it at boot.
+    modprobe -b "$(cat "$dev/modalias" 2>/dev/null || true)" 2>/dev/null || true
+    echo "$pci" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+    sleep 1
+    now=$(get_kernel_driver "$pci")
+    if [[ "$now" == "$driver" ]]; then
+        log_error "$pci still uses $driver. End the program that uses it, then try again."
+        return 1
+    fi
+    if [[ -z "$now" ]]; then
+        log_warning "Could not return this device. A server reboot is needed."
+        return 0
+    fi
+    log_success "$pci uses $now again"
+}
+
 # Give a card back to the driver it had before a bind that did not work.
 restore_driver() {
     local pci="$1" driver="$2" iface
@@ -204,6 +250,7 @@ bind_to_dpdk() {
         log_error "Invalid PCI address format: '$pci' (expected NNNN:NN:NN.N hex)"
         return 1
     fi
+    network_card_only "$pci" || return 1
     
     # Detect NIC type
     local nic_type=$(detect_nic_type "$pci")
@@ -513,6 +560,14 @@ unbind_from_dpdk() {
     if [[ "$current_driver" == "vfio-pci" ]] || [[ "$current_driver" == "uio_pci_generic" ]] || [[ "$current_driver" == "igb_uio" ]]; then
         was_dpdk_bound=true
     fi
+
+    local kind=0
+    is_network_card "$pci" || kind=$?
+    if [[ "$kind" -eq 1 && "$was_dpdk_bound" == true ]]; then
+        give_back_to_kernel "$pci" "$current_driver"
+        return
+    fi
+    network_card_only "$pci" || return 1
     
     log_info "Unbinding $pci ($vendor_name) from DPDK..."
     

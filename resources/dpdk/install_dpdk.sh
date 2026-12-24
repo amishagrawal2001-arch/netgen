@@ -1893,6 +1893,10 @@ step_nic_binding() {
         log_warning "No PCI address provided, skipping"
         return 0
     fi
+    if [[ "$(cat "/sys/bus/pci/devices/$pci/class" 2>/dev/null)" != 0x02* ]]; then
+        log_warning "$pci is not a network card, or nobody can say, skipping"
+        return 0
+    fi
 
     # Detect NIC type
     local nic_type=$(detect_nic_type "$pci")

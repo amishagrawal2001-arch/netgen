@@ -187,17 +187,31 @@ def ifaces_by_pci() -> Dict[str, Set[str]]:
     return out
 
 
-def _linux_uses(pci: str) -> bool:
-    """Has this network device a driver that is not one for DPDK?"""
-    link = f"{SYS_PCI}/{pci}/driver"
-    if not os.path.lexists(link) or \
-            os.path.basename(os.path.realpath(link)) in DPDK_DRIVERS:
-        return False
+def is_network_card(pci: str) -> Optional[bool]:
+    """Is the device at this PCI address a network card (class 02)? None
+    when nobody can say."""
     try:
         with open(f"{SYS_PCI}/{pci}/class") as f:
-            return f.read().strip().startswith("0x02")
+            kind = f.read().strip()
     except OSError:
-        return True         # then nobody can say that it is none
+        return None
+    return kind.startswith("0x02") if kind else None
+
+
+def _driver(pci: str) -> str:
+    link = f"{SYS_PCI}/{pci}/driver"
+    return os.path.basename(os.path.realpath(link)) \
+        if os.path.lexists(link) else ""
+
+
+def held_by_dpdk(pci: str) -> bool:
+    return _driver(pci) in DPDK_DRIVERS
+
+
+def _linux_uses(pci: str) -> bool:
+    """Has this network device a driver that is not one for DPDK?"""
+    return bool(_driver(pci)) and not held_by_dpdk(pci) \
+        and is_network_card(pci) is not False
 
 
 def ifaces_for_pci(pci: Optional[str],

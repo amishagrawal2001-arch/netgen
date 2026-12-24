@@ -177,6 +177,13 @@ sleep() {
             ln -s "../../../bus/pci/drivers/${d##*/}" "$ROOT/sys/bus/pci/devices/$pci/driver"
         fi
     done
+    d="$ROOT/sys/bus/pci/drivers_probe"
+    if [[ -s "$d" ]]; then
+        pci=$(cat "$d"); : > "$d"
+        log "probe $pci"
+        d=$(cat "$ROOT/sys/bus/pci/devices/$pci/driver_override")
+        ln -s "../../../bus/pci/drivers/${d:-nvme}" "$ROOT/sys/bus/pci/devices/$pci/driver"
+    fi
 }
 """
 
@@ -198,6 +205,7 @@ def linux(tmp_path):
         for name in ("bind", "unbind"):
             (folder / name).write_text("")
     (device / "driver").symlink_to("../../../bus/pci/drivers/virtio-pci")
+    (device / "class").write_text("0x020000\n")
     (tmp_path / "commands").write_text("")
     return tmp_path
 

@@ -1237,6 +1237,30 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
     }
 
 
+def _not_a_network_card(action, pci):
+    """400 answer when bind or unbind must not touch this PCI device, or None.
+
+    Nothing overrides it: without its disk controller the server is gone. A
+    device that DPDK holds already may go back to Linux.
+    """
+    from utils.dpdk_bind_safety import held_by_dpdk, is_network_card
+    is_card = is_network_card(pci)
+    if is_card or (is_card is False and action == "unbind"
+                   and held_by_dpdk(pci)):
+        return None
+    if is_card is None:
+        code = "DEVICE_UNKNOWN"
+        error = (f"The server could not check whether the device at {pci} is "
+                 f"a network card. Nothing was changed.")
+    else:
+        code = "NOT_A_NETWORK_CARD"
+        error = (f"The device at {pci} is not a network card. Nothing was "
+                 f"changed.")
+    _admin_audit(action, pci, rc="refused", code=code)
+    return jsonify({"ok": False, "success": False, "error": error,
+                    "code": code, "can_force": False}), 400
+
+
 def _card_names(pci):
     """Kernel names of the card at a PCI address; [] when it has none."""
     from utils.dpdk_bind_safety import SafetyCheckError, ifaces_for_pci
@@ -19564,8 +19588,9 @@ _DPDK_BIND_REGISTRY = "/etc/netgen/dpdk-interfaces.json"
 def _ensure_dpdk_rebind_unit_installed():
     """Create the systemd oneshot unit + helper script that re-binds
     NICs from /etc/netgen/dpdk-interfaces.json on boot. Idempotent —
-    safe to call on every bind. Returns True if the unit is in
-    place (created or pre-existing), False on failure."""
+    safe to call on every bind. A script of an older version is replaced.
+    Returns True if the unit is in place (created or pre-existing), False
+    on failure."""
     # v0.5.63 (audit M11): drop Wants=systemd-modules-load.service
     # (After= alone is the right ordering edge — Wants would add
     # nothing because systemd-modules-load is already WantedBy=
@@ -19652,6 +19677,23 @@ def main():
                   file=sys.stderr)
             missing.append(pci)
             continue
+        # The numbers change with the hardware. What is at this one now can
+        # be the disk that the server starts from.
+        try:
+            with open(f"{sysfs_path}/class") as f:
+                kind = f.read().strip()
+        except OSError:
+            kind = ""
+        if not kind:
+            print(f"netgen-dpdk-rebind: SKIP {pci} (could not check whether "
+                  f"it is a network card)", file=sys.stderr)
+            failed.append(pci)
+            continue
+        if not kind.startswith("0x02"):
+            print(f"netgen-dpdk-rebind: SKIP {pci} (not a network card) — "
+                  f"will be cleaned from registry", file=sys.stderr)
+            missing.append(pci)
+            continue
         try:
             r = subprocess.run(
                 [devbind, "--bind=" + driver, pci],
@@ -19678,7 +19720,7 @@ def main():
             with open(tmp, "w") as f:
                 json.dump(data, f, indent=2)
             os.replace(tmp, REGISTRY)
-            print(f"netgen-dpdk-rebind: pruned {len(missing)} missing "
+            print(f"netgen-dpdk-rebind: pruned {len(missing)} wrong "
                   f"entries from registry: {', '.join(missing)}")
         except Exception as e:
             print(f"netgen-dpdk-rebind: registry prune failed: {e}",
@@ -19698,13 +19740,20 @@ if __name__ == "__main__":
 """
     try:
         # Helper script
-        if not os.path.isfile(_DPDK_REBIND_SCRIPT_PATH):
+        try:
+            with open(_DPDK_REBIND_SCRIPT_PATH, encoding="utf-8") as f:
+                current = f.read()
+        except (OSError, UnicodeDecodeError):
+            current = None
+        if current != script_content:
             os.makedirs(
                 os.path.dirname(_DPDK_REBIND_SCRIPT_PATH), exist_ok=True
             )
-            with open(_DPDK_REBIND_SCRIPT_PATH, "w") as f:
+            tmp = f"{_DPDK_REBIND_SCRIPT_PATH}.new"
+            with open(tmp, "w", encoding="utf-8") as f:
                 f.write(script_content)
-            os.chmod(_DPDK_REBIND_SCRIPT_PATH, 0o755)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, _DPDK_REBIND_SCRIPT_PATH)
             logging.info(
                 f"[DPDK BIND PERSIST] Wrote helper: "
                 f"{_DPDK_REBIND_SCRIPT_PATH}"
@@ -19854,9 +19903,10 @@ def _dpdk_unpersist_bind(pci):
 def dpdk_bind():
     """Bind an interface to DPDK.
 
-    Answers 409 when the card is the management card, when DPDK cannot
-    use it, while an install runs or while streams use it. "force": true
-    goes on; the management card also needs its name in "confirm".
+    Answers 400 for anything that is not a network card. Answers 409 when
+    the card is the management card, when DPDK cannot use it, while an
+    install runs or while streams use it. "force": true goes on; the
+    management card also needs its name in "confirm".
     """
     try:
         import subprocess
@@ -19889,6 +19939,9 @@ def dpdk_bind():
         # If PCI is invalid, try to get it from interface name
         if not pci and interface:
             pci = _get_pci_from_interface(interface)
+        refused = pci and _not_a_network_card("bind", pci)
+        if refused:
+            return refused
 
         # The management card comes first and is checked even with force:
         # forcing past another warning must not skip it.
@@ -19935,10 +19988,6 @@ def dpdk_bind():
             return jsonify({"error": "dpdk_bind.sh not found"}), 404
         
         # Build command - dpdk_bind.sh expects PCI as positional argument
-        # If we have interface name but no PCI, convert interface to PCI
-        if not pci and interface:
-            pci = _get_pci_from_interface(interface)
-        
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
         
@@ -20030,8 +20079,10 @@ def dpdk_bind():
 def dpdk_unbind():
     """Unbind an interface from DPDK.
 
-    Answers 409 while streams use the card, while an install runs, or
-    when the card is in use by Linux and is the management card.
+    Answers 400 for a device that is not a network card, unless DPDK holds
+    it: the kernel then chooses its driver. Answers 409 while streams use
+    the card, while an install runs, or when the card is in use by Linux
+    and is the management card.
     """
     try:
         import subprocess
@@ -20062,6 +20113,9 @@ def dpdk_unbind():
 
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
+        refused = _not_a_network_card("unbind", pci)
+        if refused:
+            return refused
 
         # The name ends up in modprobe and rmmod, so only a plain driver
         # name is passed on; anything else is looked up below instead.
@@ -31897,8 +31951,12 @@ def main(argv=None):
             f"[NETGEN-UPGRADE SELFHEAL] Unexpected error: {e}"
         )
 
-    # Bind and unbind run a script that a package upgrade does not touch.
+    # Bind and unbind run a script that a package upgrade does not touch, and
+    # the cards that come back after a reboot another one.
     _ensure_dpdk_bind_script_current()
+    if os.path.isfile(_DPDK_REBIND_SCRIPT_PATH) \
+            and os.path.isfile(_DPDK_REBIND_UNIT_PATH):
+        _ensure_dpdk_rebind_unit_installed()
 
     # An upgrade that was running when the server before this one ended.
     _watch_upgrade()
