@@ -770,6 +770,20 @@ def test_lldp_never_goes_out_from_an_empty_address(started, monkeypatch):
     assert P.parse_frame(frames[0])["port"] == "eth1"
 
 
+def test_the_members_of_a_lag_send_from_their_own_address(
+        started, monkeypatch):
+    """Both sent from the first one's; its other end was then taken for the
+    first port of this server itself."""
+    frames = []
+    monkeypatch.setattr(L, "_register_and_start",
+                        lambda sess, build, *a: frames.append(bytes(build())))
+    L.start_on_ports("lacp", ["eth1", "eth2"], 1, {}, "bundle")
+    assert sorted(f[6:12].hex(":") for f in frames) == [
+        "02:00:00:00:01:01", "02:00:00:00:01:02"]
+    assert {P.parse_frame(f)["info"]["actor"]["system"]
+            for f in frames} == {"02:00:00:00:01:01"}
+
+
 def test_lacp_as_one_lag_and_as_separate_devices(started):
     L.start_on_ports("lacp", ["eth1", "eth2", "eth3"], 1, {}, "bundle")
     assert configs(started, "system_mac") == ["02:00:00:00:01:01"] * 3

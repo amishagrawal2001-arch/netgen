@@ -522,6 +522,7 @@ def start_lacp(
     eff_system_mac = (system_mac or "").strip().lower()
     if not eff_system_mac:
         eff_system_mac = _iface_mac(iface) or "00:11:22:33:44:01"
+    port_mac = _iface_mac(iface) or eff_system_mac
     # v0.5.269 (L2-C6): make sure Timeout=Short is set with fast=1s.
     eff_state = int(state)
     if fast:
@@ -547,7 +548,9 @@ def start_lacp(
         # v0.5.269: use eff_system_mac (iface-derived) + eff_state
         # (Timeout=Short OR'd if fast) — see docstring.
         return (
-            _l2_hdr(eff_system_mac, "01:80:c2:00:00:02", 0x8809, vlan_id, vlan_pcp,
+            # The sender is the port, as with a real device: the members of
+            # a LAG share the system, not the address of the frames.
+            _l2_hdr(port_mac, "01:80:c2:00:00:02", 0x8809, vlan_id, vlan_pcp,
                     outer_vlan_id, outer_vlan_pcp)
             / SlowProtocol(subtype=0x01)
             / LACP(
