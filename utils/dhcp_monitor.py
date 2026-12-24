@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from . import dhcp as dhcp_utils
 from .dhcp import ensure_dhcp_services
+from .vlan_names import own_name
 
 logger = logging.getLogger(__name__)
 
@@ -672,11 +673,10 @@ class DHCPClientMonitor:
                     )
                     dhcp_config = {}
 
-            interface = (
+            interface = own_name(
                 dhcp_config.get("interface")
                 or device.get("server_interface")
-                or device.get("interface")
-            )
+                or device.get("interface"), device)
 
             if not interface:
                 logger.debug("[DHCP MONITOR] No interface found for device %s", device_id)

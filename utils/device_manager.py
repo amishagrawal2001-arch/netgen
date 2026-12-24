@@ -7,6 +7,7 @@ from ipaddress import ip_interface, ip_network, ip_address
 
 from utils import ospf, bgp
 from utils import vxlan as vxlan_utils
+from utils.vlan_names import vlan_interface
 
 # --------------------------------------------------------------------
 # Globals / state
@@ -32,7 +33,7 @@ def _normalize_iface(iface: str, vlan: str = "0") -> str:
     if vlan and vlan != "0":
         # Check if old naming convention exists (vlan20@enp180s0np0)
         old_vlan_iface = f"vlan{vlan}@{base_interface}"
-        new_vlan_iface = f"vlan{vlan}"
+        new_vlan_iface = vlan_interface(vlan, base_interface)
         
         # Check which interface actually exists
         try:

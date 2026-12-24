@@ -30,7 +30,7 @@ from utils.device_database import DeviceDatabase
 from utils.stream_database import StreamDatabase
 from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
-from utils.dhcp import ensure_dhcp_services, stop_dhcp_services
+from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
 from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
 from utils import docker_outage, vxlan as vxlan_utils
 from utils import admin_status
@@ -40,6 +40,9 @@ from utils import own_calls
 from utils.other_sites import from_browser as _from_browser
 from utils.other_sites import other_site as _other_site
 from utils.other_sites import strange_name as _strange_name
+from utils.vlan_names import (
+    interface_of_device as _interface_of_device, own_name, second_vlan_name,
+    vlan_alt_name as _vlan_alt_name, vlan_interface)
 
 
 app = Flask(__name__)
@@ -1105,12 +1108,15 @@ def _device_card_refusal(card, vlan, device_id):
     A device without a VLAN takes the whole card: its MAC, the addresses of
     its network, and a routing table of its own. With a VLAN it takes only
     that, so the management card is fine unless the server is reached over
-    a VLAN of that name, on this card or on another one: the container of
-    the device goes by the name.
+    a VLAN of that name, on this card or on another one, or over the one
+    that the device gets here, see second_vlan_name().
     """
     whole = not vlan or vlan == "0"
     name = card if whole else f"vlan{vlan}"
     refusal = _management_card_refusal("device", name)
+    second = "" if whole or refusal else second_vlan_name(vlan, card)
+    if second:
+        name, refusal = second, _management_card_refusal("device", second)
     if not refusal:
         return None
     # Already in the routing table of this device: nobody reaches the
@@ -4300,7 +4306,7 @@ def start_device():
         result = {"device_id": device_id, "device": device_name, "interface": iface_normalized}
         # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
         if vlan and vlan != "0":
-            iface_name = f"vlan{vlan}@{iface_normalized}"
+            iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
         else:
             iface_name = iface_normalized
         
@@ -4529,7 +4535,8 @@ def start_device():
                         from utils.frr_docker import FRRDockerManager, remove_former_container
                         frr_manager = try_docker(FRRDockerManager)
                         container_name = frr_manager._get_container_name(device_id, device_name)
-                        remove_former_container(frr_manager, device_id, container_name)
+                        remove_former_container(
+                            frr_manager, device_id, container_name, iface_name.split("@")[0])
                         
                         try:
                             container = try_docker(lambda: frr_manager.client.containers.get(container_name))
@@ -6709,8 +6716,8 @@ def apply_device():
                 dhcp_mode or _request_drops_protocol(data, "dhcp_config", "DHCP")):
             _vlan = str(_stored_row.get("vlan") or "0")
             dhcp_left[former_dhcp] = {
-                "interface": _stored_row.get("actual_vlan_interface") or (
-                    f"vlan{_vlan}" if _vlan != "0" else _stored_row.get("interface")),
+                "interface": (vlan_interface(_vlan, _stored_row.get("interface"))
+                              if _vlan != "0" else _stored_row.get("interface")),
                 "config": _stored_row.get("dhcp_config")}
             device_db.update_device(device_id, _dhcp_off_fields())
         if dhcp_left or stored_dhcp_left:
@@ -6795,7 +6802,15 @@ def apply_device():
                             capture_output=True, text=True, timeout=5,
                         )
 
-                if check_result.returncode != 0:
+                # An Apply before this one can have made it under its second
+                # name. Linux makes no other one for the same VLAN and card.
+                made = second_vlan_name(vlan, interface_normalized)
+                if made and _iface_parent(made) == interface_normalized:
+                    iface_name_for_commands = made
+                    logging.info(f"[DEVICE APPLY] VLAN interface {made} already exists and linked to {interface_normalized}")
+                    result["vlan_created"] = True
+                    result["actual_vlan_interface"] = made
+                elif check_result.returncode != 0:
                     # VLAN interface doesn't exist - create new one
                     # CRITICAL: Use vlan{vlan} as the name, Linux will show it as vlan{vlan}@{parent}
                     # The @ format is only for our internal tracking, not for ip link add
@@ -7442,7 +7457,8 @@ def apply_device():
                 # container, with BGP and OSPF, until the next Device Start.
                 container_name = frr_manager._get_container_name(
                     device_id, device_name, dhcp_mode=dhcp_mode or "static")
-                former_error = remove_former_container(frr_manager, device_id, container_name)
+                former_error = remove_former_container(
+                    frr_manager, device_id, container_name, iface_name_for_commands)
                 try:
                     container = frr_manager.client.containers.get(container_name)
                     if container.status == "running":
@@ -7726,8 +7742,6 @@ def apply_device():
                     "vxlan_enabled": vxlan_enabled,
                     "vxlan_last_error": vxlan_error,
                     "vxlan_updated_at": datetime.now(timezone.utc).isoformat(),
-                    # CRITICAL: Store actual VLAN interface name if unique-named interface was created
-                    "actual_vlan_interface": result.get("actual_vlan_interface", ""),
                 }
                 if mac_address and result.get("mac_configured"):
                     device_data["mac_address"] = mac_address    # the one on the wire
@@ -7992,13 +8006,6 @@ def apply_device():
                         update_data["interface"] = interface_normalized
                     if vlan and vlan != existing_device.get("vlan", "0"):
                         update_data["vlan"] = vlan
-                    
-                    # CRITICAL: Store the actual VLAN interface name if a unique-named interface was created
-                    # This is needed for OSPF/ISIS configuration when vlan20-ens4np0 is created instead of vlan20
-                    if result.get("actual_vlan_interface"):
-                        actual_vlan_iface = result["actual_vlan_interface"]
-                        update_data["actual_vlan_interface"] = actual_vlan_iface
-                        logging.info(f"[DEVICE APPLY] Storing actual VLAN interface name '{actual_vlan_iface}' in database for OSPF/ISIS configuration")
                     
                     # Update protocol configs if provided
                     # v0.5.428: BGP, OSPF and the labels not once more. They are in
@@ -8833,7 +8840,7 @@ def stop_device():
         iface_normalized = normalize_iface(interface)
         # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
         if vlan and vlan != "0":
-            iface_name = f"vlan{vlan}@{iface_normalized}"
+            iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
         else:
             iface_name = iface_normalized
         
@@ -8993,49 +9000,6 @@ def stop_device():
     except Exception as e:
         logging.error(f"[DEVICE ERROR] Failed to stop device: {e}")
         return jsonify({"error": str(e)}), 500
-
-
-def _vlan_alt_name(vlan_id, parent_iface):
-    """Compute the alt-name variant the Apply path would create for a
-    given (vlan, parent) pair, honoring Linux IFNAMSIZ (15 chars).
-
-    Extracted in v0.5.305 so Apply-create + Apply-self-heal + remove-
-    teardown all agree on the same truncated form. Pre-v0.5.305 the
-    teardown/self-heal loops in _teardown_stale_vlan_subif and the
-    Apply self-heal used the raw f"vlan{vlan}-{parent}" string, which
-    for parents longer than 8 chars (e.g. `ens2f0np0`) does NOT match
-    what the Apply create path actually put on the wire (`vlan20-
-    ens2f0np`, 15 chars) — so the sweep silently missed the truncated
-    alt-name interface. Operator hit this on srv06 with vlan20 leaked
-    as `vlan20-ens2f0np@ens2f0np0`.
-
-    Mirror of the truncation block at line ~4759-4770 in the Apply
-    create path — same math, same corner cases.
-    """
-    name = f"vlan{vlan_id}-{parent_iface}"
-    if len(name) <= 15:
-        return name
-    max_vlan_len = len(f"vlan{vlan_id}-")
-    max_parent_len = 15 - max_vlan_len
-    if max_parent_len <= 0:
-        # vlan id alone already fills the budget — no room for a
-        # meaningful alt-name suffix, so fall back to the simple
-        # name (matches Apply-create fallback at line ~4770).
-        return f"vlan{vlan_id}"
-    return f"vlan{vlan_id}-{parent_iface[:max_parent_len]}"
-
-
-def _interface_of_device(device):
-    """The interface Apply made for this row, which holds the card and the
-    VLAN apart. Never the one in its dhcp_config: anybody can write there."""
-    from utils.dhcp import _iface_parent
-    card = str(device.get("interface") or "").strip().strip('"').rstrip(",")
-    card = (card.rsplit(":", 1)[-1].split() or [""])[-1]
-    vlan = str(device.get("vlan") or "0")
-    if not card or vlan == "0" or "@" in card:
-        return card
-    names = [f"vlan{vlan}", _vlan_alt_name(vlan, card)]
-    return next((n for n in names if _iface_parent(n) == card), names[0])
 
 
 def _teardown_stale_vlan_subif(vlan_id, parent_iface, exclude_device_ids=None):
@@ -9251,7 +9215,7 @@ def remove_device():
 
                 # CRITICAL: For VLAN interfaces, use format vlan{vlan}@{interface} to avoid conflicts
                 if vlan and vlan != "0":
-                    iface_name = f"vlan{vlan}@{iface_normalized}"
+                    iface_name = f"{vlan_interface(vlan, iface_normalized)}@{iface_normalized}"
                 else:
                     iface_name = iface_normalized
 
@@ -9264,7 +9228,7 @@ def remove_device():
                 if isinstance(dhcp_cfg, dict):
                     iface_override = dhcp_cfg.get("interface")
                     if iface_override:
-                        iface_name = iface_override
+                        iface_name = own_name(iface_override, device_info)
                     dhcp_mode_remove = (dhcp_cfg.get("mode") or device_info.get("dhcp_mode") or "").lower()
                 else:
                     dhcp_mode_remove = (device_info.get("dhcp_mode") or "").lower()
@@ -10307,7 +10271,7 @@ def update_dhcp_server_pool():
         result = ensure_dhcp_services(
             device_db,
             device_id,
-            interface,
+            own_name(interface, device),
             dhcp_cfg,
         )
     except Exception as exc:
@@ -10412,7 +10376,8 @@ def attach_dhcp_pools_to_server():
         # Save route metadata before clearing pool fields (needed for route cleanup)
         saved_pool_networks = dhcp_cfg.get("pool_networks")
         saved_gateway_routes = dhcp_cfg.get("gateway_route_normalized")
-        saved_interface = dhcp_cfg.get("interface") or device.get("server_interface") or device.get("interface")
+        saved_interface = own_name(
+            dhcp_cfg.get("interface") or device.get("server_interface") or device.get("interface"), device)
         saved_gateway = dhcp_cfg.get("gateway", "")
 
         # Stop DHCP server if no pools remain (before clearing config)
@@ -10682,7 +10647,7 @@ def attach_dhcp_pools_to_server():
         result = ensure_dhcp_services(
             device_db,
             device_id,
-            interface,
+            own_name(interface, device),
             dhcp_cfg,
         )
     except Exception as exc:
@@ -10846,7 +10811,7 @@ def check_arp_resolution():
         if interface and vlan != "0" and vlan != "":
             # VLAN is configured - always use VLAN interface for ARP checks
             # Try new naming convention first (vlan20)
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
             
             # Check which interface actually exists
@@ -11102,7 +11067,7 @@ def check_device_interface():
         # Determine the actual interface name - check both old and new naming conventions
         if vlan != "0":
             # Try new naming convention first
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
             
             # Check which interface actually exists
@@ -11213,7 +11178,7 @@ def send_arp_request_internal(data):
         if vlan != "0" and vlan != "":
             # VLAN is configured - always use VLAN interface for ARP requests
             # Try new naming convention first (vlan20)
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
             
             # Check which interface actually exists
@@ -14697,7 +14662,7 @@ def cleanup_device_interface():
         # Determine the actual interface name - check both old and new naming conventions
         if vlan != "0":
             # Try new naming convention first
-            new_interface = f"vlan{vlan}"
+            new_interface = vlan_interface(vlan, interface)
             old_interface = f"vlan{vlan}@{interface}"
 
             # Check which interface actually exists
@@ -18399,7 +18364,7 @@ def get_device_arp_status(device_id):
                         # re-check succeeds.
                         _vlan = str(device.get("vlan") or "0").strip()
                         if _vlan and _vlan != "0":
-                            _iface_for_ndp = f"vlan{_vlan}"
+                            _iface_for_ndp = vlan_interface(_vlan, device.get("interface"))
                         else:
                             _iface_for_ndp = device.get("server_interface") or ""
                         _v6_warm_kind = "skip"
@@ -18565,7 +18530,7 @@ def get_device_arp_status(device_id):
                     # keep the plain-NIC path.
                     _vlan = str(device.get("vlan") or "0").strip()
                     if _vlan and _vlan != "0":
-                        _iface_for_arp = f"vlan{_vlan}"
+                        _iface_for_arp = vlan_interface(_vlan, device.get("interface"))
                     else:
                         _iface_for_arp = device.get("server_interface") or ""
                     _warm_kind = "skip"

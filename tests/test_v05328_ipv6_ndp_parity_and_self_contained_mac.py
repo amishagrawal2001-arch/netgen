@@ -89,7 +89,7 @@ def test_ipv6_warm_uses_vlan_iface_when_present():
     src = _server_src()
     idx = src.index("v0.5.328 (audit ipv6-ndp-parity)")
     body = src[idx:idx + 8000]
-    assert 'f"vlan{_vlan}"' in body
+    assert '_iface_for_ndp = vlan_interface(_vlan, device.get("interface"))' in body
 
 
 def test_ipv6_records_check_path_for_diagnostic():

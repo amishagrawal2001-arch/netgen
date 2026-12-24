@@ -10,10 +10,12 @@ import time
 import threading
 import subprocess
 import os
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
 from utils.docker_outage import docker_reason, try_docker
+from utils.vlan_names import vlan_interface
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -1628,7 +1630,9 @@ class FRRDockerManager:
         not be set up before. Only a new container did that, so OSPF and
         IS-IS stayed down on "start the device again"."""
         vlan = str(device_config.get('vlan') or '0')
-        iface_name = f"vlan{vlan}" if vlan != "0" else device_config.get('interface')
+        iface_name = device_config.get('interface')
+        if vlan != "0":
+            iface_name = vlan_interface(vlan, iface_name)
         if not iface_name:
             return
         vrf_name = self._vrf_name(device_id)
@@ -1815,7 +1819,7 @@ class FRRDockerManager:
                     _interface = device_config.get('interface', '')
                     _vlan = device_config.get('vlan', '0')
                     if _vlan and _vlan != "0":
-                        _reconcile_iface = f"vlan{_vlan}"
+                        _reconcile_iface = vlan_interface(_vlan, _interface)
                     elif _interface:
                         _reconcile_iface = _interface
                     else:
@@ -1868,7 +1872,7 @@ class FRRDockerManager:
             # CRITICAL: Validate interface name when VLAN is not used
             # Do not fall back to 'eth0' as it's the container's internal interface, not the host interface
             if vlan and vlan != "0":
-                iface_name = f"vlan{vlan}"
+                iface_name = vlan_interface(vlan, interface)
             elif interface:
                 iface_name = interface
             else:
@@ -2152,7 +2156,7 @@ class FRRDockerManager:
             # CRITICAL: Validate interface name when VLAN is not used
             # Do not fall back to 'eth0' as it's the container's internal interface, not the host interface
             if vlan and vlan != "0":
-                iface_name = f"vlan{vlan}"
+                iface_name = vlan_interface(vlan, interface)
             elif interface:
                 iface_name = interface
             else:
@@ -2941,14 +2945,42 @@ class FRRDockerManager:
             return False
 
 
-def remove_former_container(manager: Any, device_id: str, current: str) -> str:
+def _is_on_other_vlan(manager: Any, device_id: str, name: str, interface: str) -> bool:
+    """Was this container made for ``vlan30``, and the VLAN of the device is
+    ``vlan30-ens3f0``, or the other way round? The names change when the
+    cards get their VLANs in another order after a reboot, and older versions
+    took ``vlan30`` for every card. FRR in the container then sets up the
+    VLAN of another device. That one also leaves the table of this device."""
+    if not re.match(r"vlan\d+(-|$)", interface):
+        return False
+    try:
+        env = manager.client.containers.get(name).attrs["Config"]["Env"]
+        other = next((e.partition("=")[2] for e in env if e.startswith("INTERFACE=")), "")
+        if other == interface or other.split("-")[0] != interface.split("-")[0]:
+            return False
+        link = subprocess.run(["ip", "-o", "link", "show", other],
+                              capture_output=True, text=True, timeout=5).stdout or ""
+        if f" master {manager._vrf_name(device_id)} " in link:
+            subprocess.run(["ip", "link", "set", other, "nomaster"],
+                           capture_output=True, text=True, timeout=5)
+    except Exception as exc:
+        logger.debug(f"[FRR] Could not tell the interface of {name}: {exc}")
+        return False
+    logger.info(f"[FRR] {name} was made for {other}, but {device_id} is on {interface}")
+    return True
+
+
+def remove_former_container(manager: Any, device_id: str, current: str, interface: str = "") -> str:
     """v0.5.428: a device has another container as a DHCP client. When that
     is switched on or off, the old one ran on with its BGP and OSPF on the
-    same interface. Remove it. Returns why that failed, or ""."""
+    same interface. Remove it. Returns why that failed, or "".
+
+    The current one goes too when it was not made for `interface`, see
+    _is_on_other_vlan(). The caller then makes a new one."""
     import docker.errors
     for mode in ("client", "static"):
         name = manager._get_container_name(device_id, None, dhcp_mode=mode)
-        if name == current:
+        if name == current and not _is_on_other_vlan(manager, device_id, name, interface):
             continue
         try:
             try_docker(lambda: manager.client.containers.get(name).remove(force=True))
