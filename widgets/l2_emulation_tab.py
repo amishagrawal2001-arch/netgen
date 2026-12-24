@@ -32,8 +32,9 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, QThread, pyqtSignal
-from PyQt5.QtGui import QColor, QFont
+from PyQt5.QtCore import (
+    QEvent, QObject, QSize, Qt, QTimer, QThread, pyqtSignal)
+from PyQt5.QtGui import QColor, QFont, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout,
@@ -95,6 +96,106 @@ def _validate_ip(value: str, *, family: str = "any") -> Optional[str]:
     if family == "v6" and not isinstance(addr, _ipaddress.IPv6Address):
         return f"'{value}' is IPv4; IPv6 required here."
     return None
+
+
+# ------------------------------------- shared with the other server tabs
+
+
+def server_entry(window, url: str) -> Dict[str, Any]:
+    for s in getattr(window, "server_interfaces", None) or []:
+        if str(s.get("address", "")).rstrip("/") == url.rstrip("/"):
+            return s
+    return {}
+
+
+def server_name(window, url: str) -> str:
+    """What the user knows a server by: "TG 0 · 192.0.2.10"."""
+    host = _re.sub(r"^https?://|:\d+/?$|/$", "", url)
+    tg = server_entry(window, url).get("tg_id")
+    return f"TG {tg} · {host}" if tg is not None else host
+
+
+def fetch_problem(http_code: int) -> str:
+    """Why a server's answer is missing, in short."""
+    if not http_code:
+        return "The server does not answer."
+    if http_code == 200:
+        return "The server's answer can't be read."
+    return f"The server answered with an error (HTTP {http_code})."
+
+
+def start_problem(msg: str, http_code: int) -> str:
+    """Why a start failed."""
+    if http_code:
+        return f"HTTP {http_code}: {msg}"
+    if msg.startswith("ReadTimeout"):
+        return ("The server did not answer in time. It may have started all "
+                "the same: look at the table first.")
+    return fetch_problem(0)
+
+
+def ask_again(parent, why: str) -> bool:
+    """Say why a start failed. True if the user wants to change the settings
+    and send them again."""
+    return QMessageBox.question(
+        parent, "Start failed", f"{why}\n\nChange the settings and try again?",
+        QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes
+
+
+class StatusLine(QLabel):
+    """One line of text that never makes the window wider: what does not fit
+    ends with "…" and is shown on hover."""
+
+    _full = ""
+
+    def setText(self, text: str, more: str = "") -> None:
+        """`more`: what to show on hover instead of the text itself."""
+        self._full = text
+        self.setToolTip(more or text)
+        self._cut()
+
+    def text(self) -> str:
+        return self._full
+
+    def _cut(self) -> None:
+        super().setText(self.fontMetrics().elidedText(
+            self._full, Qt.ElideRight, self.contentsRect().width()))
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def sizeHint(self):
+        return self.minimumSizeHint()
+
+    def event(self, event):
+        done = super().event(event)
+        if event.type() in (QEvent.Resize, QEvent.Show, QEvent.FontChange):
+            self._cut()
+        return done
+
+
+class FilterOverlay(EmptyStateOverlay):
+    """The empty table's text, and a word when the filter hides every row."""
+
+    def __init__(self, table: QTableWidget, message: str):
+        self._message = message
+        super().__init__(table, message)
+
+    def set_message(self, message: str) -> None:
+        self._message = message
+        self._refresh()
+
+    def _refresh(self, *_args) -> None:
+        try:
+            rows = self._table.rowCount()
+            hidden = rows > 0 and all(
+                self._table.isRowHidden(row) for row in range(rows))
+            self._label.setText("No row matches the filter." if hidden
+                                else self._message)
+            self._label.setVisible(hidden or not rows)
+            self._reposition()
+        except RuntimeError:
+            return              # the table is gone
 
 
 # ---------------------------------------------------------------- fetch worker
@@ -223,6 +324,7 @@ class _FitStack(QWidget):
     def __init__(self):
         super().__init__()
         self._pages: List[QWidget] = []
+        self._shown = 0
         self._col = QVBoxLayout(self)
         self._col.setContentsMargins(0, 0, 0, 0)
 
@@ -231,7 +333,11 @@ class _FitStack(QWidget):
         self._pages.append(page)
         self._col.addWidget(page)
 
+    def currentIndex(self) -> int:
+        return self._shown
+
     def setCurrentIndex(self, idx: int) -> None:
+        self._shown = idx
         for n, page in enumerate(self._pages):
             page.setVisible(n == idx)
 
@@ -1900,6 +2006,10 @@ class L2EmulationTab(QWidget):
         # off: it tells which port must not be ticked by "All".
         self._port_facts: Dict[str, Dict[str, Any]] = {}
         self._management_known = False
+        # {session ID: (its last peer's name, when it was heard)}. The server
+        # forgets a lost peer after two minutes.
+        self._last_peer: Dict[str, tuple] = {}
+        self._peers_missed = 0          # failed questions for them in a row
         self._fetch_url = ""            # the server of the fetch under way
         self._shown_url = ""            # the server whose rows are shown
         self._rows: List[Dict[str, Any]] = []   # what each table row is
@@ -1994,7 +2104,7 @@ class L2EmulationTab(QWidget):
 
         # Status / notice line — transient errors and unsupported-server
         # notices land here. Sits between the buttons and the chip.
-        self._info_label = QLabel("")
+        self._info_label = StatusLine()
         self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         self._info_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         bar.addWidget(self._info_label, 1)
@@ -2012,8 +2122,9 @@ class L2EmulationTab(QWidget):
             "padding: 2px 6px; }"
         )
         self._filter_edit.setToolTip(
-            "Shows the rows that contain this text in the protocol, the "
-            "interface, the peer or the session ID."
+            "Shows the rows that contain this text: protocol, interface, "
+            "VLAN, status, session ID, and the peer's name, port, state, "
+            "address or MAC."
         )
         self._filter_edit.textChanged.connect(self._apply_session_filter)
         self._filter_edit.setSizePolicy(QSizePolicy.Expanding,
@@ -2049,13 +2160,18 @@ class L2EmulationTab(QWidget):
         self._table.setAlternatingRowColors(True)
         head = self._table.horizontalHeader()
         head.setHighlightSections(False)
+        # What these need depends on the size of the text; the rest is for
+        # "Peer state".
+        need = self.fontMetrics().horizontalAdvance
         for col, width in (
-            (self.COL_STATUS, 92), (self.COL_PROTO, 68),
-            (self.COL_IFACE, 112), (self.COL_VLAN, 76),
+            (self.COL_STATUS, min(92, need("● Running") + 14)),
+            (self.COL_PROTO, 68),
+            (self.COL_IFACE, 112), (self.COL_VLAN, 70),
             (self.COL_PEER, 150), (self.COL_PEER_PORT, 96),
-            (self.COL_FRAMES, 62), (self.COL_FRAMES_RX, 62),
+            (self.COL_FRAMES, 76), (self.COL_FRAMES_RX, 76),
             (self.COL_FAILED, 60), (self.COL_BYTES, 84),
-            (self.COL_UPTIME, 80), (self.COL_SID, 132),
+            (self.COL_UPTIME, min(80, need("99h 59m") + 14)),
+            (self.COL_SID, 132),
             (self.COL_ACTION, 84),
         ):
             # The name of a column fits in it on every system.
@@ -2107,8 +2223,9 @@ class L2EmulationTab(QWidget):
         self._table.cellDoubleClicked.connect(
             lambda row, _col: self._show_details(row))
         self._table.itemSelectionChanged.connect(self._update_buttons)
+        self._table.installEventFilter(self)
         outer.addWidget(self._table, 1)
-        self._empty = EmptyStateOverlay(self._table, self._empty_text())
+        self._empty = FilterOverlay(self._table, self._empty_text())
         self._update_buttons()
 
         # Auto-refresh timer — light, just polls /api/l2/sessions.
@@ -2195,7 +2312,14 @@ class L2EmulationTab(QWidget):
         self._show_server(self._fetch_url)
         if "peers" in (payload or {}):
             # A single failed question does not empty the table.
-            self._peers_cache = payload["peers"] or self._peers_cache
+            self._peers_missed = (0 if payload["peers"]
+                                  else self._peers_missed + 1)
+            if payload["peers"]:
+                self._peers_cache = payload["peers"]
+                self._remember_peers(sessions)
+            elif self._peers_missed >= 3:
+                self._peers_cache = {"reason": "The peers are not known: the "
+                                     "server does not answer that question."}
             if (self._peers_cache or {}).get("ports"):
                 self._port_facts = {
                     f.get("iface"): f for f in self._peers_cache["ports"]}
@@ -2206,7 +2330,8 @@ class L2EmulationTab(QWidget):
         self._sessions_cache = sessions
         self._render_sessions(sessions)
         running = sum(1 for s in sessions if s.get("running"))
-        self._set_count_chip(running, len(sessions), len(self._peers()))
+        self._set_count_chip(running, len(sessions), sum(
+            not p.get("lost") for p in self._peers()))
         # Clear any stale error/notice now that the server is healthy.
         if time.monotonic() >= self._notice_until:
             self._info_label.setText("")
@@ -2231,12 +2356,25 @@ class L2EmulationTab(QWidget):
         self._shown_url = url
         self._peers_cache = None
         self._port_facts, self._management_known = {}, False
+        self._last_peer, self._peers_missed = {}, 0
         return True
 
     def _rows_url(self) -> Optional[str]:
         """The server whose rows are shown. After a click on another server
         in the tree that is not the chosen one until its answer is there."""
         return self._shown_url or self._get_server_url()
+
+    def _remember_peers(self, sessions) -> None:
+        now, last = time.monotonic(), {}
+        for row in self._rows_for(sessions):
+            sid = row["sid"]
+            if sid and row["peers"]:
+                p = row["peers"][0]
+                last[sid] = (p.get("name") or p.get("address") or "a device",
+                             now - float(p.get("age_s") or 0))
+            elif sid in self._last_peer:
+                last[sid] = self._last_peer[sid]
+        self._last_peer = last
 
     def _peers(self) -> List[Dict[str, Any]]:
         return (self._peers_cache or {}).get("peers") or []
@@ -2322,10 +2460,8 @@ class L2EmulationTab(QWidget):
                 "(operator or admin role) and restart the client."
             )
             return
-        # Plain connect / timeout / DNS errors → show as-is but capped
-        # so a multi-KB error blob doesn't wreck the layout.
         self._info_label.setStyleSheet("color: #b45309; font-size: 11px;")
-        self._info_label.setText(f"Fetch failed: {msg[:120]}")
+        self._info_label.setText(fetch_problem(http_code), msg)
 
     def _enter_unsupported_mode(self, reason: str):
         """The server doesn't support L2 emulation. Slow the poll
@@ -2400,7 +2536,7 @@ class L2EmulationTab(QWidget):
 
     @staticmethod
     def _fmt_uptime(s) -> str:
-        """Compact h/m/s uptime, e.g. '2h 5m 9s' or '47s'."""
+        """Compact uptime, e.g. '47s', '5m 9s' or '50h 57m'."""
         try:
             total = int(float(s))
         except (TypeError, ValueError):
@@ -2410,7 +2546,7 @@ class L2EmulationTab(QWidget):
         h, rem = divmod(total, 3600)
         m, sec = divmod(rem, 60)
         if h:
-            return f"{h}h {m}m {sec}s"
+            return f"{h}h {m}m"
         if m:
             return f"{m}m {sec}s"
         return f"{sec}s"
@@ -2530,7 +2666,10 @@ class L2EmulationTab(QWidget):
             font.setPointSize(11)
         font.setBold(bold)
         item.setFont(font)
-        item.setToolTip(tooltip)
+        # The text itself, for a column that is too narrow for it. As HTML,
+        # because a device can put markup into its name.
+        item.setToolTip(tooltip or (
+            f"<span>{html.escape(text)}</span>" if text else ""))
 
     def _button(self, row: int, text: str, tip: str, css: str, on_click):
         """The row's button; kept while it stays the same."""
@@ -2661,10 +2800,12 @@ class L2EmulationTab(QWidget):
             device = str(p.get("name") or "") + (f"  +{more}" if more else "")
             port = str(p.get("port") or "")
             state = str(p.get("text") or "")
+            if p.get("lost") and p.get("age_s") is not None:
+                state += f" {self._fmt_uptime(p['age_s'])} ago"
             if p.get("own_port"):
                 state += f" · this server's {p['own_port']}"
             if p.get("lost"):
-                color = "#94a3b8"
+                color = "#94a3b8" if session is None else "#dc2626"
             elif row["sees_us"] is True:
                 state += " · sees us"
                 color = "#166534"
@@ -2684,19 +2825,27 @@ class L2EmulationTab(QWidget):
             iface = session.get("iface") or ""
             proto = str(session.get("protocol") or "").upper()
             state, color = f"No {proto} device heard yet", "#94a3b8"
+            gone = ""
+            if row["sid"] in self._last_peer:
+                name, at = self._last_peer[row["sid"]]
+                ago = self._fmt_uptime(time.monotonic() - at)
+                state, color = f"Gone, heard {ago} ago", "#b45309"
+                gone = tip = (f"{html.escape(str(name))} sent "
+                              f"{html.escape(proto)} until {ago} ago.")
             for f in self._peers_cache.get("ports") or ():
                 if f.get("iface") == iface and (f.get("error")
                                                 or f.get("busy")):
                     state = f.get("error") or (
-                        f"No {proto} device heard yet; more frames come in "
-                        "than can be read")
+                        f"{state}; more frames come in than can be read")
                     color = "#b45309"
             near = self._neighbor(iface)
             if near:
                 device, port = near.get("name") or "", near.get("port") or ""
                 near_color = "#94a3b8"
-                tip = ("The device on the cable, from LLDP. It has not sent "
-                       f"{html.escape(proto)} here.<br>"
+                tip = ((f"{gone}<hr>The device on the cable, from LLDP.<br>"
+                        if gone else
+                        "The device on the cable, from LLDP. It has not sent "
+                        f"{html.escape(proto)} here.<br>")
                        + self._peer_html(near))
         self._set(n, self.COL_PEER, device, color=near_color, tooltip=tip)
         self._set(n, self.COL_PEER_PORT, port, color=near_color, tooltip=tip)
@@ -2807,7 +2956,39 @@ class L2EmulationTab(QWidget):
                                self._stop_session_by_id(s, url))
             menu.addAction("Copy session ID", lambda s=row["sid"]:
                            QApplication.clipboard().setText(s))
+        menu.addSeparator()
+        menu.addAction("Copy", self._copy_rows)
+        menu.addAction("Copy all rows", lambda: self._copy_rows(every=True))
         menu.exec_(self._table.viewport().mapToGlobal(pos))
+
+    def _copy_rows(self, every: bool = False) -> None:
+        """Copy the selected rows, or all that the filter shows, as a table
+        for a mail or a spreadsheet."""
+        table = self._table
+        cols = [c for c in range(self.COL_ACTION)
+                if not table.isColumnHidden(c)]
+        model = table.selectionModel()
+        lines = ["\t".join(self.COLUMNS[c] for c in cols)]
+        for n in range(table.rowCount()):
+            if table.isRowHidden(n) or not (
+                    every or model.isRowSelected(n, table.rootIndex())):
+                continue
+            items = [table.item(n, c) for c in cols]
+            lines.append("\t".join(
+                " ".join(i.text().split()) if i else "" for i in items))
+        if len(lines) > 1:
+            QApplication.clipboard().setText("\n".join(lines))
+
+    def eventFilter(self, obj, event):
+        # Else the window's own Copy takes the key, and that one is for
+        # streams.
+        if (event.type() in (QEvent.ShortcutOverride, QEvent.KeyPress)
+                and event.matches(QKeySequence.Copy)):
+            if event.type() == QEvent.KeyPress:
+                self._copy_rows()
+            event.accept()
+            return True
+        return super().eventFilter(obj, event)
 
     def _show_details(self, row: int) -> None:
         if 0 <= row < len(self._rows):
@@ -2865,10 +3046,10 @@ class L2EmulationTab(QWidget):
         dlg.exec_()
 
     def _apply_session_filter(self, *_args) -> None:
-        """Substring filter on protocol / iface / peer / session_id. Hides
-        non-matching rows; empty filter shows all. Called on every
-        textChanged and re-applied on every render so the filter
-        survives the 3 s poll. v0.2.84."""
+        """Substring filter on what the row shows, the peer's addresses and
+        the session_id. Hides non-matching rows; empty filter shows all.
+        Called on every textChanged and re-applied on every render so the
+        filter survives the 3 s poll. v0.2.84."""
         needle = ""
         try:
             needle = self._filter_edit.text().strip().lower()
@@ -2878,13 +3059,20 @@ class L2EmulationTab(QWidget):
             if not needle:
                 self._table.setRowHidden(row, False)
                 continue
-            hay = [self._rows[row]["sid"].lower()] if row < len(self._rows) else []
-            for col in (self.COL_PROTO, self.COL_IFACE, self.COL_PEER,
-                        self.COL_PEER_PORT, self.COL_STATUS):
+            hay = []
+            if row < len(self._rows):
+                hay = [self._rows[row]["sid"].lower()]
+                for p in self._rows[row]["peers"]:
+                    hay += [str(p.get("address") or "").lower(),
+                            str(p.get("mac") or "").lower()]
+            for col in (self.COL_PROTO, self.COL_IFACE, self.COL_VLAN,
+                        self.COL_PEER, self.COL_PEER_PORT,
+                        self.COL_PEER_STATE, self.COL_STATUS):
                 item = self._table.item(row, col)
                 if item is not None:
                     hay.append(item.text().lower())
             self._table.setRowHidden(row, not any(needle in h for h in hay))
+        self._empty.refresh()
         self._update_buttons()
 
     def _stop_session_by_id(self, session_id: str,
@@ -2929,6 +3117,11 @@ class L2EmulationTab(QWidget):
             selected=chosen, protocol=protocol, server=self._server_name(url),
             management_known=(self._management_known
                               and self._shown_url == url))
+        self._ask_and_start(dlg, url)
+
+    def _ask_and_start(self, dlg: "_L2ConfigDialog", url: str) -> None:
+        """Show the dialog and send what it says. After a refusal the same
+        dialog comes back, with everything that was typed."""
         if dlg.exec_() != QDialog.Accepted:
             return
         payload = dlg.accepted_payload()
@@ -2972,14 +3165,14 @@ class L2EmulationTab(QWidget):
         )
         several = "ifaces" in body
 
-        def _failed(msg, code, _proto=proto):
+        def _failed(msg, code):
             if several and code == 400 and "missing field: iface" in msg:
-                QMessageBox.warning(
-                    self, "Start failed",
-                    "This server can start on one port at a time only. "
-                    "Upgrade it, or start the ports one by one.")
+                if ask_again(self, "This server can start on one port at a "
+                             "time only. Upgrade it, or start the ports one "
+                             "by one."):
+                    self._ask_and_start(dlg, url)
                 return
-            self._on_start_failed(msg, code, _proto)
+            self._on_start_failed(msg, code, dlg, url)
         worker.failed.connect(_failed)
         worker.start()
 
@@ -3036,7 +3229,8 @@ class L2EmulationTab(QWidget):
                      "server's log says why.")
         QMessageBox.warning(self, "Not all ports started", text)
 
-    def _on_start_failed(self, msg: str, http_code: int, proto: str) -> None:
+    def _on_start_failed(self, msg: str, http_code: int,
+                         dlg: "_L2ConfigDialog", url: str) -> None:
         """v0.3.8: dispatcher for the async start POST's failed
         signal. Preserves the pre-v0.3.8 branching (404 → server
         too old, 401/403 → auth, else → generic) but now runs from
@@ -3047,7 +3241,8 @@ class L2EmulationTab(QWidget):
                 "The server doesn't expose /api/l2/* — upgrade to "
                 "netgen-server ≥ 0.2.4 to use L2 emulation."
             )
-            self._enter_unsupported_mode(full)
+            if url == self._rows_url():
+                self._enter_unsupported_mode(full)
             QMessageBox.information(self, "L2 emulation unavailable", full)
             return
         if http_code in (401, 403):
@@ -3058,16 +3253,8 @@ class L2EmulationTab(QWidget):
                 f"restart the client."
             )
             return
-        if http_code == 0:
-            # Connection-level failure (timeout, ECONNREFUSED, etc.).
-            QMessageBox.warning(
-                self, "Start failed", f"Request failed: {msg}",
-            )
-            return
-        QMessageBox.warning(
-            self, "Start failed",
-            f"HTTP {http_code}: {msg}",
-        )
+        if ask_again(self, start_problem(msg, http_code)):
+            self._ask_and_start(dlg, url)
 
     @staticmethod
     def _skip_as_default_iface(name: str) -> bool:
@@ -3087,15 +3274,10 @@ class L2EmulationTab(QWidget):
         return n.startswith(("vrf-", "docker", "br-", "veth", "virbr", "tap", "tun"))
 
     def _server_entry(self, url: str) -> Dict[str, Any]:
-        for s in getattr(self._parent_window, "server_interfaces", None) or []:
-            if str(s.get("address", "")).rstrip("/") == url.rstrip("/"):
-                return s
-        return {}
+        return server_entry(self._parent_window, url)
 
     def _server_name(self, url: str) -> str:
-        host = _re.sub(r"^https?://|:\d+/?$|/$", "", url)
-        tg = self._server_entry(url).get("tg_id")
-        return f"TG {tg} · {host}" if tg is not None else host
+        return server_name(self._parent_window, url)
 
     def _selected_ports(self, url: str) -> List[str]:
         """The ports chosen in the tree, of this server only."""
