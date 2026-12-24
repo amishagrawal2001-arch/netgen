@@ -76,6 +76,22 @@ def test_older_server_problems_are_put_in_plain_words():
     assert "Main disk (/): 61 GB free of 436 GB, 14%" in out["list"][1]
 
 
+@pytest.mark.parametrize("status, code, text", [
+    (403, "UNKNOWN_NAME", "This server does not know the name tg.example.com, so it does not answer."),
+    (503, "LOGIN_SETTINGS", "Nobody can sign in to this server: NETGEN_AUTH_TOKEN is empty."),
+])
+def test_a_server_that_refuses_the_page_says_why(status, code, text):
+    out = run_page(f"""
+        const seen = [t.text('#banner-conn-lost'), t.text('#subline')];
+        showSignIn(false);
+        await t.type('#signin-token', '{TOKEN}'); await t.click('#btn-sign-in');
+        return [...seen, t.text('#signin-error')];
+    """, extra={"GET /api/admin/health": {
+        "status": status, "json": {"ok": False, "code": code, "error": text}}})
+    assert out == [f"{text} Trying again…",
+                   "It answers, but does not let this page read it.", text]
+
+
 def test_page_copes_with_an_empty_health_answer():
     out = run_page("""
         return {line: t.text('#status-line'), warnings: t.warnings};

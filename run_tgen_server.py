@@ -27326,7 +27326,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
           return;
         }
         if (!r.ok) {
-          setText($('signin-error'), r.status === 401 ? 'The server did not accept this token. Try again.' : `The server answered with an error (HTTP ${r.status}).`);
+          setText($('signin-error'), r.status === 401 ? 'The server did not accept this token. Try again.' : reason(await readJson(r), r.status));
           return;
         }
         token = value;
@@ -27591,7 +27591,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         if (!(e instanceof SignInNeeded)) lastHealthError = problem(e);
         if (!_lastHealthOkMs && $('signin').hidden) {
           setText($('status-line'), 'The state of this server is not known.');
-          setText($('subline'), 'No answer from the server yet.');
+          setText($('subline'), e instanceof TypeError ? 'No answer from the server yet.' : 'It answers, but does not let this page read it.');
         }
       } finally {
         _healthInFlight = false;

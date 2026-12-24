@@ -126,15 +126,13 @@ First launch → activate the license (see [above](#license-activation)) → **S
 
 ## Upgrades
 
-From the admin console: **Tools → Upgrade Wheel** → drag the new `.whl` in. Server restarts itself when pip is done.
+Before you upgrade, look at the login settings: `systemctl cat netgen-server` and the files it names. An empty `NETGEN_AUTH_TOKEN=` used to mean "no login", and `$(openssl ...)` in the systemd file was never a secret token. The server now refuses every call until the line has a real token (see [Auth](#auth-optional)) or is removed.
 
-From a shell on the server:
+From the admin console: **Tools → Upgrade Wheel** → drag the new `.whl` in. Server restarts itself when pip is done. From a shell on the server:
 
 ```bash
 sudo netgen-upgrade /path/to/ostg_trafficgen-<new-version>-py3-none-any.whl
 ```
-
-Both paths share the same state machinery (locked, persists across server restart).
 
 ---
 
@@ -174,7 +172,15 @@ printf '[Service]\nEnvironmentFile=/etc/netgen/auth.env\n' | sudo tee $DROPIN/au
 sudo systemctl daemon-reload && sudo systemctl restart netgen-server
 ```
 
-The fourth line prints the token. Set the same `NETGEN_AUTH_TOKEN` on the computer where you start the client; other callers send the header `Authorization: Bearer <token>`. Do not write `$(...)` into the systemd file itself: systemd does not run it. For several people with different rights (viewer / operator / admin), see "Per-role tokens" in `API_GUIDE.md`. If the setting has a mistake, the server refuses all calls and `sudo journalctl -u netgen-server` says what is wrong.
+The fourth line prints the token. Set the same `NETGEN_AUTH_TOKEN` on the computer where you start the client; other callers send the header `Authorization: Bearer <token>`. For several people with different rights (viewer / operator / admin), see "Per-role tokens" in `API_GUIDE.md`. If the setting has a mistake, the server refuses all calls and `sudo journalctl -u netgen-server` says what is wrong.
+
+Without a login or https, browsers may open the server only by its address, its own name or a name inside your network. To allow another one:
+
+```bash
+sudo mkdir -p /etc/systemd/system/netgen-server.service.d
+printf '[Service]\nEnvironment="NETGEN_ALLOWED_HOSTS=netgen.example.com"\n' | sudo tee /etc/systemd/system/netgen-server.service.d/names.conf
+sudo systemctl daemon-reload && sudo systemctl restart netgen-server
+```
 
 ---
 
