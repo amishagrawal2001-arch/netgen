@@ -231,9 +231,23 @@ def ifaces_for_pci(pci: Optional[str],
     return set(names)
 
 
+# The DHCP client of a device gives its default route this metric, and further
+# ones the numbers after it. Any route of the server itself wins over it.
+CLIENT_ROUTE_METRIC = 4242000
+
+
+def _of_a_dhcp_client(route: str) -> bool:
+    metric = re.search(r"\bmetric (\d+)", route)
+    return bool(metric) and 0 <= int(metric[1]) - CLIENT_ROUTE_METRIC < 100
+
+
 def collect_default_route_ifaces(run=None) -> Dict[str, str]:
-    """{interface: why it counts} for the default routes, IPv4 and IPv6."""
-    set_here = _devs(_ip(["-o", "route", "show", "default"], run))
+    """{interface: why it counts} for the default routes, IPv4 and IPv6.
+    The one of a device's DHCP client is not the server's way in."""
+    set_here: List[str] = []
+    for line in _ip(["-o", "route", "show", "default"], run).splitlines():
+        if not _of_a_dhcp_client(line):
+            set_here.extend(_devs(line))
     announced: List[str] = []
     # Without IPv6 in the kernel the second command fails, and there is
     # nothing to protect.
