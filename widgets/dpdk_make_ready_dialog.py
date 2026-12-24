@@ -34,12 +34,13 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.dpdk_orchestrator import (
-    ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
+    INSTALL_NEEDS_REBOOT, ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
     augment_with_bind_history, card_hint, card_needs_vfio,
-    classify_iface_driver, has_dpdk_driver, is_dpdk_ready,
-    is_management_card, link_text, missing_for_vfio_cards, missing_parts,
-    part_state, pick_default_bind_target, plan, reboot_note,
-    recommended_hugepages,
+    classify_iface_driver, has_dpdk_driver, install_error,
+    install_runs_already, is_dpdk_ready, is_management_card, link_text,
+    missing_for_vfio_cards, missing_parts, part_state,
+    pick_default_bind_target, plan, reboot_note, recommended_hugepages,
+    status_error, why_not_usable,
 )
 
 
@@ -142,6 +143,10 @@ class MakeDpdkReadyDialog(QDialog):
     # Emitted on successful completion of the full plan. Payload:
     # name of the freshly-bound NIC (so Blast-a-Flow can target it).
     finished_ready = pyqtSignal(str)
+
+    # What is left to do in this window when DPDK is ready already.
+    READY_BUTTON = "Choose another card…"
+    READY_NEXT = ""             # another sentence about that button
 
     def __init__(
         self,
@@ -419,8 +424,20 @@ class MakeDpdkReadyDialog(QDialog):
         self._workers.append(w)
         w.start()
 
+    def done(self, result) -> None:
+        """Closed or cancelled: nothing more may run or open a window."""
+        self._stop_install_dpdk_poll()
+        for w in self._workers:
+            if str(getattr(w, "url", "")).endswith("/api/system/reboot"):
+                continue        # a refused reboot must still be told
+            try:
+                w.done.disconnect()
+            except TypeError:
+                pass            # nothing connected any more
+        super().done(result)
+
     def _on_status_ready(self, data, err) -> None:
-        error = answer_error(data, err)
+        error = status_error(data, err)
         if error:
             self._detail.setText(
                 f"<span style='color:#b91c1c;'>Failed to fetch DPDK "
@@ -525,14 +542,15 @@ class MakeDpdkReadyDialog(QDialog):
                 f"<br><br>DPDK version: <code>{dpdk_ver}</code>"
                 "<br><br><b>Current state:</b>"
                 f"<ul>{''.join(rows_html)}</ul>"
-                "To use another card, click <b>Choose another card…</b>. "
-                "Otherwise close this dialog." + hint
+                + (self.READY_NEXT or
+                   f"To use another card, click <b>{self.READY_BUTTON}</b>. "
+                   f"Otherwise close this dialog.") + hint
             )
             # v0.5.39: keep the button ENABLED so the operator can still
             # trigger a re-bind. Pre-fix it was disabled entirely (label
             # "Nothing to do") — operator with a newly-added NIC had no
             # entry point.
-            self._run_btn.setText("Choose another card…")
+            self._run_btn.setText(self.READY_BUTTON)
             self._run_btn.setEnabled(True)
             return
         self._detail.setText(
@@ -603,7 +621,9 @@ class MakeDpdkReadyDialog(QDialog):
 
     def _on_step_done(self, action: Action, row: _StepRow,
                       data, err) -> None:
-        error = answer_error(data, err)
+        runs = (action.kind == ActionKind.INSTALL_DPDK
+                and install_runs_already(data))     # then wait for that one
+        error = "" if runs else answer_error(data, err)
         if error:
             self._step_failed(row, error, f"{action.label} failed: {error}")
             return
@@ -880,7 +900,7 @@ class MakeDpdkReadyDialog(QDialog):
             # Shouldn't happen — _start_install_dpdk_poll sets both.
             return
 
-        err = answer_error(data, err)
+        err = install_error(data, err)
         if err:
             self._install_poll_consecutive_errors += 1
             if self._install_poll_consecutive_errors >= 3:
@@ -961,7 +981,7 @@ class MakeDpdkReadyDialog(QDialog):
                 return
         # Done. Stop the timer and decide ✓ vs ✗ based on return_code.
         self._stop_install_dpdk_poll()
-        if rc == 0:
+        if rc == 0 or rc == INSTALL_NEEDS_REBOOT:
             self._step_ok(action, row)
             self._detail.setText(
                 f"<b>✓ DPDK installed.</b> Continuing with remaining steps."
@@ -1228,6 +1248,12 @@ class MakeDpdkReadyDialog(QDialog):
             return
 
         meta = listed[combo.currentIndex()]
+        never = why_not_usable(meta, self._mgmt_iface)
+        if never:
+            self._step_failed(row, f"{chosen} can't be used",
+                              f"{chosen} can't be used: {never}. Choose "
+                              f"another card.")
+            return
         if card_needs_vfio(meta) and missing_for_vfio_cards(self._status):
             # Such a card can't send yet. Its steps change how the server
             # boots, so they are shown first and wait for a click.
@@ -1326,7 +1352,7 @@ class MakeDpdkReadyDialog(QDialog):
     def _on_final_status(self, data, err) -> None:
         self._run_btn.setEnabled(False)
         self._close_btn.setText("Close")
-        error = answer_error(data, err)
+        error = status_error(data, err)
         if error:
             self._detail.setText(
                 f"<span style='color:#b91c1c;'>All steps completed, but the "

@@ -1944,8 +1944,9 @@ If DPDK still fails:
             )
             yes_btn = msg_box.addButton("Bind anyway",
                                         QMessageBox.DestructiveRole)
-            msg_box.addButton("Cancel", QMessageBox.RejectRole)
-            msg_box.setDefaultButton(msg_box.buttons()[-1])  # Cancel
+            # buttons() sorts by role, so its last one is "Bind anyway".
+            msg_box.setDefaultButton(
+                msg_box.addButton("Cancel", QMessageBox.RejectRole))
             msg_box.activateWindow()
             msg_box.raise_()
             msg_box.exec()
@@ -2009,10 +2010,13 @@ If DPDK still fails:
             # A refusal, for example for the management card: the server's
             # sentence, not its raw answer.
             from utils.dpdk_orchestrator import answer_error
-            QMessageBox.warning(
-                self, "Not Bound",
-                f"{interface.get('name')} was not bound. {answer_error(data)}",
-            )
+            text = f"{interface.get('name')} was not bound. {answer_error(data)}"
+            if result.get("can_force") and result.get("code") in (
+                    "MANAGEMENT_CARD", "NO_PMD"):
+                text += (f"\n\nIf you are sure that you want this, bind it on "
+                         f"the admin page of the server: "
+                         f"{server_address.rstrip('/')}/admin")
+            QMessageBox.warning(self, "Not Bound", text)
     
     def _perform_unbind(self, server_address, interface):
         """Perform unbind operation via API — async; the 60s timeout used to freeze the UI."""

@@ -32,12 +32,13 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.dpdk_orchestrator import (
-    ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
+    INSTALL_NEEDS_REBOOT, ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
     augment_with_bind_history, card_hint, card_needs_vfio,
-    classify_iface_driver, has_dpdk_driver, is_dpdk_ready,
-    is_management_card, link_text, missing_for_vfio_cards, missing_parts,
-    part_state, pick_default_bind_target, plan, reboot_note,
-    recommended_hugepages,
+    classify_iface_driver, has_dpdk_driver, install_error,
+    install_runs_already, is_dpdk_ready, is_management_card, link_text,
+    missing_for_vfio_cards, missing_parts, part_state,
+    pick_default_bind_target, plan, reboot_note, recommended_hugepages,
+    status_error, why_not_usable,
 )
 
 
@@ -142,7 +143,7 @@ class _SurveyPage(QWizardPage):
         w.start()
 
     def _on_status(self, data, err):
-        error = answer_error(data, err)
+        error = status_error(data, err)
         if error:
             self._summary.setText(
                 f"<span style='color:#b91c1c;'>Failed to fetch "
@@ -402,7 +403,11 @@ class _RunPage(QWizardPage):
         self._picked = self._used_card = self._bound_iface = None
         self.wizard().setProperty("bound_iface", None)
         self.wizard().setProperty("done_text", "")
-        self._fill(self.wizard().property("planned_actions") or [])
+        # After Back and Next: the steps that worked are not run again.
+        self._fill([
+            a for a in self.wizard().property("planned_actions") or []
+            if not a.satisfies_keys
+            or not all(self._status.get(k) for k in a.satisfies_keys)])
         if not self._actions:
             self._detail.setText(
                 "Nothing to do. Click Next to finish."
@@ -413,7 +418,7 @@ class _RunPage(QWizardPage):
         self._advance()
 
     def cleanupPage(self):
-        self._stop_waiting()
+        self._stop()
         super().cleanupPage()
 
     def _fill(self, actions: List[Action]) -> None:
@@ -457,6 +462,7 @@ class _RunPage(QWizardPage):
         self._set_row(self._step_idx, "ok", note)
         if not action.needs_reboot:
             self._status.update(dict.fromkeys(action.satisfies_keys, True))
+            self.wizard().setProperty("status_data", dict(self._status))
 
     def _set_row(self, idx: int, state: str, note: str = ""):
         icon = {
@@ -501,7 +507,9 @@ class _RunPage(QWizardPage):
 
     def _on_step_done(self, data, err):
         action = self._actions[self._step_idx]
-        error = answer_error(data, err)
+        runs = (action.kind == ActionKind.INSTALL_DPDK
+                and install_runs_already(data))     # then wait for that one
+        error = "" if runs else answer_error(data, err)
         if error:
             self._step_failed(error, f"{action.label} failed: {error}")
             return
@@ -545,6 +553,15 @@ class _RunPage(QWizardPage):
             "10 minutes on a fresh server."
         )
 
+    def _stop(self, *_result) -> None:
+        """Back or closed: nothing more may run or open a window."""
+        self._stop_waiting()
+        for w in self._workers:
+            try:
+                w.done.disconnect()
+            except TypeError:
+                pass            # nothing connected any more
+
     def _stop_waiting(self) -> None:
         timer = getattr(self, "_install_timer", None)
         if timer is not None:
@@ -566,7 +583,7 @@ class _RunPage(QWizardPage):
     def _on_install_answer(self, data, err) -> None:
         if getattr(self, "_install_timer", None) is None:
             return      # an answer that came after the end
-        error = answer_error(data, err)
+        error = install_error(data, err)
         if error:
             self._install_errors += 1
             if self._install_errors >= 3:
@@ -592,7 +609,7 @@ class _RunPage(QWizardPage):
             if self._install_no_result < 3:
                 return
         self._stop_waiting()
-        if code == 0:
+        if code == 0 or code == INSTALL_NEEDS_REBOOT:
             self._step_ok()
             self._step_idx += 1
             self._advance()
@@ -758,6 +775,12 @@ class _RunPage(QWizardPage):
             self._step_failed("no NIC chosen", "No card was chosen.")
             return
         meta = listed[combo.currentIndex()]
+        never = why_not_usable(meta, self._mgmt_iface)
+        if never:
+            self._step_failed(f"{chosen} can't be used",
+                              f"{chosen} can't be used: {never}. Choose "
+                              f"another card.")
+            return
         if card_needs_vfio(meta) and missing_for_vfio_cards(self._status):
             # Such a card can't send yet. Its steps change how the server
             # boots, so they are shown first and wait for a click.
@@ -848,7 +871,7 @@ class _RunPage(QWizardPage):
         w.start()
 
     def _on_final_status(self, data, err):
-        error = answer_error(data, err)
+        error = status_error(data, err)
         name = html.escape(self._bound_iface or "")
         if error:
             text = (f"<span style='color:#b91c1c;'>All steps completed, but "
@@ -950,5 +973,5 @@ class DpdkQuickStartWizard(QWizard):
         self.addPage(_PlanPage(server_url, management_iface))
         run_page = _RunPage(server_url, management_iface)
         self.addPage(run_page)
-        self.finished.connect(run_page._stop_waiting)
+        self.finished.connect(run_page._stop)
         self.addPage(_DonePage())

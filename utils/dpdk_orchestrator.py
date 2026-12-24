@@ -32,6 +32,7 @@ Design rules:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List, Optional
@@ -216,6 +217,9 @@ def missing_parts(
     if vfio_needed(status, interfaces, card=card,
                    management_iface=management_iface):
         missing += missing_for_vfio_cards(status)
+    driver = missing_linux_driver(card) if card else ""
+    if driver:
+        missing.append(f"the Linux driver of the card ({driver})")
     return missing
 
 
@@ -237,9 +241,35 @@ def part_state(
     return False
 
 
+def missing_linux_driver(card: Dict[str, Any]) -> str:
+    """The Linux driver that this card needs for DPDK and does not have, or
+    "". Only NVIDIA/Mellanox cards need one: DPDK sends through it, so
+    without it, or bound to vfio-pci, they cannot send."""
+    driver = str(card.get("driver") or "").strip().lower()
+    if not is_nvidia_card(card) or not driver \
+            or driver in _BIFURCATED_DRIVERS:
+        return ""
+    kernel = str(card.get("kernel_driver") or card.get("previous_driver")
+                 or "").strip().lower()
+    return kernel if kernel in _BIFURCATED_DRIVERS else "mlx5_core"
+
+
+def why_not_usable(card: Dict[str, Any],
+                   management_iface: Optional[str] = None) -> str:
+    """Why DPDK can never use this card, whatever is set up, or "". Asked
+    before the steps for a card, so nobody reboots a server for nothing."""
+    if not has_dpdk_driver(card):
+        return "DPDK has no driver for it"
+    if card_needs_vfio(card) and classify_iface_driver(card) != "bound" \
+            and is_management_card(card, management_iface):
+        return ("it is the management card: binding it to DPDK would cut "
+                "you off from the server")
+    return ""
+
+
 def can_send(status: Optional[Dict[str, Any]], card: Dict[str, Any]) -> bool:
     """Can DPDK send on this card right now?"""
-    if missing_software(status):
+    if missing_software(status) or missing_linux_driver(card):
         return False
     if not card_needs_vfio(card):
         return classify_iface_driver(card) == "bifurcated"
@@ -319,10 +349,48 @@ def answer_error(data: Optional[Dict[str, Any]], err: Any = "") -> str:
             and data.get("ok") is not False:
         return ""
     reason = str(data.get("error") or data.get("message") or "").strip()
+    # The scripts of the server write what went wrong to their output.
+    said = [line.strip() for line in _COLOURS.sub(
+        "", str(data.get("output") or "")).splitlines() if line.strip()]
+    wrong = [line.split("]", 1)[1].strip() for line in said
+             if line.startswith(("[✗]", "[!]"))]
+    said = [line for line in wrong or said[-3:] if line and line not in reason]
+    if said:
+        reason = "\n".join(filter(None, [reason, *said]))
     if reason:
         return reason
     return (f"The server answered with error {code}." if refused
             else "The server could not do it and gave no reason.")
+
+
+def status_error(data: Optional[Dict[str, Any]], err: Any = "") -> str:
+    """Why an answer of /api/dpdk/status can't be used, or "".
+
+    Servers up to 0.5.427 answer 500 with this name in the text as long as
+    tx_worker is missing. That is a server without DPDK, not an error.
+    """
+    error = answer_error(data, err)
+    return "" if "tx_worker_path_found" in error else error
+
+
+def install_error(data: Optional[Dict[str, Any]], err: Any = "") -> str:
+    """Why the install could not be asked about, or "". "success" is left
+    out: there it says how the install ended, not how the request went."""
+    if isinstance(data, dict):
+        data = {k: v for k, v in data.items() if k not in ("success", "ok")}
+    return answer_error(data, err)
+
+
+def install_runs_already(data: Optional[Dict[str, Any]]) -> bool:
+    """Was a new install refused because this same install is running? The
+    answer names its log then; for another install it names no "log_path"."""
+    return (isinstance(data, dict) and data.get("_status_code") == 409
+            and bool(data.get("log_path")))
+
+
+# install_dpdk.sh ends with this when it worked and the server must reboot.
+INSTALL_NEEDS_REBOOT = 75
+_COLOURS = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def plan(
@@ -563,6 +631,15 @@ def link_text(iface: Dict[str, Any]) -> str:
         link = iface.get("link_state") or (
             "?" if carrier is None else "up" if carrier else "down")
     return str(link or iface.get("link_state") or "?").strip().lower()
+
+
+def is_nvidia_card(iface: Dict[str, Any]) -> bool:
+    """NVIDIA/Mellanox, by driver or vendor."""
+    if str(iface.get("driver") or "").strip().lower() in _BIFURCATED_DRIVERS:
+        return True
+    vendor = str(iface.get("vendor_id") or iface.get("vendor") or "") \
+        .strip().lower().lstrip("0x")
+    return vendor in _BIFURCATED_VENDOR_IDS or "mellanox" in vendor
 
 
 def classify_iface_driver(iface: Dict[str, Any]) -> str:

@@ -368,9 +368,9 @@ class TrafficGenClientMenuAction():
             return
         # The same conditions as the setup dialog, the wizard and the chip.
         from utils.dpdk_orchestrator import (
-            answer_error, card_hint, missing_software, reboot_note,
+            card_hint, missing_software, reboot_note, status_error,
         )
-        refused = answer_error(data)
+        refused = status_error(data)
         if refused:
             logger.debug(
                 f"[DPDK AUTODETECT] {server_url} did not answer the probe: "

@@ -113,6 +113,8 @@ class DpdkReadinessChip(QLabel):
         self._poll_interval_ms = int(poll_interval_ms)
         self._last_payload: Dict[str, Any] = {}
         self._state = "gray"
+        self._shown_url = ""    # the server that the chip shows
+        self._asked_url = ""    # the server of the request that runs
         # v0.4.7: in-flight fetch deduplication. Rapid TG-selection
         # changes (operator clicking through 4 TGs in 2 sec) used to
         # stack 4 synchronous fetches on the UI thread. Now refresh()
@@ -153,6 +155,11 @@ class DpdkReadinessChip(QLabel):
         (timer, selection-change hook) should never pass it.
         """
         url = self._get_server_url() or ""
+        if url != self._shown_url:
+            # Never show the state of one server for another one.
+            self._shown_url = url
+            self._last_payload, self._state = {}, "gray"
+            self._paint("gray", "DPDK: —", "Not known yet for this server.")
         if not url:
             self._paint("gray", "DPDK: —", "No server selected yet.")
             return
@@ -181,6 +188,7 @@ class DpdkReadinessChip(QLabel):
         thread.finished.connect(self._clear_in_flight)
         thread.finished.connect(thread.deleteLater)
         self._fetch_in_flight = thread
+        self._asked_url = url
         thread.start()
 
     def _refresh_blocking(self, full_url: str) -> None:
@@ -205,7 +213,8 @@ class DpdkReadinessChip(QLabel):
     # ─────────────────────────────── async result slots
     def _on_async_payload(self, payload: Dict[str, Any]) -> None:
         """Slot — runs on UI thread when the worker delivers JSON."""
-        self._apply(payload)
+        if self._asked_url == self._shown_url:
+            self._apply(payload)
 
     def _on_async_failed(self, reason: str) -> None:
         """Slot — silent on failure, just like the pre-v0.4.7 sync
@@ -218,6 +227,8 @@ class DpdkReadinessChip(QLabel):
         (whether success or failure). Drops the dedup guard so the
         next refresh() can spawn a fresh worker."""
         self._fetch_in_flight = None
+        if self._asked_url != self._shown_url:
+            self.refresh()      # the user picked another server meanwhile
 
     def stop(self) -> None:
         """Stop the periodic poll and wait briefly for any in-flight
@@ -313,7 +324,7 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
     """
     from utils.dpdk_orchestrator import (
         ONLY_VFIO_CARDS, card_hint, missing_for_vfio_cards, part_state,
-        vfio_needed,
+        usable_cards, vfio_needed,
     )
     libdpdk = bool(payload.get("dpdk_installed"))
     tx_worker = bool(payload.get("tx_worker_exists"))
@@ -422,6 +433,10 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         return ("amber", "DPDK: degraded",
                 tip + "\n\nWithout hugepages no card can send with DPDK, "
                       "NVIDIA/Mellanox cards included.")
+    if interfaces and not usable_cards(interfaces):
+        return ("amber", "DPDK: no usable card",
+                tip + "\n\nDPDK is installed, but it can use no card of "
+                      "this server.")
     hint = card_hint(payload)
     tip += f"\n\n{hint}" if hint else ""
     if cards_wait:
