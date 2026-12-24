@@ -180,6 +180,68 @@ def config_to_send(device, protocol, selected=()):
     return {**real, REMOVED_FAMILIES: removed} if removed else real
 
 
+def _moved_neighbors(neighbors, before, after, chosen_here):
+    """The neighbors of one family after Edit Device. `before` and `after`:
+    the neighbor that its dialog makes of the gateway or the remote loopback.
+    `chosen_here`: Use Loopback is on, or was."""
+    if not neighbors or before == after:
+        return neighbors or [after]
+    if before in neighbors:
+        return list(dict.fromkeys(after if ip == before else ip for ip in neighbors))
+    return [after] if chosen_here else neighbors
+
+
+def bgp_after_edit(stored, new, before, after, leased=False):
+    """The BGP config after Edit Device: `new` is the answer of its dialog,
+    which does not show all that `stored` has. `before` and `after`: the
+    device before and after the edit. `leased`: its address comes by DHCP."""
+    config = {**stored, **new}
+    for key in ("bgp_keepalive", "bgp_hold_time"):      # not in the dialog
+        if stored.get(key):
+            config[key] = stored[key]
+    local_as, remote_as = config.get("bgp_asn"), config.get("bgp_remote_asn")
+    config["mode"] = "iBGP" if local_as and str(local_as) == str(remote_as) else "eBGP"
+    if "bgp_mode" in stored:
+        config["bgp_mode"] = config["mode"]
+
+    pools = dict(attached_pools(stored))
+    active = active_families(before, "BGP", stored)
+    for af, name in FAMILIES.items():
+        neighbor_key, source_key = f"bgp_neighbor_{af}", f"bgp_update_source_{af}"
+        if not new.get(f"{af}_enabled"):
+            config[neighbor_key] = config[source_key] = ""
+            continue
+        loopback_key = "bgp_remote_loopback_ip" + ("v6" if af == "ipv6" else "")
+        was = str((stored.get(loopback_key) if stored.get("use_loopback_ip")
+                   else before.get(f"{name} Gateway")) or "").strip()
+        now = str(new.get(neighbor_key) or "").strip()
+        if af in active:
+            old = [ip.strip() for ip in stored[neighbor_key].split(",") if ip.strip()]
+            if now or leased:
+                neighbors = _moved_neighbors(
+                    old, was, now or was, stored.get("use_loopback_ip") or new.get("use_loopback_ip"))
+            elif before.get(name) and not after.get(name):
+                neighbors = []                          # the address of this family is gone
+            else:
+                neighbors = [ip for ip in old if ip != was]     # so is a neighbor at the gateway
+            config[neighbor_key] = ",".join(neighbors)
+            if was in old and was not in neighbors and now in neighbors and pools.get(was):
+                # The empty list detaches them from the former neighbor
+                pools[now], pools[was] = [*pools.get(now, []), *pools[was]], []
+        # Sessions that start at an address of the device follow it
+        for key in (name, f"Loopback {name}"):
+            if stored.get(source_key) and stored[source_key] == before.get(key):
+                config[source_key] = after.get(key) or ""
+                break
+    if pools:
+        config["route_pools"] = pools
+    if config.get("bgp_neighbor_ipv4"):
+        config["peer_ip"] = config["bgp_neighbor_ipv4"].split(",")[0]
+    else:
+        config.pop("peer_ip", None)
+    return config
+
+
 def forget_removed(tab, device, protocol, server_url, sent):
     """`server_url` answered 200 to a configure request with the config `sent`:
     forget the families and the route pools that it removed. Only the

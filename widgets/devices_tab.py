@@ -18,10 +18,10 @@ from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
-    BGPHandler, CONFIG_KEYS, active_families, config_to_send, families_on_server,
-    flatten_protocols, is_pending_removal, keep_pending_removals, list_removed_families,
-    protocol_config, protocols_to_send, real_config, say_marked_for_removal)
-from utils.devices_tab_ospf import OSPFHandler
+    BGPHandler, CONFIG_KEYS, active_families, bgp_after_edit, config_to_send,
+    families_on_server, flatten_protocols, is_pending_removal, keep_pending_removals,
+    list_removed_families, protocol_config, protocols_to_send, real_config, say_marked_for_removal)
+from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
@@ -8241,6 +8241,16 @@ class DevicesTab(QWidget):
             # Pre-fill BGP fields from the stored config so the user
             # sees the actual ASN / neighbor IPs they configured.
             if bgp_on:
+                _bgp_families = active_families(device_info, "BGP", existing_bgp)
+                # Before the AS fields: iBGP copies the local AS to the remote AS.
+                _local_as = str(existing_bgp.get("bgp_asn") or "")
+                dialog.protocol_dropdown.setCurrentText(
+                    "iBGP" if _local_as and _local_as == str(existing_bgp.get("bgp_remote_asn")) else "eBGP")
+                dialog.bgp_use_loopback_checkbox.setChecked(bool(existing_bgp.get("use_loopback_ip")))
+                for _field, _key in ((dialog.bgp_remote_loopback_ip_input, "bgp_remote_loopback_ip"),
+                                     (dialog.bgp_remote_loopback_ipv6_input, "bgp_remote_loopback_ipv6")):
+                    if existing_bgp.get(_key):
+                        _field.setText(str(existing_bgp[_key]))
                 if hasattr(dialog, "bgp_local_as_input"):
                     dialog.bgp_local_as_input.setText(
                         str(existing_bgp.get("bgp_asn", ""))
@@ -8252,22 +8262,25 @@ class DevicesTab(QWidget):
                 if hasattr(dialog, "bgp_toggle_ipv4"):
                     dialog.bgp_toggle_ipv4.setChecked(
                         bool(existing_bgp.get("ipv4_enabled", True))
+                        and _bgp_families != {"ipv6"}
                     )
                 if hasattr(dialog, "bgp_toggle_ipv6"):
-                    dialog.bgp_toggle_ipv6.setChecked(
-                        bool(existing_bgp.get("ipv6_enabled", "ipv6" in active_families(
-                            device_info, "BGP", existing_bgp)))
-                    )
+                    # Ticked without a neighbor, Save would make one of the gateway
+                    dialog.bgp_toggle_ipv6.setChecked("ipv6" in _bgp_families)
 
             # Pre-fill OSPF fields similarly.
             if ospf_on:
+                _ospf = ospf_shown(existing_ospf)
                 if hasattr(dialog, "ospf_area_id_input"):
-                    dialog.ospf_area_id_input.setText(
-                        str(existing_ospf.get("area_id", ""))
-                    )
+                    dialog.ospf_area_id_input.setText(_ospf["area_id"])
+                dialog.ospf_router_id_input.setText(str(existing_ospf.get("router_id") or ""))
+                dialog.ospf_hello_interval_input.setText(_ospf["hello_interval"])
+                dialog.ospf_dead_interval_input.setText(_ospf["dead_interval"])
+                dialog.ospf_graceful_restart_checkbox.setChecked(_ospf["graceful_restart"])
                 if hasattr(dialog, "ospf_toggle_ipv4"):
                     dialog.ospf_toggle_ipv4.setChecked(
                         bool(existing_ospf.get("ipv4_enabled", True))
+                        and active_families(device_info, "OSPF", existing_ospf) != {"ipv6"}
                     )
                 if hasattr(dialog, "ospf_toggle_ipv6"):
                     dialog.ospf_toggle_ipv6.setChecked(
@@ -8327,6 +8340,9 @@ class DevicesTab(QWidget):
                 f"fields before saving. Error: {_prefill_exc}\n"
                 f"{traceback.format_exc()}"
             )
+
+        _loopback_inputs = (dialog.loopback_ipv4_input, dialog.loopback_ipv6_input)
+        _loopbacks_grey = [not _input.isEnabled() for _input in _loopback_inputs]
 
         if dialog.exec_() != dialog.Accepted:
             return
@@ -8389,6 +8405,14 @@ class DevicesTab(QWidget):
             vxlan_vni_increment_index, vxlan_local_octet_index,
             vxlan_remote_octet_index, vxlan_udp_increment_index,
         ) = _dialog_values
+
+        # A device may have a loopback without an address of that family. Its
+        # field was grey all the time, and the answer for a grey one is empty.
+        loopback_ipv4, loopback_ipv6 = (
+            stored if grey and not field.isEnabled() else answer
+            for stored, grey, field, answer in zip(
+                (device_info.get("Loopback IPv4", ""), device_info.get("Loopback IPv6", "")),
+                _loopbacks_grey, _loopback_inputs, (loopback_ipv4, loopback_ipv6)))
 
         # v0.5.377 (audit device-apply-empty-gateway-warn): same
         # confirm gate as the Add-Device path. Edit-Save is the
@@ -8456,6 +8480,8 @@ class DevicesTab(QWidget):
             # v0.5.428: the address families the server may be running now. The
             # ones turned off in the dialog have to be removed there.
             families_before = {_p: families_on_server(device_info, _p) for _p in ("BGP", "OSPF")}
+            before_edit = dict(device_info)
+            before_edit.setdefault("IPv4 Gateway", device_info.get("Gateway"))
             former_iface = device_info.get("Interface")
             iface = self._list_under_card(device_info, iface)
             device_info.update({
@@ -8518,6 +8544,12 @@ class DevicesTab(QWidget):
                     if extra_cleanup:
                         extra_cleanup()
 
+            stored_ospf, stored_bgp = (real_config(protocol_config(device_info, _p)) for _p in ("OSPF", "BGP"))
+            if ospf_config and stored_ospf:
+                ospf_config = ospf_after_edit(stored_ospf, ospf_config)
+            if bgp_config and stored_bgp:
+                bgp_config = bgp_after_edit(stored_bgp, bgp_config, before_edit, device_info,
+                                            leased=(dhcp_config or {}).get("mode") == "client")
             _set_protocol("OSPF", ospf_config, "ospf_config")
             _set_protocol("BGP",  bgp_config,  "bgp_config")
             # v0.5.428: a pending IS-IS removal opens unticked. Left that way

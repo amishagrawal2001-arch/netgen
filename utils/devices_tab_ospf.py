@@ -29,6 +29,39 @@ from utils.server_errors import (
 logger = logging.getLogger(__name__)
 
 
+def ospf_shown(config):
+    """What Edit Device shows of `config` for both address families: area,
+    hello, dead, graceful restart. Its dialog has one field for each."""
+    families = [af for af in ("ipv4", "ipv6") if config.get(f"{af}_enabled", True)] or ["ipv4"]
+
+    def value(key, default):
+        found = [config[f"{key}_{af}"] for af in families if config.get(f"{key}_{af}") not in (None, "")]
+        return found[0] if found else config.get(key) or default
+
+    return {"area_id": str(value("area_id", "0.0.0.0")),
+            "hello_interval": str(value("hello_interval", "10")),
+            "dead_interval": str(value("dead_interval", "40")),
+            "graceful_restart": bool(value("graceful_restart", False))}
+
+
+def ospf_after_edit(stored, new):
+    """The OSPF config after Edit Device: `new` is the answer of its dialog,
+    which does not show all that `stored` has."""
+    from utils.ospf_area import validate_ospf_area_id
+
+    def area(value):
+        return validate_ospf_area_id(value)[1] or value
+
+    config, shown = {**stored, **new}, ospf_shown(stored)
+    for key, before in shown.items():
+        per_family = [f"{key}_ipv4", f"{key}_ipv6"]
+        same = area(before) == area(new[key]) if key == "area_id" else before == new[key]
+        for name in (key, *per_family):
+            if name in config:                          # the families may differ
+                config[name] = stored.get(name, stored.get(key, new[key])) if same else new[key]
+    return config
+
+
 class OSPFHandler:
     """Handler class for OSPF-related functionality in DevicesTab."""
     

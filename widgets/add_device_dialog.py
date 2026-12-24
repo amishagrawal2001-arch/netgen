@@ -1349,8 +1349,10 @@ class AddDeviceDialog(QDialog):
         if self.vxlan_enable_checkbox.isChecked():
             enabled_protocols.append("VXLAN")
         
-        # Update dropdown
+        # Update dropdown. Without signals: iBGP is the current entry for a
+        # moment, and that would copy the local AS over the remote AS.
         current_selection = self.protocol_dropdown.currentText()
+        self.protocol_dropdown.blockSignals(True)
         self.protocol_dropdown.clear()
         self.protocol_dropdown.addItems(enabled_protocols)
         
@@ -1359,6 +1361,7 @@ class AddDeviceDialog(QDialog):
             self.protocol_dropdown.setCurrentText(current_selection)
         elif enabled_protocols:
             self.protocol_dropdown.setCurrentText(enabled_protocols[0])
+        self.protocol_dropdown.blockSignals(False)
         
         # Trigger protocol change to show/hide config
         if enabled_protocols:
@@ -1453,6 +1456,10 @@ class AddDeviceDialog(QDialog):
             self.ipv6_gateway_input: "2001:db8::1",
             self.loopback_ipv6_input: "2001:ff00::1",
         }
+        if self.mode == "edit":
+            # A device without a loopback stays without one
+            del IPV4_DEFAULTS[self.loopback_ipv4_input]
+            del IPV6_DEFAULTS[self.loopback_ipv6_input]
 
         def _restore_if_empty(family_on, defaults):
             if not family_on:
