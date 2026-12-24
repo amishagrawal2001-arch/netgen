@@ -101,6 +101,29 @@ def _validate_ip(value: str, *, family: str = "any") -> Optional[str]:
 # ------------------------------------- shared with the other server tabs
 
 
+def chosen_server(window) -> Optional[str]:
+    """The server that the user has chosen; the only one needs no choice."""
+    try:
+        devices = getattr(window, "devices_tab", None)
+        if devices and hasattr(devices, "get_server_url"):
+            url = devices.get_server_url(silent=True)
+            servers = getattr(window, "server_interfaces", None) or []
+            if not url and len(servers) == 1:
+                url = servers[0].get("address")
+            return url
+    except Exception:
+        pass
+    return os.environ.get(
+        "NETGEN_SERVER_URL", "http://localhost:5050").rstrip("/")
+
+
+def no_server_text(window) -> str:
+    """What to do when no server is chosen."""
+    if getattr(window, "server_interfaces", None):
+        return "Choose a server on the left."
+    return "There is no server yet. Add one: Server → Add TGEN Chassis…"
+
+
 def server_entry(window, url: str) -> Dict[str, Any]:
     for s in getattr(window, "server_interfaces", None) or []:
         if str(s.get("address", "")).rstrip("/") == url.rstrip("/"):
@@ -2240,16 +2263,7 @@ class L2EmulationTab(QWidget):
 
     # ------------------------------------------------------------------
     def _get_server_url(self) -> Optional[str]:
-        # Re-use the devices tab's resolver — same path topology uses.
-        try:
-            dt = getattr(self._parent_window, "devices_tab", None)
-            if dt and hasattr(dt, "get_server_url"):
-                return dt.get_server_url(silent=True)
-        except Exception:
-            pass
-        return os.environ.get(
-            "NETGEN_SERVER_URL", "http://localhost:5050"
-        ).rstrip("/")
+        return chosen_server(self._parent_window)
 
     def _auth_headers(self) -> Dict[str, str]:
         tok = os.environ.get("NETGEN_AUTH_TOKEN", "").strip()
@@ -2260,7 +2274,7 @@ class L2EmulationTab(QWidget):
         """Pull /api/l2/sessions and re-render the table."""
         url = self._get_server_url()
         if not url:
-            self._info_label.setText("No server URL configured.")
+            self._show_no_server()
             return
         # Don't stack fetches.
         try:
@@ -2290,6 +2304,19 @@ class L2EmulationTab(QWidget):
         worker.finished.connect(self._on_worker_finished)
         self._fetch_worker = worker
         worker.start()
+
+    def _show_no_server(self) -> None:
+        if self._shown_url:
+            # The rows are those of a server that is not chosen any more.
+            self._show_server("")
+            self._sessions_cache = []
+            self._render_sessions([])
+            self._exit_unsupported_mode()
+        self._set_count_chip(0, 0)
+        text = no_server_text(self._parent_window)
+        self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self._info_label.setText(text)
+        self._empty.set_message(text)
 
     def _on_worker_finished(self):
         # Just clear the guard so the next refresh can spawn. Do NOT call
@@ -3107,7 +3134,8 @@ class L2EmulationTab(QWidget):
             return
 
         if not url:
-            QMessageBox.warning(self, "No server", "No server URL configured.")
+            QMessageBox.warning(self, "No server",
+                                no_server_text(self._parent_window))
             return
 
         chosen = ports or self._selected_ports(url)

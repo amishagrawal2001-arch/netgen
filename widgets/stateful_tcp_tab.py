@@ -54,7 +54,7 @@ from utils.table_sort_state import capture_sort_state, restore_sort_state
 from widgets.l2_emulation_tab import (
     FilterOverlay, StatusLine, _FitScroll, _FitStack,
     _JsonPostWorker as _JsonStartWorker, _WheelScrolls, ask_again,
-    fetch_problem, server_name, start_problem,
+    chosen_server, fetch_problem, no_server_text, server_name, start_problem,
 )
 
 
@@ -883,23 +883,14 @@ class StatefulTcpTab(QWidget):
 
     # ------------------------------------------------------------------
     def _get_server_url(self) -> Optional[str]:
-        """Reuse the devices tab's resolver — same path the L2 tab uses."""
-        try:
-            dt = getattr(self._parent_window, "devices_tab", None)
-            if dt and hasattr(dt, "get_server_url"):
-                return dt.get_server_url(silent=True)
-        except Exception:
-            pass
-        return os.environ.get(
-            "NETGEN_SERVER_URL", "http://localhost:5050"
-        ).rstrip("/")
+        return chosen_server(self._parent_window)
 
     # ------------------------------------------------------------------
     def refresh(self):
         """Pull /api/stateful_tcp/sessions and re-render the table."""
         url = self._get_server_url()
         if not url:
-            self._info_label.setText("No server URL configured.")
+            self._show_no_server()
             return
         try:
             if self._fetch_worker is not None and self._fetch_worker.isRunning():
@@ -924,6 +915,19 @@ class StatefulTcpTab(QWidget):
         self._fetch_worker = worker
         self._fetch_url = url
         worker.start()
+
+    def _show_no_server(self) -> None:
+        if self._shown_url:
+            # The rows are those of a server that is not chosen any more.
+            self._shown_url = ""
+            self._sessions_cache = []
+            self._render_sessions([])
+            self._exit_unsupported_mode()
+        self._set_count_chip(0, 0)
+        text = no_server_text(self._parent_window)
+        self._info_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self._info_label.setText(text)
+        self._empty_overlay.set_message(text)
 
     def _on_worker_finished(self):
         # Just clear the guard; lifetime is owned by the keepalive
@@ -1536,7 +1540,8 @@ class StatefulTcpTab(QWidget):
             return
 
         if not url:
-            QMessageBox.warning(self, "No server", "No server URL configured.")
+            QMessageBox.warning(self, "No server",
+                                no_server_text(self._parent_window))
             return
 
         self._ask_and_start(_StatefulTcpConfigDialog(

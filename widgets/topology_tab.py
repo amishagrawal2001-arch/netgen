@@ -29,7 +29,6 @@ import ipaddress
 import json
 import logging
 import math
-import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -50,7 +49,9 @@ from PyQt5.QtWidgets import (
     QTextEdit, QScrollArea,
 )
 
-from widgets.l2_emulation_tab import StatusLine, fetch_problem, server_name
+from widgets.l2_emulation_tab import (
+    StatusLine, chosen_server, fetch_problem, no_server_text, server_name,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -127,6 +128,23 @@ class _TopologyView(QGraphicsView):
         # as we scale — feels like IXNetwork / Google Maps.
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.AnchorUnderMouse)
+        # Over the canvas, so that it does not move with the scene.
+        self._message = QLabel(self)
+        self._message.setAlignment(Qt.AlignCenter)
+        self._message.setWordWrap(True)
+        self._message.setStyleSheet(
+            "color: #6b7280; font-size: 13px; background: transparent;")
+        self._message.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._message.hide()
+
+    def set_message(self, text: str) -> None:
+        """Say why the canvas is empty; "" says nothing."""
+        self._message.setText(text)
+        self._message.setVisible(bool(text))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._message.setGeometry(self.viewport().geometry())
 
     def wheelEvent(self, event):
         # Compute new total scale; clamp so users can't zoom into
@@ -1010,13 +1028,7 @@ class TopologyTab(QWidget):
     # Server-URL resolver, refresh, and dangling-handle-safe finish hook
     # ------------------------------------------------------------------
     def _get_server_url(self) -> Optional[str]:
-        try:
-            dt = getattr(self._parent_window, "devices_tab", None)
-            if dt and hasattr(dt, "get_server_url"):
-                return dt.get_server_url(silent=True)
-        except Exception:
-            pass
-        return os.environ.get("NETGEN_SERVER_URL", "http://localhost:5050").rstrip("/")
+        return chosen_server(self._parent_window)
 
     def _rows_url(self) -> Optional[str]:
         """The server whose devices are shown. After a click on another
@@ -1035,8 +1047,9 @@ class TopologyTab(QWidget):
     def refresh(self):
         url = self._get_server_url()
         if not url:
-            self._info_label.setText("No server URL configured.")
+            self._show_no_server()
             return
+        self._view.set_message("")
         if self._fetch_worker is not None:
             self._again = True
             return
@@ -1053,6 +1066,17 @@ class TopologyTab(QWidget):
         worker.finished.connect(self._on_worker_finished)
         self._fetch_worker = worker
         worker.start()
+
+    def _show_no_server(self) -> None:
+        if self._shown_url:
+            # The devices are those of a server that is not chosen any more.
+            self._shown_url = ""
+            self._stop_sse_worker()
+            self._rows_cache = []
+            self._rebuild([])
+        text = no_server_text(self._parent_window)
+        self._info_label.setText(text)
+        self._view.set_message(text)
 
     def _on_worker_finished(self):
         try:
