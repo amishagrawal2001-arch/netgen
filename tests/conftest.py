@@ -20,10 +20,18 @@ import pytest
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# No test may reach the Docker of the computer that it runs on: with the
-# netgen-frr image there, one of them started a real privileged container.
+# No test may start a container on the computer that it runs on: with the
+# netgen-frr image there, one of them started a real privileged one.
 if not os.environ.get("NETGEN_TEST_DOCKER"):
-    os.environ["DOCKER_HOST"] = "unix:///nonexistent/docker.sock"
+    try:
+        import docker.errors
+        from docker.models.containers import ContainerCollection
+    except ImportError:
+        pass
+    else:
+        def _no_container(_self, image, *_a, **_kw):
+            raise docker.errors.ImageNotFound(f"{image}: not in the tests")
+        ContainerCollection.run = ContainerCollection.create = _no_container
 
 
 # ──────────────────────────────────────────────────────────── path fixtures
