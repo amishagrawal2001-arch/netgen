@@ -4543,6 +4543,7 @@ class DevicesTab(QWidget):
         # protocol tables (OSPF most visibly) kept their stale
         # "Up"/green rendering until the next monitor tick.
         any_server_ok = False
+        answered = set()        # the devices of the others are not known
         for srv in servers:
             if not srv.get("online", True):
                 continue
@@ -4564,6 +4565,7 @@ class DevicesTab(QWidget):
                 continue
             # Server answered cleanly (even if `worker.devices` is []).
             any_server_ok = True
+            answered.add(str(tg_id))
 
             for dev in worker.devices:
                 if not isinstance(dev, dict):
@@ -4672,7 +4674,8 @@ class DevicesTab(QWidget):
                 _dropped = 0
                 _empty_ifaces = []
                 for _iface, _bucket in list(_cache.items()):
-                    if not isinstance(_bucket, list):
+                    if (not isinstance(_bucket, list)
+                            or str(extract_tg(_iface)) not in answered):
                         continue
                     _kept = []
                     for _dev in _bucket:

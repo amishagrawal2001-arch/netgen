@@ -476,7 +476,7 @@ class TrafficGeneratorClient(
         if self.server_url_from_cli and self.server_url:
             # Clear any default servers and add only the CLI-provided server
             self.server_interfaces = []
-            tg_id = 0  # Always use TG 0 for CLI-provided server
+            tg_id = 0  # load_session() gives it another one when TG 0 is taken
             # Create server entry with initial online status (will be updated when tree fetches interfaces)
             server_entry = {"tg_id": tg_id, "address": self.server_url, "online": True}
             self.server_interfaces.append(server_entry)
@@ -487,7 +487,7 @@ class TrafficGeneratorClient(
         # Load devices from session.json on startup (after all UI components are set up)
         # If server was provided via CLI, skip loading servers from session.json
         # If no server was provided via CLI, load all TGs from session.json
-        self.load_session(skip_servers=self.server_url_from_cli)
+        self.load_session_at_start()
         
         # Log summary of loaded servers
         if not self.server_url_from_cli:
@@ -909,63 +909,11 @@ class TrafficGeneratorClient(
             event.accept()
             return
 
-        # v0.3.11: unsaved-edits guard. When auto-save is OFF and the
-        # user has pending edits, prompt before quitting so they
-        # don't silently lose work. Auto-save ON means edits have
-        # already been written, so no prompt is needed. The prompt
-        # offers three outcomes:
-        #
-        #   * Save → blocking save, then close. Failure still allows
-        #     close (with an error message) since refusing to close
-        #     after a save error would trap the operator.
-        #   * Discard → close without saving. Edits are lost; explicit
-        #     user choice.
-        #   * Cancel → ignore the close event; the app keeps running.
-        #
-        # The check uses _is_closing as a once-per-app guard so we
-        # never re-prompt after the user has answered.
-        if (getattr(self, "_has_unsaved_edits", False)
-                and not getattr(self, "_auto_save_enabled", False)):
-            from PyQt5.QtWidgets import QMessageBox
-            import os as _os
-            _path = getattr(self, "_current_session_path", None)
-            _name = _os.path.basename(_path) if _path else "session.json"
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Warning)
-            box.setWindowTitle("Unsaved Edits")
-            box.setText("You have unsaved edits in this session.")
-            box.setInformativeText(
-                f"Auto-save is OFF. Closing now will lose changes "
-                f"that haven't been written to {_name}."
-            )
-            box.setStandardButtons(
-                QMessageBox.Save | QMessageBox.Discard
-                | QMessageBox.Cancel,
-            )
-            box.setDefaultButton(QMessageBox.Save)
-            choice = box.exec_()
-            if choice == QMessageBox.Cancel:
-                # Operator changed their mind — abort the close.
-                event.ignore()
-                return
-            if choice == QMessageBox.Save:
-                try:
-                    success, msg = self.save_session(
-                        blocking=True, manual=True,
-                    )
-                except Exception as exc:
-                    success, msg = False, str(exc)
-                if not success:
-                    # Save failed — let them know but don't trap them
-                    # in the app. They explicitly chose Save and we
-                    # tried; the prompt is one-shot.
-                    QMessageBox.warning(
-                        self, "Save Failed",
-                        f"Failed to save session before closing:\n\n"
-                        f"{msg}\n\nClosing anyway. Edits are lost.",
-                    )
-            # Discard / Save (success or failed) → fall through to
-            # the normal close path.
+        # Unsaved work: Save, Discard or Cancel. Cancel, and a save that
+        # does not work, keep the client open.
+        if not self._ask_about_unsaved():
+            event.ignore()
+            return
 
         # The install window may be in the middle of something that ends
         # with the client; it asks. It has no parent, so it has to be told.
