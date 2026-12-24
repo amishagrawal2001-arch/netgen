@@ -136,3 +136,19 @@ def test_an_error_in_a_click_does_not_end_the_client():
 def test_the_client_starts_with_this_safety_net():
     with open(os.path.join(ROOT, "run_tgen_client.py")) as f:
         assert "uncaught.install()" in f.read()
+
+
+def test_the_statistics_leave_half_of_a_small_window():
+    """On a 1280x720 screen the tabs above had a strip of about 100 px."""
+    out = run_client("""
+    before = -1             # it slides to its height
+    while w.statistics_dock.height() != before:
+        before = w.statistics_dock.height(); pump(.7)
+    say(dock=before, window=w.height())
+    """, before="""
+    _show = TrafficGeneratorClient.show
+    def show(self): self.resize(1280, 720); _show(self)
+    TrafficGeneratorClient.show = show
+    """)
+    assert out["window"] == 720
+    assert out["dock"] <= 362

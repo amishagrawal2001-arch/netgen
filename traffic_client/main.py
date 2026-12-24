@@ -712,10 +712,9 @@ class TrafficGeneratorClient(
             return
         try:
             target = 465  # matches "Traffic stats = 1500×465" target
-            # Don't push the dock taller than 70% of the window — on a
-            # very small screen we'd otherwise leave the streams table
-            # too cramped to be useful.
-            target = min(target, int(self.height() * 0.70))
+            # Never more than half of the window: on a laptop the tabs above
+            # it were left with a strip of about 100 px.
+            target = min(target, self.height() // 2)
             self.resizeDocks([self.statistics_dock], [target], Qt.Vertical)
         except Exception as e:
             logger.debug(f"[LAYOUT] resizeDocks failed: {e}")
