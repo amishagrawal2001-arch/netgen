@@ -48,6 +48,14 @@ def pages_now(size_kb):
         return None
 
 
+def for_dpdk():
+    """(pages, page size) that DPDK finds on this server. It takes 1 GB pages
+    as well, so a server that has only those is ready too."""
+    found = [(pages_now(kb), name) for name, kb in SIZES_KB.items()]
+    known = [row for row in found if row[0] is not None]
+    return next((row for row in known if row[0]), (known or [(0, "N/A")])[0])
+
+
 def _needed_by_system(total_kb):
     """What should stay free: 5 % of the memory, from 512 MB to 4 GB."""
     return min(max(512 * 1024, total_kb // 20), 4 * 1024 * 1024)

@@ -19216,6 +19216,16 @@ def get_pool_usage(pool_name):
 # DPDK API Endpoints
 # ============================================================================
 
+def _part(what, read, unknown):
+    """One part of the DPDK status. A part that can't be read must not take
+    the whole answer with it: without that, no client can set DPDK up."""
+    try:
+        return read()
+    except Exception as exc:
+        logging.warning(f"[DPDK STATUS] {what} not known: {exc}")
+        return unknown
+
+
 @app.route("/api/dpdk/status", methods=["GET"])
 def dpdk_status():
     """Get DPDK installation and interface status."""
@@ -19304,14 +19314,9 @@ def dpdk_status():
             except Exception:
                 pass
         
-        # Check hugepages
-        try:
-            with open("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages", "r") as f:
-                hugepages_available = int(f.read().strip())
-            hugepages_configured = hugepages_available > 0
-            hugepage_size = "2MB"
-        except Exception:
-            pass
+        from utils import hugepages as _hp
+        hugepages_available, hugepage_size = _hp.for_dpdk()
+        hugepages_configured = hugepages_available > 0
 
         # v0.5.39: surface hugetlbfs mount state separately. Hugepages
         # can be allocated in sysfs but the /mnt/huge mount lost on
@@ -19333,9 +19338,9 @@ def dpdk_status():
             pass
         
         # The same answer as on the admin page
-        _iommu = admin_status.iommu_state()
-        iommu_enabled = _iommu["enabled"]
-        iommu_details = _iommu["details"]
+        _iommu = _part("IOMMU", admin_status.iommu_state, {})
+        iommu_enabled = _iommu.get("enabled", False)
+        iommu_details = _iommu.get("details", "")
 
         # Check if vfio-pci module is loaded or builtin
         try:
@@ -19392,9 +19397,9 @@ def dpdk_status():
         
         # Get interface status using dpdk-devbind.py if available
         interfaces = []
-        dpdk_bind_script = _resolve_dpdk_bind_script()
-        if os.path.exists(dpdk_bind_script):
-            try:
+        try:
+            dpdk_bind_script = _resolve_dpdk_bind_script()
+            if os.path.exists(dpdk_bind_script):
                 result = subprocess.run(
                     _maybe_sudo([dpdk_bind_script, "status"]),
                     capture_output=True,
@@ -19404,12 +19409,17 @@ def dpdk_status():
                 if result.returncode == 0:
                     # Parse output (simplified - would need proper parsing)
                     interfaces = _parse_dpdk_devbind_status(result.stdout)
-            except Exception as e:
-                logging.debug(f"[DPDK STATUS] Failed to get interface status: {e}")
+        except Exception as e:
+            logging.debug(f"[DPDK STATUS] Failed to get interface status: {e}")
+        # Without the DPDK tools, the kernel's own list: a client needs
+        # the cards to know whether IOMMU and vfio matter here.
+        interfaces = interfaces or _part("cards", _get_interfaces_from_sys, [])
+        interfaces = _part("management card",
+                           lambda: _mark_cards(interfaces), interfaces)
         
         # /run/netgen-reboot-required, from the DPDK install or the IOMMU
         # button: the page can warn also after the install log is gone.
-        _reasons = admin_status.reboot_reasons()
+        _reasons = _part("reboot", admin_status.reboot_reasons, None)
         reboot_needed = _reasons is not None
         reboot_reasons = _reasons or []
         return jsonify({
@@ -19424,9 +19434,7 @@ def dpdk_status():
             "iommu_details": iommu_details,
             "vfio_pci_loaded": vfio_pci_loaded,
             "vfio_loaded": vfio_loaded,
-            # Without the DPDK tools, the kernel's own list: a client needs
-            # the cards to know whether IOMMU and vfio matter here.
-            "interfaces": interfaces or _get_interfaces_from_sys(),
+            "interfaces": interfaces,
             # v0.2.77: ABI / build-freshness indicators.
             "dpdk_version": dpdk_version,
             "tx_worker_built": tx_worker_built,
@@ -20226,17 +20234,13 @@ def dpdk_verify():
         if not tx_worker_binary:
             messages.append("tx_worker binary not found (resolver path missing)")
         
-        # Check hugepages
-        try:
-            with open("/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages", "r") as f:
-                nr_hugepages = int(f.read().strip())
-            if nr_hugepages > 0:
-                hugepages = True
-                messages.append(f"Hugepages configured: {nr_hugepages} x 2MB")
-            else:
-                messages.append("Hugepages not configured")
-        except Exception as e:
-            messages.append(f"Error checking hugepages: {e}")
+        from utils import hugepages as _hp
+        nr_hugepages, _size = _hp.for_dpdk()
+        if nr_hugepages > 0:
+            hugepages = True
+            messages.append(f"Hugepages configured: {nr_hugepages} x {_size}")
+        else:
+            messages.append("Hugepages not configured")
         
         # Check kernel modules (including builtin modules)
         try:

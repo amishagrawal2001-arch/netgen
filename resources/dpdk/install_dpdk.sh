@@ -1465,17 +1465,20 @@ step_configure_hugepages() {
     # the admin console: it is in our file.
     if [[ -n "$default_kb" && "$default_kb" != "2048" ]]; then
         # vm.nr_hugepages counts pages of the default size. Where that is 1 GB,
-        # 1024 of them would take all the memory.
-        rm -f "$sysctl_conf"
-        local n
+        # 1024 of them would take all the memory. The admin console writes for
+        # which size its number is; that one stays, and so do its other sizes.
+        if ! grep -qsx "# Page size: $default_kb kB" "$sysctl_conf"; then rm -f "$sysctl_conf"; fi
+        local n others
+        others="$(sed -n -e '/hugepages-2048kB/d' -e '/^w .*nr_hugepages /p' "$tmpfiles_conf" 2>/dev/null || true)"
         n="$(hugepages_at_boot "$default_kb")"
         if [[ $n -gt $keep ]]; then keep=$n; fi
         n="$(hugepages_in_file "$tmpfiles_conf")"
         if [[ "$AUTO_MODE" == "1" && $n -gt $keep ]]; then keep=$n; fi
-        if mkdir -p /etc/tmpfiles.d && printf '%s\n%s\n' \
-                "# Written by Netgen install_dpdk.sh: hugepages of 2 MB for DPDK." \
+        # Both files look the same as from the admin console (utils/hugepages.py).
+        if mkdir -p /etc/tmpfiles.d && printf '%s\n' \
+                "# Written by netgen: hugepages that are not of this server's standard size." \
                 "w /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages - - - - $keep" \
-                > "$tmpfiles_conf"; then
+                ${others:+"$others"} > "$tmpfiles_conf"; then
             log_success "Hugepages persisted: $tmpfiles_conf"
         fi
         return 0
@@ -1492,8 +1495,8 @@ step_configure_hugepages() {
     if [[ "$AUTO_MODE" == "1" && $own -gt $keep ]]; then keep=$own; fi
     if [[ $elsewhere -gt $keep ]]; then keep=$elsewhere; fi
     if mkdir -p /etc/sysctl.d && cat > "$sysctl_conf" <<EOT
-# Written by Netgen install_dpdk.sh: hugepages of 2 MB for DPDK, set at every
-# start of the server.
+# Written by netgen: hugepages for DPDK, set aside at every start.
+# Page size: 2048 kB
 vm.nr_hugepages = $keep
 EOT
     then

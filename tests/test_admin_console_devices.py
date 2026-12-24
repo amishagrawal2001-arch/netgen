@@ -233,6 +233,21 @@ def test_no_container_takes_the_way_to_the_server(lab, card, goes):
         else (None, []))
 
 
+def test_apply_says_why_the_device_has_no_routing_table(lab):
+    """The device was called fine, and OSPF said "start the device again"."""
+    from utils.frr_docker import missing_vrf_reason, _VRF_ERRORS
+    manager = SimpleNamespace(_vrf_name=lambda _id: "vrf-d9",
+                              _vrf_table=lambda _id: 1001)
+    lab.manager._create_vrf(manager, "d9", "eno1")
+    try:
+        assert "reached over eno1" in missing_vrf_reason("d9")
+        warning = lab.srv._container_warning("d9", ["BGP", "OSPF"], None)
+        assert warning["code"] == "no_vrf"
+        assert "OSPF cannot run: the server itself" in warning["message"]
+    finally:
+        _VRF_ERRORS.pop("d9", None)
+
+
 def test_no_container_takes_a_card_that_can_not_be_checked(lab):
     lab.host.answer("ip", "-o", "route", "show", "default", code=1)
     manager = SimpleNamespace(_vrf_name=lambda _id: "vrf-d1",

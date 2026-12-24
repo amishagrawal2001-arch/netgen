@@ -829,6 +829,39 @@ def test_the_setting_does_not_count_pages_of_1_gb(server):
     assert line.endswith("hugepages-2048kB/nr_hugepages - - - - 1024")
 
 
+@pytest.fixture
+def console(server, monkeypatch):
+    """What the admin console reads and writes on the same server."""
+    from utils import hugepages
+    for name in ("MEMINFO", "SYS_DIR", "SYSCTL_FILE", "TMPFILES_FILE"):
+        monkeypatch.setattr(hugepages, name, f"{server.root}{getattr(hugepages, name)}")
+    return hugepages
+
+
+@pytest.mark.parametrize("page_kb, saved", [
+    (2048, {"standard": (1024, 2048), "others": {}}),
+    (1048576, {"standard": None, "others": {2048: 1024}})])
+def test_the_admin_console_reads_what_the_install_saved(server, console, page_kb, saved):
+    server.memory(available_mb=64000, page_kb=page_kb)
+    server.run("--auto")
+    assert {"standard": console._saved_standard(), "others": console._saved_others()} == saved
+    # and the console writes the very same files
+    mine = [server.root / CONF, server.root / "etc/tmpfiles.d/netgen-hugepages.conf"]
+    texts = [f.read_text() if f.exists() else "" for f in mine]
+    console.keep_at_start(1024, 2048)
+    assert [f.read_text() if f.exists() else "" for f in mine] == texts
+
+
+@pytest.mark.parametrize("page_kb", [2048, 1048576])
+def test_pages_of_1_gb_from_the_admin_console_are_kept(server, console, page_kb):
+    """They were gone after the next install of DPDK and a restart."""
+    server.memory(available_mb=64000, page_kb=page_kb)
+    console.keep_at_start(4, 1048576)
+    server.run("--auto")
+    kept = {**console._saved_others(), console.standard_kb(): (console._saved_standard() or [0])[0]}
+    assert kept == {2048: 1024, 1048576: 4}
+
+
 def test_existing_1_gb_pages_are_enough(server):
     server.write("sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages", "16\n")
     run = server.run("--auto")

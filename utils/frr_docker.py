@@ -1336,6 +1336,9 @@ class FRRDockerManager:
                         f"[VRF] {iface_name} stays out of {vrf_name}: the "
                         f"server is reached over it"
                     )
+                    _VRF_ERRORS[device_id] = (
+                        f"the server itself is reached over {iface_name}, so "
+                        f"the device gets no routing table (VRF) of its own")
                     return None
                 attach = subprocess.run(
                     ["ip", "link", "set", iface_name, "master", vrf_name],
