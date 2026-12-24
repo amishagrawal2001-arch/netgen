@@ -560,7 +560,7 @@ class TrafficGenClientServerSection():
                 if not ok_flag:
                     QMessageBox.warning(
                         self, "Interface admin failed",
-                        f"{iface} on {server_addr} was not changed.\n\n"
+                        f"{iface} on {server_addr} was not set {'online' if state == 'up' else 'offline'}.\n\n"
                         f"{body_reason(body, status_code)}",
                     )
                     return

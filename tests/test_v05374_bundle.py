@@ -275,8 +275,8 @@ def test_v0373_vrf_allocator_intact():
 
 
 def test_v0372_c1_url_guard_intact():
-    src = _read("run_tgen_client.py")
-    assert "v0.5.372 (audit client-auth-token-leak-monkey-patch)" in src
+    """Now in utils/server_login.py, see tests/test_client_login_token.py."""
+    assert "server_login.install()" in _read("run_tgen_client.py")
 
 
 def test_v0371_install_dpdk_marker_intact():

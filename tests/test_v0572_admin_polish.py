@@ -105,8 +105,8 @@ def test_iommu_button_says_that_it_needs_a_reboot():
         extra={"POST /api/dpdk/iommu": {"json": {"success": True}}})
     assert "needs a reboot later" in out["label"]
     assert "this button does not reboot" in out["q"]
-    assert out["body"] == {"enable": True, "reboot": False,
-                           "cpu_vendor": "intel"}
+    # The server knows its processor itself.
+    assert out["body"] == {"enable": True, "reboot": False}
 
 
 def test_pyproject_version_at_least_0572():

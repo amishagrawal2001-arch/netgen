@@ -67,9 +67,10 @@ def test_apply_names_the_management_card_in_full(lab, env):
 
 
 def test_a_very_long_reason_is_still_cut():
-    from utils.server_errors import MAX_REASON, body_reason
-    text = body_reason({"error": "x" * 5000}, 409)
-    assert len(text) == MAX_REASON and text.endswith("…")
+    from utils.server_errors import body_reason
+    refusal = body_reason({"error": "x" * 5000, "code": "BUSY"}, 409)
+    crash = body_reason({"error": "x" * 5000}, 500)
+    assert (len(refusal), len(crash)) == (600, 200) and crash.endswith("…")
     assert body_reason("<html>", 502) == "the server returned HTTP 502"
 
 

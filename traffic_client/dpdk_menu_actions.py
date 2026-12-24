@@ -2257,7 +2257,7 @@ If DPDK still fails:
         else:
             QMessageBox.warning(
                 self, "Not Unbound" if not is_unbound else "Not Restored",
-                f"{interface_name or pci} was not changed.\n\n"
+                f"{interface_name or pci} was not {'restored' if is_unbound else 'unbound'}.\n\n"
                 f"{body_reason(result, status_code)}")
     
     def _perform_load_modules(self, server_address, refresh_callback=None):
@@ -2382,7 +2382,7 @@ If DPDK still fails:
                 else:
                     QMessageBox.warning(self, "Failed", f"Failed to configure hugepages: {result.get('message', 'Unknown error')}")
             else:
-                QMessageBox.warning(self, "Hugepages", f"Nothing was changed.\n\n{response_reason(response)}")
+                QMessageBox.warning(self, "Hugepages", f"The hugepages were not set.\n\n{response_reason(response)}")
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to configure hugepages: {str(e)}")
 
