@@ -29032,20 +29032,6 @@ def api_admin_interface_ips():
 # already have _RE_IFACE_NAME at module scope.
 
 
-def _iface_action_safety_check(iface, action):
-    """Why streams speak against this action: (reason, 409) or (None, 0).
-
-    The management card is a separate check (_management_card_refusal),
-    because force alone must not skip that one. "up" harms nothing.
-    """
-    if action == "up":
-        return None, 0
-    refusal = _card_streams_refusal([iface])
-    if not refusal:
-        return None, 0
-    return refusal["error"], 409
-
-
 def _iface_refusals(iface, action, body, code):
     """Everything that speaks against `action` on this card right now."""
     refusals = []
@@ -29053,10 +29039,10 @@ def _iface_refusals(iface, action, body, code):
     if management and not _confirmed(management, body):
         refusals.append(management)
     if not _strict_true(body.get("force", False)):
-        reason, _status = _iface_action_safety_check(iface, action)
-        if reason:
-            refusals.append({"error": reason, "code": code,
-                             "can_force": True, "interface": iface})
+        streams = _card_streams_refusal(
+            [iface], _get_pci_from_interface(iface), code=code)
+        if streams:
+            refusals.append(streams)
     return refusals
 
 

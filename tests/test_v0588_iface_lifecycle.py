@@ -83,23 +83,13 @@ def test_iface_name_validation_regex_defined():
     ), "Iface-name regex doesn't restrict to IFNAMSIZ"
 
 
-def test_iface_action_safety_check_defined():
-    src = _src()
-    assert "def _iface_action_safety_check(" in src
-    m = re.search(
-        r"def _iface_action_safety_check[\s\S]+?(?=\ndef [a-z_])",
-        src,
-    )
-    body = m.group(0)
-    # Streams only; the management card has its own check, which force
-    # alone does not skip. tests/test_admin_console_guards.py runs both.
-    assert "_card_streams_refusal(" in body
-    assert "stream_tracker.get_stream_stats" in src
+def test_iface_refusals_check_streams_and_the_management_card():
+    # Force alone does not skip the management card.
+    # tests/test_admin_console_guards.py runs both.
     refusals = re.search(
-        r"def _iface_refusals[\s\S]+?(?=\n# )", src).group(0)
+        r"def _iface_refusals[\s\S]+?(?=\n# )", _src()).group(0)
+    assert "_card_streams_refusal(" in refusals
     assert "_management_card_refusal(" in refusals
-    # Up is harmless — skipped.
-    assert 'action == "up"' in body
 
 
 def test_down_endpoint_supports_force_override():

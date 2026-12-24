@@ -2,7 +2,7 @@
 
 From the v0.5.91 admin-console audit:
 
-  H4 — `_iface_action_safety_check` had
+  H4 — the check before "down" and "reset" had
         `except Exception: pass` around the stream-tracker
         query. If the tracker was broken, the safety check
         silently reported "no active streams" and allowed a
@@ -58,16 +58,20 @@ def _src() -> str:
 def test_safety_check_fails_safe_on_tracker_error(
         client, monkeypatch, caplog):
     """Not knowing whether streams run is not the same as none running."""
-    _c, server = client
+    c, server = client
 
     class Broken:
         def get_stream_stats(self):
             raise RuntimeError("tracker is broken")
 
     monkeypatch.setattr(server, "stream_tracker", Broken())
-    reason, code = server._iface_action_safety_check("eth0", "down")
-    assert code == 409
-    assert "could not check" in reason
+    monkeypatch.setattr(server, "_management_card_refusal",
+                        lambda *a, **k: None)
+    with mock.patch.object(server, "_run_ip_link",
+                           side_effect=AssertionError("not to be called")):
+        r = c.post("/api/admin/iface/eth0/down")
+    assert r.status_code == 409
+    assert "could not check" in r.get_json()["error"]
     # The journal says why.
     assert "tracker is broken" in caplog.text
 
@@ -184,8 +188,9 @@ def test_iface_down_refuses_without_force_on_default_route(client):
     # Mock the safety check to claim eth0 carries the default
     # route.
     with mock.patch.object(
-        server, "_iface_action_safety_check",
-        return_value=("eth0 carries the default route. ...", 409),
+        server, "_card_streams_refusal",
+        return_value={"error": "A stream uses eth0.",
+                      "code": "IFACE_DOWN_UNSAFE", "can_force": True},
     ), mock.patch.object(
         server, "_run_ip_link",
         return_value=(True, "", ""),
@@ -206,12 +211,12 @@ def test_iface_down_force_true_skips_safety_check(client):
     # the check entirely.
     safety_called = []
 
-    def _fake_safety(iface, action):
-        safety_called.append((iface, action))
-        return ("would refuse", 409)
+    def _fake_safety(names, *_a, **_k):
+        safety_called.append(names)
+        return {"error": "would refuse", "code": "IFACE_DOWN_UNSAFE"}
 
     with mock.patch.object(
-        server, "_iface_action_safety_check",
+        server, "_card_streams_refusal",
         side_effect=_fake_safety,
     ), mock.patch.object(
         server, "_run_ip_link",
@@ -235,8 +240,8 @@ def test_iface_reset_runs_down_then_up(client):
         return (True, "", "")
 
     with mock.patch.object(
-        server, "_iface_action_safety_check",
-        return_value=(None, 0),
+        server, "_card_streams_refusal",
+        return_value=None,
     ), mock.patch.object(
         server, "_run_ip_link",
         side_effect=_fake_link,
@@ -263,8 +268,8 @@ def test_iface_reset_down_ok_up_failed_returns_recovery_hint(client):
         return (False, "", "RTNETLINK answers: Device or resource busy")
 
     with mock.patch.object(
-        server, "_iface_action_safety_check",
-        return_value=(None, 0),
+        server, "_card_streams_refusal",
+        return_value=None,
     ), mock.patch.object(
         server, "_run_ip_link",
         side_effect=_fake_link,

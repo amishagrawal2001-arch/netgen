@@ -421,6 +421,27 @@ def test_a_leftover_traffic_program_is_not_called_a_stream(
     assert "sudo kill -9 4712" in answer["error"]
 
 
+@pytest.mark.parametrize("action,code", [
+    ("down", "IFACE_DOWN_UNSAFE"), ("reset", "IFACE_RESET_UNSAFE")])
+def test_a_leftover_traffic_program_is_named_before_a_card_goes_off(
+        server, monkeypatch, action, code):
+    """As before a bind. Its card is known by the PCI address only."""
+    traffic_program(monkeypatch)
+    url = f"/api/admin/iface/ens2f0/{action}"
+    r = post(server, url)
+    answer = r.get_json()
+    bind = post(server, "/api/dpdk/bind",
+                {"interface": "ens2f0", "pci": "0000:2b:00.0"}).get_json()
+    assert (r.status_code, answer["code"]) == (409, code)
+    assert "sudo kill -9 4712" in answer["error"]
+    for key in ("error", "streams", "leftover_processes", "can_force"):
+        assert answer[key] == bind[key]
+    assert changed_something(server) == []
+    server.host.answer("ip", "link", "set")
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    assert post(server, url, {"force": True}).status_code == 200
+
+
 def test_the_desktop_client_can_end_a_leftover_traffic_program(
         server, monkeypatch):
     from utils import dpdk_orphans
