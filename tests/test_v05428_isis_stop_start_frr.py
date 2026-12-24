@@ -2351,8 +2351,9 @@ def test_unticked_isis_that_cannot_be_removed(rig, quiet_host, monkeypatch, fail
     warning, *others = answer["warnings"]
     assert warning["code"] == "isis_not_removed"
     assert "may still be running" in warning["message"] and reason in warning["message"]
-    # Without Docker its container does not start either.
-    assert [w["code"] for w in others] == (["container_not_started"] if failure == "docker" else [])
+    # Without Docker the former address stays in its container, and that does not start either.
+    assert [w["code"] for w in others] == (
+        ["former_place_left", "container_not_started"] if failure == "docker" else [])
     row = real_get(DEVICE_ID)
     assert row["isis_config"]["area_id"] == NET and row["protocols"] == ["BGP", "IS-IS"]
     assert row["ipv4_address"] == "10.77.0.5"

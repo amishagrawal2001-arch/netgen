@@ -8198,6 +8198,27 @@ class DevicesTab(QWidget):
         """Get device info by name (wrapper around _find_device_by_name)."""
         return self._find_device_by_name(device_name)
 
+    def _list_under_card(self, device_info, iface):
+        """List a device under the card that Edit Device gave it. A saved
+        session takes the card from the list the device is in: that put it
+        back on the former one, and the next Apply did the same on the
+        server. Returns the name of that list."""
+        from utils.device_server_migration import DeviceServerMigration
+        from utils.iface_naming import canonical_iface_key
+        former = device_info.get("Interface", "")
+        if not iface or iface == former:
+            return iface
+        iface = canonical_iface_key(iface, tg_id=DeviceServerMigration.extract_tg_id_from_interface(former))
+        lists = self.main_window.all_devices
+        for card in [card for card, devices in lists.items() if any(d is device_info for d in devices)]:
+            lists[card] = [d for d in lists[card] if d is not device_info]
+            if not lists[card]:
+                del lists[card]
+        lists.setdefault(iface, []).append(device_info)
+        if "interface_key" in device_info:
+            device_info["interface_key"] = iface
+        return iface
+
     def prompt_edit_device(self):
         """Open AddDeviceDialog with pre-filled values to edit an existing device."""
         selected_items = self.devices_table.selectedItems()
@@ -8653,6 +8674,7 @@ class DevicesTab(QWidget):
             # v0.5.428: the address families the server may be running now. The
             # ones turned off in the dialog have to be removed there.
             families_before = {_p: families_on_server(device_info, _p) for _p in ("BGP", "OSPF")}
+            iface = self._list_under_card(device_info, iface)
             device_info.update({
                 "Device Name": new_name or device_name,
                 "Interface": iface,

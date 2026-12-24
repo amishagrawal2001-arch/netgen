@@ -145,7 +145,8 @@ def rig(tmp_path, monkeypatch):
 def _body(**over):
     return {
         "device_id": DEVICE_ID, "device_name": DEVICE_NAME, "interface": "ngt0", "vlan": "0",
-        "ipv4": "10.77.0.1", "ipv6": "2001:db8:77::1", "protocols": ["OSPF", "BGP", "IS-IS"],
+        "ipv4": "10.77.0.1", "ipv4_mask": "30", "ipv6": "2001:db8:77::1", "loopback_ipv4": "192.255.0.11",
+        "protocols": ["OSPF", "BGP", "IS-IS"],
         "bgp_config": BGP, "ospf_config": ui_config("ngt0"), "isis_config": ISIS,
         "dhcp_config": {}, "dhcp_mode": "", **over}
 

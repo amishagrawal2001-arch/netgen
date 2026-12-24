@@ -111,6 +111,7 @@ class FakeFrr:
     """
 
     name = "ostg-frr-" + DEVICE_ID
+    attrs = {"Config": {"Env": ["INTERFACE=ngt0", "IP_ADDRESS=10.77.0.1", "IP_MASK=24"]}}
 
     def __init__(self):
         self.status = "running"
