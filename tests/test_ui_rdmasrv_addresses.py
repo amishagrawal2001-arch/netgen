@@ -134,10 +134,11 @@ def test_addresses_that_no_card_can_have(linux, cidr, why):
 def test_not_into_a_network_that_the_server_uses(linux):
     linux.add("cni0", "10.42.0.1/24", up=False)      # it is down now, and has no route
     linux.more_routes += [{"dst": "10.43.0.0/16", "type": "blackhole"},
-                          {"dst": "10.50.1.7", "dev": "eno1"}]
+                          {"dst": "10.50.1.7", "dev": "eno1"}, {"dst": "192.0.2.1", "dev": "eno1"}]
     for cidr, name in (("10.42.0.9/24", "10.42.0.0/24 on cni0"), ("10.43.7.1/24", "10.43.0.0/16"),
-                       ("10.50.1.1/24", "10.50.1.7/32 on eno1"), ("192.0.2.77/28", "on eno1")):
-        assert f"overlaps route {name}" in check(A, cidr) or name in check(A, cidr)
+                       ("10.50.1.1/24", "10.50.1.7/32 on eno1"), ("192.0.2.77/24", "192.0.2.0/24 on eno1")):
+        # Once, however many routes there are.
+        assert check(A, cidr).count("overlaps route ") == 1 and f"overlaps route {name}" in check(A, cidr)
     # The network of the card itself is no other one.
     linux.cards[A]["addresses"] = [["10.60.0.5/24", A]]
     assert check(A, "10.60.0.6/24") == "" and "on " + A in check(B, "10.60.0.6/24")

@@ -1657,10 +1657,11 @@ def _reader_thread(job: PerftestJob, proc: subprocess.Popen) -> None:
                             # for ib_read_bw on some perftest builds —
                             # treat that as None rather than crashing
                             # the whole match (which would wipe avg +
-                            # msgrate too).
+                            # msgrate too). With a duration it is 0.00:
+                            # perftest did not measure it.
                             peak_raw = m.group("peak")
                             try:
-                                job.final_bw_peak_gbps = float(peak_raw) * to_gbps
+                                job.final_bw_peak_gbps = float(peak_raw) * to_gbps or None
                             except (TypeError, ValueError):
                                 job.final_bw_peak_gbps = None
                             job.final_bw_avg_gbps = float(m.group("avg")) * to_gbps

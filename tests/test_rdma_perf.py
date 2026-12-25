@@ -613,6 +613,20 @@ def test_reader_thread_parses_bw_data_row():
     assert job.returncode == 0
 
 
+def test_a_peak_that_was_not_measured_is_no_zero():
+    """With a duration perftest prints 0.00 as the peak."""
+    job = rdma_perf.PerftestJob(
+        job_id="t1", role="client", test="send_bw", tool="/u/x",
+        device="mlx5_0", ib_port=1, listen_port=18515, peer_addr="10.0.0.2",
+        cmd=[], pid=1, started_at=time.time(), finished_at=None,
+        returncode=None, error=None,
+    )
+    rdma_perf._reader_thread(job, _FakeProc([
+        " #bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]",
+        " 65536      21328            0.00               5.59                0.010665"]))
+    assert (job.final_bw_peak_gbps, job.final_bw_avg_gbps) == (None, 5.59)
+
+
 def test_reader_thread_parses_lat_data_row():
     job = rdma_perf.PerftestJob(
         job_id="t2", role="client", test="send_lat", tool="/u/x",

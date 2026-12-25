@@ -314,7 +314,7 @@ def _cards_of(route: Dict[str, Any]) -> List[str]:
 
 def _used_networks(routes: List[Dict[str, Any]]) -> List[Tuple[ipaddress.IPv4Network, str]]:
     """(network, who has it) of the routes and of the addresses, as a card that
-    is down has no routes. Without default routes."""
+    is down has no routes. The largest first, without default routes."""
     used = []
     for route in routes:
         net = _network_for_cidr(route.get("dst") or "")
@@ -324,7 +324,7 @@ def _used_networks(routes: List[Dict[str, Any]]) -> List[Tuple[ipaddress.IPv4Net
     for card, seen in (_all_addresses() or {}).items():
         nets = [_network_for_cidr(a["cidr"]) for a in seen["addresses"]]
         used += [(net, card) for net in nets if net is not None]
-    return list(dict.fromkeys(used))
+    return sorted(dict.fromkeys(used), key=lambda one: one[0].prefixlen)
 
 
 # ─────────────────────────────────────────── auto-pick subnets
@@ -514,16 +514,17 @@ def validate_user_ips(
                 break
         # The proposed network must not overlap a different
         # iface's route (would steal traffic).
-        for net, card in used:
-            if card != iface and net.overlaps(iface_addr.network):
-                issues.append({
-                    "iface": iface, "cidr": cidr,
-                    "severity": "error",
-                    "message": (
-                        f"overlaps route {net} on {card}: this server uses "
-                        f"that network already. Pick another one"
-                    ),
-                })
+        hit = next((f"{net} on {card}" for net, card in used
+                    if card != iface and net.overlaps(iface_addr.network)), None)
+        if hit:
+            issues.append({
+                "iface": iface, "cidr": cidr,
+                "severity": "error",
+                "message": (
+                    f"overlaps route {hit}: this server uses "
+                    f"that network already. Pick another one"
+                ),
+            })
 
     has_error = any(i["severity"] == "error" for i in issues)
     return {"ok": not has_error, "issues": issues}
