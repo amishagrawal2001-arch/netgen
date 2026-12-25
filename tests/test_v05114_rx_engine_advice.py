@@ -95,10 +95,12 @@ def _advice_on_normal_nic(receiver="/usr/local/bin/rx_worker", pages=1024):
     return r.get_json()
 
 
-def test_advice_endpoint_returns_dpdk_on_normal_nic():
-    """Standard non-Mellanox NIC → recommended=dpdk."""
+def test_advice_endpoint_does_not_promise_dpdk_on_normal_nic():
+    """rx_worker asked other cards for features that only NVIDIA's have, and
+    ended. The advice was that it is reliable there."""
     body = _advice_on_normal_nic()
-    assert body["recommended"] == "dpdk"
+    assert body["recommended"] == "scapy"
+    assert "may not start on this card" in body["reason"]
     assert body["bifurcated_mellanox"] is False
 
 

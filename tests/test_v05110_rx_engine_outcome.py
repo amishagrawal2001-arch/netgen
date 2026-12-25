@@ -49,9 +49,9 @@ def test_scapy_stream_returns_no_op_outcome():
 def test_dpdk_stream_with_unresolvable_pci_bdf_falls_back():
     """The srv06 case: rx_engine='dpdk' but iface_to_pci_bdf
     returns None (kernel-bound iface that doesn't expose its
-    device symlink, OR iface that's already vfio-bound — both
-    leave us without a BDF unless the operator passes
-    rx_pci_bdf explicitly). Outcome must explain WHY."""
+    device symlink, OR iface that's already vfio-bound and whose
+    name nobody noted). Outcome must explain WHY, and what to do
+    in the client."""
     from run_tgen_server import _maybe_start_dpdk_rx_for_stream
 
     with patch("utils.nic_counters.iface_to_pci_bdf", return_value=None):
@@ -62,13 +62,13 @@ def test_dpdk_stream_with_unresolvable_pci_bdf_falls_back():
         )
     assert result["requested"] is True
     assert result["actual"] == "scapy"
-    assert "pci_bdf" in result["reason"].lower()
-    assert "ens2f1np1" in result["reason"]
+    assert "doesn't know which card ens2f1np1 is" in result["reason"]
+    assert "Setup DPDK" in result["reason"]
 
 
 def test_dpdk_stream_with_missing_binary_falls_back():
     """rx_worker binary not on $PATH → FileNotFoundError →
-    fallback with a hint pointing at install_dpdk.sh."""
+    fallback with the hint to install DPDK again."""
     from run_tgen_server import _maybe_start_dpdk_rx_for_stream
 
     fake_registry = MagicMock()
@@ -91,7 +91,8 @@ def test_dpdk_stream_with_missing_binary_falls_back():
         )
     assert result["requested"] is True
     assert result["actual"] == "scapy"
-    assert "install_dpdk" in result["reason"].lower()
+    assert "rx_worker" in result["reason"]
+    assert "install DPDK again" in result["reason"]
     assert result["pid"] is None
 
 
