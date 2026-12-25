@@ -69,3 +69,28 @@ w._update_iface_icon_for_operstate(SERVERS[1].url, "ens1f0np0", "down")
 say(states=[ports(n)["ens1f0np0"] for n in (0, 1)])
 """)
     assert out["states"] == ["Up", "Down"]
+
+
+def test_the_server_list_shows_whole_names_the_address_and_the_tick_boxes():
+    """The address was "http..." and the tick boxes were cut off."""
+    out = run("""
+from PyQt5.QtWidgets import QStyleOptionViewItem
+t = w.server_tree
+def view():
+    item = t.topLevelItem(0)
+    option = QStyleOptionViewItem()
+    t.itemDelegateForColumn(1).initStyleOption(option, t.indexFromItem(item, 1))
+    need = [t.header().sectionSizeHint(0), 0, t.header().sectionSizeHint(2)]
+    return dict(scrolls=t.horizontalScrollBar().maximum(), shown=option.text,
+                keeps=item.text(1), url=SERVERS[0].url,
+                whole=[t.columnWidth(c) >= need[c] for c in (0, 2)],
+                address=t.columnWidth(1) >= 60)
+t.collapseAll(); pump(.5); say(closed=view())
+t.topLevelItem(0).setExpanded(True); pump(.6); say(open=view())
+w.update_server_tree(); pump(.3); say(again=view())
+""")
+    for when in ("closed", "open", "again"):
+        seen = out[when]
+        assert seen["scrolls"] == 0 and all(seen["whole"]) and seen["address"]
+        assert seen["keeps"] == seen["url"]
+        assert seen["shown"] == seen["url"].split("//")[1]

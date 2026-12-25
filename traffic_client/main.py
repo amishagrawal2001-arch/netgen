@@ -350,11 +350,11 @@ class TrafficGeneratorClient(
             }
         """)
         self.top_section.addWidget(self.tab_widget)
-        # Wide enough for the names of the ports. The width that the user
+        # Wide enough for the ports and the server's address. The width that the user
         # gives it is kept for the next start (_restore_window_layout).
         self.top_section.setStretchFactor(0, 0)
         self.top_section.setStretchFactor(1, 1)
-        self.top_section.setSizes([310, 1130])
+        self.top_section.setSizes([350, 1090])
 
         self.main_layout.addWidget(self.top_section)
 

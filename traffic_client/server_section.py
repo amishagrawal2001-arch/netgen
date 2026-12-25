@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (
     QHeaderView, QRadioButton, QGroupBox, QGridLayout, QTabWidget, QScrollArea, QCheckBox,
     QInputDialog, QSplitter, QAction, QMenu, QAbstractItemView, QSizePolicy, QTreeWidget,
     QTreeWidgetItem, QTextEdit, QSpacerItem, QFileDialog, QMessageBox,
-    QFrame
+    QFrame, QStyledItemDelegate
 )
 from PyQt5.QtGui import QIcon, QPixmap, QColor, QFont
 from PyQt5.QtCore import Qt, QSize, QTimer
@@ -17,6 +17,16 @@ from PyQt5.QtCore import Qt, QSize, QTimer
 
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
+
+
+class _AddressDelegate(QStyledItemDelegate):
+    """Shows a server's address without "http://", so that the part that
+    differs is seen in a narrow column. The item keeps the whole address."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.text = option.text.split("://")[-1]
+        option.textElideMode = Qt.ElideMiddle
 
 
 def _is_internal_iface(name: str) -> bool:
@@ -224,10 +234,8 @@ class TrafficGenClientServerSection():
         # Add tree with spacing
         layout.addWidget(self.server_tree, 1)  # Stretch factor for tree to take available space
 
-        # Adjust column widths — keep TG ID compact so the address column has room
-        self.server_tree.setColumnWidth(0, 90)   # Icon + short id like "TG 0"
-        self.server_tree.setColumnWidth(1, 260)  # Initial width; column is set to Stretch
-        self.server_tree.setColumnWidth(2, 60)   # "Select" header is short
+        self.server_tree.setItemDelegateForColumn(1, _AddressDelegate(self.server_tree))
+        self.server_tree.expanded.connect(self._fit_server_tree_columns)
         # Address column needs a healthy minimum so the header isn't clipped at narrow splitter widths
         header.setMinimumSectionSize(60)
 
@@ -334,11 +342,13 @@ class TrafficGenClientServerSection():
 
         # Populate server tree with current servers and ports
         self.update_server_tree()
-        
-        # Set column widths after tree is populated (ensures they're applied)
-        self.server_tree.setColumnWidth(0, 90)
-        self.server_tree.setColumnWidth(1, 260)
-        self.server_tree.setColumnWidth(2, 60)
+
+    def _fit_server_tree_columns(self, *_):
+        """Whole names and the "Select" boxes; the address gets the rest."""
+        for column, most in ((0, 180), (2, 100)):
+            self.server_tree.resizeColumnToContents(column)
+            if self.server_tree.columnWidth(column) > most:
+                self.server_tree.setColumnWidth(column, most)
 
     def _debounced_selection_changed(self):
         """Debounced wrapper for selection change handler to prevent rapid-fire updates."""
@@ -1994,11 +2004,6 @@ class TrafficGenClientServerSection():
         # Restore signals after tree is rebuilt and selection is restored
         self.server_tree.blockSignals(False)
         
-        # Ensure column widths are maintained after update
-        self.server_tree.setColumnWidth(0, 180)
-        self.server_tree.setColumnWidth(1, 200)
-        self.server_tree.setColumnWidth(2, 75)
-        
         # v0.5.388 (audit devices-tab D5): restore expanded chassis
         # + selection + scroll position captured above. Restore
         # order matters: expand first (changes item heights), then
@@ -2010,6 +2015,7 @@ class TrafficGenClientServerSection():
                     _it.setExpanded(True)
         except Exception:
             pass
+        self._fit_server_tree_columns()
         # v0.5.388 (D5): re-select the previously-selected item if
         # it still exists. Preserves the operator's current
         # selection through routine refreshes.
