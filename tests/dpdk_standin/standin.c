@@ -16,7 +16,9 @@
  *  CARD_MEMORY_MB=n    huge pages for packet buffers
  *  CARD_GBPS=n         speed of the line, else endless
  *  CARD_FREES=n        it gives back send descriptors in groups of n
- *  CARD_LINK_AFTER=s   the link comes up so many seconds after the start
+ *  CARD_LINK_AFTER=s   the link comes up so many seconds after the start, what
+ *                      arrives before that is lost
+ *  CARD_FULL_AFTER=s   after so many seconds it takes no more frames to send
  *  CARD_TX=file        gets the sent frames with their times (pcap)
  *  CARD_RX=file        frames that arrive (pcap), CARD_RX_PPS=n of them a second
  *  CARD_LOG=file       gets what the program did, one line each
@@ -116,6 +118,7 @@ void rte_delay_us_block(unsigned int us)
     while ((now = rte_get_timer_cycles()) < end)
         if (end - now > 1500000) nanosleep(&(struct timespec){0, 1000000}, NULL);
 }
+void rte_delay_us_sleep(unsigned int us) { rte_delay_us_block(us); }
 void rte_pause(void) { nanosleep(&(struct timespec){0, 20000}, NULL); }
 
 /* ---- checksums ---- */
@@ -528,6 +531,8 @@ uint16_t rte_eth_tx_burst(uint16_t port_id, uint16_t q, struct rte_mbuf **pkts, 
     const uint32_t max_len = longest();
     uint64_t now = rte_get_timer_cycles();
     unsigned size = tx_descs[q], left = 0;
+    const double full_after = setting("CARD_FULL_AFTER", 0);
+    if (full_after > 0 && now > started + (uint64_t)(full_after * 1e9)) n = 0;
     while (left < ring[q].used && ring[q].leaves[(ring[q].first + left) % size] <= now) left++;
     left -= left % group;
     ring[q].first = (ring[q].first + left) % size; ring[q].used -= left;
@@ -566,6 +571,7 @@ uint16_t rte_eth_rx_burst(uint16_t port_id, uint16_t q, struct rte_mbuf **pkts, 
     if (!is_started || q >= nb_rxq) wrong("read from a queue that is not there");
     pthread_mutex_lock(&lock);
     uint64_t due = (uint64_t)((double)(rte_get_timer_cycles() - started) / 1e9 * setting("CARD_RX_PPS", 1000));
+    while (rte_get_timer_cycles() < link_since && arrived < nb_frames && arrived < due) arrived++;
     while (arrived < nb_frames && arrived < due && k < n && queue_of(frames[arrived], frame_len[arrived]) == q) {
         const uint8_t *b = frames[arrived]; uint32_t len = frame_len[arrived++];
         if (len > longest() || len > mtu + 18) { stats.ierrors++; continue; }

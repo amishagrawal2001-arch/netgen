@@ -1,5 +1,6 @@
 """What the DPDK receiver (rx_worker.c) counts. The real program runs with the
 stand-in for DPDK and the card in dpdk_standin/."""
+import json
 import signal
 import sys
 from pathlib import Path
@@ -107,3 +108,31 @@ def test_the_filter_counts_its_own_packets():
     for run in runs:
         summary = run.stop(after=0.6).summary
         assert (summary["rx_pkts"], summary["matched_pkts"]) == (40, 10)
+
+
+def test_it_says_when_the_port_can_receive():
+    """The server starts the sender then. A card gets its link only some time
+    after the start, and what is sent before that is not lost by the network."""
+    late, ready = receive(FLOWS, dict(link_after=0.7)), receive(FLOWS)
+    late.stop(after=1.5), ready.stop(after=1.2)
+    launched = "rx_worker[one] launched 1 queue worker(s) on port 0, link="
+    assert f"{launched}down\n" in late.err and "\nrx_worker[one] link=up\n" in late.err
+    assert f"{launched}up\n" in ready.err and "link=down" not in ready.err
+    assert late.summary["rx_pkts"] < ready.summary["rx_pkts"] == 200
+
+
+def test_a_port_without_a_link_says_so_every_second():
+    run = receive(FLOWS, dict(link_after=60)).stop(after=2.3)
+    beats = [json.loads(line) for line in run.out.splitlines() if '"ts"' in line]
+    assert run.rc == 0 and len(beats) == 2 and {beat["link"] for beat in beats} == {"down"}
+    assert beats[1]["ts"] - beats[0]["ts"] == pytest.approx(1, abs=0.4)
+
+
+@pytest.mark.parametrize("size, vlan, queues, counted", (
+    (9000, None, 2, 70), (1600, 7, 2, 70), (1522, 7, 6, 20), (64, None, 6, 20)))
+def test_long_frames_get_fewer_queues_when_there_is_little_memory(size, vlan, queues, counted):
+    """None of them was counted, and the stream had 100 % loss."""
+    run = receive(LONG, dict(memory_mb=300), queues=6, frame_size=size,
+                  **({"vlan": vlan} if vlan else {})).stop(after=1.2)
+    assert configured(run)[0].startswith(f"configure rxq={queues} ")
+    assert run.summary["rx_pkts"] == counted, run.err

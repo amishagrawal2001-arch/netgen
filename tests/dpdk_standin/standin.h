@@ -55,6 +55,7 @@ uint64_t rte_get_timer_cycles(void);
 #define rte_get_tsc_hz rte_get_timer_hz
 #define rte_get_tsc_cycles rte_get_timer_cycles
 void rte_delay_us_block(unsigned int us);
+void rte_delay_us_sleep(unsigned int us);
 void rte_pause(void);
 #define rte_memcpy memcpy
 

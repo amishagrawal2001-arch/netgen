@@ -219,3 +219,31 @@ def test_what_the_server_passes_is_still_taken():
     """The nearest good value is used for these, they are not refused."""
     run = send(size=10, burst=5000, pps=1000, duration=1, src_ip_count=0, vlan=0, cores=2).end()
     assert run.final == (1000, 0) and lengths(run) == {60}
+
+
+@pytest.mark.parametrize("option, value", (
+    ("src_ip", "999.1.1.1"), ("dst_ip", ""), ("src_mac", "zz:00:00:00:00:02"), ("dst_mac", "2")))
+def test_a_bad_address_ends_with_the_name_of_the_option(option, value):
+    """It printed how to call the program, and the user saw "exit code 1"."""
+    run = send(**{option: value}).end()
+    assert run.rc == 1 and not run.frames
+    assert run.err.endswith(f"invalid --{option.replace('_', '-')}: {value}\n")
+
+
+def test_it_says_how_many_packets_were_due():
+    """A card that takes none any more was only seen from a count that rose by
+    one a second."""
+    runs = {name: send(dict(stop_after=4.5, **card), pps=pps) for name, card, pps in (
+        ("full", dict(full_after=1.5), 1000), ("free", {}, 1000), ("flood", dict(gbps=1), 0))}
+    lines = {name: [(int(m[1]), int(m[2])) for m in re.finditer(
+        r"^STAT stream=\S+ tx=(\d+) .* due=(\d+)$", run.end().out, re.M)] for name, run in runs.items()}
+    assert [due for _, due in lines["full"]] == pytest.approx([1000, 2000, 3000, 4000], rel=0.02)
+    assert len({sent for sent, _ in lines["full"][1:]}) == 1
+    assert all(sent == pytest.approx(due, rel=0.02) for sent, due in lines["free"])
+    assert {due for _, due in lines["flood"]} == {0}
+
+
+def test_no_more_is_due_than_the_duration_allows():
+    run = send(pps=100, duration=2).end()
+    assert run.final == (200, 0)
+    assert max(int(due) for due in re.findall(r" due=(\d+)", run.out)) <= 200
