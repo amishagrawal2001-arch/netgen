@@ -65,6 +65,15 @@ def ospf_after_edit(stored, new):
     return config
 
 
+def ospf_before_new_address(device, af):
+    """`device` is about to get an `af` address in the device table. If it has
+    none yet, OSPF is off for `af` only for that reason: turn it on, as IS-IS
+    does (_isis_before_new_address)."""
+    config, flag = protocol_config(device, "OSPF"), f"{af.lower()}_enabled"
+    if config.get(flag) is False and not str(device.get(af) or "").strip():
+        config[flag] = True
+
+
 class OSPFHandler:
     """Handler class for OSPF-related functionality in DevicesTab."""
     

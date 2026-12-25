@@ -23,7 +23,8 @@ from utils.devices_tab_bgp import (
     BGPHandler, CONFIG_KEYS, active_families, agrees_to_all, bgp_after_edit, config_to_send,
     families_on_server, flatten_protocols, is_pending_removal, keep_pending_removals,
     list_removed_families, protocol_config, protocols_to_send, real_config, say_marked_for_removal)
-from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
+from utils.devices_tab_ospf import (
+    OSPFHandler, ospf_after_edit, ospf_before_new_address, ospf_shown)
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler, move_dhcp_pools
 from utils.devices_tab_vxlan import VXLANHandler
@@ -8289,6 +8290,15 @@ class DevicesTab(QWidget):
                         bool(existing_ospf.get("ipv6_enabled", "ipv6" in active_families(
                             device_info, "OSPF", existing_ospf)))
                     )
+                # Off because the device has no such address: tick it when it
+                # gets one in this dialog.
+                for _tick, _ospf_tick, _addr in (
+                    (dialog.ipv4_checkbox, dialog.ospf_toggle_ipv4, ipv4),
+                    (dialog.ipv6_checkbox, dialog.ospf_toggle_ipv6, ipv6),
+                ):
+                    if not _addr:
+                        _tick.toggled.connect(
+                            lambda on, _ospf_tick=_ospf_tick: on and _ospf_tick.setChecked(True))
 
             # Pre-fill ISIS fields similarly.
             if isis_on:
@@ -11821,6 +11831,7 @@ class DevicesTab(QWidget):
                     if device.get("device_id") == device_id:
                         if key in ("IPv4", "IPv6") and new_value:
                             ISISHandler._isis_before_new_address(device, key)
+                            ospf_before_new_address(device, key)
                         device[key] = new_value
                         if key == "IPv4 Gateway":
                             device["Gateway"] = new_value
