@@ -6,6 +6,7 @@ from typing import Optional
 from scapy.all import (
     Ether, Dot1Q, IP, IPv6, UDP, BOOTP, DHCP, DNS, DNSQR, Raw
 )
+from utils.stream_input import hex_bytes
 from scapy.layers.dhcp6 import (
     DHCP6_Solicit, DHCP6OptClientId, DHCP6OptElapsedTime,
     DHCP6OptIA_NA, DHCP6OptOptReq, DHCP6OptUserClass
@@ -39,6 +40,16 @@ def _eui64_from_mac(mac_str: str) -> str:
     eui = b[:3] + b'\xff\xfe' + b[3:]
     words = [f"{(eui[i] << 8) | eui[i+1]:x}" for i in range(0, 8, 2)]
     return "2001:db8::" + ":".join(words)
+
+def payload_pattern(stream_data) -> bytes:
+    """What fills the frame when the payload is a pattern; empty for zeros.
+    Raises ValueError for a text that isn't hex."""
+    kind = ((stream_data.get("protocol_selection") or {}).get("Payload")
+            or stream_data.get("Payload"))
+    if kind != "Pattern":
+        return b""
+    payload = (stream_data.get("protocol_data") or {}).get("payload") or {}
+    return hex_bytes(payload.get("payload_data"))
 
 def _choose_udp_ports(udp_pd: dict, overrides: dict, default_s: int, default_d: int):
     sport = default_s
@@ -241,6 +252,8 @@ def build_udp_l4(base_pkt, stream_data, pkt_cfg,
 
     if stream_data.get("simulate_dns"):
         l4payload = DNS(rd=1, qd=DNSQR(qname="fuzzed.test"))
+    elif payload_pattern(stream_data):
+        l4payload = Raw(b"")        # _apply_frame_size() fills the frame with it
     else:
         payload_hex = (payload_pd.get("payload_data") or "").replace(" ", "")
         try:

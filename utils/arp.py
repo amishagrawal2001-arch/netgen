@@ -25,6 +25,7 @@ Returns a Scapy packet: Ether(/Dot1Q)/ARP
 """
 
 from scapy.layers.l2 import Ether, ARP, Dot1Q
+from utils.stream_input import is_zero_mac
 
 # v0.5.262 (audit ARP-9): scapy imports for IPv6 NDP. Kept inside the
 # module — the ARP-only path doesn't touch these classes.
@@ -90,7 +91,10 @@ def generate_arp_packet(stream_data):
     else:
         eth_dst_default = target_mac or "ff:ff:ff:ff:ff:ff"
 
-    eth_dst = _pick(mac_pd.get("mac_destination_address"), stream_data.get("mac_destination_address"),
+    # A field that nobody has filled in holds zeros.
+    eth_dst = _pick(*(mac for mac in (mac_pd.get("mac_destination_address"),
+                                      stream_data.get("mac_destination_address"))
+                      if not is_zero_mac(mac)),
                     default=eth_dst_default)
 
     # Optional VLAN

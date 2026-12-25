@@ -12,6 +12,7 @@ import re
 SAME = "Same as TX Port"
 PAIRS = "Each other, in pairs"
 NO_MAC = "00:00:00:00:00:00"
+BROADCAST = "ff:ff:ff:ff:ff:ff"
 
 _WITH_TG = re.compile(r"\s*TG\s*(\d+)\s*-\s*(.*)", re.IGNORECASE)
 _COUNTING = ("Increment", "Decrement")
@@ -94,17 +95,19 @@ def for_server(stream, tx):
 
 # --------------------------------------------------------------- MAC addresses
 
-def mac_in(servers, port):
-    """The MAC of a port in the lists that the client has from its servers,
-    "" when it is not there"""
+def port_in(servers, port):
+    """What the client knows about a port from the lists of its servers: MAC,
+    MTU, speed ... {} when it is not there"""
     tg, name = split_port(port)
-    for server in servers or ():
-        if str(server.get("tg_id", "0")) == tg:
-            for one in server.get("interfaces") or ():
-                if isinstance(one, dict) and one.get("name") == name:
-                    mac = str(one.get("mac_address") or "").strip().lower()
-                    return "" if mac == NO_MAC else mac
-    return ""
+    return next((one for server in servers or () if str(server.get("tg_id", "0")) == tg
+                 for one in server.get("interfaces") or ()
+                 if isinstance(one, dict) and one.get("name") == name), {})
+
+
+def mac_in(servers, port):
+    """Its MAC, "" when nobody knows it"""
+    mac = str(port_in(servers, port).get("mac_address") or "").strip().lower()
+    return "" if mac == NO_MAC else mac
 
 
 def _number(text, least=1):
@@ -232,10 +235,12 @@ def _exchange(values):
 
 
 def _turn_round(stream):
-    """The way back: MAC and IP addresses and ports the other way round."""
+    """The way back: MAC and IP addresses and ports the other way round. What
+    goes to all does that both ways."""
     data = stream.get("protocol_data") or {}
     for section in ("mac", "ipv4", "ipv6", "tcp", "udp", "rocev2"):
-        if isinstance(data.get(section), dict):
+        if isinstance(data.get(section), dict) and str(
+                data[section].get("mac_destination_address")).lower() != BROADCAST:
             data[section] = _exchange(data[section])
     if isinstance(stream.get("override_settings"), dict):
         stream["override_settings"] = _exchange(stream["override_settings"])

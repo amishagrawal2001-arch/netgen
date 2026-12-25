@@ -1575,6 +1575,28 @@ def _cards_with_dpdk():
     return rows
 
 
+def _why_not_built(stream_data):
+    """Why Scapy can't build the packets of a stream, or None."""
+    from multithreaded_traffic_gen import check_packets
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_rdma(stream_data):
+        return None         # it sends no packets of ours
+    try:
+        check_packets(stream_data)
+    except Exception as exc:
+        why = str(exc)
+        limits = re.search(r"field ('\w+').*?(requires [^']+)", why, re.S)  # of Scapy
+        no_number = re.search(r"invalid literal for int.*: ('.*')", why)
+        if limits:
+            why = " ".join(limits.groups())
+        elif no_number:
+            why = "a number is missing" if no_number[1] == "''" else \
+                f"{no_number[1]} is no number"
+        return (f"The packets can't be built: {why.rstrip('.')}. "
+                f"Open the stream with Edit and check its fields.")
+    return None
+
+
 def _engine_or_refusal(stream_data, interface, stream_name):
     """What sends a stream, as fields for the answer, and None. Or None and the
     entry of "refused_streams" for one that can't start. Sets where it is
@@ -1588,6 +1610,8 @@ def _engine_or_refusal(stream_data, interface, stream_name):
             why = str(exc)
         except Exception as exc:
             logging.warning(f"[DPDK] pre-flight unavailable: {exc}")
+    if not why and engine["actual_engine"] == "scapy":
+        why = _why_not_built(stream_data)
     if not why:
         return engine, None
     logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
@@ -2589,12 +2613,14 @@ def stream_stats():
                 or protocol_selection.get("dpdk_enable")
                 or str(stream_data.get("engine") or "").strip().lower() == "dpdk"
             )
-            try:
-                dpdk_tx_cores = int(stream_data.get("dpdk_tx_cores") or 1)
-                if dpdk_tx_cores < 1:
-                    dpdk_tx_cores = 1
-            except (ValueError, TypeError):
-                dpdk_tx_cores = 1
+            dpdk_tx_cores = 1
+            if dpdk_enable:
+                from utils.dpdk_tx_worker import resolve_actual_tx_cores
+                try:        # the stream does not say it when it is automatic
+                    dpdk_tx_cores, _ = resolve_actual_tx_cores(
+                        stream_data, stream.get("interface"))
+                except ValueError:
+                    pass
 
             # Whether this stream was launched with --enable-timestamps so
             # tx_worker embeds the 16-byte NLAT header at the start of each
@@ -3323,11 +3349,11 @@ def _sending_engine(stream_data, interface):
         if why:
             raise ValueError(why)
         return {"actual_engine": "rdma"}
+    from multithreaded_traffic_gen import engine_for
     from utils.dpdk_bind_safety import held_by_dpdk
     from utils.dpdk_tx_worker import (
-        _iface_to_bdf, dpdk_leaves_out, resolve_actual_tx_cores, resolve_engine,
-        why_not_on_port)
-    engine, reason = resolve_engine(stream_data, interface)
+        _iface_to_bdf, dpdk_leaves_out, resolve_actual_tx_cores, why_not_on_port)
+    engine, reason = engine_for(stream_data, interface)
     out = {"actual_engine": engine}
     if engine == "dpdk":
         cores, picked = resolve_actual_tx_cores(stream_data, interface)

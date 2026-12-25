@@ -262,7 +262,7 @@ def started_with(lab, monkeypatch):      # noqa: F811
 FIELDS = ("src_ip", "dst_ip", "src_port", "dst_port")
 SWEPT = {"ipv4_src_sweep_256": ("src_ip",), "ipv4_dst_sweep_256": ("dst_ip",),
          "udp_src_port_sweep_1k": ("src_port",), "udp_dst_port_sweep_1k": ("dst_port",),
-         "five_tuple_sweep_rss": FIELDS}
+         "five_tuple_sweep_rss": FIELDS, "lag_hash_test": FIELDS[:3]}
 
 
 @pytest.mark.parametrize("key", [t["key"] for t in list_templates()

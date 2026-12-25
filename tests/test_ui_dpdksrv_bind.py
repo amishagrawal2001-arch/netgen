@@ -3,6 +3,7 @@ what is not back afterwards."""
 import os
 import subprocess
 import time
+from types import SimpleNamespace
 
 import pytest
 

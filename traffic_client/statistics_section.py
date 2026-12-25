@@ -7,6 +7,7 @@ import requests
 import logging
 import time as _time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 from widgets.empty_state_overlay import EmptyStateOverlay
 
@@ -602,6 +603,21 @@ def has_timestamps(stream):
                 and stream.get("runtime_engine") not in ("scapy", "rdma"))
 
 
+def latency_ports(streams):
+    """{stream ID: the UDP port that its packets go to}, for the server, which
+    finds the timestamps by it. DPDK sends to 4791 when the stream says 0."""
+    ports = {}
+    for stream in (one for group in streams.values() for one in group):
+        udp = (stream.get("protocol_data") or {}).get("udp") or {}
+        l4 = stream.get("L4") or (stream.get("protocol_selection") or {}).get("L4")
+        try:
+            port = int(udp.get("udp_destination_port") or 0) if l4 == "UDP" else 0
+        except (TypeError, ValueError):
+            port = 0
+        ports[stream.get("stream_id")] = port if 0 < port < 65536 else 4791
+    return ports
+
+
 class StatisticsFetchWorker(QThread):
     """Background worker for fetching statistics to prevent UI blocking."""
 
@@ -615,8 +631,10 @@ class StatisticsFetchWorker(QThread):
     fetch_error = pyqtSignal(dict, str)  # (server, error_message)
     finished = pyqtSignal()  # Signal when all fetches complete
     
-    def __init__(self, servers, fetch_type="both", connection_manager=None, parent=None):
+    def __init__(self, servers, fetch_type="both", connection_manager=None, parent=None,
+                 udp_ports=None):
         super().__init__(parent)
+        self.udp_ports = udp_ports or {}    # from latency_ports()
         self.servers = servers  # List of server dicts
         self.fetch_type = fetch_type  # "interfaces", "streams", or "both"
         self.connection_manager = connection_manager
@@ -669,42 +687,52 @@ class StatisticsFetchWorker(QThread):
                     if response.status_code == 200:
                         stream_stats = response.json().get("active_streams", [])
                         # Annotate each stream with latency stats from the
-                        # server's per-iface sampler. We do one fetch per
-                        # unique iface in the response (cached locally for
-                        # this tick) so a 16-stream / 1-iface test only
-                        # makes a single extra HTTP call. The endpoint is
-                        # idempotent — it lazily starts the sampler on
-                        # first call, then returns cached rolling stats.
-                        # It reads every packet, which costs a Scapy stream on
-                        # the server most of its rate, so only while there is
-                        # something to measure.
+                        # server's sampler of its iface and UDP port. We do
+                        # one fetch per iface and port in the response (cached
+                        # locally for this tick) so a 16-stream / 1-iface test
+                        # with one port only makes a single extra HTTP call.
+                        # The endpoint is idempotent — it lazily starts the
+                        # sampler on first call, then returns cached rolling
+                        # stats. It reads every packet, which costs a Scapy
+                        # stream on the server most of its rate, so only while
+                        # there is something to measure.
                         latency_by_iface = {}
-                        unique_ifaces = {
-                            s.get("interface") for s in stream_stats
+
+                        def sampler_of(s):
+                            sid = s.get("stream_id") or s.get("id")
+                            return s.get("interface"), self.udp_ports.get(sid, 4791)
+
+                        wanted = dict.fromkeys(
+                            sampler_of(s) for s in stream_stats
                             if s.get("interface") and has_timestamps(s)
                             and str(s.get("status")).lower() == "running"
-                        }
-                        self._stop_measuring(server_address, unique_ifaces)
-                        for iface in unique_ifaces:
+                        )
+                        self._stop_measuring(server_address, {iface for iface, _ in wanted})
+                        def ask(one):
                             if self._should_stop:
-                                break
+                                return
+                            iface, udp_port = one
                             self._measured.add((server_address, iface))
                             try:
-                                url = f"{server_address}/api/latency/stats?iface={iface}"
+                                url = (f"{server_address}/api/latency/stats"
+                                       f"?iface={iface}&udp_port={udp_port}")
                                 if self.connection_manager:
                                     lat_resp = self.connection_manager.get(url, timeout=2)
                                 else:
                                     lat_resp = requests.get(url, timeout=2)
                                 if lat_resp.status_code == 200:
-                                    latency_by_iface[iface] = lat_resp.json()
+                                    latency_by_iface[one] = lat_resp.json()
                             except Exception:
                                 # Sampler unavailable / endpoint missing on
                                 # an older server — leave the cell as "—"
                                 # rather than failing the whole stats poll.
                                 pass
+
+                        if wanted:      # each UDP port is a request of its own
+                            with ThreadPoolExecutor(min(8, len(wanted))) as several:
+                                list(several.map(ask, wanted))
                         for s in stream_stats:
                             s["_asked_at"] = asked_at
-                            iface = s.get("interface")
                             if not has_timestamps(s):
                                 continue
                             sid = s.get("stream_id") or s.get("id") or ""
@@ -712,8 +740,8 @@ class StatisticsFetchWorker(QThread):
                                 # It has ended and keeps its last value.
                                 s["_latency"] = self._latencies.get((server_address, sid))
                                 continue
-                            if iface and iface in latency_by_iface:
-                                iface_blob = latency_by_iface[iface]
+                            if sampler_of(s) in latency_by_iface:
+                                iface_blob = latency_by_iface[sampler_of(s)]
                                 # v0.3.5: prefer the per-stream
                                 # snapshot when the server returns
                                 # one for this stream's ID. Pre-
@@ -1308,7 +1336,8 @@ class TrafficGenClientStatisticsSection():
         self._stats_worker = StatisticsFetchWorker(
             online_servers,
             fetch_type="both",
-            connection_manager=getattr(self, 'connection_manager', None)
+            connection_manager=getattr(self, 'connection_manager', None),
+            udp_ports=latency_ports(getattr(self, "streams", None) or {})
         )
         # CRITICAL: Qt-parent ownership. Without this, the next polling
         # cycle's `self._stats_worker = StatisticsFetchWorker(...)` drops
@@ -2226,7 +2255,8 @@ class TrafficGenClientStatisticsSection():
         self._poll_worker = StatisticsFetchWorker(
             servers_to_poll,
             fetch_type="streams",
-            connection_manager=getattr(self, 'connection_manager', None)
+            connection_manager=getattr(self, 'connection_manager', None),
+            udp_ports=latency_ports(getattr(self, "streams", None) or {})
         )
         # Permanent keepalive — see _keepalive_worker in menu_actions.py.
         if hasattr(self, "_keepalive_worker"):

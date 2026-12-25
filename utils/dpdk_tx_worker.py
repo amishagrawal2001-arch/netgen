@@ -976,7 +976,7 @@ def run_stream(
                 LOG.error("[dpdk] This is a known issue with some Broadcom NICs (vendor 14e4)")
                 LOG.error("[dpdk] The error 'Failed to allocate stats cache table' indicates a firmware/driver issue.")
                 LOG.error("[dpdk] Automatically falling back to Scapy backend...")
-                LOG.error("[dpdk] Note: To permanently use Scapy, uncheck 'Use DPDK' in the stream configuration")
+                LOG.error("[dpdk] Note: To permanently use Scapy, choose 'Send with: Scapy' in the stream")
     else:
         LOG.info("[dpdk] stream '%s' (id=%s) finished successfully, rc=%s", stream_name, stream_id, rc)
     
@@ -1495,19 +1495,24 @@ def _resolve_count_flags(stream_data: Dict[str, Any]) -> list:
     pd = stream_data.get("protocol_data") or {}
     udp = pd.get("udp") or {}
     ipv4 = pd.get("ipv4") or {}
+
+    def counts(section, on, count):
+        """0 when the tick or the mode is off, as in the window and for Scapy.
+        A stream without one counts."""
+        return 0 if section.get(on, True) in (False, None, "Fixed") else section.get(count)
     pairs = (
         ("--src-ip-count",
          stream_data.get("src_ip_count"),
-         ipv4.get("ipv4_source_increment_count")),
+         counts(ipv4, "ipv4_source_mode", "ipv4_source_increment_count")),
         ("--dst-ip-count",
          stream_data.get("dst_ip_count"),
-         ipv4.get("ipv4_destination_increment_count")),
+         counts(ipv4, "ipv4_destination_mode", "ipv4_destination_increment_count")),
         ("--src-port-count",
          stream_data.get("src_port_count"),
-         udp.get("udp_source_port_count")),
+         counts(udp, "udp_increment_source_port", "udp_source_port_count")),
         ("--dst-port-count",
          stream_data.get("dst_port_count"),
-         udp.get("udp_destination_port_count")),
+         counts(udp, "udp_increment_destination_port", "udp_destination_port_count")),
     )
     out = []
     for cli_flag, top_val, pd_val in pairs:
