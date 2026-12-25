@@ -2995,6 +2995,11 @@ class TrafficGenClientStatisticsSection():
                 # "loss" that confuses the operator.
                 _diff = tx_rate - rx_rate
                 loss_pct = max(0.0, (_diff / tx_rate) * 100.0)
+                # The receiver counts a packet up to 0.5 s after it was sent.
+                # With so few missing since the start none needs to be lost,
+                # but one sample then says 15 %, and that value would stay.
+                if tx_count - rx_count <= tx_rate * 0.5:
+                    loss_pct = 0.0
                 if stream_id:
                     _latched[stream_id] = loss_pct
             elif stream_id and stream_id in _latched:
@@ -3003,6 +3008,9 @@ class TrafficGenClientStatisticsSection():
                 # until the operator clears stats or restarts the
                 # stream (counter reset above).
                 loss_pct = _latched[stream_id]
+                # All packets of a stream that has ended were received.
+                if rx_count >= tx_count > 0:
+                    loss_pct = 0.0
             else:
                 # Never had a running sample → no honest loss to
                 # report. Renderer shows the muted "—" placeholder.

@@ -223,9 +223,10 @@ def test_x5_hides_only_streams_that_were_just_removed(monkeypatch):
     window = SimpleNamespace(streams={"TG 0 - eth0": [{"stream_id": "a"}],
                                       "TG 1 - eth0": [{"stream_id": "b"}]})
 
-    def shown():
+    def shown(status="Running"):
         kept = stats.TrafficGenClientStatisticsSection._without_removed_streams(
-            window, [{"stream_id": sid} for sid in ("a", "b", "other")])
+            window, [{"stream_id": sid, "status": status}
+                     for sid in ("a", "b", "other")])
         return [s["stream_id"] for s in kept]
 
     assert shown() == ["a", "b", "other"]
@@ -233,6 +234,8 @@ def test_x5_hides_only_streams_that_were_just_removed(monkeypatch):
     assert shown() == ["a", "other"]
     now[0] += 14
     assert shown() == ["a", "other"]
+    now[0] += 200  # the server lists a stream for 5 minutes after its end
+    assert shown("Stopped") == ["a", "other"]
     now[0] += 2  # it still runs: the server did not stop it
     assert shown() == ["a", "b", "other"]
 

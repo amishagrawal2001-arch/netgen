@@ -207,6 +207,29 @@ answer("Running"); wait(rows); say(before=before, after=after, again=rows())
     assert out["again"] == [["b1", "Running"]], "another client started it"
 
 
+def test_packets_on_their_way_are_not_lost():
+    """The receiver counts a little later than the sender: one of two polls
+    showed 15 % loss on a cable that loses nothing, and that value stayed
+    when the stream had ended."""
+    out = run("""
+S = w.stream_statistics_table
+def loss(status, tx, rx, tx_rate, rx_rate):
+    w.update_stream_statistics_table([{
+        "stream_id": "x", "stream_name": "x", "interface": "ens1f0np0",
+        "status": status, "tx_count": tx, "rx_count": rx, "tx_rate": tx_rate,
+        "rx_rate": rx_rate, "flow_tracking_enabled": True}])
+    return S.item(0, 10).text()
+w.poll_stream_stats = w.fetch_and_update_statistics = lambda *a, **k: None; pump(1.5)
+say(late=loss("Running", 3000, 2912, 226.0, 192.8), gone=loss("Running", 3600, 2912, 300.0, 0.0),
+    part=loss("Running", 4200, 3200, 300.0, 150.0), end=loss("Stopped", 4200, 3200, 0.0, 0.0))
+loss("Running", 100, 100, 300.0, 300.0)     # started again
+say(late2=loss("Running", 3000, 2000, 300.0, 200.0), all=loss("Stopped", 3000, 3000, 0.0, 0.0))
+""")
+    assert out["late"] == "0.00%" and out["gone"] == "100.00%"
+    assert out["part"] == out["end"] == "50.00%", "the last value stays"
+    assert out["late2"] == "33.33%" and out["all"] == "0.00%"
+
+
 def test_empty_statistics_say_what_to_do():
     out = run("""
 def hint(table):
