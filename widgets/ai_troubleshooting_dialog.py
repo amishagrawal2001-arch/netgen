@@ -15,6 +15,8 @@ import requests
 import json
 import logging
 
+from widgets.ai_worker import drop, failure, refusal, server_of
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,9 +45,9 @@ class TroubleshootingWorker(QThread):
             if response.status_code == 200:
                 self.finished.emit(response.json())
             else:
-                self.error.emit(f"Server error: {response.status_code}")
+                self.error.emit(refusal(response))
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(failure(e, self.server_url))
 
 
 class AITroubleshootingDialog(QDialog):
@@ -57,7 +59,7 @@ class AITroubleshootingDialog(QDialog):
         self.setMinimumSize(900, 700)
         self.resize(1000, 750)
         
-        self.server_url = getattr(parent, 'server_url', 'http://localhost:5051')
+        self.server_url = server_of(parent)
         self.worker = None
         
         self.setup_ui()
@@ -299,33 +301,7 @@ class AITroubleshootingDialog(QDialog):
 
         QMessageBox.warning(self, "Diagnosis Error", f"Failed to diagnose:\n{error_msg}")
 
-    # v0.5.245-followup (audit AI-*): ensure the QThread worker is stopped
-    # and its signals are disconnected before the dialog goes away.
-    def closeEvent(self, event):
-        """Stop the worker thread cleanly before closing."""
-        worker = getattr(self, "worker", None)
-        if worker is not None:
-            try:
-                if worker.isRunning():
-                    try:
-                        worker.finished.disconnect(self.on_diagnosis_complete)
-                    except (TypeError, RuntimeError):
-                        pass
-                    try:
-                        worker.error.disconnect(self.on_diagnosis_error)
-                    except (TypeError, RuntimeError):
-                        pass
-                    try:
-                        worker.requestInterruption()
-                    except (AttributeError, RuntimeError):
-                        pass
-                    worker.quit()
-                    worker.wait(2000)
-            except RuntimeError:
-                # Worker's C++ object may already be gone.
-                pass
-        super().closeEvent(event)
-
-
-
-
+    def done(self, result):
+        """However the window is closed: a late answer shows nothing more."""
+        drop(self.worker)
+        super().done(result)

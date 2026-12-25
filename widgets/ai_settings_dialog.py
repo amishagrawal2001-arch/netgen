@@ -8,14 +8,69 @@ from PyQt5.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QCheckBox, QComboBox,
     QGroupBox, QMessageBox, QTextEdit, QWidget
 )
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont
 import json
 import os
 import logging
 import requests
 
+from widgets.ai_worker import drop, failure, refusal
+from widgets.scroll_body import scroll_body
+
 logger = logging.getLogger(__name__)
+
+
+class OllamaModelsWorker(QThread):
+    """Asks Ollama for the models that it has"""
+    found = pyqtSignal(list)
+    failed = pyqtSignal(str)
+    
+    def __init__(self, url):
+        super().__init__()
+        self.url = url
+    
+    def run(self):
+        try:
+            response = requests.get(f"{self.url}/api/tags", timeout=3)
+        except Exception as e:
+            self.failed.emit(failure(e, self.url))
+            return
+        try:
+            self.found.emit([m["name"] for m in response.json()["models"] if m.get("name")])
+        except Exception:
+            self.failed.emit(f"There is no Ollama at {self.url}.")
+
+
+class SendSettingsWorker(QThread):
+    """Sends the cloud settings to each server, one after the other"""
+    sent = pyqtSignal(int, list)    # how many took them, why the others did not
+    
+    def __init__(self, servers, payload):
+        super().__init__()
+        self.servers = servers      # [(address, tg_id)]
+        self.payload = payload
+    
+    def run(self):
+        success_count = 0
+        failed_servers = []
+        for server_url, tg_id in self.servers:
+            try:
+                response = requests.post(f"{server_url}/api/ai/settings",
+                                         json=self.payload, timeout=5)
+                answer = response.json() if response.status_code == 200 else {}
+                if response.status_code != 200:
+                    problem = refusal(response)
+                else:
+                    problem = answer.get("message") if answer.get("persisted") is False else None
+            except Exception as e:
+                problem = failure(e, "it")
+            if problem:
+                logger.warning(f"AI settings not sent to TG {tg_id} ({server_url}): {problem}")
+                failed_servers.append(f"TG {tg_id} ({server_url}): {problem}")
+            else:
+                success_count += 1
+        self.sent.emit(success_count, failed_servers)
 
 
 class AISettingsDialog(QDialog):
@@ -33,8 +88,15 @@ class AISettingsDialog(QDialog):
         
         self.settings_file = os.path.expanduser("~/.ostg_ai_settings.json")
         self.settings = self.load_settings()
+        self._models_worker = self._send_worker = None
+        # Not at each letter of the URL that is being typed.
+        self._typed = QTimer(self)
+        self._typed.setSingleShot(True)
+        self._typed.setInterval(700)
+        self._typed.timeout.connect(self.refresh_models)
         
         self.setup_ui()
+        scroll_body(self)   # its rows need more than these 600
     
     def load_settings(self):
         """Load settings from file"""
@@ -45,7 +107,7 @@ class AISettingsDialog(QDialog):
             "cloud_model": "",  # User-selected cloud model (for agent mode)
             "use_local_llm": True,
             "ollama_url": "http://localhost:11434",
-            "ollama_model": "llama2",
+            "ollama_model": "llama3.2:latest",
             "use_local_ml": True,
             "preferred_ai_mode": "local",
             "test_timeout": 300,
@@ -156,7 +218,7 @@ class AISettingsDialog(QDialog):
         
         self.ollama_url = QLineEdit()
         self.ollama_url.setText(self.settings.get("ollama_url", "http://localhost:11434"))
-        self.ollama_url.textChanged.connect(self.refresh_models)  # Refresh when URL changes
+        self.ollama_url.textChanged.connect(lambda _: self._typed.start())  # Refresh when URL changes
         local_layout.addRow("Ollama URL:", self.ollama_url)
         
         # Model selection with dropdown
@@ -164,7 +226,7 @@ class AISettingsDialog(QDialog):
         self.ollama_model = QComboBox()
         self.ollama_model.setEditable(True)  # Allow manual entry if model not in list
         self.ollama_model.setMinimumWidth(250)
-        self.refresh_models()  # Load available models
+        self.ollama_model.setCurrentText(self.settings.get("ollama_model", ""))
         model_layout.addWidget(self.ollama_model)
         
         refresh_btn = QPushButton("🔄 Refresh")
@@ -176,6 +238,12 @@ class AISettingsDialog(QDialog):
         model_widget = QWidget()
         model_widget.setLayout(model_layout)
         local_layout.addRow("Ollama Model:", model_widget)
+        
+        self.ollama_note = QLabel()     # what came out of the last refresh
+        self.ollama_note.setWordWrap(True)
+        self.ollama_note.setStyleSheet("color: #666; font-size: 10pt;")
+        local_layout.addRow("", self.ollama_note)
+        self.refresh_models()  # Load available models
         
         self.use_local_ml = QCheckBox("Enable Local ML (scikit-learn)")
         self.use_local_ml.setChecked(self.settings.get("use_local_ml", True))
@@ -206,9 +274,9 @@ class AISettingsDialog(QDialog):
         button_layout = QHBoxLayout()
         button_layout.addStretch()
         
-        save_btn = QPushButton("Save")
-        save_btn.clicked.connect(self.save_and_close)
-        button_layout.addWidget(save_btn)
+        self.save_btn = QPushButton("Save")
+        self.save_btn.clicked.connect(self.save_and_close)
+        button_layout.addWidget(self.save_btn)
         
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -266,68 +334,49 @@ class AISettingsDialog(QDialog):
     
     def refresh_models(self):
         """Refresh list of available Ollama models"""
-        try:
-            ollama_url = self.ollama_url.text().strip() or "http://localhost:11434"
-            url = f"{ollama_url}/api/tags"
-            
-            # Clear existing items
-            current_text = self.ollama_model.currentText()
-            self.ollama_model.clear()
-            
-            try:
-                response = requests.get(url, timeout=3)
-                if response.status_code == 200:
-                    models_data = response.json()
-                    available_models = [m.get("name", "") for m in models_data.get("models", [])]
-                    
-                    if available_models:
-                        # Add models to dropdown
-                        for model in sorted(available_models):
-                            self.ollama_model.addItem(model)
-                        
-                        # Restore previous selection if it exists
-                        if current_text and current_text in available_models:
-                            self.ollama_model.setCurrentText(current_text)
-                        elif self.settings.get("ollama_model"):
-                            # Try to set from saved settings
-                            saved_model = self.settings.get("ollama_model", "")
-                            if saved_model in available_models:
-                                self.ollama_model.setCurrentText(saved_model)
-                            else:
-                                # Use first available or saved value
-                                self.ollama_model.setCurrentText(available_models[0] if available_models else saved_model)
-                        else:
-                            # Default to first available
-                            if available_models:
-                                self.ollama_model.setCurrentText(available_models[0])
-                        
-                        logger.info(f"Loaded {len(available_models)} Ollama models")
-                    else:
-                        # No models available, add default
-                        self.ollama_model.addItem("llama3.2:latest")
-                        self.ollama_model.setCurrentText("llama3.2:latest")
-                        logger.warning("No Ollama models found, using default")
-                else:
-                    logger.warning(f"Failed to fetch Ollama models: HTTP {response.status_code}")
-                    # Add default models
-                    default_models = ["llama3.2:latest", "llama3.3:latest", "llama2"]
-                    for model in default_models:
-                        self.ollama_model.addItem(model)
-                    if current_text:
-                        self.ollama_model.setCurrentText(current_text)
-            except requests.exceptions.RequestException as e:
-                logger.warning(f"Could not connect to Ollama at {ollama_url}: {e}")
-                # Add default models as fallback
-                default_models = ["llama3.2:latest", "llama3.3:latest", "llama2"]
-                for model in default_models:
-                    self.ollama_model.addItem(model)
-                if current_text:
-                    self.ollama_model.setCurrentText(current_text)
-        except Exception as e:
-            logger.error(f"Error refreshing models: {e}")
-            # Add default as fallback
-            if self.ollama_model.count() == 0:
-                self.ollama_model.addItem("llama3.2:latest")
+        self._typed.stop()
+        drop(self._models_worker)   # asked at another address
+        ollama_url = self.ollama_url.text().strip() or "http://localhost:11434"
+        chosen = self.ollama_model.currentText()
+        self.ollama_note.setText(f"Asking {ollama_url} for its models...")
+        self._models_worker = OllamaModelsWorker(ollama_url)
+        self._models_worker.found.connect(lambda names: self._show_models(names, chosen))
+        self._models_worker.failed.connect(self._show_no_models)
+        self._models_worker.start()
+    
+    def _show_models(self, available_models, chosen):
+        """List the models that Ollama has. ``chosen`` was in the field when
+        they were asked for."""
+        if not available_models:
+            self._show_no_models("Ollama has no model yet.")
+            return
+        current_text = self.ollama_model.currentText()
+        self.ollama_model.clear()
+        self.ollama_model.addItems(sorted(available_models))
+        if current_text != chosen:      # typed in the meantime
+            self.ollama_model.setCurrentText(current_text)
+        else:
+            saved_model = self.settings.get("ollama_model", "")
+            self.ollama_model.setCurrentText(next(
+                (m for m in (chosen, saved_model) if m in available_models), available_models[0]))
+        self.ollama_note.setText(f"Ollama has {len(available_models)} model(s).")
+    
+    def _show_no_models(self, why):
+        """Offer some usual names; the model in the field stays."""
+        current_text = self.ollama_model.currentText()
+        self.ollama_model.clear()
+        self.ollama_model.addItems(["llama3.2:latest", "llama3.3:latest", "llama2"])
+        if current_text:
+            self.ollama_model.setCurrentText(current_text)
+        self.ollama_note.setText(f"{why} The list only has some usual names.")
+        logger.warning(f"No list of Ollama models: {why}")
+    
+    def done(self, result):
+        """However the window is closed: a late answer shows nothing more."""
+        self._typed.stop()
+        drop(self._models_worker)
+        drop(self._send_worker)
+        super().done(result)
     
     def save_and_close(self):
         """Save settings and close"""
@@ -362,8 +411,6 @@ class AISettingsDialog(QDialog):
         # Send settings to all available servers if cloud AI is enabled
         if self.use_cloud_ai.isChecked() and self.openai_key.text().strip():
             try:
-                import requests
-                
                 # Get all available servers
                 server_list = []
                 
@@ -404,79 +451,13 @@ class AISettingsDialog(QDialog):
                     "openai_api_base": self.openai_base_url.text().strip() if self.openai_base_url.text().strip() else None
                 }
                 
-                # Send to all servers
-                success_count = 0
-                failed_servers = []
-                
-                for server in server_list:
-                    server_url = server.get("address", "")
-                    tg_id = server.get("tg_id", "?")
-                    
-                    if not server_url:
-                        continue
-                    
-                    try:
-                        api_url = f"{server_url}/api/ai/settings"
-                        logger.info(f"Attempting to send AI settings to TG {tg_id}: {api_url}")
-                        
-                        response = requests.post(
-                            api_url,
-                            json=payload,
-                            timeout=5
-                        )
-                        
-                        if response.status_code == 200:
-                            answer = response.json()
-                            if answer.get("persisted") is False:
-                                failed_servers.append(f"TG {tg_id} ({server_url}): {answer.get('message')}")
-                                continue
-                            logger.info(f"AI settings sent to TG {tg_id} ({server_url}) successfully")
-                            success_count += 1
-                        elif response.status_code == 404:
-                            logger.warning(f"AI settings endpoint not found (404) for TG {tg_id}. Server may need to be restarted.")
-                            failed_servers.append(f"TG {tg_id} ({server_url}): Endpoint not found (404)")
-                        else:
-                            logger.warning(f"Failed to send AI settings to TG {tg_id}: {response.status_code}")
-                            try:
-                                error_detail = response.json().get("error", response.text[:100])
-                            except Exception:
-                                error_detail = response.text[:100] if hasattr(response, 'text') else "Unknown error"
-                            failed_servers.append(f"TG {tg_id} ({server_url}): {response.status_code} - {error_detail}")
-                    except requests.exceptions.ConnectionError as e:
-                        logger.warning(f"Could not connect to TG {tg_id} ({server_url}): {e}")
-                        failed_servers.append(f"TG {tg_id} ({server_url}): Connection failed")
-                    except Exception as e:
-                        logger.warning(f"Error sending to TG {tg_id} ({server_url}): {e}")
-                        failed_servers.append(f"TG {tg_id} ({server_url}): {str(e)}")
-                
-                # Show summary message
-                if success_count > 0 and not failed_servers:
-                    QMessageBox.information(
-                        self,
-                        "Settings Saved",
-                        f"AI settings have been saved successfully to all {success_count} server(s)."
-                    )
-                elif success_count > 0:
-                    message = f"AI settings saved to {success_count} server(s).\n\n"
-                    message += f"Failed to update {len(failed_servers)} server(s):\n"
-                    message += "\n".join(failed_servers[:5])  # Show first 5 failures
-                    if len(failed_servers) > 5:
-                        message += f"\n... and {len(failed_servers) - 5} more"
-                    QMessageBox.warning(self, "Partial Success", message)
-                elif failed_servers:
-                    message = f"Settings saved locally but failed to update all {len(failed_servers)} server(s):\n\n"
-                    message += "\n".join(failed_servers[:5])  # Show first 5 failures
-                    if len(failed_servers) > 5:
-                        message += f"\n... and {len(failed_servers) - 5} more"
-                    message += "\n\nYou may need to set environment variables on servers manually."
-                    QMessageBox.warning(self, "Server Update Failed", message)
-                else:
-                    QMessageBox.warning(
-                        self,
-                        "No Servers Found",
-                        "Settings saved locally but no servers found to update.\n\n"
-                        "Please ensure servers are configured in the server tree."
-                    )
+                self._send_worker = SendSettingsWorker(
+                    [(server["address"], server.get("tg_id", "?"))
+                     for server in server_list if server.get("address")], payload)
+                self._send_worker.sent.connect(self._show_sent)
+                self.save_btn.setEnabled(False)
+                self.save_btn.setText("Saving...")
+                self._send_worker.start()
             except Exception as e:
                 logger.warning(f"Could not send AI settings to servers: {e}")
                 QMessageBox.warning(
@@ -487,10 +468,40 @@ class AISettingsDialog(QDialog):
                     f"You may need to set environment variables on servers manually:\n"
                     f"OPENAI_API_KEY and OPENAI_API_BASE"
                 )
-        
-        # Show summary message (only if we didn't already show one for server updates)
-        if not (self.use_cloud_ai.isChecked() and self.openai_key.text().strip()):
+                self.accept()
+        else:
             QMessageBox.information(self, "Settings Saved", "AI settings have been saved successfully.")
+            self.accept()
+    
+    def _show_sent(self, success_count, failed_servers):
+        """Say which servers have the settings, and close"""
+        if success_count > 0 and not failed_servers:
+            QMessageBox.information(
+                self,
+                "Settings Saved",
+                f"AI settings have been saved successfully to all {success_count} server(s)."
+            )
+        elif success_count > 0:
+            message = f"AI settings saved to {success_count} server(s).\n\n"
+            message += f"Failed to update {len(failed_servers)} server(s):\n"
+            message += "\n".join(failed_servers[:5])  # Show first 5 failures
+            if len(failed_servers) > 5:
+                message += f"\n... and {len(failed_servers) - 5} more"
+            QMessageBox.warning(self, "Partial Success", message)
+        elif failed_servers:
+            message = f"Settings saved locally but failed to update all {len(failed_servers)} server(s):\n\n"
+            message += "\n".join(failed_servers[:5])  # Show first 5 failures
+            if len(failed_servers) > 5:
+                message += f"\n... and {len(failed_servers) - 5} more"
+            message += "\n\nYou may need to set environment variables on servers manually."
+            QMessageBox.warning(self, "Server Update Failed", message)
+        else:
+            QMessageBox.warning(
+                self,
+                "No Servers Found",
+                "Settings saved locally but no servers found to update.\n\n"
+                "Please ensure servers are configured in the server tree."
+            )
         self.accept()
 
 
