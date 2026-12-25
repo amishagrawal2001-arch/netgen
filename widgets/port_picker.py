@@ -1,19 +1,23 @@
-"""The port of a device: a field to type in, with the list of the server tree.
+"""The port of a device or stream: a field to type in, with the list of the
+server tree.
 
-Add Device takes one or several ports, Edit Device and Paste Device one.
+Add Device and Add Stream take one or several ports, Edit takes one.
 """
 import re
 
 from PyQt5.QtCore import QEvent, QPoint, Qt
 from PyQt5.QtGui import QColor, QPalette
 from PyQt5.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QStyle, QToolButton, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout)
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QStyle, QToolButton,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
 from utils.iface_naming import canonical_iface_key
+from utils.stream_ports import stream_key
+from widgets.l2_emulation_tab import server_name
 
 HINT_STYLE = "color: #6b7280; font-size: 11px;"
+NOT_COUNTED = "not counted"     # the state of a port where a stream is not measured
 _WITH_TG = re.compile(r"TG\s*(\d+)\s*-\s*(.*)", re.IGNORECASE)
 
 
@@ -21,10 +25,11 @@ class Ports:
     """The servers and ports of the server tree when a dialog opens. The tree
     is built again every few seconds, so nothing of it is kept here."""
 
-    def __init__(self, servers=(), selected=(), home=""):
+    def __init__(self, servers=(), selected=(), home="", offline=()):
         self.servers = list(servers)    # [("0", "TG 0 · 192.0.2.10", [(port, state, icon)])]
         self.selected = list(selected)  # "TG 0 - ens1f0" for each port selected there
         self.home = home                # the server of a name without TG, "" if not clear
+        self.offline = set(offline)     # the servers that do not answer now, as "0"
 
     def at_start(self):
         """What a new device gets: the selected ports, or the only one there
@@ -57,13 +62,79 @@ class Ports:
         return list(found), problem
 
 
+def tg_of(window, server):
+    """"TG 0" for a server in the server tree of the main window."""
+    tree = window.server_tree
+    servers = getattr(window, "server_interfaces", None) or []
+    index = tree.indexOfTopLevelItem(server)
+    if 0 <= index < len(servers):
+        return f"TG {servers[index].get('tg_id', '0')}"
+    # update_server_tree() shows it in a widget, not in the item
+    widget = tree.itemWidget(server, 0)
+    label = widget.findChild(QLabel) if widget else None
+    return (label.text().strip() if label else "") or server.text(0).strip()
+
+
+def port_key(window, item):
+    """"TG 0 - ens1" for a port in the server tree, "" for a server."""
+    server = item.parent()
+    if server is None:
+        return ""
+    tg_id, port = tg_of(window, server), item.text(0).replace("• ", "").strip()
+    return f"{tg_id} - {port}" if tg_id and port else ""
+
+
+def known_ports(window, of=""):
+    """What the server tree has now, for a dialog that asks for a port. The
+    server that is selected there comes first, or that of the port `of`."""
+    tree = window.server_tree
+    servers = list(map(tree.topLevelItem, range(tree.topLevelItemCount())))
+    selected = {tg_of(window, item.parent() or item) for item in tree.selectedItems()}
+    if " - " in of:
+        selected = {of.partition(" - ")[0].strip()}
+    elif not selected and len(servers) == 1:
+        selected = {tg_of(window, servers[0])}
+    found, its_ports = [], []
+    for server in sorted(servers, key=lambda one: tg_of(window, one) not in selected):
+        ports = []
+        for port in map(server.child, range(server.childCount())):
+            key, tip = port_key(window, port), port.toolTip(0)
+            state = "down" if tip.endswith(" - Down") else "server offline" if "offline" in tip else ""
+            ports.append((key.partition(" - ")[2], state, port.icon(0)))
+            its_ports += [key] if port.isSelected() else []
+        tg = tg_of(window, server)
+        name = server_name(window, server.text(1)) if server.text(1) else tg
+        found.append((tg.replace("TG ", ""), name, ports))
+    return Ports(found, its_ports,
+                 home=selected.pop().replace("TG ", "") if len(selected) == 1 else "",
+                 offline=[str(one.get("tg_id", "0"))
+                          for one in getattr(window, "server_interfaces", None) or []
+                          if not one.get("online", True)])
+
+
+def show_port_too(window, iface):
+    """The tables have only what is on the ports that are selected in the
+    server tree: select this one with them. (All of it, when none is.)"""
+    tree = getattr(window, "server_tree", None)
+    if not tree or not any(port_key(window, item) for item in tree.selectedItems()):
+        return
+    for server in map(tree.topLevelItem, range(tree.topLevelItemCount())):
+        for port in map(server.child, range(server.childCount())):
+            if port_key(window, port) == iface:
+                port.setSelected(True)
+
+
 class PortField(QLineEdit):
     """Its text is what counts: "TG 0 - ens1f0, TG 0 - ens1f1". The arrow and
-    the Down key open the list."""
+    the Down key open the list. `none` and `one_only` are what the user reads
+    without a port, and with several where one is allowed."""
 
-    def __init__(self, text="", ports=None, several=False, tip=""):
+    def __init__(self, text="", ports=None, several=False, tip="",
+                 none="Choose the port for the device.",
+                 one_only="A device is on one port only."):
         super().__init__(text)
         self.ports, self.several, self._tip = ports or Ports(), several, tip
+        self._none, self._one_only = none, one_only
         self._as_it_was = "" if several else text
         self._list = None
         self.setPlaceholderText("Choose one or more ports" if several else "Choose the port")
@@ -96,8 +167,8 @@ class PortField(QLineEdit):
             return ""       # also when the server does not have it any more
         chosen, problem = self.ports.read(text)
         if problem or not chosen:
-            return problem or "Choose the port for the device."
-        return "" if self.several or len(chosen) == 1 else "A device is on one port only."
+            return problem or self._none
+        return "" if self.several or len(chosen) == 1 else self._one_only
 
     def half_typed(self):
         """(the last name, the port it would be) when the user typed only a
@@ -162,6 +233,59 @@ class PortField(QLineEdit):
         return self._arrow.rect().contains(self._arrow.mapFromGlobal(place))
 
 
+class PortBox(QComboBox):
+    """One port, or one of a few choices that are no port, from the same list
+    as that of PortField. A port is shown as "TG 0 - ens1f0"; its data is the
+    name under which streams are stored."""
+
+    several = False
+
+    def __init__(self):
+        super().__init__()
+        self.ports, self.choices, self._list = Ports(), [], None
+
+    def offer(self, choices, ports, current):
+        """Fill the list and choose `current`. A port that is not in the list
+        (any more) is kept. Sends no signal."""
+        known = [f"TG {tg} - {port}" for tg, _, its_ports in ports.servers
+                 for port, *_ in its_ports]
+        quiet = self.blockSignals(True)
+        self.ports, self.choices = ports, list(choices)
+        self.clear()
+        for text in self.choices:
+            self.addItem(text)
+        for port in known:
+            self.addItem(port, stream_key(port))
+        if current not in self.choices + known:
+            self.addItem(f"{current} (not in the list now)", stream_key(current))
+        self.setCurrentIndex(max(self.findText(current), self.findData(stream_key(current))))
+        self.blockSignals(quiet)
+
+    def text(self):
+        return self.currentText()
+
+    def chosen(self):
+        return [self.currentText()]
+
+    def half_typed(self):
+        return "", ""
+
+    def choose(self, chosen):
+        self.setCurrentIndex(self.findText(chosen[0]))
+
+    def is_arrow_at(self, place):
+        return self.rect().contains(self.mapFromGlobal(place))
+
+    def showPopup(self):
+        self._list = _PortList(self)
+        self._list.open()
+
+    def hidePopup(self):
+        if self._list:
+            self._list.close()
+        super().hidePopup()
+
+
 class _PortList(QFrame):
     """All ports, with a search field. With several to choose it stays open."""
 
@@ -193,7 +317,7 @@ class _PortList(QFrame):
         self.list.itemClicked.connect(lambda row, _column: self._take(row))
         layout.addWidget(self.list)
         self._half_typed = ""   # the port in the field that is searched for
-        self._rows = {}         # {"TG 0 - ens1f0": its row}
+        self._rows = {}         # {"TG 0 - ens1f0": its row}, also of a choice that is no port
         self._servers = []      # [(the row with the name of the server or None, the rows of its ports)]
         self._fill()
         self._nothing = self._heading("No port has this in its name.")
@@ -222,6 +346,10 @@ class _PortList(QFrame):
     def _fill(self):
         servers = self.field.ports.servers
         dark = self.palette().color(QPalette.Base).lightness() < 128
+        for text in getattr(self.field, "choices", ()):
+            row = self._rows[text] = QTreeWidgetItem(self.list, [text])
+            row.setFirstColumnSpanned(True)
+        self._servers.append((None, list(self._rows.values())))
         for tg, name, ports in servers:
             heading = None
             if len(servers) > 1 or not ports:
@@ -236,7 +364,8 @@ class _PortList(QFrame):
                 # Only _take() ticks. Qt would do it too for a click on the box.
                 row.setFlags(row.flags() & ~Qt.ItemIsUserCheckable)
                 row.setToolTip(0, f"TG {tg} - {port}")
-                row.setForeground(1, QColor("#f87171" if dark else "#b91c1c"))
+                row.setForeground(1, QColor(
+                    "#6b7280" if state == NOT_COUNTED else "#f87171" if dark else "#b91c1c"))
             self._rows.update(rows)
             self._servers.append((heading, list(rows.values())))
 
@@ -340,15 +469,17 @@ class _PortList(QFrame):
 
 
 class PastePortDialog(QDialog):
-    """Which port copied devices go to"""
+    """Which port copied devices or streams go to, or with `several` which
+    ports. `texts` are those of PortField."""
 
-    def __init__(self, parent, count, ports):
+    def __init__(self, parent, count, ports, what="device", several=False, **texts):
         super().__init__(parent)
-        self.setWindowTitle("Paste device" if count == 1 else f"Paste {count} devices")
+        self.setWindowTitle(f"Paste {what}" if count == 1 else f"Paste {count} {what}s")
         self.setMinimumWidth(420)
         chosen = ports.at_start()
-        self.port_input = PortField(chosen[0] if len(chosen) == 1 else "", ports)
-        label = QLabel("Paste to port")
+        self.port_input = PortField(chosen[0] if len(chosen) == 1 else "", ports,
+                                    several=several, **texts)
+        label = QLabel("Paste to ports" if several else "Paste to port")
         label.setBuddy(self.port_input)
         layout = QGridLayout(self)
         layout.setVerticalSpacing(14)
@@ -371,3 +502,6 @@ class PastePortDialog(QDialog):
 
     def port(self):
         return self.port_input.chosen()[0]
+
+    def chosen(self):
+        return self.port_input.chosen()
