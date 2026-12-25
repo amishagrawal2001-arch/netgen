@@ -22,10 +22,7 @@ class AddOspfDialog(QDialog):
         # Set window title based on mode
         title = f"Edit OSPF Configuration - {device_name}" if self.edit_mode else f"Add OSPF Configuration - {device_name}"
         self.setWindowTitle(title)
-        # v0.5.205: taller — needs room for the Address Families
-        # group. Pre-fix the dialog was 300px tall; the extra AF
-        # checkboxes push the total past that.
-        self.setFixedSize(420, 380)
+        self.setFixedWidth(420)     # as high as its rows need it
 
         self.layout = QVBoxLayout()
         self.setup_ospf_form()

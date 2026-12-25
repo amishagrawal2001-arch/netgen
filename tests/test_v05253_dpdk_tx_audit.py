@@ -1,6 +1,7 @@
-"""v0.5.253 — DPDK tx_worker audit: 8 correctness fixes across
-``utils/dpdk_tx_worker.py``, ``utils/dpdk_tx_worker_multi.py``,
-``utils/dpdk_bind_safety.py``, and ``utils/dpdk_orphans.py``.
+"""v0.5.253 — DPDK tx_worker audit: correctness fixes across
+``utils/dpdk_tx_worker.py``, ``utils/dpdk_bind_safety.py``, and
+``utils/dpdk_orphans.py``. (DPDK-3 was about several tx_workers for one
+stream; tx_worker has several queues instead.)
 
 Fixes:
 - DPDK-1  Post-run orphan reaper: pattern needs `--` separator AND
@@ -11,15 +12,11 @@ Fixes:
 - DPDK-2  `_resolve_target_pps` Load-% baseline hardcoded to 1 GbE
           (1.25 Mpps at 100%). ~120x low on 100 G, ~480x low on
           400 G. Fix: accept iface + frame_size, use `_compute_line_pps`.
-- DPDK-3  Multi-instance stop used SIGTERM; tx_worker.c only handles
-          SIGINT → hugepage leak. Fix: start_new_session=True at Popen
-          + killpg(SIGINT) with SIGKILL escalation.
 - DPDK-4  vfio-bound iface → sysfs lookup returned None → `-a <bdf>`
           dropped → wrong port selected. Fix: fall back to admin
           bind-history JSON.
-- DPDK-5  Multi-instance skipped LD_LIBRARY_PATH auto-discovery.
-          Fix: extract `resolve_dpdk_ld_library_path()` helper,
-          call from both launchers.
+- DPDK-5  LD_LIBRARY_PATH auto-discovery in its own helper,
+          `resolve_dpdk_ld_library_path()`.
 - DPDK-6  Bind-safety missed VLAN / bond / bridge parents. Fix:
           `_resolve_underlying_ifaces` inspects vlan / bond / brif.
 - DPDK-7  Orphan reaper regex required strict UUID form. Fix:
@@ -34,7 +31,6 @@ import re
 
 REPO = Path(__file__).resolve().parents[1]
 TX = (REPO / "utils" / "dpdk_tx_worker.py").read_text()
-MULTI = (REPO / "utils" / "dpdk_tx_worker_multi.py").read_text()
 BIND = (REPO / "utils" / "dpdk_bind_safety.py").read_text()
 ORPH = (REPO / "utils" / "dpdk_orphans.py").read_text()
 SERVER = (REPO / "run_tgen_server.py").read_text()
@@ -73,19 +69,17 @@ def test_resolve_target_pps_accepts_iface_and_frame_size():
     assert "audit DPDK-2" in sig_body
 
 
-def test_resolve_target_pps_load_percent_uses_line_pps_when_iface_supplied():
+def test_resolve_target_pps_load_percent_uses_line_pps_when_iface_supplied(
+        monkeypatch):
+    from utils import dpdk_tx_worker
     from utils.dpdk_tx_worker import _resolve_target_pps
     sd = {"stream_rate_type": "Load (%)", "stream_load_percentage": 100}
     # Legacy caller (no iface) — falls back to the 1 GbE baseline.
     legacy = _resolve_target_pps(sd)
     assert legacy == 1_250_000
-    # With iface (fake, so `_compute_line_pps` returns the 1 Mpps
-    # safe fallback), the result must differ from the legacy path.
-    # Prove it flows through _compute_line_pps, not the hardcoded
-    # 1.25 Mpps constant.
-    with_iface = _resolve_target_pps(sd, iface="does-not-exist", frame_size=64)
-    assert with_iface != legacy
-    assert with_iface == 1_000_000  # _compute_line_pps safe fallback
+    # With iface it is the real speed of the link.
+    monkeypatch.setattr(dpdk_tx_worker, "_read_link_speed_mbps", lambda port: 100_000)
+    assert _resolve_target_pps(sd, iface="ngt0", frame_size=64) == 148_809_523
 
 
 def test_run_stream_call_site_passes_iface_and_frame_size():
@@ -98,14 +92,6 @@ def test_run_stream_call_site_passes_iface_and_frame_size():
     assert len(single_hits) >= 2
 
 
-def test_multi_instance_call_site_passes_iface_and_frame_size():
-    assert "audit DPDK-2" in MULTI
-    assert re.search(
-        r"_resolve_target_pps\(stream_data,\s*iface=interface,\s*frame_size=_fs_early\)",
-        MULTI,
-    )
-
-
 def test_rx_autoscale_call_site_passes_iface_and_frame_size():
     # run_tgen_server's RX-queue autoscaler must also plumb iface
     # through so Load-% under-provisioning doesn't cascade.
@@ -116,57 +102,14 @@ def test_rx_autoscale_call_site_passes_iface_and_frame_size():
     assert "frame_size=_fs" in body
 
 
-# --- DPDK-3: multi-instance uses SIGINT via killpg ------------------
-
-
-def test_multi_instance_popen_starts_new_session():
-    idx = MULTI.find("proc = subprocess.Popen(")
-    assert idx > 0
-    body = MULTI[idx:idx + 800]
-    assert "start_new_session=True" in body
-    assert "audit DPDK-3" in body
-
-
-def test_multi_instance_stop_uses_sigint_via_killpg():
-    idx = MULTI.find("Cleanup: stop all instances")
-    assert idx > 0
-    body = MULTI[idx:idx + 2500]
-    assert "audit DPDK-3" in body
-    assert "os.killpg(_pgid, _sig.SIGINT)" in body
-    # Must NOT have a live `proc.terminate()` CALL (SIGTERM, which
-    # tx_worker doesn't handle → hugepage leak). The prose comment
-    # documenting the pre-fix bug can still mention it, so filter
-    # to lines whose first non-whitespace char is `proc.terminate`.
-    live_calls = [
-        line for line in body.splitlines()
-        if line.lstrip().startswith("proc.terminate(")
-    ]
-    assert live_calls == [], f"live SIGTERM call still present: {live_calls!r}"
-    # Escalation to SIGKILL required after the SIGINT wait times out.
-    assert "os.killpg(_pgid, _sig.SIGKILL)" in body
-
-
-def test_multi_instance_failure_cleanup_uses_sigint():
-    # The Popen-failure cleanup loop (line ~344 pre-fix used
-    # p["process"].terminate()) must also use SIGINT.
-    idx = MULTI.find("Cleanup already launched instances")
-    assert idx > 0
-    body = MULTI[idx:idx + 800]
-    assert "audit DPDK-3" in body
-    assert "_sig.SIGINT" in body
-
-
 # --- DPDK-4: bind_history fallback in _iface_to_bdf ----------------
 
 
 def test_iface_to_bdf_falls_back_to_bind_history_json():
-    idx = TX.find("def _iface_to_bdf(")
-    end = TX.find("\ndef ", idx + 1)
-    body = TX[idx:end if end > 0 else idx + 3000]
-    assert "audit DPDK-4" in body
-    # Both candidate paths mentioned so scripted installs still work.
-    assert "/var/lib/netgen-server/admin_bind_history.json" in body
-    assert "/tmp/netgen_admin_bind_history.json" in body
+    # Both candidate paths, so scripted installs still work.
+    from utils.dpdk_tx_worker import BIND_HISTORIES
+    assert BIND_HISTORIES == ("/var/lib/netgen-server/admin_bind_history.json",
+                              "/tmp/netgen_admin_bind_history.json")
 
 
 def test_iface_to_bdf_returns_bdf_from_history_shape(tmp_path, monkeypatch):
@@ -207,15 +150,6 @@ def test_resolve_dpdk_ld_library_path_helper_is_importable():
     out = resolve_dpdk_ld_library_path("/foo")
     assert isinstance(out, str)
     assert "/foo" in out  # current path preserved
-
-
-def test_multi_instance_imports_and_uses_ld_library_helper():
-    assert "resolve_dpdk_ld_library_path" in MULTI
-    # Find the CALL SITE, not the import comment.
-    idx = MULTI.find("resolve_dpdk_ld_library_path(_current_ld)")
-    assert idx > 0
-    body = MULTI[max(0, idx - 500):idx + 500]
-    assert "audit DPDK-5" in body
 
 
 def test_single_instance_uses_extracted_helper_not_inline():

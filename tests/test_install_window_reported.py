@@ -124,7 +124,7 @@ def test_7_the_install_is_there_again_when_the_window_is_opened_again():
     run(r"""
 srv = server(r'''
 echo '[INFO] first step'
-until [ -e "$ROOT/go" ]; do sleep 0.1; done
+n=0; until [ -e "$ROOT/go" ] || [ $((n+=1)) -gt 1200 ]; do sleep 0.1; done
 echo '[INFO] last step'
 ''')
 opened = []

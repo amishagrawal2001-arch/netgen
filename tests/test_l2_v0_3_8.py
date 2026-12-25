@@ -127,16 +127,17 @@ def test_v0_3_8_post_worker_class_exists():
 
 
 def test_v0_3_8_start_path_uses_worker_not_blocking_requests():
-    """The `_on_start_clicked` method must spawn `_JsonPostWorker`
-    instead of calling `requests.post` directly. Source-grep
-    because the dialog is heavy to construct headlessly."""
+    """The start path (`_on_start_clicked` and `_ask_and_start`) must
+    spawn `_JsonPostWorker` instead of calling `requests.post` directly.
+    Source-grep because the dialog is heavy to construct headlessly."""
     import re
     from pathlib import Path
     src = (Path(__file__).resolve().parent.parent
            / "widgets" / "l2_emulation_tab.py").read_text()
     # Find the start handler body.
     m = re.search(
-        r"def _on_start_clicked\(self.*?(?=\n    def |\Z)",
+        r"def _on_start_clicked\(self.*?\n    def _ask_and_start\(self.*?"
+        r"(?=\n    def |\Z)",
         src, flags=re.DOTALL,
     )
     assert m is not None

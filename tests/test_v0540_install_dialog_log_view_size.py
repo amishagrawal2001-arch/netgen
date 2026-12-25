@@ -21,9 +21,8 @@ v0.5.40:
   - `log_layout.addWidget(self.log_view, 1)` with stretch=1 so
     the log gets every extra pixel inside its group-box (status_lbl
     keeps its natural height)
-  - Dialog `setMinimumSize(900, 780)` instead of 820×600 so the
-    operator's default-opened dialog already shows ~36 visible
-    log lines
+  - The dialog opens as high as the screen allows (it was 780 at
+    least, which is more than a laptop has)
 
 These tests pin the four sizing settings. Anyone trimming them
 without operator request earns a test failure here.
@@ -32,6 +31,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+
+from tests.install_window_helpers import run
 
 
 _DIALOG = (
@@ -44,53 +45,20 @@ def _src() -> str:
     return _DIALOG.read_text()
 
 
-def test_dialog_minimum_size_bumped():
-    """The dialog's setMinimumSize must give the log_view room to
-    breathe. 820×600 is the pre-fix size; v0.5.40 expects ≥ 900
-    wide and ≥ 720 tall (allowing some bottom growth for the
-    Close button row)."""
-    src = _src()
-    m = re.search(
-        r"self\.setMinimumSize\(\s*(\d+)\s*,\s*(\d+)\s*\)",
-        src,
-    )
-    assert m, "self.setMinimumSize call not found in dialog"
-    w, h = int(m.group(1)), int(m.group(2))
-    assert w >= 900 and h >= 720, (
-        f"Dialog minimum size is {w}×{h}; v0.5.40 requires "
-        f"≥ 900×720 so the log_view shows enough lines out of "
-        f"the box."
-    )
-
-
 def test_log_view_has_min_height():
-    """log_view must have a setMinimumHeight floor so the widget
-    can't collapse below a usable size if the dialog is resized
-    small."""
-    src = _src()
-    # Find the log_view section.
-    m = re.search(
-        r"self\.log_view\s*=\s*InstallLogView\(\)([\s\S]+?)log_layout\.addWidget\(self\.log_view",
-        src,
-    )
-    assert m, "log_view construction block not found"
-    block = m.group(0)
-    height_m = re.search(
-        r"self\.log_view\.setMinimumHeight\(\s*(\d+)\s*\)",
-        block,
-    )
-    assert height_m, (
-        "log_view has no setMinimumHeight floor. v0.5.40 fix "
-        "isn't applied — widget can collapse to nothing if the "
-        "dialog is resized small."
-    )
-    height = int(height_m.group(1))
-    # 280px ≈ 25 lines at 11px monospace + line spacing. The fix
-    # uses 280; allow ≥ 240 in case a future tweak trims it.
-    assert height >= 240, (
-        f"log_view setMinimumHeight={height} is too small. "
-        f"~25 lines of monospace text needs ≥ 240px."
-    )
+    """The log keeps the 280 px it was given (about 25 lines). The window
+    can be made small for a laptop; the log then still has about 10 lines,
+    and grows again."""
+    run(r"""
+dlg = open_window()
+for tab in (0, 1):
+    dlg.tabs.setCurrentIndex(tab)
+    for height, least in ((830, 280), (600, 140), (980, 280)):
+        dlg.resize(900, height)
+        pump()
+        assert dlg.height() == height
+        assert dlg.log_view.height() >= least, (tab, height, dlg.log_view.height())
+""")
 
 
 def test_log_view_size_policy_expanding():

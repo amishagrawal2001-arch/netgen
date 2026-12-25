@@ -51,7 +51,7 @@ def test_apply_to_dialog_tolerates_missing_widgets():
 
     v0.4.7 note: the original test used `ibgp_peer` here, but v0.4.7
     added a `post_apply` callback to that template (to drive the real
-    iBGP/eBGP protocol_dropdown — see the audit for why). post_apply
+    iBGP/eBGP bgp_type_combo — see the audit for why). post_apply
     bumps `applied_any=True` even on a DummyDialog with zero widgets.
     Switched to `ospf_backbone` which is the pre-v0.4.7 shape:
     fields-only, no post_apply, so the test still proves the
@@ -531,40 +531,30 @@ def test_add_stream_dialog_default_height_fits_tallest_tab(qapp):
     """v0.3.11 visibility + compaction: default height sized for
     the tallest tab's content (Protocol Data at sizeHint=465) plus
     tab bar / template combo / button bar / margins = ~617 px
-    minimum. 640 default gives a small buffer; 720 left 130+ px
-    of dead stretch space at the bottom. Pin both floor and
-    ceiling so future drift can't bring back either bug
-    (too-short = clipped, too-tall = wasted space)."""
+    minimum. It is as high as Add Device, so that the table of four
+    ports fits, but never higher than the screen: the buttons would
+    be below its edge."""
     from widgets.stream_dialog import AddStreamDialog
     dlg = AddStreamDialog(parent=None, stream_data={"stream_id": "u"})
-    h = dlg.size().height()
-    assert h >= 620, (
-        f"Dialog default height {h} too short — Protocol Data tab "
-        f"content (sizeHint ~465 + ~150 chrome) will overflow."
-    )
-    assert h <= 700, (
-        f"Dialog default height {h} too tall — visible dead "
-        f"absorber stretch wastes screen space; compact-pass "
-        f"target is ~640."
-    )
+    room = dlg.screen().availableGeometry().height() - 80
+    assert dlg.size().height() == min(760, room)
+    assert 620 <= 760 <= dlg.maximumSize().height()
     assert dlg.maximumSize().height() >= 900, (
         f"Dialog max height {dlg.maximumSize().height()} too short — "
         f"operator can't grow dialog enough on small screens."
     )
 
 
-def test_add_stream_tabs_have_min_width_styling(qapp):
+def test_add_stream_tabs_show_their_whole_names(qapp):
     """v0.3.11: tab labels were eliding to 'rotocol Selectio' on
     macOS because Qt's default tabbar shrinks tabs to fit. Pin
-    that the styleSheet enforces a min-width so labels render
-    in full."""
+    that both rows of tabs never cut a name."""
+    from PyQt5.QtCore import Qt
     from widgets.stream_dialog import AddStreamDialog
     dlg = AddStreamDialog(parent=None, stream_data={"stream_id": "u"})
-    ss = dlg.tabs.styleSheet()
-    assert "min-width" in ss, (
-        f"tabs styleSheet missing min-width rule — labels will "
-        f"elide on macOS. Got: {ss!r}"
-    )
+    for tabs in (dlg.tabs, dlg.protocol_data_tabs):
+        assert tabs.tabBar().elideMode() == Qt.ElideNone
+        assert tabs.usesScrollButtons() and not tabs.tabBar().expanding()
 
 
 def test_template_dropdown_shows_all_entries_without_scroll(qapp):
@@ -698,28 +688,29 @@ def test_rocev2_gid_mode_enables_step_count(qapp):
     assert not dlg.rocev2_gid_source_step.isEnabled()
 
 
-def test_tcp_udp_override_uncheck_clears_value(qapp):
-    """v0.3.11: unchecking an Override checkbox left the value
-    stale in the disabled field — and serialized anyway. Pin
-    that uncheck also resets the field to '0'."""
+def test_a_typed_port_is_the_users_own_until_it_is_emptied(qapp):
+    """v0.3.11: a port that was switched off with its Override checkbox
+    was serialized anyway. There is no such checkbox any more: the port
+    that is typed counts, and an empty one is stored as 0 without the
+    override."""
+    from PyQt5.QtTest import QTest
     from widgets.stream_dialog import AddStreamDialog
     dlg = AddStreamDialog(parent=None, stream_data={"stream_id": "u"})
-    for cb_attr, fld_attr in [
-        ("override_source_port_checkbox", "source_port_field"),
-        ("override_destination_port_checkbox", "destination_port_field"),
-        ("override_udp_source_port_checkbox", "udp_source_port_field"),
-        ("override_udp_destination_port_checkbox", "udp_destination_port_field"),
+    for proto, side, own, field in [
+        ("tcp", "source", "override_source_port_checkbox", "source_port_field"),
+        ("tcp", "destination", "override_destination_port_checkbox", "destination_port_field"),
+        ("udp", "source", "override_udp_source_port_checkbox", "udp_source_port_field"),
+        ("udp", "destination", "override_udp_destination_port_checkbox", "udp_destination_port_field"),
     ]:
-        cb = getattr(dlg, cb_attr)
-        fld = getattr(dlg, fld_attr)
-        cb.setChecked(True)
-        fld.setText("8080")
-        cb.setChecked(False)
-        assert fld.text() == "0", (
-            f"{cb_attr} uncheck didn't clear {fld_attr} — stale "
-            f"value '{fld.text()}' still serializes despite "
-            f"override=False"
-        )
+        field = getattr(dlg, field)
+        assert getattr(dlg, own).isHidden() and field.isEnabled()
+        for typed, port, override in (("8080", "8080", True), ("", "0", False)):
+            field.selectAll()
+            QTest.keyClicks(field, typed) if typed else field.del_()
+            field.textEdited.emit(field.text())
+            saved = dlg.get_stream_details()
+            assert saved["protocol_data"][proto][f"{proto}_{side}_port"] == port
+            assert saved["override_settings"][f"override_{side}_{proto}_port"] is override
 
 
 def test_pcap_fields_round_trip(qapp):
@@ -822,19 +813,16 @@ def test_mac_step_validator_rejects_zero(qapp):
         )
 
 
-def test_cross_layer_validate_catches_l2_none_with_l3_ipv4(qapp):
-    """v0.3.11 cross-layer guard: L2=None + L3=IPv4 produces a frame
-    with no Ethernet header → NIC drops on TX. The dialog used to
-    accept this combo silently; now _validate_cross_layer surfaces
-    it as a save-time problem."""
+def test_an_old_stream_without_l2_is_sent_with_ethernet_and_can_be_saved(qapp):
+    """v0.3.11 said that the NIC drops such a stream, but the server puts an
+    Ethernet header in front of it. The window says that now, and does not
+    ask before it saves."""
     from widgets.stream_dialog import AddStreamDialog
-    dlg = AddStreamDialog(parent=None, stream_data={"stream_id": "u"})
-    dlg.l2_none.setChecked(True)
-    dlg.l3_ipv4.setChecked(True)
-    problems = dlg._validate_cross_layer()
-    assert any("L2=None" in p and "IPv4" in p for p in problems), (
-        f"L2=None + L3=IPv4 not flagged. Got problems: {problems!r}"
-    )
+    dlg = AddStreamDialog(parent=None, stream_data={
+        "stream_id": "u", "name": "old", "L2": "None", "L3": "IPv4"})
+    assert dlg.l2_none.isChecked() and not dlg.l2_none.isHidden()
+    assert dlg.l2_none.text() == "None (Ethernet II is sent)"
+    assert dlg._validate_cross_layer() == []
 
 
 def test_cross_layer_validate_clean_for_normal_stream(qapp):
@@ -966,25 +954,20 @@ def test_protocol_stack_frame_validator_supports_jumbo(qapp):
     )
 
 
-def test_protocol_stack_l4_encap_group_relabeled(qapp):
-    """v0.3.11: the second 'L4' radio group (RoCEv2/UEC) was relabeled
-    to 'Encap (over UDP)' so operators stop seeing two boxes both
-    labeled 'L4.' The widgets keep their names (l4_rocev2 / l4_uec)
-    for back-compat with saved sessions but the visible title
-    changed. Pin the title so a future restyle can't slip it back."""
-    from PyQt5.QtWidgets import QGroupBox
+def test_rocev2_and_uec_are_choices_of_the_one_l4_group(qapp):
+    """v0.3.11: there were two boxes labeled 'L4'. Now there is one, with
+    RoCEv2 and UEC in it, and one choice at a time. The widgets keep
+    their names (l4_rocev2 / l4_uec) for saved sessions."""
+    from PyQt5.QtWidgets import QLabel
     from widgets.stream_dialog import AddStreamDialog
     dlg = AddStreamDialog(parent=None, stream_data={"stream_id": "u"})
-    # Walk every group box and look for one whose title says "Encap".
-    titles = [g.title() for g in dlg.findChildren(QGroupBox)]
-    has_encap = any("Encap" in t for t in titles)
-    assert has_encap, (
-        f"No QGroupBox titled '...Encap...' found — the second L4 "
-        f"group label flipped back to 'L4'. Visible titles: {titles!r}"
-    )
-    # The widgets must still exist (back-compat).
-    assert hasattr(dlg, "l4_rocev2")
-    assert hasattr(dlg, "l4_uec")
+    dlg.l3_ipv4.setChecked(True)
+    assert [one.text() for one in dlg.findChildren(QLabel)].count("L4") == 1
+    assert dlg.l4_rocev2.group() is dlg.l4_uec.group() is dlg.l4_udp.group()
+    dlg.l4_udp.setChecked(True)
+    dlg.l4_rocev2.setChecked(True)
+    assert not dlg.l4_udp.isChecked()
+    assert dlg.get_stream_details()["L4"] == "RoCEv2"
 
 
 def test_add_stream_dialog_hides_template_dropdown_for_existing(qapp):

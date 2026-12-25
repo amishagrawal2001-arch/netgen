@@ -1,7 +1,7 @@
 """DPDK Quick Start Wizard — v0.3.11 Phase 4.
 
 QWizard for first-timers. Same orchestrator engine as the one-click
-'Make DPDK Ready' dialog, but laid out as separate pages so the
+'Setup DPDK' dialog, but laid out as separate pages so the
 operator sees what each step does before it runs:
 
   1. Welcome — what DPDK is + what this wizard does (~10 lines).
@@ -24,7 +24,7 @@ import re
 from typing import List, Optional
 
 from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QColor
+from PyQt5.QtGui import QColor, QFontDatabase
 from PyQt5.QtWidgets import (
     QCheckBox, QGroupBox, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout, QWidget,
@@ -34,11 +34,13 @@ from PyQt5.QtWidgets import (
 from utils.dpdk_orchestrator import (
     INSTALL_NEEDS_REBOOT, ONLY_VFIO_CARDS, Action, ActionKind, answer_error,
     augment_with_bind_history, card_hint, card_needs_vfio,
-    classify_iface_driver, has_dpdk_driver, install_error,
-    install_runs_already, is_dpdk_ready, is_management_card, link_text,
-    missing_for_vfio_cards, missing_parts, part_state,
-    hugepages_set, pick_default_bind_target, plan, reboot_note,
-    recommended_hugepages, set_hugepages, status_error, why_not_usable,
+    classify_iface_driver, hugepages_set, install_error,
+    install_runs_already, is_dpdk_ready, missing_for_vfio_cards,
+    missing_parts, part_state, plan, reboot_note, recommended_hugepages,
+    set_hugepages, status_error, too_few_hugepages, why_not_usable,
+)
+from widgets.dpdk_cards import (
+    ask_to_bind, card_name, choose_card, color, colored,
 )
 
 
@@ -49,6 +51,23 @@ def _api_worker():
     """Late import to avoid the menu_actions ↔ widget circular."""
     from traffic_client.dpdk_menu_actions import _DpdkApiWorker
     return _DpdkApiWorker
+
+
+def _forget(workers: List) -> None:
+    """Their answers have no place to go any more. The threads end by
+    themselves. They never belong to a page: closing the wizard would destroy
+    one that still runs, and Qt ends the client for that."""
+    for w in workers:
+        try:
+            w.done.disconnect()
+        except TypeError:
+            pass            # nothing connected any more
+
+
+def _fixed_font(size: int = 12):
+    font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+    font.setPixelSize(size)
+    return font
 
 
 # ─────────────────────────────────── pages
@@ -84,15 +103,15 @@ class _WelcomePage(QWizardPage):
             "the right order, pauses for reboot if needed, and "
             "finishes with a card of your choice. Click "
             "<b>Next</b> to survey the server.</p>"
-            "<p style='color:#475569; font-size:11px;'><b>When to use "
+            "<p style='font-size:11px;'><b>When to use "
             "which entry point:</b><br/>"
             "&nbsp;&nbsp;• <b>This wizard</b> — first-time setup, "
             "step-by-step explanation.<br/>"
-            "&nbsp;&nbsp;• <b>Make DPDK Ready…</b> — same engine, "
+            "&nbsp;&nbsp;• <b>Setup DPDK…</b> — same engine, "
             "no narrative; for repeat use.<br/>"
-            "&nbsp;&nbsp;• <b>Blast a Flow…</b> — make ready PLUS "
-            "auto-start a sample 64 B UDP line-rate flow (smoke "
-            "test / demo).</p>"
+            "&nbsp;&nbsp;• <b>Blast a Flow…</b> — setup, then a sample "
+            "flow of 1500-byte UDP packets at line rate starts by itself "
+            "(smoke test / demo).</p>"
         )
         body.setWordWrap(True)
         v.addWidget(body)
@@ -112,6 +131,7 @@ class _SurveyPage(QWizardPage):
         self._server_url = server_url.rstrip("/")
         self._mgmt_iface = management_iface
         self._status_data = None
+        self._workers: List = []
 
         v = QVBoxLayout(self)
         self._summary = QLabel("Fetching DPDK status…")
@@ -119,16 +139,13 @@ class _SurveyPage(QWizardPage):
         v.addWidget(self._summary)
 
         self._list = QListWidget()
-        self._list.setStyleSheet(
-            "QListWidget { border: 1px solid #cbd5e1; "
-            "border-radius: 4px; padding: 6px; font-family: "
-            "Menlo, Monaco, monospace; font-size: 12px; }"
-        )
+        self._list.setFont(_fixed_font())
         v.addWidget(self._list, 1)
 
     def initializePage(self):
         """Kick the fetch when the page is shown. QWizard reuses
         pages so we re-fetch on every back→next round-trip."""
+        self._stop()
         self._list.clear()
         self._status_data = None
         self._summary.setText("Fetching DPDK status…")
@@ -138,18 +155,25 @@ class _SurveyPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/status",
             timeout=10,
         )
-        w.setParent(self)
         w.done.connect(self._on_status)
+        self._workers.append(w)
         w.start()
+
+    def cleanupPage(self):
+        self._stop()
+        super().cleanupPage()
+
+    def _stop(self, *_result) -> None:
+        """Back or closed."""
+        _forget(self._workers)
 
     def _on_status(self, data, err):
         error = status_error(data, err)
         if error:
-            self._summary.setText(
-                f"<span style='color:#b91c1c;'>Failed to fetch "
-                f"status: {html.escape(error.rstrip('.'))}. "
-                f"Click Back to retry.</span>"
-            )
+            self._summary.setText(colored(
+                "bad", f"Failed to fetch status: "
+                       f"{html.escape(error.rstrip('.'))}. "
+                       f"Click Back to retry.", self))
             return
         # Which steps are needed depends on the cards, and the status answer
         # of many servers does not list them.
@@ -159,11 +183,11 @@ class _SurveyPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/interfaces",
             timeout=15,
         )
-        w.setParent(self)
         w.done.connect(
             lambda cards, cards_err, status=data:
                 self._on_cards(status, cards, cards_err)
         )
+        self._workers.append(w)
         w.start()
 
     def _on_cards(self, data, cards_data, err):
@@ -185,9 +209,9 @@ class _SurveyPage(QWizardPage):
         if is_dpdk_ready(data, cards or [],
                          management_iface=self._mgmt_iface):
             self._summary.setText(
-                "<span style='color:#166534;'><b>✓ DPDK is already "
-                "ready on this server.</b></span> The wizard will "
-                "still let you bind another NIC or revisit any "
+                colored("ok", "<b>✓ DPDK is already ready on this "
+                              "server.</b>", self)
+                + " The wizard will still let you bind another NIC or revisit any "
                 "step — click Next to continue." + hint
             )
         else:
@@ -233,13 +257,11 @@ class _SurveyPage(QWizardPage):
         self.completeChanged.emit()
 
     def _add_row(self, ok: Optional[bool], label: str, note: str) -> None:
-        icon, color = {
-            True: ("✓", "#166534"), False: ("✗", "#b91c1c"),
-            None: ("—", "#64748b"),
-        }[ok]
+        icon, kind = {True: ("✓", "ok"), False: ("✗", "bad"),
+                      None: ("—", "note")}[ok]
         item = QListWidgetItem(
             f"  {icon}  {label}" + (f"  — {note}" if note else ""))
-        item.setForeground(QColor(color))
+        item.setForeground(QColor(color(kind, self)))
         self._list.addItem(item)
 
     def isComplete(self) -> bool:
@@ -319,10 +341,8 @@ class _PlanPage(QWizardPage):
         self._step_checks = []
 
         if not self._actions:
-            lbl = QLabel(
-                "<span style='color:#166534;'>Nothing to do — DPDK "
-                "is already fully set up.</span>"
-            )
+            lbl = QLabel(colored("ok", "Nothing to do — DPDK is already "
+                                       "fully set up.", self))
             lbl.setWordWrap(True)
             self._plan_layout.addWidget(lbl)
             return
@@ -366,17 +386,21 @@ class _RunPage(QWizardPage):
 
     # Icon glyphs (shared with MakeDpdkReadyDialog — keep in sync).
     _OK = "✓"
+    _WARN = "!"
     _PENDING = "○"
     _RUNNING = "◐"
     _FAIL = "✗"
     _SKIP = "—"
 
-    def __init__(self, server_url: str, management_iface: Optional[str]):
+    def __init__(self, server_url: str, management_iface: Optional[str],
+                 selected_iface: Optional[str] = None):
         super().__init__()
         self.setTitle("Running")
         self.setSubTitle("Executing each step in order.")
         self._server_url = server_url.rstrip("/")
         self._mgmt_iface = management_iface
+        self._selected_iface = selected_iface   # in the server tree
+        self._notes: List[str] = []     # what went less well than asked
         self._actions: List[Action] = []
         self._rows: List[QListWidgetItem] = []
         self._step_idx = 0
@@ -392,18 +416,11 @@ class _RunPage(QWizardPage):
 
         v = QVBoxLayout(self)
         self._list = QListWidget()
-        self._list.setStyleSheet(
-            "QListWidget { border: 1px solid #cbd5e1; "
-            "border-radius: 4px; padding: 6px; font-family: "
-            "Menlo, Monaco, monospace; font-size: 12px; }"
-        )
+        self._list.setFont(_fixed_font())
         v.addWidget(self._list, 1)
 
         self._detail = QLabel("")
         self._detail.setWordWrap(True)
-        self._detail.setStyleSheet(
-            "color: #475569; font-size: 11px; padding: 4px 0;"
-        )
         v.addWidget(self._detail)
 
         # Shown when the user has to say how it goes on: after a failed step
@@ -416,6 +433,7 @@ class _RunPage(QWizardPage):
     def initializePage(self):
         self._status = dict(self.wizard().property("status_data") or {})
         self._picked = self._used_card = self._bound_iface = None
+        self._notes = []
         self.wizard().setProperty("bound_iface", None)
         self.wizard().setProperty("done_text", "")
         # After Back and Next: the steps that worked are not run again.
@@ -446,7 +464,7 @@ class _RunPage(QWizardPage):
             item = QListWidgetItem(
                 f"  {self._PENDING}  {action.label}"
             )
-            item.setForeground(QColor("#475569"))
+            item.setForeground(QColor(color("note", self)))
             self._list.addItem(item)
             self._rows.append(item)
         self._step_idx = 0
@@ -465,7 +483,7 @@ class _RunPage(QWizardPage):
         self._set_row(self._step_idx, "fail", " ".join(short.split())[:120])
         text = html.escape(text.strip()).replace("\n", "<br>")
         self._detail.setText(
-            f"<span style='color:#b91c1c;'>{text}</span><br/>Click <b>Try "
+            colored("bad", text, self) + f"<br/>Click <b>Try "
             f"again</b>, or Back to revise the plan, or Cancel to exit."
         )
         self._go_on_btn.setText("Try again")
@@ -483,16 +501,14 @@ class _RunPage(QWizardPage):
         icon = {
             "pending": self._PENDING, "running": self._RUNNING,
             "ok":      self._OK,      "fail":    self._FAIL,
-            "skip":    self._SKIP,
+            "skip":    self._SKIP,    "warn":    self._WARN,
         }.get(state, self._PENDING)
         action = self._actions[idx]
         suffix = f"  — {note}" if note else ""
         self._rows[idx].setText(f"  {icon}  {action.label}{suffix}")
-        self._rows[idx].setForeground(QColor({
-            "pending": "#475569", "running": "#1d4ed8",
-            "ok":      "#166534", "fail":    "#b91c1c",
-            "skip":    "#94a3b8",
-        }.get(state, "#475569")))
+        self._rows[idx].setForeground(QColor(color({
+            "running": "busy", "ok": "ok", "warn": "warn", "fail": "bad",
+        }.get(state, "note"), self)))
 
     def _advance(self):
         if self._step_idx >= len(self._actions):
@@ -515,7 +531,6 @@ class _RunPage(QWizardPage):
             json=action.body,
             timeout=timeout,
         )
-        w.setParent(self)
         w.done.connect(self._on_step_done)
         self._workers.append(w)
         w.start()
@@ -534,6 +549,12 @@ class _RunPage(QWizardPage):
             self._wait_for_install()
             return
         self._step_ok()
+        few = too_few_hugepages(data) \
+            if action.kind == ActionKind.ALLOCATE_HUGEPAGES else ""
+        if few:
+            # Often enough for a test, so it goes on, but no tick.
+            self._set_row(self._step_idx, "warn", few)
+            self._notes.append(few)
         if action.needs_reboot:
             from PyQt5.QtWidgets import QMessageBox
             self._detail.setText(
@@ -571,11 +592,7 @@ class _RunPage(QWizardPage):
     def _stop(self, *_result) -> None:
         """Back or closed: nothing more may run or open a window."""
         self._stop_waiting()
-        for w in self._workers:
-            try:
-                w.done.disconnect()
-            except TypeError:
-                pass            # nothing connected any more
+        _forget(self._workers)
 
     def _stop_waiting(self) -> None:
         timer = getattr(self, "_install_timer", None)
@@ -590,7 +607,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/admin/install_dpdk/log",
             timeout=10,
         )
-        w.setParent(self)
         w.done.connect(self._on_install_answer)
         self._workers.append(w)
         w.start()
@@ -642,7 +658,7 @@ class _RunPage(QWizardPage):
     def _run_bind(self):
         if self._picked is not None:
             # Picked before, and the steps it needed are done now.
-            self._bind_card(self._card_name(self._picked), self._picked)
+            self._bind_card(card_name(self._picked), self._picked)
             return
         Worker = _api_worker()
         w = Worker(
@@ -650,7 +666,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/interfaces",
             timeout=15,
         )
-        w.setParent(self)
         w.done.connect(self._on_interfaces_for_bind)
         self._workers.append(w)
         w.start()
@@ -676,7 +691,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/admin/bind_history",
             timeout=5,
         )
-        w.setParent(self)
         w.done.connect(
             lambda hist_data, hist_err, ifaces=interfaces:
                 self._on_history_for_bind(ifaces, hist_data, hist_err)
@@ -694,102 +708,15 @@ class _RunPage(QWizardPage):
             history = {}
         else:
             history = (hist_data or {}).get("history") or {}
-        if history:
-            interfaces = augment_with_bind_history(interfaces, history)
-
-        default = pick_default_bind_target(
-            interfaces, management_iface=self._mgmt_iface,
-        )
-        # Reuse the same NIC-picker shape as the one-click dialog —
-        # just inline since the wizard already provides Next/Back chrome.
-        # v0.3.11 sizing fix: cap width + word-wrap help + ellide
-        # long combo items (mirror of dpdk_make_ready_dialog).
-        from PyQt5.QtCore import Qt
-        from PyQt5.QtWidgets import (
-            QComboBox, QDialog, QDialogButtonBox, QVBoxLayout, QLabel,
-        )
-        picker = QDialog(self)
-        picker.setWindowTitle("Pick NIC to Bind")
-        picker.setMinimumWidth(440)
-        picker.setMaximumWidth(640)
-        pv = QVBoxLayout(picker)
-        help_lbl = QLabel(
-            "Select the card for DPDK. NVIDIA/Mellanox cards need no "
-            "bind, no IOMMU and no vfio: they stay with their Linux "
-            "driver. Cards from Intel, Broadcom or AMD are bound to "
-            "vfio-pci and need IOMMU. MGMT marks the management card: "
-            "binding it would disconnect this client from the server."
-        )
-        help_lbl.setWordWrap(True)
-        pv.addWidget(help_lbl)
-        combo = QComboBox()
-        combo.setMaximumWidth(620)
-        combo.setSizeAdjustPolicy(
-            QComboBox.AdjustToMinimumContentsLengthWithIcon,
-        )
-        combo.setMinimumContentsLength(40)
-        combo.view().setTextElideMode(Qt.ElideRight)
-        listed = []
-        for i in interfaces:
-            if not isinstance(i, dict):
-                continue
-            name = (i.get("name") or i.get("interface") or "").strip().lstrip("• ").strip()
-            if not name:
-                continue
-            # v0.3.11 driver-aware filtering — same rules as
-            # MakeDpdkReadyDialog. Hide virtual ifaces (lo / br /
-            # bond / vnet / tun / tap / veth …) since DPDK has no
-            # PMD for them. Badge bifurcated Mellanox so the
-            # operator knows no rebind will occur.
-            cls = classify_iface_driver(i)
-            if cls == "virtual":
-                continue
-            # Compact format — drop "driver=" / "link=" / "ip="
-            # prefixes; column position carries meaning. Cuts ~30
-            # chars off the row. For bound NICs with bind-history,
-            # the driver column reads "was tg3" to identify which
-            # NIC this used to be.
-            previous_driver = i.get("previous_driver") or ""
-            if cls == "bound" and previous_driver:
-                drv_str = f"was {previous_driver}"
-            else:
-                drv_str = str(i.get("driver", "—"))
-            label_bits = [name, drv_str, link_text(i)]
-            ip = i.get("ipv4") or i.get("ipv6")
-            if ip:
-                label_bits.append(str(ip))
-            if cls == "bound":
-                label_bits.append("BOUND")
-            elif cls == "bifurcated":
-                label_bits.append("bifurcated (no bind)")
-            if is_management_card(i, self._mgmt_iface):
-                label_bits.append("MGMT")
-            if not has_dpdk_driver(i):
-                label_bits.append("no DPDK driver")
-            # Use pre-bind name as the combo's data so downstream
-            # bind calls reference the bare iface, not the
-            # "eno8303 (DPDK)" annotated string.
-            combo_data = i.get("_pre_bind_name") or name
-            combo.addItem(" · ".join(label_bits), combo_data)
-            listed.append(i)
-            if combo_data == default:
-                combo.setCurrentIndex(combo.count() - 1)
-        pv.addWidget(combo)
-        btns = QDialogButtonBox(
-            QDialogButtonBox.Ok | QDialogButtonBox.Cancel,
-        )
-        btns.accepted.connect(picker.accept)
-        btns.rejected.connect(picker.reject)
-        pv.addWidget(btns)
-        if picker.exec_() != QDialog.Accepted:
+        meta = choose_card(
+            self, augment_with_bind_history(interfaces, history),
+            management_iface=self._mgmt_iface,
+            selected=self._selected_iface)
+        if meta is None:
             self._set_row(self._step_idx, "skip", "cancelled")
             self._on_all_done()
             return
-        chosen = combo.currentData()
-        if not chosen:
-            self._step_failed("no NIC chosen", "No card was chosen.")
-            return
-        meta = listed[combo.currentIndex()]
+        chosen = card_name(meta)
         never = why_not_usable(meta, self._mgmt_iface)
         if never:
             self._step_failed(f"{chosen} can't be used",
@@ -813,14 +740,15 @@ class _RunPage(QWizardPage):
             return
         self._bind_card(chosen, meta)
 
-    @staticmethod
-    def _card_name(meta: dict) -> str:
-        """The Linux name, also for a card that DPDK owns ("eno1 (DPDK)")."""
-        return (meta.get("_pre_bind_name") or meta.get("name")
-                or meta.get("interface") or "").strip().lstrip("• ").strip()
-
     def _bind_card(self, chosen: str, meta: dict) -> None:
         """Bind the chosen card, or note why it needs no bind."""
+        kind = classify_iface_driver(meta)
+        if kind not in ("bifurcated", "bound") and not ask_to_bind(
+                self, meta, "Tools → DPDK → Advanced → Unbind Interface"):
+            self._picked = None
+            self._set_row(self._step_idx, "skip", "not bound")
+            self._on_all_done()
+            return
         self._bound_iface = chosen
         self._used_card = meta
         action = self._actions[self._step_idx]
@@ -833,10 +761,9 @@ class _RunPage(QWizardPage):
         # vfio-pci bind — DPDK uses them via RDMA verbs alongside
         # the kernel driver. Mark the step ok and continue. A card that
         # is bound already needs none either.
-        kind = classify_iface_driver(meta)
         if kind in ("bifurcated", "bound"):
             self._step_ok(f"{chosen} — " + (
-                "bifurcated (no rebind needed)" if kind == "bifurcated"
+                "needs no bind" if kind == "bifurcated"
                 else "bound already"))
             self._step_idx += 1
             self._advance()
@@ -849,7 +776,6 @@ class _RunPage(QWizardPage):
             json=action.body,
             timeout=60,
         )
-        w.setParent(self)
         w.done.connect(self._on_bind_done)
         self._workers.append(w)
         w.start()
@@ -880,7 +806,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/status",
             timeout=15,
         )
-        w.setParent(self)
         w.done.connect(self._on_final_status)
         self._workers.append(w)
         w.start()
@@ -889,32 +814,34 @@ class _RunPage(QWizardPage):
         error = status_error(data, err)
         name = html.escape(self._bound_iface or "")
         if error:
-            text = (f"<span style='color:#b91c1c;'>All steps completed, but "
-                    f"the server could not be checked again: "
-                    f"{html.escape(error)}</span>")
+            text = colored("bad", f"All steps completed, but the server "
+                                  f"could not be checked again: "
+                                  f"{html.escape(error)}", self)
         elif not self._used_card:
             missing = ", ".join(missing_parts(
                 data, self.wizard().property("cards") or [],
                 management_iface=self._mgmt_iface))
-            text = ("No card was chosen. " + html.escape(
+            text = ("No card was made ready. " + html.escape(
                 f"DPDK is not ready. Still missing: {missing}. "
                 f"{reboot_note(data)}" if missing
                 else "DPDK itself is complete on this server."))
         elif not is_dpdk_ready(data, card=self._used_card):
             missing = ", ".join(missing_parts(data, card=self._used_card))
-            text = (f"<span style='color:#b91c1c;'><b>DPDK is not ready on "
-                    f"<code>{name}</code>.</b></span> Still missing: "
-                    f"{html.escape(missing)}. "
+            text = (colored("bad", f"<b>DPDK is not ready on "
+                                   f"<code>{name}</code>.</b>", self)
+                    + f" Still missing: {html.escape(missing)}. "
                     f"{html.escape(reboot_note(data))}")
         else:
-            text = (f"<span style='color:#166534;'><b>✓ DPDK is ready."
-                    f"</b></span> Card: <code>{name}</code>. " + (
+            text = (colored("ok", "<b>✓ DPDK is ready.</b>", self)
+                    + f" Card: <code>{name}</code>. " + (
                         "It is bound to vfio-pci."
                         if card_needs_vfio(self._used_card)
                         else "It stays with its Linux driver."))
             self.wizard().setProperty("bound_iface", self._bound_iface)
+        text += "".join("<br>" + colored("warn", html.escape(note), self)
+                        for note in self._notes)
         self.wizard().setProperty("done_text", text)
-        self._detail.setText(f"{text} Click <b>Next</b> for the summary.")
+        self._detail.setText(f"{text}{'<br>' if self._notes else ' '}Click <b>Next</b> for the summary.")
         self._done = True
         self.completeChanged.emit()
 
@@ -942,7 +869,7 @@ class _DonePage(QWizardPage):
                 f"<li>Open the Streams tab, add a stream on this NIC, "
                 f"tick <i>Use DPDK</i>, and click ▶ Start.</li>"
                 f"<li>Or use <b>Tools → DPDK → Blast a Flow…</b> for "
-                f"a one-click 64 B UDP line-rate test flow.</li>"
+                f"a one-click test flow of 1500-byte UDP packets at line rate.</li>"
                 f"</ul>"
                 f"<p>Click <b>Finish</b> to close the wizard.</p>"
             )
@@ -968,6 +895,7 @@ class DpdkQuickStartWizard(QWizard):
         server_url: str,
         *,
         management_iface: Optional[str] = None,
+        selected_iface: Optional[str] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -984,9 +912,11 @@ class DpdkQuickStartWizard(QWizard):
         self.setWindowModality(Qt.ApplicationModal)
 
         self.addPage(_WelcomePage(server_url))
-        self.addPage(_SurveyPage(server_url, management_iface))
+        survey_page = _SurveyPage(server_url, management_iface)
+        self.addPage(survey_page)
+        self.finished.connect(survey_page._stop)
         self.addPage(_PlanPage(server_url, management_iface))
-        run_page = _RunPage(server_url, management_iface)
+        run_page = _RunPage(server_url, management_iface, selected_iface)
         self.addPage(run_page)
         self.finished.connect(run_page._stop)
         self.addPage(_DonePage())

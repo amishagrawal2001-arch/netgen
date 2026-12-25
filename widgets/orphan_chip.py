@@ -32,6 +32,8 @@ from PyQt5.QtWidgets import (
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from utils.qthread_keepalive import keep
+from utils.server_errors import request_error_reason, response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -49,10 +51,8 @@ class _OrphanFetchThread(QThread):
 
     payload_ready = pyqtSignal(str, list)  # (server_url, orphans)
 
-    def __init__(self, server_url: str,
-                 *, timeout_s: float = 4.0,
-                 parent: Optional[QWidget] = None):
-        super().__init__(parent)
+    def __init__(self, server_url: str, *, timeout_s: float = 4.0):
+        super().__init__()
         self._url = server_url
         self._timeout_s = timeout_s
 
@@ -145,11 +145,13 @@ class OrphanChip(QLabel):
         for url in urls:
             if url in self._in_flight:
                 continue  # let the in-flight fetch land
-            thread = _OrphanFetchThread(url, parent=self)
+            # Never a child of the chip: a thread that still runs when its
+            # parent goes ends the client.
+            thread = _OrphanFetchThread(url)
+            keep(thread)
             thread.payload_ready.connect(self._on_payload)
             thread.finished.connect(
                 lambda u=url: self._in_flight.pop(u, None))
-            thread.finished.connect(thread.deleteLater)
             self._in_flight[url] = thread
             thread.start()
 
@@ -200,6 +202,21 @@ class OrphanChip(QLabel):
         super().mousePressEvent(ev)
 
 
+class _ReapThread(QThread):
+    """Ends the workers on one server after the other."""
+
+    reaped = pyqtSignal(list)       # [(server_url, ok, detail)]
+
+    def __init__(self, jobs: list):
+        super().__init__()
+        self._jobs = jobs           # [(server_url, pids)]
+
+    def run(self) -> None:
+        self.reaped.emit([
+            (srv, *OrphanReapDialog._reap_one_server(srv, pids))
+            for srv, pids in self._jobs])
+
+
 class OrphanReapDialog(QDialog):
     """Modal that lists orphan workers (per server) and offers a
     one-click Reap. Each row is a (PID, role, stream-id, BDF,
@@ -233,9 +250,13 @@ class OrphanReapDialog(QDialog):
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._populate_rows()
         root.addWidget(self._table)
+        self._status = QLabel("")
+        self._status.setWordWrap(True)
+        root.addWidget(self._status)
 
         btns = QDialogButtonBox(
             QDialogButtonBox.Cancel, parent=self)
+        self._cancel_btn = btns.button(QDialogButtonBox.Cancel)
         self._reap_btn = QPushButton("🧹 Reap all")
         self._reap_btn.setStyleSheet(
             "QPushButton {"
@@ -244,6 +265,7 @@ class OrphanReapDialog(QDialog):
             "  font-weight: 600;"
             "}"
             "QPushButton:hover { background: #991b1b; }"
+            "QPushButton:disabled { background: #cbd5e1; }"
         )
         self._reap_btn.clicked.connect(self._on_reap_all)
         btns.addButton(self._reap_btn, QDialogButtonBox.AcceptRole)
@@ -277,23 +299,36 @@ class OrphanReapDialog(QDialog):
 
     def _on_reap_all(self) -> None:
         """Fire one reap request per server, then close."""
+        jobs = [(srv, [o["pid"] for o in orphs
+                       if isinstance(o.get("pid"), int)])
+                for srv, orphs in self._orphans_by_server.items()]
+        jobs = [(srv, pids) for srv, pids in jobs if pids]
+        if not jobs:
+            self.accept()
+            return
+        self._reap_btn.setEnabled(False)
+        self._cancel_btn.setText("Close")       # it can't stop the server
+        self._status.setText(
+            f"Reaping on {', '.join(srv for srv, _pids in jobs)}...")
+        thread = _ReapThread(jobs)
+        keep(thread)
+        # Through a function, which keeps the window: what failed is told
+        # also when it is closed by then.
+        thread.reaped.connect(lambda results: self._on_reaped(results))
+        thread.start()
+
+    def _on_reaped(self, results: list) -> None:
         from PyQt5.QtWidgets import QMessageBox
-        results = []
-        for srv, orphs in self._orphans_by_server.items():
-            pids = [o.get("pid") for o in orphs
-                    if isinstance(o.get("pid"), int)]
-            if not pids:
-                continue
-            ok, detail = self._reap_one_server(srv, pids)
-            results.append((srv, ok, detail))
         any_fail = any(not ok for _, ok, _ in results)
         if any_fail:
             body = "\n".join(
                 f"• {srv}: {detail}" for srv, ok, detail in results)
             QMessageBox.warning(
-                self, "Some reaps failed",
+                self if self.isVisible() else self.parent(),
+                "Some reaps failed",
                 "Reap returned errors for:\n\n" + body)
-        self.accept()
+        if self.isVisible():
+            self.accept()
 
     @staticmethod
     def _reap_one_server(server_url: str, pids: list) -> tuple:
@@ -302,11 +337,11 @@ class OrphanReapDialog(QDialog):
             r = requests.post(url, json={"pids": list(pids)},
                               timeout=8)
             if not r.ok:
-                return (False, f"HTTP {r.status_code}")
+                return (False, response_reason(r))
             data = r.json() or {}
             failed = data.get("failed") or []
             if failed:
                 return (False, f"failed PIDs: {failed}")
             return (True, "ok")
         except Exception as exc:
-            return (False, str(exc))
+            return (False, request_error_reason(exc))

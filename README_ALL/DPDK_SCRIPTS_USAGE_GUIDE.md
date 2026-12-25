@@ -138,21 +138,21 @@ sudo ./dpdk_start.sh --bdf 0000:8a:00.0 --no-build
 #### **Build with Dependencies Installation:**
 ```bash
 cd /opt/OSTG/resources/dpdk
-sudo ./dpdk_tx_worker.sh --install-deps --rewrite-src
+sudo ./dpdk_tx_worker.sh --install-deps
 ```
 
 #### **Build Using Existing DPDK:**
 ```bash
 # Using DPDK build tree
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
 
 # Using pkg-config directory
-sudo ./dpdk_tx_worker.sh --dpdk-pc-dir /usr/local/lib/x86_64-linux-gnu/pkgconfig --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-pc-dir /usr/local/lib/x86_64-linux-gnu/pkgconfig
 ```
 
 #### **Build and Install:**
 ```bash
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --install --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --install
 ```
 
 ### **Output:**
@@ -177,7 +177,7 @@ sudo ./dpdk_start.sh --action deps
 sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
 
 # 3. Build tx_worker
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
 
 # 4. Configure hugepages
 sudo ./dpdk_start.sh --action huge --bdf 0000:8a:00.0 --hugepages-2mb 1024

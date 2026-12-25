@@ -731,16 +731,20 @@ def test_main_initializes_unsaved_edits_flag(main_src):
     )
 
 
-def test_close_event_prompts_on_unsaved_edits(main_src):
-    """closeEvent must check (_has_unsaved_edits AND
-    NOT _auto_save_enabled), prompt with QMessageBox offering Save /
-    Discard / Cancel, and honor Cancel via event.ignore()."""
+def test_close_event_prompts_on_unsaved_edits(main_src, menu_src):
+    """closeEvent must ask _ask_about_unsaved(), which checks
+    _has_unsaved_edits and _auto_save_enabled and prompts with a
+    QMessageBox offering Save / Discard / Cancel, and honor Cancel
+    via event.ignore()."""
     body = re.search(
         r"def closeEvent\(self,.*?(?=\n    def |\Z)",
         main_src, flags=re.DOTALL,
     )
     assert body is not None, "closeEvent not found"
-    text = body.group(0)
+    assert "and not self._ask_about_unsaved():" in body.group(0)
+    start = menu_src.index("def _has_unsaved_work(self)")
+    text = body.group(0) + menu_src[
+        start:menu_src.index("def _show_save_error", start)]
     # The gate condition
     assert "_has_unsaved_edits" in text
     assert "_auto_save_enabled" in text

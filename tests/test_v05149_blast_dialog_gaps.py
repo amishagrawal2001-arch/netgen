@@ -54,7 +54,7 @@ def test_error_display_uses_newline_separator():
     """A multi-line error renders cleanly because the QTextEdit
     wraps. Switching from inline `  err=…` to `\\n  err=…` lets
     long banners scroll without overflowing the right edge."""
-    assert "f\"\\n  err={job.get('error')}\"" in SRC
+    assert "\\n  err={job['error']}" in SRC
 
 
 # ───── Gap C: HCA-vs-Ethernet hint ───────────────────────────────────────
@@ -79,7 +79,8 @@ def test_hint_added_to_device_grid_row_2():
     """The hint sits between the existing device combos (rows 0–1)
     and the new loopback row. Validates the geometry stays sane
     and the buttons below don't overlap."""
-    assert "dev_grid.addWidget(_hca_hint, 2, 0, 1, 4)" in SRC
+    assert re.search(r"dev_grid\.addWidget\(\s*hint\(\"device = RDMA HCA.*?\"\), 2, 0, 1, 4\)",
+                     SRC, re.S)
 
 
 # ───── Gap B: same-host two-HCA shortcut ─────────────────────────────────

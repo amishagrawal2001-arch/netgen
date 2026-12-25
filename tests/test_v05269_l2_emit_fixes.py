@@ -192,8 +192,10 @@ def test_lacp_system_mac_default_blank():
     assert 'system_mac: str = "",' in body
     assert "eff_system_mac = _iface_mac(iface)" in body or \
            "eff_system_mac = (system_mac or" in body
-    # Factory uses eff_system_mac in both L2 header and Actor field.
-    assert "_l2_hdr(eff_system_mac," in body
+    # The Actor field has the system; the frame comes from the port (the
+    # members of one LAG share the system, not the sender).
+    assert "port_mac = _iface_mac(iface) or eff_system_mac" in body
+    assert "_l2_hdr(port_mac," in body
     assert "actor_system=eff_system_mac" in body
 
 

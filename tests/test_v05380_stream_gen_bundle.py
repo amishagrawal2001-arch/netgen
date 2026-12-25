@@ -90,7 +90,8 @@ def test_t1_tx_burst_uses_built_not_need():
     dereference potentially-freed slots."""
     src = _read("resources/dpdk/tx_worker/tx_worker.c")
     m = re.search(
-        r"rte_eth_tx_burst\(port_id,\s*queue_id,\s*pkts,\s*built\)",
+        r"while \(nb < built\) \{\s*uint16_t n = "
+        r"rte_eth_tx_burst\(port_id,\s*queue_id,\s*pkts \+ nb,\s*built - nb\)",
         src,
     )
     assert m, "tx_burst must pass `built` (compacted count) not `need`"

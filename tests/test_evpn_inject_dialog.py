@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 from PyQt5.QtWidgets import QPushButton, QWidget
 
 
@@ -32,9 +33,11 @@ def open_dialog(qapp, monkeypatch):
     # Also stub requests.get used by the dialog's __init__ → refresh_active
     # so the constructor doesn't try to talk to a real server.
     import widgets.evpn_inject_dialog as mod
-    monkeypatch.setattr(mod.requests, "get",
+    # The request runs at once here, not in its thread.
+    monkeypatch.setattr(mod._DpdkApiWorker, "start", lambda self: self.run())
+    monkeypatch.setattr(requests, "get",
                         lambda *a, **k: SimpleNamespace(
-                            status_code=200,
+                            status_code=200, text="",
                             json=lambda: {"injections": []},
                         ))
 
@@ -176,7 +179,7 @@ def test_on_inject_posts_to_correct_url_with_body(open_dialog, monkeypatch):
         captured.update(url=url, body=json, headers=headers)
         return _fake_post_response(200, {"ok_count": 100, "failed_count": 0,
                                           "count": 50})
-    monkeypatch.setattr(mod.requests, "post", _post)
+    monkeypatch.setattr(requests, "post", _post)
 
     dlg.iface_field.setText("vxlan100")
     dlg.base_mac_field.setText("aa:bb:cc:00:00:01")
@@ -191,7 +194,7 @@ def test_on_inject_posts_to_correct_url_with_body(open_dialog, monkeypatch):
 def test_on_inject_success_sets_green_status(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     monkeypatch.setattr(
-        mod.requests, "post",
+        requests, "post",
         lambda *a, **k: _fake_post_response(
             200, {"ok_count": 100, "failed_count": 0, "count": 50}),
     )
@@ -204,7 +207,7 @@ def test_on_inject_success_sets_green_status(open_dialog, monkeypatch):
 def test_on_inject_partial_failure_sets_amber_status(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     monkeypatch.setattr(
-        mod.requests, "post",
+        requests, "post",
         lambda *a, **k: _fake_post_response(
             200, {"ok_count": 90, "failed_count": 10, "count": 50}),
     )
@@ -216,7 +219,7 @@ def test_on_inject_partial_failure_sets_amber_status(open_dialog, monkeypatch):
 def test_on_inject_server_400_surfaces_error_message(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     monkeypatch.setattr(
-        mod.requests, "post",
+        requests, "post",
         lambda *a, **k: _fake_post_response(400, {"error": "bad MAC"}),
     )
     dlg._on_inject()
@@ -229,7 +232,7 @@ def test_on_inject_network_exception_caught(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     def _raise(*a, **k):
         raise ConnectionError("connection refused")
-    monkeypatch.setattr(mod.requests, "post", _raise)
+    monkeypatch.setattr(requests, "post", _raise)
     dlg._on_inject()
     assert "Request failed" in dlg.status_label.text()
     assert "connection refused" in dlg.status_label.text()
@@ -240,9 +243,9 @@ def test_on_inject_network_exception_caught(open_dialog, monkeypatch):
 def test_refresh_active_populates_table_from_server(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     monkeypatch.setattr(
-        mod.requests, "get",
+        requests, "get",
         lambda *a, **k: SimpleNamespace(
-            status_code=200,
+            status_code=200, text="",
             json=lambda: {"injections": [
                 {"inject_id": "x" * 12, "iface": "vxlan100",
                  "l3_iface": "br100", "remote_vtep_ip": "192.0.2.5",
@@ -262,7 +265,7 @@ def test_refresh_active_swallows_network_errors(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     def _raise(*a, **k):
         raise ConnectionError("nope")
-    monkeypatch.setattr(mod.requests, "get", _raise)
+    monkeypatch.setattr(requests, "get", _raise)
     # Should not raise.
     dlg.refresh_active()
 
@@ -274,8 +277,8 @@ def test_clear_one_posts_inject_id(open_dialog, monkeypatch):
     def _post(url, json=None, headers=None, timeout=None):
         seen.update(url=url, body=json)
         return _fake_post_response(200, {"ok_count": 4, "failed_count": 0})
-    monkeypatch.setattr(mod.requests, "post", _post)
-    monkeypatch.setattr(mod.requests, "get",
+    monkeypatch.setattr(requests, "post", _post)
+    monkeypatch.setattr(requests, "get",
                         lambda *a, **k: _fake_post_response(
                             200, {"injections": []}))
     dlg._clear_one("abc-123")
@@ -287,11 +290,11 @@ def test_clear_one_posts_inject_id(open_dialog, monkeypatch):
 def test_clear_one_partial_failure_amber(open_dialog, monkeypatch):
     dlg, mod, _ = open_dialog
     monkeypatch.setattr(
-        mod.requests, "post",
+        requests, "post",
         lambda *a, **k: _fake_post_response(
             200, {"ok_count": 2, "failed_count": 2}),
     )
-    monkeypatch.setattr(mod.requests, "get",
+    monkeypatch.setattr(requests, "get",
                         lambda *a, **k: _fake_post_response(
                             200, {"injections": []}))
     dlg._clear_one("abc-123")

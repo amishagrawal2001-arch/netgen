@@ -75,20 +75,11 @@ _TEMPLATES: List[_Template] = [
             "ipv4_checkbox": True,
             "ipv6_checkbox": False,
             "vlan_input": "10",
-            # v0.4.7 fix: pre-v0.4.7 set `bgp_protocol_type` which is
-            # NOT a widget — the real choice lives on
-            # `protocol_dropdown`. The `iBGP` / `eBGP` items only get
-            # added to that dropdown AFTER bgp_enable_checkbox is
-            # toggled on (line ~1113 in add_device_dialog.py), which
-            # apply_to_dialog wires via _on_protocol_enabled_changed().
-            # We use post_apply to: (1) force-cascade so the items
-            # exist, (2) select the right one, (3) tick
-            # use-loopback so the loopback-IP rows light up.
             "bgp_local_as_input": "65000",
             "bgp_remote_as_input": "65000",
             "bgp_remote_loopback_ip_input": "192.168.250.1",
         },
-        post_apply=lambda d: _select_bgp_protocol(d, "iBGP"),
+        post_apply=lambda d: _set_bgp_type(d, "iBGP"),
     ),
     _Template(
         key="ebgp_peer",
@@ -100,13 +91,11 @@ _TEMPLATES: List[_Template] = [
             "ipv4_checkbox": True,
             "ipv6_checkbox": False,
             "vlan_input": "10",
-            # v0.4.7 fix: same pattern as iBGP — use post_apply since
-            # protocol_dropdown items are dynamic on BGP-checkbox.
             "bgp_local_as_input": "65000",
             "bgp_remote_as_input": "65001",
             "bgp_remote_loopback_ip_input": "192.168.250.1",
         },
-        post_apply=lambda d: _select_bgp_protocol(d, "eBGP"),
+        post_apply=lambda d: _set_bgp_type(d, "eBGP"),
     ),
     _Template(
         key="ospf_backbone",
@@ -183,8 +172,8 @@ _TEMPLATES: List[_Template] = [
         protocols=["DHCP"],
         fields={
             # ipv4/ipv6 checkboxes are FORCED to False by the client-
-            # mode branch of _on_dhcp_mode_changed (add_device_dialog.
-            # py:1561-1575) — client-mode devices don't get a static
+            # mode branch of _on_dhcp_mode_changed (add_device_dialog.py)
+            # — client-mode devices don't get a static
             # address. Values here are cosmetic; the DHCP sub-toggles
             # below are what drives dhclient/dhcp6c inside the
             # container.
@@ -217,7 +206,7 @@ _TEMPLATES: List[_Template] = [
             # fields dict ONLY set vlan_input. Result: operator
             # picked vxlan_vtep, got an empty VXLAN config with
             # the protocol enabled — looked broken. These four
-            # widgets exist in AddDeviceDialog (lines 972-1014):
+            # widgets exist in AddDeviceDialog:
             "vxlan_vni_input": "10000",
             "vxlan_udp_port_input": "4789",
             "vxlan_bridge_svi_ip_input": "10.0.0.100/24",
@@ -308,10 +297,9 @@ _TEMPLATES: List[_Template] = [
             "dhcp_mode_combo": "Server",
             # Flip the DHCP-family sub-toggles too, otherwise
             # _update_dhcp_field_states leaves the IPv6 pool
-            # widgets disabled + hidden (the defaults are
+            # widgets hidden (the defaults are
             # dhcp_ipv4=on, dhcp_ipv6=off — inverse of what a
-            # DHCPv6-server template wants). Names match
-            # add_device_dialog.py:451,454.
+            # DHCPv6-server template wants).
             "dhcp_ipv4_enabled_checkbox": False,
             "dhcp_ipv6_enabled_checkbox": True,
             # Device sits at ::1 of the DHCPv6 subnet so dnsmasq
@@ -325,8 +313,7 @@ _TEMPLATES: List[_Template] = [
             "ipv6_input": "2001:db8:30::1",
             "ipv6_mask_input": "64",
             "ipv6_gateway_input": "2001:db8:30::1",
-            # DHCPv6 server widgets live in dhcp_ipv6_container
-            # (add_device_dialog.py:947-996).
+            # DHCPv6 server widgets live in dhcp_ipv6_container.
             "dhcp6_pool_start_input": "2001:db8:30::100",
             "dhcp6_pool_end_input": "2001:db8:30::1ff",
             "dhcp6_prefix_input": "64",
@@ -353,7 +340,7 @@ _TEMPLATES: List[_Template] = [
             "bgp_remote_loopback_ip_input": "192.168.250.1",
             "ospf_area_id_input": "0.0.0.0",
         },
-        post_apply=lambda d: _select_bgp_protocol(d, "eBGP"),
+        post_apply=lambda d: _set_bgp_type(d, "eBGP"),
     ),
 
     _Template(
@@ -379,47 +366,11 @@ _TEMPLATES: List[_Template] = [
 ]
 
 
-# ─────────────────────────────── v0.4.7 helpers
-#
-# `protocol_dropdown` items are populated DYNAMICALLY when BGP is
-# enabled (add_device_dialog.py:1095-1113 — "Add iBGP and eBGP as
-# separate protocol options when BGP is enabled"). A template that
-# wants to select iBGP / eBGP can't just call
-# `protocol_dropdown.setCurrentText` in its `fields` dict, because
-# apply_to_dialog applies protocols (step 1) BEFORE fields (step 2)
-# — and the cascading visibility update (which is what populates the
-# dropdown items) doesn't run until AFTER both, at the end of
-# apply_to_dialog.
-#
-# Workaround: this helper force-runs the cascade first, then sets
-# the dropdown. Called from `post_apply` of the iBGP / eBGP / PE
-# templates. The trailing cascade by apply_to_dialog is then a
-# no-op.
-
-
-def _select_bgp_protocol(dialog, choice: str) -> None:
-    """Force the protocol_dropdown to iBGP or eBGP after BGP is on.
-
-    Pre-v0.4.7 the iBGP / eBGP templates set a non-existent
-    `bgp_protocol_type` field which was silently dropped — so
-    operators picking the "iBGP peer" template ended up with eBGP
-    (or whatever the dropdown happened to default to). This helper
-    actually does the selection.
-    """
-    try:
-        if hasattr(dialog, "_on_protocol_enabled_changed"):
-            dialog._on_protocol_enabled_changed()
-        dropdown = getattr(dialog, "protocol_dropdown", None)
-        if dropdown is not None and hasattr(dropdown, "setCurrentText"):
-            dropdown.setCurrentText(choice)
-        # Also tick the "use loopback IP" checkbox so the
-        # bgp_remote_loopback_ip_input we filled becomes editable.
-        chk = getattr(dialog, "bgp_use_loopback_checkbox", None)
-        if chk is not None and hasattr(chk, "setChecked"):
-            chk.setChecked(True)
-    except Exception:
-        # Templates must never break the dialog — silent best-effort.
-        pass
+def _set_bgp_type(dialog, bgp_type: str) -> None:
+    """iBGP or eBGP, with the loopbacks as the ends of the session. For
+    post_apply: eBGP keeps the remote AS that the fields have by then."""
+    dialog.set_bgp_type(bgp_type)
+    dialog.bgp_use_loopback_checkbox.setChecked(True)
 
 
 # ---------------------------------------------------------------- public API
@@ -452,6 +403,11 @@ def apply_to_dialog(dialog, key: str) -> bool:
     if tmpl is None:
         return False
     applied_any = False
+
+    # A dialog that was set to DHCP client gets its own addresses back first:
+    # the values of the template have to come last.
+    if hasattr(dialog, "dhcp_mode_combo"):
+        dialog.dhcp_mode_combo.setCurrentText("Server")
 
     # Step 1: protocol-enable checkboxes. Mapping intentionally matches
     # the dialog's internal field names so we don't carry a separate

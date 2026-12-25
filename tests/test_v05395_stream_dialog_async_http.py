@@ -13,6 +13,8 @@ import re
 import sys
 from pathlib import Path
 
+import pytest
+
 _REPO = Path(__file__).resolve().parents[1]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
@@ -63,8 +65,10 @@ def test_helper_pins_worker_and_strips_meta_status():
     # Worker pinned + released
     assert "_live.add(_w)" in body
     assert "_live.discard(_w)" in body
-    # deleteLater on completion
-    assert "_w.deleteLater()" in body
+    # Its signal comes while the thread still runs, so deleteLater there ends
+    # the client. The keepalive lets go of it later.
+    assert "keep(_w)" in body
+    assert "deleteLater" not in body
     # Reads _status_code from worker metadata
     assert '_status_code' in body
 
@@ -93,114 +97,79 @@ def test_l1_no_lingering_sync_get_in_recommend_body():
     )
 
 
-# ─── L2 ───
+# ─── L2 to L5: the MACs and the advice of a port ───
 
 
-def test_l2_marker_and_prefill_async():
-    src = _read("widgets/stream_dialog.py")
-    assert "v0.5.395 (audit dialogs L2)" in src
-    _idx = src.index("v0.5.395 (audit dialogs L2)")
-    body = src[_idx:_idx + 2500]
-    # Callback shape
-    assert "_pf_ok" in body
-    assert "_pf_err" in body
-    # Guard against clobbering manual edit while fetch was in flight
-    assert 'if _cur == "" or _cur == "00:00:00:00:00:00"' in body
+@pytest.fixture
+def dialog(qapp, monkeypatch):
+    """A new stream of one port. `asked` has each request that waits for its
+    answer: (url, on_ok, on_err)."""
+    from widgets.stream_dialog import AddStreamDialog
+    asked = []
+    monkeypatch.setattr(AddStreamDialog, "_stream_async_get", lambda self, url, on_ok, on_err=None,
+                        timeout=3.0: asked.append((url.partition("/api/")[2], on_ok, on_err)))
+    dlg = AddStreamDialog(interface="TG 0 - Port: ens1f0", server_interfaces=[
+        {"tg_id": 0, "address": "http://192.0.2.1:5050", "ports": ["ens2f0"]}])
+    dlg.asked = asked
+    yield dlg
+    dlg.close()
 
 
-# ─── L3 ───
+def test_no_request_of_the_dialog_blocks_the_window():
+    """Every GET goes through _stream_async_get; only its own way out without
+    the worker is a direct one."""
+    src = _strip_comments(_read("widgets/stream_dialog.py"))
+    body = src[src.index("class AddStreamDialog(QDialog):"):]
+    assert body.count("requests.get(") == 0
+    assert body.count("_req.get(") == 1
+    helper = body.index("def _stream_async_get(")
+    assert helper < body.index("_req.get(") < body.index("\n    def ", helper + 1)
 
 
-def test_l3_marker_and_lazy_cache():
-    src = _read("widgets/stream_dialog.py")
-    assert "v0.5.395 (audit dialogs L3)" in src
-    _idx = src.index("def _fetch_rx_engine_advice(self, on_ready=None):")
-    _end = src.index("def _refresh_rx_engine_advice", _idx)
-    body = src[_idx:_end]
-    # Cache hit → sync return
-    assert "if self._rx_engine_advice_cache is not None:" in body
-    # In-flight dedup
-    assert "_rx_engine_advice_in_flight" in body
-    # Strips worker metadata before caching
-    assert 'if not k.startswith("_")' in body
-    # Fires the async helper
-    assert "self._stream_async_get(" in body
+def test_l2_a_late_mac_does_not_replace_what_was_typed(dialog):
+    (url, answer, _), = dialog.asked
+    assert url == "interfaces/ens1f0/mac"
+    dialog._ports_changed()
+    assert len(dialog.asked) == 1, "one request at a time"
+    dialog.mac_source_address.setText("02:aa:00:00:00:01")
+    dialog.mac_source_address.textEdited.emit("02:aa:00:00:00:01")
+    answer({"mac_address": "02:00:00:00:00:0A"})
+    assert dialog.mac_source_address.text() == "02:aa:00:00:00:01"
+    dialog._on_autopopulate_src_mac()       # the button takes the port's after all
+    assert dialog.mac_source_address.text() == "02:00:00:00:00:0a"
+    assert len(dialog.asked) == 1, "it is known now"
 
 
-def test_l3_callers_pass_on_ready():
-    src = _read("widgets/stream_dialog.py")
-    _refresh_idx = src.index("def _refresh_rx_engine_advice(self):")
-    _refresh_body = src[_refresh_idx:_refresh_idx + 1500]
-    assert "on_ready=self._refresh_rx_engine_advice" in _refresh_body
-
-    _apply_idx = src.index("def _maybe_apply_rx_engine_default(self, stream_data):")
-    _apply_body = src[_apply_idx:_apply_idx + 2000]
-    assert "on_ready=lambda:" in _apply_body
-    assert "_maybe_apply_rx_engine_default(stream_data)" in _apply_body
-
-
-def test_l3_no_lingering_sync_get_in_fetch_body():
-    src = _read("widgets/stream_dialog.py")
-    _idx = src.index("def _fetch_rx_engine_advice(self, on_ready=None):")
-    _end = src.index("def _refresh_rx_engine_advice", _idx)
-    body = _strip_comments(src[_idx:_end])
-    assert "requests.get(" not in body and "_req.get(" not in body
+def test_l3_the_advice_is_asked_once_and_kept(dialog):
+    del dialog.asked[:]
+    dialog.engine_combo.setCurrentIndex(dialog.engine_combo.findData("dpdk"))
+    dialog.rx_port_dropdown.setCurrentText("TG 0 - ens2f0")
+    dialog._refresh_rx_engine_advice()
+    (answer,) = [ok for url, ok, _ in dialog.asked if url == "interfaces/ens2f0/rx_engine_advice"]
+    assert dialog.rx_engine_combo.currentData() == "scapy"
+    answer({"recommended": "dpdk", "_status_code": 200})
+    assert dialog.rx_engine_combo.currentData() == "dpdk"
+    assert dialog._fetch_rx_engine_advice("TG 0 - ens2f0") == {"recommended": "dpdk"}
+    assert len([1 for url, *_ in dialog.asked if "advice" in url]) == 1
 
 
-# ─── L4 ───
-
-
-def test_l4_marker_and_async_use():
-    src = _read("widgets/stream_dialog.py")
-    assert "v0.5.395 (audit dialogs L4)" in src
-    _idx = src.index("v0.5.395 (audit dialogs L4)")
-    body = src[_idx:_idx + 2500]
-    assert "_dst_ok" in body
-    assert "_dst_err" in body
-    assert "self._stream_async_get(" in body
-
-
-def test_l4_no_lingering_sync_get_in_autopopulate_dst_body():
-    src = _read("widgets/stream_dialog.py")
-    _idx = src.index("def _on_autopopulate_dst_mac(self):")
-    _end = src.index("def _refresh_mac_mismatch_warning", _idx)
-    body = _strip_comments(src[_idx:_end])
-    assert "requests.get(" not in body and "_req.get(" not in body
-
-
-# ─── L5 ───
-
-
-def test_l5_marker_and_lazy_cache():
-    src = _read("widgets/stream_dialog.py")
-    assert "v0.5.395 (audit dialogs L5)" in src
-    _idx = src.index("def _fetch_iface_mac_from_server(self, on_ready=None):")
-    _end = src.index("def _fetch_rx_engine_advice", _idx)
-    body = src[_idx:_end]
-    assert "if self._cached_iface_mac:" in body
-    assert "_iface_mac_fetch_in_flight" in body
-    assert "self._stream_async_get(" in body
-
-
-def test_l5_src_mac_pending_flag_terminates_loop():
-    """The pending-sentinel prevents an infinite re-invocation loop
-    when the async fetch permanently fails."""
-    src = _read("widgets/stream_dialog.py")
-    _idx = src.index("def _on_autopopulate_src_mac(self):")
-    _end = src.index("def _resolve_rx_iface_name", _idx)
-    body = src[_idx:_end]
-    assert "_last_click_pending_src_mac" in body
-    # Terminal path shows the error label after the flag was set
-    assert "self._mac_mismatch_label.show()" in body
-    assert 'on_ready=self._on_autopopulate_src_mac' in body
-
-
-def test_l5_no_lingering_sync_get_in_fetch_body():
-    src = _read("widgets/stream_dialog.py")
-    _idx = src.index("def _fetch_iface_mac_from_server(self, on_ready=None):")
-    _end = src.index("def _fetch_rx_engine_advice", _idx)
-    body = _strip_comments(src[_idx:_end])
-    assert "requests.get(" not in body and "_req.get(" not in body
+@pytest.mark.parametrize("click, port", [
+    ("_on_autopopulate_src_mac", "ens1f0"), ("_on_autopopulate_dst_mac", "ens2f0")])
+def test_l4_l5_a_failed_request_says_so_and_ends(dialog, click, port):
+    for _, _, failed in dialog.asked:
+        failed("away")          # that of the open dialog
+    dialog.rx_port_dropdown.setCurrentText("TG 0 - ens2f0")
+    for _, _, failed in dialog.asked[1:]:
+        failed("away")
+    assert dialog._mac_mismatch_label.isHidden()
+    del dialog.asked[:]
+    getattr(dialog, click)()
+    (url, _, failed), = dialog.asked
+    assert url == f"interfaces/{port}/mac"
+    failed("HTTP 500")
+    assert len(dialog.asked) == 1, "it must not ask again and again"
+    assert not dialog._mac_mismatch_label.isHidden()
+    assert f"Could not get the MAC of TG 0 - {port}: HTTP 500" in dialog._mac_mismatch_label.text()
 
 
 # ─── version guard ───

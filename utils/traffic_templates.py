@@ -178,9 +178,8 @@ _TEMPLATES: List[_StreamTemplate] = [
             "L3": "IPv4",
             "L4": "UDP",
             "frame_size": 128,
-            # Custom PPS to dodge whatever Line Rate would pick.
-            "stream_rate_type": "Custom PPS",
-            "stream_pps_rate": 100_000,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "100000",
             "dpdk_enable": True,
             "dpdk_tx_cores": 1,
             "rx_engine": "dpdk",
@@ -249,8 +248,8 @@ _TEMPLATES: List[_StreamTemplate] = [
             "L3": "IPv4",
             "L4": "UDP",
             "frame_size": 128,
-            "stream_rate_type": "Packets/sec",
-            "stream_rate_value": 1000,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "1000",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 1,
@@ -307,8 +306,8 @@ _TEMPLATES: List[_StreamTemplate] = [
             "L3": "IPv4",
             "L4": "ICMP",
             "frame_size": 64,
-            "stream_rate_type": "Packets/sec",
-            "stream_rate_value": 100,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "100",
             "dpdk_enable": False,            # scapy only for ICMP today
             "enable_timestamps": False,
             "protocol_data": {
@@ -761,8 +760,8 @@ _TEMPLATES: List[_StreamTemplate] = [
             "L3": "IPv4",
             "L4": "TCP",
             "frame_size": 128,
-            "stream_rate_type": "Packets/sec",
-            "stream_rate_value": 1000,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "1000",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
@@ -796,8 +795,8 @@ _TEMPLATES: List[_StreamTemplate] = [
             "L3": "IPv4",
             "L4": "TCP",
             "frame_size": 128,
-            "stream_rate_type": "Packets/sec",
-            "stream_rate_value": 10000,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
@@ -834,8 +833,8 @@ _TEMPLATES: List[_StreamTemplate] = [
             "L3": "IPv4",
             "L4": "TCP",
             "frame_size": 128,
-            "stream_rate_type": "Packets/sec",
-            "stream_rate_value": 10000,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
@@ -873,8 +872,8 @@ _TEMPLATES: List[_StreamTemplate] = [
             "L3": "IPv4",
             "L4": "TCP",
             "frame_size": 128,
-            "stream_rate_type": "Packets/sec",
-            "stream_rate_value": 50000,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "50000",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {

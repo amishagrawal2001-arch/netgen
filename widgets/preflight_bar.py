@@ -23,6 +23,7 @@ import datetime as _dt
 import json
 import logging
 import os
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
 
 import requests
@@ -72,6 +73,7 @@ class PreflightBar(QFrame):
         # Devices-tab refresh can ask for it (e.g. after a table
         # rebuild) without waiting for the next signal emit.
         self._by_device: Dict[str, Dict[str, int]] = {}
+        self.answered_by = ""       # the server that said so
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(self._poll_interval_ms or 60_000)
@@ -213,7 +215,7 @@ class PreflightBar(QFrame):
             if payload is None:
                 return
             try:
-                self._apply_summary(payload)
+                self._apply_summary(payload, url)
             except Exception as _ex:
                 logger.debug(f"[PREFLIGHT BAR] apply failed: {_ex}")
 
@@ -233,7 +235,7 @@ class PreflightBar(QFrame):
             pass
 
     # ─────────────────────────────────────────────── internals
-    def _apply_summary(self, payload: Dict[str, Any]) -> None:
+    def _apply_summary(self, payload: Dict[str, Any], server: str = "") -> None:
         summary  = payload.get("summary") or {}
         findings = payload.get("findings") or []
         n_err  = int(summary.get("error", 0))
@@ -268,7 +270,10 @@ class PreflightBar(QFrame):
         # without waiting for the next refresh.
         by_device = payload.get("by_device") or {}
         if isinstance(by_device, dict):
-            self._by_device = dict(by_device)
+            # The server lists the findings of each device; here only their number counts
+            by_device = {name: Counter(str(f.get("level")) for f in found) if isinstance(found, list) else found
+                         for name, found in by_device.items()}
+            self._by_device, self.answered_by = dict(by_device), server
             try:
                 self.by_device_updated.emit(dict(self._by_device))
             except Exception:
@@ -344,10 +349,8 @@ class PreflightDetailsDialog(QDialog):
         outer.setSpacing(8)
 
         hint_text = (
-            "These are pre-Apply sanity checks — issues that will keep "
-            "BGP from forming, EVPN routes from advertising, or "
-            "forwarding from working. Apply still runs whether you "
-            "address them or not."
+            "Found in the devices that were applied to the server. An error "
+            "keeps something from working; a warning may do so later."
         )
         if level_filter:
             hint_text = (

@@ -173,7 +173,7 @@ def test_prompt_edit_device_returns_when_get_values_is_none():
     tab.devices_table.selectedItems.return_value = [sel]
     tab.devices_table.item.return_value = name_item
     tab.devices_table.rowCount.return_value = 1
-    tab.get_device_info_by_name.return_value = {
+    tab._device_of_row.return_value = {
         "Device Name": "dev1", "device_id": "id-1", "Interface": "ens4np0",
         "MAC Address": "aa:bb:cc:dd:ee:01", "VLAN": "0", "IPv4": "192.168.1.2",
         "IPv6": "", "protocols": ["IS-IS"],

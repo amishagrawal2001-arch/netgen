@@ -1,5 +1,7 @@
 import requests
 
+from utils.server_errors import request_error_reason, response_reason
+
 # v0.5.361 (audit capture-client-no-timeout): every `requests.*`
 # call needs an explicit timeout — pre-fix a wedged capture server
 # (deadlocked sniffer, slow disk, network partition) hung the Qt
@@ -11,6 +13,11 @@ import requests
 _CONNECT_TIMEOUT = 5
 _READ_TIMEOUT_QUICK = 30
 _READ_TIMEOUT_DOWNLOAD = 60
+
+
+def _failed(exc) -> dict:
+    # strerror: the file on this computer could not be written
+    return {"error": getattr(exc, "strerror", None) or request_error_reason(exc)}
 
 
 class PacketCaptureClient:
@@ -29,10 +36,11 @@ class PacketCaptureClient:
                 json=payload,
                 timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT_QUICK),
             )
-            response.raise_for_status()
+            if response.status_code >= 400:
+                return {"error": response_reason(response)}
             return response.json()
         except requests.RequestException as e:
-            return {"error": str(e)}
+            return _failed(e)
 
     def stop_capture(self, interface: str):
         """Stop the packet capture on the given interface."""
@@ -42,10 +50,11 @@ class PacketCaptureClient:
                 json={"interface": interface},
                 timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT_QUICK),
             )
-            response.raise_for_status()
+            if response.status_code >= 400:
+                return {"error": response_reason(response)}
             return response.json()
         except requests.RequestException as e:
-            return {"error": str(e)}
+            return _failed(e)
 
     def download_capture(self, filepath: str, save_as: str):
         """Download the .pcap file from the server."""
@@ -62,10 +71,11 @@ class PacketCaptureClient:
                 stream=True,
                 timeout=(_CONNECT_TIMEOUT, _READ_TIMEOUT_DOWNLOAD),
             ) as response:
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    return {"error": response_reason(response)}
                 with open(save_as, "wb") as f:
                     for chunk in response.iter_content(chunk_size=1024):
                         f.write(chunk)
             return {"message": f"Saved to {save_as}"}
-        except requests.RequestException as e:
-            return {"error": str(e)}
+        except (requests.RequestException, OSError) as e:
+            return _failed(e)

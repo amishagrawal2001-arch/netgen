@@ -722,6 +722,8 @@ def test_v0_2_91_finding_5_stop_selected_skips_filter_hidden_rows(
     only stop sessions they can actually see."""
     tab, mod, _ = make_tab
     _patch_async_post_to_sync(monkeypatch, mod)
+    # The box with the results waits for a click that never comes here.
+    monkeypatch.setattr(tab, "_show_bulk_stop_results", lambda *a, **k: None)
     captured: List[Dict[str, Any]] = []
     mod.requests = MagicMock()
     mod.requests.post = lambda url, json=None, headers=None, timeout=None: (

@@ -1,9 +1,12 @@
 """DHCP-related functionality for DevicesTab."""
 
+import copy
 import ipaddress
 import json
 import logging
+import re
 from typing import List, Dict, Optional, Any
+from urllib.parse import quote
 
 import requests
 from PyQt5.QtCore import Qt, QSize, QTimer
@@ -28,6 +31,10 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
     QVBoxLayout,
 )
+
+from utils.devices_tab_background import in_background, tell
+from utils.qthread_keepalive import keep
+from utils.server_errors import request_error_reason, response_reason
 
 
 # v0.5.231 (audit U monitor-6): plain-English disambiguation for
@@ -67,6 +74,38 @@ def _state_hint_tooltip(state_str: str, mode: str) -> str:
         return _DHCP_STATE_HINTS_SERVER.get(key, "")
     # Default to client-mode hints (also covers empty mode).
     return _DHCP_STATE_HINTS_CLIENT.get(key, "")
+
+
+def move_dhcp_pools(config: Dict, moves) -> Dict:
+    """The DHCP config for a further device of a batch: what lies in the
+    network of the first device lies in the same place of this one's network.
+    A pool for clients behind a relay lies elsewhere, and stays. `moves` has
+    (address/mask of the first device, of this one) for IPv4 and IPv6."""
+    config = copy.deepcopy(config)
+    for first, own in moves:
+        try:
+            old, new = (ipaddress.ip_interface(address).network for address in (first, own))
+        except ValueError:
+            continue        # no address of this kind
+        step = int(new.network_address) - int(old.network_address)
+
+        def moved(found):
+            address, slash, prefix = found[0].partition("/")
+            try:
+                network = ipaddress.ip_network(found[0], strict=False)
+                if network.version == old.version and network.subnet_of(old):
+                    return f"{ipaddress.ip_address(address) + step}{slash}{prefix}"
+            except ValueError:
+                pass        # some other word or number
+            return found[0]
+
+        def move(value):
+            if isinstance(value, list):
+                return [move(one) for one in value]
+            return re.sub(r"[0-9A-Fa-f.:]+(/\d+)?", moved, value) if isinstance(value, str) else value
+
+        config = {key: move(value) for key, value in config.items()}
+    return config
 
 
 class DHCPPoolDialog(QDialog):
@@ -327,6 +366,14 @@ class DHCPPoolDialog(QDialog):
         return payload
 
 
+def _answer_of(response, *good):
+    """The JSON of an answer. Raises, with the server's reason, when its status
+    is none of `good` (200)."""
+    if response.status_code not in (good or (200,)):
+        raise ValueError(response_reason(response))
+    return response.json()
+
+
 class ManageDHCPPoolsDialog(QDialog):
     """Dialog to view, create, edit, and delete DHCP pool definitions."""
 
@@ -384,9 +431,9 @@ class ManageDHCPPoolsDialog(QDialog):
 
         button_bar = QHBoxLayout()
         self.add_button = QPushButton("Add Pool")
-        self.add_button.clicked.connect(self.add_pool)
+        self.add_button.clicked.connect(lambda: self.add_pool())
         self.edit_button = QPushButton("Edit Pool")
-        self.edit_button.clicked.connect(self.edit_selected_pool)
+        self.edit_button.clicked.connect(lambda: self.edit_selected_pool())
         self.delete_button = QPushButton("Delete Pool")
         self.delete_button.clicked.connect(self.delete_selected_pool)
         self.refresh_button = QPushButton("Refresh")
@@ -399,27 +446,60 @@ class ManageDHCPPoolsDialog(QDialog):
         layout.addLayout(button_bar)
 
         close_layout = QHBoxLayout()
-        close_layout.addStretch()
+        self.state_label = QLabel()         # what is going on with the server
+        self.state_label.setWordWrap(True)
+        close_layout.addWidget(self.state_label, 1)
         close_button = QPushButton("Close")
         close_button.clicked.connect(self.accept)
         close_layout.addWidget(close_button)
         layout.addLayout(close_layout)
 
+    def _asking(self, text):
+        """The server is asked: `text` says what, and nothing else can be asked
+        until _asking("")."""
+        self.state_label.setText(text)
+        for button in (self.add_button, self.edit_button, self.delete_button, self.refresh_button):
+            button.setEnabled(not text)
+
     def load_pools(self):
         """Load pools from the backend and populate the table."""
-        try:
-            response = requests.get(f"{self.server_url}/api/dhcp/pools", timeout=10)
-            if response.status_code != 200:
-                QMessageBox.warning(self, "Load Failed", response.text or "Unable to fetch DHCP pools.")
+        def ask():
+            answer = _answer_of(requests.get(f"{self.server_url}/api/dhcp/pools", timeout=10))
+            return answer.get("pools", []) + self._fetch_device_default_pools()
+
+        def answered(pools, error):
+            self._asking("")
+            if error is not None:
+                self.state_label.setText(
+                    f"The DHCP pools could not be fetched: {request_error_reason(error)}. "
+                    "Click Refresh to try again.")
                 return
-            data = response.json()
-            base_pools = data.get("pools", [])
-            device_defaults = self._fetch_device_default_pools()
-            self.pools = base_pools + device_defaults
+            self.pools = pools
             self.populate_table()
-        except Exception as exc:
-            logging.error("[DHCP UI] Failed to load DHCP pools: %s", exc)
-            QMessageBox.warning(self, "Load Failed", str(exc))
+
+        self._asking("Fetching the DHCP pools from the server…")
+        in_background(self, ask, answered)
+
+    def _change(self, doing, request, failed, again=None):
+        """Create, change or delete a pool, then show what the server has now.
+        When it fails, `again` opens the dialog with what was typed."""
+        parent = self.parent()
+
+        def answered(_answer, error):
+            self._asking("")
+            if error is None:
+                self.load_pools()
+                return
+            QMessageBox.warning(self, failed, request_error_reason(error))
+            if again is not None:
+                again()
+
+        def closed(_answer, error):
+            if error is not None:
+                tell(parent, f"{failed}: {request_error_reason(error)}")
+
+        self._asking(doing)
+        in_background(self, lambda: _answer_of(request(), 200, 201), answered, closed=closed)
 
     def _fetch_device_default_pools(self) -> List[Dict[str, Any]]:
         """Gather default DHCP pools derived from device configurations."""
@@ -535,29 +615,18 @@ class ManageDHCPPoolsDialog(QDialog):
             return None
         return item.data(Qt.UserRole)
 
-    def add_pool(self):
-        dialog = DHCPPoolDialog(self, defaults={})
+    def add_pool(self, defaults=None):
+        dialog = DHCPPoolDialog(self, defaults=defaults or {})
         if dialog.exec_() != QDialog.Accepted:
             return
         payload = dialog.get_payload()
-        try:
-            response = requests.post(f"{self.server_url}/api/dhcp/pools", json=payload, timeout=10)
-        except Exception as exc:
-            logging.error("[DHCP UI] Failed to create DHCP pool: %s", exc)
-            QMessageBox.warning(self, "Create Failed", str(exc))
-            return
-        if response.status_code not in (200, 201):
-            message = response.text
-            try:
-                message = response.json().get("error", message)
-            except Exception:
-                pass
-            QMessageBox.warning(self, "Create Failed", message or "Failed to create DHCP pool.")
-            return
-        self.load_pools()
+        self._change(
+            f"Creating DHCP pool '{payload['name']}'…",
+            lambda: requests.post(f"{self.server_url}/api/dhcp/pools", json=payload, timeout=10),
+            "Create Failed", lambda: self.add_pool(payload))
 
-    def edit_selected_pool(self):
-        pool = self._selected_pool()
+    def edit_selected_pool(self, pool=None, typed=None):
+        pool = pool or self._selected_pool()
         if not pool:
             QMessageBox.information(self, "Select Pool", "Select a DHCP pool to edit.")
             return
@@ -583,8 +652,9 @@ class ManageDHCPPoolsDialog(QDialog):
             "pool6_start": pool.get("pool6_start") or "",
             "pool6_end": pool.get("pool6_end") or "",
             "prefix6": pool.get("prefix6") or "",
+            "relay_return_hop": pool.get("relay_return_hop") or "",
         }
-        dialog = DHCPPoolDialog(self, defaults=defaults, is_edit=True)
+        dialog = DHCPPoolDialog(self, defaults=typed or defaults, is_edit=True)
         if dialog.exec_() != QDialog.Accepted:
             return
         payload = dialog.get_payload()
@@ -600,31 +670,17 @@ class ManageDHCPPoolsDialog(QDialog):
             "pool6_start": payload.get("pool6_start", ""),
             "pool6_end": payload.get("pool6_end", ""),
             "prefix6": payload.get("prefix6", ""),
+            "relay_return_hop": payload["relay_return_hop"],
         }
         if payload.get("lease_time"):
             update_payload["lease_time"] = payload["lease_time"]
         else:
             update_payload["lease_time"] = None
-        try:
-            response = requests.put(
-                f"{self.server_url}/api/dhcp/pools/{pool.get('name')}",
-                json=update_payload,
-                timeout=10,
-            )
-        except Exception as exc:
-            logging.error("[DHCP UI] Failed to update DHCP pool '%s': %s", pool.get("name"), exc)
-            QMessageBox.warning(self, "Update Failed", str(exc))
-            return
-        if response.status_code != 200:
-            message = response.text
-            try:
-                message = response.json().get("error", message)
-            except Exception:
-                pass
-        else:
-            self.load_pools()
-            return
-        QMessageBox.warning(self, "Update Failed", message or "Failed to update DHCP pool.")
+        url = f"{self.server_url}/api/dhcp/pools/{quote(pool.get('name') or '', safe='')}"
+        self._change(
+            f"Changing DHCP pool '{pool.get('name')}'…",
+            lambda: requests.put(url, json=update_payload, timeout=10),
+            "Update Failed", lambda: self.edit_selected_pool(pool, payload))
 
     def delete_selected_pool(self):
         pool = self._selected_pool()
@@ -648,38 +704,55 @@ class ManageDHCPPoolsDialog(QDialog):
         )
         if reply != QMessageBox.Yes:
             return
+        url = f"{self.server_url}/api/dhcp/pools/{quote(pool.get('name') or '', safe='')}"
+        self._change(f"Deleting DHCP pool '{pool.get('name')}'…",
+                     lambda: requests.delete(url, timeout=10), "Delete Failed")
+
+
+def _attached_dhcp_pools(device_data):
+    """{"primary": name or None, "additional": [names]} of a device record."""
+    dhcp_config = device_data.get("dhcp_config") or {}
+    if isinstance(dhcp_config, str):
         try:
-            response = requests.delete(
-                f"{self.server_url}/api/dhcp/pools/{pool.get('name')}",
-                timeout=10,
-            )
-        except Exception as exc:
-            logging.error("[DHCP UI] Failed to delete DHCP pool '%s': %s", pool.get("name"), exc)
-            QMessageBox.warning(self, "Delete Failed", str(exc))
-            return
-        if response.status_code != 200:
-            message = response.text
-            try:
-                message = response.json().get("error", message)
-            except Exception:
-                pass
-            QMessageBox.warning(self, "Delete Failed", message or "Failed to delete DHCP pool.")
-            return
-        self.load_pools()
+            dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
+        except Exception:
+            dhcp_config = {}
+    if not isinstance(dhcp_config, dict):
+        dhcp_config = {}
+
+    existing_selection = {"primary": None, "additional": []}
+    existing_pool_names = dhcp_config.get("pool_names")
+    if isinstance(existing_pool_names, dict):
+        existing_selection["primary"] = existing_pool_names.get("primary")
+        additional = existing_pool_names.get("additional") or []
+        if isinstance(additional, (list, tuple)):
+            existing_selection["additional"] = [str(name) for name in additional if name]
+    else:
+        if dhcp_config.get("pool_name"):
+            existing_selection["primary"] = dhcp_config.get("pool_name")
+        additional = dhcp_config.get("additional_pools") or []
+        if isinstance(additional, list):
+            existing_selection["additional"] = [
+                pool.get("pool_name")
+                for pool in additional
+                if isinstance(pool, dict) and pool.get("pool_name")
+            ]
+    return existing_selection
 
 
 class AttachDHCPPoolsDialog(QDialog):
     """Dialog to attach one or more DHCP pools to a device."""
 
-    def __init__(self, parent, server_url: str, device_name: str, existing_selection: Optional[Dict] = None, device: Optional[Dict] = None):
+    def __init__(self, parent, server_url: str, device_name: str, device_id: str, device: Optional[Dict] = None):
         super().__init__(parent)
         self.server_url = server_url
+        self.device_id = device_id
         self.device_name = device_name
         # v0.5.230 (audit U client-10): the parent now passes the
         # full device dict so we can pre-populate the gateway
         # override field with the current stored value.
         self.device = device or {}
-        self.existing_selection = existing_selection or {"primary": None, "additional": []}
+        self.existing_selection = {"primary": None, "additional": []}
         self.pools: List[Dict] = []
         self.selection: Optional[Dict] = None
         self.primary_group = QButtonGroup(self)
@@ -688,15 +761,6 @@ class AttachDHCPPoolsDialog(QDialog):
         self.resize(900, 560)
         self._build_ui()
         self.load_pools()
-        if not self.pools:
-            QMessageBox.information(
-                self,
-                "No DHCP Pools",
-                "No DHCP pools found.\n\nClick the 'Manage Pools' button "
-                "in the DHCP subtab toolbar to create a named pool first, "
-                "then come back to 'Attach Pool' to hang it on this device.",
-            )
-            self.reject()
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -784,23 +848,41 @@ class AttachDHCPPoolsDialog(QDialog):
         options_layout.addStretch()
         layout.addLayout(options_layout)
 
+        self.state_label = QLabel()         # what is going on with the server
+        self.state_label.setWordWrap(True)
+        layout.addWidget(self.state_label)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok_button = buttons.button(QDialogButtonBox.Ok)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
     def load_pools(self):
-        try:
-            response = requests.get(f"{self.server_url}/api/dhcp/pools", timeout=10)
-            if response.status_code != 200:
-                QMessageBox.warning(self, "Load Failed", response.text or "Unable to fetch DHCP pools.")
+        """Fetch the pools there are, and the ones that this device has. Until
+        then OK is off: without a pool in the table it would detach all."""
+        def ask():
+            device = _answer_of(requests.get(
+                f"{self.server_url}/api/device/database/devices/{self.device_id}", timeout=5))
+            pools = _answer_of(requests.get(f"{self.server_url}/api/dhcp/pools", timeout=10))
+            return _attached_dhcp_pools(device), pools.get("pools", [])
+
+        def answered(answer, error):
+            if error is not None:
+                self.state_label.setText(
+                    f"The DHCP pools could not be fetched: {request_error_reason(error)}. "
+                    "Close this window and open it again to try once more.")
                 return
-            data = response.json()
-            self.pools = data.get("pools", [])
+            self.existing_selection, self.pools = answer
             self.populate_table()
-        except Exception as exc:
-            logging.error("[DHCP UI] Failed to load DHCP pools: %s", exc)
-            QMessageBox.warning(self, "Load Failed", str(exc))
+            self.ok_button.setEnabled(True)
+            self.state_label.setText("" if self.pools else
+                                     "There are no DHCP pools yet. Close this window and click "
+                                     "'Manage Pools' to create one.")
+
+        self.ok_button.setEnabled(False)
+        self.state_label.setText("Fetching the DHCP pools from the server…")
+        in_background(self, ask, answered)
 
     def populate_table(self):
         self.table.setRowCount(0)
@@ -952,6 +1034,7 @@ class DHCPHandler:
         ]
 
         self.parent.dhcp_table = QTableWidget(0, len(headers))
+        self.parent.dhcp_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.dhcp_table.setHorizontalHeaderLabels(headers)
         self.parent.DHCP_COL = {h: i for i, h in enumerate(headers)}
         self.parent.dhcp_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -1323,7 +1406,7 @@ class DHCPHandler:
             progress.show()
 
         worker = RefreshDHCPWorker(server_url)
-        worker.setParent(self.parent)
+        keep(worker)
 
         def _on_cancel():
             worker.stop()
@@ -1378,7 +1461,7 @@ class DHCPHandler:
             # (Refresh, Attach, Apply).
             def _do_populate():
                 try:
-                    self._populate_dhcp_table(devices)
+                    self._populate_dhcp_table(devices, server_url)
                 except Exception as exc:
                     logging.error(
                         f"[DHCP UI] Failed to populate DHCP table: {exc}"
@@ -1402,8 +1485,8 @@ class DHCPHandler:
             w for w in self._dhcp_workers if _still_running(w)
         ]
 
-    def _populate_dhcp_table(self, rows: List[Dict]):
-        """Populate the DHCP table with rows."""
+    def _populate_dhcp_table(self, rows: List[Dict], server_url: Optional[str] = None):
+        """Populate the DHCP table with rows of the server `server_url`."""
         table = self.parent.dhcp_table
         table.setRowCount(0)
 
@@ -1517,6 +1600,8 @@ class DHCPHandler:
                 "device_id": entry.get("device_id"),
                 "mode": (entry.get("mode") or "").lower(),
                 "entry": entry,
+                # Another one can be selected later
+                "server_url": server_url,
             }
             for column_index in range(table.columnCount()):
                 item = table.item(row, column_index)
@@ -1643,7 +1728,7 @@ class DHCPHandler:
             )
             return
 
-        server_url = self.parent.get_server_url(silent=True)
+        server_url = metadata.get("server_url") or self.parent.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(
                 self.parent, "Server Unavailable",
@@ -1670,37 +1755,14 @@ class DHCPHandler:
         if reply != QMessageBox.Yes:
             return
 
-        payload = {"device_id": device_id, "detach_all": True}
-        try:
-            response = requests.post(
-                f"{server_url}/api/device/dhcp/server/attach_pools",
-                json=payload, timeout=20,
-            )
-        except requests.RequestException as exc:
-            logging.error(
-                "[DHCP UI] Detach-all failed for %s: %s",
-                device_id, exc,
-            )
-            QMessageBox.warning(self.parent, "Request Failed", str(exc))
-            return
-
-        if response.status_code != 200:
-            error_message = response.text
-            try:
-                error_message = response.json().get("error", error_message)
-            except ValueError:
-                pass
-            QMessageBox.warning(
-                self.parent, "DHCP Detach Failed",
-                error_message or "Failed to detach DHCP pools.",
-            )
-            return
-
-        QMessageBox.information(
-            self.parent, "DHCP Pools Detached",
-            f"All DHCP pools detached from '{device_name}'.",
+        self._run_dhcp_pool_post(
+            server_url=server_url,
+            device_id=device_id,
+            payload={"device_id": device_id, "detach_all": True},
+            operation="attach",
+            detach_all=True,
+            device_name=device_name,
         )
-        self.refresh_dhcp_status()
 
     def manage_dhcp_pools(self):
         """Open the DHCP pool management dialog."""
@@ -1740,7 +1802,7 @@ class DHCPHandler:
                 "Unable to determine the selected device ID.",
             )
             return
-        server_url = self.parent.get_server_url(silent=True)
+        server_url = metadata.get("server_url") or self.parent.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(
                 self.parent, "Server Unavailable",
@@ -1825,6 +1887,7 @@ class DHCPHandler:
         _worker.finished_ok.connect(_on_ok)
         _worker.finished_err.connect(_on_err)
         _prog.canceled.connect(_on_cancel)
+        keep(_worker)       # after Cancel it still runs
         _worker.start()
         # Modal wait: exec_() blocks on THIS dialog only, so the
         # rest of the app remains responsive to events other than
@@ -1832,11 +1895,6 @@ class DHCPHandler:
         # which returns exec_ immediately.
         _prog.exec_()
 
-        # Keep worker alive until it exits — otherwise QThread's
-        # C++ destructor runs while the Python thread is still
-        # active. Same anti-GC guard the refresh path uses.
-        if not _worker.isFinished():
-            _worker.wait(2000)
         # Rebind for the classic linear flow below.
         if _result_box["cancelled"]:
             # Cancelled — no error surface, no state refresh.
@@ -1928,7 +1986,7 @@ class DHCPHandler:
             )
             return
 
-        server_url = self.parent.get_server_url(silent=True)
+        server_url = metadata.get("server_url") or self.parent.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(
                 self.parent,
@@ -1942,72 +2000,16 @@ class DHCPHandler:
             QMessageBox.warning(self.parent, "Error", "Unable to determine the selected device ID.")
             return
 
-        try:
-            device_resp = requests.get(
-                f"{server_url}/api/device/database/devices/{device_id}",
-                timeout=5,
-            )
-        except requests.RequestException as exc:
-            logging.error("[DHCP UI] Failed to fetch device %s: %s", device_id, exc)
-            QMessageBox.warning(self.parent, "Request Failed", str(exc))
-            return
-
-        if device_resp.status_code != 200:
-            error_text = device_resp.text
-            try:
-                error_json = device_resp.json()
-                error_text = error_json.get("error", error_text)
-            except ValueError:
-                pass
-            QMessageBox.warning(
-                self.parent,
-                "Device Lookup Failed",
-                f"Unable to fetch device details: {error_text}",
-            )
-            return
-
-        try:
-            device_data = device_resp.json()
-        except ValueError:
-            QMessageBox.warning(self.parent, "Error", "Invalid response received from server.")
-            return
-
-        dhcp_config = device_data.get("dhcp_config") or {}
-        if isinstance(dhcp_config, str):
-            try:
-                dhcp_config = json.loads(dhcp_config) if dhcp_config else {}
-            except Exception:
-                dhcp_config = {}
-        if not isinstance(dhcp_config, dict):
-            dhcp_config = {}
-
-        existing_selection = {"primary": None, "additional": []}
-        existing_pool_names = dhcp_config.get("pool_names")
-        if isinstance(existing_pool_names, dict):
-            existing_selection["primary"] = existing_pool_names.get("primary")
-            additional = existing_pool_names.get("additional") or []
-            if isinstance(additional, (list, tuple)):
-                existing_selection["additional"] = [str(name) for name in additional if name]
-        else:
-            if dhcp_config.get("pool_name"):
-                existing_selection["primary"] = dhcp_config.get("pool_name")
-            additional = dhcp_config.get("additional_pools") or []
-            if isinstance(additional, list):
-                existing_selection["additional"] = [
-                    pool.get("pool_name")
-                    for pool in additional
-                    if isinstance(pool, dict) and pool.get("pool_name")
-                ]
-
+        device_name = metadata.get("entry", {}).get("device_name") or "Selected Device"
         attach_dialog = AttachDHCPPoolsDialog(
             self.parent,
             server_url,
-            metadata.get("entry", {}).get("device_name") or device_data.get("device_name") or "Selected Device",
-            existing_selection=existing_selection,
+            device_name,
+            device_id,
             # v0.5.230 (audit U client-10): pass the full device entry
             # so the Gateway Override field can pre-populate with the
             # currently-stored override value.
-            device=metadata.get("entry") or device_data,
+            device=metadata.get("entry"),
         )
         if attach_dialog.exec_() != QDialog.Accepted:
             return
@@ -2044,10 +2046,11 @@ class DHCPHandler:
             payload=payload,
             operation="attach",
             detach_all=bool(selection.get("detach_all")),
+            device_name=device_name,
         )
 
     def _run_dhcp_pool_post(self, server_url, device_id, payload,
-                            operation, detach_all=False):
+                            operation, detach_all=False, device_name=None):
         """Common worker-driven POST for attach_dhcp_pools and
         apply_dhcp_pools.
 
@@ -2061,6 +2064,7 @@ class DHCPHandler:
         """
         from PyQt5.QtCore import QThread, pyqtSignal
         from PyQt5.QtWidgets import QProgressDialog
+        device_name = device_name or device_id
 
         class DHCPPoolPostWorker(QThread):
             # emits: (ok, http_status, error_message, results_json_or_none)
@@ -2114,7 +2118,7 @@ class DHCPHandler:
         progress.show()
 
         worker = DHCPPoolPostWorker(server_url, payload)
-        worker.setParent(self.parent)
+        keep(worker)
 
         def _on_finished(ok, http_status, err, data):
             try:
@@ -2168,8 +2172,8 @@ class DHCPHandler:
                 fail_msg = err or default_msg
                 QTimer.singleShot(0, lambda t=title, m=fail_msg: _show_modal(
                     t,
-                    f"{operation.title()} failed for device {device_id}",
-                    [f"❌ {device_id}: {m}"],
+                    f"{operation.title()} failed for device {device_name}",
+                    [f"❌ {device_name}: {m}"],
                     "warning",
                     False,
                 ))
@@ -2187,7 +2191,7 @@ class DHCPHandler:
                 title = "DHCP Pools Applied"
                 msg = "Attached DHCP pools have been applied to the server."
             QTimer.singleShot(0, lambda t=title, m=msg: _show_modal(
-                t, m, [f"✅ {device_id}: {m}"], "info", True,
+                t, m, [f"✅ {device_name}: {m}"], "info", True,
             ))
 
         worker.finished.connect(_on_finished)
@@ -2221,7 +2225,7 @@ class DHCPHandler:
             )
             return
 
-        server_url = self.parent.get_server_url(silent=True)
+        server_url = metadata.get("server_url") or self.parent.get_server_url(silent=True)
         if not server_url:
             QMessageBox.warning(
                 self.parent,
@@ -2235,36 +2239,30 @@ class DHCPHandler:
             QMessageBox.warning(self.parent, "Error", "Unable to determine the selected device ID.")
             return
 
-        try:
-            device_resp = requests.get(
-                f"{server_url}/api/device/database/devices/{device_id}",
-                timeout=5,
-            )
-        except requests.RequestException as exc:
-            logging.error("[DHCP UI] Failed to fetch device %s: %s", device_id, exc)
-            QMessageBox.warning(self.parent, "Request Failed", str(exc))
-            return
+        button = self.parent.dhcp_apply_button
+        if not button.isEnabled():
+            return                  # the one before still asks for the device
+        device_name = metadata.get("entry", {}).get("device_name") or device_id
 
-        if device_resp.status_code != 200:
-            error_text = device_resp.text
-            try:
-                error_json = device_resp.json()
-                error_text = error_json.get("error", error_text)
-            except ValueError:
-                pass
-            QMessageBox.warning(
-                self.parent,
-                "Device Lookup Failed",
-                f"Unable to fetch device details: {error_text}",
-            )
-            return
+        def answered(device_data, error):
+            button.setEnabled(True)
+            if error is not None:
+                QMessageBox.warning(
+                    self.parent, "DHCP Apply Failed",
+                    f"The DHCP pools of '{device_name}' could not be read from the server: "
+                    f"{request_error_reason(error)}")
+                return
+            self._apply_pools_of(device_data, server_url, device_id, device_name)
 
-        try:
-            device_data = device_resp.json()
-        except ValueError:
-            QMessageBox.warning(self.parent, "Error", "Invalid response received from server.")
-            return
+        button.setEnabled(False)
+        in_background(
+            self.parent,
+            lambda: _answer_of(requests.get(
+                f"{server_url}/api/device/database/devices/{device_id}", timeout=5)),
+            answered, doing=f"Reading the DHCP pools of {device_name}…")
 
+    def _apply_pools_of(self, device_data, server_url, device_id, device_name):
+        """Send the pools that `device_data`, the server's record, has."""
         dhcp_config = device_data.get("dhcp_config") or {}
         if isinstance(dhcp_config, str):
             try:
@@ -2311,6 +2309,7 @@ class DHCPHandler:
                 payload=payload,
                 operation="apply",
                 detach_all=True,
+                device_name=device_name,
             )
             return
 
@@ -2335,5 +2334,6 @@ class DHCPHandler:
             payload=payload,
             operation="apply",
             detach_all=False,
+            device_name=device_name,
         )
 

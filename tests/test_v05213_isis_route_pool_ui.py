@@ -307,7 +307,7 @@ def test_update_device_protocol_isis_branch_preserves_route_pools():
 
 def test_update_device_protocol_ospf_branch_still_preserves_route_pools():
     m = re.search(
-        r'elif protocol == "OSPF":.*?(?=\n\s{28}device\[config_key\] = merged_config)',
+        r'elif protocol == "OSPF":.*?(?=\n\s+device\[config_key\] = merged_config)',
         DEVICES_TAB_SRC, re.DOTALL,
     )
     assert m, "OSPF branch of _update_device_protocol not found"

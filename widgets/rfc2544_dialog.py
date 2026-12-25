@@ -55,9 +55,8 @@ class _RfcHttpWorker(QThread):
     done = pyqtSignal(int, str, str)  # (status_code, err_text, body_text)
 
     def __init__(self, method: str, url: str,
-                 json_payload=None, timeout: float = 5.0,
-                 parent=None):
-        super().__init__(parent)
+                 json_payload=None, timeout: float = 5.0):
+        super().__init__()
         self._method = method.upper()
         self._url = url
         self._json = json_payload
@@ -87,15 +86,17 @@ class Rfc2544Dialog(QDialog):
     """Standalone dialog. Lives outside the stream editor since it
     drives the test directly via REST against the server."""
 
-    def __init__(self, parent=None, server_url: Optional[str] = None):
+    def __init__(self, parent=None, server_url: Optional[str] = None,
+                 tx_iface: str = ""):
         super().__init__(parent)
-        self.setWindowTitle("RFC 2544 Throughput Test")
         # v0.4.0 compact refresh — tighter geometry now that the form
         # is a 2-column grid instead of a single-column QFormLayout
         # (~150px reclaimed for the results table).
         self.setGeometry(200, 200, 900, 560)
         self.setMinimumSize(760, 460)
         self.server_url = (server_url or "").rstrip("/")
+        self.setWindowTitle("RFC 2544 Throughput Test"
+                            + (f" — {self.server_url}" if self.server_url else ""))
         self._poll_timer: Optional[QTimer] = None
         self._build_ui()
         # v0.5.392 (audit streams H4): restore persisted test
@@ -108,6 +109,8 @@ class Rfc2544Dialog(QDialog):
             self._restore_rfc2544_params()
         except Exception as _r_exc:
             logger.debug(f"[RFC2544] params restore skipped: {_r_exc}")
+        if tx_iface:        # the selected port, not the one of the last test
+            self.tx_iface_field.setText(tx_iface)
 
     # ------------------------------------------------------------- UI
 
@@ -141,7 +144,8 @@ class Rfc2544Dialog(QDialog):
         pg.setVerticalSpacing(4)
 
         # Pre-build all the widgets, then place them in 2-col rows.
-        self.tx_iface_field = QLineEdit("enp181s0f0np0")
+        self.tx_iface_field = QLineEdit("")
+        self.tx_iface_field.setPlaceholderText("a port of this server, e.g. ens1f0np0")
         self.tx_iface_field.setToolTip(
             "Interface that will transmit traffic. Must be DPDK-capable "
             "(libdpdk + tx_worker built) for the line-rate tests."
@@ -468,9 +472,11 @@ class Rfc2544Dialog(QDialog):
 
     def _restore_rfc2544_params(self):
         _s = self._rfc2544_settings()
+        # The ports of another server say nothing about this one.
+        _same_server = _s.value("rfc2544/server") == self.server_url
         for _attr, _key in self._RFC2544_KEYS.items():
             _val = _s.value(_key)
-            if _val is None:
+            if _val is None or ("iface" in _attr and not _same_server):
                 continue
             _w = getattr(self, _attr, None)
             if _w is None:
@@ -489,6 +495,7 @@ class Rfc2544Dialog(QDialog):
     def _save_rfc2544_params(self):
         try:
             _s = self._rfc2544_settings()
+            _s.setValue("rfc2544/server", self.server_url)
             for _attr, _key in self._RFC2544_KEYS.items():
                 _w = getattr(self, _attr, None)
                 if _w is None:
@@ -594,6 +601,8 @@ class Rfc2544Dialog(QDialog):
         # the operator can still click Start with the warning ignored.
         # Backstop here so the server never sees garbage.
         errors = []
+        if not self.tx_iface_field.text().strip():
+            errors.append("  • TX interface: enter the port that sends")
         for label, value, validator in [
             ("Source MAC",       self.mac_src_field.text(), validate_mac),
             ("Destination MAC",  self.mac_dst_field.text(), validate_mac),
@@ -607,7 +616,7 @@ class Rfc2544Dialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Test parameters invalid",
-                "Fix the highlighted (red-border) fields and click "
+                "Fix these fields and click "
                 "Start Test again:\n\n" + "\n".join(errors),
             )
             return
@@ -692,7 +701,7 @@ class Rfc2544Dialog(QDialog):
         self.status_label.setText("Starting…")
         self.status_label.setStyleSheet("color: #1d4ed8; font-weight: 600;")
         _w = _RfcHttpWorker(
-            "POST", url, json_payload=params, timeout=10.0, parent=self,
+            "POST", url, json_payload=params, timeout=10.0,
         )
         _w.done.connect(self._on_start_response)
         _w.finished.connect(lambda w=_w: self._release_worker(w))
@@ -758,7 +767,6 @@ class Rfc2544Dialog(QDialog):
             "GET",
             f"{self.server_url}/api/rfc2544/progress",
             timeout=5.0,
-            parent=self,
         )
         _w.done.connect(self._on_poll_response)
         _w.finished.connect(lambda w=_w: self._release_worker(w))
@@ -947,7 +955,6 @@ class Rfc2544Dialog(QDialog):
             "POST",
             f"{self.server_url}/api/rfc2544/stop",
             timeout=5.0,
-            parent=self,
         )
         _w.done.connect(self._on_stop_response)
         _w.finished.connect(lambda w=_w: self._release_worker(w))
@@ -988,7 +995,6 @@ class Rfc2544Dialog(QDialog):
             "GET",
             f"{self.server_url}/api/rfc2544/progress",
             timeout=5.0,
-            parent=self,
         )
         _w.done.connect(
             lambda status, err, body, _p=path:
@@ -1066,7 +1072,6 @@ class Rfc2544Dialog(QDialog):
             "GET",
             f"{self.server_url}/api/rfc2544/progress",
             timeout=5.0,
-            parent=self,
         )
         _w.done.connect(
             lambda status, err, body, _p=path:

@@ -269,7 +269,8 @@ def test_stop_while_the_server_cannot_be_reached(lab):  # noqa: F811
 _REAL = r"""
 srv = server(r'''
 echo '[INFO] first step'
-until [ -e "$ROOT/go" ]; do sleep 0.1; done
+# It ends by itself: a test that failed left it running for days.
+n=0; until [ -e "$ROOT/go" ] || [ $((n+=1)) -gt 1200 ]; do sleep 0.1; done
 echo '[INFO] last step'
 echo '[INFO] NETGEN-RESULT server=ok'
 echo '[INFO] NETGEN-RESULT dpdk=ok reason='

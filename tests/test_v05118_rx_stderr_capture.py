@@ -145,7 +145,7 @@ def test_auto_lifecycle_surfaces_stderr_in_reason_on_quick_death():
         "fast-death worker must be reported as fell-back to "
         "scapy — pre-fix this was reported as actual=dpdk"
     )
-    assert "rx_worker died" in result["reason"]
+    assert "The DPDK receiver ended" in result["reason"]
     assert "mlx5_common" in result["reason"], (
         "stderr tail must be folded into the reason so the "
         "operator sees the cause without journalctl"

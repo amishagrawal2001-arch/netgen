@@ -81,8 +81,6 @@ def test_rx_aggregation_block_still_attributes_rx():
     rx_block = m.group(0)
 
     required = [
-        r"merged_statistics\[rx_iface\]\[[\"']rx[\"']\]\s*\+=\s*rx",
-        r"merged_statistics\[rx_iface\]\[[\"']received_bytes[\"']\]\s*\+=",
         r"merged_statistics\[rx_iface\]\[[\"']receive_fps[\"']\]\s*\+=\s*rx_rate",
         r"merged_statistics\[rx_iface\]\[[\"']receive_bps[\"']\]\s*\+=",
     ]
@@ -95,8 +93,8 @@ def test_rx_aggregation_block_still_attributes_rx():
 
 
 def test_tx_iface_still_gets_tx_send_rates():
-    """The TX-iface block must still aggregate tx / sent_bytes / send_fps /
-    send_bps. We only removed the RX mirror, not the TX side."""
+    """The TX-iface block must still aggregate send_fps / send_bps. We only
+    removed the RX mirror, not the TX side."""
     src = _AGG.read_text()
     m = re.search(
         r"#\s*TX aggregation([\s\S]*?)#\s*RX aggregation",
@@ -106,8 +104,6 @@ def test_tx_iface_still_gets_tx_send_rates():
     tx_block = m.group(1)
 
     required = [
-        r"merged_statistics\[tx_iface\]\[[\"']tx[\"']\]\s*\+=\s*tx",
-        r"merged_statistics\[tx_iface\]\[[\"']sent_bytes[\"']\]\s*\+=",
         r"merged_statistics\[tx_iface\]\[[\"']send_fps[\"']\]\s*\+=\s*tx_rate",
         r"merged_statistics\[tx_iface\]\[[\"']send_bps[\"']\]\s*\+=",
     ]

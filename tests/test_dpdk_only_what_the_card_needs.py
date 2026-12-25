@@ -271,6 +271,9 @@ class FakeServer:
                 super().__init__()
                 self.ask = (method, url[len(URL):], json)
 
+            def isRunning(self):
+                return False
+
             def start(self):
                 self.done.emit(
                     {"_status_code": 200, **server.answer(*self.ask)}, "")
@@ -279,14 +282,18 @@ class FakeServer:
 
 @pytest.fixture
 def pick(monkeypatch):
-    """Choose this card in the next card windows."""
+    """Choose this card in the next card windows, and agree to bind it."""
     wanted = []
+    for module in ("dpdk_make_ready_dialog", "dpdk_quick_start_wizard"):
+        monkeypatch.setattr(f"widgets.{module}.ask_to_bind", lambda *_a: True)
 
     def exec_(dialog):
         combo = dialog.findChild(QComboBox)
         name = wanted.pop(0)
-        row = next(i for i in range(combo.count())
-                   if combo.itemText(i).startswith(name))
+        # An error in here would end the whole run: without that card the
+        # first one is taken, and the test sees the wrong one.
+        row = next((i for i in range(combo.count())
+                    if combo.itemText(i).startswith(name)), 0)
         combo.setCurrentIndex(row)
         return QDialog.Accepted
     monkeypatch.setattr(QDialog, "exec_", exec_)
@@ -458,7 +465,7 @@ def test_no_plan_from_an_answer_that_is_no_status(open_on):
     d = open_on(server)
     assert "Login needed" in d.survey()
     if d.kind == "dialog":
-        assert d.rows() == [] and not d.page._run_btn.isEnabled()
+        assert d.rows() == [] and d.page._run_btn.text() == "Try again"
     else:
         assert not d.w.currentPage().isComplete()
 

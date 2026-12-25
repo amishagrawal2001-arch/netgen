@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QTableWidgetItem
 from utils.qicon_loader import r_icon
+from utils.stream_ports import for_server, split_port
 
 
 def _normalize_interface(text: str) -> str:
@@ -37,14 +38,60 @@ def find_port_key(streams: dict, port_text: str):
     column may carry just "ens5np0" or "Port: ens5np0". This is the single source
     of truth for that mapping — every start/stop/edit path should call it instead
     of reinventing the normalization, which has historically drifted between sites.
+
+    With several servers it says "TG 1 - ens5np0", and then only that one is
+    meant. A bare name counts when one server alone has it.
     """
-    target = _normalize_interface(port_text)
-    if not target:
-        return None
-    for key in streams.keys():
-        if _normalize_interface(key) == target:
-            return key
-    return None
+    tg, name = split_port(port_text)
+    same = [key for key in streams if name and split_port(key)[1] == name
+            and (not tg or split_port(key)[0] in ("", tg))]
+    return same[0] if len({split_port(key)[0] for key in same}) == 1 else None
+
+
+def _why_refused(server_url: str, resp) -> str:
+    """What the user reads when a server did not do what it was asked. A 409
+    says in words which stream did not start, and why."""
+    try:
+        error = resp.json().get("error") if resp.status_code == 409 else ""
+    except Exception:
+        error = ""
+    return str(error or f"{server_url}: HTTP {resp.status_code} {(resp.text or '').strip()[:300]}")
+
+
+def _some(names: list, most: int = 3) -> str:
+    """The names for a message that must stay short: one, two, three and
+    29 more."""
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
+
+
+def _split_refused(resp, streams: list) -> tuple:
+    """(the streams that the server did not refuse, {why: those it did}), for
+    the answer to a start or a restart. A port that DPDK has is a reason."""
+    try:
+        why = {row["stream_id"]: row["error"]
+               for row in resp.json().get("refused_streams") or ()}
+    except Exception:
+        why = {}
+    others, refused = [], {}
+    for stream in streams:
+        if stream.get("stream_id") in why:
+            refused.setdefault(why[stream["stream_id"]], []).append(stream)
+        else:
+            others.append(stream)
+    return others, refused
+
+
+def _names_of(streams: list) -> str:
+    return _some([s.get("name") or s.get("protocol_selection", {}).get("name", "")
+                  for s in streams])
+
+
+def _pcap_of(stream: dict) -> dict:
+    """The PCAP settings of a stream. An older Edit left them only inside
+    protocol_selection."""
+    return (stream.get("pcap_stream")
+            or stream.get("protocol_selection", {}).get("pcap_stream") or {})
 
 
 class _TrafficPostWorker(QThread):
@@ -144,6 +191,24 @@ class _PcapUploadWorker(QThread):
 class TrafficGenClientStreamLogic:
     # ---------- helpers ----------
 
+    def _take_out_refused(self, resp, per_port):
+        """({port: the streams that were not refused}, what to tell the user
+        about the others). Those are not running, and are painted so."""
+        rows = {s.get("stream_id"): row for items in per_port.values() for s, row in items}
+        left, told = {}, []
+        for port, items in per_port.items():
+            others, refused = _split_refused(resp, [s for s, _row in items])
+            if others:
+                left[port] = [(s, rows[s.get("stream_id")]) for s in others]
+            for why, streams in refused.items():
+                told.append(f"{_names_of(streams)}: {why}")
+                for s in streams:
+                    sid = s["stream_id"]
+                    if rows[sid] is not None:
+                        self.update_stream_status(rows[sid], "red", stream_id=sid)
+                    self._streams_in_flight().discard(sid)
+        return left, told
+
     def _post_traffic_async(self, server_url, action, payload, timeout=15):
         """Synchronous-looking wrapper around requests.post that runs the
         actual HTTP call in a background QThread.
@@ -181,6 +246,8 @@ class TrafficGenClientStreamLogic:
             self._keepalive_worker(worker)
         if err is not None:
             raise err
+        if action in ("stop", "restart") and resp.ok:
+            self.count_ended_runs(server_url, resp)
         return resp
 
     def _get_async(self, url, timeout=5):
@@ -304,8 +371,47 @@ class TrafficGenClientStreamLogic:
                     return port_key
         return None
 
+    def _port_key_of_row(self, name_item, port_text):
+        """The key in self.streams for a row of the table. The name of the
+        port decides only for a row without a stream_id."""
+        sid = name_item.data(Qt.UserRole) if name_item else None
+        if sid:
+            return self._find_port_key_for_stream(sid)
+        return find_port_key({key: 1 for key, streams in self.streams.items() if streams},
+                             port_text)
+
+    def _pcap_was_sent(self, stream, server_path):
+        """Remember where the server keeps the PCAP file of this stream."""
+        if not hasattr(self, "_pcap_on_server"):
+            self._pcap_on_server = {}  # { stream_id: (user's file, server's file) }
+        self._pcap_on_server[stream["stream_id"]] = (
+            _pcap_of(stream).get("pcap_file_path"), server_path)
+
+    def _pcap_there(self, stream):
+        """Where the server has the PCAP file of this stream, "" when it does
+        not have it."""
+        pcap = _pcap_of(stream)
+        local, path = getattr(self, "_pcap_on_server", {}).get(
+            stream.get("stream_id"), (None, None))
+        return path if pcap.get("pcap_enabled") and local == pcap.get("pcap_file_path") else ""
+
+    def _for_server(self, stream, port):
+        """The stream as the server gets it: with the path of its PCAP file
+        there. The stream itself keeps the user's file, for the next start."""
+        path, sent = self._pcap_there(stream), for_server(stream, port)
+        return dict(sent, pcap_stream=dict(_pcap_of(stream), pcap_file_path=path)) if path else sent
+
+    def _count_from_zero(self, started):
+        """The server counts a stream from 0 when it starts it, so what Clear
+        Stats took off the last run no longer holds. ``started``: its answer."""
+        baselines = getattr(self, "_stream_baselines", None) or {}
+        for entry in started or []:
+            if not entry.get("error"):
+                baselines.pop(entry.get("stream_id"), None)
+
     def _stop_stream_by_id(self, server_url, interface, stream_id, row_idx=None):
         """POST a stop for a single stream_id, update UI + local state (do NOT flip 'enabled').
+        Returns "" when it is stopped, else why not.
 
         Used by both the duration-expiry auto-stop QTimer and any other
         single-stream stop callsite. Participates in `_streams_in_flight()`
@@ -334,7 +440,7 @@ class TrafficGenClientStreamLogic:
                 f"[AUTO-STOP] Skipping {stream_id} on {server_url} — "
                 f"another stop is already in flight"
             )
-            return
+            return "another request for it is on its way"
         in_flight.add(stream_id)
 
         try:
@@ -356,9 +462,10 @@ class TrafficGenClientStreamLogic:
             }]}
             resp = self._post_traffic_async(server_url, "stop", payload, timeout=15)
             ok = resp.ok
+            why = "" if ok else _why_refused(server_url, resp)
         except Exception as e:
             logger.error(f"[AUTO-STOP] {server_url} stream_id={stream_id}: {e}")
-            ok = False
+            ok, why = False, f"{server_url} did not answer ({e})"
         finally:
             in_flight.discard(stream_id)
 
@@ -403,6 +510,7 @@ class TrafficGenClientStreamLogic:
                 f"— stop request did NOT confirm; leaving local status "
                 f"alone. Next stats poll will resolve authoritatively."
             )
+        return why
 
     def _schedule_stream_auto_stop(self, server_url, port_label, stream_obj, row_idx):
         """
@@ -551,13 +659,18 @@ class TrafficGenClientStreamLogic:
         except Exception:
             selected_rows = []
 
+        # Ctrl+A also selects the rows that the filter hides.
+        selected_rows = [idx for idx in selected_rows
+                         if not self.stream_table.isRowHidden(idx.row())]
         if not selected_rows:
             QMessageBox.warning(self, "No Selection", "Please select one or more streams to start.")
             return
         
         # Extract unique row indices from selection
-        selected_row_indices = sorted(set(idx.row() for idx in selected_rows))
+        self._start_rows(sorted(set(idx.row() for idx in selected_rows)))
 
+    def _start_rows(self, selected_row_indices):
+        """Start the streams of these rows, as start_stream() says."""
         if not getattr(self, "server_interfaces", []):
             QMessageBox.warning(self, "No Server Selected", "Please select a TG chassis from the server list.")
             return
@@ -579,7 +692,7 @@ class TrafficGenClientStreamLogic:
             stream_name = name_item.text().strip()
 
             # Resolve the table's port string to the canonical key in self.streams
-            port_key = find_port_key(self.streams, port_text)
+            port_key = self._port_key_of_row(name_item, port_text)
             if not port_key:
                 logger.error(
                     f"[START] No matching port key found for '{port_text}'. "
@@ -683,7 +796,7 @@ class TrafficGenClientStreamLogic:
             sid_to_port[stream_id] = port_key
 
             # PCAP upload (if enabled)
-            pcap_cfg = matched_stream.get("pcap_stream", {})
+            pcap_cfg = _pcap_of(matched_stream)
             if pcap_cfg.get("pcap_enabled", False):
                 local_pcap = pcap_cfg.get("pcap_file_path")
                 if not local_pcap or not os.path.isfile(local_pcap):
@@ -697,8 +810,7 @@ class TrafficGenClientStreamLogic:
                                         f"Could not upload PCAP for stream '{stream_name}'.")
                     continue
 
-                pcap_cfg["pcap_file_path"] = server_pcap
-                matched_stream["pcap_stream"] = pcap_cfg
+                self._pcap_was_sent(matched_stream, server_pcap)
 
             # normalize transmit rate + duration
             try:
@@ -720,8 +832,10 @@ class TrafficGenClientStreamLogic:
         # 3) notify about skipped disabled streams
         if disabled_streams:
             skipped = "\n".join([f"{name}  —  {port}" for port, name in disabled_streams])
-            QMessageBox.information(self, "Disabled Streams Skipped",
-                                    f"The following disabled streams were not started:\n\n{skipped}")
+            QMessageBox.information(
+                self, "Disabled Streams Skipped",
+                f"These streams were not started, because they are not enabled:\n\n{skipped}"
+                "\n\nTick them in the Enabled column, then start them again.")
 
         # 4) send to servers and update UI
         any_started = False  # <-- track if anything actually started
@@ -752,6 +866,8 @@ class TrafficGenClientStreamLogic:
         # iface, etc). Surface these so the operator stops chasing
         # phantom "stream started but RX counter is 0" bugs.
         rx_fallback_warnings: list = []  # [(stream_name, reason), ...]
+        # What DPDK doesn't do for a stream that it sends
+        dpdk_left_out: list = []   # [(stream_name, [what, ...]), ...]
 
         def _collect_dpdk_warnings(started_entries):
             for e in (started_entries or []):
@@ -760,6 +876,8 @@ class TrafficGenClientStreamLogic:
                 reason = e.get("fallback_reason")
                 if reason:
                     dpdk_warnings.append((name, reason))
+                if e.get("dpdk_leaves_out"):
+                    dpdk_left_out.append((name, e["dpdk_leaves_out"]))
                 if e.get("tx_cores_auto_picked"):
                     cores = e.get("actual_tx_cores")
                     if cores:
@@ -835,16 +953,20 @@ class TrafficGenClientStreamLogic:
             if server_url in cancelled_servers:
                 continue
             try:
-                payload = {"streams": {p: [s for (s, _) in items] for p, items in per_port.items()}}
+                payload = {"streams": {p: [self._for_server(s, p) for (s, _) in items]
+                                       for p, items in per_port.items()}}
                 # Debug: Log what streams are being sent
                 for port_label, stream_list in payload.get("streams", {}).items():
                     stream_names = [s.get("name") or s.get("protocol_selection", {}).get("name", "Unknown") for s in stream_list]
                     logger.debug(f"[START] Sending {len(stream_list)} stream(s) for port '{port_label}': {stream_names}")
                 resp = self._post_traffic_async(server_url, "start", payload, timeout=10)
-                if not resp.ok:
-                    body = (resp.text or "").strip()[:300]
-                    err_msg = f"{server_url}: HTTP {resp.status_code} {body}"
-                    logger.error(f"[HTTP] Failed to start on {err_msg}")
+                per_port, refused = self._take_out_refused(resp, per_port)
+                errors_for_user += refused
+                if refused and not per_port:
+                    continue
+                if not resp.ok and not refused:
+                    err_msg = _why_refused(server_url, resp)
+                    logger.error(f"[HTTP] Failed to start on {server_url}: {err_msg}")
                     errors_for_user.append(err_msg)
                     # Audit LOW #14: parse the response body even on
                     # non-OK and only red-flag streams the server did
@@ -861,6 +983,7 @@ class TrafficGenClientStreamLogic:
                             entry.get("stream_id") for entry in partial
                             if entry.get("stream_id")
                         }
+                        self._count_from_zero(partial)
                         _collect_dpdk_warnings(partial)
                     except Exception:
                         pass
@@ -896,6 +1019,7 @@ class TrafficGenClientStreamLogic:
 
                 data = resp.json()
                 started = data.get("started_streams", [])
+                self._count_from_zero(started)
                 _collect_dpdk_warnings(started)
                 if started:
                     ids_started = set()
@@ -1005,9 +1129,19 @@ class TrafficGenClientStreamLogic:
                 "DPDK fallback",
                 f"{len(dpdk_warnings)} stream(s) requested DPDK but are "
                 f"running on Scapy:\n\n" + "\n".join(msg_lines) +
-                "\n\nFix the incompatibility (or uncheck Use DPDK) to "
+                "\n\nFix the incompatibility (or choose Scapy in Edit) to "
                 "make the warning go away — the streams are sending in "
                 "the meantime.",
+            )
+
+        if dpdk_left_out:
+            QMessageBox.information(
+                self,
+                "DPDK leaves something out",
+                "DPDK sends these streams without a part of their settings:\n\n"
+                + "\n".join(f"• {name}: {', '.join(what)}"
+                            for name, what in dpdk_left_out) +
+                "\n\nChoose Scapy as the engine to send them with all of it.",
             )
 
         # v0.2.77: Line-Rate auto-pick info — log only (not modal). The
@@ -1024,13 +1158,9 @@ class TrafficGenClientStreamLogic:
 
         # v0.5.110: RX fallback — operator selected rx_engine=dpdk
         # but rx_worker didn't spawn. Separate dialog from TX
-        # fallback so the message stays focused. Common reasons:
-        # rx_worker binary missing (install_dpdk.sh Step 6.5 not
-        # run), pci_bdf unresolvable on a kernel-bound iface
-        # (rare; explicit rx_pci_bdf in stream config fixes it),
-        # or a spawn race. Streams ARE running and counting via
-        # Scapy — the dialog explains why DPDK RX accuracy didn't
-        # kick in.
+        # fallback so the message stays focused. Streams ARE running
+        # and counting via Scapy — the dialog explains why DPDK RX
+        # accuracy didn't kick in.
         if rx_fallback_warnings:
             rx_lines = [f"• {name}: {reason}"
                         for name, reason in rx_fallback_warnings]
@@ -1043,13 +1173,13 @@ class TrafficGenClientStreamLogic:
             QMessageBox.information(
                 self,
                 "DPDK RX fallback",
-                f"{len(rx_fallback_warnings)} stream(s) requested "
-                f"rx_engine=dpdk but are counting RX via Scapy:\n\n"
+                f"{len(rx_fallback_warnings)} stream(s) should be received "
+                f"with DPDK, but Scapy counts them:\n\n"
                 + "\n".join(rx_lines) +
-                "\n\nThe streams are still running — only RX accuracy "
-                "is affected. Common fixes: re-run install_dpdk.sh "
-                "Step 6.5 (rx_worker binary), or pass rx_pci_bdf in "
-                "the stream config when the iface is vfio-bound.",
+                "\n\nThe streams run. At high rates Scapy can miss packets.\n\n"
+                "If netgen doesn't know which card the RX port is, bind it "
+                "with Setup DPDK, or give it back to Linux. If the program "
+                "rx_worker is missing, install DPDK again.",
             )
 
         # 5) refresh (session save removed - only save on explicit user action)
@@ -1067,6 +1197,9 @@ class TrafficGenClientStreamLogic:
         if not selected:
             # Fallback: get rows from selected cells
             selected = selection_model.selectedIndexes()
+        # Ctrl+A also selects the rows that the filter hides.
+        selected = [idx for idx in selected
+                    if not self.stream_table.isRowHidden(idx.row())]
         if not selected:
             QMessageBox.warning(self, "No Selection", "Please select a stream to stop.")
             return
@@ -1112,7 +1245,7 @@ class TrafficGenClientStreamLogic:
             stream_id_from_table = name_item.data(Qt.UserRole)
             selected_triplets.append((port_text, name, row, stream_id_from_table))
 
-            port_key = find_port_key(self.streams, port_text)
+            port_key = self._port_key_of_row(name_item, port_text)
             if not port_key:
                 logger.error(
                     f"[STOP] No matching port key found for '{port_text}'. "
@@ -1214,10 +1347,12 @@ class TrafficGenClientStreamLogic:
         # of stop_stream so the duplicate-name refusal branch above can
         # also push to it. Don't re-initialize here.
         in_flight = self._streams_in_flight()
+        stopped_ids = set()  # only these get the mark "stopped" below
         for server_url, items in stop_requests.items():
             try:
                 r = self._post_traffic_async(server_url, "stop", {"streams": items}, timeout=15)
                 if r.ok:
+                    stopped_ids.update(item["stream_id"] for item in items)
                     logger.info(f"[STOP] Stopped {len(items)} stream(s) on {server_url}")
                 else:
                     body = (r.text or "").strip()[:300]
@@ -1238,7 +1373,11 @@ class TrafficGenClientStreamLogic:
 
         # Update ONLY status locally; DO NOT alter 'enabled'
         for port_text, name, _, stream_id_from_table in selected_triplets:
-            port_key = find_port_key(self.streams, port_text)
+            if stream_id_from_table and stream_id_from_table not in stopped_ids:
+                continue  # it is still sending
+            port_key = (self._find_port_key_for_stream(stream_id_from_table)
+                        if stream_id_from_table
+                        else find_port_key(self.streams, port_text))
             if port_key:
                 # Prefer matching by stream_id, then fallback to name
                 updated = False
@@ -1341,7 +1480,13 @@ class TrafficGenClientStreamLogic:
         return finish
 
     def _any_stream_running(self) -> bool:
-        """True if at least one stream is currently running."""
+        """True if at least one stream is currently running, or a flow of a
+        Blast a Flow window, which has no row in the table. One that could not
+        be stopped does not count once the user was told: else Start All would
+        be away until its server answers again."""
+        if any(not flow.get("told")
+               for flow in getattr(self, "blast_flows", list)()):
+            return True
         for stream_list in getattr(self, "streams", {}).values():
             for s in stream_list:
                 if s.get("status") == "running":
@@ -1377,7 +1522,8 @@ class TrafficGenClientStreamLogic:
             if not getattr(self, "server_interfaces", []):
                 QMessageBox.warning(self, "No Server", "Please add/select at least one TG chassis.")
                 return
-            if not getattr(self, "streams", None):
+            blast_flows = getattr(self, "blast_flows", list)()
+            if not getattr(self, "streams", None) and not blast_flows:
                 QMessageBox.information(self, "Nothing to Stop", "There are no streams loaded.")
                 return
 
@@ -1453,7 +1599,7 @@ class TrafficGenClientStreamLogic:
                     orphans_by_server[srv_url] = orphs
 
             total_orphans = sum(len(v) for v in orphans_by_server.values())
-            if total_running == 0 and total_orphans == 0:
+            if total_running == 0 and total_orphans == 0 and not blast_flows:
                 QMessageBox.information(
                     self, "Stop All",
                     "No running streams found to stop.")
@@ -1463,6 +1609,9 @@ class TrafficGenClientStreamLogic:
                 if not self._confirm_stop_with_orphans(
                         total_running, orphans_by_server):
                     return  # operator cancelled
+
+            if blast_flows:
+                self.stop_blast_flows()
 
             for server_url, items in stop_requests.items():
                 try:
@@ -1600,15 +1749,10 @@ class TrafficGenClientStreamLogic:
             if not btn:
                 return
 
-            # Any stream running?
-            running = any(
-                s.get("status") == "running"
-                for sl in getattr(self, "streams", {}).values()
-                for s in sl
-            )
+            running = self._any_stream_running()
 
             icon_file = "icons/stopallstream.png" if running else "icons/startallstream.png"
-            tip = "Stop ALL streams on all TGs / ports" if running else "Start ALL enabled streams"
+            tip = "Stop ALL streams on all TGs / ports" if running else "Start all enabled streams in the table"
             text_fallback = "Stop All" if running else "Start All"
 
             icon = QIcon(r_icon(icon_file))
@@ -1658,7 +1802,7 @@ class TrafficGenClientStreamLogic:
         return bool(v)
 
     def start_all_streams(self):
-        """Start ALL enabled streams across all visible TG ports; skip stale/unknown ports cleanly."""
+        """Start all enabled streams that the table shows; skip stale/unknown ports cleanly."""
         # Use the single toggle button for feedback (amber → green)
         finish = (self._begin_button_feedback(
             getattr(self, "all_streams_toggle_btn", None),
@@ -1708,14 +1852,16 @@ class TrafficGenClientStreamLogic:
             # at Qt.UserRole on the Name cell — collect displayed stream_ids,
             # then walk self.streams to find which port_keys hold any of them.
             valid_ports = set()
+            displayed_sids = set()
+            hidden_sids = set()  # in the table, but hidden by the filter
             try:
-                displayed_sids = set()
                 for r in range(self.stream_table.rowCount()):
                     name_item = self.stream_table.item(r, 2)
                     if name_item:
                         sid = name_item.data(Qt.UserRole)
                         if sid:
-                            displayed_sids.add(sid)
+                            (hidden_sids if self.stream_table.isRowHidden(r)
+                             else displayed_sids).add(sid)
                 if displayed_sids:
                     for port_key, stream_list in self.streams.items():
                         if any(s.get("stream_id") in displayed_sids for s in stream_list):
@@ -1724,6 +1870,21 @@ class TrafficGenClientStreamLogic:
                 # If table not ready, fall back to all keys
                 logger.error(f"[START-ALL] Error reading stream table: {e}, falling back to stream keys")
                 valid_ports = set(self.streams.keys())
+            if hidden_sids and not displayed_sids:
+                QMessageBox.information(
+                    self, "Start All", "The filter hides all streams of the table.")
+                return
+            selected_ports = self._selected_port_names()
+            if not valid_ports and selected_ports:
+                # Nothing is listed for the selected port. The others are not
+                # what the user is looking at.
+                wanted = {p.replace("Port: ", "") for p in selected_ports}
+                valid_ports = {key for key, streams in self.streams.items()
+                               if streams and key.replace("Port: ", "") in wanted}
+                if not valid_ports:
+                    QMessageBox.information(
+                        self, "Start All", "There are no streams on the selected port.")
+                    return
             # v0.5.411 (audit stream-BB1): if valid_ports came
             # out empty — because displayed_sids was empty (table
             # rebuild race, no rows at click time, UserRole not
@@ -1752,6 +1913,7 @@ class TrafficGenClientStreamLogic:
             row_by_id = {}  # { stream_id: row_index }
             sid_to_port = {}  # { stream_id: port_label }
             unknown_ports = set()  # ports in self.streams but not in the current UI
+            not_sent = {}  # { why streams of the table were left out: their names }
 
             # --- Collect & prepare payloads ---
             for port_label, stream_list in self.streams.items():
@@ -1778,8 +1940,11 @@ class TrafficGenClientStreamLogic:
                     continue
 
                 server_url = tx_server["address"]
+                server_online = tx_server.get("online", True)
 
                 for s in list(stream_list):
+                    if s.get("stream_id") in hidden_sids:
+                        continue
                     # Name for logs/UI
                     name = s.get("protocol_selection", {}).get("name") or s.get("name", "")
                     _sid_diag = s.get("stream_id")
@@ -1799,6 +1964,9 @@ class TrafficGenClientStreamLogic:
                         # Only mark disabled if this is a valid, current port
                         disabled_streams.append((port_label, name))
                         continue
+                    if not server_online:
+                        not_sent.setdefault(f"TG {tx_tg_id} is offline", []).append(name)
+                        continue
 
                     # Ensure id/interface
                     if not s.get("stream_id"):
@@ -1806,18 +1974,21 @@ class TrafficGenClientStreamLogic:
                     s["interface"] = _normalize_interface(port_label)
 
                     # PCAP handling
-                    pcap_cfg = s.get("pcap_stream", {})
+                    pcap_cfg = _pcap_of(s)
                     if pcap_cfg.get("pcap_enabled", False):
                         local_pcap = pcap_cfg.get("pcap_file_path")
                         if not local_pcap or not os.path.isfile(local_pcap):
                             logger.error(f"[PCAP] Missing file for '{name}' on {port_label}")
+                            not_sent.setdefault("The PCAP file is missing", []).append(
+                                f"{name} on {port_label}")
                             continue
                         server_pcap = self.upload_pcap_to_server(local_pcap, server_url)
                         if not server_pcap:
                             logger.error(f"[PCAP] Upload failed for '{name}' on {port_label}")
+                            not_sent.setdefault("The PCAP file could not be uploaded", []).append(
+                                f"{name} on {port_label}")
                             continue
-                        pcap_cfg["pcap_file_path"] = server_pcap
-                        s["pcap_stream"] = pcap_cfg
+                        self._pcap_was_sent(s, server_pcap)
 
                     # Normalize rate/duration
                     try:
@@ -1888,7 +2059,8 @@ class TrafficGenClientStreamLogic:
                 QMessageBox.information(
                     self,
                     "Disabled Streams Skipped",
-                    f"The following disabled streams were not started:\n\n{msg}"
+                    f"These streams were not started, because they are not enabled:\n\n{msg}"
+                    "\n\nTick them in the Enabled column, then start them again."
                 )
 
             # (Optional) Log stale/unknown ports — don't show a modal dialog
@@ -1916,7 +2088,9 @@ class TrafficGenClientStreamLogic:
             # v0.5.408 (audit stream-M13): collect per-server
             # errors so the operator sees a single dialog at the
             # end instead of log-only failures.
-            _start_all_errors: list[str] = []
+            _start_all_errors: list[str] = [
+                f"{why}: {len(names)} stream(s) not started ({_some(names)})"
+                for why, names in not_sent.items()]
             # v0.5.412 (audit stream-diag): summary of what the
             # payload build produced. If server_payload_map is
             # empty but streams exist locally, the loop above
@@ -1938,7 +2112,8 @@ class TrafficGenClientStreamLogic:
             # --- Send to servers & update UI ---
             for server_url, per_port in server_payload_map.items():
                 try:
-                    payload = {"streams": {p: [s for (s, _) in items] for p, items in per_port.items()}}
+                    payload = {"streams": {p: [self._for_server(s, p) for (s, _) in items]
+                                           for p, items in per_port.items()}}
                     # v0.5.413 (audit stream-diag): trace the send
                     # + response boundary so a successful start
                     # leaves a footprint too — pre-fix, only the
@@ -1955,7 +2130,11 @@ class TrafficGenClientStreamLogic:
                         f"http={getattr(resp, 'status_code', '?')} "
                         f"ok={getattr(resp, 'ok', '?')}"
                     )
-                    if not resp.ok:
+                    per_port, refused = self._take_out_refused(resp, per_port)
+                    _start_all_errors += refused
+                    if refused and not per_port:
+                        continue
+                    if not resp.ok and not refused:
                         # v0.5.408 (audit stream-H5): mirror
                         # start_stream K5 — parse started_streams
                         # from the non-OK body so we only red-flag
@@ -1963,13 +2142,13 @@ class TrafficGenClientStreamLogic:
                         # started. A 4xx/5xx that partially
                         # succeeded shouldn't paint five running
                         # streams red.
-                        body = (resp.text or "").strip()[:300]
-                        err_msg = f"{server_url}: HTTP {resp.status_code} {body}"
-                        logger.error(f"[HTTP] Failed to start on {err_msg}")
+                        err_msg = _why_refused(server_url, resp)
+                        logger.error(f"[HTTP] Failed to start on {server_url}: {err_msg}")
                         _start_all_errors.append(err_msg)
                         _started_partial: set = set()
                         try:
                             _partial = resp.json() or {}
+                            self._count_from_zero(_partial.get("started_streams"))
                             for _entry in (_partial.get("started_streams") or []):
                                 _psid = _entry.get("stream_id")
                                 if _psid:
@@ -2005,6 +2184,7 @@ class TrafficGenClientStreamLogic:
 
                     data = resp.json()
                     started = data.get("started_streams", [])
+                    self._count_from_zero(started)
                     if started:
                         ids_started = set()
                         for entry in started:
@@ -2111,8 +2291,7 @@ class TrafficGenClientStreamLogic:
                 QMessageBox.warning(
                     self,
                     "Start All — some servers failed",
-                    "Start All could not complete on the following "
-                    "server(s):\n\n"
+                    "Start All could not start everything:\n\n"
                     + "\n\n".join(f"  • {_e}" for _e in _start_all_errors),
                 )
 
@@ -2183,7 +2362,7 @@ class TrafficGenClientStreamLogic:
             port_text = port_item.text().strip()  # May be "ens5np0" or "Port: ens5np0"
             stream_name = name_item.text().strip()
 
-            port_key = find_port_key(self.streams, port_text)
+            port_key = self._port_key_of_row(name_item, port_text)
             if not port_key or port_key not in self.streams:
                 continue
 
@@ -2223,7 +2402,8 @@ class TrafficGenClientStreamLogic:
             # both introspected from the widgets. If either is on, skip
             # the fallback and log — the user can retype after a save
             # (which populates stream_id and unblocks the reliable path).
-            if not matched_stream and row < len(self.streams[port_key]):
+            if (not matched_stream and not stream_id_from_table
+                    and row < len(self.streams[port_key])):
                 _table_sorted = False
                 try:
                     _header = self.stream_table.horizontalHeader()
@@ -2321,7 +2501,7 @@ class TrafficGenClientStreamLogic:
 
                 # Flow tracking combo (column 15)
                 flow_widget = self.stream_table.cellWidget(row, 15)
-                if flow_widget:
+                if flow_widget and flow_widget.isEnabled():
                     flow_enabled = flow_widget.currentText().strip().lower() in ("yes", "true", "1")
                     ps["flow_tracking_enabled"] = flow_enabled
                     matched_stream["flow_tracking_enabled"] = flow_enabled
@@ -2331,12 +2511,23 @@ class TrafficGenClientStreamLogic:
         # 🚀 Apply changes to ALL streams (not just running ones)
         # For running streams: restart them on the server
         # For stopped streams: just update the config locally (will be used when started)
+        not_sent = set()  # edited streams of the servers that are away
         for server in getattr(self, "server_interfaces", []):
-            if not server.get("online"):
-                continue
-
             server_addr = server.get("address")
             tg_id = server.get("tg_id")
+            if not server.get("online"):
+                dirty = getattr(self, "_dirty_stream_ids", ())
+                edited = [s for label, streams in self.streams.items() for s in streams
+                          if str(label).split(" - ", 1)[0].strip() == f"TG {tg_id}"
+                          and s.get("stream_id") in dirty]
+                if edited:
+                    not_sent.update(s["stream_id"] for s in edited)
+                    names = [s.get("name") or s.get("protocol_selection", {}).get("name", "")
+                             for s in edited]
+                    self._apply_errors.append(
+                        f"TG {tg_id} is offline, the changes were not sent: "
+                        f"{_some(names)}. Click Apply again when it is back.")
+                continue
 
             for port_label, stream_list in self.streams.items():
                 # Audit LOW #10: substring-match bug. The previous test
@@ -2491,6 +2682,22 @@ class TrafficGenClientStreamLogic:
                     for s in streams_to_stop:
                         s.pop("_was_running", None)
                 
+                # A PCAP file that the server does not have yet, such as one
+                # that was chosen in Edit, goes there first.
+                for s in list(running_streams):
+                    pcap = _pcap_of(s)
+                    if not pcap.get("pcap_enabled") or self._pcap_there(s):
+                        continue
+                    path = self.upload_pcap_to_server(
+                        pcap.get("pcap_file_path") or "", server_addr)
+                    if path:
+                        self._pcap_was_sent(s, path)
+                    else:
+                        running_streams.remove(s)
+                        self._apply_errors.append(
+                            f"{s.get('name')} on {port_label}: its PCAP file "
+                            f"could not be sent, so it was not restarted")
+
                 # Restart running streams on the server
                 if running_streams:
                     try:
@@ -2509,11 +2716,21 @@ class TrafficGenClientStreamLogic:
                         
                         resp = self._post_traffic_async(
                             server_addr, "restart",
-                            {"port": port_label, "streams": running_streams},
-                            timeout=8
+                            {"port": port_label,
+                             "streams": [self._for_server(s, port_label) for s in running_streams]},
+                            # To connect, and for the answer: the server first
+                            # ends them all, which may take as long as Stop,
+                            # and then starts one after another.
+                            timeout=(8, 15 + len(running_streams))
                         )
+                        running_streams, refused = _split_refused(resp, running_streams)
+                        for why, kept in refused.items():
+                            not_sent.update(s["stream_id"] for s in kept)
+                            self._apply_errors.append(
+                                f"{_names_of(kept)} on {port_label}: not changed, "
+                                f"still running as before. {why}")
                         # Same audit-MED #9 fix as the stop path above.
-                        if resp.ok:
+                        if resp.ok or refused:
                             logger.info(f"Applied updates and restarted {len(running_streams)} running stream(s) on {port_label}")
                             # Mark as running+enabled in memory and ensure interface is set
                             for s in running_streams:
@@ -2589,10 +2806,10 @@ class TrafficGenClientStreamLogic:
                 if stopped_streams:
                     logger.info(f"Applied changes to {len(stopped_streams)} stopped stream(s) on {port_label} (will take effect when started)")
 
-        # All in-memory edits have been pushed to the server; clear the dirty set
-        # so the Apply button drops its "unapplied edits" highlight.
+        # The in-memory edits have been pushed to the servers that are online;
+        # drop these from the "unapplied edits" of the Apply button.
         if hasattr(self, "clear_dirty_streams"):
-            self.clear_dirty_streams()
+            self.clear_dirty_streams(keep=not_sent)
 
         # 🔁 Refresh GUI - this will show all streams with their updated configurations
         self.update_stream_table()
@@ -2637,7 +2854,7 @@ class TrafficGenClientStreamLogic:
 
             server = matching_servers[0]
             url = f"{server['address']}/api/streams/update"
-            payload = {"port": port, "stream": stream}
+            payload = {"port": port, "stream": for_server(stream, port)}
 
             # Fire-and-forget QThread. Best-effort — the caller
             # already wrote local state; server-side persistence

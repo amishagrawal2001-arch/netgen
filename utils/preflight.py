@@ -1,23 +1,23 @@
-"""Pre-Apply device-config sanity checks.
+"""Sanity checks of the devices that a server has.
 
-Operators today click "Apply" and then debug failures after the fact —
-BGP without a remote ASN, VXLAN missing a remote VTEP, two devices
-fighting over the same IPv4, loopback unset when BGP needs a router-id.
-The codebase has comments scattered around these exact bad-config
-shapes (e.g. ``utils/bgp.py:1473`` logs ``"VXLAN config found but
-missing required fields"``); this module surfaces them BEFORE the
-Apply round-trip so the user sees a clear error / warning list.
+A device is a row of the server's database (device_name, interface,
+ipv4_address, ...) or a device of the client ("Device Name", "Interface",
+"IPv4", ...): the checks know both names.
+
+They name what would otherwise be searched for: BGP without a remote ASN,
+VXLAN without a remote VTEP, two devices with the same IPv4.
 
 Pure-function design: each ``check_*`` takes a device dict (and, for
 cross-device checks, a list of all devices in the deployment) and
 returns ``List[Finding]``. ``check_all_devices`` aggregates everything
-into one report. The Flask route is a 5-line wrapper around
-``check_all_devices``; the GUI integration lands in a follow-up slice.
+into one report, for /api/preflight/check and the bar above the devices.
 """
 
 from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional
+
+from utils.vxlan import tunnels_of
 
 
 # Severity vocabulary kept small + stable so the GUI can render a
@@ -62,6 +62,10 @@ def _interface_label(device: Dict[str, Any]) -> Optional[str]:
     return device.get("Interface") or device.get("interface")
 
 
+def _ipv4(device: Dict[str, Any]) -> str:
+    return _strip_cidr(device.get("IPv4") or device.get("ipv4_address") or device.get("ipv4") or "")
+
+
 def _protocol(device: Dict[str, Any], *labels: str) -> Optional[Dict[str, Any]]:
     """The config of a protocol, {} when it is missing. None when the device
     does not have the protocol, or Apply is about to remove it.
@@ -94,8 +98,7 @@ def check_bgp_has_remote_asn(device: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not bgp.get("bgp_remote_asn"):
         return [_finding(
             LEVEL_ERROR, "BGP_NO_REMOTE_ASN",
-            "BGP is enabled but bgp_remote_asn is empty — no neighbour "
-            "session will form.",
+            "BGP has no remote AS number, so no session comes up.",
             device_name=_device_label(device),
             interface=_interface_label(device),
         )]
@@ -103,18 +106,18 @@ def check_bgp_has_remote_asn(device: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def check_bgp_has_loopback(device: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """BGP without a loopback IPv4 → FRR's router-id falls back to a
-    transient interface address which makes routes unstable. Warning-
-    level (it'll come up, just brittle)."""
-    if _protocol(device, "BGP") is None:
+    """The router ID is the Loopback IPv4, or else the IPv4 address of the
+    device. A device without both gets its address by DHCP, and the router ID
+    changes with it."""
+    if _protocol(device, "BGP") is None or _ipv4(device):
         return []
     loopback = (device.get("Loopback IPv4") or
                 device.get("loopback_ipv4") or "")
     if not _strip_cidr(loopback):
         return [_finding(
             LEVEL_WARNING, "BGP_NO_LOOPBACK",
-            "BGP is enabled but Loopback IPv4 is empty — the router-id "
-            "will be derived from a transient interface address.",
+            "BGP has neither a Loopback IPv4 nor a fixed IPv4 address, so its "
+            "router ID can change. Set a Loopback IPv4.",
             device_name=_device_label(device),
             interface=_interface_label(device),
         )]
@@ -122,40 +125,32 @@ def check_bgp_has_loopback(device: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def check_vxlan_has_required_fields(device: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """``utils/bgp.py:1473`` (the EVPN auto-config code) logs this same
-    bad shape when it falls through. Catch it earlier so the operator
-    sees a clear warning before Apply runs."""
+    """A tunnel needs an address here and at least one on the other side."""
     vxlan = device.get("vxlan_config")
-    if not vxlan:
+    # A device without VXLAN has {"enabled": False, "vni": None, ...}. That is
+    # also stored for a tunnel that lacks something, but the device has VXLAN.
+    off = isinstance(vxlan, dict) and vxlan.get("enabled") is False
+    if not vxlan or (off and "VXLAN" not in str(device.get("protocols") or "")):
         return []
-    # Accept either the flat {"vni": ..., "local_ip": ...} or the
-    # tunnels-list {"tunnels": [...]} shape — both appear in the wild.
-    if isinstance(vxlan, dict) and "tunnels" in vxlan:
-        tunnels = vxlan.get("tunnels") or []
-    elif isinstance(vxlan, dict) and vxlan.get("vni"):
-        tunnels = [vxlan]
-    else:
-        tunnels = []
+    tunnels = tunnels_of(vxlan)
     if not tunnels:
         return [_finding(
             LEVEL_WARNING, "VXLAN_EMPTY",
-            "vxlan_config present but contains no usable tunnels.",
+            "VXLAN is on, but no tunnel has a VNI.",
             device_name=_device_label(device),
             interface=_interface_label(device),
         )]
     findings = []
     for t in tunnels:
-        vni = t.get("vni")
-        local = t.get("local_ip")
-        remote = t.get("remote_ip")
-        missing = [k for k, v in
-                   (("vni", vni), ("local_ip", local), ("remote_ip", remote))
-                   if not v]
+        missing = [name for name, value in
+                   (("local address", t.get("local_ip")),
+                    ("remote address", t.get("remote_peers") or t.get("remote_ip")))
+                   if not value]
         if missing:
             findings.append(_finding(
                 LEVEL_ERROR, "VXLAN_MISSING_FIELDS",
-                f"VXLAN tunnel is missing required field(s): "
-                f"{', '.join(missing)} — FRR EVPN will skip it.",
+                f"The tunnel with VNI {t['vni']} has no "
+                f"{' and no '.join(missing)}, so it does not come up.",
                 device_name=_device_label(device),
                 interface=_interface_label(device),
             ))
@@ -172,8 +167,7 @@ def check_isis_has_area(device: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not isis.get("area_id"):
         return [_finding(
             LEVEL_WARNING, "ISIS_NO_AREA",
-            "IS-IS is enabled but isis_config.area_id is empty — the "
-            "monitor will auto-stop and no adjacency forms.",
+            "IS-IS has no area, so no adjacency forms.",
             device_name=_device_label(device),
             interface=_interface_label(device),
         )]
@@ -186,10 +180,10 @@ def check_ospf_has_area(device: Dict[str, Any]) -> List[Dict[str, Any]]:
     ospf = _protocol(device, "OSPF")
     if ospf is None:
         return []
-    if not ospf.get("area_id"):
+    if not any(ospf.get(key) for key in ("area_id", "area_id_ipv4", "area_id_ipv6")):
         return [_finding(
             LEVEL_WARNING, "OSPF_NO_AREA",
-            "OSPF is enabled but ospf_config.area_id is empty.",
+            "OSPF has no area.",
             device_name=_device_label(device),
             interface=_interface_label(device),
         )]
@@ -200,29 +194,25 @@ def check_ospf_has_area(device: Dict[str, Any]) -> List[Dict[str, Any]]:
 def check_duplicate_ipv4(device: Dict[str, Any],
                          other_devices: Iterable[Dict[str, Any]]
                          ) -> List[Dict[str, Any]]:
-    """Two devices on the same broadcast domain configured with the
-    same IPv4 → forwarding is wedged and ARP flaps. Cross-device check
-    — passes ``device`` PLUS all other devices in the deployment."""
-    my_ip = _strip_cidr(device.get("IPv4") or device.get("ipv4") or "")
+    """Two devices in the same network with the same IPv4. The same address
+    on another port or VLAN is fine: each device has routes of its own."""
+    def network(d):
+        return _ipv4(d), _interface_label(d), str(d.get("VLAN") or d.get("vlan") or "0")
+
+    my_ip = _ipv4(device)
     if not my_ip:
         return []
     me_label = _device_label(device)
-    collisions = []
-    for od in other_devices:
-        if od is device:
-            continue
-        if _device_label(od) == me_label:
-            # Same device record passed twice — defensive.
-            continue
-        other_ip = _strip_cidr(od.get("IPv4") or od.get("ipv4") or "")
-        if other_ip and other_ip == my_ip:
-            collisions.append(_device_label(od))
+    me = device.get("device_id") or me_label
+    collisions = [_device_label(od) for od in other_devices
+                  if od is not device and (od.get("device_id") or _device_label(od)) != me
+                  and network(od) == network(device)]
     if not collisions:
         return []
     return [_finding(
         LEVEL_ERROR, "DUPLICATE_IPV4",
-        f"IPv4 {my_ip} is also configured on: {', '.join(sorted(collisions))} "
-        f"— this will wedge forwarding and flap ARP.",
+        f"IPv4 {my_ip} is also on: {', '.join(sorted(collisions))}, in the "
+        f"same network. Only one of them can use it.",
         device_name=me_label,
         interface=_interface_label(device),
     )]

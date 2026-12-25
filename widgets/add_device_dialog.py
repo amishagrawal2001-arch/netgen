@@ -1,7 +1,7 @@
 from PyQt5.QtWidgets import (
     QDialog,
     QVBoxLayout,
-    QFormLayout,
+    QGridLayout,
     QHBoxLayout,
     QLineEdit,
     QCheckBox,
@@ -9,20 +9,65 @@ from PyQt5.QtWidgets import (
     QGroupBox,
     QDialogButtonBox,
     QWidget,
+    QFrame,
     QMessageBox,
     QLabel,
     QComboBox,
     QScrollArea,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
 )
-from PyQt5.QtGui import QIntValidator, QRegExpValidator
-from PyQt5.QtCore import QRegExp, Qt
+from PyQt5.QtGui import QIntValidator, QPalette, QRegExpValidator
+from PyQt5.QtCore import QRegExp, Qt, QTimer
+import re
 import uuid
 import ipaddress
+
+from utils.address_increment import (
+    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac,
+    numbered_name)
+from widgets.port_picker import PortField
+from widgets.scroll_body import wheel_scrolls
+
+HINT_STYLE = "color: #6b7280; font-size: 11px;"
+WARNING_STYLE = "color: #b45309;"
+
+
+class _FamilyTick(QCheckBox):
+    """IPv4 or IPv6 of a protocol. It keeps what was chosen, and shows it
+    while the device has that family."""
+
+    def __init__(self, text, tip):
+        super().__init__(text)
+        self._tip = tip
+        self.available = True
+        self.kept = False       # see keep_families_without_address
+        self.clicked.connect(self._on_clicked)
+        self.setChecked(True)
+
+    def _on_clicked(self, on):
+        self.chosen = on
+
+    def setChecked(self, on):
+        self.chosen = bool(on)
+        super().setChecked(self.chosen and self.available)
+
+    def set_available(self, available, way_out):
+        self.available = available
+        self.kept = self.kept and not available
+        self.setEnabled(available)
+        self.setToolTip(self._tip if available else way_out)
+        super().setChecked(self.chosen and available)
+
+    def is_on(self):
+        return self.isChecked() or self.kept
 
 
 class AddDeviceDialog(QDialog):
     def __init__(self, parent=None, default_iface="", mode="add",
-                 existing_devices=None, exclude_device_id=None):
+                 existing_devices=None, exclude_device_id=None, ports=None):
         """AddDeviceDialog also serves as the Edit dialog (same form,
         same fields). `mode` controls user-facing labels:
 
@@ -42,18 +87,23 @@ class AddDeviceDialog(QDialog):
         is the device_id to skip during collision detection (self on
         edit — otherwise the dialog would flag the value being edited
         as a collision with itself).
+        `ports` (a widgets.port_picker.Ports) is what the list of the
+        Port field offers. Without it the port can only be typed.
         """
         super().__init__(parent)
         self.mode = (mode or "add").lower()
         # Kept for validate_and_accept and pre-fill helpers.
         self._existing_devices = list(existing_devices or [])
         self._exclude_device_id = exclude_device_id
+        self._known_ports = ports
         if self.mode == "edit":
             self.setWindowTitle("Edit Device")
         else:
             self.setWindowTitle("Add New Device")
-        self.setMinimumSize(1000, 700)  # Further increased width for better field spacing
-        self.resize(1000, 700)  # Set initial size with wider width
+        # Never larger than the screen: a small laptop would cut the buttons off.
+        screen = (parent or self).screen().availableGeometry()
+        self.setMinimumSize(800, 500)
+        self.resize(min(1020, screen.width() - 40), min(760, screen.height() - 80))
 
         self.default_iface = default_iface
         self._vxlan_local_default = ""
@@ -61,30 +111,31 @@ class AddDeviceDialog(QDialog):
         self._vxlan_remote_base = "192.168.250.1"  # Base remote loopback IP for VXLAN
         self._vxlan_bridge_svi_default = "10.0.0.100/24"
         self._vxlan_bridge_svi_last_default = ""
-        
+
         # Main layout
         self.main_layout = QVBoxLayout()
         self.main_layout.setContentsMargins(10, 10, 10, 10)
-        
+
         # Create scroll area
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        
+
         # Create scroll content widget
         self.scroll_content = QWidget()
         self.scroll_layout = QVBoxLayout(self.scroll_content)
-        self.scroll_layout.setSpacing(10)
-        self.scroll_layout.setContentsMargins(2, 5, 5, 5)  # Reduce left margin further
-        
+        self.scroll_layout.setSpacing(8)
+        self.scroll_layout.setContentsMargins(6, 6, 6, 6)
+
         # Setup form content
         self.setup_basic_device_form()
-        
+
         # Set scroll content
         self.scroll_area.setWidget(self.scroll_content)
+        wheel_scrolls(self.scroll_area)
         self.main_layout.addWidget(self.scroll_area)
-        
+
         # Add button box. Button label depends on mode: "Add Device"
         # for a new device, "Update Device" when editing an existing
         # one. Cancel is unchanged.
@@ -92,17 +143,14 @@ class AddDeviceDialog(QDialog):
         ok_label = "Update Device" if self.mode == "edit" else "Add Device"
         self.ok_button = self.button_box.addButton(ok_label, QDialogButtonBox.AcceptRole)
         self.cancel_button = self.button_box.addButton("Cancel", QDialogButtonBox.RejectRole)
-        # v0.5.226: upstream router config hint. Opens a modal with
-        # Juniper / Cisco IOS / Arista tabs rendering paste-ready
-        # config for whichever router is on the other end of the
-        # link. Reads live from whatever the operator has entered so
-        # far, so it works pre- or post-Save.
+        # Reads live from whatever is entered so far, so it works
+        # before and after the device is saved.
         self.upstream_hint_button = self.button_box.addButton(
             "Upstream Config Hint…", QDialogButtonBox.ActionRole,
         )
         self.upstream_hint_button.setToolTip(
-            "Show Juniper / Cisco IOS / Arista config snippets to paste "
-            "onto the upstream router that this device is peering with."
+            "Shows what to configure on the router or switch at the other end, "
+            "for Juniper, Cisco IOS and Arista."
         )
 
         self.ok_button.clicked.connect(self.validate_and_accept)
@@ -111,23 +159,13 @@ class AddDeviceDialog(QDialog):
 
         self.main_layout.addWidget(self.button_box)
         self.setLayout(self.main_layout)
+        self._set_tab_order()
+        self._on_total_changed()
+        (self.device_name_input if self.iface_input.text() else self.iface_input).setFocus()
 
     def _generate_unique_lab_mac(self) -> str:
-        """v0.5.348 (audit auto-mac-generation): return a locally-
-        administered MAC (`02:XX:XX:XX:XX:XX`) not already used by
-        any device in `self._existing_devices`.
-
-        Random 40-bit lower half gives negligible collision odds
-        even for hundreds of lab devices; we still explicitly check
-        against the caller-supplied `_existing_devices` list so a
-        rare collision retries. Falls back to whatever the last
-        attempt produced if 8 tries somehow all collide (never
-        happens in practice).
-
-        Works for both tagged (vlan subif) and untagged devices
-        because `ip link set <iface> address <mac>` (v0.5.325 apply
-        step) accepts any valid unicast MAC on either iface kind.
-        """
+        """A random locally administered MAC (`02:XX:XX:XX:XX:XX`) that no
+        device in `self._existing_devices` has."""
         import random
         _seen = set()
         for _dev in (self._existing_devices or []):
@@ -144,234 +182,212 @@ class AddDeviceDialog(QDialog):
             _mac = ":".join(f"{b:02x}" for b in _bytes)
             if _mac not in _seen:
                 return _mac
-        # 8 collisions on a 40-bit random space is not possible in
-        # practice; return the last-generated MAC anyway so the
-        # dialog always has SOMETHING valid rather than raising.
         return _mac
 
+    # ------------------------------------------------------------ the form
+
+    @staticmethod
+    def _grid(parent, pairs=2, margins=(0, 0, 0, 0)):
+        """A grid of label and field, `pairs` of them side by side."""
+        grid = QGridLayout(parent)
+        grid.setContentsMargins(*margins)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(7)
+        for pair in range(pairs):
+            grid.setColumnStretch(3 * pair + 1, 1)
+            if pair:
+                grid.setColumnMinimumWidth(3 * pair - 1, 6)     # between the pairs
+        return grid
+
+    @staticmethod
+    def _put(grid, row, pair, text, field, tip=""):
+        """Add one label and its field. Returns the label."""
+        label = QLabel(text)
+        label.setBuddy(field)
+        if tip:
+            field.setToolTip(tip)
+        label.setToolTip(field.toolTip())
+        grid.addWidget(label, row, 3 * pair)
+        grid.addWidget(field, row, 3 * pair + 1)
+        return label
+
+    @staticmethod
+    def _line_edit(text="", example="", validator=None):
+        field = QLineEdit(text)
+        if example:
+            field.setPlaceholderText(f"e.g. {example}")
+        if validator:
+            field.setValidator(validator)
+        return field
+
+    @staticmethod
+    def _beside(*widgets):
+        """The widgets in one line, from the left."""
+        line = QHBoxLayout()
+        line.setSpacing(12)
+        for widget in widgets:
+            line.addWidget(widget)
+        line.addStretch()
+        return line
+
+    def _section(self, title):
+        """The fields of one protocol, under its name."""
+        section = QWidget()
+        grid = self._grid(section)
+        name = QLabel(title)
+        font = name.font()
+        font.setBold(True)
+        name.setFont(font)
+        rule = QFrame()
+        rule.setFrameShape(QFrame.HLine)
+        rule.setForegroundRole(QPalette.Mid)
+        head = QHBoxLayout()
+        head.setSpacing(8)
+        head.setContentsMargins(0, 4, 0, 0)
+        head.addWidget(name)
+        head.addWidget(rule, 1)
+        grid.addLayout(head, 0, 0, 1, 5)
+        self._section_grids.append(grid)
+        return section, grid
+
+    def _put_families(self, grid, row, ipv4, ipv6):
+        """The IPv4 and IPv6 ticks of a protocol, at the right."""
+        label = QLabel("Address families")
+        label.setBuddy(ipv4)
+        grid.addWidget(label, row, 3)
+        grid.addLayout(self._beside(ipv4, ipv6), row, 4)
+
+    def _align_sections(self):
+        """The same columns in all sections."""
+        for column in (0, 3):
+            width = max(
+                item.widget().sizeHint().width()
+                for grid in self._section_grids for row in range(1, grid.rowCount())
+                for item in [grid.itemAtPosition(row, column)]
+                if item and isinstance(item.widget(), QLabel) and item.widget().buddy())
+            for grid in self._section_grids:
+                grid.setColumnMinimumWidth(column, width)
+
     def setup_basic_device_form(self):
-        """Setup a well-organized form for basic device information."""
-        # ── Template picker (one-click preset profiles) ─────────────
-        # Appears at the very top so operators can pick a role
-        # (eBGP peer, OSPFv2 backbone, DHCP client, ...) and have the
-        # form pre-fill in one click. Skip-applicable: any template
-        # field whose widget doesn't exist on this build is silently
-        # ignored, so old templates work after a form rearrangement.
+        """The whole form, from top to bottom."""
         try:
             from utils.device_templates import list_templates
             self._templates_meta = list_templates()
         except Exception:
             self._templates_meta = []
         if self._templates_meta and self.mode != "edit":
-            template_group = QGroupBox("Quick start from template")
-            template_layout = QHBoxLayout(template_group)
-            template_layout.setContentsMargins(8, 6, 8, 6)
+            self._add_template_picker()
+        self._add_device_group()
+        self._add_address_group()
+        self._add_protocol_group()
+        self._add_batch_group()
+        self.scroll_layout.addStretch()
 
-            self.template_combo = QComboBox()
-            self.template_combo.addItem("— Custom (no template) —", "")
-            for t in self._templates_meta:
-                self.template_combo.addItem(t["title"], t["key"])
-            template_layout.addWidget(QLabel("Template:"))
-            template_layout.addWidget(self.template_combo, 1)
+        self._dhcp_client_locks = False
+        self._client_texts, self._client_has_bgp = {}, False    # keep_what_the_client_has
+        self._vxlan_was_on = False
+        self._on_protocol_enabled_changed()
 
-            self._template_summary_label = QLabel(
-                "Pick a template to pre-fill the form, then tweak as needed."
-            )
-            self._template_summary_label.setStyleSheet(
-                "color: #6b7280; font-size: 11px;"
-            )
-            self._template_summary_label.setWordWrap(True)
+    def _add_template_picker(self):
+        grid = QGridLayout()
+        grid.setContentsMargins(4, 0, 4, 0)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)
+        self.template_combo = QComboBox()
+        self.template_combo.addItem("— Custom (no template) —", "")
+        for t in self._templates_meta:
+            self.template_combo.addItem(t["title"], t["key"])
+        label = QLabel("Template")
+        label.setBuddy(self.template_combo)
+        grid.addWidget(label, 0, 0)
+        grid.addWidget(self.template_combo, 0, 1)
 
-            self.template_combo.currentIndexChanged.connect(
-                self._on_template_changed
-            )
-            self.scroll_layout.addWidget(template_group)
-            self.scroll_layout.addWidget(self._template_summary_label)
+        self._template_summary_label = QLabel(
+            "Pick a template to pre-fill the form, then tweak as needed."
+        )
+        self._template_summary_label.setStyleSheet(HINT_STYLE)
+        self._template_summary_label.setWordWrap(True)
+        grid.addWidget(self._template_summary_label, 1, 1)
 
-        # Interface Configuration Group
-        interface_group = QGroupBox("Interface Configuration")
-        interface_layout = QFormLayout(interface_group)
-        interface_layout.setSpacing(10)
-        interface_layout.setHorizontalSpacing(5)  # Reduce gap between label and field
-        interface_layout.setContentsMargins(5, 10, 5, 10)  # Reduce left margin
+        self.template_combo.currentIndexChanged.connect(self._on_template_changed)
+        self.scroll_layout.addLayout(grid)
 
-        # Device name
+    def _add_device_group(self):
+        group = QGroupBox("Device")
+        grid = self._grid(group, 3, (10, 8, 10, 10))
+        for column, stretch in ((1, 5), (4, 4), (7, 4)):
+            grid.setColumnStretch(column, stretch)
+
         self.device_name_input = QLineEdit()
-        self.device_name_input.setPlaceholderText("Optional - leave empty for device1, device2, etc.")
-        interface_layout.addRow("Device Name:", self.device_name_input)
+        if self.mode != "edit":
+            self.device_name_input.setPlaceholderText("device1, device2, … if empty")
+        self._put(grid, 0, 0, "Name", self.device_name_input,
+                  "Letters, digits, dot, hyphen and underscore, up to 64.")
 
-        # Interface, VLAN-ID, MAC Address, and MTU in one row
-        interface_vlan_mac_layout = QHBoxLayout()
-        
-        # Interface field
-        self.iface_input = QLineEdit()
-        self.iface_input.setText(self.default_iface)
-        self.iface_input.setPlaceholderText("TG X - Port: <iface>")
-        self.iface_input.setMinimumWidth(150)
-        
-        # VLAN ID field
-        self.vlan_input = QLineEdit("0")
-        self.vlan_input.setPlaceholderText("VLAN ID")
-        self.vlan_input.setValidator(QIntValidator(0, 4094, self))
-        self.vlan_input.setMinimumWidth(80)
-        
-        # MAC Address field
-        # v0.5.348 (audit auto-mac-generation): default was hard-
-        # coded `00:11:22:33:44:55` — every fresh Add Device dialog
-        # produced the SAME MAC. Adding a second device without
-        # editing the field caused an immediate L2 collision on the
-        # shared switch, breaking ARP/NDP for both. Auto-generate a
-        # unique locally-administered MAC (LAA prefix `02:`) on
-        # dialog open, collision-checked against the existing
-        # devices the caller passed in.
-        #
-        # Applies to both tagged (vlan subif) and untagged devices:
-        # `ip link set <iface> address <mac>` works on either. The
-        # v0.5.325 apply flow already runs that command with
-        # whatever MAC lands in this field, so the server side
-        # needs no change.
-        #
-        # Only auto-generate for mode="add"; mode="edit" callers
-        # pre-fill the field with the device's saved MAC and this
-        # would clobber it.
+        tip = ("The server and its port that the device is on." if self.mode == "edit" else
+               "The server and its port that the device is on. "
+               "With several ports, each gets devices of its own.")
+        self.iface_input = PortField(
+            self.default_iface, self._known_ports, several=self.mode != "edit", tip=tip)
+        self._put(grid, 0, 1, "Port", self.iface_input).setToolTip(tip)
+
+        self.vlan_input = self._line_edit("0", "100", QIntValidator(0, 4094, self))
+        self._put(grid, 1, 0, "VLAN", self.vlan_input,
+                  "VLAN tag of the device, 0 for untagged. "
+                  "Each device on a port needs its own.")
+
+        self.mtu_input = self._line_edit("1500", "1500", QIntValidator(68, 9216, self))
+        self._put(grid, 1, 1, "MTU", self.mtu_input,
+                  "The largest packet in bytes, from 68 to 9216.")
+
+        # A new device gets its own address: two with the same one on a switch
+        # take the traffic from each other. Edit fills in the one it has.
         _default_mac = self._generate_unique_lab_mac() if self.mode == "add" else ""
-        self.mac_input = QLineEdit(_default_mac)
-        self.mac_input.setPlaceholderText("AA:BB:CC:DD:EE:FF")
-        # v0.5.389 (audit devices-tab E4): tighten the MAC validator
-        # to reject broadcast + multicast source MACs. Pre-fix, the
-        # regex `^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$` accepted:
-        #   - Broadcast FF:FF:FF:FF:FF:FF — the server (and any
-        #     downstream switch) silently drops frames with that
-        #     src MAC; TX-generated traffic never leaves the wire.
-        #   - Any multicast source MAC (first-octet LSB set, e.g.
-        #     01:00:5E:*, 33:33:*) — same silent drop.
-        # Regex now: first octet must have LSB=0 (unicast bit)
-        # AND the address must not be all-Fs. The character class
-        # `[02468ACEace]` covers all hex digits with LSB=0.
+        # Unicast only: servers and switches drop what comes from a broadcast
+        # or multicast address (first byte odd).
         mac_re = QRegExp(
             r"^(?!FF:FF:FF:FF:FF:FF$)"
             r"[0-9A-Fa-f][02468ACEace]"
             r"(:[0-9A-Fa-f]{2}){5}$"
         )
-        self.mac_input.setValidator(QRegExpValidator(mac_re, self))
-        self.mac_input.setMinimumWidth(150)
-        self.mac_input.setToolTip(
-            "MAC address for this device's interface (both tagged\n"
-            "vlan subifs and untagged parent NICs use `ip link set\n"
-            "<iface> address <mac>` at Apply time).\n\n"
-            "Auto-generated as a locally-administered address (02:...)\n"
-            "unique across existing devices. Override with your own\n"
-            "if the lab has a required MAC. Regenerated each time the\n"
-            "dialog opens for a NEW device."
-        )
-        
-        # MTU field
-        self.mtu_input = QLineEdit("1500")
-        self.mtu_input.setPlaceholderText("MTU")
-        self.mtu_input.setValidator(QIntValidator(68, 9216, self))
-        self.mtu_input.setMinimumWidth(60)
-        self.mtu_input.setMaximumWidth(80)
-        self.mtu_input.setToolTip("Interface MTU (68-9216 bytes). Default: 1500")
-        
-        # Add fields to horizontal layout
-        interface_vlan_mac_layout.addWidget(QLabel("Interface:"))
-        interface_vlan_mac_layout.addWidget(self.iface_input)
-        interface_vlan_mac_layout.addWidget(QLabel("VLAN-ID:"))
-        interface_vlan_mac_layout.addWidget(self.vlan_input)
-        interface_vlan_mac_layout.addWidget(QLabel("MAC Address:"))
-        interface_vlan_mac_layout.addWidget(self.mac_input)
-        interface_vlan_mac_layout.addWidget(QLabel("MTU:"))
-        interface_vlan_mac_layout.addWidget(self.mtu_input)
-        interface_vlan_mac_layout.addStretch()
-        
-        interface_layout.addRow("", interface_vlan_mac_layout)
+        self.mac_input = self._line_edit(
+            _default_mac, "02:00:00:00:00:01", QRegExpValidator(mac_re, self))
+        self._put(grid, 1, 2, "MAC address", self.mac_input,
+                  "A new device gets a random address that no other device has. "
+                  "Type another one if your lab needs it.")
 
-        self.scroll_layout.addWidget(interface_group)
+        # One device by default: several are an explicit choice.
+        self.increment_count = QSpinBox(self)
+        self.increment_count.setRange(1, 10000)
+        self.increment_count.setValue(1)
+        self._vlan_tick = False         # what this dialog set, not the user
+        if self.mode == "edit":
+            self.increment_count.hide()
+        else:
+            self._count_label = self._put(
+                grid, 0, 2, "Number of devices", self.increment_count,
+                "Adds several devices at once. With several ports, each gets this many. "
+                "What counts up from one to the next is shown at the end of this form.")
 
-        # IP Configuration Group
-        ip_group = QGroupBox("IP Configuration")
-        ip_layout = QFormLayout(ip_group)
-        ip_layout.setSpacing(10)
-        ip_layout.setHorizontalSpacing(5)  # Reduce gap between label and field
-        ip_layout.setContentsMargins(5, 10, 5, 10)  # Reduce left margin
+        self.scroll_layout.addWidget(group)
 
-        # IP Version selection
-        self.ipv4_checkbox = QCheckBox("IPv4")
-        self.ipv6_checkbox = QCheckBox("IPv6")
-        self.ipv4_checkbox.setChecked(True)
-        self.ipv4_checkbox.toggled.connect(self._toggle_ip_fields)
-        self.ipv6_checkbox.toggled.connect(self._toggle_ip_fields)
-        
-        ip_version_layout = QHBoxLayout()
-        ip_version_layout.addWidget(self.ipv4_checkbox)
-        ip_version_layout.addWidget(self.ipv6_checkbox)
-        ip_version_layout.addStretch()
-        ip_layout.addRow("IP Version:", ip_version_layout)
+    def _add_address_group(self):
+        group = QGroupBox("Addresses")
+        grid = QGridLayout(group)
+        grid.setContentsMargins(10, 8, 10, 10)
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(5)
+        for column, (title, stretch) in enumerate(
+                (("", 0), ("Address", 6), ("Prefix", 1), ("Gateway", 6), ("Loopback", 6))):
+            grid.setColumnStretch(column, stretch)
+            if title:
+                head = QLabel(title)
+                head.setStyleSheet(HINT_STYLE)
+                grid.addWidget(head, 0, column)
 
-        # IPv4 fields in one row with proper sizing
-        ipv4_layout = QHBoxLayout()
-        self.ipv4_input = QLineEdit("192.168.0.2")
-        self.ipv4_input.setPlaceholderText("IPv4 Address")
-        self.ipv4_input.setMinimumWidth(120)  # Size for IPv4 format (xxx.xxx.xxx.xxx)
-        self.ipv4_input.setMaximumWidth(150)
-        self.ipv4_input.textChanged.connect(self._on_ipv4_text_changed)
-        
-        self.ipv4_mask_input = QLineEdit("24")
-        self.ipv4_mask_input.setValidator(QIntValidator(0, 32, self))
-        self.ipv4_mask_input.setPlaceholderText("Mask")
-        self.ipv4_mask_input.setMinimumWidth(40)  # Size for mask (0-32)
-        self.ipv4_mask_input.setMaximumWidth(60)
-        
-        self.ipv4_gateway_input = QLineEdit("192.168.0.1")
-        self.ipv4_gateway_input.setPlaceholderText("Gateway")
-        self.ipv4_gateway_input.setEnabled(True)
-        self.ipv4_gateway_input.setMinimumWidth(120)  # Size for IPv4 format
-        self.ipv4_gateway_input.setMaximumWidth(150)
-        self.ipv4_gateway_input.textChanged.connect(self._on_ipv4_gateway_changed)
-        
-        ipv4_layout.addWidget(QLabel("IPv4 Address:"))
-        ipv4_layout.addWidget(self.ipv4_input)
-        ipv4_layout.addWidget(QLabel("IPv4 Mask:"))
-        ipv4_layout.addWidget(self.ipv4_mask_input)
-        ipv4_layout.addWidget(QLabel("IPv4 Gateway:"))
-        ipv4_layout.addWidget(self.ipv4_gateway_input)
-        ipv4_layout.addStretch()  # Add stretch to align with IP Version
-        ip_layout.addRow("", ipv4_layout)
-
-        # IPv6 fields in one row with proper sizing
-        ipv6_layout = QHBoxLayout()
-        self.ipv6_input = QLineEdit("2001:db8::2")
-        self.ipv6_input.setPlaceholderText("IPv6 Address")
-        self.ipv6_input.setEnabled(False)
-        self.ipv6_input.setMinimumWidth(200)  # Size for IPv6 format (xxxx:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx:xxxx)
-        self.ipv6_input.setMaximumWidth(250)
-        
-        self.ipv6_mask_input = QLineEdit("64")
-        self.ipv6_mask_input.setValidator(QIntValidator(0, 128, self))
-        self.ipv6_mask_input.setPlaceholderText("Mask")
-        self.ipv6_mask_input.setEnabled(False)
-        self.ipv6_mask_input.setMinimumWidth(40)  # Size for mask (0-128)
-        self.ipv6_mask_input.setMaximumWidth(60)
-        
-        self.ipv6_gateway_input = QLineEdit("2001:db8::1")
-        self.ipv6_gateway_input.setPlaceholderText("Gateway")
-        self.ipv6_gateway_input.setEnabled(False)
-        self.ipv6_gateway_input.setMinimumWidth(200)  # Size for IPv6 format
-        self.ipv6_gateway_input.setMaximumWidth(250)
-        
-        ipv6_layout.addWidget(QLabel("IPv6 Address:"))
-        ipv6_layout.addWidget(self.ipv6_input)
-        ipv6_layout.addWidget(QLabel("IPv6 Mask:"))
-        ipv6_layout.addWidget(self.ipv6_mask_input)
-        ipv6_layout.addWidget(QLabel("IPv6 Gateway:"))
-        ipv6_layout.addWidget(self.ipv6_gateway_input)
-        ipv6_layout.addStretch()  # Add stretch to align with IP Version
-        ip_layout.addRow("", ipv6_layout)
-        
-        # Loopback IP fields — on Add with known peers, seed to the
-        # next-available value to prevent duplicate router-ids. Falls
-        # back to the classic defaults on Edit or with no peer list.
-        loopback_layout = QHBoxLayout()
+        # The next free loopbacks, since two routers with the same one get the
+        # same router ID.
         _lb4_default = "192.255.0.1"
         _lb6_default = "2001:ff00::1"
         if self.mode != "edit" and self._existing_devices:
@@ -383,918 +399,517 @@ class AddDeviceDialog(QDialog):
                 _lb4_default = next_available_loopback_ipv4(self._existing_devices)
                 _lb6_default = next_available_loopback_ipv6(self._existing_devices)
             except Exception:
-                # Fail-open to the static default so a bad import
-                # never blocks opening the dialog.
                 pass
-        self.loopback_ipv4_input = QLineEdit(_lb4_default)
-        self.loopback_ipv4_input.setPlaceholderText("e.g., 192.255.0.1")
-        self.loopback_ipv4_input.setMinimumWidth(120)
-        self.loopback_ipv4_input.setMaximumWidth(150)
 
-        self.loopback_ipv6_input = QLineEdit(_lb6_default)
-        self.loopback_ipv6_input.setPlaceholderText("e.g., 2001:ff00::1")
-        self.loopback_ipv6_input.setEnabled(False)
-        self.loopback_ipv6_input.setMinimumWidth(200)
-        self.loopback_ipv6_input.setMaximumWidth(250)
-        
-        loopback_layout.addWidget(QLabel("Loopback IPv4:"))
-        loopback_layout.addWidget(self.loopback_ipv4_input)
-        loopback_layout.addWidget(QLabel("Loopback IPv6:"))
-        loopback_layout.addWidget(self.loopback_ipv6_input)
-        loopback_layout.addStretch()
-        # Connect loopback IPv4 changes to refresh VXLAN defaults
-        self.loopback_ipv4_input.textChanged.connect(self._refresh_vxlan_defaults_from_ipv4)
-        ip_layout.addRow("", loopback_layout)
-        
-        self.scroll_layout.addWidget(ip_group)
+        self.ipv4_checkbox = QCheckBox("IPv4")
+        self.ipv4_checkbox.setChecked(True)
+        self.ipv4_input = self._line_edit("192.168.0.2", "192.168.0.2")
+        self.ipv4_mask_input = self._line_edit("24", "24", QIntValidator(0, 32, self))
+        self.ipv4_gateway_input = self._line_edit("192.168.0.1", "192.168.0.1")
+        self.loopback_ipv4_input = self._line_edit(_lb4_default, "192.255.0.1")
 
-        # Protocol Configuration Group
-        protocol_group = QGroupBox("Protocol Configuration")
-        protocol_main_layout = QVBoxLayout(protocol_group)
-        protocol_main_layout.setSpacing(10)
+        self.ipv6_checkbox = QCheckBox("IPv6")
+        self.ipv6_input = self._line_edit("2001:db8::2", "2001:db8::2")
+        self.ipv6_mask_input = self._line_edit("64", "64", QIntValidator(0, 128, self))
+        self.ipv6_gateway_input = self._line_edit("2001:db8::1", "2001:db8::1")
+        self.loopback_ipv6_input = self._line_edit(_lb6_default, "2001:ff00::1")
 
-        # Top Section: Enable Protocol Checkboxes
-        enable_section = QGroupBox("Enable Protocols")
-        enable_layout = QHBoxLayout(enable_section)
-        enable_layout.setSpacing(15)
-        
-        # Create checkboxes for all protocols
+        for row, (name, *widgets) in enumerate((
+            ("IPv4", self.ipv4_checkbox, self.ipv4_input, self.ipv4_mask_input,
+             self.ipv4_gateway_input, self.loopback_ipv4_input),
+            ("IPv6", self.ipv6_checkbox, self.ipv6_input, self.ipv6_mask_input,
+             self.ipv6_gateway_input, self.loopback_ipv6_input),
+        ), 1):
+            for column, (widget, what, tip) in enumerate(zip(
+                widgets,
+                ("", "address", "prefix", "gateway", "loopback"),
+                (f"Gives the device an {name} address.",
+                 f"The {name} address of the device on its port.",
+                 "The length of the network part.",
+                 "The next router, in the same subnet. BGP takes it as its "
+                 "neighbor unless it uses the loopbacks.",
+                 "An address of the device itself, not of its port. Routing protocols "
+                 "take it as router ID. Each device needs its own."),
+            )):
+                widget.setToolTip(tip)
+                if what:
+                    widget.setAccessibleName(f"{name} {what}")
+                    widget.setMinimumWidth(
+                        widget.fontMetrics().horizontalAdvance("e.g. 64") + 14)
+                grid.addWidget(widget, row, column)
+
+        self.ipv4_checkbox.toggled.connect(self._toggle_ip_fields)
+        self.ipv6_checkbox.toggled.connect(self._toggle_ip_fields)
+        for field in (self.ipv4_input, self.ipv4_gateway_input, self.loopback_ipv4_input):
+            field.textChanged.connect(self._refresh_vxlan_defaults_from_ipv4)
+        for field in (self.ipv6_input, self.ipv6_mask_input, self.ipv6_gateway_input,
+                      self.loopback_ipv6_input):
+            field.setEnabled(False)
+
+        self.scroll_layout.addWidget(group)
+
+    def _add_protocol_group(self):
+        group = QGroupBox("Protocols")
+        layout = QVBoxLayout(group)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(10)
+
         self.bgp_enable_checkbox = QCheckBox("BGP")
-        self.bgp_enable_checkbox.setChecked(False)
-        self.bgp_enable_checkbox.toggled.connect(self._on_protocol_enabled_changed)
-        
         self.ospf_enable_checkbox = QCheckBox("OSPF")
-        self.ospf_enable_checkbox.setChecked(False)
-        self.ospf_enable_checkbox.toggled.connect(self._on_protocol_enabled_changed)
-        
-        self.isis_enable_checkbox = QCheckBox("ISIS")
-        self.isis_enable_checkbox.setChecked(False)
-        self.isis_enable_checkbox.toggled.connect(self._on_protocol_enabled_changed)
-        
+        self.isis_enable_checkbox = QCheckBox("IS-IS")
         self.dhcp_enable_checkbox = QCheckBox("DHCP")
-        self.dhcp_enable_checkbox.setChecked(False)
-        self.dhcp_enable_checkbox.toggled.connect(self._on_protocol_enabled_changed)
-        
-        self.rocev2_enable_checkbox = QCheckBox("ROCEv2")
-        self.rocev2_enable_checkbox.setChecked(False)
-        self.rocev2_enable_checkbox.toggled.connect(self._on_protocol_enabled_changed)
-        
+        self.rocev2_enable_checkbox = QCheckBox("RoCEv2")
         self.vxlan_enable_checkbox = QCheckBox("VXLAN")
-        self.vxlan_enable_checkbox.setChecked(False)
-        self.vxlan_enable_checkbox.toggled.connect(self._on_protocol_enabled_changed)
 
-        enable_layout.addWidget(self.bgp_enable_checkbox)
-        enable_layout.addWidget(self.ospf_enable_checkbox)
-        enable_layout.addWidget(self.isis_enable_checkbox)
-        enable_layout.addWidget(self.dhcp_enable_checkbox)
-        enable_layout.addWidget(self.rocev2_enable_checkbox)
-        enable_layout.addWidget(self.vxlan_enable_checkbox)
-        enable_layout.addStretch()
-        
-        # Track previous checkbox state for DHCP mode toggling
-        self._dhcp_prev_ipv4_checked = self.ipv4_checkbox.isChecked()
-        self._dhcp_prev_ipv6_checked = self.ipv6_checkbox.isChecked()
-        self._dhcp_prev_bgp_checked = self.bgp_enable_checkbox.isChecked()
-        self._dhcp_suppress_updates = False
-
-        # Middle Section: Left (Dropdown) and Right (Configuration)
-        middle_section = QWidget()
-        middle_layout = QHBoxLayout(middle_section)
-        middle_layout.setSpacing(20)
-        
-        # Left Section: Protocol Dropdown
-        dropdown_section = QGroupBox("Select Protocol")
-        dropdown_layout = QVBoxLayout(dropdown_section)
-        
-        self.protocol_dropdown = QComboBox()
-        self.protocol_dropdown.setMinimumWidth(150)  # Reduced width for more compact layout
-        self.protocol_dropdown.currentTextChanged.connect(self._on_protocol_changed)
-        dropdown_layout.addWidget(self.protocol_dropdown)
-
-        # BGP address-family toggles
-        self.bgp_toggle_container = QWidget()
-        bgp_toggle_layout = QHBoxLayout(self.bgp_toggle_container)
-        bgp_toggle_layout.setContentsMargins(0, 0, 0, 0)
-        bgp_toggle_layout.setSpacing(10)
-        self.bgp_toggle_ipv4 = QCheckBox("IPv4")
-        self.bgp_toggle_ipv4.setChecked(True)
-        self.bgp_toggle_ipv4.toggled.connect(self._on_bgp_toggle_changed)
-        self.bgp_toggle_ipv6 = QCheckBox("IPv6")
-        self.bgp_toggle_ipv6.setChecked(True)
-        self.bgp_toggle_ipv6.toggled.connect(self._on_bgp_toggle_changed)
-        bgp_toggle_layout.addWidget(self.bgp_toggle_ipv4)
-        bgp_toggle_layout.addWidget(self.bgp_toggle_ipv6)
-        bgp_toggle_layout.addStretch()
-        dropdown_layout.addWidget(self.bgp_toggle_container)
-        self.bgp_toggle_container.setVisible(False)
-
-        # OSPF address-family toggles
-        self.ospf_toggle_container = QWidget()
-        ospf_toggle_layout = QHBoxLayout(self.ospf_toggle_container)
-        ospf_toggle_layout.setContentsMargins(0, 0, 0, 0)
-        ospf_toggle_layout.setSpacing(10)
-        self.ospf_toggle_ipv4 = QCheckBox("IPv4")
-        self.ospf_toggle_ipv4.setChecked(True)
-        self.ospf_toggle_ipv4.toggled.connect(self._on_ospf_toggle_changed)
-        self.ospf_toggle_ipv6 = QCheckBox("IPv6")
-        self.ospf_toggle_ipv6.setChecked(True)
-        self.ospf_toggle_ipv6.toggled.connect(self._on_ospf_toggle_changed)
-        ospf_toggle_layout.addWidget(self.ospf_toggle_ipv4)
-        ospf_toggle_layout.addWidget(self.ospf_toggle_ipv6)
-        ospf_toggle_layout.addStretch()
-        dropdown_layout.addWidget(self.ospf_toggle_container)
-        self.ospf_toggle_container.setVisible(False)
-
-        # ISIS address-family toggles
-        self.isis_toggle_container = QWidget()
-        isis_toggle_layout = QHBoxLayout(self.isis_toggle_container)
-        isis_toggle_layout.setContentsMargins(0, 0, 0, 0)
-        isis_toggle_layout.setSpacing(10)
-        self.isis_toggle_ipv4 = QCheckBox("IPv4")
-        self.isis_toggle_ipv4.setChecked(True)
-        self.isis_toggle_ipv4.toggled.connect(self._on_isis_toggle_changed)
-        self.isis_toggle_ipv6 = QCheckBox("IPv6")
-        self.isis_toggle_ipv6.setChecked(True)
-        self.isis_toggle_ipv6.toggled.connect(self._on_isis_toggle_changed)
-        isis_toggle_layout.addWidget(self.isis_toggle_ipv4)
-        isis_toggle_layout.addWidget(self.isis_toggle_ipv6)
-        isis_toggle_layout.addStretch()
-        dropdown_layout.addWidget(self.isis_toggle_container)
-        self.isis_toggle_container.setVisible(False)
-        self._isis_ipv4_enabled_state = True
-        self._isis_ipv6_enabled_state = True
-
-        self.dhcp_toggle_container = QWidget()
-        toggle_layout = QHBoxLayout(self.dhcp_toggle_container)
-        toggle_layout.setContentsMargins(0, 0, 0, 0)
-        toggle_layout.setSpacing(10)
-        self.dhcp_ipv4_enabled_checkbox = QCheckBox("IPv4")
-        self.dhcp_ipv4_enabled_checkbox.setChecked(True)
-        self.dhcp_ipv4_enabled_checkbox.toggled.connect(self._update_dhcp_field_states)
-        self.dhcp_ipv6_enabled_checkbox = QCheckBox("IPv6")
-        self.dhcp_ipv6_enabled_checkbox.setChecked(False)
-        self.dhcp_ipv6_enabled_checkbox.toggled.connect(self._update_dhcp_field_states)
-        toggle_layout.addWidget(self.dhcp_ipv4_enabled_checkbox)
-        toggle_layout.addWidget(self.dhcp_ipv6_enabled_checkbox)
-        toggle_layout.addStretch()
-        dropdown_layout.addWidget(self.dhcp_toggle_container)
-
-        self.dhcp_mode_container = QWidget()
-        mode_form_layout = QFormLayout(self.dhcp_mode_container)
-        mode_form_layout.setFormAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.dhcp_mode_combo = QComboBox()
-        self.dhcp_mode_combo.addItems(["Server", "Client"])
-        self.dhcp_mode_combo.currentTextChanged.connect(self._on_dhcp_mode_changed)
-        mode_form_layout.addRow("DHCP Mode:", self.dhcp_mode_combo)
-        dropdown_layout.addWidget(self.dhcp_mode_container)
-
-        self.dhcp_mode_container.setVisible(False)
-        self.dhcp_toggle_container.setVisible(False)
-
-        dropdown_layout.addStretch()
-        
-        # Right Section: Protocol Configuration
-        config_section = QGroupBox("Protocol Configuration")
-        config_layout = QVBoxLayout(config_section)
-        
-        # Create protocol-specific configuration widgets
+        self._section_grids = []
         self._create_protocol_config_widgets()
-        config_layout.addWidget(self.bgp_config_widget)
-        config_layout.addWidget(self.ospf_config_widget)
-        config_layout.addWidget(self.isis_config_widget)
-        config_layout.addWidget(self.dhcp_config_widget)
-        config_layout.addWidget(self.vxlan_config_widget)
-        config_layout.addWidget(self.rocev2_config_widget)
-        
-        # Add sections to middle layout
-        middle_layout.addWidget(dropdown_section, 1)  # Left section (smaller)
-        middle_layout.addWidget(config_section, 3)    # Right section (wider)
-        
-        # Add all sections to main layout
-        protocol_main_layout.addWidget(enable_section)    # Top section
-        protocol_main_layout.addWidget(middle_section)    # Middle section
-        
-        self.scroll_layout.addWidget(protocol_group)
+        self._sections = (
+            (self.bgp_enable_checkbox, self.bgp_config_widget),
+            (self.ospf_enable_checkbox, self.ospf_config_widget),
+            (self.isis_enable_checkbox, self.isis_config_widget),
+            (self.dhcp_enable_checkbox, self.dhcp_config_widget),
+            (self.rocev2_enable_checkbox, self.rocev2_config_widget),
+            (self.vxlan_enable_checkbox, self.vxlan_config_widget),
+        )
+        ticks = self._beside(*(tick for tick, _ in self._sections))
+        ticks.setSpacing(18)
+        layout.addLayout(ticks)
+        self._align_sections()
 
-        # Increment Options Group
-        increment_group = QGroupBox("Increment Options")
-        increment_layout = QFormLayout(increment_group)
-        increment_layout.setSpacing(8)
-        
-        # Checkboxes and count in a horizontal layout
-        checkbox_count_layout = QHBoxLayout()
-        
-        # Enable All checkbox
-        self.increment_enable_all = QCheckBox("Enable All")
-        self.increment_enable_all.setChecked(False)
-        self.increment_enable_all.toggled.connect(self._on_enable_all_toggled)
-        
-        # Individual increment checkboxes.
-        # v0.5.324 (audit scale-auto-increment): default MAC + IPv4
-        # + IPv6 + Loopback to CHECKED. count defaults to 2 (scale
-        # is on by default), and without these ticked the operator
-        # gets N devices with the SAME MAC/IPv4/router-id — which:
-        #   * on the netgen box: `ip addr add` EEXIST → silent
-        #     apply-failure on the 2nd device;
-        #   * on the switch: BGP refuses two sessions to the same
-        #     peer, OSPF/ISIS flap on duplicate router-id, L2
-        #     fights for frames.
-        # The SCALE COLLISION WARNING (v0.5.322) catches this at
-        # Upstream Hint time, but it's better to be right by
-        # default than to warn. Operators who WANT shared identity
-        # (rare) can un-tick.
-        #
-        # Gateway + VLAN stay UNCHECKED — those are usually shared
-        # across a scale set (single upstream gateway; single VLAN
-        # per interface). VXLAN also stays UNCHECKED — VNI/UDP
-        # increment is scale-flow-specific.
-        self.increment_checkbox_mac = QCheckBox("MAC")
-        self.increment_checkbox_mac.setChecked(True)
-        self.increment_checkbox_ipv4 = QCheckBox("IPv4")
-        self.increment_checkbox_ipv4.setChecked(True)
-        self.increment_checkbox_ipv6 = QCheckBox("IPv6")
-        self.increment_checkbox_ipv6.setChecked(True)
-        self.increment_checkbox_gateway = QCheckBox("Gateway")
-        self.increment_checkbox_vlan = QCheckBox("VLAN")
-        self.increment_checkbox_loopback = QCheckBox("Loopback")
-        self.increment_checkbox_loopback.setChecked(True)
-        self.increment_checkbox_vxlan = QCheckBox("VXLAN")
-        
-        # Connect individual checkboxes to update "Enable All" state
-        self.increment_checkbox_mac.toggled.connect(self._on_individual_checkbox_toggled)
-        self.increment_checkbox_ipv4.toggled.connect(self._on_individual_checkbox_toggled)
-        self.increment_checkbox_ipv6.toggled.connect(self._on_individual_checkbox_toggled)
-        self.increment_checkbox_gateway.toggled.connect(self._on_individual_checkbox_toggled)
-        self.increment_checkbox_vlan.toggled.connect(self._on_individual_checkbox_toggled)
-        self.increment_checkbox_loopback.toggled.connect(self._on_individual_checkbox_toggled)
-        self.increment_checkbox_vxlan.toggled.connect(self._on_individual_checkbox_toggled)
-        
-        # Count field
-        self.increment_count = QSpinBox()
-        self.increment_count.setMinimum(1)
-        self.increment_count.setMaximum(10000)
-        # v0.5.326 (audit count-default): scale count defaults to 1
-        # (single device). Pre-fix defaulted to 2, which surprised
-        # operators who just wanted to add one device — they'd
-        # inadvertently create a scale run, then hit the SCALE
-        # COLLISION WARNING or end up with unintended duplicates.
-        # Scale is now an EXPLICIT operator decision: bump count
-        # >= 2 to opt in.
-        self.increment_count.setValue(1)  # Default to 1 (single device)
-        self.increment_count.setFixedWidth(80)
-        
-        # Add all to the same row
-        checkbox_count_layout.addWidget(self.increment_enable_all)
-        checkbox_count_layout.addWidget(self.increment_checkbox_mac)
-        checkbox_count_layout.addWidget(self.increment_checkbox_ipv4)
-        checkbox_count_layout.addWidget(self.increment_checkbox_ipv6)
-        checkbox_count_layout.addWidget(self.increment_checkbox_gateway)
-        checkbox_count_layout.addWidget(self.increment_checkbox_vlan)
-        checkbox_count_layout.addWidget(self.increment_checkbox_loopback)
-        checkbox_count_layout.addWidget(self.increment_checkbox_vxlan)
-        checkbox_count_layout.addSpacing(20)  # Add some space before count
-        checkbox_count_layout.addWidget(QLabel("Count:"))
-        checkbox_count_layout.addWidget(self.increment_count)
-        checkbox_count_layout.addStretch()  # Push everything to the left
-        
-        increment_layout.addRow("Increment:", checkbox_count_layout)
-        
-        # Address Increment Selection - Split into two rows for better layout
-        
-        # Create a vertical layout to hold both rows
-        increment_selection_container = QVBoxLayout()
-        increment_selection_container.setSpacing(5)
-        
-        # First row: IP and Loopback fields (IPv4, IPv6, Loopback IPv4, Loopback IPv6, MAC, Gateway)
-        increment_selection_row1 = QHBoxLayout()
-        increment_selection_row1.setSpacing(10)
-        
-        # Second row: VXLAN fields only
-        increment_selection_row2 = QHBoxLayout()
-        increment_selection_row2.setSpacing(10)
-        
-        # IPv4 Octet Selection
-        ipv4_label = QLabel("IPv4:")
-        self.ipv4_octet_combo = QComboBox()
-        self.ipv4_octet_combo.addItems(["4th", "3rd", "2nd", "1st"])
-        # Default to the 3rd octet — walks the /24 network portion so
-        # each multi-device-on-the-same-NIC gets its own subnet
-        # (192.168.0.2 → 192.168.1.2 → 192.168.2.2), which is the
-        # standard pattern when paired with VLAN increment. Host-portion
-        # (4th octet) increment would put every device on the same L3
-        # network, defeating the point.
-        self.ipv4_octet_combo.setCurrentIndex(1)
-        self.ipv4_octet_combo.setFixedWidth(70)
-        self.ipv4_octet_combo.setToolTip("Select which octet to increment (e.g., 192.168.X.2)")
-        
-        # IPv6 Hextet Selection
-        ipv6_label = QLabel("IPv6:")
-        self.ipv6_hextet_combo = QComboBox()
-        self.ipv6_hextet_combo.addItems(["8th", "7th", "6th", "5th", "4th", "3rd", "2nd", "1st"])
-        # Default to the 3rd hextet — IPv6 equivalent of varying the
-        # subnet portion of a /48 (so each device lands on its own
-        # /64 within a /48): 2001:db8::1 → 2001:db8:1::1 → 2001:db8:2::1.
-        # Matches the IPv4 "3rd octet" default above.
-        self.ipv6_hextet_combo.setCurrentIndex(5)
-        self.ipv6_hextet_combo.setFixedWidth(70)
-        self.ipv6_hextet_combo.setToolTip("Select which hextet to increment (e.g., 2001:db8:X::1)")
-        
-        # MAC Byte Selection
-        mac_label = QLabel("MAC:")
-        self.mac_byte_combo = QComboBox()
-        self.mac_byte_combo.addItems(["6th", "5th", "4th", "3rd", "2nd", "1st"])
-        # Default to the 6th (last) byte. Unlike IP, where "network
-        # portion" means a different subnet per device, MAC has no
-        # network/host split — the OUI (first 3 bytes) identifies the
-        # vendor and should stay constant; the last 3 bytes are the
-        # device-unique NIC ID. Walking the last byte keeps the OUI
-        # intact and just enumerates devices (00:11:22:33:44:55 → :56 → …).
-        self.mac_byte_combo.setCurrentIndex(0)
-        self.mac_byte_combo.setFixedWidth(70)
-        self.mac_byte_combo.setToolTip("Select which byte to increment (e.g., 00:11:22:33:44:XX)")
-        
-        # Gateway Octet Selection
-        gateway_label = QLabel("Gateway:")
-        self.gateway_octet_combo = QComboBox()
-        self.gateway_octet_combo.addItems(["4th", "3rd", "2nd", "1st"])
-        # Default to the 3rd octet — gateway must move with the device's
-        # subnet, so it matches the IPv4 combo's "3rd octet" default
-        # (192.168.0.1 → 192.168.1.1 → 192.168.2.1).
-        self.gateway_octet_combo.setCurrentIndex(1)
-        self.gateway_octet_combo.setFixedWidth(70)
-        self.gateway_octet_combo.setToolTip("Select which octet to increment (e.g., 192.168.X.1)")
-        
-        # Loopback IP Octet/Hextet Selection
-        loopback_ipv4_label = QLabel("Loopback IPv4:")
-        self.loopback_ipv4_octet_combo = QComboBox()
-        self.loopback_ipv4_octet_combo.addItems(["4th", "3rd", "2nd", "1st"])
-        # Default to the 3rd octet — keeps loopback assignment aligned
-        # with the device's subnet pattern (192.255.0.1 → 192.255.1.1 →
-        # 192.255.2.1). Old index `3` mapped to the 1st octet and the
-        # comment claiming "4th octet" was simply wrong.
-        self.loopback_ipv4_octet_combo.setCurrentIndex(1)
-        self.loopback_ipv4_octet_combo.setFixedWidth(70)
-        self.loopback_ipv4_octet_combo.setToolTip("Select which octet to increment for loopback IPv4 (e.g., 192.255.X.1)")
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.timeout.connect(self._show_new_section)
+        for tick, section in self._sections:
+            section.hide()
+            layout.addWidget(section)
+            tick.toggled.connect(self._on_protocol_enabled_changed)
+            tick.clicked.connect(lambda on, section=section: self._scroll_later(on, section))
 
-        loopback_ipv6_label = QLabel("Loopback IPv6:")
-        self.loopback_ipv6_hextet_combo = QComboBox()
-        self.loopback_ipv6_hextet_combo.addItems(["8th", "7th", "6th", "5th", "4th", "3rd", "2nd", "1st"])
-        # Default to the 3rd hextet — IPv6 counterpart of the loopback
-        # IPv4 "3rd octet" default; varies the network portion so each
-        # device gets a distinct /64 loopback range. Old index `7`
-        # mapped to the 1st hextet, opposite of its comment's intent.
-        self.loopback_ipv6_hextet_combo.setCurrentIndex(5)
-        self.loopback_ipv6_hextet_combo.setFixedWidth(70)
-        self.loopback_ipv6_hextet_combo.setToolTip("Select which hextet to increment for loopback IPv6 (e.g., 2001:ff00:X::1)")
-        
-        # VXLAN Increment Selection
-        vxlan_vni_label = QLabel("VNI:")
-        self.vxlan_vni_increment_combo = QComboBox()
-        self.vxlan_vni_increment_combo.addItems(["+1", "+10", "+100", "+1000"])
-        self.vxlan_vni_increment_combo.setCurrentIndex(0)  # Default to +1
-        self.vxlan_vni_increment_combo.setFixedWidth(70)
-        self.vxlan_vni_increment_combo.setToolTip("Increment step for VNI (e.g., 5000, 5001, 5002...)")
-        
-        vxlan_local_label = QLabel("VXLAN Local:")
-        self.vxlan_local_octet_combo = QComboBox()
-        self.vxlan_local_octet_combo.addItems(["4th", "3rd", "2nd", "1st"])
-        # Default to the 3rd octet — keeps each VXLAN tunnel's local
-        # endpoint on a distinct underlay subnet, consistent with the
-        # IPv4 and gateway "3rd octet" defaults.
-        self.vxlan_local_octet_combo.setCurrentIndex(1)
-        self.vxlan_local_octet_combo.setFixedWidth(70)
-        self.vxlan_local_octet_combo.setToolTip("Select which octet to increment for VXLAN local endpoint (e.g., 192.255.X.1)")
-
-        vxlan_remote_label = QLabel("VXLAN Remote:")
-        self.vxlan_remote_octet_combo = QComboBox()
-        self.vxlan_remote_octet_combo.addItems(["4th", "3rd", "2nd", "1st"])
-        # Default to the 3rd octet — see VXLAN local combo above.
-        self.vxlan_remote_octet_combo.setCurrentIndex(1)
-        self.vxlan_remote_octet_combo.setFixedWidth(70)
-        self.vxlan_remote_octet_combo.setToolTip("Select which octet to increment for VXLAN remote endpoint (e.g., 192.168.X.1)")
-        
-        vxlan_udp_label = QLabel("VXLAN UDP:")
-        self.vxlan_udp_increment_combo = QComboBox()
-        self.vxlan_udp_increment_combo.addItems(["+1", "+10", "+100"])
-        self.vxlan_udp_increment_combo.setCurrentIndex(0)  # Default to +1
-        self.vxlan_udp_increment_combo.setFixedWidth(70)
-        self.vxlan_udp_increment_combo.setToolTip("Increment step for UDP port (e.g., 4789, 4790, 4791...)")
-        
-        # First row: IP and Loopback fields (IPv4, IPv6, Loopback IPv4, Loopback IPv6, MAC, Gateway)
-        increment_selection_row1.addWidget(ipv4_label)
-        increment_selection_row1.addWidget(self.ipv4_octet_combo)
-        increment_selection_row1.addWidget(ipv6_label)
-        increment_selection_row1.addWidget(self.ipv6_hextet_combo)
-        increment_selection_row1.addWidget(loopback_ipv4_label)
-        increment_selection_row1.addWidget(self.loopback_ipv4_octet_combo)
-        increment_selection_row1.addWidget(loopback_ipv6_label)
-        increment_selection_row1.addWidget(self.loopback_ipv6_hextet_combo)
-        increment_selection_row1.addWidget(mac_label)
-        increment_selection_row1.addWidget(self.mac_byte_combo)
-        increment_selection_row1.addWidget(gateway_label)
-        increment_selection_row1.addWidget(self.gateway_octet_combo)
-        increment_selection_row1.addStretch()
-        
-        # Second row: VXLAN fields only
-        increment_selection_row2.addWidget(vxlan_vni_label)
-        increment_selection_row2.addWidget(self.vxlan_vni_increment_combo)
-        increment_selection_row2.addWidget(vxlan_local_label)
-        increment_selection_row2.addWidget(self.vxlan_local_octet_combo)
-        increment_selection_row2.addWidget(vxlan_remote_label)
-        increment_selection_row2.addWidget(self.vxlan_remote_octet_combo)
-        increment_selection_row2.addWidget(vxlan_udp_label)
-        increment_selection_row2.addWidget(self.vxlan_udp_increment_combo)
-        increment_selection_row2.addStretch()
-        
-        # Add both rows to the container
-        increment_selection_container.addLayout(increment_selection_row1)
-        increment_selection_container.addLayout(increment_selection_row2)
-        
-        # Create a widget to hold the container layout
-        increment_selection_widget = QWidget()
-        increment_selection_widget.setLayout(increment_selection_container)
-        
-        increment_layout.addRow("Position:", increment_selection_widget)
-        
-        # Add all groups to scroll layout
-        self.scroll_layout.addWidget(interface_group)
-        self.scroll_layout.addWidget(ip_group)
-        self.scroll_layout.addWidget(protocol_group)
-        self.scroll_layout.addWidget(increment_group)
-        
+        self.scroll_layout.addWidget(group)
 
     def _create_protocol_config_widgets(self):
-        """Create protocol-specific configuration widgets."""
-        # BGP Configuration Widget with 2-column layout
-        self.bgp_config_widget = QWidget()
-        bgp_main_layout = QVBoxLayout(self.bgp_config_widget)
-        bgp_main_layout.setSpacing(10)
-        bgp_main_layout.setContentsMargins(0, 0, 0, 0)
+        """One section with the fields of each protocol."""
+        # ---- BGP
+        self.bgp_config_widget, grid = self._section("BGP")
+        self.bgp_type_combo = QComboBox()
+        self.bgp_type_combo.addItem("iBGP (same AS)", "iBGP")
+        self.bgp_type_combo.addItem("eBGP (another AS)", "eBGP")
+        self._put(grid, 1, 0, "Type", self.bgp_type_combo,
+                  "iBGP: both sides have the same AS number. eBGP: they have different ones.")
+        self.bgp_toggle_ipv4 = _FamilyTick("IPv4", "BGP with an IPv4 neighbor.")
+        self.bgp_toggle_ipv6 = _FamilyTick("IPv6", "BGP with an IPv6 neighbor.")
+        self._put_families(grid, 1, self.bgp_toggle_ipv4, self.bgp_toggle_ipv6)
 
-        # Create three-column layout for first row (Use Loopback, Local AS, Remote AS)
-        bgp_row1_layout = QHBoxLayout()
-        bgp_row1_layout.setSpacing(20)
-        
-        # Left: Use Loopback checkbox
-        bgp_loopback_layout = QFormLayout()
-        bgp_loopback_layout.setSpacing(8)
-        self.bgp_use_loopback_checkbox = QCheckBox()
-        self.bgp_use_loopback_checkbox.setToolTip("Use loopback IP address instead of interface IP for BGP neighbor establishment (update-source)")
-        self.bgp_use_loopback_checkbox.setEnabled(False)
-        self.bgp_use_loopback_checkbox.toggled.connect(self._on_bgp_use_loopback_toggled)
-        bgp_loopback_layout.addRow("Use Loopback:", self.bgp_use_loopback_checkbox)
-        
-        # Middle: Local AS
-        bgp_local_layout = QFormLayout()
-        bgp_local_layout.setSpacing(8)
-        self.bgp_local_as_input = QLineEdit("65000")
-        self.bgp_local_as_input.setPlaceholderText("Local AS Number")
-        self.bgp_local_as_input.setValidator(QIntValidator(1, 2147483647, self))
-        self.bgp_local_as_input.setEnabled(False)
-        # Connect Local AS changes to sync Remote AS when VXLAN is enabled
+        # AS numbers go up to 4294967295, more than QIntValidator can check.
+        self.bgp_local_as_input = self._line_edit(
+            "65000", "65000", QRegExpValidator(QRegExp("[0-9]{1,10}"), self))
+        self._put(grid, 2, 0, "Local AS", self.bgp_local_as_input,
+                  "The AS number of this device, from 1 to 4294967295.")
+        self.bgp_remote_as_input = self._line_edit(
+            "65000", "65001", QRegExpValidator(QRegExp("[0-9]{1,10}"), self))
+        self._put(grid, 2, 1, "Remote AS", self.bgp_remote_as_input,
+                  "The AS number of the neighbor. With iBGP it is always the local one.")
+
+        self.bgp_use_loopback_checkbox = QCheckBox("Use loopback")
+        self.bgp_use_loopback_checkbox.setToolTip(
+            "BGP runs between the loopbacks of both sides, not between the "
+            "addresses of the ports.")
+        grid.addWidget(self.bgp_use_loopback_checkbox, 3, 1)
+        self.bgp_remote_loopback_ip_input = self._line_edit("192.168.250.1", "192.168.250.1")
+        self._put(grid, 4, 0, "Remote loopback IPv4", self.bgp_remote_loopback_ip_input,
+                  "The IPv4 loopback of the neighbor. Needed when loopbacks are used.")
+        self.bgp_remote_loopback_ipv6_input = self._line_edit("2001:ff00:250::1", "2001:ff00:250::1")
+        self._put(grid, 4, 1, "Remote loopback IPv6", self.bgp_remote_loopback_ipv6_input,
+                  "The IPv6 loopback of the neighbor. Needed when loopbacks are used.")
+
+        self._ebgp_remote_as = ""       # the one typed for eBGP, to come back to
+        self.bgp_type_combo.currentIndexChanged.connect(self._on_bgp_type_changed)
         self.bgp_local_as_input.textChanged.connect(self._on_bgp_local_as_changed)
-        bgp_local_layout.addRow("Local AS:", self.bgp_local_as_input)
-        
-        # Right: Remote AS
-        bgp_remote_as_layout = QFormLayout()
-        bgp_remote_as_layout.setSpacing(8)
-        self.bgp_remote_as_input = QLineEdit("65001")
-        self.bgp_remote_as_input.setPlaceholderText("Remote AS Number")
-        self.bgp_remote_as_input.setValidator(QIntValidator(1, 2147483647, self))
-        self.bgp_remote_as_input.setEnabled(False)
-        bgp_remote_as_layout.addRow("Remote AS:", self.bgp_remote_as_input)
-        
-        # Add to first row
-        bgp_row1_layout.addLayout(bgp_loopback_layout, 1)
-        bgp_row1_layout.addLayout(bgp_local_layout, 1)
-        bgp_row1_layout.addLayout(bgp_remote_as_layout, 1)
-        bgp_main_layout.addLayout(bgp_row1_layout)
-        
-        # Create two-column layout for second row (IPv4 and IPv6 Remote Loopback IPs)
-        bgp_row2_layout = QHBoxLayout()
-        bgp_row2_layout.setSpacing(20)
-        
-        # Left: IPv4 Remote Loopback IP
-        bgp_ipv4_loopback_layout = QFormLayout()
-        bgp_ipv4_loopback_layout.setSpacing(8)
-        self.bgp_remote_loopback_ip_input = QLineEdit("192.168.250.1")
-        self.bgp_remote_loopback_ip_input.setPlaceholderText("Remote Loopback IP (e.g., 192.168.250.1)")
-        self.bgp_remote_loopback_ip_input.setEnabled(False)
-        bgp_ipv4_loopback_layout.addRow("IPv4 Remote Loopback:", self.bgp_remote_loopback_ip_input)
-        
-        # Right: IPv6 Remote Loopback IP
-        bgp_ipv6_loopback_layout = QFormLayout()
-        bgp_ipv6_loopback_layout.setSpacing(8)
-        self.bgp_remote_loopback_ipv6_input = QLineEdit("2001:ff00:250::1")
-        self.bgp_remote_loopback_ipv6_input.setPlaceholderText("Remote Loopback IPv6 (e.g., 2001:ff00:250::1)")
-        self.bgp_remote_loopback_ipv6_input.setEnabled(False)
-        bgp_ipv6_loopback_layout.addRow("IPv6 Remote Loopback:", self.bgp_remote_loopback_ipv6_input)
-        
-        # Add to second row
-        bgp_row2_layout.addLayout(bgp_ipv4_loopback_layout, 1)
-        bgp_row2_layout.addLayout(bgp_ipv6_loopback_layout, 1)
-        bgp_main_layout.addLayout(bgp_row2_layout)
+        self.bgp_use_loopback_checkbox.toggled.connect(self._on_bgp_use_loopback_toggled)
+        self._on_bgp_type_changed()
+        self._on_bgp_use_loopback_toggled(False)
 
-        # OSPF Configuration Widget with multi-column layout
-        self.ospf_config_widget = QWidget()
-        ospf_main_layout = QVBoxLayout(self.ospf_config_widget)
-        ospf_main_layout.setSpacing(10)
-        ospf_main_layout.setContentsMargins(0, 0, 0, 0)
+        # ---- OSPF
+        self.ospf_config_widget, grid = self._section("OSPF")
+        self.ospf_area_id_input = self._line_edit("0.0.0.0", "0.0.0.0")
+        self._put(grid, 1, 0, "Area ID", self.ospf_area_id_input,
+                  "A number or four numbers with dots. 0 and 0.0.0.0 are both the backbone.")
+        self.ospf_toggle_ipv4 = _FamilyTick("IPv4", "OSPFv2, for the IPv4 address.")
+        self.ospf_toggle_ipv6 = _FamilyTick("IPv6", "OSPFv3, for the IPv6 address.")
+        self._put_families(grid, 1, self.ospf_toggle_ipv4, self.ospf_toggle_ipv6)
+        self.ospf_router_id_input = self._line_edit()
+        self.ospf_router_id_input.setPlaceholderText("automatic")
+        self._put(grid, 2, 0, "Router ID", self.ospf_router_id_input,
+                  "Looks like an IPv4 address and is unique in the network. "
+                  "Empty: chosen from the addresses of the device.")
+        self.ospf_graceful_restart_checkbox = QCheckBox("Graceful restart")
+        self.ospf_graceful_restart_checkbox.setToolTip(
+            "The neighbors keep the routes of this device while its OSPF restarts.")
+        grid.addWidget(self.ospf_graceful_restart_checkbox, 2, 4)
+        self.ospf_hello_interval_input = self._line_edit("10", "10")
+        self._put(grid, 3, 0, "Hello interval (s)", self.ospf_hello_interval_input,
+                  "How often the device says hello. The neighbor needs the same value.")
+        self.ospf_dead_interval_input = self._line_edit("40", "40")
+        self._put(grid, 3, 1, "Dead interval (s)", self.ospf_dead_interval_input,
+                  "Without a hello for this long the neighbor counts as gone. Usually "
+                  "four times the hello interval. The neighbor needs the same value.")
 
-        # Create two-column layout
-        ospf_columns_layout = QHBoxLayout()
-        ospf_columns_layout.setSpacing(20)
-        
-        # Left column
-        ospf_left_layout = QFormLayout()
-        ospf_left_layout.setSpacing(8)
-        
-        self.ospf_area_id_input = QLineEdit("0.0.0.0")
-        self.ospf_area_id_input.setPlaceholderText("Area ID")
-        self.ospf_area_id_input.setEnabled(False)
-        ospf_left_layout.addRow("Area ID:", self.ospf_area_id_input)
-        
-        self.ospf_router_id_input = QLineEdit()
-        self.ospf_router_id_input.setPlaceholderText("Auto-assigned")
-        self.ospf_router_id_input.setEnabled(False)
-        ospf_left_layout.addRow("Router ID:", self.ospf_router_id_input)
-        
-        # Right column
-        ospf_right_layout = QFormLayout()
-        ospf_right_layout.setSpacing(8)
-        
-        self.ospf_hello_interval_input = QLineEdit("10")
-        self.ospf_hello_interval_input.setPlaceholderText("seconds")
-        self.ospf_hello_interval_input.setEnabled(False)
-        ospf_right_layout.addRow("Hello Interval:", self.ospf_hello_interval_input)
-        
-        self.ospf_dead_interval_input = QLineEdit("40")
-        self.ospf_dead_interval_input.setPlaceholderText("seconds")
-        self.ospf_dead_interval_input.setEnabled(False)
-        ospf_right_layout.addRow("Dead Interval:", self.ospf_dead_interval_input)
-        
-        # Bottom row for graceful restart (spans both columns)
-        self.ospf_graceful_restart_checkbox = QCheckBox("Enable Graceful Restart")
-        self.ospf_graceful_restart_checkbox.setEnabled(False)
-        
-        # Add columns to main layout
-        ospf_columns_layout.addLayout(ospf_left_layout, 1)
-        ospf_columns_layout.addLayout(ospf_right_layout, 1)
-        ospf_main_layout.addLayout(ospf_columns_layout)
-        ospf_main_layout.addWidget(self.ospf_graceful_restart_checkbox)
-
-        # ISIS Configuration Widget with multi-column layout
-        self.isis_config_widget = QWidget()
-        isis_main_layout = QVBoxLayout(self.isis_config_widget)
-        isis_main_layout.setSpacing(10)
-        isis_main_layout.setContentsMargins(0, 0, 0, 0)
-
-        # Create two-column layout
-        isis_columns_layout = QHBoxLayout()
-        isis_columns_layout.setSpacing(20)
-        
-        # Left column
-        isis_left_layout = QFormLayout()
-        isis_left_layout.setSpacing(8)
-        
-        self.isis_area_id_input = QLineEdit("49.0001")
-        self.isis_area_id_input.setPlaceholderText("Area ID")
-        self.isis_area_id_input.setEnabled(False)
-        isis_left_layout.addRow("Area ID:", self.isis_area_id_input)
-        
-        # Right column
-        isis_right_layout = QFormLayout()
-        isis_right_layout.setSpacing(8)
-        
-        self.isis_system_id_input = QLineEdit()
-        self.isis_system_id_input.setPlaceholderText("Auto-assigned")
-        self.isis_system_id_input.setEnabled(False)
-        isis_right_layout.addRow("System ID:", self.isis_system_id_input)
-        # v0.5.428: track whether the operator typed the System ID
-        # (textEdited fires for user edits only, not for the Edit
-        # dialog's setText pre-fill). An untouched pre-filled System
-        # ID must never rewrite an existing full NET.
+        # ---- IS-IS
+        self.isis_config_widget, grid = self._section("IS-IS")
+        self.isis_area_id_input = self._line_edit("49.0001", "49.0001")
+        self._put(grid, 1, 0, "Area ID", self.isis_area_id_input,
+                  "The area, such as 49.0001, or a complete NET, such as "
+                  "49.0001.0000.0000.0001.00.")
+        self.isis_toggle_ipv4 = _FamilyTick("IPv4", "IS-IS carries the IPv4 routes.")
+        self.isis_toggle_ipv6 = _FamilyTick("IPv6", "IS-IS carries the IPv6 routes.")
+        self._put_families(grid, 1, self.isis_toggle_ipv4, self.isis_toggle_ipv6)
+        self.isis_system_id_input = self._line_edit()
+        self.isis_system_id_input.setPlaceholderText("automatic")
+        self._put(grid, 2, 0, "System ID", self.isis_system_id_input,
+                  "Names the device in the area, such as 1921.6800.1001. Each device needs "
+                  "its own. Empty: made from its loopback, IPv4 or MAC address.")
+        # Only what the user typed may change a complete NET. (textEdited:
+        # not for what Edit fills in.)
         self._isis_system_id_user_edited = False
         self.isis_system_id_auto = False
         self.isis_system_id_input.textEdited.connect(
             self._on_isis_system_id_edited
         )
-        
-        self.isis_hello_interval_input = QLineEdit("10")
-        self.isis_hello_interval_input.setPlaceholderText("seconds")
-        self.isis_hello_interval_input.setEnabled(False)
-        isis_right_layout.addRow("Hello Interval:", self.isis_hello_interval_input)
-        
-        # Add columns to main layout
-        isis_columns_layout.addLayout(isis_left_layout, 1)
-        isis_columns_layout.addLayout(isis_right_layout, 1)
-        isis_main_layout.addLayout(isis_columns_layout)
+        self.isis_hello_interval_input = self._line_edit("10", "10")
+        self._put(grid, 2, 1, "Hello interval (s)", self.isis_hello_interval_input,
+                  "How often the device says hello.")
 
-        # DHCP Configuration Widget with multi-column layout
-        self.dhcp_config_widget = QWidget()
-        dhcp_main_layout = QVBoxLayout(self.dhcp_config_widget)
-        dhcp_main_layout.setSpacing(10)
-        dhcp_main_layout.setContentsMargins(0, 0, 0, 0)
+        # ---- DHCP
+        self.dhcp_config_widget, grid = self._section("DHCP")
+        self.dhcp_mode_combo = QComboBox()
+        self.dhcp_mode_combo.addItems(["Server", "Client"])
+        self._put(grid, 1, 0, "Mode", self.dhcp_mode_combo,
+                  "Server: the device gives addresses to others. "
+                  "Client: it gets its own address from a server.")
+        self.dhcp_ipv4_enabled_checkbox = QCheckBox("IPv4")
+        self.dhcp_ipv4_enabled_checkbox.setChecked(True)
+        self.dhcp_ipv4_enabled_checkbox.setToolTip("DHCP for IPv4 addresses.")
+        self.dhcp_ipv6_enabled_checkbox = QCheckBox("IPv6")
+        self.dhcp_ipv6_enabled_checkbox.setToolTip("DHCPv6, for IPv6 addresses.")
+        self._put_families(grid, 1, self.dhcp_ipv4_enabled_checkbox, self.dhcp_ipv6_enabled_checkbox)
 
-        # IPv4 configuration container
+        self._dhcp_client_hint = QLabel(
+            "A DHCP client gets its addresses from the server, so it has none of its own here.")
+        self._dhcp_client_hint.setStyleSheet(HINT_STYLE)
+        self._dhcp_client_hint.setWordWrap(True)
+        grid.addWidget(self._dhcp_client_hint, 2, 0, 1, 5)
+
+        # The pool is in 172.16.30.0/24, not in the 192.168.0.0/24 of the other
+        # devices, so that it is plain which of the two is the DHCP subnet.
         self.dhcp_ipv4_container = QWidget()
-        dhcp_ipv4_layout = QHBoxLayout(self.dhcp_ipv4_container)
-        dhcp_ipv4_layout.setSpacing(20)
+        pool = self._grid(self.dhcp_ipv4_container)
+        self._section_grids.append(pool)
+        self.dhcp_pool_start_input = self._line_edit("172.16.30.10", "172.16.30.10")
+        self._put(pool, 1, 0, "Pool start", self.dhcp_pool_start_input,
+                  "The first address for the clients.")
+        self.dhcp_pool_end_input = self._line_edit("172.16.30.200", "172.16.30.200")
+        self._put(pool, 1, 1, "Pool end", self.dhcp_pool_end_input,
+                  "The last address for the clients.")
+        self.dhcp_lease_time_input = self._line_edit("3600", "3600")
+        self._put(pool, 2, 0, "Lease time (s)", self.dhcp_lease_time_input,
+                  "How long a client may keep its address, at least 60 seconds.")
+        self.dhcp_gateway_route_input = self._line_edit("172.16.30.0/24", "172.16.30.0/24")
+        self._put(pool, 2, 1, "Gateway route", self.dhcp_gateway_route_input,
+                  "The network that the device reaches through its gateway or the relay, "
+                  "usually the one of the pool. Several: with commas. Empty: no such route.")
+        self.dhcp_relay_return_hop_input = self._line_edit("", "172.16.30.1")
+        self._put(pool, 3, 0, "Relay return hop", self.dhcp_relay_return_hop_input,
+                  "For clients in another network, whose requests come through a relay agent "
+                  "(a switch or router): its address in the network of this server. The "
+                  "answers go back through it. Empty for direct-attached clients.")
+        self.dhcp_pool_router_input = self._line_edit("", "192.0.2.1")
+        self._put(pool, 3, 1, "Pool router", self.dhcp_pool_router_input,
+                  "The gateway that the clients are told to use. It has to be in the client "
+                  "subnet. Empty: the IPv4 gateway of this device, which fits when the "
+                  "clients are in the same network.")
+        grid.addWidget(self.dhcp_ipv4_container, 3, 0, 1, 5)
 
-        dhcp_left_layout = QFormLayout()
-        dhcp_left_layout.setSpacing(8)
-
-        # DHCP server defaults live in the 172.16.30.0/24 range (v0.5.225).
-        # This is a deliberate offset from the regular device-interface
-        # default (192.168.0.0/24) so a DHCP-server device doesn't share
-        # a subnet with regular BGP/OSPF devices — makes the "which /24
-        # is the DHCP subnet" question unambiguous in the lab.
-        self.dhcp_pool_start_input = QLineEdit("172.16.30.10")
-        self.dhcp_pool_start_input.setPlaceholderText("Pool Start")
-        self.dhcp_pool_start_input.setEnabled(False)
-        dhcp_left_layout.addRow("Pool Start:", self.dhcp_pool_start_input)
-
-        self.dhcp_gateway_route_input = QLineEdit("172.16.30.0/24")
-        self.dhcp_gateway_route_input.setPlaceholderText("Gateway Route CIDR (e.g. 172.16.30.0/24)")
-        self.dhcp_gateway_route_input.setEnabled(False)
-        dhcp_left_layout.addRow("Gateway Route:", self.dhcp_gateway_route_input)
-
-        # v0.5.296 (audit relay-ui): expose relay_return_hop so DHCP-
-        # relay setups don'''t need direct sqlite edits. Value = the
-        # relay agent'''s IP on the SERVER'''s L2 segment (e.g. the
-        # switch'''s irb.10 IP when clients live on a different VLAN
-        # and the switch relays their DISCOVERs to netgen'''s server
-        # interface). When set, v0.5.245 skips the pool-anchor step
-        # entirely and installs a return route via this hop instead —
-        # prevents the anchor-collision + self-loop pattern the entire
-        # v0.5.287-295 saga was chasing. Empty = direct-attached mode
-        # (default, unchanged behavior).
-        self.dhcp_relay_return_hop_input = QLineEdit()
-        self.dhcp_relay_return_hop_input.setPlaceholderText(
-            "e.g. 172.16.30.1 (switch'''s IP on server'''s L2 — leave empty for direct-attached)"
-        )
-        self.dhcp_relay_return_hop_input.setToolTip(
-            "DHCP relay agent'''s IP on the DHCP-SERVER'''s L2 segment.\n\n"
-            "Set this when the client subnet is remote and a switch/router\n"
-            "relays client DISCOVERs to netgen. Netgen then routes OFFER\n"
-            "replies back through this hop instead of anchoring the pool'''s\n"
-            "\".1\" locally (which collides with the relay agent'''s giaddr\n"
-            "and silently drops every relayed frame — the v0.5.287-295 saga).\n\n"
-            "Leave EMPTY for direct-attached DHCP (client on same L2 as server)."
-        )
-        self.dhcp_relay_return_hop_input.setEnabled(False)
-        dhcp_left_layout.addRow("Relay Return Hop:", self.dhcp_relay_return_hop_input)
-
-        # v0.5.315 (audit dhcp-pool-router-vs-relay-return-hop):
-        # separate field for the "router" DHCP option (option 3)
-        # emitted to clients in the OFFER. Pre-v0.5.315, dnsmasq's
-        # dhcp-option=3,X used the device's OWN iface gateway
-        # (ipv4_gateway_input). Fine for direct-attached mode where
-        # server + clients share an L2. In RELAY mode the pool
-        # subnet is L3-REMOTE — the iface gateway is on the SERVER's
-        # L2 (e.g. 172.16.30.1) and is UNREACHABLE from clients on
-        # the pool subnet (e.g. 192.16.30.0/24). Clients receive an
-        # OFFER with an off-subnet router → dhclient can't install
-        # a default route via that peer → dhcp_lease_gateway stays
-        # empty in the DB + no visible gateway in the UI + no L3
-        # egress on the client. Operator on srv06 2026-09-14 hit
-        # exactly this (device4 got 192.16.30.105/24 but blank
-        # gateway despite dnsmasq sending option 3 = 172.16.30.1
-        # which the client couldn't use).
-        #
-        # New field lets the operator explicitly specify the
-        # client-subnet gateway (e.g. 192.16.30.1). Empty = fall
-        # back to the iface gateway (direct-attached, unchanged).
-        self.dhcp_pool_router_input = QLineEdit()
-        self.dhcp_pool_router_input.setPlaceholderText(
-            "e.g. 192.16.30.1 (client-subnet gateway — leave empty to reuse the iface gateway)"
-        )
-        self.dhcp_pool_router_input.setToolTip(
-            "Router IP advertised to DHCP clients in the OFFER (DHCP\n"
-            "option 3). MUST be on the CLIENT's subnet — otherwise\n"
-            "dhclient can't ARP it, no default route gets installed,\n"
-            "and the client has no L3 egress even though the lease\n"
-            "landed.\n\n"
-            "Use this in RELAY mode where the pool subnet is L3-\n"
-            "remote from the server (server on 172.16.30.0/24, pool\n"
-            "on 192.16.30.0/24 — clients need 192.16.30.1, not\n"
-            "172.16.30.1). In direct-attached mode leave EMPTY;\n"
-            "netgen falls back to the device's own IPv4 Gateway,\n"
-            "which is already on the client L2."
-        )
-        self.dhcp_pool_router_input.setEnabled(False)
-        dhcp_left_layout.addRow("Pool Router:", self.dhcp_pool_router_input)
-
-        dhcp_right_layout = QFormLayout()
-        dhcp_right_layout.setSpacing(8)
-
-        self.dhcp_pool_end_input = QLineEdit("172.16.30.200")
-        self.dhcp_pool_end_input.setPlaceholderText("Pool End")
-        self.dhcp_pool_end_input.setEnabled(False)
-        dhcp_right_layout.addRow("Pool End:", self.dhcp_pool_end_input)
-
-        self.dhcp_lease_time_input = QLineEdit("3600")
-        self.dhcp_lease_time_input.setPlaceholderText("seconds")
-        self.dhcp_lease_time_input.setEnabled(False)
-        dhcp_right_layout.addRow("Lease Time:", self.dhcp_lease_time_input)
-
-        dhcp_ipv4_layout.addLayout(dhcp_left_layout, 1)
-        dhcp_ipv4_layout.addLayout(dhcp_right_layout, 1)
-
-        # IPv6 configuration container arranged horizontally
         self.dhcp_ipv6_container = QWidget()
-        dhcp_ipv6_main_layout = QHBoxLayout(self.dhcp_ipv6_container)
-        dhcp_ipv6_main_layout.setSpacing(20)
+        pool = self._grid(self.dhcp_ipv6_container)
+        self._section_grids.append(pool)
+        self.dhcp6_pool_start_input = self._line_edit("2001:db8::100", "2001:db8::100")
+        self._put(pool, 1, 0, "IPv6 pool start", self.dhcp6_pool_start_input,
+                  "The first IPv6 address for the clients.")
+        self.dhcp6_pool_end_input = self._line_edit("2001:db8::1ff", "2001:db8::1ff")
+        self._put(pool, 1, 1, "IPv6 pool end", self.dhcp6_pool_end_input,
+                  "The last IPv6 address for the clients.")
+        self.dhcp6_lease_time_input = self._line_edit("3600", "3600")
+        self._put(pool, 2, 0, "IPv6 lease time (s)", self.dhcp6_lease_time_input,
+                  "How long a client may keep its IPv6 address.")
+        self.dhcp6_prefix_input = self._line_edit("64", "64")
+        self._put(pool, 2, 1, "IPv6 prefix", self.dhcp6_prefix_input,
+                  "The length of the network part of the pool, usually 64.")
+        self.dhcp6_server_ip_input = self._line_edit("2001:db8::1", "2001:db8::1")
+        self._put(pool, 3, 0, "Server IPv6 address", self.dhcp6_server_ip_input,
+                  "The address of this server in the network of the pool. "
+                  "Empty: one is taken from there.")
+        self.dhcp6_gateway_input = self._line_edit("", "2001:db8::1")
+        self._put(pool, 3, 1, "IPv6 gateway", self.dhcp6_gateway_input,
+                  "The next router for the IPv6 routes. May be empty.")
+        self.dhcp6_gateway_route_input = self._line_edit("", "2001:db8:1::/64")
+        self._put(pool, 4, 0, "IPv6 routes", self.dhcp6_gateway_route_input,
+                  "Networks that the device reaches through the IPv6 gateway, with commas "
+                  "between them. May be empty.")
+        grid.addWidget(self.dhcp_ipv6_container, 4, 0, 1, 5)
+        # Without a title over all columns, Qt leaves out the spacing beside
+        # the empty one between the pairs.
+        for container in (self.dhcp_ipv4_container, self.dhcp_ipv6_container):
+            container.layout().setColumnMinimumWidth(2, 14)
 
-        dhcp_ipv6_left = QFormLayout()
-        dhcp_ipv6_left.setSpacing(8)
+        self.dhcp_mode_combo.currentTextChanged.connect(self._on_dhcp_mode_changed)
+        self.dhcp_ipv4_enabled_checkbox.toggled.connect(self._update_dhcp_field_states)
+        self.dhcp_ipv6_enabled_checkbox.toggled.connect(self._update_dhcp_field_states)
 
-        self.dhcp6_pool_start_input = QLineEdit("2001:db8::100")
-        self.dhcp6_pool_start_input.setPlaceholderText("IPv6 Pool Start")
-        self.dhcp6_pool_start_input.setEnabled(False)
-        dhcp_ipv6_left.addRow("IPv6 Pool Start:", self.dhcp6_pool_start_input)
+        # ---- RoCEv2
+        self.rocev2_config_widget, grid = self._section("RoCEv2")
+        only_hint = "Used in Upstream Config Hint, for the settings of the switch."
+        self.rocev2_priority_input = self._line_edit("0", "3")
+        self._put(grid, 1, 0, "Priority", self.rocev2_priority_input,
+                  f"The traffic class without loss (PFC), from 0 to 7. {only_hint}")
+        self.rocev2_dscp_input = self._line_edit("46", "46")
+        self._put(grid, 1, 1, "DSCP", self.rocev2_dscp_input,
+                  f"The mark in the IP header of the packets, from 0 to 63. {only_hint}")
+        self.rocev2_udp_port_input = self._line_edit("4791", "4791")
+        self._put(grid, 2, 0, "UDP port", self.rocev2_udp_port_input,
+                  f"RoCEv2 normally uses 4791. {only_hint}")
 
-        self.dhcp6_pool_end_input = QLineEdit("2001:db8::1ff")
-        self.dhcp6_pool_end_input.setPlaceholderText("IPv6 Pool End")
-        self.dhcp6_pool_end_input.setEnabled(False)
-        dhcp_ipv6_left.addRow("IPv6 Pool End:", self.dhcp6_pool_end_input)
+        # ---- VXLAN
+        self.vxlan_config_widget, grid = self._section("VXLAN")
+        self.vxlan_vni_input = self._line_edit("5000", "5000", QIntValidator(1, 16777215, self))
+        self._put(grid, 1, 0, "VNI", self.vxlan_vni_input,
+                  "The number of the VXLAN network, from 1 to 16777215. "
+                  "Both ends of the tunnel need the same.")
+        self.vxlan_udp_port_input = self._line_edit("4789", "4789", QIntValidator(1, 65535, self))
+        self._put(grid, 1, 1, "UDP port", self.vxlan_udp_port_input,
+                  "VXLAN normally uses 4789. Both ends need the same.")
+        self.vxlan_local_ip_input = self._line_edit("", "192.255.0.1")
+        self._put(grid, 2, 0, "Local endpoint", self.vxlan_local_ip_input,
+                  "This device's end of the tunnel (VTEP), usually its loopback.")
+        self.vxlan_remote_input = self._line_edit("", "192.168.250.1")
+        self._put(grid, 2, 1, "Remote endpoints", self.vxlan_remote_input,
+                  "The other ends of the tunnel (VTEPs), with commas between them.")
+        self.vxlan_bridge_svi_ip_input = self._line_edit("", "10.0.0.100/24")
+        self._put(grid, 3, 0, "Bridge SVI address", self.vxlan_bridge_svi_ip_input,
+                  "The address of the device inside the VXLAN network, with its prefix. "
+                  "May be empty.")
+        self.vxlan_vlan_id_input = self._line_edit("", "100", QIntValidator(1, 4094, self))
+        self._put(grid, 3, 1, "VLAN for this VNI", self.vxlan_vlan_id_input,
+                  "The VLAN that this VNI carries, from 1 to 4094. May be empty.")
 
-        self.dhcp6_prefix_input = QLineEdit("64")
-        self.dhcp6_prefix_input.setPlaceholderText("Prefix Length (e.g. 64)")
-        self.dhcp6_prefix_input.setEnabled(False)
-        dhcp_ipv6_left.addRow("IPv6 Prefix:", self.dhcp6_prefix_input)
+    # ------------------------------------------------------ several devices
 
-        dhcp_ipv6_right = QFormLayout()
-        dhcp_ipv6_right.setSpacing(8)
+    def _add_batch_group(self):
+        """What counts up when several devices are added, and the result."""
+        self.batch_group = QGroupBox("Several devices")
+        layout = QVBoxLayout(self.batch_group)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(8)
 
-        self.dhcp6_server_ip_input = QLineEdit("2001:db8::1")
-        self.dhcp6_server_ip_input.setPlaceholderText("Server IPv6 Address (RA source)")
-        self.dhcp6_server_ip_input.setEnabled(False)
-        dhcp_ipv6_right.addRow("Server IPv6:", self.dhcp6_server_ip_input)
+        self.increment_enable_all = QCheckBox("All")
+        self.increment_enable_all.setToolTip("Tick or untick all of these.")
+        hint = QLabel("Ticked: counts up from one device to the next, at the position beside it.")
+        hint.setStyleSheet(HINT_STYLE)
+        layout.addLayout(self._beside(self.increment_enable_all, hint))
 
-        self.dhcp6_gateway_input = QLineEdit()
-        self.dhcp6_gateway_input.setPlaceholderText("Upstream IPv6 Gateway (optional)")
-        self.dhcp6_gateway_input.setEnabled(False)
-        dhcp_ipv6_right.addRow("IPv6 Gateway:", self.dhcp6_gateway_input)
+        # MAC, IPv4, IPv6 and Loopback are ticked from the start: devices that
+        # share one disturb each other. VLAN: see _on_count_changed. Gateway:
+        # see _tick_gateway_if_needed. VXLAN: _batch_problem asks for it.
+        self.increment_checkbox_vlan = QCheckBox("VLAN")
+        self.increment_checkbox_mac = QCheckBox("MAC address")
+        self.increment_checkbox_mac.setChecked(True)
+        self.increment_checkbox_ipv4 = QCheckBox("IPv4 address")
+        self.increment_checkbox_ipv4.setChecked(True)
+        self.increment_checkbox_gateway = QCheckBox("Gateway")
+        self.increment_checkbox_ipv6 = QCheckBox("IPv6 address")
+        self.increment_checkbox_ipv6.setChecked(True)
+        self.increment_checkbox_loopback = QCheckBox("Loopback")
+        self.increment_checkbox_loopback.setChecked(True)
+        self.increment_checkbox_vxlan = QCheckBox("VXLAN")
 
-        self.dhcp6_gateway_route_input = QLineEdit()
-        self.dhcp6_gateway_route_input.setPlaceholderText("IPv6 Gateway Routes (comma separated, optional)")
-        self.dhcp6_gateway_route_input.setEnabled(False)
-        dhcp_ipv6_right.addRow("IPv6 Routes:", self.dhcp6_gateway_route_input)
+        def positions(names, start, tip, before=""):
+            combo = QComboBox()
+            combo.addItems([before + name for name in names])
+            combo.setCurrentIndex(start)
+            combo.setToolTip(tip)
+            return combo
 
-        self.dhcp6_lease_time_input = QLineEdit("3600")
-        self.dhcp6_lease_time_input.setPlaceholderText("IPv6 Lease Time (seconds)")
-        self.dhcp6_lease_time_input.setEnabled(False)
-        dhcp_ipv6_right.addRow("IPv6 Lease Time:", self.dhcp6_lease_time_input)
+        # From the right, as the functions in utils/address_increment count.
+        numbers = [f"{n} number" for n in ("4th", "3rd", "2nd", "1st")]
+        groups = [f"{n} group" for n in ("8th", "7th", "6th", "5th", "4th", "3rd", "2nd", "1st")]
+        in_bytes = [f"{n} byte" for n in ("6th", "5th", "4th", "3rd", "2nd", "1st")]
 
-        dhcp_ipv6_main_layout.addLayout(dhcp_ipv6_left, 1)
-        dhcp_ipv6_main_layout.addLayout(dhcp_ipv6_right, 1)
+        # The 3rd number or group is the subnet: each device gets its own, as
+        # its own VLAN needs it.
+        vlan_step = QLabel("+1")
+        self.mac_byte_combo = positions(
+            in_bytes, 0, "Which byte counts up. The first three name the vendor.")
+        self.ipv4_octet_combo = positions(
+            numbers, 1, "Which number counts up: with the 3rd, 192.168.0.2 is followed by 192.168.1.2.")
+        self.gateway_octet_combo = positions(
+            numbers, 1, "Which number of the IPv4 gateway counts up. "
+            "The IPv6 gateway counts where the IPv6 address does.")
+        self.ipv6_hextet_combo = positions(
+            groups, 5, "Which group counts up: with the 3rd, 2001:db8::2 is followed by 2001:db8:1::2.")
+        self.loopback_ipv4_octet_combo = positions(
+            numbers, 1, "Which number of the IPv4 loopback counts up.", "IPv4: ")
+        self.loopback_ipv6_hextet_combo = positions(
+            groups, 5, "Which group of the IPv6 loopback counts up.", "IPv6: ")
+        self.vxlan_vni_increment_combo = positions(
+            ("+1", "+10", "+100", "+1000"), 0, "How far the VNI is from one device to the next.", "VNI ")
+        self.vxlan_local_octet_combo = positions(
+            numbers, 1, "Which number of the local endpoint counts up.", "Local: ")
+        self.vxlan_remote_octet_combo = positions(
+            numbers, 1, "Which number of the remote endpoints counts up.", "Remote: ")
+        self.vxlan_udp_increment_combo = positions(
+            ("+0", "+1", "+10", "+100"), 0, "How far the UDP port is from one device to the next. "
+            "+0: the same for all, as other VXLAN devices expect it.", "UDP port ")
+        self._gateway_as_ipv6 = QLabel("as the IPv6 address")
 
-        dhcp_main_layout.addWidget(self.dhcp_ipv4_container)
-        dhcp_main_layout.addWidget(self.dhcp_ipv6_container)
+        # Each tick with what is beside it
+        self._batch_items = (
+            (self.increment_checkbox_vlan, (vlan_step,)),
+            (self.increment_checkbox_mac, (self.mac_byte_combo,)),
+            (self.increment_checkbox_ipv4, (self.ipv4_octet_combo,)),
+            (self.increment_checkbox_gateway, (self.gateway_octet_combo, self._gateway_as_ipv6)),
+            (self.increment_checkbox_ipv6, (self.ipv6_hextet_combo,)),
+            (self.increment_checkbox_loopback,
+             (self.loopback_ipv4_octet_combo, self.loopback_ipv6_hextet_combo)),
+            (self.increment_checkbox_vxlan,
+             (self.vxlan_vni_increment_combo, self.vxlan_udp_increment_combo,
+              self.vxlan_local_octet_combo, self.vxlan_remote_octet_combo)),
+        )
+        self._batch_grid = QGridLayout()
+        self._batch_grid.setHorizontalSpacing(8)
+        self._batch_grid.setVerticalSpacing(5)
+        self._batch_grid.setColumnMinimumWidth(2, 24)
+        self._batch_grid.setColumnStretch(4, 1)
+        self._batch_cells = []
+        self._batch_shown = None
+        for tick, beside in self._batch_items:
+            tick.setParent(self.batch_group)
+            tick.setFixedHeight(self.mac_byte_combo.sizeHint().height())
+            # Two in a line: the four of VXLAN are too wide for a small window.
+            cell = QWidget(self.batch_group)
+            lines = QGridLayout(cell)
+            lines.setContentsMargins(0, 0, 0, 0)
+            lines.setHorizontalSpacing(8)
+            lines.setVerticalSpacing(5)
+            lines.setColumnStretch(2, 1)
+            for i, widget in enumerate(beside):
+                lines.addWidget(widget, i // 2, i % 2)
+            self._batch_cells.append(cell)
+        layout.addLayout(self._batch_grid)
 
-        # v0.5.317 → superseded by v0.5.318: the static QLabel that
-        # used to live here is gone. The upstream dhcp-relay hint
-        # now flows through the existing "Upstream Config Hint…"
-        # dialog (utils.upstream_hints._dhcp_relay_stanza) so all
-        # three vendor tabs (Juniper / Cisco IOS / Arista EOS) get
-        # a paste-ready snippet, and the operator has ONE place to
-        # look for switch-side config instead of a duplicated in-
-        # dialog panel.
+        # The result, or in its place why these devices cannot be added
+        self.batch_preview = QTableWidget()
+        self.batch_preview.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.batch_preview.setSelectionMode(QTableWidget.NoSelection)
+        self.batch_preview.setFocusPolicy(Qt.NoFocus)
+        self.batch_preview.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.batch_preview.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.batch_preview.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.batch_preview.horizontalHeader().setSectionsClickable(False)
+        self.batch_preview.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        self.batch_preview.verticalHeader().setSectionsClickable(False)
+        self.batch_preview.verticalHeader().setMinimumSectionSize(16)
+        self.batch_preview.verticalHeader().setDefaultSectionSize(
+            self.fontMetrics().height() + 5)
+        self.batch_problem_label = QLabel()
+        self.batch_problem_label.setStyleSheet(WARNING_STYLE)
+        self.batch_problem_label.setWordWrap(True)
+        self.batch_problem_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self._batch_result = QStackedWidget()
+        self._batch_result.addWidget(self.batch_preview)
+        self._batch_result.addWidget(self.batch_problem_label)
+        layout.addWidget(self._batch_result)
 
-        # ROCEv2 Configuration Widget with multi-column layout
-        self.rocev2_config_widget = QWidget()
-        rocev2_main_layout = QVBoxLayout(self.rocev2_config_widget)
-        rocev2_main_layout.setSpacing(10)
-        rocev2_main_layout.setContentsMargins(0, 0, 0, 0)
+        self._problem_timer = QTimer(self)
+        self._problem_timer.setSingleShot(True)
+        self._problem_timer.setInterval(300)
+        self._problem_timer.timeout.connect(self._show_batch_problem)
 
-        # Create two-column layout
-        rocev2_columns_layout = QHBoxLayout()
-        rocev2_columns_layout.setSpacing(20)
-        
-        # Left column
-        rocev2_left_layout = QFormLayout()
-        rocev2_left_layout.setSpacing(8)
-        
-        self.rocev2_priority_input = QLineEdit("0")
-        self.rocev2_priority_input.setPlaceholderText("Priority")
-        self.rocev2_priority_input.setEnabled(False)
-        rocev2_left_layout.addRow("Priority:", self.rocev2_priority_input)
-        
-        # Right column
-        rocev2_right_layout = QFormLayout()
-        rocev2_right_layout.setSpacing(8)
-        
-        self.rocev2_dscp_input = QLineEdit("46")
-        self.rocev2_dscp_input.setPlaceholderText("DSCP")
-        self.rocev2_dscp_input.setEnabled(False)
-        rocev2_right_layout.addRow("DSCP:", self.rocev2_dscp_input)
-        
-        self.rocev2_udp_port_input = QLineEdit("4791")
-        self.rocev2_udp_port_input.setPlaceholderText("UDP Port")
-        self.rocev2_udp_port_input.setEnabled(False)
-        rocev2_right_layout.addRow("UDP Port:", self.rocev2_udp_port_input)
-        
-        # Add columns to main layout
-        rocev2_columns_layout.addLayout(rocev2_left_layout, 1)
-        rocev2_columns_layout.addLayout(rocev2_right_layout, 1)
-        rocev2_main_layout.addLayout(rocev2_columns_layout)
+        self.increment_enable_all.toggled.connect(self._on_enable_all_toggled)
+        self.increment_count.valueChanged.connect(self._on_count_changed)
+        self.iface_input.textChanged.connect(self._on_total_changed)
+        self._gateway_tick = False      # what this dialog set, not the user
+        for changed in (
+            self.increment_count.valueChanged,
+            self.ipv4_octet_combo.currentIndexChanged, self.ipv6_hextet_combo.currentIndexChanged,
+            self.increment_checkbox_ipv4.toggled, self.increment_checkbox_ipv6.toggled,
+            self.ipv4_checkbox.toggled, self.ipv6_checkbox.toggled,
+            self.ipv4_input.textChanged, self.ipv6_input.textChanged,
+            self.ipv4_mask_input.textChanged, self.ipv6_mask_input.textChanged,
+            self.ipv4_gateway_input.textChanged, self.ipv6_gateway_input.textChanged,
+        ):
+            changed.connect(self._tick_gateway_if_needed)
 
-        # VXLAN Configuration Widget
-        self.vxlan_config_widget = QWidget()
-        vxlan_main_layout = QVBoxLayout(self.vxlan_config_widget)
-        vxlan_main_layout.setSpacing(4)
-        vxlan_main_layout.setContentsMargins(0, 0, 0, 0)
+        for tick, _ in self._batch_items:
+            tick.toggled.connect(self._on_individual_checkbox_toggled)
+        for field in (
+            self.device_name_input, self.vlan_input, self.mac_input,
+            self.ipv4_input, self.ipv4_mask_input, self.ipv4_gateway_input, self.loopback_ipv4_input,
+            self.ipv6_input, self.ipv6_mask_input, self.ipv6_gateway_input, self.loopback_ipv6_input,
+            self.vxlan_vni_input, self.vxlan_udp_port_input, self.vxlan_local_ip_input,
+            self.vxlan_remote_input,
+        ):
+            field.textChanged.connect(self._refresh_batch)
+        for _, beside in self._batch_items:
+            for combo in beside:
+                if isinstance(combo, QComboBox):
+                    combo.currentIndexChanged.connect(self._refresh_batch)
 
-        # Row 1: VNI | UDP Port
-        vni_udp_row = QHBoxLayout()
-        vni_udp_row.setSpacing(10)
-        
-        vni_label = QLabel("VNI:")
-        self.vxlan_vni_input = QLineEdit("5000")
-        self.vxlan_vni_input.setPlaceholderText("1-16777215")
-        self.vxlan_vni_input.setValidator(QIntValidator(1, 16777215, self))
-        self.vxlan_vni_input.setEnabled(False)
-        vni_udp_row.addWidget(vni_label)
-        vni_udp_row.addWidget(self.vxlan_vni_input)
-        vni_udp_row.addStretch()
-        
-        udp_label = QLabel("UDP Port:")
-        self.vxlan_udp_port_input = QLineEdit("4789")
-        self.vxlan_udp_port_input.setPlaceholderText("UDP Port (default 4789)")
-        self.vxlan_udp_port_input.setValidator(QIntValidator(1, 65535, self))
-        self.vxlan_udp_port_input.setEnabled(False)
-        vni_udp_row.addWidget(udp_label)
-        vni_udp_row.addWidget(self.vxlan_udp_port_input)
-        vxlan_main_layout.addLayout(vni_udp_row)
+        self.batch_group.hide()
+        self.scroll_layout.addWidget(self.batch_group)
 
-        # Row 2: Local Endpoint | Remote Endpoint
-        endpoint_row = QHBoxLayout()
-        endpoint_row.setSpacing(10)
-        
-        local_label = QLabel("Local Endpoint:")
-        self.vxlan_local_ip_input = QLineEdit()
-        self.vxlan_local_ip_input.setPlaceholderText("Local VTEP IP (optional)")
-        self.vxlan_local_ip_input.setEnabled(False)
-        endpoint_row.addWidget(local_label)
-        endpoint_row.addWidget(self.vxlan_local_ip_input)
-        endpoint_row.addStretch()
-        
-        remote_label = QLabel("Remote Endpoint(s):")
-        self.vxlan_remote_input = QLineEdit()
-        self.vxlan_remote_input.setPlaceholderText("Remote VTEP IPs (comma separated)")
-        self.vxlan_remote_input.setEnabled(False)
-        endpoint_row.addWidget(remote_label)
-        endpoint_row.addWidget(self.vxlan_remote_input)
-        vxlan_main_layout.addLayout(endpoint_row)
+    def _set_tab_order(self):
+        """The Tab key goes through the form as the eye does."""
+        batch = [widget for tick, beside in self._batch_items
+                 for widget in (tick, *beside) if not isinstance(widget, QLabel)]
+        # Each system has its own order of the buttons.
+        line = self.button_box.layout()
+        buttons = [line.itemAt(i).widget() for i in range(line.count()) if line.itemAt(i).widget()]
+        chain = [
+            *([self.template_combo] if hasattr(self, "template_combo") else []),
+            self.device_name_input, self.iface_input,
+            *([self.increment_count] if self.mode != "edit" else []),
+            self.vlan_input, self.mtu_input, self.mac_input,
+            self.ipv4_checkbox, self.ipv4_input, self.ipv4_mask_input,
+            self.ipv4_gateway_input, self.loopback_ipv4_input,
+            self.ipv6_checkbox, self.ipv6_input, self.ipv6_mask_input,
+            self.ipv6_gateway_input, self.loopback_ipv6_input,
+            *(tick for tick, _ in self._sections),
+            self.bgp_type_combo, self.bgp_toggle_ipv4, self.bgp_toggle_ipv6,
+            self.bgp_local_as_input, self.bgp_remote_as_input, self.bgp_use_loopback_checkbox,
+            self.bgp_remote_loopback_ip_input, self.bgp_remote_loopback_ipv6_input,
+            self.ospf_area_id_input, self.ospf_toggle_ipv4, self.ospf_toggle_ipv6,
+            self.ospf_router_id_input, self.ospf_graceful_restart_checkbox,
+            self.ospf_hello_interval_input, self.ospf_dead_interval_input,
+            self.isis_area_id_input, self.isis_toggle_ipv4, self.isis_toggle_ipv6,
+            self.isis_system_id_input, self.isis_hello_interval_input,
+            self.dhcp_mode_combo, self.dhcp_ipv4_enabled_checkbox, self.dhcp_ipv6_enabled_checkbox,
+            self.dhcp_pool_start_input, self.dhcp_pool_end_input,
+            self.dhcp_lease_time_input, self.dhcp_gateway_route_input,
+            self.dhcp_relay_return_hop_input, self.dhcp_pool_router_input,
+            self.dhcp6_pool_start_input, self.dhcp6_pool_end_input,
+            self.dhcp6_lease_time_input, self.dhcp6_prefix_input,
+            self.dhcp6_server_ip_input, self.dhcp6_gateway_input, self.dhcp6_gateway_route_input,
+            self.rocev2_priority_input, self.rocev2_dscp_input, self.rocev2_udp_port_input,
+            self.vxlan_vni_input, self.vxlan_udp_port_input,
+            self.vxlan_local_ip_input, self.vxlan_remote_input,
+            self.vxlan_bridge_svi_ip_input, self.vxlan_vlan_id_input,
+            self.increment_enable_all, *batch,
+            self.scroll_area,           # here the arrow keys scroll down to the preview
+            *buttons,
+        ]
+        for one, following in zip(chain, chain[1:]):
+            self.setTabOrder(one, following)
 
-        # Row 3: Bridge SVI IP | VLAN ID(VLAN->VNI)
-        svi_vlan_row = QHBoxLayout()
-        svi_vlan_row.setSpacing(10)
-        
-        svi_label = QLabel("Bridge SVI IP:")
-        self.vxlan_bridge_svi_ip_input = QLineEdit()
-        self.vxlan_bridge_svi_ip_input.setPlaceholderText("e.g., 10.0.0.100/24 (optional)")
-        self.vxlan_bridge_svi_ip_input.setEnabled(False)
-        svi_vlan_row.addWidget(svi_label)
-        svi_vlan_row.addWidget(self.vxlan_bridge_svi_ip_input)
-        svi_vlan_row.addStretch()
-        
-        vlan_id_label = QLabel("VLAN ID (VLAN→VNI):")
-        self.vxlan_vlan_id_input = QLineEdit()
-        self.vxlan_vlan_id_input.setPlaceholderText("VLAN ID (optional)")
-        self.vxlan_vlan_id_input.setValidator(QIntValidator(1, 4094, self))
-        self.vxlan_vlan_id_input.setEnabled(False)
-        svi_vlan_row.addWidget(vlan_id_label)
-        svi_vlan_row.addWidget(self.vxlan_vlan_id_input)
-        vxlan_main_layout.addLayout(svi_vlan_row)
-
-        # Row 4: (Some Text) | (Maps VLAN to VNI for VLAN-aware VXLAN)
-        help_row = QHBoxLayout()
-        help_row.setSpacing(10)
-        
-        left_help = QLabel("")
-        left_help.setStyleSheet("font-size: 9px; color: gray;")
-        left_help.setEnabled(False)
-        help_row.addWidget(left_help)
-        help_row.addStretch()
-        
-        vlan_id_help = QLabel("(Maps VLAN to VNI for VLAN-aware VXLAN)")
-        vlan_id_help.setStyleSheet("font-size: 9px; color: gray;")
-        vlan_id_help.setEnabled(False)
-        help_row.addWidget(vlan_id_help)
-        vxlan_main_layout.addLayout(help_row)
-
-        # Initially hide all protocol config widgets
-        self.bgp_config_widget.setVisible(False)
-        self.ospf_config_widget.setVisible(False)
-        self.isis_config_widget.setVisible(False)
-        self.dhcp_config_widget.setVisible(False)
-        self.vxlan_config_widget.setVisible(False)
-        self.rocev2_config_widget.setVisible(False)
-
-        self._update_dhcp_field_states()
-        self._update_protocol_toggle_visibility()
+    # ------------------------------------------------------- what is shown
 
     def _on_template_changed(self, idx: int):
         """Apply the selected template's defaults to the form.
@@ -1322,125 +937,46 @@ class AddDeviceDialog(QDialog):
                 f"Template '{key}' failed to apply: {exc}"
             )
 
-    def _on_protocol_enabled_changed(self):
-        """Handle protocol enable/disable checkbox changes."""
-        # Remember latest protocol selections when DHCP is in server mode so they can
-        # be restored if the user temporarily switches to client mode.
-        if hasattr(self, "dhcp_mode_combo") and self.dhcp_mode_combo.currentText().lower() != "client":
-            self._dhcp_prev_bgp_checked = self.bgp_enable_checkbox.isChecked()
-            self._dhcp_prev_ipv4_checked = self.ipv4_checkbox.isChecked()
-            self._dhcp_prev_ipv6_checked = self.ipv6_checkbox.isChecked()
+    def _on_protocol_enabled_changed(self, _on=None):
+        """Show the section of each ticked protocol."""
+        for tick, section in self._sections:
+            section.setVisible(tick.isChecked())
+        self._on_dhcp_mode_changed()
 
-        # Update dropdown with only enabled protocols
-        enabled_protocols = []
-        
-        # Add iBGP and eBGP as separate protocol options when BGP is enabled
-        if self.bgp_enable_checkbox.isChecked():
-            enabled_protocols.append("iBGP")
-            enabled_protocols.append("eBGP")
-        if self.ospf_enable_checkbox.isChecked():
-            enabled_protocols.append("OSPF")
-        if self.isis_enable_checkbox.isChecked():
-            enabled_protocols.append("ISIS")
-        if self.dhcp_enable_checkbox.isChecked():
-            enabled_protocols.append("DHCP")
-        if self.rocev2_enable_checkbox.isChecked():
-            enabled_protocols.append("ROCEv2")
-        if self.vxlan_enable_checkbox.isChecked():
-            enabled_protocols.append("VXLAN")
-        
-        # Update dropdown
-        current_selection = self.protocol_dropdown.currentText()
-        self.protocol_dropdown.clear()
-        self.protocol_dropdown.addItems(enabled_protocols)
-        
-        # Restore selection if it's still available
-        if current_selection in enabled_protocols:
-            self.protocol_dropdown.setCurrentText(current_selection)
-        elif enabled_protocols:
-            self.protocol_dropdown.setCurrentText(enabled_protocols[0])
-        
-        # Trigger protocol change to show/hide config
-        if enabled_protocols:
-            self._on_protocol_changed(self.protocol_dropdown.currentText())
-        else:
-            self._update_dhcp_controls_visibility()
-        self._update_protocol_toggle_visibility()
+        vxlan = self.vxlan_enable_checkbox.isChecked()
+        if vxlan and not self._vxlan_was_on:
+            self._refresh_vxlan_defaults_from_ipv4()
+            self._apply_default_vxlan_bridge_svi()
+        self._vxlan_was_on = vxlan
+        self._refresh_batch()
 
-    def _on_protocol_changed(self, protocol):
-        """Handle protocol dropdown change."""
-        if getattr(self, "_suppress_protocol_change", False):
-            return
-        self._suppress_protocol_change = True
-        try:
-            # Hide all protocol config widgets and disable all fields
-            self.bgp_config_widget.setVisible(False)
-            self.ospf_config_widget.setVisible(False)
-            self.isis_config_widget.setVisible(False)
-            self.dhcp_config_widget.setVisible(False)
-            self.vxlan_config_widget.setVisible(False)
-            self.rocev2_config_widget.setVisible(False)
-            
-            # Disable all protocol fields first
-            self._disable_all_protocol_fields()
-            
-            # Show the selected protocol config widget and enable its fields
-            if protocol in ["iBGP", "eBGP"]:
-                if self.bgp_enable_checkbox.isChecked():
-                    self.bgp_config_widget.setVisible(True)
-                    self._enable_bgp_fields(protocol)
-            elif protocol == "OSPF" and self.ospf_enable_checkbox.isChecked():
-                self.ospf_config_widget.setVisible(True)
-                self._enable_ospf_fields()
-            elif protocol == "ISIS" and self.isis_enable_checkbox.isChecked():
-                self.isis_config_widget.setVisible(True)
-                self._enable_isis_fields()
-            elif protocol == "DHCP" and self.dhcp_enable_checkbox.isChecked():
-                self.dhcp_config_widget.setVisible(True)
-                self._enable_dhcp_fields()
-            elif protocol == "ROCEv2" and self.rocev2_enable_checkbox.isChecked():
-                self.rocev2_config_widget.setVisible(True)
-                self._enable_rocev2_fields()
-            elif protocol == "VXLAN" and self.vxlan_enable_checkbox.isChecked():
-                self.vxlan_config_widget.setVisible(True)
-                self._enable_vxlan_fields()
-            self._update_protocol_toggle_visibility()
-            if protocol == "DHCP":
-                self._update_dhcp_field_states()
-        finally:
-            self._suppress_protocol_change = False
+    def _scroll_later(self, on, section):
+        """Once the section that was just ticked has its place"""
+        self._new_section = section if on else None
+        self._scroll_timer.start(0)
+
+    def _show_new_section(self):
+        if self._new_section and self._new_section.isVisible():
+            self._scroll_to(self._new_section)
+
+    def _scroll_to(self, widget):
+        """Scroll until the widget is seen, its upper part first."""
+        self.scroll_layout.activate()
+        top = widget.mapTo(self.scroll_content, widget.rect().topLeft()).y()
+        x = widget.mapTo(self.scroll_content, widget.rect().topLeft()).x()
+        self.scroll_area.ensureVisible(x, top + widget.height(), 0, 10)
+        self.scroll_area.ensureVisible(x, top, 0, 10)
 
     def _toggle_ip_fields(self):
-        """Enable/disable IP fields based on checkbox state.
+        """Enable the fields of the ticked address families.
 
-        Also re-populates any cleared field with its canonical default
-        when the user enables the corresponding address family. The
-        DHCP-server-mode path clears IPv4/IPv6 fields explicitly
-        (line ~1322 below); without this restore, toggling back out
-        of DHCP and re-ticking the address-family checkbox left the
-        user staring at empty inputs — they'd have to remember the
-        defaults and re-type them, which was the user-reported gap
-        ("when ipv6 is enabled on device enable preconfigured ipv6
-        address and gateway, similar to ipv4 address").
-        """
+        A family that is ticked and has no address yet gets the defaults. One
+        that has an address stays without a gateway when it has none."""
         ipv4_on = self.ipv4_checkbox.isChecked()
         ipv6_on = self.ipv6_checkbox.isChecked()
+        ipv4_new = ipv4_on and not self.ipv4_input.isEnabled()
+        ipv6_new = ipv6_on and not self.ipv6_input.isEnabled()
 
-        # Enable/disable inputs
-        self.ipv4_input.setEnabled(ipv4_on)
-        self.ipv4_mask_input.setEnabled(ipv4_on)
-        self.ipv4_gateway_input.setEnabled(ipv4_on)
-        self.ipv6_input.setEnabled(ipv6_on)
-        self.ipv6_mask_input.setEnabled(ipv6_on)
-        self.ipv6_gateway_input.setEnabled(ipv6_on)
-        self.loopback_ipv4_input.setEnabled(ipv4_on)
-        self.loopback_ipv6_input.setEnabled(ipv6_on)
-
-        # Re-populate canonical defaults if the user just enabled an
-        # address family with empty fields. The defaults match the
-        # initial QLineEdit constructor values so an unticked-then-
-        # reticked checkbox returns to the same state a fresh dialog
-        # would show.
         IPV4_DEFAULTS = {
             self.ipv4_input:         "192.168.0.2",
             self.ipv4_mask_input:    "24",
@@ -1453,448 +989,398 @@ class AddDeviceDialog(QDialog):
             self.ipv6_gateway_input: "2001:db8::1",
             self.loopback_ipv6_input: "2001:ff00::1",
         }
+        for family_on, defaults in ((ipv4_on, IPV4_DEFAULTS), (ipv6_on, IPV6_DEFAULTS)):
+            for field in defaults:
+                field.setEnabled(family_on)
+        if self.mode == "edit":
+            # A device without a loopback stays without one
+            del IPV4_DEFAULTS[self.loopback_ipv4_input]
+            del IPV6_DEFAULTS[self.loopback_ipv6_input]
 
-        def _restore_if_empty(family_on, defaults):
-            if not family_on:
-                return
-            for widget, default_value in defaults.items():
-                if not widget.text().strip():
-                    widget.setText(default_value)
+        for family_new, address, defaults in (
+            (ipv4_new, self.ipv4_input, IPV4_DEFAULTS), (ipv6_new, self.ipv6_input, IPV6_DEFAULTS),
+        ):
+            if family_new and not address.text().strip():
+                for field, default in defaults.items():
+                    if not field.text().strip():
+                        field.setText(default)
+        self._update_family_ticks()
+        self._refresh_batch()
 
-        _restore_if_empty(ipv4_on, IPV4_DEFAULTS)
-        _restore_if_empty(ipv6_on, IPV6_DEFAULTS)
-        # OSPF IPv4/IPv6 toggles are now in Select Protocol section, no need to sync here
-        # No manual underlay selection; it matches the main interface automatically.
+    # ---------------------------------------------- BGP and address families
 
-    def _disable_all_protocol_fields(self):
-        """Disable all protocol configuration fields."""
-        # BGP fields
-        self.bgp_local_as_input.setEnabled(False)
-        self.bgp_remote_as_input.setEnabled(False)
-        if hasattr(self, "bgp_use_loopback_checkbox"):
-            self.bgp_use_loopback_checkbox.setEnabled(False)
-        if hasattr(self, "bgp_remote_loopback_ip_input"):
-            self.bgp_remote_loopback_ip_input.setEnabled(False)
-        if hasattr(self, "bgp_remote_loopback_ipv6_input"):
-            self.bgp_remote_loopback_ipv6_input.setEnabled(False)
-        # BGP IPv4/IPv6 toggles are now in Select Protocol section
-        
-        # OSPF fields
-        self.ospf_area_id_input.setEnabled(False)
-        self.ospf_router_id_input.setEnabled(False)
-        self.ospf_hello_interval_input.setEnabled(False)
-        self.ospf_dead_interval_input.setEnabled(False)
-        self.ospf_graceful_restart_checkbox.setEnabled(False)
-        # OSPF IPv4/IPv6 toggles are now in Select Protocol section
-        
-        # ISIS fields
-        self.isis_area_id_input.setEnabled(False)
-        self.isis_system_id_input.setEnabled(False)
-        self.isis_hello_interval_input.setEnabled(False)
-        
-        # DHCP fields
-        self.dhcp_pool_start_input.setEnabled(False)
-        self.dhcp_pool_end_input.setEnabled(False)
-        self.dhcp_lease_time_input.setEnabled(False)
-        self.dhcp_gateway_route_input.setEnabled(False)
-        self.dhcp_relay_return_hop_input.setEnabled(False)
-        self.dhcp_pool_router_input.setEnabled(False)
-        self.dhcp_mode_combo.setEnabled(False)
-        
-        # ROCEv2 fields
-        self.rocev2_priority_input.setEnabled(False)
-        self.rocev2_dscp_input.setEnabled(False)
-        self.rocev2_udp_port_input.setEnabled(False)
+    def set_bgp_type(self, bgp_type):
+        """'iBGP' or 'eBGP'"""
+        self.bgp_type_combo.setCurrentIndex(self.bgp_type_combo.findData(bgp_type))
 
-        # VXLAN fields
-        if hasattr(self, "vxlan_vni_input"):
-            self.vxlan_vni_input.setEnabled(False)
-        if hasattr(self, "vxlan_remote_input"):
-            self.vxlan_remote_input.setEnabled(False)
-        if hasattr(self, "vxlan_local_ip_input"):
-            self.vxlan_local_ip_input.setEnabled(False)
-        if hasattr(self, "vxlan_bridge_svi_ip_input"):
-            self.vxlan_bridge_svi_ip_input.setEnabled(False)
-        if hasattr(self, "vxlan_underlay_iface_input"):
-            self.vxlan_underlay_iface_input.setEnabled(False)
-        if hasattr(self, "vxlan_udp_port_input"):
-            self.vxlan_udp_port_input.setEnabled(False)
-        if hasattr(self, "vxlan_vlan_id_input"):
-            self.vxlan_vlan_id_input.setEnabled(False)
+    def _on_bgp_type_changed(self, _index=None):
+        """iBGP: the remote AS is the local one. eBGP: it is another one."""
+        ebgp = self.bgp_type_combo.currentData() == "eBGP"
+        local_as = self.bgp_local_as_input.text().strip()
+        remote_as = self.bgp_remote_as_input.text().strip()
+        if not ebgp:
+            if remote_as != local_as:
+                self._ebgp_remote_as = remote_as
+            self.bgp_remote_as_input.setText(local_as)
+        elif remote_as == local_as:
+            other = self._ebgp_remote_as
+            if (not other or other == local_as) and local_as.isdigit():
+                other = str(int(local_as) + (1 if int(local_as) < 4294967295 else -1))
+            self.bgp_remote_as_input.setText(other)
+        self.bgp_remote_as_input.setEnabled(ebgp)
 
-    def _on_bgp_local_as_changed(self):
-        """Handle Local AS changes - sync Remote AS when iBGP is selected."""
-        # Get current protocol selection
-        current_protocol = self.protocol_dropdown.currentText() if hasattr(self, "protocol_dropdown") else ""
-        if current_protocol == "iBGP" and self.bgp_enable_checkbox.isChecked():
-            local_as = self.bgp_local_as_input.text().strip()
-            if local_as:
-                self.bgp_remote_as_input.setText(local_as)
-    
+    def _on_bgp_local_as_changed(self, local_as):
+        if self.bgp_type_combo.currentData() == "iBGP":
+            self.bgp_remote_as_input.setText(local_as.strip())
+
     def _on_bgp_use_loopback_toggled(self, checked):
-        """Enable/disable Remote Loopback IP inputs based on 'Use Loopback IP' checkbox."""
-        if hasattr(self, "bgp_remote_loopback_ip_input"):
-            self.bgp_remote_loopback_ip_input.setEnabled(checked)
-        if hasattr(self, "bgp_remote_loopback_ipv6_input"):
-            self.bgp_remote_loopback_ipv6_input.setEnabled(checked)
-    
-    def _enable_bgp_fields(self, protocol="eBGP"):
-        """Enable BGP configuration fields.
-        
-        Args:
-            protocol: "iBGP" or "eBGP" - determines if Remote AS should be synced
-        """
-        self.bgp_local_as_input.setEnabled(True)
-        # If iBGP is selected, Remote AS should be disabled and auto-synced to Local AS
-        if protocol == "iBGP":
-            # Sync Remote AS to Local AS for iBGP
-            local_as = self.bgp_local_as_input.text().strip()
-            if local_as:
-                self.bgp_remote_as_input.setText(local_as)
-            self.bgp_remote_as_input.setEnabled(False)
-            self.bgp_remote_as_input.setToolTip("iBGP requires same ASN - Remote AS automatically matches Local AS")
-        else:
-            # For eBGP, Remote AS is independent
-            self.bgp_remote_as_input.setEnabled(True)
-            self.bgp_remote_as_input.setToolTip("")
-        # Enable "Use Loopback IP" checkbox and Remote Loopback IP field
-        if hasattr(self, "bgp_use_loopback_checkbox"):
-            self.bgp_use_loopback_checkbox.setEnabled(True)
-        if hasattr(self, "bgp_remote_loopback_ip_input"):
-            self.bgp_remote_loopback_ip_input.setEnabled(self.bgp_use_loopback_checkbox.isChecked())
-        if hasattr(self, "bgp_remote_loopback_ipv6_input"):
-            self.bgp_remote_loopback_ipv6_input.setEnabled(self.bgp_use_loopback_checkbox.isChecked())
-        # BGP IPv4/IPv6 toggles are now in Select Protocol section, no need to sync
-        self._on_bgp_toggle_changed()
+        """The remote loopbacks matter only when loopbacks are used."""
+        self.bgp_remote_loopback_ip_input.setEnabled(checked)
+        self.bgp_remote_loopback_ipv6_input.setEnabled(checked)
 
-    def _enable_ospf_fields(self):
-        """Enable OSPF configuration fields."""
-        self.ospf_area_id_input.setEnabled(True)
-        self.ospf_router_id_input.setEnabled(True)
-        self.ospf_hello_interval_input.setEnabled(True)
-        self.ospf_dead_interval_input.setEnabled(True)
-        self.ospf_graceful_restart_checkbox.setEnabled(True)
-        # OSPF IPv4/IPv6 toggles are now in Select Protocol section, no need to sync
-        self._on_ospf_toggle_changed()
+    def _is_dhcp_client(self):
+        return (self.dhcp_enable_checkbox.isChecked()
+                and self.dhcp_mode_combo.currentText().strip().lower() == "client")
 
-    def _enable_isis_fields(self):
-        """Enable ISIS configuration fields."""
-        self.isis_area_id_input.setEnabled(True)
-        self.isis_system_id_input.setEnabled(True)
-        self.isis_hello_interval_input.setEnabled(True)
-        if hasattr(self, "isis_toggle_ipv4"):
-            self.isis_toggle_ipv4.blockSignals(True)
-            self.isis_toggle_ipv4.setChecked(self._isis_ipv4_enabled_state)
-            self.isis_toggle_ipv4.blockSignals(False)
-        if hasattr(self, "isis_toggle_ipv6"):
-            self.isis_toggle_ipv6.blockSignals(True)
-            self.isis_toggle_ipv6.setChecked(self._isis_ipv6_enabled_state)
-            self.isis_toggle_ipv6.blockSignals(False)
-        self._on_isis_toggle_changed()
+    def _device_families(self):
+        """Has the device IPv4, has it IPv6? A DHCP client has what it asks for."""
+        ticks = ((self.dhcp_ipv4_enabled_checkbox, self.dhcp_ipv6_enabled_checkbox)
+                 if self._is_dhcp_client() else (self.ipv4_checkbox, self.ipv6_checkbox))
+        return tuple(tick.isChecked() for tick in ticks)
 
-    def _enable_dhcp_fields(self):
-        """Enable DHCP configuration fields."""
-        self.dhcp_mode_combo.setEnabled(True)
-        self._on_dhcp_mode_changed()
+    def _update_family_ticks(self):
+        """BGP, OSPF and IS-IS can only run on what the device has."""
+        place = "under DHCP" if self._is_dhcp_client() else "under Addresses"
+        for ip, available in zip(("ipv4", "ipv6"), self._device_families()):
+            for protocol in ("bgp", "ospf", "isis"):
+                tick = getattr(self, f"{protocol}_toggle_{ip}")
+                tick.set_available(available, f"The device has no {tick.text()} address. "
+                                              f"Tick {tick.text()} {place} first.")
 
-    def _update_dhcp_controls_visibility(self):
-        """Show or hide DHCP mode/toggle controls based on current protocol selection."""
-        show_dhcp_controls = (
-            self.dhcp_enable_checkbox.isChecked()
-            and self.protocol_dropdown.currentText() == "DHCP"
-        )
-        current_mode = self.dhcp_mode_combo.currentText().strip().lower() if hasattr(self, "dhcp_mode_combo") else "server"
-        if hasattr(self, "dhcp_mode_container"):
-            self.dhcp_mode_container.setVisible(show_dhcp_controls)
-        if hasattr(self, "dhcp_toggle_container"):
-            show_toggle = show_dhcp_controls and current_mode in {"server", "client"}
-            self.dhcp_toggle_container.setVisible(show_toggle)
+    def keep_families_without_address(self):
+        """For Edit, once the fields are filled in. A device can have BGP or
+        OSPF for a family it has no address of. As long as the user leaves the
+        family off, an edit of something else must not take that away."""
+        for protocol in ("bgp", "ospf"):
+            # Not of a protocol that the user is about to add
+            runs = getattr(self, f"{protocol}_enable_checkbox").isChecked()
+            for ip in ("ipv4", "ipv6"):
+                tick = getattr(self, f"{protocol}_toggle_{ip}")
+                tick.kept = runs and tick.chosen and not tick.available
 
-    def _update_protocol_toggle_visibility(self):
-        """Manage visibility of protocol-specific address-family toggles."""
-        protocol = self.protocol_dropdown.currentText() if hasattr(self, "protocol_dropdown") else ""
-
-        if hasattr(self, "bgp_toggle_container"):
-            self.bgp_toggle_container.setVisible(
-                protocol in ["iBGP", "eBGP"] and self.bgp_enable_checkbox.isChecked()
-            )
-        if hasattr(self, "ospf_toggle_container"):
-            self.ospf_toggle_container.setVisible(
-                protocol == "OSPF" and self.ospf_enable_checkbox.isChecked()
-            )
-        if hasattr(self, "isis_toggle_container"):
-            self.isis_toggle_container.setVisible(
-                protocol == "ISIS" and self.isis_enable_checkbox.isChecked()
-            )
-
-        self._update_dhcp_controls_visibility()
-
-    def _update_dhcp_field_states(self):
-        """Enable or disable DHCP sub-fields based on mode and IPv4/IPv6 toggles."""
-        mode = self.dhcp_mode_combo.currentText().strip().lower() if hasattr(self, "dhcp_mode_combo") else "client"
-        is_server = mode == "server"
-
-        ipv4_toggle = self.dhcp_ipv4_enabled_checkbox.isChecked()
-        ipv6_toggle = self.dhcp_ipv6_enabled_checkbox.isChecked()
-
-        ipv4_active = is_server and ipv4_toggle
-        ipv6_active = is_server and ipv6_toggle
-
-        for widget in (
-            self.dhcp_pool_start_input,
-            self.dhcp_pool_end_input,
-            self.dhcp_lease_time_input,
-            self.dhcp_gateway_route_input,
-            self.dhcp_relay_return_hop_input,
-            self.dhcp_pool_router_input,
-        ):
-            widget.setEnabled(ipv4_active)
-
-        for widget in (
-            self.dhcp6_pool_start_input,
-            self.dhcp6_pool_end_input,
-            self.dhcp6_prefix_input,
-            self.dhcp6_server_ip_input,
-            self.dhcp6_gateway_input,
-            self.dhcp6_gateway_route_input,
-            self.dhcp6_lease_time_input,
-        ):
-            widget.setEnabled(ipv6_active)
-
-        # Populate sensible defaults when enabling IPv6 DHCP for the first time
-        if ipv6_active:
-            if not self.dhcp6_pool_start_input.text().strip():
-                self.dhcp6_pool_start_input.setText("2001:db8::100")
-            if not self.dhcp6_pool_end_input.text().strip():
-                self.dhcp6_pool_end_input.setText("2001:db8::1ff")
-            if not self.dhcp6_prefix_input.text().strip():
-                self.dhcp6_prefix_input.setText("64")
-            if not self.dhcp6_server_ip_input.text().strip():
-                self.dhcp6_server_ip_input.setText("2001:db8::1")
-            if not self.dhcp6_lease_time_input.text().strip():
-                self.dhcp6_lease_time_input.setText("3600")
-
-        if hasattr(self, "dhcp_ipv4_container"):
-            self.dhcp_ipv4_container.setVisible(ipv4_active)
-        if hasattr(self, "dhcp_ipv6_container"):
-            self.dhcp_ipv6_container.setVisible(ipv6_active)
-        self._update_protocol_toggle_visibility()
-
-    def _on_bgp_toggle_changed(self):
-        # BGP IPv4/IPv6 toggles are now in Select Protocol section, no sync needed
-        pass
-
-    def _on_ospf_toggle_changed(self):
-        # OSPF IPv4/IPv6 toggles are now in Select Protocol section, no sync needed
-        pass
+    def keep_what_the_client_has(self):
+        """For Edit of a device that is a DHCP client, before the mode is set:
+        whenever it is one, it has its loopbacks, and BGP if it has it now."""
+        self._client_texts = {field: field.text() for field in (
+            self.loopback_ipv4_input, self.loopback_ipv6_input)}
+        self._client_has_bgp = self.bgp_enable_checkbox.isChecked()
 
     def _on_isis_system_id_edited(self, _text=""):
         self._isis_system_id_user_edited = True
 
-    def _on_isis_toggle_changed(self):
-        self._isis_ipv4_enabled_state = self.isis_toggle_ipv4.isChecked()
-        self._isis_ipv6_enabled_state = self.isis_toggle_ipv6.isChecked()
+    # --------------------------------------------------------------- DHCP
 
-    def _on_dhcp_mode_changed(self, mode=None):
-        """Enable or disable DHCP server fields based on selected mode."""
-        if mode is None:
-            mode = self.dhcp_mode_combo.currentText() if hasattr(self, "dhcp_mode_combo") else "Client"
-        is_server = mode.lower() == "server"
-        is_client = mode.lower() == "client"
-        # v0.5.230 (audit U client-5): honor the DHCP IPv4 sub-checkbox
-        # when Server mode is selected. Pre-fix, switching combo to
-        # Server blanket-enabled the IPv4 pool fields even when
-        # dhcp_ipv4_enabled_checkbox was off — the operator ended up
-        # with pool fields that couldn't actually take effect.
-        _ipv4_af_on = (
-            self.dhcp_ipv4_enabled_checkbox.isChecked()
-            if hasattr(self, "dhcp_ipv4_enabled_checkbox") else True
-        )
-        enable_server_fields = (
-            is_server
-            and self.dhcp_mode_combo.isEnabled()
-            and _ipv4_af_on
-        )
-        for widget in (self.dhcp_pool_start_input, self.dhcp_pool_end_input, self.dhcp_lease_time_input, self.dhcp_gateway_route_input):
-            widget.setEnabled(enable_server_fields)
-        if enable_server_fields:
-            # DHCP server template subnet — 172.16.30.0/24 (v0.5.225).
-            # Kept in lockstep with the constructor defaults above; both
-            # sites populate empty fields with the same values.
-            if not self.dhcp_pool_start_input.text().strip():
-                self.dhcp_pool_start_input.setText("172.16.30.10")
-            if not self.dhcp_pool_end_input.text().strip():
-                self.dhcp_pool_end_input.setText("172.16.30.200")
-            if not self.dhcp_gateway_route_input.text().strip():
-                self.dhcp_gateway_route_input.setText("172.16.30.0/24")
-            if hasattr(self, "ipv4_gateway_input") and not self.ipv4_gateway_input.text().strip():
-                self.ipv4_gateway_input.setText("172.16.30.1")
-        if hasattr(self, "ipv4_checkbox") and hasattr(self, "ipv6_checkbox"):
-            if is_client and self.dhcp_mode_combo.isEnabled():
-                self._dhcp_prev_ipv4_checked = self.ipv4_checkbox.isChecked()
-                self._dhcp_prev_ipv6_checked = True
-                self._dhcp_prev_bgp_checked = self.bgp_enable_checkbox.isChecked()
-                self.ipv4_checkbox.setChecked(False)
-                self.ipv4_checkbox.setEnabled(False)
-                self.ipv4_input.clear()
-                self.ipv4_mask_input.clear()
-                self.ipv4_gateway_input.clear()
-                self.loopback_ipv4_input.clear()
-                self.ipv6_checkbox.setChecked(False)
-                self.ipv6_checkbox.setEnabled(False)
-                self.ipv6_input.clear()
-                self.ipv6_mask_input.clear()
-                self.ipv6_gateway_input.clear()
-                self.loopback_ipv6_input.clear()
-                # OSPF IPv4/IPv6 toggles are now in Select Protocol section
-                if hasattr(self, "ospf_toggle_ipv4"):
-                    self.ospf_toggle_ipv4.setChecked(getattr(self, "_dhcp_prev_ipv4_checked", True))
-                if hasattr(self, "ospf_toggle_ipv6"):
-                    self.ospf_toggle_ipv6.setChecked(True)
-                if self.bgp_enable_checkbox.isChecked():
-                    self.bgp_enable_checkbox.setChecked(False)
-                self.bgp_enable_checkbox.setEnabled(False)
+    def _update_dhcp_field_states(self, _on=None):
+        """Show the fields of the mode and the address families of DHCP."""
+        client = self.dhcp_mode_combo.currentText().strip().lower() == "client"
+        ipv4_active = not client and self.dhcp_ipv4_enabled_checkbox.isChecked()
+        ipv6_active = not client and self.dhcp_ipv6_enabled_checkbox.isChecked()
+
+        self._dhcp_client_hint.setVisible(client)
+        self.dhcp_ipv4_container.setVisible(ipv4_active)
+        self.dhcp_ipv6_container.setVisible(ipv6_active)
+        self._update_family_ticks()
+        self._refresh_batch()
+
+    def _on_dhcp_mode_changed(self, _mode=None):
+        """A DHCP client has no addresses of its own, and this form no BGP for
+        it. What there was before comes back when it is no client any more."""
+        client = self._is_dhcp_client()
+        if client != self._dhcp_client_locks:
+            self._dhcp_client_locks = client
+            ticks = [self.ipv4_checkbox, self.ipv6_checkbox]
+            if not self._client_has_bgp:
+                ticks.append(self.bgp_enable_checkbox)
+            if client:
+                self._ticks_before = [(tick, tick.isChecked()) for tick in ticks]
+                self._texts_before = [(field, field.text()) for field in (
+                    self.ipv4_input, self.ipv4_mask_input, self.ipv4_gateway_input,
+                    self.loopback_ipv4_input, self.ipv6_input, self.ipv6_mask_input,
+                    self.ipv6_gateway_input, self.loopback_ipv6_input)]
+                for tick in ticks:
+                    tick.setChecked(False)
+                for field, _ in self._texts_before:
+                    field.setText(self._client_texts.get(field, ""))
             else:
-                self.ipv4_checkbox.setEnabled(True)
-                self.ipv6_checkbox.setEnabled(True)
-                self.ipv4_checkbox.setChecked(getattr(self, "_dhcp_prev_ipv4_checked", True))
-                self.ipv6_checkbox.setChecked(getattr(self, "_dhcp_prev_ipv6_checked", False))
-                # Restore previously remembered protocol states
-                # OSPF IPv4/IPv6 toggles are now in Select Protocol section
-                if hasattr(self, "ospf_toggle_ipv4"):
-                    self.ospf_toggle_ipv4.setChecked(getattr(self, "_dhcp_prev_ipv4_checked", True))
-                if hasattr(self, "ospf_toggle_ipv6"):
-                    self.ospf_toggle_ipv6.setChecked(getattr(self, "_dhcp_prev_ipv6_checked", False))
-                self.bgp_enable_checkbox.setEnabled(True)
-                self.bgp_enable_checkbox.setChecked(getattr(self, "_dhcp_prev_bgp_checked", False))
-                self._dhcp_prev_bgp_checked = self.bgp_enable_checkbox.isChecked()
-                self._dhcp_prev_ipv4_checked = self.ipv4_checkbox.isChecked()
-                self._dhcp_prev_ipv6_checked = self.ipv6_checkbox.isChecked()
-        # Update protocol list after any forced toggles
-        if not getattr(self, "_dhcp_suppress_updates", False):
-            self._on_protocol_enabled_changed()
+                untouched = [(field, text) for field, text in self._texts_before
+                             if field.text() == self._client_texts.get(field, "")]
+                for tick, on in self._ticks_before:
+                    tick.setChecked(on)
+                # After the ticks, which fill in defaults
+                for field, text in untouched:
+                    field.setText(text)
+            for tick in ticks:
+                tick.setEnabled(not client)
         self._update_dhcp_field_states()
 
-    def _enable_rocev2_fields(self):
-        """Enable ROCEv2 configuration fields."""
-        self.rocev2_priority_input.setEnabled(True)
-        self.rocev2_dscp_input.setEnabled(True)
-        self.rocev2_udp_port_input.setEnabled(True)
+    # -------------------------------------------------------------- VXLAN
 
-    def _enable_vxlan_fields(self):
-        """Enable VXLAN configuration fields."""
-        self.vxlan_vni_input.setEnabled(True)
-        self.vxlan_remote_input.setEnabled(True)
-        self.vxlan_local_ip_input.setEnabled(True)
-        self.vxlan_udp_port_input.setEnabled(True)
-        self.vxlan_vlan_id_input.setEnabled(True)
-        if hasattr(self, "vxlan_bridge_svi_ip_input"):
-            self.vxlan_bridge_svi_ip_input.setEnabled(True)
-            self._apply_default_vxlan_bridge_svi()
-        self._apply_default_vxlan_endpoints()
-
-    def _apply_default_vxlan_endpoints(self):
-        """Populate VXLAN local/remote endpoints from loopback IPv4 and default remote loopback (192.168.250.1)."""
-        # v0.5.428: not with force: this runs whenever the VXLAN fields are
-        # shown, and Edit Device put the default in place of the device's own.
-        self._refresh_vxlan_defaults_from_ipv4()
-
-    def _apply_default_vxlan_bridge_svi(self, force=False):
-        """Populate default Bridge SVI IP when VXLAN is enabled."""
-        if not hasattr(self, "vxlan_bridge_svi_ip_input"):
-            return
+    def _apply_default_vxlan_bridge_svi(self):
+        """The bridge SVI address that a new tunnel gets"""
         current_value = self.vxlan_bridge_svi_ip_input.text().strip()
-        if force or not current_value or current_value == self._vxlan_bridge_svi_last_default:
+        if not current_value or current_value == self._vxlan_bridge_svi_last_default:
             self.vxlan_bridge_svi_ip_input.setText(self._vxlan_bridge_svi_default)
             self._vxlan_bridge_svi_last_default = self._vxlan_bridge_svi_default
 
-    def _refresh_vxlan_defaults_from_ipv4(self, force=False):
-        """Refresh VXLAN defaults when IPv4, gateway, or loopback changes."""
+    def _refresh_vxlan_defaults_from_ipv4(self, _text=None):
+        """The local endpoint is the IPv4 loopback and the remote one a default,
+        until the user types others."""
         if not self.vxlan_enable_checkbox.isChecked():
             return
-        # Use loopback IPv4 for local endpoint instead of interface IPv4
-        loopback_ipv4 = self.loopback_ipv4_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
-        # For remote endpoint, use default remote loopback starting from 192.168.250.1
-        # This will be incremented for multiple devices during creation
+        # A DHCP client may have a loopback without an address.
+        has_loopback = self.ipv4_checkbox.isChecked() or self._is_dhcp_client()
+        loopback_ipv4 = self.loopback_ipv4_input.text().strip() if has_loopback else ""
         remote_loopback = self._vxlan_remote_base
 
         current_local = self.vxlan_local_ip_input.text().strip()
-        if force or not current_local or current_local == self._vxlan_local_default:
+        if not current_local or current_local == self._vxlan_local_default:
             self.vxlan_local_ip_input.setText(loopback_ipv4)
             self._vxlan_local_default = loopback_ipv4
 
         current_remote = self.vxlan_remote_input.text().strip()
-        if force or not current_remote or current_remote == self._vxlan_remote_default:
+        if not current_remote or current_remote == self._vxlan_remote_default:
             self.vxlan_remote_input.setText(remote_loopback)
             self._vxlan_remote_default = remote_loopback
 
-    def _on_ipv4_text_changed(self, _text):
-        self._refresh_vxlan_defaults_from_ipv4()
+    # ----------------------------------------- several devices: the result
 
-    def _on_ipv4_gateway_changed(self, _text):
-        self._refresh_vxlan_defaults_from_ipv4()
+    def chosen_ports(self):
+        """"TG 0 - ens1f0" for each port that is to get devices"""
+        return self.iface_input.chosen()
+
+    def _total(self):
+        """How many devices there will be: the number is for each port."""
+        return self.increment_count.value() * max(1, len(self.chosen_ports()))
+
+    def _on_count_changed(self, count):
+        """The devices on one port need a VLAN each. One on each of several
+        ports does not. What the user unticks after that stays so."""
+        tick = self.increment_checkbox_vlan
+        if self._vlan_tick == (count == 1) and tick.isChecked() == self._vlan_tick:
+            self._vlan_tick = count > 1
+            tick.setChecked(count > 1)
+        self._on_total_changed()
+
+    def _on_total_changed(self, _=None):
+        """There is another number of devices, or there are other ports."""
+        if self.mode == "edit":
+            return
+        total = self._total()
+        self._count_label.setText(
+            "Devices per port" if len(self.chosen_ports()) > 1 else "Number of devices")
+        self.ok_button.setText(f"Add {total} Devices" if total > 1 else "Add Device")
+        self.batch_group.setVisible(total > 1)
+        self._tick_gateway_if_needed()
+        self._refresh_batch()
+
+    def _tick_gateway_if_needed(self):
+        """Tick Gateway when the last device is not in the subnet of the first
+        gateway, else all share that one. What the user ticked stays so."""
+        box = self.increment_checkbox_gateway
+        if box.isChecked() != self._gateway_tick:
+            return
+        last = self._total() - 1
+        try:
+            needed = last > 0 and any(
+                gateway and ipaddress.ip_address(gateway) not in ipaddress.ip_network(
+                    f"{increment(address, last * counts, place)}/{mask}", strict=False)
+                for _, increment, address, mask, gateway, counts, place in self._fixed_addresses())
+        except ValueError:      # half typed
+            return
+        self._gateway_tick = needed
+        box.setChecked(needed)
+
+    def _fixed_addresses(self):
+        """What the dialog has for IPv4 and IPv6, where the devices have an
+        address of their own. counts, place: how the address counts up."""
+        # A DHCP client gets its address and gateway from the server.
+        if self._is_dhcp_client():
+            return []
+        found = []
+        for name, increment, any_mask, combo in (
+            ("IPv4", increment_ipv4, "24", self.ipv4_octet_combo),
+            ("IPv6", increment_ipv6, "64", self.ipv6_hextet_combo),
+        ):
+            ip = name.lower()
+            address, mask, gateway = (
+                getattr(self, f"{ip}_{field}").text().strip()
+                for field in ("input", "mask_input", "gateway_input"))
+            if address and getattr(self, f"{ip}_checkbox").isChecked():
+                counts = getattr(self, f"increment_checkbox_{ip}").isChecked()
+                found.append((name, increment, address, mask or any_mask, gateway, counts, combo.currentIndex()))
+        return found
 
     def _on_enable_all_toggled(self, checked):
-        """Handle Enable All checkbox toggle."""
-        # Block signals to prevent recursive calls
-        self.increment_checkbox_mac.blockSignals(True)
-        self.increment_checkbox_ipv4.blockSignals(True)
-        self.increment_checkbox_ipv6.blockSignals(True)
-        self.increment_checkbox_gateway.blockSignals(True)
-        self.increment_checkbox_vlan.blockSignals(True)
-        self.increment_checkbox_loopback.blockSignals(True)
-        self.increment_checkbox_vxlan.blockSignals(True)
-        
-        # Set all individual checkboxes to the same state
-        self.increment_checkbox_mac.setChecked(checked)
-        self.increment_checkbox_ipv4.setChecked(checked)
-        self.increment_checkbox_ipv6.setChecked(checked)
-        self.increment_checkbox_gateway.setChecked(checked)
-        self.increment_checkbox_vlan.setChecked(checked)
-        self.increment_checkbox_loopback.setChecked(checked)
-        self.increment_checkbox_vxlan.setChecked(checked)
-        
-        # Unblock signals
-        self.increment_checkbox_mac.blockSignals(False)
-        self.increment_checkbox_ipv4.blockSignals(False)
-        self.increment_checkbox_ipv6.blockSignals(False)
-        self.increment_checkbox_gateway.blockSignals(False)
-        self.increment_checkbox_vlan.blockSignals(False)
-        self.increment_checkbox_loopback.blockSignals(False)
-        self.increment_checkbox_vxlan.blockSignals(False)
+        """Set all ticks alike."""
+        for tick, _ in self._batch_items:
+            tick.blockSignals(True)
+            tick.setChecked(checked)
+            tick.blockSignals(False)
+        self._refresh_batch()
 
-    def _on_individual_checkbox_toggled(self):
-        """Handle individual checkbox toggle to update Enable All state."""
-        # Check if all individual checkboxes are checked
-        all_checked = (self.increment_checkbox_mac.isChecked() and
-                      self.increment_checkbox_ipv4.isChecked() and
-                      self.increment_checkbox_ipv6.isChecked() and
-                      self.increment_checkbox_gateway.isChecked() and
-                      self.increment_checkbox_vlan.isChecked() and
-                      self.increment_checkbox_loopback.isChecked() and
-                      self.increment_checkbox_vxlan.isChecked())
-        
-        # Check if any individual checkbox is checked
-        any_checked = (self.increment_checkbox_mac.isChecked() or
-                      self.increment_checkbox_ipv4.isChecked() or
-                      self.increment_checkbox_ipv6.isChecked() or
-                      self.increment_checkbox_gateway.isChecked() or
-                      self.increment_checkbox_vlan.isChecked() or
-                      self.increment_checkbox_loopback.isChecked() or
-                      self.increment_checkbox_vxlan.isChecked())
-        
-        # Block signals to prevent recursive calls
+    def _on_individual_checkbox_toggled(self, _on=None):
+        """All is ticked while each tick that is shown is."""
         self.increment_enable_all.blockSignals(True)
-        
-        # Update Enable All checkbox state
-        if all_checked:
-            self.increment_enable_all.setChecked(True)
-        elif not any_checked:
-            self.increment_enable_all.setChecked(False)
-        # If some but not all are checked, leave Enable All unchecked
-        
-        # Unblock signals
+        self.increment_enable_all.setChecked(
+            all(tick.isChecked() for tick, _ in self._batch_items if not tick.isHidden()))
         self.increment_enable_all.blockSignals(False)
+        self._refresh_batch()
+
+    def _place_batch_items(self):
+        """Put what this device has into the grid, two in a line."""
+        ipv4, ipv6 = self.ipv4_checkbox.isChecked(), self.ipv6_checkbox.isChecked()
+        vxlan = self.vxlan_enable_checkbox.isChecked()
+        if self._batch_shown == (ipv4, ipv6, vxlan):
+            return
+        self._batch_shown = (ipv4, ipv6, vxlan)
+        self.gateway_octet_combo.setVisible(ipv4)
+        self._gateway_as_ipv6.setVisible(not ipv4)
+        self.loopback_ipv4_octet_combo.setVisible(ipv4)
+        self.loopback_ipv6_hextet_combo.setVisible(ipv6)
+        any_ip = ipv4 or ipv6
+        row = column = 0
+        for (tick, _), cell, shown, whole_line in zip(
+                self._batch_items, self._batch_cells,
+                (True, True, ipv4, any_ip, ipv6, any_ip, vxlan),
+                (False, False, False, False, False, ipv4 and ipv6, True)):
+            self._batch_grid.removeWidget(tick)
+            self._batch_grid.removeWidget(cell)
+            tick.setVisible(shown)
+            cell.setVisible(shown)
+            if not shown:
+                continue
+            if whole_line and column:
+                row, column = row + 1, 0
+            self._batch_grid.addWidget(tick, row, column, Qt.AlignTop)
+            self._batch_grid.addWidget(cell, row, column + 1, 1, 4 if whole_line else 1)
+            row, column = (row + 1, 0) if whole_line or column else (row, 3)
+        self._on_individual_checkbox_toggled()
+
+    @staticmethod
+    def _step(combo):
+        """10 for "VNI +10" """
+        return int(combo.currentText().rpartition("+")[2])
+
+    def _batch_rows(self, numbers):
+        """What the devices with these numbers (from 0) get, made with the same
+        functions as the devices themselves: (what, a value for each)."""
+        def counted(start, tick, increment, combo):
+            values = []
+            for i in numbers:
+                try:
+                    values.append(increment(start, i, combo.currentIndex()) if tick.isChecked() else start)
+                except ValueError:      # no such address any more
+                    values.append("—")
+            return values
+
+        def added(start, tick, step):
+            return [str(int(start) + i * step) if tick.isChecked() and start.isdecimal() else start
+                    for i in numbers]
+
+        def text_of(field):
+            return field.text().strip()
+
+        taken = {device.get("device_name") for device in self._existing_devices}
+        name = text_of(self.device_name_input) or "device"
+        ports, on_each = self.chosen_ports(), self.increment_count.value()
+        rows = [
+            ("Name", [numbered_name(name, i + 1, taken) for i in numbers]),
+            *([("Port", [ports[i // on_each] for i in numbers])] if len(ports) > 1 else []),
+            ("VLAN", added(text_of(self.vlan_input), self.increment_checkbox_vlan, 1)),
+            ("MAC address", counted(text_of(self.mac_input), self.increment_checkbox_mac,
+                                    increment_mac, self.mac_byte_combo)),
+        ]
+        for ip, increment, combo, gateway_combo, loopback_combo in (
+            ("IPv4", increment_ipv4, self.ipv4_octet_combo, self.gateway_octet_combo,
+             self.loopback_ipv4_octet_combo),
+            ("IPv6", increment_ipv6, self.ipv6_hextet_combo, self.ipv6_hextet_combo,
+             self.loopback_ipv6_hextet_combo),
+        ):
+            family = ip.lower()
+            if not getattr(self, f"{family}_checkbox").isChecked():
+                continue
+            for what, field, tick, at in (
+                ("address", f"{family}_input", f"increment_checkbox_{family}", combo),
+                ("gateway", f"{family}_gateway_input", "increment_checkbox_gateway", gateway_combo),
+                ("loopback", f"loopback_{family}_input", "increment_checkbox_loopback", loopback_combo),
+            ):
+                rows.append((f"{ip} {what}", counted(
+                    text_of(getattr(self, field)), getattr(self, tick), increment, at)))
+        if self.vxlan_enable_checkbox.isChecked():
+            tick = self.increment_checkbox_vxlan
+            rows.append(("VNI", added(text_of(self.vxlan_vni_input), tick,
+                                      self._step(self.vxlan_vni_increment_combo))))
+            if self._step(self.vxlan_udp_increment_combo):
+                rows.append(("VXLAN UDP port", added(text_of(self.vxlan_udp_port_input) or "4789", tick,
+                                                     self._step(self.vxlan_udp_increment_combo))))
+            ends = [counted(text_of(self.vxlan_local_ip_input), tick, increment_ipv4,
+                            self.vxlan_local_octet_combo)]
+            ends += [counted(remote.strip(), tick, increment_ipv4, self.vxlan_remote_octet_combo)
+                     for remote in text_of(self.vxlan_remote_input).replace(";", ",").split(",")]
+            rows.append(("VXLAN endpoints", [f"{local} → {', '.join(remotes)}"
+                                             for local, *remotes in zip(*ends)]))
+        return rows
+
+    def _refresh_batch(self, *_):
+        """Show what can count up and what the first, second and last device get.
+        With several ports, that of the second port is in the middle."""
+        count = self._total()
+        if count < 2 or self.mode == "edit":
+            return
+        self._place_batch_items()
+        middle = self.increment_count.value() if len(self.chosen_ports()) > 1 else 1
+        numbers = sorted({0, middle, count - 1})
+        rows = self._batch_rows(numbers)
+        table = self.batch_preview
+        table.setRowCount(len(rows))
+        table.setColumnCount(len(numbers))
+        table.setHorizontalHeaderLabels([f"Device {i + 1}" for i in numbers])
+        table.setVerticalHeaderLabels([what for what, _ in rows])
+        for row, (_, values) in enumerate(rows):
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(value)
+                table.setItem(row, column, item)
+        table.setFixedHeight(
+            table.horizontalHeader().sizeHint().height()
+            + len(rows) * table.verticalHeader().defaultSectionSize() + 2 * table.frameWidth())
+        self._set_batch_result_height()
+        # The check looks at each device: not for each key that is typed.
+        self._problem_timer.start()
+
+    def _show_batch_problem(self):
+        """In place of the devices: why they cannot be added."""
+        try:
+            for _, _, address, mask, gateway, *_ in self._fixed_addresses():
+                ipaddress.ip_interface(f"{address}/{mask}")
+                ipaddress.ip_address(gateway or address)
+            for field in (self.loopback_ipv4_input, self.loopback_ipv6_input):
+                if field.isEnabled() and field.text().strip():
+                    ipaddress.ip_address(field.text().strip())
+            problem = self._batch_problem()
+        except ValueError:      # half typed. Add Device says what is wrong.
+            problem = ""
+        self.batch_problem_label.setText(problem)
+        self._batch_result.setCurrentWidget(
+            self.batch_problem_label if problem else self.batch_preview)
+        self._set_batch_result_height()
+
+    def _set_batch_result_height(self):
+        """As high as the table, also for the text: else the form would move
+        under the mouse when one takes the place of the other."""
+        self._batch_result.setFixedHeight(max(
+            self.batch_preview.minimumHeight(),
+            self.batch_problem_label.heightForWidth(self._batch_result.width())))
 
     def _compute_isis_identity(self, loopback_ipv4, ipv4):
         """Resolve the IS-IS NET and System ID the dialog would send.
@@ -1991,6 +1477,28 @@ class AddDeviceDialog(QDialog):
             area_id = replace_net_system_id(area_id_input, system_id) or area_id_input
         return area_id, system_id, auto, None
 
+    def _checked_ospf_area(self):
+        """(the area with dots, as FRR shows it, None), or (None, (title,
+        message)) when there is no such area."""
+        area_id = self.ospf_area_id_input.text().strip() or "0.0.0.0"
+        try:
+            from utils.ospf_area import validate_ospf_area_id
+            ok, with_dots, why = validate_ospf_area_id(area_id)
+        except Exception:       # the server checks it too
+            return area_id, None
+        if ok:
+            return with_dots, None
+        return None, (
+            "Invalid OSPF Area ID",
+            f"'{area_id}' is not a valid OSPF area "
+            f"ID.\n\n"
+            f"Accepted forms:\n"
+            f"  • Integer 0–4294967295 (e.g. '0', '1')\n"
+            f"  • Dotted-decimal A.B.C.D (e.g. "
+            f"'0.0.0.0', '0.0.0.1')\n\n"
+            f"Error: {why}",
+        )
+
     def _add_own_isis_net_to_hint(self, hint_isis_config, ipv4_on):
         """v0.5.428: put THIS device's own NET / System ID (the values
         get_values() sends) into the upstream-hint snapshot's
@@ -2051,8 +1559,6 @@ class AddDeviceDialog(QDialog):
         loopback_ipv4 = self.loopback_ipv4_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
         loopback_ipv6 = self.loopback_ipv6_input.text().strip() if self.ipv6_checkbox.isChecked() else ""
 
-        # Protocol configuration based on enabled protocols and dropdown selection
-        selected_protocol = self.protocol_dropdown.currentText()
         ospf_config = None
         bgp_config = None
         isis_config = None
@@ -2060,9 +1566,7 @@ class AddDeviceDialog(QDialog):
         dhcp_mode_text = ""
         is_dhcp_enabled = self.dhcp_enable_checkbox.isChecked()
         if is_dhcp_enabled:
-            if hasattr(self, "dhcp_mode_combo"):
-                dhcp_mode_text = self.dhcp_mode_combo.currentText().strip().lower()
-            dhcp_mode_text = dhcp_mode_text or "client"
+            dhcp_mode_text = self.dhcp_mode_combo.currentText().strip().lower() or "client"
         
         # Create config for each enabled protocol (can have both BGP, OSPF, and ISIS)
         if self.isis_enable_checkbox.isChecked():
@@ -2083,7 +1587,6 @@ class AddDeviceDialog(QDialog):
                 loopback_ipv4, ipv4,
             )
             if _isis_err:
-                from PyQt5.QtWidgets import QMessageBox
                 QMessageBox.warning(self, *_isis_err)
                 return None
             self.isis_system_id_auto = _sid_auto
@@ -2096,23 +1599,20 @@ class AddDeviceDialog(QDialog):
                 "hello_multiplier": "3",  # Default (dialog doesn't have this field)
                 "metric": "10",  # Default (dialog doesn't have this field)
                 "interface": isis_interface,
-                "ipv4_enabled": self.isis_toggle_ipv4.isChecked() if hasattr(self, "isis_toggle_ipv4") else True,
-                "ipv6_enabled": self.isis_toggle_ipv6.isChecked() if hasattr(self, "isis_toggle_ipv6") else True
             }
+            # No flag for a family without an address: IS-IS comes on once the
+            # device gets one. False is only what the user turned off.
+            for ip in ("ipv4", "ipv6"):
+                tick = getattr(self, f"isis_toggle_{ip}")
+                if tick.available or not tick.chosen:
+                    isis_config[f"{ip}_enabled"] = tick.isChecked()
         
         if self.bgp_enable_checkbox.isChecked():
-            # Determine BGP mode from protocol dropdown
-            bgp_mode = "eBGP"  # Default
-            if selected_protocol == "iBGP":
-                bgp_mode = "iBGP"
-            elif selected_protocol == "eBGP":
-                bgp_mode = "eBGP"
-            
             # Determine neighbor IP based on "Use Loopback IP" checkbox
-            use_loopback_ip = self.bgp_use_loopback_checkbox.isChecked() if hasattr(self, "bgp_use_loopback_checkbox") else False
+            use_loopback_ip = self.bgp_use_loopback_checkbox.isChecked()
             
             # Determine IPv4 neighbor IP
-            if use_loopback_ip and hasattr(self, "bgp_remote_loopback_ip_input"):
+            if use_loopback_ip:
                 # Use remote loopback IP when "Use Loopback IP" is checked
                 neighbor_ipv4 = self.bgp_remote_loopback_ip_input.text().strip() or "192.168.250.1"
             else:
@@ -2120,48 +1620,29 @@ class AddDeviceDialog(QDialog):
                 neighbor_ipv4 = ipv4_gateway
             
             # Determine IPv6 neighbor IP
-            if use_loopback_ip and hasattr(self, "bgp_remote_loopback_ipv6_input"):
+            if use_loopback_ip:
                 # Use remote loopback IPv6 when "Use Loopback IP" is checked
                 neighbor_ipv6 = self.bgp_remote_loopback_ipv6_input.text().strip() or "2001:ff00:250::1"
             else:
                 # Default: use IPv6 gateway as neighbor IP
                 neighbor_ipv6 = ipv6_gateway
             
-            # v0.5.356 (audit bgp-empty-neighbor-on-v6-only): resolve
-            # both AF-enabled flags UP FRONT so we can conditionally
-            # emit the neighbor fields. Pre-fix, `bgp_neighbor_ipv4`
-            # + `peer_ip` were populated unconditionally — a v6-only
-            # device (ipv4_checkbox off) with BGP + `bgp_toggle_ipv4`
-            # left on (checkbox default) produced empty strings for
-            # both, and downstream FRR emitted a malformed IPv4 AF
-            # stanza with `neighbor  remote-as N` (missing peer IP).
-            _bgp_v4_on = (
-                self.bgp_toggle_ipv4.isChecked()
-                if hasattr(self, "bgp_toggle_ipv4") else True
-            )
-            _bgp_v6_on = (
-                self.bgp_toggle_ipv6.isChecked()
-                if hasattr(self, "bgp_toggle_ipv6") else True
-            )
+            _bgp_v4_on = self.bgp_toggle_ipv4.is_on()
+            _bgp_v6_on = self.bgp_toggle_ipv6.is_on()
             bgp_config = {
                 "bgp_asn": self.bgp_local_as_input.text().strip(),
                 "bgp_remote_asn": self.bgp_remote_as_input.text().strip(),
-                "mode": bgp_mode,
+                "mode": self.bgp_type_combo.currentData(),
                 "bgp_keepalive": "30",
                 "bgp_hold_time": "90",
                 "ipv4_enabled": _bgp_v4_on,
                 "ipv6_enabled": _bgp_v6_on,
                 "local_ip": ipv4,  # Use device IP as local IP
                 "use_loopback_ip": use_loopback_ip,
-                "bgp_remote_loopback_ip": self.bgp_remote_loopback_ip_input.text().strip() if hasattr(self, "bgp_remote_loopback_ip_input") else "192.168.250.1",
-                "bgp_remote_loopback_ipv6": self.bgp_remote_loopback_ipv6_input.text().strip() if hasattr(self, "bgp_remote_loopback_ipv6_input") else "2001:ff00:250::1"
+                "bgp_remote_loopback_ip": self.bgp_remote_loopback_ip_input.text().strip(),
+                "bgp_remote_loopback_ipv6": self.bgp_remote_loopback_ipv6_input.text().strip()
             }
-            # v0.5.356: only emit v4 neighbor fields when v4 is
-            # actually enabled AND we have a non-empty neighbor
-            # address. Otherwise leaving them absent is what the
-            # downstream FRR emitter treats as "no v4 AF configured
-            # for this neighbor" — pre-fix we wrote empty strings
-            # which produced malformed config.
+            # An empty neighbor would end up as such in the FRR config.
             if _bgp_v4_on and neighbor_ipv4:
                 bgp_config["peer_ip"] = neighbor_ipv4
                 bgp_config["bgp_neighbor_ipv4"] = neighbor_ipv4
@@ -2177,33 +1658,10 @@ class AddDeviceDialog(QDialog):
             else:
                 ospf_interface = base_interface
             
-            area_id_raw = self.ospf_area_id_input.text().strip() or "0.0.0.0"
-            # v0.2.87: validate + normalise. Operators routinely type
-            # the plain-integer shortcut ("1" for area 1); normalise
-            # to the dotted-decimal FRR puts on the wire so the
-            # stored config matches what `show ip ospf` later reports.
-            # Bail out of submit on hard-invalid input so the operator
-            # sees a clear reason instead of FRR rejecting it later.
-            try:
-                from utils.ospf_area import validate_ospf_area_id
-                _ok, _norm, _err = validate_ospf_area_id(area_id_raw)
-                if not _ok:
-                    from PyQt5.QtWidgets import QMessageBox
-                    QMessageBox.warning(
-                        self, "Invalid OSPF Area ID",
-                        f"'{area_id_raw}' is not a valid OSPF area "
-                        f"ID.\n\n"
-                        f"Accepted forms:\n"
-                        f"  • Integer 0–4294967295 (e.g. '0', '1')\n"
-                        f"  • Dotted-decimal A.B.C.D (e.g. "
-                        f"'0.0.0.0', '0.0.0.1')\n\n"
-                        f"Error: {_err}"
-                    )
-                    return None
-                area_id = _norm  # canonical dotted-decimal
-            except Exception:
-                # Helper missing — fall back to the raw value.
-                area_id = area_id_raw
+            area_id, _ospf_err = self._checked_ospf_area()
+            if _ospf_err:
+                QMessageBox.warning(self, *_ospf_err)
+                return None
             ospf_config = {
                 "area_id": area_id,
                 "area_id_ipv4": area_id,  # Initialize from area_id
@@ -2213,8 +1671,8 @@ class AddDeviceDialog(QDialog):
                 "dead_interval": self.ospf_dead_interval_input.text().strip() or "40",
                 "graceful_restart": self.ospf_graceful_restart_checkbox.isChecked(),
                 "interface": ospf_interface,
-                "ipv4_enabled": self.ospf_toggle_ipv4.isChecked() if hasattr(self, "ospf_toggle_ipv4") else True,
-                "ipv6_enabled": self.ospf_toggle_ipv6.isChecked() if hasattr(self, "ospf_toggle_ipv6") else True
+                "ipv4_enabled": self.ospf_toggle_ipv4.is_on(),
+                "ipv6_enabled": self.ospf_toggle_ipv6.is_on(),
             }
 
         if is_dhcp_enabled:
@@ -2327,7 +1785,6 @@ class AddDeviceDialog(QDialog):
                 # silently losing config.
                 if bgp_config:
                     try:
-                        from PyQt5.QtWidgets import QMessageBox
                         QMessageBox.warning(
                             self,
                             "DHCP-client + BGP",
@@ -2341,13 +1798,6 @@ class AddDeviceDialog(QDialog):
                     except Exception:
                         # Non-GUI test paths — best effort only.
                         pass
-                if ospf_config:
-                    # Preserve intent to run OSPF even though address will arrive via DHCP
-                    ospf_config["ipv4_enabled"] = self.ospf_toggle_ipv4.isChecked() if hasattr(self, "ospf_toggle_ipv4") else True
-                    ospf_config["ipv6_enabled"] = self.ospf_toggle_ipv6.isChecked() if hasattr(self, "ospf_toggle_ipv6") else True
-                if isis_config:
-                    isis_config["ipv4_enabled"] = self.isis_toggle_ipv4.isChecked() if hasattr(self, "isis_toggle_ipv4") else True
-                    isis_config["ipv6_enabled"] = self.isis_toggle_ipv6.isChecked() if hasattr(self, "isis_toggle_ipv6") else False
 
         return (
             self.device_name_input.text().strip(),
@@ -2386,7 +1836,7 @@ class AddDeviceDialog(QDialog):
             self.vxlan_vni_increment_combo.currentIndex(),  # 0=+1, 1=+10, 2=+100, 3=+1000
             self.vxlan_local_octet_combo.currentIndex(),  # 0=4th, 1=3rd, 2=2nd, 3=1st
             self.vxlan_remote_octet_combo.currentIndex(),  # 0=4th, 1=3rd, 2=2nd, 3=1st
-            self.vxlan_udp_increment_combo.currentIndex()  # 0=+1, 1=+10, 2=+100
+            self.vxlan_udp_increment_combo.currentIndex()  # 0=+0, 1=+1, 2=+10, 3=+100
         )
 
     def get_vxlan_config(self):
@@ -2706,8 +2156,8 @@ class AddDeviceDialog(QDialog):
                 # placeholder unless upstream_server_hint is set.
             }
 
-        # v0.5.319 (audit upstream-hint-scale): the Increment section
-        # can turn ONE dialog into N devices (default count=2, up to
+        # v0.5.319 (audit upstream-hint-scale): Number of devices
+        # can turn ONE dialog into N devices (up to
         # 10000). Pre-fix, the upstream-hint dialog only saw the
         # BASE device — a scale of 100 got exactly one stanza and
         # the operator had to extrapolate. Expand into a list of
@@ -2717,7 +2167,7 @@ class AddDeviceDialog(QDialog):
         # form (backward compat with pre-v0.5.319 callers).
         _incr_count = 1
         try:
-            _incr_count = int(self.increment_count.value())
+            _incr_count = self._total()
         except (AttributeError, TypeError, ValueError):
             _incr_count = 1
         if _incr_count > 1:
@@ -2765,6 +2215,9 @@ class AddDeviceDialog(QDialog):
             try:
                 from utils.upstream_hints import expand_for_scale
                 _devs = expand_for_scale(data, increment_meta)
+                _ports = self.chosen_ports()
+                for i, dev in enumerate(_devs if len(_ports) > 1 else ()):
+                    dev["interface"] = _ports[i // self.increment_count.value()]
                 if _isis_sid_auto:  # v0.5.428
                     self._rederive_hint_isis_system_ids(_devs, ipv4_on)
                 return _devs
@@ -2774,11 +2227,28 @@ class AddDeviceDialog(QDialog):
 
         return data
 
+    def _refuse(self, field, title, text):
+        """Say what is wrong and lead to the field that needs a change."""
+        QMessageBox.warning(self, title, text)
+        field.setFocus()
+        if hasattr(field, "selectAll"):
+            field.selectAll()
+        self._scroll_to(field)
+
+    @staticmethod
+    def _without_address(*fields):
+        """The first of these fields that has no IP address, else the last."""
+        for field in fields:
+            try:
+                ipaddress.ip_address(field.text().strip())
+            except ValueError:
+                return field
+        return fields[-1]
+
     def validate_and_accept(self):
         """Validate the form data before accepting the dialog."""
         # Get form values
         device_name = self.device_name_input.text().strip()
-        iface = self.iface_input.text().strip()
         mac = self.mac_input.text().strip()
         ipv4 = self.ipv4_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
         ipv6 = self.ipv6_input.text().strip() if self.ipv6_checkbox.isChecked() else ""
@@ -2794,15 +2264,15 @@ class AddDeviceDialog(QDialog):
         # explicit user input.
         if device_name:
             if len(device_name) > 64:
-                QMessageBox.warning(
-                    self, "Validation Error",
+                self._refuse(
+                    self.device_name_input, "Validation Error",
                     "Device name must be 64 characters or fewer.",
                 )
                 return
             import re as _re
             if not _re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", device_name):
-                QMessageBox.warning(
-                    self, "Validation Error",
+                self._refuse(
+                    self.device_name_input, "Validation Error",
                     "Device name may only contain letters, digits, '.', "
                     "'-', and '_', and must start with a letter or digit. "
                     "Spaces, slashes, and shell metacharacters are not "
@@ -2811,14 +2281,73 @@ class AddDeviceDialog(QDialog):
                 )
                 return
 
-        if not iface:
-            QMessageBox.warning(self, "Validation Error", "Interface is required.")
+        port_problem = self.iface_input.problem()
+        if port_problem:
+            self._refuse(self.iface_input, "Validation Error", port_problem)
             return
+        self.iface_input.tidy()
+        iface = self.chosen_ports()[0]      # _batch_trouble() looks at the others
 
         if not mac:
-            QMessageBox.warning(self, "Validation Error", "MAC address is required.")
+            self._refuse(self.mac_input, "Validation Error", "MAC address is required.")
             return
+        if not self.mac_input.hasAcceptableInput():
+            self._refuse(
+                self.mac_input, "Validation Error",
+                f"'{mac}' is no MAC address for a device. It has six bytes, like "
+                f"02:00:00:00:00:01, and is neither broadcast nor multicast (the "
+                f"first byte is even).")
+            return
+
+        # The fields also hold what is only half typed or too large.
+        numbers = [("VLAN", self.vlan_input, "", 0, 4094),
+                   ("MTU", self.mtu_input, "1500", 68, 9216)]
+        if self.bgp_enable_checkbox.isChecked():
+            numbers += [("BGP Local AS", self.bgp_local_as_input, "", 1, 4294967295),
+                        ("BGP Remote AS", self.bgp_remote_as_input, "", 1, 4294967295)]
+        for label, field, default, low, high in numbers:
+            text = field.text().strip() or default
+            if not (re.fullmatch("[0-9]+", text) and low <= int(text) <= high):
+                self._refuse(field, "Validation Error",
+                                    f"{label} must be a number from {low} to {high}.")
+                return
         
+        if self.bgp_enable_checkbox.isChecked():
+            local_as, remote_as = int(self.bgp_local_as_input.text()), int(self.bgp_remote_as_input.text())
+            if self.bgp_type_combo.currentData() == "eBGP" and local_as == remote_as:
+                self._refuse(
+                    self.bgp_remote_as_input, "Validation Error",
+                    f"eBGP is between two different AS numbers, but Local AS and Remote AS "
+                    f"are both {local_as}.\n\nChange one of them, or choose iBGP as the type.")
+                return
+            if self.bgp_type_combo.currentData() == "iBGP" and local_as != remote_as:
+                self._refuse(
+                    self.bgp_type_combo, "Validation Error",
+                    f"iBGP is inside one AS, but Local AS is {local_as} and Remote AS is "
+                    f"{remote_as}.\n\nChoose eBGP as the type, or use the same number for both.")
+                return
+        # In Edit such a device may be there already.
+        if self.mode != "edit" and not any(self._device_families()):
+            for name, tick in (("BGP", self.bgp_enable_checkbox), ("OSPF", self.ospf_enable_checkbox)):
+                if tick.isChecked():
+                    client = self._is_dhcp_client()
+                    self._refuse(
+                        self.dhcp_ipv4_enabled_checkbox if client else self.ipv4_checkbox,
+                        "Validation Error",
+                        f"{name} needs an address, and this device has neither IPv4 nor IPv6.\n\n"
+                        f"Tick one of them under {'DHCP' if client else 'Addresses'}, or untick {name}.")
+                    return
+        elif self.mode != "edit":
+            for name, protocol in (("BGP", "bgp"), ("OSPF", "ospf"), ("IS-IS", "isis")):
+                families = [getattr(self, f"{protocol}_toggle_{ip}") for ip in ("ipv4", "ipv6")]
+                if (getattr(self, f"{protocol}_enable_checkbox").isChecked()
+                        and not any(tick.isChecked() for tick in families)):
+                    self._refuse(
+                        next(tick for tick in families if tick.available), "Validation Error",
+                        f"{name} needs IPv4 or IPv6, and neither is ticked under {name}.\n\n"
+                        f"Tick one of them, or untick {name}.")
+                    return
+
         # Get gateway values
         ipv4_gateway = self.ipv4_gateway_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
         ipv6_gateway = self.ipv6_gateway_input.text().strip() if self.ipv6_checkbox.isChecked() else ""
@@ -2831,20 +2360,20 @@ class AddDeviceDialog(QDialog):
                     try:
                         mask_val = int(ipv4_mask)
                         if mask_val < 0 or mask_val > 32:
-                            QMessageBox.warning(self, "Validation Error", "IPv4 mask must be between 0 and 32.")
+                            self._refuse(self.ipv4_mask_input, "Validation Error", "IPv4 prefix must be between 0 and 32.")
                             return
                         
                         # Validate IPv4 gateway subnet
                         if ipv4_gateway:
                             is_valid, error_msg = self.validate_gateway_subnet(ipv4, mask_val, ipv4_gateway)
                             if not is_valid:
-                                QMessageBox.warning(self, "IPv4 Gateway Validation Error", error_msg)
+                                self._refuse(self.ipv4_gateway_input, "IPv4 Gateway Validation Error", error_msg)
                                 return
                     except ValueError:
-                        QMessageBox.warning(self, "Validation Error", "IPv4 mask must be a valid number.")
+                        self._refuse(self.ipv4_mask_input, "Validation Error", "IPv4 prefix must be a valid number.")
                         return
             except ipaddress.AddressValueError:
-                QMessageBox.warning(self, "Validation Error", "Invalid IPv4 address format.")
+                self._refuse(self.ipv4_input, "Validation Error", "Invalid IPv4 address format.")
                 return
         
         if ipv6:
@@ -2854,20 +2383,20 @@ class AddDeviceDialog(QDialog):
                     try:
                         mask_val = int(ipv6_mask)
                         if mask_val < 0 or mask_val > 128:
-                            QMessageBox.warning(self, "Validation Error", "IPv6 mask must be between 0 and 128.")
+                            self._refuse(self.ipv6_mask_input, "Validation Error", "IPv6 prefix must be between 0 and 128.")
                             return
                         
                         # Validate IPv6 gateway subnet
                         if ipv6_gateway:
                             is_valid, error_msg = self.validate_gateway_subnet(ipv6, mask_val, ipv6_gateway)
                             if not is_valid:
-                                QMessageBox.warning(self, "IPv6 Gateway Validation Error", error_msg)
+                                self._refuse(self.ipv6_gateway_input, "IPv6 Gateway Validation Error", error_msg)
                                 return
                     except ValueError:
-                        QMessageBox.warning(self, "Validation Error", "IPv6 mask must be a valid number.")
+                        self._refuse(self.ipv6_mask_input, "Validation Error", "IPv6 prefix must be a valid number.")
                         return
             except ipaddress.AddressValueError:
-                QMessageBox.warning(self, "Validation Error", "Invalid IPv6 address format.")
+                self._refuse(self.ipv6_input, "Validation Error", "Invalid IPv6 address format.")
                 return
         
         # Validate gateway formats if provided
@@ -2875,14 +2404,14 @@ class AddDeviceDialog(QDialog):
             try:
                 ipaddress.IPv4Address(ipv4_gateway)
             except ipaddress.AddressValueError:
-                QMessageBox.warning(self, "Validation Error", "Invalid IPv4 gateway address format.")
+                self._refuse(self.ipv4_gateway_input, "Validation Error", "Invalid IPv4 gateway address format.")
                 return
                 
         if ipv6_gateway:
             try:
                 ipaddress.IPv6Address(ipv6_gateway)
             except ipaddress.AddressValueError:
-                QMessageBox.warning(self, "Validation Error", "Invalid IPv6 gateway address format.")
+                self._refuse(self.ipv6_gateway_input, "Validation Error", "Invalid IPv6 gateway address format.")
                 return
 
         if self.vxlan_enable_checkbox.isChecked():
@@ -2892,14 +2421,14 @@ class AddDeviceDialog(QDialog):
             udp_port_text = self.vxlan_udp_port_input.text().strip() or "4789"
 
             if not vni_text:
-                QMessageBox.warning(self, "Validation Error", "VXLAN requires a VNI.")
+                self._refuse(self.vxlan_vni_input, "Validation Error", "VXLAN requires a VNI.")
                 return
             try:
                 vni_val = int(vni_text)
                 if vni_val < 1 or vni_val > 16777215:
                     raise ValueError
             except ValueError:
-                QMessageBox.warning(self, "Validation Error", "VNI must be an integer between 1 and 16777215.")
+                self._refuse(self.vxlan_vni_input, "Validation Error", "VNI must be an integer between 1 and 16777215.")
                 return
 
             remote_peers = [
@@ -2908,20 +2437,20 @@ class AddDeviceDialog(QDialog):
                 if token.strip()
             ]
             if not remote_peers:
-                QMessageBox.warning(self, "Validation Error", "Provide at least one remote VXLAN endpoint.")
+                self._refuse(self.vxlan_remote_input, "Validation Error", "Provide at least one remote VXLAN endpoint.")
                 return
             for endpoint in remote_peers:
                 try:
                     ipaddress.ip_address(endpoint)
                 except ValueError:
-                    QMessageBox.warning(self, "Validation Error", f"Invalid VXLAN remote endpoint '{endpoint}'.")
+                    self._refuse(self.vxlan_remote_input, "Validation Error", f"Invalid VXLAN remote endpoint '{endpoint}'.")
                     return
 
             if local_ip:
                 try:
                     ipaddress.ip_address(local_ip)
                 except ValueError:
-                    QMessageBox.warning(self, "Validation Error", "VXLAN local endpoint IP is invalid.")
+                    self._refuse(self.vxlan_local_ip_input, "Validation Error", "VXLAN local endpoint IP is invalid.")
                     return
 
             try:
@@ -2929,7 +2458,7 @@ class AddDeviceDialog(QDialog):
                 if udp_port_val < 1 or udp_port_val > 65535:
                     raise ValueError
             except ValueError:
-                QMessageBox.warning(self, "Validation Error", "VXLAN UDP port must be between 1 and 65535.")
+                self._refuse(self.vxlan_udp_port_input, "Validation Error", "VXLAN UDP port must be between 1 and 65535.")
                 return
 
         # v0.5.229 (audit B3): IPv4 pool + gateway-route validation
@@ -2952,27 +2481,27 @@ class AddDeviceDialog(QDialog):
                     _s = ipaddress.IPv4Address(v4_pool_start)
                     _e = ipaddress.IPv4Address(v4_pool_end)
                     if int(_s) > int(_e):
-                        QMessageBox.warning(
-                            self, "Validation Error",
+                        self._refuse(
+                            self.dhcp_pool_start_input, "Validation Error",
                             f"DHCP IPv4 Pool Start ({v4_pool_start}) must be ≤ "
                             f"Pool End ({v4_pool_end}). dnsmasq refuses to launch "
                             "with an inverted range.",
                         )
                         return
                 except ipaddress.AddressValueError:
-                    QMessageBox.warning(
-                        self, "Validation Error",
+                    self._refuse(
+                        self._without_address(self.dhcp_pool_start_input, self.dhcp_pool_end_input), "Validation Error",
                         f"Invalid DHCP IPv4 pool address "
                         f"(start='{v4_pool_start}', end='{v4_pool_end}').",
                     )
                     return
-            if v4_gw_route:
+            for route in filter(None, map(str.strip, v4_gw_route.replace(";", ",").split(","))):
                 try:
-                    ipaddress.ip_network(v4_gw_route, strict=False)
+                    ipaddress.ip_network(route, strict=False)
                 except ValueError as exc:
-                    QMessageBox.warning(
-                        self, "Validation Error",
-                        f"DHCP IPv4 Gateway Route '{v4_gw_route}' is not a "
+                    self._refuse(
+                        self.dhcp_gateway_route_input, "Validation Error",
+                        f"DHCP IPv4 Gateway Route '{route}' is not a "
                         f"valid CIDR: {exc}",
                     )
                     return
@@ -2984,8 +2513,8 @@ class AddDeviceDialog(QDialog):
                     if _lt < 60 or _lt > 4294967295:
                         raise ValueError("out of range")
                 except ValueError:
-                    QMessageBox.warning(
-                        self, "Validation Error",
+                    self._refuse(
+                        self.dhcp_lease_time_input, "Validation Error",
                         f"DHCP IPv4 Lease Time '{v4_lease}' must be a "
                         "positive integer between 60 and 4294967295 seconds.",
                     )
@@ -3003,8 +2532,8 @@ class AddDeviceDialog(QDialog):
                 try:
                     ipaddress.IPv4Address(v4_pool_router)
                 except ipaddress.AddressValueError:
-                    QMessageBox.warning(
-                        self, "Validation Error",
+                    self._refuse(
+                        self.dhcp_pool_router_input, "Validation Error",
                         f"DHCP Pool Router '{v4_pool_router}' is not a "
                         "valid IPv4 address. Enter one bare IP (e.g. "
                         "192.16.30.1) — this is the router advertised "
@@ -3025,8 +2554,9 @@ class AddDeviceDialog(QDialog):
             gateway6 = self.dhcp6_gateway_input.text().strip()
 
             if not pool6_start or not pool6_end or not prefix6:
-                QMessageBox.warning(
-                    self,
+                self._refuse(
+                    self._without_address(
+                        self.dhcp6_pool_start_input, self.dhcp6_pool_end_input, self.dhcp6_prefix_input),
                     "Validation Error",
                     "IPv6 DHCP requires pool start, pool end, and prefix length.",
                 )
@@ -3035,33 +2565,33 @@ class AddDeviceDialog(QDialog):
                 start_addr = ipaddress.IPv6Address(pool6_start)
                 end_addr = ipaddress.IPv6Address(pool6_end)
                 if int(start_addr) > int(end_addr):
-                    QMessageBox.warning(
-                        self,
+                    self._refuse(
+                        self.dhcp6_pool_start_input,
                         "Validation Error",
                         "IPv6 pool start must be less than or equal to pool end.",
                     )
                     return
             except ipaddress.AddressValueError:
-                QMessageBox.warning(self, "Validation Error", "Invalid IPv6 pool start or end address.")
+                self._refuse(self._without_address(self.dhcp6_pool_start_input, self.dhcp6_pool_end_input), "Validation Error", "Invalid IPv6 pool start or end address.")
                 return
             try:
                 prefix_val = int(prefix6)
                 if prefix_val < 0 or prefix_val > 128:
                     raise ValueError
             except ValueError:
-                QMessageBox.warning(self, "Validation Error", "IPv6 prefix must be between 0 and 128.")
+                self._refuse(self.dhcp6_prefix_input, "Validation Error", "IPv6 prefix must be between 0 and 128.")
                 return
             if server6:
                 try:
                     ipaddress.IPv6Address(server6)
                 except ipaddress.AddressValueError:
-                    QMessageBox.warning(self, "Validation Error", "Invalid server IPv6 address.")
+                    self._refuse(self.dhcp6_server_ip_input, "Validation Error", "Invalid server IPv6 address.")
                     return
             if gateway6:
                 try:
                     ipaddress.IPv6Address(gateway6)
                 except ipaddress.AddressValueError:
-                    QMessageBox.warning(self, "Validation Error", "Invalid IPv6 gateway address.")
+                    self._refuse(self.dhcp6_gateway_input, "Validation Error", "Invalid IPv6 gateway address.")
                     return
             routes6_text = self.dhcp6_gateway_route_input.text().strip()
             if routes6_text:
@@ -3072,8 +2602,8 @@ class AddDeviceDialog(QDialog):
                     try:
                         ipaddress.ip_network(value, strict=False)
                     except ValueError as exc:
-                        QMessageBox.warning(
-                            self,
+                        self._refuse(
+                            self.dhcp6_gateway_route_input,
                             "Validation Error",
                             f"Invalid IPv6 gateway route '{value}': {exc}",
                         )
@@ -3089,13 +2619,24 @@ class AddDeviceDialog(QDialog):
                     find_conflict,
                     find_iface_vlan_conflict,
                 )
-                loopback_ipv4_val = self.loopback_ipv4_input.text().strip()
+                loopback_ipv4_val = (
+                    self.loopback_ipv4_input.text().strip()
+                    if self.loopback_ipv4_input.isEnabled() else ""
+                )
                 loopback_ipv6_val = (
                     self.loopback_ipv6_input.text().strip()
                     if self.loopback_ipv6_input.isEnabled() else ""
                 )
                 _vlan_val = self.vlan_input.text().strip() if hasattr(self, "vlan_input") else ""
                 _iface_val = iface.strip()
+                # Another server can have the same port and VLAN ("TG 1 - ens1f0").
+                _tg, _sep, _ = _iface_val.partition(" - ")
+                _same_server = [
+                    dev for dev in self._existing_devices
+                    if not _sep or str(dev.get("interface") or "").partition(" - ")[0].strip() == _tg.strip()
+                ]
+                _own = next((dev for dev in self._existing_devices if self._exclude_device_id
+                             and dev.get("device_id") == self._exclude_device_id), {})
                 # normalize "TG 0 - Port: ensXfYnpZ" → "ensXfYnpZ" so
                 # the L2-scoped check matches how the server stores it.
                 if " - " in _iface_val:
@@ -3109,13 +2650,13 @@ class AddDeviceDialog(QDialog):
                 # segment and collide on BGP TCP/179, OSPF raw sockets,
                 # and ISIS PF_PACKET binds.
                 _iface_vlan_hit = find_iface_vlan_conflict(
-                    _iface_val, _vlan_val, self._existing_devices,
+                    _iface_val, _vlan_val, _same_server,
                     exclude_id=self._exclude_device_id,
                 )
                 if _iface_vlan_hit:
                     _peer_id, _peer_name = _iface_vlan_hit
-                    QMessageBox.warning(
-                        self,
+                    self._refuse(
+                        self.vlan_input,
                         "Duplicate Interface + VLAN",
                         f"Interface '{_iface_val}' with VLAN "
                         f"'{_vlan_val or '0'}' is already in use by "
@@ -3128,24 +2669,28 @@ class AddDeviceDialog(QDialog):
                     )
                     return
                 _dup_checks = [
-                    ("loopback_ipv4", loopback_ipv4_val, None, None),
-                    ("loopback_ipv6", loopback_ipv6_val, None, None),
-                    ("ipv4_address",  ipv4,              _iface_val, _vlan_val),
-                    ("ipv6_address",  ipv6,              _iface_val, _vlan_val),
+                    ("loopback_ipv4", "loopback_ipv4_input", loopback_ipv4_val, None, None),
+                    ("loopback_ipv6", "loopback_ipv6_input", loopback_ipv6_val, None, None),
+                    ("ipv4_address",  "ipv4_input",          ipv4, _iface_val, _vlan_val),
+                    ("ipv6_address",  "ipv6_input",          ipv6, _iface_val, _vlan_val),
                 ]
-                for _field, _val, _if, _vl in _dup_checks:
+                for _field, _input, _val, _if, _vl in _dup_checks:
                     if not _val:
                         continue
+                    # A loopback has to be unique on all servers. One that was
+                    # there before must not stop an edit of something else.
+                    _peers = (self._existing_devices if _if is None and _val != _own.get(_field)
+                              else _same_server)
                     _hit = find_conflict(
-                        _field, _val, self._existing_devices,
+                        _field, _val, _peers,
                         exclude_id=self._exclude_device_id,
                         interface=_if, vlan_id=_vl,
                     )
                     if _hit:
                         _peer_id, _peer_name = _hit
                         _label = _field.replace("_", " ")
-                        QMessageBox.warning(
-                            self,
+                        self._refuse(
+                            getattr(self, _input),
                             "Duplicate Address",
                             f"{_label} '{_val}' is already in use by "
                             f"device '{_peer_name or _peer_id}'.\n\n"
@@ -3181,8 +2726,8 @@ class AddDeviceDialog(QDialog):
                 and self.dhcp_ipv6_enabled_checkbox.isChecked()
             )
             if not v4_on and not v6_on:
-                QMessageBox.warning(
-                    self, "DHCP Server: no address family",
+                self._refuse(
+                    self.dhcp_ipv4_enabled_checkbox, "DHCP Server: no address family",
                     "DHCP mode is Server but neither IPv4 nor IPv6 is "
                     "enabled — dnsmasq needs at least one pool to serve.\n\n"
                     "Tick 'IPv4' or 'IPv6' under DHCP and set a pool range.",
@@ -3194,8 +2739,8 @@ class AddDeviceDialog(QDialog):
                 pool_end = self.dhcp_pool_end_input.text().strip()
                 v4_ok = bool(pool_start and pool_end)
                 if not v4_ok:
-                    QMessageBox.warning(
-                        self, "DHCP Server: pool range required",
+                    self._refuse(
+                        self._without_address(self.dhcp_pool_start_input, self.dhcp_pool_end_input), "DHCP Server: pool range required",
                         "DHCP IPv4 is enabled on a Server-mode device "
                         "but Pool Start / Pool End is blank — dnsmasq "
                         "will refuse to launch and the device will "
@@ -3214,8 +2759,8 @@ class AddDeviceDialog(QDialog):
                     if hasattr(self, "dhcp6_pool_end_input") else ""
                 )
                 if not (pool6_start and pool6_end):
-                    QMessageBox.warning(
-                        self, "DHCP Server: IPv6 pool range required",
+                    self._refuse(
+                        self._without_address(self.dhcp6_pool_start_input, self.dhcp6_pool_end_input), "DHCP Server: IPv6 pool range required",
                         "DHCP IPv6 is enabled on a Server-mode device "
                         "but IPv6 Pool Start / End is blank — dnsmasq "
                         "will refuse to launch.\n\n"
@@ -3224,13 +2769,13 @@ class AddDeviceDialog(QDialog):
                     )
                     return
 
-        # v0.5.428: check the IS-IS NET / System ID HERE, before
-        # accept(). Pre-fix these checks ran only in get_values(),
-        # after the dialog was accepted; its `return None` was then
-        # unpacked by DevicesTab.prompt_add_device / prompt_edit_device
-        # -> TypeError in a Qt slot -> qFatal, client aborted (exit
-        # 134) and the operator's input was lost. Same inputs as
-        # get_values() so both agree on what is valid.
+        # Here and not only in get_values(): once the dialog is closed, what
+        # was typed is lost.
+        if self.ospf_enable_checkbox.isChecked():
+            _ospf_err = self._checked_ospf_area()[1]
+            if _ospf_err:
+                self._refuse(self.ospf_area_id_input, *_ospf_err)
+                return
         if self.isis_enable_checkbox.isChecked():
             _isis_v4_on = self.ipv4_checkbox.isChecked()
             _isis_err = self._compute_isis_identity(
@@ -3238,8 +2783,202 @@ class AddDeviceDialog(QDialog):
                 ipv4,
             )[3]
             if _isis_err:
-                QMessageBox.warning(self, *_isis_err)
+                self._refuse((self.isis_system_id_input if "System ID" in _isis_err[0]
+                              else self.isis_area_id_input), *_isis_err)
                 return
+
+        field, problem = self._batch_trouble()
+        if problem:
+            self._refuse(field, "Devices Not Added", problem)
+            return
 
         # All validations passed
         self.accept()
+
+    def _batch_problem(self):
+        """Why the server or the network could not take each device of a batch,
+        "" when all are fine. What is checked before only is the first one."""
+        return self._batch_trouble()[1]
+
+    def _batch_trouble(self):
+        """The field to change, and why: see _batch_problem"""
+        count, on_each = self._total(), self.increment_count.value()
+        if count < 2 or self.mode == "edit":
+            return None, ""
+
+        def text_of(field):
+            return field.text().strip()
+
+        ports = self.chosen_ports() or [text_of(self.iface_input)]
+        vlan = int(text_of(self.vlan_input))
+        vlan_counts = self.increment_checkbox_vlan.isChecked()
+        if on_each > 1 and not vlan_counts:
+            return self.increment_checkbox_vlan, (
+                f"All {on_each} devices would use VLAN {vlan} on the same port. The server "
+                f"takes only one device for each port and VLAN.\n\n"
+                f"Tick VLAN under Several devices, or add one device "
+                f"{'for each port' if len(ports) > 1 else 'only'}.")
+        if vlan_counts and vlan + count - 1 > 4094:
+            return self.vlan_input, (
+                f"{count} devices from VLAN {vlan} on need VLANs up to {vlan + count - 1}, "
+                f"but the last VLAN is 4094.\n\n"
+                f"Choose a lower VLAN, or at most {4095 - vlan} devices.")
+
+        from utils.address_collision import _canonical, _normalize_base_iface
+
+        def port(text):
+            return re.match(r"(TG \d+)?", text)[0], _normalize_base_iface(text)
+
+        vlans_in_use = {(port(d.get("interface") or ""), str(d.get("vlan") or "0").strip()):
+                        d.get("device_name") for d in self._existing_devices}
+
+        def counted(ticked, increment, start, combo):
+            """The value of device i, for each i"""
+            place = combo.currentIndex()
+            return (lambda i: increment(start, i, place)) if ticked and start else (lambda i: start)
+
+        macs = counted(self.increment_checkbox_mac.isChecked(), increment_mac,
+                       text_of(self.mac_input), self.mac_byte_combo)
+        loopbacks = []
+        for ip, increment, part in (("ipv4", increment_ipv4, "octet"), ("ipv6", increment_ipv6, "hextet")):
+            field = f"loopback_{ip}"
+            loopback = text_of(getattr(self, f"{field}_input"))
+            if loopback and getattr(self, f"{ip}_checkbox").isChecked():
+                position = getattr(self, f"{field}_{part}_combo")
+                loopbacks.append((
+                    counted(self.increment_checkbox_loopback.isChecked(), increment, loopback, position),
+                    {_canonical(field, d.get(field)): f"'{d.get('device_name')}'"
+                     for d in self._existing_devices}, position))
+
+        endpoints = []
+        if self.vxlan_enable_checkbox.isChecked():
+            if not self.increment_checkbox_vxlan.isChecked():
+                return self.increment_checkbox_vxlan, (
+                    f"All {count} devices would use VNI {text_of(self.vxlan_vni_input)}. The server "
+                    f"takes only one device for each VNI.\n\n"
+                    f"Tick VXLAN under Several devices, which counts the VNI and the endpoints "
+                    f"up, or add one device only.")
+            for label, field, default, step, last in (
+                ("VNI", self.vxlan_vni_input, "", self.vxlan_vni_increment_combo, 16777215),
+                ("VXLAN UDP port", self.vxlan_udp_port_input, "4789",
+                 self.vxlan_udp_increment_combo, 65535),
+            ):
+                needed = int(text_of(field) or default) + (count - 1) * self._step(step)
+                if needed > last:
+                    return field, (
+                        f"{count} devices need a {label} up to {needed}, but the last one is "
+                        f"{last}.\n\nChoose a lower {label}, a smaller step or fewer devices.")
+            endpoints = [
+                counted(True, increment_ipv4, address.strip(), combo) for texts, combo in (
+                    (text_of(self.vxlan_local_ip_input), self.vxlan_local_octet_combo),
+                    (text_of(self.vxlan_remote_input), self.vxlan_remote_octet_combo),
+                ) for address in texts.replace(";", ",").split(",")]
+
+        field, problem = self._gateway_or_address_problem(count)
+        if problem:
+            return field, problem
+
+        for i in range(count):
+            here = f"Device {i + 1} of {count}: "
+            iface, its_vlan = ports[i // on_each], vlan + i * vlan_counts
+            user = vlans_in_use.get((port(iface), str(its_vlan)))
+            if user:
+                return self.vlan_input, (
+                    f"{here}VLAN {its_vlan} on {iface} is already used by '{user}'.\n\n"
+                    f"Choose another VLAN{', other ports' if len(ports) > 1 else ''} or fewer devices.")
+            try:
+                mac = macs(i)
+                if is_multicast_mac(mac):
+                    return self.mac_byte_combo, (
+                        f"{here}{mac} is a multicast address, which no device can have.\n\n"
+                        f"Count the MAC address at another position, or choose fewer devices.")
+                for endpoint in endpoints:
+                    endpoint(i)
+                for addresses, users, position in loopbacks:
+                    ip = ipaddress.ip_address(addresses(i))
+                    address = str(ip)
+                    if not can_be_an_address(ip):
+                        return position, (
+                            f"{here}{address} is no address for a loopback.\n\n"
+                            f"Count it at another position, or choose fewer devices.")
+                    if address in users:
+                        return self.increment_checkbox_loopback, (
+                            f"{here}loopback {address} is already used by {users[address]}.\n\n"
+                            f"Tick Loopback under Several devices, or choose another one.")
+                    users[address] = f"device {i + 1}"
+            except ValueError as exc:
+                return self.increment_count, (
+                    f"{here}{exc}.\n\nChoose fewer devices, or count at another position.")
+        return None, ""
+
+    def _gateway_or_address_problem(self, count):
+        """What is wrong with an address or gateway of the batch, and which way
+        out there really is: (the field to change, the text). The text is ""
+        when all are fine."""
+        ticked, place = self.increment_checkbox_gateway.isChecked(), self.gateway_octet_combo.currentIndex()
+        ipv4_place = self.ipv4_octet_combo.currentIndex()
+        name, i, problem = self._first_misfit(count, ticked, place)
+        if not problem:
+            return None, ""
+        field = self.ipv4_octet_combo if name == "IPv4" else self.ipv6_hextet_combo
+        lower = "or choose fewer devices."
+        if i == 0:
+            field = self.ipv4_input if name == "IPv4" else self.ipv6_input
+            way_out = f"Choose another {name} address."
+        elif ticked and not self._first_misfit(count, False, place)[2]:
+            field = self.increment_checkbox_gateway
+            way_out = f"Untick Gateway under Several devices, so that all devices share one, {lower}"
+        elif not self._first_misfit(count, True, ipv4_place)[2]:
+            todo = [] if ticked else ["tick Gateway"]
+            if self.ipv4_checkbox.isChecked() and place != ipv4_place:
+                todo.append("count Gateway at the same position as IPv4")
+            field = self.gateway_octet_combo if ticked else self.increment_checkbox_gateway
+            way_out = f"Under Several devices, {' and '.join(todo)}, {lower}"
+        else:
+            way_out = f"Under Several devices, count {name} at another position, {lower}"
+        return field, f"Device {i + 1} of {count}: {problem}\n\n{way_out}"
+
+    def _first_misfit(self, count, gateway_ticked, gateway_place):
+        """The first device whose address or gateway cannot be, with Gateway
+        ticked or not and counted at this position: (IPv4 or IPv6, its number
+        from 0, why). The last is "" when all are fine."""
+        for name, increment, address, mask, gateway, counts, place in self._fixed_addresses():
+            # The IPv6 gateway has no position of its own.
+            gateway_at = gateway_place if name == "IPv4" else place
+            # One that is its own gateway, such as a DHCP server, is meant so.
+            own = increment(address, 0) == increment(gateway, 0)
+            addresses, gateways = {}, {}
+            for i in range(count):
+                try:
+                    ip = increment(address, i * counts, place)
+                    via = increment(gateway, i * gateway_ticked, gateway_at)
+                    problem = self._address_problem(ip, mask, via)
+                except ValueError as exc:
+                    problem = f"{exc}."
+                if not problem and via and not own:
+                    if ip == via:
+                        problem = f"{ip} is also its gateway."
+                    elif via in addresses:
+                        problem = f"its gateway {via} is the address of device {addresses[via] + 1}."
+                    elif ip in gateways:
+                        problem = f"{ip} is the gateway of device {gateways[ip] + 1}."
+                if problem:
+                    return name, i, problem
+                addresses.setdefault(ip, i)
+                gateways.setdefault(via, i)
+        return "", 0, ""
+
+    def _address_problem(self, address, mask, gateway):
+        """Why no device can have this address and gateway, "" when one can."""
+        interface = ipaddress.ip_interface(f"{address}/{mask}")
+        network = interface.network
+        if not can_be_an_address(interface.ip):
+            return f"{address} is no address for a device."
+        if network.version == 4 and network.prefixlen < 31:
+            for name, taken in (("network", network.network_address),
+                                ("broadcast", network.broadcast_address)):
+                if interface.ip == taken:
+                    return f"{address} is the {name} address of {network}."
+        if gateway and ipaddress.ip_address(gateway) not in network:
+            return f"gateway {gateway} is not in the subnet of {address}/{mask}."
+        return ""

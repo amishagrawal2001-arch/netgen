@@ -41,6 +41,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+from utils.dpdk_tx_worker import remove_run_dir, why_it_ended
+
 LOG = logging.getLogger(__name__)
 
 _LATEST_LOCK = threading.Lock()
@@ -104,6 +106,9 @@ class RxHandle:
     # Updated by the stdout-reader thread on every heartbeat line.
     # Always read via .latest() (which copies under the lock).
     _latest: dict = field(default_factory=dict)
+    # The heartbeat before that one, and when the last one came.
+    _previous: dict = field(default_factory=dict)
+    _latest_at: float = 0.0
     _final: Optional[dict] = None
     _reader: Optional[threading.Thread] = None
     # v0.5.118: rolling tail of stderr lines from the worker. Read
@@ -117,6 +122,39 @@ class RxHandle:
     # invisibly into a pipe that nothing read.
     _stderr_lines: list = field(default_factory=list)
     _stderr_reader: Optional[threading.Thread] = None
+    file_prefix: str = ""
+
+    def rate(self) -> Optional[float]:
+        """Packets of the stream per second, from the last two heartbeats.
+        None while nobody can say it. ("rx_pps" counts all that reaches the
+        port.)"""
+        with _LATEST_LOCK:
+            now, before = self._latest, self._previous
+            age = time.monotonic() - self._latest_at
+        try:
+            seconds = float(now["ts"]) - float(before["ts"])
+            packets = int(now["matched_pkts"]) - int(before["matched_pkts"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if seconds <= 0 or packets < 0 or age > SILENT_AFTER_S or self.has_died():
+            return None
+        return packets / seconds
+
+    def trouble(self) -> Optional[str]:
+        """Why it doesn't count any more, for the user, or None."""
+        if self.has_died():
+            return self.why_it_ended()
+        with _LATEST_LOCK:
+            silent = time.monotonic() - self._latest_at if self._latest else 0
+        if silent > SILENT_AFTER_S and self.final() is None:
+            return (f"The DPDK receiver has not reported for {silent:.0f} "
+                    f"seconds, so its count can be too low.")
+        return None
+
+    def why_it_ended(self) -> str:
+        return why_it_ended("The DPDK receiver", [
+            line for line in self.stderr_tail() if is_error_line(line)],
+            self.proc.poll())
 
     def latest(self) -> dict:
         """Non-blocking snapshot of the most recent counter heartbeat
@@ -129,6 +167,13 @@ class RxHandle:
         the worker has stopped + emitted it."""
         with _LATEST_LOCK:
             return dict(self._final) if self._final else None
+
+    def has_died(self) -> bool:
+        """It is gone without a summary, so its count stays behind. For a
+        worker that was killed, is_running() goes by its last heartbeat and
+        still says True."""
+        return (self._reader is not None and not self._reader.is_alive()
+                and self.final() is None)
 
     def is_running(self) -> bool:
         """v0.5.255 (audit RX-3, cascade RX-6): check whether the
@@ -179,6 +224,17 @@ class RxHandle:
         cause typically lives in the last few stderr lines."""
         with _LATEST_LOCK:
             return list(self._stderr_lines[-n:])
+
+
+# It reports once per second.
+SILENT_AFTER_S = 3.0
+
+
+def is_error_line(line: str) -> bool:
+    """rx_worker writes its own errors without a word like "error" in some."""
+    line = line.lower()
+    return line.strip().startswith("cause:") or any(word in line for word in (
+        "error", "failed", "cannot", "no free", "no dpdk", "unable", "ran out"))
 
 
 # v0.5.118: stderr capture cap. The DPDK EAL spew at startup is
@@ -246,10 +302,13 @@ def _stdout_reader(handle: RxHandle) -> None:
                 if d.get("final"):
                     handle._final = d
                 else:
-                    handle._latest = d
+                    handle._previous, handle._latest = handle._latest, d
+                    handle._latest_at = time.monotonic()
     except Exception as exc:
         LOG.warning("[dpdk-rx %s] reader thread crashed: %s",
                     handle.stream_id, exc)
+    # Its output has ended, so it has too.
+    remove_run_dir(handle.file_prefix)
 
 
 def start_rx_worker(
@@ -399,7 +458,7 @@ def start_rx_worker(
     handle = RxHandle(
         stream_id=stream_id, proc=proc, cmd=cmd,
         started_at=time.monotonic(),
-        pgid=_pgid, unit=_unit_name,
+        pgid=_pgid, unit=_unit_name, file_prefix=file_prefix,
     )
     t = threading.Thread(
         target=_stdout_reader, args=(handle,),

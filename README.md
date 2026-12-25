@@ -40,7 +40,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full diff. Highlights:
   for stateful sessions.
 - **GUI quality-of-life** — Apply progress bar, monitor-health
   indicator, filter bar, Retry Failed Apply, Settings dialog, and a
-  complete keyboard-shortcut set (`Ctrl+Return / S / X / R / F / H / J`).
+  complete keyboard-shortcut set (`Ctrl+Return / R / F / H / J`).
 - **480-test pytest suite** — 20 of those cover the stateful-TCP +
   VRF cluster alone (loopback echo / HTTP framing / TLS handshake /
   DNS-over-TCP / SIP-over-TCP / VRF degrade-to-no-op / TCP_INFO
@@ -56,7 +56,7 @@ A quick tour of what the client looks like. Full-size images live in
 
 ![Streams subtab](docs/images/streams-tab.png)
 
-### Add / Edit Stream dialog — protocol stack builder (VLAN / L2 / L3 / L4 / Payload / Encap), Variable Fields, Stream Control, Packet View, PCAP Replay
+### Add / Edit Stream dialog — protocol stack builder (VLAN / L2 / L3 / L4 / Payload / Encap), Engine, Stream Control, Packet View, PCAP Replay
 
 ![Add Stream dialog](docs/images/add-stream.png)
 
@@ -1415,10 +1415,10 @@ lcores inside one primary process**, controlled by the per-stream
 
 ### Enable from the desktop client
 
-In the **Add/Edit Stream** dialog, on the **Variable Fields** tab:
+In the **Add/Edit Stream** dialog, on the **Engine** tab:
 
-- Tick **Use DPDK (tx_worker)**
-- Set **TX Cores (queues)** to 1 / 2 / 4 / 8 / 12 / 16
+- Choose **DPDK (tx_worker)** in **Send with**
+- Set **TX cores** to 1 / 2 / 4 / 8 / 12 / 16
 - Click **Recommend** to ask the server for a calibrated suggestion
   based on the interface's link speed, the chosen frame size, and the
   target rate.
@@ -1622,9 +1622,10 @@ JSON, allocates `1 + N` lcores on the NIC's NUMA node via
 `_pick_corelist_on_node(numa, count=1+N)`, and passes
 `--tx-cores N` to the binary.
 
-`tx_worker.c` configures `rte_eth_dev_configure(port, 1, N, ...)`,
-sets up N TX queues, and launches a `tx_loop(struct tx_worker_ctx*)`
-per worker via `rte_eal_remote_launch`. Each worker drains its own
+`tx_worker.c` sets up N TX queues (and no RX queue on a card that
+Linux uses too, so Linux keeps the incoming packets), and launches a
+`tx_loop(struct tx_worker_ctx*)` per worker via
+`rte_eal_remote_launch`. Each worker drains its own
 queue, owns its own `seq` counter, and publishes per-burst
 `volatile sent/dropped` counts that the main thread aggregates
 into `STAT` lines once per second.

@@ -27,6 +27,7 @@ import requests
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QWidget
 
+from utils.qthread_keepalive import keep
 
 logger = logging.getLogger(__name__)
 
@@ -53,9 +54,8 @@ class _EvpnFetchThread(QThread):
     payload_ready = pyqtSignal(list)   # items list (possibly empty)
     failed = pyqtSignal(str)            # error string
 
-    def __init__(self, url: str, *, timeout_s: float = 5.0,
-                 parent: Optional[QWidget] = None):
-        super().__init__(parent)
+    def __init__(self, url: str, *, timeout_s: float = 5.0):
+        super().__init__()
         self._url = url
         self._timeout_s = timeout_s
 
@@ -133,15 +133,13 @@ class EvpnActiveChip(QLabel):
         if self._fetch_in_flight is not None:
             return
         full_url = f"{url.rstrip('/')}/api/evpn/type2/list"
-        thread = _EvpnFetchThread(full_url, parent=self)
+        # Never a child of the chip: a thread that still runs when its
+        # parent goes ends the client.
+        thread = _EvpnFetchThread(full_url)
+        keep(thread)
         thread.payload_ready.connect(self._on_payload)
         thread.failed.connect(self._on_failed)
-        # Cleanup signals — both clear the in-flight guard AND
-        # schedule deleteLater. Connection order matters: clear
-        # first so a new refresh() can fire before the wrapper
-        # actually deletes.
         thread.finished.connect(self._clear_in_flight)
-        thread.finished.connect(thread.deleteLater)
         self._fetch_in_flight = thread
         thread.start()
 

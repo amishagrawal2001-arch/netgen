@@ -42,6 +42,8 @@ def launch(server_url: str, fullscreen: bool, server_explicitly_provided: bool =
     # Identify the app so QSettings has a deterministic on-disk
     # location across macOS / Linux. Used by the Settings dialog
     # (File → Settings…) and any other key/value preferences.
+    from utils import uncaught
+    uncaught.install()
     app.setOrganizationName("Netgen")
     app.setOrganizationDomain("netgen.local")
     app.setApplicationName("netgen-client")

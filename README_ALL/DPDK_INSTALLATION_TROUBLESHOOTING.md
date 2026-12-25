@@ -26,7 +26,7 @@ E: Failed to fetch http://us.archive.ubuntu.com/ubuntu/dists/jammy-updates/Conte
 3. **Try installation again:**
    ```bash
    cd /opt/OSTG/resources/dpdk
-   ./dpdk_tx_worker.sh --install-deps --rewrite-src
+   ./dpdk_tx_worker.sh --install-deps
    ```
 
 ### Solution 2: Skip Contents Files (Quick Fix)
@@ -192,7 +192,7 @@ If you can't install dependencies via apt, you can:
    ```bash
    export DPDK_TREE=/path/to/dpdk/build
    cd /opt/OSTG/resources/dpdk
-   ./dpdk_tx_worker.sh --dpdk-tree $DPDK_TREE --rewrite-src
+   ./dpdk_tx_worker.sh --dpdk-tree $DPDK_TREE
    ```
 
 ## Getting Help

@@ -200,6 +200,20 @@ def _render_all_scale(devices: List[dict]) -> Dict[str, str]:
             "cisco":   render_cisco(devices[0]) + "\n",
             "arista":  render_arista(devices[0]) + "\n",
         }
+    # Each netgen port has its own port at the other end.
+    ports: Dict[str, List[dict]] = {}
+    for device in devices:
+        ports.setdefault(str(device.get("interface") or ""), []).append(device)
+    if len(ports) > 1:
+        out, warnings = {}, _detect_scale_collisions(devices)
+        for vendor, marker in (("juniper", "#"), ("cisco", "!"), ("arista", "!")):
+            parts = [_format_scale_collision_banner(warnings, marker, len(devices)) + "\n"] if warnings else []
+            parts += [f"{marker} ##### At the other end of {port} #####\n\n"
+                      + (_dedupe_and_emit(on_it, vendor, warn=False) if len(on_it) > 1
+                         else _render(on_it[0], vendor))
+                      for port, on_it in ports.items()]
+            out[vendor] = "\n".join(parts)
+        return out
     return {v: _dedupe_and_emit(devices, v) for v in ("juniper", "cisco", "arista")}
 
 
@@ -267,16 +281,16 @@ def _format_scale_collision_banner(warnings: List[dict], marker: str, count: int
         f"{marker} !!! SCALE COLLISION WARNING !!!",
         f"{marker} All {count} netgen devices share values that MUST be unique per device.",
         f"{marker} Fix in the Add Device dialog: tick the relevant checkbox under",
-        f"{marker} 'Increment Options' so netgen assigns a unique per-device value.",
+        f"{marker} 'Several devices' so netgen assigns a unique per-device value.",
         f"{marker}",
     ]
     for w in warnings:
         # Map field-name to dialog checkbox label so the operator
         # knows exactly what to click.
         checkbox = {
-            "ipv4_address":  "IPv4",
-            "ipv6_address":  "IPv6",
-            "mac_address":   "MAC",
+            "ipv4_address":  "IPv4 address",
+            "ipv6_address":  "IPv6 address",
+            "mac_address":   "MAC address",
             "loopback_ipv4": "Loopback",
             "loopback_ipv6": "Loopback",
         }.get(w["field"], w["field"])
@@ -288,7 +302,7 @@ def _format_scale_collision_banner(warnings: List[dict], marker: str, count: int
     return "\n".join(lines)
 
 
-def _dedupe_and_emit(devices: List[dict], vendor: str) -> str:
+def _dedupe_and_emit(devices: List[dict], vendor: str, warn: bool = True) -> str:
     """v0.5.321: two-tier dedupe.
 
     * BLOCK-level (v0.5.320): a whole `\\n\\n`-separated stanza that
@@ -389,7 +403,7 @@ def _dedupe_and_emit(devices: List[dict], vendor: str) -> str:
 
     # v0.5.322: collision warning is the FIRST thing the operator
     # sees. Emit before the shared banner so it can't be missed.
-    warnings = _detect_scale_collisions(devices)
+    warnings = _detect_scale_collisions(devices) if warn else []
     if warnings:
         chunks.append(_format_scale_collision_banner(warnings, marker, len(devices)))
 

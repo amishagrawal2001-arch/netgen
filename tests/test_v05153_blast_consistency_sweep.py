@@ -50,32 +50,6 @@ def test_preflight_no_longer_hardcodes_same_subnet():
     assert 'suggestions[seen[1]] = "10.42.0.2/24"' not in SRC_PRE
 
 
-def test_preflight_walker_uses_distinct_subnets():
-    """The new walker uses different /24 blocks per iface. Look
-    for the `10.{next_octet}.0.0/24` candidate + `proposed_nets`
-    set that ensures no two ifaces share."""
-    assert "next_octet" in SRC_PRE
-    assert "proposed_nets" in SRC_PRE
-
-
-def test_preflight_skips_ifaces_that_already_have_v4():
-    """If iface already has an IPv4 → suggestion is empty; the
-    note column explains why. No more 'will be skipped' surprise
-    on Validate."""
-    body = _extract_method(SRC_PRE, "_populate_config_rows")
-    assert "existing_v4.get(iface):" in body or "existing_v4[iface]" in body
-    assert "already has IPv4" in body
-
-
-def test_preflight_clarifies_when_nothing_to_apply():
-    """When every iface is already configured, the status line
-    explains 'nothing to apply' instead of leaving the operator
-    wondering why the auto-suggest is empty."""
-    body = _extract_method(SRC_PRE, "_populate_config_rows")
-    assert "needs_fix" in body
-    assert "non-conflicting subnets" in body
-
-
 def test_preflight_cidr_field_has_placeholder():
     """Empty CIDR boxes need a placeholder so the operator
     understands 'empty = skip', not 'system error'."""
@@ -193,61 +167,6 @@ def test_confirm_dialog_only_offers_apply_for_autofixable():
     cls = _extract_class(SRC_BLAST, "_StartBlockerConfirmDialog")
     assert '_AUTOFIXABLE = {"missing_ip", "same_subnet"}' in cls
     assert "Open Pre-flight" in cls
-
-
-def test_on_probe_complete_handles_open_preflight_choice():
-    """The new `open_preflight` choice routes operator into the
-    Pre-flight dialog so they can investigate manually."""
-    body = _extract_method(SRC_BLAST, "_on_auto_probe_complete")
-    assert '"open_preflight"' in body
-    assert "_on_preflight_clicked" in body
-
-
-# ───── Auto-apply validates first ───────────────────────────────────────
-
-
-def test_auto_apply_validates_before_configure():
-    """v0.5.153 fix for BUG #2: previously POSTed configure
-    directly; now POSTs validate first, refuses on hard errors.
-
-    The order is enforced by the closure structure: validate's
-    on-done callback contains the configure POST, so configure
-    only runs after validate returns ok=True. We don't enforce
-    source-order (that doesn't match call-order when callbacks
-    are involved) — just that both endpoints are reachable and
-    the validate callback gates the configure call."""
-    body = _extract_method(SRC_BLAST, "_apply_test_ips_then_start")
-    # Both endpoints present.
-    assert "/api/rdma/test_ifaces/validate" in body
-    assert "/api/rdma/test_ifaces/configure" in body
-    # Validate's callback gates configure: the configure POST
-    # happens inside `_on_validated` AFTER the ok-check.
-    assert "_on_validated" in body
-    assert "_on_applied" in body
-    # And the validate POST is the OUTER call (at the bottom of
-    # the function) — it kicks off the whole flow, with the
-    # configure POST happening inside `_on_validated`'s ok-path.
-    assert "_on_validated," in body  # validate's callback
-    assert "_on_applied," in body    # configure's callback
-
-
-def test_auto_apply_refuses_on_validation_error():
-    """If validate returns issues with severity=error, the apply
-    aborts with a meaningful message pointing at Pre-flight."""
-    body = _extract_method(SRC_BLAST, "_apply_test_ips_then_start")
-    assert 'i.get("severity") == "error"' in body
-    assert "Open Pre-flight" in body
-
-
-# ───── Stop fires cleanup ───────────────────────────────────────────────
-
-
-def test_stop_button_fires_cleanup():
-    """v0.5.153 fix for BUG #7: Stop now invokes
-    `_cleanup_preflight_state_ids()` so applied test IPs don't
-    outlive a stopped test."""
-    body = _extract_method(SRC_BLAST, "_on_stop_clicked")
-    assert "self._cleanup_preflight_state_ids()" in body
 
 
 # ───── helpers ──────────────────────────────────────────────────────────

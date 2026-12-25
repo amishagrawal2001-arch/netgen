@@ -193,7 +193,7 @@ for n in range(30):
     dlg._append_log(lines(n * 5, 5, 'word ' * 120))
     pump(1)
 assert at_bottom(view) and last_shown(view)
-for size in ((900, 1000), (1300, 800), (900, 780)):
+for size in ((900, 1000), (1300, 800), (900, 780), (900, 600)):
     dlg.resize(*size)
     pump()
     assert at_bottom(view), size
@@ -257,6 +257,7 @@ def check(view, why):
     assert page > 10 and page - 2 <= shown <= page + 2, (why, shown, 'of', page)
     assert at_bottom(view) and last_shown(view), why
 dlg = open_window()
+dlg.resize(900, 780)
 dlg._append_log(lines(0, 80))
 pump()
 window, view = popout(dlg)

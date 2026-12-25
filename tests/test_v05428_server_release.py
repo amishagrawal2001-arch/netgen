@@ -365,7 +365,7 @@ done
 case ${CURL_MODE:-good} in
   good) cat "$PAYLOAD" >"$out" ;;
   steps) head -c 1000 "$PAYLOAD" >"$out"  # the rest once the test saw this
-    while [ ! -e "$LOG.go" ]; do sleep 1; done; cat "$PAYLOAD" >"$out" ;;
+    while [ ! -e "$LOG.go" ]; do sleep 1; done; tail -c +1001 "$PAYLOAD" >>"$out" ;;
   bad) echo "<html>login</html>" >"$out" ;;
   long) while :; do cat "$PAYLOAD" >>"$out"; sleep 1; done ;;
   hang) echo $$ >"$LOG.pid"; exec sleep 600 ;;

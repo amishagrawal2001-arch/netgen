@@ -13,9 +13,9 @@ DPDK Ready again". The operator had to alt-tab to a terminal, ssh
 in, run `sudo reboot`. Friction the wizard could remove.
 
 After v0.5.15:
-  - QMessageBox.Question with three buttons
+  - a question that names what the reboot ends, with two buttons
   - "Reboot Now" → POST /api/system/reboot (the v0.5.2 endpoint)
-  - "I'll Reboot Later" → close dialog
+  - "I'll Reboot Later" → the default, nothing is sent
   - 404 fallback → operator sees the manual ssh recipe
 """
 from __future__ import annotations
@@ -42,36 +42,25 @@ def test_wizard_has_prompt_reboot_helper():
 
 
 def test_prompt_reboot_offers_reboot_now_button():
-    """The prompt must include a 'Reboot Now' button that takes
-    AcceptRole — the visual default action so an Enter-press fires
-    reboot, matching what an operator actually wants after seeing
-    'IOMMU enabled'."""
+    """The prompt must include a 'Reboot Now' button. It is not the
+    default: Return must not end the work of others on the server
+    (tests/test_ui_dpdkwin_setup.py presses it)."""
     src = _WIZARD.read_text()
     m = re.search(
-        r"def _prompt_reboot[\s\S]+?(?=^    def |\Z)",
+        r"def _ask_reboot[\s\S]+?(?=^    def |\Z)",
         src, re.MULTILINE,
     )
-    assert m, "_prompt_reboot body not found"
+    assert m, "_ask_reboot body not found"
     body = m.group(0)
-    assert re.search(r'addButton\(\s*"Reboot Now"', body), (
-        "_prompt_reboot doesn't add a 'Reboot Now' button. The "
+    assert '"Reboot Now"' in body and "self._trigger_reboot()" in body, (
+        "_ask_reboot doesn't offer 'Reboot Now'. The "
         "whole point of v0.5.15 is removing the alt-tab-to-terminal "
         "friction."
-    )
-    # Reboot button must be AcceptRole + default (Enter = reboot).
-    assert "QMessageBox.AcceptRole" in body, (
-        "'Reboot Now' button isn't AcceptRole. The operator's hand "
-        "is already on the keyboard from the wizard — Enter should "
-        "trigger reboot, not dismiss."
-    )
-    assert "setDefaultButton" in body, (
-        "_prompt_reboot doesn't call setDefaultButton. Pressing "
-        "Enter should hit Reboot Now."
     )
 
 
 def test_prompt_reboot_offers_dismiss_option():
-    """Three-button shape: operator might want to reboot from a
+    """The operator might want to reboot from a
     different terminal (longer-running session, screen scrollback,
     etc.). 'I'll Reboot Later' lets them dismiss cleanly without
     triggering the API call."""
@@ -87,10 +76,7 @@ def test_prompt_reboot_offers_dismiss_option():
         "Operators with a separate terminal session should be able "
         "to dismiss without triggering the API call."
     )
-    assert "QMessageBox.RejectRole" in body, (
-        "'I'll Reboot Later' button needs RejectRole so Escape "
-        "dismisses cleanly."
-    )
+    assert "_ask_reboot" in body, "the prompt asks nothing"
 
 
 def test_trigger_reboot_posts_to_api_system_reboot():

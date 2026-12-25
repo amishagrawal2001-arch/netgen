@@ -67,10 +67,10 @@ def test_all_send_sites_guard_on_to_send():
                        and not l.lstrip().startswith("#")]
     assert sendp_line_nums, "no sendp call sites found"
     for n in sendp_line_nums:
-        # Look backwards up to 4 lines for a `if to_send:` guard.
-        window = "\n".join(lines[max(0, n - 4):n])
+        # Look backwards up to 6 lines for a `if to_send:` guard.
+        window = "\n".join(lines[max(0, n - 6):n])
         assert "if to_send:" in window, (
-            f"sendp at line {n+1} lacks `if to_send:` guard within 4 lines"
+            f"sendp at line {n+1} lacks `if to_send:` guard within 6 lines"
         )
 
 

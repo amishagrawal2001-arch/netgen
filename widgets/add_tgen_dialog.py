@@ -13,7 +13,7 @@ History lives at ~/.netgen/chassis_history.json (auto-created). Format:
 
   [
     {
-      "address": "svl-hp-ai-srv04",
+      "address": "tgen-1",
       "port": 5050,
       "label": "Lab 4 (Mellanox CX-7)",
       "scheme": "http",
@@ -42,14 +42,15 @@ logger = logging.getLogger(__name__)
 from PyQt5.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import QColor, QDesktopServices, QFont
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGroupBox,
+    QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
     QAbstractItemView,
 )
 
+from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
 from utils import server_login
-from utils.server_errors import response_reason
+from utils.server_errors import body_reason
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +200,7 @@ class AddTGenDialog(QDialog):
 
     Returns a list of selected connections in `chosen_connections`. The
     list is empty when the user only edited history without choosing
-    to connect (e.g. clicked Add to History a few times then Close).
+    to connect (e.g. clicked Save to History a few times then Close).
     Each entry: {url, label, auth_token, address, port, scheme}.
 
     Legacy single-target attributes (`chosen_url`, `chosen_label`,
@@ -291,14 +292,13 @@ class AddTGenDialog(QDialog):
         self.table.itemDoubleClicked.connect(self._on_row_double_clicked)
         hb.addWidget(self.table)
 
-        hist_btns = QHBoxLayout()
+        hist_btns = QGridLayout()
         self.connect_selected_btn = QPushButton("Connect Selected")
         self.connect_selected_btn.setToolTip(
             "Connect to every chassis selected in the table above. "
             "Ctrl/Shift-click to select multiple rows."
         )
         self.connect_selected_btn.clicked.connect(self._connect_selected_from_history)
-        self.connect_selected_btn.setEnabled(False)
         # Open the server's /admin web console for the highlighted chassis
         # (or the chassis currently in the connection form). Auth-exempt
         # endpoint, so it works against any reachable netgen-server
@@ -335,13 +335,12 @@ class AddTGenDialog(QDialog):
             "(v0.5.2+); falls back to SSH for older servers."
         )
         self.reboot_btn.clicked.connect(self._reboot_physical_server)
-        hist_btns.addWidget(self.connect_selected_btn)
-        hist_btns.addWidget(self.open_admin_btn)
-        hist_btns.addWidget(self.remove_btn)
-        hist_btns.addWidget(self.test_btn)
-        hist_btns.addWidget(self.restart_btn)
-        hist_btns.addWidget(self.reboot_btn)
-        hist_btns.addStretch(1)
+        # Two rows: in one the names of the buttons were cut off.
+        for n, button in enumerate((
+                self.connect_selected_btn, self.remove_btn, self.test_btn,
+                self.open_admin_btn, self.restart_btn, self.reboot_btn)):
+            hist_btns.addWidget(button, n // 3, n % 3)
+        hist_btns.setColumnStretch(3, 1)
         hb.addLayout(hist_btns)
 
         root.addWidget(hist_box, 1)
@@ -351,7 +350,7 @@ class AddTGenDialog(QDialog):
         form = QFormLayout(form_box)
 
         self.address_in = QLineEdit()
-        self.address_in.setPlaceholderText("svl-hp-ai-srv04  or  10.83.6.94")
+        self.address_in.setPlaceholderText("tgen-1  or  192.0.2.10")
         form.addRow("Address:", self.address_in)
 
         port_row = QHBoxLayout()
@@ -381,11 +380,11 @@ class AddTGenDialog(QDialog):
 
         # Bottom buttons. Four actions, plus Close:
         #
-        #   Add to History       — form → history, no tree, no connect, stays
+        #   Save to History       — form → history, no tree, no connect, stays
         #                          open. For pre-staging chassis you might
         #                          someday connect to.
         #
-        #   Add to TGen List     — form → history + main TGen tree on the
+        #   Add Without Connecting     — form → history + main TGen tree on the
         #                          left, marked offline. No immediate connect
         #                          attempt — the periodic health worker will
         #                          flip it online once it can reach the box.
@@ -395,10 +394,10 @@ class AddTGenDialog(QDialog):
         #                          Closes the dialog. Common single-shot case.
         #
         #   Close                — exits with any queued tree-adds applied;
-        #                          Add to History rows already persisted to
+        #                          Save to History rows already persisted to
         #                          disk regardless.
         btns = QDialogButtonBox(QDialogButtonBox.Close)
-        self.add_history_btn = QPushButton("Add to History")
+        self.add_history_btn = QPushButton("Save to History")
         self.add_history_btn.setToolTip(
             "Save the chassis above to your history list. No tree entry, "
             "no connect attempt. Useful for building up a list of known "
@@ -407,7 +406,7 @@ class AddTGenDialog(QDialog):
         self.add_history_btn.clicked.connect(self._add_to_history_only)
         btns.addButton(self.add_history_btn, QDialogButtonBox.ActionRole)
 
-        self.add_tree_btn = QPushButton("Add to TGen List")
+        self.add_tree_btn = QPushButton("Add Without Connecting")
         self.add_tree_btn.setToolTip(
             "Add the chassis above to your TGen tree (left pane) without "
             "connecting. The entry appears offline; the periodic health "
@@ -423,7 +422,7 @@ class AddTGenDialog(QDialog):
             "Save to history AND add to TGen List AND mark as online so "
             "the periodic worker probes immediately. Closes the dialog. "
             "(For multiple chassis, use 'Connect Selected' in the table "
-            "area above, or 'Add to TGen List' repeatedly then Close.)"
+            "area above, or 'Add Without Connecting' repeatedly then Close.)"
         )
         self.connect_btn.clicked.connect(self._do_connect)
         btns.addButton(self.connect_btn, QDialogButtonBox.AcceptRole)
@@ -431,8 +430,10 @@ class AddTGenDialog(QDialog):
         btns.rejected.connect(self._close_with_queued)
         root.addWidget(btns)
 
-        # Hook up table selection → enable/disable Connect Selected
+        # The buttons for a server of the history need one that is selected.
         self.table.itemSelectionChanged.connect(self._update_connect_selected_btn)
+        self._asking = False        # a restart or reboot has no answer yet
+        self._update_connect_selected_btn()
 
     # -- History table -------------------------------------------------------
 
@@ -469,7 +470,7 @@ class AddTGenDialog(QDialog):
         # Auto-fill form from the first selected row. With multi-select
         # this isn't precisely "the" selected row, but it's a useful hint
         # that lets the operator tweak the form (e.g. change port) before
-        # clicking Add to History.
+        # clicking Save to History.
         rows = self.table.selectionModel().selectedRows()
         if not rows:
             return
@@ -493,6 +494,9 @@ class AddTGenDialog(QDialog):
     def _update_connect_selected_btn(self) -> None:
         count = len(self.table.selectionModel().selectedRows())
         self.connect_selected_btn.setEnabled(count > 0)
+        self.remove_btn.setEnabled(count > 0)
+        self.restart_btn.setEnabled(count > 0 and not self._asking)
+        self.reboot_btn.setEnabled(count > 0 and not self._asking)
         if count <= 1:
             self.connect_selected_btn.setText("Connect Selected")
         else:
@@ -577,6 +581,29 @@ class AddTGenDialog(QDialog):
         port = int(e.get("port", 5050)) if e.get("port") else 5050
         return f"{scheme}://{address}:{port}"
 
+    def _send(self, e: dict, path: str, delay_s: int, doing: str, answered) -> None:
+        """POST a restart or a reboot in a thread, one at a time.
+        ``answered(status_code, reason)`` gives the text for the status line;
+        the code is 0 when the server did not answer."""
+        self._asking = True
+        self._update_connect_selected_btn()
+        self.status_lbl.setText(doing)
+        worker = _DpdkApiWorker("POST", f"{self._entry_to_api_base(e)}{path}",
+                                json={"delay_s": delay_s}, timeout=5)
+
+        def done(data, err):
+            self._asking = False
+            self._update_connect_selected_btn()
+            code = 0 if err else data["_status_code"]
+            text = answered(code, short_error(err) or body_reason(data, code))
+            self.status_lbl.setText(text)
+            if code != 200 and not self.isVisible():
+                # The user closed the window. He has to know it all the same.
+                QMessageBox.warning(self.parent(), self.windowTitle(), text)
+
+        worker.done.connect(done)
+        worker.start()
+
     def _restart_tgen_service(self) -> None:
         """v0.5.3: Restart TGEN Service moved from Server menu to
         the AddTGenDialog. POST /api/system/restart_service first
@@ -606,30 +633,19 @@ class AddTGenDialog(QDialog):
         )
         if ret != QMessageBox.Yes:
             return
-        try:
-            import requests as _requests
-            url = f"{self._entry_to_api_base(e)}/api/system/restart_service"
-            r = _requests.post(url, json={"delay_s": 2}, timeout=5)
-            if r.status_code == 200:
-                self.status_lbl.setText(
-                    f"✓ Restart scheduled on {addr}:{port} — "
-                    f"service will be back in ~5s"
-                )
-                return
-            if r.status_code == 404:
-                self.status_lbl.setText(
-                    f"⚠ {addr}:{port} is on a pre-v0.5.3 server "
-                    f"(no /api/system/restart_service). Upgrade the "
-                    f"server to v0.5.3+ for the no-SSH restart."
-                )
-                return
-            self.status_lbl.setText(
-                f"✗ {addr}:{port}: {response_reason(r)}"
-            )
-        except Exception as exc:
-            self.status_lbl.setText(
-                f"✗ Could not reach {addr}:{port}: {exc}"
-            )
+
+        def answered(status_code, reason) -> str:
+            if status_code == 200:
+                return (f"✓ Restart scheduled on {addr}:{port} — "
+                        f"service will be back in ~5s")
+            if status_code == 404:
+                return (f"⚠ {addr}:{port} is on a pre-v0.5.3 server "
+                        f"(no /api/system/restart_service). Upgrade the "
+                        f"server to v0.5.3+ for the no-SSH restart.")
+            return f"✗ {addr}:{port}: {reason}"
+
+        self._send(e, "/api/system/restart_service", 2,
+                   f"Asking {addr}:{port} to restart its service...", answered)
 
     def _reboot_physical_server(self) -> None:
         """v0.5.3: Reboot Physical Server moved from Server menu
@@ -656,15 +672,9 @@ class AddTGenDialog(QDialog):
         )
         if ret != QMessageBox.Yes:
             return
-        try:
-            import requests as _requests
-            url = f"{self._entry_to_api_base(e)}/api/system/reboot"
-            r = _requests.post(url, json={"delay_s": 5}, timeout=5)
-            if r.status_code == 200:
-                self.status_lbl.setText(
-                    f"✓ Reboot scheduled on {addr}:{port} in 5s. "
-                    f"Wait 3-5 minutes before reconnecting."
-                )
+
+        def answered(status_code, reason) -> str:
+            if status_code == 200:
                 # v0.5.16: tell the main window this host is going
                 # away so pollers stop hitting it. Without this the
                 # status LED stays green for ~60s (until the health
@@ -677,21 +687,16 @@ class AddTGenDialog(QDialog):
                     logger.debug(
                         f"[REBOOT] server_rebooted signal emit failed: {exc}"
                     )
-                return
-            if r.status_code == 404:
-                self.status_lbl.setText(
-                    f"⚠ {addr}:{port} is on a pre-v0.5.2 server "
-                    f"(no /api/system/reboot). Upgrade the server "
-                    f"to v0.5.2+ for the no-SSH reboot path."
-                )
-                return
-            self.status_lbl.setText(
-                f"✗ {addr}:{port}: {response_reason(r)}"
-            )
-        except Exception as exc:
-            self.status_lbl.setText(
-                f"✗ Could not reach {addr}:{port}: {exc}"
-            )
+                return (f"✓ Reboot scheduled on {addr}:{port} in 5s. "
+                        f"Wait 3-5 minutes before reconnecting.")
+            if status_code == 404:
+                return (f"⚠ {addr}:{port} is on a pre-v0.5.2 server "
+                        f"(no /api/system/reboot). Upgrade the server "
+                        f"to v0.5.2+ for the no-SSH reboot path.")
+            return f"✗ {addr}:{port}: {reason}"
+
+        self._send(e, "/api/system/reboot", 5,
+                   f"Asking {addr}:{port} to reboot...", answered)
 
     def _remove_selected_from_history(self) -> None:
         rows = self.table.selectionModel().selectedRows()
@@ -934,7 +939,7 @@ class AddTGenDialog(QDialog):
             label=entry["label"], scheme=entry["scheme"],
         )
         # Append (not replace) — operator may have already queued
-        # additions via "Add to TGen List" before clicking Connect & Add.
+        # additions via "Add Without Connecting" before clicking Connect & Add.
         self._queue(entry)
         self._set_results(self.chosen_connections)
         self.accept()
@@ -976,15 +981,15 @@ class AddTGenDialog(QDialog):
         self.accept()
 
     def _close_with_queued(self) -> None:
-        """Close button — accepts if anything was queued via Add to TGen
+        """Close button — accepts if anything was queued via Add Without Connecting
         List (so the parent applies those tree-adds), else rejects.
 
         Differentiates the two close paths:
-          • User clicked Add to TGen List N times then Close → accept
+          • User clicked Add Without Connecting N times then Close → accept
             with chosen_connections holding N connect_now=False entries
           • User opened the dialog and clicked Close without queueing
             anything → reject (no-op for the parent)
-        Either way, any Add to History rows are already persisted to
+        Either way, any Save to History rows are already persisted to
         chassis_history.json on disk.
         """
         if self.chosen_connections:
@@ -1017,11 +1022,7 @@ class AddTGenDialog(QDialog):
 
     def closeEvent(self, e):
         if self._worker and self._worker.isRunning():
-            try:
-                self._worker.stop()
-                self._worker.wait(1500)
-            except Exception:
-                pass
+            self._worker.stop()     # it ends by itself
         super().closeEvent(e)
 
 

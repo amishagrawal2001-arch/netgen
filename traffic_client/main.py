@@ -214,7 +214,7 @@ class TrafficGeneratorClient(
                 except Exception:
                     return None
             self.dpdk_chip = DpdkReadinessChip(_resolve_url, parent=self)
-            # v0.3.11: click the chip to open Make DPDK Ready. The
+            # v0.3.11: click the chip to open Setup DPDK. The
             # chip exposes a `clicked` signal so red/amber operators
             # can fix the issue without hunting through Tools→DPDK.
             try:
@@ -350,6 +350,11 @@ class TrafficGeneratorClient(
             }
         """)
         self.top_section.addWidget(self.tab_widget)
+        # Wide enough for the ports and the server's address. The width that the user
+        # gives it is kept for the next start (_restore_window_layout).
+        self.top_section.setStretchFactor(0, 0)
+        self.top_section.setStretchFactor(1, 1)
+        self.top_section.setSizes([350, 1090])
 
         self.main_layout.addWidget(self.top_section)
 
@@ -471,7 +476,7 @@ class TrafficGeneratorClient(
         if self.server_url_from_cli and self.server_url:
             # Clear any default servers and add only the CLI-provided server
             self.server_interfaces = []
-            tg_id = 0  # Always use TG 0 for CLI-provided server
+            tg_id = 0  # load_session() gives it another one when TG 0 is taken
             # Create server entry with initial online status (will be updated when tree fetches interfaces)
             server_entry = {"tg_id": tg_id, "address": self.server_url, "online": True}
             self.server_interfaces.append(server_entry)
@@ -482,7 +487,7 @@ class TrafficGeneratorClient(
         # Load devices from session.json on startup (after all UI components are set up)
         # If server was provided via CLI, skip loading servers from session.json
         # If no server was provided via CLI, load all TGs from session.json
-        self.load_session(skip_servers=self.server_url_from_cli)
+        self.load_session_at_start()
         
         # Log summary of loaded servers
         if not self.server_url_from_cli:
@@ -595,6 +600,9 @@ class TrafficGeneratorClient(
             self.server_health_timer.timeout.connect(_poll_server_health_safe)
             self.server_health_timer.setSingleShot(False)
             self.server_health_timer.start(30000)  # every 30s
+            # The first one soon: tokens are not saved, so a server can need
+            # its login again.
+            QTimer.singleShot(3000, _poll_server_health_safe)
     
     def _update_tables_after_startup(self):
         """Update device and stream tables after startup when servers are selected."""
@@ -700,14 +708,16 @@ class TrafficGeneratorClient(
         """
         if not hasattr(self, "statistics_dock"):
             return
+        # The height that the user gave it came back with the layout.
+        if getattr(self, "_dock_layout_restored", False):
+            return
         if self.statistics_dock.isFloating() or not self.statistics_dock.isVisible():
             return
         try:
             target = 465  # matches "Traffic stats = 1500×465" target
-            # Don't push the dock taller than 70% of the window — on a
-            # very small screen we'd otherwise leave the streams table
-            # too cramped to be useful.
-            target = min(target, int(self.height() * 0.70))
+            # Never more than half of the window: on a laptop the tabs above
+            # it were left with a strip of about 100 px.
+            target = min(target, self.height() // 2)
             self.resizeDocks([self.statistics_dock], [target], Qt.Vertical)
         except Exception as e:
             logger.debug(f"[LAYOUT] resizeDocks failed: {e}")
@@ -820,6 +830,8 @@ class TrafficGeneratorClient(
     _LAYOUT_SETTINGS_APP = "netgen-client"
     _LAYOUT_GEOMETRY_KEY = "mainwindow/geometry"
     _LAYOUT_STATE_KEY = "mainwindow/state"
+    # saveState() knows the docks, not the splitter beside the port tree.
+    _LAYOUT_SPLIT_KEY = "mainwindow/top_splitter"
 
     def _layout_settings(self):
         """Lazy-init the shared QSettings handle."""
@@ -842,10 +854,14 @@ class TrafficGeneratorClient(
                     logger.debug(f"[LAYOUT] restoreGeometry failed: {_ge}")
             if _state is not None:
                 try:
-                    self.restoreState(_state)
+                    self._dock_layout_restored = bool(
+                        self.restoreState(_state))
                     logger.debug("[LAYOUT] restored dock state from QSettings")
                 except Exception as _se:
                     logger.debug(f"[LAYOUT] restoreState failed: {_se}")
+            _split = _s.value(self._LAYOUT_SPLIT_KEY)
+            if _split is not None:
+                self.top_section.restoreState(_split)
         except Exception as _outer:
             logger.debug(f"[LAYOUT] restore skipped: {_outer}")
 
@@ -863,6 +879,10 @@ class TrafficGeneratorClient(
             except Exception as _se:
                 logger.debug(f"[LAYOUT] saveState failed: {_se}")
             try:
+                _s.setValue(self._LAYOUT_SPLIT_KEY, self.top_section.saveState())
+            except Exception as _spe:
+                logger.debug(f"[LAYOUT] splitter not saved: {_spe}")
+            try:
                 _s.sync()
             except Exception:
                 pass
@@ -870,16 +890,18 @@ class TrafficGeneratorClient(
             logger.debug(f"[LAYOUT] save skipped: {_outer}")
 
     def resizeEvent(self, event):
-        """Update the title-bar dimension readout on window resize.
-
-        Earlier revisions also called _balance_stats_dock here so
-        window-stretches grew the dock proportionally. We've since
-        switched to a fixed 465 default — Qt's natural layout on
-        window resize is what we want now (extra height goes to the
-        central widget; dock stays at its set size). User can drag
-        the splitter for a different ratio.
-        """
+        """Extra height goes to the tabs; the statistics keep theirs. What a
+        smaller window takes away came from the tabs alone, which left a table
+        with one row on a laptop: the statistics give some too, down to half
+        of the window. Not when the user had given them more than half."""
         super().resizeEvent(event)
+        before, now = event.oldSize().height(), event.size().height()
+        dock = getattr(self, "statistics_dock", None)
+        if (0 < now < before and dock is not None and dock.isVisible()
+                and not dock.isFloating()
+                and self.dockWidgetArea(dock) in (Qt.TopDockWidgetArea, Qt.BottomDockWidgetArea)
+                and now // 2 < dock.height() <= before * 0.55):
+            QTimer.singleShot(0, lambda: self.resizeDocks([dock], [self.height() // 2], Qt.Vertical))
         # Refresh the title-bar dimension readout deferred so we
         # read AFTER Qt has applied the new geometry.
         QTimer.singleShot(0, self._update_section_size_readout)
@@ -891,63 +913,19 @@ class TrafficGeneratorClient(
             event.accept()
             return
 
-        # v0.3.11: unsaved-edits guard. When auto-save is OFF and the
-        # user has pending edits, prompt before quitting so they
-        # don't silently lose work. Auto-save ON means edits have
-        # already been written, so no prompt is needed. The prompt
-        # offers three outcomes:
-        #
-        #   * Save → blocking save, then close. Failure still allows
-        #     close (with an error message) since refusing to close
-        #     after a save error would trap the operator.
-        #   * Discard → close without saving. Edits are lost; explicit
-        #     user choice.
-        #   * Cancel → ignore the close event; the app keeps running.
-        #
-        # The check uses _is_closing as a once-per-app guard so we
-        # never re-prompt after the user has answered.
-        if (getattr(self, "_has_unsaved_edits", False)
-                and not getattr(self, "_auto_save_enabled", False)):
-            from PyQt5.QtWidgets import QMessageBox
-            import os as _os
-            _path = getattr(self, "_current_session_path", None)
-            _name = _os.path.basename(_path) if _path else "session.json"
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Warning)
-            box.setWindowTitle("Unsaved Edits")
-            box.setText("You have unsaved edits in this session.")
-            box.setInformativeText(
-                f"Auto-save is OFF. Closing now will lose changes "
-                f"that haven't been written to {_name}."
-            )
-            box.setStandardButtons(
-                QMessageBox.Save | QMessageBox.Discard
-                | QMessageBox.Cancel,
-            )
-            box.setDefaultButton(QMessageBox.Save)
-            choice = box.exec_()
-            if choice == QMessageBox.Cancel:
-                # Operator changed their mind — abort the close.
-                event.ignore()
-                return
-            if choice == QMessageBox.Save:
-                try:
-                    success, msg = self.save_session(
-                        blocking=True, manual=True,
-                    )
-                except Exception as exc:
-                    success, msg = False, str(exc)
-                if not success:
-                    # Save failed — let them know but don't trap them
-                    # in the app. They explicitly chose Save and we
-                    # tried; the prompt is one-shot.
-                    QMessageBox.warning(
-                        self, "Save Failed",
-                        f"Failed to save session before closing:\n\n"
-                        f"{msg}\n\nClosing anyway. Edits are lost.",
-                    )
-            # Discard / Save (success or failed) → fall through to
-            # the normal close path.
+        # Unsaved work: Save, Discard or Cancel. Cancel, and a save that
+        # does not work, keep the client open.
+        agreed = getattr(self, "_quit_was_agreed", False)
+        self._quit_was_agreed = False
+        if not agreed and not self._ask_about_unsaved():
+            event.ignore()
+            return
+
+        # A flow of a Blast a Flow window would go on at line rate with
+        # nobody to stop it. The window closes again when it has ended.
+        if not self.end_blast_flows_to_quit():
+            event.ignore()
+            return
 
         # The install window may be in the middle of something that ends
         # with the client; it asks. It has no parent, so it has to be told.
@@ -1139,7 +1117,8 @@ class TrafficGeneratorClient(
                   f"isRunning={save_worker.isRunning() if save_worker else 'N/A'}")
         
         # Force quit the application after a short delay to allow cleanup
-        self._schedule_force_quit()
+        from widgets.rdma_run import end_windows
+        end_windows(self._schedule_force_quit)
         event.ignore()  # Don't accept the event yet, wait for force_quit
     
     def _schedule_force_quit(self, delay=100):
@@ -1186,19 +1165,15 @@ class TrafficGeneratorClient(
             logger.error(f"[RETRY WORKERS ERROR] Traceback: {traceback.format_exc()}")
 
     def _check_initial_server_status(self):
-        """Check initial server status and enable menu if servers are offline."""
+        """Enable the menu entry for offline servers only when there are some.
+        Called at the start and with each answer to its questions."""
         try:
             # print("[INITIAL STATUS CHECK] Checking initial server status...")
             offline_servers = [s for s in self.server_interfaces if s.get("online") is False]
             # print(f"[INITIAL STATUS CHECK] Found {len(offline_servers)} offline servers")
             
-            if offline_servers:
-                # print("[INITIAL STATUS CHECK] Enabling 'Make Server Online' menu")
-                if hasattr(self, 'make_server_online_action'):
-                    self.make_server_online_action.setEnabled(True)
-            else:
-                # print("[INITIAL STATUS CHECK] All servers online, menu remains disabled")
-                pass
+            if hasattr(self, 'make_server_online_action'):
+                self.make_server_online_action.setEnabled(bool(offline_servers))
         except Exception as e:
             logger.error(f"[INITIAL STATUS CHECK ERROR] Error checking initial status: {e}")
 
@@ -1423,15 +1398,18 @@ class TrafficGeneratorClient(
         edit_menu = QMenu("&Edit", self)
         menu_bar.addMenu(edit_menu)
 
-        copy_stream_action = QAction("Copy Stream", self)
-        copy_stream_action.setShortcut(QKeySequence.Copy)
-        copy_stream_action.triggered.connect(self.copy_selected_stream)
-        edit_menu.addAction(copy_stream_action)
+        # For what is in view: streams or devices.
+        copy_action = QAction("Copy", self)
+        copy_action.setShortcut(QKeySequence.Copy)
+        copy_action.triggered.connect(lambda: self._on_open_tab(
+            "Copy", self.copy_selected_stream, self.copy_selected_device))
+        edit_menu.addAction(copy_action)
 
-        paste_stream_action = QAction("Paste Stream", self)
-        paste_stream_action.setShortcut(QKeySequence.Paste)
-        paste_stream_action.triggered.connect(self.paste_stream_to_interface)
-        edit_menu.addAction(paste_stream_action)
+        paste_action = QAction("Paste", self)
+        paste_action.setShortcut(QKeySequence.Paste)
+        paste_action.triggered.connect(lambda: self._on_open_tab(
+            "Paste", self.paste_stream_to_interface, self.paste_device_to_interface))
+        edit_menu.addAction(paste_action)
 
         edit_menu.addSeparator()
 
@@ -1525,6 +1503,11 @@ class TrafficGeneratorClient(
         self.stop_capture_action.setEnabled(False)
         capture_menu.addAction(self.stop_capture_action)
 
+        self.save_capture_action = QAction("Save Last Capture…", self)
+        self.save_capture_action.triggered.connect(self.save_last_capture)
+        self.save_capture_action.setEnabled(False)
+        capture_menu.addAction(self.save_capture_action)
+
         # View menu — toggles for detachable/closable panes. Populated later
         # in __init__ once the dock widgets exist (via _wire_view_menu_dock_toggles).
         self.view_menu = QMenu("&View", self)
@@ -1544,7 +1527,7 @@ class TrafficGeneratorClient(
 
         # v0.5.18: menu restructured from 10 flat items into 3 tiers
         # (primary / diagnostics / advanced). Pre-v0.5.18 the menu had
-        # Quick Start Wizard + Make DPDK Ready as separate top-level
+        # Quick Start Wizard + Setup DPDK as separate top-level
         # items + 5 atomic actions cluttering the bottom — operator
         # confusion about which to pick was operator-reported. After:
         #
@@ -1578,8 +1561,8 @@ class TrafficGeneratorClient(
         dpdk_blast_flow_action = QAction("Blast a Flow...", self)
         dpdk_blast_flow_action.setToolTip(
             "Demo / smoke-test. Makes DPDK ready, then starts a "
-            "64-byte UDP flow at line rate on the bound NIC. One "
-            "click from a fresh server to packets flying. The "
+            "flow of 1500-byte UDP packets at line rate on the card "
+            "that you choose. The "
             "flow is ephemeral (server-side only, not in the "
             "Streams tab); the dialog has a Stop button."
         )
@@ -1595,7 +1578,7 @@ class TrafficGeneratorClient(
         dpdk_diagnostics_action.setToolTip(
             "Read-only DPDK status + verify. Two tabs:\n"
             "  • Status — what's installed (libdpdk / IOMMU / VFIO / "
-            "hugepages / per-NIC binding)\n"
+            "hugepages) and what each card needs\n"
             "  • Verify — check that DPDK binaries, drivers, and "
             "tx_worker are present and functional\n\n"
             "Doesn't change anything. Use Setup DPDK to fix issues."
@@ -1650,7 +1633,7 @@ class TrafficGeneratorClient(
         # MakeDpdkReadyDialog's inline prompt added in v0.5.15).
         # Two parallel entry points were a UX trap: operators ran
         # them standalone, IOMMU edited GRUB but didn't prompt for
-        # reboot, then Make DPDK Ready couldn't tell if the manual
+        # reboot, then Setup DPDK couldn't tell if the manual
         # IOMMU run had been completed → orchestrator misreported
         # IOMMU state. Removing them eliminates the divergence.
         #
@@ -1664,8 +1647,8 @@ class TrafficGeneratorClient(
         dpdk_load_modules_action.setToolTip(
             "modprobe vfio, vfio-pci, and vfio_iommu_type1 on the selected server. "
             "Useful when IOMMU is configured but kernel modules aren't loaded after "
-            "a fresh boot (e.g., custom kernel without auto-load rules). Make DPDK "
-            "Ready also runs this as part of Step 8."
+            "a fresh boot (e.g., custom kernel without auto-load rules). ★ Setup "
+            "DPDK also runs this when a card needs it."
         )
         dpdk_load_modules_action.triggered.connect(self.load_vfio_modules)
         dpdk_advanced_menu.addAction(dpdk_load_modules_action)
@@ -2007,11 +1990,7 @@ class TrafficGeneratorClient(
         of the v0.5.401 R-slice pattern (menu_actions.py) and v0.5.374
         E1 (DHCP restart async).
         """
-        from PyQt5.QtWidgets import (
-            QMessageBox, QInputDialog, QProgressDialog,
-        )
-        from PyQt5.QtCore import Qt, QThread, pyqtSignal
-        import requests
+        from PyQt5.QtWidgets import QMessageBox
 
         server_url = None
         try:
@@ -2029,15 +2008,24 @@ class TrafficGeneratorClient(
             return
 
         # Peek at count so the confirmation names a number.
-        count = None
-        try:
-            r = requests.get(
-                f"{server_url}/api/device/database/devices", timeout=5
-            )
-            if r.status_code == 200:
-                count = int(r.json().get("count") or 0)
-        except Exception:
+        def ask(data, err):
             count = None
+            if not err and data["_status_code"] == 200 and "count" in data:
+                count = int(data["count"] or 0)
+            self._confirm_clear_all_devices(server_url, count)
+
+        self._ask_server("Clear all devices", f"Counting the devices on {server_url}...",
+                         "GET", f"{server_url}/api/device/database/devices", ask,
+                         timeout=5)
+
+    def _confirm_clear_all_devices(self, server_url, count):
+        """The second half of Clear All Devices. ``count`` is None when the
+        server did not tell it."""
+        from PyQt5.QtWidgets import (
+            QMessageBox, QInputDialog, QProgressDialog,
+        )
+        from PyQt5.QtCore import Qt, QThread, pyqtSignal
+        import requests
 
         prompt = (
             f"This will remove <b>{count}</b> device(s) on "
@@ -2069,8 +2057,8 @@ class TrafficGeneratorClient(
             # (ok, http_status, data_dict_or_text, error_msg)
             done = pyqtSignal(bool, int, object, str)
 
-            def __init__(self, url, parent=None):
-                super().__init__(parent)
+            def __init__(self, url):
+                super().__init__()
                 self._url = url
 
             def run(self):
@@ -2106,7 +2094,7 @@ class TrafficGeneratorClient(
         progress.setAutoReset(False)
         progress.show()
 
-        worker = _ClearAllWorker(server_url, self)
+        worker = _ClearAllWorker(server_url)
         # Permanent keepalive (dodges the PyQt5 5.15 GC race, see
         # _keepalive_worker docstring in menu_actions.py).
         if hasattr(self, "_keepalive_worker"):
@@ -2200,17 +2188,23 @@ class TrafficGeneratorClient(
         """Open the RFC 2544 throughput test dialog from Tools menu."""
         try:
             from widgets.rfc2544_dialog import Rfc2544Dialog
-            # Pick the first online server's address; bail if none.
-            srv = next((s for s in getattr(self, "server_interfaces", [])
+            # The selected server, else the first one that is online.
+            chosen = self._get_selected_servers()
+            srv = next((s for s in chosen or getattr(self, "server_interfaces", [])
                         if s.get("online", True)), None)
             if not srv:
                 from PyQt5.QtWidgets import QMessageBox
                 QMessageBox.warning(
                     self, "No server online",
+                    f"{chosen[0].get('address')} is offline. Select a server that is "
+                    f"online for the RFC 2544 test." if chosen else
                     "Connect to a TGEN server before running the RFC 2544 test."
                 )
                 return
-            dlg = Rfc2544Dialog(self, server_url=str(srv.get("address") or ""))
+            address = str(srv.get("address") or "")
+            port = next((item.text(0).strip() for item in self.server_tree.selectedItems()
+                         if item.parent() and item.parent().text(1) == address), "")
+            dlg = Rfc2544Dialog(self, server_url=address, tx_iface=port)
             dlg.exec_()
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
@@ -2340,6 +2334,17 @@ class TrafficGeneratorClient(
         except Exception as e:
             from PyQt5.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Help unavailable", f"Could not open guide: {e}")
+
+    def _on_open_tab(self, name, for_streams, for_devices):
+        """Edit > Copy and Paste act on the tab that is open."""
+        tab = self.tab_widget.currentWidget()
+        if tab is self.streams_tab:
+            for_streams()
+        elif tab is self.devices_tab:
+            for_devices()
+        else:
+            self.statusBar().showMessage(
+                f"{name} works on the Streams and Devices tabs.", 5000)
 
     def copy_selected_device(self):
         """Copy the selected device - delegate to devices tab."""

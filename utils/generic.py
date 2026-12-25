@@ -123,9 +123,10 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     protocol_data = stream_data.get("protocol_data", {}) or {}
 
-    l2 = protocol_selection.get("L2", "Ethernet II")
-    l3 = protocol_selection.get("L3", "IPv4")
-    l4 = protocol_selection.get("L4", "UDP")
+    # A stream that does not come from the window can have them at the top only.
+    l2 = protocol_selection.get("L2") or stream_data.get("L2") or "Ethernet II"
+    l3 = protocol_selection.get("L3") or stream_data.get("L3") or "IPv4"
+    l4 = protocol_selection.get("L4") or stream_data.get("L4") or "UDP"
 
     # Base Ether - use provided MAC addresses (from increment lists) or fall back to lists/defaults
     # IMPORTANT: src_mac and dst_mac parameters take precedence - these are the incremented values
@@ -294,10 +295,6 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
             user_data = bytes.fromhex(payload_hex) if payload_hex else b""
         except Exception:
             user_data = b""
-
-        if stream_data.get("flow_tracking_enabled"):
-            sig = f"[{stream_data.get('stream_id')}]".encode()
-            user_data = sig + user_data
 
         if user_data:
             pkt /= Raw(load=user_data)

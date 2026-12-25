@@ -4,7 +4,8 @@ tables (BGP / OSPF / ISIS status columns).
 The tables used to call GET /api/device/database/devices/<id> (or
 /api/ospf/status/database/<id>) once per device or neighbor, on the UI
 thread, every 20-30 s, freezing the client for N x server-latency. Now one
-bulk GET runs in a QThread and the tables render from the cached rows.
+bulk GET per server runs in a QThread and the tables render from the cached
+rows. Each device is looked up in the rows of its own server.
 """
 from __future__ import annotations
 
@@ -13,7 +14,9 @@ import logging
 import time
 from typing import Any, Callable, Dict, Hashable, Optional, Tuple
 
-from PyQt5.QtCore import QObject, QThread, pyqtSignal
+from PyQt5.QtCore import QObject, QThread, QTimer, pyqtSignal
+
+from utils.devices_tab_rows import device_key
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +34,8 @@ _FETCH_TIMEOUT = 10
 _SERVER_ROW_CAP = 1000
 # Past the cap, per-device GETs for the rest stop after this long in all.
 _TAIL_DEADLINE_SEC = 15.0
+# How long the answer of one server waits for those of the others.
+_WAIT_MS = 500
 # A render skipped because a cell editor is open is retried this often.
 _DEFER_MS = 1000
 # Keyed re-renders keep the selection / scroll of these DevicesTab tables.
@@ -59,7 +64,9 @@ def _uses_protocol_tables(device: Dict[str, Any]) -> bool:
 
 
 def _row_key(table, row, cols):
-    return tuple(table.item(row, c).text() if table.item(row, c) else None for c in cols)
+    # Column 0 is the device: by its id, two servers can have one of the same name
+    return tuple(device_key(table, row) if c == 0 else table.item(row, c).text() if table.item(row, c) else None
+                 for c in cols)
 
 
 def _capture_view(table, cols):
@@ -169,76 +176,118 @@ class _SnapshotWorker(QThread):
         self.done.emit(out)
 
 
+class _ServerRows:
+    """What one server said last."""
+
+    def __init__(self):
+        self.rows: Dict[str, Dict[str, Any]] = {}
+        self.fetched_at: Optional[float] = None
+        self.stale = False
+        self.fail_streak = 0
+        self.worker: Optional[_SnapshotWorker] = None
+        self.discard_inflight = False
+        # Row-cap tail ids the last fetch didn't reach, in tail order: never
+        # seen -> PENDING; they go first, in that order, in the next fetch
+        # (so a tail longer than one deadline works as a ring, none starve).
+        self.pending_ids: set = set()
+        self.unreached: list = []
+
+    def is_fresh(self, max_age: float) -> bool:
+        return (not self.stale and self.fetched_at is not None
+                and time.monotonic() - self.fetched_at <= max_age)
+
+
 class DeviceDbSnapshot(QObject):
     """Owned by DevicesTab. All methods run on the UI thread."""
 
     def __init__(self, devices_tab):
         super().__init__(devices_tab)
         self._tab = devices_tab
-        self._server: Optional[str] = None
-        self._rows: Dict[str, Dict[str, Any]] = {}
-        self._fetched_at: Optional[float] = None
-        self._stale = False
-        self._fail_streak = 0
-        self._worker: Optional[_SnapshotWorker] = None
-        self._discard_inflight = False
+        self._of: Dict[str, _ServerRows] = {}       # by server address
+        self._home: Dict[str, str] = {}             # {device_id: its server}
         self._callbacks: Dict[Hashable, Callable[[], Any]] = {}
         self._delivering = False
         self._deferred: set = set()
-        # Row-cap tail ids the last fetch didn't reach, in tail order: never
-        # seen -> PENDING; they go first, in that order, in the next fetch
-        # (so a tail longer than one deadline works as a ring, none starve).
-        self._pending_ids: set = set()
-        self._unreached: list = []
+        self._late = QTimer(self)
+        self._late.setSingleShot(True)
+        self._late.timeout.connect(lambda: self._deliver(dict(self._callbacks)))
 
     def _server_url(self) -> Optional[str]:
         try:
-            return self._tab.get_server_url(silent=True)
+            return (self._tab.get_server_url(silent=True) or "").rstrip("/") or None
         except Exception:  # noqa: BLE001
             return None
 
+    def _servers(self) -> list:
+        """The selected server and those of the devices. Notes on the way
+        which server each device is on."""
+        selected, server_of = self._server_url(), getattr(self._tab, "_server_of", None)
+        self._home = {}
+        try:
+            for devs in (getattr(self._tab.main_window, "all_devices", None) or {}).values():
+                for d in devs if server_of else ():
+                    server = server_of(d) if isinstance(d, dict) and d.get("device_id") else None
+                    if server:
+                        self._home[d["device_id"]] = server.rstrip("/")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[DEVICE DB SNAPSHOT] servers of the devices: %s", exc)
+        return list(dict.fromkeys(([selected] if selected else []) + list(self._home.values())))
+
+    def _due(self, max_age: float) -> list:
+        """The servers to ask when the rows may be `max_age` old."""
+        return [server for server in self._servers()
+                if server not in self._of or not self._of[server].is_fresh(max_age)]
+
     def lookup(self, device_id) -> Tuple[str, Optional[Dict[str, Any]]]:
         """(PENDING|FOUND|MISSING, row). Never touches the network. PENDING
-        until the first fetch for the current server has landed."""
-        server = self._server_url()
+        until the first fetch from the device's server has landed."""
+        server = self._home.get(device_id) or self._server_url()
         if not server or not device_id:
             return MISSING, None
-        if self._fetched_at is None or server != self._server or device_id in self._pending_ids:
+        of = self._of.get(server)
+        if (of is None or of.fetched_at is None or device_id in of.pending_ids
+                or (of.stale and self._delivering)):    # not what was there before a write
             return PENDING, None
-        row = self._rows.get(device_id)
+        row = of.rows.get(device_id)
         return (FOUND, row) if row is not None else (MISSING, None)
 
     def rows(self) -> list:
-        """Every row of the current server's snapshot (empty while PENDING)."""
-        if self._fetched_at is None or self._server_url() != self._server:
-            return []
-        return list(self._rows.values())
+        """Every row of the selected server and, of the other ones, those of
+        the devices in this client (none while PENDING)."""
+        selected = self._server_url()
+        return [row for server, of in self._of.items() for did, row in of.rows.items()
+                if self._home.get(did, selected) == server]
 
     def is_fresh(self, max_age: float = FRESH_SEC) -> bool:
-        return (not self._stale and self._fetched_at is not None
-                and self._server_url() == self._server
-                and time.monotonic() - self._fetched_at <= max_age)
+        return bool(self._servers()) and not self._due(max_age)
 
     def is_fetching(self) -> bool:
-        return self._worker is not None
+        return any(of.worker is not None for of in self._of.values())
 
     def invalidate(self, forget_rows: bool = False) -> None:
         """Make the next render re-fetch. forget_rows: every device reads as
         MISSING until then (e.g. right after Clear All on the server)."""
-        self._stale = True
-        if forget_rows and self._fetched_at is not None:
-            self._rows = {}
-        if self._worker is not None:
-            # The fetch in flight started before the rows went stale.
-            self._discard_inflight = True
+        for of in self._of.values():
+            of.stale = True
+            if forget_rows:
+                of.rows = {}
+            if of.worker is not None:
+                # The fetch in flight started before the rows went stale.
+                of.discard_inflight = True
 
     def ensure_fresh(self, key: Hashable, callback: Callable[[], Any],
                      max_age: float = FRESH_SEC) -> None:
         """Call at the top of a table render: the caller renders now from the
         cache; if that is stale, a background fetch re-runs callback when it
         lands (by then the snapshot is fresh, so it doesn't fetch again)."""
-        if not self.is_fresh(max_age):
-            self.request_refresh(key, callback)
+        due = self._due(max_age)
+        if self._delivering:
+            # Two slow servers: when the second one answers, the rows of the
+            # first are old again. Asking anew each time would never end.
+            due = [server for server in due if server not in self._of or self._of[server].stale]
+        if due:
+            self._callbacks[key] = callback
+            self._start_fetch(due)
 
     def refresh_after_write(self, key: Hashable, callback: Callable[[], Any]) -> None:
         """After a server-side change (start/stop, apply): drop the cached rows'
@@ -250,14 +299,14 @@ class DeviceDbSnapshot(QObject):
         """refresh_after_write for several tables changed by ONE write: one
         invalidate, one fetch (separate calls would discard each other's)."""
         self.invalidate()
-        if not self._server_url():
+        servers = self._servers()
+        if not servers:
             # No server to fetch from: render now (devices read MISSING),
             # don't drop the renders with the callbacks.
             self._deliver(dict(renders))
             return
         self._callbacks.update(renders)
-        if self._worker is None:
-            self._start_fetch()
+        self._start_fetch(servers)
 
     def is_delivering(self) -> bool:
         """True while a render queued on a fetch (or a deferred retry) is running."""
@@ -272,42 +321,51 @@ class DeviceDbSnapshot(QObject):
 
         def _retry():
             self._deferred.discard(key)
-            if self._server_url() and (self._stale or self._worker is not None):
+            if any(self._of[server].stale or self._of[server].worker is not None
+                   for server in self._servers() if server in self._of):
                 # A write since, or a fetch in flight: render when it lands.
                 self.request_refresh(key, callback)
             else:
                 self._deliver({key: callback})
 
-        from PyQt5.QtCore import QTimer
         QTimer.singleShot(_DEFER_MS, _retry)
 
     def request_refresh(self, key: Hashable = None, callback: Optional[Callable[[], Any]] = None,
                         max_age: float = 0.0) -> None:
         """Fetch a new snapshot off the UI thread, then run callback on the UI
-        thread. One fetch in flight at a time; callbacks are keyed, so a burst
+        thread. One fetch in flight per server; callbacks are keyed, so a burst
         of requests re-renders each table once. If the snapshot is younger
         than max_age, run callback now instead."""
         if callback is not None and max_age > 0 and self.is_fresh(max_age):
             self._deliver({key if key is not None else callback: callback})
             return
-        if callback is not None:
-            self._callbacks[key if key is not None else callback] = callback
-        if self._worker is None:
-            self._start_fetch()
-
-    def _start_fetch(self) -> None:
-        server = self._server_url()
-        if not server:
+        servers = self._servers()
+        if not servers:
             self._callbacks.clear()
             return
-        want = []
+        if callback is not None:
+            self._callbacks[key if key is not None else callback] = callback
+        self._start_fetch(self._due(max_age) if max_age > 0 else servers)
+
+    def _start_fetch(self, servers) -> None:
+        """Ask these servers side by side, but none twice at a time."""
+        for server in [s for s, of in self._of.items() if of.worker is None and s not in self._servers()]:
+            del self._of[server]
+        for server in servers:
+            of = self._of.setdefault(server, _ServerRows())
+            if of.worker is None:
+                self._fetch(server, of)
+
+    def _fetch(self, server: str, of: _ServerRows) -> None:
+        want, selected = [], self._server_url()
         try:
             for devs in (getattr(self._tab.main_window, "all_devices", None) or {}).values():
                 want.extend(d["device_id"] for d in devs
-                            if isinstance(d, dict) and d.get("device_id") and _uses_protocol_tables(d))
+                            if isinstance(d, dict) and d.get("device_id") and _uses_protocol_tables(d)
+                            and self._home.get(d["device_id"], selected) == server)
         except Exception:  # noqa: BLE001
             pass
-        rank = {did: i for i, did in enumerate(self._unreached)}
+        rank = {did: i for i, did in enumerate(of.unreached)}
         want.sort(key=lambda did: rank.get(did, len(rank)))  # stable: missed ones first
         worker = _SnapshotWorker(server, want)
         worker.done.connect(self._on_done)
@@ -316,42 +374,48 @@ class DeviceDbSnapshot(QObject):
             keep(worker)
         except Exception:  # noqa: BLE001
             pass
-        self._worker = worker
+        of.worker = worker
         worker.start()
 
     def _on_done(self, out: Dict[str, Any]) -> None:
-        self._worker = None
-        if self._discard_inflight:
-            # Predates an invalidate(): fetch again; queued renders wait for it.
-            self._discard_inflight = False
-            self._start_fetch()
-            return
         server = out.get("server")
+        of = self._of.setdefault(server, _ServerRows())
+        of.worker = None
+        if of.discard_inflight:
+            # Predates an invalidate(): fetch again; queued renders wait for it.
+            of.discard_inflight = False
+            self._fetch(server, of)
+            return
         if out.get("ok"):
             rows = out.get("rows") or {}
             unreached = list(out.get("unreached") or ())
-            if server == self._server and not self._stale:
+            if not of.stale:
                 # Past the row cap and not reached this time: keep what we had
                 # (never rows from before an invalidate(), i.e. a write).
                 for did in unreached:
-                    if did not in rows and did in self._rows:
-                        rows[did] = self._rows[did]
-            self._pending_ids = {did for did in unreached if did not in rows}
-            self._unreached = unreached
-            self._rows = rows
-            self._fail_streak = 0
+                    if did not in rows and did in of.rows:
+                        rows[did] = of.rows[did]
+            of.pending_ids = {did for did in unreached if did not in rows}
+            of.unreached = unreached
+            of.rows = rows
+            of.fail_streak = 0
         else:
-            self._fail_streak += 1
+            of.fail_streak += 1
             # Rows known to predate a write (invalidate() since they landed) are
             # never repainted as current, even on a first, transient failure.
-            if (server != self._server or self._fail_streak > _KEEP_ROWS_ON_FAILURES
-                    or self._stale):
-                self._rows = {}
-                self._pending_ids = set()
+            if of.fail_streak > _KEEP_ROWS_ON_FAILURES or of.stale:
+                of.rows = {}
+                of.pending_ids = set()
             logger.debug("[DEVICE DB SNAPSHOT] fetch from %s failed: %s", server, out.get("error"))
-        self._server = server
-        self._fetched_at = time.monotonic()
-        self._stale = False
+        of.fetched_at = time.monotonic()
+        of.stale = False
+        if self.is_fetching():
+            # The others mostly answer at once: one render for all. A silent
+            # server holds nobody up, its devices are painted when it answers.
+            if not self._late.isActive():
+                self._late.start(_WAIT_MS)
+            return
+        self._late.stop()
         callbacks, self._callbacks = self._callbacks, {}
         self._deliver(callbacks)
 

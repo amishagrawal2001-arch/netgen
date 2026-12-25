@@ -178,24 +178,12 @@ def test_rx_worker_spawn_uses_systemd_scope():
     assert 'role="rx"' in above
 
 
-def test_tx_worker_multi_spawn_uses_systemd_scope():
-    src = (REPO / "utils" / "dpdk_tx_worker_multi.py").read_text()
-    popen_idx = src.find("subprocess.Popen")
-    assert popen_idx > 0
-    above = src[:popen_idx]
-    assert "from utils import systemd_scope" in above
-    # Multi-instance: each instance gets its own scope, so stream_id
-    # is `instance_id`, not the parent stream_id.
-    assert "stream_id=instance_id" in above
-
-
 def test_spawn_falls_back_when_systemd_run_missing():
     """The wrapper is import-guarded so a broken systemd_scope or
     missing module doesn't break the worker. Verify each spawn
     site has a try/except wrapper."""
     for rel in ("utils/dpdk_tx_worker.py",
-                "utils/dpdk_rx_worker.py",
-                "utils/dpdk_tx_worker_multi.py"):
+                "utils/dpdk_rx_worker.py"):
         src = (REPO / rel).read_text()
         idx = src.find("systemd_scope.build_systemd_run_prefix")
         assert idx > 0, f"{rel}: no scope call found"

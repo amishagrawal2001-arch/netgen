@@ -35,6 +35,7 @@ from utils.qthread_keepalive import keep as _keep_thread
 from utils.server_errors import response_reason
 from widgets.install_check_dialog import CANCEL, DPDK_ONLY, InstallCheckDialog
 from widgets.install_log_view import InstallLogView, InstallLogWindow
+from widgets.scroll_body import wheel_scrolls
 
 from PyQt5.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -2079,16 +2080,12 @@ class InstallServerDialog(QDialog):
         self._owner = owner
         self._default_url = default_server_url or ""
         self.setWindowTitle("Install / Upgrade Server")
-        # v0.5.40: bumped from 820x600 → 900x780 so the log_view
-        # below has visible room out of the box. Operator request:
-        # "increase the log text area vertical size, inside install/
-        # upgrade server dialog". Form fields above (auth + wheel
-        # picker + buttons) consume ~340px; the remaining ~440px
-        # comfortably shows ~36 lines at 11px monospace.
-        self.setMinimumSize(900, 780)
+        # It opens as high as the screen allows, for a long log, but can
+        # be made small enough for a laptop.
+        self.setMinimumSize(900, 600)
         # v0.5.428: open taller when the screen has room, so the whole
         # Fresh install form (flags included) fits without scrolling.
-        # The minimum stays 900x780 for small screens; there the form
+        # The minimum is for small screens; there the form
         # scrolls, but Install stays visible (fixed footer) and a
         # "More options below" cue shows that more is hidden.
         try:
@@ -2146,6 +2143,8 @@ class InstallServerDialog(QDialog):
         self.tabs.addTab(self._build_upgrade_tab(default_server_url),
                          "Upgrade running server")
         self.tabs.addTab(self._build_fresh_install_tab(), "Fresh install via SSH")
+        for area in (self._up_scroll, self._fresh_scroll):
+            wheel_scrolls(area)
         # v0.5.428: the tabs take the height their current page asks
         # for (the whole Fresh install form, see _FitScrollArea) and
         # the log takes every pixel beyond that, so the log grows with
@@ -2208,12 +2207,10 @@ class InstallServerDialog(QDialog):
 
         self.log_view = InstallLogView()
         # v0.5.40: setMinimumHeight floor + Expanding policy so the
-        # log area doesn't collapse to ~80px when the dialog is at
-        # its minimum size. ~25 lines at 11px monospace + line
-        # spacing fits in 280px. The widget still expands beyond
+        # log area doesn't collapse when the dialog is small (the
+        # floor is in resizeEvent). The widget expands beyond
         # that as the operator resizes the dialog (log_layout adds
         # it with stretch=1 via layout.addWidget(log_box, 1) below).
-        self.log_view.setMinimumHeight(280)
         self.log_view.setSizePolicy(
             QSizePolicy.Expanding, QSizePolicy.Expanding,
         )
@@ -2257,19 +2254,27 @@ class InstallServerDialog(QDialog):
     def _default_height(available_height: int) -> int:
         """v0.5.428: opening height for a screen with this much usable
         height: 980 when it fits (whole Fresh install form plus a log
-        taller than its floor), never below the 780 minimum."""
-        return max(780, min(980, int(available_height or 0) - 40))
+        taller than its floor), never below the 600 minimum."""
+        return max(600, min(980, int(available_height or 0) - 40))
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt override
+        """The log keeps 280 pixels (about 25 lines). Below a height of
+        830 it leaves the longest form of an upgrade its room, down to
+        about 10 lines."""
+        super().resizeEvent(event)
+        self.log_view.setMinimumHeight(max(140, min(280, self.height() - 550)))
 
     def _relayout_for_tab(self, _index=None) -> None:
         """v0.5.428: re-ask the tab pages for their height hints (see
         _FitScrollArea) after a tab switch or a form row appearing, so
         the space between the form and the log is shared again."""
-        w = getattr(self, "_fresh_scroll", None)
-        while w is not None:
-            w.updateGeometry()
-            if w is self.tabs:
-                break
-            w = w.parentWidget()
+        for name in ("_up_scroll", "_fresh_scroll"):
+            w = getattr(self, name, None)
+            while w is not None:
+                w.updateGeometry()
+                if w is self.tabs:
+                    break
+                w = w.parentWidget()
         self.tabs.updateGeometry()
 
     def _on_ctrl_return(self):
@@ -2295,8 +2300,17 @@ class InstallServerDialog(QDialog):
     # -- Tab 1: HTTP upgrade -------------------------------------------------
 
     def _build_upgrade_tab(self, default_url: str) -> QWidget:
+        # As on the other tab: the fields scroll when the window is short,
+        # the buttons below them stay.
+        self._up_scroll = _FitScrollArea()
+        self._up_scroll.setWidgetResizable(True)
+        self._up_scroll.setFrameShape(self._up_scroll.NoFrame)
         w = QWidget()
+        self._up_scroll.setWidget(w)
+        w.setAutoFillBackground(False)
+        self._up_scroll.viewport().setAutoFillBackground(False)
         form = QFormLayout(w)
+        form.setContentsMargins(0, 0, 0, 0)
 
         # Server URL — editable combobox seeded from ~/.netgen/chassis_history.json
         # (the same store Add TGEN Chassis uses). Operators who've already
@@ -2449,6 +2463,9 @@ class InstallServerDialog(QDialog):
         # cleanly. The dialog's overall layout shrinks to match,
         # eliminating the overlap the operator reported.
         self.up_ssh_enable_cb.toggled.connect(ssh_form_wrap.setVisible)
+        self._up_ssh_form = ssh_form_wrap
+        self.up_ssh_enable_cb.toggled.connect(
+            lambda: QTimer.singleShot(0, self._ssh_fields_toggled))
 
         form.addRow(ssh_box)
         # Used downstream to decide whether to actually invoke the SSH
@@ -2480,9 +2497,19 @@ class InstallServerDialog(QDialog):
         self.up_ssh_manual_btn.clicked.connect(self._start_ssh_upgrade_manual)
         btn_row.addWidget(self.up_btn)
         btn_row.addWidget(self.up_ssh_manual_btn)
-        form.addRow("", self._wrap_row(btn_row))
 
-        return w
+        page = QWidget()
+        page_layout = QVBoxLayout(page)
+        page_layout.addWidget(self._up_scroll, 1)
+        page_layout.addLayout(btn_row)
+        return page
+
+    def _ssh_fields_toggled(self) -> None:
+        """A moment later, as the page knows its new height only then."""
+        self._relayout_for_tab()
+        self.layout().activate()
+        if self._up_ssh_form.isVisible():
+            self._up_scroll.ensureWidgetVisible(self._up_ssh_form, 0, 4)
 
     @staticmethod
     def _wrap_row(layout) -> QWidget:

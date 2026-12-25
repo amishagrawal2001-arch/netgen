@@ -13,12 +13,52 @@ Split into two groups:
   for what it makes possible.
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
+
 import pytest
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# No test may use the home folder of the person who runs it: they wrote into the
+# license log there, and renewed the sign-in at the real license server. This
+# is before the first import of netgen, which looks the folder up once.
+if not os.environ.get("NETGEN_TEST_HOME"):
+    os.environ["NETGEN_TEST_HOME"] = tempfile.mkdtemp(prefix="netgen-test-home-")
+    atexit.register(shutil.rmtree, os.environ["NETGEN_TEST_HOME"], ignore_errors=True)
+os.environ["HOME"] = os.environ["NETGEN_TEST_HOME"]
+
+# No test may start a container on the computer that it runs on: with the
+# netgen-frr image there, one of them started a real privileged one.
+if not os.environ.get("NETGEN_TEST_DOCKER"):
+    try:
+        import docker.errors
+        from docker.models.containers import ContainerCollection
+    except ImportError:
+        pass
+    else:
+        def _no_container(_self, image, *_a, **_kw):
+            raise docker.errors.ImageNotFound(f"{image}: not in the tests")
+        ContainerCollection.run = ContainerCollection.create = _no_container
+
+
+@pytest.fixture(autouse=True)
+def _modules_put_back():
+    """Some tests load utils.frr_docker again with a made-up docker. The tests
+    after them patched one of the two modules, and the server used the other."""
+    names = ("docker", "docker.errors", "utils.frr_docker")
+    before = {name: sys.modules[name] for name in names if name in sys.modules}
+    yield
+    for name, module in before.items():
+        if sys.modules.get(name) is not module:
+            sys.modules[name] = module
+            package, _, attribute = name.rpartition(".")
+            if package:
+                setattr(sys.modules[package], attribute, module)
 
 
 # ──────────────────────────────────────────────────────────── path fixtures
@@ -54,6 +94,31 @@ def qapp():
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PyQt5.QtWidgets import QApplication
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def asks_at_once(monkeypatch):
+    """The stream dialog asks a server in a thread. Here the answer of
+    requests.get, which a test replaces, is there at once, and no server is
+    asked without that."""
+    import requests
+    from widgets.stream_dialog import AddStreamDialog
+
+    def nobody(url, *_a, **_kw):
+        raise ConnectionError("no server in this test")
+
+    def get(_self, url, on_ok, on_err=None, timeout=3.0):
+        try:
+            answer = requests.get(url, timeout=timeout)
+            problem = "" if answer.ok else "HTTP 500"
+        except Exception as exc:
+            problem = str(exc)
+        if not problem:
+            on_ok(dict(answer.json(), _status_code=200))
+        elif on_err:
+            on_err(problem)
+    monkeypatch.setattr(requests, "get", nobody)
+    monkeypatch.setattr(AddStreamDialog, "_stream_async_get", get)
 
 
 @pytest.fixture

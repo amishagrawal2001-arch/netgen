@@ -191,6 +191,9 @@ class SlowServer(FakeServer):
                 self.url = url
                 self.ask = (method, url[len(URL):], json)
 
+            def isRunning(self):
+                return any(worker is self for worker, _data in server.held)
+
             def start(self):
                 data = {"_status_code": 200, **server.answer(*self.ask)}
                 if self.ask[1] in server.hold:
@@ -341,15 +344,10 @@ def test_blast_a_flow_says_that_choosing_a_card_starts_traffic(
 @pytest.mark.parametrize("how", ["x", "escape", "button"])
 def test_closing_blast_a_flow_stops_the_flow(
         qapp, monkeypatch, how, answered):
-    import time
-
-    import requests
     from PyQt5.QtCore import Qt
     from PyQt5.QtTest import QTest
     import traffic_client.dpdk_menu_actions as menu_mod
     import widgets.dpdk_blast_flow_dialog as blast_mod
-    sent = []
-    monkeypatch.setattr(requests, "post", lambda url, **k: sent.append(url))
     server = SlowServer(INSTALLED, [NVIDIA])
     server.hold = () if answered else ("/api/traffic/start",)
     worker = server.worker()
@@ -366,12 +364,12 @@ def test_closing_blast_a_flow_stops_the_flow(
         QTest.keyClick(d, Qt.Key_Escape)
     else:
         d._close_btn.click()
-    time.sleep(0.1)
-    before = len(sent)
+    QTest.qWait(150)
+    # A stop that comes before the start would stop nothing.
+    assert server.paths().count("/api/traffic/stop") == answered
     server.let_go()             # the start is answered only now
-    time.sleep(0.1)
-    assert before == 1 and sent[0].endswith("/api/traffic/stop")
-    assert len(sent) == (1 if answered else 2)
+    QTest.qWait(250)
+    assert server.paths() == ["/api/traffic/start", "/api/traffic/stop"]
     d.deleteLater()
 
 
@@ -468,7 +466,7 @@ def test_the_bind_window_does_not_offer_an_nvidia_card(
     menu._get_selected_servers = lambda: [{"address": URL, "online": True}]
     shown, said = [], []
 
-    def window(found, _title):
+    def window(found, _title, _server):
         shown.append([c["name"] for c in found])
         return SimpleNamespace(exec=lambda: QDialog.Rejected)
     menu._create_interface_selection_dialog = window

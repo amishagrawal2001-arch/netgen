@@ -19,8 +19,8 @@ Tri-state:
 
 Polls ``/api/dpdk/status`` every 30 seconds on a slow timer; also
 exposes ``refresh()`` so e.g. the bind/unbind flow can poke it.
-Defensively quiet on HTTP failure — leaves the chip in its previous
-state and logs a debug line, never a modal.
+Quiet on HTTP failure: after one the chip keeps its state, after two in
+a row it goes grey and says so. Never a modal.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtWidgets import QLabel, QWidget
 
 from utils.dpdk_orchestrator import with_true_iommu
+from utils.qthread_keepalive import keep
 
 logger = logging.getLogger(__name__)
 
@@ -58,9 +59,8 @@ class _DpdkStatusFetchThread(QThread):
     payload_ready = pyqtSignal(dict)
     failed = pyqtSignal(str)
 
-    def __init__(self, full_url: str, parent: Optional[QWidget] = None,
-                 *, timeout_s: float = 5.0):
-        super().__init__(parent)
+    def __init__(self, full_url: str, *, timeout_s: float = 5.0):
+        super().__init__()
         self._url = full_url
         self._timeout_s = timeout_s
 
@@ -87,12 +87,12 @@ class DpdkReadinessChip(QLabel):
     """One-glance readiness indicator.
 
     v0.3.11: clicking the chip emits ``clicked`` so the host (main
-    window) can hook it up to open the Make DPDK Ready orchestrator.
+    window) can hook it up to open the Setup DPDK orchestrator.
     Cursor changes to pointing-hand to advertise the affordance —
     previously the chip looked clickable but did nothing.
     """
 
-    # Emitted on left-click. Host wires this to the Make DPDK Ready
+    # Emitted on left-click. Host wires this to the Setup DPDK
     # menu handler so a single chip click opens the fix flow.
     clicked = pyqtSignal()
 
@@ -116,6 +116,7 @@ class DpdkReadinessChip(QLabel):
         self._state = "gray"
         self._shown_url = ""    # the server that the chip shows
         self._asked_url = ""    # the server of the request that runs
+        self._failures = 0      # in a row
         # v0.4.7: in-flight fetch deduplication. Rapid TG-selection
         # changes (operator clicking through 4 TGs in 2 sec) used to
         # stack 4 synchronous fetches on the UI thread. Now refresh()
@@ -160,6 +161,7 @@ class DpdkReadinessChip(QLabel):
             # Never show the state of one server for another one.
             self._shown_url = url
             self._last_payload, self._state = {}, "gray"
+            self._failures = 0
             self._paint("gray", "DPDK: —", "Not known yet for this server.")
         if not url:
             self._paint("gray", "DPDK: —", "No server selected yet.")
@@ -179,15 +181,13 @@ class DpdkReadinessChip(QLabel):
         if self._fetch_in_flight is not None:
             return
 
-        thread = _DpdkStatusFetchThread(full_url, parent=self)
+        # Never a child of the chip: a thread that still runs when its
+        # parent goes ends the client.
+        thread = _DpdkStatusFetchThread(full_url)
+        keep(thread)
         thread.payload_ready.connect(self._on_async_payload)
         thread.failed.connect(self._on_async_failed)
-        # Self-cleanup. Both QThread cleanup AND clearing the dedup
-        # guard fire on the SAME `finished` signal — Qt delivers
-        # signal slots in connection order so deleteLater() runs
-        # after _clear_in_flight (which only touches the bool).
         thread.finished.connect(self._clear_in_flight)
-        thread.finished.connect(thread.deleteLater)
         self._fetch_in_flight = thread
         self._asked_url = url
         thread.start()
@@ -200,10 +200,10 @@ class DpdkReadinessChip(QLabel):
                 full_url, headers=_auth_headers(), timeout=5,
             )
         except Exception as exc:
-            logger.debug(f"[DPDK CHIP] fetch failed: {exc}")
+            self._failed(f"fetch failed: {exc}")
             return
         if r.status_code != 200:
-            logger.debug(f"[DPDK CHIP] HTTP {r.status_code}")
+            self._failed(f"HTTP {r.status_code}")
             return
         try:
             payload = with_true_iommu(r.json() or {})
@@ -218,10 +218,19 @@ class DpdkReadinessChip(QLabel):
             self._apply(payload)
 
     def _on_async_failed(self, reason: str) -> None:
-        """Slot — silent on failure, just like the pre-v0.4.7 sync
-        path. The chip holds its previous state so a flaky link
-        doesn't flap the colour back to gray."""
-        logger.debug(f"[DPDK CHIP] async fetch: {reason}")
+        """Slot — runs on UI thread when the worker got no answer."""
+        if self._asked_url == self._shown_url:
+            self._failed(reason)
+
+    def _failed(self, reason: str) -> None:
+        """One failure is a flaky link, and must not flap the colour. After
+        two in a row the old state is not true any more."""
+        logger.debug(f"[DPDK CHIP] {reason}")
+        self._failures += 1
+        if self._failures >= 2:
+            self._last_payload, self._state = {}, "gray"
+            self._paint("gray", "DPDK: no answer",
+                        f"{self._shown_url} does not say how DPDK is.")
 
     def _clear_in_flight(self) -> None:
         """Slot — runs on UI thread after the worker thread finishes
@@ -232,29 +241,10 @@ class DpdkReadinessChip(QLabel):
             self.refresh()      # the user picked another server meanwhile
 
     def stop(self) -> None:
-        """Stop the periodic poll and wait briefly for any in-flight
-        worker thread to finish. v0.4.7: previously stop() only
-        stopped the QTimer — any worker still running at chip
-        destruction time triggered Qt's "QThread destroyed while
-        still running" abort. Bounded 2-sec wait covers a normal
-        HTTP timeout; if the worker is stuck longer, we'd rather
-        emit one cleanup warning than block the app forever."""
+        """Stop the periodic poll. A request that still runs ends by
+        itself, it does not belong to the chip."""
         try:
             self._timer.stop()
-        except Exception:
-            pass
-        try:
-            t = self._fetch_in_flight
-            if t is not None:
-                # requestInterruption is advisory; the worker is just
-                # a one-shot HTTP fetch with a 5-sec request timeout,
-                # so we wait for natural completion. 2 sec is enough
-                # for a healthy fetch + comfortably under the 5-sec
-                # HTTP timeout for a stuck one.
-                if hasattr(t, "requestInterruption"):
-                    t.requestInterruption()
-                if hasattr(t, "wait"):
-                    t.wait(2000)
         except Exception:
             pass
 
@@ -269,10 +259,11 @@ class DpdkReadinessChip(QLabel):
     # ─────────────────────────────────────────────── internals
     def _apply(self, payload: Dict[str, Any]) -> None:
         self._last_payload = payload
+        self._failures = 0
         state, headline, tip = classify_dpdk_status(payload)
         self._state = state
         # v0.5.18: populate the shared TTL cache so the Diagnostics
-        # dialog / Make DPDK Ready / etc. can render instantly from
+        # dialog / Setup DPDK / etc. can render instantly from
         # the same data the chip just polled.
         try:
             from traffic_client.dpdk_menu_actions import cache_dpdk_status
@@ -286,7 +277,7 @@ class DpdkReadinessChip(QLabel):
 
     def mousePressEvent(self, ev):
         """v0.3.11: emit clicked on left-click so the host can
-        bridge to Make DPDK Ready. Right-click ignored — reserved
+        bridge to Setup DPDK. Right-click ignored — reserved
         for a future context menu (Refresh, Show details, etc).
         """
         if ev.button() == Qt.LeftButton:
@@ -324,12 +315,13 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
     never need them.
     """
     from utils.dpdk_orchestrator import (
-        ONLY_VFIO_CARDS, card_hint, missing_for_vfio_cards, part_state,
-        usable_cards, vfio_needed,
+        ONLY_VFIO_CARDS, card_hint, hugepages_in_use, missing_for_vfio_cards,
+        part_state, usable_cards, vfio_needed,
     )
     libdpdk = bool(payload.get("dpdk_installed"))
     tx_worker = bool(payload.get("tx_worker_exists"))
     hugepages = bool(payload.get("hugepages_configured"))
+    in_use = hugepages_in_use(payload)
     # Older servers do not send vfio_loaded; vfio-pci cannot be loaded
     # without it.
     payload = {**payload, "vfio_loaded": (
@@ -360,7 +352,7 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
 
     rows.append((
         "Hugepages",
-        f"ok ({payload.get('hugepages_available', 0)} × "
+        in_use or f"ok ({payload.get('hugepages_available', 0)} × "
         f"{payload.get('hugepage_size', '?')})" if hugepages else "not allocated"
     ))
     iommu_detail = payload.get("iommu_details") or ("on" if iommu else "off")
@@ -371,10 +363,8 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
                  else "not loaded"))
 
     # v0.3.11 fix #5: surface the bound-NIC count in the tooltip so
-    # operators know their bound NICs aren't lost — they're just
-    # invisible from psutil (and therefore the server tree) once
-    # vfio-pci owns them. The bound list IS available via Tools →
-    # DPDK → Status… and from /api/dpdk/interfaces.
+    # operators know their bound NICs aren't lost. Older servers do not
+    # list them among the ports of the server tree.
     interfaces = payload.get("interfaces") or []
     bound_count = sum(
         1 for i in interfaces
@@ -384,7 +374,7 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
     if bound_count:
         rows.append((
             "Bound NICs",
-            f"{bound_count} (not shown in Server tree — Tools→DPDK→Status)",
+            f"{bound_count} (listed in Tools → DPDK → Diagnostics)",
         ))
 
     # v0.5.18: lead with a one-line "what's missing" summary so
@@ -398,8 +388,8 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         missing_items.append("DPDK libs")
     if not tx_worker:
         missing_items.append("tx_worker")
-    if not hugepages:
-        missing_items.append("hugepages")
+    if not hugepages or in_use:
+        missing_items.append("free hugepages" if in_use else "hugepages")
     cards_wait = (missing_for_vfio_cards(payload)
                   if vfio_needed(payload) else [])
     missing_items += cards_wait
@@ -434,6 +424,11 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         return ("amber", "DPDK: degraded",
                 tip + "\n\nWithout hugepages no card can send with DPDK, "
                       "NVIDIA/Mellanox cards included.")
+    if in_use:
+        return ("amber", "DPDK: no free memory",
+                tip + "\n\nOther programs use all hugepages, so no DPDK "
+                      "stream can start. End one of them, or set more "
+                      "hugepages on the admin page of the server.")
     if interfaces and not usable_cards(interfaces):
         return ("amber", "DPDK: no usable card",
                 tip + "\n\nDPDK is installed, but it can use no card of "

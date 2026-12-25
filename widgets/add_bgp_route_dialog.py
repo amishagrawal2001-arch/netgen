@@ -2,6 +2,7 @@ import ipaddress
 import json
 import logging
 import requests
+from urllib.parse import quote
 
 from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
                              QLineEdit, QSpinBox, QGroupBox, QPushButton,
@@ -9,6 +10,9 @@ from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QFormLayout, QHBoxLayout,
                              QMessageBox, QHeaderView, QLabel, QCheckBox, QListWidget,
                              QListWidgetItem, QProgressDialog)
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
+
+from utils.devices_tab_background import in_background, tell
+from utils.server_errors import request_error_reason, response_reason
 
 logger = logging.getLogger(__name__)
 
@@ -117,10 +121,8 @@ class ManageRoutePoolsDialog(QDialog):
         self.route_pools = existing_pools or []  # List of {name, subnet, count} dicts
         self.server_url = server_url or "http://localhost:5051"
         self.save_worker = None
-        
-        # Load existing pools from database if server URL is provided
-        if self.server_url and not existing_pools:
-            self.load_pools_from_database()
+        self._closed = False
+        self.finished.connect(lambda _result: setattr(self, "_closed", True))
         
         # Main layout
         main_layout = QVBoxLayout()
@@ -215,12 +217,19 @@ class ManageRoutePoolsDialog(QDialog):
         self.pools_table.setColumnWidth(6, 180)  # Last Host IP (wider for IPv6)
         self.pools_table.setColumnWidth(7, 100)  # Actions
         self.pools_table.setSelectionBehavior(QTableWidget.SelectRows)
+        # What is typed into a cell is not saved
+        self.pools_table.setEditTriggers(QTableWidget.NoEditTriggers)
         
         pools_layout.addWidget(self.pools_table)
         main_layout.addWidget(pools_group)
         
         # Populate existing pools
         self.populate_pools_table()
+        
+        # What is going on with the server
+        self.state_label = QLabel()
+        self.state_label.setWordWrap(True)
+        main_layout.addWidget(self.state_label)
         
         # Dialog buttons
         button_box = QDialogButtonBox()
@@ -234,6 +243,17 @@ class ManageRoutePoolsDialog(QDialog):
         
         main_layout.addWidget(button_box)
         self.setLayout(main_layout)
+        
+        if self.server_url and not self.route_pools:
+            self.load_pools_from_database()
+    
+    def _asking(self, text):
+        """The server is asked: `text` says what, and nothing else can be asked
+        until _asking("")."""
+        self.state_label.setText(text)
+        for button in (self.add_pool_button, self.save_button, self.delete_selected_button,
+                       *(self.pools_table.cellWidget(row, 7) for row in range(self.pools_table.rowCount()))):
+            button.setEnabled(not text)
     
     def generate_host_ips(self, network, count):
         """Generate first and last host IPs from a network for the specified count."""
@@ -470,6 +490,7 @@ class ManageRoutePoolsDialog(QDialog):
         pool_entry = {
             "name": pool_name,
             "subnet": subnet,
+            "address_family": self._detect_address_family(subnet),
             "count": route_count,
             "first_host": str(first_host),
             "last_host": str(last_host),
@@ -520,12 +541,19 @@ class ManageRoutePoolsDialog(QDialog):
         
         # Remove button
         remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(lambda: self.remove_pool_row(row))
+        remove_btn.clicked.connect(lambda: self.remove_pool_row(self._row_of(remove_btn)))
         self.pools_table.setCellWidget(row, 7, remove_btn)
+    
+    def _row_of(self, button):
+        """Where the button is now: the rows below a removed one move up."""
+        for row in range(self.pools_table.rowCount()):
+            if self.pools_table.cellWidget(row, 7) is button:
+                return row
+        return -1
     
     def remove_pool_row(self, row):
         """Remove a pool from the table and database."""
-        if row < len(self.route_pools):
+        if 0 <= row < len(self.route_pools):
             pool_name = self.route_pools[row]["name"]
             
             # Ask for confirmation
@@ -536,52 +564,57 @@ class ManageRoutePoolsDialog(QDialog):
                                        QMessageBox.No)
             
             if reply == QMessageBox.Yes:
-                # Delete from database
-                try:
-                    response = requests.delete(f"{self.server_url}/api/bgp/pools/{pool_name}", timeout=10)
-                    if response.status_code == 200:
-                        logger.info(f"Successfully deleted pool '{pool_name}' from database")
-                        QMessageBox.information(self, "Pool Deleted", f"Route pool '{pool_name}' has been deleted from the database.")
+                self._delete_pools([row])
+    
+    def _delete_pools(self, rows):
+        """Delete the pools of these rows on the server, then here. One that the
+        server did not delete stays."""
+        # The rows below a removed one move up: a row is known by its button.
+        pools = [(self.pools_table.cellWidget(row, 7), self.route_pools[row]["name"]) for row in rows]
+        url, parent = f"{self.server_url}/api/bgp/pools", self.parent()
 
-                        # Remove from local table and list
-                        del self.route_pools[row]
-                        logger.debug(f"Removed pool '{pool_name}' from local table")
-                        self.pools_table.removeRow(row)
-                        
-                        # Rebuild pools list from table (in case row indices changed)
-                        types = self._increment_types()
-                        self.route_pools = []
-                        for i in range(self.pools_table.rowCount()):
-                            name = self.pools_table.item(i, 1).text()
-                            subnet = self.pools_table.item(i, 2).text()
-                            address_family = self.pools_table.item(i, 3).text().lower() if self.pools_table.item(i, 3) else "ipv4"
-                            count = int(self.pools_table.item(i, 4).text())
-                            first_host = self.pools_table.item(i, 5).text() if self.pools_table.item(i, 5) else ""
-                            last_host = self.pools_table.item(i, 6).text() if self.pools_table.item(i, 6) else ""
-                            self.route_pools.append({
-                                "name": name, 
-                                "subnet": subnet, 
-                                "address_family": address_family,
-                                "count": count,
-                                "first_host": first_host,
-                                "last_host": last_host,
-                                "increment_type": types.get(name, "host")
-                            })
-                        
-                    else:
-                        logger.error(f"Failed to delete pool '{pool_name}' from database: HTTP {response.status_code}")
-                        QMessageBox.warning(self, "Delete Failed", 
-                                          f"Failed to delete pool '{pool_name}' from database.\n\n"
-                                          f"Error: {response.text}")
-                        return  # Don't remove from local table if database delete failed
+        def ask():
+            answers = []
+            for _button, name in pools:
+                try:
+                    response = requests.delete(f"{url}/{quote(name, safe='')}", timeout=10)
+                    answers.append("" if response.status_code == 200 else response_reason(response))
                 except Exception as e:
-                    logger.error(f"Error deleting pool '{pool_name}' from database: {e}")
-                    QMessageBox.warning(self, "Delete Error", 
-                                      f"Error deleting pool '{pool_name}' from database.\n\n"
-                                      f"Error: {str(e)}")
-                    return  # Don't remove from local table if database delete failed
+                    answers.append(request_error_reason(e))
+                if answers[-1]:
+                    logger.error(f"Failed to delete pool '{name}' from database: {answers[-1]}")
+            return answers
+
+        def outcome(answers):
+            failed = [f"• {name}: {problem}" for (_, name), problem in zip(pools, answers) if problem]
+            if not failed:
+                return True, f"Deleted {len(pools)} route pool(s) from the table and the database."
+            return False, (f"Deleted {len(pools) - len(failed)} of {len(pools)} route pool(s).\n\n"
+                           "Not deleted:\n" + "\n".join(failed))
+
+        def forget(answers):
+            # In place: the main window can have the same list
+            gone = [name for (_, name), problem in zip(pools, answers) if not problem]
+            self.route_pools[:] = [pool for pool in self.route_pools if pool["name"] not in gone]
+
+        def answered(answers, _error):
+            forget(answers)
+            for (button, _), problem in zip(pools, answers):
+                if not problem:
+                    self.pools_table.removeRow(self._row_of(button))
+            self._asking("")
+            deleted, text = outcome(answers)
+            if deleted:
+                QMessageBox.information(self, "Route Pools Deleted", text)
             else:
-                return  # User cancelled
+                QMessageBox.warning(self, "Route Pools Not Deleted", text)
+
+        def closed(answers, _error):
+            forget(answers)
+            tell(parent, " ".join(outcome(answers)[1].split()))
+
+        self._asking(f"Deleting {len(pools)} route pool(s) on the server…")
+        in_background(self, ask, answered, closed=closed)
     
     def delete_selected_pools(self):
         """Delete multiple selected pools from the table and database."""
@@ -609,67 +642,8 @@ class ManageRoutePoolsDialog(QDialog):
                                    QMessageBox.No)
         
         if reply == QMessageBox.Yes:
-            deleted_count = 0
-            failed_deletions = []
-            
-            # Delete pools in reverse order to maintain row indices
-            for row, pool_name in reversed(selected_pools):
-                try:
-                    # Delete from database
-                    response = requests.delete(f"{self.server_url}/api/bgp/pools/{pool_name}", timeout=10)
-                    if response.status_code == 200:
-                        logger.info(f"Successfully deleted pool '{pool_name}' from database")
-                        deleted_count += 1
-                        
-                        # Remove from local table and list
-                        if row < len(self.route_pools):
-                            del self.route_pools[row]
-                        self.pools_table.removeRow(row)
-                        
-                    else:
-                        logger.error(f"Failed to delete pool '{pool_name}' from database: HTTP {response.status_code}")
-                        failed_deletions.append(f"{pool_name}: HTTP {response.status_code}")
-                        
-                except Exception as e:
-                    logger.error(f"Error deleting pool '{pool_name}' from database: {e}")
-                    failed_deletions.append(f"{pool_name}: {str(e)}")
-            
-            # Rebuild pools list from table
-            types = self._increment_types()
-            self.route_pools = []
-            for i in range(self.pools_table.rowCount()):
-                name = self.pools_table.item(i, 1).text()
-                subnet = self.pools_table.item(i, 2).text()
-                address_family = self.pools_table.item(i, 3).text().lower() if self.pools_table.item(i, 3) else "ipv4"
-                count = int(self.pools_table.item(i, 4).text())
-                first_host = self.pools_table.item(i, 5).text() if self.pools_table.item(i, 5) else ""
-                last_host = self.pools_table.item(i, 6).text() if self.pools_table.item(i, 6) else ""
-                self.route_pools.append({
-                    "name": name, 
-                    "subnet": subnet, 
-                    "address_family": address_family,
-                    "count": count,
-                    "first_host": first_host,
-                    "last_host": last_host,
-                    "increment_type": types.get(name, "host")
-                })
-            
-            # Show results
-            if failed_deletions:
-                QMessageBox.warning(self, "Partial Delete Success", 
-                                  f"Successfully deleted {deleted_count} out of {len(selected_pools)} pools.\n\n"
-                                  f"Failed deletions:\n" + "\n".join(f"• {failure}" for failure in failed_deletions))
-            else:
-                QMessageBox.information(self, "Delete Successful", 
-                                      f"Successfully deleted {deleted_count} route pool(s) from both local table and database.")
-        else:
-            return  # User cancelled
+            self._delete_pools([row for row, _ in selected_pools])
     
-    def _increment_types(self):
-        """{pool: "host" or "network"}: the table has no column for it, and
-        without it a pool of networks was saved as one of hosts."""
-        return {pool["name"]: pool.get("increment_type") or "host" for pool in self.route_pools}
-
     def populate_pools_table(self):
         """Populate table with existing pools."""
         self.pools_table.setRowCount(0)
@@ -684,35 +658,48 @@ class ManageRoutePoolsDialog(QDialog):
         return self.route_pools
     
     def load_pools_from_database(self):
-        """Load existing route pools from database."""
-        try:
-            response = requests.get(f"{self.server_url}/api/bgp/pools", timeout=10)
-            if response.status_code == 200:
-                data = response.json()
-                pools_data = data.get('pools', [])
-                
-                # Convert database format to dialog format
-                self.route_pools = []
-                for pool in pools_data:
-                    self.route_pools.append({
-                        'name': pool.get('name', ''),
-                        'subnet': pool.get('subnet', ''),
-                        'address_family': pool.get('address_family', 'ipv4'),
-                        'count': pool.get('count', 0),
-                        'first_host': pool.get('first_host', ''),
-                        'last_host': pool.get('last_host', ''),
-                        'increment_type': pool.get('increment_type') or 'host'
-                    })
-                
-                logger.info(f"Loaded {len(self.route_pools)} pools from database")
-            else:
-                logger.error(f"Failed to load pools from database: HTTP {response.status_code}")
-        except Exception as e:
-            logger.error(f"Error loading pools from database: {e}")
-            # Continue with empty pools list
+        """Fetch the pools that the server has."""
+        url = f"{self.server_url}/api/bgp/pools"
+
+        def ask():
+            response = requests.get(url, timeout=10)
+            if response.status_code != 200:
+                raise ValueError(response_reason(response))
+            return response.json().get('pools', [])
+
+        def answered(pools_data, error):
+            self._asking("")
+            if error is not None:
+                self.state_label.setText(
+                    f"The route pools could not be fetched: {request_error_reason(error)}. "
+                    "Close this window and open it again to try once more.")
+                return
+            # Convert database format to dialog format
+            self.route_pools[:] = [{
+                'name': pool.get('name', ''),
+                'subnet': pool.get('subnet', ''),
+                'address_family': pool.get('address_family', 'ipv4'),
+                'count': pool.get('count', 0),
+                'first_host': pool.get('first_host', ''),
+                'last_host': pool.get('last_host', ''),
+                'increment_type': pool.get('increment_type') or 'host'
+            } for pool in pools_data]
+            self.populate_pools_table()
+            logger.info(f"Loaded {len(self.route_pools)} pools from database")
+
+        self._asking("Fetching the route pools from the server…")
+        in_background(self, ask, answered)
     
     def save_both_local_and_database(self):
         """Save route pools both locally and to database."""
+        # Typed in, but 'Add Pool' was not clicked: take it along. When that
+        # does not work, it says why.
+        if self.pool_name_input.text().strip() or self.subnet_input.text().strip():
+            pools_before = len(self.route_pools)
+            self.add_pool_to_table()
+            if len(self.route_pools) == pools_before:
+                return
+        
         if not self.route_pools:
             QMessageBox.information(self, "No Pools", "No route pools to save.")
             return
@@ -723,7 +710,8 @@ class ManageRoutePoolsDialog(QDialog):
         self.progress_dialog.show()
         
         # Create and start worker thread for database save
-        self.save_worker = DatabaseSaveWorker(self.server_url, self.route_pools, self.route_pools)
+        self._asking("Saving the route pools on the server…")
+        self.save_worker = DatabaseSaveWorker(self.server_url, list(self.route_pools), self.route_pools)
         self.save_worker.progress.connect(self.progress_dialog.setValue)
         self.save_worker.finished.connect(self.on_save_finished)
         self.save_worker.start()
@@ -731,6 +719,9 @@ class ManageRoutePoolsDialog(QDialog):
     def on_save_finished(self, success, message):
         """Handle save completion."""
         self.progress_dialog.close()
+        if self._closed:        # the progress window was closed first
+            tell(self.parent(), " ".join(message.split()))
+            return
         
         if success:
             QMessageBox.information(self, "Save Successful", 

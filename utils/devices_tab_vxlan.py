@@ -25,7 +25,12 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.device_db_snapshot import FRESH_SEC
+from utils.devices_tab_background import in_background
+from utils.devices_tab_rows import device_key, keeps_view
+from utils.pending_apply import applied
 from utils.qicon_loader import qicon
+from utils.server_errors import request_error_reason, response_reason
+from utils.vxlan import tunnels_of
 
 
 class _OnShow(QObject):
@@ -83,6 +88,7 @@ class VXLANHandler:
             "Last Error",
         ]
         self.parent.vxlan_table = QTableWidget(0, len(table_headers))
+        self.parent.vxlan_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.vxlan_table.setHorizontalHeaderLabels(table_headers)
         self.parent.VXLAN_COL = {h: i for i, h in enumerate(table_headers)}
         self.parent.vxlan_table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -354,6 +360,7 @@ class VXLANHandler:
             self._timer.stop()
             self._monitoring_active = False
 
+    @keeps_view("vxlan")
     def refresh_vxlan_table(self):
         """Refresh the VXLAN status table from database and local memory."""
         try:
@@ -656,7 +663,8 @@ class VXLANHandler:
                         dev_id = device.get("device_id")
                         dev_name = device.get("device_name") or device.get("Device Name")
                         match_by_id = dev_id and dev_id in selected_device_ids
-                        match_by_name = dev_name and dev_name in selected_device_names
+                        # Two servers can have a device of the same name
+                        match_by_name = not dev_id and dev_name and dev_name in selected_device_names
                         if match_by_id or match_by_name:
                             filtered_devices.append(device)
                             logging.debug(f"[VXLAN TAB] Matched device: {dev_name} (id={dev_id}, match_by_id={match_by_id}, match_by_name={match_by_name})")
@@ -959,8 +967,7 @@ class VXLANHandler:
             
             for row in range(self.parent.vxlan_table.rowCount()):
                 # Check if this row belongs to the removed device
-                device_item = self.parent.vxlan_table.item(row, device_col_idx)
-                if device_item and device_item.text() == device_name:
+                if device_key(self.parent.vxlan_table, row, device_col_idx) == (device_id or device_name):
                     rows_to_remove.append(row)
                     logger.debug(f"[DEBUG VXLAN CLEANUP] Found VXLAN row {row} for device '{device_name}'")
             
@@ -1009,7 +1016,6 @@ class VXLANHandler:
                 continue
             
             tunnels_to_delete.append({
-                "row": row,
                 "device_id": device_id,
                 "device_name": device_name,
                 "vni": vni,
@@ -1035,74 +1041,98 @@ class VXLANHandler:
         if reply != QMessageBox.Yes:
             return
         
-        # Delete tunnels
-        server_url = self.parent.get_server_url(silent=True)
-        if not server_url:
-            from PyQt5.QtWidgets import QMessageBox
-            QMessageBox.warning(self.parent, "No Server", "Please select a server before deleting VXLAN tunnels.")
-            return
-        
-        deleted_count = 0
-        failed_count = 0
-        rows_to_remove = []  # Collect rows to remove after all deletions
-        
-        for tunnel_info in tunnels_to_delete:
-            try:
-                device_id = tunnel_info["device_id"]
-                device_name = tunnel_info["device_name"]
-                vni = tunnel_info["vni"]
-                vxlan_cfg = tunnel_info["vxlan_cfg"]
-                
-                logger.info(f"[VXLAN DELETE] Deleting tunnel: device={device_name}, VNI={vni}")
-                
-                # Call server API to remove the tunnel
-                response = requests.post(
-                    f"{server_url}/api/device/vxlan/remove",
-                    json={
-                        "device_id": device_id,
-                        "device_name": device_name,
-                        "vni": vni,
-                        "vxlan_config": vxlan_cfg
-                    },
-                    timeout=30
-                )
-                
-                if response.status_code == 200:
-                    result = response.json()
-                    if result.get("success"):
-                        logger.info(f"[VXLAN DELETE] Successfully deleted tunnel VNI {vni} for device {device_name}")
-                        deleted_count += 1
-                        
-                        # Remove tunnel from local device data
-                        self._remove_tunnel_from_local_device(device_id, device_name, vni)
-                        
-                        # Collect row for removal (remove in reverse order later)
-                        rows_to_remove.append(tunnel_info["row"])
-                    else:
-                        error_msg = result.get("error", "Unknown error")
-                        logger.error(f"[VXLAN DELETE] Failed to delete tunnel VNI {vni}: {error_msg}")
-                        failed_count += 1
-                else:
-                    error_msg = response.text or f"HTTP {response.status_code}"
-                    logger.info(f"[VXLAN DELETE] Server error deleting tunnel VNI {vni}: {error_msg}")
-                    failed_count += 1
-                    
-            except Exception as e:
-                logging.error(f"[VXLAN DELETE] Exception deleting tunnel: {e}")
-                failed_count += 1
-        
-        # Remove rows in reverse order to avoid index shifting
-        for row in sorted(rows_to_remove, reverse=True):
-            self.parent.vxlan_table.removeRow(row)
-        
-        # Show result
+        for tunnel in tunnels_to_delete:
+            # Its own server. (A row that only the selected server knows is
+            # from that one.)
+            device = self.parent._find_device(tunnel["device_id"])
+            tunnel["server_url"] = (self.parent._server_of(device) if device
+                                    else self.parent.get_server_url(silent=True))
+            tunnel["was"] = self._local_tunnel(device, tunnel["vni"])
+
+        self.parent.delete_vxlan_button.setEnabled(False)
+        shown = ", ".join(f"{t['device_name']} (VNI {t['vni']})" for t in tunnels_to_delete[:3])
+        in_background(
+            self.parent, lambda: [self._ask_server_to_remove_tunnel(t) for t in tunnels_to_delete],
+            lambda reasons, _error: self._tunnels_deleted(tunnels_to_delete, reasons),
+            doing=f"Deleting VXLAN tunnels on the server: {shown}{', …' if len(tunnels_to_delete) > 3 else ''}",
+            devices={t["device_id"] for t in tunnels_to_delete})
+
+    @staticmethod
+    def _ask_server_to_remove_tunnel(tunnel):
+        """In a thread. Returns "" when the server removed it, else why not."""
+        device_name, vni = tunnel["device_name"], tunnel["vni"]
+        logger.info(f"[VXLAN DELETE] Deleting tunnel: device={device_name}, VNI={vni}")
+        if not tunnel["server_url"]:
+            return "its server is not in this client"
+        try:
+            response = requests.post(
+                f"{tunnel['server_url']}/api/device/vxlan/remove",
+                json={
+                    "device_id": tunnel["device_id"],
+                    "device_name": device_name,
+                    "vni": vni,
+                    "vxlan_config": tunnel["vxlan_cfg"]
+                },
+                timeout=30
+            )
+            if response.status_code != 200:
+                logger.error(f"[VXLAN DELETE] Server error deleting tunnel VNI {vni}: HTTP {response.status_code}")
+                return response_reason(response)
+            result = response.json()
+            if result.get("success"):
+                return ""
+            logger.error(f"[VXLAN DELETE] Failed to delete tunnel VNI {vni}: {result.get('error')}")
+            return result.get("error") or "Unknown error"
+        except Exception as e:
+            logging.error(f"[VXLAN DELETE] Exception deleting tunnel: {e}")
+            return request_error_reason(e)
+
+    @staticmethod
+    def _local_tunnel(device, vni):
+        """What the user has set for a tunnel, and whether that waits for an
+        Apply. The other keys come from the server: a reload brings them."""
+        device = device or {}
+        tunnels = [[t["local_ip"], t["remote_peers"], t["udp_port"], t["vlan_id"],
+                    "/".join(filter(None, (t["bridge_svi_ip"], t["bridge_svi_subnet"])))]
+                   for t in tunnels_of(device.get("vxlan_config")) if str(t["vni"]) == str(vni)]
+        return tunnels, f"VXLAN/{vni}" in str(device.get("_needs_apply")).split()
+
+    def _tunnels_deleted(self, tunnels, reasons):
+        """The server has answered for each of `tunnels`: "" or why it was not
+        removed. Returns what shows the result."""
+        self.parent.delete_vxlan_button.setEnabled(True)
+        gone, problems = set(), []
+        for tunnel, reason in zip(tunnels, reasons):
+            device_id, device_name, vni = tunnel["device_id"], tunnel["device_name"], tunnel["vni"]
+            if reason:
+                problems.append(f"{device_name}: {reason}")
+                continue
+            gone.add((device_id, vni))
+            device = self.parent._find_device(device_id)
+            # Not one that was changed or added again meanwhile
+            if self._local_tunnel(device, vni) == tunnel["was"]:
+                self._remove_tunnel_from_local_device(device_id, device_name, vni)
+                if device:
+                    applied(device, "VXLAN", [vni])
+        deleted_count, failed_count = len(gone), len(problems)
+
+        table = self.parent.vxlan_table
+        for row in reversed(range(table.rowCount())):
+            of_row = next((item.data(Qt.UserRole) for column in range(table.columnCount())
+                           if (item := table.item(row, column)) and isinstance(item.data(Qt.UserRole), dict)), {})
+            if (of_row.get("device_id"), of_row.get("vni")) in gone:
+                table.removeRow(row)
+
+        return lambda: self._tell_tunnels_deleted(deleted_count, failed_count, problems)
+
+    def _tell_tunnels_deleted(self, deleted_count, failed_count, problems):
         from PyQt5.QtWidgets import QMessageBox
         if deleted_count > 0 and failed_count == 0:
             QMessageBox.information(self.parent, "Success", f"Successfully deleted {deleted_count} VXLAN tunnel(s).")
         elif deleted_count > 0:
-            QMessageBox.warning(self.parent, "Partial Success", f"Deleted {deleted_count} tunnel(s), but {failed_count} failed.")
+            QMessageBox.warning(self.parent, "Partial Success", f"Deleted {deleted_count} tunnel(s), but {failed_count} failed.\n\n" + "\n".join(problems))
         else:
-            QMessageBox.critical(self.parent, "Error", f"Failed to delete {failed_count} tunnel(s).")
+            QMessageBox.critical(self.parent, "Error", f"Failed to delete {failed_count} tunnel(s).\n\n" + "\n".join(problems))
         
         # Refresh VXLAN table and interface list
         if deleted_count > 0:
@@ -1145,7 +1175,7 @@ class VXLANHandler:
             # Find the device in local data
             for iface, device_list in self.parent.main_window.all_devices.items():
                 for device in device_list:
-                    if device.get("device_id") == device_id or device.get("Device Name") == device_name:
+                    if (device.get("device_id") or device.get("Device Name")) == (device_id or device_name):
                         vxlan_config = device.get("vxlan_config", {})
                         
                         # Parse if string

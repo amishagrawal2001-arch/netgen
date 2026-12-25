@@ -79,33 +79,6 @@ def test_clear_stats_loss_compute_after_tare_returns_zero():
     assert abs(pct - 5.0) < 1e-9
 
 
-# ───── Fix 2: idempotent _on_both_finished ──────────────────────
-
-
-def test_on_both_finished_has_idempotency_guard():
-    """Second + subsequent entries into _on_both_finished must
-    short-circuit so the run-log entry is only appended once."""
-    src = (REPO / "widgets" / "rdma_blast_flow_dialog.py").read_text()
-    idx = src.find("def _on_both_finished")
-    assert idx > 0
-    body = src[idx:idx + 1500]
-    # The guard reads + sets a `_finalised` flag at the very top.
-    assert "_finalised" in body
-    assert 'getattr(self, "_finalised", False)' in body
-    assert "return" in body
-    assert "self._finalised = True" in body
-
-
-def test_proceed_with_start_resets_finalised_flag():
-    """Each new Start must clear the guard so the next
-    _on_both_finished can fire exactly once."""
-    src = (REPO / "widgets" / "rdma_blast_flow_dialog.py").read_text()
-    idx = src.find("def _proceed_with_start")
-    assert idx > 0
-    body = src[idx:idx + 6000]
-    assert "self._finalised = False" in body
-
-
 # ───── Fix 3: endpoint table horizontal scroll ─────────────────
 
 

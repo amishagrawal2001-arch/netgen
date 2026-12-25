@@ -1,7 +1,7 @@
 """v0.3.2 — DPDK closing-pass: tx_worker stdout reader + shell guards.
 
 Three pins:
-  * The Python `tx_worker` launcher uses `select.select()` to wait
+  * The Python `tx_worker` launcher uses `select.poll()` to wait
     for stdout data with a timeout, so the worker thread can see
     `stop_event` between read attempts. Pre-v0.3.2 the blocking
     `for line in proc.stdout:` loop could park the thread
@@ -42,7 +42,7 @@ def test_v0_3_2_tx_worker_imports_select():
 
 def test_v0_3_2_tx_worker_uses_select_not_blocking_iter():
     """The blocking `for line in proc.stdout:` loop must be GONE
-    and replaced with a `select.select(...)`-based poll inside a
+    and replaced with a poll with a timeout inside a
     `while True:` so the loop can check `stop_event` and
     `proc.poll()` between reads."""
     src = TX_WORKER.read_text()
@@ -57,11 +57,13 @@ def test_v0_3_2_tx_worker_uses_select_not_blocking_iter():
         "blocking `for line in proc.stdout:` iteration must be "
         "removed — v0.3.2 stdout-reader refactor regressed"
     )
-    # New idiom present.
-    assert "select.select(" in src, (
-        "v0.3.2 expected a select.select(...) call in the stdout "
+    # New idiom present. poll(), not select(): that fails for a file number
+    # above 1023.
+    assert "if _has_output(_POLL_TIMEOUT_S):" in src, (
+        "v0.3.2 expected a wait with a timeout in the stdout "
         "reader path"
     )
+    assert "poller.poll(seconds * 1000)" in src
 
 
 def test_v0_3_2_tx_worker_loop_checks_stop_event_and_poll():
@@ -71,7 +73,7 @@ def test_v0_3_2_tx_worker_loop_checks_stop_event_and_poll():
     src = TX_WORKER.read_text()
     # Find the launch_with_tracker function body (or whichever
     # function contains the new reader).
-    idx_select = src.find("select.select(")
+    idx_select = src.find("if _has_output(_POLL_TIMEOUT_S):")
     assert idx_select != -1
     # Look at the ~1000 chars around the select call for the two
     # required state checks.

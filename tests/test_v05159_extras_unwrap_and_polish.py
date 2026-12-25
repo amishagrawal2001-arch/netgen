@@ -50,74 +50,6 @@ SRC_BLAST = (REPO / "widgets" / "rdma_blast_flow_dialog.py").read_text()
 SRC_TOPO = (REPO / "widgets" / "rdma_topology_dialog.py").read_text()
 
 
-# ───── #1: extras unwrap data["job"] ─────────────────────────────────────
-
-
-def test_on_extra_job_resp_unwraps_job_envelope():
-    """The /api/rdma/perftest/job/<id> response is wrapped as
-    {"job": {...}}. Pre-v0.5.159 read .get("finished_at")
-    directly — that's always None, so extras never transitioned
-    to finished."""
-    body = _extract_method(SRC_BLAST, "_on_extra_job_resp")
-    assert 'job = data.get("job") or {}' in body
-    assert 'job.get("finished_at")' in body
-    # And the final stats come from the unwrapped dict, not data.
-    assert 'job.get("returncode")' in body
-    assert 'job.get("final_bw_avg_gbps")' in body
-    assert 'job.get("final_msg_rate_mpps")' in body
-
-
-def test_on_extra_job_resp_no_longer_reads_data_directly():
-    """Once unwrapped, `data.get(...)` for the wire-format fields
-    is gone (it was always returning None). Strip docstrings +
-    comments before checking — those naturally mention the old
-    bug strings."""
-    code = _strip_doc_and_comments(
-        _extract_method(SRC_BLAST, "_on_extra_job_resp"))
-    assert 'data.get("finished_at")' not in code
-    assert 'data.get("returncode")' not in code
-
-
-# ───── #2: undo v0.5.157 _host_info_cache reset ──────────────────────────
-
-
-def test_blast_proceed_with_start_no_longer_wipes_host_info_cache():
-    code = _strip_doc_and_comments(
-        _extract_method(SRC_BLAST, "_proceed_with_start"))
-    assert "self._host_info_cache = None" not in code
-
-
-def test_topology_proceed_with_topology_start_no_longer_wipes_cache():
-    code = _strip_doc_and_comments(
-        _extract_method(SRC_TOPO, "_proceed_with_topology_start"))
-    assert "self._host_info_cache = {}" not in code
-    assert "self._host_info_cache = None" not in code
-
-
-def test_blast_close_event_no_longer_wipes_host_info_cache():
-    code = _strip_doc_and_comments(_extract_method(SRC_BLAST, "closeEvent"))
-    assert "self._host_info_cache = None" not in code
-
-
-def test_topology_close_event_no_longer_wipes_host_info_cache():
-    code = _strip_doc_and_comments(_extract_method(SRC_TOPO, "closeEvent"))
-    assert "self._host_info_cache = {}" not in code
-
-
-# ───── #3: topology fallback warning no longer crashes ──────────────────
-
-
-def test_topology_fallback_warning_uses_status_label_not_stats_view():
-    """`_stats_view` doesn't exist on the topology dialog. The
-    v0.5.158 code would AttributeError if the fallback path
-    fired. Redirected to `_set_status_error` (which writes the
-    operator-visible status label)."""
-    code = _strip_doc_and_comments(
-        _extract_method(SRC_TOPO, "_start_pair_extra_workers"))
-    assert "self._stats_view.append" not in code
-    assert "self._set_status_error(" in code
-
-
 # ───── #4: UI polish ────────────────────────────────────────────────────
 
 
@@ -169,32 +101,7 @@ def test_blast_stats_view_auto_scrolls():
     assert "def _scroll_stats_to_bottom(" in SRC_BLAST
 
 
-def test_blast_stats_view_height_bumped():
-    """Bumped 280 → 320 so the [client] done row stays visible
-    after the running-tick spam."""
-    assert "self._stats_view.setMinimumHeight(280)" not in SRC_BLAST
-    assert "self._stats_view.setMinimumHeight(320)" in SRC_BLAST
-
-
-# ───── helpers ──────────────────────────────────────────────────────────
-
-
-def _strip_doc_and_comments(body: str) -> str:
-    """Strip triple-quoted docstrings and `#` comments — these
-    naturally mention the historical-bug strings the live code
-    no longer contains."""
-    no_doc = re.sub(r'""".*?"""', "", body, flags=re.DOTALL)
-    return "\n".join(
-        ln for ln in no_doc.splitlines() if not ln.lstrip().startswith("#")
-    )
-
-
-def _extract_method(src: str, name: str) -> str:
-    pat = re.compile(
-        rf"(    )?def {re.escape(name)}\s*\([^)]*\)[^:]*:[^\n]*\n"
-        rf"(?:.*?(?=\n(?:    )?def \w|\nclass \w|\Z))",
-        flags=re.DOTALL,
-    )
-    m = pat.search(src)
-    assert m is not None, f"def {name}(...) not found"
-    return m.group(0)
+def test_blast_stats_view_scrolls_to_the_newest_line():
+    """So the [client] done row stays visible after the running-tick spam,
+    also where the screen has no room for a high view."""
+    assert "self._stats_view.textChanged.connect(self._scroll_stats_to_bottom)" in SRC_BLAST

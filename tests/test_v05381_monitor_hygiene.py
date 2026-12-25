@@ -251,7 +251,7 @@ def test_u3_deque_replaces_grow_then_halve():
 
 def test_u3_on_pkt_evicts_via_deque():
     src = _read("multithreaded_traffic_gen.py")
-    _idx = src.index("def on_pkt(_pkt):")
+    _idx = src.index("def on_pkt(_pkt, sniffer_no=0):")
     body = src[_idx:_idx + 2000]
     assert "len(_seen_seqs_order) == _SEQ_CAP" in body
     assert "_seen_seqs_set.discard(_oldest)" in body

@@ -1,0 +1,109 @@
+"""What the DPDK receiver (rx_worker.c) counts. The real program runs with the
+stand-in for DPDK and the card in dpdk_standin/."""
+import signal
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dpdk_workers  # noqa: E402
+from dpdk_workers import receive, udp_frame  # noqa: E402
+
+pytestmark = pytest.mark.skipif(not dpdk_workers.COMPILER, reason="no C compiler here")
+FLOWS = [udp_frame(64, src_port=port) for port in range(1000, 1200)]
+LONG = [udp_frame(size) for size in (64, 1518, 1600, 2048, 2049, 9000, 9230)] * 10
+
+
+def configured(run):
+    return [line for line in run.log if line.startswith("configure ")]
+
+
+@pytest.mark.parametrize("card, rss", (("mlx5", "3afbc"), ("bnxt", "d34"), ("intel", "38d34")))
+def test_it_starts_on_cards_with_fewer_kinds_of_rss(card, rss):
+    """It asked every card for all that NVIDIA cards can do, and ended."""
+    run = receive(FLOWS, dict(card=card), queues=4).stop(after=1.2)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200, run.err
+    line, = configured(run)
+    assert line.startswith("configure rxq=4 ") and f" mq=1 rss={rss} " in line
+
+
+def test_it_asks_for_no_more_than_the_card_has():
+    """1024 descriptors and no RSS, 4 queues instead of 8, and 1 queue."""
+    runs = {name: receive(FLOWS, card, queues=8) for name, card in (
+        ("plain", dict(card="plain")), ("few", dict(queues=4)), ("one", dict(card="bnxt", queues=1)))}
+    for name, run in runs.items():
+        assert run.stop(after=0.4).rc == 0 and run.summary["rx_pkts"] == 200, (name, run.err)
+        queues = {"plain": 1, "few": 4, "one": 1}[name]
+        assert configured(run)[0].startswith(f"configure rxq={queues} ")
+        assert f"rx-queues=8 clamped to {queues}\n" in run.err
+
+
+def test_a_queue_that_no_core_reads_is_not_used():
+    """Its packets were missing in the count."""
+    run = receive(FLOWS, queues=4, lcores=3).stop(after=1.2)
+    assert run.summary["rx_pkts"] == 200 and configured(run)[0].startswith("configure rxq=2 ")
+
+
+@pytest.mark.parametrize("card", (
+    dict(card="mlx5"), dict(card="mlx5", old_mlx5=1), dict(card="bnxt"), dict(card="intel"), dict(card="plain")))
+def test_long_frames_are_counted(card):
+    """Those above 1518 bytes were shown as lost although they came."""
+    run = receive(LONG, card).stop(after=1.2)
+    assert run.rc == 0 and run.err.count("not counted") == 0
+    assert (run.summary["rx_pkts"], run.summary["hw_ierrors"]) == (70, 0)
+    assert run.summary["rx_bytes"] == sum(map(len, LONG))
+    assert run.log[-1] == "cleanup linux_mtu=1500"          # as before
+
+
+def test_the_mtu_of_linux_is_put_back():
+    for card in (dict(linux_mtu=9000), dict(linux_mtu=9500), dict(linux_mtu=9000, old_mlx5=1)):
+        run = receive(LONG, card).stop(after=0.4)
+        assert run.summary["rx_pkts"] == 70
+        assert run.log[-1] == f"cleanup linux_mtu={card['linux_mtu']}"
+
+
+def test_not_when_somebody_else_has_changed_it():
+    run = receive(LONG, dict(linux_mtu=2000, mtu_lost=0.3)).stop(after=0.8)
+    assert run.log[-1] == "cleanup linux_mtu=1500"
+
+
+@pytest.mark.parametrize("card, long_ones", (
+    (dict(max_mtu=1500), 0), (dict(keeps_mtu=1), 0), (dict(keeps_mtu=1, old_mlx5=1), 0),
+    (dict(keeps_mtu=1, linux_mtu=9000), 4), (dict(card="intel", max_mtu=1500), 0),
+    (dict(card="intel", max_mtu=2000), 1)))
+def test_a_card_that_refuses_long_frames_counts_the_others(card, long_ones):
+    run = receive(LONG, card).stop(after=0.6)
+    assert run.rc == 0, run.err
+    assert run.summary["rx_pkts"] == 10 * (2 + long_ones)
+    assert run.log[-1] == f"cleanup linux_mtu={card.get('linux_mtu', 1500)}"
+    assert ("not counted" in run.err) == (long_ones == 0)
+
+
+def test_long_frames_leave_memory_for_the_sender():
+    """The buffers for them take three times as much. With few huge pages the
+    sender, which starts later, would not get its own."""
+    runs = {mb: receive(LONG, dict(memory_mb=mb), queues=2) for mb in (150, 300)}
+    pools = {}
+    for mb, run in runs.items():
+        run.stop(after=0.6)
+        pools[mb], = [line for line in run.log if line.startswith("pool ")]
+    assert pools[150] == "pool rxmbuf n=16382 room=2176"
+    assert pools[300] == "pool rxmbuf_jumbo n=10238 room=10368"
+    assert runs[150].summary["rx_pkts"] == 20 and runs[300].summary["rx_pkts"] == 70
+    assert "too few free huge pages for long frames\nframes above 1518 bytes are not counted" in runs[150].err
+
+
+@pytest.mark.parametrize("sig", (signal.SIGINT, signal.SIGTERM))
+def test_a_stop_cleans_up_and_gives_the_last_count(sig):
+    run = receive(FLOWS).stop(after=0.5, sig=sig)
+    assert run.rc == 0 and run.summary["rx_pkts"] == 200
+    assert run.log[-3:] == ["set_mtu 1500", "close", "cleanup linux_mtu=1500"]
+
+
+def test_the_filter_counts_its_own_packets():
+    frames = [udp_frame(64), udp_frame(64, dst_port=5), udp_frame(9000, vlan=7), udp_frame(64, vlan=8)] * 10
+    runs = [receive(frames, vlan=7), receive(frames, dst_port=5)]
+    for run in runs:
+        summary = run.stop(after=0.6).summary
+        assert (summary["rx_pkts"], summary["matched_pkts"]) == (40, 10)

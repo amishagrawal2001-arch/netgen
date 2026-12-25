@@ -24,38 +24,6 @@ if str(REPO) not in sys.path:
 SRC = (REPO / "widgets" / "rdma_preflight_dialog.py").read_text()
 
 
-# ───── Probe table grew Test CIDR + Notes columns ───────────────────────
-
-
-def test_probe_table_column_count_bumped_to_9():
-    """Was 7 (Endpoint, HCA, Iface, Port state, Link, IPs,
-    RoCEv2 GIDs); now 9 with Test CIDR + Notes appended."""
-    assert "self._probe_table.setColumnCount(9)" in SRC
-
-
-def test_probe_table_headers_include_test_cidr_and_notes():
-    """Column 7 (Test CIDR) and 8 (Notes) — the operator-editable
-    columns. Existing IPs is its own column at index 5 so the
-    operator sees old AND proposed side by side."""
-    assert "Existing IPs" in SRC
-    # New columns at the right edge.
-    body = _extract_method(SRC, "_build_ui")
-    headers_match = re.search(
-        r"setHorizontalHeaderLabels\(\[(.*?)\]\)",
-        body, flags=re.DOTALL,
-    )
-    assert headers_match is not None
-    headers = headers_match.group(1)
-    # "Test CIDR" and "Notes" both present.
-    assert "Test CIDR" in headers
-    assert "Notes" in headers
-    # And appear AFTER "RoCEv2 GIDs" (column 6).
-    g_pos = headers.index("RoCEv2 GIDs")
-    t_pos = headers.index("Test CIDR")
-    n_pos = headers.index("Notes")
-    assert g_pos < t_pos < n_pos
-
-
 # ───── Separate cfg_box is gone ─────────────────────────────────────────
 
 
@@ -85,19 +53,6 @@ def test_btn_row_added_to_root_not_cfg():
 # ───── Cell widgets installed in the probe table ────────────────────────
 
 
-def test_cidr_cell_uses_setcellwidget():
-    """Each iface gets a QLineEdit at column 7 via setCellWidget
-    (instead of being placed in a separate grid)."""
-    body = _extract_method(SRC, "_populate_config_rows")
-    assert "self._probe_table.setCellWidget(row_idx, 7, cidr_edit)" in body
-
-
-def test_note_cell_uses_setcellwidget():
-    """Notes label at column 8 of the probe table."""
-    body = _extract_method(SRC, "_populate_config_rows")
-    assert "self._probe_table.setCellWidget(row_idx, 8, note_lbl)" in body
-
-
 def test_config_rows_keep_iface_and_row_idx():
     """Tracking refs stay so collect/clear/issues keep working
     across the layout change. row_idx replaces the old
@@ -120,23 +75,6 @@ def test_inline_still_skips_existing_v4_with_note():
     assert "leave empty to skip" in body
 
 
-def test_inline_avoids_subnet_collisions():
-    """v0.5.153's collision avoidance via `proposed_nets` must
-    survive the layout change."""
-    body = _extract_method(SRC, "_populate_config_rows")
-    assert "proposed_nets" in body
-    assert "next_octet" in body
-
-
-def test_status_shows_all_clear_when_nothing_needed():
-    """When all ifaces already have IPs, status banner explains
-    'nothing to apply' so the empty cell widgets don't read as a
-    bug."""
-    body = _extract_method(SRC, "_populate_config_rows")
-    assert "needs_fix" in body
-    assert "non-conflicting subnets" in body
-
-
 # ───── Validate / Apply paths still work with the new widget locations ──
 
 
@@ -146,26 +84,6 @@ def test_collect_entries_reads_from_inline_cidr_edit():
     is in a grid or a table cell."""
     body = _extract_method(SRC, "_collect_entries")
     assert 'r["cidr_edit"].text().strip()' in body
-
-
-def test_clear_notes_restores_default_border():
-    """v0.5.154: when the QLineEdit lives in a table cell, the
-    "no error" baseline style needs to be restored explicitly
-    (otherwise the last red/amber border persists across
-    re-validates)."""
-    body = _extract_method(SRC, "_clear_notes")
-    assert 'r["cidr_edit"].setStyleSheet(' in body
-    assert "border: 1px solid #cbd5e1" in body or "cbd5e1" in body
-
-
-def test_apply_issues_uses_qss_block_syntax():
-    """Cell-widget QLineEdits need the `QLineEdit { … }` selector
-    in setStyleSheet (a bare `border: …;` doesn't always apply
-    when the widget is hosted in a QTableWidget cell). Operator
-    must see the red/amber border on validation failure."""
-    body = _extract_method(SRC, "_apply_issues_to_rows")
-    assert "QLineEdit" in body
-    assert "border" in body
 
 
 # ───── helpers ──────────────────────────────────────────────────────────

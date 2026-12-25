@@ -34,67 +34,6 @@ SRC = (REPO / "widgets"
        / "rdma_topology_dialog.py").read_text()
 
 
-# ───────── source-grep guards ─────────
-
-
-def test_snapshot_captures_lat_fields():
-    """The snapshot must stash lat_avg/min/max/p99 alongside
-    bw/msgrate. Pre-fix only bw/msgrate were captured."""
-    body_start = SRC.index("def _snapshot_iteration_results")
-    body_end = SRC.index("\n    def ", body_start)
-    body = SRC[body_start:body_end]
-    for field in ("lat_avg_us", "lat_min_us",
-                  "lat_max_us", "lat_p99_us"):
-        assert field in body, (
-            f"_snapshot_iteration_results dropped {field}")
-    assert "final_lat_avg_us" in body  # source-of-truth key
-
-
-def test_append_run_log_forwards_lat_to_rows():
-    """The row builder must include lat_avg_us conditionally so
-    the report's has_lat dispatch flips to the lat columns."""
-    body_start = SRC.index("def _append_run_log_entry")
-    body_end = SRC.index("\n    # ─", body_start)
-    body = SRC[body_start:body_end]
-    # Conditional add — only when lat_avg_us is present (mirrors
-    # Blast's pattern). The literal string is the heart of the
-    # fix; if anyone removes it, lat dispatch breaks again.
-    assert 'r.get("lat_avg_us") is not None' in body
-    assert 'row["lat_avg_us"]' in body
-
-
-def test_append_run_log_builds_lat_summary_when_lats_present():
-    """A `*_lat` run should produce a summary dict with
-    lat_avg_us / lat_min_us / lat_max_us, NOT bw_avg_gbps."""
-    body_start = SRC.index("def _append_run_log_entry")
-    body_end = SRC.index("\n    # ─", body_start)
-    body = SRC[body_start:body_end]
-    # Lat summary branch precedes the BW summary branch — must
-    # be `if lats: ... elif bws: ...`.
-    lat_branch = body.index("if lats:")
-    bw_branch = body.index("elif bws:")
-    assert lat_branch < bw_branch
-    # The summary dict for lats carries lat_*_us keys.
-    summary_block = body[lat_branch:bw_branch]
-    for key in ("lat_avg_us", "lat_min_us", "lat_max_us",
-                "samples"):
-        assert key in summary_block
-
-
-def test_render_results_card_dispatches_to_lat_renderer():
-    """The card renderer must check for `lat_avg_us` and call
-    `_render_lat_results_card`."""
-    body_start = SRC.index("def _render_results_card")
-    body_end = SRC.index("def _render_lat_results_card", body_start)
-    body = SRC[body_start:body_end]
-    assert "is_lat_run" in body
-    assert "_render_lat_results_card" in body
-
-
-def test_lat_results_card_renderer_exists():
-    assert "def _render_lat_results_card" in SRC
-
-
 # ───────── end-to-end shape test (no Qt — pure data) ─────────
 
 

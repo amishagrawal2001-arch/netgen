@@ -23,7 +23,9 @@ import ipaddress
 from collections import Counter, defaultdict
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
-from multithreaded_traffic_gen import generate_packets, on_stream_stopped, stream_tracker, start_rx_counter
+from multithreaded_traffic_gen import (
+    _build_rx_selector_for_stream, generate_packets, on_stream_stopped,
+    start_rx_counter, stream_tracker)
 from utils.device_manager import DeviceManager
 from utils.helpers import increment_ip, increment_ipv6, increment_mac, is_interface_up
 from utils.device_database import DeviceDatabase
@@ -32,7 +34,7 @@ from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
 from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
-from utils import docker_outage, vxlan as vxlan_utils
+from utils import container_exec, docker_outage, vxlan as vxlan_utils
 from utils import admin_status
 from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
@@ -44,6 +46,7 @@ from utils.vlan_names import (
     interface_of_device as _interface_of_device, own_name, second_vlan_name,
     vlan_alt_name as _vlan_alt_name, vlan_interface)
 
+container_exec.install()
 
 app = Flask(__name__)
 # v0.5.68 (audit C4): cap request body size at 200 MB. Real
@@ -169,30 +172,15 @@ def _pick_rx_lcores(
 
 
 def _collect_used_lcores() -> set[int]:
-    """v0.5.134: union of lcore ids already pinned by running
-    rx_workers. Read by parsing each registered handle's cmd list
-    for the `-l <comma-sep-list>` flag. Returns an empty set on any
-    lookup failure or in lean test contexts."""
-    out: set[int] = set()
+    """v0.5.134: union of lcore ids already pinned by running rx_workers
+    and tx_workers. Returns an empty set on any lookup failure or in lean
+    test contexts."""
     try:
-        from utils.dpdk_rx_manager import registry as _rx_reg
-        handles = list(_rx_reg()._handles.values())
+        from utils.dpdk_rx_manager import cores_of, registry as _rx_reg
+        from utils.dpdk_tx_worker import cores_of_senders
+        return cores_of(list(_rx_reg()._handles.values())) | cores_of_senders()
     except Exception:
-        return out
-    for h in handles:
-        try:
-            cmd = list(getattr(h, "cmd", None) or [])
-            # cmd shape: ["rx_worker", "-l", "0,1,2,...", "-n", "4", ...]
-            for i, tok in enumerate(cmd):
-                if tok == "-l" and i + 1 < len(cmd):
-                    for piece in str(cmd[i + 1]).split(","):
-                        piece = piece.strip()
-                        if piece:
-                            out.add(int(piece))
-                    break
-        except (ValueError, TypeError):
-            continue
-    return out
+        return set()
 
 
 _PHY_CTRS_CACHE: dict[str, tuple[float, dict[str, int]]] = {}
@@ -853,6 +841,61 @@ device_db = DeviceDatabase()
 # Initialize stream database
 stream_db = StreamDatabase()
 
+
+def _received(kernel_count, counted, died):
+    """What a stream has received, and what counted it. ``counted``: the last
+    counts of its DPDK receiver. When that has died, the kernel may have
+    counted on, and has more."""
+    matched = (counted or {}).get("matched_pkts")
+    if matched is None or (died and kernel_count > matched):
+        return kernel_count, "scapy"
+    return int(matched), "dpdk"
+
+
+def _notes_of(row):
+    """Besides its counts, how a stream runs: the engine that sends when it is
+    not the one that was asked for, and why its programs don't work."""
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    notes = {key: row[key] for key in ("runtime_engine", "runtime_fallback_reason")
+             if row.get(key)}
+    troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
+    if any(troubles):
+        notes["last_error"] = "\n".join(filter(None, troubles))
+    return notes
+
+
+# The same for streams that have ended: {stream id: notes}
+_end_notes = {}
+
+
+def _keep_last_counts(row):
+    """A stream has ended: by Stop, its duration or an error. Its DPDK
+    receiver ends now too, after the last packets, and has the count."""
+    notes = _notes_of(row)
+    if notes:
+        _end_notes[row["stream_id"]] = notes
+    else:
+        _end_notes.pop(row["stream_id"], None)
+    counted = _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
+    rx_count, rx_engine = _received(
+        row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
+    numbers = row.get("numbers")
+    stream_db.set_last_counts(
+        row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine,
+        rx_engine == "scapy" and bool(numbers) and numbers.too_slow())
+    # For the answer to Stop and Restart: a client may not see them in the
+    # statistics, because the next run has the same id.
+    run = stream_db.get_stream_by_id(row["stream_id"])
+    if run:
+        row["last_counts"] = {
+            "tx_count": run["tx_count"], "rx_count": run["rx_count"],
+            "started_at": run["started_at"],
+            "rx_interface": row.get("rx_interface"),
+            "frame_size": row.get("frame_size", 64)}
+
+
+stream_tracker.on_ended = _keep_last_counts
+
 # IPv6 validation functions
 def validate_ipv6_subnet(subnet_str):
     """Validate IPv6 subnet format."""
@@ -943,8 +986,10 @@ dhcp_client_monitor = DHCPClientMonitor(device_db)
 # noise than signal at info level. If we want safe-data
 # debug-level logging we can fold it back in there.
 
-# Thread pool and active streams tracking
-executor = ThreadPoolExecutor(max_workers=10)
+# Thread pool and active streams tracking. A stream keeps its thread for as
+# long as it sends, so this is also how many can send at the same time.
+MAX_STREAMS = 500
+executor = ThreadPoolExecutor(max_workers=MAX_STREAMS)
 
 # Active streams tracking
 active_streams = {}
@@ -1298,20 +1343,46 @@ def _card_names(pci):
         return []
 
 
-def _remember_kernel_driver(pci, name, driver):
-    """Keep the driver a card had, so unbind can give it back even when
-    the bind itself is not saved."""
-    if not (pci and driver):
-        return
+def _linux_name(text):
+    """The text when it can be the name of a card, else "". Linux allows no
+    space, ":" or "/" in one, so neither a PCI address nor the "(no
+    interface)" that the lists show for a card without a driver is one."""
+    text = str(text or "").strip()
+    return "" if re.search(r"[\s:/]", text) else text
+
+
+def _remember_card(pci, name, driver):
+    """Note the name and the driver of a card, and return them. Unbind gives
+    the driver back; the lists and the streams go by the name. What the card
+    does not have at the moment stays as it was noted before."""
+    card = {"name": next(filter(None, [
+                _linux_name(name), *_card_names(pci),
+                *_names_of_bound_card(pci)]), ""),
+            "kernel_driver": "" if driver in _DPDK_KERNEL_DRIVERS else driver}
     try:
         history = _load_bind_history()
-        if (history.get(pci) or {}).get("kernel_driver"):
-            return
-        history[pci] = {"name": name or "", "kernel_driver": driver,
-                        "bound_at": datetime.now().isoformat()}
-        _save_bind_history(history)
+        old = history.get(pci) or {}
+        card["kernel_driver"] = (card["kernel_driver"]
+                                 or old.get("kernel_driver") or "")
+        if any(card.values()):
+            history[pci] = {**old, **card,
+                            "bound_at": datetime.now().isoformat()}
+            _save_bind_history(history)
     except Exception as exc:
-        logging.warning(f"[DPDK BIND] driver of {pci} not saved: {exc}")
+        logging.warning(f"[DPDK BIND] {pci} not noted: {exc}")
+    return card
+
+
+def _remember_link_speed(pci, name, mbps):
+    """Linux can't say the speed of a card that DPDK has, and a stream with
+    "Load (%)" goes by it."""
+    if mbps <= 0:
+        return
+    history = _load_bind_history()
+    old = history.get(pci) or {}
+    history[pci] = {**old, "name": name or old.get("name") or "",
+                    "speed_mbps": mbps}
+    _save_bind_history(history)
 
 
 def _names_of_bound_card(pci):
@@ -1328,7 +1399,63 @@ def _names_of_bound_card(pci):
         names.append((_load_bind_history().get(pci) or {}).get("name"))
     except Exception:
         pass
-    return [n for n in names if n]
+    return [n for n in map(_linux_name, names) if n]
+
+
+def _cards_with_dpdk():
+    """A row for /api/interfaces for each network card that DPDK has. Linux
+    does not list it then, but streams still go by the name it had. A card
+    whose name nobody noted is left out."""
+    from utils.dpdk_bind_safety import held_by_dpdk
+    try:
+        addresses = sorted(os.listdir(_SYS_PCI_DEVICES))
+    except OSError:
+        return []
+    rows = []
+    for pci in addresses:
+        if not held_by_dpdk(pci) or \
+                (_detect_pci_class(pci) or "")[:4] not in ("0200", "0207"):
+            continue
+        names = _names_of_bound_card(pci)
+        if names:
+            # Linux counts nothing here and does not know the link.
+            rows.append({
+                "name": names[0], "status": "DPDK", "dpdk": True, "pci": pci,
+                "operstate": "unknown", "mtu": 0, "speed": 0,
+                "ip_addresses": [], "mac_address": "", "tx": 0, "rx": 0,
+                "sent_bytes": 0, "received_bytes": 0, "errors": 0,
+            })
+    return rows
+
+
+def _engine_or_refusal(stream_data, interface, stream_name):
+    """What sends a stream, as fields for the answer, and None. Or None and the
+    entry of "refused_streams" for one that can't start. Sets where it is
+    received."""
+    engine = {"actual_engine": "scapy"}
+    why = _set_receiver(stream_data, interface)
+    if not why:
+        try:
+            engine = _sending_engine(stream_data, interface)
+        except ValueError as exc:
+            why = str(exc)
+        except Exception as exc:
+            logging.warning(f"[DPDK] pre-flight unavailable: {exc}")
+    if not why:
+        return engine, None
+    logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
+    return None, {"stream_id": stream_data.get("stream_id"),
+                  "stream_name": stream_name, "interface": interface, "error": why}
+
+
+def _with_refused(answer, refused):
+    """The answer to a start or a restart, 409 with the streams that did not
+    start and why. The others did."""
+    if not refused:
+        return jsonify(answer), 200
+    answer.pop("message", None)
+    return jsonify({**answer, "refused_streams": refused, "error": "\n".join(
+        f"{row['stream_name']}: {row['error']}" for row in refused)}), 409
 
 
 def _called_from_page():
@@ -1377,10 +1504,10 @@ def _running_work_refusal(work, device_text):
 def _refuse_stop(action, body, work, device_text, every_caller=False):
     """409 answer when a restart, reboot or upgrade should wait, or None.
 
-    By default only the admin page is asked to wait. The desktop client
-    asks its user first and cannot send force: refusing it would leave no
-    way to restart a server whose install hangs. It goes on and finds what
-    was running in the answer.
+    By default only the admin page is asked to wait. A desktop client that
+    does not send "ask" asks its user first and cannot send force: refusing
+    it would leave no way to restart a server whose install hangs. It goes
+    on and finds what was running in the answer.
     """
     if _strict_true(body.get("force", False)):
         return None
@@ -1869,22 +1996,24 @@ def _maybe_start_dpdk_rx_for_stream(
        "pid": <int or None>}
     """
     rx_engine = str(stream_data.get("rx_engine", "") or "").strip().lower()
-    if rx_engine != "dpdk":
+    if rx_engine != "dpdk" or not stream_data.get("flow_tracking_enabled", True):
         return {
             "requested": False,
             "actual": "scapy",
             "reason": None,
             "pid": None,
-        }  # no-op for the default (Scapy) case
+        }  # Scapy, or there is nothing to count
 
-    # Resolve PCI BDF. Prefer an explicit override from stream
-    # config (operator sets it when iface is already vfio-bound and
-    # iface_to_pci_bdf would return None). Else look up via sysfs.
+    # Resolve PCI BDF: an explicit override from the stream config, else
+    # the card of the port, also of one that DPDK has.
+    from utils.dpdk_tx_worker import (
+        _frame_size, _iface_to_bdf, _resolve_target_pps, resolve_engine,
+        unknown_card)
+    from utils.vlan_helpers import resolve_tx_vlan_id
     pci_bdf = (stream_data.get("rx_pci_bdf") or "").strip().lower()
     if not pci_bdf:
         try:
-            from utils.nic_counters import iface_to_pci_bdf
-            pci_bdf = (iface_to_pci_bdf(rx_interface) or "").lower()
+            pci_bdf = (_iface_to_bdf(rx_interface) or "").lower()
         except Exception as exc:
             logging.warning(
                 f"[DPDK-RX] pci_bdf lookup for {rx_interface} failed: {exc}"
@@ -1899,76 +2028,43 @@ def _maybe_start_dpdk_rx_for_stream(
             }
     if not pci_bdf:
         logging.warning(
-            f"[DPDK-RX] cannot resolve pci_bdf for rx_interface "
-            f"{rx_interface!r} (iface may be vfio-bound — operator "
-            f"should pass rx_pci_bdf in stream config). Skipping "
-            f"rx_worker spawn; stats will fall back to Scapy."
+            f"[DPDK-RX] no card known for rx_interface {rx_interface!r}. "
+            f"Skipping rx_worker spawn; stats will fall back to Scapy."
         )
         return {
             "requested": True,
             "actual": "scapy",
-            "reason": (
-                f"pci_bdf unresolvable for {rx_interface} "
-                f"(iface may be vfio-bound — pass rx_pci_bdf in "
-                f"stream config to override)"
-            ),
+            "reason": unknown_card(rx_interface),
             "pid": None,
         }
 
-    # Derive filter args from stream config. dst_port commonly comes
-    # from L4; vlan from VLAN_sel; src/dst IP from L3. Pull them
-    # defensively — partial config (only some filter dims set) is
-    # totally fine; missing dims = match-anything.
-    def _int_or_none(v, lo=0, hi=65535):
+    # The receiver looks for what the sender sends. The Scapy receiver goes by
+    # the same selection, which leaves out all that changes from packet to
+    # packet.
+    fields = stream_data.get("protocol_data")
+    stream_data = {**stream_data, "protocol_data": {
+        name: part for name, part in fields.items() if isinstance(part, dict)
+    } if isinstance(fields, dict) else {}}
+    engine, _ = resolve_engine(stream_data, stream_data.get("interface"))
+    by_dpdk = engine == "dpdk"
+    wanted = _build_rx_selector_for_stream(
+        stream_data, force_udp=by_dpdk, dpdk_hint=by_dpdk)
+    ports = [port if wanted["l4"] in ("udp", "tcp") and 0 < (port or 0) < 65536
+             else None for port in (wanted["sport"], wanted["dport"])]
+
+    vlan_value = resolve_tx_vlan_id(stream_data)
+    vlan_mode = (stream_data.get("protocol_selection") or {}).get("VLAN") \
+        or stream_data.get("VLAN")
+    if vlan_value is None and not vlan_mode:
+        # stream_data["vlan"] (lowercase) is the legacy shape some saved
+        # streams use.
         try:
-            iv = int(v)
+            vlan_value = int(stream_data.get("vlan"))
         except (TypeError, ValueError):
-            return None
-        return iv if lo <= iv <= hi else None
-
-    def _port_filter_or_none(v):
-        """v0.5.129: coerce 0/None/invalid → None so the rx_worker
-        skips the port-filter clause entirely. Port 0 isn't a real
-        UDP port; the dialog leaves UDP fields at 0 for streams
-        that aren't actually UDP (UEC, ICMP). Pre-fix every such
-        stream got rx_count stuck at 0 because rx_worker required
-        port=0 on every frame."""
-        n = _int_or_none(v)
-        return n if (n is not None and n > 0) else None
-
-    # v0.5.108 hot-fix: stream_data["L3"], ["L4"], ["VLAN"] are top-
-    # level STRING FLAGS ("IPv4", "UDP", "Untagged"/"Tagged") — NOT
-    # nested dicts. The actual per-protocol fields live under
-    # stream_data["protocol_data"]["ipv4"] / "udp" / "vlan". Pre-
-    # fix code did `stream_data.get("L3").get("dst_ip")` which
-    # crashed with AttributeError: 'str' object has no attribute
-    # 'get' the moment any operator started a DPDK template stream.
-    #
-    # Defensive: any of these fields might be missing or non-dict
-    # on edge cases (legacy saved streams, hand-crafted API calls),
-    # so coerce via `isinstance(_, dict) else {}` so the helper is
-    # always best-effort and never raises into start_traffic's
-    # 500 path.
-    pdata = stream_data.get("protocol_data") or {}
-    if not isinstance(pdata, dict):
-        pdata = {}
-    ipv4 = pdata.get("ipv4") if isinstance(pdata.get("ipv4"), dict) else {}
-    udp = pdata.get("udp") if isinstance(pdata.get("udp"), dict) else {}
-    vlan_cfg = pdata.get("vlan") if isinstance(pdata.get("vlan"), dict) else {}
-
-    # Honor the top-level "VLAN" string flag — only apply the vlan
-    # filter when the operator explicitly tagged the stream. Without
-    # this gate, every "Untagged" stream would pick up
-    # protocol_data.vlan.vlan_id=1 (the default field value) and the
-    # rx_worker would filter for VLAN 1 — wrong.
-    vlan_mode = str(stream_data.get("VLAN") or "").strip().lower()
-    vlan_value = None
-    if vlan_mode == "tagged":
-        vlan_value = _int_or_none(vlan_cfg.get("vlan_id"), 0, 4095)
-    # Fallback: stream_data["vlan"] (lowercase) is the legacy
-    # shape some saved streams use.
-    if vlan_value is None:
-        vlan_value = _int_or_none(stream_data.get("vlan"), 0, 4095)
+            pass
+    if not by_dpdk and \
+            stream_data["protocol_data"].get("vlan", {}).get("vlan_increment"):
+        vlan_value = None
 
     # v0.5.126: scale RX queues + lcores based on target pps.
     # One DPDK lcore saturates around ~6-7 Mpps for 512B frames
@@ -2009,11 +2105,9 @@ def _maybe_start_dpdk_rx_for_stream(
             return cap, _pick_rx_lcores(
                 pci_bdf, cap, reserved=_collect_used_lcores(),
             )
-        if pps >= 18_000_000:
-            return 4, "0,1,2,3,4"
-        if pps >= 6_000_000:
-            return 2, "0,1,2"
-        return 1, "0,1"
+        queues = 4 if pps >= 18_000_000 else 2 if pps >= 6_000_000 else 1
+        return queues, _pick_rx_lcores(
+            pci_bdf, queues, reserved=_collect_used_lcores())
     explicit_rxq = stream_data.get("rx_queues")
     explicit_lcores = stream_data.get("rx_lcores")
     if explicit_rxq is not None:
@@ -2024,20 +2118,16 @@ def _maybe_start_dpdk_rx_for_stream(
         auto_lcores = (
             str(explicit_lcores)
             if explicit_lcores
-            else ",".join(str(i) for i in range(auto_rx_queues + 1))
+            else _pick_rx_lcores(pci_bdf, auto_rx_queues,
+                                 reserved=_collect_used_lcores())
         )
     else:
         try:
-            from utils.dpdk_tx_worker import _resolve_target_pps
             # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
             # Load-% rate mode scales off the real link speed. Under-
             # provisioning RX queues from a 120x-too-low pps estimate
             # was the second-order symptom of the load-% baseline bug.
-            _ps = stream_data.get("protocol_selection", {}) or {}
-            try:
-                _fs = int(stream_data.get("frame_size") or _ps.get("frame_size") or 64)
-            except Exception:
-                _fs = 64
+            _fs = _frame_size(stream_data)
             _tgt_pps = int(_resolve_target_pps(stream_data, iface=rx_interface, frame_size=_fs) or 0)
         except Exception:
             _tgt_pps = 0
@@ -2055,23 +2145,10 @@ def _maybe_start_dpdk_rx_for_stream(
         vlan=vlan_value,
         rx_queues=auto_rx_queues,
         lcores=auto_lcores,
-        # v0.5.129: coerce port 0 → None (== "no port filter").
-        # Port 0 isn't a real UDP port; the dialog leaves UDP fields
-        # at "0" for streams that aren't actually UDP (UEC emulation,
-        # ICMP). Pre-fix the auto-lifecycle passed 0 to rx_worker
-        # which then required every frame to have port=0 → silently
-        # rejected every packet → rx_count stuck at 0 even though
-        # the wire was delivering line-rate.
-        dst_port=_port_filter_or_none(
-            udp.get("udp_destination_port") or udp.get("dst_port")
-            or udp.get("dport")
-        ),
-        src_port=_port_filter_or_none(
-            udp.get("udp_source_port") or udp.get("src_port")
-            or udp.get("sport")
-        ),
-        src_ip=ipv4.get("ipv4_source") or ipv4.get("src_ip") or ipv4.get("sip"),
-        dst_ip=ipv4.get("ipv4_destination") or ipv4.get("dst_ip") or ipv4.get("dip"),
+        src_port=ports[0],
+        dst_port=ports[1],
+        src_ip=wanted["src_ip"],
+        dst_ip=wanted["dst_ip"],
     )
 
     try:
@@ -2103,10 +2180,7 @@ def _maybe_start_dpdk_rx_for_stream(
                 return {
                     "requested": True,
                     "actual": "scapy",
-                    "reason": (
-                        f"rx_worker died immediately (rc={exit_code}). "
-                        f"Last stderr: {tail_str[:400]}"
-                    ),
+                    "reason": _handle.why_it_ended(),
                     "pid": info.get("pid"),
                 }
         except Exception as _diag_exc:
@@ -2128,10 +2202,8 @@ def _maybe_start_dpdk_rx_for_stream(
         return {
             "requested": True,
             "actual": "scapy",
-            "reason": (
-                "rx_worker binary missing — re-run install_dpdk.sh "
-                "Step 6.5 or upgrade to a v0.5.105+ wheel"
-            ),
+            "reason": ("the DPDK receiver (rx_worker) is not on this server; "
+                       "install DPDK again"),
             "pid": None,
         }
     except ValueError as exc:
@@ -2160,21 +2232,26 @@ def _maybe_start_dpdk_rx_for_stream(
         }
 
 
-def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> None:
+def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> Optional[dict]:
     """Best-effort rx_worker termination for a stream being stopped.
     Idempotent — no-op if no rx_worker was registered for this
-    stream_id."""
+    stream_id. Returns its last counts, or None if there was none."""
     try:
         from utils.dpdk_rx_manager import registry as _rx_registry
+        if _rx_registry().latest_for(stream_id) is None:
+            return None
+        time.sleep(0.5)     # for packets that are still on their way
         result = _rx_registry().stop(stream_id)
         if result.get("status") == "stopped":
             logging.info(
                 f"[DPDK-RX] terminated rx_worker for stream {stream_id}"
             )
+        return result.get("final") or result.get("latest") or {}
     except Exception as exc:
         logging.warning(
             f"[DPDK-RX] auto-stop failed for {stream_id}: {exc}"
         )
+        return None
 
 
 @app.route("/api/streams/save", methods=["POST"])
@@ -2245,7 +2322,8 @@ def stream_stats():
     try:
         # Get from database
         tg_id = request.args.get("tg_id", type=int)
-        status = request.args.get("status", "Running")
+        asked = request.args.get("status")
+        status = asked or "Running"
         
         # If status is "all", don't filter by status
         # Default to "Running" but also include recently stopped streams (within last 5 minutes)
@@ -2253,9 +2331,10 @@ def stream_stats():
         status_filter = None if status and status.lower() == "all" else status
         streams = stream_db.get_all_streams(status=status_filter, tg_id=tg_id)
         
-        # If filtering by "Running" and no streams found, also check for recently stopped streams
-        # This helps show streams that were stopped due to server restart
-        if status_filter == "Running" and not streams:
+        # What a stream has sent stays to be read for 5 minutes after its end.
+        # Without a status in the request, that does not depend on whether
+        # another stream runs: its row went away, and came back later.
+        if status_filter == "Running" and (not asked or not streams):
             import time
             from datetime import datetime, timezone
             # v0.5.382 (audit stats-W6): pre-fix, `get_all_streams(
@@ -2290,14 +2369,16 @@ def stream_stats():
                         logging.debug(f"[STATS] Error parsing updated_at for stream {s.get('stream_id')}: {e}")
                         continue
             if recent_streams:
-                logging.info(f"[STATS] No running streams found, but found {len(recent_streams)} recently stopped stream(s) (likely from server restart)")
                 # Return recently stopped streams with status="Stopped" so client can display them.
                 # v0.5.428 (streams bug 1): the status block below now
                 # keeps them "Stopped" (pre-fix, M3 flipped every one
                 # with tx_count > 0 to "Running"). Only a row whose
                 # (interface, stream_id) is live in stream_tracker
                 # (/api/traffic/restart reuse) reads "Running".
-                streams = recent_streams
+                _shown = {(s.get("interface"), s.get("stream_id")) for s in streams}
+                streams = streams + [
+                    s for s in recent_streams
+                    if (s.get("interface"), s.get("stream_id")) not in _shown]
 
         # Get actually running streams from stream_tracker to verify database status.
         # v0.5.428 (streams bug 1): every tracked (interface, stream_id)
@@ -2449,6 +2530,7 @@ def stream_stats():
                 "flow_tracking_enabled": bool(stream.get("flow_tracking_enabled", False)),
                 "status": actual_status,  # Use verified status
                 "tg_id": stream.get("tg_id"),
+                "rx_too_slow": bool(stream.get("rx_too_slow")),
                 "started_at": stream.get("started_at"),
                 "updated_at": stream.get("updated_at"),
                 "frame_size": frame_size,  # Add frame_size for accurate byte calculations
@@ -2471,6 +2553,7 @@ def stream_stats():
         try:
             from utils.dpdk_rx_manager import registry as _rx_registry
             _rxreg = _rx_registry()
+            counted_by = {s.get("stream_id"): s.get("rx_engine") for s in streams}
             for s in active_streams:
                 sid = s.get("stream_id")
                 if not sid:
@@ -2479,22 +2562,22 @@ def stream_stats():
                 snap = _rxreg.latest_for(sid)
                 if snap is None:
                     # No rx_worker for this stream → kernel Scapy
-                    # path; leave rx_count/rx_rate as-is.
-                    s["rx_engine"] = "scapy"
+                    # path, or its last count is in the database;
+                    # leave rx_count/rx_rate as-is.
+                    s["rx_engine"] = counted_by.get(sid) or "scapy"
                     continue
                 # rx_worker reports matched_pkts (filter-passed) and
                 # rx_pkts (all received). Prefer matched because the
                 # operator set the filter to target this stream.
                 matched = snap.get("matched_pkts")
+                if ((matched is None or (s["rx_count"] or 0) > matched)
+                        and _rxreg.has_died(sid)):
+                    s["rx_engine"] = "scapy"    # as in _received()
+                    continue
                 if matched is not None:
                     s["rx_count"] = int(matched)
-                    # rx_pps is the wire rate of all frames; matched
-                    # rate has to be derived from matched_pkts deltas
-                    # which we don't have without two samples. Leave
-                    # rx_rate alone for now — UI's secondary metric.
-                pps = snap.get("rx_pps")
-                if pps is not None:
-                    s["rx_rate"] = float(pps)
+                # rx_pps counts all that reaches the port. None: not known.
+                s["rx_rate"] = _rxreg.rate_for(sid)
                 s["rx_engine"] = "dpdk"
                 s["rx_engine_detail"] = {
                     "hw_imissed": snap.get("hw_imissed"),
@@ -2505,6 +2588,27 @@ def stream_stats():
             # Best-effort fold; if it crashes, stats endpoint still
             # returns the existing shape. Log once per failure mode.
             logging.warning(f"[STATS] rx_worker fold failed: {_rxe}")
+
+        # The packets are numbered, so the kernel's receiver knows what is
+        # missing, whatever the age of the two counts. Not when a DPDK receiver
+        # counts: the kernel can miss packets that this one gets.
+        try:
+            from utils.dpdk_rx_manager import registry as _rx_registry
+            _tracked = {(s["interface"], s["stream_id"]): s
+                        for s in stream_tracker.get_stream_stats()}
+            for s in active_streams:
+                seen = _tracked.get((s["interface"], s["stream_id"]))
+                if (seen and s["status"] == "Running" and s.get("rx_engine") != "dpdk"
+                        and not _rx_registry().counts_for(s["stream_id"])):
+                    s["seq_expected"] = seen["seq_expected"]
+                    s["seq_missing"] = seen["seq_missing"]
+                    s["rx_too_slow"] = seen["rx_too_slow"]
+        except Exception as _seqe:
+            logging.warning(f"[STATS] missing packets not known: {_seqe}")
+
+        for s in active_streams:
+            row = stream_tracker.find_stream_by_id(s["interface"], s["stream_id"])
+            s.update(_notes_of(row) if row else _end_notes.get(s["stream_id"], {}))
 
         # v0.5.114: switch-cap detector. When the stream's
         # TX is firing but the RX iface's kernel counter is
@@ -2527,6 +2631,10 @@ def stream_stats():
                 # configurations have low expected RX (e.g.
                 # one-way blast).
                 if tx_rate < 100 or rx_iface in ("", None):
+                    continue
+                # The DPDK receiver has not counted yet, or a program has a
+                # problem of its own, which the user is told instead.
+                if s["rx_rate"] is None or s.get("last_error"):
                     continue
                 if rx_rate >= tx_rate * 0.05:
                     continue
@@ -2573,9 +2681,9 @@ def stream_stats():
                         f"(common at line-rate, "
                         f"verified ~650kpps on srv06's QFX); "
                         f"(2) source MAC is synthetic — see "
-                        f"the dialog's Auto button; "
+                        f"'Use port MAC' in the dialog; "
                         f"(3) destination MAC doesn't match "
-                        f"the RX iface — also use Auto."
+                        f"the RX iface — also use that button."
                     ),
                 }
         except Exception as _wde:
@@ -2829,8 +2937,12 @@ def restart_stream():
         return jsonify({"error": "Missing port or stream list"}), 400
 
     interface = port.split("Port:")[-1].strip()
-    restarted_streams = []
+    restarted_streams, refused, engines = [], [], {}
 
+    # As in Stop, all of them end together: one after another they took longer
+    # than the client waits.
+    to_start, to_end = [], []
+    last_counts = {}
     for stream_data in streams:
         stream_id = stream_data.get("stream_id")
         stream_name = stream_data.get("name", "Unnamed")
@@ -2838,79 +2950,54 @@ def restart_stream():
         if not stream_id:
             logging.warning(f"Missing stream_id for stream '{stream_name}'. Skipping.")
             continue
+        stream_data["interface"] = interface
+        engines[stream_id], no = _engine_or_refusal(stream_data, interface, stream_name)
+        if no:
+            refused.append(no)      # it runs on as it was
+            continue
+        to_start.append(stream_data)
 
-        # 🛑 Stop previous stream(s)
-        # First try by stream_id (most reliable)
-        existing = stream_tracker.find_stream_by_id(interface, stream_id)
-        if existing:
-            logging.info(f"Stopping stream {stream_id} on {interface} (found by stream_id)")
-            existing["stop_event"].set()
-            
-            # Wait for the thread to actually finish (with timeout)
-            future = existing.get("future")
-            if future:
-                logging.info(f"⏳ Waiting for thread to finish for stream {stream_id}...")
-                try:
-                    future.result(timeout=5.0)
-                    logging.info(f"✅ Thread completed for stream {stream_id}")
-                except Exception as e:
-                    logging.warning(f"⚠️ Thread for stream {stream_id} did not complete within timeout: {e}")
-            
-            # Wait a brief moment for RX sniffer cleanup if flow tracking was enabled
-            if existing.get("flow_tracking_enabled") and existing.get("rx_interface") != interface:
-                import time
-                time.sleep(0.5)  # Brief delay to allow sniffer cleanup thread to unregister
-            
-            stream_tracker.remove_stream_by_id(interface, stream_id)
-        else:
+        rows = _rows_of(interface, stream_id)
+        if not rows:
             # Fallback: try to find by name (in case stream_id changed or doesn't match)
             logging.warning(f"Stream {stream_id} not found on {interface}, trying to find by name '{stream_name}'")
-            streams_by_name = stream_tracker.find_streams_by_name(interface, stream_name)
-            if streams_by_name:
-                logging.info(f"Found {len(streams_by_name)} stream(s) with name '{stream_name}' on {interface}, stopping all")
-                for s in streams_by_name:
-                    actual_stream_id = s.get("stream_id")
-                    logging.info(f"Stopping stream {actual_stream_id} (name: '{stream_name}') on {interface}")
-                    s["stop_event"].set()
-                    
-                    # Wait for the thread to actually finish (with timeout)
-                    future = s.get("future")
-                    if future:
-                        try:
-                            future.result(timeout=5.0)
-                            logging.info(f"✅ Thread completed for stream {actual_stream_id}")
-                        except Exception as e:
-                            logging.warning(f"⚠️ Thread for stream {actual_stream_id} did not complete within timeout: {e}")
-                    
-                    # Wait for RX sniffer cleanup if needed
-                    if s.get("flow_tracking_enabled") and s.get("rx_interface") != interface:
-                        import time
-                        time.sleep(0.5)
-                    
-                    # Remove each stream
-                    stream_tracker.remove_stream_by_id(interface, actual_stream_id)
-                
-                # Wait a bit longer to ensure threads have stopped
-                import time
-                time.sleep(0.5)
-            else:
+            rows = stream_tracker.find_streams_by_name(interface, stream_name)
+            if not rows:
                 logging.warning(f"No stream found with stream_id {stream_id} or name '{stream_name}' on {interface}")
+        _tell_to_end(rows)
+        to_end.extend(rows)
 
+    # 🛑 Stop previous stream(s)
+    give_up_at = time.monotonic() + 8.0
+    for row in to_end:
+        logging.info(f"Stopping stream {row['stream_id']} on {row['interface']} to restart it")
+        _wait_for_end_of_stream(row, give_up_at)
+        last_counts[row["stream_id"]] = row.get("last_counts", {})
+
+    for stream_data in to_start:
+        stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
-        stream_data["stream_id"] = stream_id  # Reuse existing ID
+        rx_interface = stream_data["rx_interface"]
+        _maybe_start_dpdk_rx_for_stream(    # the one it had has ended with it
+            stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
         result = launch_single_stream(stream_data, interface)
-        restarted_streams.append(result)
+        if result.get("status") == "started":
+            stream_db.start_again(
+                stream_id, interface, rx_interface, stream_data["flow_tracking_enabled"])
+        # What the run before had sent and received
+        restarted_streams.append({
+            **result, **engines[stream_id], **last_counts.get(stream_id, {})})
 
     _emit_event(
         "stream_restarted",
         interface=interface,
         count=len(restarted_streams),
     )
-    return jsonify({
+    return _with_refused({
         "status": "restarted",
         "interface": interface,
         "restarted_streams": restarted_streams
-    })
+    }, refused)
 
 
 
@@ -2973,6 +3060,14 @@ def launch_single_stream(stream_data, interface):
                 "stream_name": stream_name,
                 "error": "already-running",
             }
+        if len(stream_tracker.active_keys()) >= MAX_STREAMS:
+            return {
+                "interface": interface,
+                "stream_id": stream_id,
+                "stream_name": stream_name,
+                "error": (f"{MAX_STREAMS} streams send already, more are not "
+                          "possible. Stop some of them first."),
+            }
         return _launch_single_stream_body(
             stream_data, interface, stream_id, stream_name,
             _launch_key,
@@ -2982,6 +3077,115 @@ def launch_single_stream(stream_data, interface):
             _launch_reservations.discard(_launch_key)
 
 
+def _save_stream_counts():
+    """One round of the poll thread: write the counts of the streams that run
+    into the database, and mark those that do not run as Stopped."""
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    for stream in stream_tracker.get_stream_stats():
+        stream_id = stream.get("stream_id")
+        if not stream_id:
+            continue
+        # A DPDK receiver counts itself, the tracker does not have it.
+        rx_count, _engine = _received(
+            stream.get("rx_count", 0), _rx_registry().latest_for(stream_id),
+            died=_rx_registry().has_died(stream_id))
+        # Update counts - rates will be calculated by database based on time delta
+        try:
+            stream_db.update_stream_statistics(
+                stream_id=stream_id,
+                tx_count=stream.get("tx_count", 0),
+                rx_count=rx_count,
+                tx_rate=None,  # Let database calculate rate based on time delta
+                rx_rate=None
+            )
+        except Exception as db_error:
+            logging.debug(f"[STREAM POLL] Failed to update stream {stream_id}: {db_error}")
+
+    # The database first: a stream is in the tracker before it is there, so one
+    # that starts just now is not taken for one that has ended.
+    try:
+        running = {s.get("stream_id") for s in stream_db.get_all_streams(status="Running")}
+        tracked = {stream_id for _interface, stream_id in stream_tracker.active_keys()}
+        for stream_id in running - tracked:
+            if stream_id:
+                stream_db.stop_stream(stream_id)
+                logging.info(f"[STREAM POLL] Marked stream {stream_id} as Stopped (not in tracker)")
+    except Exception as check_error:
+        logging.debug(f"[STREAM POLL] Error checking stopped streams: {check_error}")
+
+
+def _rx_interface_of(stream_data, interface):
+    # Normalize rx_port - handle "Same as TX Port" and various formats
+    rx_port = stream_data.get("rx_port") or interface
+    if not isinstance(rx_port, str) or "Same as TX Port" in rx_port:
+        return interface
+    # Extract interface name from various formats: "TG X - Port: interface", "Port: interface", "interface"
+    return rx_port.split("Port:")[-1].strip() or rx_port.strip()
+
+
+def _set_receiver(stream_data, interface):
+    """Set where a stream is received. A port that receives its own packets
+    counts nothing, so loss is not measured there. Returns why the stream
+    cannot start: loss is measured on a port that is not on this server."""
+    rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
+    stream_data["flow_tracking_enabled"] = bool(
+        stream_data.get("flow_tracking_enabled")) and rx_interface != interface
+    if (not stream_data["flow_tracking_enabled"] or stream_data.get("rx_pci_bdf")
+            or rx_interface in psutil.net_if_stats()):
+        return None
+    if str(stream_data.get("rx_engine") or "").strip().lower() == "dpdk":
+        from utils.dpdk_tx_worker import _iface_to_bdf, unknown_card
+        return None if _iface_to_bdf(rx_interface) else \
+            f"RX port: {unknown_card(rx_interface)}."
+    return (f"RX port {rx_interface} is not on this server, or DPDK has it. "
+            "Choose another RX port, or do not measure the loss.")
+
+
+def _sending_engine(stream_data, interface):
+    """Which engine sends a stream from this port, as fields for the answer to
+    Start. Raises ValueError, with a text for the user, when none can."""
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_rdma(stream_data):
+        return {"actual_engine": "scapy"}   # it has an engine of its own
+    from utils.dpdk_bind_safety import held_by_dpdk
+    from utils.dpdk_tx_worker import (
+        _iface_to_bdf, dpdk_leaves_out, resolve_actual_tx_cores, resolve_engine,
+        why_not_on_port)
+    engine, reason = resolve_engine(stream_data, interface)
+    out = {"actual_engine": engine}
+    if engine == "dpdk":
+        cores, picked = resolve_actual_tx_cores(stream_data, interface)
+        out.update(actual_tx_cores=cores, tx_cores_auto_picked=picked)
+        left_out = dpdk_leaves_out(stream_data)
+        if left_out:
+            out["dpdk_leaves_out"] = left_out
+        return out
+    bdf = _iface_to_bdf(interface)
+    if bdf and held_by_dpdk(bdf):
+        raise ValueError(
+            f"{reason}. Scapy can't send on {interface} while DPDK has the "
+            f"card. Give it back to Linux first." if reason else
+            f"DPDK has {interface}. Send the stream with DPDK, or unbind the card.")
+    if reason:
+        if interface not in psutil.net_if_stats():
+            raise ValueError(
+                f"{why_not_on_port(interface) or reason}. "
+                f"Scapy can't send either: Linux has no port {interface}.")
+        out["fallback_reason"] = reason
+    return out
+
+
+def _rows_of(interface, stream_id):
+    """The runs of a stream: on this port, or else on the port that it was
+    moved away from while it was sending."""
+    row = stream_tracker.find_stream_by_id(interface, stream_id)
+    if row:
+        return [row]
+    rows = [stream_tracker.find_stream_by_id(other, sid)
+            for other, sid in stream_tracker.active_keys() if sid == stream_id]
+    return [row for row in rows if row]
+
+
 def _launch_single_stream_body(stream_data, interface, stream_id,
                                stream_name, _launch_key):
     """v0.5.396 (audit streams M2): body split from
@@ -2989,21 +3193,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
     reservation across the whole spawn + tracker-add cycle."""
     stop_event = Event()
 
-    # Normalize rx_port - handle "Same as TX Port" and various formats
-    rx_port = stream_data.get("rx_port") or interface
-    if isinstance(rx_port, str):
-        # Handle "Same as TX Port" - use TX interface
-        if "Same as TX Port" in rx_port or rx_port.strip() == "Same as TX Port":
-            rx_interface = interface
-        else:
-            # Extract interface name from various formats: "TG X - Port: interface", "Port: interface", "interface"
-            rx_interface = str(rx_port).split("Port:")[-1].strip()
-            if not rx_interface or rx_interface == rx_port:
-                # If no "Port:" found, use the whole string as interface name
-                rx_interface = str(rx_port).strip()
-    else:
-        rx_interface = interface
-    
+    rx_interface = _rx_interface_of(stream_data, interface)
     stream_data["rx_interface"] = rx_interface
 
     flow_tracking = stream_data.get("flow_tracking_enabled", False)
@@ -3011,15 +3201,9 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
 
     # Don't start RX sniffer here - it will be started in generate_packets() with proper selector
     # This prevents duplicate sniffers and ensures proper packet matching
-    if flow_tracking and rx_interface != interface:
-        if not is_interface_up(rx_interface):
-            logging.warning(f"⚠️ RX interface '{rx_interface}' is DOWN, flow tracking may not work.")
-    elif flow_tracking:
-        logging.info(f"🔇 Flow tracking disabled: RX interface equals TX ('{rx_interface}')")
+    if flow_tracking and not is_interface_up(rx_interface):
+        logging.warning(f"⚠️ RX interface '{rx_interface}' is DOWN, flow tracking may not work.")
 
-    # Submit the stream generation task and track the Future
-    future = executor.submit(generate_packets, stream_data, interface, stop_event)
-    
     # Extract frame_size from stream_data for tracking
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     frame_size = (protocol_selection.get("frame_size") or 
@@ -3038,9 +3222,12 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         "rx_thread": rx_thread,
         "rx_interface": rx_interface,
         "flow_tracking_enabled": flow_tracking,
-        "future": future,  # Track the Future so we can wait for thread completion
         "frame_size": frame_size  # Store frame_size for statistics
     })
+    # After the row is there: the thread uses it, and a short stream has ended
+    # at once. Track the Future so we can wait for thread completion.
+    future = executor.submit(generate_packets, stream_data, interface, stop_event)
+    stream_tracker.set_stream_field(interface, stream_id, "future", future)
 
     try:
         logging.info(f"🚀 Launched stream '{stream_name}' on interface '{interface}'")
@@ -3076,7 +3263,7 @@ def start_traffic():
         stream_names = [s.get("name") or s.get("protocol_selection", {}).get("name", "Unknown") for s in stream_list]
         logging.info(f"[DEBUG START] Received {len(stream_list)} stream(s) for interface '{interface_label}': {stream_names}")
 
-    started_streams = []
+    started_streams, refused = [], []
 
     for interface_label, stream_list in streams.items():
         # Normalize interface name to match stop endpoint normalization
@@ -3097,6 +3284,7 @@ def start_traffic():
         interface_name = normalize_iface(interface_label)
 
         for stream_data in stream_list:
+            has_id = bool(stream_data.get("stream_id"))
             stream_id = stream_data.setdefault("stream_id", str(uuid.uuid4()))
             # v0.4.2 fix: same fallback as launch_single_stream — top-
             # level "name" might not be set; check protocol_selection
@@ -3104,7 +3292,6 @@ def start_traffic():
             # "Unnamed Stream".
             from multithreaded_traffic_gen import _resolve_stream_name
             stream_name = _resolve_stream_name(stream_data, interface_name, stream_id)
-            flow_tracking = stream_data.setdefault("flow_tracking_enabled", False)
 
             # Check enabled flag - it might be at top level or in protocol_selection
             enabled = stream_data.get("enabled", False) or stream_data.get("protocol_selection", {}).get("enabled", False)
@@ -3115,31 +3302,35 @@ def start_traffic():
             stream_data["interface"] = interface_name
             stream_data["stream_name"] = stream_name
 
-            # Normalize rx_port - handle "Same as TX Port" and various formats
-            rx_port = stream_data.get("rx_port") or interface_name
-            if isinstance(rx_port, str):
-                # Handle "Same as TX Port" - use TX interface
-                if "Same as TX Port" in rx_port or rx_port.strip() == "Same as TX Port":
-                    rx_interface = interface_name
-                else:
-                    # Extract interface name from various formats
-                    rx_interface = str(rx_port).split("Port:")[-1].strip()
-                    if not rx_interface or rx_interface == rx_port:
-                        rx_interface = str(rx_port).strip()
-            else:
-                rx_interface = interface_name
-            stream_data["rx_interface"] = rx_interface
-
             # Prevent duplicates - check by stream_id first
             existing = stream_tracker.find_stream_by_id(interface_name, stream_id)
             if existing:
                 logging.warning(f"⚠️ Stream '{stream_name}' already running on {interface_name} with ID {stream_id}")
                 continue
-            
-            # CRITICAL: Check for existing streams with same name (different stream_id)
-            # This handles the case where stream was edited/restarted and stream_id changed
-            # but old stream with same name is still running
-            existing_by_name = stream_tracker.find_streams_by_name(interface_name, stream_name)
+
+            # Before anything starts or ends: the user is told when it is not
+            # the engine that was asked for, and why.
+            engine, no = _engine_or_refusal(stream_data, interface_name, stream_name)
+            if no:
+                refused.append(no)
+                continue
+            flow_tracking = stream_data["flow_tracking_enabled"]
+            rx_interface = stream_data["rx_interface"]
+            actual_engine = engine["actual_engine"]
+            fallback_reason = engine.get("fallback_reason")
+            if fallback_reason:
+                logging.info(f"[DPDK] '{stream_name}' falls back to Scapy: "
+                             f"{fallback_reason}")
+            if engine.get("tx_cores_auto_picked"):
+                logging.info(
+                    f"[DPDK] '{stream_name}' Line Rate auto-picked "
+                    f"tx_cores={engine['actual_tx_cores']} on {interface_name}"
+                )
+
+            # Without a stream_id only the name tells that this one replaces
+            # one that is running.
+            existing_by_name = [] if has_id else stream_tracker.find_streams_by_name(
+                interface_name, stream_name)
             if existing_by_name:
                 logging.warning(f"⚠️ Found {len(existing_by_name)} existing stream(s) with name '{stream_name}' on {interface_name}, stopping them first")
                 for existing_stream in existing_by_name:
@@ -3195,7 +3386,8 @@ def start_traffic():
                         import time
                         time.sleep(0.5)
 
-                    stream_tracker.remove_stream_by_id(interface_name, existing_stream_id)
+                    stream_tracker.remove_stream_by_id(
+                        interface_name, existing_stream_id, only=existing_stream)
 
                 # Wait a bit to ensure threads have stopped before starting new stream
                 import time
@@ -3219,16 +3411,14 @@ def start_traffic():
                         stop_event=threading.Event(),  # per-stream
                         tracker=stream_tracker,
                     )
-                    rdma_result["actual_engine"] = "rdma"
+                    rdma_result.update(
+                        actual_engine="rdma", interface=interface_name,
+                        stream_id=rdma_result.get("stream_id") or stream_id,
+                        stream_name=stream_name)
                     # Skip the DPDK / Scapy launcher entirely.
-                    return jsonify({
-                        "status": rdma_result.get("status", "started"),
-                        "result": rdma_result,
-                        "stream_id": rdma_result.get("stream_id"),
-                        "stream_name": stream_name,
-                        "interface": interface_name,
-                        "actual_engine": "rdma",
-                    })
+                    (refused if rdma_result.get("error")
+                     else started_streams).append(rdma_result)
+                    continue
             except Exception as _exc:
                 logging.warning(
                     f"[RDMA] route-to-perftest failed for "
@@ -3265,38 +3455,6 @@ def start_traffic():
                 stream_data=stream_data,
             )
 
-            # Pre-flight engine resolution. The DPDK fallback decision
-            # used to happen invisibly in the worker thread — operators
-            # enabled DPDK on a TCP / IPv6 / MPLS / QinQ stream, watched
-            # it run at Scapy speed, and had no clue why. Surface the
-            # decision (and reason) here so the start response carries
-            # it back. v0.2.75.
-            actual_engine = "scapy"
-            fallback_reason = None
-            actual_tx_cores: Optional[int] = None
-            tx_cores_auto_picked = False
-            try:
-                from utils.dpdk_tx_worker import (
-                    resolve_engine, resolve_actual_tx_cores,
-                )
-                actual_engine, fallback_reason = resolve_engine(stream_data)
-                if fallback_reason:
-                    logging.info(f"[DPDK] '{stream_name}' falls back to Scapy: "
-                                 f"{fallback_reason}")
-                # Only meaningful when the engine actually IS dpdk —
-                # for Scapy streams tx_cores is irrelevant.
-                if actual_engine == "dpdk":
-                    actual_tx_cores, tx_cores_auto_picked = (
-                        resolve_actual_tx_cores(stream_data, interface_name)
-                    )
-                    if tx_cores_auto_picked:
-                        logging.info(
-                            f"[DPDK] '{stream_name}' Line Rate auto-picked "
-                            f"tx_cores={actual_tx_cores} on {interface_name}"
-                        )
-            except Exception as _e:
-                logging.debug(f"[DPDK] pre-flight unavailable: {_e}")
-
             # v0.5.261 (audit latency-8): NLAT timestamp emission is
             # DPDK-only — `resources/dpdk/tx_worker/tx_worker.c`
             # embeds the 16-byte NLAT header; the Scapy TX path does
@@ -3321,12 +3479,7 @@ def start_traffic():
                 # the GUI can render a "DPDK requested but using Scapy"
                 # toast / column tooltip without polling extra endpoints.
                 if isinstance(result, dict):
-                    result["actual_engine"] = actual_engine
-                    if fallback_reason:
-                        result["fallback_reason"] = fallback_reason
-                    if actual_tx_cores is not None:
-                        result["actual_tx_cores"] = actual_tx_cores
-                        result["tx_cores_auto_picked"] = tx_cores_auto_picked
+                    result.update(engine)
                     # v0.5.261 (audit latency-8): loud, structured
                     # signal so the GUI can render a toast.
                     if _latency_scapy_gap:
@@ -3402,10 +3555,13 @@ def start_traffic():
                         logging.error(f"❌ Failed to register stream '{stream_name}' in database: {db_error}")
                         # Continue even if database registration fails - stream is still running
                 
-                started_streams.append(result)
-                logging.info(f"🚀 Launched stream '{stream_name}' on {interface_name} (ID: {stream_id})")
+                runs = (result.get("status") == "started" or result.get("error") in (
+                    "already-running", "concurrent-start-in-progress"))
+                (started_streams if runs else refused).append(result)
             except Exception as e:
                 logging.error(f"❌ Failed to launch stream '{stream_name}' on {interface_name}: {e}")
+                refused.append({"interface": interface_name, "stream_id": stream_id,
+                                    "stream_name": stream_name, "error": str(e)})
 
     logging.info(f"✅ {len(started_streams)} stream(s) started")
     _emit_event(
@@ -3413,10 +3569,68 @@ def start_traffic():
         count=len(started_streams),
         streams=started_streams,
     )
-    return jsonify({
+    return _with_refused({
         "message": "Traffic streams started successfully.",
         "started_streams": started_streams
-    }), 200
+    }, refused)
+
+def _tell_to_end(streams):
+    for stream in streams:
+        if stream.get("stop_event"):
+            stream["stop_event"].set()
+        if stream.get("future"):
+            stream["future"].cancel()       # one that still waits for a free thread
+
+
+def _wait_for_end_of_stream(stream, give_up_at):
+    """Wait for a stream that was told to stop. When it does not end by
+    itself, end its sender and take it out of the tracker."""
+    interface, stream_id = stream["interface"], stream["stream_id"]
+    future = stream.get("future")
+    future_completed = False
+    if future:
+        logging.info(f"⏳ Waiting for thread to finish for stream {stream_id}...")
+        try:
+            future.result(timeout=max(0.0, give_up_at - time.monotonic()))
+            logging.info(f"✅ Thread completed for stream {stream_id}")
+            future_completed = True
+        except Exception as e:
+            # Thread might still be running, but we'll proceed
+            logging.warning(f"⚠️ Thread for stream {stream_id} did not complete within timeout: {e}")
+
+    if stream_tracker.find_stream_by_id(interface, stream_id) is not stream:
+        return      # it has ended, and may already run again: leave that alone
+
+    # Defensive backstop: any tx_worker still running for this
+    # stream_id is a process the launcher's finally block didn't
+    # reap (could be a stuck reader, the launcher already exited,
+    # or a previous-server orphan). pkill -TERM by --stream-id
+    # pattern; if anything matched, log + escalate to KILL.
+    try:
+        import subprocess as _sp
+        pat = f"tx_worker.*--stream-id {stream_id}"
+        check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
+        if check.returncode == 0 and check.stdout.strip():
+            pids = check.stdout.strip().split()
+            logging.warning(
+                f"⚠️ tx_worker(s) still alive for stream {stream_id} after stop "
+                f"(pids={','.join(pids)}, future_completed={future_completed}) — force-killing"
+            )
+            _sp.run(["pkill", "-TERM", "-f", "--", pat], capture_output=True, timeout=3)
+            time.sleep(0.5)
+            _sp.run(["pkill", "-KILL", "-f", "--", pat], capture_output=True, timeout=3)
+            logging.info(f"✅ Force-kill complete for stream {stream_id}")
+    except Exception as e:
+        logging.warning(f"⚠️ Backstop pkill for stream {stream_id} failed: {e}")
+
+    # Mark stream as stopped in database
+    try:
+        stream_db.stop_stream(stream_id)
+        logging.info(f"✅ Updated stream {stream_id} status to Stopped in database")
+    except Exception as db_error:
+        logging.warning(f"⚠️ Failed to update stream {stream_id} status in database: {db_error}")
+    stream_tracker.remove_stream_by_id(interface, stream_id, only=stream)
+
 
 @app.route("/api/traffic/stop", methods=["POST"])
 @require_role("operator")
@@ -3476,7 +3690,39 @@ def stop_traffic():
 
     logging.info(f"🛑 Stop request received: {stop_list}")
 
+    # Normalize interface name (remove "Port: " prefix and "TG X - " prefix if present)
+    def normalize_iface(iface_str):
+        """Normalize interface name from UI label format."""
+        if not iface_str:
+            return ""
+        s = iface_str.strip().strip('"').rstrip(",")
+        if " - " in s:
+            s = s.split(" - ", 1)[-1].strip()
+        if ":" in s:
+            s = s.rsplit(":", 1)[-1].strip()
+        if "Port:" in s:
+            s = s.replace("Port:", "").strip()
+        parts = s.split()
+        return parts[-1] if parts else ""
+
+    # v0.5.428: all of them at once. Each one waits about 2 s for its last
+    # packets, and then for its DPDK receiver; one after another, 8 streams
+    # took longer than the client waits.
+    found = []      # for each entry, its streams
     for entry in stop_list:
+        interface, stream_id = normalize_iface(entry.get("interface")), entry.get("stream_id")
+        stream_name = entry.get("stream_name")
+        rows = []
+        if interface and stream_id:
+            rows = _rows_of(interface, stream_id)
+            if not rows and stream_name:
+                logging.warning(f"❌ Stream ID '{stream_id}' not found, trying to find by name '{stream_name}' on interface '{interface}'")
+                rows = stream_tracker.find_streams_by_name(interface, stream_name)
+        _tell_to_end(rows)
+        found.append(rows)
+    give_up_at = time.monotonic() + 8.0     # the client waits 15 s for the answer
+
+    for entry, rows in zip(stop_list, found):
         interface = entry.get("interface")
         stream_id = entry.get("stream_id")
 
@@ -3484,191 +3730,56 @@ def stop_traffic():
             logging.warning(f"⚠️ Invalid stop entry: {entry}")
             continue
 
-        # v0.5.105 Phase B: terminate any auto-spawned rx_worker
-        # for this stream. Idempotent — if the operator didn't
-        # configure dpdk RX (or it failed to start), stop is a
-        # no-op. Runs BEFORE the TX stop so the rx_worker's final
-        # summary is captured into the stream's final stats row.
-        _maybe_stop_dpdk_rx_for_stream(stream_id=stream_id)
-
-        # Normalize interface name (remove "Port: " prefix and "TG X - " prefix if present)
-        def normalize_iface(iface_str):
-            """Normalize interface name from UI label format."""
-            if not iface_str:
-                return ""
-            s = iface_str.strip().strip('"').rstrip(",")
-            if " - " in s:
-                s = s.split(" - ", 1)[-1].strip()
-            if ":" in s:
-                s = s.rsplit(":", 1)[-1].strip()
-            if "Port:" in s:
-                s = s.replace("Port:", "").strip()
-            parts = s.split()
-            return parts[-1] if parts else ""
-        
         interface_normalized = normalize_iface(interface)
-        
-        logging.info(f"🛑 Attempting to stop stream ID: {stream_id} on interface: {interface} (normalized: {interface_normalized})")
-        
-        # Debug: Log all active streams for this interface
-        all_active = stream_tracker.get_stream_stats()
-        matching_interface_streams = [s for s in all_active if s.get("interface") == interface_normalized]
-        logging.info(f"🔍 DEBUG: Found {len(matching_interface_streams)} active stream(s) on interface '{interface_normalized}': {[{'id': s.get('stream_id'), 'name': s.get('stream_name')} for s in matching_interface_streams]}")
-        
-        stream = stream_tracker.find_stream_by_id(interface_normalized, stream_id)
+        for stream in rows:
+            actual_stream_id = stream["stream_id"]
+            _wait_for_end_of_stream(stream, give_up_at)
+            logging.info(f"🛑 Stream stopped: {actual_stream_id} on {stream['interface']} (Reason: manual)")
+            stopped.append({"interface": stream["interface"], "stream_id": actual_stream_id,
+                            **stream.get("last_counts", {})})
 
-        if stream:
-            logging.info(f"✅ Found stream by stream_id: {stream_id}")
-            stream["stop_event"].set()
-
-            # Wait for the thread to actually finish (with timeout)
-            future = stream.get("future")
-            future_completed = False
-            if future:
-                logging.info(f"⏳ Waiting for thread to finish for stream {stream_id}...")
-                try:
-                    # Short graceful window — the backstop pkill below
-                    # catches any miss, so 2s is enough for the launcher
-                    # to drain in the common case. Keeps the whole stop
-                    # endpoint inside the client's 15s read timeout.
-                    future.result(timeout=2.0)
-                    logging.info(f"✅ Thread completed for stream {stream_id}")
-                    future_completed = True
-                except Exception as e:
-                    # Thread might still be running, but we'll proceed
-                    logging.warning(f"⚠️ Thread for stream {stream_id} did not complete within timeout: {e}")
-
-            # Defensive backstop: any tx_worker still running for this
-            # stream_id is a process the launcher's finally block didn't
-            # reap (could be a stuck reader, the launcher already exited,
-            # or a previous-server orphan). pkill -TERM by --stream-id
-            # pattern; if anything matched, log + escalate to KILL after 1s.
-            try:
-                import subprocess as _sp
-                pat = f"--stream-id {stream_id}"
-                check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
-                if check.returncode == 0 and check.stdout.strip():
-                    pids = check.stdout.strip().split()
-                    logging.warning(
-                        f"⚠️ tx_worker(s) still alive for stream {stream_id} after stop "
-                        f"(pids={','.join(pids)}, future_completed={future_completed}) — force-killing"
-                    )
-                    _sp.run(["pkill", "-TERM", "-f", "--", pat], capture_output=True, timeout=3)
-                    import time as _t
-                    _t.sleep(0.5)
-                    _sp.run(["pkill", "-KILL", "-f", "--", pat], capture_output=True, timeout=3)
-                    logging.info(f"✅ Force-kill complete for stream {stream_id}")
-            except Exception as e:
-                logging.warning(f"⚠️ Backstop pkill for stream {stream_id} failed: {e}")
-
-            stream_tracker.remove_stream_by_id(interface_normalized, stream_id)
-            # Mark stream as stopped in database
-            try:
-                stream_db.stop_stream(stream_id)
-                logging.info(f"✅ Updated stream {stream_id} status to Stopped in database")
-            except Exception as db_error:
-                logging.warning(f"⚠️ Failed to update stream {stream_id} status in database: {db_error}")
-            logging.info(f"✅ Stop event set for stream ID: {stream_id}")
-            logging.info(f"🛑 Stream stopped: {stream_id} on {interface_normalized} (Reason: manual)")
-            stopped.append({"interface": interface_normalized, "stream_id": stream_id})
-        else:
-            # Fallback: try to find by name if we have stream_name in the request
+        if not rows:
+            # A DPDK receiver that was started for it by hand ends too.
+            _maybe_stop_dpdk_rx_for_stream(stream_id=stream_id)
             stream_name = entry.get("stream_name")
             if stream_name:
-                logging.warning(f"❌ Stream ID '{stream_id}' not found, trying to find by name '{stream_name}' on interface '{interface_normalized}'")
-                streams_by_name = stream_tracker.find_streams_by_name(interface_normalized, stream_name)
-                if streams_by_name:
-                    logging.info(f"Found {len(streams_by_name)} stream(s) with name '{stream_name}', stopping all")
-                    for s in streams_by_name:
-                        actual_stream_id = s.get("stream_id")
-                        logging.info(f"Stopping stream {actual_stream_id} (name: '{stream_name}') on {interface_normalized}")
-                        s["stop_event"].set()
-
-                        # Wait for the thread to actually finish (with timeout).
-                        # Same 2s graceful window as the by-id branch above.
-                        future = s.get("future")
-                        if future:
-                            try:
-                                future.result(timeout=2.0)
-                                logging.info(f"✅ Thread completed for stream {actual_stream_id}")
-                            except Exception as e:
-                                logging.warning(f"⚠️ Thread for stream {actual_stream_id} did not complete within timeout: {e}")
-
-                        # Defensive backstop — same as in the by-id branch above.
-                        # Force-kill any tx_worker still alive for this stream_id.
-                        try:
-                            import subprocess as _sp
-                            pat = f"--stream-id {actual_stream_id}"
-                            check = _sp.run(["pgrep", "-f", "--", pat], capture_output=True, text=True, timeout=3)
-                            if check.returncode == 0 and check.stdout.strip():
-                                pids = check.stdout.strip().split()
-                                logging.warning(
-                                    f"⚠️ tx_worker(s) still alive for stream {actual_stream_id} after stop "
-                                    f"(pids={','.join(pids)}) — force-killing"
-                                )
-                                _sp.run(["pkill", "-TERM", "-f", "--", pat], capture_output=True, timeout=3)
-                                import time as _t
-                                _t.sleep(0.5)
-                                _sp.run(["pkill", "-KILL", "-f", "--", pat], capture_output=True, timeout=3)
-                        except Exception as _e:
-                            logging.warning(f"⚠️ Backstop pkill for stream {actual_stream_id} failed: {_e}")
-
-                        # Wait for RX sniffer cleanup if needed
-                        if s.get("flow_tracking_enabled") and s.get("rx_interface") != interface_normalized:
-                            import time
-                            time.sleep(0.5)
-
-                        stream_tracker.remove_stream_by_id(interface_normalized, actual_stream_id)
-                        
-                        # Mark as stopped in database
-                        try:
-                            stream_db.stop_stream(actual_stream_id)
-                        except Exception as db_error:
-                            logging.warning(f"⚠️ Failed to update stream {actual_stream_id} status in database: {db_error}")
-                        
-                        stopped.append({"interface": interface_normalized, "stream_id": actual_stream_id})
-                    
-                    # Wait a bit to ensure threads have stopped
-                    import time
-                    time.sleep(0.5)
-                else:
-                    # v0.5.396 (audit streams M4): the pre-fix
-                    # "last resort" branch here iterated
-                    # `matching_interface_streams` and mass-stopped
-                    # every stream on the interface — even ones the
-                    # operator hadn't asked to stop. Combined with
-                    # matching_interface_streams being snapshotted
-                    # BEFORE the entry loop, N miss-entries all
-                    # kicked the same mass-stop N times. An operator
-                    # clicking "Stop stream A" could silently kill
-                    # streams B, C, D on the same interface too. The
-                    # `except: pass` around stream_db.stop_stream
-                    # further swallowed DB errors so the caller saw
-                    # success.
-                    #
-                    # Fix: don't mass-stop. If the specific stream_id
-                    # and name both missed, log a hard warning and
-                    # skip. The operator can always retry with a
-                    # fresh stream_id if they meant to stop something
-                    # else — but we won't guess and kill unrelated
-                    # streams on their behalf. Same "close gap at
-                    # authoritative side" principle as the memory
-                    # note: don't invent authority you don't have.
-                    logging.warning(
-                        f"❌ Stream ID '{stream_id}' and name "
-                        f"'{stream_name}' not found on interface "
-                        f"'{interface_normalized}' — refusing to "
-                        f"mass-stop other streams on this interface. "
-                        f"There are "
-                        f"{len(matching_interface_streams) if matching_interface_streams else 0} "
-                        f"other stream(s) here; if any of them is "
-                        f"orphaned, use /api/streams/orphans/reap "
-                        f"(admin) to target them explicitly."
-                    )
-                    not_found.append(stream_id)
+                # v0.5.396 (audit streams M4): the pre-fix
+                # "last resort" branch here iterated
+                # `matching_interface_streams` and mass-stopped
+                # every stream on the interface — even ones the
+                # operator hadn't asked to stop. Combined with
+                # matching_interface_streams being snapshotted
+                # BEFORE the entry loop, N miss-entries all
+                # kicked the same mass-stop N times. An operator
+                # clicking "Stop stream A" could silently kill
+                # streams B, C, D on the same interface too. The
+                # `except: pass` around stream_db.stop_stream
+                # further swallowed DB errors so the caller saw
+                # success.
+                #
+                # Fix: don't mass-stop. If the specific stream_id
+                # and name both missed, log a hard warning and
+                # skip. The operator can always retry with a
+                # fresh stream_id if they meant to stop something
+                # else — but we won't guess and kill unrelated
+                # streams on their behalf. Same "close gap at
+                # authoritative side" principle as the memory
+                # note: don't invent authority you don't have.
+                others = [i for i, _sid in stream_tracker.active_keys()
+                          if i == interface_normalized]
+                logging.warning(
+                    f"❌ Stream ID '{stream_id}' and name "
+                    f"'{stream_name}' not found on interface "
+                    f"'{interface_normalized}' — refusing to "
+                    f"mass-stop other streams on this interface. "
+                    f"There are {len(others)} "
+                    f"other stream(s) here; if any of them is "
+                    f"orphaned, use /api/streams/orphans/reap "
+                    f"(admin) to target them explicitly."
+                )
             else:
                 logging.warning(f"❌ Stream ID '{stream_id}' not found on interface '{interface_normalized}' and no stream_name provided for fallback")
-                not_found.append(stream_id)
+            not_found.append(stream_id)
 
     _emit_event("stream_stopped", count=len(stopped), stream_ids=stopped)
     return jsonify({"stopped": stopped, "not_found": not_found}), 200
@@ -6343,7 +6454,8 @@ def apply_device():
         device_name = data.get("device_name", "")
         interface = data.get("interface", "")
         vlan = data.get("vlan", "0")
-        mtu = data.get("mtu", "1500")  # MTU field, default to 1500
+        # A client that does not know the MTU leaves it out: keep the stored one.
+        mtu = str(data.get("mtu") or (device_db.get_device(device_id) or {}).get("mtu") or "1500").strip()
         # v0.5.325 (audit mac-not-applied): operator entered a MAC
         # in the Add Device dialog, but the server never extracted
         # it — the payload's `mac` field (widgets/devices_tab.py:
@@ -7311,8 +7423,7 @@ def apply_device():
                     result["mac_configured"] = False
                     result["mac_reason"] = str(_mac_exc)
 
-        # Step 2: Configure MTU (if provided)
-        mtu = data.get("mtu", "1500")
+        # Step 2: Configure MTU
         if mtu:
             try:
                 mtu_value = str(mtu).strip()
@@ -8066,6 +8177,7 @@ def apply_device():
                     "device_name": device_name,
                     "interface": interface_normalized,  # CRITICAL: Use normalized interface name
                     "vlan": vlan,
+                    "mtu": int(mtu) if mtu.isdigit() else None,
                     "ipv4_address": ipv4,
                     "ipv6_address": ipv6,
                     "ipv4_mask": ipv4_mask,
@@ -8248,6 +8360,7 @@ def apply_device():
                         "device_name": device_name,
                         "interface": interface_normalized,  # CRITICAL: Use normalized interface name
                         "vlan": vlan,
+                        "mtu": int(mtu) if mtu.isdigit() else None,
                         "ipv4_address": ipv4,
                         "ipv6_address": ipv6,
                         "ipv4_mask": ipv4_mask,
@@ -16882,6 +16995,12 @@ def get_interfaces():
                 "errors": errors,
             })
         
+        known = {row["name"] for row in interfaces}
+        for row in _cards_with_dpdk():
+            if row["name"] not in known:
+                known.add(row["name"])
+                interfaces.append(row)
+
         # Also fetch interfaces from FRR containers (VXLAN bridges and VXLAN interfaces)
         try:
             import docker
@@ -17062,6 +17181,16 @@ def get_interface_mac(iface_name):
     })
 
 
+def _dpdk_receiver_not_ready():
+    """Why no stream can have a DPDK receiver on this server, or None."""
+    from utils.dpdk_rx_worker import _resolve_rx_worker_bin
+    if not _resolve_rx_worker_bin():
+        return "The DPDK receiver is not installed on this server."
+    if not _hugepages.for_dpdk()[0]:
+        return "DPDK has no huge pages on this server."
+    return None
+
+
 @app.route("/api/interfaces/<iface_name>/rx_engine_advice", methods=["GET"])
 def get_interface_rx_engine_advice(iface_name):
     """v0.5.114: tell the client what rx_engine should default to
@@ -17105,10 +17234,20 @@ def get_interface_rx_engine_advice(iface_name):
             ),
             "bifurcated_mellanox": True,
         })
+    not_ready = _dpdk_receiver_not_ready()
+    if not_ready:
+        return jsonify({
+            "interface": iface_name,
+            "recommended": "scapy",
+            "reason": not_ready,
+            "bifurcated_mellanox": False,
+        })
     return jsonify({
         "interface": iface_name,
-        "recommended": "dpdk",
-        "reason": "Standard NIC — DPDK rx_worker is reliable here.",
+        # It has not been seen working on another card than NVIDIA yet.
+        "recommended": "scapy",
+        "reason": "The DPDK receiver may not start on this card. "
+                  "Scapy counts on every card.",
         "bifurcated_mellanox": False,
     })
 
@@ -19691,6 +19830,7 @@ def dpdk_status():
                 pass
         
         from utils import hugepages as _hp
+        from utils.dpdk_tx_worker import sends_long_frames
         hugepages_available, hugepage_size = _hp.for_dpdk()
         hugepages_configured = hugepages_available > 0
 
@@ -19805,8 +19945,11 @@ def dpdk_status():
         return jsonify({
             "dpdk_installed": dpdk_installed,
             "tx_worker_exists": tx_worker_exists,
+            "tx_worker_long_frames": sends_long_frames(),
             "hugepages_configured": hugepages_configured,
             "hugepages_available": hugepages_available,
+            # None: not known
+            "hugepages_free": _hp.free_for_dpdk(),
             "hugepage_size": hugepage_size,
             "hugepages_mounted": hugepages_mounted,
             "hugepages_mount_point": hugepages_mount_point,
@@ -20331,13 +20474,19 @@ def dpdk_bind():
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
         
-        # The name is gone afterwards, and unbind and the streams go by it.
-        interface = interface or next(iter(_card_names(pci)), "")
+        # Name and driver are gone afterwards, also when the bind fails and
+        # the script can not give the driver back.
+        noted = _remember_card(pci, interface, kernel_drv)
+        interface = noted["name"]
 
         # dpdk_bind.sh expects: bind <PCI> [--force]
         cmd = _maybe_sudo([dpdk_bind_script, "bind", pci])
         if force:
             cmd.append("--force")
+
+        # The speed is gone too then.
+        from utils.dpdk_tx_worker import _read_link_speed_mbps
+        link_mbps = _read_link_speed_mbps(interface)
 
         # v0.3.1: serialise bind under the global DPDK lock so two
         # concurrent /api/dpdk/bind requests on the same PCI don't
@@ -20367,36 +20516,20 @@ def dpdk_bind():
         if result.returncode == 0:
             # v0.5.39: persist the bind so it survives reboot.
             # Best-effort — the runtime bind has already succeeded.
-            #
-            # v0.5.53 (audit H3): capture the ORIGINAL kernel
-            # driver BEFORE dpdk_bind.sh swapped it for vfio-pci,
-            # via the bind_history snapshot we just took. The
-            # registry now records original_driver so the unbind
-            # path can restore the right driver after reboot —
-            # without this, /tmp/netgen_admin_bind_history.json
-            # dies on reboot and unbind falls back to a vendor-ID
-            # heuristic that's wrong for i40e/ixgbe.
-            _orig_drv = None
-            try:
-                _hist = _load_bind_history()
-                _orig_drv = (_hist.get(pci) or {}).get("kernel_driver")
-            except Exception:
-                pass
-            if not _orig_drv and kernel_drv not in _DPDK_KERNEL_DRIVERS:
-                _orig_drv = kernel_drv
             if management:
                 # A reboot must give the management card back, so this
                 # bind is not saved, and an older saved one goes too.
-                _remember_kernel_driver(pci, interface, _orig_drv)
                 _dpdk_unpersist_bind(pci)
                 persisted = False
             else:
                 persisted = _dpdk_persist_bind(
-                    pci, "vfio-pci", interface or "",
-                    original_driver=_orig_drv,
+                    pci, "vfio-pci", interface,
+                    # So that unbind still knows it after a reboot.
+                    original_driver=noted["kernel_driver"] or None,
                 )
             _admin_audit("bind", interface or pci, force=force, rc="ok",
                          pci=pci)
+            _remember_link_speed(pci, interface, link_mbps)
             if management:
                 return jsonify({
                     "success": True,
@@ -21289,6 +21422,10 @@ def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
         "status": status,
         "kernel_driver": kernel_driver,
         "has_interface": iface is not None,
+        # The name Linux had for a card that DPDK or no driver has now.
+        "former_name": "" if iface or status == "kernel-bound"
+                       else next(iter(_names_of_bound_card(pci)), ""),
+        **_addresses_of(iface),
         # None when the model is not in our list; the vendor is shown then.
         "card_model": _detect_nic_model(pci),
         "pci_class": _cls,
@@ -21306,6 +21443,21 @@ def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
     row.update(model=row["card_model"], link_state=_link_state(row["link"]),
                speed_mbps=row["link"].get("speed_mbps"))
     return row
+
+
+def _addresses_of(iface):
+    """{"ipv4": [...], "ipv6": [...]} of a card. The fe80 address that every
+    card has by itself is left out."""
+    import socket
+    out = {"ipv4": [], "ipv6": []}
+    for addr in (psutil.net_if_addrs().get(iface, []) if iface else []):
+        address = str(addr.address or "").split("%", 1)[0]
+        if addr.family == socket.AF_INET:
+            out["ipv4"].append(address)
+        elif addr.family == socket.AF_INET6 and \
+                not address.lower().startswith("fe80:"):
+            out["ipv6"].append(address)
+    return out
 
 
 def _link_state(link):
@@ -21615,10 +21767,10 @@ def _lldp_normalise_chassis(chassis):
     json0 shape (newer lldpd — what srv06's Juniper-talking
     lldpd emits):
        "chassis": {
-         "ny-q5130-03.englab.juniper.net": {
+         "switch-1.example.net": {
            "id": {"type": "mac", "value": "20:ed:47:10:b4:7d"},
            "descr": "Juniper Networks...",
-           "mgmt-ip": ["10.83.6.63"]
+           "mgmt-ip": ["192.0.2.63"]
          }
        }
 
@@ -22502,6 +22654,8 @@ def _report_interfaces(interfaces, cards):
     by_name = {card.get("name"): card for card in cards}
     rows = []
     for row in interfaces:
+        if row.get("dpdk"):
+            continue    # it is among the cards
         card = by_name.pop(row.get("name"), None) or {}
         rows.append({**row,
                      "driver": card.get("driver"),
@@ -30672,6 +30826,7 @@ def api_admin_bind_history():
             if _kdrv in _DPDK_KERNEL_DRIVERS:
                 _kdrv = _before.get("kernel_driver") or ""
             history[pci] = {
+                **_before,
                 "name": _name or _before.get("name") or "",
                 "kernel_driver": _kdrv,
                 "bound_at": _dt.datetime.now().isoformat(),
@@ -30750,14 +30905,8 @@ def dpdk_recommend_tx_cores():
 
         link_mbps = 0
         if iface:
-            try:
-                p = f"/sys/class/net/{iface}/speed"
-                if os.path.exists(p):
-                    v = int(open(p).read().strip())
-                    if v > 0:
-                        link_mbps = v
-            except Exception:
-                link_mbps = 0
+            from utils.dpdk_tx_worker import _read_link_speed_mbps
+            link_mbps = _read_link_speed_mbps(iface)
 
         # Line-rate target if user didn't specify pps
         # L1 bytes per frame = frame_size + 20 (preamble + IFG)
@@ -31624,28 +31773,8 @@ def preflight_check():
     except Exception as exc:
         return jsonify({"error": f"preflight import failed: {exc}"}), 500
 
-    devices: list = []
-    # Pull devices from the same DB the rest of the server uses. The
-    # codebase has a few code paths for this; try the most common
-    # helpers in order, falling back to an empty list so the endpoint
-    # never 500s just because the device store is empty/uninit.
     try:
-        from utils.device_database import get_all_devices
-        rows = get_all_devices() or []
-        # get_all_devices may return rows keyed by interface; flatten
-        # into a single list because the check helpers want individual
-        # device dicts.
-        if isinstance(rows, dict):
-            for entries in rows.values():
-                if isinstance(entries, list):
-                    devices.extend(entries)
-        elif isinstance(rows, list):
-            devices.extend(rows)
-    except Exception as exc:
-        logging.debug(f"[PREFLIGHT] could not read device DB: {exc}")
-
-    try:
-        return jsonify(check_all_devices(devices))
+        return jsonify(check_all_devices(device_db.get_all_devices(limit=None, strict=True)))
     except Exception as exc:
         logging.error(f"[PREFLIGHT] check failed: {exc}")
         return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
@@ -32050,6 +32179,8 @@ def system_reboot():
                         Default 5 so the HTTP 200 response gets
                         back to the client before /sbin/reboot
                         tears the network down.
+      {"ask": true}    — answer 409 instead while streams, devices
+                        or an install run; {"force": true} goes on.
 
     Returns:
       {"ok": true, "delay_s": <int>, "reboot_at_unix": <int>,
@@ -32074,9 +32205,11 @@ def system_reboot():
         except (TypeError, ValueError):
             delay_s = 5
         work, busy = _running_work(), _busy()
+        # "ask": this caller shows the refusal and can send force.
         refused = _refuse_stop(
             "reboot", data, work,
-            "goes down" if work["devices"] == 1 else "go down")
+            "goes down" if work["devices"] == 1 else "go down",
+            every_caller=_strict_true(data.get("ask", False)))
         if refused:
             return refused
         # Single-shot detached subprocess. Mirrors the
@@ -32497,45 +32630,9 @@ def main(argv=None):
             try:
                 time.sleep(2)  # Poll every 2 seconds
                 
-                # Get active streams from stream_tracker
-                active_streams = stream_tracker.get_stream_stats()
-                
-                # Update database with current TX/RX counts and rates
-                for stream in active_streams:
-                    stream_id = stream.get("stream_id")
-                    if not stream_id:
-                        continue
-                    
-                    tx_count = stream.get("tx_count", 0)
-                    rx_count = stream.get("rx_count", 0)
-                    
-                    # Update counts - rates will be calculated by database based on time delta
-                    try:
-                        stream_db.update_stream_statistics(
-                            stream_id=stream_id,
-                            tx_count=tx_count,
-                            rx_count=rx_count,
-                            tx_rate=None,  # Let database calculate rate based on time delta
-                            rx_rate=None
-                        )
-                    except Exception as db_error:
-                        logging.debug(f"[STREAM POLL] Failed to update stream {stream_id}: {db_error}")
-                
-                # Check for streams in database that are no longer in stream_tracker
-                # and mark them as "Stopped"
+                _save_stream_counts()
+
                 try:
-                    db_streams = stream_db.get_all_streams(status="Running")
-                    db_stream_ids = {s.get("stream_id") for s in db_streams if s.get("stream_id")}
-                    tracker_stream_ids = {s.get("stream_id") for s in active_streams if s.get("stream_id")}
-                    
-                    stopped_stream_ids = db_stream_ids - tracker_stream_ids
-                    for stream_id in stopped_stream_ids:
-                        try:
-                            stream_db.stop_stream(stream_id)
-                            logging.info(f"[STREAM POLL] Marked stream {stream_id} as Stopped (not in tracker)")
-                        except Exception as stop_error:
-                            logging.debug(f"[STREAM POLL] Failed to stop stream {stream_id}: {stop_error}")
-                    
                     # Periodically clean up old stopped streams (every 10 polling cycles = ~20 seconds)
                     # This prevents database from accumulating too many old streams
                     if not hasattr(_poll_stream_statistics, "_cleanup_counter"):
@@ -32550,7 +32647,7 @@ def main(argv=None):
                         except Exception as cleanup_error:
                             logging.debug(f"[STREAM POLL] Error cleaning up old streams: {cleanup_error}")
                 except Exception as check_error:
-                    logging.debug(f"[STREAM POLL] Error checking stopped streams: {check_error}")
+                    logging.debug(f"[STREAM POLL] Error cleaning up streams: {check_error}")
                     
             except Exception as e:
                 logging.error(f"[STREAM POLL] Error in stream statistics polling: {e}")

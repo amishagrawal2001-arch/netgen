@@ -15,7 +15,10 @@ import logging
 import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
-from utils.devices_tab_bgp import delete_rows, selected_families
+from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families
+from utils.devices_tab_background import wait_for_turn
+from utils.devices_tab_rows import device_cell, device_key, keeps_view
+from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
 
@@ -46,6 +49,7 @@ class ISISHandler:
         # attached pool names for each address family are visible.
         isis_headers = ["Device", "ISIS Status", "Neighbor Type", "Neighbor Hostname", "Interface", "ISIS Area", "Level", "ISIS Net", "System ID", "Hello Interval", "Multiplier", "Route Pools"]
         self.parent.isis_table = QTableWidget(0, len(isis_headers))
+        self.parent.isis_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.parent.isis_table.setHorizontalHeaderLabels(isis_headers)
 
         # Set column widths for better visibility
@@ -262,11 +266,10 @@ class ISISHandler:
         row = list(selected_rows)[0]
         device_name = self.parent.isis_table.item(row, 0).text()  # Device column
         
-        # Find the device in all_devices using safe helper
-        device_info = self.parent._find_device_by_name(device_name)
+        device_info = self.parent._device_of_row(row, self.parent.isis_table)
         
         # Check if ISIS is configured
-        protocols = device_info.get("protocols", [])
+        protocols = device_info.get("protocols", []) if device_info else []
         is_isis_configured = False
         if isinstance(protocols, list):
             # protocols is a list like ["OSPF", "BGP", "ISIS"]
@@ -342,11 +345,11 @@ class ISISHandler:
         # `isis_headers` at line 39.
         delete_rows(self.parent, "IS-IS", selected_families(self.parent.isis_table, 2), self._delete_isis)
 
-    def _delete_isis(self, device_name, protocol_type, box):
+    def _delete_isis(self, device_id, protocol_type, box):
         """Delete one address family, or all of IS-IS with the last one, or
         without a ``protocol_type``."""
-        # Find the device in all_devices using safe helper
-        device_info = self.parent._find_device_by_name(device_name)
+        device_info = self.parent._find_device(device_id)
+        device_name = device_info.get("Device Name", "") if device_info else device_id
 
         if not (device_info and self._has_isis_label(device_info)):
             box.warning(self.parent, "No ISIS Configuration",
@@ -415,36 +418,7 @@ class ISISHandler:
         if reply != QMessageBox.Yes:
             return
 
-        # What the server did decides what the user is told below. Pre-fix
-        # (v0.5.428) a failed cleanup was only logged and the user still read
-        # "marked for removal, click Apply", with IS-IS left running.
-        outcome, reason = "local", ""
-        device_id = device_info.get("device_id")
-        server_url = self._isis_server_url(device_info, self.parent.get_server_url(silent=True))
-        if device_id and server_url:
-            try:
-                response = requests.post(f"{server_url}/api/isis/cleanup",
-                                         json={"device_id": device_id},
-                                         timeout=10)
-                if response.status_code == 200:
-                    outcome = "removed"
-                    logger.info(f"ISIS configuration removed from server for {device_name}")
-                elif response.status_code == 404:
-                    outcome = "gone"
-                    logger.info(f"ISIS cleanup: {device_name} is already gone from the server")
-                else:
-                    outcome, reason = "failed", response_reason(response)
-                    logger.error(f"Server ISIS cleanup failed for {device_name} "
-                                 f"(HTTP {response.status_code}): {response.text[:500]}")
-            except Exception as e:
-                outcome, reason = "failed", request_error_reason(e)
-                logger.warning(f"Error removing ISIS from server for {device_name}: {e}")
-        else:
-            logger.warning("No server URL available, marking ISIS configuration for removal locally only")
-
         marker = {"_marked_for_removal": True}
-        if outcome in ("removed", "gone"):
-            marker["_removed_at"] = time.time()     # see keep_unapplied_isis
         if isinstance(device_info["protocols"], dict):
             device_info["protocols"]["IS-IS"] = marker
         else:
@@ -458,12 +432,51 @@ class ISISHandler:
         if hasattr(self.parent.main_window, "save_session"):
             self.parent.main_window.save_session()
 
+        device_id = device_info.get("device_id")
+        server_url = self._isis_server_url(device_info, self.parent.get_server_url(silent=True))
+        if not (device_id and server_url):
+            logger.warning("No server URL available, marked ISIS configuration for removal locally only")
+            self._tell_isis_deleted(device_info, box, "local", "")
+            return
+        return (device_id, lambda: self._ask_server_to_remove_isis(server_url, device_id),
+                lambda outcome, reason: self._tell_isis_deleted(
+                    self.parent._find_device(device_id) or device_info, box, outcome, reason))
+
+    @staticmethod
+    def _ask_server_to_remove_isis(server_url, device_id):
+        """In a thread. ("removed", ""), ("gone", "") when the server no longer
+        has the device, or ("failed", why)."""
+        try:
+            response = requests.post(f"{server_url}/api/isis/cleanup",
+                                     json={"device_id": device_id}, timeout=10)
+        except Exception as e:
+            logger.warning(f"Error removing ISIS from server for {device_id}: {e}")
+            return "failed", request_error_reason(e)
+        if response.status_code == 200:
+            return "removed", ""
+        if response.status_code == 404:
+            return "gone", ""
+        logger.error(f"Server ISIS cleanup failed for {device_id} "
+                     f"(HTTP {response.status_code}): {response.text[:500]}")
+        return "failed", response_reason(response)
+
+    def _tell_isis_deleted(self, device_info, box, outcome, reason):
+        """Say what the server did about a Delete."""
+        device_name = device_info.get("Device Name", "")
+        # None: it was added again while the server was asked
+        marker = self._isis_removal_marker(device_info)
+        if marker is not None and outcome in ("removed", "gone"):
+            marker["_removed_at"] = time.time()     # see keep_unapplied_isis
+            if hasattr(self.parent.main_window, "save_session"):
+                self.parent.main_window.save_session()
+
         if outcome == "failed":
             box.warning(
                 self.parent, "IS-IS Not Removed from Server",
                 f"Could not remove IS-IS for '{device_name}' from the server:\n{reason}\n\n"
-                f"IS-IS may still be running there. It is marked for removal: "
-                f"click 'Apply ISIS Configuration' to try again.")
+                f"IS-IS may still be running there."
+                + (" It is marked for removal: click 'Apply ISIS Configuration' to try again."
+                   if marker else ""))
         elif outcome == "local":
             missing_tg = self._isis_missing_tg(device_info)
             if missing_tg:
@@ -481,8 +494,9 @@ class ISISHandler:
                     else "is already gone from the server")
             box.information(
                 self.parent, "ISIS Configuration Removed from Server",
-                f"IS-IS for '{device_name}' {done}.\n\n"
-                f"Click 'Apply ISIS Configuration' to finish removing it from this client.")
+                f"IS-IS for '{device_name}' {done}."
+                + ("\n\nClick 'Apply ISIS Configuration' to finish removing it from this client."
+                   if marker else ""))
 
 
     # Servers before v0.5.428 store the second one, and a reload brings it.
@@ -624,6 +638,7 @@ class ISISHandler:
     @staticmethod
     def _isis_applied(device, sent):
         """The server took `sent`. What was edited since is still pending."""
+        device["_applied_at"] = time.time()     # see apply_ended()
         if ISISHandler._isis_config_to_send(device) == sent:
             device.pop("_isis_edited", None)
 
@@ -660,6 +675,12 @@ class ISISHandler:
         servers = getattr(self.parent.main_window, "server_interfaces", None) or []
         return "" if tg in {f"TG {s.get('tg_id', '')}" for s in servers} else tg
 
+    def _no_server(self, device):
+        """Why nothing can be sent for `device`, else "". (Another server would
+        run a second copy of it.)"""
+        missing_tg = self._isis_missing_tg(device)
+        return f"its server ({missing_tg}) is not in this client" if missing_tg else ""
+
     def _isis_server_url(self, device, server_url):
         """The server that runs `device` (same choice as the apply path), or
         `server_url`. A 404 there means "already gone"; from another server
@@ -679,23 +700,6 @@ class ISISHandler:
 
         # Get selected rows from the ISIS table
         selected_items = self.parent.isis_table.selectedItems()
-        selected_devices = []
-        
-        if selected_items:
-            # Get unique device names from selected ISIS table rows
-            selected_device_names = set()
-            for item in selected_items:
-                row = item.row()
-                device_name = self.parent.isis_table.item(row, 0).text()  # Device column
-                selected_device_names.add(device_name)
-            
-            # Find the devices in all_devices
-            for device_name in selected_device_names:
-                for iface, devices in self.parent.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            selected_devices.append(device)
-                            break
 
         # Handle both ISIS application and removal
         devices_to_apply_isis = []  # Devices that need ISIS configuration applied
@@ -703,23 +707,15 @@ class ISISHandler:
         
         if selected_items:
             # If ISIS table rows are selected, process only those devices
-            selected_device_names = set()
-            for item in selected_items:
-                row = item.row()
-                device_name = self.parent.isis_table.item(row, 0).text()  # Device column
-                selected_device_names.add(device_name)
-            
-            # Find devices and determine if they need ISIS applied or removed
-            for device_name in selected_device_names:
-                for iface, devices in self.parent.main_window.all_devices.items():
-                    for device in devices:
-                        if device.get("Device Name") == device_name:
-                            if self._is_isis_pending_removal(device):
-                                # Device is marked for ISIS removal
-                                devices_to_remove_isis.append(device)
-                            elif self._isis_config(device):
-                                # Device needs ISIS configuration applied
-                                devices_to_apply_isis.append(device)
+            # (one has a row per address family)
+            keys = dict.fromkeys(device_key(self.parent.isis_table, item.row()) for item in selected_items)
+            for device in filter(None, map(self.parent._find_device, keys)):
+                if self._is_isis_pending_removal(device):
+                    # Device is marked for ISIS removal
+                    devices_to_remove_isis.append(device)
+                elif self._isis_config(device):
+                    # Device needs ISIS configuration applied
+                    devices_to_apply_isis.append(device)
         else:
             # If no ISIS table rows are selected, process all devices with ISIS configurations
             for iface, devices in self.parent.main_window.all_devices.items():
@@ -744,6 +740,9 @@ class ISISHandler:
         # config progress bar is not visible similar to ospf and
         # bgp."
         if not devices_to_apply_isis and not devices_to_remove_isis:
+            return
+        if not agrees_to_all(self.parent, self.parent.isis_table, "IS-IS",
+                             devices_to_apply_isis + devices_to_remove_isis):
             return
 
         from PyQt5.QtCore import QThread, pyqtSignal
@@ -791,7 +790,7 @@ class ISISHandler:
 
         worker = ApplyISISWorker(self, devices_to_apply_isis,
                                  devices_to_remove_isis, server_url)
-        worker.setParent(self.parent)
+        keep(worker)
         worker.finished.connect(
             lambda out: self._on_isis_apply_finished(out, progress))
         # OSPF's guard against "QThread: Destroyed while thread is
@@ -841,6 +840,12 @@ class ISISHandler:
                         f"ℹ️ {device_name}: skipped (missing "
                         f"device_id or isis_config)"
                     )
+                    continue
+
+                no_server = self._no_server(device)
+                if no_server:
+                    results.append(f"❌ {device_name}: {no_server}")
+                    failed_count += 1
                     continue
 
                 # Prepare ISIS configuration data using the configure endpoint (similar to OSPF)
@@ -985,6 +990,7 @@ class ISISHandler:
         """Run the ISIS-apply HTTP calls; return
         `{"results": [...], "success_count": N, "failed_count": N}`.
         Safe to call from a QThread.run()."""
+        wait_for_turn(devices)
         results = []
         success_count = 0
         failed_count = 0
@@ -1001,6 +1007,12 @@ class ISISHandler:
                     f"ℹ️ {device_name}: skipped (missing "
                     f"device_id or isis_config)"
                 )
+                continue
+
+            no_server = self._no_server(device)
+            if no_server:
+                results.append(f"❌ {device_name}: {no_server}")
+                failed_count += 1
                 continue
 
             all_route_pools = getattr(self.parent.main_window,
@@ -1064,6 +1076,7 @@ class ISISHandler:
         the main thread. If concurrency ever becomes an issue
         this'd need moving to `_on_isis_apply_finished`.
         """
+        wait_for_turn(devices)
         results = []
         success_count = 0
         failed_count = 0
@@ -1116,6 +1129,7 @@ class ISISHandler:
             device.pop("isis_config", None)
             device.pop("_isis_unticked", None)
             device.pop("_isis_edited", None)
+            device["_applied_at"] = time.time()     # see apply_ended()
             protocols = device.get("protocols")
             for label in self.ISIS_LABELS:
                 if isinstance(protocols, dict):
@@ -1261,6 +1275,7 @@ class ISISHandler:
             logger.error(f"[ISIS REFRESH ERROR] Error refreshing ISIS status: {e}")
 
 
+    @keeps_view("isis")
     def update_isis_table(self):
         """Update ISIS table with data from devices and ISIS status from database."""
         # Don't rebuild while the user has an inline editor open in this
@@ -1437,7 +1452,7 @@ class ISISHandler:
                             self.parent.isis_table.insertRow(row)
                             
                             # Device
-                            self.parent.isis_table.setItem(row, 0, QTableWidgetItem(device_name))
+                            self.parent.isis_table.setItem(row, 0, device_cell(device))
                             
                             # ISIS Status (with icon)
                             self.parent.set_isis_status_icon(row, isis_status_display, f"ISIS {isis_status_display}")
@@ -1498,7 +1513,7 @@ class ISISHandler:
                         self.parent.isis_table.insertRow(row)
                         
                         # Device
-                        self.parent.isis_table.setItem(row, 0, QTableWidgetItem(device_name))
+                        self.parent.isis_table.setItem(row, 0, device_cell(device))
                         
                         # ISIS Status (with icon)
                         if is_marked_for_removal:
@@ -1604,7 +1619,7 @@ class ISISHandler:
                             self.parent.isis_table.insertRow(row)
                             
                             # Device
-                            self.parent.isis_table.setItem(row, 0, QTableWidgetItem(device_name))
+                            self.parent.isis_table.setItem(row, 0, device_cell(device))
                             
                             # ISIS Status (with icon) - same as IPv4 row
                             if isis_status_data.get("_pending"):
@@ -1884,8 +1899,8 @@ class ISISHandler:
 
     def on_isis_table_cell_changed(self, row, column):
         """Handle cell changes in ISIS table - handles inline editing of ISIS Net, System ID, Hello Interval, and Multiplier."""
-        # Only process editable columns: ISIS Net (6), System ID (7), Hello Interval (8), Multiplier (9)
-        if column not in [6, 7, 8, 9]:
+        # Only process editable columns: Level (6), ISIS Net (7), System ID (8), Hello Interval (9), Multiplier (10)
+        if column not in [6, 7, 8, 9, 10]:
             return
         
         # Prevent infinite loops by checking if we're already processing a cell change
@@ -1899,17 +1914,7 @@ class ISISHandler:
             device_item = self.parent.isis_table.item(row, 0)
             if not device_item:
                 return
-            device_name = device_item.text()  # Device name column
-            
-            # Find the device in all_devices
-            device_info = None
-            for iface, devices in self.parent.main_window.all_devices.items():
-                for device in devices:
-                    if device.get("Device Name") == device_name:
-                        device_info = device
-                        break
-                if device_info:
-                    break
+            device_info = self.parent._device_of_row(row, self.parent.isis_table)
             
             # Check if ISIS is configured
             protocols = device_info.get("protocols", []) if device_info else []
@@ -2294,7 +2299,7 @@ class ISISHandler:
                 if not getattr(self, '_updating_isis_protocol', False):
                     self.parent._updating_isis_protocol = True
                     try:
-                        self.parent._update_device_protocol(device_name, "IS-IS", isis_config)
+                        self.parent._update_device_protocol(device_info, "IS-IS", isis_config)
                         # Save session only once, not on every recursive call
                         if hasattr(self.parent.main_window, "save_session"):
                             self.parent.main_window.save_session()
@@ -2351,19 +2356,13 @@ class ISISHandler:
             neighbor_type_item = self.parent.isis_table.item(row, 2)
             neighbor_type = neighbor_type_item.text() if neighbor_type_item else "IPv4"
 
-            # Clean device name - remove any suffixes like "(Pending Removal)"
-            clean_device_name = device_name.split(" (")[0].strip()
-            if clean_device_name != device_name:
-                device_name = clean_device_name
-
             # Create unique key for device + address family
-            device_key = f"{device_name}:{neighbor_type}"
-            if device_key in processed_devices:
+            family_key = (device_key(self.parent.isis_table, row), neighbor_type)
+            if family_key in processed_devices:
                 continue
-            processed_devices.add(device_key)
+            processed_devices.add(family_key)
 
-            # Find device in all_devices using safe helper
-            device_info = self.parent._find_device_by_name(device_name)
+            device_info = self.parent._device_of_row(row, self.parent.isis_table)
 
             if not device_info:
                 logger.warning(f"[ISIS ROUTE POOLS] Warning: Could not find device '{device_name}'")
@@ -2702,7 +2701,7 @@ class ISISHandler:
 
         total_devices = 0
         total_routes = 0
-        devices_by_name = {}
+        seen_devices = set()
         ipv4_count = 0
         ipv6_count = 0
 
@@ -2729,8 +2728,8 @@ class ISISHandler:
             device_data["device_info"]["is_is_config"] = isis_config
             device_data["device_info"]["_needs_apply"] = True
 
-            if device_name not in devices_by_name:
-                devices_by_name[device_name] = True
+            if id(device_data["device_info"]) not in seen_devices:
+                seen_devices.add(id(device_data["device_info"]))
                 total_devices += 1
 
             if address_family == "IPv4":
@@ -2801,16 +2800,12 @@ class ISISHandler:
             neighbor_type_item = self.parent.isis_table.item(row, 2)
             neighbor_type = neighbor_type_item.text() if neighbor_type_item else "IPv4"
 
-            clean_device_name = device_name.split(" (")[0].strip()
-            if clean_device_name != device_name:
-                device_name = clean_device_name
-
-            device_key = f"{device_name}:{neighbor_type}"
-            if device_key in processed_devices:
+            family_key = (device_key(self.parent.isis_table, row), neighbor_type)
+            if family_key in processed_devices:
                 continue
-            processed_devices.add(device_key)
+            processed_devices.add(family_key)
 
-            device_info = self.parent._find_device_by_name(device_name)
+            device_info = self.parent._device_of_row(row, self.parent.isis_table)
             if not device_info:
                 logger.warning(f"[ISIS ROUTE POOLS] Warning: Could not find device '{device_name}'")
                 continue
@@ -2967,26 +2962,20 @@ class ISISHandler:
             return
 
         row = selected_items[0].row()
+        device = self.parent._device_in_row(row)    # another row can be there after the dialog
         device_name = self.parent.devices_table.item(row, self.parent.COL["Device Name"]).text()
         
-        # Find the device's interface from all_devices
+        # Find the device's interface
         device_interface = None
-        device_vlan = None
-        found_device = None
-        for iface, devices in self.parent.main_window.all_devices.items():
-            for device in devices:
-                if device.get("Device Name") == device_name:
-                    found_device = device
-                    device_vlan = device.get("VLAN", "")
-                    # Use VLAN interface (e.g., vlan21) instead of physical interface.
-                    # v0.5.428: "0" is no VLAN, as in the server.
-                    if str(device_vlan or "0") != "0":
-                        device_interface = f"vlan{device_vlan}"
-                    else:
-                        device_interface = device.get("Interface", "")
-                    break
-            if device_interface:
-                break
+        found_device = self.parent._device_of_row(row)
+        if found_device:
+            device_vlan = found_device.get("VLAN", "")
+            # Use VLAN interface (e.g., vlan21) instead of physical interface.
+            # v0.5.428: "0" is no VLAN, as in the server.
+            if str(device_vlan or "0") != "0":
+                device_interface = f"vlan{device_vlan}"
+            else:
+                device_interface = found_device.get("Interface", "")
 
         # Create ISIS config with the VLAN interface
         isis_config = {"interface": device_interface} if device_interface else {}
@@ -3015,7 +3004,7 @@ class ISISHandler:
         isis_config = dialog.get_values()
         
         # Update the device with IS-IS configuration
-        self.parent._update_device_protocol(row, "IS-IS", isis_config)
+        self.parent._update_device_protocol(device, "IS-IS", isis_config)
 
 
     def _cleanup_isis_table_for_device(self, device_id, device_name):
@@ -3027,8 +3016,7 @@ class ISISHandler:
             rows_to_remove = []
             for row in range(self.parent.isis_table.rowCount()):
                 # Check if this row belongs to the removed device
-                device_item = self.parent.isis_table.item(row, 0)  # Assuming first column is device name
-                if device_item and device_item.text() == device_name:
+                if device_key(self.parent.isis_table, row) == (device_id or device_name):
                     rows_to_remove.append(row)
                     logger.debug(f"[DEBUG ISIS CLEANUP] Found ISIS row {row} for device '{device_name}'")
             
@@ -3041,8 +3029,7 @@ class ISISHandler:
             # Remove ISIS protocol from the device in all_devices
             for iface, devices in self.parent.main_window.all_devices.items():
                 for device in devices:
-                    if (device.get("device_id") == device_id or 
-                        device.get("Device Name") == device_name):
+                    if (device.get("device_id") or device.get("Device Name")) == (device_id or device_name):
                         # Remove IS-IS from protocols if it exists (handle both old and new formats)
                         if "protocols" in device:
                             if isinstance(device["protocols"], list):

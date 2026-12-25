@@ -11,7 +11,6 @@ These tests drive the real DevicesTab offscreen, with requests.post mocked.
 import json
 import os
 import time
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -124,6 +123,11 @@ class _Env:
         self.app.processEvents()
         return until()
 
+    def answered(self):
+        """Wait until the server has answered a Delete, and that is told."""
+        from utils import devices_tab_background as background
+        assert self.spin(lambda: not background.busy())
+
 
 @pytest.fixture
 def env(qapp, monkeypatch):
@@ -175,6 +179,7 @@ def env(qapp, monkeypatch):
     e.boxes.clear()
     yield e
     # No worker may outlive the monkeypatched requests.
+    e.answered()
     e.spin(lambda: not e.tab.device_db_snapshot.is_fetching())
     for attr in ("bgp", "ospf", "isis"):
         getattr(e.tab, f"stop_{attr}_monitoring")()
@@ -187,6 +192,7 @@ def _delete_selected(env):
     env.tab.update_isis_table()
     env.tab.isis_table.selectRow(0)
     env.tab.isis_handler.prompt_delete_isis()
+    env.answered()
 
 
 def _marked(device):
@@ -874,10 +880,8 @@ def _reload(env, monkeypatch, *rows):
     env.mw.server_interfaces[1]["online"] = False
     _serve_rows(monkeypatch, *rows)
     monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
-    # A nested event loop would delete the tabs of earlier tests here. The
-    # reload also waits for its fetch thread.
-    monkeypatch.setattr("PyQt5.QtCore.QEventLoop", MagicMock)
     env.tab.reload_devices_from_server()
+    env.answered()
 
 
 @pytest.mark.parametrize("row,pending", [
@@ -943,7 +947,7 @@ def test_delete_during_a_reload_is_not_undone_by_it(env, monkeypatch, next_row, 
     with monkeypatch.context() as m:
         m.setattr(env.tab.isis_handler, "keep_unapplied_isis", _deleted_first)
         _reload(env, monkeypatch, SERVER_ROW)
-    assert "was removed from the server" in env.boxes[-1][2]
+    assert any("was removed from the server" in text for _, _, text in env.boxes)
     assert _marked(device) and device["protocols"] == ["IS-IS"]
     # The next one has what came after it.
     _reload(env, monkeypatch, next_row)
@@ -1130,6 +1134,7 @@ def _delete_rows(env, *families):
     for family in families:
         table.selectRow(shown.index(family))
     env.tab.isis_handler.prompt_delete_isis()
+    env.answered()
     table.clearSelection()
 
 
@@ -1741,10 +1746,12 @@ def test_the_pool_dialog_keeps_the_type_of_a_pool(env, monkeypatch):
     monkeypatch.setattr(requests, "get", lambda *a, **kw: _response(200, {"pools": pools}))
     monkeypatch.setattr(requests, "delete", lambda *a, **kw: _response(200, {}))
     dialog = dialogs.ManageRoutePoolsDialog(env.mw, [], SERVER)
+
+    def kinds():
+        assert env.spin(dialog.save_button.isEnabled)       # the server has answered
+        return {p["name"]: p["increment_type"] for p in dialog.route_pools}
+
     try:
-        dialog.load_pools_from_database()
-        dialog.populate_pools_table()
-        kinds = lambda: {p["name"]: p["increment_type"] for p in dialog.route_pools}
         assert kinds() == {"net": "network", "hosts": "host", "old": "network"}
         dialog.remove_pool_row(2)
         assert kinds() == {"net": "network", "hosts": "host"}

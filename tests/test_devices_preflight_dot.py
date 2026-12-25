@@ -3,8 +3,10 @@
 The dot is painted by ``DevicesTab._apply_preflight_dots`` driven by
 ``PreflightBar.by_device_updated`` (and a snapshot pull on table
 rebuild). Standing up the full DevicesTab is heavy — instead these
-tests cover the colour/strip logic as a pure helper, plus a
-round-trip from PreflightBar signal to a mock subscriber.
+tests cover the colour logic as a pure helper, plus a round-trip from
+PreflightBar signal to a mock subscriber. The dot itself, and that it
+leaves the name alone however often it is painted, is in
+tests/test_ui_proto_tables.py.
 """
 
 import pytest
@@ -43,31 +45,6 @@ def test_classify_green_when_clean():
 def test_classify_handles_empty_stats():
     state, _ = _classify({})
     assert state == "green"   # zero of everything → clean
-
-
-# ─────────────────────────── strip + reapply behaviour
-def _strip_dot(text: str) -> str:
-    """Mirror the leading-dot strip in _apply_preflight_dots so
-    repaints don't pile up emoji on the cell."""
-    for prefix in ("●  ", "○  "):
-        if text.startswith(prefix):
-            return text[len(prefix):]
-    return text
-
-
-def test_strip_dot_removes_known_prefixes():
-    assert _strip_dot("●  R1") == "R1"
-    assert _strip_dot("○  R2") == "R2"
-    assert _strip_dot("R3") == "R3"
-
-
-def test_strip_dot_idempotent_across_repaints():
-    """Re-applying the dot N times must never produce '●  ●  ●  R1'."""
-    name = "R1"
-    for _ in range(5):
-        stripped = _strip_dot(name)
-        name = f"●  {stripped}"
-    assert name == "●  R1"
 
 
 # ─────────────────────────── bar → subscriber round-trip

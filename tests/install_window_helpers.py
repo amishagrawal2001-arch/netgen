@@ -68,6 +68,9 @@ class Client(QMainWindow):
     show_install_server_dialog = Real.show_install_server_dialog
     _show_install_state = getattr(Real, '_show_install_state', None)
     closeEvent = Real.closeEvent
+    _ask_about_unsaved = Real._ask_about_unsaved
+    end_blast_flows_to_quit = lambda self: True     # there is none
+    _has_unsaved_work = Real._has_unsaved_work
     server_url = 'http://srv:5050'
     _is_closing = _has_unsaved_edits = False
     server_retry_worker = health_check_worker = connection_manager = devices_tab = None

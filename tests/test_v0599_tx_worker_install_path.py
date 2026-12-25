@@ -20,8 +20,6 @@ after the `$TX_WORKER_BIN` env override) so the authoritative
 install_dpdk.sh copy wins over the wheel-shipped stale-ABI
 fallback.
 
-Both `dpdk_tx_worker.py` and `dpdk_tx_worker_multi.py` share
-`_resolve_tx_worker_bin()`, so the fix carries to both.
 """
 from __future__ import annotations
 

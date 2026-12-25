@@ -23,8 +23,20 @@ from typing import Optional
 from utils.dpdk_rx_worker import (
     RxHandle, start_rx_worker, stop_rx_worker,
 )
+from utils.dpdk_tx_worker import parse_cores
 
 LOG = logging.getLogger(__name__)
+
+
+def cores_of(handles) -> set:
+    """The cores that these workers keep busy, from their command lines."""
+    out: set = set()
+    for handle in handles:
+        cmd = getattr(handle, "cmd", None)
+        cmd = [str(word) for word in cmd] if isinstance(cmd, (list, tuple)) else []
+        if "-l" in cmd[:-1]:
+            out |= parse_cores(cmd[cmd.index("-l") + 1])
+    return out
 
 
 class RxRegistry:
@@ -32,6 +44,7 @@ class RxRegistry:
 
     def __init__(self) -> None:
         self._handles: dict[str, RxHandle] = {}
+        self._spawning_cores: dict[str, set] = {}
         self._lock = threading.Lock()
 
     # v0.5.255 (audit RX-7): sentinel object marking "spawn in flight"
@@ -83,6 +96,7 @@ class RxRegistry:
             if existing and not existing.is_running():
                 self._handles.pop(stream_id, None)
             self._handles[stream_id] = self._SPAWNING  # reservation
+            self._spawning_cores[stream_id] = parse_cores(lcores)
 
         # PHASE 2 — actual Popen + systemd-run, LOCK RELEASED.
         # Pre-fix this ran inside the lock, serialising every
@@ -101,6 +115,7 @@ class RxRegistry:
         except Exception:
             # Spawn failed — release the reservation so a retry works.
             with self._lock:
+                self._spawning_cores.pop(stream_id, None)
                 if self._handles.get(stream_id) is self._SPAWNING:
                     self._handles.pop(stream_id, None)
             raise
@@ -108,6 +123,7 @@ class RxRegistry:
         # PHASE 3 — swap the reservation for the real handle.
         with self._lock:
             self._handles[stream_id] = handle
+            self._spawning_cores.pop(stream_id, None)
         return {
             "stream_id": stream_id,
             "pid": handle.proc.pid,
@@ -121,28 +137,34 @@ class RxRegistry:
         the caller can react without an error path for the common
         "already stopped" case."""
         with self._lock:
-            handle = self._handles.pop(stream_id, None)
+            handle = self._handles.get(stream_id)
         if handle is None:
             return {"status": "unknown", "stream_id": stream_id}
         # v0.5.255 (audit RX-7): a Stop that lands mid-spawn should
-        # NOT try to stop the sentinel. Restore the reservation so
+        # NOT try to stop the sentinel. The reservation stays, so
         # the concurrent start() finishes; caller retries Stop.
         if handle is self._SPAWNING:
-            with self._lock:
-                self._handles.setdefault(stream_id, self._SPAWNING)
             return {"status": "spawning", "stream_id": stream_id}
-        if not handle.is_running():
-            # Reap so we still surface .final() if available.
-            return {
-                "status": "not_running",
-                "stream_id": stream_id,
-                "final": handle.final() or {},
-            }
-        summary = stop_rx_worker(handle, timeout_s=timeout_s)
+        # It stays registered until it has ended: the statistics show its
+        # count, which would be 0 without it.
+        try:
+            if handle.is_running():
+                status = "stopped"
+                final = stop_rx_worker(handle, timeout_s=timeout_s)
+            else:
+                # Reap so we still surface .final() if available.
+                status = "not_running"
+                final = handle.final() or {}
+        finally:
+            with self._lock:
+                if self._handles.get(stream_id) is handle:
+                    self._handles.pop(stream_id, None)
         return {
-            "status": "stopped",
+            "status": status,
             "stream_id": stream_id,
-            "final": summary,
+            "final": final,
+            # The last heartbeat, for a worker that ended without a summary.
+            "latest": handle.latest(),
         }
 
     def list(self) -> list[dict]:
@@ -194,6 +216,43 @@ class RxRegistry:
             return None
         return handle.latest()
 
+    def rate_for(self, stream_id: str) -> Optional[float]:
+        """Packets per second that the worker of the stream counts for it now,
+        or None when nobody can say it."""
+        handle = self._handle(stream_id)
+        return handle.rate() if handle else None
+
+    def trouble_for(self, stream_id: str) -> Optional[str]:
+        """Why the worker of the stream doesn't count any more, or None."""
+        handle = self._handle(stream_id)
+        return handle.trouble() if handle else None
+
+    def cores_in_use(self) -> set:
+        """The cores of all workers that run or start now."""
+        with self._lock:
+            return cores_of(self._handles.values()).union(
+                *self._spawning_cores.values())
+
+    def _handle(self, stream_id: str) -> Optional[RxHandle]:
+        with self._lock:
+            handle = self._handles.get(stream_id)
+        return None if handle is self._SPAWNING else handle
+
+    def counts_for(self, stream_id: str) -> bool:
+        """Whether a worker counts for the stream, also before it has said
+        its first count."""
+        with self._lock:
+            handle = self._handles.get(stream_id)
+        return handle is self._SPAWNING or (
+            handle is not None and not handle.has_died())
+
+    def has_died(self, stream_id: str) -> bool:
+        """Whether the worker of the stream is gone without a summary."""
+        with self._lock:
+            handle = self._handles.get(stream_id)
+        return (handle is not None and handle is not self._SPAWNING
+                and handle.has_died())
+
     def stop_all(self, *, timeout_s: float = 3.0) -> None:
         """Best-effort shutdown — called from netgen-server's exit
         path. Doesn't raise so a shutdown bug here doesn't wedge
@@ -218,6 +277,10 @@ def registry() -> RxRegistry:
     """Public accessor — tests + Flask endpoints get the same
     instance. Lazy-init friendly: never raises."""
     return _REGISTRY
+
+
+def cores_of_receivers() -> set:
+    return _REGISTRY.cores_in_use()
 
 
 def reset_registry_for_tests() -> None:

@@ -261,3 +261,20 @@ def test_default_query_fallback_returns_recently_stopped_as_stopped(
     assert got[("ngt0", sid)]["status"] == "Stopped"
     assert got[("ngt0", sid)]["tx_rate"] == 0.0
     assert _warnings_for(caplog, sid) == []
+
+
+def test_a_stopped_stream_stays_while_another_one_runs(srv, monkeypatch):
+    """Its row went away and came back when the other one ended."""
+    ran, done = str(uuid.uuid4()), str(uuid.uuid4())
+    _patch_db(monkeypatch, srv, {
+        "Running": [_row(ran, status="Running", tx=10)],
+        "Stopped": [_row(done, status="Stopped", tx=3025, rx=3025),
+                    _row(ran, status="Stopped", tx=5)],
+    })
+    monkeypatch.setattr(srv.stream_tracker, "active_keys",
+                        lambda: {("ngt0", ran)})
+    got = _get(srv, query="")
+    assert {sid: (r["status"], r["tx_count"]) for (_i, sid), r in got.items()} == {
+        ran: ("Running", 10), done: ("Stopped", 3025)}
+    # Who asks for the running ones gets those.
+    assert list(_get(srv, query="status=Running")) == [("ngt0", ran)]

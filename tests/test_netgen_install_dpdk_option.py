@@ -182,7 +182,7 @@ def test_options_that_exclude_each_other(install, other):
 def test_the_output_is_shown_while_the_script_runs(install, tmp_path):
     """The script goes on only after its first line was seen."""
     go = tmp_path / "go"
-    install.dpdk(f'echo "Step 5: Building DPDK"; while [ ! -e "{go}" ]; do sleep 0.05; done; {OK}')
+    install.dpdk(f'echo "Step 5: Building DPDK"; n=0; while [ ! -e "{go}" ] && [ $((n+=1)) -lt 2400 ]; do sleep 0.05; done; {OK}')
 
     def watch():
         end = time.monotonic() + 20
@@ -423,7 +423,7 @@ def test_a_dropped_connection_does_not_end_the_install(install, tmp_path, output
     import termios
     started, go = tmp_path / "started", tmp_path / "go"
     install.dpdk(f"""echo 'Setting up package 1'; touch "{started}"
-while [ ! -e "{go}" ]; do sleep 0.05; done
+n=0; while [ ! -e "{go}" ] && [ $((n+=1)) -lt 2400 ]; do sleep 0.05; done
 for i in 2 3 4 5; do echo "Setting up package $i"; sleep 0.05; done; {OK}""")
     ours, theirs = pty.openpty() if output == "terminal" else os.pipe()
     proc = subprocess.Popen(

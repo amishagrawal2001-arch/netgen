@@ -17,6 +17,7 @@ from __future__ import annotations
 import io
 import os
 import signal
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -33,16 +34,18 @@ class _FakeProc:
         self.pid = pid
         self._terminated = False
         self.signals_received = []
-        self.stdout = io.StringIO(
-            "".join(line if line.endswith("\n") else line + "\n"
-                    for line in (lines or []))
-        )
+        self._ended = threading.Event()
+        self.stdout = self._says(lines or [])
         self.stderr = io.StringIO("")
+    def _says(self, lines):
+        yield from lines
+        self._ended.wait(10)        # it runs on
     def poll(self): return 0 if self._terminated else None
     def send_signal(self, sig):
         self.signals_received.append(sig)
         if sig in (signal.SIGTERM, signal.SIGKILL):
             self._terminated = True
+            self._ended.set()
     def wait(self, timeout=None): return 0
     def kill(self): self.send_signal(signal.SIGKILL)
 
@@ -65,8 +68,10 @@ def client(server, monkeypatch):
     from utils import dpdk_rx_worker, dpdk_rx_manager
     dpdk_rx_manager.reset_registry_for_tests()
     fake = _FakeProc(lines=[
-        '{"ts":0,"stream_id":"udp-test","rx_pkts":120000000,'
-        '"rx_bytes":7680000000,"rx_pps":24000000,"rx_bps":1536000000000,'
+        '{"ts":0,"stream_id":"udp-test","matched_pkts":95999958}',
+        # rx_pps: with the packets of others that come to this port
+        '{"ts":1,"stream_id":"udp-test","rx_pkts":120000000,'
+        '"rx_bytes":7680000000,"rx_pps":29000000,"rx_bps":1536000000000,'
         '"matched_pkts":119999958,"matched_bytes":7679997312,'
         '"hw_imissed":42,"hw_ierrors":0,"hw_rx_nombuf":0}',
     ])
@@ -145,7 +150,7 @@ def test_stats_folds_rx_worker_counters_when_registered(client, monkeypatch):
     assert streams[0]["rx_engine"] == "dpdk"
     # matched_pkts > prior rx_count → fold took effect
     assert streams[0]["rx_count"] == 119_999_958
-    # rx_rate adopted from rx_pps
+    # What was counted for the stream between the two heartbeats
     assert streams[0]["rx_rate"] == 24_000_000.0
     # Hardware drop counters surfaced for diagnostics
     detail = streams[0]["rx_engine_detail"]

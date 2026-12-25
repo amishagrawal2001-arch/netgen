@@ -1,8 +1,51 @@
 # packet_capture.py #
 import os
+from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import QMessageBox, QFileDialog, QLabel
 
+from capture_client import PacketCaptureClient
+
+
+class _CaptureWorker(QThread):
+    """One request of the capture client, beside the window."""
+    done = pyqtSignal(object)
+
+    def __init__(self, call, *args):
+        super().__init__()
+        self._call, self._args = call, args
+
+    def run(self):
+        try:
+            result = self._call(*self._args)
+        except Exception as exc:
+            result = {"error": str(exc) or type(exc).__name__}
+        self.done.emit(result)
+
+
 class TrafficGenClientPacketCapture():
+    def _capture_request(self, then, call, *args):
+        """Ask the server, and give its answer to ``then``. Until then no
+        entry of the menu can be used."""
+        for action in (self.start_capture_action, self.stop_capture_action,
+                       self.save_capture_action):
+            action.setEnabled(False)
+
+        def answered(result):
+            if not getattr(self, "_is_closing", False):
+                self.statusBar().clearMessage()
+                then(result)
+        worker = _CaptureWorker(call, *args)
+        worker.done.connect(answered)
+        self._keepalive_worker(worker)
+        worker.start()
+
+    def _capture_entries(self, can_start=False):
+        """Switch the entries of the menu for what is going on."""
+        capturing = bool(self.capturing_interface)
+        self.start_capture_action.setEnabled(not capturing or can_start)
+        self.stop_capture_action.setEnabled(capturing)
+        self.save_capture_action.setEnabled(not capturing and bool(self.capture_filepath))
+
     def start_packet_capture(self):
         selected_items = self.server_tree.selectedItems()
         if not selected_items:
@@ -52,48 +95,89 @@ class TrafficGenClientPacketCapture():
                                                 f"Re-select the port from the server tree and try again.")
             return
 
-        self.capture_client.server_url = server_url
-        result = self.capture_client.start_capture(port_name)
-        if "error" in result:
-            QMessageBox.critical(self, "Capture Failed", result["error"])
+        # Its own client: a capture on another server may still be running.
+        client = PacketCaptureClient(server_url)
+        self.statusBar().showMessage(f"Starting the capture on {full_interface}…")
+        self._capture_request(
+            lambda result: self._on_capture_started(client, port_name, result),
+            client.start_capture, port_name)
+
+    def _on_capture_started(self, client, port_name, result):
+        error = result.get("error")
+        running = bool(error) and "already running" in error
+        if error and not running:
+            self._capture_entries(can_start=True)
+            QMessageBox.critical(self, "Capture Failed",
+                                 f"The capture on {port_name} did not start: {error}.")
             return
 
-        self.capturing_interface = port_name
+        self.capture_client = client
+        self.capturing_interface = self.capture_port = port_name
         self.capture_filepath = result.get("filepath")
-        self.start_capture_action.setEnabled(False)
-        self.stop_capture_action.setEnabled(True)
-        QMessageBox.information(self, "Capture Started", f"Capture started on {port_name}")
+        self._capture_entries()
+        if running:
+            QMessageBox.information(
+                self, "Capture Already Running",
+                f"The server is already capturing on {port_name}: the capture was "
+                f"started earlier or by another client. Stop Packet Capture ends "
+                f"it and saves what it has.")
+        else:
+            QMessageBox.information(self, "Capture Started", f"Capture started on {port_name}")
+
     def stop_packet_capture(self):
         if not self.capturing_interface:
             QMessageBox.warning(self, "No Capture Running", "No interface is currently capturing.")
             return
 
-        result = self.capture_client.stop_capture(self.capturing_interface)
-        if "error" in result:
-            QMessageBox.critical(self, "Stop Failed", result["error"])
+        self.statusBar().showMessage(f"Stopping the capture on {self.capturing_interface}…")
+        self._capture_request(self._on_capture_stopped,
+                              self.capture_client.stop_capture, self.capturing_interface)
+
+    def _on_capture_stopped(self, result):
+        error = result.get("error")
+        if error and "No capture running" not in error:
+            # Start as well: the server may never come back.
+            self._capture_entries(can_start=True)
+            QMessageBox.critical(
+                self, "Stop Failed",
+                f"The capture on {self.capturing_interface} could not be stopped: {error}.")
             return
 
-        if self.capture_filepath:
-            # 🆕 Default save directory and filename
-            default_dir = os.path.expanduser("~/Downloads")
-            default_filename = f"{self.capturing_interface}.pcap"
-            default_path = os.path.join(default_dir, default_filename)
-
-            save_path, _ = QFileDialog.getSaveFileName(
-                self,
-                "Save Capture File",
-                default_path,
-                "PCAP Files (*.pcap)"
-            )
-
-            if save_path:
-                download_result = self.capture_client.download_capture(self.capture_filepath, save_path)
-                if "error" in download_result:
-                    QMessageBox.warning(self, "Download Failed", download_result["error"])
-                else:
-                    QMessageBox.information(self, "Download Complete", f"File saved to: {save_path}")
-
         self.capturing_interface = None
-        self.capture_filepath = None
-        self.start_capture_action.setEnabled(True)
-        self.stop_capture_action.setEnabled(False)
+        self.capture_filepath = result.get("filepath") or self.capture_filepath
+        self._capture_entries()
+        if error:
+            QMessageBox.warning(
+                self, "Capture Ended",
+                f"The server is not capturing on {self.capture_port} any more, for "
+                f"example because it was restarted. You can start a new capture."
+                + ("\n\nSave Last Capture tries to fetch what it had until then."
+                   if self.capture_filepath else ""))
+        elif self.capture_filepath:
+            self.save_last_capture()
+
+    def save_last_capture(self):
+        """Fetch the file of the last capture from the server."""
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Capture File",
+            os.path.join(os.path.expanduser("~/Downloads"), f"{self.capture_port}.pcap"),
+            "PCAP Files (*.pcap)"
+        )
+        if not save_path:
+            self.statusBar().showMessage(
+                "The capture is not saved. Capture → Save Last Capture fetches it.", 10000)
+            return
+
+        def saved(result):
+            self._capture_entries()
+            if "error" in result:
+                QMessageBox.warning(
+                    self, "Download Failed",
+                    f"The capture could not be saved: {result['error']}.\n\n"
+                    f"Capture → Save Last Capture tries it again.")
+            else:
+                QMessageBox.information(self, "Download Complete", f"File saved to: {save_path}")
+        self.statusBar().showMessage("Fetching the capture…")
+        self._capture_request(saved, self.capture_client.download_capture,
+                              self.capture_filepath, save_path)

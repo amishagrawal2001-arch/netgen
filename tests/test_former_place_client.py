@@ -49,10 +49,8 @@ def reload(env, monkeypatch, on_answer=lambda: None, **cards):
 
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
-    # As in test_v05428_isis_client_failure_reports: a nested event loop would
-    # delete the tabs of earlier tests. The reload also waits for its thread.
-    monkeypatch.setattr("PyQt5.QtCore.QEventLoop", MagicMock)
     env.tab.reload_devices_from_server()
+    env.answered()
 
 
 @pytest.mark.parametrize("alone", [True, False])
@@ -232,6 +230,8 @@ def test_shift_selects_from_the_device_that_was_clicked(env, monkeypatch, moves)
     env.tab.update_device_table()
     assert selected(env) == (["dev3"] if moves else ["dev3", "dev4"])
     QTest.keyClick(table, *((Qt.Key_Up,) if moves else (Qt.Key_Down,)), Qt.ShiftModifier)
+    # Qt goes on taking it for held down, in the tests after this one too
+    QTest.keyRelease(table, Qt.Key_Shift)
     assert selected(env) == (["dev6", "dev3"] if moves else ["dev3", "dev4", "dev5"])
 
 

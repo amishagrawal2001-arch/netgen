@@ -167,14 +167,16 @@ def test_x4_add_stream_uses_set_membership():
     assert "self.active_streams = [" not in _prewrite
 
 
-def test_x4_remove_stream_uses_set_discard():
-    src = _read("multithreaded_traffic_gen.py")
-    _idx = src.index("def remove_stream_by_id(self, interface, stream_id):")
-    _end = _idx + 2500
-    body = src[_idx:_end]
-    assert "self._stream_keys.discard((interface, stream_id))" in body
-    # No more list-comp rebuild in remove_stream_by_id
-    assert "self.active_streams = [" not in body
+def test_x4_remove_stream_takes_out_that_row_only():
+    from multithreaded_traffic_gen import StreamTracker
+    _t = StreamTracker()
+    for sid in ("a", "b", "c"):
+        _t.add_stream({"stream_id": sid, "interface": "eth0"})
+    rows = _t.active_streams
+    _t.remove_stream_by_id("eth0", "b")
+    assert [s["stream_id"] for s in _t.active_streams] == ["a", "c"]
+    assert _t._stream_keys == {("eth0", "a"), ("eth0", "c")}
+    assert _t.active_streams is rows, "the whole list was built again"
 
 
 def test_x4_set_membership_behavioral():
@@ -211,40 +213,31 @@ def test_x4_set_membership_behavioral():
 # ─── X5: ghost row flicker ───
 
 
-def test_x5_marker_present():
-    src = _read("traffic_client/statistics_section.py")
-    assert "v0.5.383 (audit stats-X5)" in src
+def test_x5_hides_only_streams_that_were_just_removed(monkeypatch):
+    """An answer may be older than the removal. A stream that this client
+    never had, of another client, stays (it used to blink)."""
+    from types import SimpleNamespace
+    from traffic_client import statistics_section as stats
+    now = [100.0]
+    monkeypatch.setattr(stats, "_time", SimpleNamespace(monotonic=lambda: now[0]))
+    window = SimpleNamespace(streams={"TG 0 - eth0": [{"stream_id": "a"}],
+                                      "TG 1 - eth0": [{"stream_id": "b"}]})
 
+    def shown(status="Running"):
+        kept = stats.TrafficGenClientStatisticsSection._without_removed_streams(
+            window, [{"stream_id": sid, "status": status}
+                     for sid in ("a", "b", "other")])
+        return [s["stream_id"] for s in kept]
 
-def test_x5_filter_scans_stream_table_for_known_ids():
-    src = _read("traffic_client/statistics_section.py")
-    _idx = src.index("v0.5.383 (audit stats-X5)")
-    body = src[_idx:_idx + 3500]
-    assert "_known_ids = set()" in body
-    assert "self.stream_table.item(_row, 2)" in body
-    # UserRole holds the stream_id
-    assert "data(Qt.UserRole)" in body
-
-
-def test_x5_filters_pending_before_render():
-    src = _read("traffic_client/statistics_section.py")
-    _idx = src.index("v0.5.383 (audit stats-X5)")
-    body = src[_idx:_idx + 3500]
-    assert "_filtered = [s for s in self._pending_poll_stream_stats" in body
-    assert "s.get(\"stream_id\") in _known_ids" in body
-    # Uses filtered list, not the raw pending list
-    assert "self.update_stream_statistics_table(_filtered)" in body
-
-
-def test_x5_fail_safe_passes_through_unchanged():
-    """If the scan can't complete OR returns empty, pass through
-    unchanged so we never accidentally hide legitimate rows."""
-    src = _read("traffic_client/statistics_section.py")
-    _idx = src.index("v0.5.383 (audit stats-X5)")
-    body = src[_idx:_idx + 3500]
-    assert "_known_ids = None" in body
-    assert "if _known_ids is not None and _known_ids:" in body
-    assert "_filtered = self._pending_poll_stream_stats" in body
+    assert shown() == ["a", "b", "other"]
+    del window.streams["TG 1 - eth0"]
+    assert shown() == ["a", "other"]
+    now[0] += 14
+    assert shown() == ["a", "other"]
+    now[0] += 200  # the server lists a stream for 5 minutes after its end
+    assert shown("Stopped") == ["a", "other"]
+    now[0] += 2  # it still runs: the server did not stop it
+    assert shown() == ["a", "b", "other"]
 
 
 # ─── version guard ───

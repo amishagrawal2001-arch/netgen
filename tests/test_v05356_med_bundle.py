@@ -54,7 +54,6 @@ def _read(rel):
 def test_all_v0_5_356_markers_present():
     assert "v0.5.356 (audit rdma-stop-perftest-race)" in _read("utils/rdma_perf.py")
     assert "v0.5.356 (audit rdma-stream-stop-lag)" in _read("utils/rdma_stream_engine.py")
-    assert "v0.5.356 (audit bgp-empty-neighbor-on-v6-only)" in _read("widgets/add_device_dialog.py")
     assert "v0.5.356 (audit frr-mtu-int-coerce)" in _read("utils/frr_docker.py")
 
 
@@ -155,12 +154,10 @@ def test_A6_hoists_bgp_af_flags_before_config_dict():
     truth. Structural: both variables assigned once, from the
     `bgp_toggle_*` checkboxes."""
     src = _read("widgets/add_device_dialog.py")
-    marker_idx = src.index("v0.5.356 (audit bgp-empty-neighbor-on-v6-only)")
+    marker_idx = src.index("_bgp_v4_on = ")
     body = src[marker_idx:marker_idx + 3500]
-    assert "_bgp_v4_on = (" in body
-    assert "_bgp_v6_on = (" in body
-    assert "self.bgp_toggle_ipv4.isChecked()" in body
-    assert "self.bgp_toggle_ipv6.isChecked()" in body
+    assert "_bgp_v4_on = self.bgp_toggle_ipv4.is_on()" in body
+    assert "_bgp_v6_on = self.bgp_toggle_ipv6.is_on()" in body
 
 
 def test_A6_neighbor_fields_gated_on_both_af_flag_and_neighbor_truthy():
@@ -170,7 +167,7 @@ def test_A6_neighbor_fields_gated_on_both_af_flag_and_neighbor_truthy():
     checks both `_bgp_v4_on and neighbor_ipv4` and the v6
     twin."""
     src = _read("widgets/add_device_dialog.py")
-    marker_idx = src.index("v0.5.356 (audit bgp-empty-neighbor-on-v6-only)")
+    marker_idx = src.index("_bgp_v4_on = ")
     body = src[marker_idx:marker_idx + 3500]
     assert "if _bgp_v4_on and neighbor_ipv4:" in body
     assert "if _bgp_v6_on and neighbor_ipv6:" in body
@@ -187,7 +184,7 @@ def test_A6_unconditional_neighbor_writes_are_gone_from_dict():
     emit below the dict). Regression guard against someone
     "restoring" them."""
     src = _read("widgets/add_device_dialog.py")
-    marker_idx = src.index("v0.5.356 (audit bgp-empty-neighbor-on-v6-only)")
+    marker_idx = src.index("_bgp_v4_on = ")
     body = src[marker_idx:marker_idx + 3500]
     # Read the dict literal itself (bounded by the closing brace).
     dict_start = body.index("bgp_config = {")

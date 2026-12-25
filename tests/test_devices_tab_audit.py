@@ -42,15 +42,15 @@ def test_dhcp_apply_pools_kicks_preflight_bar():
     kick_refresh; DHCP was the lone outlier. Pin the hook so a
     future refactor that removes it gets caught loudly."""
     src = (REPO / "utils" / "devices_tab_dhcp.py").read_text()
-    # Find the apply_dhcp_pools method body.
+    # The request of an Apply, and what is done with its answer.
     m = re.search(
-        r"def apply_dhcp_pools\(self\).*?(?=^\s*def |\Z)",
+        r"    def _run_dhcp_pool_post\(self.*?(?=^    def |\Z)",
         src, flags=re.DOTALL | re.MULTILINE,
     )
-    assert m is not None, "apply_dhcp_pools not found"
+    assert m is not None, "_run_dhcp_pool_post not found"
     body = m.group(0)
     assert "kick_refresh" in body, (
-        "apply_dhcp_pools must call kick_refresh after success — "
+        "Apply DHCP must call kick_refresh after success — "
         "every other protocol's apply path does. The DUPLICATE_IPV4 "
         "finding can flip when a DHCP-assigned address collides."
     )
@@ -137,7 +137,7 @@ def test_context_menu_handler_disables_paste_without_clipboard():
     ("apply_isis_configurations", "widgets/devices_tab.py"),
     # v0.5.428: when the server has answered, not when it was asked
     ("_on_vxlan_apply_finished", "widgets/devices_tab.py"),
-    ("apply_dhcp_pools", "utils/devices_tab_dhcp.py"),
+    # (DHCP: test_dhcp_apply_pools_kicks_preflight_bar)
 ])
 def test_every_apply_path_kicks_preflight(apply_method, host_file):
     """v0.2.71/v0.2.74 wired kick_refresh into BGP/OSPF/IS-IS/VXLAN.

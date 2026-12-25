@@ -7,6 +7,8 @@ from PyQt5.QtGui import QIntValidator
 from PyQt5.QtCore import Qt
 import ipaddress
 
+from utils.address_increment import increment_ipv4
+
 
 class AddVxlanDialog(QDialog):
     def __init__(self, parent=None, device_name="", edit_mode=False, device_ipv4="", loopback_ipv4=""):
@@ -14,8 +16,7 @@ class AddVxlanDialog(QDialog):
         self.edit_mode = edit_mode
         title = f"Edit VXLAN Configuration - {device_name}" if edit_mode else f"Add VXLAN Tunnel - {device_name}"
         self.setWindowTitle(title)
-        self.setMinimumSize(650, 650)
-        self.resize(650, 650)
+        self.setMinimumWidth(650)
         self.device_name = device_name
         self.device_ipv4 = device_ipv4
         self.loopback_ipv4 = loopback_ipv4 or device_ipv4
@@ -339,5 +340,31 @@ class AddVxlanDialog(QDialog):
                 QMessageBox.warning(self, "Invalid UDP Port", "UDP Port must be an integer between 1 and 65535.")
                 return False
 
+        problem = self._increment_problem()
+        if problem:
+            QMessageBox.warning(self, "Tunnels Not Added", problem)
+            return False
+
         return True
+
+    def _increment_problem(self):
+        """Why there is no value left for the last tunnel, "" when there is."""
+        config = self.get_values()
+        increment = config.get("increment")
+        if not increment:
+            return ""
+        more = increment["count"] - 1
+        for label, first, step, last in (
+            ("VNI", config["vni"], increment["vni_increment"], 16777215),
+            ("VLAN ID", config.get("vlan_id") or 0, increment["vlan_id_increment"], 4094),
+        ):
+            if first and first + more * step > last:
+                return (f"{more + 1} tunnels need a {label} up to {first + more * step}, but the "
+                        f"last one is {last}.\n\nChoose a lower {label}, step or Count.")
+        svi_ip = (config["bridge_svi_ip"] or "").split("/")[0]
+        try:
+            increment_ipv4(svi_ip, more, self.svi_ip_octet_combo.currentIndex())
+        except ValueError as exc:
+            return f"Not enough for {more + 1} Bridge SVI IPs: {exc}.\n\nChoose a lower address or Count."
+        return ""
 

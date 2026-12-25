@@ -38,10 +38,11 @@ Schema for one run entry:
     "endpoint_details":  # v0.5.167 — optional
                      [{side, tg, hca, device: {...payload from
                        /api/rdma/devices...}, pair_index?}, ...]
+    "state":         "done" | "failed" | "partly failed" | "stopped"
+    "error":         why, for every state but "done"
     "rows":          [{label, bw_gbps, msgrate_mpps, lat_avg_us,
-                       state}, ...]
-    "summary":       {bw_avg, bw_min, bw_max, msgrate_avg, ...} |
-                     None
+                       state, error, side}, ...]
+    "summary":       what utils.rdma_results.summarize gives | None
   }
 
 The HTML is self-contained (inline CSS), no external assets.
@@ -53,6 +54,8 @@ import re
 from html import escape
 from typing import Any, Dict, List, Optional
 
+from utils.rdma_results import gid_rows, gid_text, is_number, summary_label
+
 
 # v0.5.167: human-readable param labels. Falls through to the raw
 # key when not in the map — so brand-new params show up without
@@ -62,6 +65,7 @@ _PARAM_LABELS: Dict[str, str] = {
     "msg_size": "Message size",
     "qp_count": "QP count",
     "duration_s": "Duration",
+    "ops": "Operations",
     "tx_depth": "TX depth",
     "gid_index": "GID index",
     "mtu": "MTU",
@@ -172,6 +176,15 @@ def _render_head(title: str) -> str:
         .headline .unit { font-size: 11px; color: #065f46; }
         .headline .tail { font-size: 11px; color: #047857; margin-left: 4px; }
         .headline .sep { color: #475569; padding: 0 4px; }
+        .problem {
+          margin-top: 10px; padding: 8px 12px; border-radius: 4px;
+          background: #fffbeb; border: 1px solid #f59e0b; color: #78350f;
+          font-weight: 600;
+        }
+        .problem.failed {
+          background: #fef2f2; border-color: #ef4444; color: #7f1d1d;
+        }
+        .why { color: var(--err); font-size: 11px; }
         /* Param table — two columns of {label, value} pairs.
            Earlier versions used a `display: grid` over <dt>/<dd>
            which spread labels and values into independent cells,
@@ -200,8 +213,10 @@ def _render_head(title: str) -> str:
         table.endpoints th, table.results th {
           color: var(--muted); font-weight: 600;
           background: #eef2f7; font-size: 11px;
-          text-transform: uppercase; letter-spacing: 0.3px;
+          letter-spacing: 0.3px;
         }
+        /* Not for the results: a big "(µs)" reads "(MS)". */
+        table.endpoints th { text-transform: uppercase; }
         table.endpoints tbody tr:nth-child(even),
         table.results tbody tr:nth-child(even) {
           background: var(--stripe);
@@ -300,7 +315,7 @@ def _render_run_section(idx: int, run: Dict[str, Any]) -> str:
         f"{escape(run.get('started_at') or '?')}</span>"
         f"</div>"
     )
-    headline = _render_headline(run)
+    headline = _render_problem(run) + _render_headline(run)
     params = _render_params(run.get("params") or {})
     endpoints = _render_endpoints(
         run.get("endpoints") or {},
@@ -309,6 +324,7 @@ def _render_run_section(idx: int, run: Dict[str, Any]) -> str:
     rows = _render_rows_table(
         run.get("rows") or [],
         run.get("summary") or None,
+        str(run.get("test") or ""),
     )
     # v0.5.177: RFC 2544-style latency-vs-size curve. Appended when
     # the run carries `lat_sweep` (Spirent/Ixia-style). Empty string
@@ -332,213 +348,123 @@ _RATE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*Gb/sec",
                        re.IGNORECASE)
 
 
+def _port_of(detail: Dict[str, Any]) -> Dict[str, Any]:
+    """The port of the card that the run used; the first one if not said."""
+    ports = [p for p in (detail.get("device") or {}).get("ports") or []
+             if isinstance(p, dict)]
+    used = str(detail.get("ib_port") or "")
+    return next((p for p in ports if used and str(p.get("port")) == used),
+                ports[0] if ports else {})
+
+
 def _extract_line_rate_gbps(run: Dict[str, Any]) -> Optional[float]:
-    """v0.5.170: pull a line-rate number from the endpoint details
-    so we can show `BW / line-rate %` in the headline. Uses the
-    SLOWEST endpoint as the cap — a 200 G ↔ 100 G run is capped
-    at 100 G end-to-end. Returns None when we can't parse any
-    endpoint's rate (legacy run_log entries without details)."""
-    details = run.get("endpoint_details") or []
-    rates: List[float] = []
-    for d in details:
-        dev = d.get("device") or {}
-        ports = dev.get("ports") or []
-        for p in ports:
-            r = (p.get("rate") or "")
-            m = _RATE_RE.search(r)
-            if m:
-                try:
-                    rates.append(float(m.group(1)))
-                    break
-                except ValueError:
-                    pass
-    return min(rates) if rates else None
+    """The line rate that the total of a run can be compared with: that of the
+    slowest side. None when it is not known, or when no side is a single card:
+    pairs on different cards do not share one line rate."""
+    sides: Dict[str, Dict[Any, float]] = {}
+    for d in run.get("endpoint_details") or []:
+        m = _RATE_RE.search(_port_of(d).get("rate") or "")
+        if not m:
+            continue
+        side = "server" if str(d.get("side") or "s").lower().startswith("s") else "client"
+        card = (d.get("tg"), d.get("hca"), d.get("ib_port"))
+        sides.setdefault(side, {})[card] = float(m.group(1))
+    if not sides or all(len(cards) > 1 for cards in sides.values()):
+        return None
+    return min(sum(cards.values()) for cards in sides.values())
+
+
+def _render_problem(run: Dict[str, Any]) -> str:
+    """Why a run failed or was stopped, before any number."""
+    state = str(run.get("state") or "done")
+    if state == "done":
+        return ""
+    failed = " failed" if "failed" in state else ""
+    said = run.get("error") or state.capitalize()
+    return f"<div class='problem{failed}'>{escape(str(said))}</div>"
+
+
+def headline(run: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The key numbers of a run, for the report and for the bar in the window:
+    {"number", "unit", "second", "second_unit", "tail": [texts]}. None for a
+    run without a result."""
+    if run.get("state") == "failed":
+        return None
+    summary = run.get("summary") or {}
+    rows = run.get("rows") or []
+
+    def column(name: str) -> List[float]:
+        return [float(r[name]) for r in rows if is_number(r.get(name))]
+    has_lat = is_number(summary.get("lat_avg_us")) or bool(column("lat_avg_us"))
+    key, unit, places = ("lat_avg_us", "µs", 2) if has_lat else ("bw_avg_gbps", "Gbps", 2)
+    first = summary.get(key)
+    if not is_number(first):
+        first = max(column("lat_avg_us" if has_lat else "bw_gbps"), default=None)
+    if has_lat:
+        second = max(column("lat_p99_us"), default=None)
+        second_unit = "µs p99"
+        n = len(column("lat_p99_us"))
+        if n > 1:
+            second_unit += f" (worst of {n} {_parts_word(summary)})"
+    else:
+        second = summary.get("msgrate_avg_mpps")
+        if not is_number(second):
+            second = max(column("msgrate_mpps"), default=None)
+        second_unit = "Mpps"
+    if first is None and second is None:
+        return None
+    tail = [summary_label(summary)]
+    low, high = (("lat_min_us", "lat_max_us") if has_lat
+                 else ("bw_min_gbps", "bw_max_gbps"))
+    if (is_number(summary.get(low)) and is_number(summary.get(high))
+            and max(summary.get("samples", 0), summary.get("iterations", 0)) > 1):
+        tail.append(f"{_spread_of(summary)}min {summary[low]:.2f} / "
+                    f"max {summary[high]:.2f} {unit}")
+    if not has_lat:
+        both = bool((run.get("params") or {}).get("bidirectional"))
+        if both:
+            tail.append("both directions together")
+        rate = _extract_line_rate_gbps(run)
+        if rate and first is not None:
+            pct = first / (rate * (2 if both else 1)) * 100.0
+            tail.append(f"{pct:.1f}% of {'2 × ' if both else ''}{rate:g} G line rate")
+    return {
+        "number": "—" if first is None else f"{first:.{places}f}",
+        "unit": "µs avg" if has_lat else "Gbps",
+        "second": "—" if second is None else f"{second:.{2 if has_lat else 4}f}",
+        "second_unit": second_unit,
+        "tail": tail,
+    }
+
+
+def _parts_word(summary: Dict[str, Any]) -> str:
+    if summary.get("iterations_attempted", 1) > 1:
+        return "iterations" if summary.get("parts") == 1 else "results"
+    return "pairs" if summary.get("aggregation_mode") == "sum_pairs" else "workers"
+
+
+def _spread_of(summary: Dict[str, Any]) -> str:
+    """What min and max are of. Next to a total of one iteration they are the
+    values of the single workers or pairs."""
+    if summary.get("iterations_attempted") != 1 or is_number(summary.get("lat_avg_us")):
+        return ""
+    return "per pair " if summary.get("aggregation_mode") == "sum_pairs" else "per worker "
 
 
 def _render_headline(run: Dict[str, Any]) -> str:
-    """v0.5.167: key-result callout at the top of the run card.
-    Pulls the headline BW + MsgRate from `summary` (or the lone
-    `rows` entry for one-shot runs). Mirrors the dialog's post-run
-    card so the export carries the same first-glance number.
-
-    v0.5.170: appends `· X% of N G` line-rate efficiency when the
-    endpoint table can supply a rate. Lets operators tell at a
-    glance whether the test hit line rate (>90% = good).
-
-    v0.5.180 (re-audit H-RE-3): dispatch on summary/row shape.
-    Pre-fix this always rendered the BW headline; lat runs
-    showed "— Gbps | — Mpps" in the green callout box despite
-    the per-row table (in `_render_rows_table`) correctly
-    dispatching to lat columns. The v0.5.179 fix landed the row
-    dispatch but never updated the headline.
-    """
-    summary = run.get("summary") or {}
-    rows = run.get("rows") or []
-    # v0.5.180: lat vs BW dispatch — match `_render_rows_table`'s
-    # `has_lat` predicate so the headline can't disagree with
-    # the table below it.
-    has_lat = (
-        isinstance(summary.get("lat_avg_us"), (int, float))
-        or any(isinstance(r.get("lat_avg_us"), (int, float))
-               for r in rows)
-    )
-    if has_lat:
-        return _render_lat_headline(run, summary, rows)
-
-    # v0.5.181 followup: headline label reflects aggregation mode.
-    # `sum_workers` / `sum_pairs` → "total across N", `avg_iterations`
-    # → "average across N samples".
-    mode = summary.get("aggregation_mode") or "avg_iterations"
-    is_sum = mode in ("sum_workers", "sum_pairs")
-    if (isinstance(summary.get("bw_avg_gbps"), (int, float))
-            and summary.get("samples", 0) > 1):
-        bw = float(summary["bw_avg_gbps"])
-        n = int(summary["samples"])
-        # v0.5.181 G-4: pairs_attempted is the sibling for the
-        # sum_pairs mode (Topology) — same "N of M reported" honesty.
-        if mode == "sum_pairs":
-            attempted = summary.get("pairs_attempted")
-        else:
-            attempted = summary.get("workers_attempted")
-        if is_sum:
-            unit = ("workers" if mode == "sum_workers" else "pairs")
-            if (isinstance(attempted, int) and attempted
-                    and n < attempted):
-                tail = f"total across {n} of {attempted} {unit}"
-            else:
-                tail = f"total across {n} {unit}"
-        else:
-            tail = f"average across {n} samples"
-    else:
-        bws = [r["bw_gbps"] for r in rows
-               if isinstance(r.get("bw_gbps"), (int, float))]
-        bw = max(bws) if bws else None
-        # v0.5.182 NB-11: single-sample sum_workers / sum_pairs runs
-        # (e.g. a 1-parallel-worker BW test) read `total X · final` —
-        # inconsistent with the multi-worker phrase. Say
-        # "total across 1 worker / pair" instead so the language
-        # matches across worker counts.
-        if is_sum and summary.get("samples") == 1:
-            unit = ("worker" if mode == "sum_workers" else "pair")
-            tail = f"total across 1 {unit}"
-        else:
-            tail = "final"
-    if isinstance(summary.get("msgrate_avg_mpps"), (int, float)):
-        mr: Optional[float] = float(summary["msgrate_avg_mpps"])
-    else:
-        mrs = [r["msgrate_mpps"] for r in rows
-               if isinstance(r.get("msgrate_mpps"), (int, float))]
-        mr = mrs[-1] if mrs else None
-    if bw is None and mr is None:
+    """The big numbers at the top of a run; the same ones as in the window."""
+    big = headline(run)
+    if not big:
         return ""
-    bw_txt = f"{bw:.2f}" if isinstance(bw, float) else "—"
-    mr_txt = f"{mr:.4f}" if isinstance(mr, float) else "—"
-    extras = []
-    if isinstance(summary.get("bw_min_gbps"), (int, float)) \
-            and isinstance(summary.get("bw_max_gbps"), (int, float)) \
-            and summary.get("samples", 0) > 1:
-        extras.append(
-            f"min {summary['bw_min_gbps']:.2f} / "
-            f"max {summary['bw_max_gbps']:.2f} Gbps"
-        )
-    # v0.5.170: line-rate efficiency. Operators ask this every
-    # run: "did we hit line rate?" Show the % up front.
-    # v0.5.180 (re-audit M-RE-2): gate on `bw is float`. The lat
-    # branch above already returns; the residual safety here is
-    # for runs where `_render_headline` somehow ends up here with
-    # neither bw nor lat data, where bw stays None and the calc
-    # would multiply None.
-    line_rate = _extract_line_rate_gbps(run)
-    if isinstance(bw, float) and line_rate and line_rate > 0:
-        pct = (bw / line_rate) * 100.0
-        extras.append(
-            f"{pct:.1f}% of {line_rate:g} G line rate")
-    tail_html = escape(tail)
-    if extras:
-        tail_html += " &middot; " + " &middot; ".join(escape(b) for b in extras)
     return (
         f"<div class='headline'>"
-        f"<span class='num'>{bw_txt}</span>"
-        f"<span class='unit'> Gbps</span>"
+        f"<span class='num'>{big['number']}</span>"
+        f"<span class='unit'> {big['unit']}</span>"
         f"<span class='sep'>|</span>"
-        f"<span class='num mr'>{mr_txt}</span>"
-        f"<span class='unit'> Mpps</span>"
-        f"<span class='tail'>&middot; {tail_html}</span>"
-        f"</div>"
-    )
-
-
-def _render_lat_headline(
-    run: Dict[str, Any],
-    summary: Dict[str, Any],
-    rows: List[Dict[str, Any]],
-) -> str:
-    """v0.5.180 (re-audit H-RE-3): latency-flavoured headline.
-    Mirrors the BW headline's shape — same green callout box,
-    same `<span class='num'>` styling — so the report's visual
-    rhythm is uniform across BW and lat runs. The unit just
-    swaps from Gbps/Mpps to µs avg / µs p99.
-
-    Line-rate efficiency calc is SKIPPED for lat runs: a `% of
-    line rate` number against a latency µs value is meaningless
-    (lat tests intentionally don't fill the wire)."""
-    # v0.5.182 NB-3: surface "X of N workers" honesty when a
-    # multi-worker lat run had partial reporting (operator's srv06
-    # send_lat showed 1 of 16 workers done; tail used to say
-    # `final` masking the gap).
-    mode = summary.get("aggregation_mode") or ""
-    if mode == "sum_pairs":
-        attempted = summary.get("pairs_attempted")
-        unit = "pairs"
-    else:
-        attempted = summary.get("workers_attempted")
-        unit = "workers"
-    if (isinstance(summary.get("lat_avg_us"), (int, float))
-            and summary.get("samples", 0) > 1):
-        avg_us = float(summary["lat_avg_us"])
-        n = int(summary["samples"])
-        if (isinstance(attempted, int) and attempted
-                and n < attempted):
-            tail = f"average across {n} of {attempted} {unit}"
-        else:
-            tail = f"average across {n} samples"
-    else:
-        lats = [r["lat_avg_us"] for r in rows
-                if isinstance(r.get("lat_avg_us"), (int, float))]
-        avg_us = lats[-1] if lats else None
-        if (isinstance(attempted, int) and attempted
-                and len(lats) < attempted):
-            tail = f"{len(lats)} of {attempted} {unit} reported"
-        else:
-            tail = "final"
-    p99_rows = [r.get("lat_p99_us") for r in rows
-                if isinstance(r.get("lat_p99_us"), (int, float))]
-    p99_us = p99_rows[-1] if p99_rows else None
-    if avg_us is None and p99_us is None:
-        return ""
-    avg_txt = (f"{avg_us:.2f}" if isinstance(avg_us, float)
-               else "—")
-    p99_txt = (f"{p99_us:.2f}" if isinstance(p99_us, float)
-               else "—")
-    extras = []
-    if (isinstance(summary.get("lat_min_us"), (int, float))
-            and isinstance(summary.get("lat_max_us"), (int, float))
-            and summary.get("samples", 0) > 1):
-        extras.append(
-            f"min {summary['lat_min_us']:.2f} / "
-            f"max {summary['lat_max_us']:.2f} µs")
-    tail_html = escape(tail)
-    if extras:
-        tail_html += (" &middot; "
-                      + " &middot; ".join(escape(b) for b in extras))
-    return (
-        f"<div class='headline'>"
-        f"<span class='num'>{avg_txt}</span>"
-        f"<span class='unit'> µs avg</span>"
-        f"<span class='sep'>|</span>"
-        f"<span class='num mr'>{p99_txt}</span>"
-        f"<span class='unit'> µs p99</span>"
-        f"<span class='tail'>&middot; {tail_html}</span>"
+        f"<span class='num mr'>{big['second']}</span>"
+        f"<span class='unit'> {escape(big['second_unit'])}</span>"
+        f"<span class='tail'>&middot; "
+        f"{' &middot; '.join(escape(x) for x in big['tail'])}</span>"
         f"</div>"
     )
 
@@ -565,6 +491,8 @@ def _render_params(params: Dict[str, Any]) -> str:
 
 
 def _format_param_value(key: str, value: Any) -> str:
+    if value is None or value == "":
+        return "—"
     if isinstance(value, bool):
         return "yes" if value else "no"
     unit = _PARAM_UNITS.get(str(key), "")
@@ -735,7 +663,7 @@ def _render_endpoint_row(d: Dict[str, Any]) -> str:
     tg = d.get("tg") or ""
     hca = d.get("hca") or "?"
     dev = d.get("device") or {}
-    port = _first_port(dev)
+    port = _port_of(d)
     link = port.get("link_layer") or "—"
     rate = _shorten_rate(port.get("rate"))
     mtu = port.get("mtu")
@@ -755,7 +683,7 @@ def _render_endpoint_row(d: Dict[str, Any]) -> str:
     driver = dev.get("driver") or "—"
     vendor = dev.get("vendor") or "—"
     fw = dev.get("fw_version") or "—"
-    gid = _first_gid(port)
+    gid = d.get("gid") or _first_gid(port)
     # v0.5.170 new cells
     model = _resolve_nic_model(vendor)
     pcie = _format_pcie_cell(dev)
@@ -788,20 +716,13 @@ def _render_endpoint_row(d: Dict[str, Any]) -> str:
     )
 
 
-def _first_port(dev: Dict[str, Any]) -> Dict[str, Any]:
-    ports = dev.get("ports") or []
-    if ports and isinstance(ports[0], dict):
-        return ports[0]
-    return {}
-
-
 def _first_gid(port: Dict[str, Any]) -> str:
     gids = port.get("gids") or []
     if not gids:
         return "—"
     # Truncate the long zero-padded form for readability — operator
     # cares about the prefix more than the host portion.
-    g = str(gids[0])
+    g = gid_text(gid_rows(gids)[0]) if isinstance(gids[0], dict) else str(gids[0])
     if len(g) > 24:
         return g[:19] + "…"
     return g
@@ -827,11 +748,12 @@ def _shorten_rate(rate: Optional[str]) -> str:
 def _render_rows_table(
     rows: List[Dict[str, Any]],
     summary: Optional[Dict[str, Any]],
+    test: str = "",
 ) -> str:
     if not rows and not summary:
         return "<p class='meta'>—</p>"
-    has_lat = any("lat_avg_us" in r and r["lat_avg_us"] is not None
-                  for r in rows)
+    has_lat = test.endswith("_lat") or any(
+        r.get("lat_avg_us") is not None for r in rows)
     if has_lat:
         header = (
             "<tr><th>#</th><th>State</th>"
@@ -858,6 +780,14 @@ def _render_rows_table(
     )
 
 
+def _state_cell(r: Dict[str, Any]) -> str:
+    text = escape(str(r.get("state", "")))
+    if r.get("error"):
+        side = f"{r['side']} side: " if r.get("side") else ""
+        text += f"<div class='why'>{escape(side + str(r['error']))}</div>"
+    return text
+
+
 def _render_bw_row(r: Dict[str, Any]) -> str:
     bw = _fmt(r.get("bw_gbps"), 2)
     mr = _fmt(r.get("msgrate_mpps"), 4)
@@ -865,7 +795,7 @@ def _render_bw_row(r: Dict[str, Any]) -> str:
     iters_s = str(iters) if iters is not None else "—"
     return (
         f"<tr><td>{escape(str(r.get('label', '')))}</td>"
-        f"<td>{escape(str(r.get('state', '')))}</td>"
+        f"<td>{_state_cell(r)}</td>"
         f"<td class='num'>{bw}</td>"
         f"<td class='num'>{mr}</td>"
         f"<td class='num'>{escape(iters_s)}</td></tr>"
@@ -879,7 +809,7 @@ def _render_lat_row(r: Dict[str, Any]) -> str:
     iters_s = str(iters) if iters is not None else "—"
     return (
         f"<tr><td>{escape(str(r.get('label', '')))}</td>"
-        f"<td>{escape(str(r.get('state', '')))}</td>"
+        f"<td>{_state_cell(r)}</td>"
         f"<td class='num'>{escape(iters_s)}</td>"
         f"<td class='num'>{avg}</td>"
         f"<td class='num'>{p99}</td></tr>"
@@ -922,9 +852,10 @@ def _render_bw_summary(s: Dict[str, Any]) -> str:
     is_sum = mode in ("sum_workers", "sum_pairs")
     prefix = "total" if is_sum else "avg"
     bw_cell = _fmt_summary_cell(
-        avg, mn, mx, unit_after_max="", prefix=prefix)
+        avg, mn, mx, unit_after_max="", prefix=prefix, of=_spread_of(s))
     mr_cell = _fmt_summary_cell(
-        mr_avg, mr_min, mr_max, unit_after_max="", prefix=prefix)
+        mr_avg, mr_min, mr_max, unit_after_max="", prefix=prefix,
+        of=_spread_of(s))
     # Samples column: include attempted count when partial.
     # v0.5.181 G-4: sum_pairs mode (Topology) uses pairs_attempted.
     if mode == "sum_pairs":
@@ -938,6 +869,8 @@ def _render_bw_summary(s: Dict[str, Any]) -> str:
         samples_txt = f"{n} of {attempted} {unit}"
     else:
         samples_txt = f"{escape(str(n))} samples"
+    if "iterations_attempted" in s:
+        samples_txt = escape(summary_label(s))
     return (
         f"<tr class='summary'><td>Σ</td>"
         f"<td>{samples_txt}</td>"
@@ -951,6 +884,7 @@ def _fmt_summary_cell(
     avg: str, mn: str, mx: str,
     *, unit_after_max: str = "",
     prefix: str = "avg",
+    of: str = "",
 ) -> str:
     """v0.5.181 #3: render a Σ-row cell. Drops the `(min X, max X)`
     parens when the spread is zero OR when min/max are unavailable
@@ -967,7 +901,7 @@ def _fmt_summary_cell(
     if mn == "—" or mx == "—" or mn == avg == mx:
         return f"{prefix} {avg}{unit_after_max}"
     return (f"{prefix} {avg} "
-            f"(min {mn}, max {mx}){unit_after_max}")
+            f"({of}min {mn}, max {mx}){unit_after_max}")
 
 
 def _render_lat_summary(s: Dict[str, Any]) -> str:
@@ -1009,6 +943,10 @@ def _render_lat_summary(s: Dict[str, Any]) -> str:
         samples_txt = f"{n} {unit}"
     else:
         samples_txt = f"{escape(str(n))} samples"
+    if "iterations_attempted" in s:
+        samples_txt = escape(summary_label(s))
+    if p99 != "—" and s.get("parts", 1) * s.get("iterations", 1) > 1:
+        p99 = f"worst {p99}"
     return (
         f"<tr class='summary'><td>Σ</td>"
         f"<td>{samples_txt}</td>"

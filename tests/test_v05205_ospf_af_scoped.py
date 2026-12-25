@@ -122,6 +122,8 @@ class _FakeItem:
         self._t = text
     def text(self):
         return self._t
+    def data(self, role):
+        return None
     def row(self):
         return 0
 
@@ -148,6 +150,7 @@ def _make_handler(device_dict, af_text):
     parent = MagicMock()
     parent.ospf_table = _FakeTable(device_dict["Device Name"], af_text)
     parent.main_window.all_devices = {"iface1": [device_dict]}
+    parent._find_device = MagicMock(return_value=device_dict)
     parent.get_server_url = MagicMock(return_value="http://fake")
     handler.parent = parent
     handler.update_ospf_table = MagicMock()
@@ -221,6 +224,8 @@ def test_delete_last_af_fires_full_cleanup(qapp):
     with patch.object(m.QMessageBox, "question",
                       return_value=m.QMessageBox.Yes), \
          patch.object(m.QMessageBox, "information"), \
+         patch("utils.devices_tab_bgp.in_background",      # the parent is a mock
+               lambda window, work, then, **kw: then(work(), None)()), \
          patch.object(m.requests, "post") as post_mock:
         post_mock.return_value.status_code = 200
         handler.prompt_delete_ospf()

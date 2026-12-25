@@ -58,6 +58,9 @@ class _FakePkt:
     def copy(self):
         return self
 
+    def __bytes__(self):
+        return b"a frame"
+
 
 _PKT_CFG = {
     k: [None] for k in (
@@ -118,6 +121,7 @@ def _run(monkeypatch, stream_data, *, send_cost=0.0, max_calls=200_000,
 
     monkeypatch.setattr(mtg, "time", clock)
     monkeypatch.setattr(mtg, "sendp", _fake_sendp)
+    monkeypatch.setattr(mtg, "tx_line", lambda _iface: None)
     monkeypatch.setattr(mtg, "_DPDK_AVAILABLE", False)
     monkeypatch.setattr(
         subprocess, "run",
@@ -165,10 +169,10 @@ def test_low_rate_10pps_3s_sends_exactly_30(monkeypatch, engine):
 
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("pps,seconds,expected", [
-    (40, 3, 120),   # batch 25 every 0.625 s: 4.8 batches fit
-    (30, 1, 30),    # batch 25 every 0.8333 s: 1.2 batches fit
-    (30, 3, 90),    # 3.6 batches fit
-    (7, 2, 14),     # batch 7 every 1.0 s
+    (45, 3, 135),   # batch 4 every 0.0889 s: 33.75 batches fit
+    (39, 1, 39),    # batch 3 every 0.0769 s: 13 batches fit
+    (259, 3, 777),  # batch 25 every 0.0965 s: 31.08 batches fit
+    (7, 2, 14),     # batch 1 every 0.1429 s
 ])
 def test_non_integer_batches_clamp_final_batch(
         monkeypatch, engine, pps, seconds, expected):
@@ -186,11 +190,11 @@ def test_send_cost_does_not_reintroduce_overshoot(monkeypatch):
 
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("pps,seconds,late,expected", [
-    # 100 pps (batch 25 / 0.25 s), each sleep 5 ms late. Scheduling
-    # from the previous batch's start drifts 5 ms per batch, so batch
-    # 118 starts after the 30 s deadline: 2950 instead of 3000.
+    # 100 pps, each sleep 5 ms late. Scheduling from the previous
+    # batch's start drifts 5 ms per batch, so the last ones start
+    # after the 30 s deadline.
     (100, 30, 0.005, 3000),
-    # 1000 pps (batch 200 / 0.2 s), 1 ms late per wake for 60 s.
+    # 1000 pps, 1 ms late per wake for 60 s.
     (1000, 60, 0.001, 60000),
     # 1000 pps, a modest 100 us wake-up delay over 10 minutes.
     (1000, 600, 0.0001, 600000),
@@ -213,9 +217,9 @@ def test_late_sleep_wakeups_do_not_drop_the_last_batch(
 @pytest.mark.parametrize("engine", ["generic", "uec"])
 def test_continuous_mode_keeps_relative_spacing_after_a_stall(
         monkeypatch, engine):
-    """Continuous mode is unchanged: after one slow send the next batch
-    is spaced a full interval after the slow batch started (no catch-up
-    burst). Only duration-bounded pps runs use the fixed schedule."""
+    """After one slow send the next batch is spaced a full interval after
+    the slow batch started (no catch-up burst). Only duration-bounded
+    pps runs use the fixed schedule."""
     send_times = []
 
     def _cost(n):
@@ -226,9 +230,29 @@ def test_continuous_mode_keeps_relative_spacing_after_a_stall(
                  send_cost=_cost, send_times=send_times)
     assert sum(sizes) == 250
     gaps = [b - a for a, b in zip(send_times, send_times[1:])]
-    # interval is 0.25 s; the stalled batch's gap is 1.0 s, every other
+    # interval is 0.1 s; the stalled batch's gap is 1.0 s, every other
     # gap is one interval -- none is shorter (no burst to catch up).
-    assert min(gaps) == pytest.approx(0.25), gaps
+    assert min(gaps) == pytest.approx(0.1), gaps
+
+
+@pytest.mark.parametrize("engine", ["generic", "uec"])
+@pytest.mark.parametrize("pps", [5, 100, 400, 1000, 5000])
+def test_continuous_mode_makes_up_for_late_wakeups(monkeypatch, engine, pps):
+    """With several streams each thread wakes up late, every time. Five of
+    400 pps reached 366."""
+    send_times = []
+    _run(monkeypatch, _stream(engine, pps=pps, seconds=None, max_packets=pps * 20),
+         late=0.008, send_times=send_times)
+    assert send_times[-1] - send_times[0] == pytest.approx(20, abs=0.25)
+
+
+@pytest.mark.parametrize("pps", [3, 10, 25, 100, 330, 1000, 9999, 100_000])
+def test_each_second_has_the_same_number_of_packets(pps):
+    """The statistics look once a second. With batches of 25 it saw 75 packets
+    in one second and 125 in the next."""
+    interval, batch = mtg.calculate_interval("Packets Per Second (PPS)", {"stream_pps_rate": pps})
+    assert batch / interval == pytest.approx(pps)
+    assert batch <= max(1, pps / 10)
 
 
 # ─── unchanged semantics ───

@@ -6,17 +6,41 @@ logger = logging.getLogger(__name__)
 from PyQt5.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, QComboBox, QTableWidget,
     QTableWidgetItem, QAbstractItemView, QHeaderView, QMessageBox, QDialog, QLabel,
-    QFrame
+    QFrame, QMenu, QProgressBar
 )
 from PyQt5.QtGui import QIcon
-from PyQt5.QtCore import Qt, QSize
+from PyQt5.QtCore import QItemSelectionModel, Qt, QSize
 from PyQt5.QtCore import QTimer
 import uuid
-import re
-import requests
 
+from widgets.l2_emulation_tab import no_server_text
+from widgets.port_picker import PastePortDialog, known_ports, show_port_too
 from widgets.stream_dialog import AddStreamDialog
 from utils.qicon_loader import qicon, r_icon
+from utils.stream_ports import (
+    SAME, forget_port_macs, free_name, loss_of, mac_in, name_of, names_on, port_of, rx_of,
+    same_port, split_port, stream_key, streams_for_ports)
+from traffic_client.stream_logic import _some, find_port_key
+
+
+class Waiting(QDialog):
+    """Says what the window waits for. Until it is over nothing else can be
+    clicked, so it has no close button and stays on Esc."""
+
+    def __init__(self, parent, text):
+        super().__init__(parent, Qt.CustomizeWindowHint | Qt.WindowTitleHint)
+        self.setWindowTitle("Please wait")
+        self.setModal(True)
+        label, bar = QLabel(text), QProgressBar()
+        label.setTextFormat(Qt.PlainText)
+        bar.setRange(0, 0)
+        layout = QVBoxLayout(self)
+        layout.addWidget(label)
+        layout.addWidget(bar)
+        self.show()
+
+    def reject(self):
+        pass
 
 
 class TrafficGenClientStreamControl:
@@ -73,6 +97,7 @@ class TrafficGenClientStreamControl:
 
         # --- Stream Table ---
         self.stream_table = QTableWidget()
+        self.stream_table.setWordWrap(False)  # else cut at a hyphen or a colon
         # Cap icon size so the Status column's dot doesn't render as a
         # 22+px square block on high-DPI Macs. Matches the 12×12 pixmap
         # the per-cell setIcon callers explicitly produce.
@@ -107,6 +132,11 @@ class TrafficGenClientStreamControl:
         self.stream_table.horizontalHeader().setHighlightSections(False)
 
         self.stream_table.itemChanged.connect(self.handle_inline_edit)
+        self.stream_table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.stream_table.customContextMenuRequested.connect(
+            self._on_stream_table_context_menu)
+        self.stream_table.cellDoubleClicked.connect(
+            self._on_stream_table_double_click)
         layout.addWidget(self.stream_table)
 
         # Empty-state overlay shown when there are no streams to display.
@@ -237,7 +267,7 @@ class TrafficGenClientStreamControl:
         self.all_streams_toggle_btn.setIconSize(QSize(ICON_PX, ICON_PX))
         self.all_streams_toggle_btn.setFixedSize(BTN_W + 6, BTN_H)
         self.all_streams_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.all_streams_toggle_btn.setToolTip("Start ALL enabled streams")
+        self.all_streams_toggle_btn.setToolTip("Start all enabled streams in the table")
         self.all_streams_toggle_btn.setStyleSheet(BTN_BASE)
         self.all_streams_toggle_btn.clicked.connect(self._toggle_all_streams)
         # Both states use the same neutral style — kept as separate names
@@ -422,9 +452,10 @@ class TrafficGenClientStreamControl:
         self._dirty_streams().add(stream_id)
         self._refresh_apply_button_state()
 
-    def clear_dirty_streams(self):
-        """Called from apply_stream after a successful sync."""
-        self._dirty_streams().clear()
+    def clear_dirty_streams(self, keep=()):
+        """Called from apply_stream after a sync. ``keep``: the stream_ids
+        whose server did not get the edits."""
+        self._dirty_streams().intersection_update(keep)
         self._refresh_apply_button_state()
 
     def _refresh_apply_button_state(self):
@@ -513,9 +544,8 @@ class TrafficGenClientStreamControl:
             if not port_item:
                 logger.warning(f"[INLINE EDIT] row={row} stream_id={stream_id!r} not found, no port_item either")
                 return
-            from traffic_client.stream_logic import find_port_key
             port_text = port_item.text().strip()
-            port = find_port_key(self.streams, port_text) or port_text
+            port = self._port_key_of_row(name_item, port_text) or port_text
             current_name = name_item.text().strip()
             for s in self.streams.get(port, []):
                 if s.get("protocol_selection", {}).get("name") == current_name or s.get("name") == current_name:
@@ -543,6 +573,8 @@ class TrafficGenClientStreamControl:
                 logger.info(f"[INLINE EDIT] Empty name rejected, reverted to {prev!r}")
                 return
             old_name = stream.get("name") or ps.get("name") or ""
+            typed, new_name = new_name, free_name(
+                new_name, names_on(self.streams, port, without=stream))
             # Update model first
             ps["name"] = new_name
             stream["name"] = new_name
@@ -617,8 +649,8 @@ class TrafficGenClientStreamControl:
             self.mark_stream_dirty(stream.get("stream_id"))
 
         # Session save removed - only save on explicit user action (Save Session menu or Apply button)
-
-
+        if col == 2 and typed != new_name:
+            self._tell_new_name(typed, new_name, port)
 
     def handle_flow_tracking_change(self, value, row, port=None):
         """
@@ -705,17 +737,9 @@ class TrafficGenClientStreamControl:
         # "ens5np0", never the canonical "TG 0 - Port: ens5np0" key. So
         # the loop body never matched any stream, the model was never
         # updated, and the inline-update POST never fired. Audit MED #7.
-        from traffic_client.stream_logic import find_port_key
         stream_name = name_item.text().strip()
         stream_id = name_item.data(Qt.UserRole)
-        port = None
-        if stream_id:
-            for p, lst in (self.streams or {}).items():
-                if any(s.get("stream_id") == stream_id for s in lst):
-                    port = p
-                    break
-        if not port:
-            port = find_port_key(self.streams, interface_item.text().strip())
+        port = self._port_key_of_row(name_item, interface_item.text().strip())
         if not port:
             logger.warning(
                 f"[ENABLED-TOGGLE] Could not resolve port for row={row} "
@@ -859,6 +883,7 @@ class TrafficGenClientStreamControl:
         status_item = QTableWidgetItem()
         status_item.setIcon(status_dot_icon(color, 14))
         status_item.setFlags(Qt.ItemIsEnabled)  # read-only
+        status_item.setToolTip(self._COLOR_TO_LABEL.get(color, ""))
         self.stream_table.setItem(_target_row, 0, status_item)
 
     # ---------- copy/paste & CRUD ----------
@@ -880,7 +905,6 @@ class TrafficGenClientStreamControl:
                 return s
         # Fallback: normalize a bare iface to a full self.streams key.
         try:
-            from traffic_client.stream_logic import find_port_key
             resolved = find_port_key(self.streams, port)
             if resolved and resolved != port:
                 for s in self.streams.get(resolved, []):
@@ -898,32 +922,46 @@ class TrafficGenClientStreamControl:
         if not rows:
             # Fallback in case selection behavior changes to cells
             rows = {i.row() for i in self.stream_table.selectionModel().selectedIndexes()}
-        return sorted(rows)
+        # Ctrl+A also selects the rows that the filter hides.
+        return sorted(r for r in rows if not self.stream_table.isRowHidden(r))
 
-    def _next_global_str_number(self, used_numbers: set) -> int:
-        """Find the next available integer for names 'str<N>' across ALL ports."""
-        n = 1
-        while n in used_numbers:
-            n += 1
-        return n
+    def _on_stream_table_context_menu(self, pos):
+        """Right-click on the stream table: the actions for the selected
+        streams, or for the one under the mouse when it is not selected."""
+        row = self.stream_table.rowAt(pos.y())
+        if row >= 0 and row not in self._collect_selected_table_rows():
+            self.stream_table.selectRow(row)
+        menu = QMenu(self.stream_table)
+        slots = {}
+        for text, slot, needs_row in (
+            ("Start", self.start_stream, True),
+            ("Stop", self.stop_stream, True),
+            (None, None, None),
+            ("Edit...", self.edit_selected_stream, True),
+            ("Copy", self.copy_selected_stream, True),
+            ("Paste", self.paste_stream_to_interface, False),
+            (None, None, None),
+            ("Delete...", self.remove_selected_stream, True),
+        ):
+            if text is None:
+                menu.addSeparator()
+                continue
+            action = menu.addAction(text)
+            action.setEnabled(row >= 0 if needs_row else bool(
+                getattr(self, "copied_streams", None)))
+            slots[text] = slot
+        chosen = menu.exec_(self.stream_table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        if chosen is not None:
+            slots[chosen.text()]()
 
-    def _gather_used_str_numbers(self) -> set:
-        """Scan all stream names across all ports to collect used numbers for 'str<N>'."""
-        used = set()
-        for stream_list in self.streams.values():
-            for s in stream_list:
-                nm = s.get("protocol_selection", {}).get("name", "")
-                m = re.fullmatch(r"str(\d+)", nm)
-                if m:
-                    try:
-                        used.add(int(m.group(1)))
-                    except ValueError:
-                        pass
-        return used
-
-
-
-
+    def _on_stream_table_double_click(self, row, column):
+        """A double-click opens Edit, except on a cell that can be typed in."""
+        item = self.stream_table.item(row, column)
+        if item is None or item.flags() & Qt.ItemIsEditable:
+            return
+        self.stream_table.selectRow(row)
+        self.edit_selected_stream()
 
     def copy_selected_stream(self):
         rows = self._collect_selected_table_rows()
@@ -953,14 +991,15 @@ class TrafficGenClientStreamControl:
                 for _p, lst in self.streams.items():
                     for _s in lst:
                         if _s.get("stream_id") == sid:
-                            src = _s
+                            src, port = _s, _p
                             break
                     if src:
                         break
-            if src is None:
+            if src is None and not sid:
                 src = self._get_stream_by_port_and_name(port, stream_name)
             if src:
                 c = copy.deepcopy(src)
+                c["port"] = port    # Paste compares it with the new one
                 # ✅ strip any existing ids to avoid accidental reuse
                 c.pop("stream_id", None)
                 ps = c.get("protocol_selection", {})
@@ -989,151 +1028,109 @@ class TrafficGenClientStreamControl:
                 QMessageBox.warning(self, "No Stream Copied", "Please copy one or more streams first.")
                 return
 
-        selected_items = self.server_tree.selectedItems()
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a TG port to paste the stream(s).")
+        ports = known_ports(self)
+        if not ports.servers:
+            QMessageBox.information(self, "No Server", no_server_text(self))
             return
-
-        selected_item = selected_items[0]
-        parent_item = selected_item.parent()
-        if parent_item is None:
-            QMessageBox.warning(self, "Invalid Selection", "Please select a TG port, not a server.")
-            return
-
-        # Properly define all names used below.
-        # Server tree port items hold the bare iface name in text(0) (no
-        # "Port:" prefix; see server_section.py update_server_tree). Other
-        # paths in this codebase key self.streams as "TG N - Port: iface"
-        # WITH the prefix (Add Stream, the streams DB schema, etc.). The
-        # old code built `full_port_name = f"{tg_id} - {port_label}"`
-        # which produced "TG 0 - enp13s0f0np0" — a NEW, mismatched key —
-        # so pasted streams ended up orphaned from the per-port group
-        # the Streams table and stats lookups expected. Rebuild the same
-        # canonical "TG N - Port: iface" form Add Stream uses.
-        #
-        # tg_id resolution: the TG node in the tree no longer puts text
-        # into text(0) — it sets a custom itemWidget(parent, 0) holding a
-        # status icon + a QLabel with the "TG N" text. parent_item.text(0)
-        # therefore returns "", which silently produced full_port_name
-        # " - Port: eno8303" and pasted streams went nowhere. Mirror the
-        # exact widget→label→server_interfaces fallback that
-        # _do_update_stream_table uses.
-        tg_id = ""
-        try:
-            tg_widget = self.server_tree.itemWidget(parent_item, 0)
-            if tg_widget:
-                from PyQt5.QtWidgets import QLabel
-                # The TG node's itemWidget is a pixmap icon QLabel + a
-                # text QLabel side by side. findChild(QLabel) returns the
-                # FIRST one (the icon), whose text() is "" — so iterate
-                # all QLabel children and pick the first with non-empty
-                # text. The icon labels are always text-less in
-                # update_server_tree, so this is robust today and stays
-                # correct if a future tooltip ever lands on the icon.
-                for lbl in tg_widget.findChildren(QLabel):
-                    txt = (lbl.text() or "").strip()
-                    if txt:
-                        tg_id = txt
-                        break
-        except Exception:
-            pass
-        if not tg_id:
-            # Fallback: derive from server_interfaces by parent index.
-            try:
-                idx = self.server_tree.indexOfTopLevelItem(parent_item)
-                if 0 <= idx < len(getattr(self, "server_interfaces", [])):
-                    srv = self.server_interfaces[idx]
-                    tg_id = f"TG {srv.get('tg_id', '0')}"
-            except Exception:
-                pass
-        # Last-resort fallback: legacy text(0) (in case some build still
-        # uses the old plain-text TG node).
-        if not tg_id:
-            tg_id = parent_item.text(0).strip()
-        if not tg_id:
-            QMessageBox.warning(
-                self, "Paste Streams",
-                "Could not determine the TG chassis for the selected port "
-                "(the tree's TG node had no resolvable label or index). "
-                "Re-select the port and try again."
-            )
-            return
-        raw_port_text = selected_item.text(0).strip()
-        # Strip any incidental "Port: " prefix so tx_port_name is just iface
-        tx_port_name = raw_port_text.replace("Port: ", "").strip()
-        # Strip optional bullet prefix that some tree builds add
-        if tx_port_name.startswith("• ") or tx_port_name.startswith("● "):
-            tx_port_name = tx_port_name[2:].strip()
-        # Sanity-guard: reject the streams-table continuation marker. It
-        # should never appear in the server tree, but guarding here means
-        # a regression elsewhere can't silently create a "TG 0 - Port: ↳"
-        # ghost key in self.streams.
-        if not tx_port_name or tx_port_name == "↳":
-            QMessageBox.warning(
-                self, "Invalid Port",
-                f"Could not resolve a port name from the selected tree item "
-                f"(got {raw_port_text!r}). Please pick a port from the server "
-                f"tree, not a stream row.",
-            )
-            return
-        full_port_name = f"{tg_id} - Port: {tx_port_name}"
-
-        if full_port_name not in self.streams:
-            self.streams[full_port_name] = []
-
-        # Global name allocator for str<N> and a local set to prevent same-op ID collisions
-        used_numbers = self._gather_used_str_numbers()
-        local_used_ids = set()
+        onto = ports.selected
+        if not onto:
+            dialog = PastePortDialog(self, len(self.copied_streams), ports, "stream", several=True,
+                                     none="Choose the port that sends the stream.",
+                                     for_device=False)
+            if dialog.exec_() != QDialog.Accepted:
+                return
+            onto = dialog.chosen()
 
         import copy
-
-        pasted_count = 0
-        for src in self.copied_streams:
-            dst = copy.deepcopy(src)
-
-            # Strip any stale IDs in payload
-            dst.pop("stream_id", None)
-            if "protocol_selection" in dst:
-                dst["protocol_selection"].pop("stream_id", None)
-
-            # Allocate a new unique display name (str<N>) across all ports
-            n = self._next_global_str_number(used_numbers)
-            used_numbers.add(n)
-            new_name = f"str{n}"
-
-            ps = dst.setdefault("protocol_selection", {})
-            ps["name"] = new_name
-            ps["enabled"] = True
-
-            # Set RX port to the full "TG X - Port: iface" label for consistency
-            rx_full = f"{tg_id} - Port: {tx_port_name}"
-            ps["rx_port"] = rx_full
-
-            # Top-level mirrors
-            dst["name"] = new_name
-            dst["enabled"] = True
-            dst["status"] = "stopped"
-            dst["rx_port"] = rx_full
-
-            # Allocate a new stream_id with local collision guard
-            new_id = self._alloc_stream_id(extra_used=local_used_ids) if hasattr(self, "_alloc_stream_id") else str(
-                uuid.uuid4())
-            dst["stream_id"] = new_id
-            local_used_ids.add(new_id)
-
-            self.streams[full_port_name].append(dst)
-            pasted_count += 1
-            logger.info(f"[PASTE] '{new_name}' -> {full_port_name}")
+        made, without_rx, far_rx = [], [], []
+        for port in onto:
+            taken = names_on(self.streams, port)
+            for src in self.copied_streams:
+                stream = copy.deepcopy(src)
+                stream.setdefault("protocol_selection", {})["enabled"] = stream["enabled"] = True
+                stream["status"] = "stopped"
+                tx = stream.get("port") or port     # where it was copied
+                rx = rx_of(stream, tx)
+                its_rx = SAME if loss_of(port, rx) == "not measured" else rx    # the TX port
+                forget_port_macs(stream, tx, rx, self._mac_of_port)
+                [(_, stream)], _ = streams_for_ports(
+                    stream, [port], its_rx, taken, self._mac_of_port)
+                taken.add(stream["name"])
+                made.append((port, stream))
+                if rx != its_rx:
+                    without_rx.append(f"{stream['name']} on {port}")
+                elif loss_of(port, rx) == "other server" != loss_of(tx, rx):
+                    far_rx.append(f"{stream['name']} on {port}")
+                logger.info(f"[PASTE] '{stream['name']}' -> {port}")
 
         # Clean up legacy single-copy to avoid stale state
         if hasattr(self, "copied_stream"):
             delattr(self, "copied_stream")
 
-        # Final safety sweep and UI refresh
-        if hasattr(self, "ensure_unique_stream_ids"):
-            self.ensure_unique_stream_ids()
-        self.update_stream_table()
-        QMessageBox.information(self, "Paste Complete", f"Pasted {pasted_count} stream(s) to {full_port_name}.")
+        self._add_streams(made)
+        text = f"Pasted {len(made)} stream(s) to {_some(onto)}."
+        if without_rx:
+            text += (f"\n\n{_some(without_rx)}: the RX port can not be used there. It is now "
+                     f"'{SAME}', and the loss is not measured. Choose another one in Edit.")
+        if far_rx:
+            text += (f"\n\n{_some(far_rx)}: the RX port is on another server now, so the loss "
+                     "is not measured.")
+        QMessageBox.information(self, "Paste Complete", text)
+
+    # ---------- what Add, Paste and Edit share ----------
+
+    def _mac_of_port(self, port):
+        return mac_in(getattr(self, "server_interfaces", None), port)
+
+    def _tell_new_name(self, typed, name, port):
+        QMessageBox.information(
+            self, "Stream name changed",
+            f"There is already a stream {typed!r} on {port_of(port)}. This one is now "
+            f"named {name!r}.")
+
+    def _add_streams(self, made):
+        """New streams, [(port, stream)]: into the session and the table."""
+        for port, stream in made:
+            stream["stream_id"] = self._alloc_stream_id()
+            self.streams.setdefault(stream_key(port), []).append(stream)
+        self.ensure_unique_stream_ids()
+        self._show_streams([port for port, _ in made], {s["stream_id"] for _, s in made})
+
+    def _row_of(self, stream_id):
+        return next((row for row in range(self.stream_table.rowCount())
+                     if self.stream_table.item(row, 2).data(Qt.UserRole) == stream_id), None)
+
+    def _show_streams(self, ports, stream_ids):
+        """Select these streams where the user sees them, so that Start works
+        at once."""
+        for port in dict.fromkeys(ports):
+            show_port_too(self, port)
+        self._do_update_stream_table()
+        table = self.stream_table
+        rows = [row for row in map(self._row_of, stream_ids) if row is not None]
+        if any(map(table.isRowHidden, rows)):
+            self._stream_filter_input.clear()
+        selection = table.selectionModel()
+        selection.clearSelection()
+        for row in rows:
+            selection.select(table.model().index(row, 0),
+                             QItemSelectionModel.Select | QItemSelectionModel.Rows)
+        if rows:
+            first = table.item(min(rows), 2)
+            selection.setCurrentIndex(table.indexFromItem(first), QItemSelectionModel.NoUpdate)
+            table.scrollToItem(first)
+
+    def _ask(self, title, text, buttons):
+        """A question with its own buttons: the text of the one that was
+        clicked. The last one is also for Esc."""
+        box = QMessageBox(QMessageBox.Question, title, text, parent=self)
+        made = [box.addButton(one, QMessageBox.RejectRole if one == buttons[-1]
+                              else QMessageBox.AcceptRole) for one in buttons]
+        box.setDefaultButton(made[0])
+        box.exec_()
+        clicked = made.index(box.clickedButton()) if box.clickedButton() in made else -1
+        box.deleteLater()
+        return buttons[clicked]
 
     def _all_stream_ids(self) -> set:
         ids = set()
@@ -1210,208 +1207,36 @@ class TrafficGenClientStreamControl:
             QMessageBox.warning(self, "Server Tree Error", "Server tree is not available. Please restart the application.")
             return
             
-        selected_items = self.server_tree.selectedItems()
-        logger.debug(f"Selected items count: {len(selected_items)}")
-        if not selected_items:
-            QMessageBox.warning(self, "No Selection", "Please select a TG port to add a stream.")
+        ports = known_ports(self)
+        if not ports.servers:
+            QMessageBox.information(self, "No Server", no_server_text(self))
             return
-
-        selected_item = selected_items[0]
-        parent_item = selected_item.parent()
-
-        if parent_item is None:
-            QMessageBox.warning(self, "Invalid Selection", "Please select a TG port, not a server.")
-            return
-
-        # Extract TG ID from the custom widget in column 0 (not from item text)
-        tg_id = ""
-        tg_id_widget = self.server_tree.itemWidget(parent_item, 0)
-        if tg_id_widget:
-            # Find the QLabel containing the TG ID text
-            from PyQt5.QtWidgets import QLabel
-            tg_id_label = tg_id_widget.findChild(QLabel)
-            if tg_id_label:
-                tg_id_text = tg_id_label.text()
-                tg_id = tg_id_text.replace("TG ", "").strip()
-        
-        # Fallback: try to get from item text if widget extraction failed
-        if not tg_id:
-            tg_id = parent_item.text(0).replace("TG ", "").strip()
-        
-        # If still no TG ID, try to find it from server_interfaces by matching server address
-        if not tg_id:
-            server_address = parent_item.text(1)  # Server address is in column 1
-            for srv in self.server_interfaces:
-                if srv.get("address") == server_address:
-                    tg_id = str(srv.get("tg_id", "0"))
-                    break
-        
-        port_name = selected_item.text(0).replace("Port: ", "").strip()
-        # Remove radio symbol if present
-        if port_name.startswith("• ") or port_name.startswith("● "):
-            port_name = port_name[2:]  # Remove bullet prefix
-        # Sanity-guard against bogus selections. The server tree never
-        # holds "↳" — that's the streams-table continuation marker — but
-        # reject it explicitly so a regression elsewhere can't silently
-        # create a "TG 0 - Port: ↳" ghost key in self.streams. Same guard
-        # for an empty selection (which would build "TG 0 - Port: ").
-        if not port_name or port_name == "↳":
-            QMessageBox.warning(
-                self, "Invalid Port",
-                f"Could not resolve a port name from the selected tree item "
-                f"(got {selected_item.text(0)!r}). Please pick a port from "
-                f"the server tree on the left.",
-            )
-            return
-        full_port_name = f"TG {tg_id} - Port: {port_name}"
-        logger.debug(f"Selected interface: {port_name}")
-        logger.debug(f"Full port name: {full_port_name}")
-
-        # Collect RX ports from online TGs (use cached interfaces to avoid blocking)
-        server_interfaces = []
-        for srv in self.server_interfaces:
-            if not srv.get("online", True):
-                continue
-            tg = srv.get("tg_id", "0")
-            
-            # Use cached interfaces if available (fast, non-blocking)
-            cached_interfaces = srv.get("interfaces", [])
-            if cached_interfaces:
-                ports = []
-                for iface in cached_interfaces:
-                    # Handle both dict and string formats
-                    if isinstance(iface, dict):
-                        name = iface.get("name", "")
-                    else:
-                        name = str(iface)
-                    
-                    if name == "lo":
-                        logger.debug(f"Skipping loopback interface: {name}")
-                    elif name == port_name:
-                        logger.debug(f"Skipping selected TX interface: {name} (same as RX)")
-                    else:
-                        port_entry = f"TG {tg} - Port: {name}"
-                        ports.append(port_entry)
-                        logger.debug(f"Adding RX Port: {port_entry}")
-                if ports:
-                    server_interfaces.append({"tg_id": tg, "ports": ports})
-            else:
-                # No cached interfaces - try to fetch with short timeout (non-blocking)
-                try:
-                    # Use connection_manager if available for better timeout handling.
-                    # Fall back to _get_async (QThread + local event loop)
-                    # rather than bare requests.get so the UI stays
-                    # responsive while we wait — same pattern as
-                    # _post_traffic_async for /api/traffic/{start,stop}.
-                    if hasattr(self, 'connection_manager') and self.connection_manager:
-                        r = self.connection_manager.get(f"{srv['address']}/api/interfaces", timeout=1)
-                    else:
-                        r = self._get_async(f"{srv['address']}/api/interfaces", timeout=1)
-                    if r.status_code == 200:
-                        interfaces = r.json()
-                        # Cache interfaces for future use
-                        srv["interfaces"] = interfaces
-                        ports = []
-                        for iface in interfaces:
-                            name = iface.get("name", "") if isinstance(iface, dict) else str(iface)
-                            if name == "lo":
-                                logger.debug(f"Skipping loopback interface: {name}")
-                            elif name == port_name:
-                                logger.debug(f"Skipping selected TX interface: {name} (same as RX)")
-                            else:
-                                port_entry = f"TG {tg} - Port: {name}"
-                                ports.append(port_entry)
-                                logger.debug(f"Adding RX Port: {port_entry}")
-                        if ports:
-                            server_interfaces.append({"tg_id": tg, "ports": ports})
-                except requests.exceptions.Timeout:
-                    logger.warning(f"Timeout fetching RX interfaces from {srv['address']} (using empty list)")
-                except requests.exceptions.ConnectionError:
-                    logger.warning(f"Connection error fetching RX interfaces from {srv['address']} (using empty list)")
-                except Exception as e:
-                    logger.warning(f"Failed to fetch RX interfaces from {srv['address']}: {e} (using empty list)")
-
-        new_stream_id = str(uuid.uuid4())
-        new_stream_data = {"stream_id": new_stream_id}
-        logger.debug(f"Creating dialog for port: {full_port_name}")
-        logger.debug(f"Server interfaces count: {len(server_interfaces)}")
-        dialog = AddStreamDialog(self, full_port_name, server_interfaces=server_interfaces, stream_data=new_stream_data)
-        logger.debug(f"Dialog created, about to show...")
-
+        dialog = AddStreamDialog(
+            self, ports=ports, stream_data={"stream_id": str(uuid.uuid4())},
+            names_on=lambda port: names_on(self.streams, port))
         result = dialog.exec()
         logger.debug(f"Dialog result: {result} (QDialog.Accepted={QDialog.Accepted})")
-        if result == QDialog.Accepted:
-            stream_details = dialog.get_stream_details()
-            if not stream_details.get("rx_port"):
-                stream_details["rx_port"] = f"TG {tg_id} - Port: {port_name}"
-            #stream_details["stream_id"] = stream_details.get("stream_id") or new_stream_id
-            stream_details["stream_id"] = self._alloc_stream_id()
+        if result != QDialog.Accepted:
+            return
 
-            if full_port_name not in self.streams:
-                self.streams[full_port_name] = []
-
-            protocol_section = stream_details.setdefault("protocol_selection", {})
-            existing_names = [
-                s.get("protocol_selection", {}).get("name", "") for s in self.streams[full_port_name]
-            ]
-            # v0.5.391 (audit streams G3): warn on auto-suffix.
-            # Pre-fix, when the operator typed a name that
-            # collided with an existing stream on the same port
-            # (e.g. `bgp-flood` twice), the collision was silently
-            # rewritten to `Stream_1`, `Stream_2`, ... with no
-            # feedback — operator thought their name stuck and
-            # the row appeared with the wrong label. Every
-            # subsequent reference (Edit, Delete, stats join)
-            # went to the ORIGINAL stream. Parity with v0.5.389
-            # E3 (device tab name-collision warn). Track whether
-            # the collision fired so we can surface a QMessageBox
-            # naming the persisted name.
-            _requested_name = protocol_section.get("name", "").strip()
-            _was_empty = not _requested_name
-            _was_collision = (
-                (not _was_empty) and (_requested_name in existing_names)
-            )
-            stream_name = _requested_name
-            if _was_empty or _was_collision:
-                base = "Stream"
-                idx = 1
-                while f"{base}_{idx}" in existing_names:
-                    idx += 1
-                stream_name = f"{base}_{idx}"
-
-            protocol_section["name"] = stream_name
-            stream_details["name"] = stream_name
-
-            if _was_collision:
-                try:
-                    QMessageBox.information(
-                        self,
-                        "Stream name changed",
-                        f"A stream named {_requested_name!r} already "
-                        f"exists on {full_port_name}. The new stream "
-                        f"was saved as {stream_name!r} instead.\n\n"
-                        f"If you meant to edit the existing stream, "
-                        f"select it in the Streams table and use Edit "
-                        f"— this new stream is separate."
-                    )
-                except Exception as _warn_exc:
-                    logger.debug(f"[STREAM ADD] G3 warn skipped: {_warn_exc}")
-
-            self.streams[full_port_name].append(stream_details)
-            self.ensure_unique_stream_ids()
-            logger.debug(f"Stream added for {full_port_name}: {stream_details}")
-            logger.debug(f"Total streams in self.streams: {sum(len(streams) for streams in self.streams.values())}")
-            logger.debug(f"Streams for this port: {len(self.streams[full_port_name])}")
-            self.update_stream_table()
+        made, _ = dialog.streams()      # accept() has shown a problem
+        # v0.5.391 (audit streams G3): say it when a typed name was taken, else
+        # the user looks for a stream of that name and finds the other one.
+        # With several ports the table in the dialog has shown the names.
+        typed = dialog.stream_name.text().strip()
+        if typed and len(made) == 1 and made[0][1]["name"] != typed:
+            self._tell_new_name(typed, made[0][1]["name"], made[0][0])
+        self._add_streams(made)
+        logger.debug(f"Added {len(made)} stream(s): {[port for port, _ in made]}")
 
     def edit_selected_stream(self):
-        selected_rows = self.stream_table.selectionModel().selectedRows()
+        selected_rows = self._collect_selected_table_rows()
         if not selected_rows:
             QMessageBox.warning(self, "No Selection", "Please select a stream to edit.")
             return
 
         try:
-            row = selected_rows[0].row()
+            row = selected_rows[0]
             interface_item = self.stream_table.item(row, 1)
             stream_name_item = self.stream_table.item(row, 2)
             if not interface_item or not stream_name_item:
@@ -1435,7 +1260,6 @@ class TrafficGenClientStreamControl:
             #
             # All three feed the canonical find_port_key normalizer instead
             # of reinventing the per-key matching loop.
-            from traffic_client.stream_logic import find_port_key
             tx_port = None
             stream_id = stream_name_item.data(Qt.UserRole)
             original = None
@@ -1448,7 +1272,8 @@ class TrafficGenClientStreamControl:
                     if original:
                         break
 
-            if not tx_port:
+            # Not for a row with an id: another server can have the same names.
+            if not tx_port and not stream_id:
                 resolve_text = tx_port_text
                 if resolve_text == "↳":
                     # Continuation row: tooltip has the real iface name.
@@ -1472,187 +1297,192 @@ class TrafficGenClientStreamControl:
             if not original:
                 raise KeyError(f"Stream '{stream_name}' not found under '{tx_port}'.")
 
-            # Cancel any pending duration-expiry auto-stop timer for this
-            # stream — its state is about to change (potentially a new
-            # duration), and a stale timer firing later would issue an
-            # orphan /stop for the old config.
-            if hasattr(self, "_cancel_auto_stop_timer"):
-                self._cancel_auto_stop_timer(original.get("stream_id"))
-
-            import copy
-            stream_data = copy.deepcopy(original)
-
-            # flatten protocol_selection into top-level for dialog convenience
-            protocol_section = stream_data.get("protocol_selection", {})
-            for k, v in protocol_section.items():
-                if k not in stream_data:
-                    stream_data[k] = v
-
-            tx_port_name = tx_port.split(" - Port:")[-1].strip()
-            server_interfaces = []
-            for srv in self.server_interfaces:
-                if not srv.get("online", True):
-                    continue
-                tid = srv.get("tg_id", "0")
-                try:
-                    # Fast path: cached interfaces. Avoids the per-TG GET
-                    # entirely when the server tree has already populated
-                    # them — opens the dialog instantly in the common case.
-                    cached = srv.get("interfaces") or []
-                    if cached:
-                        rx_ports = [
-                            (iface.get("name") if isinstance(iface, dict) else str(iface))
-                            for iface in cached
-                        ]
-                        rx_ports = [n for n in rx_ports if n and n != "lo" and n != tx_port_name]
-                        server_interfaces.append({"tg_id": tid, "ports": rx_ports})
-                        continue
-                    # Cold path: fetch via _get_async (QThread + local
-                    # event loop) so the UI keeps repainting while we
-                    # wait. Previously this was a sync requests.get with
-                    # timeout=5 — the dialog took up to 5s to open
-                    # whenever any TG was unreachable.
-                    r = self._get_async(f"{srv['address']}/api/interfaces", timeout=3)
-                    rx_ports = []
-                    for iface in r.json():
-                        name = iface["name"]
-                        if name != "lo" and name != tx_port_name:
-                            rx_ports.append(name)
-                    server_interfaces.append({"tg_id": tid, "ports": rx_ports})
-                except Exception as e:
-                    logger.error(f"Failed to fetch RX interfaces from {srv['address']}: {e}")
-
-            dialog = AddStreamDialog(
-                parent=self, interface=tx_port, stream_data=stream_data, server_interfaces=server_interfaces
-            )
-
-            if dialog.exec() == QDialog.Accepted:
-                edited = dialog.get_stream_details()
-                edited_rx = edited.get("rx_port")
-                if not edited:
-                    QMessageBox.warning(self, "Edit Stream", "No changes were made.")
-                    return
-                if not edited_rx or edited_rx == "Same as TX Port":
-                    edited["rx_port"] = tx_port
-
-                # v0.5.112: keys that MUST live at the top level of
-                # the stream dict — the server's /api/traffic/start
-                # reads them from there. Pre-fix the iteration loop
-                # below routed every dialog top-level key into
-                # protocol_selection, so the operator's "RX: DPDK
-                # (rx_worker)" selection silently degraded to Scapy
-                # (server's _maybe_start_dpdk_rx_for_stream reads
-                # stream_data.get("rx_engine") at the top level —
-                # protocol_selection.rx_engine was invisible to it).
-                # Promote all engine + DPDK config keys explicitly.
-                _TOP_LEVEL_ENGINE_KEYS = (
-                    "engine", "rx_engine", "dpdk_enable",
-                    "dpdk_multi_instance", "dpdk_tx_cores",
-                    "rx_pci_bdf", "enable_timestamps", "rdma",
-                )
-                updated = {
-                    "stream_id": original.get("stream_id"),
-                    "status": original.get("status", "stopped"),
-                    "rx_port": edited.get("rx_port", tx_port),
-                    "flow_tracking_enabled": edited.get("flow_tracking_enabled", False),
-                    "protocol_selection": {},
-                    "protocol_data": edited.get("protocol_data", {}),
-                    "rocev2": edited.get("rocev2", {}),
-                    "uec": edited.get("uec", {}),
-                    "override_settings": edited.get("override_settings", {}),
-                    "stream_rate_control": edited.get("stream_rate_control", {})
-                }
-                # Carry over engine/dpdk/rx config when the dialog
-                # produced it. Skip absent keys so we don't overwrite
-                # legitimately unset values with None.
-                for _k in _TOP_LEVEL_ENGINE_KEYS:
-                    if _k in edited:
-                        updated[_k] = edited[_k]
-
-                for k, v in edited.items():
-                    if k not in updated and k not in {
-                        "protocol_data", "rocev2", "uec", "override_settings",
-                        "stream_rate_control", "rx_port", "stream_id", "status", "flow_tracking_enabled"
-                    } and k not in _TOP_LEVEL_ENGINE_KEYS:
-                        updated["protocol_selection"][k] = v
-
-                # Preserve protocol_selection fields from the original
-                # stream that the dialog didn't surface back. Without
-                # this, fields the user inline-edited BEFORE opening
-                # Edit Stream (frame_size most commonly) — but didn't
-                # touch in the dialog — got silently overwritten by
-                # whatever defaults the dialog produced. Audit fix:
-                # only pull from original.protocol_selection for keys
-                # not already set by the edited form, so the dialog's
-                # explicit changes still win.
-                original_ps = original.get("protocol_selection", {}) or {}
-                for k, v in original_ps.items():
-                    if k not in updated["protocol_selection"]:
-                        updated["protocol_selection"][k] = v
-
-                if "flow_tracking_enabled" in edited:
-                    updated["protocol_selection"]["flow_tracking_enabled"] = edited["flow_tracking_enabled"]
-                updated["flow_tracking_enabled"] = edited.get("flow_tracking_enabled", False)
-
-                # v0.5.391 (audit streams G2): persist the dialog's
-                # NEW name. Pre-fix, this line unconditionally set
-                # `updated["protocol_selection"]["name"] = stream_name`
-                # — but `stream_name` was captured from the ORIGINAL
-                # table cell at line ~1268, before the dialog opened.
-                # Any rename the operator typed in Edit Stream was
-                # SILENTLY DISCARDED here (the loop above at ~:1424
-                # DID put edited["name"] into protocol_selection, but
-                # this line then overwrote it). Also pre-fix, the
-                # top-level `updated["name"]` was never set, so
-                # `stream.get("name")` returned None on subsequent
-                # reads and callers that read the top-level field
-                # (server_section stream_id resolver) misbehaved.
-                # Fix: prefer the dialog's `edited["name"]`, fall
-                # back to the captured cell name only if the dialog
-                # somehow didn't return one; write BOTH the top-level
-                # `name` AND `protocol_selection.name`.
-                _new_name = (
-                    (edited.get("name") if isinstance(edited, dict) else None)
-                    or updated["protocol_selection"].get("name")
-                    or stream_name
-                )
-                updated["name"] = _new_name
-                updated["protocol_selection"]["name"] = _new_name
-
-                # v0.5.391 (audit streams G2): match target row by
-                # stream_id, NOT by name — the rename above would
-                # otherwise break this lookup (the row's name in
-                # `self.streams[tx_port]` still holds the old name
-                # until we replace it here). Fall back to the
-                # original-name match for legacy rows without a
-                # stream_id (which shouldn't exist anymore but the
-                # fallback is cheap).
-                _orig_sid = original.get("stream_id") if original else None
-                _replaced = False
-                for i, s in enumerate(self.streams[tx_port]):
-                    if _orig_sid and s.get("stream_id") == _orig_sid:
-                        self.streams[tx_port][i] = updated
-                        _replaced = True
-                        break
-                if not _replaced:
-                    for i, s in enumerate(self.streams[tx_port]):
-                        if s.get("protocol_selection", {}).get("name") == stream_name:
-                            self.streams[tx_port][i] = updated
-                            break
-
-                self.update_stream_table()
-                logger.info(
-                    f"Stream renamed {stream_name!r} → {_new_name!r} "
-                    f"(v0.5.391 G2)"
-                    if _new_name != stream_name
-                    else f"Stream '{_new_name}' updated successfully."
-                )
-
+            self._edit_stream(tx_port, original, len(selected_rows))
         except Exception as e:
+            logger.exception("Edit Stream failed")
             QMessageBox.critical(self, "Error", f"Failed to edit the stream: {e}")
 
+    def _edit_stream(self, tx_port, original, selected):
+        """Edit Stream until it is saved or cancelled."""
+        import copy
+        stream_data = copy.deepcopy(original)
+
+        # flatten protocol_selection into top-level for dialog convenience
+        protocol_section = stream_data.get("protocol_selection", {})
+        for k, v in protocol_section.items():
+            if k not in stream_data:
+                stream_data[k] = v
+
+        old, name = port_of(tx_port), name_of(original)
+        dialog = AddStreamDialog(
+            self, interface=tx_port, stream_data=stream_data, ports=known_ports(self, of=old),
+            names_on=lambda port: names_on(self.streams, port, without=original),
+            selected=selected)
+        opened = dialog.get_stream_details()
+        while dialog.exec() == QDialog.Accepted:
+            edited, new = dialog.get_stream_details(), dialog.chosen_ports()[0]
+            moves = not same_port(new, old)
+            if not moves and edited == opened:
+                return      # nothing for Apply either
+            start = False
+            if original.get("status") == "running":
+                server = self._server_for_port(tx_port) or {}
+                away = "" if server.get("online", True) else f"{old.split(' - ')[0]} is offline."
+                if moves and not away:
+                    start_too = ["Move and start"] if edited.get("enabled") else []
+                    answer = self._ask(
+                        "Move Stream", f"{name} is running on {old}. Move it to {new}?",
+                        start_too + ["Move, do not start", "Cancel"])
+                    if answer == "Cancel":
+                        continue        # back to the dialog, with all that was typed
+                    start = answer == "Move and start"
+                elif edited.get("enabled") and not away:    # else Apply stops it
+                    start = self._ask(
+                        "Restart Stream", f"{name} is running. Restart it now with the new values?",
+                        ["Restart", "Later"]) == "Restart"
+                why = away if moves else ""
+                if (moves or start) and not away:
+                    # Another edit, Delete or Stop meanwhile would get lost.
+                    waiting = Waiting(self, f"Stopping {name} on {old} ...")
+                    try:
+                        why = self._stop_stream_by_id(
+                            server.get("address", ""), split_port(tx_port)[1],
+                            original["stream_id"], row_idx=self._row_of(original["stream_id"]))
+                    finally:
+                        waiting.accept()
+                        waiting.deleteLater()
+                if why and moves:
+                    QMessageBox.warning(self, "Stream Not Moved",
+                                        f"The stream still runs on {old} and was not moved: {why}")
+                    continue
+                if why:
+                    start = False
+                    QMessageBox.warning(self, "Stream Not Restarted",
+                                        f"{name} still runs with the values from before: {why}")
+            return self._save_edit(tx_port, original, edited, new, start)
+
+    def _save_edit(self, tx_port, original, edited, port, start):
+        """Put the edited stream into the session, on `port`, and start it."""
+        its_streams = self.streams.get(tx_port, [])
+        place, now = next(((i, one) for i, one in enumerate(its_streams)
+                           if one.get("stream_id") == original["stream_id"]), (None, None))
+        if now is not original:
+            QMessageBox.warning(
+                self, "Stream Not Saved", f"{name_of(original)} was {'changed' if now else 'deleted'} "
+                "in the meantime. This edit was not saved.")
+            return
+        moves = not same_port(port, tx_port)
+        updated = self._edited_stream(original, edited)
+        # The name of another stream on that port gets a number.
+        _new_name = edited.get("name") or ""
+        if moves or _new_name != name_of(original):
+            _new_name = free_name(_new_name, names_on(self.streams, port, without=original))
+            if edited.get("name") and _new_name != edited["name"]:
+                self._tell_new_name(edited["name"], _new_name, port)
+        # v0.5.391 (audit streams G2): the name of the dialog, not that of the
+        # table from before, and in both places.
+        updated["name"] = _new_name
+        updated["protocol_selection"]["name"] = _new_name
+
+        if moves:
+            updated["status"] = "stopped"
+            if split_port(port)[0] != split_port(tx_port)[0]:
+                # The former server still knows the old id.
+                updated["stream_id"] = self._alloc_stream_id()
+                self._dirty_streams().discard(original.get("stream_id"))
+            del its_streams[place]
+            if not its_streams:
+                del self.streams[tx_port]
+            self.streams.setdefault(stream_key(port), []).append(updated)
+        else:
+            its_streams[place] = updated
+        sid = updated["stream_id"]
+        logger.info(f"Stream '{_new_name}' updated on {port}")
+
+        # As after an edit in the table: Apply has to send it.
+        self.mark_stream_dirty(sid)
+        if moves:
+            self._show_streams([port], {sid})
+        elif start:
+            self._do_update_stream_table()
+        else:
+            self.update_stream_table()
+        if start and self._row_of(sid) is not None:
+            self._start_rows([self._row_of(sid)])
+            if updated.get("status") == "running":      # with the new values
+                self.clear_dirty_streams(keep=self._dirty_streams() - {sid})
+
+    def _edited_stream(self, original, edited):
+        """The stream for the session, from what the dialog gives."""
+        # v0.5.112: keys that MUST live at the top level of
+        # the stream dict — the server's /api/traffic/start
+        # reads them from there. Pre-fix the iteration loop
+        # below routed every dialog top-level key into
+        # protocol_selection, so the operator's "RX: DPDK
+        # (rx_worker)" selection silently degraded to Scapy
+        # (server's _maybe_start_dpdk_rx_for_stream reads
+        # stream_data.get("rx_engine") at the top level —
+        # protocol_selection.rx_engine was invisible to it).
+        # Promote all engine + DPDK config keys explicitly.
+        _TOP_LEVEL_ENGINE_KEYS = (
+            "engine", "rx_engine", "dpdk_enable",
+            "dpdk_multi_instance", "dpdk_tx_cores",
+            "rx_pci_bdf", "enable_timestamps", "rdma",
+        )
+        updated = {
+            "stream_id": original.get("stream_id"),
+            "status": original.get("status", "stopped"),
+            "rx_port": edited.get("rx_port") or SAME,
+            "flow_tracking_enabled": edited.get("flow_tracking_enabled", False),
+            "protocol_selection": {},
+            "protocol_data": edited.get("protocol_data", {}),
+            "rocev2": edited.get("rocev2", {}),
+            "uec": edited.get("uec", {}),
+            "override_settings": edited.get("override_settings", {}),
+            "stream_rate_control": edited.get("stream_rate_control", {})
+        }
+        # Carry over engine/dpdk/rx config when the dialog
+        # produced it. Skip absent keys so we don't overwrite
+        # legitimately unset values with None.
+        for _k in _TOP_LEVEL_ENGINE_KEYS:
+            if _k in edited:
+                updated[_k] = edited[_k]
+
+        for k, v in edited.items():
+            if k not in updated and k not in {
+                "protocol_data", "rocev2", "uec", "override_settings",
+                "stream_rate_control", "rx_port", "stream_id", "status", "flow_tracking_enabled"
+            } and k not in _TOP_LEVEL_ENGINE_KEYS:
+                updated["protocol_selection"][k] = v
+
+        # Preserve protocol_selection fields from the original
+        # stream that the dialog didn't surface back. Without
+        # this, fields the user inline-edited BEFORE opening
+        # Edit Stream (frame_size most commonly) — but didn't
+        # touch in the dialog — got silently overwritten by
+        # whatever defaults the dialog produced. Audit fix:
+        # only pull from original.protocol_selection for keys
+        # not already set by the edited form, so the dialog's
+        # explicit changes still win.
+        original_ps = original.get("protocol_selection", {}) or {}
+        for k, v in original_ps.items():
+            if k not in updated["protocol_selection"]:
+                updated["protocol_selection"][k] = v
+
+        # Start looks for the PCAP file at the top level.
+        if "pcap_stream" in edited:
+            updated["pcap_stream"] = edited["pcap_stream"]
+
+        # Those of the port it had. Start sets them.
+        for k in ("interface", "port"):
+            updated["protocol_selection"].pop(k, None)
+        if "rx_port" in updated["protocol_selection"]:
+            updated["protocol_selection"]["rx_port"] = updated["rx_port"]
+        updated["protocol_selection"]["flow_tracking_enabled"] = updated["flow_tracking_enabled"]
+        return updated
+
     def remove_selected_stream(self):
-        selected_rows = self.stream_table.selectionModel().selectedRows()
+        selected_rows = self._collect_selected_table_rows()
         if not selected_rows:
             QMessageBox.warning(self, "No Selection", "Please select a stream to remove.")
             return
@@ -1686,10 +1516,8 @@ class TrafficGenClientStreamControl:
         #       multi-delete). Fix: snapshot (stream_id, name,
         #       port_key) up-front BEFORE the confirm modal; act
         #       on the snapshot afterwards.
-        from traffic_client.stream_logic import find_port_key
         _targets = []  # [(stream_id, name, port_key)]
-        for _row in selected_rows:
-            _r = _row.row()
+        for _r in selected_rows:
             _iface_item = self.stream_table.item(_r, 1)
             _name_item = self.stream_table.item(_r, 2)
             if not _iface_item or not _name_item:

@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (
     QHeaderView, QRadioButton, QGroupBox, QGridLayout, QTabWidget, QScrollArea, QCheckBox,
     QInputDialog, QSplitter, QAction, QMenu, QAbstractItemView, QSizePolicy, QTreeWidget,
     QTreeWidgetItem, QTextEdit, QSpacerItem, QFileDialog, QMessageBox,
-    QFrame
+    QFrame, QStyledItemDelegate
 )
 from PyQt5.QtGui import QIcon, QPixmap, QColor, QFont
 from PyQt5.QtCore import Qt, QSize, QTimer
@@ -17,6 +17,17 @@ from PyQt5.QtCore import Qt, QSize, QTimer
 
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
+from utils.stream_ports import rx_of, why_no_loss
+
+
+class _AddressDelegate(QStyledItemDelegate):
+    """Shows a server's address without "http://", so that the part that
+    differs is seen in a narrow column. The item keeps the whole address."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.text = option.text.split("://")[-1]
+        option.textElideMode = Qt.ElideMiddle
 
 
 def _is_internal_iface(name: str) -> bool:
@@ -224,10 +235,8 @@ class TrafficGenClientServerSection():
         # Add tree with spacing
         layout.addWidget(self.server_tree, 1)  # Stretch factor for tree to take available space
 
-        # Adjust column widths — keep TG ID compact so the address column has room
-        self.server_tree.setColumnWidth(0, 90)   # Icon + short id like "TG 0"
-        self.server_tree.setColumnWidth(1, 260)  # Initial width; column is set to Stretch
-        self.server_tree.setColumnWidth(2, 60)   # "Select" header is short
+        self.server_tree.setItemDelegateForColumn(1, _AddressDelegate(self.server_tree))
+        self.server_tree.expanded.connect(self._fit_server_tree_columns)
         # Address column needs a healthy minimum so the header isn't clipped at narrow splitter widths
         header.setMinimumSectionSize(60)
 
@@ -309,12 +318,12 @@ class TrafficGenClientServerSection():
         remove_interface_button = _tgen_btn("Trash.png", "Delete Port", self.remove_selected_interface)
         action_button_layout.addWidget(remove_interface_button)
 
-        reset_interface_button = _tgen_btn(
+        self.reset_interface_button = _tgen_btn(
             "reset_btn.png", "Reset Interface",
             self.reset_selected_interface,
             fallback_icon="reset.png",
         )
-        action_button_layout.addWidget(reset_interface_button)
+        action_button_layout.addWidget(self.reset_interface_button)
 
         refresh_interface_button = _tgen_btn(
             "refresh.png", "Refresh Interface List",
@@ -334,11 +343,13 @@ class TrafficGenClientServerSection():
 
         # Populate server tree with current servers and ports
         self.update_server_tree()
-        
-        # Set column widths after tree is populated (ensures they're applied)
-        self.server_tree.setColumnWidth(0, 90)
-        self.server_tree.setColumnWidth(1, 260)
-        self.server_tree.setColumnWidth(2, 60)
+
+    def _fit_server_tree_columns(self, *_):
+        """Whole names and the "Select" boxes; the address gets the rest."""
+        for column, most in ((0, 180), (2, 100)):
+            self.server_tree.resizeColumnToContents(column)
+            if self.server_tree.columnWidth(column) > most:
+                self.server_tree.setColumnWidth(column, most)
 
     def _debounced_selection_changed(self):
         """Debounced wrapper for selection change handler to prevent rapid-fire updates."""
@@ -408,6 +419,10 @@ class TrafficGenClientServerSection():
         down_action.triggered.connect(
             lambda: self._set_interface_admin_state(server_addr, iface_name, "down"),
         )
+        if item.text(1) == "DPDK":
+            for action in (up_action, down_action):
+                action.setEnabled(False)
+                action.setToolTip("DPDK has this card. Unbind it first.")
         menu.setToolTipsVisible(True)
         menu.addAction(up_action)
         menu.addAction(down_action)
@@ -459,9 +474,8 @@ class TrafficGenClientServerSection():
             # state until the next full /api/interfaces refresh
             # which v0.5.421 II2 ALSO had to force).
             srv_label = (srv_item.text(1) or "").lower()
-            if server_addr.lower() not in srv_label and \
-                    server_addr.split(":")[0].lower() not in srv_label:
-                continue
+            if srv_label != server_addr.lower():
+                continue  # another server can have a port of the same name
             for j in range(srv_item.childCount()):
                 child = srv_item.child(j)
                 child_label = child.text(0) or ""
@@ -706,6 +720,8 @@ class TrafficGenClientServerSection():
         except Exception:
             pass  # never break selection on a chip glitch
 
+        self._refresh_one_server_tabs()
+
         # OPTIMIZATION: Update device table immediately for instant feedback
         if hasattr(self, "devices_tab") and hasattr(self, "all_devices"):
             self.devices_tab.update_device_table(self.all_devices)
@@ -721,6 +737,14 @@ class TrafficGenClientServerSection():
         if hasattr(self, "fetch_and_update_statistics"):
             QTimer.singleShot(50, lambda: self.fetch_and_update_statistics())
     
+    def _refresh_one_server_tabs(self):
+        """Another server may be the chosen one now: the tabs that show one
+        server follow at once, not at their next refresh."""
+        for name in ("topology_tab", "l2_emulation_tab", "stateful_tcp_tab"):
+            tab = getattr(self, name, None)
+            if tab is not None and tab.isVisible():
+                tab.refresh()
+
     def _update_protocol_tables(self):
         """Update protocol tables in background after device table is shown."""
         if not hasattr(self, "devices_tab"):
@@ -761,75 +785,6 @@ class TrafficGenClientServerSection():
         except Exception:
             pass  # Error updating server URL
 
-
-
-
-
-    def handle_enabled_combo_change(self, value, row):
-        """Handle change in Enabled combo box with safety checks to prevent segfaults."""
-        # Safety checks: validate row and table state
-        if not hasattr(self, "stream_table") or not self.stream_table:
-            return
-        if row < 0 or row >= self.stream_table.rowCount():
-            return
-        
-        # Don't block during table population - allow user changes
-        # The other safety checks (row bounds, streams existence) are sufficient
-        
-        # Safety check: ensure self.streams exists
-        if not hasattr(self, "streams") or not self.streams:
-            return
-        
-        port_item = self.stream_table.item(row, 1)
-        name_item = self.stream_table.item(row, 2)
-        if not port_item or not name_item:
-            return
-
-        port_text = port_item.text().strip()
-        name = name_item.text().strip()
-        if not name:  # Empty name is invalid
-            return
-        
-        new_flag = value == "Yes"
-
-        # Normalize port_text (remove "Port: " prefix if present)
-        normalized_port_text = port_text
-        if ":" in normalized_port_text:
-            normalized_port_text = normalized_port_text.rsplit(":", 1)[-1].strip()
-        if "Port:" in normalized_port_text:
-            normalized_port_text = normalized_port_text.replace("Port:", "").strip()
-
-        # Find the matching port key in self.streams (e.g., "TG 0 - Port: ens5np0")
-        port_key = None
-        try:
-            for key in self.streams.keys():
-                # Extract interface name from key
-                key_interface = key.split(" - ")[-1].replace("Port: ", "").strip()
-                if key_interface == normalized_port_text:
-                    port_key = key
-                    break
-        except (AttributeError, RuntimeError) as e:
-            # streams dict might be modified during iteration
-            return
-
-        if not port_key:
-            return
-
-        # Update matching stream in self.streams
-        try:
-            for stream in self.streams.get(port_key, []):
-                if not isinstance(stream, dict):
-                    continue
-                stream_name = stream.get("name") or stream.get("protocol_selection", {}).get("name")
-                if stream_name == name:
-                    stream["enabled"] = new_flag
-                    if "protocol_selection" in stream:
-                        stream["protocol_selection"]["enabled"] = new_flag
-                    return
-        except (AttributeError, RuntimeError, KeyError) as e:
-            # streams dict might be modified during iteration or key might be deleted
-            return
-
     def sync_ui_to_stream_model(self):
         """Force sync of stream table UI values (ComboBoxes) back into self.streams model."""
         for row in range(self.stream_table.rowCount()):
@@ -840,25 +795,8 @@ class TrafficGenClientServerSection():
 
             port_text = port_item.text().strip()
             name = name_item.text().strip()
-            
-            # Normalize port_text to find the correct port key in self.streams
-            normalized_port_text = port_text
-            if ":" in normalized_port_text:
-                normalized_port_text = normalized_port_text.rsplit(":", 1)[-1].strip()
-            if "Port:" in normalized_port_text:
-                normalized_port_text = normalized_port_text.replace("Port:", "").strip()
-            
-            # Find the matching port key in self.streams (e.g., "TG 0 - Port: ens5np0")
-            port_key = None
-            try:
-                for key in self.streams.keys():
-                    key_interface = key.split(" - ")[-1].replace("Port: ", "").strip()
-                    if key_interface == normalized_port_text:
-                        port_key = key
-                        break
-            except (AttributeError, RuntimeError):
-                continue
-            
+
+            port_key = self._port_key_of_row(name_item, port_text)
             if not port_key:
                 continue
             
@@ -879,7 +817,7 @@ class TrafficGenClientServerSection():
 
                     # Flow Tracking ComboBox
                     flow_widget = self.stream_table.cellWidget(row, 15)
-                    if flow_widget:
+                    if flow_widget and flow_widget.isEnabled():
                         is_flow = flow_widget.currentText().lower() == "yes"
                         ps["flow_tracking_enabled"] = is_flow
                         stream["flow_tracking_enabled"] = is_flow
@@ -903,7 +841,7 @@ class TrafficGenClientServerSection():
 
 
     def update_stream_table(self):
-        """Update the stream table with streams for all selected TG ports (only from online servers)."""
+        """Update the stream table with streams for all selected TG ports."""
         from PyQt5.QtCore import QSignalBlocker, QTimer
         from functools import partial
         import time
@@ -921,6 +859,40 @@ class TrafficGenClientServerSection():
             return
         
         self._do_update_stream_table()
+
+    def _selected_port_names(self):
+        """The ports that are selected in the server tree, as "TG n - port"."""
+        selected_ports = []
+        if getattr(self, "server_tree", None):
+            for item in self.server_tree.selectedItems():
+                parent = item.parent()
+                if parent:
+                    # Extract TG ID from the custom widget in column 0
+                    tg_id_widget = self.server_tree.itemWidget(parent, 0)
+                    tg_id = None
+                    if tg_id_widget:
+                        tg_id_label = tg_id_widget.findChild(QLabel)
+                        if tg_id_label:
+                            tg_id = tg_id_label.text()
+
+                    # Fallback: get from server_interfaces based on parent item index
+                    if not tg_id:
+                        parent_index = self.server_tree.indexOfTopLevelItem(parent)
+                        if parent_index >= 0 and parent_index < len(self.server_interfaces):
+                            server = self.server_interfaces[parent_index]
+                            tg_id = f"TG {server.get('tg_id', '0')}"
+
+                    if not tg_id:
+                        continue  # Skip if we can't determine TG ID
+
+                    port_name = item.text(0).strip()  # Interface name (no bullet prefix since we use icons)
+                    selected_ports.append(f"{tg_id} - {port_name}")
+        return selected_ports
+
+    def _offline_tg_ids(self):
+        """The servers that don't answer, as {"TG n"}."""
+        return {f"TG {server['tg_id']}" for server in getattr(self, "server_interfaces", [])
+                if not server.get("online", True)}
 
     def _do_update_stream_table(self):
         """Internal method to actually update the stream table."""
@@ -1042,43 +1014,15 @@ class TrafficGenClientServerSection():
             ])
 
             # Step 1: Get selected ports (if any)
-            selected_ports = []
-            if hasattr(self, "server_tree") and self.server_tree:
-                selected_items = self.server_tree.selectedItems()
-                for item in selected_items:
-                    parent = item.parent()
-                    if parent:
-                        # Extract TG ID from the custom widget in column 0
-                        tg_id_widget = self.server_tree.itemWidget(parent, 0)
-                        tg_id = None
-                        if tg_id_widget:
-                            tg_id_label = tg_id_widget.findChild(QLabel)
-                            if tg_id_label:
-                                tg_id = tg_id_label.text()
-                        
-                        # Fallback: get from server_interfaces based on parent item index
-                        if not tg_id:
-                            parent_index = self.server_tree.indexOfTopLevelItem(parent)
-                            if parent_index >= 0 and parent_index < len(self.server_interfaces):
-                                server = self.server_interfaces[parent_index]
-                                tg_id = f"TG {server.get('tg_id', '0')}"
-                        
-                        if not tg_id:
-                            continue  # Skip if we can't determine TG ID
-                        
-                        port_name = item.text(0).strip()  # Interface name (no bullet prefix since we use icons)
-                        full_port_name = f"{tg_id} - {port_name}"
-                        selected_ports.append(full_port_name)
+            selected_ports = self._selected_port_names()
 
-            # Step 2: Filter online servers
-            online_tg_ids = {f"TG {server['tg_id']}" for server in getattr(self, "server_interfaces", [])
-                             if server.get("online", True)}
-            if not online_tg_ids:
-                logger.info("No online servers available. Skipping stream table update.")
-                return
+            # Step 2: The servers of the session. A server that is away for a
+            # moment keeps its streams in the table, with a gray dot.
+            servers = {f"TG {server['tg_id']}": server
+                       for server in getattr(self, "server_interfaces", [])}
+            offline_tg_ids = self._offline_tg_ids()
             
             # print(f"[DEBUG STREAM TABLE] Selected ports: {selected_ports}")
-            # print(f"[DEBUG STREAM TABLE] Online TG IDs: {online_tg_ids}")
             # print(f"[DEBUG STREAM TABLE] Available streams: {list(getattr(self, 'streams', {}).keys())}")
 
             row_count = 0
@@ -1107,11 +1051,11 @@ class TrafficGenClientServerSection():
             # Step 3: Build table from model
             for port, streams in getattr(self, "streams", {}).items():
                 tg_id = port.split(" - ")[0]
-                if tg_id not in online_tg_ids:
+                if tg_id not in servers:
                     continue
 
                 # Check if this port matches any selected port (handle both formats)
-                # If no ports are selected, show all streams from online servers
+                # If no ports are selected, show the streams of all servers
                 port_matches = True  # Default: show all if nothing selected
                 if selected_ports:
                     port_matches = False  # Only filter if ports are selected
@@ -1177,7 +1121,9 @@ class TrafficGenClientServerSection():
                     # stop yet, _paint_green ran) before we could pin.
                     _sid_for_pin = stream.get("stream_id")
                     _pin_ts_r = _pinned_rebuild.get(_sid_for_pin) if _sid_for_pin else None
-                    if _pin_ts_r is not None and (_now_rebuild - _pin_ts_r) < _GRACE_S_REBUILD:
+                    if tg_id in offline_tg_ids:
+                        dot_color, status_label = "gray", "Server offline"
+                    elif _pin_ts_r is not None and (_now_rebuild - _pin_ts_r) < _GRACE_S_REBUILD:
                         dot_color, status_label = "red", "Stopped"
                     elif status == "running":
                         running_count += 1
@@ -1193,8 +1139,10 @@ class TrafficGenClientServerSection():
                     status_item.setData(Qt.AccessibleTextRole, status_label)
                     self.stream_table.setItem(row_count, 0, status_item)
 
-                    # (1) Interface (read-only) — show the bare iface name on
-                    # every row. The previous "↳" continuation marker for
+                    # (1) Interface (read-only) — show the iface name on every
+                    # row, with its server when there are several: two of them
+                    # can have a port of the same name.
+                    # The previous "↳" continuation marker for
                     # second-and-later streams sharing a port has been
                     # removed (see comment on the for-loop above).
                     interface_name = port.split(" - ")[-1] if " - " in port else port
@@ -1202,8 +1150,11 @@ class TrafficGenClientServerSection():
                         interface_name = interface_name.rsplit(":", 1)[-1].strip()
                     if "Port:" in interface_name:
                         interface_name = interface_name.replace("Port:", "").strip()
-                    iface_item = QTableWidgetItem(interface_name)
+                    iface_item = QTableWidgetItem(
+                        f"{tg_id} - {interface_name}" if len(servers) > 1 else interface_name)
                     iface_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    iface_item.setToolTip(
+                        f"{tg_id} - {interface_name}  ({servers[tg_id].get('address', '')})")
                     self.stream_table.setItem(row_count, 1, iface_item)
 
                     # Ensure stream_id exists (belt & suspenders)
@@ -1436,8 +1387,7 @@ class TrafficGenClientServerSection():
                         self.stream_table.setItem(row_count, col_index, item)
 
                     # (14) RX Port (read-only)
-                    rx_port = stream.get("rx_port", port)
-                    rx_item = QTableWidgetItem(rx_port)
+                    rx_item = QTableWidgetItem(rx_of(stream, port))
                     rx_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     self.stream_table.setItem(row_count, 14, rx_item)
 
@@ -1448,9 +1398,14 @@ class TrafficGenClientServerSection():
                     flow_flag = stream.get("flow_tracking_enabled")
                     if flow_flag is None:
                         flow_flag = ps.get("flow_tracking_enabled", False)
+                    # Where nothing can be counted it says No, and the stream
+                    # keeps the choice for another RX port.
+                    no_loss = why_no_loss(port, rx_of(stream, port))
+                    flow_combo.setToolTip(no_loss)
+                    flow_combo.setEnabled(not no_loss)
                     # Block signals while setting initial value to prevent handler from firing during refresh
                     flow_combo.blockSignals(True)
-                    flow_combo.setCurrentText("Yes" if flow_flag else "No")
+                    flow_combo.setCurrentText("Yes" if flow_flag and not no_loss else "No")
                     flow_combo.blockSignals(False)
                     # Use partial to bind stable row/port
                     flow_combo.currentTextChanged.connect(
@@ -1537,7 +1492,8 @@ class TrafficGenClientServerSection():
     # avoids spurious setItem calls when nothing has changed.
     # ──────────────────────────────────────────────────────────────────
     _STATUS_TO_COLOR = {"running": "green", "rx_tracking": "blue"}
-    _COLOR_TO_LABEL = {"green": "Running", "blue": "Tracking RX", "red": "Stopped"}
+    _COLOR_TO_LABEL = {"green": "Running", "blue": "Tracking RX", "red": "Stopped",
+                       "gray": "Server offline"}
 
     def _refresh_stream_status_in_place(self):
         """Repaint the col-0 Status icon for every row whose stream's
@@ -1558,11 +1514,15 @@ class TrafficGenClientServerSection():
 
         # Index streams by id once (avoid O(R * N_streams) scans).
         by_sid = {}
-        for stream_list in getattr(self, "streams", {}).values():
+        offline_sids = set()
+        offline_tg_ids = self._offline_tg_ids()
+        for port, stream_list in getattr(self, "streams", {}).items():
             for s in stream_list:
                 sid = s.get("stream_id")
                 if sid:
                     by_sid[sid] = s
+                    if port.split(" - ")[0] in offline_tg_ids:
+                        offline_sids.add(sid)
 
         # v0.5.392 (audit streams H5): TTL-ish prune of the
         # `pushed` cache. Pre-fix, entries were only ever ADDED
@@ -1612,6 +1572,7 @@ class TrafficGenClientServerSection():
             _GRACE_S_RO = float("inf")
             import time as _time_ro
             _now_ro = _time_ro.monotonic()
+            shown, repainted = [], False
             for row in range(table.rowCount()):
                 name_item = table.item(row, 2)
                 if name_item is None:
@@ -1624,6 +1585,7 @@ class TrafficGenClientServerSection():
                     # Row exists for a stream no longer in self.streams —
                     # leave it alone; a structural refresh will reconcile.
                     continue
+                shown.append(sid)
                 status = stream.get("status", "stopped")
                 color = self._STATUS_TO_COLOR.get(status, "red")
                 # v0.5.405 (audit stats-W4): if operator recently
@@ -1635,6 +1597,8 @@ class TrafficGenClientServerSection():
                 _pin_ts = _pinned_ro.get(sid)
                 if _pin_ts is not None and (_now_ro - _pin_ts) < _GRACE_S_RO:
                     color = "red"
+                if sid in offline_sids:
+                    color = "gray"  # nobody knows what it does now
                 # U3 gate: refuse to flip green→red unless the
                 # confirm-count agrees the stream is REALLY stopped.
                 # W4 exception: if we're in the client-stop pin
@@ -1662,10 +1626,14 @@ class TrafficGenClientServerSection():
                     item.setData(Qt.AccessibleTextRole, label)
                     table.setItem(row, 0, item)
                     pushed[sid] = color
+                    repainted = True
                 except Exception as e:
                     logger.warning(
                         f"[STATUS-IN-PLACE] sid={sid} row={row} failed: {e}"
                     )
+            if repainted and hasattr(self, "_set_stream_count_chip"):
+                self._set_stream_count_chip(
+                    sum(pushed.get(sid) == "green" for sid in shown), table.rowCount())
         finally:
             table.blockSignals(was_blocked)
 
@@ -1805,13 +1773,10 @@ class TrafficGenClientServerSection():
             checkbox.setFixedSize(24, 24)  # Set fixed size for checkbox (24x24 is standard checkbox size)
             checkbox.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
-            """checkbox.stateChanged.connect(
-                lambda state, idx=i: self.on_server_checkbox_state_changed(idx, state)
-            )"""
             from functools import partial  # ensure this import is at the top
 
             checkbox.stateChanged.connect(
-                partial(self.on_server_checkbox_state_changed, i)
+                partial(self.on_server_checkbox_state_changed, server_address)
             )
             self.server_tree.setItemWidget(server_item, 2, checkbox)
 
@@ -1949,12 +1914,15 @@ class TrafficGenClientServerSection():
                     continue  # Skip this server for now, will be updated asynchronously
             
             if interfaces:
+                    # The stored list is as old as the last refresh.
+                    live = {p.get("name"): p.get("status") for p in
+                            (getattr(self, "_live_ports", None) or {}).get(server_address, [])}
                     # Track added interface names to prevent duplicates
                     added_interfaces = set()
                     
                     for interface in interfaces:
                         port_name = interface['name']
-                        interface_status = interface.get('status', 'up')
+                        interface_status = live.get(port_name) or interface.get('status', 'up')
                         full_interface_name = f"{tg_id} - {port_name}"  # Removed "Port:" prefix
 
                         if full_interface_name in self.removed_interfaces:
@@ -1970,18 +1938,7 @@ class TrafficGenClientServerSection():
                         port_item = QTreeWidgetItem([port_name, ""])  # Remove bullet prefix, use icon instead
                         
                         # Set status icon (icon-based, consistent with Streams table)
-                        if interface_status == 'down':
-                            status_icon = QIcon(r_icon("icons/red_dot.png"))
-                            tooltip = f"{port_name} - Down"
-                        else:
-                            status_icon = QIcon(r_icon("icons/green_dot.png"))
-                            tooltip = f"{port_name} - Up"
-                        
-                        # Scale icon to smaller size (12x12)
-                        icon_pixmap = status_icon.pixmap(12, 12)
-                        scaled_icon = QIcon(icon_pixmap)
-                        port_item.setIcon(0, scaled_icon)
-                        port_item.setToolTip(0, tooltip)
+                        self._paint_port_item(port_item, interface_status)
                         
                         # Increase font size for interface names (child items)
                         font = port_item.font(0)
@@ -2041,11 +1998,6 @@ class TrafficGenClientServerSection():
         # Restore signals after tree is rebuilt and selection is restored
         self.server_tree.blockSignals(False)
         
-        # Ensure column widths are maintained after update
-        self.server_tree.setColumnWidth(0, 180)
-        self.server_tree.setColumnWidth(1, 200)
-        self.server_tree.setColumnWidth(2, 75)
-        
         # v0.5.388 (audit devices-tab D5): restore expanded chassis
         # + selection + scroll position captured above. Restore
         # order matters: expand first (changes item heights), then
@@ -2057,6 +2009,7 @@ class TrafficGenClientServerSection():
                     _it.setExpanded(True)
         except Exception:
             pass
+        self._fit_server_tree_columns()
         # v0.5.388 (D5): re-select the previously-selected item if
         # it still exists. Preserves the operator's current
         # selection through routine refreshes.
@@ -2213,7 +2166,11 @@ class TrafficGenClientServerSection():
             return
         online = bool(server.get("online", server.get("is_online", False)))
         if not online:
-            icon_path, tip = "icons/red_dot.png", "Offline"
+            icon_path = "icons/red_dot.png"
+            tip = ("Login needed: Server > Add TGEN Chassis, enter the token"
+                   if server.get("needs_login") else "Offline")
+            if getattr(self, "make_server_online_action", None):
+                self.make_server_online_action.setEnabled(True)
         elif (server.get("health") == "degraded"):
             issues = server.get("health_issues") or []
             tip = "Degraded — " + "; ".join(issues) if issues else "Degraded"
@@ -2248,6 +2205,36 @@ class TrafficGenClientServerSection():
                     f"[SERVER TREE] iface cascade failed for "
                     f"{server_address}: {exc}"
                 )
+
+    def _paint_port_item(self, port_item, status):
+        """The dot and tip of a port in the tree, for the link state from
+        /api/interfaces. Does nothing when they are right already."""
+        name = port_item.text(0)
+        icon, state = (("icons/red_dot.png", "Down") if status == "down"
+                       else ("icons/green_dot.png", "Up"))
+        if status == "DPDK":    # bound: streams can use it, Linux can not
+            state = "Used by DPDK. Linux cannot use it until you unbind it."
+        port_item.setText(1, status if status == "DPDK" else "")
+        if port_item.toolTip(0) == f"{name} - {state}":
+            return
+        # Scale icon to smaller size (12x12)
+        port_item.setIcon(0, QIcon(QIcon(r_icon(icon)).pixmap(12, 12)))
+        port_item.setToolTip(0, f"{name} - {state}")
+
+    def show_port_states(self, server, interfaces):
+        """Show the polled link states in the tree. Only the rows change, so
+        the tree stays open and the selection stays."""
+        status = {p.get("name"): p.get("status") for p in interfaces}
+        server_item = server.get("status_item")
+        if server_item is None:
+            return
+        try:
+            for i in range(server_item.childCount()):
+                port_item = server_item.child(i)
+                if status.get(port_item.text(0)):
+                    self._paint_port_item(port_item, status[port_item.text(0)])
+        except RuntimeError:
+            pass  # the tree is being rebuilt, with the new states
 
     def _cascade_offline_to_iface_children(self, server):
         """v0.3.9: when a server goes offline, walk the iface child
@@ -2375,7 +2362,7 @@ class TrafficGenClientServerSection():
                             if r.status_code == 200:
                                 self.result.emit(srv, r.json() or {}, True)
                             else:
-                                self.result.emit(srv, None, False)
+                                self.result.emit(srv, {"status": r.status_code}, False)
                         except Exception:
                             # Connection refused / DNS / timeout — count
                             # as failure so the LED eventually flips.
@@ -2403,6 +2390,12 @@ class TrafficGenClientServerSection():
         increment `health_fail_count`; flip offline at threshold.
         """
         try:
+            asked_before = server.get("needs_login")
+            server["needs_login"] = not ok and (health or {}).get("status") == 401
+            if server["needs_login"] and not asked_before and hasattr(self, "statusBar"):
+                self.statusBar().showMessage(
+                    f"{server.get('address')} needs a login: Server > Add TGEN "
+                    f"Chassis, enter the token", 15000)
             if not ok:
                 # Failure — count toward offline threshold.
                 cur = int(server.get("health_fail_count") or 0) + 1
@@ -2422,6 +2415,8 @@ class TrafficGenClientServerSection():
                                 f"[SERVER HEALTH] status icon update "
                                 f"failed: {exc}"
                             )
+                if bool(asked_before) != server["needs_login"]:
+                    self._update_server_led(server)
                 return
             # Success path — reset the fail counter + apply health.
             server["health_fail_count"] = 0
@@ -2446,6 +2441,11 @@ class TrafficGenClientServerSection():
             server["health_issues"] = health.get("issues") or []
             server["netgen_version"] = health.get("netgen_version") or server.get("netgen_version")
             self._update_server_led(server)
+            # A tree that was built while the server was away has no ports.
+            server_item = server.get("status_item")
+            if _was_offline and server_item is not None and not server_item.childCount():
+                self._preserve_selection = True
+                self._fetch_interfaces_async(server["address"], server)
         except Exception as exc:
             logger.debug(f"[SERVER HEALTH] apply error: {exc}")
 
@@ -2511,6 +2511,7 @@ class TrafficGenClientServerSection():
         def _on_done(ok, ifaces, srv=server, addr=server_address):
             if ok:
                 srv["online"] = True
+                srv["interfaces"] = ifaces
                 logger.info(f"Server {addr} is now online.")
                 self.update_server_status_icon(srv, True)
                 # Refresh ports only for this server item
@@ -2715,22 +2716,32 @@ class TrafficGenClientServerSection():
             QMessageBox.warning(self, "No Selection", "Please select one or more interfaces to reset.")
             return
         
-        # Filter to only port items (not server items)
-        port_items = []
+        # The server of each port, in plain values: while the requests run the
+        # tree can be rebuilt, and then its items are gone.
+        targets = []  # [(server address, "TG n - port", port)]
         for item in selected_items:
             parent_item = item.parent()
-            if parent_item:  # Only process child items (ports)
-                port_items.append(item)
-        
-        if not port_items:
+            if not parent_item:  # a server, not a port
+                continue
+            address = parent_item.text(1)
+            server = next((s for s in self.server_interfaces
+                           if s.get("address") == address), None)
+            if server:
+                port_name = item.text(0).strip()
+                targets.append((address, f"TG {server.get('tg_id', '0')} - {port_name}",
+                                port_name))
+
+        if not targets:
             QMessageBox.warning(self, "Invalid Selection", "Please select interface(s), not server(s).")
             return
         
         # Confirm reset
+        listed = "\n".join(f"  • {label}" for _, label, _ in targets)
         reply = QMessageBox.question(
             self, 
             "Confirm Interface Reset", 
-            f"Are you sure you want to reset {len(port_items)} selected interface(s)?\n\n"
+            f"Are you sure you want to reset {len(targets)} selected interface(s)?\n\n"
+            f"{listed}\n\n"
             f"This will:\n"
             f"- Remove all IP addresses from the interface(s)\n"
             f"- Remove all VLAN interfaces associated with the interface(s)\n"
@@ -2744,77 +2755,50 @@ class TrafficGenClientServerSection():
         if reply != QMessageBox.Yes:
             return
         
-        # Get server URL
-        server_url = self.get_server_url(silent=True)
-        if not server_url:
-            QMessageBox.warning(self, "No Server", "No server is available. Please select a server first.")
-            return
-        
         # Process each selected interface
         reset_results = []
         errors = []
         
-        for item in port_items:
-            try:
-                parent_item = item.parent()
-                if not parent_item:
-                    continue
-                
-                # Extract TG ID from the custom widget in column 0
-                tg_id_widget = self.server_tree.itemWidget(parent_item, 0)
-                tg_id = None
-                if tg_id_widget:
-                    tg_id_label = tg_id_widget.findChild(QLabel)
-                    if tg_id_label:
-                        tg_id = tg_id_label.text()
-                
-                # Fallback: get from server_interfaces based on parent item index
-                if not tg_id:
-                    parent_index = self.server_tree.indexOfTopLevelItem(parent_item)
-                    if parent_index >= 0 and parent_index < len(self.server_interfaces):
-                        server = self.server_interfaces[parent_index]
-                        tg_id = f"TG {server.get('tg_id', '0')}"
-                
-                if not tg_id:
-                    continue  # Skip if we can't determine TG ID
-                
-                # Get port name (no bullet prefix since we use icons now)
-                port_name = item.text(0)  # Interface name (e.g., "ens14f1")
-                
-                # Normalize interface name - extract base interface
-                base_interface = port_name
-                if ":" in base_interface:
-                    base_interface = base_interface.rsplit(":", 1)[-1].strip()
-                
-                logger.info(f"[INTERFACE RESET] Resetting interface '{base_interface}' (from port '{port_name}')")
-                
-                # Call the reset API
-                reset_payload = {
-                    "interface": base_interface,
-                    "remove_vlans": True,
-                    "cleanup_physical": True
-                }
-                
-                response = requests.post(f"{server_url}/api/interface/reset", json=reset_payload, timeout=30)
-                
-                if response.status_code == 200:
-                    result_data = response.json()
-                    if result_data.get("success"):
-                        reset_results.append(f"{base_interface}: {result_data.get('message', 'Reset successful')}")
-                        logger.info(f"Interface '{base_interface}' reset successfully")
+        self.reset_interface_button.setEnabled(False)  # a second click would ask again
+        try:
+            for server_url, label, port_name in targets:
+                try:
+                    # Normalize interface name - extract base interface
+                    base_interface = port_name
+                    if ":" in base_interface:
+                        base_interface = base_interface.rsplit(":", 1)[-1].strip()
+                    
+                    logger.info(f"[INTERFACE RESET] Resetting '{label}' on {server_url}")
+                    
+                    # Call the reset API
+                    reset_payload = {
+                        "interface": base_interface,
+                        "remove_vlans": True,
+                        "cleanup_physical": True
+                    }
+                    
+                    response = self._post_off_window(
+                        f"{server_url}/api/interface/reset", reset_payload, timeout=30)
+                    
+                    if response.status_code == 200:
+                        result_data = response.json()
+                        if result_data.get("success"):
+                            reset_results.append(f"{label}: {result_data.get('message', 'Reset successful')}")
+                            logger.info(f"Interface '{label}' reset successfully")
+                        else:
+                            error_msg = result_data.get("message", "Unknown error")
+                            errors.append(f"{label}: {error_msg}")
+                            logger.warning(f"Interface '{label}' reset failed: {error_msg}")
                     else:
-                        error_msg = result_data.get("message", "Unknown error")
-                        errors.append(f"{base_interface}: {error_msg}")
-                        logger.warning(f"Interface '{base_interface}' reset failed: {error_msg}")
-                else:
-                    error_msg = response_reason(response)
-                    errors.append(f"{base_interface}: {error_msg}")
-                    logger.error(f"Interface '{base_interface}' reset failed: {error_msg}")
+                        error_msg = response_reason(response)
+                        errors.append(f"{label}: {error_msg}")
+                        logger.error(f"Interface '{label}' reset failed: {error_msg}")
 
-            except Exception as e:
-                error_msg = f"Error: {str(e)}"
-                errors.append(f"{port_name if 'port_name' in locals() else 'Unknown'}: {error_msg}")
-                logger.error(f"Exception resetting interface: {e}")
+                except Exception as e:
+                    errors.append(f"{label}: Error: {e}")
+                    logger.error(f"Exception resetting interface '{label}': {e}")
+        finally:
+            self.reset_interface_button.setEnabled(True)
         
         # Show results
         if reset_results:
@@ -2832,8 +2816,24 @@ class TrafficGenClientServerSection():
                 self.devices_tab.update_ospf_table()
                 self.devices_tab.update_isis_table()
         else:
-            error_msg = f"Failed to reset all {len(port_items)} interface(s):\n" + "\n".join(errors)
+            error_msg = f"Failed to reset all {len(targets)} interface(s):\n" + "\n".join(errors)
             QMessageBox.critical(self, "Interface Reset Failed", error_msg)
+
+    def _post_off_window(self, url, payload, timeout):
+        """requests.post on a worker thread, so that the window stays usable
+        while the server works."""
+        from PyQt5.QtCore import QEventLoop
+        from traffic_client.stream_logic import _TrafficPostWorker
+        loop = QEventLoop()
+        worker = _TrafficPostWorker(url, payload, timeout)
+        worker.finished.connect(loop.quit)
+        worker.start()
+        loop.exec_()
+        worker.wait()
+        self._keepalive_worker(worker)
+        if worker.error is not None:
+            raise worker.error
+        return worker.response
     
     def get_server_url(self, silent=False):
         """Get the current server URL from selected server or main window."""
@@ -2979,9 +2979,13 @@ class TrafficGenClientServerSection():
             QMessageBox.information(self, "No Ports Selected", "No ports were selected to re-add.")
 
         dialog.accept()
-    def on_server_checkbox_state_changed(self, index, state):
+    def on_server_checkbox_state_changed(self, address, state):
         """Handle state changes for the server selection checkboxes."""
-        server = self.server_interfaces[index]
+        # Not by row: that changes when a server is removed.
+        server = next((s for s in self.server_interfaces
+                       if s.get("address") == address), None)
+        if server is None:
+            return
         if state == Qt.Checked:
             if server not in self.selected_servers:
                 self.selected_servers.append(server)
@@ -3001,6 +3005,7 @@ class TrafficGenClientServerSection():
         def delayed_statistics_update():
             self.fetch_and_update_statistics()
         QTimer.singleShot(100, delayed_statistics_update)  # Small delay to prevent UI blocking
+        self._refresh_one_server_tabs()
     def mark_server_offline(self, server, reason="unknown"):
         """Mark a server as offline and update UI/status tracking."""
         server["online"] = False

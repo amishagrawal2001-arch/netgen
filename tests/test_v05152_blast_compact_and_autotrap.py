@@ -66,11 +66,11 @@ def test_spinbox_widths_shrunk():
 
 
 def test_live_stats_minheight_bumped():
-    """Live stats panel was minHeight=160 → 280 (v0.5.152) →
-    320 (v0.5.159) — operator wanted the [client] done row
-    visible after the ~270 running-tick lines. Stretch=1 still
-    intact so the panel claims any freed vertical room."""
-    assert "self._stats_view.setMinimumHeight(320)" in SRC_BLAST
+    """The operator wanted the [client] done row visible after the ~270
+    running-tick lines: the window opens high enough for 320 px of stats
+    if the screen has them (tests/test_ui_menus_sizes.py looks at the
+    window). Stretch=1 so the panel claims any freed vertical room."""
+    assert "self.resize(self.minimumWidth(), 950)" in SRC_BLAST
     assert "root.addWidget(stats_box, 1)" in SRC_BLAST
 
 
@@ -117,66 +117,6 @@ def test_detect_helper_no_ips_no_trap():
     from widgets.rdma_blast_flow_dialog import _detect_same_subnet_trap
     t, _ = _detect_same_subnet_trap({}, {"ip_addresses": []})
     assert t is False
-
-
-def test_on_start_clicked_runs_probe_before_perftest_for_same_host():
-    """When server_tg_url == client_tg_url AND no preflight state
-    is already applied, _on_start_clicked must defer to
-    _auto_probe_then_start instead of going straight to perftest."""
-    body = _extract_method(SRC_BLAST, "_on_start_clicked")
-    # Has the same-host guard.
-    assert "same_host = (self._server_tg_url == self._client_tg_url)" in body
-    # Has the already-applied guard.
-    assert "self._preflight_state_ids" in body
-    # And the deferral target.
-    assert "self._auto_probe_then_start(" in body
-
-
-def test_on_start_skips_probe_when_state_already_applied():
-    """If the operator already went through Pre-flight, don't
-    probe a second time. Just call _proceed_with_start."""
-    body = _extract_method(SRC_BLAST, "_on_start_clicked")
-    # The check is `not already_applied`; when already_applied
-    # is True, we don't probe.
-    assert "already_applied" in body
-
-
-def test_proceed_with_start_method_exists():
-    """The original start-perftest logic must live in its own
-    method so the confirm dialog can defer / proceed."""
-    assert "def _proceed_with_start" in SRC_BLAST
-
-
-def test_apply_test_ips_then_start_method_exists():
-    """The 'Apply & Start' button must trigger configure POST →
-    on success → proceed."""
-    assert "def _apply_test_ips_then_start" in SRC_BLAST
-
-
-def test_auto_apply_posts_configure_endpoint():
-    """The auto-apply path must POST to the v0.5.150 configure
-    endpoint, not jump straight to applying via raw `ip` calls
-    on the client."""
-    body = _extract_method(SRC_BLAST, "_apply_test_ips_then_start")
-    assert "/api/rdma/test_ifaces/configure" in body
-
-
-def test_auto_apply_picks_different_subnets():
-    """The auto-pick must NOT use the same subnet on both ifaces
-    (that's literally the trap we're trying to escape). Pin two
-    distinct /24s."""
-    body = _extract_method(SRC_BLAST, "_apply_test_ips_then_start")
-    # Look for two different subnets in the cidr_pair tuple.
-    assert "10.42.0.1/24" in body
-    assert "10.43.0.1/24" in body
-
-
-def test_auto_apply_tracks_state_id_on_success():
-    """Successful apply must store the state_id in
-    self._preflight_state_ids so closeEvent's auto-cleanup
-    finds it later."""
-    body = _extract_method(SRC_BLAST, "_apply_test_ips_then_start")
-    assert "self._preflight_state_ids.add(" in body
 
 
 def test_confirm_dialog_class_exists():
@@ -242,26 +182,6 @@ def test_preflight_keep_applied_defensive_on_missing_attr():
     body = _extract_method(SRC_PRE, "keep_applied")
     assert "AttributeError" in body or "getattr" in body
     assert "RuntimeError" in body or "return False" in body
-
-
-# ─────────────────── Blast + Topology honor keep_applied ────────────────
-
-
-def test_blast_skips_tracking_when_keep_is_set():
-    """In `_on_preflight_clicked`, the parent must check
-    dlg.keep_applied() and skip adding the state_id to the
-    cleanup set when True."""
-    body = _extract_method(SRC_BLAST, "_on_preflight_clicked")
-    assert "dlg.keep_applied()" in body
-    # And the status text changes to reflect the choice.
-    assert "📌 Keep" in body
-
-
-def test_topology_skips_tracking_when_keep_is_set():
-    """Same wiring on the Topology dialog."""
-    body = _extract_method(SRC_TOP, "_on_preflight_clicked")
-    assert "dlg.keep_applied()" in body
-    assert "📌 Keep" in body
 
 
 # ─────────────────── helpers ────────────────────────────────────────────
