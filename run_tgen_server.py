@@ -19904,6 +19904,8 @@ def dpdk_status():
             "tx_worker_long_frames": sends_long_frames(),
             "hugepages_configured": hugepages_configured,
             "hugepages_available": hugepages_available,
+            # None: not known
+            "hugepages_free": _hp.free_for_dpdk(),
             "hugepage_size": hugepage_size,
             "hugepages_mounted": hugepages_mounted,
             "hugepages_mount_point": hugepages_mount_point,

@@ -303,12 +303,13 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
     never need them.
     """
     from utils.dpdk_orchestrator import (
-        ONLY_VFIO_CARDS, card_hint, missing_for_vfio_cards, part_state,
-        usable_cards, vfio_needed,
+        ONLY_VFIO_CARDS, card_hint, hugepages_in_use, missing_for_vfio_cards,
+        part_state, usable_cards, vfio_needed,
     )
     libdpdk = bool(payload.get("dpdk_installed"))
     tx_worker = bool(payload.get("tx_worker_exists"))
     hugepages = bool(payload.get("hugepages_configured"))
+    in_use = hugepages_in_use(payload)
     # Older servers do not send vfio_loaded; vfio-pci cannot be loaded
     # without it.
     payload = {**payload, "vfio_loaded": (
@@ -339,7 +340,7 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
 
     rows.append((
         "Hugepages",
-        f"ok ({payload.get('hugepages_available', 0)} × "
+        in_use or f"ok ({payload.get('hugepages_available', 0)} × "
         f"{payload.get('hugepage_size', '?')})" if hugepages else "not allocated"
     ))
     iommu_detail = payload.get("iommu_details") or ("on" if iommu else "off")
@@ -377,8 +378,8 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         missing_items.append("DPDK libs")
     if not tx_worker:
         missing_items.append("tx_worker")
-    if not hugepages:
-        missing_items.append("hugepages")
+    if not hugepages or in_use:
+        missing_items.append("free hugepages" if in_use else "hugepages")
     cards_wait = (missing_for_vfio_cards(payload)
                   if vfio_needed(payload) else [])
     missing_items += cards_wait
@@ -413,6 +414,11 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
         return ("amber", "DPDK: degraded",
                 tip + "\n\nWithout hugepages no card can send with DPDK, "
                       "NVIDIA/Mellanox cards included.")
+    if in_use:
+        return ("amber", "DPDK: no free memory",
+                tip + "\n\nOther programs use all hugepages, so no DPDK "
+                      "stream can start. End one of them, or set more "
+                      "hugepages on the admin page of the server.")
     if interfaces and not usable_cards(interfaces):
         return ("amber", "DPDK: no usable card",
                 tip + "\n\nDPDK is installed, but it can use no card of "
