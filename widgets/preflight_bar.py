@@ -72,6 +72,7 @@ class PreflightBar(QFrame):
         # Devices-tab refresh can ask for it (e.g. after a table
         # rebuild) without waiting for the next signal emit.
         self._by_device: Dict[str, Dict[str, int]] = {}
+        self.answered_by = ""       # the server that said so
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setInterval(self._poll_interval_ms or 60_000)
@@ -213,7 +214,7 @@ class PreflightBar(QFrame):
             if payload is None:
                 return
             try:
-                self._apply_summary(payload)
+                self._apply_summary(payload, url)
             except Exception as _ex:
                 logger.debug(f"[PREFLIGHT BAR] apply failed: {_ex}")
 
@@ -233,7 +234,7 @@ class PreflightBar(QFrame):
             pass
 
     # ─────────────────────────────────────────────── internals
-    def _apply_summary(self, payload: Dict[str, Any]) -> None:
+    def _apply_summary(self, payload: Dict[str, Any], server: str = "") -> None:
         summary  = payload.get("summary") or {}
         findings = payload.get("findings") or []
         n_err  = int(summary.get("error", 0))
@@ -268,7 +269,7 @@ class PreflightBar(QFrame):
         # without waiting for the next refresh.
         by_device = payload.get("by_device") or {}
         if isinstance(by_device, dict):
-            self._by_device = dict(by_device)
+            self._by_device, self.answered_by = dict(by_device), server
             try:
                 self.by_device_updated.emit(dict(self._by_device))
             except Exception:

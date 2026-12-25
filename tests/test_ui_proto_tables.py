@@ -62,6 +62,28 @@ has(SERVERS[0], row("a1"), row("a2"), row("a3"), row("a4"))
     assert out["typed"] == "half a na"
 
 
+def test_the_dot_is_on_the_device_of_the_server_that_was_asked():
+    """Both servers have a leaf1. The error of one was shown on the other too."""
+    out = run_devices(HELP + '''
+def look():
+    return {id: [not cell(id, 0).icon().isNull(), cell(id, 0).toolTip()] for id in ("a1", "b1")}
+def pick(n):
+    w.server_url = SERVERS[n].url
+    d.preflight_bar.refresh(); wait(lambda: d.preflight_bar.current_by_device() == {"leaf1": FOUND[n]}); pump(.1)
+pick(0); say(first=look(), names=[cell(id, 0).text() for id in ("a1", "b1")])
+d.update_device_table(w.all_devices); pump(.1); say(drawn=look())
+pick(1); say(second=look())
+''', '''
+FOUND = [{"error": 1}, {"ok": 1}]
+for s, id, found in zip(SERVERS, ("a1", "b1"), FOUND):
+    has(s, row(id, "leaf1"))
+    s.answers["/api/preflight/check"] = {"summary": {}, "findings": [], "by_device": {"leaf1": found}}
+''')
+    assert out["names"] == ["leaf1", "leaf1"]
+    assert out["first"] == out["drawn"] == {"a1": [True, "Preflight: 1 error"], "b1": [False, ""]}
+    assert out["second"] == {"a1": [False, ""], "b1": [True, "Preflight: clean"]}
+
+
 def test_what_another_client_changed_is_shown_after_a_refresh():
     """The old address stayed too, and the next Apply here sent it back."""
     out = run_devices(HELP + '''

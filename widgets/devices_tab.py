@@ -9178,6 +9178,7 @@ class DevicesTab(QWidget):
     def _apply_preflight_dots(self, by_device):
         """A red, amber or green dot in front of each device name, by what
         preflight found: {device name: {"error": n, "warning": n, "ok": n}}.
+        That is of one server: another can have a device of the same name.
         It is an icon: the text of the cell is the name itself, which the
         user edits and much here looks up."""
         try:
@@ -9186,12 +9187,16 @@ class DevicesTab(QWidget):
             # next answer of preflight comes soon.
             if not isinstance(by_device, dict) or table_has_open_editor(self.devices_table):
                 return
+            server = getattr(getattr(self, "preflight_bar", None), "answered_by", "").rstrip("/")
+            its_own = {device.get("device_id") or device.get("Device Name")
+                       for group in self.main_window.all_devices.values() for device in group
+                       if not server or (self._server_of(device) or "").rstrip("/") == server}
             column = self.COL.get("Device Name", 0)
             for row in range(self.devices_table.rowCount()):
                 item = self.devices_table.item(row, column)
                 if item is None:
                     continue
-                found = by_device.get(item.text().strip())
+                found = by_device.get(item.text().strip()) if self._device_in_row(row) in its_own else None
                 errors, warnings = (int((found or {}).get(kind, 0)) for kind in ("error", "warning"))
                 colour = ("#b91c1c" if errors else "#b45309" if warnings else "#166534") if found else ""
                 tip = ", ".join(f"{count} {kind}{'' if count == 1 else 's'}"
