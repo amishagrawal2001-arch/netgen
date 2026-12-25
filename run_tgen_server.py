@@ -21048,7 +21048,9 @@ def dpdk_verify():
 @app.route("/api/dpdk/hugepages", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1): sysfs write + mount
 def dpdk_hugepages():
-    """Configure hugepages."""
+    """Configure hugepages. "num_pages": 0 gives all of them back. Answers
+    409 when too little memory is left, or when fewer pages than now can take
+    them from other programs; "force": true goes on."""
     # v0.5.71 (audit M1): serialise hugepages allocation. Pre-fix
     # two concurrent allocations from different browser tabs raced
     # the sysfs write — loser silently overwrote winner. Use a
@@ -21070,7 +21072,7 @@ def dpdk_hugepages():
         num_pages = data.get("num_pages")
         page_size = data.get("page_size", "2MB")
         
-        if not num_pages:
+        if num_pages is None:
             return jsonify({"error": "num_pages required"}), 400
         
         # v0.5.59 (audit M2): 1GB hugepages are the standard for
@@ -21100,6 +21102,8 @@ def dpdk_hugepages():
         # negative values which the kernel may quietly clamp to
         # 0 or reject with a non-obvious errno.
         try:
+            if isinstance(num_pages, (bool, float)):
+                raise ValueError("not a whole number")
             num_pages = int(num_pages)
             if num_pages < 0:
                 raise ValueError("must be >= 0")
@@ -21128,6 +21132,10 @@ def dpdk_hugepages():
             return _refused("hugepages", [{
                 "code": "NOT_ENOUGH_MEMORY", "error": _why,
                 "can_force": _can_force}], _target)
+        _why = "" if _forced else _hp.why_not_fewer(num_pages, page_kb)
+        if _why:
+            return _refused("hugepages", [{
+                "code": "FEWER_PAGES", "error": _why}], _target)
         _prev_hugepages = _hp.pages_now(page_kb) or 0
 
         # v0.5.54 (audit H5): NUMA-aware allocation. Pre-fix wrote
@@ -21213,8 +21221,8 @@ def dpdk_hugepages():
                 ["mountpoint", "-q", mount_point],
                 capture_output=True,
                 timeout=10,
-            )
-            if result.returncode != 0:
+            ) if num_pages else None
+            if result and result.returncode != 0:
                 # v0.3.1: rollback the sysfs allocation if the mount
                 # fails. Pre-v0.3.1 the operator saw "success" in
                 # the response while the hugepages stayed reserved
@@ -21411,8 +21419,9 @@ def dpdk_hugepages():
             persist_path = None
             persist_written = False
             try:
+                # More than asked for are there while a program has them.
                 persist_path = _hp.keep_at_start(
-                    int(actual_allocated), page_kb)
+                    min(num_pages, int(actual_allocated)), page_kb) or None
                 persist_written = True
                 logging.info(
                     f"[DPDK HUGEPAGES] Persisted {actual_allocated} "
@@ -21435,6 +21444,10 @@ def dpdk_hugepages():
                     f"Only {actual_allocated} of {num_pages} pages of "
                     f"{page_size} could be set aside. The free memory is in "
                     f"too small pieces. After a reboot more may fit.")
+            elif actual_allocated > num_pages:
+                _message += (
+                    f". Programs still use {actual_allocated}; the rest goes "
+                    f"when they end")
             return jsonify({
                 "success": True,
                 "message": _message,
@@ -27679,7 +27692,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       <h3 id="hp-title">Memory for DPDK</h3>
       <form class="actions" id="hp-form" style="margin-top: 0;">
         <label for="hp-pages">Pages of 2 MB</label>
-        <input type="number" id="hp-pages" min="64" max="65536" step="1" style="width: 110px;" aria-describedby="hp-size">
+        <input type="number" id="hp-pages" min="0" max="65536" step="1" style="width: 110px;" aria-describedby="hp-size">
         <button type="submit" id="btn-config-hp" class="secondary" data-change>Set</button>
       </form>
       <p class="note" id="hp-size"></p>
@@ -28125,6 +28138,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       MANAGEMENT_CARD: { title: 'This card connects you to the server', ok: 'Do it anyway' },
       BUSY: { title: 'Something is still running', ok: 'Do it anyway' },
       NOT_ENOUGH_MEMORY: { title: 'This leaves little memory for everything else', ok: 'Set it anyway' },
+      FEWER_PAGES: { title: 'Other programs may need these pages', ok: 'Set it anyway' },
       STREAMS_RUNNING: { title: 'Traffic is running', ok: 'Stop the traffic' },
       NO_DPDK_DRIVER: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
       NO_PMD: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
@@ -28509,7 +28523,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function hugepagesNote() {
       const n = Number($('hp-pages').value), all = totalMemory();
       const now = setAside((health || {}).hugepages || {});
-      setText($('hp-size'), `${num(n)} pages = ${sizeMb(n * 2)}${all ? ` of ${sizeMb(all)}` : ''}. Now: ${num(now.small)}${now.giant ? `, and ${giantText(now.giant)}` : ''}. 1,024 pages suit most tests.`);
+      setText($('hp-size'), `${num(n)} pages = ${sizeMb(n * 2)}${all ? ` of ${sizeMb(all)}` : ''}. Now: ${num(now.small)}${now.giant ? `, and ${giantText(now.giant)}` : ''}. 1,024 pages suit most tests, 0 gives all back.`);
     }
 
     function renderRdma(d) {
@@ -29651,13 +29665,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       ev.preventDefault();
       busyWhile($('btn-config-hp'), async () => {
         const n = Number($('hp-pages').value), h = (health || {}).hugepages || {}, { small: now, giant, giantStandard } = setAside(h);
-        if (!Number.isInteger(n) || n < 64 || n > 65536) { toast('Write a whole number from 64 to 65536.', true); return; }
+        if (!$('hp-pages').value || !Number.isInteger(n) || (n && n < 64) || n > 65536) { toast('Write 0 or a whole number from 64 to 65536.', true); return; }
         const all = totalMemory(), free = (((health || {}).system || {}).memory || {}).available_mb;
         const inUse = giantStandard ? 0 : Math.max(0, (h.total || 0) - (h.free || 0));
         if (!await ask({
-          title: `Set ${num(n)} pages (${sizeMb(n * 2)}) aside for DPDK?`, ok: `Set ${num(n)} pages`, danger: true,
+          title: n ? `Set ${num(n)} pages (${sizeMb(n * 2)}) aside for DPDK?` : 'Give all pages of 2 MB back?', ok: n ? `Set ${num(n)} pages` : 'Give back', danger: true,
           lines: [`Now it is ${num(now)} (${sizeMb(now * 2)}).${giant ? ` Also set aside: ${giantText(giant)}.` : ''}`,
-            `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server. It stays so after a reboot.`,
+            n ? `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server. It stays so after a reboot.`
+              : 'DPDK sends nothing until pages are set aside again.',
             n < inUse ? `${num(inUse)} pages are in use now. With fewer, running DPDK traffic can stop.` : '',
             free != null && (n - now) * 2 > free ? `Only ${sizeMb(free)} is free, so other programs can fail.` : ''],
         })) return;
@@ -29666,7 +29681,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         const lost = unsaved ? ' The server could not save this, so a reboot takes it back.' : '';
         if (res.done && got != null && got < n) toast(`Only ${num(got)} of ${num(n)} pages could be set aside. Free some memory or reboot, then try again.${lost}`, true);
         else if (unsaved) toast(`${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.${lost}`, true);
-        else report(res, `${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.`);
+        else if (res.done && got > n) toast(`Programs still use ${num(got)} pages. They go when these programs end.`);
+        else report(res, n ? `${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.` : 'The pages are given back.');
         if (res.done) delete $('hp-pages').dataset.edited;
         refreshHealth();
       });

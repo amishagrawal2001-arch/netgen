@@ -1150,3 +1150,21 @@ def test_give_back_names_what_is_not_set_up_again():
         "POST /api/dpdk/unbind": {"json": {
             "success": True, "had": ["address 10.5.0.5/24"]}}})
     assert "is back with Linux. Not set up again: address 10.5.0.5/24." in out
+
+
+def test_all_pages_can_be_given_back_on_the_page():
+    out = run_page("""
+        await t.type('#hp-pages', ''); await t.click('#btn-config-hp');
+        const none = t.question();
+        await t.type('#hp-pages', '0'); await t.click('#btn-config-hp');
+        const q = t.question();
+        await t.click('#ask-ok'); const again = t.question();
+        await t.clickAgain();
+        return [none, q, again, t.posts('/api/dpdk/hugepages').map(c => c.body), t.toasts().pop()];
+    """, extra={"POST /api/dpdk/hugepages": [
+        _refusal("FEWER_PAGES", "1,024 pages are set aside now, 9 in use."),
+        {"json": {"success": True, "requested": 0, "actual_allocated": 0}}]})
+    assert out[0] == "" and "Give all pages of 2 MB back?" in out[1]
+    assert "9 in use" in out[2]
+    assert out[3] == [{"num_pages": 0}, {"num_pages": 0, "force": True}]
+    assert "The pages are given back." in out[4]

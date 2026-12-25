@@ -1357,7 +1357,7 @@ class TrafficGenClientDPDKMenuActions():
         dialog = self._create_hugepage_dialog()
         if dialog.exec() == QDialog.Accepted:
             num_pages = dialog.num_pages
-            if num_pages:
+            if num_pages is not None:
                 self._perform_configure_hugepages(address, num_pages)
     
     def load_vfio_modules(self):
@@ -1668,10 +1668,10 @@ class TrafficGenClientDPDKMenuActions():
         layout.addWidget(label)
         
         combo = QComboBox()
-        combo.addItems(["512", "1024", "2048", "4096", "8192", "16384"])
+        combo.addItems(["0", "512", "1024", "2048", "4096", "8192", "16384"])
         combo.setEditable(True)
         combo.setCurrentText("4096")
-        combo.setToolTip("512 = 1GB, 1024 = 2GB, 2048 = 4GB, 4096 = 8GB, 8192 = 16GB, 16384 = 32GB")
+        combo.setToolTip("0 gives them all back, 512 = 1GB, 1024 = 2GB, 2048 = 4GB, 4096 = 8GB, 8192 = 16GB, 16384 = 32GB")
         layout.addWidget(combo)
         
         # Memory calculation helper
@@ -1679,7 +1679,9 @@ class TrafficGenClientDPDKMenuActions():
             try:
                 pages = int(combo.currentText())
                 gb = (pages * 2) / 1024
-                memory_label.setText(f"Memory allocation: {gb:.1f} GB ({pages} pages × 2MB)")
+                memory_label.setText(
+                    f"Memory allocation: {gb:.1f} GB ({pages} pages × 2MB)" if pages else
+                    "All 2MB pages are given back. DPDK sends nothing without them.")
             except ValueError:
                 memory_label.setText("Memory allocation: Invalid number")
         
@@ -2450,18 +2452,28 @@ If DPDK still fails:
 
             error_dialog.exec()
 
-    def _perform_configure_hugepages(self, server_address, num_pages):
-        """Perform hugepage configuration via API."""
+    def _perform_configure_hugepages(self, server_address, num_pages, **more):
+        """Perform hugepage configuration via API. ``more``: force=True after
+        the user was asked."""
         self._ask_server(
             "Configure Hugepages", f"Setting {num_pages} hugepages on {server_address}...",
             "POST", f"{server_address}/api/dpdk/hugepages",
             lambda data, err: self._show_hugepages_result(
-                server_address, num_pages, data, err),
-            json={"num_pages": num_pages, "page_size": "2MB"}, timeout=15)
+                server_address, num_pages, data, err, **more),
+            json={"num_pages": num_pages, "page_size": "2MB", **more}, timeout=15)
 
-    def _show_hugepages_result(self, server_address, num_pages, result, err):
+    def _show_hugepages_result(self, server_address, num_pages, result, err,
+                               force=False):
+        from widgets.dpdk_cards import ask
         if err:
             QMessageBox.critical(self, "Error", self._no_answer(server_address, err))
+        elif result["_status_code"] == 409 and result.get("can_force") and not force:
+            if ask(self, "Hugepages",
+                   f"The hugepages were not set on {server_address}.",
+                   f"{body_reason(result, 409)}\n\nSet {num_pages} all the same?",
+                   "Set anyway"):
+                self._perform_configure_hugepages(
+                    server_address, num_pages, force=True)
         elif result["_status_code"] != 200:
             QMessageBox.warning(self, "Hugepages",
                                 f"The hugepages were not set on {server_address}.\n\n"
@@ -2479,6 +2491,11 @@ If DPDK still fails:
                 # Legacy server — just confirm the request went in.
                 body = (f"Hugepages configured successfully on "
                         f"{server_address}: {requested} x {page_sz} pages")
+            elif allocated > requested:
+                body = (f"Programs on {server_address} still use {allocated} x "
+                        f"{page_sz} hugepages. They go when these programs end.")
+            elif not requested:
+                body = f"The {page_sz} hugepages of {server_address} are given back."
             elif allocated == requested:
                 body = (f"Allocated {allocated} x {page_sz} "
                         f"hugepages on {server_address}.")
