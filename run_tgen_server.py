@@ -1230,15 +1230,25 @@ def _streams_on_card(names, pci=None):
     from a stream that is not in the stream list any more. Raises when
     the list can't be read.
     """
+    from utils.rdma_perf import _resolve_bdf_for_hca, list_perftest_jobs
+
+    def is_rdma_of_card(device):
+        return bool(pci and device) and _resolve_bdf_for_hca(device) == pci
+
     names = {str(n).strip() for n in names if n}
-    ids, known, leftover = set(), set(), []
+    ids, known, leftover, rdma_jobs = set(), set(), [], set()
     for row in stream_tracker.get_stream_stats() or []:
         known.add(row.get("stream_id"))
         cards = {str(row.get(k) or "").split(" - ")[-1].split(":")[-1].strip()
                  for k in ("interface", "rx_interface")}
         cards |= {row.get("interface"), row.get("rx_interface")}
-        if names & cards:
+        if names & cards or any(map(is_rdma_of_card, cards)):
             ids.add(row.get("stream_id"))
+            rdma_jobs.add((row.get("rdma") or {}).get("job_id"))
+    # The receiving half of an RDMA test is in no stream list.
+    ids |= {job["job_id"] for job in list_perftest_jobs()
+            if job["running"] and job["job_id"] not in rdma_jobs
+            and is_rdma_of_card(job["device"])}
     if pci:
         from utils.dpdk_orphans import find_dpdk_workers
         for worker in find_dpdk_workers():
@@ -1286,6 +1296,67 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
         "code": code, "can_force": True, "interface": card,
         "streams": len(running), "leftover_processes": leftover,
     }
+
+
+def _running_devices_on(names):
+    """How many running devices use one of these cards or VLANs. Raises when
+    the database can't be read."""
+    # The label can be "TG 0 - Port: eth1" or "vlan5@eth1".
+    return sum(
+        not names.isdisjoint(re.split(
+            r"[\s:@]+", f"{device.get('interface') or ''} "
+                        f"{device.get('server_interface') or ''}"))
+        for device in device_db.get_all_devices(
+            status_filter="Running", limit=None, strict=True))
+
+
+def _some(items, limit=5):
+    more = len(items) - limit
+    return ", ".join(items[:limit]) + (f" and {more} more" if more > 0 else "")
+
+
+def _lost_with_card(interface, pci):
+    """(refusal or None, what Linux has on the card) for a bind. All of it is
+    gone then: streams, devices, addresses, VLANs, the place in a bond."""
+    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, names_above
+    card = interface or pci
+    in_use, devices, parts = [], 0, []
+    try:
+        names = sorted(ifaces_for_pci(pci))
+        in_use = card_use(names)
+        devices = _running_devices_on(
+            {card, *names, *(up for name in names for up in names_above(name))})
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] use of {card} not readable: {exc}")
+        parts.append(f"The server could not check what Linux has on {card}.")
+    if devices:
+        parts.append(f"{_count(devices, 'device runs', 'devices run')} on "
+                     f"{card}. Stop or move {'it' if devices == 1 else 'them'} "
+                     f"first.")
+    if in_use:
+        parts.append(f"{card} is in use: {_some(in_use)}. Linux loses this "
+                     f"when DPDK takes the card. Remove it first.")
+    # BIND_UNSAFE is the code released clients offer force for.
+    streams = _card_streams_refusal(
+        [interface, *_card_names(pci)], pci, code="BIND_UNSAFE")
+    if not streams and not parts:
+        return None, in_use
+    return {
+        "code": "BIND_UNSAFE", "can_force": True, "interface": card,
+        **(streams or {}), "devices": devices, "in_use": in_use,
+        "error": " ".join(filter(None, [(streams or {}).get("error"), *parts])),
+    }, in_use
+
+
+def _run_bind_script(cmd, limit):
+    """dpdk_bind.sh when it has ended, or None when it took longer than
+    `limit` seconds and was stopped. The caller holds _DPDK_BIND_LOCK."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=limit)
+    except subprocess.TimeoutExpired:
+        logging.warning(f"[DPDK] stopped after {limit} s: {' '.join(cmd)}")
+        return None
 
 
 def _not_a_network_card(action, pci):
@@ -1351,10 +1422,12 @@ def _linux_name(text):
     return "" if re.search(r"[\s:/]", text) else text
 
 
-def _remember_card(pci, name, driver):
+def _remember_card(pci, name, driver, had=None):
     """Note the name and the driver of a card, and return them. Unbind gives
     the driver back; the lists and the streams go by the name. What the card
-    does not have at the moment stays as it was noted before."""
+    does not have at the moment stays as it was noted before.
+
+    `had`: what else is gone with a bind, see card_use(). Unbind says it."""
     card = {"name": next(filter(None, [
                 _linux_name(name), *_card_names(pci),
                 *_names_of_bound_card(pci)]), ""),
@@ -1362,6 +1435,8 @@ def _remember_card(pci, name, driver):
     try:
         history = _load_bind_history()
         old = history.get(pci) or {}
+        if card["kernel_driver"] and had is not None:
+            old["had"] = had
         card["kernel_driver"] = (card["kernel_driver"]
                                  or old.get("kernel_driver") or "")
         if any(card.values()):
@@ -1371,6 +1446,16 @@ def _remember_card(pci, name, driver):
     except Exception as exc:
         logging.warning(f"[DPDK BIND] {pci} not noted: {exc}")
     return card
+
+
+def _was_on_card(pci, forget=False):
+    """What the card had when DPDK took it."""
+    history = _load_bind_history()
+    had = (history.get(pci) or {}).get("had") or []
+    if had and forget:
+        del history[pci]["had"]
+        _save_bind_history(history)
+    return had
 
 
 def _remember_link_speed(pci, name, mbps):
@@ -20385,9 +20470,10 @@ def dpdk_bind():
 
     Answers 400 for anything that is not a network card. Answers 409 when
     the card is the management card, when DPDK cannot use it, while an
-    install runs or while streams use it. "force": true goes on; the
-    management card also needs its name in "confirm". An NVIDIA card is
-    left as it is, with "bound": false.
+    install runs, while streams or devices use it or when it has addresses,
+    VLANs or a bond. "force": true goes on; the management card also needs
+    its name in "confirm". An NVIDIA card is left as it is, with "bound":
+    false. "warning" is there when DPDK can't use the card yet.
     """
     try:
         import subprocess
@@ -20456,13 +20542,11 @@ def dpdk_bind():
                     "driver": kernel_drv,
                     "can_force": True,
                 })
-        if not force:
-            # BIND_UNSAFE is the code released clients offer force for.
-            refusals += filter(None, [
-                _busy_refusal(),
-                _card_streams_refusal(
-                    [interface, *_card_names(pci)], pci, code="BIND_UNSAFE"),
-            ])
+        in_use = []
+        if pci:
+            lost, in_use = _lost_with_card(interface, pci)
+            if not force:
+                refusals += filter(None, [_busy_refusal(), lost])
         if refusals:
             return _refused("bind", refusals, interface or pci)
 
@@ -20476,11 +20560,11 @@ def dpdk_bind():
         
         # Name and driver are gone afterwards, also when the bind fails and
         # the script can not give the driver back.
-        noted = _remember_card(pci, interface, kernel_drv)
+        noted = _remember_card(pci, interface, kernel_drv, in_use)
         interface = noted["name"]
 
-        # dpdk_bind.sh expects: bind <PCI> [--force]
-        cmd = _maybe_sudo([dpdk_bind_script, "bind", pci])
+        # All that the script would refuse was asked above, in more detail.
+        cmd = _maybe_sudo([dpdk_bind_script, "bind", pci, "--checked"])
         if force:
             cmd.append("--force")
 
@@ -20494,15 +20578,35 @@ def dpdk_bind():
         # state. The lock is held across the full subprocess.run
         # window (the script is the actual side-effect — guarding
         # only the wrapper would be pointless).
-        with _DPDK_BIND_LOCK:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-        
         from utils.dpdk_bind_safety import held_by_dpdk
+        with _DPDK_BIND_LOCK:
+            result = _run_bind_script(cmd, 30)
+            if result is None and \
+                    _get_driver_from_pci(pci) in _DPDK_KERNEL_DRIVERS:
+                # Stopped half way. Desktop clients wait a minute in all.
+                back = _maybe_sudo([dpdk_bind_script, "unbind", pci])
+                if noted["kernel_driver"]:
+                    back += ["--kernel-driver", noted["kernel_driver"]]
+                _run_bind_script(back, 25)
+        if result is None:
+            _admin_audit("bind", interface or pci, force=force, rc="timeout",
+                         pci=pci)
+            now = _get_driver_from_pci(pci)
+            card = interface or pci
+            lost = _was_on_card(pci)
+            return jsonify({
+                "success": False,
+                "message": "The bind took longer than 30 seconds and was "
+                           "stopped. " + (
+                    f"{card} has no driver now. Unbind it to give it back to "
+                    f"Linux, or reboot the server."
+                    if now in _DPDK_KERNEL_DRIVERS else
+                    f"{card} is with Linux (driver {now})." + (
+                        f" Check what was on it: {_some(lost)}."
+                        if lost else "")),
+                "output": "",
+            }), 500
+
         if result.returncode == 0 and not held_by_dpdk(pci):
             # Saved, it would be taken from Linux at the next reboot.
             _admin_audit("bind", interface or pci, force=force, rc="failed",
@@ -20530,19 +20634,18 @@ def dpdk_bind():
             _admin_audit("bind", interface or pci, force=force, rc="ok",
                          pci=pci)
             _remember_link_speed(pci, interface, link_mbps)
-            if management:
-                return jsonify({
-                    "success": True,
-                    "message": ("Interface bound. This is the management "
-                                "card, so a reboot gives it back."),
-                    "output": result.stdout,
-                    "persisted": False,
-                }), 200
+            # The script looks which other cards DPDK needs as well.
+            warning = script_errors("\n".join(
+                line for line in (result.stdout or "").splitlines()
+                if "IOMMU group" in line), mark="!")
             return jsonify({
                 "success": True,
-                "message": "Interface bound",
+                "message": ("Interface bound. This is the management card, "
+                            "so a reboot gives it back."
+                            if management else "Interface bound"),
                 "output": result.stdout,
                 "persisted": persisted,
+                "warning": warning,
             }), 200
         else:
             _admin_audit("bind", interface or pci, force=force, rc="failed",
@@ -20567,7 +20670,8 @@ def dpdk_unbind():
     Answers 400 for a device that is not a network card, unless DPDK holds
     it: the kernel then chooses its driver. Answers 409 while streams use
     the card, while an install runs, or when the card is in use by Linux
-    and is the management card.
+    and is the management card. "success" is true when Linux has the card.
+    "had" is what was on it before the bind and is not set up again.
     """
     try:
         import subprocess
@@ -20678,63 +20782,59 @@ def dpdk_unbind():
         if kernel_driver:
             cmd.extend(["--kernel-driver", kernel_driver])
 
+        # A card that Linux does not take needs both for the next try.
+        was_away = _get_driver_from_pci(pci) in _DPDK_KERNEL_DRIVERS
+        card = interface or pci
+        if was_away:
+            card = _remember_card(pci, interface, kernel_driver)["name"] or pci
+
         # v0.3.1: share the bind lock — same race window. A bind
         # and an unbind hitting the same PCI in parallel would
         # also leave sysfs inconsistent. Increased timeout retained
         # (up to 60 s) to accommodate retry logic and interface
         # detection inside the script.
         with _DPDK_BIND_LOCK:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60
-            )
-        
-        # Check if script output indicates success (even if exit code is non-zero)
-        # The script may return success even if binding to kernel driver fails,
-        # as long as the device is unbound from DPDK (which is the main goal)
-        output_lower = (result.stdout or "").lower()
-        success_indicators = [
-            "unbind operation successful",
-            "device not bound to dpdk",
-            "device remains unbound",
-            "main goal achieved",
-            "✓"
-        ]
-        is_success = result.returncode == 0 or any(indicator in output_lower for indicator in success_indicators)
-        
-        if is_success:
-            # v0.5.39: also remove from the bind-persistence registry
-            # so a reboot doesn't re-bind a NIC the operator just
-            # unbound.
-            if pci:
-                _dpdk_unpersist_bind(pci)
-            _admin_audit("unbind", interface or pci, force=force, rc="ok",
-                         pci=pci)
-            # The card can be free of DPDK and still have no driver.
-            reboot_needed = "a server reboot is needed" in output_lower
-            return jsonify({
-                "success": True,
-                "message": (
-                    "DPDK no longer uses the card, but Linux could not take "
-                    "it back. A server reboot is needed."
-                    if reboot_needed else
-                    "Interface unbound from DPDK successfully"),
-                "reboot_needed": reboot_needed,
-                "streams": (streams or {"streams": 0}).get("streams"),
-                "output": result.stdout
-            }), 200
-        else:
-            _admin_audit("unbind", interface or pci, force=force,
-                         rc="failed", pci=pci)
+            result = _run_bind_script(cmd, 60)
+        output = result.stdout or "" if result else ""
+        in_time = "" if result else (
+            "The unbind took longer than 60 seconds and was stopped. ")
+
+        from utils.dpdk_bind_safety import held_by_dpdk
+        driver = _get_driver_from_pci(pci)
+        if held_by_dpdk(pci) or driver and result and result.returncode:
+            _admin_audit("unbind", card, force=force, rc="failed", pci=pci)
             return jsonify({
                 "success": False,
-                "message": (script_errors(result.stdout)
-                            or result.stderr or "Unbinding failed"),
-                "output": result.stdout
+                "message": in_time + (
+                    script_errors(output) or result and result.stderr
+                    or f"DPDK still has {card}. Unbind it again."),
+                "output": output
             }), 500
-        
+
+        # Also a card without a driver is not for DPDK after a reboot.
+        _dpdk_unpersist_bind(pci)
+        answer = {"streams": (streams or {"streams": 0}).get("streams"),
+                  "output": output, "driver": driver or ""}
+        if not driver:
+            _admin_audit("unbind", card, force=force, rc="no_driver", pci=pci)
+            reboot_needed = "a server reboot is needed" in output.lower()
+            return jsonify({
+                **answer, "success": False, "reboot_needed": reboot_needed,
+                "message": in_time + (
+                    f"DPDK no longer uses {card}, but Linux could not take it "
+                    f"back: the card is free and has no driver. " + (
+                        "A server reboot is needed." if reboot_needed else
+                        "Unbind it again. If that does not help, reboot the "
+                        "server.")),
+            }), 200
+        _admin_audit("unbind", card, force=force, rc="ok", pci=pci)
+        had = _was_on_card(pci, forget=True) if was_away else []
+        return jsonify({
+            **answer, "success": True, "reboot_needed": False, "had": had,
+            "message": "Interface unbound from DPDK successfully" + (
+                f". Not set up again: {_some(had)}." if had else ""),
+        }), 200
+
     except Exception as e:
         logging.error(f"[DPDK UNBIND] Error: {e}")
         return jsonify({"error": str(e)}), 500
@@ -28460,6 +28560,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // The server refuses while traffic runs. Go on without a second question only when
     // it counts no more streams than the user was told.
     const toldStreams = (count) => (answer) => ['STREAMS_RUNNING', 'BIND_UNSAFE'].includes(answer.code) && !leftover(answer)
+      && !answer.devices && !(answer.in_use || []).length
       && (count === null || (answer.streams != null && answer.streams <= count));
     const toldCounts = (n) => toldStreams(n.streams && n.streams.length);
     function stopLines(n) {
@@ -28643,7 +28744,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       }
       toast(`Binding ${n}. This can take half a minute.`);
       const res = await change('/api/dpdk/bind', { interface: i.name, pci: i.pci }, { card: n, typed: isManagement(i) ? n : '', accepted: told });
-      report(res, `${n} is bound to DPDK.${(res.data || {}).persisted === false ? ' A reboot gives it back to Linux.' : ''}`);
+      const bound = res.data || {};
+      report(res, `${n} is bound to DPDK.${bound.persisted === false ? ' A reboot gives it back to Linux.' : ''}${bound.warning ? ` ${bound.warning}` : ''}`);
       afterCardChange(0);
     }
 
@@ -28662,8 +28764,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
                   : 'If Linux cannot take the card back, the server needs a reboot.'],
       })) return;
       const res = await change('/api/dpdk/unbind', { interface: hasName(i) ? i.name : null, pci: i.pci, kernel_driver: back }, { card: n, accepted: told });
-      if (res.done && res.data.reboot_needed) toast(res.data.message || 'Linux could not take the card back. The server needs a reboot.', true);
-      else report(res, `${n} is back with Linux.`);
+      const had = (res.data || {}).had || [];
+      report(res, `${n} is back with Linux.${had.length ? ` Not set up again: ${had.join(', ')}.` : ''}`);
       afterCardChange(0);
     }
 

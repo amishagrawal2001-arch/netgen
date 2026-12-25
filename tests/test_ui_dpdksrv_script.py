@@ -1,0 +1,231 @@
+"""resources/dpdk/dpdk_bind.sh on a pretend Linux: what it looks at before it
+takes a card, and that a bind that does not work leaves the card as it was."""
+import pytest
+
+from tests.test_card_by_address import VM, linux, script  # noqa: F401
+from utils.dpdk_bind_safety import script_errors
+
+OTHER = "0000:00:04.0"
+
+# `ip`: what the files in $ROOT say, and a note of every change.
+IP = r"""
+ip() {
+    case "$*" in
+        "-o addr show dev "*) grep " ${*: -1} " "$ROOT/addresses" ;;
+        "-o route show default") grep "^default" "$ROOT/routes" ;;
+        "-6 -o route show default") grep "^default" "$ROOT/routes6" ;;
+        "-o route show dev "*) grep " dev ${*: -1} " "$ROOT/routes" | sed "s/ dev ${*: -1}//" ;;
+        "-6 -o route show dev "*) grep " dev ${*: -1} " "$ROOT/routes6" | sed "s/ dev ${*: -1}//" ;;
+        *show*) : ;;
+        *) log "ip $*" ;;
+    esac
+    return 0
+}
+"""
+
+
+@pytest.fixture
+def card(linux):  # noqa: F811
+    """ens3 in an IOMMU group, and the way to the server over eth9."""
+    group = linux / "sys/kernel/iommu_groups/7"
+    (group / "devices").mkdir(parents=True)
+    device = linux / "sys/bus/pci/devices" / VM
+    (device / "iommu_group").symlink_to(group)
+    (group / "devices" / VM).symlink_to(device.resolve())
+    (linux / "addresses").write_text("2: ens3    inet6 fe80::1/64 scope link\n")
+    (linux / "routes").write_text("default via 192.0.2.1 dev eth9 proto static \n")
+    (linux / "routes6").write_text("fe80::/64 dev ens3 proto kernel metric 256 \n")
+    return linux
+
+
+def bind(linux, *more):  # noqa: F811
+    r, commands = script(linux, f"{IP}bind_to_dpdk {VM} {' '.join(more)}")
+    return r, [c for c in commands if not c.startswith("modprobe")]
+
+
+def driver(linux):  # noqa: F811
+    link = linux / "sys/bus/pci/devices" / VM / "driver"
+    return link.resolve().name if link.is_symlink() else ""
+
+
+def refuses(linux):  # noqa: F811
+    """vfio-pci is there, but writing to its "bind" fails."""
+    path = linux / "sys/bus/pci/drivers/vfio-pci/bind"
+    path.unlink()
+    path.mkdir()
+
+
+def on_top(linux, name, *below):  # noqa: F811
+    folder = linux / "sys/class/net" / name
+    folder.mkdir()
+    for lower in below:
+        (linux / "sys/class/net" / lower / f"upper_{name}").symlink_to(folder)
+
+
+# ---- before the card is touched ----
+
+def test_a_free_card_is_taken(card):
+    r, _ = bind(card)
+    assert (r.returncode, driver(card)) == (0, "vfio-pci"), r.stdout
+
+
+@pytest.mark.parametrize("used", [
+    "address 2001:db8::5/64", "address 10.5.0.5/24", "vlan104",
+    "route 10.7.0.0/16"])
+def test_a_card_in_use_needs_force(card, used):
+    if used == "vlan104":
+        on_top(card, used, "ens3")
+    elif used.startswith("route"):
+        with (card / "routes").open("a") as f:
+            f.write("10.7.0.0/16 via 10.5.0.1 dev ens3 \n")
+    else:
+        family = "inet6" if ":" in used else "inet"
+        with (card / "addresses").open("a") as f:
+            f.write(f"2: ens3    {family} {used.split()[1]} scope global ens3\n")
+    r, commands = bind(card)
+    assert (r.returncode, commands, driver(card)) == (1, [], "virtio-pci")
+    assert f"ens3 is in use: {used}." in script_errors(r.stdout)
+    assert bind(card, "--force")[0].returncode == 0
+    assert driver(card) == "vfio-pci"
+
+
+@pytest.mark.parametrize("over", ["ens3", "br0"])
+def test_the_way_to_the_server_is_never_taken_by_hand(card, over):
+    """Many routes: `ip | grep -q` said "not found" for them."""
+    on_top(card, "vlan5", "ens3")
+    on_top(card, "br0", "vlan5")
+    (card / "routes").write_text(
+        f"default via 192.0.2.1 dev {over} proto static \n" + "".join(
+            f"default via 192.0.2.1 dev eth9 metric {n} \n"
+            for n in range(9000)))
+    r, commands = bind(card, "--force")
+    assert (r.returncode, commands, driver(card)) == (1, [], "virtio-pci")
+    assert "The way to this server goes over ens3" in script_errors(r.stdout)
+    # The server checks that itself and asks for the name of the card.
+    assert bind(card, "--force", "1")[0].returncode == 0
+
+
+def test_many_routes_on_a_card_are_seen(card):
+    (card / "routes").write_text("".join(
+        f"10.{n // 250}.{n % 250}.0/24 via 192.0.2.1 dev ens3 \n"
+        for n in range(9000)))
+    r, commands = bind(card)
+    assert (r.returncode, commands) == (1, [])
+    assert "ens3 is in use: 9000 routes." in script_errors(r.stdout)
+
+
+def test_without_the_driver_for_dpdk_nothing_is_touched(card):
+    for name in ("bind", "unbind"):
+        (card / "sys/bus/pci/drivers/vfio-pci" / name).unlink()
+    (card / "sys/bus/pci/drivers/vfio-pci").rmdir()
+    r, commands = bind(card)
+    assert (r.returncode, commands, driver(card)) == (1, [], "virtio-pci")
+    assert "could not load the driver vfio-pci" in script_errors(r.stdout)
+
+
+@pytest.mark.parametrize("kind, uses, named", [
+    ("0x020000", "ice", True), ("0x020000", "vfio-pci", False),
+    ("0x060400", "pcieport", False)])
+def test_the_other_cards_of_the_group_are_named(card, kind, uses, named):
+    other = card / "sys/bus/pci/devices" / OTHER
+    (other / "net/ens4").mkdir(parents=True)
+    (card / "sys/class/net/ens4").mkdir()
+    (card / "sys/class/net/ens4/device").symlink_to(other)
+    (other / "class").write_text(kind + "\n")
+    (card / "sys/bus/pci/drivers" / uses).mkdir(exist_ok=True)
+    (other / "driver").symlink_to(card / "sys/bus/pci/drivers" / uses)
+    (card / "sys/kernel/iommu_groups/7/devices" / OTHER).symlink_to(other)
+    r, _ = bind(card)
+    assert r.returncode == 0
+    warned = [line for line in r.stdout.splitlines() if "IOMMU group and" in line]
+    assert len(warned) == named and (not named or "ens4 (ice)" in warned[0])
+
+
+# ---- a bind that does not work ----
+
+def test_a_failed_bind_leaves_everything_on_the_card(card):
+    (card / "sys/class/net/bond1").mkdir()
+    (card / "sys/class/net/ens3/master").symlink_to(card / "sys/class/net/bond1")
+    (card / "sys/class/net/ens3/upper_bond1").symlink_to(
+        card / "sys/class/net/bond1")
+    on_top(card, "vlan104", "ens3")
+    (card / "addresses").write_text(
+        "2: ens3    inet 10.5.0.5/24 brd 10.5.0.255 scope global ens3\\"
+        "       valid_lft forever preferred_lft forever\n"
+        "2: ens3    inet 10.5.0.9/24 metric 100 brd 10.5.0.255 scope global "
+        "dynamic ens3\\       valid_lft 86300sec preferred_lft 86300sec\n")
+    with (card / "routes").open("a") as f:
+        f.write("10.5.0.0/24 dev ens3 proto kernel scope link \n"
+                "10.7.0.0/16 via 10.5.0.1 dev ens3 linkdown \n")
+    refuses(card)
+    r, commands = bind(card, "--force")
+    assert (r.returncode, driver(card)) == (1, "virtio-pci")
+    assert not [c for c in commands if "flush" in c]
+    assert commands[-3:] == [
+        "ip addr replace 10.5.0.5/24 brd 10.5.0.255 scope global valid_lft "
+        "forever preferred_lft forever dev ens3",
+        "ip addr replace 10.5.0.9/24 metric 100 brd 10.5.0.255 scope global "
+        "valid_lft 86300 preferred_lft 86300 dev ens3",
+        "ip -4 route replace 10.7.0.0/16 via 10.5.0.1 dev ens3"]
+    assert "ip link set ens3 master bond1" in commands
+    assert "not what was on it: vlan104." in script_errors(r.stdout)
+
+
+def test_a_bind_that_is_stopped_gives_the_card_back(card):
+    """A time limit, or somebody who presses Ctrl-C."""
+    r, _ = script(card, IP + r"""
+stop=1
+real=$(declare -f sleep); eval "wait_${real}"
+sleep() {
+    wait_sleep "$@"
+    [[ -n "$(get_kernel_driver %s)" || -z "$stop" ]] || { stop=""; kill -TERM $$; }
+}
+bind_to_dpdk %s
+""" % (VM, VM))
+    assert (r.returncode, driver(card)) == (1, "virtio-pci"), r.stdout + r.stderr
+
+
+def test_the_kernel_log_is_not_emptied(card):
+    """Others read it too. Lines from before are not about this bind."""
+    refuses(card)
+    r, commands = script(card, IP + r"""
+dmesg() {
+    [[ "$*" == "" ]] || { log "dmesg $*"; return; }
+    echo "[ 1.0] vfio-pci: an old line"
+    [[ "$(cat "$ROOT/sys/bus/pci/devices/%s/driver_override")" != vfio-pci ]] || [[ -e "$ROOT/first" ]] || { touch "$ROOT/first"; return; }
+    [[ ! -e "$ROOT/first" ]] || echo "[ 2.0] vfio-pci: group 7 is not viable"
+}
+bind_to_dpdk %s
+""" % (VM, VM))
+    assert r.returncode == 1
+    assert not [c for c in commands if c.startswith("dmesg")]
+    assert "group 7 is not viable" in r.stdout
+    assert "an old line" not in r.stdout
+
+
+# ---- unbind ----
+
+@pytest.mark.parametrize("name", ["i40e", "e1000e", "mlx5_core", "r8169"])
+def test_the_driver_from_the_list_of_dpdk_is_read_whole(card, name):
+    folder = card / "sys/bus/pci/drivers" / name
+    folder.mkdir()
+    for file in ("bind", "unbind"):
+        (folder / file).write_text("")
+    link = card / "sys/bus/pci/devices" / VM / "driver"
+    link.unlink()
+    link.symlink_to("../../../bus/pci/drivers/vfio-pci")
+    r, commands = script(card, IP + r"""
+dpdk-devbind.py() { echo "%s 'A card 1572' drv=vfio-pci unused=%s,other *Active*"; }
+unbind_from_dpdk %s
+""" % (VM, name, VM))
+    assert (r.returncode, driver(card)) == (0, name), r.stdout
+
+
+def test_an_unbind_without_a_driver_is_not_a_success(card):
+    link = card / "sys/bus/pci/devices" / VM / "driver"
+    link.unlink()
+    link.symlink_to("../../../bus/pci/drivers/vfio-pci")
+    r, _ = script(card, IP + f"let_linux_choose() {{ :; }}\n"
+                  f"unbind_from_dpdk {VM} ice")
+    assert (r.returncode, driver(card)) == (1, "")
+    assert "it has no driver now" in script_errors(r.stdout)

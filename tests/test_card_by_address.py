@@ -246,7 +246,7 @@ def test_a_card_that_vfio_refuses_goes_back_to_its_driver(linux):
     r, commands = script(linux, f"bind_to_dpdk {VM} --force")
     assert r.returncode == 1
     assert commands == [
-        "ip link set ens3 down", "ip addr flush dev ens3",
+        "modprobe vfio_iommu_type1", "ip link set ens3 down",
         f"unbind {VM} virtio-pci", f"bind {VM} virtio-pci",
         "ip link set ens3 up"]
 

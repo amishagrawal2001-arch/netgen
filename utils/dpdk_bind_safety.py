@@ -147,6 +147,65 @@ def _direct_lower_ifaces(iface: str) -> Set[str]:
     return out
 
 
+def _directly_above(iface: str) -> List[str]:
+    try:
+        return sorted(entry[len("upper_"):]
+                      for entry in os.listdir(f"{SYS_NET}/{iface}")
+                      if entry.startswith("upper_"))
+    except OSError as exc:
+        raise SafetyCheckError(
+            f"what runs on {iface} could not be read: {exc}") from exc
+
+
+def names_above(iface: str) -> List[str]:
+    """Every interface that runs on this one: ``vlan104``, then the bridge
+    that it is a port of."""
+    out: List[str] = []
+    todo = [iface]
+    while todo:
+        for name in _directly_above(todo.pop(0)):
+            if name not in out:
+                out.append(name)
+                todo.append(name)
+    return out
+
+
+def _kind_of(iface: str) -> str:
+    try:
+        with open(f"{SYS_NET}/{iface}/uevent") as f:
+            return dict(line.split("=", 1) for line in f.read().splitlines()
+                        if "=" in line).get("DEVTYPE", "")
+    except OSError:
+        return ""
+
+
+def card_use(names: Iterable[str], run=None) -> List[str]:
+    """What Linux has on a card and loses when DPDK takes it, as words for
+    people: its addresses, its VLANs, the bond or bridge that it is part of.
+    Raises when that can't be read."""
+    names = sorted(set(names))
+    if not names:
+        return []
+    addresses: Dict[str, List[str]] = {}
+    for line in _ip(["-o", "addr", "show"], run).splitlines():
+        words = line.split()
+        # Every card that is up has an fe80 address.
+        if len(words) > 3 and words[2] in ("inet", "inet6") \
+                and not words[3].startswith("fe80:"):
+            addresses.setdefault(words[1].split("@", 1)[0], []).append(words[3])
+    out: List[str] = []
+    for name in names:
+        out += [f"address {address}" for address in addresses.get(name, ())]
+        for upper in _directly_above(name):
+            on_it = [address for part in [upper, *names_above(upper)]
+                     for address in addresses.get(part, ())]
+            what = {"vlan": "VLAN {}", "bond": "member of the bond {}",
+                    "bridge": "port of the bridge {}"}.get(
+                        _kind_of(upper), "used by {}").format(upper)
+            out.append(what + (f" ({', '.join(on_it)})" if on_it else ""))
+    return out
+
+
 _PCI_ADDRESS = re.compile(r"[0-9a-f]{4,}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 
 
@@ -384,15 +443,16 @@ def protected_iface(names: Iterable[str],
     return None
 
 
-def script_errors(output):
-    """The error lines of dpdk_bind.sh as one text for people, or "".
+def script_errors(output, mark="✗"):
+    """The error lines of dpdk_bind.sh as one text for people, or "". With
+    ``mark`` "!" its warnings.
 
     The script writes them to its normal output, between the steps that it
     reports, and in colour."""
     found = []
     for line in re.sub(r"\x1b\[[0-9;]*m", "", output or "").splitlines():
         # Indented ones are kernel messages, which stay in the output.
-        m = re.match(r"\[✗\] (\S.*)", line.strip("\r"))
+        m = re.match(rf"\[{mark}\] (\S.*)", line.strip("\r"))
         if m and not m.group(1).endswith(":"):
             text = m.group(1).rstrip()
             found.append(text if text[-1] in ".!?" else text + ".")
