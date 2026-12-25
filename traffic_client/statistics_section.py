@@ -156,6 +156,7 @@ class StreamLoss:
         self.least = 0
         self.rate = 0.0         # the highest one of the last looks
         self.value = self.NOT_YET
+        self.too_slow = False   # packets came that the receiver has not seen
 
     @staticmethod
     def numbers(stream, start=None):
@@ -176,7 +177,7 @@ class StreamLoss:
         ``ahead``: see ahead_at_click(). ``start``: see numbers()."""
         asked_at = stream.get("_asked_at", 0)
         if asked_at < self.asked_at:
-            return self.value           # the late answer of the slower poll
+            return self._said()         # the late answer of the slower poll
         if stream.get("started_at") != self.run or tx < self.tx:
             self.__init__(stream.get("started_at"))
         running = str(stream.get("status") or "running").lower() == "running"
@@ -194,7 +195,16 @@ class StreamLoss:
         elif tx > 0:
             self.value = self._ended(tx, tx - rx, missing, ahead)
         self.asked_at, self.tx, self.rx = asked_at, tx, max(rx, self.rx)
-        return self.value
+        self.too_slow = bool(stream.get("rx_too_slow"))
+        return self._said()
+
+    def _said(self):
+        share, _sure, text = self.value
+        if not self.too_slow or not share:
+            return self.value
+        return share, False, (
+            f"{text}\nFewer may be lost: the receiver of netgen was too slow for "
+            f"some\npackets that came. The DPDK receiver is faster.")
 
     @classmethod
     def on_way(cls, stream, rate):

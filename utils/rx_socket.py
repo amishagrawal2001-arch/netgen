@@ -1,11 +1,13 @@
 """The socket of the receiver that counts the packets of a stream.
 
-That of Scapy has two limits. libpcap keeps what has come in 8 blocks, and
+That of Scapy has three limits. libpcap keeps what has come in 8 blocks, and
 closes one every 0.1 s, however little is in it. When the threads that send keep
 the processor for 0.8 s, Linux leaves out what comes then, and it was counted as
-lost. And Scapy takes each packet apart. That costs more than all the rest, and
-only a packet without a mark needs it.
+lost. Scapy takes each packet apart. That costs more than all the rest, and only
+a packet without a mark needs it. And for each packet it gives the processor
+away several times, and has to wait for it up to 5 ms when a stream sends.
 """
+import ctypes
 import select
 import socket
 import struct
@@ -13,7 +15,10 @@ import threading
 import time
 from ctypes import byref
 
+from scapy.sessions import DefaultSession
+
 ROOM = 8 << 20              # bytes, for libpcap 32 blocks
+AT_ONCE = 1000              # packets, then it looks whether it has to stop
 _SO_RCVBUFFORCE = 33        # root may pass the limit net.core.rmem_max
 _SOL_PACKET, _PACKET_STATISTICS = 263, 6
 
@@ -69,6 +74,41 @@ def _let_libpcap_have_room():
     pcap.pcap_activate = activate
 
 
+def _reader(handle):
+    """A function that gives (when it came, the packet), or None when nothing
+    waits. It keeps the processor. None: this libpcap cannot do it."""
+    try:
+        from scapy.libs import winpcapy as pcap
+        read = ctypes.PyDLL(pcap._lib._name).pcap_next_ex
+        read.argtypes, read.restype = pcap.pcap_next_ex.argtypes, ctypes.c_int
+        header = ctypes.POINTER(pcap.pcap_pkthdr)()
+        data = ctypes.POINTER(ctypes.c_ubyte)()
+        if pcap.pcap_setnonblock(handle, 1, ctypes.create_string_buffer(256)):
+            return None
+    except (AttributeError, ImportError, OSError):
+        return None
+    to_header, to_data = byref(header), byref(data)
+
+    def next_one():
+        if read(handle, to_header, to_data) <= 0:
+            return None
+        about = header.contents
+        return (about.ts.tv_sec + about.ts.tv_usec / 1e6,
+                ctypes.string_at(data, about.caplen))
+    return next_one
+
+
+class AllThatWaits(DefaultSession):
+    """For AsyncSniffer(session=...). That of Scapy reads one packet each time
+    that it has asked Linux whether one waits."""
+    def recv(self, sock):
+        for _ in range(AT_ONCE if getattr(sock, "next_one", None) else 1):
+            packet = sock.recv()
+            if packet is None:
+                return
+            yield packet
+
+
 def roomy_socket(opened):
     """The class for AsyncSniffer(L2socket=...), or None for that of Scapy. Each
     socket that it opens is added to the list ``opened``."""
@@ -78,25 +118,41 @@ def roomy_socket(opened):
     _let_libpcap_have_room()
 
     class RoomySocket(conf.L2listen):
+        next_one = None
+
         def __init__(self, *args, **kwargs):
-            self._lock, self._left_out = threading.Lock(), 0
+            self._lock = threading.Lock()
+            self._left_out = self._before = self._behind = 0
             _here.room = ROOM
             try:
                 super().__init__(*args, **kwargs)
             finally:
                 _here.room = 0
-            if not hasattr(self, "pcap_fd"):
+            if hasattr(self, "pcap_fd"):
+                self.next_one = _reader(self.pcap_fd.pcap)
+            else:
                 for option in (_SO_RCVBUFFORCE, socket.SO_RCVBUF):
                     try:
                         self.ins.setsockopt(socket.SOL_SOCKET, option, ROOM)
                         break
                     except OSError:
                         continue
+            # Until the filter was set, all that is on the port came here. The
+            # stream has not sent anything yet.
+            self._look()
+            self._before = self._left_out
             opened.append(self)
 
         def recv(self, *args, **kwargs):
-            layer, original, _time = self.recv_raw(*args, **kwargs)
-            return Frame(layer, original) if original else None
+            if self.next_one:
+                came_at, original = self.next_one() or (0, None)
+                layer = self.LL
+            else:
+                layer, original, came_at = self.recv_raw(*args, **kwargs)
+            if not original:
+                return None
+            self._behind = time.time() - came_at if came_at else 0
+            return Frame(layer, original)
 
         def _look(self):
             if hasattr(self, "pcap_fd"):
@@ -114,7 +170,11 @@ def roomy_socket(opened):
             with self._lock:
                 if not self.closed:
                     self._look()
-                return self._left_out
+                return self._left_out - self._before
+
+        def behind(self):
+            """How old, in seconds, the packets are that the receiver reads"""
+            return self._behind if self.waits() else 0
 
         def waits(self):
             """Whether a packet has come that the receiver has not read yet"""

@@ -29,7 +29,7 @@ from utils.rdma_perf import perf_stats
 from utils.pcap import setup_interleaved_pcap
 from scapy.layers.inet6 import IPv6
 from utils.arp import generate_arp_packet
-from utils.rx_socket import Frame, roomy_socket, wait_until_open
+from utils.rx_socket import AllThatWaits, Frame, roomy_socket, wait_until_open
 
 # ----- optional DPDK backend (utils/dpdk_tx_worker.py) -----
 _DPDK_AVAILABLE = False
@@ -79,6 +79,11 @@ def _resolve_stream_name(stream_data, interface, stream_id):
 # stream. With the 8 s that Stop waits, it is less than the 15 s of the client.
 _LAST_COUNTS_TIMEOUT_S = 5.0
 
+# A sender lets its receiver catch up when that reads packets that are older
+# than this, but no longer than that. Linux closes a block after 0.1 s.
+_RECEIVER_BEHIND_S = 0.3
+_WAIT_FOR_RECEIVER_S = 2.0
+
 
 class NumbersSeen:
     """What the numbers in the packets of a stream say. Each queue of a sender
@@ -94,6 +99,7 @@ class NumbersSeen:
         self.said = 0               # so often tx_worker has said its counts
         self.rose = {}              # {queue: (sent, at which of these it was new)}
         self.sockets = []           # of the receiver
+        self.not_read = False       # it had to end before it had read all
 
     def add(self, queue, number):
         """The caller has the lock, and has looked that it did not come yet."""
@@ -125,13 +131,24 @@ class NumbersSeen:
         have to be of this stream."""
         return sum(one.left_out() for one in list(self.sockets))
 
-    def read(self):
+    def too_slow(self):
+        """Whether packets came that the receiver has not seen. Then nobody
+        knows whether a packet that is missing was lost."""
+        return self.not_read or self.left_out() > 0
+
+    def behind(self):
+        """How many seconds the receiver is behind"""
+        return max([one.behind() for one in list(self.sockets)], default=0)
+
+    def read(self, too_slow=None):
         """(sent, missing), or None when the numbers do not tell it."""
-        left_out = self.left_out()
+        # First this: a packet that Linux leaves out now is missing later.
+        too_slow = self.too_slow() if too_slow is None else too_slow
         with self.lock:
-            if left_out or not self.sent or not self.all_numbered:
+            if not self.sent or not self.all_numbered:
                 return None
-            return self._now() if self.sent.keys() <= {None} else self.checked
+            seen = self._now() if self.sent.keys() <= {None} else self.checked
+            return None if too_slow and seen and seen[1] else seen
 
 
 class StreamTracker:
@@ -260,6 +277,7 @@ class StreamTracker:
             return 0
 
     def get_stream_stats(self):
+        numbers = {}
         with self.lock:
             seen = {}
             out = []
@@ -267,7 +285,7 @@ class StreamTracker:
                 sid = s.get("stream_id")
                 if sid in seen:
                     # Sent on two ports, with the same numbers.
-                    seen[sid].update(seq_expected=None, seq_missing=None)
+                    numbers.pop(sid, None)
                     continue
                 item = {
                     "stream_id": sid,
@@ -293,11 +311,19 @@ class StreamTracker:
                         "ibperf_unit": perf_stats[s["interface"]]["unit"],
                         "ibperf_timestamp": perf_stats[s["interface"]]["timestamp"],
                     })
-                numbers = s.get("numbers") and s["numbers"].read()
-                item["seq_expected"], item["seq_missing"] = numbers or (None, None)
+                item.update(seq_expected=None, seq_missing=None, rx_too_slow=False)
+                if s.get("numbers"):
+                    numbers[sid] = s["numbers"]
                 seen[sid] = item
                 out.append(item)
-            return out
+        # This asks Linux. Each receiver and each sender needs the lock for its
+        # packets, and must not wait for that.
+        for sid, one in numbers.items():
+            too_slow = one.too_slow()
+            sent, missing = one.read(too_slow) or (None, None)
+            seen[sid].update(seq_expected=sent, seq_missing=missing,
+                             rx_too_slow=too_slow)
+        return out
 
     def find_stream_by_id(self, interface, stream_id):
         with self.lock:
@@ -1150,6 +1176,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         lfilter=lfilter,
         promisc=True,
         L2socket=rx_socket,
+        session=AllThatWaits,
         started_callback=is_open.set,
     )
     try:
@@ -1202,6 +1229,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                 lfilter=lfilter,
                 promisc=True,
                 L2socket=rx_socket,
+                session=AllThatWaits,
                 started_callback=is_open.set,
             )
             rescue_sniffer.start()
@@ -1241,12 +1269,14 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             while (any(one.waits() for one in numbers.sockets)
                     and _t.monotonic() < give_up_at):
                 _t.sleep(.05)
+            numbers.not_read = any(one.waits() for one in numbers.sockets)
             rx_debug["left_out"] = numbers.left_out()
-            if rx_debug["left_out"]:
+            if numbers.too_slow():
                 logging.warning(
                     f"[RX] The receiver of '{stream_name}' on {sniff_iface} was "
-                    f"too slow for {rx_debug['left_out']} packets that came. "
-                    f"They count as lost. The DPDK receiver is faster.")
+                    f"too slow for {rx_debug['left_out'] or 'the last'} packets "
+                    f"that came. So packets of this stream that were not received "
+                    f"may not be lost. The DPDK receiver is faster.")
         except Exception as e:
             logging.debug(f"[RX Sniffer] drain: {e}")
         # Stop primary
@@ -1853,11 +1883,20 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
 # ---------------------------
 class _Batch(list, Gen):
     """Packets for sendp(). It counts those that went out: when the queue of
-    the port is full, for example, sendp() ends with an error in the middle."""
+    the port is full, for example, sendp() ends with an error in the middle.
+    After Stop it ends: a batch can take many seconds, and the receiver waits
+    only a few for what is on its way."""
     sent = 0
+
+    def __init__(self, packets, stop_event):
+        super().__init__(packets)
+        self.stop_event, self.stopped = stop_event, False
 
     def __iter__(self):
         for packet in list.__iter__(self):
+            if self.stop_event.is_set():
+                self.stopped = True
+                return
             yield from packet       # as sendp() takes them from a list
             self.sent += 1
 
@@ -2360,14 +2399,41 @@ def generate_packets(stream_data, interface, stop_event):
         nonlocal _duration_sent
         _duration_sent += n
 
+    waits_for_receiver = True
+
+    def _wait_for_receiver():
+        """The senders and the receivers share one processor. When its receiver
+        falls behind, a stream sends less instead of losing packets there.
+        True: it has waited."""
+        nonlocal waits_for_receiver
+        numbers = (stream_tracker.find_stream_by_id(interface, stream_id)
+                   or {}).get("numbers")
+        waited = False
+        if not numbers or not waits_for_receiver:
+            return waited
+        give_up_at = time.monotonic() + _WAIT_FOR_RECEIVER_S
+        while numbers.behind() > _RECEIVER_BEHIND_S and not stop_event.wait(.02):
+            waited = True
+            if time.monotonic() > give_up_at:
+                # It is busy with packets of others: that does not get better.
+                waits_for_receiver = False
+                logging.warning(
+                    f"[RX] The receiver of '{stream_name}' does not keep up. "
+                    f"The DPDK receiver is faster.")
+                break
+        return waited
+
     def _send_batch(to_send):
         nonlocal sent_numbers
-        to_send = _Batch(to_send)
+        if _wait_for_receiver() and (stop_event.is_set() or _duration_expired()):
+            return
+        to_send = _Batch(to_send, stop_event)
         try:
             # batch_size is 0 for a rate of 0.
             if to_send:
                 sendp(to_send, iface=interface, verbose=False)
-                to_send.sent = len(to_send)
+                if not to_send.stopped:
+                    to_send.sent = len(to_send)
         finally:
             if flow_tracking_enabled:
                 sent_numbers += to_send.sent

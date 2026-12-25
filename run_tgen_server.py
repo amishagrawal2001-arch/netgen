@@ -871,8 +871,10 @@ def _keep_last_counts(row):
     counted = _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
     rx_count, rx_engine = _received(
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
+    numbers = row.get("numbers")
     stream_db.set_last_counts(
-        row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine)
+        row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine,
+        rx_engine == "scapy" and bool(numbers) and numbers.too_slow())
     # For the answer to Stop and Restart: a client may not see them in the
     # statistics, because the next run has the same id.
     run = stream_db.get_stream_by_id(row["stream_id"])
@@ -2491,6 +2493,7 @@ def stream_stats():
                 "flow_tracking_enabled": bool(stream.get("flow_tracking_enabled", False)),
                 "status": actual_status,  # Use verified status
                 "tg_id": stream.get("tg_id"),
+                "rx_too_slow": bool(stream.get("rx_too_slow")),
                 "started_at": stream.get("started_at"),
                 "updated_at": stream.get("updated_at"),
                 "frame_size": frame_size,  # Add frame_size for accurate byte calculations
@@ -2567,6 +2570,7 @@ def stream_stats():
                         and not _rx_registry().counts_for(s["stream_id"])):
                     s["seq_expected"] = seen["seq_expected"]
                     s["seq_missing"] = seen["seq_missing"]
+                    s["rx_too_slow"] = seen["rx_too_slow"]
         except Exception as _seqe:
             logging.warning(f"[STATS] missing packets not known: {_seqe}")
 
