@@ -1,4 +1,8 @@
-"""What the client windows say about giving a card to DPDK and back."""
+"""What the client windows say about giving a card to DPDK and back, and that
+the guides name only what is in its menus."""
+import re
+from pathlib import Path
+
 import pytest
 
 pytest.importorskip("PyQt5")
@@ -115,3 +119,30 @@ def test_a_card_that_linux_does_not_have_is_no_success(answer, says):
     (kind, title, text), = out["boxes"]
     assert (kind, title) == ("warning", "Not Back with Linux")
     assert says in text and "Broadcom" not in text and "rmmod" not in text
+
+
+# ─────────────────────────────── the guides
+
+def test_the_guides_name_only_what_is_in_the_menu():
+    """They sent people to "Configure Hugepages", which is not there."""
+    out = client("""
+def entries(menu):
+    for action in menu.actions():
+        yield action.text().strip("★ .")
+        if action.menu():
+            yield from entries(action.menu())
+tools = next(a.menu() for a in w.menuBar().actions() if a.text().replace("&", "") == "Tools")
+dpdk = next(a.menu() for a in tools.actions() if a.text() == "DPDK")
+say(entries=list(entries(dpdk)))
+""")
+    assert "Setup DPDK" in out["entries"]
+    root = Path(__file__).resolve().parent.parent
+    named = {}
+    for path in [root / "README.md", *(root / "README_ALL").glob("*.md")]:
+        text = " ".join(path.read_text(encoding="utf-8").split())
+        for name in re.findall(r"Tools > DPDK > ((?:[A-Z]\w+ ?)+)", text):
+            named.setdefault(name.strip(), path.name)
+        for gone in ("DPDK Menu → Configure Hugepages",
+                     "DPDK Menu → Configure IOMMU"):
+            assert gone not in text, path.name
+    assert named and set(named) <= set(out["entries"]), named

@@ -39,6 +39,14 @@ def start_menu(tmp_path, monkeypatch):
     (f'{L}"a"\n{L}"${L[:-1]} b"', f'{L}"a"\n{L}"${L[:-1]} b {ON}"',
      f'{L}"a"\n{L}"${L[:-1]} b"'),
     (f"{L}quiet", f'{L}"quiet {ON}"', f"{L}quiet"),
+    # The kernel reads each of these words.
+    (f'{L}"intel_iommu=igfx_off intel_iommu=on"',
+     f'{L}"intel_iommu=igfx_off intel_iommu=on iommu=pt"',
+     f'{L}"intel_iommu=igfx_off"'),
+    (f'{L}"intel_iommu=off,sm_on iommu=soft iommu=nopt,merge"',
+     f'{L}"intel_iommu=sm_on iommu=merge {ON}"', None),
+    (f'{D}"intel_iommu=sm_on"\n{L}"iommu"',
+     f'{D}"intel_iommu=sm_on"\n{L}"iommu {ON}"', None),
 ])
 def test_only_whole_words_change(server, grub, before, on, off):  # noqa: F811
     cpu(INTEL)
@@ -78,15 +86,27 @@ def test_enable_is_true_or_false(server, grub, wrong):  # noqa: F811
     assert grub.read_text() == before and not server.host.ran("update-grub")
 
 
+def menu_with(options):
+    """The normal entry, and the one for a rescue. That one gets only the
+    options of GRUB_CMDLINE_LINUX."""
+    return "".join(f"menuentry 'Linux' {{\n\tlinux\t/vmlinuz "
+                   f"root=/dev/sda1 ro {words}\n\tinitrd\t/initrd.img\n}}\n"
+                   for words in (options, f"recovery nomodeset {ON}"))
+
+
 @pytest.mark.parametrize("options, right", [
-    ("console=ttyS0", False), (f"{ON} console=ttyS0", True)])
+    ("console=ttyS0", False), (f"{ON} console=ttyS0", True),
+    # The last word counts.
+    (f"{ON} console=ttyS0 intel_iommu=off", False),
+    (f"intel_iommu=off {ON}", True), (f"{ON} intel_iommu=igfx_off", True),
+    (f"{ON} iommu=nopt", False),
+    # This one has no way back.
+    (f"iommu=off {ON}", False)])
 def test_the_start_menu_has_the_options(
         server, grub, start_menu, options, right):  # noqa: F811
-    """A file in /etc/default/grub.d can replace the line."""
+    """A file in /etc/default/grub.d can replace the line, or add to it."""
     cpu(INTEL)
-    start_menu.write_text("menuentry 'Linux' {\n"
-                          f"\tlinux\t/vmlinuz root=/dev/sda1 ro {options}\n"
-                          "\tinitrd\t/initrd.img\n}\n")
+    start_menu.write_text(menu_with(options))
     code, answer = iommu(server, enable=True)
     assert (code, answer["success"]) == ((200, True) if right else (500, False))
     if not right:
@@ -95,6 +115,43 @@ def test_the_start_menu_has_the_options(
                 if c[0] in ("cp", "update-grub")] == [
             ["cp"], ["update-grub"], ["cp"], ["update-grub"]]
         assert not admin_status.reboot_reasons()
+
+
+@pytest.mark.parametrize("options, right", [
+    ("console=ttyS0", True), (f"console=ttyS0 {ON}", False),
+    ("intel_iommu=on intel_iommu=off", True), ("iommu=pt", True)])
+def test_what_is_called_off_is_off_in_the_start_menu(
+        server, grub, start_menu, options, right):  # noqa: F811
+    cpu(INTEL)
+    grub.write_text(f'{L}"{ON}"\n')
+    start_menu.write_text(menu_with(options))
+    code, answer = iommu(server, enable=False)
+    assert (code, answer["success"]) == ((200, True) if right else (500, False))
+    if not right:
+        assert "would still be switched on" in answer["error"]
+        assert "grub.d" in answer["error"] and "by hand" in answer["error"]
+        assert not admin_status.reboot_reasons()
+
+
+@pytest.mark.parametrize("name, words, does", [
+    ("amd_iommu=on", "amd_iommu=off amd_iommu=on", False),
+    ("amd_iommu=on", "amd_iommu=on amd_iommu=fullflush", True),
+    ("intel_iommu=on", "intel_iommu=off intel_iommu=on", True),
+    ("intel_iommu=on", "my_intel_iommu=on", False)])
+def test_what_the_kernel_makes_of_the_options(name, words, does):
+    assert grub_iommu.in_effect(words.split(), name) == does
+
+
+def test_what_a_later_word_switched_off_is_not_the_fault_of_the_bios(
+        server, grub):  # noqa: F811
+    cpu(INTEL)
+    put(admin_status.PROC_CMDLINE, f"ro {ON} console=ttyS0 intel_iommu=off\n")
+    state = admin_status.iommu_state()
+    assert not state["requested"] and "BIOS" not in state["details"]
+    # The options in the file are right now, but they need a reboot.
+    grub.write_text(f'{L}"{ON}"\n')
+    answer = iommu(server, enable=True)[1]
+    assert (answer["success"], answer["reboot_needed"]) == (True, True)
 
 
 def test_options_with_more_behind_them_are_running(server, grub):  # noqa: F811

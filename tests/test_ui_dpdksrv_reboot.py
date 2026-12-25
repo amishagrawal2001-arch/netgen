@@ -77,8 +77,15 @@ def permanent_mac(name):
 
 
 if __name__ == "__main__":''')
-        r = subprocess.run(["python3", "-c", text], capture_output=True,
-                           text=True, timeout=30)
+        # `ip` says what is in the file "defaults", and nothing without it.
+        (tmp_path / "bin").mkdir(exist_ok=True)
+        ip = tmp_path / "bin/ip"
+        ip.write_text(f'#!/bin/sh\n[ "$1" = -6 ] || cat "{tmp_path}/defaults"\n')
+        ip.chmod(0o755)
+        r = subprocess.run(
+            ["python3", "-c", text], capture_output=True, text=True,
+            timeout=30, env={**os.environ, "PATH": (
+                f"{tmp_path}/bin:{os.environ['PATH']}")})
         assert "Traceback" not in r.stderr, r.stderr
         return (bound.read_text().split() if bound.exists() else [],
                 [b["pci"] for b in json.loads(registry.read_text())["binds"]],
@@ -94,6 +101,40 @@ SAME = {"mac": MAC, "vendor": "0x8086", "device": "0x1572"}
 def test_the_same_card_goes_back_to_dpdk(boot, saved):
     """{} is what older versions saved."""
     assert boot(**saved)[:2] == (["--force", "--bind=vfio-pci", CARD], [CARD])
+
+
+def test_a_card_that_linux_has_set_up_goes_back_to_dpdk_too(boot, tmp_path):
+    """The network settings of the server have an address for it."""
+    (tmp_path / "routes").write_text("")
+    _args, kept, said = boot(**SAME)
+    assert (boot.device / "driver").resolve().name == "vfio-pci"
+    assert kept == [CARD] and "ok=1 failed=0" in said
+
+
+@pytest.mark.parametrize("driver", ["igb", ""])
+def test_a_card_that_dpdk_did_not_get_is_no_success(boot, tmp_path, driver):
+    (tmp_path / "gets").write_text("igb")
+    if not driver:
+        os.remove(tmp_path / "gets")
+        text = (tmp_path / "dpdk-devbind.py").read_text()
+        (tmp_path / "dpdk-devbind.py").write_text(
+            "\n".join(text.splitlines()[:2]))
+    _args, kept, said = boot(**SAME)
+    assert kept == [CARD] and "ok=0 failed=1" in said
+    assert f"FAILED {CARD}" in said
+    assert f"its driver is {driver or 'none'}" in said
+
+
+@pytest.mark.parametrize("route, taken", [
+    ("default via 192.0.2.1 dev eth0 proto static metric 500", False),
+    ("default via 192.0.2.1 dev eth9 proto static", True),
+    ("default via fe80::9 dev eth0 proto ra metric 100", True)])
+def test_the_way_to_the_server_stays_with_linux(boot, tmp_path, route, taken):
+    """The network settings changed after the bind."""
+    (tmp_path / "defaults").write_text(route + "\n")
+    args, kept, said = boot(**SAME)
+    assert (args != [], kept) == (taken, [CARD])
+    assert ("default route goes over it now" in said) != taken
 
 
 def test_a_card_of_a_virtual_machine_is_found(boot):
