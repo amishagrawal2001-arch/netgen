@@ -28,7 +28,6 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 
-SRC_PERF = (REPO / "utils" / "rdma_perf.py").read_text()
 SRC_SERVER = (REPO / "run_tgen_server.py").read_text()
 SRC_DLG = (REPO / "widgets" / "rdma_blast_flow_dialog.py").read_text()
 
@@ -36,38 +35,20 @@ SRC_DLG = (REPO / "widgets" / "rdma_blast_flow_dialog.py").read_text()
 # ───── Layer 2: server cpu_pin + numa_pin ────────────────────────────────
 
 
-def test_perftest_spawn_supports_cpu_pin():
-    """start_perftest pulls cpu_pin from opts and wraps the
-    command in `taskset -c <N>` before subprocess.Popen."""
-    assert 'cpu_pin = opts.get("cpu_pin")' in SRC_PERF
-    assert '"taskset", "-c", str(int(cpu_pin))' in SRC_PERF
+def test_a_worker_is_bound_to_its_cpu_and_node(monkeypatch):
+    """numactl does both. With taskset in front it came last, and opened
+    all CPUs of the node again."""
+    from utils import rdma_perf
+    monkeypatch.setattr(rdma_perf.shutil, "which", lambda name: f"/usr/bin/{name}")
 
-
-def test_perftest_spawn_supports_numa_pin():
-    """numa_pin → `numactl --cpunodebind=<N> --membind=<N>`."""
-    assert 'numa_pin = opts.get("numa_pin")' in SRC_PERF
-    assert 'f"--cpunodebind={int(numa_pin)}"' in SRC_PERF
-    assert 'f"--membind={int(numa_pin)}"' in SRC_PERF
-
-
-def test_pin_order_numactl_then_taskset():
-    """Composition order: `numactl … -- taskset -c <N> perftest …`.
-    numactl is the outermost wrapper because it constrains the
-    set of CPUs/memory nodes; taskset further narrows to ONE
-    specific core within that set."""
-    # numa_pin wrapping happens BEFORE cpu_pin wrapping in the
-    # source — so cpu_pin ends up as the OUTER (leftmost) wrapper
-    # at runtime. That's what we want (taskset first, then
-    # numactl pinned by it).
-    perf = SRC_PERF
-    # Both blocks present in the start_perftest function body.
-    assert 'if numa_pin is not None:' in perf
-    assert 'if cpu_pin is not None:' in perf
-    numa_pos = perf.index('if numa_pin is not None:')
-    cpu_pos = perf.index('if cpu_pin is not None:')
-    # numa_pin wrapper installed first → taskset prepended after =
-    # taskset is the leftmost (outermost) argv prefix at exec time.
-    assert numa_pos < cpu_pos
+    def bound(**opts):
+        return rdma_perf._bound_to_cpu(["perftest"], opts)[0]
+    assert bound(cpu_pin=3, numa_pin=1) == [
+        "numactl", "--physcpubind=3", "--membind=1", "--", "perftest"]
+    assert bound(numa_pin=1) == [
+        "numactl", "--cpunodebind=1", "--membind=1", "--", "perftest"]
+    assert bound(cpu_pin=3) == ["taskset", "-c", "3", "perftest"]
+    assert bound() == ["perftest"]
 
 
 # ───── Layer 2: host_info helper + route ─────────────────────────────────

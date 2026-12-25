@@ -764,7 +764,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             "Query the server's NUMA topology, find the HCA's "
             "home node, and set Parallel workers = number of CPU "
             "cores on that node. Workers run with "
-            "`numactl --cpunodebind --membind taskset -c <core>` "
+            "`numactl --physcpubind=<core> --membind=<node>` "
             "so CPU, RAM, and PCIe path all align with the HCA."
         )
         self._max_bw_btn.clicked.connect(self._on_max_bw_clicked)
