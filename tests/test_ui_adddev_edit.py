@@ -81,10 +81,11 @@ def test_a_dhcp_server_gets_no_route_and_no_address():
     SERVER = dict(dhcp_mode="server", protocols=["DHCP"])
     has(SERVERS[0], row("a1", vlan="1", dhcp_config=V4, **SERVER, **NO_IPV6),
         row("a2", vlan="2", dhcp_config=V6, **SERVER),
-        row("a3", vlan="3", dhcp_config=dict(V4, gateway_route=["10.0.1.0/24"]), **SERVER, **NO_IPV6))
+        row("a3", vlan="3", dhcp_config=dict(V4, gateway_route=["10.0.1.0/24", "10.0.4.0/24"]), **SERVER, **NO_IPV6))
     ''')
     assert out["said"] == [["Device Updated"]] * 3
-    assert out["routes"] == [[], ["10.0.1.0/24"]]
+    # With two routes nothing could be saved: "not a valid CIDR"
+    assert out["routes"] == [[], ["10.0.1.0/24", "10.0.4.0/24"]]
     assert out["address"] == "" and out["ipv6"] == "2001:db8::1"
 
 

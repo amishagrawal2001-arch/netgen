@@ -606,7 +606,7 @@ class AddDeviceDialog(QDialog):
         self.dhcp_gateway_route_input = self._line_edit("172.16.30.0/24", "172.16.30.0/24")
         self._put(pool, 2, 1, "Gateway route", self.dhcp_gateway_route_input,
                   "The network that the device reaches through its gateway or the relay, "
-                  "usually the one of the pool. Empty: no such route.")
+                  "usually the one of the pool. Several: with commas. Empty: no such route.")
         self.dhcp_relay_return_hop_input = self._line_edit("", "172.16.30.1")
         self._put(pool, 3, 0, "Relay return hop", self.dhcp_relay_return_hop_input,
                   "For clients in another network, whose requests come through a relay agent "
@@ -2455,13 +2455,13 @@ class AddDeviceDialog(QDialog):
                         f"(start='{v4_pool_start}', end='{v4_pool_end}').",
                     )
                     return
-            if v4_gw_route:
+            for route in filter(None, map(str.strip, v4_gw_route.replace(";", ",").split(","))):
                 try:
-                    ipaddress.ip_network(v4_gw_route, strict=False)
+                    ipaddress.ip_network(route, strict=False)
                 except ValueError as exc:
                     self._refuse(
                         self.dhcp_gateway_route_input, "Validation Error",
-                        f"DHCP IPv4 Gateway Route '{v4_gw_route}' is not a "
+                        f"DHCP IPv4 Gateway Route '{route}' is not a "
                         f"valid CIDR: {exc}",
                     )
                     return
