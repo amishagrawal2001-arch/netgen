@@ -75,7 +75,7 @@ def test_opts_defaults_when_only_peer_set():
         {"rdma": {"peer_addr": "10.0.0.2"}}
     )
     assert opts["peer_addr"] == "10.0.0.2"
-    assert opts["device"] == "mlx5_0"
+    assert opts["device"] is None       # there is no TX port that has one
     assert opts["ib_port"] == 1
     assert opts["msg_size"] == 65536
     assert opts["qp_count"] == 1

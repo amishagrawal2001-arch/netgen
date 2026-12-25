@@ -24,10 +24,11 @@ from PyQt5.QtWidgets import QShortcut
 from utils.stream_input import (
     LARGEST_FRAME, SMALLEST_FRAME,
     hex_bytes, validate_mac, is_zero_mac,
-    validate_ipv4, validate_ipv6,
+    validate_ipv4, validate_ipv6, validate_host,
     validate_frame_sizes, validate_hex_number, validate_labels,
 )
 from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
+from utils.rdma_stream_engine import peer_command, split_peer
 from utils.stream_hints import frame_text, pps_of, rate_text, these
 from utils.stream_ports import (
     BROADCAST, NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
@@ -41,6 +42,7 @@ from widgets.scroll_body import in_scroll_area
 
 MOST_IN_A_ROW = 65536       # addresses, ports or queue pairs of one stream that counts
 WARN_STYLE = "color: #c2680c; font-size: 11px;"    # on light and on dark
+PERFTEST_PORT = "18515"      # where perftest waits when nobody says -p
 ENGINE_NAMES = {"scapy": "Scapy", "dpdk": "DPDK", "rdma": "RDMA"}
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
 _LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; border-radius: 2px; padding: 0 1px; }"
@@ -2846,9 +2848,9 @@ curl -X POST http://tg-a:5050/api/rdma/perftest/start \
 #     "job_id":"&lt;uuid&gt;",
 #     "handshake_id":"&lt;HID&gt;",
 #     "listen_addr":"10.0.0.1",
-#     "listen_port":18515,
+#     "listen_port":19000,
 #     "tool":"/usr/bin/ib_send_bw",
-#     "cmd":["/usr/bin/ib_send_bw","-p","18515","-d","mlx5_0",...],
+#     "cmd":["/usr/bin/ib_send_bw","-p","19000","-d","mlx5_0",...],
 #     "record":{ ... } }
 
 # Step 2 — start the client-side perftest on TG-B, pointing at TG-A.
@@ -2859,7 +2861,7 @@ curl -X POST http://tg-b:5050/api/rdma/perftest/start \
     \"test\":\"send_bw\",
     \"device\":\"mlx5_0\",
     \"peer_addr\":\"10.0.0.1\",
-    \"listen_port\":18515,
+    \"listen_port\":19000,
     \"msg_size\":65536,
     \"duration\":30,
     \"gid_index\":3,
@@ -2872,7 +2874,9 @@ curl -X POST http://tg-b:5050/api/rdma/perftest/start \
 <table>
   <tr><th>Field</th><th>Type</th><th>Notes</th></tr>
   <tr><td><code>role</code></td><td>"server" | "client" (required)</td>
-      <td>Client requires <code>peer_addr</code>.</td></tr>
+      <td>Client requires <code>peer_addr</code> and
+          <code>listen_port</code>. A server half serves one test. It ends
+          by itself when no client comes within 5 minutes.</td></tr>
   <tr><td><code>test</code></td><td>str (required)</td>
       <td>One of: <code>send_bw / write_bw / read_bw / send_lat /
           write_lat / read_lat / atomic_bw / atomic_lat</code>.</td></tr>
@@ -2882,22 +2886,29 @@ curl -X POST http://tg-b:5050/api/rdma/perftest/start \
   <tr><td><code>ib_port</code></td><td>int (default 1)</td>
       <td>Physical port on the HCA.</td></tr>
   <tr><td><code>peer_addr</code></td><td>str (client only)</td>
-      <td>IP of the server-side perftest.</td></tr>
+      <td>IP address or name of the server-side perftest.</td></tr>
   <tr><td><code>listen_port</code></td><td>int</td>
-      <td>perftest's <code>-p</code> control port. Server allocates
-          from 18515 up when omitted.</td></tr>
+      <td>perftest's <code>-p</code> control port. Required for a client:
+          the port in the answer of its server half. For a server half a
+          free one from 19000 to 19999 is taken when omitted; one that is
+          in use gives 409.</td></tr>
+  <tr><td><code>ipv6</code></td><td>bool (server only)</td>
+      <td>The client comes over IPv6.</td></tr>
   <tr><td><code>msg_size</code></td><td>int (bytes)</td>
       <td>Per-op payload (<code>-s</code>). Default 65536.</td></tr>
   <tr><td><code>qp_count</code></td><td>int</td>
       <td>Parallel QPs (<code>-q</code>). >1 changes BW row to per-QP totals.</td></tr>
   <tr><td><code>duration</code></td><td>int (sec)</td>
       <td><code>-D</code>. Mutually exclusive with
-          <code>iterations</code>; duration wins.</td></tr>
-  <tr><td><code>iterations</code></td><td>int</td>
-      <td><code>-n</code>. Used only when duration is absent.</td></tr>
-  <tr><td><code>mtu</code></td><td>int 1..5</td>
-      <td>perftest <code>-m</code> encoding: 1=256B, 2=512, 3=1024,
-          4=2048, 5=4096.</td></tr>
+          <code>iterations</code>; duration wins. A latency test does not
+          use it.</td></tr>
+  <tr><td><code>iterations</code></td><td>int, at least 5</td>
+      <td><code>-n</code>. Used when duration is absent, and by a latency
+          test (10000 when omitted).</td></tr>
+  <tr><td><code>mtu</code></td><td>int</td>
+      <td><code>-m</code>, in bytes: 256, 512, 1024, 2048 or 4096, or 1 to 5
+          for these. When the port has less, perftest takes that, and
+          <code>final_mtu_bytes</code> says it.</td></tr>
   <tr><td><code>tx_depth</code></td><td>int</td>
       <td>TX queue depth (<code>-t</code>). Default 128.</td></tr>
   <tr><td><code>gid_index</code></td><td>int</td>
@@ -2915,7 +2926,10 @@ curl -X POST http://tg-b:5050/api/rdma/perftest/start \
   <tr><td><code>note</code></td><td>str</td>
       <td>Operator label stored on the handshake record.</td></tr>
   <tr><td><code>perf_extra</code></td><td>str | [str]</td>
-      <td>Escape hatch — appended verbatim to argv. Use sparingly.</td></tr>
+      <td>More options for perftest. Only those that change how it tests,
+          such as <code>-T</code>, <code>-S</code>, <code>-R</code>,
+          <code>-l</code>, <code>--rate_limit</code> or
+          <code>--use_cuda</code>; others give 400.</td></tr>
 </table>
 
 <h3>28d. Poll a job's live stats</h3>
@@ -2927,7 +2941,7 @@ curl -X POST http://tg-b:5050/api/rdma/perftest/start \
 #     "job_id":"...", "handshake_id":"...",
 #     "role":"server", "test":"send_bw",
 #     "tool":"/usr/bin/ib_send_bw",
-#     "device":"mlx5_0", "ib_port":1, "listen_port":18515,
+#     "device":"mlx5_0", "ib_port":1, "listen_port":19000,
 #     "running": true,
 #     "started_at": 1717440000.0,
 #     "finished_at": null,
@@ -2942,7 +2956,10 @@ curl -X POST http://tg-b:5050/api/rdma/perftest/start \
 #     // For _lat tests instead:
 #     "final_lat_min_us":  null, "final_lat_avg_us": null,
 #     "final_lat_max_us":  null, "final_lat_p99_us": null,
-#     "stdout_tail": [ ... last 5000 lines, capped ... ],
+#     "final_mtu_bytes": 1024,
+#     "stopped": false,           // true: somebody ended it, no failure
+#     "warning": null,            // e.g. numactl is missing
+#     "stdout_tail": [ ... at most 5000 lines ... ],
 #     "error": null
 # }}</pre>
 
@@ -4005,8 +4022,9 @@ populated with all per-port state badges.</p>
   <li>For two-TG RoCEv2: an IPv4 subnet must be configured on the
       RDMA NICs and reachable both ways. <code>ping</code> the peer
       first. perftest exchanges QP info over a TCP socket on its
-      <code>-p</code> port (default 18515; netgen allocates upward
-      per concurrent job).</li>
+      <code>-p</code> port. Netgen takes a free one from 19000 to 19999
+      for each test, so a firewall between the servers must let these
+      through.</li>
 </ol>
 
 <h3>A — Ad-hoc benchmark (Blast a RDMA Flow)</h3>
@@ -4029,26 +4047,26 @@ record dropped on Stop with <code>forget_pair=true</code>).</p>
 <ol>
   <li>Add Stream → Engine tab → set <b>Send with</b> to
       <code>RDMA (perftest)</code>.</li>
-  <li>RDMA params group becomes visible below — fill <b>device</b>
-      (e.g. <code>mlx5_3</code>), <b>peer address</b> (server-side
-      TG's IP from the GID list in Devices view), test type, msg
-      size, QP count, duration, GID index.</li>
-  <li>Start a perftest <b>server</b> on the peer first (via Blast a
-      RDMA Flow with role=server, or via another RDMA stream on the
-      peer TG).</li>
+  <li>Enter the <b>peer address</b> and the <b>peer port</b> where
+      perftest waits. The <b>device</b> can stay empty: then the card
+      of the TX port sends. <b>GID index</b> Automatic takes the RoCE v2
+      address from which the peer is reached.</li>
+  <li>Start perftest on the peer first. The window shows the command,
+      such as <code>ib_send_bw -p 18515 -s 65536 -D 30
+      --report_gbits</code>. It serves one test and ends with it, so
+      start it again before the next Start.
+      <b>Blast a RDMA Flow</b> starts both ends by itself.</li>
   <li>Start your RDMA stream. The Streams-tab Engine column renders
       it in <b>purple</b> as <code>RDMA Send</code> / <code>RDMA Write</code> /
       <code>RDMA ReadL</code> etc. (distinct from DPDK blue).
       <code>Tools → RDMA → RDMA Jobs…</code> shows the pairing tagged
       <code>stream:&lt;your-stream-id&gt;</code>.</li>
 </ol>
-<p class="muted">Limitations of the per-stream RDMA path:
-  perftest reports terminal-style stats only (no per-packet TX
-  counter), so the Streams-tab TX bytes/sec shows polled bytes
-  synthesised from perftest's data row, refreshed every 2 s — not
-  real-time per-frame data like Scapy/DPDK streams. Latency tests
-  report min / avg / p99 in the Live-stats panel of Blast a RDMA
-  Flow (not the Streams-tab row).</p>
+<p class="muted">perftest tells its result only at its end. Until then
+  the stream table shows "—" for the rates; after that, the average rate
+  or latency and the number of messages, or why the test failed. Protocols,
+  size, rate and duration of the stream itself are not used, and loss is
+  not measured. An RDMA stream sends from one port.</p>
 
 <h3>Common pitfalls + which GUI signal surfaces them</h3>
 <table>
@@ -4071,24 +4089,28 @@ record dropped on Stop with <code>forget_pair=true</code>).</p>
           <code>&lt;tool&gt; --version</code> which returns nothing on
           newer perftest builds</td>
       <td>Upgrade client wheel to v0.3.13+ (adds dpkg/rpm/apk fallback)</td></tr>
-  <tr><td>BW reads as 0 mid-test</td>
-      <td>MTU mismatch — picked MTU &gt; <code>active_mtu</code></td>
-      <td>Devices view shows real <code>active_mtu</code> per port
-          (v0.3.13+); pick smaller</td></tr>
+  <tr><td>The result says a smaller MTU than chosen</td>
+      <td>The port has a smaller <code>active_mtu</code>, and perftest
+          takes that one</td>
+      <td>Raise the MTU of the cards and the switch, if you need more</td></tr>
+  <tr><td>Error: <code>"Couldn't connect to …"</code></td>
+      <td>No perftest server waits on the peer. It serves one test and
+          ends with it</td>
+      <td>Start it on the peer, then start the stream again</td></tr>
   <tr><td>Error: <code>"Unable to perform connection"</code></td>
-      <td>Wrong GID index for the link_layer</td>
-      <td>Default 3 = RoCEv2-IPv4 on Mellanox; try 1 (RoCEv1) or
-          0 (InfiniBand)</td></tr>
+      <td>Wrong GID index, or not the same kind on both ends</td>
+      <td>RDMA Devices lists the index, type and address of each GID.
+          Take RoCE v2 with an address of the same network on both
+          ends</td></tr>
   <tr><td>Error: <code>"Failed to modify QP to RTR"</code></td>
       <td>Peer not reachable at L2/L3/RoCEv2 layer (lab-confirmed
           on cross-subnet test)</td>
       <td><code>ping</code> the peer; fix routing or use a peer on
           the same subnet</td></tr>
-  <tr><td>Start fails with <code>"Address already in use"</code></td>
-      <td>Another perftest already bound to that <code>-p</code> port
-          (raw shell launch, not via netgen)</td>
-      <td>Stop the stray process or let netgen allocate a different
-          port (allocator runs from 18515 upward)</td></tr>
+  <tr><td>Start fails with <code>"Port … is in use on this server"</code></td>
+      <td>Something else waits on the port that was asked for</td>
+      <td>Take another one, or none: then netgen takes a free one from
+          19000 to 19999</td></tr>
 </table>
 
 <h2>Help &amp; reference</h2>
@@ -5308,21 +5330,24 @@ instead of waiting for the end-of-test summary).</p>
           <code>--duration</code> without sample intervals. Real
           measurement; not a bug.</td></tr>
   <tr><td><code>Unable to perform connection</code> from perftest</td>
-      <td>Wrong GID index. Check
-          <code>show_gids &lt;device&gt;</code> on the TG —
-          RoCEv2-IPv4 is typically index 3; IPv6 is 4; native IB is 0.</td></tr>
-  <tr><td><code>device or resource busy</code> on start</td>
-      <td>Listen port collision. Bump <b>Base port</b> in the Topology
-          dialog, or close any leftover Blast dialogs that may have
-          orphaned their listen port. <b>Tools → RDMA → RDMA Jobs…</b>
-          shows active perftest processes.</td></tr>
+      <td>Wrong GID index, or not the same kind on both ends.
+          <b>Tools → RDMA → RDMA Devices…</b> lists the index, type and
+          address of each GID. Take RoCE v2 with an address of the same
+          network on both ends.</td></tr>
+  <tr><td><code>Port … is in use on this server</code></td>
+      <td>Something else waits there. Choose another <b>Base port</b> in
+          the Topology dialog. <b>Tools → RDMA → RDMA Jobs…</b> shows the
+          tests that run.</td></tr>
+  <tr><td><code>Timed out: no client connected</code></td>
+      <td>The server half waited for its client and was ended, after
+          5 minutes or, for a longer test, one minute more than its
+          duration. Start both halves again.</td></tr>
   <tr><td>Topology pair shows <code>FAILED: client start failed</code></td>
       <td>Server-side perftest started but the client couldn't reach
           it. Check connectivity (plain ping the server TG's host),
           firewall on listen_port, GID index match.</td></tr>
   <tr><td>BW &lt; expected line rate</td>
-      <td>Check active_mtu (must be ≥ message size for inline ops);
-          check QP count (1 may be CPU-bound — try 2-16); check the
+      <td>Check the MTU that the result names; check QP count (1 may be CPU-bound — try 2-16); check the
           link layer is what you expect (Ethernet/RoCE vs InfiniBand
           via the device combo label).</td></tr>
 </table>
@@ -6074,21 +6099,20 @@ class AddStreamDialog(QDialog):
         ]:
             self.rdma_test_combo.addItem(label, tid)
         self._put(grid, 0, 0, "Test", self.rdma_test_combo,
-                  "The stream starts the client of perftest. Start its server on the peer first: "
-                  "Tools → RDMA → Blast a RDMA Flow with role=server.")
+                  "What the client of perftest measures. Its server must wait on the peer.")
+        self.rdma_device_field = QLineEdit()
+        self.rdma_device_field.setPlaceholderText("that of the TX port")
+        self._put(grid, 0, 1, "Device", self.rdma_device_field,
+                  "The RDMA card that sends (-d), such as mlx5_0. Empty: that of the TX port. "
+                  "Tools → RDMA → RDMA Devices lists them.")
         self.rdma_peer_field = QLineEdit("")
-        self.rdma_peer_field.setPlaceholderText("10.0.0.2 (server-side IP)")
-        self._put(grid, 0, 1, "Peer address", self.rdma_peer_field,
-                  "The IP address where the server of perftest runs.")
-        self.rdma_device_field = QLineEdit("mlx5_0")
-        self.rdma_device_field.setPlaceholderText("mlx5_0")
-        self._put(grid, 1, 0, "Device", self.rdma_device_field,
-                  "The RDMA card that sends (-d). Tools → RDMA → RDMA Devices lists them.")
-        self.rdma_gid_index_spin = QSpinBox()
-        self.rdma_gid_index_spin.setRange(0, 255)
-        self.rdma_gid_index_spin.setValue(3)
-        self._put(grid, 1, 1, "GID index", self.rdma_gid_index_spin,
-                  "Which address of the card is used (-x).")
+        self.rdma_peer_field.setPlaceholderText("e.g. 10.0.0.2")
+        self._put(grid, 1, 0, "Peer address", self.rdma_peer_field,
+                  "The IP address or the name of the server where perftest waits.")
+        self.rdma_port_field = QLineEdit(PERFTEST_PORT)
+        self.rdma_port_field.setValidator(WholeNumber(1, 65535))
+        self._put(grid, 1, 1, "Peer port", self.rdma_port_field,
+                  f"The TCP port where perftest waits there (-p). {PERFTEST_PORT} is its usual one.")
         self.rdma_msg_size_spin = QSpinBox()
         self.rdma_msg_size_spin.setRange(2, 16 * 1024 * 1024)
         self.rdma_msg_size_spin.setSingleStep(1024)
@@ -6109,11 +6133,29 @@ class AddStreamDialog(QDialog):
         self.rdma_duration_spin.setValue(30)
         self.rdma_duration_spin.setSuffix(" sec")
         self._put(grid, 3, 0, "Duration", self.rdma_duration_spin, "How long the test runs (-D).")
+        self.rdma_gid_index_spin = QSpinBox()
+        self.rdma_gid_index_spin.setRange(-1, 255)
+        self.rdma_gid_index_spin.setSpecialValueText("Automatic")
+        self.rdma_gid_index_spin.setValue(-1)
+        self._put(grid, 3, 1, "GID index", self.rdma_gid_index_spin,
+                  "Which address of the card is used (-x). Automatic: the one from which "
+                  "the peer is reached, with RoCE v2.")
         self.rdma_bidir_check = QCheckBox("Both directions")
         self.rdma_bidir_check.setToolTip("The peer sends as well (-b).")
-        grid.addWidget(self.rdma_bidir_check, 3, 4)
+        grid.addWidget(self.rdma_bidir_check, 4, 1)
+        self._rdma_peer_hint = self._hint()
+        self._rdma_peer_hint.setTextFormat(Qt.PlainText)
+        self._rdma_peer_hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        grid.addWidget(self._rdma_peer_hint, 5, 1, 1, 4)
+        # A latency test sends a number of messages, one after the other.
+        self.rdma_test_combo.currentIndexChanged.connect(self._show_what_the_test_takes)
         layout.addWidget(self.rdma_params_group)
-    
+
+    def _show_what_the_test_takes(self, _index=0):
+        rate = self.rdma_test_combo.currentData().endswith("_bw")
+        for one in (self.rdma_qp_count_spin, self.rdma_duration_spin, self.rdma_bidir_check):
+            one.setEnabled(rate)
+
     def _show_tx_cores(self, number):
         """0 is Automatic. Another number than those in the list, from the API
         for example, gets its place there."""
@@ -6222,7 +6264,8 @@ class AddStreamDialog(QDialog):
         cannot, left_out = self._dpdk_says(stream)
         held = self._names([port for port in ports if port in self._ports._with_dpdk])
         self._say(self._engine_hint, *(
-            ("RDMA sends a test of its own: protocols, size and rate of this stream are not used.",)
+            ("RDMA sends a test of its own: protocols, size, rate and duration of this "
+             "stream are not used, and loss is not measured.",)
             if engine == "rdma" else
             (f"DPDK has {these(held)}, so Scapy can't send there. "
              + ("Unbind the card." if cannot else "Choose DPDK here, or unbind the card."), True)
@@ -6235,6 +6278,11 @@ class AddStreamDialog(QDialog):
             (f"DPDK does not send: {', '.join(left_out)}.", True) if left_out else
             ("DPDK sends UDP over IPv4. Scapy sends the stream if DPDK cannot.",)))
         self._refresh_dpdk_readiness_banner()
+        if engine == "rdma":
+            self._rdma_peer_hint.setText(
+                "The peer must wait first, and it waits for one test. Run there, with -d and -x "
+                f"for its card:\n{peer_command(stream['rdma'])}\n"
+                "Tools → RDMA → Blast a RDMA Flow starts both ends by itself.")
 
         kind, value, size = self._rate()
         by_dpdk = engine == "dpdk" and not cannot
@@ -7756,6 +7804,8 @@ class AddStreamDialog(QDialog):
         # On the tab, because a template chooses it while another one is open.
         self.tabs.setTabText(self._engine_tab, "Engine: " + ENGINE_NAMES[engine])
         self._refresh_hints()
+        if hasattr(self, "_checks"):
+            self._mark_wrong()
         # v0.5.110: MAC-mismatch chip is engine-conditional —
         # only DPDK shows it (Scapy goes through AF_PACKET which
         # the kernel rewrites). Recheck whenever the engine flips.
@@ -8009,6 +8059,11 @@ class AddStreamDialog(QDialog):
         def bits(count):
             return lambda _field: lambda text: validate_hex_number(text, count)
 
+        def host(_field):
+            return lambda text: None if split_peer(text)[1] == "" and validate_host(text) is None else (
+                "is empty. Enter the address where perftest waits." if not text.strip() else
+                "must be an IP address or the name of a server. The port has a field of its own.")
+
         for name, attr, check in [
             ("Frame size", "frame_size", lambda field: lambda _text: validate_frame_sizes(size(field), None, None)),
             ("Frame size", "frame_min", lambda field: lambda _text: validate_frame_sizes(
@@ -8076,6 +8131,8 @@ class AddStreamDialog(QDialog):
             ("Bit Rate (Mbps)", "stream_bit_rate", number),
             ("Load (%)", "stream_load_percentage", number),
             ("Duration (Seconds)", "stream_duration_field", number),
+            ("RDMA peer address", "rdma_peer_field", host),
+            ("RDMA peer port", "rdma_port_field", number),
         ]:
             field = getattr(self, attr) if isinstance(attr, str) else attr
             self._checks.append((name, field, check(field)))
@@ -8283,9 +8340,12 @@ class AddStreamDialog(QDialog):
                 if ti >= 0:
                     self.rdma_test_combo.setCurrentIndex(ti)
                 if hasattr(self, "rdma_device_field"):
-                    self.rdma_device_field.setText(str(rdma_cfg.get("device", "mlx5_0")))
+                    self.rdma_device_field.setText(str(rdma_cfg.get("device") or ""))
                 if hasattr(self, "rdma_peer_field"):
-                    self.rdma_peer_field.setText(str(rdma_cfg.get("peer_addr", "")))
+                    peer, port = split_peer(rdma_cfg.get("peer_addr"))
+                    self.rdma_peer_field.setText(peer)
+                    self.rdma_port_field.setText(str(
+                        port or rdma_cfg.get("listen_port") or rdma_cfg.get("peer_port") or PERFTEST_PORT))
                 if hasattr(self, "rdma_msg_size_spin"):
                     try:
                         self.rdma_msg_size_spin.setValue(int(rdma_cfg.get("msg_size", 65536)))
@@ -8303,7 +8363,7 @@ class AddStreamDialog(QDialog):
                         pass
                 if hasattr(self, "rdma_gid_index_spin"):
                     try:
-                        self.rdma_gid_index_spin.setValue(int(rdma_cfg.get("gid_index", 3)))
+                        self.rdma_gid_index_spin.setValue(int(rdma_cfg.get("gid_index", 3 if rdma_cfg else -1)))
                     except (TypeError, ValueError):
                         pass
                 if hasattr(self, "rdma_bidir_check"):
@@ -9370,8 +9430,9 @@ class AddStreamDialog(QDialog):
         if engine == "rdma" and hasattr(self, "rdma_test_combo"):
             rdma_cfg = {
                 "test":         self.rdma_test_combo.currentData() or "send_bw",
-                "device":       self.rdma_device_field.text().strip() or "mlx5_0",
+                "device":       self.rdma_device_field.text().strip(),
                 "peer_addr":    self.rdma_peer_field.text().strip(),
+                "peer_port":    self.rdma_port_field.text().strip(),
                 "msg_size":     int(self.rdma_msg_size_spin.value()),
                 "qp_count":     int(self.rdma_qp_count_spin.value()),
                 "duration":     int(self.rdma_duration_spin.value()),

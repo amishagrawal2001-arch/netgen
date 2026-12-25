@@ -96,8 +96,9 @@ def test_a_stream_that_can_not_work_is_refused(api, rdma, why):
     assert api.perftest.starts() == [] and api.scapy == []
 
 
-def test_a_peer_that_does_not_wait_is_no_start(api):
+def test_a_peer_that_does_not_wait_is_no_start(api, monkeypatch):
     """The user was told that the stream had started."""
+    monkeypatch.setattr(rdma_stream_engine, "_START_SECS", 10)      # until it has ended
     port = free_port()
     status, said = start(api, stream(listen_port=port))
     assert status == 409 and said["started_streams"] == []

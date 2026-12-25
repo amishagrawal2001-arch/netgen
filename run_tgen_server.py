@@ -3345,7 +3345,7 @@ def _sending_engine(stream_data, interface):
     Start. Raises ValueError, with a text for the user, when none can."""
     from utils.rdma_stream_engine import rdma_compatibility_check, should_use_rdma
     if should_use_rdma(stream_data):
-        why = rdma_compatibility_check(stream_data)
+        why = rdma_compatibility_check(stream_data, interface)
         if why:
             raise ValueError(why)
         return {"actual_engine": "rdma"}

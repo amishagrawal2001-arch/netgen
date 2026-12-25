@@ -129,6 +129,20 @@ def validate_ipv6(value: str) -> Optional[str]:
     return None
 
 
+def validate_host(value: str) -> Optional[str]:
+    """None when ``value`` is an IP address or the name of a server."""
+    try:
+        ipaddress.ip_address(value.strip())
+        return None
+    except ValueError:
+        name = value.strip()
+    # 10.0.0 or 10.0.0.300 is no name, though its form would allow it
+    if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,252}[A-Za-z0-9])?\.?", name) \
+            or re.fullmatch(r"[\d.]+", name):
+        return f"'{value}' isn't an IP address or a host name"
+    return None
+
+
 def hex_bytes(text) -> bytes:
     """The bytes of a text like "DE AD BE EF". Raises ValueError."""
     try:
