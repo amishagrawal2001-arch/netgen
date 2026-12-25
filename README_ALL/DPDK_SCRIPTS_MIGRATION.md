@@ -10,7 +10,7 @@ these instead:
 | `dpdk_start.sh --action bind --bdf <PCI>` | `sudo ./dpdk_bind.sh bind <PCI>` |
 | `dpdk_start.sh --action revert --bdf <PCI>` | `sudo ./dpdk_bind.sh unbind <PCI>` |
 | `dpdk_start.sh --show` | `sudo ./dpdk_bind.sh status` or `sudo bash verify_dpdk.sh` |
-| `dpdk_start.sh --action huge --hugepages-2mb <N>` | Client: Tools > DPDK > Configure Hugepages, or the admin page |
+| `dpdk_start.sh --action huge --hugepages-2mb <N>` | The admin page of the server |
 | `dpdk_start.sh --action test --bdf <PCI>` | `sudo dpdk-testpmd -l 0-1 -n 4 -a <PCI> -- --forward-mode=txonly --txpkts=64` |
 
-The client does all of it with Tools > DPDK > Make DPDK Ready.
+The client gets a server and its cards ready with Tools > DPDK > Setup DPDK.

@@ -16,6 +16,7 @@ import time
 import os
 import json
 from datetime import datetime, timezone
+import signal
 import subprocess
 import re
 import random
@@ -1317,13 +1318,16 @@ def _some(items, limit=5):
 
 def _lost_with_card(interface, pci):
     """(refusal or None, what Linux has on the card) for a bind. All of it is
-    gone then: streams, devices, addresses, VLANs, the place in a bond."""
-    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, names_above
+    gone then: streams, devices, addresses, VLANs, routes, the place in a
+    bond."""
+    from utils.dpdk_bind_safety import (
+        card_use, ifaces_for_pci, names_above, other_mtu)
     card = interface or pci
-    in_use, devices, parts = [], 0, []
+    in_use, mtu, devices, parts = [], [], 0, []
     try:
         names = sorted(ifaces_for_pci(pci))
         in_use = card_use(names)
+        mtu = other_mtu(names)
         devices = _running_devices_on(
             {card, *names, *(up for name in names for up in names_above(name))})
     except Exception as exc:
@@ -1341,23 +1345,38 @@ def _lost_with_card(interface, pci):
     streams = _card_streams_refusal(
         [interface, *_card_names(pci)], pci, code="BIND_UNSAFE")
     if not streams and not parts:
-        return None, in_use
+        return None, mtu
     return {
         "code": "BIND_UNSAFE", "can_force": True, "interface": card,
         **(streams or {}), "devices": devices, "in_use": in_use,
         "error": " ".join(filter(None, [(streams or {}).get("error"), *parts])),
-    }, in_use
+    }, in_use + mtu
 
 
-def _run_bind_script(cmd, limit):
+def _run_bind_script(cmd, limit, to_end=8):
     """dpdk_bind.sh when it has ended, or None when it took longer than
-    `limit` seconds and was stopped. The caller holds _DPDK_BIND_LOCK."""
-    try:
-        return subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=limit)
-    except subprocess.TimeoutExpired:
-        logging.warning(f"[DPDK] stopped after {limit} s: {' '.join(cmd)}")
-        return None
+    `limit` seconds and was stopped. Then it has `to_end` seconds to give the
+    card back with what was on it. The caller holds _DPDK_BIND_LOCK."""
+    script = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True)
+    # All of its programs are asked: bash waits for the one that runs.
+    for stop, wait in ((None, limit), (signal.SIGTERM, to_end),
+                       (signal.SIGKILL, 2)):
+        if stop:
+            logging.warning(f"[DPDK] {stop.name} after {limit} s: "
+                            f"{' '.join(cmd)}")
+            try:
+                os.killpg(script.pid, stop)
+            except OSError as exc:
+                logging.warning(f"[DPDK] {exc}")
+        try:
+            out, err = script.communicate(timeout=wait)
+        except subprocess.TimeoutExpired:
+            continue
+        return None if stop else subprocess.CompletedProcess(
+            cmd, script.returncode, out, err)
+    return None
 
 
 def _not_a_network_card(action, pci):
@@ -1428,7 +1447,8 @@ def _remember_card(pci, name, driver, had=None):
     the driver back; the lists and the streams go by the name. What the card
     does not have at the moment stays as it was noted before.
 
-    `had`: what else is gone with a bind, see card_use(). Unbind says it."""
+    `had`: what else is gone with a bind, see card_use(). Unbind says what
+    of it is not back."""
     from utils.dpdk_bind_safety import permanent_mac
     card = {"name": next(filter(None, [
                 _linux_name(name), *_card_names(pci),
@@ -1460,6 +1480,28 @@ def _was_on_card(pci, forget=False):
         del history[pci]["had"]
         _save_bind_history(history)
     return had
+
+
+_SET_UP_WAIT = 5
+
+
+def _not_set_up_again(pci, had):
+    """What of `had` is not on the card. Linux itself puts back what is in the
+    network settings of the server, soon after it has the card."""
+    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, other_mtu
+    latest = time.monotonic() + _SET_UP_WAIT
+    while had:
+        try:
+            names = ifaces_for_pci(pci)
+            now = card_use(names) + other_mtu(names)
+            missing = [what for what in had if what not in now]
+        except Exception as exc:
+            logging.warning(f"[DPDK BIND] use of {pci} not readable: {exc}")
+            missing = had
+        if not missing or time.monotonic() >= latest:
+            return missing
+        time.sleep(0.5)
+    return []
 
 
 def _remember_link_speed(pci, name, mbps):
@@ -20198,6 +20240,11 @@ LATEST = time.monotonic() + 15
 
 @PERMANENT_MAC@
 
+def names_of(folder):
+    return [os.path.basename(n) for n in glob.glob(f"{folder}/net/*")
+            + glob.glob(f"{folder}/virtio*/net/*")]
+
+
 # Why the card at this address is not the one that was bound, "" when it is,
 # None when nobody can say. Records of older versions do not tell.
 def another_card(entry, folder):
@@ -20212,9 +20259,7 @@ def another_card(entry, folder):
     if not entry.get("mac"):
         return ""
     while True:
-        names = (glob.glob(f"{folder}/net/*")
-                 + glob.glob(f"{folder}/virtio*/net/*"))
-        found = [permanent_mac(os.path.basename(n)) for n in names]
+        found = [permanent_mac(n) for n in names_of(folder)]
         if entry["mac"] in found:
             return ""
         if any(found):
@@ -20222,6 +20267,26 @@ def another_card(entry, folder):
         if time.monotonic() > LATEST:
             return None
         time.sleep(0.5)
+
+
+# Does the default route go over this card now? The network settings can have
+# changed since the bind. Every router on a test network announces one ("ra").
+def is_way_to_server(folder):
+    names = names_of(folder)
+    for family in ("-4", "-6"):
+        try:
+            said = subprocess.run(
+                ["ip", family, "-o", "route", "show", "default"],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for route in said.splitlines():
+            words = route.split()
+            if "proto ra" not in route and any(
+                    word == "dev" and name in names
+                    for word, name in zip(words, words[1:])):
+                return True
+    return False
 
 
 def find_devbind():
@@ -20308,16 +20373,28 @@ def main():
                   f"will be cleaned from registry", file=sys.stderr)
             missing.append(pci)
             continue
+        if is_way_to_server(sysfs_path):
+            print(f"netgen-dpdk-rebind: SKIP {pci} (the server's default "
+                  f"route goes over it now)", file=sys.stderr)
+            failed.append(pci)
+            continue
         try:
+            # Linux can have given it its addresses already. The user agreed
+            # to lose them when the card was bound.
             r = subprocess.run(
-                [devbind, "--bind=" + driver, pci],
+                [devbind, "--force", "--bind=" + driver, pci],
                 capture_output=True, text=True, timeout=15,
             )
-            if r.returncode == 0:
+            # It can leave a card alone and end with 0 all the same.
+            link = f"{sysfs_path}/driver"
+            now = os.path.basename(os.path.realpath(link)) \
+                if os.path.lexists(link) else "none"
+            if r.returncode == 0 and now == driver:
                 print(f"netgen-dpdk-rebind: {pci} → {driver}")
                 succeeded.append(pci)
             else:
-                print(f"netgen-dpdk-rebind: FAILED {pci} → {driver}: "
+                print(f"netgen-dpdk-rebind: FAILED {pci} → {driver}, its "
+                      f"driver is {now}: "
                       f"{r.stderr.strip() or r.stdout.strip()}",
                       file=sys.stderr)
                 failed.append(pci)
@@ -20648,17 +20725,19 @@ def dpdk_bind():
             result = _run_bind_script(cmd, 30)
             if result is None and \
                     _get_driver_from_pci(pci) in _DPDK_KERNEL_DRIVERS:
-                # Stopped half way. Desktop clients wait a minute in all.
+                # It could not give the card back. Desktop clients wait a
+                # minute in all.
                 back = _maybe_sudo([dpdk_bind_script, "unbind", pci])
                 if noted["kernel_driver"]:
                     back += ["--kernel-driver", noted["kernel_driver"]]
-                _run_bind_script(back, 25)
+                _run_bind_script(back, 14)
         if result is None:
             _admin_audit("bind", interface or pci, force=force, rc="timeout",
                          pci=pci)
             now = _get_driver_from_pci(pci)
             card = interface or pci
-            lost = _was_on_card(pci)
+            lost = [] if now in _DPDK_KERNEL_DRIVERS else \
+                _not_set_up_again(pci, _was_on_card(pci))
             return jsonify({
                 "success": False,
                 "message": "The bind took longer than 30 seconds and was "
@@ -20667,7 +20746,7 @@ def dpdk_bind():
                     f"Linux, or reboot the server."
                     if now in _DPDK_KERNEL_DRIVERS else
                     f"{card} is with Linux (driver {now})." + (
-                        f" Check what was on it: {_some(lost)}."
+                        f" Not set up again: {_some(lost)}."
                         if lost else "")),
                 "output": "",
             }), 500
@@ -20737,7 +20816,7 @@ def dpdk_unbind():
     it: the kernel then chooses its driver. Answers 409 while streams use
     the card, while an install runs, or when the card is in use by Linux
     and is the management card. "success" is true when Linux has the card.
-    "had" is what was on it before the bind and is not set up again.
+    "had" is what was on it before the bind and is not on it now.
     """
     try:
         import subprocess
@@ -20894,7 +20973,8 @@ def dpdk_unbind():
                         "server.")),
             }), 200
         _admin_audit("unbind", card, force=force, rc="ok", pci=pci)
-        had = _was_on_card(pci, forget=True) if was_away else []
+        had = _not_set_up_again(
+            pci, _was_on_card(pci, forget=True)) if was_away else []
         return jsonify({
             **answer, "success": True, "reboot_needed": False, "had": had,
             "message": "Interface unbound from DPDK successfully" + (
@@ -23670,8 +23750,8 @@ def dpdk_configure_iommu():
                 "success": False, "error": why, "message": why}), 400
         # Whether the running kernel already has what is asked for.
         options = on or ["intel_iommu=on", "amd_iommu=on", "iommu=pt"]
-        booted = {o for o in options for word in admin_status.boot_options()
-                  if grub_iommu.asks_for(word, o)}
+        booted = {o for o in options
+                  if grub_iommu.in_effect(admin_status.boot_options(), o)}
         reboot_needed = booted != set(on)
 
         # Write back to file
@@ -23706,16 +23786,18 @@ def dpdk_configure_iommu():
                     "success": False,
                     "message": f"Failed to update GRUB: {result.stderr}"
                 }), 500
-            if enable and grub_iommu.left_out_of_start_menu(on):
+            if grub_iommu.start_menu_differs(on):
                 subprocess.run(["cp", backup_file, grub_file],
                                check=True, timeout=10)
                 subprocess.run(["update-grub"], capture_output=True,
                                timeout=30)
                 _admin_audit("iommu", target, rc="fail")
-                why = (f"The IOMMU options in {grub_file} have no effect: "
-                       f"another file, often in {grub_file}.d, sets the boot "
-                       f"options. Nothing was changed. Write {' '.join(on)} "
-                       f"there, run update-grub and reboot the server.")
+                why = (f"The IOMMU options in {grub_file} have no effect"
+                       if enable else "IOMMU would still be switched on") + (
+                    f": another file, often in {grub_file}.d, sets the boot "
+                    f"options. Nothing was changed. ") + (
+                    f"Write {' '.join(on)} there, run update-grub and reboot "
+                    f"the server." if enable else by_hand)
                 return jsonify({
                     "success": False, "error": why, "message": why}), 500
 

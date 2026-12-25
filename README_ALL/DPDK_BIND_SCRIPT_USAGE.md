@@ -43,11 +43,11 @@ sudo ./dpdk_bind.sh bind 0000:8a:00.0 --force
 **What it does:**
 - Detects NIC vendor
 - Warns if Mellanox (no binding needed)
-- Refuses the card with the way to this server, also with `--force`. The admin page can do that after a question
+- Refuses the card with the way to this server (its default route or an SSH session), also with `--force`. The admin page can do that after a question
 - Refuses a card that is in use, unless you give `--force`
 - Checks the IOMMU group and loads vfio-pci before it touches the card
 - Brings interface down, unbinds from kernel driver, binds to vfio-pci
-- Gives the card back to Linux when that fails
+- Gives the card back to Linux when that fails, with its addresses, routes and MTU. It names what is lost, such as a VLAN
 
 ### Unbind NIC from DPDK
 

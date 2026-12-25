@@ -19,13 +19,21 @@ ip() {
         "-o addr show dev "*) grep " ${*: -1} " "$ROOT/addresses" ;;
         "-o route show default") grep "^default" "$ROOT/routes" ;;
         "-6 -o route show default") grep "^default" "$ROOT/routes6" ;;
+        "-o route show") cat "$ROOT/routes" ;;
+        "-6 -o route show") cat "$ROOT/routes6" ;;
+        "-o route get "*) grep "^${*: -1} " "$ROOT/ways" 2>/dev/null ;;
         "-o route show dev "*) grep " dev ${*: -1} " "$ROOT/routes" | sed "s/ dev ${*: -1}//" ;;
         "-6 -o route show dev "*) grep " dev ${*: -1} " "$ROOT/routes6" | sed "s/ dev ${*: -1}//" ;;
         *show*) : ;;
+        # Linux makes the card anew after this, with the usual MTU.
+        "link set ens3 down") log "ip $*"
+            [[ ! -e "$ROOT/sys/class/net/ens3/mtu" ]] || echo 1500 > "$ROOT/sys/class/net/ens3/mtu" ;;
         *) log "ip $*" ;;
     esac
     return 0
 }
+ss() { cat "$ROOT/ss" 2>/dev/null; }
+unset SSH_CLIENT
 """
 
 
@@ -40,6 +48,8 @@ def card(linux):  # noqa: F811
     (linux / "addresses").write_text("2: ens3    inet6 fe80::1/64 scope link\n")
     (linux / "routes").write_text("default via 192.0.2.1 dev eth9 proto static \n")
     (linux / "routes6").write_text("fe80::/64 dev ens3 proto kernel metric 256 \n")
+    (linux / "proc/net").mkdir(parents=True)
+    (linux / "proc/net/if_inet6").write_text("")
     return linux
 
 
@@ -110,6 +120,79 @@ def test_the_way_to_the_server_is_never_taken_by_hand(card, over):
     assert bind(card, "--force", "1")[0].returncode == 0
 
 
+ANNOUNCED = "default via fe80::99 dev ens3 proto ra metric 1024 pref medium\n"
+OF_A_DEVICE = "default via 10.9.0.254 dev ens3 metric 4242000 \n"
+
+
+@pytest.mark.parametrize("routes, routes6, taken", [
+    ("", ANNOUNCED, True), (OF_A_DEVICE, "", True),
+    (OF_A_DEVICE, ANNOUNCED, True),
+    # These are its way.
+    ("default via 10.9.0.254 dev ens3 metric 4242100 \n", "", False),
+    ("", "default via fe80::99 dev ens3 proto static metric 9 \n", False)])
+def test_a_default_route_that_is_not_the_servers_own(
+        card, routes, routes6, taken):
+    """As in collect_default_route_ifaces()."""
+    for name, more in (("routes", routes), ("routes6", routes6)):
+        with (card / name).open("a") as f:
+            f.write(more)
+    r, _ = bind(card, "--force")
+    assert (driver(card) == "vfio-pci") == taken, r.stdout
+
+
+@pytest.mark.parametrize("routes, routes6, taken", [
+    ("", ANNOUNCED, False), (OF_A_DEVICE, ANNOUNCED, False),
+    (OF_A_DEVICE, "", True)])
+def test_an_announced_route_counts_when_the_server_has_no_other(
+        card, routes, routes6, taken):
+    (card / "routes").write_text(routes)
+    (card / "routes6").write_text(routes6)
+    r, _ = bind(card, "--force")
+    assert (driver(card) == "vfio-pci") == taken, r.stdout
+
+
+def test_an_announced_route_needs_no_force(card):
+    """Every card on a network with an IPv6 router has one."""
+    (card / "routes6").write_text(ANNOUNCED)
+    assert bind(card)[0].returncode == 0
+
+
+@pytest.mark.parametrize("peer, over, taken", [
+    ("172.30.0.5:40022", "ens3", False),
+    ("[::ffff:172.30.0.5]:40022", "ens3", False),
+    ("[2001:db8::5]:40022", "ens3", False),
+    ("[fe80::5]%ens3:40022", "", False),
+    ("[fe80::5]%eth9:40022", "", True),
+    ("172.30.0.5:40022", "eth9", True)])
+@pytest.mark.parametrize("program", ["sshd", "sshd-session"])
+def test_an_ssh_session_is_a_way_to_the_server(
+        card, peer, over, taken, program):
+    """The default route goes over another card, and sudo has taken
+    $SSH_CLIENT away."""
+    (card / "ss").write_text(
+        f'0 0 10.0.0.1:22 {peer} users:(("{program}",pid=9,fd=4))\n'
+        '0 0 10.0.0.1:80 172.30.0.6:4711 users:(("nginx",pid=8,fd=4))\n')
+    (card / "ways").write_text(
+        f"172.30.0.5 dev {over} src 10.0.0.1 uid 0 \n"
+        f"2001:db8::5 from :: dev {over} src 2001:db8::1 metric 256 \n"
+        "172.30.0.6 dev ens3 src 10.0.0.1 uid 0 \n")
+    r, _ = bind(card, "--force")
+    assert (driver(card) == "vfio-pci") == taken, r.stdout
+    assert taken or "The way to this server goes over ens3" in r.stdout
+
+
+def test_a_route_over_several_cards_is_seen(card):
+    with (card / "routes").open("a") as f:
+        f.write("10.7.0.0/16 proto static \\\tnexthop via 192.0.2.1 dev eth9 "
+                "weight 1 \\\tnexthop via 10.5.0.1 dev ens3 weight 1 \n")
+    r, commands = bind(card)
+    assert (r.returncode, commands) == (1, [])
+    assert "ens3 is in use: route 10.7.0.0/16." in script_errors(r.stdout)
+    refuses(card)
+    r, _ = bind(card, "--force")
+    assert "not what was on it: 10.7.0.0/16." in script_errors(r.stdout)
+
+
 def test_many_routes_on_a_card_are_seen(card):
     (card / "routes").write_text("".join(
         f"10.{n // 250}.{n % 250}.0/24 via 192.0.2.1 dev ens3 \n"
@@ -174,6 +257,35 @@ def test_a_failed_bind_leaves_everything_on_the_card(card):
         "ip -4 route replace 10.7.0.0/16 via 10.5.0.1 dev ens3"]
     assert "ip link set ens3 master bond1" in commands
     assert "not what was on it: vlan104." in script_errors(r.stdout)
+
+
+def test_a_failed_bind_gives_the_mtu_back(card):
+    (card / "sys/class/net/ens3/mtu").write_text("9000\n")
+    (card / "addresses").write_text(
+        "2: ens3    inet 10.5.0.5/24 scope global ens3\n")
+    refuses(card)
+    r, commands = bind(card, "--force")
+    assert commands[-2:] == ["ip link set ens3 mtu 9000",
+                             "ip addr replace 10.5.0.5/24 scope global dev ens3"]
+    assert "back with Linux as it was" in r.stdout
+
+
+def test_a_route_that_needs_a_later_one_is_put_back(card):
+    """The router of the first is behind the second."""
+    with (card / "routes").open("a") as f:
+        f.write("10.50.0.0/16 via 10.99.0.1 dev ens3 \n"
+                "10.60.0.0/16 via 10.98.0.1 dev ens3 \n"
+                "10.99.0.1 dev ens3 scope link \n")
+    refuses(card)
+    r, commands = script(card, IP.replace('*) log "ip $*" ;;', """
+        "-4 route replace 10.60."*) return 2 ;;
+        "-4 route replace 10.50."*) grep -q "replace 10.99" "$ROOT/commands" || return 2
+            log "ip $*" ;;
+        *) log "ip $*" ;;""") + f"bind_to_dpdk {VM} --force")
+    assert commands[-2:] == [
+        "ip -4 route replace 10.99.0.1 scope link dev ens3",
+        "ip -4 route replace 10.50.0.0/16 via 10.99.0.1 dev ens3"]
+    assert "not what was on it: 10.60.0.0/16." in script_errors(r.stdout)
 
 
 def test_a_bind_that_is_stopped_gives_the_card_back(card):

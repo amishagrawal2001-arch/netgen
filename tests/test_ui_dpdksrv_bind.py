@@ -2,6 +2,7 @@
 what is not back afterwards."""
 import os
 import subprocess
+import time
 
 import pytest
 
@@ -49,12 +50,35 @@ def bridge(host):
     host.on_top("br0", "ens2f0", kind="bridge")
 
 
+def route(host):
+    host.table = "198.51.100.0/24 via 10.6.0.1 dev ens2f0 proto static \n"
+
+
+def unnumbered(host):
+    """BGP unnumbered: the address is on lo."""
+    host.table = "203.0.113.0/24 via inet6 fe80::9 dev ens2f0 proto bgp \n"
+
+
+def over_two_cards(host):
+    host.table = ("2001:db8:9::/64 proto static metric 1024 pref medium\\"
+                  "\tnexthop via fe80::8 dev eno1 weight 1 \\"
+                  "\tnexthop via fe80::9 dev ens2f0 weight 1 \n")
+
+
+def many_routes(host):
+    host.table = "".join(f"10.70.{n}.0/24 dev ens2f0 \n" for n in range(200))
+
+
 @pytest.mark.parametrize("prepare, used", [
     (bond, "member of the bond bond1 (10.6.0.5/24)"),
     (vlan, "VLAN vlan104 (10.4.0.1/24)"),
     (bridged_vlan, "VLAN vlan104 (10.4.0.1/24)"),
     (ipv6, "address 2001:db8:33::5/64"),
     (bridge, "port of the bridge br0"),
+    (route, "route 198.51.100.0/24 via 10.6.0.1"),
+    (unnumbered, "route 203.0.113.0/24 via fe80::9"),
+    (over_two_cards, "route 2001:db8:9::/64 via fe80::8"),
+    (many_routes, "200 routes"),
 ])
 def test_a_card_in_use_is_not_taken_without_a_question(server, prepare, used):
     prepare(server.host)
@@ -77,10 +101,56 @@ def test_a_card_in_use_is_not_taken_without_a_question(server, prepare, used):
     assert "had" not in server.srv._load_bind_history()[CARD]
 
 
-def test_the_address_that_every_card_has_is_no_reason(server):
+def test_what_every_card_has_is_no_reason(server):
     server.host.addresses["fe80::1/64"] = "ens2f0"
+    server.host.table = (
+        "fe80::/64 dev ens2f0 proto kernel metric 256 pref medium\n"
+        "2001:db8:7::/64 dev ens2f0 proto ra metric 100 pref medium\n"
+        "10.7.0.0/24 dev ens2f0 proto kernel scope link src 10.7.0.1 \n"
+        "10.8.0.0/24 via 10.0.0.1 dev eno1 proto static \n")
     server.host.addresses["10.0.0.7/24"] = "eno1"
     assert bind(server)[0] == 200
+
+
+def test_another_mtu_is_no_reason_but_is_named_afterwards(server):
+    (server.host.net / "ens2f0/mtu").write_text("9000\n")
+    assert bind(server)[0] == 200
+    server.host.bind_to_dpdk("ens2f0", CARD)
+    assert unbind(server)[1]["had"] == ["MTU 9000"]
+
+
+@pytest.mark.parametrize("vlan_too", [True, False])
+def test_what_linux_sets_up_again_itself_is_not_named(
+        server, monkeypatch, vlan_too):
+    """What is in the network settings of the server is back in a moment."""
+    host = server.host
+    vlan(host)
+    route(host)
+    host.addresses["10.6.0.9/24"] = "ens2f0"
+    (host.net / "ens2f0/mtu").write_text("9000\n")
+    assert bind(server, force=True)[0] == 200
+    host.bind_to_dpdk("ens2f0", CARD)
+    waited = []
+
+    def a_moment(_seconds):
+        waited.append(1)
+        if len(waited) == 2:
+            host.card("ens2f0", CARD, "ice")
+            (host.net / "ens2f0/mtu").write_text("9000\n")
+        if len(waited) == 3 and vlan_too:
+            (host.net / "ens2f0/upper_vlan104").mkdir()
+        assert len(waited) < 100
+    clock = iter(range(1000))
+    monkeypatch.setattr(server.srv, "_SET_UP_WAIT", 10)
+    monkeypatch.setattr(server.srv, "time", type("Clock", (), {
+        "sleep": staticmethod(a_moment), "time": time.time,
+        "monotonic": staticmethod(lambda: next(clock))}))
+    code, answer = unbind(server)
+    assert (code, answer["success"]) == (200, True)
+    left = [] if vlan_too else ["VLAN vlan104 (10.4.0.1/24)"]
+    assert answer["had"] == left
+    assert ("Not set up again: VLAN vlan104" in answer["message"]) == bool(left)
+    assert "10.6.0.9" not in answer["message"]
 
 
 def test_what_cannot_be_read_is_asked(server):
@@ -190,6 +260,53 @@ def test_a_bind_that_does_not_end_gives_the_card_back(server, left_with):
     assert [c[1:] for c in back] == ([] if left_with == "ice" else [
         ["unbind", CARD, "--kernel-driver", "ice"]])
     assert saved_binds(server) == []
+
+
+def test_a_stopped_bind_says_what_is_gone(server):
+    slow(server, "bind")
+    route(server.host)
+    server.host.addresses["10.6.0.9/24"] = "ens2f0"
+    real = subprocess.run
+
+    def run(cmd, **more):
+        if cmd[1:2] == ["bind"]:
+            server.host.bind_to_dpdk("ens2f0", CARD)
+            server.host.give(CARD, "")
+            subprocess.run = real
+        return real(cmd, **more)
+    subprocess.run = run
+    code, answer = bind(server, force=True)
+    assert code == 500
+    assert answer["message"].endswith(
+        "ens2f0 is with Linux (driver ice). Not set up again: address "
+        "10.6.0.9/24, route 198.51.100.0/24 via 10.6.0.1.")
+
+
+@pytest.mark.parametrize("listens", [True, False])
+def test_the_script_can_give_the_card_back_before_it_is_ended(
+        tmp_path, listens):
+    """It has a trap for that, which runs when `sleep` has ended too."""
+    import run_tgen_server as srv
+    script = tmp_path / "dpdk_bind.sh"
+    script.write_text(f"""#!/bin/bash
+trap '{f'echo back > {tmp_path}/said; exit 1' if listens else ''}' TERM
+echo $$ > {tmp_path}/pid
+while :; do sleep 30; done
+""")
+    script.chmod(0o755)
+    start = time.monotonic()
+    assert srv._run_bind_script([str(script), "bind"], 1, to_end=2) is None
+    assert time.monotonic() - start < 10
+    assert (tmp_path / "said").exists() == listens
+    with pytest.raises(ProcessLookupError):
+        os.killpg(int((tmp_path / "pid").read_text()), 0)
+
+
+def test_the_script_says_how_it_ended(tmp_path):
+    import run_tgen_server as srv
+    done = srv._run_bind_script(
+        ["sh", "-c", "echo out; echo err >&2; exit 3"], 20)
+    assert (done.returncode, done.stdout, done.stderr) == (3, "out\n", "err\n")
 
 
 def test_a_bind_that_can_not_be_undone_says_so(server):

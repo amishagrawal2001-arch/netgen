@@ -32,6 +32,7 @@ class Host:
         self.commands = []      # everything run or started
         self.default4 = "default via 10.0.0.1 dev eno1 proto static\n"
         self.default6 = ""
+        self.table = ""         # the other routes, IPv4 and IPv6
         self.routes = {"10.9.9.9": "eno1"}   # caller's address -> card
         self.addresses = {"10.0.0.5/24": "eno1"}
         self.other_names = {"enp1s0f0": "eno1",    # what `ip a` calls altname
@@ -111,6 +112,11 @@ class Host:
             out = self.default4
         elif text == "ip -6 -o route show default":
             out = self.default6
+        elif text in ("ip -4 -o route show", "ip -6 -o route show"):
+            six = cmd[1] == "-6"
+            out = (self.default6 if six else self.default4) + "".join(
+                line for line in self.table.splitlines(True)
+                if (":" in line.split()[0]) == six)
         elif text.startswith("ip -o route get "):
             card = self.routes.get(cmd[-1])
             if not card:
@@ -138,10 +144,19 @@ class Host:
             0, (lambda cmd: cmd[:len(start)] == start, code, out, err))
 
     def popen(self, cmd, **_kw):
-        self.commands.append([str(c) for c in cmd])
-        return SimpleNamespace(pid=4711, poll=lambda: None,
-                               wait=lambda timeout=None: 0,
-                               terminate=lambda: None, kill=lambda: None)
+        program = SimpleNamespace(pid=4711, poll=lambda: None,
+                                  wait=lambda timeout=None: 0,
+                                  terminate=lambda: None, kill=lambda: None)
+
+        def communicate(timeout=None):
+            done = subprocess.run(cmd, timeout=timeout)
+            program.returncode = done.returncode
+            return done.stdout, done.stderr
+        if str(cmd[0]).endswith("dpdk_bind.sh"):
+            program.communicate = communicate   # the server waits for it
+        else:
+            self.commands.append([str(c) for c in cmd])
+        return program
 
     def ran(self, *words):
         """Commands that contain all of these words."""
@@ -226,6 +241,7 @@ def server(monkeypatch, tmp_path):
         str(state / file) for file in ("bind_history.json", "bind_fallback.json")))
     monkeypatch.setattr(dpdk_tx_worker, "BIND_REGISTRY",
                         str(state / "dpdk-interfaces.json"))
+    monkeypatch.setattr(srv, "_SET_UP_WAIT", 0, raising=False)
     monkeypatch.setattr(srv, "_ensure_dpdk_rebind_unit_installed",
                         lambda: True)
     monkeypatch.setattr(srv, "_local_ollama_version", lambda: "",

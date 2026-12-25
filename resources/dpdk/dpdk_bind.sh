@@ -172,7 +172,8 @@ names_above() {
 }
 
 # What Linux has on an interface, one per line. An fe80 address and its route
-# are on every card that is up.
+# are on every card that is up, and Linux makes the routes of an address and of
+# an IPv6 router itself.
 in_use_by() {
     local link
     ip -o addr show dev "$1" 2>/dev/null \
@@ -180,19 +181,55 @@ in_use_by() {
     for link in "/sys/class/net/$1"/upper_*; do
         [[ -e "$link" ]] && echo "${link##*/upper_}"
     done
-    { ip -o route show dev "$1"; ip -6 -o route show dev "$1"; } 2>/dev/null \
-        | awk '$0 !~ /proto kernel/ && $1 !~ /^fe80:/ {n++; to = $1}
-               END {if (n) print (n > 1 ? n " routes" : "route " to)}' || true
+    # `ip route show dev` leaves out the routes that go over several cards.
+    { ip -o route show; ip -6 -o route show; } 2>/dev/null \
+        | awk -v card="$1" '
+            / proto (kernel|ra)/ || /^fe80:/ {next}
+            {for (i = 1; i < NF; i++) if ($i == "dev" && $(i + 1) == card) {n++; to = $1; break}}
+            END {if (n) print (n > 1 ? n " routes" : "route " to)}' || true
+}
+
+# The interfaces of the default routes that count, as the netgen server has it
+# (collect_default_route_ifaces). A route from an IPv6 router counts only when
+# there is no other: every router on a test network announces one. The one of a
+# device's DHCP client (metric 4242000 and up) never does.
+default_route_ifaces() {
+    local routes
+    routes=$(ip -o route show default) || return 1
+    if [[ -e /proc/net/if_inet6 ]]; then
+        routes+=$'\n'$(ip -6 -o route show default) || return 1
+    fi
+    awk '{ra = /proto ra/; client = 0
+          for (i = 1; i < NF; i++) if ($i == "metric") client = $(i + 1) >= 4242000 && $(i + 1) < 4242100
+          for (i = 1; i < NF; i++) if ($i == "dev" && !client) {
+              if (ra) announced = announced $(i + 1) "\n"; else own = own $(i + 1) "\n"}}
+         END {printf "%s", (own != "" ? own : announced)}' <<< "$routes"
+}
+
+# The interfaces that SSH sessions to this server go over. sudo takes
+# $SSH_CLIENT away, so all the running ones are looked up.
+ssh_ifaces() {
+    local peer
+    { echo "${SSH_CLIENT:-}" | awk '{print $1}'
+      ss -Htnp state established 2>/dev/null | awk '/"sshd/ {print $4}' \
+          | sed 's/:[0-9]*$//; s/[][]//g; s/^::ffff://' || true; } | sort -u \
+        | while read -r peer; do
+        case "$peer" in
+            "") ;;
+            *%*) echo "${peer#*%}" ;;       # fe80::1%eth0 has it already
+            *) ip -o route get "$peer" 2>/dev/null \
+                | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' || true ;;
+        esac
+    done
 }
 
 # 0 when the way to this server goes over an interface or over what runs on
 # it. No pipe into grep -q: with pipefail a long list looks like "not found".
 is_way_to_server() {
-    local names routes dev
+    local names ways dev
     names=" $1 $(names_above "$1" | tr '\n' ' ') "
-    routes=$(ip -o route show default) || return 0
-    [[ ! -e /proc/net/if_inet6 ]] || routes+=" $(ip -6 -o route show default)" || return 0
-    for dev in $(awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' <<< "$routes"); do
+    ways=$(default_route_ifaces) || return 0
+    for dev in $ways $(ssh_ifaces); do
         [[ "$names" == *" ${dev%%@*} "* ]] && return 0
     done
     return 1
@@ -201,8 +238,9 @@ is_way_to_server() {
 # Note what a card has, for put_back after a bind that did not work.
 note_card() {
     local iface master link
-    NOTED_ADDRESSES="" NOTED_ROUTES="" NOTED_MASTERS="" NOTED_LOST=""
+    NOTED_ADDRESSES="" NOTED_ROUTES="" NOTED_MASTERS="" NOTED_LOST="" NOTED_MTUS=""
     for iface in $1; do
+        NOTED_MTUS+="$iface $(cat "/sys/class/net/$iface/mtu" 2>/dev/null || true)"$'\n'
         # As `ip addr add` wants it: the address up to its scope, and how long
         # it is valid when a DHCP server gave it.
         NOTED_ADDRESSES+=$(ip -o addr show dev "$iface" 2>/dev/null | awk -v card="$iface" '
@@ -216,6 +254,9 @@ note_card() {
         NOTED_ROUTES+=$({ ip -o route show dev "$iface" | sed 's/^/-4 /'
                           ip -6 -o route show dev "$iface" | sed 's/^/-6 /'; } 2>/dev/null \
             | awk -v card="$iface" '!/proto (kernel|ra)/ && !/nexthop/ {gsub(/ (linkdown|dead)/, ""); print card, $0}' || true)$'\n'
+        # One that goes over other cards too is not put back.
+        NOTED_LOST+=$({ ip -o route show; ip -6 -o route show; } 2>/dev/null \
+            | awk -v card="$iface" '/nexthop/ && index($0, " dev " card " ") {printf " %s", $1}' || true)
         master=$(readlink "/sys/class/net/$iface/master" 2>/dev/null || true)
         master="${master##*/}"
         [[ -z "$master" ]] || NOTED_MASTERS+="$iface $master"$'\n'
@@ -228,7 +269,11 @@ note_card() {
 
 # Linux made the interface anew, so it has nothing of what note_card found.
 put_back() {
-    local iface rest family
+    local iface rest family again=""
+    while read -r iface rest; do
+        [[ -n "$rest" && "$(cat "/sys/class/net/$iface/mtu" 2>/dev/null || true)" != "$rest" ]] || continue
+        ip link set "$iface" mtu "$rest" 2>/dev/null || NOTED_LOST+=" MTU $rest"
+    done <<< "$NOTED_MTUS"
     while read -r iface rest; do
         [[ -n "$iface" ]] || continue
         ip link set "$iface" down 2>/dev/null || true
@@ -241,8 +286,15 @@ put_back() {
     done <<< "$NOTED_ADDRESSES"
     while read -r iface family rest; do
         # shellcheck disable=SC2086
-        [[ -z "$iface" ]] || ip "$family" route replace $rest dev "$iface" 2>/dev/null || true
+        [[ -z "$iface" ]] || ip "$family" route replace $rest dev "$iface" 2>/dev/null \
+            || again+="$iface $family $rest"$'\n'
     done <<< "$NOTED_ROUTES"
+    # The router of one can be reached only with a route further down.
+    while read -r iface family rest; do
+        # shellcheck disable=SC2086
+        [[ -z "$iface" ]] || ip "$family" route replace $rest dev "$iface" 2>/dev/null \
+            || NOTED_LOST+=" ${rest%% *}"
+    done <<< "$again"
 }
 
 # Give a card back to the driver it had, after a bind that did not work.

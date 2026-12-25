@@ -179,10 +179,25 @@ def _kind_of(iface: str) -> str:
         return ""
 
 
+def _routes_over(names: List[str], run=None) -> List[str]:
+    """The routes over these cards, or only their number when there are many.
+    Without those that Linux makes itself for an address or an IPv6 router."""
+    out: List[str] = []
+    for family in ("-4", "-6") if os.path.exists(IF_INET6) else ("-4",):
+        for line in _ip([family, "-o", "route", "show"], run).splitlines():
+            if not line.startswith("fe80:") \
+                    and not re.search(r"\bproto (kernel|ra)\b", line) \
+                    and not set(names).isdisjoint(_devs(line)):
+                via = re.search(r"\bvia (?:inet6 )?(\S+)", line)
+                out.append(f"route {line.split()[0]}"
+                           + (f" via {via[1]}" if via else ""))
+    return out if len(out) <= 5 else [f"{len(out)} routes"]
+
+
 def card_use(names: Iterable[str], run=None) -> List[str]:
     """What Linux has on a card and loses when DPDK takes it, as words for
-    people: its addresses, its VLANs, the bond or bridge that it is part of.
-    Raises when that can't be read."""
+    people: its addresses, its VLANs, the bond or bridge that it is part of,
+    its routes. Raises when that can't be read."""
     names = sorted(set(names))
     if not names:
         return []
@@ -203,6 +218,21 @@ def card_use(names: Iterable[str], run=None) -> List[str]:
                     "bridge": "port of the bridge {}"}.get(
                         _kind_of(upper), "used by {}").format(upper)
             out.append(what + (f" ({', '.join(on_it)})" if on_it else ""))
+    return out + _routes_over(names, run)
+
+
+def other_mtu(names: Iterable[str]) -> List[str]:
+    """The packet size of a card when it is not the usual one, as card_use()
+    writes it. It is lost too, but it is no reason to ask."""
+    out: List[str] = []
+    for name in sorted(set(names)):
+        try:
+            with open(f"{SYS_NET}/{name}/mtu") as f:
+                mtu = f.read().strip()
+        except OSError:
+            continue
+        if mtu != "1500":
+            out.append(f"MTU {mtu}")
     return out
 
 

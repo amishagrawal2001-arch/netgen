@@ -89,9 +89,9 @@ echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 cat /proc/meminfo | grep HugePages
 ```
 
-**Or use the client:** Tools > DPDK > Configure Hugepages. It also saves the
-number for the next start of the server, and it asks before it takes pages that
-other programs use.
+**Or use the admin page of the server.** It also saves the number for the next
+start of the server, and it asks before it takes pages that other programs use.
+The client sets pages aside only when there are none (Tools > DPDK > Setup DPDK).
 
 ### Step 7: (Optional) Bind NIC to DPDK
 
@@ -215,8 +215,8 @@ sudo ./install_dpdk.sh
 
 ### Issue: Hugepages not persisting after reboot
 
-**Solution:** Set them with the client (Tools > DPDK > Configure Hugepages) or
-the admin page. Both save the number in `/etc/sysctl.d/99-netgen-hugepages.conf`.
+**Solution:** Set them on the admin page of the server. It saves the number in
+`/etc/sysctl.d/99-netgen-hugepages.conf`.
 
 ## Quick Reference
 

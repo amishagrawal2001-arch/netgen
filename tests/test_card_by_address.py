@@ -216,7 +216,8 @@ def script(linux, call, name="dpdk_bind.sh"):
     # Everything up to the part that reads the arguments, on this sys/.
     text = "".join(re.findall(r"^[a-z_]+\(\) \{(?:.*\}\n|\n.*?^\}\n)", text,
                               re.S | re.M))
-    text = text.replace("/sys/", f"{linux}/sys/")
+    for folder in ("/sys/", "/proc/net/"):
+        text = text.replace(folder, f"{linux}{folder}")
     r = subprocess.run(
         ["bash", "-c", f"set -uo pipefail\nROOT={linux}\n"
          "RED= GREEN= YELLOW= BLUE= NC=\n" + text + KERNEL + call],

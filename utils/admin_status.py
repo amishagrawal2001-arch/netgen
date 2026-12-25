@@ -14,6 +14,8 @@ import threading
 import time
 from datetime import datetime
 
+from utils import grub_iommu
+
 SYS_IOMMU = "/sys/class/iommu"
 PROC_CMDLINE = "/proc/cmdline"
 PROC_CPUINFO = "/proc/cpuinfo"
@@ -140,7 +142,8 @@ def iommu_state():
     option does nothing while the BIOS has it off.
     """
     cmdline = _read(PROC_CMDLINE).strip()
-    asked = bool(re.search(r"\b(intel|amd)_iommu=on\b", cmdline))
+    asked = any(grub_iommu.in_effect(cmdline.split(), f"{cpu}_iommu=on")
+                for cpu in ("intel", "amd"))
     try:
         enabled = bool(os.listdir(SYS_IOMMU))
     except OSError:

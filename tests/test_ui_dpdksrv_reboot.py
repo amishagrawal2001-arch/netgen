@@ -45,9 +45,16 @@ def boot(monkeypatch, tmp_path):
         assert srv._ensure_dpdk_rebind_unit_installed()
     registry, bound = tmp_path / "registry.json", tmp_path / "bound"
     devbind = tmp_path / "dpdk-devbind.py"
-    devbind.write_text(f'#!/bin/sh\necho "$@" >> "{bound}"\n')
-    devbind.chmod(0o755)
     device = tmp_path / "devices" / CARD
+    # As the real one: without --force it leaves a card with routes alone, and
+    # ends with 0.
+    devbind.write_text(f'''#!/bin/sh
+echo "$@" >> "{bound}"
+[ "$1" = --force ] || [ ! -e "{tmp_path}/routes" ] || exit 0
+ln -sfn "{tmp_path}/$(cat "{tmp_path}/gets")" "{device}/driver"
+''')
+    devbind.chmod(0o755)
+    (tmp_path / "gets").write_text("vfio-pci")
     (device / "net/eth0").mkdir(parents=True)
     for name, text in (("class", "0x020000"), ("vendor", "0x8086"),
                        ("device", "0x1572"), ("mac", MAC)):
@@ -86,13 +93,13 @@ SAME = {"mac": MAC, "vendor": "0x8086", "device": "0x1572"}
 @pytest.mark.parametrize("saved", [SAME, {}, {"mac": MAC}])
 def test_the_same_card_goes_back_to_dpdk(boot, saved):
     """{} is what older versions saved."""
-    assert boot(**saved)[:2] == (["--bind=vfio-pci", CARD], [CARD])
+    assert boot(**saved)[:2] == (["--force", "--bind=vfio-pci", CARD], [CARD])
 
 
 def test_a_card_of_a_virtual_machine_is_found(boot):
     (boot.device / "virtio0").mkdir()
     os.rename(boot.device / "net", boot.device / "virtio0/net")
-    assert boot(**SAME)[0] == ["--bind=vfio-pci", CARD]
+    assert boot(**SAME)[0] == ["--force", "--bind=vfio-pci", CARD]
 
 
 @pytest.mark.parametrize("now, why", [

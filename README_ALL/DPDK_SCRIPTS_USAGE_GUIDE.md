@@ -82,8 +82,8 @@ sudo ./dpdk_bind.sh unbind 0000:8a:00.0 --kernel-driver bnxt_en
 echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 ```
 
-The client (Tools > DPDK > Configure Hugepages) also saves the number for the
-next start of the server.
+The admin page of the server also saves the number for the next start of the
+server.
 
 #### **Test DPDK (smoke test):**
 ```bash
