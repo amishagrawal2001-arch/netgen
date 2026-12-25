@@ -267,11 +267,5 @@ def build_udp_l4(base_pkt, stream_data, pkt_cfg,
 
     pkt = base_pkt / udp / l4payload
 
-    if Dot1Q in pkt:
-        try:
-            if IP in pkt: pkt[Dot1Q].type = 0x0800
-            elif IPv6 in pkt: pkt[Dot1Q].type = 0x86DD
-        except Exception: pass
-
     _recompute_lengths_checksums(pkt)
     return pkt

@@ -30,7 +30,9 @@ from utils.stream_input import (
 from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
 from utils.rdma_stream_engine import PERFTEST_PORT, peer_command, split_peer
 from utils.pcap import as_recorded, settings_of, why_no_file
-from utils.stream_hints import frame_text, pps_of, rate_text, these
+from utils.stream_hints import (
+    duration_of, frame_text, last_of, pps_of, rate_of, rate_text, size_of, these,
+)
 from utils.stream_ports import (
     BROADCAST, NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
     port_in, port_of, port_problem, rx_of, split_port, stream_key, streams_for_ports,
@@ -6657,8 +6659,8 @@ class AddStreamDialog(QDialog):
                 ("MAC", self.add_mac_section()), ("VLAN", self.add_vlan_section()),
                 ("MPLS", self.add_mpls_section()), ("ARP", self.add_arp_section()),
                 ("IPv4", self.add_ipv4_section()), ("IPv6", self.add_ipv6_section()),
-                ("ICMP", self._only_text("An ICMP echo request (ping) is sent over IPv4. There is nothing to set. "
-                                         "Over IPv6 the packets are not a ping, and no host answers them.")),
+                ("ICMP", self._only_text("An echo request (ping) is sent: ICMP over IPv4, ICMPv6 over IPv6. "
+                                         "There is nothing to set.")),
                 ("IGMP", self._only_text("An IGMPv2 membership report for the destination address of the "
                                          "IPv4 tab is sent, with TTL 1. There is nothing to set.")),
                 ("TCP", self.add_tcp_section()), ("UDP", self.add_udp_section()),
@@ -6687,10 +6689,16 @@ class AddStreamDialog(QDialog):
 
     def _put_counted(self, grid, row, text, field, how, count, step, *more, tip="", what="addresses"):
         """One row: the address or port, `how` it counts (a list or a tick),
-        Count and Step, and `more`."""
+        Count and Step, and `more`. Below it from where to where it counts."""
         line = QHBoxLayout()
         line.setSpacing(8)
-        counter = CountAndStep(count, step, what)
+
+        def at_first():
+            """100, or as many as there are from the first one on"""
+            highest = {"ports": 65535, "VLANs": 4094}.get(what)
+            rest = highest and field.text().isdigit() and highest - int(field.text()) + 1
+            return rest if rest and 1 < rest < 100 else 100
+        counter = CountAndStep(count, step, what, at_first)
         self._counters.append(counter)
         line.addWidget(field, 1)
         for one in (how, counter, *more):
@@ -6704,8 +6712,25 @@ class AddStreamDialog(QDialog):
         label.setBuddy(field)
         label.setToolTip(tip)
         field.setToolTip(tip)
-        grid.addWidget(label, row, 0)
-        grid.addLayout(line, row, 1, 1, 4)
+        grid.addWidget(label, row, 0, Qt.AlignTop)
+        label.setFixedHeight(field.sizeHint().height())
+        both, told = QVBoxLayout(), self._hint()
+        both.setSpacing(2)
+        both.addLayout(line)
+        both.addWidget(told)
+        grid.addLayout(both, row, 1, 1, 4)
+
+        def tell(*_):
+            last = "" if counter.isHidden() else last_of(
+                field.text(), count.text(), step.text(),
+                isinstance(how, QComboBox) and how.currentText() == "Decrement")
+            told.setText(last and f"{int(count.text()):,} {what}: {field.text().strip()} to {last}, "
+                                  "the next one in each frame.")
+            told.setVisible(bool(last))
+        for signal in (field.textChanged, count.textChanged, step.textChanged, counter.switched,
+                       how.currentTextChanged if isinstance(how, QComboBox) else how.toggled):
+            signal.connect(tell)
+        tell()
 
     @staticmethod
     def _with_tick(tick, field, tip=""):
@@ -9559,17 +9584,46 @@ class AddStreamDialog(QDialog):
         if not isinstance(stream_data, dict):
             return
 
-        # Show engine selection
-        engine_label = "DPDK (tx_worker)" if stream_data.get("dpdk_enable") else "Scapy / Kernel"
-        if stream_data.get("dpdk_enable"):
-            tx_cores = str(stream_data.get("dpdk_tx_cores") or "automatic")
-            if tx_cores != "1":
-                engine_label = f"DPDK (tx_worker) — TX queues: {tx_cores}"
-        engine_item = QTreeWidgetItem(["Engine", engine_label])
-        self.packet_tree.addTopLevelItem(engine_item)
+        def line(name, value):
+            self.packet_tree.addTopLevelItem(QTreeWidgetItem([name, value]))
+
+        engine = stream_data.get("engine") or (
+            "dpdk" if stream_data.get("dpdk_enable") else "scapy")
+        engine_label = {"dpdk": "DPDK", "rdma": "RDMA (perftest)"}.get(engine, "Scapy")
+        tx_cores = str(stream_data.get("dpdk_tx_cores") or "automatic")
+        if engine == "dpdk" and tx_cores != "1":
+            engine_label += f", TX queues: {tx_cores}"
+        line("Engine", engine_label)
+        ends = duration_of(stream_data)
+        if engine == "rdma":        # perftest makes the packets
+            line("Duration", ends)
+            return self._show_packet_view()
+        recorded = settings_of(stream_data)
+        if recorded:
+            line("PCAP file", str(recorded.get("pcap_file_path") or "—"))
+            line("Frames", f"{rate_of(stream_data)}, {ends[:1].lower()}{ends[1:]}")
+            return self._show_packet_view()
+        line("Frames", f"{size_of(stream_data)}, {rate_of(stream_data)}, "
+                       f"{ends[:1].lower()}{ends[1:]}")
 
         def getpd(section, key, default=None):
             return stream_data.get("protocol_data", {}).get(section, {}).get(key, default)
+
+        def counted(first, on, count, step, down=False):
+            last = last_of(first, count, step, down) if on else ""
+            return f"{first} to {last} ({int(count):,})" if last else str(first)
+
+        def by_mode(section, name, first, mode, count, step):
+            """An address that is fixed, or counts up or down"""
+            how = getpd(section, mode, "Fixed")
+            return counted(getpd(section, name, first), how in ("Increment", "Decrement"),
+                           getpd(section, count, "1"), getpd(section, step, "1"), how == "Decrement")
+
+        def port(l4, side):
+            return counted(getpd(l4, f"{l4}_{side}_port", "0"),
+                           getpd(l4, f"{l4}_increment_{side}_port", False),
+                           getpd(l4, f"{l4}_{side}_port_count", "1"),
+                           getpd(l4, f"{l4}_{side}_port_step", "1"))
 
         # Shortcuts
         L2 = stream_data.get("L2", "None")
@@ -9583,18 +9637,23 @@ class AddStreamDialog(QDialog):
             mac_item = QTreeWidgetItem(["MAC", ""])
             mac_item.addChild(QTreeWidgetItem([
                 "Destination",
-                f"{getpd('mac','mac_destination_mode','Fixed')} - {getpd('mac','mac_destination_address','00:00:00:00:00:00')}"
+                by_mode("mac", "mac_destination_address", NO_MAC, "mac_destination_mode",
+                        "mac_destination_count", "mac_destination_step")
             ]))
             mac_item.addChild(QTreeWidgetItem([
                 "Source",
-                f"{getpd('mac','mac_source_mode','Fixed')} - {getpd('mac','mac_source_address','00:00:00:00:00:00')}"
+                by_mode("mac", "mac_source_address", NO_MAC, "mac_source_mode",
+                        "mac_source_count", "mac_source_step")
             ]))
             self.packet_tree.addTopLevelItem(mac_item)
 
         # VLAN
         if VLAN_sel != "Untagged":
             vlan_item = QTreeWidgetItem(["VLAN", f"{VLAN_sel}"])
-            vlan_item.addChild(QTreeWidgetItem(["VLAN ID", getpd("vlan", "vlan_id", "1")]))
+            vlan_item.addChild(QTreeWidgetItem(["VLAN ID", counted(
+                getpd("vlan", "vlan_id", "1"), getpd("vlan", "vlan_increment", False),
+                getpd("vlan", "vlan_increment_count", "1"),
+                getpd("vlan", "vlan_increment_value", "1"))]))
             vlan_item.addChild(QTreeWidgetItem(["Priority", getpd("vlan", "vlan_priority", "0")]))
             vlan_item.addChild(QTreeWidgetItem(["CFI/DEI", getpd("vlan", "vlan_cfi_dei", "0")]))
             vlan_item.addChild(QTreeWidgetItem(["TPID", getpd("vlan", "vlan_tpid", "81 00")]))
@@ -9613,16 +9672,24 @@ class AddStreamDialog(QDialog):
 
         # L3
         if L3 != "None":
-            l3_item = QTreeWidgetItem(["L3 (Network Layer)", L3])
+            l3_item = QTreeWidgetItem(["L3", L3])
             if L3 == "IPv4":
-                l3_item.addChild(QTreeWidgetItem(["Source", getpd("ipv4", "ipv4_source", "0.0.0.0")]))
-                l3_item.addChild(QTreeWidgetItem(["Destination", getpd("ipv4", "ipv4_destination", "0.0.0.0")]))
+                l3_item.addChild(QTreeWidgetItem(["Source", by_mode(
+                    "ipv4", "ipv4_source", "0.0.0.0", "ipv4_source_mode",
+                    "ipv4_source_increment_count", "ipv4_source_increment_step")]))
+                l3_item.addChild(QTreeWidgetItem(["Destination", by_mode(
+                    "ipv4", "ipv4_destination", "0.0.0.0", "ipv4_destination_mode",
+                    "ipv4_destination_increment_count", "ipv4_destination_increment_step")]))
                 l3_item.addChild(QTreeWidgetItem(["ToS/DSCP Mode", getpd("ipv4", "tos_dscp_mode", "TOS")]))
                 l3_item.addChild(QTreeWidgetItem(["ECN", getpd("ipv4", "ipv4_ecn", "Not-ECT")]))
                 l3_item.addChild(QTreeWidgetItem(["TTL", getpd("ipv4", "ipv4_ttl", "64")]))
             elif L3 == "IPv6":
-                l3_item.addChild(QTreeWidgetItem(["Source", getpd("ipv6", "ipv6_source", "2001:db8::1")]))
-                l3_item.addChild(QTreeWidgetItem(["Destination", getpd("ipv6", "ipv6_destination", "2001:db8::2")]))
+                l3_item.addChild(QTreeWidgetItem(["Source", by_mode(
+                    "ipv6", "ipv6_source", "2001:db8::1", "ipv6_source_mode",
+                    "ipv6_source_increment_count", "ipv6_source_increment_step")]))
+                l3_item.addChild(QTreeWidgetItem(["Destination", by_mode(
+                    "ipv6", "ipv6_destination", "2001:db8::2", "ipv6_destination_mode",
+                    "ipv6_destination_increment_count", "ipv6_destination_increment_step")]))
                 l3_item.addChild(QTreeWidgetItem(["Traffic Class", getpd("ipv6", "ipv6_traffic_class", "0")]))
                 l3_item.addChild(QTreeWidgetItem(["Flow Label", getpd("ipv6", "ipv6_flow_label", "0")]))
                 l3_item.addChild(QTreeWidgetItem(["Hop Limit", getpd("ipv6", "ipv6_hop_limit", "64")]))
@@ -9636,14 +9703,14 @@ class AddStreamDialog(QDialog):
 
         # L4
         if L4 != "None":
-            l4_item = QTreeWidgetItem(["L4 (Transport Layer)", L4])
+            l4_item = QTreeWidgetItem(["L4", L4])
             if L4 == "TCP":
-                l4_item.addChild(QTreeWidgetItem(["Src Port", getpd("tcp", "tcp_source_port", "0")]))
-                l4_item.addChild(QTreeWidgetItem(["Dst Port", getpd("tcp", "tcp_destination_port", "0")]))
+                l4_item.addChild(QTreeWidgetItem(["Src Port", port("tcp", "source")]))
+                l4_item.addChild(QTreeWidgetItem(["Dst Port", port("tcp", "destination")]))
                 l4_item.addChild(QTreeWidgetItem(["Flags", getpd("tcp", "tcp_flags", "") or "—"]))
             elif L4 == "UDP":
-                l4_item.addChild(QTreeWidgetItem(["Src Port", getpd("udp", "udp_source_port", "0")]))
-                l4_item.addChild(QTreeWidgetItem(["Dst Port", getpd("udp", "udp_destination_port", "0")]))
+                l4_item.addChild(QTreeWidgetItem(["Src Port", port("udp", "source")]))
+                l4_item.addChild(QTreeWidgetItem(["Dst Port", port("udp", "destination")]))
                 preset = getpd("udp", "udp_preset", "Custom")
                 l4_item.addChild(QTreeWidgetItem(["Preset", preset]))
                 if getpd("udp", "udp_bootp_enabled", False):
@@ -9651,10 +9718,18 @@ class AddStreamDialog(QDialog):
             elif L4 == "RoCEv2":
                 l4_item.addChild(QTreeWidgetItem(["Traffic Class", getpd("rocev2", "rocev2_traffic_class", "0")]))
                 l4_item.addChild(QTreeWidgetItem(["Flow Label", getpd("rocev2", "rocev2_flow_label", "000000")]))
-                l4_item.addChild(QTreeWidgetItem(["Src GID", getpd("rocev2", "rocev2_source_gid", "")]))
-                l4_item.addChild(QTreeWidgetItem(["Dst GID", getpd("rocev2", "rocev2_destination_gid", "")]))
+                l4_item.addChild(QTreeWidgetItem(["Src GID", by_mode(
+                    "rocev2", "rocev2_source_gid", "", "rocev2_gid_source_mode",
+                    "rocev2_gid_source_count", "rocev2_gid_source_step")]))
+                l4_item.addChild(QTreeWidgetItem(["Dst GID", by_mode(
+                    "rocev2", "rocev2_destination_gid", "", "rocev2_gid_destination_mode",
+                    "rocev2_gid_destination_count", "rocev2_gid_destination_step")]))
                 l4_item.addChild(QTreeWidgetItem(["Src QP", getpd("rocev2", "rocev2_source_qp", "0")]))
-                l4_item.addChild(QTreeWidgetItem(["Dst QP", getpd("rocev2", "rocev2_destination_qp", "0")]))
+                l4_item.addChild(QTreeWidgetItem(["Dst QP", counted(
+                    getpd("rocev2", "rocev2_destination_qp", "0"),
+                    getpd("rocev2", "rocev2_qp_increment", False),
+                    getpd("rocev2", "rocev2_qp_count", "1"),
+                    getpd("rocev2", "rocev2_qp_increment_step", "1"))]))
             elif L4 == "UEC":
                 l4_item.addChild(QTreeWidgetItem(["QP Range", f"{getpd('uec','qp_start','1000')}–{getpd('uec','qp_end','1010')}"]))
                 l4_item.addChild(QTreeWidgetItem(["PASID Range", f"{getpd('uec','pasid_start','5000')}–{getpd('uec','pasid_end','5010')}"]))
@@ -9678,3 +9753,8 @@ class AddStreamDialog(QDialog):
                     .get("payload", {}).get("payload_data", ""))
             ]))
             self.packet_tree.addTopLevelItem(p)
+        self._show_packet_view()
+
+    def _show_packet_view(self):
+        self.packet_tree.expandAll()
+        self.packet_tree.resizeColumnToContents(0)

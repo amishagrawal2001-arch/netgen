@@ -29,11 +29,11 @@ WRONG = {
         "d.udp_source_increment_step.setText('100'); d.udp_source_increment_count.setText('6')", "udp_source_increment_count", "7",
         "counts from 65000 up to 65600, and the highest is 65535. Choose a smaller Count or Step.", "6"),
     "tcp ports that end too high": (
-        "d.l4_tcp.setChecked(True); d.increment_tcp_destination_checkbox.setChecked(True); "
-        "d.destination_port_field.setText('65535')", "tcp_destination_increment_count", "2", "up to 65536", "1"),
+        "d.l4_tcp.setChecked(True); d.destination_port_field.setText('65535'); "
+        "d.increment_tcp_destination_checkbox.setChecked(True); d.tcp_destination_increment_count.setText('1')", "tcp_destination_increment_count", "2", "up to 65536", "1"),
     "vlans that end too high": (
-        "d.vlan_tagged.setChecked(True); d.vlan_increment_checkbox.setChecked(True); "
-        "d.vlan_id_field.setText('4000')", "vlan_increment_count", "96", "up to 4095", "95"),
+        "d.vlan_tagged.setChecked(True); d.vlan_id_field.setText('4000'); "
+        "d.vlan_increment_checkbox.setChecked(True)", "vlan_increment_count", "96", "up to 4095", "95"),
     "tcp sequence": ("d.l4_tcp.setChecked(True)", "sequence_number_field", "4294967296",
                      "from 0 to 4294967295", "4294967295"),
     "ttl": ("", "ttl_field", "", "a number from", "1"),

@@ -1,13 +1,13 @@
 #uec.py
 
 from utils.rocev2 import build_rocev2_payload  # ✅ Required import
-from scapy.all import Ether, Dot1Q, IP, IPv6, UDP, Raw
+from scapy.all import Ether, IP, IPv6, UDP, Raw
 
-def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=None, dst_ip=None, src_ipv6=None, dst_ipv6=None):
+def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=None, dst_ip=None, src_ipv6=None, dst_ipv6=None,
+                               vlan_id=None):
     protocol_sel  = stream_data.get("protocol_selection", {}) or {}
     protocol_data = stream_data.get("protocol_data", {}) or {}
     mac_cfg       = protocol_data.get("mac", {}) or {}
-    vlan_cfg      = protocol_data.get("vlan", {}) or {}
     ipv4_cfg      = protocol_data.get("ipv4", {}) or {}
     ipv6_cfg      = protocol_data.get("ipv6", {}) or {}
     uec           = stream_data.get("uec", {}) or protocol_data.get("uec", {}) or {}
@@ -28,18 +28,8 @@ def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=
     # Untagged kept its stale vlan_id in protocol_data and got
     # tagged on the wire. Same shape as the srv06 srv06 saga
     # surface fixed in v0.5.121 (DPDK) and v0.5.123 (scapy generic).
-    from utils.vlan_helpers import resolve_tx_vlan_id
-    _vid = resolve_tx_vlan_id(stream_data)
-    vlan_id = int(_vid) if _vid is not None else 0
-    pcp = int(vlan_cfg.get("vlan_priority", 0)) & 0x7
-    dei = int(vlan_cfg.get("vlan_cfi_dei", 0)) & 0x1
-    tpid_override = bool(stream_data.get("override_settings", {}).get("override_vlan_tpid", False))
-    tpid_val = None
-    if tpid_override:
-        try:
-            tpid_val = int(str(vlan_cfg.get("vlan_tpid", "81 00")).replace(" ", ""), 16)
-        except Exception:
-            tpid_val = 0x8100
+    from utils.vlan_helpers import resolve_tx_vlan_id, with_vlan
+    vlan_id = vlan_id or resolve_tx_vlan_id(stream_data)
 
     # ECN handling (lowest 2 bits of IPv4 TOS / IPv6 TC)
     ecn_map = {"Not-ECT": 0b00, "ECT(1)": 0b01, "ECT(0)": 0b10, "CE": 0b11}
@@ -67,13 +57,7 @@ def generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, src_ip=
         base_payload += b"\n" + rocev2_blob + b"\n"
 
     # Build L2
-    if vlan_id > 0:
-        if tpid_override and tpid_val:
-            pkt = Ether(src=src_mac, dst=dst_mac, type=tpid_val) / Dot1Q(prio=pcp, dei=dei, vlan=vlan_id)
-        else:
-            pkt = Ether(src=src_mac, dst=dst_mac) / Dot1Q(prio=pcp, dei=dei, vlan=vlan_id)
-    else:
-        pkt = Ether(src=src_mac, dst=dst_mac)
+    pkt = with_vlan(Ether(src=src_mac, dst=dst_mac), stream_data, vlan_id)
 
     # L3/L4 (choose IPv4 or IPv6 properly)
     # Use incremented IP addresses if provided, otherwise fall back to config

@@ -8,8 +8,11 @@ class CountAndStep(QWidget):
     room stays, so that the fields of all rows are below each other."""
     switched = pyqtSignal(bool)
 
-    def __init__(self, count, step, what):
+    def __init__(self, count, step, what, at_first=lambda: 100):
+        """``at_first()``: the count when it is switched on. One address does
+        not count up."""
         super().__init__()
+        self._at_first = at_first
         self._count, self._step = count, step
         self._last = ""     # the count from before it was switched off
         row = QHBoxLayout(self)
@@ -41,7 +44,7 @@ class CountAndStep(QWidget):
         stream may have another one there."""
         count = self._count.text()
         if on and not self._on:
-            self._count.setText(self._last or count)
+            self._count.setText(self._last or (count if count != "1" else str(self._at_first())))
         elif not on and (self._on or count != "1"):
             self._last = count
             self._count.setText("1")

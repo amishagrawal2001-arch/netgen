@@ -17,6 +17,7 @@ import hashlib
 import re
 import time
 import logging
+import math
 import os
 import subprocess
 import threading
@@ -28,7 +29,8 @@ from scapy.base_classes import Gen
 from utils.helpers import is_interface_up
 from utils.rocev2 import generate_rocev2_packet
 from utils.uec import generate_uec_rocev2_packet
-from utils.generic import build_generic_packet, get_packet_config, _apply_frame_size
+from utils.generic import (
+    _apply_frame_size, build_generic_packet, get_packet_config, next_frame_size)
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
 from utils import pcap
@@ -669,7 +671,6 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False, pattern
     the ``pattern`` of the user or with zeros."""
     from scapy.layers.inet import ICMP, IP, TCP, UDP
     from scapy.layers.inet6 import IPv6
-    from scapy.layers.l2 import Dot1Q
     from scapy.packet import Raw
 
     sig = _whole_mark(stream_id, seq)
@@ -735,14 +736,6 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False, pattern
     if IPv6 in pkt:
         try: del pkt[IPv6].plen
         except Exception: pass
-
-    # Keep Dot1Q ethertype consistent with payload
-    if Dot1Q in pkt:
-        try:
-            if IP in pkt: pkt[Dot1Q].type = 0x0800
-            elif IPv6 in pkt: pkt[Dot1Q].type = 0x86DD
-        except Exception:
-            pass
 
     return pkt
 
@@ -893,6 +886,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     """
     from scapy.all import AsyncSniffer, Ether, get_if_hwaddr
     from scapy.layers.inet import UDP, TCP, IP, ICMP
+    from scapy.layers.inet6 import ICMPv6EchoRequest
     from scapy.layers.inet6 import IPv6
     from scapy.layers.l2 import Dot1Q
     from scapy.config import conf
@@ -981,6 +975,8 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         for layer in (UDP, TCP, ICMP):
             if layer in pkt:
                 return _raw(pkt[layer].payload)
+        if ICMPv6EchoRequest in pkt:
+            return pkt[ICMPv6EchoRequest].data
         return _raw(pkt.lastlayer())
 
 
@@ -1103,7 +1099,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                 return fwd_ok or rev_ok
             return ((ssel is None or ps == ssel) and (dsel is None or pd == dsel))
         elif l4 == "icmp":
-            return ICMP in pkt
+            return ICMP in pkt or ICMPv6EchoRequest in pkt
         if ARP in pkt:
             return True
         return True
@@ -2084,6 +2080,15 @@ def _the_nth(pkt_cfg, index):
             ("udp_sport", "udp_sport_list"), ("udp_dport", "udp_dport_list")))}
 
 
+# So many different packets of a stream are kept, to be sent again in turn.
+KEPT_PACKETS = 2048
+
+
+def _different(*lists):
+    """After how many packets the addresses, ports ... begin again."""
+    return math.lcm(*(len(one) or 1 for one in lists))
+
+
 def check_packets(stream_data):
     """Build the first and the last packet that Scapy would send for a stream.
     Raises what is wrong with it. Later that would only end the stream."""
@@ -2357,15 +2362,13 @@ def generate_packets(stream_data, interface, stop_event):
     # would look lost: each round begins with sent_numbers, see next_round().
     seq = sent_numbers = 0
     ready = {}      # {(packet, digits of the number): number -> frame}
-    last = None, b""        # the last packet and its bytes
+    marks = [lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)]
+    ways = {}       # where the number and the checksum are, see numbered_frames()
 
-    def frames_of(pkt, count):
+    def frames_of(pkt, plain, count):
         """The frames of a packet that is sent ``count`` times, each with a
-        number of its own when the loss is measured."""
-        nonlocal seq, last
-        if pkt is not last[0]:
-            last = pkt, bytes(pkt)
-        plain = last[1]
+        number of its own when the loss is measured. ``plain``: its bytes."""
+        nonlocal seq
         if not flow_tracking_enabled:
             return [plain] * count
         frames, end = [], seq + count
@@ -2373,17 +2376,65 @@ def generate_packets(stream_data, interface, stop_event):
             digits = len(str(seq))
             make = ready.get((plain, digits))
             if make is None:
-                if len(ready) >= 64:
+                if len(ready) >= 2 * KEPT_PACKETS:
                     ready.clear()
                 make = ready[plain, digits] = numbered_frames(
                     lambda n: bytes(_append_sig_with_seq(
                         pkt.copy(), stream_id, n, True, payload_pattern(stream_data))),
-                    [lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)],
-                    seq, UDP in pkt)
+                    marks, seq, UDP in pkt, ways)
             upto = min(end, 10 ** digits)
             frames += map(make, range(seq, upto))
             seq = upto
         return frames
+
+    kept, upcoming, latest = {}, 0, None    # {(which one, its size): (packet, bytes)}
+
+    def next_frames(build, kinds):
+        """The frames of a batch. Each has the next addresses and ports, and a
+        size of its own. ``build(n, size)`` makes the packet with the nth ones,
+        and after ``kinds`` packets they begin again. A packet is made once.
+        When there is no time for more new ones, the last one goes out again."""
+        nonlocal upcoming, latest
+        one_size = None if frame_type in ("Random", "IMIX") else next_frame_size(stream_data)
+        if kinds == 1 and one_size:
+            if latest is None:
+                pkt = build(0, None)
+                latest = pkt, bytes(pkt)
+            return frames_of(*latest, batch_size)
+        # Up to half of the time until all are made. When there are more than can
+        # be kept, that never ends, and the other streams need the time too.
+        until = time.perf_counter() + (
+            interval / 4 if len(kept) >= KEPT_PACKETS else max(interval / 2, 0.01))
+        frames, new = [], 0
+        while len(frames) < batch_size:
+            size = one_size or next_frame_size(stream_data)
+            one = kept.get((upcoming % kinds, size))
+            has_frames = one and (not flow_tracking_enabled
+                                  or (one[1], len(str(seq))) in ready)
+            if not has_frames and new and time.perf_counter() >= until:
+                frames += frames_of(*latest, 1)
+                continue
+            if one is None:
+                pkt = build(upcoming % kinds, size)
+                one = pkt, bytes(pkt)
+                if len(kept) >= KEPT_PACKETS:
+                    del kept[next(iter(kept))]      # the oldest one
+                kept[upcoming % kinds, size] = one
+            new += not has_frames
+            upcoming, latest = upcoming + 1, one
+            frames += frames_of(*one, 1)
+        return frames
+
+    def next_batch(build, kinds):
+        """next_frames(), or None: they can't be built, and the stream ends."""
+        try:
+            return next_frames(build, kinds)
+        except Exception as e:
+            logging.error(f"[TX] The packets of '{stream_name}' can't be built: {e}")
+            stream_tracker.set_stream_field(
+                interface, stream_id, "last_error", f"The packets can't be built: {e}")
+            on_stream_stopped(interface, stream_id, reason="error")
+            return None
 
     def next_round():
         nonlocal seq
@@ -2700,25 +2751,19 @@ def generate_packets(stream_data, interface, stop_event):
         logging.info("[RoCEv2] TX loop enter")
         # Use precise timing: track target time instead of fixed sleep
         next_batch_time = start_time
-        index = 0  # Index for cycling through increment lists
-        
+
+        def build(n, size):
+            return _apply_frame_size(
+                generate_rocev2_packet(stream_data, pkt_cfg=pkt_cfg, index=n)[0], stream_data, size)
+        kinds = _different(*pkt_cfg.values())
+
         while not stop_event.is_set():
             next_round()
 
+            to_send = next_batch(build, kinds)
+            if to_send is None:
+                return
             try:
-                # Generate packet with current index (for GID/QP/MAC/IP increments)
-                pkts = generate_rocev2_packet(stream_data, pkt_cfg=pkt_cfg, index=index)
-                if pkts is None:
-                    logging.error("[RoCEv2] packet generator returned None")
-                    break
-                if not isinstance(pkts, (list, tuple)):
-                    pkts = [pkts]
-                
-                to_send = []
-                for pkt in pkts:
-                    # Apply frame size padding
-                    pkt = _apply_frame_size(pkt, stream_data)
-                    to_send += frames_of(pkt, batch_size)
 
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining before the sendp so the
@@ -2729,9 +2774,6 @@ def generate_packets(stream_data, interface, stop_event):
                 to_send = _clamp_to_duration(to_send)
 
                 _send_batch(to_send)
-
-                # Increment index for next iteration (cycles through increment lists)
-                index += 1
             except Exception as e:
                 logging.warning(f"[RoCEv2] send failed: {e}")
 
@@ -2794,7 +2836,15 @@ def generate_packets(stream_data, interface, stop_event):
             qp_range = [qp_start]
             pasid_range = [pasid_start]
 
-        index = 0  # Index for cycling through increment lists
+        def build(n, size):
+            one = _the_nth(pkt_cfg, n)
+            return _apply_frame_size(generate_uec_rocev2_packet(
+                one["src_mac"], one["dst_mac"], qp_range[n % len(qp_range)],
+                pasid_range[n % len(pasid_range)], stream_data, src_ip=one["src_ip"],
+                dst_ip=one["dst_ip"], src_ipv6=one["src_ipv6"], dst_ipv6=one["dst_ipv6"],
+                vlan_id=one["vlan_id"]), stream_data, size)
+        kinds = _different(*pkt_cfg.values(), qp_range, pasid_range)
+
         logging.info(f"[UEC] TX loop enter - QP range: {qp_start}-{qp_end}, PASID range: {pasid_start}-{pasid_end}, Spray: {enable_spray}")
         # Use precise timing: track target time instead of fixed sleep
         # Initialize next_batch_time to start_time so first batch is sent immediately
@@ -2821,33 +2871,10 @@ def generate_packets(stream_data, interface, stop_event):
             
             next_round()
 
-            # Get incremented MAC addresses from pkt_cfg
-            src_mac = pkt_cfg.get("mac_src_list", [src_mac_default])[index % len(pkt_cfg.get("mac_src_list", [""]))]
-            dst_mac = pkt_cfg.get("mac_dst_list", [dst_mac_default])[index % len(pkt_cfg.get("mac_dst_list", [""]))]
-            
-            # Get incremented IP addresses from pkt_cfg (for IPv4/IPv6 increment support)
-            src_ip = pkt_cfg.get("ipv4_src_list", [None])[index % len(pkt_cfg.get("ipv4_src_list", [None]))]
-            dst_ip = pkt_cfg.get("ipv4_dst_list", [None])[index % len(pkt_cfg.get("ipv4_dst_list", [None]))]
-            src_ipv6 = pkt_cfg.get("ipv6_src_list", [None])[index % len(pkt_cfg.get("ipv6_src_list", [None]))]
-            dst_ipv6 = pkt_cfg.get("ipv6_dst_list", [None])[index % len(pkt_cfg.get("ipv6_dst_list", [None]))]
-            
-            # Get QP and PASID (cycle through ranges if spray enabled)
-            qp = qp_range[index % len(qp_range)]
-            pasid = pasid_range[index % len(pasid_range)]
-
+            to_send = next_batch(build, kinds)
+            if to_send is None:
+                return
             try:
-                pkt = generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, 
-                                                 src_ip=src_ip, dst_ip=dst_ip, 
-                                                 src_ipv6=src_ipv6, dst_ipv6=dst_ipv6)
-                if pkt is None:
-                    logging.error("[UEC] packet generator returned None")
-                    on_stream_stopped(interface, stream_id, reason="error")
-                    return
-
-                # Apply frame size padding
-                pkt = _apply_frame_size(pkt, stream_data)
-
-                to_send = frames_of(pkt, batch_size)
 
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining so bounded UEC streams
@@ -2871,23 +2898,14 @@ def generate_packets(stream_data, interface, stop_event):
             if duration_mode == "Seconds" and time.perf_counter() - start_time >= duration_seconds:
                 stop_event.set()
                 break
-            
-            # Increment index for next iteration (cycles through increment lists and QP/PASID ranges)
-            index += 1
 
         on_stream_stopped(interface, stream_id, reason="complete")
         return
 
     # ---- ARP (L3) ----
     if (stream_data.get("L3") or protocol_selection.get("L3") or "").strip() == "ARP":
-        try:
-            pkt = generate_arp_packet(stream_data)
-            # Apply frame size padding
-            pkt = _apply_frame_size(pkt, stream_data)
-        except Exception as e:
-            logging.error(f"[ARP] generate_arp_packet() error: {e}")
-            on_stream_stopped(interface, stream_id, reason="error")
-            return
+        def build(_n, size):
+            return _apply_frame_size(generate_arp_packet(stream_data), stream_data, size)
 
         logging.info("[ARP] TX loop enter")
         # Use precise timing: track target time instead of fixed sleep
@@ -2896,8 +2914,10 @@ def generate_packets(stream_data, interface, stop_event):
         while not stop_event.is_set():
             next_round()
 
+            to_send = next_batch(build, 1)
+            if to_send is None:
+                return
             try:
-                to_send = frames_of(pkt, batch_size)
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining so bounded ARP streams
                 # don't overshoot.
@@ -2958,8 +2978,10 @@ def generate_packets(stream_data, interface, stop_event):
     except Exception as e:
         logging.debug(f"[TX-VLAN] diagnostic skipped: {e}")
 
-    index, pkt, chosen_before = 0, None, None
-    
+    def build(n, size):
+        return build_generic_packet(stream_data, pkt_cfg, **_the_nth(pkt_cfg, n), size=size)
+    kinds, batches = _different(*pkt_cfg.values()), 0
+
     # Use precise timing: track target time instead of fixed sleep
     # This compensates for overhead and improves rate accuracy
     # The interval is the time between when one batch STARTS and when the next batch STARTS
@@ -2990,19 +3012,11 @@ def generate_packets(stream_data, interface, stop_event):
         
         next_round()
 
-        try:
-            # Build ONE packet per iteration (using index to select from increment lists),
-            # and only when it is another one than before.
-            chosen = _the_nth(pkt_cfg, index)
-            if chosen != chosen_before or frame_type != "Fixed":
-                pkt, chosen_before = build_generic_packet(stream_data, pkt_cfg, **chosen), chosen
-        except Exception as e:
-            logging.error(f"[Generic] build_generic_packet() error: {e}")
-            on_stream_stopped(interface, stream_id, reason="error")
+        to_send = next_batch(build, kinds)
+        if to_send is None:
             return
 
         try:
-            to_send = frames_of(pkt, batch_size)
             # v0.5.380 (audit stream-gen T2): clamp to
             # max_packets-remaining so bounded generic streams
             # don't overshoot by up to `batch_size` at the tail.
@@ -3024,8 +3038,8 @@ def generate_packets(stream_data, interface, stop_event):
             next_batch_time = _next_batch_due(next_batch_time, batch_start_time)
             
             # Log timing info for debugging (only occasionally to avoid spam)
-            if index % (batch_size * 10) == 0:  # Log every 10 batches
-                logging.info(f"[Rate Timing] Batch {index//batch_size}: duration={batch_duration*1000:.2f}ms, target_interval={interval*1000:.2f}ms")
+            if batches % 100 == 0:
+                logging.info(f"[Rate Timing] Batch {batches}: duration={batch_duration*1000:.2f}ms, target_interval={interval*1000:.2f}ms")
                 if batch_duration > interval:
                     logging.warning(f"[Rate Timing] Batch took {batch_duration*1000:.2f}ms which is LONGER than interval {interval*1000:.2f}ms - rate will be lower than target!")
                 # Calculate effective rate
@@ -3033,8 +3047,7 @@ def generate_packets(stream_data, interface, stop_event):
                     effective_pps = batch_size / batch_duration
                     logging.info(f"[Rate Timing] Effective rate for this batch: {effective_pps:.1f} pps (target: {batch_size/interval:.1f} pps)")
 
-        # Increment index AFTER sending the batch (so next iteration uses next MAC/IP/port)
-        index += 1
+        batches += 1
 
         if duration_mode == "Seconds" and time.perf_counter() - start_time >= duration_seconds:
             stop_event.set()

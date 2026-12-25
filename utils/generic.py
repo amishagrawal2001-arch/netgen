@@ -5,7 +5,7 @@ import re
 import threading
 
 from scapy.all import (
-    Ether, IP, IPv6, UDP, TCP, ICMP, Raw, Dot1Q, fragment
+    Ether, ICMPv6EchoRequest, IP, IPv6, UDP, TCP, ICMP, Raw, fragment
 )
 
 # v0.5.380 (audit stream-gen T3): per-stream deterministic RNG
@@ -57,6 +57,7 @@ from scapy.contrib.igmp import IGMP
 from scapy.contrib.mpls import MPLS
 
 from utils.helpers import increment_ip, increment_ipv6, increment_mac
+from utils.vlan_helpers import resolve_tx_vlan_id, with_vlan
 from utils.udp import build_udp_l4, payload_pattern
 
 
@@ -120,7 +121,7 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
                          src_ipv6=None, dst_ipv6=None,
                          tcp_sport=None, tcp_dport=None,
                          tcp_seq=None,
-                         udp_sport=None, udp_dport=None):
+                         udp_sport=None, udp_dport=None, size=None):
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     protocol_data = stream_data.get("protocol_data", {}) or {}
 
@@ -153,30 +154,7 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
     
     pkt = Ether(src=mac_src, dst=mac_dst)
 
-    # --- VLAN (802.1Q) with PCP/DEI and optional TPID override ---
-    try:
-        if vlan_id is not None and int(vlan_id) > 0:
-            vlan_cfg = protocol_data.get("vlan", {}) or {}
-            vlan_kwargs = {
-                "vlan": int(vlan_id),
-                "id":   int(vlan_id),                         # scapy synonym; harmless
-                "prio": int(vlan_cfg.get("vlan_priority", 0)) & 0x7,
-                "dei":  int(vlan_cfg.get("vlan_cfi_dei", 0)) & 0x1,
-            }
-
-            # Optional TPID override (e.g. 0x88A8)
-            if stream_data.get("override_settings", {}).get("override_vlan_tpid"):
-                tpid_str = vlan_cfg.get("vlan_tpid", "81 00")
-                try:
-                    tpid_val = int(tpid_str.replace(" ", ""), 16)
-                    # rebuild Ether with explicit EtherType so Scapy keeps it
-                    pkt = Ether(src=pkt.src, dst=pkt.dst, type=tpid_val)
-                except Exception as e:
-                    logging.warning(f"[VLAN] Invalid TPID '{tpid_str}', keeping default 0x8100: {e}")
-
-            pkt /= Dot1Q(**vlan_kwargs)
-    except Exception as e:
-        logging.warning(f"[VLAN] Invalid VLAN ID '{vlan_id}', skipping tag: {e}")
+    pkt = with_vlan(pkt, stream_data, vlan_id)
 
     # --- MPLS / SR-MPLS (if selected) ---
     # 0.2.64 added stack support. Reads `mpls_labels` (a list, RFC 8660
@@ -267,7 +245,7 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
         )
 
     elif l4 == "ICMP":
-        pkt /= ICMP()
+        pkt /= ICMPv6EchoRequest() if l3 == "IPv6" else ICMP()
 
     elif l4 == "IGMP":
         igmp = protocol_data.get("igmp", {}) or {}
@@ -305,16 +283,14 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
             logging.warning(f"[IPv4] Fragmentation error: {e}")
 
     # Apply frame size padding based on frame_type
-    pkt = _apply_frame_size(pkt, stream_data)
+    pkt = _apply_frame_size(pkt, stream_data, size)
     
     return pkt
 
 
-def _apply_frame_size(pkt, stream_data):
-    """
-    Pad packet to target frame size based on frame_type (Fixed, Random, IMIX).
-    Frame size is measured as total Ethernet frame length (including FCS, but we pad to L2 payload size).
-    """
+def next_frame_size(stream_data):
+    """The size of the next frame, with its FCS: always the same one, or by
+    chance (Random, IMIX)."""
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     
     # Get frame type and size parameters - check both protocol_selection and top-level
@@ -379,7 +355,16 @@ def _apply_frame_size(pkt, stream_data):
         target_size = frame_size
 
     # Ensure target_size is within valid Ethernet range
-    target_size = max(64, min(target_size, 9216))
+    return max(64, min(target_size, 9216))
+
+
+def _apply_frame_size(pkt, stream_data, size=None):
+    """
+    Pad packet to its frame size, or cut it. Without ``size``: next_frame_size().
+    Frame size is measured as total Ethernet frame length (including FCS, but we pad to L2 payload size).
+    """
+    target_size = size or next_frame_size(stream_data)
+    frame_type = f"{target_size} bytes"
 
     # Get current packet size (Ethernet frame size without FCS)
     # len(pkt) includes 14 bytes Ethernet header + payload
@@ -482,7 +467,6 @@ def get_packet_config(stream_data):
     # (generic, uec, rocev2, dpdk_tx_worker). One reviewable
     # source of truth makes this regression structurally
     # impossible — see the saga summary in the v0.5.123 CHANGELOG.
-    from utils.vlan_helpers import resolve_tx_vlan_id
     _vid = resolve_tx_vlan_id(stream_data)
     if _vid is None:
         vlan_ids = [None]

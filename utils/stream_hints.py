@@ -1,5 +1,6 @@
 """The gray texts beside the values in Add and Edit Stream: what the server
 makes of them. No window here."""
+from utils.helpers import increment_gid, increment_ip, increment_mac
 from utils.pcap import as_recorded, settings_of
 
 _L3 = {"ARP": 28, "IPv4": 20, "IPv6": 40}
@@ -7,6 +8,25 @@ _L3 = {"ARP": 28, "IPv4": 20, "IPv6": 40}
 _L4 = {"ICMP": 8, "IGMP": 8, "TCP": 20, "UDP": 8, "RoCEv2": 24, "UEC": 30}
 SCAPY_REACHES = 200_000     # packets per second, on most servers
 SCAPY_IS_SLOW = "Scapy sends far less than this."
+
+
+def last_of(first, count, step, down=False):
+    """The last of ``count`` addresses, ports ... from ``first`` on. Empty when
+    there is only one, or when the fields can't be used."""
+    first = str(first or "").strip()
+    try:
+        distance = (int(count) - 1) * int(step) * (-1 if down else 1)
+        if first.count(":") == 5 and "::" not in first and "." not in first:
+            last = increment_mac(first, distance)
+        elif ":" in first:
+            last = increment_gid(first, distance)
+        elif "." in first:
+            last = increment_ip(first, distance)
+        else:
+            last = str(int(first) + distance)
+    except (TypeError, ValueError):
+        return ""
+    return "" if last.lower() == first.lower() else last
 
 
 def _value_of(stream, key):
@@ -30,6 +50,16 @@ def rate_of(stream):
     if not key or not value:
         return kind if not key else "—"
     return f"{int(value):,} {unit}" if value.isdigit() else f"{value} {unit}"
+
+
+def size_of(stream):
+    """The frame sizes of a stream"""
+    kind = _value_of(stream, "frame_type")
+    if kind == "IMIX":
+        return "64, 576 and 1518 bytes (IMIX)"
+    if kind == "Random":
+        return f"{_value_of(stream, 'frame_min')} to {_value_of(stream, 'frame_max')} bytes"
+    return f"{_value_of(stream, 'frame_size') or 64} bytes"
 
 
 def duration_of(stream):

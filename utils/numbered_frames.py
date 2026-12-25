@@ -41,28 +41,47 @@ def _up_to_the_crc(frame, mark_of, first, start):
     return make
 
 
-def numbered_frames(build, marks, first, udp):
+def numbered_frames(build, marks, first, udp, ways=None):
     """number -> frame, for each number with as many digits as ``first``.
 
     ``build(number)``: the frame as Scapy makes it. ``marks``: the forms that a
     mark can have, each a function number -> bytes. ``udp``: whether the frame
     has a UDP checksum. That is never 0, because 0 means that there is none.
 
+    ``ways``: a dict that the caller keeps for the packets of a stream, which
+    differ in their addresses. What was found out for one is used for the next.
+
     What this returns was compared with some frames from Scapy. When it can't
     be done in this way, that is ``build`` itself."""
     low, high = 10 ** (len(str(first)) - 1), 10 ** len(str(first)) - 1
     if first < 10:
         low = 0
-    samples = {n: build(n) for n in {first, low, low + (high - low) * 7 // 11, high}}
-    frame = samples[first]
+    frame = build(first)
+    samples = {first: frame}
+    size = len(frame), len(str(first))
+    if ways and size in ways:
+        other = high if first != high else low
+        samples[other] = build(other)
+        mark_of, to_the_crc, check = ways[size]
+        start = frame.find(mark_of(first)) if mark_of else -1
+        make = _with_number(
+            frame, _up_to_the_crc(frame, mark_of, first, start) if to_the_crc else mark_of,
+            first, start, check) if start >= 0 else lambda _number: frame
+        if make(other) == samples[other]:
+            return make
+    for n in {low, low + (high - low) * 7 // 11, high} - set(samples):
+        samples[n] = build(n)
     if all(other == frame for other in samples.values()):
+        if ways is not None:
+            ways[size] = None, 0, None
         return lambda _number: frame        # it has no room for a number
     zero = 0xFFFF if udp else 0
     for mark_of in marks:
         start = frame.find(mark_of(first))
         if start < 0:
             continue
-        for changing in (mark_of, _up_to_the_crc(frame, mark_of, first, start)):
+        for to_the_crc, changing in enumerate(
+                (mark_of, _up_to_the_crc(frame, mark_of, first, start))):
             end = start + len(changing(first))
             changed = [place for other in samples.values() if len(other) == len(frame)
                        for place in range(len(frame))
@@ -73,5 +92,7 @@ def numbered_frames(build, marks, first, udp):
                     continue
                 make = _with_number(frame, changing, first, start, check)
                 if all(make(n) == other for n, other in samples.items()):
+                    if ways is not None:
+                        ways[size] = mark_of, to_the_crc, check
                     return make
     return build

@@ -1,5 +1,5 @@
 # utils/rocev2.py
-from scapy.all import Ether, Dot1Q, IP, IPv6, UDP, Raw
+from scapy.all import Ether, IP, IPv6, UDP, Raw
 import ipaddress
 import logging
 import struct
@@ -170,7 +170,6 @@ def generate_rocev2_packet(stream_data, pkt_cfg=None, index=0):
     ps  = stream_data.get("protocol_selection", {}) or {}
     pd  = stream_data.get("protocol_data", {}) or {}
     mac = pd.get("mac", {}) or {}
-    vlan_cfg = pd.get("vlan", {}) or {}
     ipv4_cfg = pd.get("ipv4", {}) or {}
     ipv6_cfg = pd.get("ipv6", {}) or {}
     rocev2_cfg = pd.get("rocev2", {}) or {}
@@ -208,16 +207,12 @@ def generate_rocev2_packet(stream_data, pkt_cfg=None, index=0):
     # dropping the Dot1Q tag for "Stacked" / "TaggedStacked"
     # variants. Also missed top-level VLAN field for API-direct
     # callers. Shared helper handles all three correctly.
-    from utils.vlan_helpers import resolve_tx_vlan_id
-    _vid = resolve_tx_vlan_id(stream_data)
-    vlan_id = int(_vid) if _vid is not None else 0
-    pcp = int(vlan_cfg.get("vlan_priority", 0) or 0) & 0x7
-    dei = int(vlan_cfg.get("vlan_cfi_dei", 0) or 0) & 0x1
+    from utils.vlan_helpers import resolve_tx_vlan_id, with_vlan
+    vlan_ids = (pkt_cfg or {}).get("vlan_ids") or [resolve_tx_vlan_id(stream_data)]
+    _vid = vlan_ids[index % len(vlan_ids)]
 
     # L2
-    eth = Ether(src=src_mac, dst=dst_mac)
-    if vlan_id > 0:
-        eth /= Dot1Q(vlan=vlan_id, prio=pcp, id=dei)
+    eth = with_vlan(Ether(src=src_mac, dst=dst_mac), stream_data, _vid)
 
     # L3 - use increment lists if available
     if l3 == "IPv6":

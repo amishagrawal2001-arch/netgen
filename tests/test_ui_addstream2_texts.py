@@ -38,8 +38,8 @@ def test_the_texts_say_what_is_sent():
     repeated = bytes(sent("udp"))[42:].startswith(b"\xde\xad\xbe\xef" * 3)
     assert ("Repeated to the frame size" in said["pattern"]) == repeated == (
         "Repeated to the frame size" in said["payload"])
-    assert sent("icmp")[ICMP].type == 8 and "ping" in said["icmp"]
-    assert ("Over IPv6 the packets are not a ping" in said["icmp"]) == (sent("icmp over ipv6").payload.nh != 58)
+    assert sent("icmp")[ICMP].type == 8 and sent("icmp over ipv6").payload.nh == 58
+    assert "ping" in said["icmp"] and "ICMPv6 over IPv6" in said["icmp"]
 
 
 def test_a_dhcpv6_preset_sends_a_solicit():
