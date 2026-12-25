@@ -106,12 +106,11 @@ Expected output:
 Build the DPDK packet generation application:
 
 ```bash
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
 ```
 
 **What this does:**
-- Generates `tx_worker.c` source code
-- Compiles `tx_worker` binary
+- Compiles the `tx_worker` binary from `tx_worker/tx_worker.c`
 - Links against DPDK libraries
 - Output: `/opt/OSTG/resources/dpdk/tx_worker/build/tx_worker`
 
@@ -214,7 +213,7 @@ sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
 
 echo ""
 echo "=== Step 4: Build tx_worker ==="
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
 
 echo ""
 echo "=== Step 5: Configure Hugepages ==="
@@ -290,7 +289,7 @@ echo "echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages" >> /et
 | Check status | `sudo bash verify_dpdk.sh` | Verify installation |
 | Install deps | `sudo ./dpdk_start.sh --action deps` | Install build tools |
 | Build DPDK | `sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk` | Build DPDK |
-| Build app | `sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src` | Build tx_worker |
+| Build app | `sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk` | Build tx_worker |
 | Set hugepages | `echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages` | Configure hugepages |
 | Bind NIC | `sudo ./dpdk_start.sh --action bind --bdf <PCI>` | Bind to DPDK |
 | Test | `sudo ./dpdk_start.sh --action test --bdf <PCI>` | Test DPDK |

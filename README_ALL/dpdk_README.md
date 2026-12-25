@@ -149,13 +149,12 @@ sudo ./dpdk_start.sh --show-bound  # Explicit list of vfio-bound and mlx5-usable
 --prepare-bnxt         Copy only bnxt PMD (librte_net_bnxt.so*) to a folder
 --bnxt-pmds-dir DIR    Output dir for the BNXT-only PMD pack
 --env-file PATH        Write exports (TX_WORKER_BIN, RTE_EAL_PMD_PATH)
---rewrite-src          Overwrite tx_worker.c even if it exists
 ```
 
 **Build examples**
 ```bash
 # One-liner on a fresh host (system DPDK or your DPDK tree)
-./build_tx_worker.sh --install-deps --rewrite-src
+./build_tx_worker.sh --install-deps
 
 # or, use your local DPDK
 ./build_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk

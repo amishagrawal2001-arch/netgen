@@ -72,7 +72,7 @@ When `tx_worker` fails, it returns an exit code. Here's what they mean:
 2. If missing, build it:
    ```bash
    cd /opt/OSTG/resources/dpdk
-   ./dpdk_tx_worker.sh --rewrite-src
+   ./dpdk_tx_worker.sh
    ```
 
 3. Verify it's executable:

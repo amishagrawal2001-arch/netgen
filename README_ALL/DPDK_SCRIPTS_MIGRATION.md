@@ -29,7 +29,7 @@ The DPDK scripts have been reorganized for better modularity and user-friendline
 ```bash
 sudo ./dpdk_start.sh --action deps
 sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
 ```
 
 **New Way:**
@@ -156,7 +156,7 @@ sudo ./dpdk_bind.sh status
 sudo bash verify_dpdk.sh
 
 # Rebuild tx_worker
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
 ```
 
 ## Summary

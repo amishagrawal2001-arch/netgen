@@ -177,7 +177,7 @@ sudo ./dpdk_start.sh --action deps
 sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
 
 # Step 4: Build tx_worker
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk --rewrite-src
+sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
 
 # Step 5: Configure hugepages
 echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
