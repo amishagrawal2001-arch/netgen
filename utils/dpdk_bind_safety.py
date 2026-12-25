@@ -290,6 +290,26 @@ def ifaces_for_pci(pci: Optional[str],
     return set(names)
 
 
+def permanent_mac(name):
+    """The address that is built into a card, or "". A bond gives all its
+    cards the same one for as long as they are in it."""
+    # The program that binds the cards at boot has a copy of this function.
+    import array
+    import fcntl
+    import socket
+    import struct
+    data = array.array("B", struct.pack("II32s", 0x20, 32, b""))
+    where = struct.pack("16sP", str(name).encode(), data.buffer_info()[0])
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            fcntl.ioctl(sock, 0x8946, where)    # ethtool -P
+    except OSError:
+        return ""
+    size = struct.unpack("I", data[4:8].tobytes())[0]
+    address = data[8:8 + min(size, 32)].tobytes()
+    return address.hex(":") if any(address) else ""
+
+
 # The DHCP client of a device gives its default route this metric, and further
 # ones the numbers after it. Any route of the server itself wins over it.
 CLIENT_ROUTE_METRIC = 4242000
