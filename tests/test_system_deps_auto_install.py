@@ -127,7 +127,11 @@ def test_apt_install_has_timeout():
         sd.ensure_rdma_userspace_installed()
 
     assert seen_kwargs, "subprocess.run never called"
-    for kwargs in seen_kwargs:
+    # The last one sets the packages up. A short limit there would leave
+    # them half installed (tests/test_ui_rdmasrv_install.py).
+    *fetching, setting_up = seen_kwargs
+    assert fetching and setting_up["timeout"] >= 1800
+    for kwargs in fetching:
         assert "timeout" in kwargs, (
             f"subprocess.run call missing timeout kwarg: {kwargs}"
         )
@@ -357,9 +361,9 @@ def test_concurrent_callers_only_one_runs_subprocess():
         t1.start(); t2.start()
         t1.join(timeout=5); t2.join(timeout=5)
 
-    assert call_count["n"] <= 2, (
+    assert call_count["n"] <= 3, (
         f"concurrent callers invoked subprocess {call_count['n']} times "
-        "— expected at most apt-get update + apt-get install once"
+        "— expected at most apt-get update + download + install once"
     )
 
 

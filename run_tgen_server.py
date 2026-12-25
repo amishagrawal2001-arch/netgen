@@ -24954,6 +24954,9 @@ def _rdma_state():
             rdma["hca_count"])
     except OSError:
         pass            # not known: then what is missing is still shown
+    from utils import system_deps
+    rdma["install_problem"] = system_deps.last_problem if (
+        rdma["usable"] or system_deps.half_installed) else ""
     return rdma
 
 
@@ -29380,7 +29383,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         'It takes 1 to 3 minutes and changes these things for everyone on this server:',
         ['Installs rdma-core, perftest, ibverbs-utils, infiniband-diags and their libraries.',
          'Loads the RDMA kernel modules now and at every start.',
-         'Turns off the InfiniBand manager (opensm) if it is on.'],
+         'Installs the InfiniBand manager (opensm) but does not turn it on. One that is there already stays as it is.'],
         'Do not go on if the card maker\'s own network package (NVIDIA DOCA or OFED) is installed here: the two can break each other.',
       ], 'Install')));
 
