@@ -709,7 +709,7 @@ def test_a_typed_port_is_the_users_own_until_it_is_emptied(qapp):
             QTest.keyClicks(field, typed) if typed else field.del_()
             field.textEdited.emit(field.text())
             saved = dlg.get_stream_details()
-            assert saved["protocol_data"][proto][f"{proto}_{side}_port"] in (port, typed)
+            assert saved["protocol_data"][proto][f"{proto}_{side}_port"] == port
             assert saved["override_settings"][f"override_{side}_{proto}_port"] is override
 
 

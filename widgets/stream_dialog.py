@@ -8853,9 +8853,8 @@ class AddStreamDialog(QDialog):
                 if hasattr(self, attr) and getattr(self, attr).isChecked():
                     flags.append(label)
             protocol_data["tcp"] = {
-                "tcp_source_port": self.source_port_field.text().strip(),
-                "tcp_destination_port": self.destination_port_field.text().strip() if hasattr(self,
-                                                                                              "destination_port_field") else "0",
+                "tcp_source_port": self.source_port_field.text().strip() or "0",
+                "tcp_destination_port": self.destination_port_field.text().strip() or "0",
                 "tcp_increment_source_port": self.increment_tcp_source_checkbox.isChecked() if hasattr(self,
                                                                                                        "increment_tcp_source_checkbox") else False,
                 "tcp_source_port_step": self.tcp_source_increment_step.text().strip() if hasattr(self,
@@ -8880,9 +8879,8 @@ class AddStreamDialog(QDialog):
         # UDP
         if hasattr(self, "udp_source_port_field"):
             protocol_data["udp"] = {
-                "udp_source_port": self.udp_source_port_field.text().strip(),
-                "udp_destination_port": self.udp_destination_port_field.text().strip() if hasattr(self,
-                                                                                                  "udp_destination_port_field") else "0",
+                "udp_source_port": self.udp_source_port_field.text().strip() or "0",
+                "udp_destination_port": self.udp_destination_port_field.text().strip() or "0",
                 "udp_increment_source_port": self.udp_increment_source_checkbox.isChecked() if hasattr(self,
                                                                                                        "udp_increment_source_checkbox") else False,
                 "udp_source_port_step": self.udp_source_increment_step.text().strip() if hasattr(self,

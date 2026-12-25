@@ -240,6 +240,22 @@ say(got=got, port=s["protocol_data"]["udp"]["udp_destination_port"], own=s["over
     assert out["preset"] == [False, True, "68", ["udp_checksum_field"]]
 
 
+def test_an_emptied_port_is_stored_as_0():
+    """It was stored as "", and the server ended the stream with an error."""
+    out = run(LOOK + """
+def empty(d):
+    ipv4(d)
+    for field in (d.udp_source_port_field, d.source_port_field, d.udp_destination_port_field, d.destination_port_field):
+        field.setFocus(); QTest.keyClicks(field, "7"); field.selectAll(); QTest.keyClick(field, Qt.Key_Delete)
+    return ok(d)
+def ports(s): return [s["protocol_data"][l4][f"{l4}_{side}_port"] for l4 in ("udp", "tcp") for side in ("source", "destination")]
+added = new(empty); got = [ports(everything()[-1])]; closed = opened("s1", empty); got.append(ports(model("s1")))
+say(ok=[added, closed], got=got, boxes=BOXES)
+""", old(s1="udp"))
+    assert out["ok"] == [True, True] and out["boxes"] == []
+    assert out["got"] == [["0"] * 4] * 2
+
+
 def test_the_engine_tab_shows_the_values_of_its_engine():
     out = run(LOOK + """
 def look(d):
