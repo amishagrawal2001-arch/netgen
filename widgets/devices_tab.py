@@ -5391,8 +5391,11 @@ class DevicesTab(QWidget):
         if not selected_rows:
             return
 
-        # Get server URL
-        server_url = self.get_server_url()
+        # Get server URL. Each device goes to its own server, so none has to be
+        # selected on the left.
+        server_url = (self.get_server_url(silent=True)
+                      or self._server_of(self._device_of_row(min(selected_rows)) or {})
+                      or self.get_server_url())
         if not server_url:
             return
 
