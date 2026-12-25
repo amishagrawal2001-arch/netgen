@@ -29,6 +29,7 @@ from utils.rdma_perf import perf_stats
 from utils.pcap import setup_interleaved_pcap
 from scapy.layers.inet6 import IPv6
 from utils.arp import generate_arp_packet
+from utils.rx_socket import Frame, roomy_socket, wait_until_open
 
 # ----- optional DPDK backend (utils/dpdk_tx_worker.py) -----
 _DPDK_AVAILABLE = False
@@ -92,6 +93,7 @@ class NumbersSeen:
         self.checked = None         # when tx_worker last said: nothing dropped
         self.said = 0               # so often tx_worker has said its counts
         self.rose = {}              # {queue: (sent, at which of these it was new)}
+        self.sockets = []           # of the receiver
 
     def add(self, queue, number):
         """The caller has the lock, and has looked that it did not come yet."""
@@ -118,10 +120,16 @@ class NumbersSeen:
             known = self.sent and not packets and max(when) - min(when) < 2
             self.checked = self._now() if known else None
 
+    def left_out(self):
+        """So many packets came that the receiver was too slow for. Not all
+        have to be of this stream."""
+        return sum(one.left_out() for one in list(self.sockets))
+
     def read(self):
         """(sent, missing), or None when the numbers do not tell it."""
+        left_out = self.left_out()
         with self.lock:
-            if not self.sent or not self.all_numbered:
+            if left_out or not self.sent or not self.all_numbered:
                 return None
             return self._now() if self.sent.keys() <= {None} else self.checked
 
@@ -820,9 +828,9 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         except Exception:
             return b""
 
-    def _of_another_stream(pkt, frame) -> bool:
+    def _of_another_stream(packet, frame) -> bool:
         return _is_of_another_stream(
-            frame, lambda: _raw(pkt[UDP].payload) if UDP in pkt else b"",
+            frame, lambda: _raw(packet()[UDP].payload) if UDP in packet() else b"",
             own_starts)
 
     def _macs_match(pkt, src_mac_sel, dst_mac_sel, enforce_mac: bool, direction: str) -> bool:
@@ -958,12 +966,13 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         # 1) signature path first (Scapy TX embeds tag). The frame as it came,
         # and only once: this runs for each packet, also of other streams.
         frame = _raw(pkt)
+        packet = pkt.packet if isinstance(pkt, Frame) else lambda: pkt
         this.mark = mark = sig_pattern.search(frame)
         # 2) tuple path, not for a packet with the mark of another stream: with
         # the same addresses and ports (the stream window proposes them) each
         # stream counted those of the other.
-        by_tuple = (mark is None and not _of_another_stream(pkt, frame)
-                    and _tuple_match(pkt))
+        by_tuple = (mark is None and not _of_another_stream(packet, frame)
+                    and _tuple_match(packet()))
 
         # v0.5.397 (audit stream-gen N4): all counter mutations go
         # under _counters_lock so the primary + rescue sniffers'
@@ -1131,16 +1140,22 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     # leaked forever on that host. On srv06's weeks-long uptime this
     # accumulated. Rollback both on any exception, then re-raise so
     # the caller sees the real failure.
+    rx_socket = roomy_socket(numbers.sockets)
+    is_open = threading.Event()
     sniffer = AsyncSniffer(
         iface=sniff_iface,
         prn=on_pkt,
         store=False,
         filter=final_bpf,
         lfilter=lfilter,
-        promisc=True
+        promisc=True,
+        L2socket=rx_socket,
+        started_callback=is_open.set,
     )
     try:
         sniffer.start()
+        if not wait_until_open(sniffer, is_open):
+            logging.error(f"[RX] The receiver of '{stream_name}' did not open {sniff_iface}")
     except Exception as _start_exc:
         logging.error(
             f"[RX] primary sniffer start failed on {sniff_iface} "
@@ -1178,6 +1193,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     rescue_sniffer = None
     if created_vlan_subif:
         try:
+            is_open = threading.Event()
             rescue_sniffer = AsyncSniffer(
                 iface=rx_interface,        # the BASE interface
                 filter=final_bpf,
@@ -1185,8 +1201,11 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                 store=False,
                 lfilter=lfilter,
                 promisc=True,
+                L2socket=rx_socket,
+                started_callback=is_open.set,
             )
             rescue_sniffer.start()
+            wait_until_open(rescue_sniffer, is_open)
             rx_debug["rescue_active"] = True
             logging.info(
                 f"[RX] Rescue sniffer started on base '{rx_interface}' "
@@ -1217,8 +1236,19 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         try:
             import time as _t
             _t.sleep(2.0)
-        except Exception:
-            pass
+            # What still waits in the sockets has come, too.
+            give_up_at = _t.monotonic() + 2
+            while (any(one.waits() for one in numbers.sockets)
+                    and _t.monotonic() < give_up_at):
+                _t.sleep(.05)
+            rx_debug["left_out"] = numbers.left_out()
+            if rx_debug["left_out"]:
+                logging.warning(
+                    f"[RX] The receiver of '{stream_name}' on {sniff_iface} was "
+                    f"too slow for {rx_debug['left_out']} packets that came. "
+                    f"They count as lost. The DPDK receiver is faster.")
+        except Exception as e:
+            logging.debug(f"[RX Sniffer] drain: {e}")
         # Stop primary
         try:
             sniffer.stop()
