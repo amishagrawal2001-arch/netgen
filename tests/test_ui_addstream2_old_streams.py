@@ -79,3 +79,16 @@ say(got=[dialog(lambda: (select(kind), w.edit_selected_stream()), look)[0] for k
 """ % kinds, old(kinds))
     tcp, dns, udp = out["got"]
     assert tcp[0] == ["5000", "6000", "2048"] and dns[1] == "5353" and udp[2] == "af21"
+
+
+def test_a_number_of_cores_that_is_not_in_the_list():
+    """Edit showed 1 for a stream with 3, and 1 could not be chosen."""
+    out = run("""
+def cores(d): box = d.dpdk_tx_cores_combo; return box.currentText(), [box.itemText(n) for n in range(box.count())]
+def seen(): return dialog(lambda: (select("dpdk"), w.edit_selected_stream()), cores)[0]
+got = [seen()]
+def one(d): d.dpdk_tx_cores_combo.setCurrentText("2"); d.dpdk_tx_cores_combo.setCurrentText("1")
+closed = edit("dpdk", one); say(closed=closed, stored=model("dpdk")["dpdk_tx_cores"], got=got + [seen()])
+""", old(["dpdk"]))
+    assert out["got"] == [["3", ["1", "2", "3", "4", "8", "12", "16"]], ["1", ["1", "2", "4", "8", "12", "16"]]]
+    assert out["closed"] and out["stored"] == 1

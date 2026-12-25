@@ -7965,9 +7965,10 @@ class AddStreamDialog(QDialog):
                 want = int(stream_data.get("dpdk_tx_cores") or 1)
             except (TypeError, ValueError):
                 want = 1
-            # Find the closest matching item; fall back to index 0 (=1)
-            idx = self.dpdk_tx_cores_combo.findData(want)
-            self.dpdk_tx_cores_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            box = self.dpdk_tx_cores_combo
+            if box.findData(want) < 0:      # from the API, for example
+                box.insertItem(sum(box.itemData(n) < want for n in range(box.count())), str(want), want)
+            box.setCurrentIndex(box.findData(want))
 
         if hasattr(self, "enable_timestamps_checkbox"):
             self.enable_timestamps_checkbox.setChecked(
