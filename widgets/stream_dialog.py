@@ -28,7 +28,7 @@ from utils.stream_input import (
     validate_frame_sizes, validate_hex_number, validate_labels,
 )
 from utils.stream_ports import (
-    NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
+    BROADCAST, NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
     port_of, port_problem, rx_of, split_port, stream_key, streams_for_ports,
 )
 from widgets.add_device_dialog import AddDeviceDialog
@@ -97,14 +97,6 @@ NEW_STREAM = {
         "tcp": {"tcp_source_port": "1234", "tcp_destination_port": "5001", "tcp_flags": "ACK"},
     },
 }
-
-
-class _SearchBox(QComboBox):
-    """Enter chooses here. It must not press the button of the window too."""
-    def keyPressEvent(self, event):
-        super().keyPressEvent(event)
-        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
-            event.accept()
 
 
 def _lay_over(stream, values):
@@ -5582,60 +5574,50 @@ def _coerce_count(v) -> int:
     return n if n >= 1 else 1
 
 
+# What counts up or down: the protocol, its tick or its mode, and the count
+_TICKS = [
+    ("udp", "udp_increment_source_port", "udp_source_port_count"),
+    ("udp", "udp_increment_destination_port", "udp_destination_port_count"),
+    ("tcp", "tcp_increment_source_port", "tcp_source_port_count"),
+    ("tcp", "tcp_increment_destination_port", "tcp_destination_port_count"),
+    ("vlan", "vlan_increment", "vlan_increment_count"),
+]
+_MODES = [
+    ("ipv4", "ipv4_source_mode", "ipv4_source_increment_count"),
+    ("ipv4", "ipv4_destination_mode", "ipv4_destination_increment_count"),
+    ("ipv6", "ipv6_source_mode", "ipv6_source_increment_count"),
+    ("ipv6", "ipv6_destination_mode", "ipv6_destination_increment_count"),
+    ("mac", "mac_source_mode", "mac_source_count"),
+    ("mac", "mac_destination_mode", "mac_destination_count"),
+]
+
+
+def _add_missing_modes(stream):
+    """Some old streams have a count of 2 or more without a tick or a mode.
+    It counts then. Changes the stream."""
+    for rows, on in ((_TICKS, True), (_MODES, "Increment")):
+        for proto, key, count in rows:
+            section = (stream.get("protocol_data") or {}).get(proto)
+            if isinstance(section, dict) and _coerce_count(section.get(count)) >= 2:
+                section.setdefault(key, on)
+
+
 def _normalize_increment_flags(stream_details: dict) -> None:
-    """v0.5.130: enforce checkbox/mode == (count >= 2) consistency
-    across the persisted stream config. The DPDK tx_worker
-    (utils/dpdk_tx_worker._resolve_count_flags) gates cycling on
-    the count value alone, while the scapy path (utils/generic.py)
-    gates on the checkbox/mode. Pre-fix the two were inconsistent
-    when a stream was edited — operators saw the count value
-    persist but cycling did/did-not happen depending on which
-    path actually ran. Mutates in place.
-
-    Order of precedence: count value is authoritative. A count >=2
-    means 'cycle' for BOTH engines; count of 1 means 'no cycle'
-    for both.
-
-    Covers: UDP src/dst, TCP src/dst, VLAN. IPv4/v6/MAC use a
-    Fixed/Increment/Decrement combo (not a binary checkbox), so
-    we leave the mode alone unless count >=2 AND mode == 'Fixed'
-    (silent contradiction) — in that case promote to 'Increment'.
-    A user-chosen Decrement is respected even with count >= 2."""
+    """The tick or the mode decides whether an address or a port counts. DPDK
+    (utils/dpdk_tx_worker._resolve_count_flags) reads only the count, and Scapy
+    (utils/generic.py) both, so the count of one that is off is 1. Mutates in
+    place."""
+    _add_missing_modes(stream_details)
     pd = stream_details.get("protocol_data") or {}
-
-    # --- UDP / TCP / VLAN: simple binary checkbox gates ---
-    binaries = [
-        ("udp",  "udp_increment_source_port",       "udp_source_port_count"),
-        ("udp",  "udp_increment_destination_port",  "udp_destination_port_count"),
-        ("tcp",  "tcp_increment_source_port",       "tcp_source_port_count"),
-        ("tcp",  "tcp_increment_destination_port",  "tcp_destination_port_count"),
-        ("vlan", "vlan_increment",                  "vlan_increment_count"),
-    ]
-    for proto, flag_key, count_key in binaries:
+    for proto, key, count in _TICKS + _MODES:
         section = pd.get(proto)
         if not isinstance(section, dict):
             continue
-        section[flag_key] = _coerce_count(section.get(count_key)) >= 2
-
-    # --- IPv4 / IPv6 / MAC: combo gates (Fixed/Increment/Decrement).
-    # Don't override Decrement; only promote Fixed → Increment when
-    # count >= 2 is set (clear silent contradiction). Symmetric on
-    # the other side: count == 1 with mode = Increment isn't a bug,
-    # it's just a no-op cycle, so leave mode alone.
-    combos = [
-        ("ipv4", "ipv4_source_mode",       "ipv4_source_increment_count"),
-        ("ipv4", "ipv4_destination_mode",  "ipv4_destination_increment_count"),
-        ("ipv6", "ipv6_source_mode",       "ipv6_source_increment_count"),
-        ("ipv6", "ipv6_destination_mode",  "ipv6_destination_increment_count"),
-        ("mac",  "mac_source_mode",        "mac_source_count"),
-        ("mac",  "mac_destination_mode",   "mac_destination_count"),
-    ]
-    for proto, mode_key, count_key in combos:
-        section = pd.get(proto)
-        if not isinstance(section, dict):
-            continue
-        if _coerce_count(section.get(count_key)) >= 2 and section.get(mode_key) == "Fixed":
-            section[mode_key] = "Increment"
+        many = _coerce_count(section.get(count)) >= 2
+        if many and section[key] in (False, None, "Fixed"):
+            section[count] = "1"
+        elif not many and (proto, key, count) in _TICKS:
+            section[key] = False
 
 
 def _put_back(new, now, shown, stored):
@@ -5680,6 +5662,7 @@ class AddStreamDialog(QDialog):
         self._loss_wanted = True    # for an RX port where it can be measured
         self._mac_by = {}           # {"source": "typed" by the user, or "port": the button}
         self._mac_given = {}        # the MACs of the stream to edit, or of the template
+        self._went_to_all = False   # an ARP request, as it was opened in Edit
         self._macs, self._advice = {}, {}       # what a server said about a port
         self._asked = set()         # the ports whose MAC or advice is on its way
         self._shown = None          # in Edit: what the fields had when it opened
@@ -5763,7 +5746,7 @@ class AddStreamDialog(QDialog):
             template_bar.setHorizontalSpacing(8)
             template_bar.setVerticalSpacing(3)
             template_bar.setColumnStretch(1, 1)
-            self.template_combo = _SearchBox()
+            self.template_combo = QComboBox()
             label = QLabel("Template")
             label.setBuddy(self.template_combo)
             template_bar.addWidget(label, 0, 0)
@@ -6636,6 +6619,8 @@ class AddStreamDialog(QDialog):
             mode.currentIndexChanged.connect(self._fill_macs)
             count.textChanged.connect(self._fill_macs)
             step.textChanged.connect(self._fill_macs)
+        self.l3_arp.toggled.connect(self._fill_macs)
+        self.arp_operation.currentIndexChanged.connect(self._fill_macs)
 
     def chosen_ports(self):
         """The TX ports, each as "TG 0 - ens1f0" """
@@ -6838,7 +6823,13 @@ class AddStreamDialog(QDialog):
             return self._mac_by[side] == "port"
         if not self.editing:
             return str(self._mac_given.get(f"mac_{side}_address") or "").lower() in _SYNTHETIC_MACS
-        return is_of_ports(self._mac_given, side, self._opened_with, self._mac_of)
+        return is_of_ports(self._mac_given, side, self._opened_with, self._mac_of) or (
+            side == "destination" and self._went_to_all
+            and self._mac_given.get("mac_destination_address") == BROADCAST)
+
+    def _goes_to_all(self):
+        """Nobody knows yet who has the address that an ARP request asks for."""
+        return self.l3_arp.isChecked() and self.arp_operation.currentText() == "Request"
 
     def _fill_macs(self, _changed=None):
         """Write the MACs of the ports into the fields that show them."""
@@ -6851,6 +6842,9 @@ class AddStreamDialog(QDialog):
             if not self._mac_follows(side):
                 if self._mac_by.get(side) == "typed":
                     text = field.text()
+            elif side == "destination" and self._goes_to_all() and not (
+                    self._mac_by.get(side) or self.editing and self._as_opened(side, ports, rx)):
+                text = BROADCAST
             elif len(ports) > 1 and not self.editing and (side == "source" or rx == PAIRS):
                 text, hint = "", f"MAC of each {'TX' if side == 'source' else 'RX'} port"
             elif self._mac_by.get(side) == "port":
@@ -6878,6 +6872,7 @@ class AddStreamDialog(QDialog):
     def _as_opened(self, side, ports, rx):
         tx, old_rx = self._opened_with
         return (ports == [tx] and (side == "source" or rx == old_rx)
+                and (side == "source" or self._went_to_all == self._goes_to_all())
                 and self._mac_mode(side) == self._mac_given.get(f"mac_{side}_mode", "Fixed"))
 
     def _use_port_mac(self, side):
@@ -8030,7 +8025,8 @@ class AddStreamDialog(QDialog):
         super().reject()
 
     def populate_stream_fields(self, stream_data=None):
-        stream_data = stream_data or {}
+        stream_data = copy.deepcopy(stream_data or {})
+        _add_missing_modes(stream_data)
         # Basics
         self.stream_name.setText(stream_data.get("name", ""))
         # A new stream can be started right away, like one from a template.
@@ -8390,6 +8386,7 @@ class AddStreamDialog(QDialog):
             counter.forget()
         self._show_not_offered()
         self.refresh_l4_sections()
+        self._went_to_all = self._goes_to_all()
         self._ports_changed()
 
     # ----------------------------- Build stream dict -----------------------------

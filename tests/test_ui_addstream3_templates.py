@@ -188,9 +188,10 @@ def test_a_typed_word_and_enter_choose_a_template():
     out = run(WINDOW + """
 def typed(word, key):
     def do(d):
-        edit = d.template_combo.lineEdit(); edit.setFocus(); edit.selectAll(); QTest.keyClicks(edit, word)
-        there = QApplication.activePopupWidget() or d.template_combo     # it gets the keys
-        QTest.keyClick(there, key); pump(.05); return look(d), d.isVisible(), len(BOXES)
+        box = d.template_combo; box.setFocus(); box.lineEdit().selectAll(); QTest.keyClicks(box, word)
+        there = QApplication.activePopupWidget()
+        if not there: app.setActiveWindow(d); box.setFocus()    # offscreen it stays with the closed list
+        QTest.keyClick(there or box, key); pump(.05); return look(d), d.isVisible(), len(BOXES)
     return do
 say(done=new(typed("imix", Qt.Key_Return), typed("nothing like this", Qt.Key_Return),
              typed("nothing like this", Qt.Key_Tab), typed("icmp", Qt.Key_Enter)))
