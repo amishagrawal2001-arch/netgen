@@ -166,7 +166,7 @@ def test_A3_cleanup_tracks_surviving_entries():
     whose `ip addr del` failed. Structural check that the
     variable exists and gets populated when an entry errors."""
     src = _read("utils/rdma_test_ifaces.py")
-    fn_idx = src.index("def cleanup_test_config(")
+    fn_idx = src.index("def _cleanup(")
     next_fn = src.index("\ndef ", fn_idx + 1)
     body = src[fn_idx:next_fn]
     assert "_surviving" in body
@@ -180,7 +180,7 @@ def test_A3_cleanup_keeps_record_when_any_entry_survived():
     Structural: an `if _surviving:` branch that appends a copy of
     the record with `applied` replaced by `_surviving`."""
     src = _read("utils/rdma_test_ifaces.py")
-    fn_idx = src.index("def cleanup_test_config(")
+    fn_idx = src.index("def _cleanup(")
     next_fn = src.index("\ndef ", fn_idx + 1)
     body = src[fn_idx:next_fn]
     assert "if _surviving:" in body
@@ -196,7 +196,7 @@ def test_A3_cleanup_still_drops_fully_cleaned_records():
     "clean state". Structural: nothing in the fix should
     unconditionally keep matched records."""
     src = _read("utils/rdma_test_ifaces.py")
-    fn_idx = src.index("def cleanup_test_config(")
+    fn_idx = src.index("def _cleanup(")
     next_fn = src.index("\ndef ", fn_idx + 1)
     body = src[fn_idx:next_fn]
     # No blanket `keep.append(rec)` on the state_id-matches path.

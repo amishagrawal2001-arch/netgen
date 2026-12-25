@@ -238,7 +238,7 @@ say(again=len(asked) - n, gids=[s["gid_index"] for s in starts()])
 """)
     assert out["cancel"] == 0 and out["idle"]
     assert out["go"] == [3, 3] and out["added"] == 0
-    assert "Same-subnet" in out["trap"] and out["free"] == ["10.42.0.1/24", "10.43.0.1/24"]
+    assert "Same-subnet" in out["trap"] and out["free"] == ["10.142.0.1/24", "10.143.0.1/24"]
     assert all("has an address in the network of the other card" in n for n in out["notes"]) and out["hint"] == ""
     assert "Pre-flight OK" in out["after"] and "trap" not in out["after"]
     assert out["again"] == 0 and out["gids"] == [5, 5]

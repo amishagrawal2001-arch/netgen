@@ -15097,13 +15097,8 @@ def populate_mapping():
         "device_ip_mapping": DEVICE_IP_MAPPING
     }), 200
 
-def _address_is_gone(removal):
-    """Did this `ip addr del` leave the address off the card? The kernel
-    removes the other addresses of a network with its first one, and then
-    does not know them any more."""
-    return removal.returncode == 0 or bool(re.search(
-        "Cannot assign requested address|Address not found",
-        removal.stderr or ""))
+
+from utils.rdma_test_ifaces import address_is_gone as _address_is_gone  # noqa: E402
 
 
 @app.route("/api/device/cleanup", methods=["POST"])
@@ -25627,12 +25622,17 @@ def api_rdma_test_ifaces_configure():
                 "error": "validation failed; nothing applied",
             }), 400
         record = apply_test_config(entries, disable_rp_filter)
-        return jsonify({
-            "ok": True,
+        errors = record["errors"]
+        answer = {
+            "ok": bool(record["applied"]),
             "state_id": record["state_id"],
             "applied": record["applied"],
-            "errors": record.get("errors") or [],
-        })
+            "errors": errors,
+        }
+        if not answer["ok"]:
+            answer["error"] = "; ".join(
+                f"{e['iface']} {e['cidr']}: {e['message']}" for e in errors)
+        return jsonify(answer)
     except Exception as exc:
         logging.exception("[rdma] /api/rdma/test_ifaces/configure failed")
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -25643,12 +25643,18 @@ def api_rdma_test_ifaces_configure():
 def api_rdma_test_ifaces_cleanup():
     """Undo a configure. `state_id` cleans one record; omit it to
     clean ALL netgen-applied test IPs (operator-triggered
-    blast-radius reset)."""
+    blast-radius reset). `orphans: true` cleans only those that no
+    record knows. An address that another test holds too stays, and
+    is in "kept"."""
     body = request.get_json(silent=True) or {}
     state_id = body.get("state_id")
     try:
         from utils.rdma_test_ifaces import cleanup_test_config
-        return jsonify(cleanup_test_config(state_id=state_id))
+        in_use = {row.get(port) for row in stream_tracker.get_stream_stats()
+                  for port in ("interface", "rx_interface")}
+        return jsonify(cleanup_test_config(
+            state_id=state_id, orphans=_strict_true(body.get("orphans", False)),
+            in_use=in_use))
     except Exception as exc:
         logging.exception("[rdma] /api/rdma/test_ifaces/cleanup failed")
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -25656,12 +25662,14 @@ def api_rdma_test_ifaces_cleanup():
 
 @app.route("/api/rdma/test_ifaces/orphans", methods=["GET"])
 def api_rdma_test_ifaces_orphans():
-    """Crash-recovery: list test IPs carrying the `<iface>:netgen`
-    label that aren't in our state file. Operator can clean these
-    up via cleanup with state_id=null + a follow-up `ip addr del`."""
+    """Crash-recovery: "orphans" are test IPs carrying the `<iface>:ng`
+    label that aren't in our state file; cleanup with `orphans: true`
+    removes them. "addresses": all test IPs that are there now, as
+    {iface, cidr, state_id, applied_at}, also those that a client left
+    behind; cleanup with their state_id removes them."""
     try:
-        from utils.rdma_test_ifaces import find_orphan_test_ips
-        return jsonify({"orphans": find_orphan_test_ips()})
+        from utils.rdma_test_ifaces import find_orphan_test_ips, list_test_ips
+        return jsonify({"orphans": find_orphan_test_ips(), "addresses": list_test_ips()})
     except Exception as exc:
         logging.exception("[rdma] /api/rdma/test_ifaces/orphans failed")
         return jsonify({"orphans": [], "error": str(exc)}), 500

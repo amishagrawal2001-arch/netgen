@@ -149,12 +149,17 @@ class Rdma(Server):
         self.states[state] = [{"name": x["iface"], "cidr": x["cidr"]} for x in applied]
         return {"ok": True, "state_id": state, "applied": applied, "errors": errors}
 
+    def do_test_ifaces_orphans(self, _r):
+        return {"orphans": [], "addresses": [
+            {"iface": i["name"], "cidr": i["cidr"], "state_id": state, "applied_at": state and time.time()}
+            for state, addresses in self.states.items() for i in addresses]}
+
     def do_test_ifaces_cleanup(self, r):
         if self.no_removal:
             return {"ok": False, "removed": [], "errors": [
                 {"iface": i["name"], "cidr": i["cidr"], "message": "RTNETLINK answers: Operation not permitted"}
-                for i in self.states.get(r.body["state_id"], [])]}
-        gone = self.states.pop(r.body["state_id"], [])
+                for i in self.states.get(r.body.get("state_id"), [])]}
+        gone = self.states.pop(r.body.get("state_id"), [])
         for i in gone:
             for c in self.cards.values():
                 if i["cidr"] in c["ip"]:

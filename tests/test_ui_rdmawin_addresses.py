@@ -131,15 +131,15 @@ def test_a_network_in_use_is_shown_and_asked_about():
     """The server warns only. Its warning was shown nowhere, and the pods of
     a Kubernetes server lost their network."""
     out = run_rdma(PREFLIGHT + """
-no_addresses(); A.routes = ["10.42.0"]
+no_addresses(); A.routes = ["10.142.0"]
 p = preflight(("Server", A, "mlx5_0"), ("Client", B, "mlx5_0")); wait(lambda: all(fields(p)))
 say(proposed=fields(p))
 QMessageBox.question = staticmethod(lambda *a, **k: (BOXES.append(a[2]), QMessageBox.No)[1])
-p._config_rows[0]["cidr_edit"].setText("10.42.0.1/24"); press(p, "_apply_btn")
+p._config_rows[0]["cidr_edit"].setText("10.142.0.1/24"); press(p, "_apply_btn")
 say(boxes=BOXES, note=text(p._config_rows[0]["note"]), on=[set_on(A), set_on(B)])
 QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes); press(p, "_apply_btn"); say(yes=len(set_on(A)))
 """)
-    assert not any(x.startswith("10.42.0.") for x in out["proposed"])
+    assert not any(x.startswith("10.142.0.") for x in out["proposed"])
     assert len(out["boxes"]) == 1 and "cni0" in out["boxes"][0] and "cni0" in out["note"]
     assert out["on"] == [[], []] and out["yes"] == 1
 
@@ -152,10 +152,10 @@ def apply(p): p._on_apply()
 
 
 def test_apply_and_start_takes_a_free_network_and_the_gid_of_the_new_address():
-    """It used 10.42.0.1 always, and the GID index of the field: the test went
+    """It used 10.142.0.1 always, and the GID index of the field: the test went
     over the old address, through lo."""
     out = run_rdma(SAME_HOST + """
-A.routes, A.gid_late = ["10.42.0", "10.43.0"], .4
+A.routes, A.gid_late = ["10.142.0", "10.143.0"], .4
 A.lasts = None
 d = blast(A, A); d._client_device_combo.setCurrentIndex(1)
 wait(lambda: all(d._card(s) in d._probes for s in ("server", "client")))
@@ -166,7 +166,7 @@ say(on=[(i["name"], i["cidr"]) for x in A.did("test_ifaces/configure") for i in 
 d.close(); pump(.3); say(left=A.states, runs=len(running()))
 """)
     networks = [cidr.rsplit(".", 1)[0] for _name, cidr in out["on"]]
-    assert len(set(networks)) == 2 and not {"10.42.0", "10.43.0"} & set(networks)
+    assert len(set(networks)) == 2 and not {"10.142.0", "10.143.0"} & set(networks)
     assert out["starts"] == [["server", 5], ["client", 5]]
     address = out["on"][0][1].split("/")[0]
     assert f"GID 5 · RoCE v2 · {address}" in out["said"]

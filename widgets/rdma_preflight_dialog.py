@@ -104,7 +104,7 @@ class RdmaPreflightDialog(Tinted):
         self._perftest_missing: List[str] = []
         # Set here and not removed yet: {server: {state_id}}
         self._state_ids: Dict[str, Set[str]] = {}
-        self._addresses: Dict[Tuple[str, str], str] = {}        # "10.42.0.1/24"
+        self._addresses: Dict[Tuple[str, str], str] = {}        # "10.142.0.1/24"
         self._set_before = dict(addresses or {})
 
         self._build_ui()
@@ -131,7 +131,7 @@ class RdmaPreflightDialog(Tinted):
         pl = QVBoxLayout(probe_box)
         pl.setContentsMargins(6, 4, 6, 6)
         how = hint("Write an address into <b>Test CIDR</b> to set it for the time "
-                   "of the test, for example 10.42.0.1/24. Netgen marks the "
+                   "of the test, for example 10.142.0.1/24. Netgen marks the "
                    "addresses that it sets and removes only those.")
         how.setWordWrap(True)
         pl.addWidget(how)
@@ -720,7 +720,7 @@ class RdmaPreflightDialog(Tinted):
         return {url: set(ids) for url, ids in self._state_ids.items() if ids}
 
     def applied_addresses(self) -> Dict[Tuple[str, str], str]:
-        """{(server, network card): "10.42.0.1/24"} of what was set here."""
+        """{(server, network card): "10.142.0.1/24"} of what was set here."""
         return dict(self._addresses)
 
     def keep_applied(self) -> bool:

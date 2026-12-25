@@ -18,26 +18,27 @@ work, without polluting the operator's persistent setup:
 * **Probe** — ask each HCA: kernel iface, port state, link layer,
   IP addresses, rp_filter, GIDs.
 * **Validate** — given the operator's proposed (iface, CIDR) list,
-  surface conflicts: bad CIDR, IP already present, same subnet on
-  two ifaces of one host (the trap), CIDR overlapping an existing
-  route.
-* **Configure** — runtime-only: `ip addr add … label <iface>:netgen`,
-  optional `sysctl net.ipv4.conf.<iface>.rp_filter=0`. Records the
-  applied state in `/etc/netgen/rdma-test-ifaces.json` so cleanup
-  can find every IP we added, even after netgen-server restart.
-* **Cleanup** — find the labeled IPs we created, remove them,
-  restore rp_filter, drop the state entry.
+  refuse what can harm the server or can't work: a card that is not
+  one of an RDMA device or has the default route, an unusable
+  address, same subnet on two ifaces of one host (the trap), a
+  network that this server uses already.
+* **Configure** — runtime-only: `ip addr add … label <iface>:ng`,
+  optional rp_filter=0 on the card. Records first what it is about
+  to do in `/etc/netgen/rdma-test-ifaces.json` so cleanup
+  can find every IP we added, even after a crash.
+* **Cleanup** — remove what netgen has set and nobody else tests
+  over, restore rp_filter, drop the state entry.
 
 Label convention
 ----------------
-Every test IP we add carries the label `<iface>:netgen` (e.g.
-`ens2f0np0:netgen`). This means:
-* `ip -br addr show` shows the `netgen` tag — operators can spot
+Every test IP we add carries the label `<iface>:ng` (e.g.
+`ens2f0np0:ng`). This means:
+* `ip addr show` shows the `ng` tag — operators can spot
   what we added.
-* Cleanup can `ip addr del … label …` precisely without grepping
-  for a numeric IP.
-* If netgen crashes mid-test, the operator (or a recovery hook)
-  can find every netgen-managed test IP with one grep.
+* Cleanup removes no address that somebody else has set.
+* After a crash every test IP can be found by its label. The name
+  of a card with more than 12 characters leaves no room for one:
+  there the state file is the only proof.
 
 We deliberately never modify:
 * Persistent files (`/etc/network/interfaces`, netplan YAML,
@@ -61,9 +62,10 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,13 @@ STATE_PATH = "/etc/netgen/rdma-test-ifaces.json"
 # rocep…) fits. Longer names skip the label and rely on the
 # state file for cleanup.
 LABEL_SUFFIX = "ng"
+
+_NET_SYSFS = "/sys/class/net"
+_IPV4_CONF = "/proc/sys/net/ipv4/conf"
+_BOOT_ID = "/proc/sys/kernel/random/boot_id"
+
+# One change of the addresses and the state file at a time.
+_LOCK = threading.Lock()
 
 
 # ─────────────────────────────────────────── shell helpers
@@ -123,17 +132,39 @@ def _read_sys(path: str) -> Optional[str]:
 
 def _resolve_kernel_iface(hca: str) -> Optional[str]:
     """Map an RDMA HCA name (rocep43s0f0, mlx5_0) to its kernel
-    Ethernet iface (ens2f0np0). Reads
-    /sys/class/infiniband/<hca>/device/net/<iface>."""
-    try:
-        candidates = os.listdir(f"/sys/class/infiniband/{hca}/device/net")
-    except (OSError, FileNotFoundError):
-        return None
-    if not candidates:
-        return None
+    Ethernet iface (ens2f0np0)."""
+    from utils.rdma_perf import _list_net_ifaces
     # Multi-port HCAs may have multiple net entries; pick the
     # first deterministically (sorted by name).
-    return sorted(candidates)[0]
+    return next(iter(_list_net_ifaces(hca)), None)
+
+
+def _rdma_cards() -> Set[str]:
+    """The network cards of the RDMA devices, also the bonds and VLANs on them."""
+    from utils.rdma_perf import _device_names, _gid_table, _list_net_ifaces, _port_numbers
+    cards: Set[str] = set()
+    for hca in _device_names():
+        cards.update(_list_net_ifaces(hca))
+        cards.update(row["ndev"] for port in _port_numbers(hca)
+                     for row in _gid_table(hca, port))
+    return cards - {""}
+
+
+def _all_addresses() -> Optional[Dict[str, Dict[str, Any]]]:
+    """{card: {"up": bool, "addresses": [{"cidr", "label"}]}}, or None when
+    they can't be read."""
+    r = _run(["ip", "-j", "addr", "show"])
+    try:
+        cards = json.loads(r.stdout) if r.returncode == 0 else None
+    except json.JSONDecodeError:
+        cards = None
+    if cards is None:
+        return None
+    return {card["ifname"]: {
+        "up": "UP" in (card.get("flags") or []),
+        "addresses": [{"cidr": f"{a['local']}/{a['prefixlen']}", "label": a.get("label")}
+                      for a in card.get("addr_info") or [] if a.get("local")],
+    } for card in cards if card.get("ifname")}
 
 
 def _iface_ip_addresses(iface: str) -> List[str]:
@@ -156,13 +187,31 @@ def _iface_ip_addresses(iface: str) -> List[str]:
     return out
 
 
-def _iface_rp_filter(iface: str) -> Optional[int]:
+def _own_rp_filter(iface: str) -> Optional[int]:
     """Read net.ipv4.conf.<iface>.rp_filter."""
-    raw = _read_sys(f"/proc/sys/net/ipv4/conf/{iface}/rp_filter")
+    raw = _read_sys(f"{_IPV4_CONF}/{iface}/rp_filter")
     try:
         return int(raw) if raw is not None else None
     except ValueError:
         return None
+
+
+def _iface_rp_filter(iface: str) -> Optional[int]:
+    """The filter that works on a card: the larger one of its own value and
+    that of "all"."""
+    own = _own_rp_filter(iface)
+    return None if own is None else max(own, _own_rp_filter("all") or 0)
+
+
+def _set_rp_filter(iface: str, value: int) -> str:
+    """"" or why not. Not with sysctl: it takes the dot in the name of a VLAN
+    card for a slash."""
+    try:
+        with open(f"{_IPV4_CONF}/{iface}/rp_filter", "w") as f:
+            f.write(str(value))
+        return ""
+    except OSError as exc:
+        return str(exc)
 
 
 def _hca_gids(hca: str, ib_port: int = 1) -> List[Dict[str, str]]:
@@ -259,6 +308,25 @@ def _network_for_cidr(cidr: str) -> Optional[ipaddress.IPv4Network]:
         return None
 
 
+def _cards_of(route: Dict[str, Any]) -> List[str]:
+    return [hop["dev"] for hop in [route, *(route.get("nexthops") or [])] if hop.get("dev")]
+
+
+def _used_networks(routes: List[Dict[str, Any]]) -> List[Tuple[ipaddress.IPv4Network, str]]:
+    """(network, who has it) of the routes and of the addresses, as a card that
+    is down has no routes. Without default routes."""
+    used = []
+    for route in routes:
+        net = _network_for_cidr(route.get("dst") or "")
+        if net is not None and net.prefixlen >= _SHORTEST_PREFIX:
+            used += [(net, card) for card in
+                     _cards_of(route) or [f"no card ({route.get('type') or 'no type'})"]]
+    for card, seen in (_all_addresses() or {}).items():
+        nets = [_network_for_cidr(a["cidr"]) for a in seen["addresses"]]
+        used += [(net, card) for net in nets if net is not None]
+    return list(dict.fromkeys(used))
+
+
 # ─────────────────────────────────────────── auto-pick subnets
 
 
@@ -270,26 +338,20 @@ def auto_pick_subnets(
     with any existing routes. Each pair is the two endpoints of a
     point-to-point RDMA test: `(server_cidr, client_cidr)`.
 
-    Uses RFC 1918 candidate blocks starting at 10.42.0.0/16 — a
+    Uses RFC 1918 candidate blocks starting at 10.142.0.0/16 — a
     range very rarely overlapping with operator infra. If that
-    block collides, walks forward (10.43.0.0, 10.44.0.0, …).
+    block collides, walks forward (10.143.0.0, 10.144.0.0, …).
+    Not 10.42 and 10.43, which Kubernetes (k3s) uses.
 
     Returns list of (server_cidr, client_cidr) tuples like
-    [("10.42.0.1/24", "10.42.0.2/24"), ...].
+    [("10.142.0.1/24", "10.142.0.2/24"), ...].
     """
     if avoid_routes is None:
         avoid_routes = _existing_routes()
-    occupied_nets: List[ipaddress.IPv4Network] = []
-    for r in avoid_routes:
-        dst = r.get("dst") or ""
-        if dst == "default" or not dst:
-            continue
-        net = _network_for_cidr(dst if "/" in dst else f"{dst}/32")
-        if net is not None:
-            occupied_nets.append(net)
+    occupied_nets = [net for net, _card in _used_networks(avoid_routes)]
     pairs: List[Tuple[str, str]] = []
-    octet = 42
-    while len(pairs) < pair_count and octet < 200:
+    octet = 142
+    while len(pairs) < pair_count and octet < 250:
         candidate = ipaddress.IPv4Network(f"10.{octet}.0.0/24")
         if not any(candidate.overlaps(n) for n in occupied_nets):
             srv_cidr = f"10.{octet}.0.1/24"
@@ -300,6 +362,29 @@ def auto_pick_subnets(
 
 
 # ─────────────────────────────────────────── validation
+
+_SHORTEST_PREFIX = 8
+
+
+def _why_unusable(iface: str, cidr: str, addr: ipaddress.IPv4Interface,
+                  rdma_cards: Set[str], default_cards: Set[str]) -> str:
+    """Why this address or this card can't be used for a test, or ""."""
+    if iface not in rdma_cards:
+        return f"{iface} is not the card of an RDMA device"
+    if iface in default_cards:
+        return (f"{iface} has the default route of this server. A test address "
+                "there could cut the server off")
+    net, ip = addr.network, addr.ip
+    if "/" not in cidr:
+        return f"the length is missing, as in {cidr}/24"
+    if net.prefixlen < _SHORTEST_PREFIX:
+        return f"/{net.prefixlen} is too large a network. Use /24"
+    if (ip.is_multicast or ip.is_loopback or ip.is_reserved
+            or ip in ipaddress.IPv4Network("0.0.0.0/8")):
+        return f"{ip} is not an address for a card"
+    if net.prefixlen < 31 and ip in (net.network_address, net.broadcast_address):
+        return f"{ip} is the first or last address of {net}, which no card can have"
+    return ""
 
 
 def _ip_in_cidr_list(ip: str, cidrs: List[str]) -> bool:
@@ -337,6 +422,10 @@ def validate_user_ips(
     Errors block apply; warnings surface but don't block.
     """
     issues: List[Dict[str, str]] = []
+    existing_routes = _existing_routes()
+    rdma_cards = _rdma_cards()
+    default_cards = {card for r in existing_routes if r.get("dst") == "default"
+                     for card in _cards_of(r)}
 
     # 1. Per-entry format + iface presence.
     parsed: List[Tuple[str, str, ipaddress.IPv4Interface]] = []
@@ -367,12 +456,17 @@ def validate_user_ips(
             })
             continue
         # Iface must exist.
-        if not os.path.isdir(f"/sys/class/net/{iface}"):
+        if not os.path.isdir(f"{_NET_SYSFS}/{iface}"):
             issues.append({
                 "iface": iface, "cidr": cidr,
                 "severity": "error",
                 "message": f"iface {iface!r} not present",
             })
+            continue
+        why = _why_unusable(iface, cidr, iface_addr, rdma_cards, default_cards)
+        if why:
+            issues.append({"iface": iface, "cidr": cidr,
+                           "severity": "error", "message": why})
             continue
         parsed.append((iface, cidr, iface_addr))
 
@@ -400,7 +494,7 @@ def validate_user_ips(
             seen_nets[key] = iface
 
     # 3. Existing-IP / existing-route conflicts.
-    existing_routes = _existing_routes()
+    used = _used_networks(existing_routes)
     for iface, cidr, iface_addr in parsed:
         # The exact IP must not already be on another iface.
         existing = _iface_ip_addresses(iface)
@@ -413,27 +507,21 @@ def validate_user_ips(
                     "iface": iface, "cidr": cidr,
                     "severity": "warning",
                     "message": (
-                        f"{iface_addr.ip} already on {iface}; "
-                        f"will be skipped"
+                        f"{iface_addr.ip} already on {iface}. If netgen "
+                        f"has set it, both tests use it"
                     ),
                 })
                 break
         # The proposed network must not overlap a different
         # iface's route (would steal traffic).
-        for route in existing_routes:
-            dst = route.get("dst") or ""
-            dev = route.get("dev") or ""
-            if dev == iface or not dst or dst == "default":
-                continue
-            route_net = _network_for_cidr(
-                dst if "/" in dst else f"{dst}/32")
-            if route_net and route_net.overlaps(iface_addr.network):
+        for net, card in used:
+            if card != iface and net.overlaps(iface_addr.network):
                 issues.append({
                     "iface": iface, "cidr": cidr,
-                    "severity": "warning",
+                    "severity": "error",
                     "message": (
-                        f"overlaps route {dst} on {dev} — "
-                        f"may steal traffic"
+                        f"overlaps route {net} on {card}: this server uses "
+                        f"that network already. Pick another one"
                     ),
                 })
 
@@ -452,15 +540,52 @@ def _label_for(iface: str) -> Optional[str]:
     return cand if len(cand) <= 15 else None
 
 
+def address_is_gone(removal: subprocess.CompletedProcess) -> bool:
+    """Did this `ip addr del` leave the address off the card? The kernel
+    removes the other addresses of a network with its first one, and then
+    does not know them any more."""
+    return removal.returncode == 0 or bool(re.search(
+        "Cannot assign requested address|Address not found",
+        removal.stderr or ""))
+
+
+def _on_card(cards: Dict[str, Dict[str, Any]], iface: str, cidr: str
+             ) -> Optional[Dict[str, Any]]:
+    """The address on the card: {"cidr", "label"}, or None."""
+    return next((a for a in (cards.get(iface) or {}).get("addresses", ())
+                 if a["cidr"] == cidr), None)
+
+
+def _entries_now(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """What was set since the server booted. An older netgen has not noted
+    the boot: then only the label proves that an address is ours."""
+    boot = _read_sys(_BOOT_ID)
+    return [e for rec in records if rec.get("boot_id") == boot
+            for e in rec.get("applied") or []]
+
+
+def _is_ours(there: Dict[str, Any], iface: str, entries: List[Dict[str, Any]]) -> bool:
+    """Has netgen set this address? By its label, or by the record of a card
+    whose name is too long for one."""
+    label = _label_for(iface)
+    if label:
+        return there["label"] == label
+    return any(e["iface"] == iface and e["cidr"] == there["cidr"] for e in entries)
+
+
 def _read_state() -> Dict[str, Any]:
     """Load persistent state. Returns the default skeleton when
-    the file doesn't exist or is unreadable."""
+    the file doesn't exist or is unreadable. Without the records from
+    before a reboot: it has taken their addresses away, and one that is
+    there now is somebody else's."""
     try:
         with open(STATE_PATH, "r") as f:
             data = json.load(f)
         if not isinstance(data, dict):
             return {"records": []}
-        data.setdefault("records", [])
+        boot = _read_sys(_BOOT_ID)
+        data["records"] = [rec for rec in data.get("records") or []
+                           if rec.get("boot_id") in (None, boot)]
         return data
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return {"records": []}
@@ -486,134 +611,164 @@ def apply_test_config(
         {
           "state_id": "<uuid>",
           "applied_at": <unix_ts>,
+          "boot_id": "<id of this boot of the server>",
           "applied": [
             {"iface": "ens2f0np0",
-             "cidr": "10.42.0.1/24",
-             "label": "ens2f0np0:netgen",
+             "cidr": "10.142.0.1/24",
+             "label": "ens2f0np0:ng",
              "prev_rp_filter": 1,
-             "rp_filter_changed": True},
+             "rp_filter_changed": True,
+             "was_down": False},
             ...
           ],
           "errors": [...],
         }
 
-    Persists to STATE_PATH. The returned `state_id` is what the
-    caller passes back to `cleanup_test_config` to undo.
+    An address that another record of netgen holds already is shared: it
+    goes away with the last one. Persists to STATE_PATH. The returned
+    `state_id` is what the caller passes back to `cleanup_test_config`
+    to undo.
     """
-    state_id = uuid.uuid4().hex[:12]
+    with _LOCK:
+        return _apply(ifaces, disable_rp_filter)
+
+
+def _apply(ifaces: List[Dict[str, str]], disable_rp_filter: bool) -> Dict[str, Any]:
+    data = _read_state()
+    cards = _all_addresses() or {}
+    held = _entries_now(data["records"])
     record: Dict[str, Any] = {
-        "state_id": state_id,
+        "state_id": uuid.uuid4().hex[:12],
         "applied_at": int(time.time()),
+        "boot_id": _read_sys(_BOOT_ID),
         "applied": [],
         "errors": [],
     }
+
+    def failed(iface: str, cidr: str, message: str) -> None:
+        record["errors"].append({"iface": iface, "cidr": cidr, "message": message})
+
     for entry in ifaces:
         iface = (entry.get("name") or "").strip()
         cidr = (entry.get("cidr") or "").strip()
         if not iface or not cidr:
-            record["errors"].append({
-                "iface": iface, "cidr": cidr,
-                "message": "missing iface or CIDR",
-            })
+            failed(iface, cidr, "missing iface or CIDR")
             continue
-        label = _label_for(iface)
-        cmd = ["ip", "addr", "add", cidr, "dev", iface]
-        if label:
-            cmd += ["label", label]
-        r = _run(cmd)
-        if r.returncode != 0:
-            record["errors"].append({
-                "iface": iface, "cidr": cidr,
-                "message": (
-                    r.stderr.strip() or r.stdout.strip()
-                    or "ip addr add failed"
-                ),
-            })
+        there = _on_card(cards, iface, cidr)
+        if there and not _is_ours(there, iface, held):
+            failed(iface, cidr, "is on this card already, and netgen has not set it")
             continue
-        applied_entry: Dict[str, Any] = {
+        previous = _own_rp_filter(iface)
+        record["applied"].append({
             "iface": iface,
             "cidr": cidr,
-            "label": label,
-            "rp_filter_changed": False,
-        }
+            "label": _label_for(iface),
+            "prev_rp_filter": previous,
+            "rp_filter_changed": disable_rp_filter and bool(previous),
+            "was_down": iface in cards and not cards[iface]["up"],
+        })
+    # The record first: after a crash it says what has to go.
+    data["records"].append(record)
+    _write_state(data)
+    for entry in list(record["applied"]):
+        iface, cidr = entry["iface"], entry["cidr"]
+        if not _on_card(cards, iface, cidr):
+            cmd = ["ip", "addr", "add", cidr, "dev", iface]
+            if entry["label"]:
+                cmd += ["label", entry["label"]]
+            r = _run(cmd)
+            if r.returncode != 0:
+                record["applied"].remove(entry)
+                failed(iface, cidr, r.stderr.strip() or r.stdout.strip()
+                       or "ip addr add failed")
+                continue
         if disable_rp_filter:
-            prev = _iface_rp_filter(iface)
-            applied_entry["prev_rp_filter"] = prev
-            r2 = _run([
-                "sysctl", "-w",
-                f"net.ipv4.conf.{iface}.rp_filter=0",
-            ])
-            if r2.returncode == 0:
-                applied_entry["rp_filter_changed"] = (prev != 0)
-            else:
-                record["errors"].append({
-                    "iface": iface, "cidr": cidr,
-                    "message": f"rp_filter: {r2.stderr.strip()}",
-                })
+            error = _set_rp_filter(iface, 0)
+            if error:
+                entry["rp_filter_changed"] = False
+                failed(iface, cidr, f"rp_filter: {error}")
+            elif _iface_rp_filter(iface) == 1:
+                failed(iface, cidr, "rp_filter is still 1, as net.ipv4.conf.all.rp_filter "
+                                    "is 1 on this server. Netgen does not change that")
         # Bring iface up if it's not already.
         _run(["ip", "link", "set", "dev", iface, "up"])
-        record["applied"].append(applied_entry)
-    # Persist whatever succeeded so cleanup can find it later.
-    data = _read_state()
-    data["records"].append(record)
+    if not record["applied"]:
+        data["records"].remove(record)
     _write_state(data)
     return record
 
 
 def cleanup_test_config(
     state_id: Optional[str] = None,
+    orphans: bool = False,
+    in_use: Collection[Optional[str]] = (),
 ) -> Dict[str, Any]:
     """Remove test IPs + restore rp_filter for one record (when
-    state_id is given) or ALL records (when state_id is None).
+    state_id is given) or ALL records and orphans (when state_id is
+    None), or only the orphans. A card that was down goes down again,
+    but not one of ``in_use`` or one that has got another address.
 
-    Returns {"ok": bool, "removed": [...], "errors": [...]}.
+    Returns {"ok": bool, "removed": [...], "kept": [...], "errors": [...]}.
+    "kept": what stays, as another test or its owner needs it.
     """
+    with _LOCK:
+        return _cleanup(state_id, orphans, in_use)
+
+
+def _cleanup(state_id: Optional[str], orphans: bool,
+             in_use: Collection[Optional[str]]) -> Dict[str, Any]:
     data = _read_state()
     records = data.get("records") or []
+    cards = _all_addresses()
+    if cards is None:
+        return {"ok": False, "removed": [], "kept": [], "errors": [
+            {"iface": "", "cidr": "", "message": "ip can't read the addresses of this server"}]}
     keep: List[Dict[str, Any]] = []
     removed: List[Dict[str, Any]] = []
+    kept: List[Dict[str, Any]] = []
     errors: List[Dict[str, str]] = []
+    held = _entries_now(records)
+    left_over = _orphans(cards, held)
+
+    def remove(iface: str, cidr: str) -> bool:
+        r = _run(["ip", "addr", "del", cidr, "dev", iface])
+        if not address_is_gone(r):
+            errors.append({"iface": iface, "cidr": cidr,
+                           "message": r.stderr.strip() or "ip addr del failed"})
+            return False
+        removed.append({"iface": iface, "cidr": cidr})
+        return True
+
     for rec in records:
-        if state_id is not None and rec.get("state_id") != state_id:
+        if orphans or (state_id is not None and rec.get("state_id") != state_id):
             keep.append(rec)
             continue
         # v0.5.355 (audit rdma-cleanup-drop-on-err): pre-fix, this
         # loop never re-appended the record to `keep` — every
         # matched record was silently dropped from state, whether or
-        # not any `ip addr del` succeeded. If a preflight ran while
-        # the iface was flapped/down, cleanup surfaced the error
-        # ONCE and then state had no memory of the orphan test IPs,
-        # so a retry couldn't find them. Now: track which entries
+        # not any `ip addr del` succeeded. Now: track which entries
         # actually got removed, keep the record with only the
         # SURVIVING (error-still-orphaned) entries so a later
         # cleanup pass can retry them, drop the record entirely
         # only when every entry cleaned successfully.
         _surviving: List[Dict[str, Any]] = []
         for entry in rec.get("applied", []):
-            iface = entry.get("iface", "")
-            cidr = entry.get("cidr", "")
-            _entry_ok = True
-            if iface and cidr:
-                r = _run(["ip", "addr", "del", cidr, "dev", iface])
-                if r.returncode != 0 and "not assigned" not in (
-                        r.stderr or ""):
-                    errors.append({
-                        "iface": iface, "cidr": cidr,
-                        "message": r.stderr.strip()
-                        or "ip addr del failed",
-                    })
-                    _entry_ok = False
-                else:
-                    removed.append({"iface": iface, "cidr": cidr})
-            if entry.get("rp_filter_changed"):
-                prev = entry.get("prev_rp_filter")
-                if isinstance(prev, int):
-                    _run([
-                        "sysctl", "-w",
-                        f"net.ipv4.conf.{iface}.rp_filter={prev}",
-                    ])
-            if not _entry_ok:
+            iface, cidr = entry.get("iface", ""), entry.get("cidr", "")
+            place = {"iface": iface, "cidr": cidr}
+            there = _on_card(cards, iface, cidr)
+            ours = there and _is_ours(there, iface, held)
+            known = any(e is entry for e in held)
+            held = [e for e in held if e is not entry]
+            others = [e for e in held if e["iface"] == iface]
+            if there and (not ours or any(e["cidr"] == cidr for e in others)):
+                kept.append(place)
+            elif not there:
+                removed.append(place)
+            elif not remove(iface, cidr):
                 _surviving.append(entry)
+                continue
+            if known or ours:       # else maybe from before a reboot
+                _undo_card(entry, others, in_use)
         if _surviving:
             # v0.5.355: retain the record with only the failed
             # entries so a later cleanup pass can retry. Drop it
@@ -623,38 +778,56 @@ def cleanup_test_config(
             keep.append(_retained)
     data["records"] = keep
     _write_state(data)
-    return {"ok": not errors, "removed": removed, "errors": errors}
+    if orphans or state_id is None:
+        for place in left_over:
+            remove(place["iface"], place["cidr"])
+    return {"ok": not errors, "removed": removed, "kept": kept, "errors": errors}
+
+
+def _undo_card(entry: Dict[str, Any], others: List[Dict[str, Any]],
+               in_use: Collection[Optional[str]]) -> None:
+    """Put rp_filter and the state of the card back as they were, or leave that
+    to another test that still uses the card."""
+    iface, previous = entry["iface"], entry.get("prev_rp_filter")
+    if others:
+        if entry.get("rp_filter_changed") and not others[0].get("rp_filter_changed"):
+            others[0].update(rp_filter_changed=True, prev_rp_filter=previous)
+        others[0]["was_down"] = others[0].get("was_down") or entry.get("was_down")
+        return
+    if entry.get("rp_filter_changed") and isinstance(previous, int):
+        _set_rp_filter(iface, previous)
+    if entry.get("was_down") and iface not in in_use:
+        now = (_all_addresses() or {}).get(iface)
+        if now and all(a["cidr"].startswith("fe80:") for a in now["addresses"]):
+            _run(["ip", "link", "set", "dev", iface, "down"])
 
 
 # ─────────────────────────────────────────── crash-recovery scan
 
 
-_NETGEN_LABEL_RE = re.compile(rf"\S+:{re.escape(LABEL_SUFFIX)}\b")
+def _orphans(cards: Dict[str, Dict[str, Any]],
+             entries: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    known = {(e["iface"], e["cidr"]) for e in entries}
+    return [{"iface": iface, "cidr": a["cidr"]}
+            for iface, card in cards.items() for a in card["addresses"]
+            if a["label"] == f"{iface}:{LABEL_SUFFIX}" and (iface, a["cidr"]) not in known]
 
 
 def find_orphan_test_ips() -> List[Dict[str, str]]:
-    """Scan `ip -br addr` for any labels matching `<iface>:netgen`
-    that aren't in our state file. These are leftovers from a
-    netgen-server crash or a manual `cleanup_test_config()` that
-    raced with the apply. Returns the list so the operator can
-    surface a manual "clean up orphans" affordance."""
-    r = _run(["ip", "-br", "addr"])
-    if r.returncode != 0:
-        return []
-    state = _read_state()
-    tracked = {
-        (e.get("iface"), e.get("cidr"))
-        for rec in state.get("records", [])
-        for e in rec.get("applied", [])
-    }
-    orphans: List[Dict[str, str]] = []
-    for line in r.stdout.splitlines():
-        if _NETGEN_LABEL_RE.search(line):
-            parts = line.split()
-            if len(parts) >= 3:
-                iface = parts[0].split("@")[0]
-                # parts[2:] is space-separated CIDR entries
-                for cidr in parts[2:]:
-                    if "/" in cidr and (iface, cidr) not in tracked:
-                        orphans.append({"iface": iface, "cidr": cidr})
-    return orphans
+    """Addresses with netgen's label that aren't in our state file:
+    leftovers from a crash of an older netgen-server."""
+    return _orphans(_all_addresses() or {}, _entries_now(_read_state()["records"]))
+
+
+def list_test_ips() -> List[Dict[str, Any]]:
+    """The test addresses that are there now: {iface, cidr, state_id,
+    applied_at}. The last two are None for one without a record."""
+    cards = _all_addresses() or {}
+    records = _read_state()["records"]
+    boot = _read_sys(_BOOT_ID)
+    known = [{"iface": e["iface"], "cidr": e["cidr"], "state_id": rec["state_id"],
+              "applied_at": rec.get("applied_at")}
+             for rec in records if rec.get("boot_id") == boot
+             for e in rec.get("applied") or [] if _on_card(cards, e["iface"], e["cidr"])]
+    return known + [{**place, "state_id": None, "applied_at": None}
+                    for place in _orphans(cards, known)]

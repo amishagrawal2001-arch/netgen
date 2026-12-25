@@ -200,8 +200,11 @@ def stop_job(url: str, job_id: str) -> None:
 _REMOVE = "{}/api/rdma/test_ifaces/cleanup"
 
 
-def remove_addresses(url: str, state_id: str, then=lambda *_: None) -> None:
-    request("POST", _REMOVE.format(url), {"state_id": state_id}, then)
+def remove_addresses(url: str, state_id: Optional[str], then=lambda *_: None) -> None:
+    """Without ``state_id`` those that no record knows. Only for a server that
+    has listed such addresses: an older one would remove all."""
+    request("POST", _REMOVE.format(url),
+            {"state_id": state_id} if state_id else {"orphans": True}, then)
 
 
 def removes_addresses(url: str) -> bool:
@@ -232,10 +235,9 @@ def set_errors(data: Optional[dict]) -> Tuple[str, str]:
             _said([e for e in errors if (e.get("iface"), e.get("cidr")) in there]))
 
 
-# Subnets for test addresses. Kubernetes and Docker use the first ones often.
-_SUBNETS = ("10.42.0", "10.43.0", "10.142.0", "10.143.0", "10.77.0", "10.78.0",
-            "172.29.42", "172.29.43", "192.168.142", "192.168.143",
-            "198.18.42", "198.18.43")
+# Subnets for test addresses. Not 10.42 and 10.43, which Kubernetes uses.
+_SUBNETS = ("10.142.0", "10.143.0", "10.77.0", "10.78.0", "172.29.42", "172.29.43",
+            "192.168.142", "192.168.143", "198.18.42", "198.18.43")
 
 
 def probe_url(card: CardPort) -> str:
@@ -259,7 +261,7 @@ def card_problem(probe: Dict[str, Any]) -> str:
 def address_between(card: CardPort, other: CardPort, probes: Dict[CardPort, Dict[str, Any]],
                     addresses: Dict[Card, str]) -> str:
     """The address over which ``card`` tests with ``other`` when test addresses
-    are set: ``addresses`` {card: "10.42.0.1/24"}. Two cards of one server need
+    are set: ``addresses`` {card: "10.142.0.1/24"}. Two cards of one server need
     a network each, cards of two servers need one together. "" when they do not
     have that: then the test runs over the other addresses of the cards."""
     mine, theirs = (addresses.get((c[0], (probes.get(c) or {}).get("kernel_iface")), "")
@@ -276,8 +278,8 @@ def address_between(card: CardPort, other: CardPort, probes: Dict[CardPort, Dict
 
 
 def is_overlap(issue: Dict[str, Any]) -> bool:
-    """The server only warns of an address in a network that it already routes
-    to. The test, or that network, would then not work."""
+    """An address in a network that the server already routes to. The test, or
+    that network, would then not work. An older server only warns of it."""
     return "overlaps route" in str(issue.get("message") or "")
 
 
@@ -292,7 +294,7 @@ def pick_test_addresses(cards: Sequence[Card],
     """An address for each network card, in networks that no server uses yet.
     Cards of one server get a network each. The first cards of two servers get
     two addresses of one network, the second ones too, and so on.
-    ``then(error, {card: "10.42.0.1/24"})``."""
+    ``then(error, {card: "10.142.0.1/24"})``."""
     of_server: Dict[str, List[str]] = {}
     for url, iface in dict.fromkeys(cards):
         of_server.setdefault(url, []).append(iface)
@@ -419,7 +421,7 @@ class RdmaRunWindow(Tinted):
         self._run_pairs: List[Tuple[CardPort, CardPort]] = []
         # Addresses of this window on each server: {url: {state_id}}
         self._preflight_state_ids: Dict[str, Set[str]] = {}
-        self._test_addresses: Dict[Card, str] = {}      # {card: "10.42.0.1/24"}
+        self._test_addresses: Dict[Card, str] = {}      # {card: "10.142.0.1/24"}
         self._kept_addresses: Dict[Card, str] = {}      # those that stay after Stop
         self._address_warnings: Dict[str, str] = {}     # {url: what else went wrong}
 
