@@ -111,6 +111,16 @@ def test_client_and_back_gives_everything_back():
     assert box.ipv4_checkbox.isEnabled() and box.bgp_enable_checkbox.isEnabled()
 
 
+@pytest.mark.parametrize("protocol, name", [("bgp", "BGP"), ("ospf", "OSPF"), ("isis", "IS-IS")])
+def test_a_protocol_without_any_family_is_refused(protocol, name):
+    """BGP was left out without a word."""
+    box = dialog(**{f"{protocol}_enable_checkbox": True})
+    getattr(box, f"{protocol}_toggle_ipv4").click()
+    assert f"neither is ticked under {name}" in refused(box)
+    fill(box, ipv6_checkbox=True)       # which brings its family
+    assert refused(box) == ""
+
+
 def test_vxlan_has_its_defaults_as_soon_as_it_is_ticked():
     """They came only when its fields were looked at."""
     box = dialog(ospf_enable_checkbox=True, vxlan_enable_checkbox=True)

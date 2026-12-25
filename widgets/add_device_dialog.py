@@ -2311,6 +2311,16 @@ class AddDeviceDialog(QDialog):
                         f"{name} needs an address, and this device has neither IPv4 nor IPv6.\n\n"
                         f"Tick one of them under {'DHCP' if client else 'Addresses'}, or untick {name}.")
                     return
+        elif self.mode != "edit":
+            for name, protocol in (("BGP", "bgp"), ("OSPF", "ospf"), ("IS-IS", "isis")):
+                families = [getattr(self, f"{protocol}_toggle_{ip}") for ip in ("ipv4", "ipv6")]
+                if (getattr(self, f"{protocol}_enable_checkbox").isChecked()
+                        and not any(tick.isChecked() for tick in families)):
+                    self._refuse(
+                        next(tick for tick in families if tick.available), "Validation Error",
+                        f"{name} needs IPv4 or IPv6, and neither is ticked under {name}.\n\n"
+                        f"Tick one of them, or untick {name}.")
+                    return
 
         # Get gateway values
         ipv4_gateway = self.ipv4_gateway_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
