@@ -523,33 +523,59 @@ def _own_mark_starts(stream_id: str):
             b"[" + (sid + b"_inst")[:63])
 
 
-def _is_of_another_stream(frame: bytes, payload_of, own_starts) -> bool:
-    """Whether a packet has the mark of another stream. False when the mark is
-    cut so short that it may be our own. ``payload_of()``: the UDP payload."""
+def _is_ours(frame: bytes, payload_of, own_starts):
+    """Whether the mark in a packet is that of our stream. None when it has no
+    mark, or one that is cut so short that it can be of either.
+    ``payload_of()``: what comes after the UDP, TCP or ICMP header."""
     def is_own(mark):
         return mark.startswith(own_starts) or any(
             o.startswith(mark) for o in own_starts)
 
     marks = _ANY_SIG.findall(frame)
     if marks:
-        return not any(map(is_own, marks))
-    # In a short frame tx_worker cuts its mark to what fits, and ends it with
-    # one 0. With time stamps it comes after a header of 16 bytes.
+        return any(map(is_own, marks))
+    # In a short frame both senders cut the mark to what fits, and end it with
+    # one 0. A RoCEv2 frame has a checksum of 4 bytes after it.
     payload = payload_of()
-    if payload.startswith(b"NLAT"):
-        payload = payload[16:]
-    mark = payload.split(b"\0", 1)[0]
-    return (mark.startswith(b"[") and len(mark) == len(payload) - 1
-            and not is_own(mark))
+    for end in (payload, payload[:-4]):
+        mark = end[max(end.rfind(b"["), 0):-1]
+        if mark.startswith(b"[") and end.endswith(b"\0") and b"\0" not in mark:
+            if not is_own(mark):
+                return False
+            return True if len(mark) > 4 else None
+    return None
 
 
-def _append_sig_with_seq(pkt, stream_id: str, seq: int):
-    from scapy.layers.inet import IP, UDP
+def _write_mark(pkt, sig: bytes):
+    """Write the mark over the padding of a frame that has its size already,
+    as tx_worker does: cut to what fits, and then ended with one 0. Without
+    room there is no mark, and the addresses tell whose packet it is."""
+    from scapy.layers.inet import UDP
+    from scapy.packet import Raw
+    last = pkt.lastlayer()
+    if not isinstance(last, Raw):
+        return pkt
+    load = bytes(last.load)
+    start = len(load.rstrip(b"\0"))
+    if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == 4791:
+        start = max(start, 12)      # a RoCEv2 header can end with zeros
+    room = len(load) - start
+    if len(sig) > room:
+        sig = sig[:max(room - 1, 0)]
+    last.load = load[:start] + sig.ljust(room, b"\0")
+    return pkt
+
+
+def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
+    """``keep_size``: the frame was filled up to the size that was chosen."""
+    from scapy.layers.inet import ICMP, IP, TCP, UDP
     from scapy.layers.inet6 import IPv6
     from scapy.layers.l2 import Dot1Q
     from scapy.packet import Raw
 
     sig = f"[{stream_id}#{seq}]".encode()
+    if keep_size:
+        return _write_mark(pkt, sig)
 
     # Check if packet has BTH (RoCEv2) - if so, append signature after BTH
     try:
@@ -597,6 +623,9 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int):
         for fld in ("len", "chksum"):
             try: delattr(pkt[UDP], fld)
             except Exception: pass
+    for layer in (TCP, ICMP):
+        if layer in pkt:
+            del pkt[layer].chksum
 
     if IP in pkt:
         try: del pkt[IP].len
@@ -820,10 +849,12 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         except Exception:
             return b""
 
-    def _of_another_stream(pkt, frame) -> bool:
-        return _is_of_another_stream(
-            frame, lambda: _raw(pkt[UDP].payload) if UDP in pkt else b"",
-            own_starts)
+    def _payload(pkt) -> bytes:
+        for layer in (UDP, TCP, ICMP):
+            if layer in pkt:
+                return _raw(pkt[layer].payload)
+        return _raw(pkt.lastlayer())
+
 
     def _macs_match(pkt, src_mac_sel, dst_mac_sel, enforce_mac: bool, direction: str) -> bool:
         if not enforce_mac or not pkt.haslayer(Ether):
@@ -962,8 +993,10 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         # 2) tuple path, not for a packet with the mark of another stream: with
         # the same addresses and ports (the stream window proposes them) each
         # stream counted those of the other.
-        by_tuple = (mark is None and not _of_another_stream(pkt, frame)
-                    and _tuple_match(pkt))
+        by_tuple = False
+        if mark is None:
+            ours = _is_ours(frame, lambda: _payload(pkt), own_starts)
+            by_tuple = _tuple_match(pkt) if ours is None else ours
 
         # v0.5.397 (audit stream-gen N4): all counter mutations go
         # under _counters_lock so the primary + rescue sniffers'
@@ -1035,6 +1068,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     _seen_seqs_set = set()
     _seen_seqs_order = deque(maxlen=_SEQ_CAP)
     numbers = NumbersSeen()     # of this run; the next one has its own
+    without = [0, 0]            # packets without a number, of each sniffer
 
     # v0.4.3 rx_debug snapshot: a dict mirrored into the stream
     # tracker entry so /api/streams/<id>/rx_debug can read it WITHOUT
@@ -1086,11 +1120,17 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         )
     tracker.attach_numbers(stream_id, numbers)
 
-    def on_pkt(_pkt):
+    def on_pkt(_pkt, sniffer_no=0):
         # Per-seq dedup so the dual-sniff doesn't inflate rx_count.
         mark = this.mark
         if mark is None or mark.group(2) is None:
             numbers.all_numbered = False
+            # Both sniffers get a tagged packet. Without a number only the
+            # one that has more of them counts.
+            with numbers.lock:
+                without[sniffer_no] += 1
+                if without[sniffer_no] <= without[1 - sniffer_no]:
+                    return
         else:
             # Each queue of tx_worker counts from 0.
             queue, number = mark.group(1), int(mark.group(2))
@@ -1181,7 +1221,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             rescue_sniffer = AsyncSniffer(
                 iface=rx_interface,        # the BASE interface
                 filter=final_bpf,
-                prn=on_pkt,
+                prn=lambda pkt: on_pkt(pkt, 1),
                 store=False,
                 lfilter=lfilter,
                 promisc=True,
@@ -1774,6 +1814,8 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
     l4 = _pick(stream_data.get("L4"), ps.get("L4"))
     l4 = (l4 or "").strip().lower()
 
+    if l4 == "rocev2":
+        dst_ip = dst_ip6 = None     # these go to the destination GID
     # Treat RoCEv2/UEC as UDP for the sniffer path
     if l4 in ("rocev2", "uec"):
         l4 = "udp"
@@ -1879,6 +1921,8 @@ def generate_packets(stream_data, interface, stop_event):
     else:
         rx_interface = interface
     stream_data["rx_interface"] = rx_interface
+    if rx_interface == interface:
+        flow_tracking_enabled = False       # a port does not count its own
 
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     protocol_data = stream_data.get("protocol_data", {}) or {}
@@ -1912,9 +1956,7 @@ def generate_packets(stream_data, interface, stop_event):
     # ---- RX sniffer (if enabled) ----
     # This is the ONLY place where RX sniffer should be started (with proper selector)
     if flow_tracking_enabled:
-        if rx_interface == interface:
-            logging.warning(f"[RX] RX interface equals TX ('{interface}'); disabling flow tracking")
-        elif is_interface_up(rx_interface):
+        if is_interface_up(rx_interface):
             # Build a tolerant selector; enable DPDK hints only if TX
             # backend WILL actually be DPDK. v0.5.122: pre-fix used
             # should_use_dpdk() which returns True whenever the opt-in
@@ -2133,19 +2175,20 @@ def generate_packets(stream_data, interface, stop_event):
     # A packet that is left out or can't be sent gives its number back, or it
     # would look lost: each round begins with sent_numbers, see send_pcap().
     seq = sent_numbers = 0
-    def add_sig(pkt):
+    def add_sig(pkt, keep_size=True):
         """No-op unless flow tracking is enabled (Scapy path)."""
         nonlocal seq
         if not flow_tracking_enabled:
             return pkt
         try:
-            return _append_sig_with_seq(pkt, stream_id, seq)
+            return _append_sig_with_seq(pkt, stream_id, seq, keep_size)
         finally:
             seq += 1
 
     def _add_pcap_sig(pkt):
-        # It is sent again in the next loop, and must not keep this mark.
-        return add_sig(pkt.copy())
+        # It is sent again in the next loop, and must not keep this mark. It
+        # is full of recorded data, so the mark comes behind that.
+        return add_sig(pkt.copy(), keep_size=False)
 
     def _pcap_packet_was_sent():
         nonlocal sent_numbers
