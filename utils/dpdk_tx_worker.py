@@ -10,6 +10,7 @@ import shlex
 import signal
 import subprocess
 import logging
+import time
 from typing import Optional, Dict, Any
 
 LOG = logging.getLogger("dpdk_tx_worker")
@@ -414,7 +415,6 @@ def run_stream(
                                 LOG.debug("[dpdk] Attempting PCI device reset for Broadcom NIC")
                                 with open(reset_file, "w") as rf:
                                     rf.write("1")
-                                import time
                                 time.sleep(0.5)  # Brief pause after reset
                                 LOG.debug("[dpdk] PCI device reset completed")
                         except Exception as e:
@@ -550,8 +550,6 @@ def run_stream(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
         env=child_env,
         start_new_session=True,
     )
@@ -566,7 +564,7 @@ def run_stream(
 
     # v0.3.2: stdout reader switched from `for line in proc.stdout:`
     # (blocking iteration, can park the thread indefinitely if DPDK
-    # EAL hangs on device init) to a select-based poll. The select
+    # EAL hangs on device init) to a poll with a timeout. The poll
     # call wakes every 500 ms even if no data arrives, giving the
     # loop a chance to:
     #   * notice stop_event has been set (operator clicked Stop)
@@ -577,7 +575,7 @@ def run_stream(
     # operator could not stop the stream without restarting the
     # server. See CHANGELOG for the full audit context.
     def _process_one_line(raw_line):
-        """Inner dispatch — extracted so both the select-based main
+        """Inner dispatch — extracted so both the poll-based main
         loop AND the drain-on-exit path can use the same routing
         logic for EAL / STAT / generic-error lines."""
         nonlocal seen_output
@@ -622,10 +620,43 @@ def run_stream(
         else:
             LOG.info("[dpdk] %s", line)
 
+    # Cache the fd once; proc.stdout's wrapper survives until
+    # `proc` is GC'd at end of scope.
+    stdout_fd = proc.stdout.fileno() if proc.stdout else -1
+    unfinished_line = b""
+
+    def _has_output(seconds):
+        """Wait for output. With poll(): select() fails for a number above
+        1023, which a server with many open files gets."""
+        poller = select.poll()
+        poller.register(stdout_fd, select.POLLIN)
+        return bool(poller.poll(seconds * 1000))
+
+    def _read_output():
+        """Take the output that is there. After _has_output() this does not
+        wait, also not for the end of a line."""
+        nonlocal stdout_fd, unfinished_line
+        data = os.read(stdout_fd, 65536)
+        if not data:
+            stdout_fd = -1      # closed: there will be no more
+            data = b"\n"
+        *lines, unfinished_line = (unfinished_line + data).split(b"\n")
+        for line in lines:
+            _process_one_line(line.decode("utf-8", "replace"))
+
+    def _read_until_it_has_ended(seconds):
+        """The last line of tx_worker has the count of all its packets. Not
+        longer than some seconds: a process that it has started may keep the
+        output open."""
+        give_up_at = time.monotonic() + seconds
+        while stdout_fd >= 0 and time.monotonic() < give_up_at:
+            has_ended = proc.poll() is not None
+            if _has_output(0 if has_ended else 0.1):
+                _read_output()
+            elif has_ended:
+                break
+
     try:
-        # Cache the fd once; proc.stdout's wrapper survives until
-        # `proc` is GC'd at end of scope.
-        stdout_fd = proc.stdout.fileno() if proc.stdout else -1
         _POLL_TIMEOUT_S = 0.5
 
         while True:
@@ -637,17 +668,10 @@ def run_stream(
                 break
 
             # Process-died check. If the child exited (clean or
-            # crashed), drain any buffered output then bail. Without
+            # crashed), the rest of its output is read below. Without
             # this the loop would spin forever calling select on a
             # closed pipe.
             if proc.poll() is not None:
-                try:
-                    remaining = proc.stdout.read() if proc.stdout else ""
-                except Exception:
-                    remaining = ""
-                if remaining:
-                    for line in remaining.splitlines():
-                        _process_one_line(line)
                 break
 
             if stdout_fd < 0:
@@ -658,43 +682,19 @@ def run_stream(
                 continue
 
             try:
-                rlist, _, _ = select.select(
-                    [stdout_fd], [], [], _POLL_TIMEOUT_S,
-                )
-            except (OSError, ValueError):
-                # fd closed under us — treat as EOF, let the loop's
-                # next poll() check route us out.
-                continue
-
-            if not rlist:
-                # 500 ms passed with no data — loop back to the
+                if _has_output(_POLL_TIMEOUT_S):
+                    _read_output()
+                # else 500 ms passed with no data — loop back to the
                 # stop_event + poll() checks. This is the whole
                 # point of the v0.3.2 refactor.
-                continue
+            except OSError:
+                stdout_fd = -1      # closed under us — wait for its end
 
-            # Data available. readline() may still block waiting for
-            # the line terminator, but tx_worker's stdout is
-            # line-buffered (bufsize=1 in subprocess.Popen above) so
-            # each readable event corresponds to a complete line in
-            # the common case. The defensive try/except below catches
-            # the rare partial-line/EOF scenarios.
-            try:
-                line = proc.stdout.readline()
-            except (OSError, ValueError):
-                continue
-            if not line:
-                # EOF — child probably just exited; let the next
-                # poll() check confirm and drain.
-                continue
-
-            _process_one_line(line)
-        
         # Check if process exited immediately without output (likely a failure)
         if not seen_output:
             # Wait a moment to see if process exits
-            import time
-            time.sleep(0.5)
-            if proc.poll() is not None:
+            _read_until_it_has_ended(0.5)
+            if proc.poll() is not None and not seen_output:
                 rc = proc.returncode
                 if rc != 0:
                     LOG.error("[dpdk] tx_worker exited immediately with code %d (no output captured)", rc)
@@ -704,14 +704,6 @@ def run_stream(
                     LOG.error("[dpdk]   - Invalid command arguments")
                     LOG.error("[dpdk]   - Device not bound to DPDK")
                     error_lines.append(f"Process exited with code {rc} (no output)")
-                    # Try to read any remaining output
-                    try:
-                        remaining = proc.stdout.read() if proc.stdout else ""
-                        if remaining:
-                            LOG.error("[dpdk] Remaining output: %s", remaining)
-                            error_lines.append(f"Output: {remaining}")
-                    except Exception:
-                        pass
     except Exception as e:  # defensive
         LOG.warning("[dpdk] stdout reader error: %s", e)
         error_lines.append(f"Error reading output: {e}")
@@ -735,7 +727,9 @@ def run_stream(
                 else:
                     proc.send_signal(signal.SIGINT)
                 try:
-                    proc.wait(timeout=3.0)
+                    _give_up_at = time.monotonic() + 3.0
+                    _read_until_it_has_ended(3.0)
+                    proc.wait(timeout=max(0.0, _give_up_at - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     LOG.warning("[dpdk] tx_worker pid=%s did not exit on SIGINT, escalating to SIGKILL",
                                 proc.pid)
@@ -752,6 +746,11 @@ def run_stream(
                     proc.kill()
                 except Exception:
                     pass
+
+        try:
+            _read_until_it_has_ended(1.0)       # when it ended by itself
+        except Exception as e:
+            LOG.debug("[dpdk] last output of stream_id=%s: %s", stream_id, e)
 
         # Orphan reaper: any tx_worker that's still running with our
         # stream_id is a leftover from a prior launcher we lost track of.
@@ -789,7 +788,7 @@ def run_stream(
     
     # Check for BNXT ULP errors - return special code for automatic fallback
     is_broadcom_ulp_error = False
-    if rc != 0 and error_lines:
+    if rc != 0 and error_lines and not stop_event.is_set():
         error_text = "\n".join(error_lines).lower()
         if "bnxt" in error_text and ("ulp" in error_text or "stats cache" in error_text or "timeout" in error_text or "-110" in error_text or "hwrm" in error_text):
             is_broadcom_ulp_error = True
