@@ -10,6 +10,7 @@ from tests.ui_stream_ports import run  # noqa: E402
 
 LINE_RATE, BLAST, PING = "udp_line_rate_64b", "dpdk_blast_e2e", "icmp_echo"
 DPDK = {"dpdk_installed": True, "tx_worker_exists": True, "hugepages_configured": True}
+NONE = {"dpdk_installed": False, "tx_worker_exists": False}
 STATUS = """
 for s, status in zip(SERVERS, %r):
     s.answers["/api/dpdk/status"] = status
@@ -72,7 +73,8 @@ def test_the_choice_for_counting_is_kept_too():
 
 
 @pytest.mark.parametrize("missing", [
-    {"dpdk_installed": False, "tx_worker_exists": False}, {"dpdk_installed": True, "tx_worker_exists": False}])
+    {"dpdk_installed": False, "tx_worker_exists": False}, {"dpdk_installed": True, "tx_worker_exists": False},
+    {"dpdk_installed": False, "tx_worker_exists": True}])
 def test_a_template_takes_scapy_on_a_server_without_dpdk(missing):
     out = add(("template", LINE_RATE), servers=(missing, DPDK))
     assert out["stored"] == ["scapy", "scapy", False, False]
@@ -98,16 +100,44 @@ add(go); say(seen=seen)
 def test_it_does_not_wait_for_what_the_client_knows_already():
     """Add Stream right after the template, with a server that answers slowly."""
     out = run(STEPS + """
-from traffic_client.dpdk_menu_actions import cache_dpdk_status
-cache_dpdk_status(SERVERS[0].url, {"dpdk_installed": False, "tx_worker_exists": False})
-left("TG 0 - ens1f0np0")
-add(lambda d: d.template_combo.setCurrentIndex(d.template_combo.findData("udp_line_rate_64b")))
-say(stored=stored())
-""", """
+left("TG 0 - ens1f0np0"); chip = w.dpdk_chip
+say(known=wait(lambda: "unavailable" in chip.text()))       # the line at the bottom asked
 def slow(_request): time.sleep(2); return {"dpdk_installed": True, "tx_worker_exists": True}
 SERVERS[0].answers["/api/dpdk/status"] = slow
+add(lambda d: d.template_combo.setCurrentIndex(d.template_combo.findData("udp_line_rate_64b")))
+say(stored=stored())
+""", STATUS % ([NONE, NONE],))
+    assert out["known"] and out["stored"][:2] == ["scapy", "scapy"]
+
+
+def test_rdma_stays_when_the_port_changes_or_the_server_answers_late():
+    """The template wanted DPDK, and took RDMA back without a click."""
+    out = run(STEPS + """
+left("TG 0 - ens1f0np0"); seen = []
+def go(d):
+    template(d, "udp_line_rate_64b"); send(d, "rdma"); seen.append(look(d))
+    d.port_input.setText("TG 1 - ens2f0np0"); pump(.2); seen.append(look(d))
+    pump(1.2); seen.append(look(d))
+    template(d, "udp_line_rate_1500b"); seen.append(look(d))    # the newer choice
+add(go); say(seen=[one[2] for one in seen])
+""", STATUS % ([DPDK, DPDK],) + """
+def slow(_request): time.sleep(1); return {"dpdk_installed": False, "tx_worker_exists": False}
+SERVERS[1].answers["/api/dpdk/status"] = slow
 """)
-    assert out["stored"][:2] == ["scapy", "scapy"]
+    assert out["seen"] == ["Engine: RDMA"] * 3 + ["Engine: Scapy"]
+
+
+@pytest.mark.parametrize("steps", [["dpdk"], ["scapy", "dpdk"], ["rdma", "dpdk"]])
+def test_dpdk_still_counts_when_the_engine_is_dpdk_again(steps):
+    """The server recommends Scapy. That must not replace what is stored, or
+    what the template has, when the user only clicks on the engine."""
+    out = run(STEPS + f"""
+def clicks(d): [click(d, one) for one in {steps!r}]; pump(.4)
+left("TG 0 - ens1f0np0")
+add(lambda d: (measured(d), template(d, "dpdk_blast_e2e"), clicks(d))); new = stored()
+edit(everything()[0]["stream_id"], clicks); say(new=new, edited=stored())
+""", STATUS % ([DPDK, DPDK],))
+    assert out["new"][:2] == out["edited"][:2] == ["dpdk", "dpdk"]
 
 
 def test_scapy_chosen_in_edit_counts_with_scapy():
@@ -126,12 +156,11 @@ say(first=first, seen=seen, stored=stored(), sent=[sent[k] for k in ("engine", "
 
 
 START = """
-from traffic_client.dpdk_menu_actions import cache_dpdk_status
-cache_dpdk_status(SERVERS[0].url, STATUS_0)
-T.selectRow(row("a1")); w.start_stream(); pump(.4)
-say(boxes=[box[1:] for box in BOXES])
+T.selectRow(row("a1")); getattr(w, START)(); pump(.4)
+say(boxes=[box[1:] for box in BOXES], running=everything()[0]["status"])
 """
 SESSION = """
+SERVERS[0].answers["/api/dpdk/status"] = %r
 STREAMS["TG 0 - Port: ens1f0np0"] = [stream("a1", "one", engine="dpdk", rx_engine="dpdk")]; write_session()
 SERVERS[0].answers["/api/traffic/start"] = {"started_streams": [dict({
     "stream_id": "a1", "stream_name": "one", "rx_engine_requested": "dpdk", "rx_engine_actual": "scapy",
@@ -139,15 +168,39 @@ SERVERS[0].answers["/api/traffic/start"] = {"started_streams": [dict({
 """
 
 
-def start(answer, status):
-    return dict(run(f"STATUS_0 = {status!r}\n" + START, SESSION % (answer,))["boxes"])
+def start(answer, status, how="start_stream", more=""):
+    return dict(run(more + f"START = {how!r}\n" + START, SESSION % (status, answer))["boxes"])
 
 
-def test_start_says_when_nothing_is_sent():
+@pytest.mark.parametrize("how", ["start_stream", "start_all_streams"])
+@pytest.mark.parametrize("status", [NONE, {"dpdk_installed": False, "tx_worker_exists": True}])
+def test_start_says_when_nothing_is_sent(how, status):
     """It said "The streams run", and nothing was sent: the server has no DPDK."""
-    boxes = start({"actual_engine": "dpdk"}, {"dpdk_installed": False, "tx_worker_exists": False})
+    boxes = start({"actual_engine": "dpdk"}, status, how)
     assert list(boxes) == ["Nothing Is Sent"]
     assert "TG 0 can't do that" in boxes["Nothing Is Sent"] and "• one" in boxes["Nothing Is Sent"]
+
+
+@pytest.mark.parametrize("now", [DPDK, [500, {}]])
+def test_start_asks_again_whether_there_is_dpdk(now):
+    """It was installed a moment ago, or the server does not say it now."""
+    boxes = start({"actual_engine": "dpdk"}, NONE, more=f"""
+left("TG 0 - ens1f0np0"); assert wait(lambda: "unavailable" in w.dpdk_chip.text())
+SERVERS[0].answers["/api/dpdk/status"] = {tuple(now) if isinstance(now, list) else now!r}
+""")
+    assert list(boxes) == ["DPDK RX fallback" if now is DPDK else "Nothing Is Sent"]
+
+
+def test_a_long_list_of_streams_stays_readable():
+    out = run("""
+from traffic_client.start_notes import StartNotes
+notes = StartNotes(w)
+notes.take([dict(stream_name=f"s{n}", actual_engine="scapy", fallback_reason="x") for n in range(64)], SERVERS[0].url)
+notes.show(); say(boxes=[box[1:] for box in BOXES])
+""")
+    (title, text), = out["boxes"]
+    assert title == "DPDK fallback" and "64 stream(s)" in text
+    assert "• s11: x" in text and "• s12: x" not in text and "• and 52 more" in text
 
 
 def test_no_word_about_the_receiver_when_scapy_sends():

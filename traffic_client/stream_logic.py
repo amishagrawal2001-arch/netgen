@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QTableWidgetItem
 from utils.qicon_loader import r_icon
+from traffic_client.start_notes import StartNotes
 from utils.stream_ports import for_server, split_port
 
 
@@ -396,10 +397,18 @@ class TrafficGenClientStreamLogic:
         return path if pcap.get("pcap_enabled") and local == pcap.get("pcap_file_path") else ""
 
     def _cannot_send_with_dpdk(self, server_url):
-        """True when the server said lately that it has no DPDK program that
-        sends. Servers answer Start with "dpdk" then, too, and send nothing."""
-        from traffic_client.dpdk_menu_actions import get_cached_dpdk_status
-        return (get_cached_dpdk_status(server_url, ttl_s=120) or {}).get("tx_worker_exists") is False
+        """Whether the server says that it has no DPDK. Asked now: it may have
+        been installed a moment ago. False when the server does not say."""
+        from traffic_client.dpdk_menu_actions import (
+            cache_dpdk_status, get_cached_dpdk_status, lacks_dpdk)
+        from utils.dpdk_orchestrator import with_true_iommu
+        try:
+            answer = self._get_async(f"{server_url.rstrip('/')}/api/dpdk/status", timeout=5)
+            if answer.ok:
+                cache_dpdk_status(server_url, with_true_iommu(answer.json()))
+        except Exception as why:
+            logger.debug(f"[START] {server_url} does not say how DPDK is: {why}")
+        return lacks_dpdk(get_cached_dpdk_status(server_url, ttl_s=120))
 
     def _for_server(self, stream, port):
         """The stream as the server gets it: with the path of its PCAP file
@@ -857,57 +866,7 @@ class TrafficGenClientStreamLogic:
                     self.update_stream_status(r, "yellow")
 
         errors_for_user = []  # collected and shown in a single dialog at the end
-        # v0.2.75: server's start response carries actual_engine + fallback_reason
-        # per stream. Surface them in a single end-of-batch dialog so an operator
-        # who enabled DPDK on (say) a TCP stream sees the "fell back to Scapy"
-        # warning instead of silently running ~10x slower than expected.
-        dpdk_warnings: list = []   # [(stream_name, reason), ...]
-        # v0.2.77: same channel also carries Line-Rate auto-pick info — surface
-        # which streams had their TX-cores bumped by the server so the operator
-        # knows the engine actually ran multi-queue.
-        dpdk_autopick_info: list = []  # [(stream_name, cores), ...]
-        # v0.5.110: RX fallback warnings — operator picked
-        # rx_engine="dpdk" but the spawn fell back to Scapy
-        # (binary missing, pci_bdf unresolvable on a kernel-bound
-        # iface, etc). Surface these so the operator stops chasing
-        # phantom "stream started but RX counter is 0" bugs.
-        rx_fallback_warnings: list = []  # [(stream_name, reason), ...]
-        nothing_sent: list = []     # [(server name, stream_name), ...]
-        # What DPDK doesn't do for a stream that it sends
-        dpdk_left_out: list = []   # [(stream_name, [what, ...]), ...]
-
-        def _collect_dpdk_warnings(started_entries, server_url):
-            for e in (started_entries or []):
-                name = (e.get("stream_name") or e.get("name") or
-                        e.get("stream_id") or "?")
-                reason = e.get("fallback_reason")
-                if reason:
-                    dpdk_warnings.append((name, reason))
-                if e.get("dpdk_leaves_out"):
-                    dpdk_left_out.append((name, e["dpdk_leaves_out"]))
-                if e.get("tx_cores_auto_picked"):
-                    cores = e.get("actual_tx_cores")
-                    if cores:
-                        dpdk_autopick_info.append((name, cores))
-                # A stream without DPDK is slow enough for Scapy to count.
-                if e.get("actual_engine", "dpdk") != "dpdk":
-                    continue
-                if e.get("actual_engine") and self._cannot_send_with_dpdk(server_url):
-                    nothing_sent.append((next(
-                        (f"TG {one.get('tg_id')}" for one in self.server_interfaces
-                         if one.get("address") == server_url), server_url), name))
-                    continue
-                # v0.5.110: rx_engine fallback (requested dpdk,
-                # got scapy) — separate dimension from the TX
-                # fallback above; both can fire on the same
-                # stream and the messages mean different things.
-                if (e.get("rx_engine_requested") == "dpdk" and
-                        e.get("rx_engine_actual") != "dpdk"):
-                    rx_reason = (e.get("rx_engine_fallback_reason")
-                                 or "rx_worker did not spawn "
-                                 "(reason unavailable — check the "
-                                 "server log)")
-                    rx_fallback_warnings.append((name, rx_reason))
+        notes = StartNotes(self)    # which engines the servers took, said at the end
 
         # v0.5.168: pre-flight orphan check. For each server, look up
         # any orphan tx/rx_worker on its interfaces in this batch.
@@ -999,7 +958,7 @@ class TrafficGenClientStreamLogic:
                             if entry.get("stream_id")
                         }
                         self._count_from_zero(partial)
-                        _collect_dpdk_warnings(partial, server_url)
+                        notes.take(partial, server_url)
                     except Exception:
                         pass
                     for items in per_port.values():
@@ -1035,7 +994,7 @@ class TrafficGenClientStreamLogic:
                 data = resp.json()
                 started = data.get("started_streams", [])
                 self._count_from_zero(started)
-                _collect_dpdk_warnings(started, server_url)
+                notes.take(started, server_url)
                 if started:
                     ids_started = set()
                     for entry in started:
@@ -1130,83 +1089,7 @@ class TrafficGenClientStreamLogic:
                 "Some streams could not be started:\n\n" + "\n\n".join(errors_for_user),
             )
 
-        # v0.2.75: DPDK fallback warnings — one dialog per Start batch
-        # naming every stream that asked for DPDK but ran on Scapy. Use
-        # information (not warning) — the streams ARE running, just on
-        # a slower engine than the operator expected.
-        if dpdk_warnings:
-            msg_lines = [f"• {name}: {reason}" for name, reason in dpdk_warnings]
-            logger.info(f"[DPDK] {len(dpdk_warnings)} stream(s) fell back to Scapy")
-            for name, reason in dpdk_warnings:
-                logger.info(f"[DPDK] '{name}' on Scapy: {reason}")
-            QMessageBox.information(
-                self,
-                "DPDK fallback",
-                f"{len(dpdk_warnings)} stream(s) requested DPDK but are "
-                f"running on Scapy:\n\n" + "\n".join(msg_lines) +
-                "\n\nFix the incompatibility (or choose Scapy in Edit) to "
-                "make the warning go away — the streams are sending in "
-                "the meantime.",
-            )
-
-        if nothing_sent:
-            servers = " and ".join(dict.fromkeys(server for server, _name in nothing_sent))
-            QMessageBox.warning(
-                self,
-                "Nothing Is Sent",
-                "These streams are to be sent with DPDK, and " + servers + " can't do that:\n\n"
-                + "\n".join(f"• {name}" for _server, name in nothing_sent) +
-                "\n\nEdit the stream and choose Scapy on the tab Engine, or install "
-                "DPDK with Tools → DPDK → Setup DPDK.",
-            )
-
-        if dpdk_left_out:
-            QMessageBox.information(
-                self,
-                "DPDK leaves something out",
-                "DPDK sends these streams without a part of their settings:\n\n"
-                + "\n".join(f"• {name}: {', '.join(what)}"
-                            for name, what in dpdk_left_out) +
-                "\n\nChoose Scapy as the engine to send them with all of it.",
-            )
-
-        # v0.2.77: Line-Rate auto-pick info — log only (not modal). The
-        # operator typically WANTS the bump and doesn't need to dismiss
-        # a dialog for it; the log line / status bar is enough so they
-        # know the engine ran multi-queue, not single.
-        if dpdk_autopick_info:
-            for name, cores in dpdk_autopick_info:
-                logger.info(
-                    f"[DPDK] Line-Rate auto-picked tx_cores={cores} for "
-                    f"'{name}' (set TX Cores explicitly in the editor "
-                    f"to override)"
-                )
-
-        # v0.5.110: RX fallback — operator selected rx_engine=dpdk
-        # but rx_worker didn't spawn. Separate dialog from TX
-        # fallback so the message stays focused. Streams ARE running
-        # and counting via Scapy — the dialog explains why DPDK RX
-        # accuracy didn't kick in.
-        if rx_fallback_warnings:
-            rx_lines = [f"• {name}: {reason}"
-                        for name, reason in rx_fallback_warnings]
-            logger.info(
-                f"[DPDK-RX] {len(rx_fallback_warnings)} stream(s) "
-                f"requested DPDK RX but fell back to Scapy"
-            )
-            for name, reason in rx_fallback_warnings:
-                logger.info(f"[DPDK-RX] '{name}' on Scapy RX: {reason}")
-            QMessageBox.information(
-                self,
-                "DPDK RX fallback",
-                f"{len(rx_fallback_warnings)} stream(s) should be received "
-                f"with DPDK, but Scapy counts them:\n\n"
-                + "\n".join(rx_lines) +
-                "\n\nAt high rates Scapy can miss packets.\n\n"
-                "If netgen doesn't know which card the RX port is, bind it "
-                "with Setup DPDK, or give it back to Linux. If the program "
-                "rx_worker is missing, install DPDK again.",
-            )
+        notes.show()
 
         # 5) refresh (session save removed - only save on explicit user action)
         self.update_stream_table()
@@ -2135,6 +2018,7 @@ class TrafficGenClientStreamLogic:
                 )
             except Exception:
                 pass
+            notes = StartNotes(self)
             # --- Send to servers & update UI ---
             for server_url, per_port in server_payload_map.items():
                 try:
@@ -2175,6 +2059,7 @@ class TrafficGenClientStreamLogic:
                         try:
                             _partial = resp.json() or {}
                             self._count_from_zero(_partial.get("started_streams"))
+                            notes.take(_partial.get("started_streams"), server_url)
                             for _entry in (_partial.get("started_streams") or []):
                                 _psid = _entry.get("stream_id")
                                 if _psid:
@@ -2211,6 +2096,7 @@ class TrafficGenClientStreamLogic:
                     data = resp.json()
                     started = data.get("started_streams", [])
                     self._count_from_zero(started)
+                    notes.take(started, server_url)
                     if started:
                         ids_started = set()
                         for entry in started:
@@ -2334,6 +2220,7 @@ class TrafficGenClientStreamLogic:
             except Exception:
                 pass
             finish()
+        notes.show()        # it asks the servers, and Stop must work meanwhile
 
     def apply_stream(self):
         """Apply changes and restart only running streams, including inline-edited values.

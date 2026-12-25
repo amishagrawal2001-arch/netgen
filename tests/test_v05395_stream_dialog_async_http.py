@@ -102,12 +102,15 @@ def test_l1_no_lingering_sync_get_in_recommend_body():
 
 @pytest.fixture
 def dialog(qapp, monkeypatch):
-    """A new stream of one port. `asked` has each request that waits for its
-    answer: (url, on_ok, on_err)."""
+    """A new stream of one port. `asked` has each request about a port that
+    waits for its answer: (url, on_ok, on_err)."""
     from widgets.stream_dialog import AddStreamDialog
     asked = []
-    monkeypatch.setattr(AddStreamDialog, "_stream_async_get", lambda self, url, on_ok, on_err=None,
-                        timeout=3.0: asked.append((url.partition("/api/")[2], on_ok, on_err)))
+
+    def get(self, url, on_ok, on_err=None, timeout=3.0):
+        if not url.endswith("/api/dpdk/status"):
+            asked.append((url.partition("/api/")[2], on_ok, on_err))
+    monkeypatch.setattr(AddStreamDialog, "_stream_async_get", get)
     dlg = AddStreamDialog(interface="TG 0 - Port: ens1f0", server_interfaces=[
         {"tg_id": 0, "address": "http://192.0.2.1:5050", "ports": ["ens2f0"]}])
     dlg.asked = asked
