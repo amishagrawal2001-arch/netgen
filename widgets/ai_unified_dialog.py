@@ -924,6 +924,9 @@ class UnifiedAIChatWorker(QThread):
                 ai_response = result.get("response", "I'm sorry, I couldn't generate a response.")
                 model = result.get("model", "unknown")
                 source = result.get("source", "unknown")
+                if not (ai_response or "").strip():
+                    self.error.emit("The AI gave an empty answer. Ask again, or in other words.")
+                    return
                 
                 logger.info(f"[UNIFIED AI] Received response - length: {len(ai_response)}, model: {model}, source: {source}")
                 
@@ -2521,6 +2524,7 @@ class AIUnifiedDialog(QDialog):
         if not message:
             return
         
+        self.no_model_note.hide()   # it was about the answer before
         # Track the last user message so we can retry code generation if needed
         self._last_user_message = message
         # Reset retry flag for each new user message
@@ -3607,9 +3611,9 @@ class AIUnifiedDialog(QDialog):
             self._progress_timer = QTimer(self)
             self._progress_timer.timeout.connect(self._append_unified_progressive_chunk)
         
-        # Kick off first chunk immediately
+        # Kick off first chunk immediately. It completes a short answer.
         self._append_unified_progressive_chunk()
-        if len(self._progress_full_text) > self._progress_chunk_size:
+        if hasattr(self, "_progress_full_text"):
             self._progress_timer.start(18)
 
     def _append_html_to_body(self, base_html, addition_html):

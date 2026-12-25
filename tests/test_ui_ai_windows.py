@@ -338,15 +338,32 @@ def test_the_chat_says_when_no_ai_model_answered():
         wait(lambda: "typing" not in d.chat_display.toPlainText()
              and "Thinking" not in d.chat_display.toPlainText()); pump(.2)
         seen.append(d.no_model_note.isVisible())
-    ask({"response": "Hello, I can help.", "model": "rule-based", "source": "fallback"})
-    ask({"response": "Hello from a model.", "model": "m", "source": "local_llm"})
-    ask((500, {"error": "Cloud API failed and Cloud Only mode is enabled", "source": "cloud_api_error",
+    built_in = {"response": "Hello, I can help.", "model": "rule-based", "source": "fallback"}
+    ask(built_in); ask({"response": "Hello from a model.", "model": "m", "source": "local_llm"})
+    ask(built_in); ask((500, {"error": "Cloud API failed and Cloud Only mode is enabled", "source": "cloud_api_error",
                "response": "Invalid API key or authentication failed. Please check:\\n\\n1. API key is correct"}))
     say(seen=seen, note=d.no_model_note.text(), chat=d.chat_display.toPlainText())
     ''')
-    assert out["seen"][:2] == [True, False]
+    assert out["seen"] == [True, False, True, False], "it stayed above an error"
     assert "No AI model answered" in out["note"] and "AI Settings" in out["note"]
     assert "Invalid API key or authentication failed" in out["chat"]
+
+
+def test_a_short_and_an_empty_answer():
+    """30 characters come at once; it read on in what was finished already."""
+    out = run('''
+    d = shown(AIUnifiedDialog(w)); seen = []
+    for answer in ("Yes.", "x" * 30, "y" * 31, "z" * 61, "", " \\n", None):
+        S.answers["/api/ai/chat"] = {"response": answer, "model": "m", "source": "local_llm"}
+        d.clear_conversation(); d.chat_input.setText("hi"); d.send_btn.click()
+        wait(lambda: not any(t in d.chat_display.toPlainText() for t in ("Thinking", "typing")))
+        pump(.1); seen.append([d.chat_display.toPlainText(), d._progress_timer.isActive()])
+    say(seen=seen)
+    ''')
+    for answer, (chat, typing) in zip(("Yes.", "x" * 30, "y" * 31, "z" * 61), out["seen"]):
+        assert chat.split("AI:")[1].strip() == answer and "Error" not in chat and not typing
+    for chat, typing in out["seen"][4:]:
+        assert "The AI gave an empty answer. Ask again" in chat and "object" not in chat and not typing
 
 
 def test_return_presses_the_button_of_the_field():
