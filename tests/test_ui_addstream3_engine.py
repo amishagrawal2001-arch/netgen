@@ -63,12 +63,13 @@ setup.MakeDpdkReadyDialog = Setup
 def look(d):
     before = yellow(d); use(d, "dpdk"); got = [before, yellow(d)]
     d.port_input.setText("TG 0 - ens1f0np0"); got.append(yellow(d))
+    d.port_input.setText("TG 1 - ens1f0np0"); got.append(yellow(d))
     d.port_input.setText("TG 0 - ens1f0np0, TG 0 - ens1f1np1, TG 1 - ens1f0np0"); got.append(yellow(d))
     d._dpdk_not_ready_banner.linkActivated.emit("make-ready:0"); got.append(yellow(d)); return got
 say(got=new(look, "TG 1 - ens1f0np0"), opened=opened, asked=[sum("/api/dpdk/status" in one[1] for one in s.asked) for s in SERVERS])
 """, servers(NOTHING, READY) + f"GOOD = {READY!r}\n")
-    scapy, other, one, several, repaired = out["got"]
-    assert scapy == other == "" == repaired
+    scapy, other, one, back, several, repaired = out["got"]
+    assert scapy == other == back == "" == repaired
     assert "can't be used</b> on TG 0, the server of ens1f0np0: libdpdk or tx_worker is missing" in one
     assert "make-ready:0" in one and "TG 0, the server of ens1f0np0 and ens1f1np1" in several
     assert "TG 1" not in several and out["opened"] == [[True, "ens1f0np0"]]

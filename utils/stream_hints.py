@@ -21,7 +21,9 @@ def smallest_frame(stream):
         if str(udp.get("udp_preset")).startswith("DHCPv6"):
             size += 48
         elif udp.get("udp_bootp_enabled") or str(udp.get("udp_preset")).startswith("BOOTP"):
-            size += 240
+            asked = [one for one in str(udp.get("bootp_prl") or "").split(",") if one.strip()]
+            name = str(udp.get("bootp_hostname") or "").strip()
+            size += 246 + len(asked) + (2 + len(name) if name else 0)
     return max(size, 64)
 
 
