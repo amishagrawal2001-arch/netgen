@@ -31,9 +31,9 @@
  *
  * Output (stdout, one line per second + final summary on exit):
  *
- *   {"ts":1781274320,"rx_pkts":119600000,"rx_bytes":119600000000,
- *    "rx_dropped":42,"rx_pps":24210812,"rx_bps":193686496000,
- *    "matched_pkts":119599958}
+ *   {"ts":1781274320.017,"link":"up","rx_pkts":119600000,
+ *    "rx_bytes":119600000000,"rx_dropped":42,"rx_pps":24210812,
+ *    "rx_bps":193686496000,"matched_pkts":119599958}
  *
  *   {"final":true,"rx_pkts":...,"rx_bytes":...,"duration_s":5.02}
  *
@@ -114,7 +114,7 @@ static void usage(const char *p)
     fprintf(stderr,
         "Usage: %s EAL... -- --stream-id STR [--vlan VID] [--dst-port P]\n"
         "                 [--src-port P] [--src-ip A.B.C.D] [--dst-ip A.B.C.D]\n"
-        "                 [--duration SEC] [--rx-queues N]\n", p);
+        "                 [--duration SEC] [--rx-queues N] [--frame-size BYTES]\n", p);
 }
 
 /* Apply filter against a single mbuf; return 1 if it matches. Hot
@@ -264,6 +264,14 @@ static int enough_memory(uint64_t bytes)
     return !known || bytes <= free_bytes / 2;
 }
 
+/* 0 also when the driver can't tell. */
+static int link_is_down(void)
+{
+    struct rte_eth_link link;
+    memset(&link, 0, sizeof(link));
+    return rte_eth_link_get_nowait(0, &link) == 0 && link.link_status != RTE_ETH_LINK_UP;
+}
+
 /* Configure and start port 0 for packets up to `mtu`. */
 static int start_port(const struct rte_eth_dev_info *info, uint16_t num_queues,
                       uint64_t rss_hf, uint16_t mtu, struct rte_mempool *mp)
@@ -326,6 +334,7 @@ int main(int argc, char **argv)
 
     uint32_t duration_s = 0;
     int num_queues = 1;
+    int frame_size = 0;         /* of the stream with its checksum, 0 = not known */
 
     static struct option opts[] = {
         {"stream-id",       required_argument, 0, 1},
@@ -336,6 +345,7 @@ int main(int argc, char **argv)
         {"dst-ip",          required_argument, 0, 6},
         {"duration",        required_argument, 0, 7},
         {"rx-queues",       required_argument, 0, 8},
+        {"frame-size",      required_argument, 0, 9},
         {"help",            no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
@@ -363,6 +373,7 @@ int main(int argc, char **argv)
                 if (num_queues < 1) num_queues = 1;
                 if (num_queues > MAX_RX_QUEUES) num_queues = MAX_RX_QUEUES;
                 break;
+        case 9: frame_size = atoi(optarg); break;
         case 'h':
         default: usage(argv[0]); return c == 'h' ? 0 : 1;
         }
@@ -393,14 +404,18 @@ int main(int argc, char **argv)
         return 1;
     }
     if (rss_hf == 0) num_queues = 1;
+
+    /* Mempool sized for the burst + queue depth, with room for jumbo frames
+     * when the card can take them and there is enough memory. For a stream that
+     * has such frames, fewer queues are better than none of it counted. */
+    g_linux_mtu = linux_mtu(dev_info.if_index);
+    const int usual_mtu = RTE_MIN((int)dev_info.max_mtu, RTE_ETHER_MTU);
+    const uint64_t jumbo_queue = (uint64_t)JUMBO_POOL_SIZE * (JUMBO_ROOM + 512);
+    const int is_long = frame_size - 18 - (g_filter.vlan_id >= 0 ? 4 : 0) > RTE_ETHER_MTU;
+    while (is_long && num_queues > 1 && !enough_memory(jumbo_queue * num_queues)) num_queues--;
     if (num_queues == 1) rss_hf = 0;
     if (num_queues != asked)
         fprintf(stderr, "rx-queues=%d clamped to %d\n", asked, num_queues);
-
-    /* Mempool sized for the burst + queue depth, with room for jumbo frames
-     * when the card can take them and there is enough memory. */
-    g_linux_mtu = linux_mtu(dev_info.if_index);
-    const int usual_mtu = RTE_MIN((int)dev_info.max_mtu, RTE_ETHER_MTU);
     int mtu = RTE_MAX(MAX_MTU, g_linux_mtu);
     mtu = RTE_MIN(mtu, (int)dev_info.max_mtu);
     mtu = RTE_MIN(mtu, JUMBO_ROOM - FRAME_EXTRA);
@@ -408,7 +423,7 @@ int main(int argc, char **argv)
     second_mtu = RTE_MIN(second_mtu, mtu);
     struct rte_mempool *mp = NULL;
     if (mtu > usual_mtu) {
-        if (enough_memory((uint64_t)JUMBO_POOL_SIZE * num_queues * (JUMBO_ROOM + 512)))
+        if (enough_memory(jumbo_queue * num_queues))
             mp = rte_pktmbuf_pool_create(
                 "rxmbuf_jumbo", JUMBO_POOL_SIZE * num_queues, MBUF_CACHE_SIZE,
                 0, JUMBO_ROOM + RTE_PKTMBUF_HEADROOM, rte_socket_id());
@@ -459,8 +474,11 @@ int main(int argc, char **argv)
         launched++;
         lcore = rte_get_next_lcore(lcore, 1, 0);
     }
-    fprintf(stderr, "rx_worker[%s] launched %d queue worker(s) on port 0\n",
-            g_stream_id, launched);
+    /* A card gets its link only some time after its start, and before that it
+     * receives nothing: the server waits with the sender. It reads this line. */
+    int link_down = link_is_down();
+    fprintf(stderr, "rx_worker[%s] launched %d queue worker(s) on port 0, link=%s\n",
+            g_stream_id, launched, link_down ? "down" : "up");
 
     /* Stdout heartbeat loop. Emit one JSON line per second; the
      * launcher tails this and updates stream stats. */
@@ -470,8 +488,16 @@ int main(int argc, char **argv)
     time_t start_t = time(NULL);
 
     while (!g_stop) {
-        sleep(1);
+        if (!link_down) sleep(1);
+        for (int i = 0; link_down && i < 20 && !g_stop; i++) {
+            usleep(50000);
+            link_down = link_is_down();
+            if (!link_down) fprintf(stderr, "rx_worker[%s] link=up\n", g_stream_id);
+        }
         if (g_stop) break;
+        link_down = link_is_down();
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
         uint64_t pkts, bytes, matched_pkts, matched_bytes;
         aggregate(&pkts, &bytes, &matched_pkts, &matched_bytes, num_queues);
 
@@ -484,7 +510,7 @@ int main(int argc, char **argv)
         uint64_t d_bytes = bytes - prev_bytes;
         prev_pkts = pkts; prev_bytes = bytes;
 
-        printf("{\"ts\":%lld,\"stream_id\":\"%s\","
+        printf("{\"ts\":%lld.%03ld,\"stream_id\":\"%s\",\"link\":\"%s\","
                "\"rx_pkts\":%" PRIu64 ","
                "\"rx_bytes\":%" PRIu64 ","
                "\"rx_pps\":%" PRIu64 ","
@@ -494,7 +520,8 @@ int main(int argc, char **argv)
                "\"hw_imissed\":%" PRIu64 ","
                "\"hw_ierrors\":%" PRIu64 ","
                "\"hw_rx_nombuf\":%" PRIu64 "}\n",
-               (long long)time(NULL), g_stream_id,
+               (long long)now.tv_sec, now.tv_nsec / 1000000, g_stream_id,
+               link_down ? "down" : "up",
                pkts, bytes, d_pkts, d_bytes * 8,
                matched_pkts, matched_bytes,
                es.imissed, es.ierrors, es.rx_nombuf);
@@ -523,9 +550,10 @@ int main(int argc, char **argv)
            "\"matched_bytes\":%" PRIu64 ","
            "\"duration_s\":%.3f,"
            "\"hw_imissed\":%" PRIu64 ","
-           "\"hw_ierrors\":%" PRIu64 "}\n",
+           "\"hw_ierrors\":%" PRIu64 ","
+           "\"hw_rx_nombuf\":%" PRIu64 "}\n",
            g_stream_id, pkts, bytes, matched_pkts, matched_bytes, elapsed,
-           final_es.imissed, final_es.ierrors);
+           final_es.imissed, final_es.ierrors, final_es.rx_nombuf);
     fflush(stdout);
 
     rte_eth_dev_stop(0);

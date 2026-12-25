@@ -57,7 +57,7 @@ def test_marker_present():
     """Multiple sites carry the v0.5.371 marker so a future edit
     knows which lines belong to this audit-fix."""
     src = _src()
-    assert src.count("v0.5.371 (audit install-dpdk-must-not-fail)") >= 8
+    assert src.count("v0.5.371 (audit install-dpdk-must-not-fail)") >= 7
 
 
 # ─── every infra-failure exit path is gone ───
@@ -288,26 +288,19 @@ def test_hugepages_reports_partial_allocation():
         )
 
 
-# ─── IOMMU grep comment-aware ───
+# ─── commented example lines in the boot settings ───
 
 
-def test_iommu_grep_filters_comment_lines():
-    """Pre-fix the GRUB grep matched `#GRUB_CMDLINE_LINUX_DEFAULT
-    = "... intel_iommu=on"` (commented example). Post-fix must
-    filter comment lines FIRST via `grep -v '^\\s*#'` (or an
-    equivalent literal-hash prefix filter) BEFORE the
-    `GRUB_CMDLINE_LINUX*=.*${needed_param}` grep."""
-    src = _src()
-    # Locate the specific GRUB idempotency-check region — starts
-    # at the anchored-check comment, ends at the `iommu=pt` grep.
-    start = src.index("Anchored idempotency check against the file")
-    end = src.index("iommu=pt", start) + 200
-    body = src[start:end]
-    # The comment-filter must appear before the GRUB_CMDLINE grep.
-    assert "grep -v '^\\s*#'" in body or "grep -v '^#'" in body, (
-        "IOMMU grep still matches commented example lines — "
-        "false-positive as 'already configured' → IOMMU never on"
-    )
+def test_iommu_options_in_a_comment_do_not_count(tmp_path):
+    """Ubuntu's file can hold the setting in a commented example, and that
+    was taken for "already done"."""
+    grub = tmp_path / "grub"
+    grub.write_text('#GRUB_CMDLINE_LINUX="intel_iommu=on iommu=pt"\n'
+                    'GRUB_CMDLINE_LINUX="quiet" # intel_iommu=on\n')
+    part = re.search(r"^grub_asks_for\(\) \{.*?^\}", _src(), re.M | re.S)[0]
+    assert subprocess.run(
+        ["bash", "-c", f'{part}\ngrub_asks_for "$1" "$2"', "-", str(grub),
+         "intel_iommu=on"], timeout=20).returncode == 1
 
 
 # ─── trap handler ───

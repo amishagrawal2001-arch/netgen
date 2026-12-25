@@ -8,6 +8,7 @@ from tests.ui_old_streams import old_stream  # noqa: E402
 from tests.ui_stream_ports import run  # noqa: E402
 
 LOOK = r'''
+QMessageBox.exec_ = lambda box: QMessageBox.Save        # "Save Anyway"
 def tabs_of(d): return [d.protocol_data_tabs.tabText(n) for n in range(d.protocol_data_tabs.count()) if d.protocol_data_tabs.isTabVisible(n)]
 def l4(d):
     """What is ticked, can it be changed, and is there a reason why not?"""
@@ -56,7 +57,7 @@ say(got=new(look))
 def test_only_the_tabs_of_the_chosen_protocols():
     out = run(LOOK + """
 def look(d):
-    got = [tabs_of(d)]
+    new = tabs_of(d); d.l3_none.setChecked(True); got = [new, tabs_of(d)]
     for one in ("l3_ipv4", "l4_udp", "vlan_tagged", "l4_icmp", "l4_igmp", "payload_pattern", "l3_ipv6", "l4_tcp",
                 "l2_mpls", "l4_rocev2", "l4_uec", "uec_enable_rocev2_checkbox", "l3_arp", "payload_none", "vlan_untagged"):
         getattr(d, one).setChecked(True); got.append([one] + tabs_of(d))
@@ -69,7 +70,7 @@ say(got=new(look))
 """)
     tabs, said = out["got"]
     assert tabs == [
-        ["MAC"], ["l3_ipv4", "MAC", "IPv4"], ["l4_udp", "MAC", "IPv4", "UDP"],
+        ["MAC", "IPv4", "UDP"], ["MAC"], ["l3_ipv4", "MAC", "IPv4"], ["l4_udp", "MAC", "IPv4", "UDP"],
         ["vlan_tagged", "MAC", "VLAN", "IPv4", "UDP"], ["l4_icmp", "MAC", "VLAN", "IPv4", "ICMP"],
         ["l4_igmp", "MAC", "VLAN", "IPv4", "IGMP"], ["payload_pattern", "MAC", "VLAN", "IPv4", "IGMP", "Payload"],
         ["l3_ipv6", "MAC", "VLAN", "IPv6", "Payload"], ["l4_tcp", "MAC", "VLAN", "IPv6", "TCP", "Payload"],
@@ -94,7 +95,7 @@ def clicked(d):
             QTest.mouseClick(bar, Qt.LeftButton, pos=place.center()); got.append(t.tabText(t.currentIndex()))
     d.tabs.setCurrentIndex(0); return got
 def look(d):
-    got = [clicked(d)]; ipv4(d); got.append(clicked(d)); d.vlan_tagged.setChecked(True); d.l3_ipv6.setChecked(True); d.l4_tcp.setChecked(True)
+    d.l3_none.setChecked(True); got = [clicked(d)]; ipv4(d); got.append(clicked(d)); d.vlan_tagged.setChecked(True); d.l3_ipv6.setChecked(True); d.l4_tcp.setChecked(True)
     got.append(clicked(d)); d.vlan_untagged.setChecked(True); d.l3_none.setChecked(True); got.append(clicked(d)); return got
 def wrong(d):
     clicked(d); d.l3_ipv4.setChecked(True); d.source_field.setText("10.0.0.999"); ok(d); pump(.05)
@@ -104,7 +105,7 @@ say(new=new(look), edit=opened("s1", look), wrong=new(wrong))
 STREAMS["TG 0 - Port: ens1f0np0"] = [stream("s1", "web_1")]; write_session()
 """)
     later = [["MAC", "IPv4", "UDP"], ["MAC", "VLAN", "IPv6", "TCP"], ["MAC"]]
-    assert out["new"] == [["MAC"]] + later and out["edit"] == [["MAC", "IPv4", "UDP"]] + later
+    assert out["new"] == out["edit"] == [["MAC"]] + later
     assert out["wrong"] == ["IPv4", True]
 
 
@@ -240,19 +241,20 @@ say(got=got, port=s["protocol_data"]["udp"]["udp_destination_port"], own=s["over
     assert out["preset"] == [False, True, "68", ["udp_checksum_field"]]
 
 
-def test_an_emptied_port_is_stored_as_0():
+def test_an_emptied_port_is_not_saved_and_0_is():
     """It was stored as "", and the server ended the stream with an error."""
     out = run(LOOK + """
 def empty(d):
     ipv4(d)
     for field in (d.udp_source_port_field, d.source_port_field, d.udp_destination_port_field, d.destination_port_field):
         field.setFocus(); QTest.keyClicks(field, "7"); field.selectAll(); QTest.keyClick(field, Qt.Key_Delete)
-    return ok(d)
+    refused = not ok(d), [line.split(":")[0].strip(" •") for line in BOXES[-1][2].splitlines() if "•" in line]
+    d.udp_source_port_field.setText("0"); d.udp_destination_port_field.setText("0"); return refused, ok(d)
 def ports(s): return [s["protocol_data"][l4][f"{l4}_{side}_port"] for l4 in ("udp", "tcp") for side in ("source", "destination")]
 added = new(empty); got = [ports(everything()[-1])]; closed = opened("s1", empty); got.append(ports(model("s1")))
-say(ok=[added, closed], got=got, boxes=BOXES)
+say(ok=[added, closed], got=got)
 """, old(s1="udp"))
-    assert out["ok"] == [True, True] and out["boxes"] == []
+    assert out["ok"][0] == [[True, ["UDP source port", "UDP destination port"]], True]
     assert out["got"] == [["0"] * 4] * 2
 
 

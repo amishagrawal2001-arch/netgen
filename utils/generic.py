@@ -1,10 +1,11 @@
 # utils/generic.py
 import logging
 import random
+import re
 import threading
 
 from scapy.all import (
-    Ether, IP, IPv6, UDP, TCP, ICMP, Raw, Dot1Q, fragment
+    Ether, ICMPv6EchoRequest, IP, IPv6, UDP, TCP, ICMP, Raw, fragment
 )
 
 # v0.5.380 (audit stream-gen T3): per-stream deterministic RNG
@@ -56,7 +57,8 @@ from scapy.contrib.igmp import IGMP
 from scapy.contrib.mpls import MPLS
 
 from utils.helpers import increment_ip, increment_ipv6, increment_mac
-from utils.udp import build_udp_l4
+from utils.vlan_helpers import resolve_tx_vlan_id, with_vlan
+from utils.udp import build_udp_l4, payload_pattern
 
 
 # ---------- helpers ----------
@@ -108,7 +110,7 @@ def parse_tcp_flags(flag_input: str) -> str:
         "E": "E", "ECE": "E",
         "C": "C", "CWR": "C",
     }
-    flags = "".join(valid.get(tok.strip().upper(), "") for tok in flag_input.replace("+", " ").split())
+    flags = "".join(valid.get(tok.upper(), "") for tok in re.split(r"[,+\s]+", flag_input))
     return flags or "S"
 
 
@@ -119,7 +121,7 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
                          src_ipv6=None, dst_ipv6=None,
                          tcp_sport=None, tcp_dport=None,
                          tcp_seq=None,
-                         udp_sport=None, udp_dport=None):
+                         udp_sport=None, udp_dport=None, size=None):
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     protocol_data = stream_data.get("protocol_data", {}) or {}
 
@@ -152,30 +154,7 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
     
     pkt = Ether(src=mac_src, dst=mac_dst)
 
-    # --- VLAN (802.1Q) with PCP/DEI and optional TPID override ---
-    try:
-        if vlan_id is not None and int(vlan_id) > 0:
-            vlan_cfg = protocol_data.get("vlan", {}) or {}
-            vlan_kwargs = {
-                "vlan": int(vlan_id),
-                "id":   int(vlan_id),                         # scapy synonym; harmless
-                "prio": int(vlan_cfg.get("vlan_priority", 0)) & 0x7,
-                "dei":  int(vlan_cfg.get("vlan_cfi_dei", 0)) & 0x1,
-            }
-
-            # Optional TPID override (e.g. 0x88A8)
-            if stream_data.get("override_settings", {}).get("override_vlan_tpid"):
-                tpid_str = vlan_cfg.get("vlan_tpid", "81 00")
-                try:
-                    tpid_val = int(tpid_str.replace(" ", ""), 16)
-                    # rebuild Ether with explicit EtherType so Scapy keeps it
-                    pkt = Ether(src=pkt.src, dst=pkt.dst, type=tpid_val)
-                except Exception as e:
-                    logging.warning(f"[VLAN] Invalid TPID '{tpid_str}', keeping default 0x8100: {e}")
-
-            pkt /= Dot1Q(**vlan_kwargs)
-    except Exception as e:
-        logging.warning(f"[VLAN] Invalid VLAN ID '{vlan_id}', skipping tag: {e}")
+    pkt = with_vlan(pkt, stream_data, vlan_id)
 
     # --- MPLS / SR-MPLS (if selected) ---
     # 0.2.64 added stack support. Reads `mpls_labels` (a list, RFC 8660
@@ -256,20 +235,17 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
     elif l4 == "TCP":
         tcp = protocol_data.get("tcp", {}) or {}
         flags = parse_tcp_flags(tcp.get("tcp_flags", "SYN") or "SYN")
-        try:
-            pkt /= TCP(
-                sport=int(tcp_sport or pkt_cfg.get("tcp_sport_list", [1234])[0]),
-                dport=int(tcp_dport or pkt_cfg.get("tcp_dport_list", [80])[0]),
-                flags=flags,
-                seq=int(tcp_seq or pkt_cfg.get("tcp_seq_list", [0])[0]),
-                ack=int(tcp.get("tcp_acknowledgement_number", 0)),
-                window=int(tcp.get("tcp_window", 1024)),
-            )
-        except Exception as e:
-            logging.warning(f"[TCP] Error building TCP layer: {e}")
+        pkt /= TCP(
+            sport=int(tcp_sport or pkt_cfg.get("tcp_sport_list", [1234])[0]),
+            dport=int(tcp_dport or pkt_cfg.get("tcp_dport_list", [80])[0]),
+            flags=flags,
+            seq=int(tcp_seq or pkt_cfg.get("tcp_seq_list", [0])[0]),
+            ack=int(tcp.get("tcp_acknowledgement_number", 0)),
+            window=int(tcp.get("tcp_window", 1024)),
+        )
 
     elif l4 == "ICMP":
-        pkt /= ICMP()
+        pkt /= ICMPv6EchoRequest() if l3 == "IPv6" else ICMP()
 
     elif l4 == "IGMP":
         igmp = protocol_data.get("igmp", {}) or {}
@@ -289,7 +265,7 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
         )
 
     # --- Payload/signature (non-UDP only; UDP payload is set in utils.udp) ---
-    if l4 != "UDP":
+    if l4 != "UDP" and not payload_pattern(stream_data):
         payload_hex = (protocol_data.get("payload_data", {}) or {}).get("payload_data", "")
         try:
             user_data = bytes.fromhex(payload_hex) if payload_hex else b""
@@ -307,16 +283,14 @@ def build_generic_packet(stream_data, pkt_cfg, vlan_id,
             logging.warning(f"[IPv4] Fragmentation error: {e}")
 
     # Apply frame size padding based on frame_type
-    pkt = _apply_frame_size(pkt, stream_data)
+    pkt = _apply_frame_size(pkt, stream_data, size)
     
     return pkt
 
 
-def _apply_frame_size(pkt, stream_data):
-    """
-    Pad packet to target frame size based on frame_type (Fixed, Random, IMIX).
-    Frame size is measured as total Ethernet frame length (including FCS, but we pad to L2 payload size).
-    """
+def next_frame_size(stream_data):
+    """The size of the next frame, with its FCS: always the same one, or by
+    chance (Random, IMIX)."""
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     
     # Get frame type and size parameters - check both protocol_selection and top-level
@@ -381,7 +355,16 @@ def _apply_frame_size(pkt, stream_data):
         target_size = frame_size
 
     # Ensure target_size is within valid Ethernet range
-    target_size = max(64, min(target_size, 9216))
+    return max(64, min(target_size, 9216))
+
+
+def _apply_frame_size(pkt, stream_data, size=None):
+    """
+    Pad packet to its frame size, or cut it. Without ``size``: next_frame_size().
+    Frame size is measured as total Ethernet frame length (including FCS, but we pad to L2 payload size).
+    """
+    target_size = size or next_frame_size(stream_data)
+    frame_type = f"{target_size} bytes"
 
     # Get current packet size (Ethernet frame size without FCS)
     # len(pkt) includes 14 bytes Ethernet header + payload
@@ -396,16 +379,18 @@ def _apply_frame_size(pkt, stream_data):
     if current_size < target_frame_size:
         padding_needed = target_frame_size - current_size
         if padding_needed > 0:
-            # Add padding to the packet
+            # Add padding to the packet: the pattern of the user, or zeros
+            pattern = payload_pattern(stream_data) or b'\x00'
+            padding = (pattern * (padding_needed // len(pattern) + 1))[:padding_needed]
             if Raw in pkt:
                 # Append to existing Raw payload
                 try:
-                    pkt[Raw].load = bytes(pkt[Raw].load) + b'\x00' * padding_needed
+                    pkt[Raw].load = bytes(pkt[Raw].load) + padding
                 except Exception:
-                    pkt = pkt / Raw(load=b'\x00' * padding_needed)
+                    pkt = pkt / Raw(load=padding)
             else:
                 # Add new Raw layer with padding
-                pkt = pkt / Raw(load=b'\x00' * padding_needed)
+                pkt = pkt / Raw(load=padding)
     elif current_size > target_frame_size:
         # v0.5.380 (audit stream-gen T4): oversize base packet.
         # Pre-fix, `_apply_frame_size` had ONLY the pad branch
@@ -470,8 +455,11 @@ def get_packet_config(stream_data):
     vlan = protocol_data.get("vlan", {}) or {}
     ipv4 = protocol_data.get("ipv4", {}) or {}
     ipv6 = protocol_data.get("ipv6", {}) or {}
-    tcp  = protocol_data.get("tcp", {})  or {}
-    udp  = protocol_data.get("udp", {})  or {}
+    # What is left in the fields of the protocol that is not sent, does not matter.
+    l4 = ((stream_data.get("protocol_selection") or {}).get("L4")
+          or stream_data.get("L4") or "UDP")
+    tcp  = l4 == "TCP" and protocol_data.get("tcp") or {}
+    udp  = l4 == "UDP" and protocol_data.get("udp") or {}
 
     # VLANs — v0.5.124: use the shared resolver. Originally
     # inlined in v0.5.123; v0.5.124 hoists to utils/vlan_helpers
@@ -479,7 +467,6 @@ def get_packet_config(stream_data):
     # (generic, uec, rocev2, dpdk_tx_worker). One reviewable
     # source of truth makes this regression structurally
     # impossible — see the saga summary in the v0.5.123 CHANGELOG.
-    from utils.vlan_helpers import resolve_tx_vlan_id
     _vid = resolve_tx_vlan_id(stream_data)
     if _vid is None:
         vlan_ids = [None]
@@ -642,7 +629,7 @@ def get_packet_config(stream_data):
             udp_dport_list = [start]
 
     # RoCEv2 GID and QP increments
-    rocev2 = protocol_data.get("rocev2", {}) or {}
+    rocev2 = l4 == "RoCEv2" and protocol_data.get("rocev2") or {}
     
     # Source GID increment
     gid_src_default = rocev2.get("rocev2_source_gid", "0:0:0:0:0:ffff:192.168.0.2")

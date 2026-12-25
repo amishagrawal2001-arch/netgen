@@ -50,7 +50,7 @@ def test_restart_says_the_last_counts_of_the_run_before(db, monkeypatch, starts)
             said = client.post("/api/traffic/restart", json={
                 "port": "TG 0 - Port: ngt0", "streams": [
                     {"stream_id": "a", "name": "a"}, {"stream_id": "n", "name": "n"}],
-            }).get_json()["restarted_streams"]
+            }).get_json()["restarted_streams" if starts else "refused_streams"]
     assert ended(said[0]) == {"tx_count": 120, "rx_count": 120, "started_at": before,
                               "rx_interface": "ngt1"}
     assert "tx_count" not in said[1], "it did not run before"

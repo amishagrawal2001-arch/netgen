@@ -8,12 +8,9 @@ invocation running for `duration` seconds against a peer address.
 Stats flow:
   * start_rdma_stream() registers a stub entry in the stream tracker
     so the Streams tab's row immediately reflects "running".
-  * A background thread polls utils.rdma_perf.get_perftest_job() and
-    annotates the tracker with the parsed BW / latency values. We
-    can't push raw per-frame TX counts (perftest doesn't expose
-    them), so we synthesize `tx_count` from
-    final_iterations × final_msg_size_bytes when present — gives the
-    Streams tab a non-zero count to display.
+  * A background thread waits for the end of the perftest job. perftest
+    says how many messages it sent, how fast, or why it failed only then:
+    that goes into the tracker row, and the row is removed.
 
 This is intentionally THIN — the real perftest lifecycle lives in
 utils/rdma_perf. This shim is just glue: stream-shape ↔ start_perftest
@@ -22,12 +19,23 @@ args, plus tracker-update plumbing.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
+import socket
 import threading
-import time
-from typing import Any, Dict, Optional
+from concurrent.futures import Future
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger("rdma_stream_engine")
+
+# How often to look whether a test has ended.
+_POLL_SECS = 2.0
+
+# How long Start watches whether a test ends at once. Not longer: the user's
+# window waits 10 s for the start of all streams. When it ends later, the
+# statistics say why.
+_START_SECS = 0.5
 
 
 def should_use_rdma(stream_data: Dict[str, Any]) -> bool:
@@ -44,42 +52,123 @@ def should_use_rdma(stream_data: Dict[str, Any]) -> bool:
     return False
 
 
-def rdma_compatibility_check(stream_data: Dict[str, Any]) -> Optional[str]:
+PERFTEST_PORT = "18515"      # where perftest waits when nobody says -p
+
+
+def _peer_of(rdma: Dict[str, Any]) -> Tuple[str, Any]:
+    """Address and port of the server half. The port can also stand behind the
+    address: 192.0.2.2:19000 or [2001:db8::2]:19000."""
+    peer, port = split_peer(rdma.get("peer_addr"))
+    return peer, port or rdma.get("listen_port") or rdma.get("peer_port") or PERFTEST_PORT
+
+
+def split_peer(peer: str) -> Tuple[str, str]:
+    """(address, port) of 192.0.2.2:19000 or [2001:db8::2]:19000. The port is
+    "" when there is none."""
+    peer = str(peer or "").strip()
+    parts = re.fullmatch(r"\[(.+)\](?::(\d+))?|([^:]+):(\d+)", peer)
+    return (parts[1] or parts[3], parts[2] or parts[4] or "") if parts else (peer, "")
+
+
+def device_of(interface: str) -> Tuple[Optional[str], int]:
+    """The RDMA device of a network card and its port there, (None, 1) when it
+    has none."""
+    from utils.rdma_perf import _device_names, _gid_table, _list_net_ifaces, _port_numbers
+    for device in _device_names():
+        for port in _port_numbers(device):
+            if any(row["ndev"] == interface for row in _gid_table(device, port)):
+                return device, port
+        if interface in _list_net_ifaces(device):
+            return device, 1
+    return None, 1
+
+
+def _gid_index_of(device: Optional[str], port: int, peer: str) -> int:
+    """The index for a stream that names none: that of the address from which
+    this server reaches the peer, else the usual one of the card."""
+    from utils.rdma_perf import _gid_table
+    from utils.rdma_results import best_gid, gid_rows
+    own = ""
+    try:
+        family = socket.AF_INET6 if ipaddress.ip_address(peer).version == 6 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as sock:
+            sock.connect((peer, 9))     # nothing is sent
+            own = sock.getsockname()[0]
+    except (OSError, ValueError):
+        pass
+    found = best_gid(gid_rows(_gid_table(device, port)), wanted=own) if device else None
+    return -1 if found is None else found       # -1: perftest looks for one
+
+
+def rdma_compatibility_check(stream_data: Dict[str, Any],
+                             interface: str = "") -> Optional[str]:
     """None when OK, otherwise a short operator-readable reason."""
     if not isinstance(stream_data, dict):
         return "stream_data not a dict"
     rdma = stream_data.get("rdma") or {}
     if not isinstance(rdma, dict):
         return "missing rdma config block"
-    peer = (rdma.get("peer_addr") or "").strip()
-    if not peer:
-        return "RDMA stream requires rdma.peer_addr (server-side IP)"
+    if not _peer_of(rdma)[0]:
+        return ("RDMA stream requires rdma.peer_addr, the address where the "
+                "perftest server runs")
     test = (rdma.get("test") or "send_bw").strip()
     valid_tests = {"send_bw", "write_bw", "read_bw",
                    "send_lat", "write_lat", "read_lat"}
     if test not in valid_tests:
         return f"rdma.test must be one of {sorted(valid_tests)}; got {test!r}"
-    return None
+    from utils.rdma_perf import _device_names, why_not_start
+    if interface and not rdma.get("device") and _device_names() and not device_of(interface)[0]:
+        return (f"{interface} is not the card of an RDMA device. Choose another TX "
+                "port, or enter the device on the tab Engine.")
+    return why_not_start("client", test, _opts_from_stream(stream_data, interface))
 
 
-def _opts_from_stream(stream_data: Dict[str, Any]) -> Dict[str, Any]:
-    """Translate stream_data['rdma'] into start_perftest opts."""
+def peer_command(rdma: Dict[str, Any]) -> str:
+    """What must wait on the peer for this stream. perftest wants the same test
+    on both ends."""
+    from utils.rdma_perf import _SUPPORTED_TESTS, _build_perftest_cmd, _is_ipv6
+    test = rdma.get("test") or "send_bw"
+    opts = _opts_from_stream({"rdma": {**rdma, "device": "its", "gid_index": 0}})
+    opts.update(device=None, gid_index=None, ipv6=_is_ipv6(opts["peer_addr"]))
+    words = _build_perftest_cmd(
+        _SUPPORTED_TESTS[test], "server", test, opts["listen_port"], opts)
+    at = words.index("-i")      # the port of a card with one port
+    return " ".join(words[:at] + words[at + 2:])
+
+
+def _name_of(stream_data: Dict[str, Any]) -> str:
+    return str(stream_data.get("stream_name") or stream_data.get("name")
+               or stream_data.get("stream_id") or "rdma")
+
+
+def _opts_from_stream(stream_data: Dict[str, Any], interface: str = "") -> Dict[str, Any]:
+    """Translate stream_data['rdma'] into start_perftest opts. A stream that
+    names no device uses that of its TX port."""
     rdma = stream_data.get("rdma") or {}
+    peer, port = _peer_of(rdma)
+    device, ib_port = rdma.get("device"), rdma.get("ib_port") or 1
+    if not device:
+        device, ib_port = device_of(interface)
+    gid_index = rdma.get("gid_index")
+    if gid_index == -1:
+        gid_index = _gid_index_of(device, ib_port, peer)
     opts: Dict[str, Any] = {
-        "peer_addr": rdma.get("peer_addr"),
-        "device":    rdma.get("device") or "mlx5_0",
-        "ib_port":   int(rdma.get("ib_port") or 1),
-        "msg_size":  int(rdma.get("msg_size") or 65536),
-        "qp_count":  int(rdma.get("qp_count") or 1),
-        "duration":  int(rdma.get("duration") or 30),
-        "gid_index": int(rdma.get("gid_index") or 3),
+        "peer_addr": peer,
+        "listen_port": port,
+        "device":    device,
+        "ib_port":   ib_port,
+        "msg_size":  rdma.get("msg_size") or 65536,
+        "qp_count":  rdma.get("qp_count") or 1,
+        "duration":  rdma.get("duration") or 30,
+        "gid_index": 3 if gid_index is None else gid_index,
         "bidirectional": bool(rdma.get("bidirectional")),
         "report_gbits": True,
+        "stream_id": stream_data.get("stream_id"),
+        "note": f"stream {_name_of(stream_data)}",
     }
-    if rdma.get("mtu") is not None:
-        opts["mtu"] = int(rdma["mtu"])
-    if rdma.get("tx_depth") is not None:
-        opts["tx_depth"] = int(rdma["tx_depth"])
+    for name in ("mtu", "tx_depth"):
+        if rdma.get(name) is not None:
+            opts[name] = rdma[name]
     return opts
 
 
@@ -109,13 +198,14 @@ def register_perftest_with_tracker(
         appeared in `/api/rdma/perftest/jobs`; the unified Streams
         Stats panel never saw them.
 
-    Tracker entry shape mirrors the DPDK / Scapy launch paths. The
-    poll thread translates perftest job stats (final iterations ×
-    msg_size) into tx_count deltas so the Streams tab's TX Count
-    column shows a non-zero, climbing value.
+    Tracker entry shape mirrors the DPDK / Scapy launch paths. tx_count
+    counts messages, and frame_size is the size of one.
     """
     from utils.rdma_perf import get_perftest_job, stop_perftest
 
+    row = None
+    future = Future()       # Stop and Restart wait for the end with this
+    future.set_running_or_notify_cancel()
     try:
         if hasattr(tracker, "add_stream"):
             display_name = (
@@ -134,6 +224,7 @@ def register_perftest_with_tracker(
                 # flow tracking is meaningless here.
                 "flow_tracking_enabled": False,
                 "frame_size":  int(msg_size or 65536),
+                "future":      future,
                 # v0.5.141: stash the perftest test variant so the
                 # stream-stats Engine column can render "RDMA Send"
                 # etc. (it already reads stream.rdma.test).
@@ -145,6 +236,8 @@ def register_perftest_with_tracker(
                 },
                 "engine": "rdma",
             })
+        if hasattr(tracker, "find_stream_by_id"):
+            row = tracker.find_stream_by_id(interface, stream_id)
         if hasattr(tracker, "mark_runtime_engine"):
             tracker.mark_runtime_engine(
                 interface, stream_id, runtime_engine="rdma",
@@ -153,49 +246,42 @@ def register_perftest_with_tracker(
         logger.debug(f"[rdma-stream] tracker init: {exc}")
 
     def _poll():
-        last_bytes = 0
-        while not stop_event.is_set():
-            # v0.5.356 (audit rdma-stream-stop-lag): pre-fix, this
-            # was `time.sleep(2.0)` — an unconditional wall-clock
-            # sleep BEFORE the stop_event check. An operator's Stop
-            # click had to wait ~2s for the sleep to expire plus
-            # another ~2s in the outer stopper drain, so traffic
-            # kept flowing 2-4s after Stop. `stop_event.wait(2.0)`
-            # returns True immediately on set — Stop is now instant
-            # up to scheduling latency.
-            if stop_event.wait(2.0):
-                break
-            job = get_perftest_job(job_id)
-            if job is None:
-                break
-            try:
-                msg = job.get("final_msg_size_bytes")
-                iters = job.get("final_iterations")
-                if msg and iters:
-                    total_bytes = int(msg) * int(iters)
-                    delta = max(0, total_bytes - last_bytes)
-                    last_bytes = total_bytes
-                    if hasattr(tracker, "update_tx_by_id"):
-                        try:
-                            tracker.update_tx_by_id(interface, stream_id, delta)
-                        except Exception:
-                            pass
-                if job.get("finished_at") is not None:
+        try:
+            # First the wait: the caller still writes the stream to the
+            # database, and a short test must not end before that.
+            while not stop_event.wait(_POLL_SECS):
+                job = get_perftest_job(job_id)
+                if job is None or job.get("finished_at") is not None:
                     break
-            except Exception as exc:
-                logger.debug(f"[rdma-stream] poll: {exc}")
-                break
-        if stop_event.is_set():
-            try:
+            if stop_event.is_set():
                 stop_perftest(job_id)
-            except Exception as exc:
-                logger.debug(f"[rdma-stream] stop: {exc}")
+            if row is not None:
+                _keep_result(row, get_perftest_job(job_id) or {})
+        except Exception as exc:
+            logger.warning(f"[rdma-stream] end of job {job_id[:8]}: {exc}")
+        finally:
+            if row is not None:
+                tracker.remove_stream_by_id(interface, stream_id, only=row)
+            future.set_result(None)
 
     t = threading.Thread(
         target=_poll, daemon=True,
         name=f"rdma-stream-poll-{stream_id[:8]}",
     )
     t.start()
+
+
+def _keep_result(row: Dict[str, Any], job: Dict[str, Any]) -> None:
+    """What the test said at its end, for the statistics of the stream."""
+    row["tx_count"] = job.get("final_iterations") or 0
+    result = {name: job.get(f"final_{name}")
+              for name in ("bw_avg_gbps", "bw_peak_gbps", "msg_rate_mpps",
+                           "lat_min_us", "lat_avg_us", "lat_max_us", "lat_p99_us")
+              if job.get(f"final_{name}") is not None}
+    if result:
+        row["rdma_result"] = result
+    if job.get("error"):
+        row["last_error"] = job["error"]
 
 
 def start_rdma_stream(
@@ -211,23 +297,27 @@ def start_rdma_stream(
       {"status": "started" | "error", "stream_id": ..., "error": ...,
        "rdma_job_id": ..., "engine": "rdma"}
     """
-    from utils.rdma_perf import start_perftest, get_perftest_job, stop_perftest
+    from utils.rdma_perf import start_perftest
     from utils.rdma_handshake import register_half
 
-    reason = rdma_compatibility_check(stream_data)
+    reason = rdma_compatibility_check(stream_data, interface)
     if reason:
         return {"status": "error", "error": reason,
                 "engine": "rdma", "stream_id": stream_data.get("stream_id")}
 
     rdma_cfg = stream_data.get("rdma") or {}
     test = (rdma_cfg.get("test") or "send_bw").strip()
-    opts = _opts_from_stream(stream_data)
+    opts = _opts_from_stream(stream_data, interface)
 
-    result = start_perftest("client", test, opts)
+    result = start_perftest("client", test, opts, client_secs=_START_SECS)
     if result.get("status") != "started":
+        error = str(result.get("error") or "perftest did not start")
+        if "Couldn't connect" in error:
+            error += (". No perftest server waits there. Start one on the peer: "
+                      "it serves one test, and ends with it.")
         return {
             "status": "error",
-            "error": f"perftest start failed: {result.get('error')}",
+            "error": error,
             "engine": "rdma",
             "stream_id": stream_data.get("stream_id"),
         }
@@ -245,7 +335,7 @@ def start_rdma_stream(
         ib_port=int(opts.get("ib_port") or 1),
         listen_port=result["listen_port"],
         peer_addr=opts.get("peer_addr"),
-        note=f"stream {stream_data.get('name') or stream_data.get('stream_id') or '?'}",
+        note=opts["note"],
     )
 
     # Register in tracker so the Streams tab sees it as running AND
@@ -260,9 +350,9 @@ def start_rdma_stream(
         stream_id=sid,
         job_id=job_id,
         interface=interface,
-        stream_name=stream_data.get("name") or "rdma",
+        stream_name=_name_of(stream_data),
         test=test,
-        msg_size=int((stream_data.get("rdma") or {}).get("msg_size") or 65536),
+        msg_size=int(opts["msg_size"]),
         stop_event=stop_event,
         peer_addr=opts.get("peer_addr"),
         rx_interface=stream_data.get("rx_interface"),

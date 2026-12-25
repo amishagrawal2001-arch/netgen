@@ -216,7 +216,8 @@ def script(linux, call, name="dpdk_bind.sh"):
     # Everything up to the part that reads the arguments, on this sys/.
     text = "".join(re.findall(r"^[a-z_]+\(\) \{(?:.*\}\n|\n.*?^\}\n)", text,
                               re.S | re.M))
-    text = text.replace("/sys/", f"{linux}/sys/")
+    for folder in ("/sys/", "/proc/net/"):
+        text = text.replace(folder, f"{linux}{folder}")
     r = subprocess.run(
         ["bash", "-c", f"set -uo pipefail\nROOT={linux}\n"
          "RED= GREEN= YELLOW= BLUE= NC=\n" + text + KERNEL + call],
@@ -246,7 +247,7 @@ def test_a_card_that_vfio_refuses_goes_back_to_its_driver(linux):
     r, commands = script(linux, f"bind_to_dpdk {VM} --force")
     assert r.returncode == 1
     assert commands == [
-        "ip link set ens3 down", "ip addr flush dev ens3",
+        "modprobe vfio_iommu_type1", "ip link set ens3 down",
         f"unbind {VM} virtio-pci", f"bind {VM} virtio-pci",
         "ip link set ens3 up"]
 
@@ -255,6 +256,3 @@ def test_the_scripts_know_the_card_of_a_virtual_machine(linux):
     r, _ = script(linux, f"get_ifaces_from_pci {VM}; "
                          f"get_ifaces_from_pci 0000:00:03")
     assert r.stdout.split() == ["ens3"], r.stderr
-    r, _ = script(linux, f"iface_to_bdf ens3; bdf_to_iface {VM}; "
-                         "bdf_to_iface 0000:00:04.0", "dpdk_start.sh")
-    assert r.stdout.split() == [VM, "ens3"], r.stderr

@@ -124,6 +124,11 @@ static void usage(const char *p){
       "                 --stream-id STR [--burst N] [--no-udp-csum] [--tx-cores N]\n", p);
 }
 
+static int invalid(const char *option, const char *value){
+    fprintf(stderr, "invalid --%s: %s\n", option, value);
+    return 1;
+}
+
 static uint16_t csum_ip4(void *iphdr){
     struct rte_ipv4_hdr *ip = (struct rte_ipv4_hdr*)iphdr;
     ip->hdr_checksum = 0;
@@ -210,13 +215,15 @@ static int start_port(uint16_t port_id, uint16_t nb_rxq, uint16_t nb_txq,
     return rte_eth_dev_start(port_id);
 }
 
-/* The server reads these lines: add only at the end. */
+/* The server reads these lines: add only at the end. `due`: so many should have
+ * been sent by now, 0 = no rate was asked for. */
 static void print_stat(const char *stream_id, uint64_t sent, uint64_t dropped, uint32_t frame_size,
-                       uint64_t pps, uint32_t burst, uint32_t tx_cores, uint64_t tx_off, int link_down){
+                       uint64_t pps, uint32_t burst, uint32_t tx_cores, uint64_t tx_off, int link_down,
+                       uint64_t due){
     printf("STAT stream=%s tx=%" PRIu64 " drop=%" PRIu64 " frame=%u pps_target=%" PRIu64
-           " burst=%u tx_cores=%u offload=0x%llx%s\n",
+           " burst=%u tx_cores=%u offload=0x%llx due=%" PRIu64 "%s\n",
            stream_id, sent, dropped, frame_size, pps, burst, tx_cores,
-           (unsigned long long)tx_off, link_down ? " link=down" : "");
+           (unsigned long long)tx_off, due, link_down ? " link=down" : "");
     fflush(stdout);
 }
 
@@ -264,8 +271,10 @@ static int tx_loop(void *arg){
             while (now < next_tsc && keep_running){
                 uint64_t us = ((next_tsc - now) * 1000000ULL) / tsc_hz;
                 if (us == 0) break;
-                /* in steps: Stop must not wait for the next packet */
-                rte_delay_us_block(us > 10000 ? 10000 : (unsigned)us);
+                /* In steps: Stop must not wait for the next packet. A slow stream
+                 * needs no whole core; the last millisecond is waited out exactly. */
+                if (us > 2000) rte_delay_us_sleep(us > 11000 ? 10000 : (unsigned)us - 1000);
+                else rte_delay_us_block((unsigned)us);
                 now = rte_get_timer_cycles();
             }
             if (!keep_running) break;
@@ -488,10 +497,10 @@ int main(int argc, char **argv){
     int opt, idx;
     while((opt=getopt_long(argc, argv, "", long_opts, &idx)) != -1){
         switch(opt){
-            case 1: if(parse_mac(optarg,&src_mac)) {usage(argv[0]); return 1;} break;
-            case 2: if(parse_mac(optarg,&dst_mac)) {usage(argv[0]); return 1;} break;
-            case 3: if(inet_pton(AF_INET,optarg,&src_ip)!=1){usage(argv[0]); return 1;} break;
-            case 4: if(inet_pton(AF_INET,optarg,&dst_ip)!=1){usage(argv[0]); return 1;} break;
+            case 1: if(parse_mac(optarg,&src_mac)) return invalid("src-mac", optarg); break;
+            case 2: if(parse_mac(optarg,&dst_mac)) return invalid("dst-mac", optarg); break;
+            case 3: if(inet_pton(AF_INET,optarg,&src_ip)!=1) return invalid("src-ip", optarg); break;
+            case 4: if(inet_pton(AF_INET,optarg,&dst_ip)!=1) return invalid("dst-ip", optarg); break;
             case 5: src_port = (uint16_t)number("src-port", optarg, 0, 65535); break;
             case 6: dst_port = (uint16_t)number("dst-port", optarg, 0, 65535); break;
             case 7: vlan_id  = (int)number("vlan", optarg, 0, 4094); break;
@@ -723,10 +732,10 @@ int main(int argc, char **argv){
         uint64_t now = rte_get_timer_cycles();
         if (now - start_tsc >= LINK_WAIT_S * tsc_hz) break;
         if (now - last_print >= tsc_hz){
-            print_stat(stream_id, 0, 0, frame_size, pps, ctxs[0].burst, tx_cores, tx_off, link_down);
+            print_stat(stream_id, 0, 0, frame_size, pps, ctxs[0].burst, tx_cores, tx_off, link_down, 0);
             last_print = now;
         }
-        rte_delay_us_block(50000);
+        rte_delay_us_sleep(50000);
         link_down = link_is_down(port_id);
     }
 
@@ -758,7 +767,7 @@ int main(int argc, char **argv){
     const uint64_t give_up_tsc  = duration_tsc + (pps > 0 ? tsc_hz / 10 : 0);
 
     while (keep_running){
-        unsigned us = 100000;           /* main thread is not on the data path */
+        unsigned us = 100000;
         if (duration_sec){
             uint64_t elapsed = rte_get_timer_cycles() - start_tsc;
             uint32_t done = 0;
@@ -768,7 +777,7 @@ int main(int argc, char **argv){
             else if (duration_tsc - elapsed < tsc_hz / 10)
                 us = (unsigned)((duration_tsc - elapsed) * 1000000ULL / tsc_hz) + 1;
         }
-        rte_delay_us_block(us);
+        rte_delay_us_sleep(us);         /* leaves its core to others: it only counts */
 
         uint64_t now = rte_get_timer_cycles();
         if ((now - last_print) >= tsc_hz){
@@ -778,7 +787,10 @@ int main(int argc, char **argv){
                 d += ctxs[i].dropped;
             }
             link_down = link_is_down(port_id);
-            print_stat(stream_id, s, d, frame_size, pps, ctxs[0].burst, launched, tx_off, link_down);
+            double seconds = (double)(now - start_tsc) / (double)tsc_hz;
+            if (duration_sec && seconds > (double)duration_sec) seconds = (double)duration_sec;
+            print_stat(stream_id, s, d, frame_size, pps, ctxs[0].burst, launched, tx_off, link_down,
+                       (uint64_t)(seconds * (double)pps));
             last_print = now;
 
             /* Another DPDK program on this port has ended and put its MTU back. */

@@ -1,171 +1,174 @@
-# utils/pcap.py
-import os
-import time
+"""Sends the frames of a PCAP file instead of packets that netgen builds."""
 import logging
-from typing import Callable, Optional, List, Tuple
+import os
+import threading
+import time
+from bisect import bisect_right
 
-from scapy.all import rdpcap, sendp, Ether
-from scapy.packet import Packet
+_ETHERNET = 1
+_MAGIC = {bytes.fromhex(one) for one in (
+    "a1b2c3d4", "d4c3b2a1", "a1b23c4d", "4d3cb2a1", "0a0d0d0a")}
+_RECORDED = ("original timing", "inter-packet gap")
 
-
-__all__ = ["setup_interleaved_pcap"]
-
-
-def _load_pcap(path: str) -> Tuple[List[Packet], List[float]]:
-    """
-    Load PCAP and return (packets, inter_packet_gaps_seconds).
-    gaps[i] is the delay *after* sending packet i-1 before sending packet i.
-    For the first packet, gap is 0.0.
-    """
-    pkts = rdpcap(path)
-    if not pkts:
-        raise ValueError("PCAP has 0 packets")
-
-    # Build gaps from timestamp deltas (fallback to 0.0 if missing)
-    gaps: List[float] = [0.0]
-    prev_ts = float(getattr(pkts[0], "time", 0.0) or 0.0)
-    for i in range(1, len(pkts)):
-        ts = float(getattr(pkts[i], "time", prev_ts) or prev_ts)
-        delta = ts - prev_ts
-        if delta < 0:
-            delta = 0.0
-        gaps.append(float(delta))
-        prev_ts = ts
-
-    return list(pkts), gaps
+_ready, _lock = {}, threading.Lock()    # what check() has read, for the sender
 
 
-def _safe_append_sig(pkt: Packet, append_sig: Optional[Callable[[Packet], Packet]]) -> Packet:
-    """
-    Try to append the stream signature to the packet, but never break replay
-    if something goes wrong. If append_sig is None, return original pkt.
-    """
-    if append_sig is None:
-        return pkt
+def settings_of(stream):
+    """The PCAP settings of a stream that sends a file, else None. An older
+    Edit left them only inside protocol_selection."""
+    for place in (stream, stream.get("protocol_selection") or {}):
+        pcap = place.get("pcap_stream")
+        if isinstance(pcap, dict) and pcap:
+            return pcap if pcap.get("pcap_enabled") or pcap.get("enabled") else None
+    return None
+
+
+def as_recorded(pcap):
+    """Whether the time between the frames is that of the file. Else they are
+    sent as fast as possible, also for "Fixed Delay", which had no delay."""
+    return (pcap.get("pcap_rate_mode") or _RECORDED[0]).strip().lower() in _RECORDED
+
+
+def why_no_file(path):
+    """What is wrong with the name of a file that the user typed, or None"""
+    if not path:
+        return "is empty. Choose the file."
+    if not os.path.isfile(path):
+        return "is not there."
     try:
-        # Only try to sign IP/UDP frames; raw L2 frames can get malformed otherwise.
-        if pkt.haslayer("IP") or pkt.haslayer("IPv6"):
-            return append_sig(pkt)
-        return pkt
-    except Exception as e:
-        logging.debug(f"[PCAP] append_sig skipped: {e}")
-        return pkt
+        with open(path, "rb") as file:
+            return None if file.read(4) in _MAGIC else "is no PCAP file."
+    except OSError as error:
+        return f"can't be read: {error.strerror}."
 
 
-def setup_interleaved_pcap(
-    pcap_cfg: dict,
-    interface: str,
-    stop_event,
-    append_sig: Optional[Callable[[Packet], Packet]] = None,
-    update_tx: Optional[Callable[[], None]] = None,
-) -> Callable[[], None]:
-    """
-    Prepare an interleaved PCAP sender. Returns a callable `send_pcap()`
-    that you can call frequently inside your TX loop; it will send zero or
-    one PCAP frame when due (based on selected timing mode).
+class Recording:
+    """The frames of a file. ``times``: when each one is due, in seconds from
+    the first. ``length``: when the next round begins."""
 
-    - pcap_cfg: {
-        "pcap_enabled": bool,
-        "pcap_file_path": str,
-        "pcap_loop_count": int,     # 1 = once; 0 or <0 = infinite
-        "pcap_rate_mode": "Original Timing" | "Inter-Packet Gap" | "Line Rate"
-      }
-    - interface: TX interface
-    - stop_event: threading.Event to halt replay
-    - append_sig: optional function to append per-packet signature (only for IP/IPv6)
-    - update_tx: optional callback to bump TX counters per packet sent
-    """
+    def __init__(self, path):
+        why = why_no_file(path)
+        if why:
+            raise ValueError(f"The PCAP file {os.path.basename(path)} {why}")
+        self.frames, self.times = [], []
+        for frame, second in _frames(path):
+            self.frames.append(frame)
+            # A clock that was set back does not hold up the rest.
+            self.times.append(max(second, self.times[-1] if self.times else second))
+        if not self.frames:
+            raise ValueError(f"The PCAP file {os.path.basename(path)} is empty.")
+        first = self.times[0]
+        self.times = [second - first for second in self.times]
+        gaps = len(self.times) - 1
+        # The pause before the next round is the usual one. A single frame has
+        # none: it is sent once a second.
+        self.length = self.times[-1] * (gaps + 1) / gaps if gaps else 1.0
+        self.longest = max(map(len, self.frames))
+        self.average = round(sum(map(len, self.frames)) / len(self.frames))
+
+
+def _frames(path):
+    """(the bytes, the time in seconds) of each frame"""
+    from scapy.utils import RawPcapReader
     try:
-        enabled = bool(
-            pcap_cfg.get("pcap_enabled")
-            or pcap_cfg.get("enabled")  # tolerate alt key
-        )
-        path = (pcap_cfg.get("pcap_file_path") or "").strip()
-        loop_count = int(pcap_cfg.get("pcap_loop_count", 1))
-        rate_mode = (pcap_cfg.get("pcap_rate_mode") or "Original Timing").strip()
+        with RawPcapReader(path) as reader:
+            for frame, about in reader:
+                kind = getattr(about, "linktype", None)
+                if kind is None:
+                    kind = reader.linktype
+                if kind != _ETHERNET:
+                    raise ValueError(
+                        f"The PCAP file {os.path.basename(path)} was not recorded on an "
+                        f"Ethernet port (link type {kind}), so its frames can't be sent.")
+                if hasattr(about, "tshigh"):
+                    second = ((about.tshigh or 0) << 32 | (about.tslow or 0)) / (
+                        about.tsresol or 1e6)
+                else:
+                    second = about.sec + about.usec * (1e-9 if reader.nano else 1e-6)
+                yield frame, second
+    except ValueError:
+        raise
+    except Exception as error:
+        raise ValueError(f"The PCAP file {os.path.basename(path)} can't be read: {error}")
 
-        if not enabled:
-            logging.info("[PCAP] disabled; interleaver is a no-op.")
-            return lambda: None
 
-        if not path:
-            logging.warning("[PCAP] enabled but no file path provided; interleaver disabled.")
-            return lambda: None
+def _version(path):
+    about = os.stat(path)
+    return path, about.st_mtime_ns, about.st_size
 
-        if not os.path.isfile(path):
-            logging.warning(f"[PCAP] file does not exist: {path}; interleaver disabled.")
-            return lambda: None
 
-        try:
-            pkts, gaps = _load_pcap(path)
-        except Exception as e:
-            logging.warning(f"[PCAP] failed to load '{path}': {e}; interleaver disabled.")
-            return lambda: None
+def check(pcap, interface):
+    """Read the file before the stream starts. Raises ValueError with what is
+    wrong, and returns the average length of its frames."""
+    path = str(pcap.get("pcap_file_path") or "").strip()
+    recording = Recording(path)
+    try:
+        with open(f"/sys/class/net/{interface}/mtu") as file:
+            most = int(file.read()) + 14
+    except (OSError, ValueError):
+        most = None
+    if most:
+        for number, frame in enumerate(recording.frames, 1):
+            if len(frame) > most + 4 * (frame[12:14] in (b"\x81\x00", b"\x88\xa8")):
+                raise ValueError(
+                    f"Frame {number} of the PCAP file has {len(frame):,} bytes, and {interface} "
+                    f"sends up to {most:,}. Raise the MTU of the port, or use a file with "
+                    f"shorter frames.")
+    with _lock:
+        while len(_ready) > 3:
+            _ready.pop(next(iter(_ready)))
+        _ready[_version(path)] = recording
+    return recording.average
 
-        n = len(pkts)
-        logging.info(f"[PCAP] Loaded {n} packets from {path} (mode='{rate_mode}', loops={loop_count}).")
 
-        # State captured by the closure
-        idx = 0
-        loops_done = 0
-        # Use monotonic for scheduling
-        next_due = time.monotonic()
+def load(pcap):
+    """The file for the sender. Raises ValueError with what is wrong."""
+    path = str(pcap.get("pcap_file_path") or "").strip()
+    try:
+        with _lock:
+            recording = _ready.pop(_version(path), None)
+    except OSError:
+        recording = None
+    return recording or Recording(path)
 
-        # For "Line Rate" we ignore recorded gaps and blast one pkt per call
-        use_gaps = rate_mode.lower() in ("original timing", "inter-packet gap")
 
-        infinite_loops = (loop_count <= 0)
-
-        def send_pcap():
-            nonlocal idx, loops_done, next_due
-            if stop_event.is_set():
-                return
-
-            if n == 0:
-                return
-
-            now = time.monotonic()
-
-            # Respect timing only for timing modes; otherwise try to send every call
-            if use_gaps and now < next_due:
-                return  # not yet time for next packet
-
-            # If we've reached end of PCAP, handle looping
-            if idx >= n:
-                loops_done += 1
-                if not infinite_loops and loops_done >= loop_count:
-                    return  # finished all loops
-                idx = 0
-                # when wrapping, schedule the first packet immediately
-                next_due = now
-
-            pkt = pkts[idx]
-
-            # OPTIONAL: sign only for IP/IPv6 packets to avoid mangling L2-only frames
-            pkt_to_send = _safe_append_sig(pkt, append_sig)
-
+def replay(recording, pcap, send, stop_event, ends=lambda: False, at_once=100):
+    """Send the file as often as the settings say, 0: until it is stopped.
+    ``send(frames)`` raises OSError. ``ends()``: whether the time is over.
+    Returns the last thing that went wrong, or None."""
+    try:
+        loops = int(pcap.get("pcap_loop_count", 1))
+    except (TypeError, ValueError):
+        loops = 1
+    frames, times = recording.frames, recording.times
+    recorded, wrong = as_recorded(pcap), None
+    begins, done = time.perf_counter(), 0
+    while loops <= 0 or done < loops:
+        at = 0
+        while at < len(frames):
+            if stop_event.is_set() or ends():
+                return wrong
+            upto = at + at_once
+            if recorded:
+                now = time.perf_counter() - begins
+                if times[at] > now:
+                    stop_event.wait(min(times[at] - now, .5))
+                    continue
+                upto = min(upto, bisect_right(times, now, at))
             try:
-                sendp(pkt_to_send, iface=interface, verbose=False)
-                if update_tx:
-                    update_tx()
-            except Exception as e:
-                logging.debug(f"[PCAP] send error at idx={idx}: {e}")
-
-            # compute next due time
-            if use_gaps:
-                gap = float(gaps[idx]) if idx < len(gaps) else 0.0
-                # guardrails: clamp absurd gaps (optional)
-                if gap < 0:
-                    gap = 0.0
-                next_due = now + gap
-            else:
-                # "Line Rate" / best-effort: eligible again immediately
-                next_due = now
-
-            idx += 1
-
-        return send_pcap
-
-    except Exception as e:
-        logging.warning(f"[PCAP] interleaver setup failed: {e}")
-        return lambda: None
+                send(frames[at:upto])
+            except OSError as error:
+                if str(error) != str(wrong):
+                    logging.warning(f"[PCAP] frames could not be sent: {error}")
+                wrong = error
+                stop_event.wait(.2)     # such as a link that is down
+            at = upto
+        done += 1
+        begins += recording.length
+        if recorded:
+            while (done < loops or loops <= 0) and not stop_event.is_set() and not ends():
+                now = time.perf_counter()
+                if now >= begins:
+                    break
+                stop_event.wait(min(begins - now, .5))
+    return wrong

@@ -42,8 +42,9 @@ Design properties (each pinned by tests/test_system_deps_auto_install.py):
    Even if ``ensure_rdma_userspace_installed`` is called from
    multiple places (e.g. startup + first RDMA endpoint hit) the
    actual apt invocation runs at most once per server lifetime.
-3. **Time-bounded** — 60 sec ceiling on apt subprocess. apt-get
-   stuck behind a dead mirror won't hang the thread forever.
+3. **Time-bounded** — short limits on what only downloads, so apt-get
+   stuck behind a dead mirror won't hang the thread forever. Setting
+   the packages up is not cut off: that leaves them half installed.
 4. **Distro-aware** (apt / dnf / yum / apk / zypper). Returns
    ``unsupported`` and logs a warning on anything else.
 5. **Idempotent** — if perftest is already on PATH, skip silently.
@@ -90,9 +91,19 @@ AUTO_INSTALL_LOG = "/var/log/netgen-auto-install.log"
 # disallowed. Any other value (or unset) means auto-install is on.
 KILL_SWITCH_ENV = "NETGEN_AUTO_INSTALL"
 
-# Per-invocation timeout on the actual apt subprocess. apt-get
+# Limit for what only fetches: the package list and the packages. apt-get
 # behind a dead mirror has been observed to hang 10+ min.
 APT_TIMEOUT_SEC = 60
+DOWNLOAD_TIMEOUT_SEC = 300
+
+# Setting packages up must not be cut off, that leaves them half installed.
+# This only ends an installer that hangs for good.
+INSTALL_TIMEOUT_SEC = 3600
+
+# Why the last install did not finish, for the admin page, and whether it
+# can have left packages half installed.
+last_problem = ""
+half_installed = False
 
 # Canonical packages the wheel's RDMA code requires (intersection
 # of all distros' name choices). Pre-validated against
@@ -154,12 +165,21 @@ def _perftest_installed() -> bool:
     return shutil.which("ib_send_bw") is not None
 
 
-def _build_install_cmd(pm: str, packages: list) -> list:
+# What makes the package manager only fetch the packages. apk has no such option.
+_DOWNLOAD_ONLY = {"apt": "--download-only", "dnf": "--downloadonly",
+                  "yum": "--downloadonly", "zypper": "--download-only"}
+
+# How to finish an install that was cut off.
+_REPAIR = {"apt": "dpkg --configure -a", "dnf": "dnf check",
+           "yum": "yum check", "apk": "apk fix", "zypper": "zypper verify"}
+
+
+def _build_install_cmd(pm: str, packages: list, download: bool = False) -> list:
     """Compose the apt/dnf/yum/apk/zypper install argv. Mirrors
     install_ostg_complete.py's ``_apt_install`` flag set for the
     apt family — ``--force-confdef`` / ``--force-confold`` to
     auto-resolve conffile diffs without prompting."""
-    pkg_args = list(packages)
+    pkg_args = ([_DOWNLOAD_ONLY[pm]] if download else []) + list(packages)
     if pm == "apt":
         return [
             "apt-get", "install", "-y",
@@ -200,8 +220,23 @@ def _apt_update_first() -> Tuple[bool, str]:
         return False, f"apt-get update raised: {e}"
 
 
+def _give_up(msg: str, half: bool = False) -> None:
+    global last_problem, half_installed
+    last_problem, half_installed = msg, half
+    _log(logging.WARNING, msg)
+
+
+def _run_package_manager(cmd: list, timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+
+
 def _install_packages(pm: str) -> None:
     """Run the package manager; the outcome goes to the log."""
+    global last_problem, half_installed
+    last_problem, half_installed = "", False
     packages = _PACKAGES[pm]
     _log(logging.INFO,
          f"perftest missing on {pm} host; installing: "
@@ -215,21 +250,37 @@ def _install_packages(pm: str) -> None:
         ok, msg = _apt_update_first()
         _log(logging.INFO if ok else logging.WARNING, msg)
 
-    cmd = _build_install_cmd(pm, packages)
+    # A slow mirror is only waited for while nothing is changed yet.
+    if pm in _DOWNLOAD_ONLY:
+        try:
+            r = _run_package_manager(
+                _build_install_cmd(pm, packages, download=True),
+                DOWNLOAD_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            _give_up(f"The RDMA tools were not downloaded within "
+                     f"{DOWNLOAD_TIMEOUT_SEC // 60} minutes. Nothing was "
+                     "installed. Check the package sources of this server.")
+            return
+        except Exception as e:
+            _give_up(f"install subprocess raised: {e}")
+            return
+        if r.returncode != 0:
+            _give_up(f"The RDMA tools could not be downloaded: {pm} rc="
+                     f"{r.returncode}: "
+                     f"{(r.stderr or r.stdout or '').strip()[:300]}")
+            return
+
     try:
-        env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
-        r = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=APT_TIMEOUT_SEC, env=env,
-        )
+        r = _run_package_manager(
+            _build_install_cmd(pm, packages), INSTALL_TIMEOUT_SEC)
     except subprocess.TimeoutExpired:
-        _log(logging.WARNING,
-             f"install timed out after {APT_TIMEOUT_SEC}s — "
-             "leaving as-is (operator can retry by restarting "
-             "the service or running the apt command manually)")
+        _give_up(f"The install of the RDMA tools hung for "
+                 f"{INSTALL_TIMEOUT_SEC // 60} minutes and was ended. Packages "
+                 f"can be half installed. Run on this server: sudo {_REPAIR[pm]}",
+                 half=True)
         return
     except Exception as e:
-        _log(logging.WARNING, f"install subprocess raised: {e}")
+        _give_up(f"install subprocess raised: {e}")
         return
 
     if r.returncode == 0:
@@ -242,15 +293,15 @@ def _install_packages(pm: str) -> None:
                  "RDMA features now available without server "
                  "restart")
         else:
-            _log(logging.WARNING,
-                 f"{pm} returned rc=0 but ib_send_bw still not "
-                 "on PATH — possible packaging issue, install "
-                 "perftest manually")
+            _give_up(f"{pm} returned rc=0 but ib_send_bw still not "
+                     "on PATH — possible packaging issue, install "
+                     "perftest manually")
         return
 
-    _log(logging.WARNING,
-         f"{pm} install rc={r.returncode}: "
-         f"{(r.stderr or r.stdout or '').strip()[:300]}")
+    said = (r.stderr or r.stdout or "").strip()
+    half = "dpkg --configure" in said or r.returncode < 0
+    _give_up(f"{pm} install rc={r.returncode}: {said[:300]}"
+             + (f" Run on this server: sudo {_REPAIR[pm]}" if half else ""), half)
 
 
 def ensure_rdma_userspace_installed(turn=contextlib.nullcontext) -> None:

@@ -11,11 +11,15 @@ Multithreaded traffic generator with optional DPDK/tx_worker backend.
   L2/L3/L4 selector (DPDK path) so rx_count increases for both engines.
 """
 
+import copy
 import functools
 import hashlib
 import re
 import time
 import logging
+import math
+import os
+import subprocess
 import threading
 import uuid
 
@@ -23,12 +27,14 @@ from scapy.all import sendp
 from scapy.base_classes import Gen
 
 from utils.helpers import is_interface_up
-from utils.rocev2 import generate_rocev2_packet
+from utils.rocev2 import address_in_gid, generate_rocev2_packet
 from utils.uec import generate_uec_rocev2_packet
-from utils.generic import build_generic_packet, get_packet_config, _apply_frame_size
+from utils.generic import (
+    _apply_frame_size, build_generic_packet, get_packet_config, next_frame_size)
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
-from utils.pcap import setup_interleaved_pcap
+from utils import pcap
+from utils.udp import payload_pattern
 from scapy.layers.inet import UDP
 from scapy.layers.inet6 import IPv6
 from utils.arp import generate_arp_packet
@@ -141,6 +147,11 @@ class NumbersSeen:
         knows whether a packet that is missing was lost."""
         return self.not_read or self.left_out() > 0
 
+    def not_seen(self):
+        """How many packets came at the most that the receiver has not seen, or
+        None when nobody knows it."""
+        return None if self.not_read else self.left_out()
+
     def behind(self):
         """How many seconds the receiver is behind"""
         return max([one.behind() for one in list(self.sockets)], default=0)
@@ -217,6 +228,7 @@ class StreamTracker:
                 "flow_tracking_enabled": stream.get("flow_tracking_enabled", False),
                 "future": stream.get("future"),  # Track Future object to wait for thread completion
                 "frame_size": stream.get("frame_size", 64),  # Store frame_size for statistics
+                "card": stream.get("card"),     # that DPDK holds, see other_user_of()
                 "tx_count": 0,
                 "rx_count": 0,
                 # v0.5.380 (audit stream-gen T5): RX-drain coordination
@@ -316,7 +328,8 @@ class StreamTracker:
                         "ibperf_unit": perf_stats[s["interface"]]["unit"],
                         "ibperf_timestamp": perf_stats[s["interface"]]["timestamp"],
                     })
-                item.update(seq_expected=None, seq_missing=None, rx_too_slow=False)
+                item.update(seq_expected=None, seq_missing=None, rx_too_slow=False,
+                            rx_left_out=None)
                 if s.get("numbers"):
                     numbers[sid] = s["numbers"]
                 seen[sid] = item
@@ -324,10 +337,11 @@ class StreamTracker:
         # This asks Linux. Each receiver and each sender needs the lock for its
         # packets, and must not wait for that.
         for sid, one in numbers.items():
-            too_slow = one.too_slow()
+            left_out = one.not_seen()
+            too_slow = left_out != 0
             sent, missing = one.read(too_slow) or (None, None)
             seen[sid].update(seq_expected=sent, seq_missing=missing,
-                             rx_too_slow=too_slow)
+                             rx_too_slow=too_slow, rx_left_out=left_out)
         return out
 
     def find_stream_by_id(self, interface, stream_id):
@@ -609,26 +623,38 @@ def _is_ours(frame: bytes, payload_of, own_starts):
     return None
 
 
-def _write_mark(pkt, sig: bytes, short: bytes):
+def _start_of(pattern: bytes, load: bytes) -> int:
+    """From where on a payload is the pattern of the user."""
+    for start in range(len(load)):
+        rest = len(load) - start
+        if load.startswith(pattern[:rest], start) and \
+                load[start:] == (pattern * (rest // len(pattern) + 1))[:rest]:
+            return start
+    return len(load)
+
+
+def _write_mark(pkt, sig: bytes, short: bytes, pattern: bytes = b""):
     """Write the mark over the padding of a frame that has its size already,
     or the short one at its end. When that does not fit either, the mark is cut
     and ended with one 0, as tx_worker does. Without room there is no mark, and
-    the addresses tell whose packet it is."""
+    the addresses tell whose packet it is. ``pattern``: the padding, if it isn't
+    zeros."""
     from scapy.layers.inet import UDP
     from scapy.packet import Raw
     last = pkt.lastlayer()
     if not isinstance(last, Raw):
         return pkt
     load = bytes(last.load)
-    start = len(load.rstrip(b"\0"))
+    start = _start_of(pattern, load) if pattern else len(load.rstrip(b"\0"))
     if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == 4791:
         start = max(start, 12)      # a RoCEv2 header can end with zeros
     room = len(load) - start
     if len(sig) > room >= len(short):
-        sig = short.rjust(room, b"\0")
+        last.load = load[:-len(short)] + short
     elif len(sig) > room:
-        sig = sig[:max(room - 1, 0)]
-    last.load = load[:start] + sig.ljust(room, b"\0")
+        last.load = load[:start] + sig[:max(room - 1, 0)].ljust(room, b"\0")
+    else:
+        last.load = load[:start] + sig + load[start + len(sig):]
     return pkt
 
 
@@ -640,16 +666,16 @@ def _short_mark(stream_id: str, seq: int) -> bytes:
     return _short_name(stream_id) + seq.to_bytes(_SHORT_LENGTH - 9, "big")
 
 
-def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
-    """``keep_size``: the frame was filled up to the size that was chosen."""
+def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False, pattern=b""):
+    """``keep_size``: the frame was filled up to the size that was chosen, with
+    the ``pattern`` of the user or with zeros."""
     from scapy.layers.inet import ICMP, IP, TCP, UDP
     from scapy.layers.inet6 import IPv6
-    from scapy.layers.l2 import Dot1Q
     from scapy.packet import Raw
 
     sig = _whole_mark(stream_id, seq)
     if keep_size:
-        return _write_mark(pkt, sig, _short_mark(stream_id, seq))
+        return _write_mark(pkt, sig, _short_mark(stream_id, seq), pattern)
 
     # Check if packet has BTH (RoCEv2) - if so, append signature after BTH
     try:
@@ -710,14 +736,6 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
     if IPv6 in pkt:
         try: del pkt[IPv6].plen
         except Exception: pass
-
-    # Keep Dot1Q ethertype consistent with payload
-    if Dot1Q in pkt:
-        try:
-            if IP in pkt: pkt[Dot1Q].type = 0x0800
-            elif IPv6 in pkt: pkt[Dot1Q].type = 0x86DD
-        except Exception:
-            pass
 
     return pkt
 
@@ -848,9 +866,14 @@ def _build_bpf(selector, stream_id=None):
         # Nothing to filter on? fall back so lfilter() can do the work.
         inner = "arp or udp or tcp or icmp or icmp6"
 
+    if selector.get("mpls"):
+        # "udp" is not true for a frame with labels. A router on the way can
+        # have taken them off.
+        inner = f"ether proto 0x8847 or ({inner})"
+
     # If VLAN is configured, widen to match both tagged and stripped paths.
     if selector.get("vlan_id"):
-        inner = f"({inner}) or (vlan and {inner})"
+        inner = f"({inner}) or (vlan and ({inner}))"
 
     logging.info(f"[RX] BPF applied: {inner}")
     return inner
@@ -868,6 +891,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     """
     from scapy.all import AsyncSniffer, Ether, get_if_hwaddr
     from scapy.layers.inet import UDP, TCP, IP, ICMP
+    from scapy.layers.inet6 import ICMPv6EchoRequest
     from scapy.layers.inet6 import IPv6
     from scapy.layers.l2 import Dot1Q
     from scapy.config import conf
@@ -956,6 +980,8 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         for layer in (UDP, TCP, ICMP):
             if layer in pkt:
                 return _raw(pkt[layer].payload)
+        if ICMPv6EchoRequest in pkt:
+            return pkt[ICMPv6EchoRequest].data
         return _raw(pkt.lastlayer())
 
 
@@ -1078,7 +1104,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                 return fwd_ok or rev_ok
             return ((ssel is None or ps == ssel) and (dsel is None or pd == dsel))
         elif l4 == "icmp":
-            return ICMP in pkt
+            return ICMP in pkt or ICMPv6EchoRequest in pkt
         if ARP in pkt:
             return True
         return True
@@ -1596,27 +1622,21 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 ps.get("frame_size"),
                 default=default_size,
             )
-            if _speed_mbps > 0:
-                _l1_bytes = max(60, int(_frame_size)) + 20  # preamble + IFG
-                _line_pps = max(1, (_speed_mbps * 1_000_000) // (_l1_bytes * 8))
-                pps = int((_line_pps * load) / 100)
-                logging.info(
-                    f"[Rate] Load %% mode: iface={_iface_for_speed} "
-                    f"speed={_speed_mbps}Mbps frame_size={_frame_size} "
-                    f"load={load}%% → line_pps={_line_pps:,} → pps={pps:,}"
-                )
-            else:
-                # Iface speed unknown — fall back to the pre-fix 1 GbE
-                # baseline with a corrected magnitude (1.488 Mpps @
-                # 64 B, ≈ 14 880 pps per 1%). Log a WARNING so the
-                # operator sees the fallback.
-                pps = int((14_880 * load) / 100)
+            if _speed_mbps <= 0:
+                # The window says the same beside the rate.
+                _speed_mbps = 1000
                 logging.warning(
-                    f"[Rate] Load %% could not read link speed for "
-                    f"iface={_iface_for_speed!r} — falling back to 1 GbE "
-                    f"baseline. Resolved pps={pps:,}. Set the interface "
-                    f"correctly OR pass explicit PPS/Mbps for accuracy."
+                    f"[Rate] Load %: the speed of {_iface_for_speed!r} is not "
+                    f"known, 1 Gbit/s is assumed. Use PPS or Bit Rate."
                 )
+            _l1_bytes = max(60, int(_frame_size)) + 20  # preamble + IFG
+            _line_pps = max(1, (_speed_mbps * 1_000_000) // (_l1_bytes * 8))
+            pps = int((_line_pps * load) / 100)
+            logging.info(
+                f"[Rate] Load % mode: iface={_iface_for_speed} "
+                f"speed={_speed_mbps}Mbps frame_size={_frame_size} "
+                f"load={load}% → line_pps={_line_pps:,} → pps={pps:,}"
+            )
 
         elif rt == "Line Rate":
             pps = None
@@ -1949,6 +1969,9 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
 
     if l4 == "rocev2":
         dst_ip = dst_ip6 = None     # these go to the destination GID
+        gids = (stream_data.get("protocol_data") or {}).get("rocev2") or {}
+        if address_in_gid(gids, "source", gids.get("rocev2_source_gid"), l3 == "ipv6"):
+            src_ip = src_ip6 = None     # and come from the source GID
     kind = l4
     # Treat RoCEv2/UEC as UDP for the sniffer path
     if l4 in ("rocev2", "uec"):
@@ -1980,6 +2003,7 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
         "src_mac": (src_mac or "").lower() or None,
         "dst_mac": (dst_mac or "").lower() or None,
         "vlan_id": vlan_id,
+        "mpls": (ps.get("L2") or stream_data.get("L2")) == "MPLS",
         "src_ip": src_ip, "dst_ip": dst_ip,
         "src_ip6": src_ip6, "dst_ip6": dst_ip6,
         "l4": l4 if l4 in ("udp", "tcp", "icmp") else None,
@@ -2022,10 +2046,90 @@ class _Batch(list, Gen):
             self.sent += 1
 
 
+# How _dpdk_backend.run_stream() ends when tx_worker could not even begin.
+_NO_PROGRAM, _NO_LIBRARY = 3, 127
+
+
+def _why_no_tx_worker():
+    """Why the DPDK program can't run on this server, or None."""
+    program = _dpdk_backend._resolve_tx_worker_bin()
+    if not program or not os.path.exists(program):
+        return "the DPDK program tx_worker is not on this server; install DPDK"
+    try:
+        libraries = _dpdk_backend.resolve_dpdk_ld_library_path(
+            os.environ.get("LD_LIBRARY_PATH", ""))
+        said = subprocess.run(["ldd", program], capture_output=True, text=True, timeout=5,
+                              env={**os.environ, "LD_LIBRARY_PATH": libraries}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None         # tx_worker says it itself then
+    missing = [line.split()[0] for line in said.splitlines() if "not found" in line]
+    return missing and (f"the DPDK program tx_worker finds no {missing[0]} on this "
+                        f"server; install DPDK again") or None
+
+
+def engine_for(stream_data, interface):
+    """("dpdk" or "scapy", why it is not DPDK as asked or None): what sends
+    this stream from this port of this server."""
+    engine, reason = _dpdk_backend.resolve_engine(stream_data, interface)
+    if engine == "dpdk":
+        reason = _why_no_tx_worker()
+    return ("scapy" if reason else engine), reason
+
+
+def _the_nth(pkt_cfg, index):
+    """The addresses and ports of a packet, for build_generic_packet()."""
+    return {name: values[index % len(values)] for name, values in (
+        (name, pkt_cfg[key]) for name, key in (
+            ("vlan_id", "vlan_ids"),
+            ("src_mac", "mac_src_list"), ("dst_mac", "mac_dst_list"),
+            ("src_ip", "ipv4_src_list"), ("dst_ip", "ipv4_dst_list"),
+            ("src_ipv6", "ipv6_src_list"), ("dst_ipv6", "ipv6_dst_list"),
+            ("tcp_sport", "tcp_sport_list"), ("tcp_dport", "tcp_dport_list"),
+            ("tcp_seq", "tcp_seq_list"),
+            ("udp_sport", "udp_sport_list"), ("udp_dport", "udp_dport_list")))}
+
+
+# So many different packets of a stream are kept, to be sent again in turn.
+KEPT_PACKETS = 2048
+
+
+def _different(*lists):
+    """After how many packets the addresses, ports ... begin again."""
+    return math.lcm(*(len(one) or 1 for one in lists))
+
+
+def check_packets(stream_data):
+    """Build the first and the last packet that Scapy would send for a stream.
+    Raises what is wrong with it. Later that would only end the stream."""
+    stream = copy.deepcopy(stream_data)     # some builders write into it
+    chosen = stream.get("protocol_selection") or {}
+    l4 = (stream.get("L4") or chosen.get("L4") or "").strip()
+    if l4 == "RoCEv2" and stream.get("use_ibperf"):
+        return
+    payload_pattern(stream)
+    if l4 not in ("RoCEv2", "UEC") and \
+            (stream.get("L3") or chosen.get("L3") or "").strip() == "ARP":
+        bytes(generate_arp_packet(stream))
+        return
+    pkt_cfg = get_packet_config(stream)
+    for index in (0, -1):
+        one = _the_nth(pkt_cfg, index)
+        if l4 == "RoCEv2":
+            bytes(generate_rocev2_packet(stream, pkt_cfg=pkt_cfg, index=index)[0])
+        elif l4 == "UEC":
+            uec = stream.get("uec") or (stream.get("protocol_data") or {}).get("uec") or {}
+            bytes(generate_uec_rocev2_packet(
+                one["src_mac"], one["dst_mac"], int(uec.get("qp_start", 1000)),
+                int(uec.get("pasid_start", 5000)), stream, src_ip=one["src_ip"],
+                dst_ip=one["dst_ip"], src_ipv6=one["src_ipv6"], dst_ipv6=one["dst_ipv6"]))
+        else:
+            bytes(build_generic_packet(stream, pkt_cfg, **one))
+
+
 def generate_packets(stream_data, interface, stop_event):
     """
-    Generate packets for a single stream on `interface`, with optional
-    interleaved PCAP replay (non-blocking). Works for Generic, RoCEv2, UEC.
+    Generate packets for a single stream on `interface`, or send the PCAP file
+    of the stream. Works for Generic, RoCEv2, UEC.
     If the stream requests DPDK (engine="dpdk" or dpdk_enable=True) and the
     dpdk_tx_worker backend is available, this will hand off to tx_worker.
     """
@@ -2069,8 +2173,10 @@ def generate_packets(stream_data, interface, stop_event):
     else:
         rx_interface = interface
     stream_data["rx_interface"] = rx_interface
-    if rx_interface == interface:
-        flow_tracking_enabled = False       # a port does not count its own
+    recorded = pcap.settings_of(stream_data)
+    if rx_interface == interface or recorded:
+        # A port does not count its own, and a recorded packet has no number.
+        flow_tracking_enabled = False
 
     protocol_selection = stream_data.get("protocol_selection", {}) or {}
     protocol_data = stream_data.get("protocol_data", {}) or {}
@@ -2106,7 +2212,7 @@ def generate_packets(stream_data, interface, stop_event):
     engine, not_dpdk = "scapy", None
     if _DPDK_AVAILABLE:
         try:
-            engine, not_dpdk = _dpdk_backend.resolve_engine(stream_data, interface)
+            engine, not_dpdk = engine_for(stream_data, interface)
         except Exception as e:
             not_dpdk = f"DPDK could not be checked: {e}"
     use_dpdk = engine == "dpdk"
@@ -2161,9 +2267,14 @@ def generate_packets(stream_data, interface, stop_event):
             stream_data["stream_id"] = stream_id  # ensure ID is set
             rc = _dpdk_backend.run_stream(stream_data, interface, stop_event, stream_tracker)
             
-            # Check for Broadcom ULP error (exit code 100) - automatically fallback to Scapy
-            if rc == 100:
-                logging.warning("[DPDK] Broadcom ULP initialization error detected for stream '%s'", stream_name)
+            # Broadcom ULP error (exit code 100), or tx_worker could not even
+            # begin: Scapy sends the stream.
+            if rc in (100, _NO_PROGRAM, _NO_LIBRARY):
+                logging.warning("[DPDK] tx_worker can't send stream '%s' (exit code %s)", stream_name, rc)
+                why = "DPDK can't start on this Broadcom card"
+                if rc != 100:
+                    why = str((stream_tracker.find_stream_by_id(interface, stream_id) or {})
+                              .get("last_error") or f"tx_worker ended with {rc}").rstrip(".")
                 
                 # Check if interface is bound to DPDK - if so, Scapy won't work
                 from utils.dpdk_bind_safety import held_by_dpdk
@@ -2177,10 +2288,9 @@ def generate_packets(stream_data, interface, stop_event):
                     logging.error("[DPDK]   Or manually: /opt/OSTG/resources/dpdk/dpdk_bind.sh unbind <PCI_ADDRESS>")
                     stream_tracker.set_stream_field(
                         interface, stream_id, "last_error",
-                        f"DPDK can't start on this Broadcom card, and Scapy can't "
-                        f"use {interface} while DPDK has it. Give the card back "
-                        f"to Linux to send with Scapy.")
-                    reason = "dpdk_ulp_error_interface_bound"
+                        f"{why}, and Scapy can't use {interface} while DPDK has "
+                        f"it. Give the card back to Linux to send with Scapy.")
+                    reason = f"dpdk_rc={rc}_interface_bound"
                     on_stream_stopped(interface, stream_id, reason=reason)
                     return
                 
@@ -2199,10 +2309,12 @@ def generate_packets(stream_data, interface, stop_event):
                 # error)" in the Engine column instead of wondering
                 # why throughput dropped.
                 try:
+                    stream_tracker.set_stream_field(
+                        interface, stream_id, "last_error", None)
                     stream_tracker.mark_runtime_engine(
                         interface, stream_id,
                         runtime_engine="scapy",
-                        fallback_reason=(
+                        fallback_reason=why if rc != 100 else (
                             "tx_worker hit Broadcom ULP initialization "
                             "error (rc=100); fell back to Scapy at runtime"
                         ),
@@ -2238,61 +2350,34 @@ def generate_packets(stream_data, interface, stop_event):
         except Exception:
             pass
 
-    # ---- Check if interface is available for Scapy (not bound to DPDK) ----
-    # If DPDK handoff didn't happen, we need to ensure the interface is available for Scapy
+    # ---- Scapy needs a port that Linux has ----
     try:
         import subprocess
-        # Check if interface exists in kernel
-        result = subprocess.run(
-            ["ip", "link", "show", interface],
-            capture_output=True,
-            text=True,
-            timeout=2
-        )
-        if result.returncode != 0:
-            # Interface doesn't exist - check if it's bound to DPDK
-            try:
-                # Get PCI address from interface name
-                pci_path = f"/sys/class/net/{interface}/device"
-                import os
-                if os.path.exists(pci_path):
-                    pci = os.path.basename(os.path.realpath(pci_path))
-                    # Check if bound to vfio-pci
-                    driver_path = f"/sys/bus/pci/devices/{pci}/driver"
-                    if os.path.exists(driver_path):
-                        driver = os.path.basename(os.path.realpath(driver_path))
-                        if driver == "vfio-pci":
-                            logging.error(
-                                f"[Scapy] Interface '{interface}' (PCI: {pci}) is bound to DPDK (vfio-pci). "
-                                f"Cannot use Scapy backend. Please unbind it from DPDK first using: "
-                                f"DPDK menu -> Unbind Interface, or use DPDK backend instead."
-                            )
-                            return  # Exit early - can't generate packets
-            except Exception:
-                pass
-            # If we can't determine the reason, log a generic error
-            logging.error(
-                f"[Scapy] Interface '{interface}' not found. "
-                f"It may be bound to DPDK. Please unbind it first or use DPDK backend."
-            )
-            return  # Exit early - can't generate packets
+        missing = subprocess.run(["ip", "link", "show", interface], capture_output=True,
+                                 text=True, timeout=2).returncode != 0
     except Exception as e:
+        missing = False
         logging.debug(f"[Scapy] Interface check failed: {e}")
+    if missing:
+        why = (f"{interface} is not a port of this server any more, or DPDK has it. "
+               f"Scapy can't send there.")
+        logging.error("[Scapy] stream '%s': %s", stream_name, why)
+        stream_tracker.set_stream_field(interface, stream_id, "last_error", why)
+        on_stream_stopped(interface, stream_id, reason="error")
+        return
 
     # ---- per-packet signature helper (Scapy only) ----
     # A packet that is left out or can't be sent gives its number back, or it
-    # would look lost: each round begins with sent_numbers, see send_pcap().
+    # would look lost: each round begins with sent_numbers, see next_round().
     seq = sent_numbers = 0
     ready = {}      # {(packet, digits of the number): number -> frame}
-    last = None, b""        # the last packet and its bytes
+    marks = [lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)]
+    ways = {}       # where the number and the checksum are, see numbered_frames()
 
-    def frames_of(pkt, count):
+    def frames_of(pkt, plain, count):
         """The frames of a packet that is sent ``count`` times, each with a
-        number of its own when the loss is measured."""
-        nonlocal seq, last
-        if pkt is not last[0]:
-            last = pkt, bytes(pkt)
-        plain = last[1]
+        number of its own when the loss is measured. ``plain``: its bytes."""
+        nonlocal seq
         if not flow_tracking_enabled:
             return [plain] * count
         frames, end = [], seq + count
@@ -2300,60 +2385,69 @@ def generate_packets(stream_data, interface, stop_event):
             digits = len(str(seq))
             make = ready.get((plain, digits))
             if make is None:
-                if len(ready) >= 64:
+                if len(ready) >= 2 * KEPT_PACKETS:
                     ready.clear()
                 make = ready[plain, digits] = numbered_frames(
-                    lambda n: bytes(_append_sig_with_seq(pkt.copy(), stream_id, n, True)),
-                    [lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)],
-                    seq, UDP in pkt)
+                    lambda n: bytes(_append_sig_with_seq(
+                        pkt.copy(), stream_id, n, True, payload_pattern(stream_data))),
+                    marks, seq, UDP in pkt, ways)
             upto = min(end, 10 ** digits)
             frames += map(make, range(seq, upto))
             seq = upto
         return frames
 
-    def _add_pcap_sig(pkt):
-        # It is sent again in the next loop, and must not keep this mark. It
-        # is full of recorded data, so the mark comes behind that.
-        nonlocal seq
-        pkt = pkt.copy()
-        if not flow_tracking_enabled:
-            return pkt
+    kept, upcoming, latest = {}, 0, None    # {(which one, its size): (packet, bytes)}
+
+    def next_frames(build, kinds):
+        """The frames of a batch. Each has the next addresses and ports, and a
+        size of its own. ``build(n, size)`` makes the packet with the nth ones,
+        and after ``kinds`` packets they begin again. A packet is made once.
+        When there is no time for more new ones, the last one goes out again."""
+        nonlocal upcoming, latest
+        one_size = None if frame_type in ("Random", "IMIX") else next_frame_size(stream_data)
+        if kinds == 1 and one_size:
+            if latest is None:
+                pkt = build(0, None)
+                latest = pkt, bytes(pkt)
+            return frames_of(*latest, batch_size)
+        # Up to half of the time until all are made. When there are more than can
+        # be kept, that never ends, and the other streams need the time too.
+        until = time.perf_counter() + (
+            interval / 4 if len(kept) >= KEPT_PACKETS else max(interval / 2, 0.01))
+        frames, new = [], 0
+        while len(frames) < batch_size:
+            size = one_size or next_frame_size(stream_data)
+            one = kept.get((upcoming % kinds, size))
+            has_frames = one and (not flow_tracking_enabled
+                                  or (one[1], len(str(seq))) in ready)
+            if not has_frames and new and time.perf_counter() >= until:
+                frames += frames_of(*latest, 1)
+                continue
+            if one is None:
+                pkt = build(upcoming % kinds, size)
+                one = pkt, bytes(pkt)
+                if len(kept) >= KEPT_PACKETS:
+                    del kept[next(iter(kept))]      # the oldest one
+                kept[upcoming % kinds, size] = one
+            new += not has_frames
+            upcoming, latest = upcoming + 1, one
+            frames += frames_of(*one, 1)
+        return frames
+
+    def next_batch(build, kinds):
+        """next_frames(), or None: they can't be built, and the stream ends."""
         try:
-            return _append_sig_with_seq(pkt, stream_id, seq)
-        finally:
-            seq += 1
+            return next_frames(build, kinds)
+        except Exception as e:
+            logging.error(f"[TX] The packets of '{stream_name}' can't be built: {e}")
+            stream_tracker.set_stream_field(
+                interface, stream_id, "last_error", f"The packets can't be built: {e}")
+            on_stream_stopped(interface, stream_id, reason="error")
+            return None
 
-    def _pcap_packet_was_sent():
-        nonlocal sent_numbers
-        sent_numbers = seq
-        stream_tracker.update_tx_by_id(interface, stream_id)
-
-    # ---- PCAP interleaver (no-op if invalid/disabled) ----
-    pcap_cfg = (stream_data.get("pcap_stream", {})
-                or protocol_selection.get("pcap_stream", {})
-                or {})
-    try:
-        send_from_pcap = setup_interleaved_pcap(
-            pcap_cfg=pcap_cfg,
-            interface=interface,
-            stop_event=stop_event,
-            append_sig=_add_pcap_sig,
-            update_tx=_pcap_packet_was_sent,
-        )
-        if not callable(send_from_pcap):
-            send_from_pcap = lambda: None
-        logging.info("[PCAP] Interleaver ready")
-    except Exception as e:
-        logging.warning(f"[PCAP] Interleaver disabled: {e}")
-        send_from_pcap = lambda: None
-
-    def send_pcap():
+    def next_round():
         nonlocal seq
         seq = sent_numbers
-        try:
-            send_from_pcap()        # one packet, or none
-        finally:
-            seq = sent_numbers
 
     # ---- Rate / Duration ----
     # Normalize tx_rate from client format to server format
@@ -2575,6 +2669,21 @@ def generate_packets(stream_data, interface, stop_event):
         # makes up for that, but not for a stall.
         return (prev_due if batch_start - prev_due < interval else batch_start) + interval
 
+    # ---- A PCAP file, and nothing else ----
+    if recorded:
+        try:
+            why = pcap.replay(
+                pcap.load(recorded), recorded,
+                lambda frames: _send_batch(_clamp_to_max(frames)), stop_event,
+                lambda: _duration_expired() or _maybe_stop_on_max())
+        except ValueError as e:
+            why = e
+        if why:
+            stream_tracker.set_stream_field(
+                interface, stream_id, "last_error", f"Not all frames were sent: {why}")
+        on_stream_stopped(interface, stream_id, reason="error" if why else "complete")
+        return
+
     # ---- RoCEv2 + ibperf ----
     if l4_sel == "RoCEv2" and stream_data.get("use_ibperf", False):
         # v0.5.355 (audit rdma-ibperf-tracker-leak): pre-fix, this
@@ -2651,28 +2760,19 @@ def generate_packets(stream_data, interface, stop_event):
         logging.info("[RoCEv2] TX loop enter")
         # Use precise timing: track target time instead of fixed sleep
         next_batch_time = start_time
-        index = 0  # Index for cycling through increment lists
-        
-        while not stop_event.is_set():
-            try:
-                send_pcap()
-            except Exception as e:
-                logging.debug(f"[PCAP interleave] skipped: {e}")
 
+        def build(n, size):
+            return _apply_frame_size(
+                generate_rocev2_packet(stream_data, pkt_cfg=pkt_cfg, index=n)[0], stream_data, size)
+        kinds = _different(*pkt_cfg.values())
+
+        while not stop_event.is_set():
+            next_round()
+
+            to_send = next_batch(build, kinds)
+            if to_send is None:
+                return
             try:
-                # Generate packet with current index (for GID/QP/MAC/IP increments)
-                pkts = generate_rocev2_packet(stream_data, pkt_cfg=pkt_cfg, index=index)
-                if pkts is None:
-                    logging.error("[RoCEv2] packet generator returned None")
-                    break
-                if not isinstance(pkts, (list, tuple)):
-                    pkts = [pkts]
-                
-                to_send = []
-                for pkt in pkts:
-                    # Apply frame size padding
-                    pkt = _apply_frame_size(pkt, stream_data)
-                    to_send += frames_of(pkt, batch_size)
 
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining before the sendp so the
@@ -2683,9 +2783,6 @@ def generate_packets(stream_data, interface, stop_event):
                 to_send = _clamp_to_duration(to_send)
 
                 _send_batch(to_send)
-
-                # Increment index for next iteration (cycles through increment lists)
-                index += 1
             except Exception as e:
                 logging.warning(f"[RoCEv2] send failed: {e}")
 
@@ -2748,7 +2845,15 @@ def generate_packets(stream_data, interface, stop_event):
             qp_range = [qp_start]
             pasid_range = [pasid_start]
 
-        index = 0  # Index for cycling through increment lists
+        def build(n, size):
+            one = _the_nth(pkt_cfg, n)
+            return _apply_frame_size(generate_uec_rocev2_packet(
+                one["src_mac"], one["dst_mac"], qp_range[n % len(qp_range)],
+                pasid_range[n % len(pasid_range)], stream_data, src_ip=one["src_ip"],
+                dst_ip=one["dst_ip"], src_ipv6=one["src_ipv6"], dst_ipv6=one["dst_ipv6"],
+                vlan_id=one["vlan_id"]), stream_data, size)
+        kinds = _different(*pkt_cfg.values(), qp_range, pasid_range)
+
         logging.info(f"[UEC] TX loop enter - QP range: {qp_start}-{qp_end}, PASID range: {pasid_start}-{pasid_end}, Spray: {enable_spray}")
         # Use precise timing: track target time instead of fixed sleep
         # Initialize next_batch_time to start_time so first batch is sent immediately
@@ -2773,38 +2878,12 @@ def generate_packets(stream_data, interface, stop_event):
             # Record batch start time for accurate interval calculation
             batch_start_time = time.perf_counter()
             
+            next_round()
+
+            to_send = next_batch(build, kinds)
+            if to_send is None:
+                return
             try:
-                send_pcap()
-            except Exception as e:
-                logging.debug(f"[PCAP interleave] skipped: {e}")
-
-            # Get incremented MAC addresses from pkt_cfg
-            src_mac = pkt_cfg.get("mac_src_list", [src_mac_default])[index % len(pkt_cfg.get("mac_src_list", [""]))]
-            dst_mac = pkt_cfg.get("mac_dst_list", [dst_mac_default])[index % len(pkt_cfg.get("mac_dst_list", [""]))]
-            
-            # Get incremented IP addresses from pkt_cfg (for IPv4/IPv6 increment support)
-            src_ip = pkt_cfg.get("ipv4_src_list", [None])[index % len(pkt_cfg.get("ipv4_src_list", [None]))]
-            dst_ip = pkt_cfg.get("ipv4_dst_list", [None])[index % len(pkt_cfg.get("ipv4_dst_list", [None]))]
-            src_ipv6 = pkt_cfg.get("ipv6_src_list", [None])[index % len(pkt_cfg.get("ipv6_src_list", [None]))]
-            dst_ipv6 = pkt_cfg.get("ipv6_dst_list", [None])[index % len(pkt_cfg.get("ipv6_dst_list", [None]))]
-            
-            # Get QP and PASID (cycle through ranges if spray enabled)
-            qp = qp_range[index % len(qp_range)]
-            pasid = pasid_range[index % len(pasid_range)]
-
-            try:
-                pkt = generate_uec_rocev2_packet(src_mac, dst_mac, qp, pasid, stream_data, 
-                                                 src_ip=src_ip, dst_ip=dst_ip, 
-                                                 src_ipv6=src_ipv6, dst_ipv6=dst_ipv6)
-                if pkt is None:
-                    logging.error("[UEC] packet generator returned None")
-                    on_stream_stopped(interface, stream_id, reason="error")
-                    return
-
-                # Apply frame size padding
-                pkt = _apply_frame_size(pkt, stream_data)
-
-                to_send = frames_of(pkt, batch_size)
 
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining so bounded UEC streams
@@ -2828,37 +2907,26 @@ def generate_packets(stream_data, interface, stop_event):
             if duration_mode == "Seconds" and time.perf_counter() - start_time >= duration_seconds:
                 stop_event.set()
                 break
-            
-            # Increment index for next iteration (cycles through increment lists and QP/PASID ranges)
-            index += 1
 
         on_stream_stopped(interface, stream_id, reason="complete")
         return
 
     # ---- ARP (L3) ----
     if (stream_data.get("L3") or protocol_selection.get("L3") or "").strip() == "ARP":
-        try:
-            pkt = generate_arp_packet(stream_data)
-            # Apply frame size padding
-            pkt = _apply_frame_size(pkt, stream_data)
-        except Exception as e:
-            logging.error(f"[ARP] generate_arp_packet() error: {e}")
-            on_stream_stopped(interface, stream_id, reason="error")
-            return
+        def build(_n, size):
+            return _apply_frame_size(generate_arp_packet(stream_data), stream_data, size)
 
         logging.info("[ARP] TX loop enter")
         # Use precise timing: track target time instead of fixed sleep
         next_batch_time = start_time
         
         while not stop_event.is_set():
-            try:
-                # Interleave PCAP if configured
-                send_pcap()
-            except Exception as e:
-                logging.debug(f"[PCAP interleave] skipped: {e}")
+            next_round()
 
+            to_send = next_batch(build, 1)
+            if to_send is None:
+                return
             try:
-                to_send = frames_of(pkt, batch_size)
                 # v0.5.380 (audit stream-gen T2): clamp to
                 # max_packets-remaining so bounded ARP streams
                 # don't overshoot.
@@ -2919,8 +2987,10 @@ def generate_packets(stream_data, interface, stop_event):
     except Exception as e:
         logging.debug(f"[TX-VLAN] diagnostic skipped: {e}")
 
-    index, pkt, chosen_before = 0, None, None
-    
+    def build(n, size):
+        return build_generic_packet(stream_data, pkt_cfg, **_the_nth(pkt_cfg, n), size=size)
+    kinds, batches = _different(*pkt_cfg.values()), 0
+
     # Use precise timing: track target time instead of fixed sleep
     # This compensates for overhead and improves rate accuracy
     # The interval is the time between when one batch STARTS and when the next batch STARTS
@@ -2949,37 +3019,13 @@ def generate_packets(stream_data, interface, stop_event):
         # Record when this batch actually starts (after any sleep)
         batch_start_time = time.perf_counter()
         
-        try:
-            send_pcap()
-        except Exception as e:
-            logging.debug(f"[PCAP interleave] skipped: {e}")
+        next_round()
 
-        try:
-            # Build ONE packet per iteration (using index to select from increment lists),
-            # and only when it is another one than before.
-            chosen = dict(
-                vlan_id=pkt_cfg["vlan_ids"][index % len(pkt_cfg["vlan_ids"])],
-                src_mac=pkt_cfg["mac_src_list"][index % len(pkt_cfg["mac_src_list"])],
-                dst_mac=pkt_cfg["mac_dst_list"][index % len(pkt_cfg["mac_dst_list"])],
-                src_ip=pkt_cfg["ipv4_src_list"][index % len(pkt_cfg["ipv4_src_list"])],
-                dst_ip=pkt_cfg["ipv4_dst_list"][index % len(pkt_cfg["ipv4_dst_list"])],
-                src_ipv6=pkt_cfg["ipv6_src_list"][index % len(pkt_cfg["ipv6_src_list"])],
-                dst_ipv6=pkt_cfg["ipv6_dst_list"][index % len(pkt_cfg["ipv6_dst_list"])],
-                tcp_sport=pkt_cfg["tcp_sport_list"][index % len(pkt_cfg["tcp_sport_list"])],
-                tcp_dport=pkt_cfg["tcp_dport_list"][index % len(pkt_cfg["tcp_dport_list"])],
-                tcp_seq=pkt_cfg["tcp_seq_list"][index % len(pkt_cfg["tcp_seq_list"])],
-                udp_sport=pkt_cfg["udp_sport_list"][index % len(pkt_cfg["udp_sport_list"])],
-                udp_dport=pkt_cfg["udp_dport_list"][index % len(pkt_cfg["udp_dport_list"])]
-            )
-            if chosen != chosen_before or frame_type != "Fixed":
-                pkt, chosen_before = build_generic_packet(stream_data, pkt_cfg, **chosen), chosen
-        except Exception as e:
-            logging.error(f"[Generic] build_generic_packet() error: {e}")
-            on_stream_stopped(interface, stream_id, reason="error")
+        to_send = next_batch(build, kinds)
+        if to_send is None:
             return
 
         try:
-            to_send = frames_of(pkt, batch_size)
             # v0.5.380 (audit stream-gen T2): clamp to
             # max_packets-remaining so bounded generic streams
             # don't overshoot by up to `batch_size` at the tail.
@@ -3001,8 +3047,8 @@ def generate_packets(stream_data, interface, stop_event):
             next_batch_time = _next_batch_due(next_batch_time, batch_start_time)
             
             # Log timing info for debugging (only occasionally to avoid spam)
-            if index % (batch_size * 10) == 0:  # Log every 10 batches
-                logging.info(f"[Rate Timing] Batch {index//batch_size}: duration={batch_duration*1000:.2f}ms, target_interval={interval*1000:.2f}ms")
+            if batches % 100 == 0:
+                logging.info(f"[Rate Timing] Batch {batches}: duration={batch_duration*1000:.2f}ms, target_interval={interval*1000:.2f}ms")
                 if batch_duration > interval:
                     logging.warning(f"[Rate Timing] Batch took {batch_duration*1000:.2f}ms which is LONGER than interval {interval*1000:.2f}ms - rate will be lower than target!")
                 # Calculate effective rate
@@ -3010,8 +3056,7 @@ def generate_packets(stream_data, interface, stop_event):
                     effective_pps = batch_size / batch_duration
                     logging.info(f"[Rate Timing] Effective rate for this batch: {effective_pps:.1f} pps (target: {batch_size/interval:.1f} pps)")
 
-        # Increment index AFTER sending the batch (so next iteration uses next MAC/IP/port)
-        index += 1
+        batches += 1
 
         if duration_mode == "Seconds" and time.perf_counter() - start_time >= duration_seconds:
             stop_event.set()

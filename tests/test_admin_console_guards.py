@@ -72,6 +72,7 @@ def test_the_card_of_this_connection_is_protected(server):
     server.host.routes["192.0.2.7"] = "ens2f0"
     assert "ens2f0" in collect_management_ifaces(remote_addr="192.0.2.7")
     # The address the caller connected to answers it without a route.
+    server.host.addresses["10.0.0.6/24"] = "ens2f0"
     assert "ens2f0" in collect_management_ifaces(
         remote_addr="198.51.100.1", local_addr="::ffff:10.0.0.6")
 
@@ -322,7 +323,8 @@ def test_a_forced_bind_of_the_management_card_is_not_saved(server):
     assert saved_binds(server) == []
     # Unbind still knows which driver to give it back to.
     post(server, "/api/dpdk/unbind", {"pci": "0000:01:00.0", **typed})
-    assert server.host.commands[-1][-2:] == ["--kernel-driver", "tg3"]
+    unbound, = [c for c in server.host.commands if "unbind" in c]
+    assert unbound[-2:] == ["--kernel-driver", "tg3"]
 
 
 def test_an_older_saved_bind_of_the_management_card_goes(server):
@@ -470,8 +472,9 @@ def test_unbind_says_when_linux_did_not_get_the_card_back(server):
     server.host.answer(
         server.script, "unbind",
         out="Could not return this card. A server reboot is needed.")
+    server.host.gives_back = ""
     r = post(server, "/api/dpdk/unbind", {"pci": "0000:2b:00.0"})
-    assert r.get_json()["success"] is True       # released clients read this
+    assert (r.status_code, r.get_json()["success"]) == (200, False)
     assert r.get_json()["reboot_needed"] is True
     assert "server reboot" in r.get_json()["message"]
 
@@ -694,6 +697,7 @@ def rdma_tools_missing(server, monkeypatch):
         return cmd[0] == "apt-get"
     server.host.answers.insert(0, (apt_get, 0, ""))
     monkeypatch.setattr(system_deps, "_attempted", False)
+    monkeypatch.setattr(system_deps, "last_problem", "")
     monkeypatch.setattr(system_deps, "_is_killed", lambda: False)
     monkeypatch.setattr(system_deps, "_perftest_installed", lambda: False)
     monkeypatch.setattr(system_deps, "_detect_package_manager",
@@ -707,7 +711,8 @@ def test_the_package_install_at_the_start_counts_as_running(
         server, rdma_tools_missing):
     from utils.system_deps import ensure_rdma_userspace_installed
     ensure_rdma_userspace_installed(turn=server.srv._package_install_turn)
-    assert [d[1:] for d in rdma_tools_missing] == [(409, "BUSY")] * 2
+    # The list of packages, the download and the install.
+    assert [d[1:] for d in rdma_tools_missing] == [(409, "BUSY")] * 3
     assert server.srv._busy()["kind"] == ""
     row = server.client.get("/api/admin/actions").get_json()["actions"][-1]
     assert (row["action"], row["target"], row["caller"]) == (
@@ -730,7 +735,7 @@ def test_the_package_install_at_the_start_waits_for_its_turn(
             srv._job_states()["dpdk"].update(process=None)
     monkeypatch.setattr(srv.time, "sleep", sleep)
     ensure_rdma_userspace_installed(turn=srv._package_install_turn)
-    assert len(waits) == 3 and len(rdma_tools_missing) == 2
+    assert len(waits) == 3 and len(rdma_tools_missing) == 3
 
 
 def test_the_package_install_at_the_start_gives_up_in_the_end(

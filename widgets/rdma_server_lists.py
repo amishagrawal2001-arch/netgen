@@ -15,7 +15,9 @@ from PyQt5.QtWidgets import (
 )
 
 from utils.rdma_results import gid_rows, gid_text, is_number, why_failed
-from widgets.rdma_run import Tinted, answer_error, probe_url, request, tint
+from widgets.rdma_run import (
+    Tinted, answer_error, probe_url, remove_addresses, removal_error, request, tint,
+)
 
 
 class _ServerList(Tinted):
@@ -57,6 +59,15 @@ class _ServerList(Tinted):
         raise NotImplementedError
 
 
+def _when(seconds: Any) -> str:
+    """A time of day, with the date when it is not today."""
+    if not is_number(seconds):
+        return ""
+    when = datetime.fromtimestamp(seconds)
+    return f"{when:%H:%M:%S}" if when.date() == datetime.now().date() \
+        else f"{when:%d %b %H:%M}"
+
+
 # ─────────────────────────────────── devices
 
 
@@ -81,7 +92,8 @@ def _device_lines(d: Dict[str, Any], gids: Dict[Tuple[str, int], Any]) -> List[s
     else:
         lines.append("  HCA caps:  (ibv_devinfo not available — install rdma-core)")
     for p in d.get("ports") or []:
-        rows = gid_rows(gids.get((d.get("name"), p.get("port"))) or p.get("gids"))
+        rows = gid_rows(p.get("gid_table") or gids.get((d.get("name"), p.get("port")))
+                        or p.get("gids"))
         mtu = f"mtu={p['mtu']}B  " if p.get("mtu") else ""
         lines.append(
             f"  port {p.get('port')}  "
@@ -97,9 +109,16 @@ def _device_lines(d: Dict[str, Any], gids: Dict[Tuple[str, int], Any]) -> List[s
     return lines
 
 
+def _address_text(address: Dict[str, Any]) -> str:
+    since = _when(address.get("applied_at"))
+    return (f"{address.get('cidr')} on {address.get('iface')}, "
+            + (f"set {since}" if since else "left behind"))
+
+
 class RdmaDevicesDialog(_ServerList):
     """The RDMA cards of each server, with the index, type and address of each
-    GID: the number that a test wants as GID index."""
+    GID: the number that a test wants as GID index. Test addresses that a
+    client left behind are listed too, and can be removed."""
 
     def __init__(self, servers: Sequence[Tuple[str, str]], parent: Optional[QWidget] = None):
         super().__init__("RDMA Devices", servers, parent)
@@ -116,6 +135,14 @@ class RdmaDevicesDialog(_ServerList):
             view.setFont(mono)
             self._rows.addWidget(view, 1)
             self._views[url] = view
+        self._addresses: Dict[str, List[Dict[str, Any]]] = {}
+        self._remove_btn = QPushButton("Remove test addresses…")
+        self._remove_btn.setToolTip(
+            "Remove the test addresses that netgen has set on these servers.\n"
+            "They stay when a client ends without removing them.")
+        self._remove_btn.setEnabled(False)
+        self._remove_btn.clicked.connect(self._on_remove)
+        self._buttons.insertWidget(0, self._remove_btn)
         self._rows.addLayout(self._buttons)
         self.refresh()
 
@@ -126,7 +153,7 @@ class RdmaDevicesDialog(_ServerList):
             self._ask(url, view)
 
     def _ask(self, url: str, view: QTextEdit) -> None:
-        said = {"devices": "Loading…", "tools": ""}
+        said = {"addresses": "", "devices": "Loading…", "tools": ""}
         gids: Dict[Tuple[str, int], Any] = {}
 
         def show(**new):
@@ -159,10 +186,18 @@ class RdmaDevicesDialog(_ServerList):
             for d in devices:
                 for p in d.get("ports") or []:
                     # Older servers give only the addresses here.
-                    if any(not isinstance(g, dict) for g in p.get("gids") or []):
+                    if not p.get("gid_table") and any(
+                            not isinstance(g, dict) for g in p.get("gids") or []):
                         card = (d.get("name"), p.get("port"))
                         self._get(probe_url((url, *card)), lambda a, e, card=card:
                                   on_probe(card, a, e))
+
+        def on_addresses(data, _error):
+            # Older servers do not tell them.
+            self._addresses[url] = found = data.get("addresses") or []
+            self._remove_btn.setEnabled(any(self._addresses.values()))
+            show(addresses="\n".join(["Test addresses of netgen:"] + [
+                f"  {_address_text(a)}" for a in found]) if found else "")
 
         def on_tools(data, error):
             if error:
@@ -174,7 +209,38 @@ class RdmaDevicesDialog(_ServerList):
                 version = f" {data['version']}" if data.get("version") else ""
                 show(tools=f"[ok] perftest{version} is installed.")
         self._get(f"{url}/api/rdma/devices", on_devices)
+        self._get(f"{url}/api/rdma/test_ifaces/orphans", on_addresses)
         self._get(f"{url}/api/rdma/perftest/installed", on_tools)
+
+    def _on_remove(self) -> None:
+        labels = dict(self._servers)
+        lines = [f"{labels[url]}: {_address_text(a)}"
+                 for url, found in self._addresses.items() for a in found]
+        if QMessageBox.question(
+                self, "Remove test addresses",
+                "Remove these test addresses?\n\n" + "\n".join(lines) + "\n\n"
+                "Someone else may test over them now. Then that test fails.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        # None: those without a record
+        sets = {(url, a.get("state_id")) for url, found in self._addresses.items() for a in found}
+        waiting, errors = len(sets), []
+        self._remove_btn.setEnabled(False)
+
+        def answered(url, data, err):
+            nonlocal waiting
+            waiting -= 1
+            error = removal_error(data, err)
+            if error:
+                errors.append(f"{labels[url]}: {error}")
+            if waiting or sip.isdeleted(self):
+                return
+            if errors:
+                QMessageBox.warning(self, "Remove test addresses",
+                                    "Could not remove all of them: " + "; ".join(errors))
+            self.refresh()
+        for url, state_id in sets:
+            remove_addresses(url, state_id, lambda data, err, url=url: answered(url, data, err))
 
 
 # ─────────────────────────────────── jobs
@@ -188,15 +254,11 @@ def _job_cells(job: Dict[str, Any]) -> List[str]:
     rc = job.get("returncode")
     if job.get("running"):
         state = "running"
-    elif job.get("stopped") or rc == _SIGTERM:
+    elif job.get("stopped") or (rc == _SIGTERM and not str(
+            job.get("error")).startswith("Timed out")):
         state = "stopped"
     else:
         state = "done" if rc == 0 else "failed" if rc is None else f"failed (rc={rc})"
-    started = job.get("started_at")
-    if is_number(started):
-        when = datetime.fromtimestamp(started)
-        started = f"{when:%H:%M:%S}" if when.date() == datetime.now().date() \
-            else f"{when:%d %b %H:%M}"
     values = [(job.get(name), unit) for name, unit in (
         ("final_bw_avg_gbps", "{:g} Gbps"), ("final_msg_rate_mpps", "{:g} Mpps"),
         ("final_lat_avg_us", "avg {:g} µs"), ("final_lat_p99_us", "p99 {:g} µs"))]
@@ -205,7 +267,7 @@ def _job_cells(job: Dict[str, Any]) -> List[str]:
         result = why_failed(job)
     return [str(x) if x not in (None, "") else "-" for x in (
         state, job.get("role"), job.get("test"), job.get("device"),
-        job.get("peer_addr"), job.get("listen_port"), started, result)]
+        job.get("peer_addr"), job.get("listen_port"), _when(job.get("started_at")), result)]
 
 
 class RdmaJobsDialog(_ServerList):

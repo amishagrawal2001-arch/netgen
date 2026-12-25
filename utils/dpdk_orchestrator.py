@@ -643,7 +643,7 @@ _VIRTUAL_NAME_PREFIXES = (
 
 # Mellanox / NVIDIA bifurcated drivers — DPDK's mlx4/mlx5 PMD runs
 # alongside the kernel driver via RDMA verbs. NO vfio-pci bind
-# needed. The dpdk_start.sh script already skips the rebind for
+# needed. The dpdk_bind.sh script already skips the rebind for
 # these; this constant is the GUI's mirror of that policy.
 _BIFURCATED_DRIVERS = frozenset({
     "mlx4_core", "mlx5_core",
@@ -651,7 +651,7 @@ _BIFURCATED_DRIVERS = frozenset({
 # Linux drivers whose cards DPDK cannot use. The server refuses to bind them
 # with the same list (_NO_PMD_DRIVERS in run_tgen_server.py).
 _NO_DPDK_DRIVERS = frozenset({
-    "tg3", "e1000", "e1000e", "e100", "r8169", "atlantic",
+    "tg3", "e1000", "e100", "r8169", "atlantic",
 })
 # PCI vendor ID for Mellanox/NVIDIA — fallback signal when the
 # server's interfaces payload reports the vendor but not the

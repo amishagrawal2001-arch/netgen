@@ -131,11 +131,11 @@ def test_reachability_guard_uses_explicit_same_iface_check():
 
 
 def test_rfc2544_calls_latency_stats_not_snapshot():
-    body = _thread_body()
-    assert "audit latency-1" in body
-    assert "latency = s.stats()" in body
+    """What it says: test_ui_latency_sampler.py"""
+    src = (REPO / "run_tgen_server.py").read_text()
+    assert '["latency"] = sampler.stats()' in src
     # Broken call is gone.
-    assert "latency = s.snapshot()" not in body
+    assert "s.snapshot()" not in _thread_body() and "sampler.snapshot()" not in src
 
 
 # --- Metadata -------------------------------------------------------

@@ -169,9 +169,7 @@ def test_t3_apply_frame_size_uses_seeded_rng():
     """Both random.randint AND random.random call sites now use
     the per-stream RNG, not module-level random."""
     src = _read("utils/generic.py")
-    # Find the Random branch inside _apply_frame_size
-    _idx = src.index("def _apply_frame_size")
-    body = src[_idx:_idx + 5000]
+    body = src[src.index("def next_frame_size"):src.index("def _apply_frame_size")]
     # Uses _rng.randint / _rng.random (not random.randint /
     # random.random). Both must switch.
     assert "_rng.randint(frame_min, frame_max)" in body

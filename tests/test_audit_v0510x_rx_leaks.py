@@ -75,24 +75,19 @@ def test_auto_start_runs_after_duplicate_name_check():
     )
 
 
-def test_auto_start_runs_after_rdma_short_circuit():
+def test_no_receiver_for_an_rdma_stream():
     """RDMA streams use perftest, not L2/L3/L4 packets. Spawning
     rx_worker for an RDMA stream wastes resources (the worker
     captures nothing relevant) and could confuse the stats fold.
-    Must come after the RDMA early-return."""
+    Where it is received is decided before that."""
     auto_start_pos = _SERVER_SRC.find(
         "_maybe_start_dpdk_rx_for_stream(\n                stream_id=stream_id"
     )
-    # The RDMA short-circuit ends with a `continue` after its answer
-    # was added to the list.
-    rdma_return_pos = _SERVER_SRC.find(
-        "else started_streams).append(rdma_result)\n                    continue"
+    receiver_pos = _SERVER_SRC.find(
+        "_engine_or_refusal(stream_data, interface_name, stream_name)"
     )
-    assert rdma_return_pos > 0, "RDMA short-circuit return not found"
-    assert auto_start_pos > rdma_return_pos, (
-        "rx_worker auto-spawn must come AFTER the RDMA short-circuit "
-        "return — RDMA streams shouldn't spawn rx_worker"
-    )
+    assert 0 < receiver_pos < auto_start_pos
+    assert "and not should_use_rdma(stream_data)" in _SERVER_SRC
 
 
 # ─── Audit fix #2: shutdown hook ───

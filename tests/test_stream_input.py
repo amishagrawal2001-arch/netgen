@@ -143,7 +143,7 @@ class TestValidateFrameSizes:
     def test_fixed_out_of_range_fails(self):
         assert validate_frame_sizes(fixed=63, minimum=None, maximum=None,
                                      frame_type="fixed") is not None
-        assert validate_frame_sizes(fixed=1519, minimum=None, maximum=None,
+        assert validate_frame_sizes(fixed=9217, minimum=None, maximum=None,
                                      frame_type="fixed") is not None
 
     def test_random_min_le_max_passes(self):

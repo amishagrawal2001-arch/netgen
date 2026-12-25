@@ -725,13 +725,13 @@ def test_pcap_fields_round_trip(qapp):
     dlg.enable_pcap_checkbox.setChecked(True)
     dlg.pcap_file_path.setText("/tmp/test.pcap")
     dlg.pcap_loop_count.setValue(7)
-    dlg.pcap_rate_mode.setCurrentText("Fixed Delay")
+    dlg.pcap_rate_mode.setCurrentText("As fast as possible")
     saved = dlg.get_stream_details()
     ps = saved.get("pcap_stream", {})
     assert ps.get("pcap_enabled") is True
     assert ps.get("pcap_file_path") == "/tmp/test.pcap"
     assert ps.get("pcap_loop_count") == 7
-    assert ps.get("pcap_rate_mode") == "Fixed Delay"
+    assert ps.get("pcap_rate_mode") == "Line Rate"
     # Reopen with the saved dict — all 4 fields must restore.
     dlg2 = AddStreamDialog(parent=None, stream_data=saved)
     assert dlg2.enable_pcap_checkbox.isChecked(), (
@@ -744,7 +744,7 @@ def test_pcap_fields_round_trip(qapp):
     assert dlg2.pcap_loop_count.value() == 7, (
         "PCAP loop count not restored"
     )
-    assert dlg2.pcap_rate_mode.currentText() == "Fixed Delay", (
+    assert dlg2.pcap_rate_mode.currentText() == "As fast as possible", (
         "PCAP rate mode not restored"
     )
 
@@ -873,22 +873,18 @@ def test_cross_layer_validate_catches_random_frame_min_gt_max(qapp):
     )
 
 
-def test_cross_layer_validate_catches_pcap_with_protocol_stack(qapp):
-    """PCAP Replay transmits the file's frames verbatim — protocol-
-    stack fields are silently ignored. Operators who tick BOTH
-    waste 20 minutes wondering why their custom UDP fields don't
-    show up in the capture. Guard at save time."""
+def test_a_pcap_file_needs_no_answer_about_the_protocols(qapp):
+    """Every new stream has IPv4 and UDP, so a question about a PCAP file
+    beside them would come each time. The PCAP tab says that the file is sent
+    instead."""
     from widgets.stream_dialog import AddStreamDialog
     dlg = AddStreamDialog(parent=None, stream_data={"stream_id": "u"})
     dlg.l2_ethernet.setChecked(True)
     dlg.l3_ipv4.setChecked(True)
     dlg.l4_udp.setChecked(True)
-    if hasattr(dlg, "enable_pcap_checkbox"):
-        dlg.enable_pcap_checkbox.setChecked(True)
-        problems = dlg._validate_cross_layer()
-        assert any("PCAP" in p for p in problems), (
-            f"PCAP + protocol-stack combo not flagged. Got: {problems!r}"
-        )
+    dlg.enable_pcap_checkbox.setChecked(True)
+    assert dlg._validate_cross_layer() == []
+    assert "instead" in dlg.enable_pcap_checkbox.text()
 
 
 def test_refresh_l3_resets_scale_mode_when_leaving_ipv4(qapp):

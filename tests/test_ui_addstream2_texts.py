@@ -35,10 +35,11 @@ def test_the_texts_say_what_is_sent():
     said = texts()
     own = [sent("udp", udp_checksum=one)[UDP].chksum for one in ("0x1234", "0x4321")]
     assert ("not sent" in said["udp"]) == (own[0] == own[1]) == ("right checksum" in said["udp tip"])
-    zeros = b"\xde\xad\xbe\xef" not in bytes(sent("udp"))
-    assert ("only stored" in said["pattern"]) == zeros == ("only stored" in said["payload"])
-    assert sent("icmp")[ICMP].type == 8 and "ping" in said["icmp"]
-    assert ("Over IPv6 the packets are not a ping" in said["icmp"]) == (sent("icmp over ipv6").payload.nh != 58)
+    repeated = bytes(sent("udp"))[42:].startswith(b"\xde\xad\xbe\xef" * 3)
+    assert ("Repeated to the frame size" in said["pattern"]) == repeated == (
+        "Repeated to the frame size" in said["payload"])
+    assert sent("icmp")[ICMP].type == 8 and sent("icmp over ipv6").payload.nh == 58
+    assert "ping" in said["icmp"] and "ICMPv6 over IPv6" in said["icmp"]
 
 
 def test_a_dhcpv6_preset_sends_a_solicit():

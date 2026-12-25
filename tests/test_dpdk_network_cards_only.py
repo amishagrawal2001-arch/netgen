@@ -200,21 +200,6 @@ def test_a_device_that_a_program_holds_is_not_called_free(machine):
     assert "✓" not in r.stdout
 
 
-@pytest.mark.parametrize("call", ["bind_vfio", "revert_kernel"])
-def test_the_start_script_touches_only_network_cards(machine, call):
-    devbind = machine / "usertools/dpdk-devbind.py"
-    devbind.parent.mkdir()
-    devbind.write_text("")
-    devbind.chmod(0o755)
-    r, commands = script(
-        machine, f"BDF={DISK} IFACE= KERNEL_DRIVER= DPDK_DIR={machine}; "
-        f"{call}", "dpdk_start.sh")
-    assert (r.returncode, commands) == (1, []), r.stdout + r.stderr
-    assert "is not a network card" in r.stdout
-    assert driver(machine) == "nvme"
-    assert (machine / "sys/bus/pci/drivers/nvme/unbind").read_text() == ""
-
-
 # ---- after a reboot ----
 
 @pytest.fixture
@@ -267,7 +252,7 @@ def boot(monkeypatch, tmp_path):
 
 def test_a_saved_address_that_is_a_disk_now_is_left_alone(boot):
     r = boot.run(**{DISK: NVME, CARD: "0x020000\n"})
-    assert r.bound == [f"--bind=vfio-pci {CARD}"]
+    assert r.bound == [f"--force --bind=vfio-pci {CARD}"]
     assert r.kept == [CARD] and r.code == 0
     assert f"{DISK} (not a network card)" in r.said
 
@@ -275,7 +260,7 @@ def test_a_saved_address_that_is_a_disk_now_is_left_alone(boot):
 @pytest.mark.parametrize("kind", [None, ""])
 def test_a_saved_address_that_can_not_be_checked_is_left_alone(boot, kind):
     r = boot.run(**{DISK: kind, CARD: "0x020000\n"})
-    assert r.bound == [f"--bind=vfio-pci {CARD}"]
+    assert r.bound == [f"--force --bind=vfio-pci {CARD}"]
     assert r.kept == [DISK, CARD], "it can be a card at the next start"
     assert f"{DISK} (could not check" in r.said
 
@@ -283,14 +268,14 @@ def test_a_saved_address_that_can_not_be_checked_is_left_alone(boot, kind):
 @pytest.mark.parametrize("kind", ["0x020000\n", "0x020700\n"])
 def test_a_saved_nvidia_card_stays_with_linux(boot, kind):
     r = boot.run(**{DISK: kind, CARD: "0x020000\n"}, vendor="0x15b3\n")
-    assert r.bound == [f"--bind=vfio-pci {CARD}"]
+    assert r.bound == [f"--force --bind=vfio-pci {CARD}"]
     assert r.kept == [CARD] and r.code == 0
     assert f"{DISK} (DPDK uses NVIDIA cards with their Linux driver)" in r.said
 
 
 def test_a_saved_card_whose_maker_is_not_known_is_left_alone(boot):
     r = boot.run(**{DISK: "0x020000\n", CARD: "0x020000\n"}, vendor=None)
-    assert r.bound == [f"--bind=vfio-pci {CARD}"] and r.kept == [DISK, CARD]
+    assert r.bound == [f"--force --bind=vfio-pci {CARD}"] and r.kept == [DISK, CARD]
 
 
 def test_the_program_of_an_older_version_is_replaced(boot):

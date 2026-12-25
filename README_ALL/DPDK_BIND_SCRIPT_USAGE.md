@@ -2,13 +2,14 @@
 
 ## Overview
 
-`dpdk_bind.sh` is a standalone script for binding and unbinding NICs to/from DPDK drivers. It replaces the binding functionality from `dpdk_start.sh` and provides a cleaner, more focused interface.
+`dpdk_bind.sh` is a standalone script for binding and unbinding NICs to/from DPDK drivers. The client and the admin page use it too.
 
 ## Features
 
 - ✅ **Vendor-aware**: Automatically detects NIC vendor (NVIDIA, Broadcom, Intel, AMD)
 - ✅ **Smart binding**: Handles vendor-specific requirements (e.g., Mellanox doesn't need binding)
-- ✅ **Safety checks**: Warns about active routes before binding
+- ✅ **Safety checks**: Refuses a card that is in use, and the card with the way to this server
+- ✅ **Nothing half done**: When a bind fails, Linux gets the card back with its addresses and routes
 - ✅ **Auto-detection**: Automatically detects kernel drivers for unbinding
 - ✅ **User-friendly**: Clear status display with NIC-to-interface mapping
 
@@ -35,17 +36,18 @@ sudo ./dpdk_bind.sh show
 # Basic binding
 sudo ./dpdk_bind.sh bind 0000:8a:00.0
 
-# Force binding (ignore active routes)
+# Go on although the card has addresses, VLANs, a bond or routes. They are gone then
 sudo ./dpdk_bind.sh bind 0000:8a:00.0 --force
 ```
 
 **What it does:**
 - Detects NIC vendor
 - Warns if Mellanox (no binding needed)
-- Checks for active routes
-- Brings interface down
-- Unbinds from kernel driver
-- Binds to vfio-pci
+- Refuses the card with the way to this server (its default route or an SSH session), also with `--force`. The admin page can do that after a question
+- Refuses a card that is in use, unless you give `--force`
+- Checks the IOMMU group and loads vfio-pci before it touches the card
+- Brings interface down, unbinds from kernel driver, binds to vfio-pci
+- Gives the card back to Linux when that fails, with its addresses, routes and MTU. It names what is lost, such as a VLAN
 
 ### Unbind NIC from DPDK
 
@@ -61,7 +63,7 @@ sudo ./dpdk_bind.sh unbind 0000:8a:00.0 --kernel-driver bnxt_en
 - Detects current driver
 - Unbinds from vfio-pci
 - Loads kernel driver
-- Binds to kernel driver
+- Binds to kernel driver, and ends with an error when Linux did not take the card back
 - Brings interface up
 
 ## Examples
@@ -108,20 +110,17 @@ Output:
 [✓] NIC bound to vfio-pci successfully
 ```
 
-### Example 3: Bind with Force (Active Routes)
+### Example 3: Bind a Card That Is in Use
 
 ```bash
-sudo ./dpdk_bind.sh bind 0000:8a:00.0 --force
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
 ```
 
 Output:
 ```
 [INFO] Binding 0000:8a:00.0 (Broadcom) to DPDK...
-[!] Interface ens5np0 has active routes
-[!] Force binding despite active routes...
-[INFO] Bringing interface ens5np0 down...
-...
-[✓] NIC bound to vfio-pci successfully
+[✗] ens5np0 is in use: address 192.0.2.10/24. All of it is gone when DPDK takes the card. Nothing was changed.
+[INFO] Remove it first, or use --force to go on
 ```
 
 ### Example 4: Unbind NIC
@@ -161,32 +160,21 @@ Output:
 |---------|-------------|
 | `status` or `show` | Show NIC status and bindings |
 | `bind <PCI>` | Bind NIC to DPDK (vfio-pci) |
-| `bind <PCI> --force` | Force bind (ignore active routes) |
+| `bind <PCI> --force` | Bind although the card is in use |
 | `unbind <PCI>` | Unbind NIC (return to kernel driver) |
 | `unbind <PCI> --kernel-driver <drv>` | Unbind with specific kernel driver |
 
 ## Integration with install_dpdk.sh
 
-The `install_dpdk.sh` script uses `dpdk_bind.sh` for Step 8 (NIC Binding). You can also use `dpdk_bind.sh` independently after installation.
-
-## Comparison: dpdk_bind.sh vs dpdk_start.sh
-
-| Feature | dpdk_bind.sh | dpdk_start.sh |
-|---------|--------------|---------------|
-| **Purpose** | NIC binding/unbinding only | Full DPDK setup (deps, build, bind, test) |
-| **Focus** | Single responsibility | Multiple responsibilities |
-| **Vendor detection** | ✅ Yes | ✅ Yes |
-| **Status display** | ✅ Enhanced | ✅ Basic |
-| **Standalone** | ✅ Yes | ✅ Yes |
-| **Used by install_dpdk.sh** | ✅ Yes (Step 8) | ❌ No longer needed |
+Run by hand, `install_dpdk.sh` offers to bind a card and uses `dpdk_bind.sh` for it. With `--auto` it binds none.
 
 ## Troubleshooting
 
-### Issue: Binding fails with "active routes"
+### Issue: Binding fails with "is in use"
 
 **Solution:**
 ```bash
-# Remove routes first, or use --force
+# Remove what the message names first, or go on without it
 sudo ./dpdk_bind.sh bind 0000:8a:00.0 --force
 ```
 
@@ -210,7 +198,7 @@ sudo modprobe vfio-pci
 
 - **All operations require root/sudo**
 - **Mellanox NICs**: No binding needed - script will detect and skip
-- **Active routes**: Script warns before binding - use `--force` to override
+- **A card in use**: refused - use `--force` to override
 - **Kernel driver**: Auto-detected, but can be specified explicitly
 
 

@@ -40,7 +40,7 @@ from utils.dpdk_orchestrator import (
     set_hugepages, status_error, too_few_hugepages, why_not_usable,
 )
 from widgets.dpdk_cards import (
-    ask_to_bind, card_name, choose_card, color, colored,
+    ask_to_bind, ask_to_go_on, card_name, choose_card, color, colored,
 )
 
 
@@ -769,18 +769,26 @@ class _RunPage(QWizardPage):
             self._advance()
             return
 
+        self._send_bind()
+
+    def _send_bind(self, **more):
+        """``more``: force=True after the user was asked."""
         Worker = _api_worker()
         w = Worker(
             method="POST",
             url=f"{self._server_url}/api/dpdk/bind",
-            json=action.body,
+            json={**self._actions[self._step_idx].body, **more},
             timeout=60,
         )
-        w.done.connect(self._on_bind_done)
+        w.done.connect(
+            lambda data, err: self._on_bind_done(data, err, **more))
         self._workers.append(w)
         w.start()
 
-    def _on_bind_done(self, data, err):
+    def _on_bind_done(self, data, err, force=False):
+        if not force and ask_to_go_on(self, self._bound_iface, data):
+            self._send_bind(force=True)
+            return
         # The next try asks for the card again.
         self._picked = None
         error = answer_error(data, err)
@@ -792,6 +800,8 @@ class _RunPage(QWizardPage):
             return
         self._used_card = {**(self._used_card or {}),
                            "name": self._bound_iface, "driver": "vfio-pci"}
+        if data.get("warning"):
+            self._notes.append(data["warning"])
         self._step_ok(f"bound {self._bound_iface}")
         self._step_idx += 1
         self._advance()
@@ -867,7 +877,7 @@ class _DonePage(QWizardPage):
                 f"<p>To start sending traffic, you can either:</p>"
                 f"<ul>"
                 f"<li>Open the Streams tab, add a stream on this NIC, "
-                f"tick <i>Use DPDK</i>, and click ▶ Start.</li>"
+                f"choose <i>Send with: DPDK</i> on its Engine tab, and click ▶ Start.</li>"
                 f"<li>Or use <b>Tools → DPDK → Blast a Flow…</b> for "
                 f"a one-click test flow of 1500-byte UDP packets at line rate.</li>"
                 f"</ul>"

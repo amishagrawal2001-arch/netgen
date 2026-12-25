@@ -217,8 +217,9 @@ def show_stream_stats(status: Optional[str] = "Running", tg_id: Optional[int] = 
         status_str = stream.get("status", "Unknown")
         tx_count = stream.get("tx_count", 0)
         rx_count = stream.get("rx_count", 0)
-        tx_rate = stream.get("tx_rate", 0.0)
-        rx_rate = stream.get("rx_rate", 0.0)
+        # None: nobody knows it now, as for a DPDK receiver that has not counted yet
+        tx_rate, rx_rate = ("-" if rate is None else f"{rate:.2f} pps"
+                            for rate in (stream.get("tx_rate", 0.0), stream.get("rx_rate", 0.0)))
         flow_tracking = stream.get("flow_tracking_enabled", False)
         started_at = stream.get("started_at", "N/A")
         updated_at = stream.get("updated_at", "N/A")
@@ -233,8 +234,8 @@ def show_stream_stats(status: Optional[str] = "Running", tg_id: Optional[int] = 
         print(f"   Flow Tracking: {'Enabled' if flow_tracking else 'Disabled'}")
         print(f"   TX Count: {tx_count}")
         print(f"   RX Count: {rx_count}")
-        print(f"   TX Rate: {tx_rate:.2f} pps")
-        print(f"   RX Rate: {rx_rate:.2f} pps")
+        print(f"   TX Rate: {tx_rate}")
+        print(f"   RX Rate: {rx_rate}")
         
         # Show internal fields for debugging rate calculation
         last_tx_count = stream.get("last_tx_count")

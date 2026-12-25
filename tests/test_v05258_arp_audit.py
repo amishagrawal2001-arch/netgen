@@ -61,14 +61,13 @@ def test_arp_vrf_prefix_returns_empty_on_no_device_id():
 
 
 def test_arp_vlan_tpid_applied_to_ether_type():
-    assert "audit ARP-2" in ARP
-    # The Dot1Q wrap must pass type=vlan_tpid to Ether(...).
-    assert "Ether(src=eth_src, dst=eth_dst, type=vlan_tpid)" in ARP
+    from utils.arp import generate_arp_packet
 
-
-def test_arp_untagged_ether_type_still_arp():
-    """Non-VLAN branch keeps type=0x0806 (ARP EtherType)."""
-    assert "Ether(src=eth_src, dst=eth_dst, type=0x0806)" in ARP
+    def begins(**more):
+        return bytes(generate_arp_packet({"L3": "ARP", "protocol_data": {
+            "vlan": {"vlan_id": "10", "vlan_tpid": "0x88A8"}}, **more}))[12:18].hex()
+    assert begins(VLAN="Tagged") == "88a8000a0806"
+    assert begins(VLAN="Untagged")[:4] == "0806"
 
 
 # --- ARP-3: Request hwdst zeros per RFC 826 ------------------------

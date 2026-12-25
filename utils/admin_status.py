@@ -14,6 +14,8 @@ import threading
 import time
 from datetime import datetime
 
+from utils import grub_iommu
+
 SYS_IOMMU = "/sys/class/iommu"
 PROC_CMDLINE = "/proc/cmdline"
 PROC_CPUINFO = "/proc/cpuinfo"
@@ -140,7 +142,8 @@ def iommu_state():
     option does nothing while the BIOS has it off.
     """
     cmdline = _read(PROC_CMDLINE).strip()
-    asked = bool(re.search(r"\b(intel|amd)_iommu=on\b", cmdline))
+    asked = any(grub_iommu.in_effect(cmdline.split(), f"{cpu}_iommu=on")
+                for cpu in ("intel", "amd"))
     try:
         enabled = bool(os.listdir(SYS_IOMMU))
     except OSError:
@@ -501,6 +504,10 @@ def _dpdk_problems(health):
         yield "warn", (f"DPDK {dpdk.get('version')} is installed, but netgen "
                        f"is made for {dpdk.get('target_version')}. If DPDK "
                        f"streams do not start, run Install DPDK again.")
+    if dpdk.get("old_programs"):
+        yield "warn", ("The DPDK programs of netgen on this server are from an "
+                       "older version. DPDK streams run, but some faults of that "
+                       "version stay. Rebuild DPDK.")
 
 
 # Linux drivers of network cards that can do RDMA. A card is known by them
@@ -518,6 +525,8 @@ def can_do_rdma(cards, hca_count=0):
 
 
 def _rdma_problems(rdma):
+    if rdma.get("install_problem"):
+        yield "warn", rdma["install_problem"]
     # Without a card for it RDMA is not used, whatever is installed.
     if not rdma.get("perftest_installed") or not rdma.get("usable", True):
         return

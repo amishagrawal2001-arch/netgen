@@ -47,10 +47,10 @@ The DPDK installation script supports the following major NIC vendors:
 **Example:**
 ```bash
 # Bind to DPDK
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
 
 # Revert to kernel driver
-sudo ./dpdk_start.sh --action revert --bdf 0000:8a:00.0
+sudo ./dpdk_bind.sh unbind 0000:8a:00.0
 ```
 
 ### Intel (Vendor ID: 8086)
@@ -76,10 +76,10 @@ sudo ./dpdk_start.sh --action revert --bdf 0000:8a:00.0
 **Example:**
 ```bash
 # Bind to DPDK
-sudo ./dpdk_start.sh --action bind --bdf 0000:01:00.0
+sudo ./dpdk_bind.sh bind 0000:01:00.0
 
 # Revert to kernel driver (auto-detected or specify)
-sudo ./dpdk_start.sh --action revert --bdf 0000:01:00.0 --kernel-driver ice
+sudo ./dpdk_bind.sh unbind 0000:01:00.0 --kernel-driver ice
 ```
 
 ### AMD (Vendor IDs: 1022, 1023, 1002)
@@ -96,10 +96,10 @@ sudo ./dpdk_start.sh --action revert --bdf 0000:01:00.0 --kernel-driver ice
 **Example:**
 ```bash
 # Bind to DPDK
-sudo ./dpdk_start.sh --action bind --bdf 0000:03:00.0
+sudo ./dpdk_bind.sh bind 0000:03:00.0
 
 # Revert to kernel driver
-sudo ./dpdk_start.sh --action revert --bdf 0000:03:00.0
+sudo ./dpdk_bind.sh unbind 0000:03:00.0
 ```
 
 ## Installation Script Behavior
@@ -163,7 +163,7 @@ ls -l /sys/bus/pci/devices/0000:8a:00.0/driver
 
 **Solution:**
 - Ensure IOMMU is enabled in BIOS/UEFI
-- Check if interface has active routes (use `--force-bind` if needed)
+- Read what the script says is on the card: remove it, or use `--force`
 - Verify kernel driver is not in use
 
 ### Issue: DPDK doesn't work after binding

@@ -153,6 +153,18 @@ def ask(parent, title: str, text: str, more: str, yes: str,
     return box.clickedButton() is go_on
 
 
+def ask_to_go_on(parent, name: str, answer) -> bool:
+    """The server did not bind a card that is in use. True when the user wants
+    that all the same: the request then goes out again with "force"."""
+    answer = answer or {}
+    if answer.get("_status_code") != 409 or not answer.get("can_force") \
+            or answer.get("code") != "BIND_UNSAFE":
+        return False
+    return ask(parent, "The Card Is in Use",
+               f"<b>{html.escape(name)} was not bound.</b>",
+               f"{answer.get('error')}\n\nBind it anyway?", "Bind anyway")
+
+
 def ask_to_bind(parent, card: dict, way_back: str) -> bool:
     """Before a card is taken from Linux. ``way_back`` says how to undo it."""
     name = card_name(card)

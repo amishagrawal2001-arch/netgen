@@ -120,15 +120,12 @@ def test_help_dialog_includes_state_filter_hint():
     assert "INIT" in cls or "RTR" in cls
 
 
-def test_help_dialog_includes_perftest_verbose_hint():
-    """Section 4: perftest's own `-v` flag via the perf_extra
-    escape hatch. Operators who want QP-by-QP introspection
-    from perftest itself need to know this exists."""
+def test_help_dialog_tells_where_perftest_prints_the_qpns():
+    """Section 4: perftest prints a line per QP. `-v` is no option
+    that the server takes, and it does not print more."""
     cls = _extract_class(SRC, "_QpVerifyHelpDialog")
-    assert "perf_extra" in cls
-    # The `-v` lives inside an embedded JSON literal in a curl
-    # command, so it shows up backslash-escaped in source.
-    assert '\\"-v\\"' in cls or '"-v"' in cls
+    assert "stdout_tail" in cls and "local address" in cls
+    assert "perf_extra" not in cls
 
 
 def test_help_dialog_includes_phy_counter_cross_check():

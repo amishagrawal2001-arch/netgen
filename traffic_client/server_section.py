@@ -17,6 +17,8 @@ from PyQt5.QtCore import QItemSelectionModel, QModelIndex, QPointF, QRectF, Qt, 
 
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
+from utils.pcap import settings_of
+from utils.stream_hints import duration_of, rate_of
 from utils.stream_ports import rx_of, why_no_loss
 from utils.table_filter_bar import make_filter_line
 from utils.table_look import ROW_HEIGHT, add_line, set_table_look
@@ -1083,10 +1085,11 @@ class TrafficGenClientServerSection():
             # without touching its conditional structure.
             search_term = ""
 
-            self.stream_table.setColumnCount(16)
+            self.stream_table.setColumnCount(17)
             self.stream_table.setHorizontalHeaderLabels([
                 "Status", "Interface", "Name", "Enabled", "Details", "Frame Type",
-                "Min Size", "Max Size", "Fixed Size", "L1", "VLAN", "L2", "L3", "L4", "RX Port", "Flow Tracking"
+                "Min Size", "Max Size", "Fixed Size", "Rate", "VLAN", "L2", "L3", "L4", "RX Port", "Flow Tracking",
+                "Duration"
             ])
 
             # Step 1: Get selected ports (if any)
@@ -1271,14 +1274,17 @@ class TrafficGenClientServerSection():
                     # (4–13) Protocol fields
                     column_keys = [
                         "details", "frame_type", "frame_min", "frame_max", "frame_size",
-                        "L1", "VLAN", "L2", "L3", "L4"
+                        "rate", "VLAN", "L2", "L3", "L4"
                     ]
                     protocol_data = stream.get("protocol_data", {}) or {}
+                    recorded = settings_of(stream)
                     
                     for offset, key in enumerate(column_keys):
                         # Read from protocol_selection first, fallback to top-level stream
                         value = ps.get(key) or stream.get(key, "")
                         col_index = 4 + offset
+                        if key == "rate":
+                            value = rate_of(stream)
 
                         # v0.2.78: SR-MPLS badge on the Details cell —
                         # operator can spot MPLS streams in the table
@@ -1435,7 +1441,12 @@ class TrafficGenClientServerSection():
                             ps.get("frame_type") or stream.get("frame_type") or "Fixed"
                         )
                         cell_disabled = False
-                        if current_frame_type == "Fixed" and key in ("frame_min", "frame_max"):
+                        why_not = f"Not applicable when Frame Type is {current_frame_type}"
+                        if recorded and key not in ("details", "rate"):
+                            value = "PCAP file" if key == "frame_type" else "—"
+                            cell_disabled = True
+                            why_not = "The frames of the PCAP file are sent as they are"
+                        elif current_frame_type == "Fixed" and key in ("frame_min", "frame_max"):
                             value = "—"
                             cell_disabled = True
                         elif current_frame_type in ("Random", "IMIX") and key == "frame_size":
@@ -1453,9 +1464,7 @@ class TrafficGenClientServerSection():
                             # rejects the resulting int. Just set the bits we want.
                             item.setFlags(Qt.ItemIsEnabled)
                             item.setForeground(QColor("#9ca3af"))
-                            item.setToolTip(
-                                f"Not applicable when Frame Type is {current_frame_type}"
-                            )
+                            item.setToolTip(why_not)
                         else:
                             # Read-only fields
                             item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -1476,7 +1485,7 @@ class TrafficGenClientServerSection():
                         flow_flag = ps.get("flow_tracking_enabled", False)
                     # Where nothing can be counted it says No, and the stream
                     # keeps the choice for another RX port.
-                    no_loss = why_no_loss(port, rx_of(stream, port))
+                    no_loss = why_no_loss(port, rx_of(stream, port), stream)
                     flow_combo.setToolTip(no_loss)
                     flow_combo.setEnabled(not no_loss)
                     # Block signals while setting initial value to prevent handler from firing during refresh
@@ -1488,6 +1497,11 @@ class TrafficGenClientServerSection():
                         partial(self.handle_flow_tracking_change, row=row_count, port=port)
                     )
                     self.stream_table.setCellWidget(row_count, 15, flow_combo)
+
+                    # (16) Duration (read-only)
+                    ends = QTableWidgetItem(duration_of(stream))
+                    ends.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    self.stream_table.setItem(row_count, 16, ends)
 
                     row_count += 1
 

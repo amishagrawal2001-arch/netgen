@@ -1,8 +1,9 @@
 # DPDK Quickstart & UDP TX Worker (mlx5/bnxt) — **Thor2 Ready**
 
-This repo contains two helper scripts that get you from **bare host → line‑rate packets** quickly on Mellanox/NVIDIA (mlx5) and Broadcom NetXtreme‑E/**Thor2** (bnxt) NICs:
+This repo contains helper scripts that get you from **bare host → line‑rate packets** quickly on Mellanox/NVIDIA (mlx5) and Broadcom NetXtreme‑E/**Thor2** (bnxt) NICs:
 
-- **`dpdk_start.sh`** — bring‑up helper: deps, build, (safe) bind, hugepages, and `testpmd` smoke test.  
+- **`install_dpdk.sh`** — installs DPDK, the traffic programs and hugepages.
+- **`dpdk_bind.sh`** — hands a card to DPDK and gives it back to Linux.  
   *Special case:* it **skips vfio** automatically for Mellanox (vendor **15b3**) because DPDK’s `mlx5` PMD works **with the kernel driver** (`mlx5_core`).  
   For Broadcom/Thor2 (vendor **14e4**), it binds to **`vfio-pci`** (with safety checks).
 - **`build_tx_worker.sh`** — emits and builds a fast-path **UDP traffic generator** (`tx_worker`) against your system DPDK or a provided DPDK build tree.
@@ -12,7 +13,7 @@ This repo contains two helper scripts that get you from **bare host → line‑r
   - Burst‑paced PPS targeting with partial‑burst safety
   - Payload tag `"[<stream-id>#<seq>]"` for easy RX correlation
 
-Both scripts are **Thor2‑aware**. Thor/Thor2 == Broadcom NetXtreme‑E (bnxt).
+They are **Thor2‑aware**. Thor/Thor2 == Broadcom NetXtreme‑E (bnxt).
 
 ---
 
@@ -30,7 +31,7 @@ Both scripts are **Thor2‑aware**. Thor/Thor2 == Broadcom NetXtreme‑E (bnxt).
 
 ## What the scripts install (and what they don’t)
 
-### Automatically installed (when you pass `--install-deps` to the builder; or `--action deps` on the starter)
+### Automatically installed (when you pass `--install-deps` to the builder; or run `install_dpdk.sh`)
 
 **Base build & runtime**
 - Build tools: `build-essential` (or distro “Development Tools”), `meson`, `ninja-build`, `pkg-config`
@@ -42,7 +43,7 @@ Both scripts are **Thor2‑aware**. Thor/Thor2 == Broadcom NetXtreme‑E (bnxt).
 - No vfio bind. The script keeps **`mlx5_core`** loaded and tells you to run with **`-a <BDF>`**.
 
 **bnxt / Broadcom Thor/Thor2 (vendor 14e4)**
-- Uses **`vfio-pci`** for DPDK. Script ensures IOMMU hint and unloads conflicting `bnxt_re` (RoCE) if present.
+- Uses **`vfio-pci`** for DPDK. It needs the IOMMU of the server.
 - (Optional) BNXT‑only PMD pack via `build_tx_worker.sh --prepare-bnxt` to avoid mlx5 plugin tangles on mixed hosts.
 
 ### **Not** installed/changed automatically (you might need to do this once)
@@ -66,7 +67,8 @@ Both scripts are **Thor2‑aware**. Thor/Thor2 == Broadcom NetXtreme‑E (bnxt).
 ## Layout
 
 ```
-dpdk_start.sh        # DPDK bring-up & test helper (mlx5/bnxt-safe)
+install_dpdk.sh      # Installs DPDK, the traffic programs and hugepages
+dpdk_bind.sh         # Hands cards to DPDK and back to Linux
 build_tx_worker.sh   # Emits + builds ./tx_worker/tx_worker (fast UDP generator)
 tx_worker/           # Created on first build; contains source, meson.build, build/
 ```
@@ -78,60 +80,37 @@ tx_worker/           # Created on first build; contains source, meson.build, bui
 ### A) Mellanox/NVIDIA (mlx5, vendor 15b3) — **NO vfio**
 ```bash
 # Show status
-sudo ./dpdk_start.sh --show
-
-# Allocate hugepages on the NIC’s NUMA node and print a testpmd line
-sudo ./dpdk_start.sh --action bind --bdf 0000:b5:00.0   # will SKIP vfio, prep hugepages
+sudo ./dpdk_bind.sh status
 
 # Interactive testpmd
-sudo ~/SURAJ/dpdk/build/app/dpdk-testpmd -l 1-2 -n 4 -a 0000:b5:00.0 -- --interactive
+sudo dpdk-testpmd -l 1-2 -n 4 -a 0000:b5:00.0 -- --interactive
 testpmd> show device info all
 testpmd> start tx_first 1
 ```
 
 ### B) Broadcom NetXtreme‑E / **Thor2** (bnxt, vendor 14e4) — **vfio-pci**
 ```bash
-# Bind to vfio-pci + hugepages + suggested testpmd line
-sudo ./dpdk_start.sh --action bind --bdf 0000:22:00.0
+# Bind to vfio-pci
+sudo ./dpdk_bind.sh bind 0000:22:00.0
 
 # Smoke test (non-interactive txonly)
-sudo ~/SURAJ/dpdk/build/app/dpdk-testpmd -l 1-2 -n 4 -a 0000:22:00.0 -- \
+sudo dpdk-testpmd -l 1-2 -n 4 -a 0000:22:00.0 -- \
   --port-topology=chained --rxd=2048 --txd=2048 --rxq=2 --txq=2 --nb-cores=2 \
   --forward-mode=txonly --auto-start --txpkts=64 --burst=256
 ```
 
 ---
 
-## `dpdk_start.sh` — Usage
+## `dpdk_bind.sh` — Usage
 
 ```bash
-sudo ./dpdk_start.sh --help
-
---action X             all|deps|build|bind|huge|test|revert|show (default: all)
---dpdk-dir DIR         DPDK repo/build (default: ~/SURAJ/dpdk)
---bdf BDF              PCI address (0000:BB:DD.F)   # or --iface IFACE
---cores LIST|auto      EAL core list (testpmd)      # default auto
---rxq/--txq N          Rx/Tx queues (testpmd)       # default 2/2
---nb-cores N           testpmd workers              # default 2
---txpkts N             testpmd --txpkts             # default 1518
---burst N              testpmd --burst              # default 256
---hugepages-2mb N      Allocate 2MB pages (default 1024)
---force-mgmt           Allow binding default-route NIC (not recommended)
---force-bind           Force vfio bind if routes still reference the iface
---kernel-driver MOD    Revert: explicitly pick module (mlx5_core, bnxt_en, ...)
---no-build             Skip auto-build of DPDK
---show                 Show device lists (kernel, DPDK-bound, mlx5-usable)
+sudo ./dpdk_bind.sh status                 # cards, names and drivers
+sudo ./dpdk_bind.sh bind 0000:22:00.0
+sudo ./dpdk_bind.sh unbind 0000:22:00.0
+sudo ./dpdk_bind.sh --help
 ```
 
-**Special-casing**  
-- Vendor **15b3** (mlx5): **skips vfio**, prints “use `-a <BDF>`”, and (optionally) preps hugepages.
-- Vendor **14e4** (bnxt/Thor2): **binds to `vfio-pci`**, unloads `bnxt_re`, and warns if the interface still has routes.
-
-**Handy views**  
-```bash
-sudo ./dpdk_start.sh --show        # Kernel devices + sysfs summary
-sudo ./dpdk_start.sh --show-bound  # Explicit list of vfio-bound and mlx5-usable ports
-```
+More in [DPDK_BIND_SCRIPT_USAGE.md](DPDK_BIND_SCRIPT_USAGE.md).
 
 ---
 
@@ -182,7 +161,7 @@ sudo ./tx_worker/build/tx_worker -l 1-2 -n 4 -a 0000:22:00.0 -- \
 
 ## Building DPDK (if you don’t have it yet)
 
-`dpdk_start.sh --action build` can clone + build into `~/SURAJ/dpdk`.
+`sudo ./install_dpdk.sh` can clone + build it.
 
 Manual:
 ```bash
@@ -247,10 +226,10 @@ source scripts/env.sh
 
 - **“No DPDK ports.”**  
   For mlx5, ensure the NIC is present and **do not** bind to vfio. Run with `-a <BDF>`.  
-  For bnxt/Thor2, ensure **IOMMU on** and device **bound to vfio-pci** (`--show-bound`).
+  For bnxt/Thor2, ensure **IOMMU on** and device **bound to vfio-pci** (`dpdk_bind.sh status`).
 
-- **Interface is still routing.**  
-  `dpdk_start.sh` refuses to bind if routes reference the iface (safety). Re‑run with `--force-bind` **or** clear routes.
+- **“… is in use”.**  
+  `dpdk_bind.sh` refuses a card with an address, a VLAN, a bond or a route. Remove them, **or** re‑run with `--force`; they are gone then. The card with the way to the server is always refused.
 
 - **Hugepages**  
   If allocation fails, pre‑create and mount:
@@ -278,8 +257,8 @@ source scripts/env.sh
 
 ## FAQ
 
-**Q: What’s the difference between `dpdk_start.sh` and `build_tx_worker.sh`?**  
-- `dpdk_start.sh` = **environment bring‑up** (deps, DPDK build, safe bind policy, hugepages, `testpmd`).  
+**Q: What’s the difference between `install_dpdk.sh` and `build_tx_worker.sh`?**  
+- `install_dpdk.sh` = **environment bring‑up** (packages, DPDK build, workers, hugepages).  
 - `build_tx_worker.sh` = **build the traffic generator** (`tx_worker`) and optional BNXT‑only PMD pack.
 
 **Q: Can I reuse a prebuilt DPDK and `tx_worker` on all servers?**  

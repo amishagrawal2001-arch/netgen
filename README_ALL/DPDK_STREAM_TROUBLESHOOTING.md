@@ -121,10 +121,7 @@ When `tx_worker` fails, it returns an exit code. Here's what they mean:
    grep HugePages /proc/meminfo
    ```
 
-2. Or use the client UI:
-   - DPDK Menu → Configure Hugepages
-   - Enter number of pages (e.g., 4096)
-   - Click OK
+2. Or use the admin page of the server. Enter the number of pages (e.g., 4096)
 
 ---
 
@@ -182,7 +179,7 @@ When `tx_worker` fails, it returns an exit code. Here's what they mean:
 
 4. **Check IOMMU:**
    - IOMMU must be enabled for vfio-pci
-   - Use client UI: DPDK Menu → Configure IOMMU
+   - Use client UI: Tools > DPDK > Setup DPDK
    - Or check: `dmesg | grep -i iommu`
 
 ---

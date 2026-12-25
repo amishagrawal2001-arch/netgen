@@ -7,6 +7,7 @@ import requests
 import logging
 import time as _time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 from widgets.empty_state_overlay import EmptyStateOverlay
 
@@ -159,6 +160,9 @@ class StreamLoss:
         self.rate = 0.0         # the highest one of the last looks
         self.value = self.NOT_YET
         self.too_slow = False   # packets came that the receiver has not seen
+        self.left_out = None    # so many since the start, None: not known
+        self.lost = 0           # packets that were not received for sure
+        self.low = None         # at least so many % are lost, when that is known
 
     @staticmethod
     def numbers(stream, start=None):
@@ -196,17 +200,32 @@ class StreamLoss:
                 self.value = self._exact(*numbers)
         elif tx > 0:
             self.value = self._ended(tx, tx - rx, missing, ahead)
+            self.lost = 0 if ahead else max(0, missing)
         self.asked_at, self.tx, self.rx = asked_at, tx, max(rx, self.rx)
         self.too_slow = bool(stream.get("rx_too_slow"))
+        self.left_out = stream.get("rx_left_out")
+        if running:
+            self.lost = self.least
+        self.faster = ("A lower rate or longer frames help."
+                       if stream.get("rx_engine") == "dpdk" else
+                       "The DPDK receiver is faster.")
         return self._said()
 
     def _said(self):
         share, _sure, text = self.value
+        self.low = None
         if not self.too_slow or not share:
             return self.value
+        if self.left_out is None or not self.tx:    # an older server
+            return share, False, (
+                f"{text}\nFewer may be lost: the receiver of netgen was too slow for "
+                f"some\npackets that came. {self.faster}")
+        # Those that it left out can be of other streams too, so more than
+        # this can be lost, but not less.
+        self.low = min(share, max(0, self.lost - self.left_out) * 100.0 / self.tx)
         return share, False, (
-            f"{text}\nFewer may be lost: the receiver of netgen was too slow for "
-            f"some\npackets that came. The DPDK receiver is faster.")
+            f"{text}\nFewer may be lost: the receiver of netgen was too slow for\n"
+            f"{self.left_out:,} packets that came. {self.faster}")
 
     @classmethod
     def on_way(cls, stream, rate):
@@ -602,6 +621,35 @@ def has_timestamps(stream):
                 and stream.get("runtime_engine") not in ("scapy", "rdma"))
 
 
+def why_no_latency(stream):
+    """Why the latency of a stream that DPDK sends can't be measured, or None"""
+    if stream.get("rx_engine") == "dpdk":
+        return ("The DPDK receiver takes the packets, and it does not measure latency.\n"
+                "Choose Scapy as the receiver of this stream to see it.")
+    return None
+
+
+def port_that_measures(stream):
+    """The port at which the packets of a stream come in"""
+    port = stream.get("rx_interface") or stream.get("interface") or ""
+    return port.split("Port:")[-1].strip()
+
+
+def latency_ports(streams):
+    """{stream ID: the UDP port that its packets go to}, for the server, which
+    finds the timestamps by it. DPDK sends to 4791 when the stream says 0."""
+    ports = {}
+    for stream in (one for group in streams.values() for one in group):
+        udp = (stream.get("protocol_data") or {}).get("udp") or {}
+        l4 = stream.get("L4") or (stream.get("protocol_selection") or {}).get("L4")
+        try:
+            port = int(udp.get("udp_destination_port") or 0) if l4 == "UDP" else 0
+        except (TypeError, ValueError):
+            port = 0
+        ports[stream.get("stream_id")] = port if 0 < port < 65536 else 4791
+    return ports
+
+
 class StatisticsFetchWorker(QThread):
     """Background worker for fetching statistics to prevent UI blocking."""
 
@@ -615,8 +663,10 @@ class StatisticsFetchWorker(QThread):
     fetch_error = pyqtSignal(dict, str)  # (server, error_message)
     finished = pyqtSignal()  # Signal when all fetches complete
     
-    def __init__(self, servers, fetch_type="both", connection_manager=None, parent=None):
+    def __init__(self, servers, fetch_type="both", connection_manager=None, parent=None,
+                 udp_ports=None):
         super().__init__(parent)
+        self.udp_ports = udp_ports or {}    # from latency_ports()
         self.servers = servers  # List of server dicts
         self.fetch_type = fetch_type  # "interfaces", "streams", or "both"
         self.connection_manager = connection_manager
@@ -669,42 +719,56 @@ class StatisticsFetchWorker(QThread):
                     if response.status_code == 200:
                         stream_stats = response.json().get("active_streams", [])
                         # Annotate each stream with latency stats from the
-                        # server's per-iface sampler. We do one fetch per
-                        # unique iface in the response (cached locally for
-                        # this tick) so a 16-stream / 1-iface test only
-                        # makes a single extra HTTP call. The endpoint is
-                        # idempotent — it lazily starts the sampler on
-                        # first call, then returns cached rolling stats.
-                        # It reads every packet, which costs a Scapy stream on
-                        # the server most of its rate, so only while there is
-                        # something to measure.
+                        # server's sampler of its iface and UDP port. We do
+                        # one fetch per iface and port in the response (cached
+                        # locally for this tick) so a 16-stream / 1-iface test
+                        # with one port only makes a single extra HTTP call.
+                        # The endpoint is idempotent — it lazily starts the
+                        # sampler on first call, then returns cached rolling
+                        # stats. It reads every packet, which costs a Scapy
+                        # stream on the server most of its rate, so only while
+                        # there is something to measure.
                         latency_by_iface = {}
-                        unique_ifaces = {
-                            s.get("interface") for s in stream_stats
-                            if s.get("interface") and has_timestamps(s)
+
+                        def sampler_of(s):
+                            sid = s.get("stream_id") or s.get("id")
+                            return port_that_measures(s), self.udp_ports.get(sid, 4791)
+
+                        wanted = dict.fromkeys(
+                            sampler_of(s) for s in stream_stats
+                            if port_that_measures(s) and has_timestamps(s)
+                            and not why_no_latency(s)
                             and str(s.get("status")).lower() == "running"
-                        }
-                        self._stop_measuring(server_address, unique_ifaces)
-                        for iface in unique_ifaces:
+                        )
+                        self._stop_measuring(server_address, {iface for iface, _ in wanted})
+                        def ask(one):
                             if self._should_stop:
-                                break
+                                return
+                            iface, udp_port = one
                             self._measured.add((server_address, iface))
                             try:
-                                url = f"{server_address}/api/latency/stats?iface={iface}"
+                                url = (f"{server_address}/api/latency/stats"
+                                       f"?iface={iface}&udp_port={udp_port}")
                                 if self.connection_manager:
                                     lat_resp = self.connection_manager.get(url, timeout=2)
                                 else:
                                     lat_resp = requests.get(url, timeout=2)
+                                answer = lat_resp.json()
                                 if lat_resp.status_code == 200:
-                                    latency_by_iface[iface] = lat_resp.json()
+                                    latency_by_iface[one] = answer
+                                elif answer.get("error"):
+                                    latency_by_iface[one] = {"why_not": answer["error"]}
                             except Exception:
                                 # Sampler unavailable / endpoint missing on
                                 # an older server — leave the cell as "—"
                                 # rather than failing the whole stats poll.
                                 pass
+
+                        if wanted:      # each UDP port is a request of its own
+                            with ThreadPoolExecutor(min(8, len(wanted))) as several:
+                                list(several.map(ask, wanted))
                         for s in stream_stats:
                             s["_asked_at"] = asked_at
-                            iface = s.get("interface")
                             if not has_timestamps(s):
                                 continue
                             sid = s.get("stream_id") or s.get("id") or ""
@@ -712,8 +776,8 @@ class StatisticsFetchWorker(QThread):
                                 # It has ended and keeps its last value.
                                 s["_latency"] = self._latencies.get((server_address, sid))
                                 continue
-                            if iface and iface in latency_by_iface:
-                                iface_blob = latency_by_iface[iface]
+                            if sampler_of(s) in latency_by_iface:
+                                iface_blob = latency_by_iface[sampler_of(s)]
                                 # v0.3.5: prefer the per-stream
                                 # snapshot when the server returns
                                 # one for this stream's ID. Pre-
@@ -1308,7 +1372,8 @@ class TrafficGenClientStatisticsSection():
         self._stats_worker = StatisticsFetchWorker(
             online_servers,
             fetch_type="both",
-            connection_manager=getattr(self, 'connection_manager', None)
+            connection_manager=getattr(self, 'connection_manager', None),
+            udp_ports=latency_ports(getattr(self, "streams", None) or {})
         )
         # CRITICAL: Qt-parent ownership. Without this, the next polling
         # cycle's `self._stats_worker = StatisticsFetchWorker(...)` drops
@@ -1730,7 +1795,8 @@ class TrafficGenClientStatisticsSection():
         have ended. The statistics may only show the next run of a stream."""
         try:
             ended = answer.json()
-            ended = ended.get("stopped") or ended.get("restarted_streams") or []
+            ended = (ended.get("stopped") or ended.get("restarted_streams") or []) + (
+                ended.get("refused_streams") or [])      # ended, and could not start again
             first = self.__dict__.get("_first_answers", {})
             for tg_id, address in self._open_servers():
                 prefix = f"TG {tg_id} - "
@@ -2226,7 +2292,8 @@ class TrafficGenClientStatisticsSection():
         self._poll_worker = StatisticsFetchWorker(
             servers_to_poll,
             fetch_type="streams",
-            connection_manager=getattr(self, 'connection_manager', None)
+            connection_manager=getattr(self, 'connection_manager', None),
+            udp_ports=latency_ports(getattr(self, "streams", None) or {})
         )
         # Permanent keepalive — see _keepalive_worker in menu_actions.py.
         if hasattr(self, "_keepalive_worker"):
@@ -3321,7 +3388,7 @@ class TrafficGenClientStatisticsSection():
             # Calculate loss percentage. None is a dash: not known (yet).
             # Kept by stream, so the last value stays when a stream has ended.
             loss_pct = None
-            loss_sure, loss_tip = True, ""
+            loss_sure, loss_low, loss_tip = True, None, ""
             if flow_tracking and stream_id:
                 if getattr(self, "_latched_loss_pct", None) is None:
                     self._latched_loss_pct = {}
@@ -3330,6 +3397,7 @@ class TrafficGenClientStatisticsSection():
                     stream, tx_count, rx_count,
                     raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0),
                     sb.get("numbers"))
+                loss_low = loss.low
             
             # Format interface name with TG ID if available
             if tg_id is not None:
@@ -3346,6 +3414,7 @@ class TrafficGenClientStatisticsSection():
                 "rx_rate": rx_rate,
                 "loss_pct": loss_pct,
                 "loss_sure": loss_sure,
+                "loss_low": loss_low,
                 "loss_tip": loss_tip,
                 "status": status,
                 "flow_tracking": flow_tracking,
@@ -3367,6 +3436,8 @@ class TrafficGenClientStatisticsSection():
                 # streams.
                 "engine": stream.get("engine") or "",
                 "rdma": stream.get("rdma") or {},
+                # Averages of an RDMA test that has ended
+                "rdma_result": stream.get("rdma_result") or {},
                 # Latency-related: raw iface (for the per-iface latency
                 # join), the enable_timestamps flag (so the cell can show
                 # "off" when the stream wasn't sent with --enable-timestamps),
@@ -3375,6 +3446,8 @@ class TrafficGenClientStatisticsSection():
                 "_raw_iface": interface,
                 "enable_timestamps": bool(stream.get("enable_timestamps") or stream.get("latency_enabled")),
                 "_latency": stream.get("_latency"),
+                "latency_why": why_no_latency(stream),
+                "latency_port": port_that_measures(stream),
                 # v0.5.115: server-side wire-delivery warning. Set
                 # by /api/streams/stats when TX is firing but RX
                 # is essentially zero on the configured rx_iface.
@@ -3537,6 +3610,8 @@ class TrafficGenClientStatisticsSection():
             # defeating exactly the false-positive Q3 was written to
             # fix. Now: None → "—" (muted grey), 0.0 → "0.00 pps".
             tx_rate = stream.get("tx_rate")
+            if rdma_requested and not tx_rate:
+                tx_rate = None      # perftest tells it when it has ended
             if tx_rate is None:
                 tx_rate_display = "—"
             elif tx_rate == 0.0:
@@ -3579,7 +3654,8 @@ class TrafficGenClientStatisticsSection():
                 _fs = int(stream.get("frame_size") or 64)
             except (ValueError, TypeError):
                 _fs = 64
-            tx_bps_val = (tx_rate or 0.0) * _fs * 8
+            rdma_gbps = stream["rdma_result"].get("bw_avg_gbps")
+            tx_bps_val = rdma_gbps * 1e9 if rdma_gbps else (tx_rate or 0.0) * _fs * 8
             rx_bps_val = (rx_rate or 0.0) * _fs * 8
 
             def _format_bps(v):
@@ -3598,6 +3674,8 @@ class TrafficGenClientStatisticsSection():
             tx_bps_item = _make_numeric_item(_format_bps(tx_bps_val), tx_bps_val)
             tx_bps_item.setFont(QFont("Monaco, Consolas, monospace", 12, QFont.Bold))
             tx_bps_item.setForeground(QColor("#1d4ed8"))
+            if rdma_gbps:
+                tx_bps_item.setToolTip("Average of the RDMA test")
             self.stream_statistics_table.setItem(row, 7, tx_bps_item)
 
             # RX Bit Rate — neutral, matches RX Rate styling.
@@ -3624,7 +3702,12 @@ class TrafficGenClientStatisticsSection():
             lat = stream.get("_latency") or {}
             ts_enabled = bool(stream.get("enable_timestamps") or stream.get("latency_enabled"))
             p50 = lat.get("p50_us")
-            if not ts_enabled:
+            rdma_us = stream["rdma_result"].get("lat_avg_us")
+            if rdma_us is not None:
+                lat_text = f"{rdma_us:.2f}"
+                lat_color = QColor("#10b981")
+                lat_tip = "Average of the RDMA test"
+            elif not ts_enabled:
                 lat_text = "off"
                 lat_color = QColor("#9ca3af")
                 lat_tip = ("Latency timestamps disabled for this stream.\n"
@@ -3638,10 +3721,18 @@ class TrafficGenClientStatisticsSection():
             elif p50 is None:
                 lat_text = "—"
                 lat_color = QColor("#9ca3af")
-                lat_tip = ("Sampler not yet returning samples for this "
-                           "interface.\nThe RX-side server starts the "
-                           "sampler on first /api/latency/stats query — "
-                           "wait one polling tick.")
+                lat_tip = stream["latency_why"] or lat.get("why_not")
+                if lat_tip:
+                    pass
+                elif str(lat.get("status") or "").startswith("crashed:"):
+                    lat_tip = f"The latency can't be measured: {lat['status'][8:].strip()}"
+                elif lat.get("samples_impossible_latency"):
+                    lat_tip = ("The packets come from another server. Its clock can't be "
+                               "compared,\nso the latency is known only for a stream that "
+                               "one server sends and receives.")
+                else:
+                    lat_tip = (f"No packet with a time has come to "
+                               f"{stream['latency_port'] or 'the receiving port'} yet.")
             else:
                 if p50 < 100:
                     lat_color = QColor("#10b981")
@@ -3700,11 +3791,17 @@ class TrafficGenClientStatisticsSection():
                 loss_color = QColor("#9ca3af")
             else:
                 loss_text = f"{loss_pct:.2f}%"
+                low = stream["loss_low"]
                 if 0 < loss_pct < 0.005:
                     loss_text = "< 0.01%"
+                elif low is not None:
+                    least = f"{low:.2f}" if low >= 0.005 else "0"
+                    if f"{least}%" != loss_text:
+                        loss_text = f"{least} – {loss_text}"
+                    loss_pct = low
                 elif not stream["loss_sure"]:
                     loss_text = f"≤ {loss_text}"
-                if not stream["loss_sure"]:
+                if not (stream["loss_sure"] or low):
                     loss_color = QColor("#6b7280")  # Gray: may also be none
                 elif loss_pct > 50:
                     loss_color = QColor("#ef4444")  # Red for >50% loss
@@ -3714,8 +3811,8 @@ class TrafficGenClientStatisticsSection():
                     loss_color = QColor("#fbbf24")  # Yellow for >0%
                 else:
                     loss_color = QColor("#10b981")  # Green for 0% loss
-            loss_item = QTableWidgetItem(loss_text)
-            loss_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            loss_item = _make_numeric_item(
+                loss_text, None if loss_text == "—" else stream["loss_pct"])
             loss_item.setFont(QFont("", 12, QFont.Bold))
             loss_item.setForeground(loss_color)
             if stream["flow_tracking"]:
@@ -3773,7 +3870,7 @@ class TrafficGenClientStatisticsSection():
                 # Loss % is a dash at first. Its longest text comes later.
                 _loss_item = self.stream_statistics_table.item(0, 10)
                 _loss_text = _loss_item.text()
-                _loss_item.setText("≤ 100.00%")
+                _loss_item.setText("10.00 – 100.00%")
                 self.stream_statistics_table.resizeColumnsToContents()
                 _loss_item.setText(_loss_text)
                 self._stream_stats_autosized = True

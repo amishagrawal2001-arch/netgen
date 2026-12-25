@@ -27,6 +27,7 @@ on which streams are tagged.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, Optional
 
 
@@ -92,3 +93,30 @@ def resolve_tx_vlan_id(stream_data: Dict[str, Any]) -> Optional[int]:
     # Unrecognized mode string → conservative: no tag. Safer than
     # silently tagging on garbage.
     return None
+
+
+def with_vlan(ether, stream_data: Dict[str, Any], vlan_id):
+    """``ether`` with the VLAN tag of the stream, or as it is without an ID.
+    What comes after the tag is not said here: Scapy knows it by the next
+    layer (IPv4, IPv6, ARP, MPLS)."""
+    if not vlan_id or int(vlan_id) < 1:
+        return ether
+    from scapy.layers.l2 import Dot1Q
+    vlan = (stream_data.get("protocol_data") or {}).get("vlan") or {}
+
+    def number(key):
+        try:
+            return int(vlan.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+    # The window keeps what was typed there. It counts when it is ticked. A
+    # script writes "0x88A8" and needs no tick.
+    typed = str(vlan.get("vlan_tpid") or "").strip().lower()
+    if (stream_data.get("override_settings") or {}).get("override_vlan_tpid") or \
+            typed.startswith("0x"):
+        try:
+            ether.type = int(typed.replace(" ", ""), 16)
+        except ValueError:
+            logging.warning("[VLAN] '%s' is no TPID, 0x8100 is sent", typed)
+    return ether / Dot1Q(vlan=int(vlan_id), prio=number("vlan_priority") & 7,
+                         dei=number("vlan_cfi_dei") & 1)

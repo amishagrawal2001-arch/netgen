@@ -1703,7 +1703,7 @@ class NetgenInstaller:
         dpdk_remote_dir = f"{INSTALL_DIR}/resources/dpdk"
         if os.path.isdir(dpdk_src_dir):
             self.run_command(f"mkdir -p {dpdk_remote_dir}")
-            # Top-level .sh helpers (dpdk_bind.sh, dpdk_start.sh,
+            # Top-level .sh helpers (dpdk_bind.sh,
             # dpdk_tx_worker.sh, install_dpdk.sh, verify_dpdk.sh).
             for fname in sorted(os.listdir(dpdk_src_dir)):
                 if not fname.endswith(".sh"):

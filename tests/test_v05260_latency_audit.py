@@ -130,7 +130,7 @@ def test_sampler_cache_key_is_tuple():
     body = SERVER[idx:end if end > 0 else idx + 2500]
     assert "audit latency-7" in body
     assert "key = (iface, int(udp_port)" in body
-    assert "_LATENCY_SAMPLERS.get(key)" in body
+    assert "_latency_sampler_of(key)" in body
     assert "_LATENCY_SAMPLERS[key] = s" in body
 
 

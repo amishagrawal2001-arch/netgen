@@ -431,6 +431,9 @@ def samplers(locked, monkeypatch):
         def start(self):
             started.append(self.what)
 
+        def is_over(self):
+            return False
+
         def stats(self):
             return {"samples_seen": 1}
 

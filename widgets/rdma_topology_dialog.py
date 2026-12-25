@@ -376,6 +376,10 @@ class RdmaTopologyDialog(RdmaRunWindow):
         for code, label in _MTU_OPTIONS:
             self._mtu_combo.addItem(label, userData=code)
         self._mtu_combo.setCurrentIndex(len(_MTU_OPTIONS) - 1)
+        self._mtu_combo.setToolTip(
+            "The largest packet of the test (-m). When a port has a smaller "
+            "MTU, perftest uses that one, and the result says so."
+        )
         self._mtu_combo.setMaximumWidth(300)
 
         self._msg_size_spin = QSpinBox()
@@ -502,7 +506,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
             "every power-of-2 message size from 2 B to 8 MB and "
             "reports min / typ / avg / max / stdev / p99 / p99.9 "
             "at each size.\n\n"
-            "When enabled: Message size + Duration are ignored. "
+            "When enabled: Message size + Messages are ignored. "
             "iterations-per-size from the spinbox to the right "
             "is used instead. Only available on *_lat tests."
         )
@@ -559,8 +563,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
         tg.addWidget(self._qp_count_spin,  2, 1)
         tg.addWidget(QLabel("GID index:"), 2, 2, Qt.AlignRight)
         tg.addWidget(self._gid_index_spin, 2, 3)
-        tg.addWidget(QLabel("Duration:"),  3, 0, Qt.AlignRight)
-        tg.addWidget(self._duration_spin,  3, 1)
+        self._add_length_fields(tg, 3)
         tg.addWidget(QLabel("Base port:"), 3, 2, Qt.AlignRight)
         tg.addWidget(self._base_port_spin, 3, 3)
         # v0.5.156: parallel workers row
@@ -898,7 +901,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
         opts = {
             "msg_size": int(self._msg_size_spin.value()),
             "qp_count": int(self._qp_count_spin.value()),
-            "duration": int(self._duration_spin.value()),
+            **self._length_opts(),
             "mtu": int(self._mtu_combo.currentData() or _DEFAULT_MTU_CODE),
             "tx_depth": int(self._tx_depth_spin.value()),
             "bidirectional": bool(self._bidir_check.isChecked()),
@@ -916,11 +919,11 @@ class RdmaTopologyDialog(RdmaRunWindow):
         return opts
 
     def _on_sweep_toggled(self, checked: bool) -> None:
-        """v0.5.181 M-RE-1: greys out Message size + Duration
+        """v0.5.181 M-RE-1: greys out Message size + Messages
         when sweep is on (perftest -a ignores both)."""
         self._sweep_iters_spin.setEnabled(checked)
         self._msg_size_spin.setEnabled(not checked)
-        self._duration_spin.setEnabled(not checked)
+        self._messages_spin.setEnabled(not checked)
 
     def _refresh_sweep_visibility(self) -> None:
         """Hide sweep group on *_bw tests — same rationale as
@@ -933,6 +936,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
         is_lat = (self._test_combo.currentData() or "").endswith("_lat")
         for w in (self._sweep_sizes_check, self._sweep_iters_spin):
             w.setVisible(is_lat)
+        self._show_length_fields()
         run_all_active = (
             bool(getattr(self, "_remaining_tests", None))
             or not self._run_all_check.isEnabled())
@@ -1007,7 +1011,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
             "parallel_workers": int(self._parallel_workers_spin.value()),
             "msg_size": self._run_opts["msg_size"],
             "qp_count": self._run_opts["qp_count"],
-            "duration_s": self._run_opts["duration"],
+            **self._length_asked(self._run_opts),
             "tx_depth": self._run_opts["tx_depth"],
             "gid_index": gids.pop() if len(gids) == 1 else "see endpoints",
             "mtu": self._mtu_combo.currentText(),
@@ -1035,22 +1039,23 @@ class RdmaTopologyDialog(RdmaRunWindow):
         params = self._iteration_params
         test, count = params["test_id"], params["parallel_workers"]
         workers = []
-        where: Dict[str, List[int]] = {}
+        where: Dict[str, Dict[str, None]] = {}      # {what: {card}}
         for plan in self._plans:
             plan = replace(plan, handshake_id=str(uuid.uuid4()))
             opts = {**self._run_opts, "note": f"Topology / {test} / pair {plan.pair_index}"}
-            cpus, numa_pin, said = self._worker_cpus(
-                count, plan.server.tg_url, plan.server.device)
-            where.setdefault(said, []).append(plan.pair_index)
+            near = {side: self._worker_cpus(count, ep.tg_url.rstrip("/"), ep.device)
+                    for side, ep in (("server", plan.server), ("client", plan.client))}
+            for side, ep in (("server", plan.server), ("client", plan.client)):
+                where.setdefault(near[side][2], {})[ep.display()] = None
             for index in range(count):
                 server = server_start_payload(plan, test, opts)
                 client = client_start_payload(plan, test, opts, peer_addr="")
                 if index:
-                    own = {"handshake_id": f"{plan.handshake_id}-w{index}",
-                           "note": f"{opts['note']} / worker {index}",
-                           "cpu_pin": cpus[index], "numa_pin": numa_pin}
-                    server.update(own)
-                    client.update(own)
+                    for side, body in (("server", server), ("client", client)):
+                        cpus, numa_pin, _said = near[side]
+                        body.update(handshake_id=f"{plan.handshake_id}-w{index}",
+                                    note=f"{opts['note']} / worker {index}",
+                                    cpu_pin=cpus[index], numa_pin=numa_pin)
                     if plan.listen_port:
                         server["listen_port"] = plan.listen_port + index * len(self._plans)
                 workers.append(Worker(plan.pair_index, index,
@@ -1058,8 +1063,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
                                       Half(plan.client.tg_url, client)))
         self._where_workers_run = "" if count == 1 else "; ".join(
             said if len(where) == 1 else
-            f"Pair{'s' if len(pairs) > 1 else ''} {', '.join(map(str, pairs))}: {said}"
-            for said, pairs in where.items())
+            f"{', '.join(cards)}: {said}" for said, cards in where.items())
         return workers
 
     # ────────────────────────── table ─────────────────────────
@@ -1134,6 +1138,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
         hca = sample.device
 
         self._set_status_neutral("Querying host topology…")
+        self._ask_cpus_of({ep.tg_url.rstrip("/") for ep in srv_eps + cli_eps} - {url})
 
         def _on_info(data, err, _hca=hca, _pair_count=pair_count):
             error = answer_error(data, err)
@@ -1295,7 +1300,7 @@ class RdmaTopologyDialog(RdmaRunWindow):
         notes = [str(params["shape"])] if params.get("shape") else []
         if (params.get("parallel_workers") or 1) > 1:
             notes.append(f"{params['parallel_workers']} workers per pair")
-        return notes
+        return notes + super()._result_notes(entry)
 
     def _entry_details(self) -> Dict[str, Any]:
         details: Dict[Tuple[str, CardPort], Dict[str, Any]] = {}

@@ -63,12 +63,12 @@ def test_v0_3_1_bind_unbind_acquire_lock(src, handler_name):
         f"{handler_name} doesn't acquire _DPDK_BIND_LOCK — the "
         f"concurrent-bind race window is still open"
     )
-    # Sanity: the subprocess.run call comes AFTER the `with` (i.e.
+    # Sanity: the call of the script comes AFTER the `with` (i.e.
     # nested inside the lock scope, not before).
     lock_idx = text.find("with _DPDK_BIND_LOCK")
-    sp_idx = text.find("subprocess.run", lock_idx)
-    assert sp_idx != -1, (
-        f"{handler_name}: no subprocess.run call after the lock "
+    sp_idx = text.find("_run_bind_script(", lock_idx)
+    assert sp_idx != -1 and "subprocess.run(\n" not in text, (
+        f"{handler_name}: no call of the script after the lock "
         f"acquisition — refactor moved it outside?"
     )
 

@@ -87,8 +87,8 @@ class TrafficGenClientStreamControl:
         self.stream_table.setIconSize(QSize(14, 14))
         stream_column_labels = [
             "Status", "Interface", "Name", "Enabled", "Details", "Frame Type",
-            "Min Size", "Max Size", "Fixed Size", "L1", "VLAN", "L2", "L3", "L4", "RX Port",
-            "Flow Tracking",
+            "Min Size", "Max Size", "Fixed Size", "Rate", "VLAN", "L2", "L3", "L4", "RX Port",
+            "Flow Tracking", "Duration",
         ]
         self.stream_table.setColumnCount(len(stream_column_labels))
         self.stream_table.setHorizontalHeaderLabels(stream_column_labels)
@@ -1443,6 +1443,8 @@ class TrafficGenClientStreamControl:
         for k, v in original_ps.items():
             if k not in updated["protocol_selection"]:
                 updated["protocol_selection"][k] = v
+        if "dpdk_tx_cores" not in edited:       # automatic: it must not come back
+            updated["protocol_selection"].pop("dpdk_tx_cores", None)
 
         # Start looks for the PCAP file at the top level.
         if "pcap_stream" in edited:

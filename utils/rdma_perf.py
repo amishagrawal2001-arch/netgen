@@ -41,12 +41,15 @@ clean error to the GUI instead of a stack trace.
 
 from __future__ import annotations
 
+import errno
+import ipaddress
 import logging
 import os
 import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -78,10 +81,19 @@ _SUPPORTED_TESTS = {
     "atomic_lat": "ib_atomic_lat",
 }
 
-# perftest's default control-channel port. Each concurrent job needs
-# its own port — we allocate from this base upward.
-_DEFAULT_BASE_PORT = 18515
-_MAX_PARALLEL_JOBS = 64
+# Each concurrent job needs its own control-channel port, from this base
+# upward. Not perftest's own default (18515): what other people start by hand
+# on this server waits there, and a client of ours would use up their test.
+_DEFAULT_BASE_PORT = 19000
+_PORT_COUNT = 1000
+
+# One Blast window starts at most 128 halves on a server.
+_MAX_RUNNING_JOBS = 256
+
+# A server half runs until its client comes. This long it is left to wait.
+_CLIENT_WAIT_SECS = 300
+# For ever is no answer for a test that hangs, or that counts messages.
+_LONGEST_SECS = 4 * 3600
 
 # Keep finished jobs around for this many seconds so the GUI has a
 # chance to poll the final stats line.
@@ -91,6 +103,7 @@ _FINISHED_JOB_TTL_SECS = 600
 # server process. perftest emits ~1 line per --report_interval, so
 # 5000 lines covers ~83 minutes of 1-sec reporting — plenty.
 _STDOUT_BUFFER_MAX_LINES = 5000
+_LOG_HEAD_LINES = 100
 
 
 # ─────────────────────────────────────────────────────────── data shapes
@@ -103,9 +116,13 @@ class RdmaPort:
     physical_state: str      # e.g. "LinkUp", "Disabled", "Polling"
     link_layer: str          # "Ethernet" or "InfiniBand"
     rate: str                # e.g. "100 Gb/sec (4X EDR)"
-    mtu: int                 # active MTU in bytes (e.g. 4096)
+    mtu: int                 # active MTU in bytes (e.g. 4096), 0 = not known
     gids: List[str]          # all valid GIDs on this port (skips zero-GIDs)
     lid: Optional[int]       # IB LID; None on Ethernet/RoCE
+    # The same GIDs with what a test needs to choose one:
+    # {"index", "gid", "type", "ndev", "address"}. ``gids`` leaves the empty
+    # places out, so the position there is not the index.
+    gid_table: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -218,8 +235,20 @@ class PerftestJob:
     # values are preserved as None rather than 0.0 so the report
     # renders `—` for unreported columns.
     final_lat_sweep: Optional[List[Dict[str, Any]]] = None
+    # What the run really used, as perftest says it.
+    final_mtu_bytes: Optional[int] = None
+    # Somebody ended it. That is no failure: ``error`` stays empty.
+    stopped: bool = False
+    # Who started it, and what they should know about how it runs.
+    note: Optional[str] = None
+    warning: Optional[str] = None
+    # The stream that this job belongs to, if it is one.
+    stream_id: Optional[str] = None
     # Running stdout buffer (capped):
     stdout_tail: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.ended = threading.Event()      # no field: it can't be copied
 
     def to_public_dict(self) -> Dict[str, Any]:
         """Serializable view for /api/rdma/perftest/jobs response."""
@@ -233,6 +262,7 @@ class PerftestJob:
 
 _jobs: Dict[str, PerftestJob] = {}
 _jobs_lock = threading.RLock()
+_versions: Dict[Tuple[str, float], Optional[str]] = {}
 _port_allocator_lock = threading.Lock()
 _next_port = _DEFAULT_BASE_PORT
 
@@ -271,7 +301,7 @@ def _list_net_ifaces(dev: str) -> List[str]:
     """
     net_dir = os.path.join(_IB_SYSFS_ROOT, dev, "device", "net")
     if not os.path.isdir(net_dir):
-        return []
+        return _net_ifaces_without_device(dev)
     try:
         names = sorted(os.listdir(net_dir))
     except OSError as exc:
@@ -279,6 +309,29 @@ def _list_net_ifaces(dev: str) -> List[str]:
         return []
     # Filter out hidden entries (none expected here, but defensive).
     return [n for n in names if not n.startswith(".")]
+
+
+def _net_ifaces_without_device(dev: str) -> List[str]:
+    """Soft-RoCE has no PCI device. The netdevs of its GIDs tell the card."""
+    names = {row["ndev"] for port in _port_numbers(dev)
+             for row in _gid_table(dev, port)}
+    names.add(_read_sysfs(os.path.join(_IB_SYSFS_ROOT, dev, "parent")) or "")
+    return sorted(names - {""})
+
+
+def _device_names() -> List[str]:
+    try:
+        return sorted(os.listdir(_IB_SYSFS_ROOT))
+    except OSError:
+        return []
+
+
+def _port_numbers(dev: str) -> List[int]:
+    try:
+        names = os.listdir(os.path.join(_IB_SYSFS_ROOT, dev, "ports"))
+    except OSError:
+        return []
+    return sorted(int(name) for name in names if name.isdigit())
 
 
 def _read_driver_name(dev: str) -> Optional[str]:
@@ -535,25 +588,39 @@ def _resolve_bdf_for_hca(dev: str) -> Optional[str]:
     return bdf.lower()
 
 
-def _list_port_gids(dev: str, port: int) -> List[str]:
-    """Return all non-zero GIDs on (dev, port)."""
-    gid_dir = os.path.join(_IB_SYSFS_ROOT, dev, "ports", str(port), "gids")
-    if not os.path.isdir(gid_dir):
-        return []
-    gids: List[str] = []
+def _gid_table(dev: str, port: int) -> List[Dict[str, Any]]:
+    """The GIDs of a port that are in use, each with its index."""
+    base = os.path.join(_IB_SYSFS_ROOT, dev, "ports", str(port))
+    gid_dir = os.path.join(base, "gids")
     try:
-        entries = sorted(os.listdir(gid_dir), key=lambda s: int(s) if s.isdigit() else 9999)
+        entries = sorted((e for e in os.listdir(gid_dir) if e.isdigit()), key=int)
     except OSError:
         return []
+    table: List[Dict[str, Any]] = []
     for entry in entries:
         text = _read_sysfs(os.path.join(gid_dir, entry))
-        if not text:
-            continue
         # Zero GID means "unconfigured slot" — skip.
-        if text.replace(":", "").replace("0", "") == "":
+        if not text or not text.replace(":", "").strip("0"):
             continue
-        gids.append(text)
-    return gids
+        attrs = os.path.join(base, "gid_attrs")
+        try:
+            address = ipaddress.IPv6Address(text)
+            shown = str(address.ipv4_mapped or address)
+        except ValueError:
+            shown = text
+        table.append({
+            "index": int(entry),
+            "gid": text,
+            "type": _read_sysfs(os.path.join(attrs, "types", entry)) or "",
+            "ndev": _read_sysfs(os.path.join(attrs, "ndevs", entry)) or "",
+            "address": shown,
+        })
+    return table
+
+
+def _list_port_gids(dev: str, port: int) -> List[str]:
+    """Return all non-zero GIDs on (dev, port)."""
+    return [row["gid"] for row in _gid_table(dev, port)]
 
 
 def _parse_state(raw: Optional[str]) -> str:
@@ -653,7 +720,20 @@ def _parse_ibv_devinfo(blob: str) -> Dict[str, Optional[int]]:
     return out
 
 
-def _query_ibv_devinfo(device_name: str) -> Dict[str, Optional[int]]:
+def _parse_port_mtus(blob: str) -> Dict[int, int]:
+    """{port: active MTU in bytes} out of ``ibv_devinfo -v``."""
+    mtus: Dict[int, int] = {}
+    port = None
+    for line in (blob or "").splitlines():
+        m = re.match(r"\s*(port|active_mtu)\s*:\s*(\d+)", line)
+        if m and m.group(1) == "port":
+            port = int(m.group(2))
+        elif m and port is not None:
+            mtus[port] = _parse_active_mtu(m.group(2))
+    return mtus
+
+
+def _query_ibv_devinfo(device_name: str) -> Dict[str, Any]:
     """Run ``ibv_devinfo -v -d <device>`` and parse out the integer
     capability fields. Graceful Nones on every failure mode so
     list_rdma_devices() can't crash on a missing binary or perms
@@ -681,7 +761,8 @@ def _query_ibv_devinfo(device_name: str) -> Dict[str, Optional[int]]:
         return empty
     # Even on rc != 0, parse what's in stdout — some failures still
     # print partial output (e.g. one port down with another up).
-    return _parse_ibv_devinfo(proc.stdout or "")
+    return {**_parse_ibv_devinfo(proc.stdout or ""),
+            "port_mtus": _parse_port_mtus(proc.stdout or "")}
 
 
 def list_rdma_devices() -> List[RdmaDevice]:
@@ -745,10 +826,12 @@ def list_rdma_devices() -> List[RdmaDevice]:
                         lid = int(lid_raw, 0)  # accept 0x..  or decimal
                     except ValueError:
                         lid = None
-                gids = _list_port_gids(dev, port_n)
+                table = _gid_table(dev, port_n)
                 port_list.append(RdmaPort(
                     port=port_n, state=state, physical_state=phys,
-                    link_layer=link_layer, rate=rate, mtu=mtu, gids=gids, lid=lid,
+                    link_layer=link_layer, rate=rate, mtu=mtu,
+                    gids=[row["gid"] for row in table], lid=lid,
+                    gid_table=table,
                 ))
 
         # v0.3.15: query HCA capability ceilings via ibv_devinfo.
@@ -758,6 +841,9 @@ def list_rdma_devices() -> List[RdmaDevice]:
         # has 64+ HCAs and this is too slow, parallelise via a
         # ThreadPoolExecutor in this loop.
         caps = _query_ibv_devinfo(dev)
+        # Most kernels have no active_mtu in /sys.
+        for port in port_list:
+            port.mtu = port.mtu or (caps.get("port_mtus") or {}).get(port.port, 0)
         # v0.3.16+: surface kernel netdev names. Operator-critical
         # for correlating mlx5_N with `ip link` / IP config when
         # picking a device for Blast a RDMA Flow.
@@ -823,8 +909,21 @@ def perftest_installed() -> Dict[str, Any]:
         tools[test_id] = shutil.which(binary)
 
     installed = any(p is not None for p in tools.values())
-    version: Optional[str] = None if not installed else _probe_perftest_version(tools)
+    version: Optional[str] = None if not installed else _perftest_version(tools)
     return {"installed": installed, "tools": tools, "version": version}
+
+
+def _perftest_version(tools: Dict[str, Optional[str]]) -> Optional[str]:
+    """Asked once for each installed perftest: every start of a test and every
+    window needs this, and the answer costs some programs."""
+    path = next(p for p in tools.values() if p)
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return _probe_perftest_version(tools)
+    if key not in _versions:
+        _versions[key] = _probe_perftest_version(tools)
+    return _versions[key]
 
 
 def _probe_perftest_version(tools: Dict[str, Optional[str]]) -> Optional[str]:
@@ -912,6 +1011,11 @@ def _extract_version_from_blob(blob: str) -> Optional[str]:
     format. Used by _probe_perftest_version."""
     if not blob:
         return None
+    # perftest itself: "Version: 6.20"
+    m = re.search(r"^\s*version:\s*v?(\d+(?:\.\d+)+(?:[-.]\S+)?)", blob,
+                  re.IGNORECASE | re.MULTILINE)
+    if m:
+        return m.group(1)
     # "perftest 6.2-1", "perftest-6.2", "Perftest version 6.10"
     m = re.search(
         r"perftest[-\s]+(?:version\s+)?v?(\d+(?:\.\d+)+(?:[-.]\S+)?)",
@@ -928,22 +1032,150 @@ def _extract_version_from_blob(blob: str) -> Optional[str]:
 
 # ─────────────────────────────────────────────────────────── port allocator
 
+def _port_is_free(port: int) -> bool:
+    """Could perftest wait there? It binds in the same way."""
+    for family, address in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            sock = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue            # no IPv6 here
+        with sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            try:
+                sock.bind((address, port))
+                sock.listen(1)
+            except OSError as exc:
+                if family == socket.AF_INET or exc.errno == errno.EADDRINUSE:
+                    return False
+    return True
+
+
+def _ports_of_running_jobs() -> set:
+    with _jobs_lock:
+        return {j.listen_port for j in _jobs.values()
+                if j.finished_at is None and j.role == "server"}
+
+
 def _allocate_port() -> int:
-    """Hand out a free perftest control-channel port. Simple incrementing
-    allocator; we don't actually bind to verify free-ness because
-    perftest itself will EADDRINUSE-fail loudly if we collide and the
-    operator can just rerun (rare in practice — 64 simultaneous jobs
-    is the cap)."""
+    """Hand out a perftest control-channel port that is free right now."""
     global _next_port
+    taken = _ports_of_running_jobs()
     with _port_allocator_lock:
-        port = _next_port
-        _next_port += 1
-        if _next_port > _DEFAULT_BASE_PORT + _MAX_PARALLEL_JOBS * 2:
-            _next_port = _DEFAULT_BASE_PORT
-        return port
+        for _ in range(_PORT_COUNT):
+            port = _next_port
+            _next_port += 1
+            if _next_port >= _DEFAULT_BASE_PORT + _PORT_COUNT:
+                _next_port = _DEFAULT_BASE_PORT
+            if port not in taken and _port_is_free(port):
+                return port
+    raise OSError(f"no free port between {_DEFAULT_BASE_PORT} and "
+                  f"{_DEFAULT_BASE_PORT + _PORT_COUNT - 1}")
+
+
+_PROC_TCP = ("/proc/net/tcp", "/proc/net/tcp6")
+
+
+def _is_listening(port: int) -> Optional[bool]:
+    """Does a program wait on this TCP port? None when that can't be told.
+    perftest stops to listen as soon as its client is there."""
+    known = False
+    for path in _PROC_TCP:
+        try:
+            with open(path) as f:
+                rows = [line.split() for line in f.readlines()[1:]]
+        except OSError:
+            continue
+        known = True
+        # local_address "00000000:4A39", st "0A" = LISTEN
+        if any(len(row) > 3 and row[3] == "0A"
+               and int(row[1].rsplit(":", 1)[1], 16) == port for row in rows):
+            return True
+    return False if known else None
 
 
 # ─────────────────────────────────────────────────────────── start
+
+# Whole numbers in a request: smallest and largest value that perftest takes.
+# 0 means "not given" where the smallest one is 0.
+_NUMBERS = {
+    "ib_port": (0, 255), "listen_port": (0, 65535), "gid_index": (-1, 65535),
+    "msg_size": (0, 2**31 - 1), "qp_count": (0, 131072),
+    "duration": (0, 86400), "iterations": (0, 100_000_000),
+    "iterations_per_size": (0, 100_000_000), "mtu": (0, 4096),
+    "tx_depth": (0, 65536), "rx_depth": (0, 65536),
+    "inline": (0, 65536), "cq_mod": (0, 65536),
+    "cpu_pin": (0, 65535), "numa_pin": (-1, 1023),
+}
+
+_MTU_BYTES = (256, 512, 1024, 2048, 4096)
+
+# Options of perftest that change only how it tests. One that writes a file or
+# never ends is not for a request.
+_EXTRA_OPTIONS = {
+    "-c", "--connection", "-F", "--CPU-freq", "-f", "--margin", "-l", "--post_list",
+    "--recv_post_list", "-L", "--hop_limit", "-N", "--noPeak", "-r", "--rx-depth",
+    "-S", "--sl", "-T", "--tos", "-R", "--rdma_cm", "-u", "--qp-timeout",
+    "-w", "--limit_bw", "-y", "--limit_msgrate", "--burst_size",
+    "--disable_pcie_relaxed", "--flow_label", "--mr_per_qp", "--odp",
+    "--perform_warm_up", "--pkey_index", "--rate_limit", "--rate_limit_type",
+    "--rate_units", "--report-both", "--retry_count", "--reversed", "--tclass",
+    "--typical_pkt_size", "--use-srq", "--use_hugepages", "--use_cuda",
+    "--use_cuda_bus_id", "--use_cuda_dmabuf", "--use_rocm", "--use_rocm_dmabuf",
+    "--use_old_post_send",
+}
+_EXTRA_VALUE = re.compile(r"[A-Za-z0-9_.:]+")
+_HOST_NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,252}[A-Za-z0-9])?\.?")
+_DEVICE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def _whole_numbers(opts: Dict[str, Any]) -> Dict[str, Any]:
+    """A copy with every number as int. ValueError names the bad field."""
+    opts = dict(opts)
+    for name, (low, high) in _NUMBERS.items():
+        value = opts.get(name)
+        if value is None:
+            continue
+        if isinstance(value, str) and re.fullmatch(r"\s*-?[0-9]+\s*", value):
+            value = int(value)
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"{name} must be a whole number, got {value!r}")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be from {low} to {high}, got {value}")
+        opts[name] = value
+    for name in ("iterations", "iterations_per_size"):
+        if 0 < (opts.get(name) or 0) < 5:
+            raise ValueError(f"{name} must be at least 5, got {opts[name]}")
+    mtu = opts.get("mtu")
+    if mtu:
+        # The windows send verbs' own code, 1 to 5. perftest wants bytes.
+        opts["mtu"] = _IB_MTU_ENUM_BYTES.get(mtu, mtu)
+        if opts["mtu"] not in _MTU_BYTES:
+            raise ValueError("mtu must be 256, 512, 1024, 2048 or 4096 bytes "
+                             f"(or 1 to 5 for these), got {mtu}")
+    return opts
+
+
+def _extra_args(opts: Dict[str, Any]) -> List[str]:
+    extra = opts.get("perf_extra") or []
+    return shlex.split(extra) if isinstance(extra, str) else [str(x) for x in extra]
+
+
+def _is_ipv6(address: Any) -> bool:
+    try:
+        return ipaddress.ip_address(str(address)).version == 6
+    except ValueError:
+        return False
+
+
+def why_not_start(role: str, test: str, opts: Dict[str, Any]) -> Optional[str]:
+    """What is wrong with a request, before anything starts or ends."""
+    try:
+        return _validate_start_opts(role, test, _whole_numbers(opts))
+    except ValueError as exc:
+        return str(exc)
+
 
 def _validate_start_opts(role: str, test: str, opts: Dict[str, Any]) -> Optional[str]:
     """Return None if valid, or an operator-readable reason string."""
@@ -952,18 +1184,34 @@ def _validate_start_opts(role: str, test: str, opts: Dict[str, Any]) -> Optional
     if test not in _SUPPORTED_TESTS:
         supported = ", ".join(sorted(_SUPPORTED_TESTS.keys()))
         return f"test must be one of: {supported}; got {test!r}"
-    if role == "client" and not opts.get("peer_addr"):
-        return "client role requires opts.peer_addr"
-    # Device is optional — perftest defaults to the first one. But if
-    # specified we sanity-check it exists in /sys/class/infiniband to
-    # surface typos before fork.
+    if role == "client":
+        peer = opts.get("peer_addr")
+        if not peer:
+            return "client role requires opts.peer_addr"
+        if not _is_ipv6(peer) and not _HOST_NAME.fullmatch(str(peer)):
+            return f"peer_addr must be an IP address or a host name, got {peer!r}"
+    # Device is optional — perftest defaults to the first one.
     dev = opts.get("device")
-    if dev and not os.path.isdir(os.path.join(_IB_SYSFS_ROOT, dev)):
-        # Soft warning only — bare-metal hosts where /sys/class/infiniband
-        # exists but the device is plug-removable shouldn't be blocked.
-        # Log and continue; perftest will error if truly missing.
-        logger.warning(f"[rdma] device {dev!r} not in {_IB_SYSFS_ROOT}; "
-                       "passing through to perftest anyway")
+    if dev:
+        if not _DEVICE_NAME.fullmatch(str(dev)):
+            return f"device must be the name of an RDMA device, got {dev!r}"
+        # A container can lack this folder and still have the device.
+        if os.path.isdir(_IB_SYSFS_ROOT) and not os.path.isdir(
+                os.path.join(_IB_SYSFS_ROOT, str(dev))):
+            return f"this server has no RDMA device {dev}"
+    try:
+        extra = _extra_args(opts)
+    except (TypeError, ValueError) as exc:
+        return f"perf_extra can't be read: {exc}"
+    for word in extra:
+        name, _, value = word.partition("=")
+        if name.startswith("-"):
+            if name not in _EXTRA_OPTIONS:
+                return f"perf_extra: {name} is not allowed"
+        elif not _EXTRA_VALUE.fullmatch(word):
+            return f"perf_extra: {word!r} is not allowed"
+        if value and not _EXTRA_VALUE.fullmatch(value):
+            return f"perf_extra: {word!r} is not allowed"
     return None
 
 
@@ -980,9 +1228,9 @@ def _build_perftest_cmd(
       qp_count      number of QPs — -q
       duration      seconds — -D
       iterations    fixed op count — -n  (mutually exclusive with duration)
-      mtu           1=256, 2=512, 3=1024, 4=2048, 5=4096 — -m
+      mtu           bytes, or 1=256, 2=512, 3=1024, 4=2048, 5=4096 — -m
       tx_depth      send queue depth — -t
-      rx_depth      recv queue depth — --rx_depth
+      rx_depth      recv queue depth — --rx-depth
       bidirectional bool — -b  (only meaningful for *_bw)
       use_event     bool — -e  (interrupt mode instead of polling)
       inline        bytes inlined — -I
@@ -990,7 +1238,9 @@ def _build_perftest_cmd(
       cpu_util      bool — --cpu_util
       report_gbits  bool, default True — --report_gbits
       out_json      bool — --out_json --out_json_file=…
-      perf_extra    list[str] — appended verbatim (escape hatch)
+      ipv6          bool — --ipv6-addr on the server half, for a client that
+                    comes over IPv6. The client half knows from its peer.
+      perf_extra    list[str] — appended verbatim (see _EXTRA_OPTIONS)
     """
     cmd: List[str] = [tool_path, "-p", str(listen_port)]
 
@@ -1001,8 +1251,11 @@ def _build_perftest_cmd(
     cmd += ["-i", str(ib_port)]
 
     gid_index = opts.get("gid_index")
-    if gid_index is not None:
+    if gid_index is not None and int(gid_index) >= 0:
         cmd += ["-x", str(gid_index)]
+    if opts.get("ipv6") is True or (
+            role == "client" and _is_ipv6(opts.get("peer_addr"))):
+        cmd += ["--ipv6-addr"]
 
     # v0.5.177: Spirent/Ixia-style message-size sweep. When the
     # operator picks "Sweep message sizes", we let perftest cycle
@@ -1015,7 +1268,8 @@ def _build_perftest_cmd(
     sweep_sizes = opts.get("sweep_sizes") is True
 
     msg_size = opts.get("msg_size")
-    if msg_size and not sweep_sizes:
+    # An atomic operation always has 8 bytes, and perftest refuses -s there.
+    if msg_size and not sweep_sizes and not test.startswith("atomic"):
         cmd += ["-s", str(msg_size)]
 
     # Multiple QPs are a perftest *_bw flag only — `ib_send_lat`,
@@ -1060,14 +1314,14 @@ def _build_perftest_cmd(
 
     mtu = opts.get("mtu")
     if mtu:
-        cmd += ["-m", str(mtu)]
+        cmd += ["-m", str(_IB_MTU_ENUM_BYTES.get(int(mtu), mtu))]
 
     tx_depth = opts.get("tx_depth")
     if tx_depth:
         cmd += ["-t", str(tx_depth)]
     rx_depth = opts.get("rx_depth")
     if rx_depth:
-        cmd += ["--rx_depth", str(rx_depth)]
+        cmd += ["--rx-depth", str(rx_depth)]
 
     # v0.5.74 (audit F3): strict bool. Pre-fix
     # `bidirectional: "false"` (truthy string) enabled `-b`. Same
@@ -1106,10 +1360,7 @@ def _build_perftest_cmd(
     # (--out_json is nice but not present on every distro's perftest.)
 
     # Extra escape hatch — last so it can override built-in args.
-    extra = opts.get("perf_extra") or []
-    if isinstance(extra, str):
-        extra = shlex.split(extra)
-    cmd += list(extra)
+    cmd += _extra_args(opts)
 
     # Role tail: client takes peer addr as the final positional arg.
     if role == "client":
@@ -1119,12 +1370,12 @@ def _build_perftest_cmd(
 
 # Regex pre-compiles for stdout parsing.
 _RE_LOCAL_ADDR = re.compile(
-    r"local address:.*?LID\s+(?P<lid>0x[0-9a-fA-F]+).*?"
+    r"local address:.*?LID\s+(?P<lid>(?:0x)?[0-9a-fA-F]+).*?"
     r"QPN\s+(?P<qpn>0x[0-9a-fA-F]+).*?PSN\s+(?P<psn>0x[0-9a-fA-F]+)",
     re.IGNORECASE,
 )
 _RE_REMOTE_ADDR = re.compile(
-    r"remote address:.*?LID\s+(?P<lid>0x[0-9a-fA-F]+).*?"
+    r"remote address:.*?LID\s+(?P<lid>(?:0x)?[0-9a-fA-F]+).*?"
     r"QPN\s+(?P<qpn>0x[0-9a-fA-F]+).*?PSN\s+(?P<psn>0x[0-9a-fA-F]+)",
     re.IGNORECASE,
 )
@@ -1220,6 +1471,36 @@ _RE_PERFTEST_ERROR_HINT = re.compile(
 )
 
 
+# "BW average[Gb/sec]" with --report_gbits, else "[MB/sec]" (2^20 bytes).
+_RE_BW_UNIT = re.compile(r"BW average\s*\[(Gb|Mi?B)/sec\]", re.IGNORECASE)
+_GBPS_PER_MIB = 2**20 * 8 / 1e9
+_RE_MTU_LINE = re.compile(r"^\s*Mtu\s*:\s*(\d+)\s*\[B\]")
+
+# Said in runs that work as well.
+_RE_HARMLESS = re.compile(
+    r"invalid mtu|choose mtu|port active mtu|requested mtu|to active mtu|"
+    r"won't be measured|inline feature|CPU frequency|relaxed ordering",
+    re.IGNORECASE)
+_RE_REAL_ERROR = re.compile(
+    _RE_PERFTEST_ERROR_HINT.pattern
+    + r"|\b(?:syndrom\w*|in use|unrecognized|unsupported|not supported|"
+      r"should be|only available|state is down|incompatib\w*)\b",
+    re.IGNORECASE)
+
+
+def _error_lines(lines: List[str]) -> List[str]:
+    """What perftest says about a failure. It comes first in the log: errors
+    are not buffered, and the banner and the table are."""
+    found: List[str] = []
+    for line in lines:
+        if line.startswith("Usage:"):
+            break               # the help text has all of these words
+        if _RE_REAL_ERROR.search(line) and not _RE_HARMLESS.search(line):
+            if line.strip() not in found:
+                found.append(line.strip())
+    return found
+
+
 def _filter_perftest_noise(lines: List[str]) -> List[str]:
     """Drop perftest's config-dump 'Title : value' header lines so
     the rc!=0 error tail surfaces real diagnostics, not the banner.
@@ -1248,6 +1529,10 @@ def _format_rc_error(rc: int, stdout_tail: List[str]) -> str:
     nothing actionable remains, say so explicitly so the operator
     knows to look at the full log instead of squinting at header
     text."""
+    found = _error_lines(stdout_tail or [])
+    if found:
+        text = "\n".join(found[:4])
+        return f"perftest exited rc={rc}: {text[:400]}"
     filtered = _filter_perftest_noise(stdout_tail[-30:] if stdout_tail else [])
     if not filtered:
         return (
@@ -1266,14 +1551,24 @@ def _reader_thread(job: PerftestJob, proc: subprocess.Popen) -> None:
     """Stream stdout, parse address + data rows, update job in place."""
     assert proc.stdout is not None
     is_lat = job.test.endswith("_lat")
+    to_gbps = 1.0
     try:
         for raw in proc.stdout:
             line = raw.rstrip("\n")
             with _jobs_lock:
                 job.stdout_tail.append(line)
                 if len(job.stdout_tail) > _STDOUT_BUFFER_MAX_LINES:
-                    # Drop oldest half so we don't churn on every line.
-                    del job.stdout_tail[: _STDOUT_BUFFER_MAX_LINES // 2]
+                    # Drop half so we don't churn on every line, but keep
+                    # the start: the errors are there.
+                    del job.stdout_tail[
+                        _LOG_HEAD_LINES:_STDOUT_BUFFER_MAX_LINES // 2]
+            m = _RE_MTU_LINE.match(line)
+            if m:
+                with _jobs_lock:
+                    job.final_mtu_bytes = int(m.group(1))
+            m = _RE_BW_UNIT.search(line)
+            if m:
+                to_gbps = 1.0 if m.group(1).lower() == "gb" else _GBPS_PER_MIB
             # Address rows — appear once near the start.
             m = _RE_LOCAL_ADDR.search(line)
             if m:
@@ -1362,13 +1657,14 @@ def _reader_thread(job: PerftestJob, proc: subprocess.Popen) -> None:
                             # for ib_read_bw on some perftest builds —
                             # treat that as None rather than crashing
                             # the whole match (which would wipe avg +
-                            # msgrate too).
+                            # msgrate too). With a duration it is 0.00:
+                            # perftest did not measure it.
                             peak_raw = m.group("peak")
                             try:
-                                job.final_bw_peak_gbps = float(peak_raw)
+                                job.final_bw_peak_gbps = float(peak_raw) * to_gbps or None
                             except (TypeError, ValueError):
                                 job.final_bw_peak_gbps = None
-                            job.final_bw_avg_gbps = float(m.group("avg"))
+                            job.final_bw_avg_gbps = float(m.group("avg")) * to_gbps
                             job.final_msg_rate_mpps = float(m.group("mrate"))
                         except (TypeError, ValueError):
                             pass
@@ -1390,13 +1686,15 @@ def _reader_thread(job: PerftestJob, proc: subprocess.Popen) -> None:
             job.finished_at = time.time()
             job.returncode = rc
             job.pid = None
-            if rc != 0 and not job.error:
+            job.stopped = job.stopped and rc != 0
+            if rc != 0 and not job.error and not job.stopped:
                 # v0.5.146: surface the real failure reason. Was:
                 # `tail = stdout_tail[-10:]` which on fast-failing
                 # perftest is the config-dump banner ("Mtu : 1024
                 # [B] Link type : Ethernet CPU freq : 2394 [MHz] …"
                 # — exactly what the operator screenshot showed).
                 job.error = _format_rc_error(rc, job.stdout_tail)
+        job.ended.set()
 
 
 def _gc_old_jobs() -> None:
@@ -1413,18 +1711,113 @@ def _gc_old_jobs() -> None:
             _jobs.pop(jid, None)
 
 
-def start_perftest(role: str, test: str, opts: Dict[str, Any]) -> Dict[str, Any]:
-    """Spawn a perftest invocation. Returns immediately with job_id.
+def _bound_to_cpu(cmd: List[str], opts: Dict[str, Any]) -> Tuple[List[str], str]:
+    """The command on the CPU ``cpu_pin`` with memory of ``numa_pin``, and what
+    the user should know about that. numactl does both: behind taskset it
+    would open the whole node again."""
+    cpu, node = opts.get("cpu_pin"), opts.get("numa_pin")
+    if node is not None and int(node) < 0:
+        node = None
+    if node is not None and shutil.which("numactl"):
+        cpus = (f"--cpunodebind={int(node)}" if cpu is None
+                else f"--physcpubind={int(cpu)}")
+        return ["numactl", cpus, f"--membind={int(node)}", "--"] + cmd, ""
+    said = "" if node is None else (
+        "numactl is not installed on this server, so the memory of this test "
+        "can be far from its card. Install RDMA tools brings it.")
+    if cpu is not None and shutil.which("taskset"):
+        return ["taskset", "-c", str(int(cpu))] + cmd, said
+    return cmd, said
+
+
+def _end_process(pid: Optional[int], sig: int = signal.SIGTERM) -> None:
+    """Signals the whole group of a perftest (it has a session of its own)."""
+    if pid:
+        try:
+            os.killpg(os.getpgid(pid), sig)
+        except (ProcessLookupError, PermissionError) as exc:
+            logger.debug(f"[rdma] signal {sig} to pid={pid}: {exc}")
+
+
+def _end_with_reason(job: PerftestJob, reason: str) -> None:
+    """For a job that would go on for ever. The reader thread then sees the
+    end of the process."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with _jobs_lock:
+            if job.finished_at is not None:
+                return
+            job.error = reason
+            _end_process(job.pid, sig)
+        if job.ended.wait(5):
+            return
+
+
+def _minutes(seconds: float) -> str:
+    return (f"{seconds:.0f} seconds" if seconds < 120 else
+            f"{seconds / 60:.0f} minutes" if seconds < 7200 else
+            f"{seconds / 3600:.0f} hours")
+
+
+def _watch(job: PerftestJob, duration: int) -> None:
+    """Ends what nobody would end: a server half without a client, and a test
+    that hangs."""
+    began = time.monotonic()
+    longest = duration + _CLIENT_WAIT_SECS if duration else _LONGEST_SECS
+    if job.role == "server":
+        wait = max(_CLIENT_WAIT_SECS, duration + 60 if duration else 0)
+        longest += wait
+        if job.ended.wait(wait):
+            return
+        if _is_listening(job.listen_port):
+            logger.info(f"[rdma] job {job.job_id[:8]}: no client came")
+            _end_with_reason(job, "Timed out: no client connected within "
+                                  f"{_minutes(wait)}, so this half was ended.")
+            return
+    if not job.ended.wait(max(0.0, longest - (time.monotonic() - began))):
+        _end_with_reason(job, f"Timed out: the test did not end within "
+                              f"{_minutes(longest)}.")
+
+
+# How long a start waits for a sign of life.
+_SERVER_UP_SECS = 5.0
+_CLIENT_UP_SECS = 1.0
+
+
+def _wait_until_up(job: PerftestJob, client_secs: float) -> None:
+    """Until a server half waits for its client, or a short moment for a
+    client half: a wrong card or port ends perftest at once."""
+    began = time.monotonic()
+    limit = _SERVER_UP_SECS if job.role == "server" else client_secs
+    while not job.ended.wait(0.05):
+        spent = time.monotonic() - began
+        if job.role == "server":
+            listening = _is_listening(job.listen_port)
+            if listening or (listening is None and spent > 1.0):
+                return
+        if spent > limit:
+            return
+
+
+def start_perftest(role: str, test: str, opts: Dict[str, Any],
+                   client_secs: float = _CLIENT_UP_SECS) -> Dict[str, Any]:
+    """Spawn a perftest invocation. Returns with job_id as soon as it runs; a
+    server half then waits for its client. ``client_secs``: how long to watch
+    whether a client half ends at once.
 
     Returns dict shape:
       {"status": "started", "job_id": "<uuid>",
        "listen_port": int, "cmd": [...], "tool": "/usr/bin/ib_send_bw"}
 
-    Or, on validation/setup failure:
+    Or, on validation/setup failure, and when perftest ended at once:
       {"status": "error", "error": "<reason>"}
+    with "code" (an HTTP status) where 400 does not fit.
     """
     _gc_old_jobs()
 
+    try:
+        opts = _whole_numbers(opts)
+    except ValueError as exc:
+        return {"status": "error", "error": str(exc)}
     reason = _validate_start_opts(role, test, opts)
     if reason:
         return {"status": "error", "error": reason}
@@ -1439,37 +1832,33 @@ def start_perftest(role: str, test: str, opts: Dict[str, Any]) -> Dict[str, Any]
                 "error": f"perftest tool for {test} not found on PATH "
                          f"({_SUPPORTED_TESTS[test]} missing)"}
 
+    with _jobs_lock:
+        running = sum(j.finished_at is None for j in _jobs.values())
+    if running >= _MAX_RUNNING_JOBS:
+        return {"status": "error", "code": 429,
+                "error": f"{running} RDMA tests already run on this server. "
+                         "Wait until some have ended, or stop them in RDMA Jobs."}
+
     listen_port = opts.get("listen_port")
-    if listen_port is None:
-        listen_port = _allocate_port()
-    listen_port = int(listen_port)
+    if not listen_port and role == "client":
+        return {"status": "error",
+                "error": "client role requires opts.listen_port, the port that "
+                         "the server half waits on"}
+    if not listen_port:
+        try:
+            listen_port = _allocate_port()
+        except OSError as exc:
+            return {"status": "error", "code": 409, "error": str(exc)}
+    elif role == "server" and not _port_is_free(listen_port):
+        return {"status": "error", "code": 409,
+                "error": f"Port {listen_port} is in use on this server. "
+                         "Take another one, or none: then the server picks it."}
 
     cmd = _build_perftest_cmd(tool_path, role, test, listen_port, opts)
 
-    # v0.5.155: CPU + NUMA pinning for parallel-worker BW scaling.
-    # Layer 2 (cpu_pin) wraps perftest in `taskset -c <N>`.
-    # Layer 3 (numa_pin) additionally wraps in
-    # `numactl --cpunodebind=<N> --membind=<N>` so the worker's
-    # CPU, RAM, AND its HCA's NUMA node all align — eliminates the
-    # cross-NUMA penalty from v0.5.131. The two prefixes compose
-    # left-to-right: numactl → taskset → perftest.
-    cpu_pin = opts.get("cpu_pin")
-    numa_pin = opts.get("numa_pin")
-    if numa_pin is not None:
-        try:
-            cmd = [
-                "numactl",
-                f"--cpunodebind={int(numa_pin)}",
-                f"--membind={int(numa_pin)}",
-                "--",
-            ] + cmd
-        except (TypeError, ValueError):
-            pass
-    if cpu_pin is not None:
-        try:
-            cmd = ["taskset", "-c", str(int(cpu_pin))] + cmd
-        except (TypeError, ValueError):
-            pass
+    # v0.5.155: CPU + NUMA pinning for parallel-worker BW scaling: the
+    # worker's CPU, its RAM and its HCA on the same NUMA node.
+    cmd, warning = _bound_to_cpu(cmd, opts)
 
     job_id = str(uuid.uuid4())
 
@@ -1487,6 +1876,42 @@ def start_perftest(role: str, test: str, opts: Dict[str, Any]) -> Dict[str, Any]
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "error", "error": f"spawn failed: {exc}"}
 
+    try:
+        job = _register_job(job_id, role, test, tool_path, listen_port, cmd,
+                            opts, warning, proc)
+    except BaseException:
+        # Nobody would know this process.
+        _end_process(proc.pid, signal.SIGKILL)
+        raise
+    logger.info(f"[rdma] started {role} {test} job={job_id[:8]} "
+                f"port={listen_port} cmd={' '.join(shlex.quote(c) for c in cmd)}")
+
+    _wait_until_up(job, client_secs)
+    threading.Thread(
+        target=_watch, args=(job, opts.get("duration") or 0), daemon=True,
+        name=f"rdma-watch-{job_id[:8]}",
+    ).start()
+    with _jobs_lock:
+        if job.ended.is_set() and job.returncode != 0 and not job.stopped:
+            return {"status": "error", "error": job.error or "perftest ended at once",
+                    "job_id": job_id, "listen_port": listen_port, "cmd": list(cmd)}
+
+    out = {
+        "status": "started",
+        "job_id": job_id,
+        "listen_port": listen_port,
+        "cmd": list(cmd),
+        "tool": tool_path,
+    }
+    if warning:
+        out["warning"] = warning
+    return out
+
+
+def _register_job(job_id: str, role: str, test: str, tool_path: str,
+                  listen_port: int, cmd: List[str], opts: Dict[str, Any],
+                  warning: str, proc: subprocess.Popen) -> PerftestJob:
+    """Puts a perftest that runs into the list and reads what it says."""
     job = PerftestJob(
         job_id=job_id,
         role=role,
@@ -1502,6 +1927,9 @@ def start_perftest(role: str, test: str, opts: Dict[str, Any]) -> Dict[str, Any]
         finished_at=None,
         returncode=None,
         error=None,
+        note=str(opts["note"])[:200] if opts.get("note") else None,
+        warning=warning or None,
+        stream_id=opts.get("stream_id"),
     )
     with _jobs_lock:
         _jobs[job_id] = job
@@ -1512,16 +1940,7 @@ def start_perftest(role: str, test: str, opts: Dict[str, Any]) -> Dict[str, Any]
     )
     t.start()
 
-    logger.info(f"[rdma] started {role} {test} job={job_id[:8]} "
-                f"port={listen_port} cmd={' '.join(shlex.quote(c) for c in cmd)}")
-
-    return {
-        "status": "started",
-        "job_id": job_id,
-        "listen_port": listen_port,
-        "cmd": list(cmd),
-        "tool": tool_path,
-    }
+    return job
 
 
 # ─────────────────────────────────────────────────────────── stop / inspect
@@ -1552,6 +1971,8 @@ def stop_perftest(job_id: str) -> Dict[str, Any]:
         if pid is None:
             return {"status": "noop", "note": "no pid recorded",
                     "job": job.to_public_dict()}
+        # Before the signal: the reader thread must not call it a failure.
+        job.stopped = True
         try:
             # killpg because we used start_new_session.
             os.killpg(os.getpgid(pid), signal.SIGTERM)
@@ -1595,6 +2016,28 @@ def get_perftest_job(job_id: str) -> Optional[Dict[str, Any]]:
     with _jobs_lock:
         j = _jobs.get(job_id)
         return j.to_public_dict() if j else None
+
+
+def is_running(job_id: str) -> bool:
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        return job is not None and job.finished_at is None
+
+
+def running_jobs() -> List[Dict[str, Any]]:
+    """Who uses which network card now: {job_id, role, test, device,
+    net_ifaces, note, stream_id}. A server half counts too: it waits there."""
+    with _jobs_lock:
+        jobs = [j for j in _jobs.values() if j.finished_at is None]
+    cards: Dict[str, List[str]] = {}
+    for job in jobs:
+        if job.device not in cards:
+            # Without -d perftest takes the first device.
+            name = job.device or next(iter(_device_names()), "")
+            cards[job.device] = _list_net_ifaces(name) if name else []
+    return [{"job_id": j.job_id, "role": j.role, "test": j.test,
+             "device": j.device, "net_ifaces": cards[j.device],
+             "note": j.note, "stream_id": j.stream_id} for j in jobs]
 
 
 def list_perftest_jobs() -> List[Dict[str, Any]]:

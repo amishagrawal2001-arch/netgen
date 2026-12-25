@@ -98,7 +98,7 @@ def test_rx_autoscale_call_site_passes_iface_and_frame_size():
     idx = SERVER.find("audit DPDK-2")
     assert idx > 0
     body = SERVER[idx:idx + 800]
-    assert "iface=rx_interface" in body
+    assert "iface=stream_data.get(\"interface\") or rx_interface" in body
     assert "frame_size=_fs" in body
 
 

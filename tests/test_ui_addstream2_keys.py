@@ -46,7 +46,7 @@ nothing = lambda d: None
 def rx(d): d.rx_port_dropdown.setCurrentIndex(2)
 got = {"new": new(leave(nothing)), "looked": new(leave(lambda d: [d.tabs.setCurrentIndex(n) for n in range(6)])),
        "engine and back": new(leave(lambda d: [d.engine_combo.setCurrentIndex(n) for n in (1, 0)])),
-       "name": new(leave(lambda d: d.stream_name.setText("web"))), "cancel": new(leave(lambda d: d.l3_ipv4.setChecked(True), "cancel")),
+       "name": new(leave(lambda d: d.stream_name.setText("web"))), "cancel": new(leave(lambda d: d.l3_ipv6.setChecked(True), "cancel")),
        "close": new(leave(rx, "close"))}
 def open_edit(todo): select("s1"); return dialog(w.edit_selected_stream, todo)[0]
 got["edit"] = open_edit(leave(nothing, "cancel")); got["edit changed"] = open_edit(leave(lambda d: d.frame_size.setText("99")))

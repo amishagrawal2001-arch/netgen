@@ -4,6 +4,8 @@
 from pathlib import Path
 import re
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 MTG = (REPO / "multithreaded_traffic_gen.py").read_text()
 
@@ -32,11 +34,13 @@ def test_load_percent_reads_sysfs_speed():
 
 
 def test_load_percent_fallback_is_corrected_baseline():
-    """When sysfs speed can't be read, fall back to a CORRECT 1 GbE
-    baseline (~14 880 pps per 1%) — not the old 12.5 Mpps typo."""
-    idx = MTG.find("audit stream-gen F2")
-    body = MTG[idx:idx + 3000]
-    assert "int((14_880 * load) / 100)" in body
+    """When the speed can't be read, 1 Gbit/s is assumed, for every frame
+    size: not the old 12.5 Mpps typo."""
+    from multithreaded_traffic_gen import calculate_interval
+    for size, line in ((64, 1_488_095), (1500, 82_236)):
+        interval, batch = calculate_interval("Load (%)", {
+            "interface": "none0", "stream_load_percentage": "100", "frame_size": size})
+        assert batch / interval == pytest.approx(line, rel=0.001)
     # And the old busted constant is gone as a LIVE code line.
     live_old = [
         line for line in MTG.splitlines()

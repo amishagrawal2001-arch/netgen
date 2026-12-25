@@ -15,16 +15,18 @@ Reads ARP + MAC + VLAN fields from the stream_data dict produced by the GUI:
         "mac_destination_address": "..."
     }
   - stream_data["protocol_data"]["vlan"] = {
-        "vlan_tagged": True/False,
         "vlan_id": "100",
         "vlan_priority": "0",
         "vlan_tpid": "0x8100"
     }
+    A tag is sent when the stream says "VLAN": "Tagged".
 
 Returns a Scapy packet: Ether(/Dot1Q)/ARP
 """
 
-from scapy.layers.l2 import Ether, ARP, Dot1Q
+from scapy.layers.l2 import Ether, ARP
+from utils.stream_input import is_zero_mac
+from utils.vlan_helpers import resolve_tx_vlan_id, with_vlan
 
 # v0.5.262 (audit ARP-9): scapy imports for IPv6 NDP. Kept inside the
 # module — the ARP-only path doesn't touch these classes.
@@ -90,18 +92,14 @@ def generate_arp_packet(stream_data):
     else:
         eth_dst_default = target_mac or "ff:ff:ff:ff:ff:ff"
 
-    eth_dst = _pick(mac_pd.get("mac_destination_address"), stream_data.get("mac_destination_address"),
+    # A field that nobody has filled in holds zeros.
+    eth_dst = _pick(*(mac for mac in (mac_pd.get("mac_destination_address"),
+                                      stream_data.get("mac_destination_address"))
+                      if not is_zero_mac(mac)),
                     default=eth_dst_default)
 
     # Optional VLAN
-    vlan_tagged = str(vlan_pd.get("vlan_tagged", "False")).lower() in ("1", "true", "yes", "on")
-    vlan_id     = _pick_int(vlan_pd.get("vlan_id"), default=None)
-    vlan_pcp    = _pick_int(vlan_pd.get("vlan_priority"), default=0)
-    vlan_tpid   = _pick(vlan_pd.get("vlan_tpid"), default="0x8100")
-    try:
-        vlan_tpid = int(vlan_tpid, 0)
-    except Exception:
-        vlan_tpid = 0x8100
+    vlan_id     = resolve_tx_vlan_id(stream_data)
 
     # Build ARP
     # v0.5.258 (audit ARP-3): RFC 826 defines the ARP Request
@@ -131,13 +129,7 @@ def generate_arp_packet(stream_data):
     # dropped, so QinQ / provider-bridge switches configured to
     # strip the outer 0x88A8 tag discarded the frame at ingress
     # and ARP appeared to fail with no diagnostic.
-    if vlan_tagged and vlan_id not in (None, "", 0, "0"):
-        pkt = Ether(src=eth_src, dst=eth_dst, type=vlan_tpid) / \
-              Dot1Q(vlan=int(vlan_id), prio=int(vlan_pcp), type=0x0806) / arp
-    else:
-        pkt = Ether(src=eth_src, dst=eth_dst, type=0x0806) / arp
-
-    return pkt
+    return with_vlan(Ether(src=eth_src, dst=eth_dst), stream_data, vlan_id) / arp
 
 
 def _ipv6_solicited_node_multicast(addr: str) -> str:
@@ -244,21 +236,7 @@ def generate_ndp_packet(stream_data):
     )
 
     # Optional VLAN — same treatment as ARP.
-    vlan_tagged = str(vlan_pd.get("vlan_tagged", "False")).lower() in ("1", "true", "yes", "on")
-    vlan_id = _pick_int(vlan_pd.get("vlan_id"), default=None)
-    vlan_pcp = _pick_int(vlan_pd.get("vlan_priority"), default=0)
-    vlan_tpid = _pick(vlan_pd.get("vlan_tpid"), default="0x8100")
-    try:
-        vlan_tpid = int(vlan_tpid, 0)
-    except Exception:
-        vlan_tpid = 0x8100
+    vlan_id = resolve_tx_vlan_id(stream_data)
 
     ipv6 = IPv6(src=sender_ip, dst=ip_dst, hlim=255)  # hlim=255 mandatory per RFC 4861 §7.1.1
-    if vlan_tagged and vlan_id not in (None, "", 0, "0"):
-        pkt = Ether(src=eth_src, dst=eth_dst, type=vlan_tpid) / \
-              Dot1Q(vlan=int(vlan_id), prio=int(vlan_pcp), type=0x86dd) / \
-              ipv6 / icmp
-    else:
-        pkt = Ether(src=eth_src, dst=eth_dst, type=0x86dd) / ipv6 / icmp
-
-    return pkt
+    return with_vlan(Ether(src=eth_src, dst=eth_dst), stream_data, vlan_id) / ipv6 / icmp

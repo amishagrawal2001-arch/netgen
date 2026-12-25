@@ -299,11 +299,11 @@ else
 fi
 
 # Check if devices are bound
-if [ "$DPDK_BOUND" -gt 0 ] 2>/dev/null; then
-    echo "✅ $DPDK_BOUND device(s) bound to DPDK"
+if [ "${DPDK_BOUND_COUNT:-0}" -gt 0 ]; then
+    echo "✅ $DPDK_BOUND_COUNT device(s) bound to DPDK"
 else
     echo "⚠️  No devices bound to DPDK (using kernel drivers)"
-    echo "   To bind a device: dpdk-devbind.py --bind=vfio-pci <PCI_ID>"
+    echo "   To bind a device: sudo $(dirname "$0")/dpdk_bind.sh bind <PCI_ID>"
 fi
 
 # Check hugepages
@@ -319,8 +319,8 @@ echo "=========================================="
 echo "Quick Commands:"
 echo "=========================================="
 echo "  Check bindings:    dpdk-devbind.py --status"
-echo "  Bind device:       dpdk-devbind.py --bind=vfio-pci <PCI_ID>"
-echo "  Unbind device:     dpdk-devbind.py --bind=<kernel_driver> <PCI_ID>"
+echo "  Bind device:       sudo $(dirname "$0")/dpdk_bind.sh bind <PCI_ID>"
+echo "  Unbind device:     sudo $(dirname "$0")/dpdk_bind.sh unbind <PCI_ID>"
 echo "  Setup hugepages:  echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
 echo "  Test tx_worker:    sudo $TX_WORKER -l 0-1 -n 4 -a <PCI_ID> -- --src-mac ... --dst-mac ..."
 echo ""

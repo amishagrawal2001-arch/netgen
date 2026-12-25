@@ -118,7 +118,10 @@ log_step "Step 1: Install RDMA stack (apt)"
 #                      hosts (service stays disabled, no traffic).
 #                      We explicitly disable the service so the
 #                      install doesn't take over fabric management
-#                      from any existing SM.
+#                      from any existing SM. One that was there
+#                      before stays as it was.
+#   numactl          — binds a perftest worker to the CPU and the
+#                      memory next to its card.
 #   mstflint         — Mellanox firmware management tools (mstflint,
 #                      mstconfig, mstfwreset). Used to query NIC
 #                      firmware version, change port modes
@@ -137,6 +140,7 @@ core_apt_cmd="DEBIAN_FRONTEND=noninteractive apt-get install -y \
     libibnetdisc-dev \
     rdma-core \
     perftest \
+    numactl \
     ibverbs-utils \
     rdmacm-utils \
     infiniband-diags \
@@ -195,6 +199,13 @@ if [[ -f "$APT_UPDATE_LOG" ]] && \
     log_warning "  sudo mv <file>.list <file>.list.disabled"
 fi
 
+# An InfiniBand network can depend on the opensm of this server.
+opensm_was_there=0
+if systemctl list-unit-files 2>/dev/null | grep -q '^opensm\.service' || \
+       command -v opensm >/dev/null 2>&1; then
+    opensm_was_there=1
+fi
+
 log_info "Installing core RDMA packages..."
 log_info "  libibverbs-dev   — InfiniBand verbs library"
 log_info "  librdmacm-dev    — RDMA Connection Manager library"
@@ -203,6 +214,7 @@ log_info "  libibumad-dev    — Userspace MAD interface"
 log_info "  libibnetdisc-dev — IB network discovery (fabric topology)"
 log_info "  rdma-core        — Userspace RDMA stack (ib_uverbs etc.)"
 log_info "  perftest         — RDMA perf tools (ib_send_bw / read_bw / write_bw)"
+log_info "  numactl          — binds test programs to CPUs and memory"
 log_info "  rdmacm-utils     — rping / ucmatose (RDMA-CM smoke tests)"
 log_info "  ibverbs-utils    — ibv_devices, ibv_devinfo, ibv_rc_pingpong"
 log_info "  infiniband-diags — ibstat, ibportstate, iblinkinfo"
@@ -248,7 +260,7 @@ if [[ $_core_rc -ne 0 ]]; then
     # a broken repo they can still load kernel modules, still run
     # any Mellanox in-kernel driver, and the admin console will
     # still surface which utilities are missing.
-    for pkg in rdma-core libibverbs-dev librdmacm-dev perftest rdmacm-utils; do
+    for pkg in rdma-core libibverbs-dev librdmacm-dev perftest numactl rdmacm-utils; do
         set +e
         DEBIAN_FRONTEND=noninteractive apt-get install -y \
             -o Dpkg::Options::=--force-confdef \
@@ -289,7 +301,9 @@ fi
 # over fabric management from a switch-resident SM. Disable + stop
 # it; operators with native IB fabrics that need OpenSM can
 # explicitly `systemctl enable --now opensm`.
-if systemctl list-unit-files 2>/dev/null | grep -q '^opensm\.service'; then
+if [[ "$opensm_was_there" -eq 1 ]]; then
+    log_info "opensm was on this server before: left as it is."
+elif systemctl list-unit-files 2>/dev/null | grep -q '^opensm\.service'; then
     if systemctl is-enabled opensm.service 2>/dev/null | grep -q 'enabled'; then
         log_info "Disabling opensm.service (operator must enable explicitly if needed)"
         systemctl disable --now opensm.service 2>&1 | tail -2 || true

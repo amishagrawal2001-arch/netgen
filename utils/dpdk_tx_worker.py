@@ -2,6 +2,8 @@
 # DPDK tx_worker launcher + stream sync for OSTG.
 from __future__ import annotations
 
+import functools
+import ipaddress
 import json
 import math
 import os
@@ -37,9 +39,9 @@ BIND_REGISTRY = "/etc/netgen/dpdk-interfaces.json"
 # DPDK makes a folder here for each program that it starts.
 DPDK_RUN_DIR = "/var/run/dpdk"
 
-# DPDK can use these cards only after they are bound (Intel, Broadcom). An
-# NVIDIA card sends with DPDK while Linux has it.
-VENDORS_TO_BIND = ("0x8086", "0x14e4")
+# DPDK uses the cards of NVIDIA and Microsoft while Linux has them. All others
+# (Intel, Broadcom, virtio, ...) have to be bound first.
+WORK_WITH_LINUX = ("0x15b3", "0x1414")
 
 # The first tx_worker builds a frame in one buffer of this size.
 ONE_BUFFER = 2048
@@ -237,8 +239,8 @@ def dpdk_compatibility_check(stream_data: Dict[str, Any],
         return "DPDK tx_worker is IPv4-only; ARP streams fall back to Scapy"
 
     # ── PCAP ────────────────────────────────────────────────────────
-    pcap = stream_data.get("pcap_stream") or ps.get("pcap_stream") or {}
-    if isinstance(pcap, dict) and (pcap.get("pcap_enabled") or pcap.get("enabled")):
+    from utils.pcap import settings_of
+    if settings_of(stream_data):
         return "DPDK tx_worker can't send a PCAP file; Scapy sends it"
 
     # ── MPLS / SR-MPLS not supported (kernel-side MPLS works, but
@@ -451,8 +453,8 @@ def unknown_card(interface: str) -> str:
 
 
 def why_not_on_port(interface: str) -> Optional[str]:
-    """Why DPDK can't send on this port, or None. Without the address of the
-    card, tx_worker would take the first card that it finds."""
+    """Why DPDK can't use this port, or None. Without the address of the card,
+    its programs would take the first card that they find."""
     from utils import dpdk_bind_safety
     bdf = _iface_to_bdf(interface)
     if not bdf:
@@ -460,7 +462,7 @@ def why_not_on_port(interface: str) -> Optional[str]:
             return (f"DPDK can't use {interface}: it isn't a network card "
                     f"of its own")
         return unknown_card(interface)
-    if _pci_vendor(bdf) in VENDORS_TO_BIND and \
+    if _pci_vendor(bdf) not in (*WORK_WITH_LINUX, "") and \
             not dpdk_bind_safety.held_by_dpdk(bdf):
         return (f"DPDK can't use {interface} yet: "
                 f"bind it first with Setup DPDK")
@@ -505,11 +507,10 @@ def run_stream(
     LOG.info("DPDK backend starting for stream '%s' (id=%s) on %s", stream_name, stream_id, interface)
 
     fields = _resolve_l2_l3_l4(stream_data)
-    missing = [k for k in ("src_mac", "dst_mac", "src_ip", "dst_ip") if not fields.get(k)]
-    if missing:
-        LOG.error("[dpdk] missing required fields: %s", missing)
-        _tell(tracker, interface, stream_id, "The stream has no "
-              + " and no ".join(_FIELD_NAMES[k] for k in missing))
+    wrong = wrong_value(stream_data)
+    if wrong:
+        LOG.error("[dpdk] stream '%s' not started: %s", stream_name, wrong)
+        _tell(tracker, interface, stream_id, wrong)
         return 2
 
     # Pick device & NUMA
@@ -577,22 +578,30 @@ def run_stream(
     # A Broadcom card can still have resources of its last user, and then the
     # start of DPDK fails. DPDK has it here, see why_not_on_port(): a reset
     # would cut Linux off.
+    user = other_user_of(bdf, stream_id, getattr(tracker, "active_streams", ()))
+    if user:
+        LOG.error("[dpdk] stream '%s' not started: %s", stream_name, user)
+        _tell(tracker, interface, stream_id, in_use(interface, user))
+        return 6
     if _pci_vendor(bdf) == "0x14e4":
         _reset_card(bdf)
 
-    corelist = _take_cores(
-        stream_id, 1 + tx_cores, numa,
-        dpdk_corelist or str(stream_data.get("dpdk_corelist") or ""))
+    asked = dpdk_corelist or str(stream_data.get("dpdk_corelist") or "")
+    corelist, shared = take_cores(stream_id, lambda taken: asked or _pick_corelist_on_node(
+        numa, 1 + tx_cores, taken, may_be_fewer=auto_picked))
 
     # Build command
     # On mlx5 you should *not* bind to vfio; passing -a <BDF> with kernel driver is fine.
     cmd = [bin_path, "-l", str(corelist), "-n", mem_channels,
-           "--file-prefix", file_prefix, "-a", bdf]
+           "--file-prefix", file_prefix,
+           "--huge-unlink",     # else its huge pages stay taken after its end
+           "-a", bdf]
     cmd += ["--",
             "--src-mac", fields["src_mac"], "--dst-mac", fields["dst_mac"],
             "--src-ip", str(fields["src_ip"]), "--dst-ip", str(fields["dst_ip"]),
             "--src-port", str(fields["udp_sport"]), "--dst-port", str(fields["udp_dport"]),
-            "--size", str(frame_size), "--pps", str(pps),
+            "--size", str(_size_for_worker(stream_data, frame_size, vlan_id)),
+            "--pps", str(pps),
             "--stream-id", stream_id]
     if vlan_id is not None:
         cmd += ["--vlan", str(vlan_id)]
@@ -621,7 +630,7 @@ def run_stream(
     # latency_sampler.py RX-side tool decodes it and reports min/avg/
     # p50/p99/max one-way latency. Requires payload_len >= 16, so the
     # frame must be big enough (60B frame leaves 18B payload — fits).
-    if stream_data.get("enable_timestamps") or stream_data.get("latency_enabled"):
+    if wants_timestamps(stream_data):
         cmd += ["--enable-timestamps"]
 
     # Environment (allow caller to inject EAL/PMD paths etc.)
@@ -704,7 +713,7 @@ def run_stream(
             start_new_session=True,
         )
     except Exception:
-        _give_back_cores(stream_id)
+        give_back_cores(stream_id)
         raise
 
     # Parse "STAT ..." lines to sync StreamTracker
@@ -716,7 +725,8 @@ def run_stream(
     # Track if we've seen any output (to detect immediate failures)
     seen_output = False
     error_lines = []
-    no_link = False     # what tx_worker said last
+    progress = _Progress(interface, pps or _compute_line_pps(interface, frame_size), shared)
+    told = None
 
     # v0.3.2: stdout reader switched from `for line in proc.stdout:`
     # (blocking iteration, can park the thread indefinitely if DPDK
@@ -734,7 +744,7 @@ def run_stream(
         """Inner dispatch — extracted so both the poll-based main
         loop AND the drain-on-exit path can use the same routing
         logic for EAL / STAT / generic-error lines."""
-        nonlocal seen_output, no_link
+        nonlocal seen_output, told
         line = raw_line.rstrip()
         if not line:
             return
@@ -765,12 +775,11 @@ def run_stream(
                 tracker.update_tx_by_id(interface, stream_id, count=delta)
             tracker.worker_dropped(interface, stream_id, int(m.group(3)),
                                    int(m.group(4) or 0))
-            # Newer programs add this to the STAT line.
-            if line.startswith("STAT ") and no_link != ("link=down" in line):
-                no_link = not no_link
-                _tell(tracker, interface, stream_id,
-                      f"{interface} has no link, so the packets are lost. "
-                      f"Check the cable and the other side." if no_link else None)
+            if line.startswith("STAT "):
+                trouble = progress.read(tx_abs, line)
+                if trouble != told:
+                    told = trouble
+                    _tell(tracker, interface, stream_id, told)
             LOG.debug("[dpdk] STAT: stream=%s tx_abs=%s current=%s delta=%s",
                       stream_id, tx_abs, current, delta)
             return
@@ -950,7 +959,7 @@ def run_stream(
         except Exception as e:
             LOG.debug("[dpdk] orphan-reaper for stream_id=%s: %s", stream_id, e)
 
-        _give_back_cores(stream_id)
+        give_back_cores(stream_id)
         if proc.poll() is not None:
             remove_run_dir(file_prefix)
 
@@ -976,7 +985,7 @@ def run_stream(
                 LOG.error("[dpdk] This is a known issue with some Broadcom NICs (vendor 14e4)")
                 LOG.error("[dpdk] The error 'Failed to allocate stats cache table' indicates a firmware/driver issue.")
                 LOG.error("[dpdk] Automatically falling back to Scapy backend...")
-                LOG.error("[dpdk] Note: To permanently use Scapy, uncheck 'Use DPDK' in the stream configuration")
+                LOG.error("[dpdk] Note: To permanently use Scapy, choose 'Send with: Scapy' in the stream")
     else:
         LOG.info("[dpdk] stream '%s' (id=%s) finished successfully, rc=%s", stream_name, stream_id, rc)
     
@@ -1014,6 +1023,42 @@ def _tell(tracker, interface: str, stream_id: str, text: Optional[str]) -> None:
         LOG.debug("[dpdk] reason for stream_id=%s not kept: %s", stream_id, e)
 
 
+class _Progress:
+    """What the lines "STAT ..." of tx_worker, one each second, say about how
+    it sends. ``rate``: what was asked for, or that of the link, 0 = not known.
+    ``shared``: those of its cores that another DPDK program has too."""
+
+    STUCK = 3           # so many lines without a new packet
+    LOOKS = 5           # the rate is that of so many lines
+
+    def __init__(self, interface: str, rate: int, shared: set):
+        self.interface, self.rate, self.shared = interface, rate, shared
+        self.counts = []
+
+    def read(self, sent: int, line: str) -> Optional[str]:
+        """The text for the user, or None. Newer programs add "due=" (so many
+        should have been sent by now) and "link=down" to the line."""
+        if "link=down" in line:
+            self.counts.clear()
+            return (f"{self.interface} has no link, so the packets are lost. "
+                    f"Check the cable and the other side.")
+        self.counts = [*self.counts[-self.LOOKS:], sent]
+        if len(self.counts) > self.STUCK and self.counts[-1 - self.STUCK] == sent:
+            due = re.search(r"\bdue=(\d+)", line)
+            missing = int(due[1]) - sent if due else 0
+            return (f"The card of {self.interface} takes no more packets"
+                    + (f": {missing:,} are missing" if missing > 0 else "")
+                    + ". Check the link and the other side, then start the stream again.")
+        looks = len(self.counts) - 1
+        if self.shared and looks == self.LOOKS and \
+                sent - self.counts[0] < 0.95 * self.rate * looks:
+            cores = ", ".join(map(str, sorted(self.shared)))
+            return (f"This stream sends less than was asked for. It shares processor "
+                    f"cores ({cores}) with another DPDK stream: stop that one, or use "
+                    f"fewer TX cores and RX queues.")
+        return None
+
+
 def _is_eal_error(line: str) -> bool:
     """For a line of DPDK itself. The last one before a program ends, "Error -
     exiting with code: 1", has no reason; that follows in "Cause: ..."."""
@@ -1036,10 +1081,25 @@ def why_it_ended(program: str, lines: List[str], rc: Optional[int]) -> str:
     if any(sign in everything for sign in (
             "mbuf_pool", "mempool create", "hugepage", "hugetlbfs")):
         hint = " There are not enough free hugepages."
+    elif "resource busy" in everything:         # it has "no port" then too
+        hint = " Another program uses this card."
     elif any(sign in everything for sign in (
             "no dpdk port", "no ethernet port", "no dpdk-attached port")):
         hint = " The port is not ready for DPDK; use Setup DPDK."
+    if rc is not None and rc < 0 and not causes:
+        hint = f" {_signal_text(-rc)}{hint}"
     return f"{program} ended: {text}{'' if text[-1] in '.?!' else '.'}{hint}"
+
+
+def _signal_text(number: int) -> str:
+    if number == signal.SIGILL:
+        return ("It was built for another processor, or the card is only "
+                "emulated by a virtual machine. Build DPDK again on this server.")
+    try:
+        name = signal.Signals(number).name
+    except ValueError:
+        name = f"signal {number}"
+    return f"{name} ended it."
 
 
 def remove_run_dir(file_prefix: str) -> None:
@@ -1203,6 +1263,39 @@ def _pci_vendor(bdf: str) -> str:
         return ""
 
 
+def card_of_dpdk(interface: str) -> Optional[str]:
+    """The address of the card of this port if DPDK holds it, else None."""
+    from utils.dpdk_bind_safety import held_by_dpdk
+    bdf = _iface_to_bdf(interface)
+    return bdf if bdf and held_by_dpdk(bdf) else None
+
+
+def other_user_of(bdf: str, stream_id: str, rows) -> Optional[str]:
+    """What another stream does with a card that DPDK holds, or None. Only one
+    program can use such a card. ``rows``: the streams that run; "card" is the
+    one that they send from, see card_of_dpdk()."""
+    from utils.dpdk_bind_safety import held_by_dpdk
+    from utils.dpdk_rx_manager import registry
+    if not held_by_dpdk(bdf):
+        return None
+    rows = [row for row in list(rows) if row.get("stream_id") != stream_id]
+    for row in rows:
+        if row.get("card") == bdf:
+            return f"sends the stream '{row.get('stream_name')}'"
+    for receives in registry().on_card(bdf):
+        if receives != stream_id:
+            names = [row.get("stream_name") for row in rows
+                     if row.get("stream_id") == receives]
+            return f"receives the stream '{(names or [receives])[0]}'"
+    return None
+
+
+def in_use(interface: str, user: str) -> str:
+    """The text for a port with other_user_of()."""
+    return (f"{interface} is in use: it {user}. A card that is bound to DPDK "
+            f"can do one thing at a time. Stop that stream first")
+
+
 def _reset_card(bdf: str) -> None:
     from utils import dpdk_bind_safety
     path = f"{dpdk_bind_safety.SYS_PCI}/{bdf}/reset"
@@ -1226,9 +1319,21 @@ def _bdf_numa_node(bdf: str) -> int:
         pass
     return 0
 
-# Each tx_worker keeps its cores fully busy: {stream id: its cores}.
-_sender_cores: Dict[str, set] = {}
-_sender_cores_lock = threading.Lock()
+# A DPDK program keeps its cores fully busy: two on one core lose packets.
+# {stream id: cores of its tx_worker}, and {"rx <stream id>": cores} while an
+# rx_worker starts. Those that run are in the registry of dpdk_rx_manager.
+_taken_cores: Dict[str, set] = {}
+_taken_cores_lock = threading.RLock()       # the receiver asks for them while it picks
+ONLINE_CORES = "/sys/devices/system/cpu/online"
+
+
+def online_cores() -> list:
+    """All processor cores of this computer, or none when it can't say it."""
+    try:
+        with open(ONLINE_CORES) as f:
+            return sorted(parse_cores(f.read()))
+    except OSError:
+        return []
 
 
 def parse_cores(corelist: str) -> set:
@@ -1242,58 +1347,69 @@ def parse_cores(corelist: str) -> set:
 
 
 def cores_of_senders() -> set:
-    """The cores of all tx_workers that run now."""
-    with _sender_cores_lock:
-        return set().union(*_sender_cores.values())
+    """The cores of all tx_workers that run now, and of what starts."""
+    with _taken_cores_lock:
+        return set().union(*_taken_cores.values())
 
 
-def _take_cores(stream_id: str, count: int, numa: int, asked: str) -> str:
-    """Cores for a tx_worker, as a list for EAL -l: those that were asked for,
-    else some that no other sender or receiver has."""
+def take_cores(owner: str, pick) -> "tuple[str, set]":
+    """(cores for a DPDK program as a list for EAL -l, those of them that
+    another one has too). ``pick(taken)`` chooses them; nobody else can take
+    one meanwhile. ``owner``: see _taken_cores."""
     from utils.dpdk_rx_manager import cores_of_receivers
-    of_receivers = cores_of_receivers()
-    with _sender_cores_lock:
-        _sender_cores.pop(stream_id, None)
-        corelist = asked or _pick_corelist_on_node(
-            numa, count, set().union(of_receivers, *_sender_cores.values()))
-        _sender_cores[stream_id] = parse_cores(corelist)
-    return corelist
+    with _taken_cores_lock:
+        _taken_cores.pop(owner, None)
+        taken = set().union(cores_of_receivers(), *_taken_cores.values())
+        corelist = pick(taken)
+        cores = parse_cores(corelist)
+        _taken_cores[owner] = cores
+    return corelist, cores & taken
 
 
-def _give_back_cores(stream_id: str) -> None:
-    with _sender_cores_lock:
-        _sender_cores.pop(stream_id, None)
+def give_back_cores(owner: str) -> None:
+    with _taken_cores_lock:
+        _taken_cores.pop(owner, None)
+
+
+def cores_in_order(near: list, others: list, taken: set) -> list:
+    """The best ones first: free ones next to the card, other free ones, and
+    only then those that another DPDK program has."""
+    return sorted([*near, *others], key=lambda cpu: cpu in taken)
 
 
 def _pick_corelist_on_node(numa_node: int, count: int = 2,
-                           taken: Optional[set] = None) -> str:
+                           taken: Optional[set] = None,
+                           may_be_fewer: bool = False) -> str:
     """
     Pick `count` distinct CPUs on the requested NUMA node, comma-joined for EAL -l.
     Falls back to a sensible default ('0,2,4,6,...' truncated to count) if lscpu fails.
-    CPUs in `taken` come last: they are shared only when the node has no others.
+    CPUs of other nodes come next, and those in `taken` last. With `may_be_fewer`
+    (netgen chose the count) none of those is used while two others are free.
 
-    The first core in the returned list is the EAL main lcore; the remaining
-    (count - 1) become tx_worker worker lcores driving N TX queues.
+    One of them is the EAL main lcore; the remaining (count - 1) become
+    tx_worker worker lcores driving N TX queues.
     """
     if count < 2:
         count = 2
     taken = taken or set()
     try:
         out = subprocess.check_output(["lscpu", "-e=CPU,NODE"], text=True)
-        cores = []
+        near, others = [], []
         for line in out.strip().splitlines()[1:]:
             parts = line.split()
-            if len(parts) != 2:
-                continue
+            if len(parts) != 2 or not parts[1].isdigit():
+                continue        # "-": this core is off
             cpu, node = parts
-            if str(node) == str(numa_node):
-                cores.append(int(cpu))
-        cores.sort(key=lambda cpu: cpu in taken)
-        if len([cpu for cpu in cores if cpu not in taken]) < count and taken:
-            LOG.warning("[dpdk] node %s has too few free cores for %d; some are "
-                        "shared with another DPDK stream", numa_node, count)
+            (near if node == str(numa_node) else others).append(int(cpu))
+        cores = cores_in_order(near, others, taken)
+        free = len([cpu for cpu in cores if cpu not in taken])
+        if may_be_fewer:
+            count = min(count, max(2, free))
+        if free < count and taken:
+            LOG.warning("[dpdk] too few free cores for %d; some are shared with "
+                        "another DPDK stream", count)
         if len(cores) >= 2:
-            # Fewer than asked when the node has no more.
+            # Fewer than asked when there are no more.
             return ",".join(str(c) for c in cores[:count])
     except Exception:
         pass
@@ -1386,15 +1502,122 @@ def _frame_size(stream_data: Dict[str, Any]) -> int:
     return 64
 
 
+def _size_for_worker(stream_data: Dict[str, Any], frame_size: int,
+                     vlan_id: Optional[int]) -> int:
+    """The size of a stream is that on the wire. The card adds the last 4 bytes,
+    the checksum (FCS), to what tx_worker gives it."""
+    smallest = 60
+    if vlan_id is not None and wants_timestamps(stream_data):
+        smallest = 14 + 4 + 20 + 8 + 16     # its time needs 16 bytes after UDP
+    return max(frame_size - 4, smallest)
+
+
+def wants_timestamps(stream_data: Dict[str, Any]) -> bool:
+    return bool(stream_data.get("enable_timestamps") or stream_data.get("latency_enabled")
+                or (stream_data.get("protocol_selection") or {}).get("enable_timestamps"))
+
+
+MOST_BYTES = 16000 + 4      # MAX_FRAME in tx_worker.c and the checksum
+
+
+def wrong_value(stream_data: Dict[str, Any]) -> Optional[str]:
+    """Which value of a stream DPDK can't send, for the user, or None.
+    tx_worker would end, or something else would be sent instead of it."""
+    from utils.vlan_helpers import _TAGGABLE_MODES
+    parts = stream_data.get("protocol_data")
+    parts = {name: part for name, part in parts.items() if isinstance(part, dict)} \
+        if isinstance(parts, dict) else {}
+    fields = _resolve_l2_l3_l4({**stream_data, "protocol_data": parts})
+    missing = [name for key, name in _FIELD_NAMES.items() if not fields.get(key)]
+    if missing:
+        return "The stream has no " + " and no ".join(missing)
+    for key, name in _FIELD_NAMES.items():
+        value = str(fields[key])
+        try:
+            if key.endswith("ip"):
+                ipaddress.IPv4Address(value)
+            elif not re.fullmatch(r"([0-9A-Fa-f]{1,2}:){5}[0-9A-Fa-f]{1,2}", value):
+                raise ValueError
+        except ValueError:
+            return f"The {name} '{value}' is not valid"
+
+    def out_of_range(value, most):
+        text = str("" if value is None else value).strip()
+        return text and not (text.isascii() and text.isdigit() and int(text) <= most)
+
+    udp = parts.get("udp", {})
+    for name, *values in (
+            ("source", udp.get("udp_source_port"), stream_data.get("udp_source_port"),
+             stream_data.get("udp_sport")),
+            ("destination", udp.get("udp_destination_port"),
+             stream_data.get("udp_destination_port"), stream_data.get("udp_dport"))):
+        value = next((value for value in values if value not in (None, "")), None)
+        if out_of_range(value, 65535):
+            return (f"The UDP {name} port '{value}' can't be used. "
+                    f"Enter a number from 1 to 65535")
+    chosen = stream_data.get("protocol_selection") or {}
+    mode = str(chosen.get("VLAN") or stream_data.get("VLAN") or "").strip().lower()
+    vlan = _first_from((parts.get("vlan", {}), "vlan_id"), (stream_data, "vlan_id"))
+    if mode in ("", *_TAGGABLE_MODES) and out_of_range(vlan, 4094):
+        return f"The VLAN ID '{vlan}' can't be used. Enter a number from 1 to 4094"
+    if _frame_size(stream_data) > MOST_BYTES:
+        return (f"The frame size {_frame_size(stream_data):,} is too long. DPDK sends "
+                f"up to {MOST_BYTES:,} bytes")
+    return _wrong_cores(str(stream_data.get("dpdk_corelist") or "").strip())
+
+
+def _wrong_cores(corelist: str) -> Optional[str]:
+    if not corelist:
+        return None
+    if not re.fullmatch(r"\d+(-\d+)?(\s*,\s*\d+(-\d+)?)*", corelist) or \
+            len(parse_cores(corelist)) < 2:
+        return (f"The core list '{corelist}' can't be used. Enter two or more cores, "
+                f"like 2-5 or 2,4,6")
+    online = online_cores()
+    without = sorted(parse_cores(corelist) - set(online)) if online else []
+    return (f"The core list '{corelist}' can't be used: this server has no core "
+            f"{', '.join(map(str, without))}") if without else None
+
+
 def sends_long_frames() -> bool:
     """Whether the installed tx_worker can send frames that don't fit into one
     buffer. Such a program has to tell the card about them, and the name of
     that function is in the file."""
     try:
-        with open(_resolve_tx_worker_bin(), "rb") as f:
-            return b"rte_eth_dev_set_mtu" in f.read()
+        return _file_has(_resolve_tx_worker_bin(), "rte_eth_dev_set_mtu")
     except Exception:       # there may be no program at all
         return False
+
+
+def _file_has(path: str, text: str) -> bool:
+    """Whether a program has this text in it."""
+    found = os.stat(path)
+    return _search(path, (found.st_mtime_ns, found.st_size), text)
+
+
+@functools.lru_cache(maxsize=32)
+def _search(path: str, _version, text: str) -> bool:
+    with open(path, "rb") as f:
+        return text.encode() in f.read()
+
+
+# A text that only the DPDK programs of this version of netgen write.
+_NEW_IN_TX_WORKER, _NEW_IN_RX_WORKER = " due=", "] link=up"
+
+
+def old_programs() -> List[str]:
+    """The installed DPDK programs that are older than this netgen. An upgrade
+    of netgen leaves them as they are: they are built on the server."""
+    from utils.dpdk_rx_worker import _resolve_rx_worker_bin
+    old = []
+    for name, find, new in (("tx_worker", _resolve_tx_worker_bin, _NEW_IN_TX_WORKER),
+                            ("rx_worker", _resolve_rx_worker_bin, _NEW_IN_RX_WORKER)):
+        try:
+            if not _file_has(find(), new):
+                old.append(name)
+        except Exception:       # it is not there: that is told elsewhere
+            pass
+    return old
 
 
 def _user_specified_tx_cores(stream_data: Dict[str, Any]) -> bool:
@@ -1495,19 +1718,24 @@ def _resolve_count_flags(stream_data: Dict[str, Any]) -> list:
     pd = stream_data.get("protocol_data") or {}
     udp = pd.get("udp") or {}
     ipv4 = pd.get("ipv4") or {}
+
+    def counts(section, on, count):
+        """0 when the tick or the mode is off, as in the window and for Scapy.
+        A stream without one counts."""
+        return 0 if section.get(on, True) in (False, None, "Fixed") else section.get(count)
     pairs = (
         ("--src-ip-count",
          stream_data.get("src_ip_count"),
-         ipv4.get("ipv4_source_increment_count")),
+         counts(ipv4, "ipv4_source_mode", "ipv4_source_increment_count")),
         ("--dst-ip-count",
          stream_data.get("dst_ip_count"),
-         ipv4.get("ipv4_destination_increment_count")),
+         counts(ipv4, "ipv4_destination_mode", "ipv4_destination_increment_count")),
         ("--src-port-count",
          stream_data.get("src_port_count"),
-         udp.get("udp_source_port_count")),
+         counts(udp, "udp_increment_source_port", "udp_source_port_count")),
         ("--dst-port-count",
          stream_data.get("dst_port_count"),
-         udp.get("udp_destination_port_count")),
+         counts(udp, "udp_increment_destination_port", "udp_destination_port_count")),
     )
     out = []
     for cli_flag, top_val, pd_val in pairs:
@@ -1599,7 +1827,8 @@ def _resolve_target_pps(stream_data: Dict[str, Any],
         if not line_pps:
             raise ValueError(
                 f"Load (%) can't be used on {iface}: netgen doesn't know the "
-                f"speed of its link. Use PPS or Bit Rate.")
+                f"speed of its link. Use PPS or Bit Rate, or bind the card again "
+                f"while its port is up.")
         return at_least_one(line_pps * load / 100)
 
     raise ValueError(f"The rate type '{rtype}' is not known.")

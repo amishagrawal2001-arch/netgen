@@ -79,6 +79,23 @@ _RE_FILE_PREFIX = re.compile(
 )
 
 
+def remove_left_folders() -> int:
+    """DPDK makes a folder for each program, and only netgen removes it. Those
+    of programs that ended together with an earlier netgen are still there."""
+    from utils import dpdk_tx_worker
+    try:
+        names = os.listdir(dpdk_tx_worker.DPDK_RUN_DIR)
+    except OSError:
+        return 0
+    # After the folders: one that another netgen starts now is not in names.
+    running = {worker.file_prefix for worker in find_dpdk_workers()}
+    left = [name for name in names
+            if name.startswith(("txw_", "rxw_")) and name not in running]
+    for name in left:
+        dpdk_tx_worker.remove_run_dir(name)
+    return len(left)
+
+
 @dataclass
 class DpdkWorker:
     """One running tx_worker or rx_worker process.

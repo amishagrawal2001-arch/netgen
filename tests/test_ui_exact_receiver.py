@@ -204,8 +204,10 @@ def test_the_loss_is_not_certain_when_linux_has_left_packets_out(running):
     for number in (0, 1, 2, 4):
         sniffer.gets(packet("one", number))
     assert running.numbers() == (5, 1)
+    assert running.tracker.get_stream_stats()[0]["rx_left_out"] == 0
     sniffer.socket.left_out = 3
     assert running.numbers() == (None, None)
+    assert running.tracker.get_stream_stats()[0]["rx_left_out"] == 3
     sniffer.gets(packet("one", 5))
     assert running.numbers() == (None, None)        # for the rest of this run
 
@@ -285,7 +287,8 @@ def test_what_is_not_read_at_the_end_may_not_be_lost(running, monkeypatch, caplo
             sleep(.02)
     assert "too slow for the last packets that came" in caplog.text
     assert running.numbers() == (None, None)
-    assert running.tracker.get_stream_stats()[0]["rx_too_slow"] is True
+    row = running.tracker.get_stream_stats()[0]
+    assert row["rx_too_slow"] is True and row["rx_left_out"] is None, "nobody knows how many"
 
 
 def through_the_socket(sniffer, data):

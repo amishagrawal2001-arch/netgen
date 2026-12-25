@@ -128,13 +128,11 @@ def _run(monkeypatch, stream_data, *, send_cost=0.0, max_calls=200_000,
         lambda *a, **kw: types.SimpleNamespace(
             returncode=0, stdout="", stderr=""),
     )
-    monkeypatch.setattr(mtg, "setup_interleaved_pcap",
-                        lambda **kw: (lambda: None))
     monkeypatch.setattr(mtg, "_diagnose_tx_vlan", lambda *a, **kw: None)
     monkeypatch.setattr(mtg, "get_packet_config", lambda sd: _PKT_CFG)
     monkeypatch.setattr(mtg, "build_generic_packet",
                         lambda *a, **kw: _FakePkt())
-    monkeypatch.setattr(mtg, "_apply_frame_size", lambda pkt, sd: pkt)
+    monkeypatch.setattr(mtg, "_apply_frame_size", lambda pkt, sd, size=None: pkt)
     monkeypatch.setattr(mtg, "generate_arp_packet", lambda sd: _FakePkt())
     monkeypatch.setattr(mtg, "generate_uec_rocev2_packet",
                         lambda *a, **kw: _FakePkt())

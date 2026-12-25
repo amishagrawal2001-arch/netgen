@@ -107,7 +107,7 @@ def test_no_pmd_drivers_at_module_scope():
         re.MULTILINE,
     ), "_NO_PMD_DRIVERS not at module scope"
     # And the canonical no-PMD drivers are there.
-    for drv in ("tg3", "e1000", "e1000e", "r8169"):
+    for drv in ("tg3", "e1000", "r8169"):
         assert f'"{drv}"' in src
 
 

@@ -16,6 +16,7 @@ import time
 import os
 import json
 from datetime import datetime, timezone
+import signal
 import subprocess
 import re
 import random
@@ -161,14 +162,22 @@ def _pick_rx_lcores(
     srv06 multi-stream rx_rate collapse to 14 Mpps (vs 24 Mpps
     solo) with imissed=5.8B because two rx_workers both used
     lcores 0-16. Skip reserved cores so each rx_worker gets
-    exclusive ownership."""
+    exclusive ownership. When the node has too few, those of the
+    other nodes follow, and the reserved ones come last."""
+    from utils.dpdk_tx_worker import cores_in_order
     needed = queue_count + 1
-    cpus = _numa_cpulist_for_pci(pci_bdf)
-    if cpus and reserved:
-        cpus = [c for c in cpus if c not in reserved]
-    if not cpus or len(cpus) < needed:
+    near, others = _cores_for_pci(pci_bdf)
+    cpus = cores_in_order(near, others, reserved or set())
+    if len(cpus) < needed:
         return ",".join(str(i) for i in range(needed))
     return ",".join(str(i) for i in cpus[:needed])
+
+
+def _cores_for_pci(pci_bdf: str) -> "tuple[list[int], list[int]]":
+    """(the cores next to this card, all others), as far as they are known."""
+    from utils.dpdk_tx_worker import online_cores
+    near = _numa_cpulist_for_pci(pci_bdf) or []
+    return near, [cpu for cpu in online_cores() if cpu not in near]
 
 
 def _collect_used_lcores() -> set[int]:
@@ -856,7 +865,8 @@ def _notes_of(row):
     """Besides its counts, how a stream runs: the engine that sends when it is
     not the one that was asked for, and why its programs don't work."""
     from utils.dpdk_rx_manager import registry as _rx_registry
-    notes = {key: row[key] for key in ("runtime_engine", "runtime_fallback_reason")
+    notes = {key: row[key] for key in
+             ("runtime_engine", "runtime_fallback_reason", "rdma_result")
              if row.get(key)}
     troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
     if any(troubles):
@@ -871,6 +881,7 @@ _end_notes = {}
 def _keep_last_counts(row):
     """A stream has ended: by Stop, its duration or an error. Its DPDK
     receiver ends now too, after the last packets, and has the count."""
+    from utils.dpdk_rx_worker import missed_in
     notes = _notes_of(row)
     if notes:
         _end_notes[row["stream_id"]] = notes
@@ -880,9 +891,11 @@ def _keep_last_counts(row):
     rx_count, rx_engine = _received(
         row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
     numbers = row.get("numbers")
+    left_out = missed_in(counted) if rx_engine == "dpdk" else \
+        numbers.not_seen() if numbers else 0
     stream_db.set_last_counts(
         row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine,
-        rx_engine == "scapy" and bool(numbers) and numbers.too_slow())
+        left_out != 0, left_out)
     # For the answer to Stop and Restart: a client may not see them in the
     # statistics, because the next run has the same id.
     run = stream_db.get_stream_by_id(row["stream_id"])
@@ -1222,6 +1235,29 @@ def _count(number, one, many=None):
     return f"{number} {one if number == 1 else (many or one + 's')}"
 
 
+def _rdma_tests(names=None, pci=None):
+    """{stream id: what the user calls it} of the RDMA tests that run, all or
+    those on a card. The server half of one is in no list of streams, and the
+    client half is there under the name of its RDMA device."""
+    from utils.rdma_perf import _resolve_bdf_for_hca, running_jobs
+    return {job["stream_id"] or job["job_id"]:
+            job["note"] or f"{job['test']} {job['role']}"
+            for job in running_jobs()
+            if names is None or names & set(job["net_ifaces"])
+            or pci and job["device"]
+            and _resolve_bdf_for_hca(job["device"]) == pci}
+
+
+def _named(tests):
+    """" (RDMA test: a)", or "" when there is none."""
+    names = sorted(set(tests))
+    if not names:
+        return ""
+    more = [f"{len(names) - 3} more"] if len(names) > 3 else []
+    return (f" (RDMA {'tests' if len(names) > 1 else 'test'}: "
+            f"{', '.join(names[:3] + more)})")
+
+
 def _streams_on_card(names, pci=None):
     """(stream ids, processes) that send or receive on a card.
 
@@ -1239,6 +1275,7 @@ def _streams_on_card(names, pci=None):
         cards |= {row.get("interface"), row.get("rx_interface")}
         if names & cards:
             ids.add(row.get("stream_id"))
+    ids.update(_rdma_tests(names, pci))
     if pci:
         from utils.dpdk_orphans import find_dpdk_workers
         for worker in find_dpdk_workers():
@@ -1257,6 +1294,7 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
     card = names[0] if names else pci
     try:
         running, leftover = _streams_on_card(names, pci)
+        tests = _rdma_tests(set(names), pci)
     except Exception as exc:
         logging.warning(f"[CARD CHECK] streams on {card} not readable: {exc}")
         return {
@@ -1270,8 +1308,8 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
     if running:
         parts.append(
             f"{_count(len(running), 'stream is', 'streams are')} "
-            f"running on {card}. Stop {'it' if len(running) == 1 else 'them'} "
-            f"first.")
+            f"running on {card}{_named(tests.values())}. "
+            f"Stop {'it' if len(running) == 1 else 'them'} first.")
     if leftover:
         one = len(leftover) == 1
         pids = " ".join(str(pid) for pid in leftover)
@@ -1286,6 +1324,86 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
         "code": code, "can_force": True, "interface": card,
         "streams": len(running), "leftover_processes": leftover,
     }
+
+
+def _running_devices_on(names):
+    """How many running devices use one of these cards or VLANs. Raises when
+    the database can't be read."""
+    # The label can be "TG 0 - Port: eth1" or "vlan5@eth1".
+    return sum(
+        not names.isdisjoint(re.split(
+            r"[\s:@]+", f"{device.get('interface') or ''} "
+                        f"{device.get('server_interface') or ''}"))
+        for device in device_db.get_all_devices(
+            status_filter="Running", limit=None, strict=True))
+
+
+def _some(items, limit=5):
+    more = len(items) - limit
+    return ", ".join(items[:limit]) + (f" and {more} more" if more > 0 else "")
+
+
+def _lost_with_card(interface, pci):
+    """(refusal or None, what Linux has on the card) for a bind. All of it is
+    gone then: streams, devices, addresses, VLANs, routes, the place in a
+    bond."""
+    from utils.dpdk_bind_safety import (
+        card_use, ifaces_for_pci, names_above, other_mtu)
+    card = interface or pci
+    in_use, mtu, devices, parts = [], [], 0, []
+    try:
+        names = sorted(ifaces_for_pci(pci))
+        in_use = card_use(names)
+        mtu = other_mtu(names)
+        devices = _running_devices_on(
+            {card, *names, *(up for name in names for up in names_above(name))})
+    except Exception as exc:
+        logging.warning(f"[CARD CHECK] use of {card} not readable: {exc}")
+        parts.append(f"The server could not check what Linux has on {card}.")
+    if devices:
+        parts.append(f"{_count(devices, 'device runs', 'devices run')} on "
+                     f"{card}. Stop or move {'it' if devices == 1 else 'them'} "
+                     f"first.")
+    if in_use:
+        parts.append(f"{card} is in use: {_some(in_use)}. Linux loses this "
+                     f"when DPDK takes the card. Use another card, or remove "
+                     f"this first.")
+    # BIND_UNSAFE is the code released clients offer force for.
+    streams = _card_streams_refusal(
+        [interface, *_card_names(pci)], pci, code="BIND_UNSAFE")
+    if not streams and not parts:
+        return None, mtu
+    return {
+        "code": "BIND_UNSAFE", "can_force": True, "interface": card,
+        **(streams or {}), "devices": devices, "in_use": in_use,
+        "error": " ".join(filter(None, [(streams or {}).get("error"), *parts])),
+    }, in_use + mtu
+
+
+def _run_bind_script(cmd, limit, to_end=8):
+    """dpdk_bind.sh when it has ended, or None when it took longer than
+    `limit` seconds and was stopped. Then it has `to_end` seconds to give the
+    card back with what was on it. The caller holds _DPDK_BIND_LOCK."""
+    script = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True)
+    # All of its programs are asked: bash waits for the one that runs.
+    for stop, wait in ((None, limit), (signal.SIGTERM, to_end),
+                       (signal.SIGKILL, 2)):
+        if stop:
+            logging.warning(f"[DPDK] {stop.name} after {limit} s: "
+                            f"{' '.join(cmd)}")
+            try:
+                os.killpg(script.pid, stop)
+            except OSError as exc:
+                logging.warning(f"[DPDK] {exc}")
+        try:
+            out, err = script.communicate(timeout=wait)
+        except subprocess.TimeoutExpired:
+            continue
+        return None if stop else subprocess.CompletedProcess(
+            cmd, script.returncode, out, err)
+    return None
 
 
 def _not_a_network_card(action, pci):
@@ -1351,19 +1469,27 @@ def _linux_name(text):
     return "" if re.search(r"[\s:/]", text) else text
 
 
-def _remember_card(pci, name, driver):
+def _remember_card(pci, name, driver, had=None):
     """Note the name and the driver of a card, and return them. Unbind gives
     the driver back; the lists and the streams go by the name. What the card
-    does not have at the moment stays as it was noted before."""
+    does not have at the moment stays as it was noted before.
+
+    `had`: what else is gone with a bind, see card_use(). Unbind says what
+    of it is not back."""
+    from utils.dpdk_bind_safety import permanent_mac
     card = {"name": next(filter(None, [
                 _linux_name(name), *_card_names(pci),
                 *_names_of_bound_card(pci)]), ""),
-            "kernel_driver": "" if driver in _DPDK_KERNEL_DRIVERS else driver}
+            "kernel_driver": "" if driver in _DPDK_KERNEL_DRIVERS else driver,
+            "mac": next(filter(None, map(permanent_mac, _card_names(pci))),
+                        "")}
     try:
         history = _load_bind_history()
         old = history.get(pci) or {}
-        card["kernel_driver"] = (card["kernel_driver"]
-                                 or old.get("kernel_driver") or "")
+        if card["kernel_driver"] and had is not None:
+            old["had"] = had
+        for key in ("kernel_driver", "mac"):
+            card[key] = card[key] or old.get(key) or ""
         if any(card.values()):
             history[pci] = {**old, **card,
                             "bound_at": datetime.now().isoformat()}
@@ -1371,6 +1497,38 @@ def _remember_card(pci, name, driver):
     except Exception as exc:
         logging.warning(f"[DPDK BIND] {pci} not noted: {exc}")
     return card
+
+
+def _was_on_card(pci, forget=False):
+    """What the card had when DPDK took it."""
+    history = _load_bind_history()
+    had = (history.get(pci) or {}).get("had") or []
+    if had and forget:
+        del history[pci]["had"]
+        _save_bind_history(history)
+    return had
+
+
+_SET_UP_WAIT = 5
+
+
+def _not_set_up_again(pci, had):
+    """What of `had` is not on the card. Linux itself puts back what is in the
+    network settings of the server, soon after it has the card."""
+    from utils.dpdk_bind_safety import card_use, ifaces_for_pci, other_mtu
+    latest = time.monotonic() + _SET_UP_WAIT
+    while had:
+        try:
+            names = ifaces_for_pci(pci)
+            now = card_use(names) + other_mtu(names)
+            missing = [what for what in had if what not in now]
+        except Exception as exc:
+            logging.warning(f"[DPDK BIND] use of {pci} not readable: {exc}")
+            missing = had
+        if not missing or time.monotonic() >= latest:
+            return missing
+        time.sleep(0.5)
+    return []
 
 
 def _remember_link_speed(pci, name, mbps):
@@ -1428,6 +1586,39 @@ def _cards_with_dpdk():
     return rows
 
 
+def _why_not_built(stream_data, interface):
+    """Why Scapy can't build the packets of a stream, or None."""
+    from multithreaded_traffic_gen import check_packets
+    from utils import pcap
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_rdma(stream_data):
+        return None         # it sends no packets of ours
+    recorded = pcap.settings_of(stream_data)
+    if recorded:
+        try:
+            size = pcap.check(recorded, interface)
+        except ValueError as why:
+            return str(why)
+        for place in (stream_data, stream_data.get("protocol_selection")):
+            if place:       # the statistics make bytes of packets with it
+                place["frame_size"] = str(size)
+        return None
+    try:
+        check_packets(stream_data)
+    except Exception as exc:
+        why = str(exc)
+        limits = re.search(r"field ('\w+').*?(requires [^']+)", why, re.S)  # of Scapy
+        no_number = re.search(r"invalid literal for int.*: ('.*')", why)
+        if limits:
+            why = " ".join(limits.groups())
+        elif no_number:
+            why = "a number is missing" if no_number[1] == "''" else \
+                f"{no_number[1]} is no number"
+        return (f"The packets can't be built: {why.rstrip('.')}. "
+                f"Open the stream with Edit and check its fields.")
+    return None
+
+
 def _engine_or_refusal(stream_data, interface, stream_name):
     """What sends a stream, as fields for the answer, and None. Or None and the
     entry of "refused_streams" for one that can't start. Sets where it is
@@ -1441,6 +1632,8 @@ def _engine_or_refusal(stream_data, interface, stream_name):
             why = str(exc)
         except Exception as exc:
             logging.warning(f"[DPDK] pre-flight unavailable: {exc}")
+    if not why and engine["actual_engine"] == "scapy":
+        why = _why_not_built(stream_data, interface)
     if not why:
         return engine, None
     logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
@@ -1466,10 +1659,15 @@ def _called_from_page():
 
 
 def _running_work():
-    """{"streams": n, "devices": n}; None where it could not be read."""
+    """{"streams": n, "devices": n}; None where it could not be read. With the
+    names of RDMA tests in "rdma_tests" when some run."""
     out = {"streams": None, "devices": None}
     try:
-        out["streams"] = len(stream_tracker.get_stream_stats() or [])
+        tests = _rdma_tests()
+        out["streams"] = len(tests.keys() | {
+            row.get("stream_id") for row in stream_tracker.get_stream_stats() or []})
+        if tests:
+            out["rdma_tests"] = sorted(set(tests.values()))
     except Exception as exc:
         logging.warning(f"[RUNNING] streams not readable: {exc}")
     try:
@@ -1490,7 +1688,8 @@ def _running_work_refusal(work, device_text):
         parts.append("The server could not check whether streams are running.")
     elif streams:
         parts.append(
-            f"This stops {_count(streams, 'running stream')}. "
+            f"This stops {_count(streams, 'running stream')}"
+            f"{_named(work.get('rdma_tests') or ())}. "
             f"{'It does' if streams == 1 else 'They do'} not start again "
             f"by {'itself' if streams == 1 else 'themselves'}.")
     if devices:
@@ -2007,8 +2206,9 @@ def _maybe_start_dpdk_rx_for_stream(
     # Resolve PCI BDF: an explicit override from the stream config, else
     # the card of the port, also of one that DPDK has.
     from utils.dpdk_tx_worker import (
-        _frame_size, _iface_to_bdf, _resolve_target_pps, resolve_engine,
-        unknown_card)
+        _compute_line_pps, _frame_size, _iface_to_bdf, _resolve_target_pps,
+        card_of_dpdk, give_back_cores, resolve_actual_tx_cores, resolve_engine,
+        take_cores, unknown_card, why_not_on_port)
     from utils.vlan_helpers import resolve_tx_vlan_id
     pci_bdf = (stream_data.get("rx_pci_bdf") or "").strip().lower()
     if not pci_bdf:
@@ -2038,6 +2238,12 @@ def _maybe_start_dpdk_rx_for_stream(
             "pid": None,
         }
 
+    no = why_not_on_port(rx_interface) if not stream_data.get("rx_pci_bdf") else None
+    no = no or _why_dpdk_cannot_count(stream_data)
+    if no:
+        logging.warning(f"[DPDK-RX] no rx_worker for stream {stream_id}: {no}")
+        return {"requested": True, "actual": "scapy", "reason": no, "pid": None}
+
     # The receiver looks for what the sender sends. The Scapy receiver goes by
     # the same selection, which leaves out all that changes from packet to
     # packet.
@@ -2053,15 +2259,6 @@ def _maybe_start_dpdk_rx_for_stream(
              else None for port in (wanted["sport"], wanted["dport"])]
 
     vlan_value = resolve_tx_vlan_id(stream_data)
-    vlan_mode = (stream_data.get("protocol_selection") or {}).get("VLAN") \
-        or stream_data.get("VLAN")
-    if vlan_value is None and not vlan_mode:
-        # stream_data["vlan"] (lowercase) is the legacy shape some saved
-        # streams use.
-        try:
-            vlan_value = int(stream_data.get("vlan"))
-        except (TypeError, ValueError):
-            pass
     if not by_dpdk and \
             stream_data["protocol_data"].get("vlan", {}).get("vlan_increment"):
         vlan_value = None
@@ -2081,7 +2278,7 @@ def _maybe_start_dpdk_rx_for_stream(
     # when the NIC's NUMA node has the cores to spare, leaving 2
     # for system + main-loop. NUMA-bind avoids the QPI penalty
     # for cross-socket lcore→queue traffic.
-    def _auto_rx_queues_for_pps(pps: int) -> tuple[int, str]:
+    def _auto_rx_queues_for_pps(pps: int, taken: set) -> int:
         # Conservative pps-per-queue ceiling on ConnectX-6 with
         # 512B frames. Real measured ~6.4 Mpps at single queue
         # (srv06 v0.5.125 test). Use 6 Mpps as the threshold.
@@ -2093,21 +2290,33 @@ def _maybe_start_dpdk_rx_for_stream(
         # at 1B+ on every Line Rate stream. Treat 0 the same as
         # the top bucket: max queues, max lcores. Operator can
         # override down if they don't want the full fleet.
+        if pps == 0 and not by_dpdk:
+            return 1            # Scapy sends it, that is slow
+        if pps == 0:            # Line Rate: that of the link, if it is known
+            for port in (stream_data.get("interface"), rx_interface):
+                pps = pps or _compute_line_pps(port, _frame_size(stream_data))
         if pps == 0 or pps >= 30_000_000:
             # v0.5.133: count concurrent DPDK streams BEFORE this
             # one. Pre-v0.5.133 a 2nd stream's tx_worker EAL would
             # fail with "Cause: mbuf_pool" because the 1st stream
             # already consumed most hugepages with 16-queue mempools.
             active = _count_active_dpdk_rx()
-            cap = _line_rate_queue_cap(pci_bdf, active_dpdk_streams=active)
-            # v0.5.134: skip lcores already pinned by other rx_workers
-            # so two DPDK processes never share the same physical CPU.
-            return cap, _pick_rx_lcores(
-                pci_bdf, cap, reserved=_collect_used_lcores(),
-            )
-        queues = 4 if pps >= 18_000_000 else 2 if pps >= 6_000_000 else 1
-        return queues, _pick_rx_lcores(
-            pci_bdf, queues, reserved=_collect_used_lcores())
+            queues = _line_rate_queue_cap(pci_bdf, active_dpdk_streams=active)
+        else:
+            queues = 4 if pps >= 18_000_000 else 2 if pps >= 6_000_000 else 1
+        # No more than there are cores for: one less for its main thread, and
+        # those that the sender will take.
+        near, others = _cores_for_pci(pci_bdf)
+        if near or others:
+            free = len({*near, *others} - taken) - 1
+            if by_dpdk:
+                try:
+                    free -= 1 + resolve_actual_tx_cores(
+                        stream_data, stream_data.get("interface"))[0]
+                except ValueError:
+                    pass        # a rate that can't be used: it will not start
+            queues = max(1, min(queues, free))
+        return queues
     explicit_rxq = stream_data.get("rx_queues")
     explicit_lcores = stream_data.get("rx_lcores")
     if explicit_rxq is not None:
@@ -2115,12 +2324,6 @@ def _maybe_start_dpdk_rx_for_stream(
             auto_rx_queues = max(1, min(16, int(explicit_rxq)))
         except (TypeError, ValueError):
             auto_rx_queues = 1
-        auto_lcores = (
-            str(explicit_lcores)
-            if explicit_lcores
-            else _pick_rx_lcores(pci_bdf, auto_rx_queues,
-                                 reserved=_collect_used_lcores())
-        )
     else:
         try:
             # v0.5.253 (audit DPDK-2): pass iface + frame_size so the
@@ -2128,16 +2331,27 @@ def _maybe_start_dpdk_rx_for_stream(
             # provisioning RX queues from a 120x-too-low pps estimate
             # was the second-order symptom of the load-% baseline bug.
             _fs = _frame_size(stream_data)
-            _tgt_pps = int(_resolve_target_pps(stream_data, iface=rx_interface, frame_size=_fs) or 0)
+            _tgt_pps = int(_resolve_target_pps(
+                stream_data, iface=stream_data.get("interface") or rx_interface,
+                frame_size=_fs) or 0)
         except Exception:
             _tgt_pps = 0
-        auto_rx_queues, auto_lcores = _auto_rx_queues_for_pps(_tgt_pps)
-        if auto_rx_queues > 1:
-            logging.info(
-                f"[DPDK-RX] auto-scaling rx_queues={auto_rx_queues} "
-                f"lcores={auto_lcores} for target {_tgt_pps:,} pps "
-                f"(single queue caps at ~6 Mpps for 512B frames)"
-            )
+        auto_rx_queues = None
+
+    # v0.5.134: skip lcores already pinned by other rx_workers and
+    # tx_workers, so two DPDK processes never share the same physical CPU.
+    # Nobody else picks some until this one is known to run.
+    def _pick(starting: set) -> str:
+        nonlocal auto_rx_queues
+        taken = starting | _collect_used_lcores()
+        if auto_rx_queues is None:
+            auto_rx_queues = _auto_rx_queues_for_pps(_tgt_pps, taken)
+        return str(explicit_lcores or "") or _pick_rx_lcores(
+            pci_bdf, auto_rx_queues, reserved=taken)
+    starts_as = f"rx {stream_id}"
+    auto_lcores, _ = take_cores(starts_as, _pick)
+    logging.info(f"[DPDK-RX] stream {stream_id}: rx_queues={auto_rx_queues} "
+                 f"lcores={auto_lcores}")
 
     kwargs = dict(
         stream_id=stream_id,
@@ -2149,33 +2363,44 @@ def _maybe_start_dpdk_rx_for_stream(
         dst_port=ports[1],
         src_ip=wanted["src_ip"],
         dst_ip=wanted["dst_ip"],
+        frame_size=_longest_frame(stream_data),
     )
 
     try:
         from utils.dpdk_rx_manager import registry as _rx_registry
+        from utils.dpdk_rx_worker import LONG_FRAMES_MISSED
         info = _rx_registry().start(**kwargs)
         logging.info(
             f"[DPDK-RX] auto-spawned rx_worker for stream {stream_id} "
             f"on {rx_interface} (pid={info.get('pid')})"
         )
-        # v0.5.118: give the worker ~600 ms to either start emitting
-        # heartbeats OR die. If it died, capture its stderr tail
+        # The sender starts after this: what arrives before the worker
+        # receives would look lost. Between two cards of this server that
+        # DPDK holds, the link comes only when the sender starts too; it
+        # waits for it itself.
+        # v0.5.118: If it died, capture its stderr tail
         # into the outcome so the operator sees the cause in the
         # start response instead of having to journalctl. The
         # heartbeat-emit path is fine — the worker stays alive
         # and we report actual=dpdk normally.
         try:
-            import time as _t
             _reg = _rx_registry()
-            _t.sleep(0.6)
             _handle = _reg._handles.get(stream_id)
+            if _handle is not None:
+                _sends_from = card_of_dpdk(stream_data.get("interface"))
+                _handle.wait_until_ready(
+                    link_within=1.0 if by_dpdk and _sends_from else 5.0)
+            if _handle is not None and _handle.misses_long_frames():
+                _reg.stop(stream_id)
+                return {"requested": True, "actual": "scapy",
+                        "reason": LONG_FRAMES_MISSED, "pid": None}
             if _handle is not None and not _handle.is_running():
                 tail = _handle.stderr_tail(n=8)
                 tail_str = " | ".join(tail) if tail else "(no stderr)"
                 exit_code = _handle.proc.poll()
                 logging.warning(
-                    f"[DPDK-RX] rx_worker for {stream_id} died within "
-                    f"600ms (rc={exit_code}). stderr tail: {tail_str}"
+                    f"[DPDK-RX] rx_worker for {stream_id} died at its "
+                    f"start (rc={exit_code}). stderr tail: {tail_str}"
                 )
                 return {
                     "requested": True,
@@ -2230,6 +2455,46 @@ def _maybe_start_dpdk_rx_for_stream(
             "reason": f"rx_worker spawn failed: {exc}",
             "pid": None,
         }
+    finally:
+        give_back_cores(starts_as)      # the registry has those that run
+
+
+def _longest_frame(stream_data: dict) -> int:
+    """Only Scapy sends a stream with frames of several sizes."""
+    from utils.dpdk_tx_worker import _frame_size, resolve_engine
+    chosen = stream_data.get("protocol_selection") or {}
+    if (chosen.get("frame_type") or stream_data.get("frame_type")) == "Random" and \
+            resolve_engine(stream_data)[0] != "dpdk":
+        try:
+            return int(chosen.get("frame_max") or stream_data.get("frame_max"))
+        except (TypeError, ValueError):
+            pass
+    return _frame_size(stream_data)
+
+
+def _why_dpdk_cannot_count(stream_data: dict) -> Optional[str]:
+    """Why rx_worker sees none of the packets of a stream, or None: it looks
+    for IPv4 right after the Ethernet header or one VLAN tag."""
+    chosen = stream_data.get("protocol_selection") or {}
+    l3 = str(stream_data.get("L3") or chosen.get("L3") or "").strip().upper()
+    l2 = str(stream_data.get("L2") or chosen.get("L2") or "").strip().upper()
+    what = next((name for name, sent in (
+        ("IPv6", l3 in ("IPV6", "IP6")), ("ARP", l3 == "ARP"),
+        ("MPLS", l2 == "MPLS" or stream_data.get("mpls_labels")),
+    ) if sent), None)
+    return (f"the DPDK receiver counts IPv4 only, and this stream is {what}. "
+            f"Use an RX port that Linux has") if what else None
+
+
+def _receiver_in_answer(result: dict, outcome: Optional[dict]) -> None:
+    """Which receiver counts a stream, for the answer to Start and Restart."""
+    outcome = outcome or {}
+    result["rx_engine_requested"] = "dpdk" if outcome.get("requested") else "scapy"
+    result["rx_engine_actual"] = outcome.get("actual") or "scapy"
+    if outcome.get("reason"):
+        result["rx_engine_fallback_reason"] = outcome["reason"]
+    if outcome.get("pid"):
+        result["rx_engine_pid"] = outcome["pid"]
 
 
 def _maybe_stop_dpdk_rx_for_stream(*, stream_id: str) -> Optional[dict]:
@@ -2319,6 +2584,7 @@ def _stats_drift_clear(key):
 @require_role("viewer")  # v0.5.396 (audit streams M5): reveals per-stream DPDK engine, tx_cores, hw_imissed/ierrors, tx/rx counters
 def stream_stats():
     """Get stream statistics from database (preferred) or stream_tracker (fallback)."""
+    from utils.rdma_stream_engine import should_use_rdma
     try:
         # Get from database
         tg_id = request.args.get("tg_id", type=int)
@@ -2418,6 +2684,11 @@ def stream_stats():
                          stream_data.get("frame_size") or 
                          stream.get("frame_size") or 
                          64)
+            # The count of an RDMA stream is messages of this size.
+            is_rdma = should_use_rdma(stream_data)
+            rdma = stream_data.get("rdma") or {}
+            if is_rdma:
+                frame_size = rdma.get("msg_size") or 65536
             try:
                 frame_size = int(frame_size)
             except (ValueError, TypeError):
@@ -2430,12 +2701,14 @@ def stream_stats():
                 or protocol_selection.get("dpdk_enable")
                 or str(stream_data.get("engine") or "").strip().lower() == "dpdk"
             )
-            try:
-                dpdk_tx_cores = int(stream_data.get("dpdk_tx_cores") or 1)
-                if dpdk_tx_cores < 1:
-                    dpdk_tx_cores = 1
-            except (ValueError, TypeError):
-                dpdk_tx_cores = 1
+            dpdk_tx_cores = 1
+            if dpdk_enable:
+                from utils.dpdk_tx_worker import resolve_actual_tx_cores
+                try:        # the stream does not say it when it is automatic
+                    dpdk_tx_cores, _ = resolve_actual_tx_cores(
+                        stream_data, stream.get("interface"))
+                except ValueError:
+                    pass
 
             # Whether this stream was launched with --enable-timestamps so
             # tx_worker embeds the 16-byte NLAT header at the start of each
@@ -2457,6 +2730,11 @@ def stream_stats():
             is_actually_running = False
             if interface and stream_id:
                 is_actually_running = (interface, stream_id) in tracker_stream_keys
+            if db_status == "Running" and not is_actually_running:
+                # It may have ended between the two looks above. Then its last
+                # counts are there now; those of before are up to 2 s older.
+                stream.update(stream_db.get_stream_by_id(stream_id) or {})
+                db_status = stream.get("status", "Unknown")
 
             # History: v0.5.393 (audit streams J1) kept DB-"Running"
             # rows missing from the tracker "Running" when tx/rx_count
@@ -2517,6 +2795,8 @@ def stream_stats():
                 else:
                     tx_rate = stream.get("tx_rate", 0.0)
                     rx_rate = stream.get("rx_rate", 0.0)
+            if is_rdma and actual_status == "Running":
+                tx_rate = rx_rate = None    # perftest tells it at its end
             
             active_streams.append({
                 "stream_id": stream_id,
@@ -2531,6 +2811,7 @@ def stream_stats():
                 "status": actual_status,  # Use verified status
                 "tg_id": stream.get("tg_id"),
                 "rx_too_slow": bool(stream.get("rx_too_slow")),
+                "rx_left_out": stream.get("rx_left_out"),
                 "started_at": stream.get("started_at"),
                 "updated_at": stream.get("updated_at"),
                 "frame_size": frame_size,  # Add frame_size for accurate byte calculations
@@ -2542,7 +2823,8 @@ def stream_stats():
                 # Add internal fields for debugging
                 "last_tx_count": stream.get("last_tx_count"),
                 "last_rx_count": stream.get("last_rx_count"),
-                "last_update": stream.get("last_update")
+                "last_update": stream.get("last_update"),
+                **({"engine": "rdma", "rdma": rdma} if is_rdma else {})
             })
         
         # v0.5.105 Phase B: fold DPDK rx_worker counters into stream
@@ -2579,6 +2861,8 @@ def stream_stats():
                 # rx_pps counts all that reaches the port. None: not known.
                 s["rx_rate"] = _rxreg.rate_for(sid)
                 s["rx_engine"] = "dpdk"
+                s["rx_left_out"] = _rxreg.missed_by(sid)
+                s["rx_too_slow"] = s["rx_left_out"] > 0
                 s["rx_engine_detail"] = {
                     "hw_imissed": snap.get("hw_imissed"),
                     "hw_ierrors": snap.get("hw_ierrors"),
@@ -2603,6 +2887,7 @@ def stream_stats():
                     s["seq_expected"] = seen["seq_expected"]
                     s["seq_missing"] = seen["seq_missing"]
                     s["rx_too_slow"] = seen["rx_too_slow"]
+                    s["rx_left_out"] = seen["rx_left_out"]
         except Exception as _seqe:
             logging.warning(f"[STATS] missing packets not known: {_seqe}")
 
@@ -2978,15 +3263,23 @@ def restart_stream():
         stream_id = stream_data["stream_id"]
         # 🚀 Restart using updated data
         rx_interface = stream_data["rx_interface"]
-        _maybe_start_dpdk_rx_for_stream(    # the one it had has ended with it
+        receiver = _maybe_start_dpdk_rx_for_stream(     # the one it had has ended with it
             stream_id=stream_id, rx_interface=rx_interface, stream_data=stream_data)
         result = launch_single_stream(stream_data, interface)
+        _receiver_in_answer(result, receiver)
         if result.get("status") == "started":
             stream_db.start_again(
                 stream_id, interface, rx_interface, stream_data["flow_tracking_enabled"])
         # What the run before had sent and received
-        restarted_streams.append({
-            **result, **engines[stream_id], **last_counts.get(stream_id, {})})
+        row = {"stream_name": stream_data.get("name", "Unnamed"), **result,
+               **engines[stream_id], **last_counts.get(stream_id, {})}
+        if not row.get("error"):
+            restarted_streams.append(row)
+            continue
+        if row["error"] in ("already-running", "concurrent-start-in-progress"):
+            row["error"] = "The run before has not ended yet. Press Apply again."
+        refused.append({
+            **row, "ended": (interface, stream_id) not in stream_tracker.active_keys()})
 
     _emit_event(
         "stream_restarted",
@@ -3068,6 +3361,13 @@ def launch_single_stream(stream_data, interface):
                 "error": (f"{MAX_STREAMS} streams send already, more are not "
                           "possible. Stop some of them first."),
             }
+        from utils.rdma_stream_engine import should_use_rdma, start_rdma_stream
+        if should_use_rdma(stream_data):
+            stream_data["stream_name"] = stream_name
+            return {"interface": interface, "stream_name": stream_name,
+                    **start_rdma_stream(stream_data, interface, stop_event=Event(),
+                                        tracker=stream_tracker),
+                    "stream_id": stream_id}
         return _launch_single_stream_body(
             stream_data, interface, stream_id, stream_name,
             _launch_key,
@@ -3125,18 +3425,30 @@ def _rx_interface_of(stream_data, interface):
 
 def _set_receiver(stream_data, interface):
     """Set where a stream is received. A port that receives its own packets
-    counts nothing, so loss is not measured there. Returns why the stream
-    cannot start: loss is measured on a port that is not on this server."""
+    counts nothing, so loss is not measured there, nor for RDMA or a PCAP file,
+    whose packets carry no number. Returns why
+    the stream cannot start: loss is measured on a port that is not on this
+    server."""
+    from utils import pcap
+    from utils.rdma_stream_engine import should_use_rdma
     rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
-    stream_data["flow_tracking_enabled"] = bool(
-        stream_data.get("flow_tracking_enabled")) and rx_interface != interface
+    stream_data["flow_tracking_enabled"] = (
+        bool(stream_data.get("flow_tracking_enabled")) and rx_interface != interface
+        and not should_use_rdma(stream_data) and not pcap.settings_of(stream_data))
     if (not stream_data["flow_tracking_enabled"] or stream_data.get("rx_pci_bdf")
             or rx_interface in psutil.net_if_stats()):
         return None
     if str(stream_data.get("rx_engine") or "").strip().lower() == "dpdk":
-        from utils.dpdk_tx_worker import _iface_to_bdf, unknown_card
-        return None if _iface_to_bdf(rx_interface) else \
-            f"RX port: {unknown_card(rx_interface)}."
+        from utils.dpdk_tx_worker import (
+            _iface_to_bdf, in_use, other_user_of, unknown_card)
+        card = _iface_to_bdf(rx_interface)
+        if not card:
+            return f"RX port: {unknown_card(rx_interface)}."
+        # Scapy can't count instead: Linux does not have this port.
+        user = other_user_of(card, stream_data.get("stream_id"),
+                             stream_tracker.active_streams)
+        no = in_use(rx_interface, user) if user else _why_dpdk_cannot_count(stream_data)
+        return f"RX port: {no}, or do not measure the loss." if no else None
     return (f"RX port {rx_interface} is not on this server, or DPDK has it. "
             "Choose another RX port, or do not measure the loss.")
 
@@ -3144,21 +3456,32 @@ def _set_receiver(stream_data, interface):
 def _sending_engine(stream_data, interface):
     """Which engine sends a stream from this port, as fields for the answer to
     Start. Raises ValueError, with a text for the user, when none can."""
-    from utils.rdma_stream_engine import should_use_rdma
+    from utils.rdma_stream_engine import rdma_compatibility_check, should_use_rdma
     if should_use_rdma(stream_data):
-        return {"actual_engine": "scapy"}   # it has an engine of its own
+        why = rdma_compatibility_check(stream_data, interface)
+        if why:
+            raise ValueError(why)
+        return {"actual_engine": "rdma"}
+    from multithreaded_traffic_gen import engine_for
     from utils.dpdk_bind_safety import held_by_dpdk
     from utils.dpdk_tx_worker import (
-        _iface_to_bdf, dpdk_leaves_out, resolve_actual_tx_cores, resolve_engine,
-        why_not_on_port)
-    engine, reason = resolve_engine(stream_data, interface)
+        _iface_to_bdf, dpdk_leaves_out, in_use, old_programs, other_user_of,
+        resolve_actual_tx_cores, why_not_on_port, wrong_value)
+    engine, reason = engine_for(stream_data, interface)
     out = {"actual_engine": engine}
     if engine == "dpdk":
+        user = other_user_of(_iface_to_bdf(interface), stream_data.get("stream_id"),
+                             stream_tracker.active_streams)
+        wrong = wrong_value(stream_data) or (in_use(interface, user) if user else None)
+        if wrong:
+            raise ValueError(f"{wrong}.")
         cores, picked = resolve_actual_tx_cores(stream_data, interface)
         out.update(actual_tx_cores=cores, tx_cores_auto_picked=picked)
         left_out = dpdk_leaves_out(stream_data)
         if left_out:
             out["dpdk_leaves_out"] = left_out
+        if old_programs():
+            out["dpdk_old_programs"] = old_programs()
         return out
     bdf = _iface_to_bdf(interface)
     if bdf and held_by_dpdk(bdf):
@@ -3191,6 +3514,7 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
     """v0.5.396 (audit streams M2): body split from
     launch_single_stream so the outer function can hold the
     reservation across the whole spawn + tracker-add cycle."""
+    from utils.dpdk_tx_worker import card_of_dpdk
     stop_event = Event()
 
     rx_interface = _rx_interface_of(stream_data, interface)
@@ -3222,7 +3546,8 @@ def _launch_single_stream_body(stream_data, interface, stream_id,
         "rx_thread": rx_thread,
         "rx_interface": rx_interface,
         "flow_tracking_enabled": flow_tracking,
-        "frame_size": frame_size  # Store frame_size for statistics
+        "frame_size": frame_size,  # Store frame_size for statistics
+        "card": card_of_dpdk(interface),    # no other stream can use it
     })
     # After the row is there: the thread uses it, and a short stream has ended
     # at once. Track the Future so we can wait for thread completion.
@@ -3393,50 +3718,15 @@ def start_traffic():
                 import time
                 time.sleep(0.5)
 
-            # v0.3.12: RDMA short-circuit. If the stream is configured
-            # for the perftest-based RDMA engine, route it through
-            # utils/rdma_stream_engine instead of the DPDK/Scapy
-            # pipeline. We do this BEFORE the DPDK pre-flight so we
-            # don't waste time on tx_worker fallback reasoning that
-            # doesn't apply to RDMA streams. The response keeps the
-            # same shape (actual_engine + stream_id) so the GUI's
-            # render path needs no changes.
-            try:
-                from utils.rdma_stream_engine import (
-                    should_use_rdma, start_rdma_stream,
-                )
-                if should_use_rdma(stream_data):
-                    rdma_result = start_rdma_stream(
-                        stream_data, interface_name,
-                        stop_event=threading.Event(),  # per-stream
-                        tracker=stream_tracker,
-                    )
-                    rdma_result.update(
-                        actual_engine="rdma", interface=interface_name,
-                        stream_id=rdma_result.get("stream_id") or stream_id,
-                        stream_name=stream_name)
-                    # Skip the DPDK / Scapy launcher entirely.
-                    (refused if rdma_result.get("error")
-                     else started_streams).append(rdma_result)
-                    continue
-            except Exception as _exc:
-                logging.warning(
-                    f"[RDMA] route-to-perftest failed for "
-                    f"'{stream_name}': {_exc}; falling through to "
-                    "DPDK/Scapy pipeline"
-                )
-
             # v0.5.105 Phase B (auto-lifecycle): if the stream's
             # rx_engine is "dpdk", spawn a matching rx_worker.
             #
-            # AUDIT FIX: placed here (after duplicate checks + RDMA
-            # short-circuit) instead of before. Pre-fix bug: spawning
+            # AUDIT FIX: placed here (after duplicate checks)
+            # instead of before. Pre-fix bug: spawning
             # before the dup check leaked a registered rx_worker when
             # the new stream was abandoned because its stream_id or
-            # name was already running. RDMA short-circuit also
-            # returns early; rx_engine is meaningless for RDMA
-            # streams anyway (verbs-based, no L2/L3/L4 to filter
-            # on the wire), so skipping is correct.
+            # name was already running. An RDMA stream measures no loss
+            # here (_set_receiver), so it gets none.
             #
             # Best-effort: failure to start rx_worker (binary missing,
             # iface PCI BDF unresolvable, etc.) is logged but does
@@ -3471,7 +3761,7 @@ def start_traffic():
                 or stream_data.get("latency_enabled")
                 or (stream_data.get("protocol_selection") or {}).get("enable_timestamps")
             )
-            _latency_scapy_gap = _ts_requested and actual_engine != "dpdk"
+            _latency_scapy_gap = _ts_requested and actual_engine == "scapy"
 
             try:
                 result = launch_single_stream(stream_data, interface_name)
@@ -3502,23 +3792,7 @@ def start_traffic():
                     # spawn error), the client renders a toast pointing
                     # them at the reason instead of leaving them to
                     # diff /var/log against the iface configuration.
-                    try:
-                        if isinstance(_rx_outcome, dict):
-                            result["rx_engine_requested"] = (
-                                "dpdk" if _rx_outcome.get("requested")
-                                else "scapy"
-                            )
-                            result["rx_engine_actual"] = (
-                                _rx_outcome.get("actual") or "scapy"
-                            )
-                            if _rx_outcome.get("reason"):
-                                result["rx_engine_fallback_reason"] = (
-                                    _rx_outcome["reason"]
-                                )
-                            if _rx_outcome.get("pid"):
-                                result["rx_engine_pid"] = _rx_outcome["pid"]
-                    except Exception:
-                        pass
+                    _receiver_in_answer(result, _rx_outcome)
 
                 # Register stream in database only if launch was successful
                 if result and result.get("status") == "started" and not result.get("error"):
@@ -15079,13 +15353,8 @@ def populate_mapping():
         "device_ip_mapping": DEVICE_IP_MAPPING
     }), 200
 
-def _address_is_gone(removal):
-    """Did this `ip addr del` leave the address off the card? The kernel
-    removes the other addresses of a network with its first one, and then
-    does not know them any more."""
-    return removal.returncode == 0 or bool(re.search(
-        "Cannot assign requested address|Address not found",
-        removal.stderr or ""))
+
+from utils.rdma_test_ifaces import address_is_gone as _address_is_gone  # noqa: E402
 
 
 @app.route("/api/device/cleanup", methods=["POST"])
@@ -19830,7 +20099,7 @@ def dpdk_status():
                 pass
         
         from utils import hugepages as _hp
-        from utils.dpdk_tx_worker import sends_long_frames
+        from utils.dpdk_tx_worker import old_programs, sends_long_frames
         hugepages_available, hugepage_size = _hp.for_dpdk()
         hugepages_configured = hugepages_available > 0
 
@@ -19946,6 +20215,7 @@ def dpdk_status():
             "dpdk_installed": dpdk_installed,
             "tx_worker_exists": tx_worker_exists,
             "tx_worker_long_frames": sends_long_frames(),
+            "old_programs": old_programs(),
             "hugepages_configured": hugepages_configured,
             "hugepages_available": hugepages_available,
             # None: not known
@@ -20092,7 +20362,7 @@ WantedBy=multi-user.target
 # netgen-dpdk-rebind — re-bind DPDK NICs from
 # /etc/netgen/dpdk-interfaces.json on every boot.
 # Generated by netgen-server /api/dpdk/bind (v0.5.39).
-import json, os, subprocess, sys
+import glob, json, os, subprocess, sys, time
 
 REGISTRY = "/etc/netgen/dpdk-interfaces.json"
 DEVBIND_CANDIDATES = [
@@ -20101,6 +20371,61 @@ DEVBIND_CANDIDATES = [
     "/usr/local/share/dpdk/usertools/dpdk-devbind.py",
     "/usr/share/dpdk/usertools/dpdk-devbind.py",
 ]
+
+
+# The cards get their names while this runs. All of them together wait for it.
+LATEST = time.monotonic() + 15
+
+
+@PERMANENT_MAC@
+
+def names_of(folder):
+    return [os.path.basename(n) for n in glob.glob(f"{folder}/net/*")
+            + glob.glob(f"{folder}/virtio*/net/*")]
+
+
+# Why the card at this address is not the one that was bound, "" when it is,
+# None when nobody can say. Records of older versions do not tell.
+def another_card(entry, folder):
+    for key in ("vendor", "device"):
+        try:
+            with open(f"{folder}/{key}") as f:
+                here = f.read().strip().lower()
+        except OSError:
+            here = ""
+        if entry.get(key) and here and here != entry[key]:
+            return "another model of card is at this address now"
+    if not entry.get("mac"):
+        return ""
+    while True:
+        found = [permanent_mac(n) for n in names_of(folder)]
+        if entry["mac"] in found:
+            return ""
+        if any(found):
+            return f"another card is at this address now, {found[0]}"
+        if time.monotonic() > LATEST:
+            return None
+        time.sleep(0.5)
+
+
+# Does the default route go over this card now? The network settings can have
+# changed since the bind. Every router on a test network announces one ("ra").
+def is_way_to_server(folder):
+    names = names_of(folder)
+    for family in ("-4", "-6"):
+        try:
+            said = subprocess.run(
+                ["ip", family, "-o", "route", "show", "default"],
+                capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for route in said.splitlines():
+            words = route.split()
+            if "proto ra" not in route and any(
+                    word == "dev" and name in names
+                    for word, name in zip(words, words[1:])):
+                return True
+    return False
 
 
 def find_devbind():
@@ -20169,21 +20494,46 @@ def main():
                  # Older versions saved them, although nothing was bound.
                  "DPDK uses NVIDIA cards with their Linux driver"
                  if vendor == "0x15b3" else "")
+        link = os.path.realpath(f"{sysfs_path}/driver")
+        if not wrong and os.path.basename(link) == driver:
+            print(f"netgen-dpdk-rebind: {pci} has {driver} already")
+            succeeded.append(pci)
+            continue
+        if not wrong:
+            wrong = another_card(entry, sysfs_path)
+        if wrong is None:
+            print(f"netgen-dpdk-rebind: SKIP {pci} (could not check whether "
+                  f"it is the card that was bound, {entry['mac']})",
+                  file=sys.stderr)
+            failed.append(pci)
+            continue
         if wrong:
             print(f"netgen-dpdk-rebind: SKIP {pci} ({wrong}) — "
                   f"will be cleaned from registry", file=sys.stderr)
             missing.append(pci)
             continue
+        if is_way_to_server(sysfs_path):
+            print(f"netgen-dpdk-rebind: SKIP {pci} (the server's default "
+                  f"route goes over it now)", file=sys.stderr)
+            failed.append(pci)
+            continue
         try:
+            # Linux can have given it its addresses already. The user agreed
+            # to lose them when the card was bound.
             r = subprocess.run(
-                [devbind, "--bind=" + driver, pci],
+                [devbind, "--force", "--bind=" + driver, pci],
                 capture_output=True, text=True, timeout=15,
             )
-            if r.returncode == 0:
+            # It can leave a card alone and end with 0 all the same.
+            link = f"{sysfs_path}/driver"
+            now = os.path.basename(os.path.realpath(link)) \
+                if os.path.lexists(link) else "none"
+            if r.returncode == 0 and now == driver:
                 print(f"netgen-dpdk-rebind: {pci} → {driver}")
                 succeeded.append(pci)
             else:
-                print(f"netgen-dpdk-rebind: FAILED {pci} → {driver}: "
+                print(f"netgen-dpdk-rebind: FAILED {pci} → {driver}, its "
+                      f"driver is {now}: "
                       f"{r.stderr.strip() or r.stdout.strip()}",
                       file=sys.stderr)
                 failed.append(pci)
@@ -20219,6 +20569,10 @@ if __name__ == "__main__":
     sys.exit(main())
 """
     try:
+        import inspect
+        from utils.dpdk_bind_safety import permanent_mac
+        script_content = script_content.replace(
+            "@PERMANENT_MAC@", inspect.getsource(permanent_mac))
         # Helper script
         try:
             with open(_DPDK_REBIND_SCRIPT_PATH, encoding="utf-8") as f:
@@ -20272,7 +20626,8 @@ if __name__ == "__main__":
         return False
 
 
-def _dpdk_persist_bind(pci, driver, iface_name, original_driver=None):
+def _dpdk_persist_bind(pci, driver, iface_name, original_driver=None,
+                       mac=None):
     """Record a bind in /etc/netgen/dpdk-interfaces.json + ensure
     the systemd rebind unit is in place. Best-effort — returns
     True on success, False on persistence failure (the runtime
@@ -20285,6 +20640,9 @@ def _dpdk_persist_bind(pci, driver, iface_name, original_driver=None):
     After a reboot, unbind fell back to the dpdk_bind.sh vendor-
     ID heuristic which guesses `ice` for any Intel NIC — broken
     for i40e/ixgbe/e1000-class hardware.
+
+    PCI numbers move when a card is added or taken out. `mac` and the
+    model tell at boot whether this is still the same card.
     """
     import json as _json
     import datetime as _dt
@@ -20327,6 +20685,14 @@ def _dpdk_persist_bind(pci, driver, iface_name, original_driver=None):
             }
             if original_driver:
                 entry["original_driver"] = original_driver
+            if mac:
+                entry["mac"] = mac
+            for key in ("vendor", "device"):
+                try:
+                    with open(f"{_SYS_PCI_DEVICES}/{pci}/{key}") as f:
+                        entry[key] = f.read().strip().lower()
+                except OSError:
+                    pass
             binds.append(entry)
             data["binds"] = binds
             tmp = _DPDK_BIND_REGISTRY + ".tmp"
@@ -20385,9 +20751,10 @@ def dpdk_bind():
 
     Answers 400 for anything that is not a network card. Answers 409 when
     the card is the management card, when DPDK cannot use it, while an
-    install runs or while streams use it. "force": true goes on; the
-    management card also needs its name in "confirm". An NVIDIA card is
-    left as it is, with "bound": false.
+    install runs, while streams or devices use it or when it has addresses,
+    VLANs or a bond. "force": true goes on; the management card also needs
+    its name in "confirm". An NVIDIA card is left as it is, with "bound":
+    false. "warning" is there when DPDK can't use the card yet.
     """
     try:
         import subprocess
@@ -20456,13 +20823,11 @@ def dpdk_bind():
                     "driver": kernel_drv,
                     "can_force": True,
                 })
-        if not force:
-            # BIND_UNSAFE is the code released clients offer force for.
-            refusals += filter(None, [
-                _busy_refusal(),
-                _card_streams_refusal(
-                    [interface, *_card_names(pci)], pci, code="BIND_UNSAFE"),
-            ])
+        in_use = []
+        if pci:
+            lost, in_use = _lost_with_card(interface, pci)
+            if not force:
+                refusals += filter(None, [_busy_refusal(), lost])
         if refusals:
             return _refused("bind", refusals, interface or pci)
 
@@ -20476,17 +20841,19 @@ def dpdk_bind():
         
         # Name and driver are gone afterwards, also when the bind fails and
         # the script can not give the driver back.
-        noted = _remember_card(pci, interface, kernel_drv)
+        noted = _remember_card(pci, interface, kernel_drv, in_use)
         interface = noted["name"]
 
-        # dpdk_bind.sh expects: bind <PCI> [--force]
-        cmd = _maybe_sudo([dpdk_bind_script, "bind", pci])
+        # All that the script would refuse was asked above, in more detail.
+        cmd = _maybe_sudo([dpdk_bind_script, "bind", pci, "--checked"])
         if force:
             cmd.append("--force")
 
         # The speed is gone too then.
         from utils.dpdk_tx_worker import _read_link_speed_mbps
-        link_mbps = _read_link_speed_mbps(interface)
+        # Linux doesn't say it while the port is down, the card does.
+        link_mbps = _read_link_speed_mbps(interface) or \
+            _ethtool_link_fallback(interface).get("speed_mbps") or 0
 
         # v0.3.1: serialise bind under the global DPDK lock so two
         # concurrent /api/dpdk/bind requests on the same PCI don't
@@ -20494,15 +20861,37 @@ def dpdk_bind():
         # state. The lock is held across the full subprocess.run
         # window (the script is the actual side-effect — guarding
         # only the wrapper would be pointless).
-        with _DPDK_BIND_LOCK:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-        
         from utils.dpdk_bind_safety import held_by_dpdk
+        with _DPDK_BIND_LOCK:
+            result = _run_bind_script(cmd, 30)
+            if result is None and \
+                    _get_driver_from_pci(pci) in _DPDK_KERNEL_DRIVERS:
+                # It could not give the card back. Desktop clients wait a
+                # minute in all.
+                back = _maybe_sudo([dpdk_bind_script, "unbind", pci])
+                if noted["kernel_driver"]:
+                    back += ["--kernel-driver", noted["kernel_driver"]]
+                _run_bind_script(back, 14)
+        if result is None:
+            _admin_audit("bind", interface or pci, force=force, rc="timeout",
+                         pci=pci)
+            now = _get_driver_from_pci(pci)
+            card = interface or pci
+            lost = [] if now in _DPDK_KERNEL_DRIVERS else \
+                _not_set_up_again(pci, _was_on_card(pci))
+            return jsonify({
+                "success": False,
+                "message": "The bind took longer than 30 seconds and was "
+                           "stopped. " + (
+                    f"{card} has no driver now. Unbind it to give it back to "
+                    f"Linux, or reboot the server."
+                    if now in _DPDK_KERNEL_DRIVERS else
+                    f"{card} is with Linux (driver {now})." + (
+                        f" Not set up again: {_some(lost)}."
+                        if lost else "")),
+                "output": "",
+            }), 500
+
         if result.returncode == 0 and not held_by_dpdk(pci):
             # Saved, it would be taken from Linux at the next reboot.
             _admin_audit("bind", interface or pci, force=force, rc="failed",
@@ -20526,23 +20915,23 @@ def dpdk_bind():
                     pci, "vfio-pci", interface,
                     # So that unbind still knows it after a reboot.
                     original_driver=noted["kernel_driver"] or None,
+                    mac=noted.get("mac"),
                 )
             _admin_audit("bind", interface or pci, force=force, rc="ok",
                          pci=pci)
             _remember_link_speed(pci, interface, link_mbps)
-            if management:
-                return jsonify({
-                    "success": True,
-                    "message": ("Interface bound. This is the management "
-                                "card, so a reboot gives it back."),
-                    "output": result.stdout,
-                    "persisted": False,
-                }), 200
+            # The script looks which other cards DPDK needs as well.
+            warning = script_errors("\n".join(
+                line for line in (result.stdout or "").splitlines()
+                if "IOMMU group" in line), mark="!")
             return jsonify({
                 "success": True,
-                "message": "Interface bound",
+                "message": ("Interface bound. This is the management card, "
+                            "so a reboot gives it back."
+                            if management else "Interface bound"),
                 "output": result.stdout,
                 "persisted": persisted,
+                "warning": warning,
             }), 200
         else:
             _admin_audit("bind", interface or pci, force=force, rc="failed",
@@ -20567,7 +20956,8 @@ def dpdk_unbind():
     Answers 400 for a device that is not a network card, unless DPDK holds
     it: the kernel then chooses its driver. Answers 409 while streams use
     the card, while an install runs, or when the card is in use by Linux
-    and is the management card.
+    and is the management card. "success" is true when Linux has the card.
+    "had" is what was on it before the bind and is not on it now.
     """
     try:
         import subprocess
@@ -20678,63 +21068,60 @@ def dpdk_unbind():
         if kernel_driver:
             cmd.extend(["--kernel-driver", kernel_driver])
 
+        # A card that Linux does not take needs both for the next try.
+        was_away = _get_driver_from_pci(pci) in _DPDK_KERNEL_DRIVERS
+        card = interface or pci
+        if was_away:
+            card = _remember_card(pci, interface, kernel_driver)["name"] or pci
+
         # v0.3.1: share the bind lock — same race window. A bind
         # and an unbind hitting the same PCI in parallel would
         # also leave sysfs inconsistent. Increased timeout retained
         # (up to 60 s) to accommodate retry logic and interface
         # detection inside the script.
         with _DPDK_BIND_LOCK:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=60
-            )
-        
-        # Check if script output indicates success (even if exit code is non-zero)
-        # The script may return success even if binding to kernel driver fails,
-        # as long as the device is unbound from DPDK (which is the main goal)
-        output_lower = (result.stdout or "").lower()
-        success_indicators = [
-            "unbind operation successful",
-            "device not bound to dpdk",
-            "device remains unbound",
-            "main goal achieved",
-            "✓"
-        ]
-        is_success = result.returncode == 0 or any(indicator in output_lower for indicator in success_indicators)
-        
-        if is_success:
-            # v0.5.39: also remove from the bind-persistence registry
-            # so a reboot doesn't re-bind a NIC the operator just
-            # unbound.
-            if pci:
-                _dpdk_unpersist_bind(pci)
-            _admin_audit("unbind", interface or pci, force=force, rc="ok",
-                         pci=pci)
-            # The card can be free of DPDK and still have no driver.
-            reboot_needed = "a server reboot is needed" in output_lower
-            return jsonify({
-                "success": True,
-                "message": (
-                    "DPDK no longer uses the card, but Linux could not take "
-                    "it back. A server reboot is needed."
-                    if reboot_needed else
-                    "Interface unbound from DPDK successfully"),
-                "reboot_needed": reboot_needed,
-                "streams": (streams or {"streams": 0}).get("streams"),
-                "output": result.stdout
-            }), 200
-        else:
-            _admin_audit("unbind", interface or pci, force=force,
-                         rc="failed", pci=pci)
+            result = _run_bind_script(cmd, 60)
+        output = result.stdout or "" if result else ""
+        in_time = "" if result else (
+            "The unbind took longer than 60 seconds and was stopped. ")
+
+        from utils.dpdk_bind_safety import held_by_dpdk
+        driver = _get_driver_from_pci(pci)
+        if held_by_dpdk(pci) or driver and result and result.returncode:
+            _admin_audit("unbind", card, force=force, rc="failed", pci=pci)
             return jsonify({
                 "success": False,
-                "message": (script_errors(result.stdout)
-                            or result.stderr or "Unbinding failed"),
-                "output": result.stdout
+                "message": in_time + (
+                    script_errors(output) or result and result.stderr
+                    or f"DPDK still has {card}. Unbind it again."),
+                "output": output
             }), 500
-        
+
+        # Also a card without a driver is not for DPDK after a reboot.
+        _dpdk_unpersist_bind(pci)
+        answer = {"streams": (streams or {"streams": 0}).get("streams"),
+                  "output": output, "driver": driver or ""}
+        if not driver:
+            _admin_audit("unbind", card, force=force, rc="no_driver", pci=pci)
+            reboot_needed = "a server reboot is needed" in output.lower()
+            return jsonify({
+                **answer, "success": False, "reboot_needed": reboot_needed,
+                "message": in_time + (
+                    f"DPDK no longer uses {card}, but Linux could not take it "
+                    f"back: the card is free and has no driver. " + (
+                        "A server reboot is needed." if reboot_needed else
+                        "Unbind it again. If that does not help, reboot the "
+                        "server.")),
+            }), 200
+        _admin_audit("unbind", card, force=force, rc="ok", pci=pci)
+        had = _not_set_up_again(
+            pci, _was_on_card(pci, forget=True)) if was_away else []
+        return jsonify({
+            **answer, "success": True, "reboot_needed": False, "had": had,
+            "message": "Interface unbound from DPDK successfully" + (
+                f". Not set up again: {_some(had)}." if had else ""),
+        }), 200
+
     except Exception as e:
         logging.error(f"[DPDK UNBIND] Error: {e}")
         return jsonify({"error": str(e)}), 500
@@ -20882,7 +21269,9 @@ def dpdk_verify():
 @app.route("/api/dpdk/hugepages", methods=["POST"])
 @require_role("admin")  # v0.5.68 (C1): sysfs write + mount
 def dpdk_hugepages():
-    """Configure hugepages."""
+    """Configure hugepages. "num_pages": 0 gives all of them back. Answers
+    409 when too little memory is left, or when fewer pages than now can take
+    them from other programs; "force": true goes on."""
     # v0.5.71 (audit M1): serialise hugepages allocation. Pre-fix
     # two concurrent allocations from different browser tabs raced
     # the sysfs write — loser silently overwrote winner. Use a
@@ -20904,7 +21293,7 @@ def dpdk_hugepages():
         num_pages = data.get("num_pages")
         page_size = data.get("page_size", "2MB")
         
-        if not num_pages:
+        if num_pages is None:
             return jsonify({"error": "num_pages required"}), 400
         
         # v0.5.59 (audit M2): 1GB hugepages are the standard for
@@ -20934,6 +21323,8 @@ def dpdk_hugepages():
         # negative values which the kernel may quietly clamp to
         # 0 or reject with a non-obvious errno.
         try:
+            if isinstance(num_pages, (bool, float)):
+                raise ValueError("not a whole number")
             num_pages = int(num_pages)
             if num_pages < 0:
                 raise ValueError("must be >= 0")
@@ -20962,6 +21353,10 @@ def dpdk_hugepages():
             return _refused("hugepages", [{
                 "code": "NOT_ENOUGH_MEMORY", "error": _why,
                 "can_force": _can_force}], _target)
+        _why = "" if _forced else _hp.why_not_fewer(num_pages, page_kb)
+        if _why:
+            return _refused("hugepages", [{
+                "code": "FEWER_PAGES", "error": _why}], _target)
         _prev_hugepages = _hp.pages_now(page_kb) or 0
 
         # v0.5.54 (audit H5): NUMA-aware allocation. Pre-fix wrote
@@ -21047,8 +21442,8 @@ def dpdk_hugepages():
                 ["mountpoint", "-q", mount_point],
                 capture_output=True,
                 timeout=10,
-            )
-            if result.returncode != 0:
+            ) if num_pages else None
+            if result and result.returncode != 0:
                 # v0.3.1: rollback the sysfs allocation if the mount
                 # fails. Pre-v0.3.1 the operator saw "success" in
                 # the response while the hugepages stayed reserved
@@ -21245,8 +21640,9 @@ def dpdk_hugepages():
             persist_path = None
             persist_written = False
             try:
+                # More than asked for are there while a program has them.
                 persist_path = _hp.keep_at_start(
-                    int(actual_allocated), page_kb)
+                    min(num_pages, int(actual_allocated)), page_kb) or None
                 persist_written = True
                 logging.info(
                     f"[DPDK HUGEPAGES] Persisted {actual_allocated} "
@@ -21269,6 +21665,10 @@ def dpdk_hugepages():
                     f"Only {actual_allocated} of {num_pages} pages of "
                     f"{page_size} could be set aside. The free memory is in "
                     f"too small pieces. After a reboot more may fit.")
+            elif actual_allocated > num_pages:
+                _message += (
+                    f". Programs still use {actual_allocated}; the rest goes "
+                    f"when they end")
             return jsonify({
                 "success": True,
                 "message": _message,
@@ -21725,8 +22125,7 @@ def _detect_pci_class(pci):
 # v0.5.75 /api/dpdk/bind guard; centralized here.
 _NO_PMD_DRIVERS = {
     "tg3",       # BCM5717/19/20 NetXtreme — bnxt only covers NetXtreme-E
-    "e1000",     # legacy 82540/82573
-    "e1000e",    # I219/I218
+    "e1000",     # legacy 82540/82573; the cards with e1000e do work
     "e100",      # ancient 82557/8/9
     "r8169",     # Realtek
     "atlantic",  # Aquantia
@@ -23398,10 +23797,16 @@ def dpdk_configure_iommu():
     try:
         import subprocess
         import os
-        import re
-        
+        from utils import grub_iommu
+
         data = request.get_json() or {}
         enable = data.get("enable", True)
+        if not isinstance(enable, bool):
+            # The text "false" would switch it on.
+            return jsonify({
+                "success": False,
+                "error": f"enable must be true or false; got {enable!r}",
+            }), 400
         # The admin page can't tell the processor, but this server can. The
         # wrong setting does nothing, so a wrong guess would not be noticed.
         detected = admin_status.cpu_vendor()
@@ -23451,8 +23856,8 @@ def dpdk_configure_iommu():
             if refused:
                 return refused
 
-        grub_file = "/etc/default/grub"
-        
+        grub_file = grub_iommu.GRUB_FILE
+
         # Check if GRUB file exists
         if not os.path.exists(grub_file):
             return jsonify({
@@ -23470,90 +23875,24 @@ def dpdk_configure_iommu():
                 "message": f"Failed to read GRUB file: {str(e)}"
             }), 500
         
-        # Determine IOMMU parameters based on CPU vendor
-        if cpu_vendor == "amd":
-            iommu_param = "amd_iommu=on"
-        else:
-            iommu_param = "intel_iommu=on"
-        
-        iommu_params = f"{iommu_param} iommu=pt"
-        
-        # Find GRUB_CMDLINE_LINUX line
-        lines = grub_content.split('\n')
-        cmdline_line_index = None
-        for i, line in enumerate(lines):
-            if line.startswith("GRUB_CMDLINE_LINUX="):
-                cmdline_line_index = i
-                break
-        
-        if cmdline_line_index is None:
+        on = [f"{cpu_vendor}_iommu=on", "iommu=pt"] if enable else []
+        by_hand = (
+            f'Write {" ".join(on)} into GRUB_CMDLINE_LINUX there, run '
+            f"update-grub and reboot the server." if enable else
+            "Take intel_iommu, amd_iommu and iommu out of it by hand, run "
+            "update-grub and reboot the server.")
+        new_content = grub_iommu.changed(grub_content, on)
+        if new_content is None:
+            why = (f"netgen can't safely change the boot options in "
+                   f"{grub_file} of this server. Nothing was changed. "
+                   f"{by_hand}")
             return jsonify({
-                "success": False,
-                "message": "GRUB_CMDLINE_LINUX not found in GRUB configuration"
-            }), 400
-        
-        # Parse current cmdline
-        cmdline_line = lines[cmdline_line_index]
-        # Extract content between quotes
-        match = re.search(r'GRUB_CMDLINE_LINUX="(.*)"', cmdline_line)
-        if match:
-            current_cmdline = match.group(1)
-        else:
-            # Try without quotes
-            match = re.search(r'GRUB_CMDLINE_LINUX=(.*)', cmdline_line)
-            if match:
-                current_cmdline = match.group(1).strip('"\'')
-            else:
-                current_cmdline = ""
-        
-        # Modify cmdline
-        # v0.5.60 (audit M3): word-boundary regex instead of bare
-        # `in` substring. Pre-fix `iommu_param not in
-        # current_cmdline` matched `intel_iommu=on,igfx_off` as
-        # "intel_iommu=on present", and on a kernel cmdline with
-        # `iommu=pt` already + a typo near `intel_iommu` we'd
-        # append a SECOND `intel_iommu=on iommu=pt` on every
-        # call → duplicates accumulate.
-        if enable:
-            # Anchored boundary check — matches the exact token,
-            # not a substring.
-            _has_iommu_param = bool(re.search(
-                rf'\b{re.escape(iommu_param)}\b',
-                current_cmdline,
-            ))
-            if not _has_iommu_param:
-                if current_cmdline:
-                    new_cmdline = f"{current_cmdline} {iommu_params}"
-                else:
-                    new_cmdline = iommu_params
-            else:
-                # Already enabled, just ensure iommu=pt is there.
-                if not re.search(r'\biommu=pt\b', current_cmdline):
-                    new_cmdline = current_cmdline.replace(iommu_param, iommu_params)
-                else:
-                    new_cmdline = current_cmdline  # Already configured
-        else:
-            # Remove IOMMU parameters
-            new_cmdline = current_cmdline
-            # Remove both intel_iommu=on and amd_iommu=on
-            new_cmdline = re.sub(r'\b(intel_iommu|amd_iommu)=on\b', '', new_cmdline)
-            new_cmdline = re.sub(r'\biommu=pt\b', '', new_cmdline)
-            new_cmdline = re.sub(r'\s+', ' ', new_cmdline).strip()
-        
-        # Update the line
-        lines[cmdline_line_index] = f'GRUB_CMDLINE_LINUX="{new_cmdline}"'
-        if not enable:
-            # The DPDK install writes the same options into the _DEFAULT line.
-            for i, line in enumerate(lines):
-                if line.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
-                    lines[i] = re.sub(
-                        r'[ ]*\b((intel_iommu|amd_iommu)=on|iommu=pt)\b',
-                        '', line)
+                "success": False, "error": why, "message": why}), 400
         # Whether the running kernel already has what is asked for.
-        options = {iommu_param, "iommu=pt"} if enable else {
-            "intel_iommu=on", "amd_iommu=on", "iommu=pt"}
-        booted = options & set(admin_status.boot_options())
-        reboot_needed = booted != (options if enable else set())
+        options = on or ["intel_iommu=on", "amd_iommu=on", "iommu=pt"]
+        booted = {o for o in options
+                  if grub_iommu.in_effect(admin_status.boot_options(), o)}
+        reboot_needed = booted != set(on)
 
         # Write back to file
         try:
@@ -23567,8 +23906,8 @@ def dpdk_configure_iommu():
             
             # Write new content
             with open(grub_file, "w") as f:
-                f.write('\n'.join(lines))
-            
+                f.write(new_content)
+
             # Update GRUB
             result = subprocess.run(
                 ["update-grub"],
@@ -23587,6 +23926,20 @@ def dpdk_configure_iommu():
                     "success": False,
                     "message": f"Failed to update GRUB: {result.stderr}"
                 }), 500
+            if grub_iommu.start_menu_differs(on):
+                subprocess.run(["cp", backup_file, grub_file],
+                               check=True, timeout=10)
+                subprocess.run(["update-grub"], capture_output=True,
+                               timeout=30)
+                _admin_audit("iommu", target, rc="fail")
+                why = (f"The IOMMU options in {grub_file} have no effect"
+                       if enable else "IOMMU would still be switched on") + (
+                    f": another file, often in {grub_file}.d, sets the boot "
+                    f"options. Nothing was changed. ") + (
+                    f"Write {' '.join(on)} there, run update-grub and reboot "
+                    f"the server." if enable else by_hand)
+                return jsonify({
+                    "success": False, "error": why, "message": why}), 500
 
             admin_status.set_reboot_reason(
                 "IOMMU ", f"IOMMU was turned {target} in the boot settings"
@@ -24954,6 +25307,10 @@ def _rdma_state():
             rdma["hca_count"])
     except OSError:
         pass            # not known: then what is missing is still shown
+    from utils import system_deps
+    rdma["install_problem"] = system_deps.last_problem if (
+        system_deps.half_installed
+        or rdma["usable"] and not rdma["perftest_installed"]) else ""
     return rdma
 
 
@@ -25442,6 +25799,8 @@ def api_admin_health():
         "docker_service": services.get("docker"),
     }
     out["dpdk"]["vendor_copy"] = vendor_copy
+    from utils.dpdk_tx_worker import old_programs
+    out["dpdk"]["old_programs"] = old_programs() if out["dpdk"].get("installed") else []
     out["hugepages"]["saved"] = _hugepages.saved_for_next_start()
     out["dpdk"]["ready"], out["dpdk"]["next_step"] = (
         admin_status.dpdk_next_step(out, vendor_copy))
@@ -25606,12 +25965,17 @@ def api_rdma_test_ifaces_configure():
                 "error": "validation failed; nothing applied",
             }), 400
         record = apply_test_config(entries, disable_rp_filter)
-        return jsonify({
-            "ok": True,
+        errors = record["errors"]
+        answer = {
+            "ok": bool(record["applied"]),
             "state_id": record["state_id"],
             "applied": record["applied"],
-            "errors": record.get("errors") or [],
-        })
+            "errors": errors,
+        }
+        if not answer["ok"]:
+            answer["error"] = "; ".join(
+                f"{e['iface']} {e['cidr']}: {e['message']}" for e in errors)
+        return jsonify(answer)
     except Exception as exc:
         logging.exception("[rdma] /api/rdma/test_ifaces/configure failed")
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -25622,12 +25986,18 @@ def api_rdma_test_ifaces_configure():
 def api_rdma_test_ifaces_cleanup():
     """Undo a configure. `state_id` cleans one record; omit it to
     clean ALL netgen-applied test IPs (operator-triggered
-    blast-radius reset)."""
+    blast-radius reset). `orphans: true` cleans only those that no
+    record knows. An address that another test holds too stays, and
+    is in "kept"."""
     body = request.get_json(silent=True) or {}
     state_id = body.get("state_id")
     try:
         from utils.rdma_test_ifaces import cleanup_test_config
-        return jsonify(cleanup_test_config(state_id=state_id))
+        in_use = {row.get(port) for row in stream_tracker.get_stream_stats()
+                  for port in ("interface", "rx_interface")}
+        return jsonify(cleanup_test_config(
+            state_id=state_id, orphans=_strict_true(body.get("orphans", False)),
+            in_use=in_use))
     except Exception as exc:
         logging.exception("[rdma] /api/rdma/test_ifaces/cleanup failed")
         return jsonify({"ok": False, "error": str(exc)}), 500
@@ -25635,12 +26005,14 @@ def api_rdma_test_ifaces_cleanup():
 
 @app.route("/api/rdma/test_ifaces/orphans", methods=["GET"])
 def api_rdma_test_ifaces_orphans():
-    """Crash-recovery: list test IPs carrying the `<iface>:netgen`
-    label that aren't in our state file. Operator can clean these
-    up via cleanup with state_id=null + a follow-up `ip addr del`."""
+    """Crash-recovery: "orphans" are test IPs carrying the `<iface>:ng`
+    label that aren't in our state file; cleanup with `orphans: true`
+    removes them. "addresses": all test IPs that are there now, as
+    {iface, cidr, state_id, applied_at}, also those that a client left
+    behind; cleanup with their state_id removes them."""
     try:
-        from utils.rdma_test_ifaces import find_orphan_test_ips
-        return jsonify({"orphans": find_orphan_test_ips()})
+        from utils.rdma_test_ifaces import find_orphan_test_ips, list_test_ips
+        return jsonify({"orphans": find_orphan_test_ips(), "addresses": list_test_ips()})
     except Exception as exc:
         logging.exception("[rdma] /api/rdma/test_ifaces/orphans failed")
         return jsonify({"orphans": [], "error": str(exc)}), 500
@@ -25670,24 +26042,18 @@ def _select_listen_addr_for(device: Optional[str], ib_port: Optional[int]) -> Op
     """
     import socket
     if device:
-        # Most Mellanox / Intel RoCE drivers expose the netdev as a
-        # symlink at /sys/class/infiniband/<dev>/device/net/<ifname>.
-        try:
-            net_dir = f"/sys/class/infiniband/{device}/device/net"
-            if os.path.isdir(net_dir):
-                for ifname in sorted(os.listdir(net_dir)):
-                    # First non-loopback IPv4 wins.
-                    try:
-                        import fcntl
-                        import struct
-                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                            packed = struct.pack('256s', ifname[:15].encode())
-                            ip_bytes = fcntl.ioctl(s.fileno(), 0x8915, packed)[20:24]
-                            return socket.inet_ntoa(ip_bytes)
-                    except (OSError, ImportError):
-                        continue
-        except OSError:
-            pass
+        from utils.rdma_perf import _list_net_ifaces
+        for ifname in _list_net_ifaces(device):
+            # First non-loopback IPv4 wins.
+            try:
+                import fcntl
+                import struct
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    packed = struct.pack('256s', ifname[:15].encode())
+                    ip_bytes = fcntl.ioctl(s.fileno(), 0x8915, packed)[20:24]
+                    return socket.inet_ntoa(ip_bytes)
+            except (OSError, ImportError):
+                continue
     # Generic fallback: any global v4 we can find via getaddrinfo.
     try:
         hostname = socket.gethostname()
@@ -25714,13 +26080,16 @@ def api_rdma_perftest_start():
       device         "mlx5_0"                              (recommended)
       ib_port        int, default 1
       peer_addr      str — REQUIRED on client role
-      listen_port    int, optional — server allocates if absent
+      listen_port    int — optional on the server role (a free one is
+                     picked), REQUIRED on client role
       gid_index      int, e.g. 3 for RoCEv2-IPv4
       msg_size       int (bytes)
       qp_count       int, default 1
       duration       int (seconds) — preferred over iterations
-      iterations     int — used when duration is absent
-      mtu            int 1..5 (perftest encoding: 1=256B…5=4096B)
+      iterations     int — used when duration is absent, and by the
+                     latency tests (they never use duration; 10000 if
+                     absent)
+      mtu            int, bytes (256 … 4096) or 1..5 (1=256B…5=4096B)
       tx_depth       int
       rx_depth       int
       bidirectional  bool (only for _bw)
@@ -25729,7 +26098,9 @@ def api_rdma_perftest_start():
       cq_mod         int
       cpu_util       bool
       report_gbits   bool, default True
-      perf_extra     str | [str] — appended verbatim (escape hatch)
+      ipv6           bool — on the server role: the client comes over IPv6
+      perf_extra     str | [str] — more options for perftest, only those
+                     that change how it tests (rdma_perf._EXTRA_OPTIONS)
       handshake_id   str — pairing tag; auto-allocated when absent
       note           str — optional operator label
 
@@ -25737,8 +26108,9 @@ def api_rdma_perftest_start():
       {status: "started", job_id, handshake_id,
        listen_port, listen_addr (server only), cmd, tool, record}
 
-    Response on failure:
+    Response on failure, also when perftest ended at once:
       400 {status: "error", error: "<operator-readable reason>"}
+      409 the listen_port is in use, 429 too many tests run already
     """
     try:
         from utils.rdma_perf import start_perftest
@@ -25748,6 +26120,9 @@ def api_rdma_perftest_start():
                         "error": f"RDMA modules unavailable: {exc}"}), 500
 
     body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"status": "error",
+                        "error": "the request must be a JSON object"}), 400
     role = body.get("role")
     test = body.get("test")
     if not role or not test:
@@ -25761,13 +26136,17 @@ def api_rdma_perftest_start():
     opts: Dict[str, Any] = dict(body)
     # Strip our own keys from opts before forwarding.
     handshake_id = opts.pop("handshake_id", None)
-    note = opts.pop("note", None)
-    opts.pop("role", None)
-    opts.pop("test", None)
+    note = opts.get("note")
+    for name in ("role", "test", "stream_id"):
+        opts.pop(name, None)
+    if handshake_id is not None and not isinstance(handshake_id, str):
+        return jsonify({"status": "error",
+                        "error": "handshake_id must be a text"}), 400
 
     result = start_perftest(role, test, opts)
     if result.get("status") != "started":
-        return jsonify(result), 400
+        code = result.pop("code", 400)
+        return jsonify(result), code
 
     # Derive listen_addr only for the server role; the client side
     # doesn't need to advertise anything.
@@ -25808,18 +26187,28 @@ def api_rdma_perftest_start():
             # Streams tab groups Blast-driven RDMA flows under the
             # RDMA HCA rather than mixing them with Ethernet ifaces.
             _iface = str(opts.get("device") or "rdma")
+            _name = note or f"rdma-{test}-{result['job_id'][:8]}"
+            _size = int(opts.get("msg_size") or 65536)
             register_perftest_with_tracker(
                 tracker=stream_tracker,
                 stream_id=result["job_id"],
                 job_id=result["job_id"],
                 interface=_iface,
-                stream_name=note or f"rdma-{test}-{result['job_id'][:8]}",
+                stream_name=_name,
                 test=test,
-                msg_size=int(opts.get("msg_size") or 65536),
+                msg_size=_size,
                 stop_event=_stop_evt,
                 peer_addr=opts.get("peer_addr"),
                 note=note,
             )
+            # The statistics show what is in the database.
+            stream_db.register_stream(
+                stream_id=result["job_id"], stream_name=_name,
+                interface=_iface, rx_interface=_iface,
+                server_url=request.url_root.rstrip("/"),
+                stream_config={"engine": "rdma", "rdma": {
+                    "test": test, "peer_addr": opts.get("peer_addr"),
+                    "msg_size": _size, "job_id": result["job_id"]}})
         except Exception as exc:
             logging.warning(
                 f"[rdma] tracker registration failed for job "
@@ -27513,7 +27902,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       <h3 id="hp-title">Memory for DPDK</h3>
       <form class="actions" id="hp-form" style="margin-top: 0;">
         <label for="hp-pages">Pages of 2 MB</label>
-        <input type="number" id="hp-pages" min="64" max="65536" step="1" style="width: 110px;" aria-describedby="hp-size">
+        <input type="number" id="hp-pages" min="0" max="65536" step="1" style="width: 110px;" aria-describedby="hp-size">
         <button type="submit" id="btn-config-hp" class="secondary" data-change>Set</button>
       </form>
       <p class="note" id="hp-size"></p>
@@ -27959,6 +28348,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       MANAGEMENT_CARD: { title: 'This card connects you to the server', ok: 'Do it anyway' },
       BUSY: { title: 'Something is still running', ok: 'Do it anyway' },
       NOT_ENOUGH_MEMORY: { title: 'This leaves little memory for everything else', ok: 'Set it anyway' },
+      FEWER_PAGES: { title: 'Other programs may need these pages', ok: 'Set it anyway' },
       STREAMS_RUNNING: { title: 'Traffic is running', ok: 'Stop the traffic' },
       NO_DPDK_DRIVER: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
       NO_PMD: { title: 'DPDK cannot use this card', ok: 'Bind anyway' },
@@ -28343,7 +28733,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     function hugepagesNote() {
       const n = Number($('hp-pages').value), all = totalMemory();
       const now = setAside((health || {}).hugepages || {});
-      setText($('hp-size'), `${num(n)} pages = ${sizeMb(n * 2)}${all ? ` of ${sizeMb(all)}` : ''}. Now: ${num(now.small)}${now.giant ? `, and ${giantText(now.giant)}` : ''}. 1,024 pages suit most tests.`);
+      setText($('hp-size'), `${num(n)} pages = ${sizeMb(n * 2)}${all ? ` of ${sizeMb(all)}` : ''}. Now: ${num(now.small)}${now.giant ? `, and ${giantText(now.giant)}` : ''}. 1,024 pages suit most tests, 0 gives all back.`);
     }
 
     function renderRdma(d) {
@@ -28460,6 +28850,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     // The server refuses while traffic runs. Go on without a second question only when
     // it counts no more streams than the user was told.
     const toldStreams = (count) => (answer) => ['STREAMS_RUNNING', 'BIND_UNSAFE'].includes(answer.code) && !leftover(answer)
+      && !answer.devices && !(answer.in_use || []).length
       && (count === null || (answer.streams != null && answer.streams <= count));
     const toldCounts = (n) => toldStreams(n.streams && n.streams.length);
     function stopLines(n) {
@@ -28490,7 +28881,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
     const isOwnAddress = (cidr) => String(cidr).split('/')[0].toLowerCase() === location.hostname.replace(/^\[|\]$/g, '').toLowerCase();
     const isManagement = (i) => i.management === true || (hasName(i) && addressesOf(i.name).some(isOwnAddress));
 
-    const NO_DPDK_DRIVER = new Set(['tg3', 'e1000', 'e1000e', 'e100', 'r8169', 'atlantic']);
+    const NO_DPDK_DRIVER = new Set(['tg3', 'e1000', 'e100', 'r8169', 'atlantic']);
     const DPDK_DRIVERS = ['vfio-pci', 'uio_pci_generic', 'igb_uio'];
     const hasDpdk = (i) => DPDK_DRIVERS.includes(String(i.driver || '').toLowerCase()) || ['dpdk-bound', 'bound'].includes(String(i.status || '').toLowerCase());
     const linuxDriver = (i) => [i.driver, i.kernel_driver].map(x => String(x || '').toLowerCase()).find(x => x && x !== 'unknown') || '';
@@ -28643,7 +29034,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       }
       toast(`Binding ${n}. This can take half a minute.`);
       const res = await change('/api/dpdk/bind', { interface: i.name, pci: i.pci }, { card: n, typed: isManagement(i) ? n : '', accepted: told });
-      report(res, `${n} is bound to DPDK.${(res.data || {}).persisted === false ? ' A reboot gives it back to Linux.' : ''}`);
+      const bound = res.data || {};
+      report(res, `${n} is bound to DPDK.${bound.persisted === false ? ' A reboot gives it back to Linux.' : ''}${bound.warning ? ` ${bound.warning}` : ''}`);
       afterCardChange(0);
     }
 
@@ -28662,8 +29054,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
                   : 'If Linux cannot take the card back, the server needs a reboot.'],
       })) return;
       const res = await change('/api/dpdk/unbind', { interface: hasName(i) ? i.name : null, pci: i.pci, kernel_driver: back }, { card: n, accepted: told });
-      if (res.done && res.data.reboot_needed) toast(res.data.message || 'Linux could not take the card back. The server needs a reboot.', true);
-      else report(res, `${n} is back with Linux.`);
+      const had = (res.data || {}).had || [];
+      report(res, `${n} is back with Linux.${had.length ? ` Not set up again: ${had.join(', ')}.` : ''}`);
       afterCardChange(0);
     }
 
@@ -29380,7 +29772,7 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         'It takes 1 to 3 minutes and changes these things for everyone on this server:',
         ['Installs rdma-core, perftest, ibverbs-utils, infiniband-diags and their libraries.',
          'Loads the RDMA kernel modules now and at every start.',
-         'Turns off the InfiniBand manager (opensm) if it is on.'],
+         'Installs the InfiniBand manager (opensm) but does not turn it on. One that is there already stays as it is.'],
         'Do not go on if the card maker\'s own network package (NVIDIA DOCA or OFED) is installed here: the two can break each other.',
       ], 'Install')));
 
@@ -29483,13 +29875,14 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
       ev.preventDefault();
       busyWhile($('btn-config-hp'), async () => {
         const n = Number($('hp-pages').value), h = (health || {}).hugepages || {}, { small: now, giant, giantStandard } = setAside(h);
-        if (!Number.isInteger(n) || n < 64 || n > 65536) { toast('Write a whole number from 64 to 65536.', true); return; }
+        if (!$('hp-pages').value || !Number.isInteger(n) || (n && n < 64) || n > 65536) { toast('Write 0 or a whole number from 64 to 65536.', true); return; }
         const all = totalMemory(), free = (((health || {}).system || {}).memory || {}).available_mb;
         const inUse = giantStandard ? 0 : Math.max(0, (h.total || 0) - (h.free || 0));
         if (!await ask({
-          title: `Set ${num(n)} pages (${sizeMb(n * 2)}) aside for DPDK?`, ok: `Set ${num(n)} pages`, danger: true,
+          title: n ? `Set ${num(n)} pages (${sizeMb(n * 2)}) aside for DPDK?` : 'Give all pages of 2 MB back?', ok: n ? `Set ${num(n)} pages` : 'Give back', danger: true,
           lines: [`Now it is ${num(now)} (${sizeMb(now * 2)}).${giant ? ` Also set aside: ${giantText(giant)}.` : ''}`,
-            `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server. It stays so after a reboot.`,
+            n ? `Other programs cannot use ${sizeMb(n * 2)}${all ? ` of the ${sizeMb(all)}` : ''} of this server. It stays so after a reboot.`
+              : 'DPDK sends nothing until pages are set aside again.',
             n < inUse ? `${num(inUse)} pages are in use now. With fewer, running DPDK traffic can stop.` : '',
             free != null && (n - now) * 2 > free ? `Only ${sizeMb(free)} is free, so other programs can fail.` : ''],
         })) return;
@@ -29498,7 +29891,8 @@ _ADMIN_HTML = r"""<!DOCTYPE html>
         const lost = unsaved ? ' The server could not save this, so a reboot takes it back.' : '';
         if (res.done && got != null && got < n) toast(`Only ${num(got)} of ${num(n)} pages could be set aside. Free some memory or reboot, then try again.${lost}`, true);
         else if (unsaved) toast(`${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.${lost}`, true);
-        else report(res, `${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.`);
+        else if (res.done && got > n) toast(`Programs still use ${num(got)} pages. They go when these programs end.`);
+        else report(res, n ? `${num(n)} pages (${sizeMb(n * 2)}) are set aside for DPDK.` : 'The pages are given back.');
         if (res.done) delete $('hp-pages').dataset.edited;
         refreshHealth();
       });
@@ -31106,10 +31500,13 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
             stream_data["dpdk_tx_cores"] = int(dpdk_tx_cores or 1)
         # When the user asked for latency capture (RFC 2544 §26.2), embed
         # NLAT timestamps in the payload so the rx-side LatencySampler can
-        # decode them. The sampler itself is auto-started when the thread
-        # snapshots it after the search converges (see _rfc2544_thread).
+        # decode them. Each trial is measured for itself.
+        sampler = None
         if capture_latency:
             stream_data["enable_timestamps"] = True
+            sampler = _get_or_start_latency_sampler(rx_iface or tx_iface)
+            if sampler:
+                sampler.reset()
 
         # Kick off the stream.
         # v0.5.261 (audit RFC-9): measure actual TX-window duration.
@@ -31150,6 +31547,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
         while slept < target:
             _t.sleep(0.5)
             slept += 0.5
+            if sampler:
+                sampler.keep()
             with _RFC2544_LOCK:
                 if _RFC2544_STATE.get("stop_requested"):
                     cancelled_mid_sleep = True
@@ -31214,6 +31613,8 @@ def _rfc2544_run_step(tx_iface, rx_iface, frame_size, link_pps, duration_s,
 
         loss_pct = ((tx - rx) / tx * 100.0) if tx > 0 else 100.0
         attempts.append({"pps": trying_pps, "tx": tx, "rx": rx, "loss_pct": loss_pct})
+        if sampler:
+            attempts[-1]["latency"] = sampler.stats()
 
         # v0.4.0 live progress: expose the running attempts list +
         # iteration counter so the client's poll loop can render
@@ -31335,29 +31736,10 @@ def _rfc2544_thread(params):
                 capture_latency=capture_latency,
             )
             gbps = (max_pps * (fs + 20) * 8) / 1e9
-            # Snapshot one-way latency (RFC 2544 §26.2) at the end of this
-            # frame size's binary search. The trials above ran with
-            # enable_timestamps=True when capture_latency is set, so the
-            # rx-side LatencySampler has been accumulating NLAT-tagged
-            # samples; snapshot returns min/avg/p50/p95/p99/max for the
-            # rolling window. Defensive — any failure leaves latency=None
-            # and the client renders "—" in the latency columns.
-            latency = None
-            if capture_latency:
-                try:
-                    s = _get_or_start_latency_sampler(rx_iface)
-                    if s is not None:
-                        # v0.5.257 (audit latency-1): LatencySampler
-                        # exposes `.stats()`; there is no `.snapshot()`
-                        # method (that lives on the inner LatencyStats
-                        # dataclass). Pre-fix every call raised
-                        # AttributeError which the outer except
-                        # swallowed → 100% of RFC 2544 latency
-                        # columns silently showed None despite
-                        # capture_latency=True.
-                        latency = s.stats()
-                except Exception as _le:
-                    logging.warning(f"[RFC 2544] latency snapshot for {rx_iface} failed: {_le}")
+            # The one-way latency (RFC 2544 §26.2) at the rate that was found.
+            # At the higher rates of the search the packets wait in a queue.
+            latency = next((one.get("latency") for one in reversed(attempts)
+                            if max_pps and one["loss_pct"] <= target_loss), None)
             with _RFC2544_LOCK:
                 _RFC2544_STATE["progress"].append({
                     "frame_size": fs,
@@ -31789,16 +32171,25 @@ def preflight_check():
 # manages their lifecycle and exposes results via /api/latency/stats.
 #
 # Sampler is started lazily — the first /api/latency/stats?iface=X for an
-# interface with timestamp-tagged traffic spins one up. Idle samplers stay
-# alive (negligible cost; sniff thread with bpf "udp and dst port 4791").
+# interface with timestamp-tagged traffic spins one up. It ends by itself when
+# nobody has asked for it for 30 seconds.
 
 _LATENCY_SAMPLERS = {}            # {(iface_name, udp_port): LatencySampler}
 _LATENCY_SAMPLERS_LOCK = __import__("threading").Lock()
-# Each one is a thread that reads a card, and it does not end by itself.
+# Each one is a thread that reads a card.
 _LATENCY_SAMPLERS_MAX = 64
 
 
+def _latency_sampler_of(key):
+    """The one that runs, or that says why it could not start, or None"""
+    s = _LATENCY_SAMPLERS.get(key)
+    return None if s is None or s.is_over() else s
+
+
 def _too_many_latency_samplers():
+    for key, s in list(_LATENCY_SAMPLERS.items()):
+        if s.is_over():
+            _LATENCY_SAMPLERS.pop(key, None)
     if len(_LATENCY_SAMPLERS) >= _LATENCY_SAMPLERS_MAX:
         return ("The delay is measured in too many places already. Stop one "
                 "first."), 503
@@ -31835,7 +32226,7 @@ def _get_or_start_latency_sampler(iface, udp_port=4791):
     """
     key = (iface, int(udp_port) if udp_port is not None else None)
     with _LATENCY_SAMPLERS_LOCK:
-        s = _LATENCY_SAMPLERS.get(key)
+        s = _latency_sampler_of(key)
         if s is not None:
             return s
         # Asked again here: many requests can come at the same time.
@@ -31874,8 +32265,8 @@ def latency_stats():
         window_samples, min_us, avg_us, p50_us, p99_us, max_us
       }
 
-    Starts a LatencySampler the first time a given interface is queried.
-    Idle samplers stay running — sniff threads are cheap.
+    Starts a LatencySampler the first time a given interface is queried. It
+    ends when nobody has asked for 30 seconds.
     """
     iface = (request.args.get("iface") or "").strip()
     if not iface:
@@ -31887,7 +32278,7 @@ def latency_stats():
     if not 0 < udp_port < 65536:
         udp_port = 4791
 
-    s = _LATENCY_SAMPLERS.get((iface, udp_port))
+    s = _latency_sampler_of((iface, udp_port))
     if s is None:
         refused = _why_no_latency_sampler(iface)
         if refused:
@@ -32318,6 +32709,46 @@ def _hide_old_ai_script():
                         f"and every user can read it: {exc}")
 
 
+def _end_what_ran_before() -> None:
+    """The streams of an earlier netgen have ended together with it."""
+    try:
+        from utils.dpdk_orphans import remove_left_folders
+        logging.info(f"[STARTUP CLEANUP] Removed {remove_left_folders()} folder(s) of "
+                     f"DPDK programs that have ended")
+    except Exception as e:
+        logging.warning(f"[STARTUP CLEANUP] Folders of DPDK programs: {e}")
+
+    # Cleanup stale streams on startup (after reboot, no streams are actually running)
+    try:
+        running_streams = stream_db.get_all_streams(status="Running")
+        if running_streams:
+            logging.info(f"[STARTUP CLEANUP] Found {len(running_streams)} stream(s) marked as 'Running' in database - marking as 'Stopped' (server was rebooted)")
+            for stream in running_streams:
+                stream_id = stream.get("stream_id")
+                if stream_id:
+                    try:
+                        stream_db.stop_stream(stream_id)
+                        _end_notes[stream_id] = {"last_error": (
+                            "netgen was restarted while this stream ran. The counts are "
+                            "from up to 2 seconds before, so packets can look lost.")}
+                        logging.info(f"[STARTUP CLEANUP] Marked stream {stream_id} ({stream.get('stream_name', 'Unknown')}) as Stopped")
+                    except Exception as e:
+                        logging.warning(f"[STARTUP CLEANUP] Failed to mark stream {stream_id} as Stopped: {e}")
+            logging.info(f"[STARTUP CLEANUP] Cleanup completed - all stale streams marked as Stopped")
+        else:
+            logging.info("[STARTUP CLEANUP] No stale streams found in database")
+        
+        # Also clean up old stopped streams on startup (older than 24 hours)
+        try:
+            deleted = stream_db.cleanup_old_stopped_streams(hours=24)
+            if deleted > 0:
+                logging.info(f"[STARTUP CLEANUP] Cleaned up {deleted} old stopped stream(s) from database")
+        except Exception as cleanup_error:
+            logging.warning(f"[STARTUP CLEANUP] Failed to cleanup old stopped streams: {cleanup_error}")
+    except Exception as e:
+        logging.error(f"[STARTUP CLEANUP] Error cleaning up stale streams: {e}")
+
+
 def _prune_vrf_table_map_at_startup() -> None:
     """v0.5.428 (srv01 VRF table-id leak): drop vrf_table_map.json
     entries for device_ids no longer in the device DB (leaked by the
@@ -32560,33 +32991,8 @@ def main(argv=None):
     except Exception as e:
         logging.warning(f"[STARTUP RDMA AUTO-INSTALL] could not start thread: {e}")
 
-    # Cleanup stale streams on startup (after reboot, no streams are actually running)
-    try:
-        running_streams = stream_db.get_all_streams(status="Running")
-        if running_streams:
-            logging.info(f"[STARTUP CLEANUP] Found {len(running_streams)} stream(s) marked as 'Running' in database - marking as 'Stopped' (server was rebooted)")
-            for stream in running_streams:
-                stream_id = stream.get("stream_id")
-                if stream_id:
-                    try:
-                        stream_db.stop_stream(stream_id)
-                        logging.info(f"[STARTUP CLEANUP] Marked stream {stream_id} ({stream.get('stream_name', 'Unknown')}) as Stopped")
-                    except Exception as e:
-                        logging.warning(f"[STARTUP CLEANUP] Failed to mark stream {stream_id} as Stopped: {e}")
-            logging.info(f"[STARTUP CLEANUP] Cleanup completed - all stale streams marked as Stopped")
-        else:
-            logging.info("[STARTUP CLEANUP] No stale streams found in database")
-        
-        # Also clean up old stopped streams on startup (older than 24 hours)
-        try:
-            deleted = stream_db.cleanup_old_stopped_streams(hours=24)
-            if deleted > 0:
-                logging.info(f"[STARTUP CLEANUP] Cleaned up {deleted} old stopped stream(s) from database")
-        except Exception as cleanup_error:
-            logging.warning(f"[STARTUP CLEANUP] Failed to cleanup old stopped streams: {cleanup_error}")
-    except Exception as e:
-        logging.error(f"[STARTUP CLEANUP] Error cleaning up stale streams: {e}")
-    
+    _end_what_ran_before()
+
     # Start BGP monitoring
     try:
         bgp_monitor.start_monitoring()

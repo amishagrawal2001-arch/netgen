@@ -49,9 +49,10 @@ def test_build_perftest_cmd_client_full_opts():
     assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "65536"
     assert "-q" in cmd and cmd[cmd.index("-q") + 1] == "4"
     assert "-D" in cmd and cmd[cmd.index("-D") + 1] == "60"
-    assert "-m" in cmd and cmd[cmd.index("-m") + 1] == "5"
+    # perftest takes bytes; 5 is the code of the windows for 4096.
+    assert "-m" in cmd and cmd[cmd.index("-m") + 1] == "4096"
     assert "-t" in cmd and cmd[cmd.index("-t") + 1] == "256"
-    assert "--rx_depth" in cmd
+    assert cmd[cmd.index("--rx-depth") + 1] == "256"
     assert "-b" in cmd  # bidirectional, valid for _bw
     assert "-e" in cmd
     assert "--cpu_util" in cmd
@@ -612,6 +613,20 @@ def test_reader_thread_parses_bw_data_row():
     assert job.returncode == 0
 
 
+def test_a_peak_that_was_not_measured_is_no_zero():
+    """With a duration perftest prints 0.00 as the peak."""
+    job = rdma_perf.PerftestJob(
+        job_id="t1", role="client", test="send_bw", tool="/u/x",
+        device="mlx5_0", ib_port=1, listen_port=18515, peer_addr="10.0.0.2",
+        cmd=[], pid=1, started_at=time.time(), finished_at=None,
+        returncode=None, error=None,
+    )
+    rdma_perf._reader_thread(job, _FakeProc([
+        " #bytes     #iterations    BW peak[Gb/sec]    BW average[Gb/sec]   MsgRate[Mpps]",
+        " 65536      21328            0.00               5.59                0.010665"]))
+    assert (job.final_bw_peak_gbps, job.final_bw_avg_gbps) == (None, 5.59)
+
+
 def test_reader_thread_parses_lat_data_row():
     job = rdma_perf.PerftestJob(
         job_id="t2", role="client", test="send_lat", tool="/u/x",
@@ -674,7 +689,8 @@ def test_job_registry_round_trip(monkeypatch):
     monkeypatch.setattr(rdma_perf.subprocess, "Popen", FakePopen)
 
     r = rdma_perf.start_perftest("client", "send_bw",
-                                 {"peer_addr": "10.0.0.2", "device": "mlx5_0"})
+                                 {"peer_addr": "10.0.0.2", "device": "mlx5_0",
+                                  "listen_port": 19000})
     assert r["status"] == "started"
     jid = r["job_id"]
     # Visible in list + get

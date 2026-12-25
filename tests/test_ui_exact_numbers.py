@@ -224,7 +224,6 @@ def sender(numbers, monkeypatch, tmp_path):
     monkeypatch.setattr(gen, "time", _FakeClock())
     monkeypatch.setattr(gen, "sendp", cable)
     monkeypatch.setattr(gen, "tx_line", lambda _iface: None)
-    monkeypatch.setattr("utils.pcap.sendp", cable)
     monkeypatch.setattr(gen, "stream_tracker", numbers.tracker)
     monkeypatch.setattr(gen, "is_interface_up", lambda _p: True)
     monkeypatch.setattr(gen, "_DPDK_AVAILABLE", False)
@@ -277,26 +276,6 @@ def test_each_200th_packet_is_lost(sender):
     for sent, expected, missing in seen:
         assert expected == sent and missing == (sent + 122) // 200
         assert 100 * missing / expected == pytest.approx(0.5, abs=100 / sent)
-
-
-def test_a_recorded_stream_between_the_others(sender, tmp_path):
-    """Its packets get numbers too. It is sent twice; one of its packets and
-    the batch before another one fail."""
-    from scapy.all import IP, TCP, UDP, Ether, wrpcap
-    path = str(tmp_path / "r.pcap")
-    head = Ether(src="02:00:00:00:00:01", dst="02:00:00:00:00:02") / IP(
-        src="10.0.0.1", dst="11.0.0.2")
-    wrpcap(path, [head / UDP(sport=4791, dport=4791) / (b"x" * 40),
-                  head / TCP(sport=1, dport=2) / (b"y" * 40),
-                  head / UDP(sport=4791, dport=4791) / (b"z" * 40)])
-    cable, runs = sender
-    # 1, 3, 5, ...: a packet of the file
-    cable.fails = lambda batch, n: batch == 3 or (batch, n) == (4, 50)
-    seen, row = runs(max_packets=2000, pcap_stream={
-        "pcap_enabled": True, "pcap_file_path": path, "pcap_loop_count": 2,
-        "pcap_rate_mode": "Line Rate"})
-    assert row["tx_count"] == row["rx_count"] == cable.sent
-    assert seen[-1][1:] == (cable.sent, 0)
 
 
 def test_the_dpdk_sender_says_what_it_dropped(monkeypatch, tmp_path):

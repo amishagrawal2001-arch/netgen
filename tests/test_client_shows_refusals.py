@@ -226,6 +226,7 @@ def _choose(window, enable=True):
 
 def test_iommu_with_the_reboot_that_the_window_offers(iommu_window, server, grub, boxes):
     """The server refused it: "reboot=true requires `confirm`"."""
+    grub.write_text('GRUB_CMDLINE_LINUX=""\n')
     iommu_window.answers = [QMessageBox.Yes]
     _choose(iommu_window)
     assert "intel_iommu=on" in grub.read_text().splitlines()[-1]
@@ -237,6 +238,7 @@ def test_iommu_with_the_reboot_that_the_window_offers(iommu_window, server, grub
 def test_iommu_and_its_reboot_ask_about_running_streams(
         iommu_window, server, grub, boxes, answer, sent):
     server.streams.rows.append({"stream_id": "a"})
+    grub.write_text('GRUB_CMDLINE_LINUX=""\n')
     before = grub.read_text()
     iommu_window.answers = [QMessageBox.Yes, answer]
     _choose(iommu_window)
