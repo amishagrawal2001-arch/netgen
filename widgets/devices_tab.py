@@ -1880,7 +1880,7 @@ class DevicesTab(QWidget):
         from PyQt5.QtWidgets import QLineEdit
         self._device_filter_input = QLineEdit()
         self._device_filter_input.setPlaceholderText(
-            "Filter: Device / Interface / IPv4 / IPv6 / MAC …"
+            "Filter: Device / Port / IPv4 / IPv6 / MAC …"
         )
         self._device_filter_input.setClearButtonEnabled(True)
         self._device_filter_input.setFixedHeight(22)
@@ -5570,7 +5570,7 @@ class DevicesTab(QWidget):
         self.multi_device_apply_worker.start()
 
     def _apply_device_filter(self, text: str = "") -> None:
-        """Hide rows whose Name / Interface / IPv4 / IPv6 / MAC don't
+        """Hide rows whose Name / Port / IPv4 / IPv6 / MAC don't
         contain `text` (case-insensitive). Empty text shows all rows.
 
         Called on every keystroke from the filter QLineEdit. Iterates
@@ -5583,7 +5583,7 @@ class DevicesTab(QWidget):
         # Columns to scan. Some installs may not have every column, so
         # look up indexes via self.COL and skip missing ones.
         scan_cols = []
-        for col_name in ("Device Name", "Interface", "IPv4", "IPv6", "MAC Address"):
+        for col_name in ("Device Name", "IPv4", "IPv6", "MAC Address"):
             idx = self.COL.get(col_name) if hasattr(self, "COL") else None
             if idx is not None:
                 scan_cols.append(idx)
@@ -5591,11 +5591,17 @@ class DevicesTab(QWidget):
         if not scan_cols:
             return
 
+        # The table has no column for the port
+        with_port = {
+            device.get("device_id") or device.get("Device ID") or device.get("Device Name")
+            for iface, devices in (self.main_window.all_devices.items() if needle else ())
+            if needle in iface.lower() for device in devices}
+
         for row in range(self.devices_table.rowCount()):
             if not needle:
                 self.devices_table.setRowHidden(row, False)
                 continue
-            match = False
+            match = self._device_in_row(row) in with_port
             for col_idx in scan_cols:
                 item = self.devices_table.item(row, col_idx)
                 if not item:
@@ -7772,6 +7778,12 @@ class DevicesTab(QWidget):
             new_device["Device Name"] = new_name
             new_device["device_id"] = str(uuid.uuid4())
             new_device["Interface"] = target_interface
+            # Without a VLAN its protocols run on the port itself. With one the
+            # name is that of the VLAN, on any port.
+            if str(new_device.get("VLAN") or "0") == "0":
+                for config in map(new_device.get, ("ospf_config", "isis_config", "dhcp_config")):
+                    if config and config.get("interface"):
+                        config["interface"] = target_interface
             new_device["Status"] = "Stopped"
             new_device["_is_new"] = True
             new_device["_needs_apply"] = True
