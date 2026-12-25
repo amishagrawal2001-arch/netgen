@@ -94,3 +94,65 @@ now["n"] = 10700; w.poll_stream_stats(); say(next=shows("700"), now=shown())
 """)
     assert out["cleared"] and out["late"] == ["0", "0"]
     assert out["next"], out["now"]
+
+
+LOSS = """
+tx, rx, running = [900000], [40], [True]
+def ports_now(_request):
+    return [port("ens1f0np0", tx=tx[0], rx=7000),
+            port("ens2f0np0", tx=5000, rx=rx[0]),
+            port("ens3f0np0", tx=80000, rx=100)]
+def stats(_request):
+    if running[0] is None:
+        return 500, {"error": "busy"}
+    return {"active_streams": [{
+        "stream_id": "b1", "stream_name": "one", "interface": "ens1f0np0",
+        "rx_interface": "ens2f0np0", "status": "Running", "tx_count": 1,
+        "rx_count": 1, "tx_rate": 0.0, "rx_rate": 0.0}] if running[0] else []}
+SERVERS[1].answers["/api/interfaces"] = ports_now
+SERVERS[1].answers["/api/streams/stats"] = stats
+S = w.statistics_table
+def lost():
+    return [[S.item(r, c).text() for r in (10, 11)]
+            for c in range(S.columnCount()) if S.item(11, c)]
+NONE = ["\\u2014", "\\u2014"]
+def shows(*pair):
+    '''Both ports of the stream show it, also after one more poll.'''
+    wanted = [list(pair) or NONE] * 2 + [NONE]
+    seen = wait(lambda: lost() == wanted)
+    pump(2.3)
+    return "ok" if seen and lost() == wanted else lost()
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
+"""
+
+
+def test_packets_lost_is_about_the_streams():
+    """A port without a stream showed all that it had sent since the server
+    booted as lost, and so did the port of a stream that had stopped."""
+    out = run(LOSS + """
+running[0] = False
+say(none=shows())
+tx[0] += 1000; rx[0] += 990; running[0] = True
+say(runs=shows("10", "1.00%"))
+running[0] = None
+say(server_busy=shows("10", "1.00%"))
+running[0] = False
+say(stopped=shows("10", "1.00%"))
+tx[0] += 500; rx[0] += 400; running[0] = True
+say(again=shows("100", "20.00%"))
+""")
+    out.pop("stderr")
+    assert set(out.values()) == {"ok"}, out
+
+
+def test_packets_lost_of_a_stream_that_runs_when_the_client_starts():
+    out = run(LOSS + """
+say(first=shows())
+tx[0] += 1000; rx[0] += 750
+say(later=shows("250", "25.00%"))
+w.clear_cached_statistics()
+tx[0] += 100; rx[0] += 100
+say(cleared=shows("0", "0.00%"))
+""")
+    out.pop("stderr")
+    assert set(out.values()) == {"ok"}, out

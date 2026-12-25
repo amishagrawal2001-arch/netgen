@@ -1144,6 +1144,7 @@ class TrafficGenClientStatisticsSection():
         # 2. Persistent display caches keyed by "TG <id> - <iface>"
         if tg_prefix is not None:
             for cache_attr in ("_last_statistics", "_iface_baselines",
+                               "_idle_counts", "_stream_pairs",
                                "_stream_baselines", "_latched_loss_pct"):
                 try:
                     cache = getattr(self, cache_attr, None)
@@ -1269,6 +1270,7 @@ class TrafficGenClientStatisticsSection():
         if server_address not in self._pending_stats_data:
             self._pending_stats_data[server_address] = {"server": server, "interfaces": [], "streams": []}
         self._pending_stats_data[server_address]["streams"] = stream_stats
+        self._pending_stats_data[server_address]["streams_answered"] = True
         self._pending_stream_stats.extend(stream_stats)
     
     # v0.5.382 (audit stats-W4): per-server polling backoff.
@@ -1361,6 +1363,31 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
+    def _count_loss_from_stream_start(self, prefix, statistics, answered):
+        """Packets Lost compares the counters of the two ports of a stream.
+        They run since the server booted, so take them from the last look
+        before the stream, and keep the pair when it has stopped."""
+        idle = self.__dict__.setdefault("_idle_counts", {})
+        pairs = self.__dict__.setdefault("_stream_pairs", {})
+        baselines = self.__dict__.setdefault("_iface_baselines", {})
+        for iface, stats in statistics.items():
+            if not iface.startswith(prefix):
+                continue
+            running = bool(stats["peer_ifaces"])
+            now = {key: stats[key] for key in ("phy_tx", "phy_rx")}
+            if running:
+                pairs[iface] = stats["peer_ifaces"]
+                if iface in idle:
+                    baselines.setdefault(iface, {}).update(idle.pop(iface))
+            else:
+                stats["peer_ifaces"] = pairs.get(iface, set())
+                if answered and any(now.values()):
+                    idle[iface] = now
+            if (stats["peer_ifaces"] and any(now.values())
+                    and "phy_tx" not in baselines.get(iface, {})):
+                # First seen in the middle of a stream: count from here.
+                baselines.setdefault(iface, {}).update(now)
+
     def _on_stats_fetch_finished(self):
         """Process all fetched data and update UI when worker finishes."""
         merged_statistics = {}
@@ -1448,6 +1475,7 @@ class TrafficGenClientStatisticsSection():
                 # ground-truth iface loss against the peer's PHY RX,
                 # not the stream's undercounted rx_count.
                 if (rx_iface
+                        and str(stream.get("status") or "running").lower() == "running"
                         and tx_iface in merged_statistics
                         and rx_iface in merged_statistics):
                     merged_statistics[tx_iface]["peer_ifaces"].add(rx_iface)
@@ -1540,6 +1568,10 @@ class TrafficGenClientStatisticsSection():
                     stream_entry["rx_count"] = rx
                     stream_entry["stream_id"] = stream_id
                     stream_entry["flow_tracking_enabled"] = flow_tracking
+
+            self._count_loss_from_stream_start(
+                f"TG {tg_id} - ", merged_statistics,
+                data.get("streams_answered", False))
 
         # Step 3: Filter by selected TGs (from checkboxes) AND currently selected TG in tree
         selected_tg_ids = {f"TG {s['tg_id']}" for s in self.selected_servers}
@@ -2408,6 +2440,10 @@ class TrafficGenClientStatisticsSection():
         self.statistics_table.setColumnCount(len(statistics))
 
         self.statistics_table.setVerticalHeaderLabels(base_rows)
+        for row in (10, 11):
+            self.statistics_table.verticalHeaderItem(row).setToolTip(
+                "Sent by one port of a stream and not received by the other,\n"
+                "since the stream started or since Clear Stats.")
         header_labels = list(statistics.keys())
         self.statistics_table.setHorizontalHeaderLabels(header_labels)
 
@@ -2604,8 +2640,9 @@ class TrafficGenClientStatisticsSection():
             # When neither this iface nor any peer has TX activity,
             # the loss row is meaningless — show em-dashes. This
             # avoids the historical "100% loss on pure-RX ifaces"
-            # confusion.
-            has_traffic = max(own_phy_tx, peer_phy_tx) > 0
+            # confusion. A port without a stream has nothing to compare:
+            # what it sent and what it received are not the same packets.
+            has_traffic = bool(peers) and max(own_phy_tx, peer_phy_tx) > 0
             lost_text = format_number(lost) if has_traffic else "—"
             lost_item = QTableWidgetItem(lost_text)
             lost_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
