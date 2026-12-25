@@ -1642,6 +1642,7 @@ class TrafficGenClientMenuAction():
                 f"The session that is open was not changed.")
             self._rebuild_recent_sessions_menu()
             return
+        self.show_statistics_of_new_session()
 
         try:
             from utils.recent_sessions import add_recent
