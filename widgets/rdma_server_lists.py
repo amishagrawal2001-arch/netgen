@@ -153,7 +153,7 @@ class RdmaDevicesDialog(_ServerList):
             self._ask(url, view)
 
     def _ask(self, url: str, view: QTextEdit) -> None:
-        said = {"devices": "Loading…", "addresses": "", "tools": ""}
+        said = {"addresses": "", "devices": "Loading…", "tools": ""}
         gids: Dict[Tuple[str, int], Any] = {}
 
         def show(**new):
