@@ -15,7 +15,7 @@ import requests
 import json
 import logging
 
-from widgets.ai_worker import drop, failure, refusal, server_of
+from widgets.ai_worker import NO_SERVER, drop, failure, refusal, server_of
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +115,12 @@ class AIModelManagementDialog(QDialog):
         self.worker = None
         
         self.setup_ui()
-        self.load_versions()
+        if self.server_url:
+            self.setWindowTitle(f"AI Model Management — {self.server_url}")
+            self.load_versions()
+        else:
+            self.actions_group.setEnabled(False)
+            self._say_error(NO_SERVER)
     
     def setup_ui(self):
         """Setup UI components"""
@@ -332,7 +337,7 @@ class AIModelManagementDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "Backup Model",
-            "Create a backup of the current model?",
+            f"Create a backup of the current model on {self.server_url}?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes
         )
@@ -362,7 +367,7 @@ class AIModelManagementDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "Train New Model",
-            f"Train new model version {version}?\n\nThis may take several minutes.",
+            f"Train new model version {version} on {self.server_url}?\n\nThis may take several minutes.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes
         )
@@ -417,7 +422,7 @@ class AIModelManagementDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "Activate Model",
-            f"Activate model version {version}?\n\n"
+            f"Activate model version {version} on {self.server_url}?\n\n"
             "The current model will be backed up automatically.\n"
             "Server restart may be required.",
             QMessageBox.Yes | QMessageBox.No,
@@ -466,7 +471,7 @@ class AIModelManagementDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "Rollback Model",
-            f"Rollback to model version {version}?\n\n"
+            f"Rollback to model version {version} on {self.server_url}?\n\n"
             "The current model will be backed up automatically.\n"
             "Server restart may be required.",
             QMessageBox.Yes | QMessageBox.No,
@@ -498,13 +503,16 @@ class AIModelManagementDialog(QDialog):
         # Refresh versions
         self.load_versions()
     
-    def on_error(self, error_msg):
-        """Handle errors"""
+    def _say_error(self, error_msg):
         for label in (self.current_version_label, self.current_training_cases_label,
                       self.current_created_label):
             if label.text() == "Loading...":
                 label.setText("Unknown")
         self.status_text.append(f"❌ Error: {error_msg}")
+    
+    def on_error(self, error_msg):
+        """Handle errors"""
+        self._say_error(error_msg)
         QMessageBox.warning(self, "Error", f"Operation failed:\n{error_msg}")
 
     def done(self, result):

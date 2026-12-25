@@ -23,7 +23,7 @@ import ast
 import html
 
 from widgets.ai_worker import (
-    AI_SETTINGS, HOW_TO_GET_AI, AIRequest, drop, failure, refusal, server_of,
+    AI_SETTINGS, HOW_TO_GET_AI, NO_SERVER, AIRequest, drop, failure, refusal, server_of,
 )
 from widgets.scroll_body import in_scroll_area
 
@@ -76,7 +76,7 @@ class CodeGenerationWorker(QThread):
         try:
             # Validate server URL before making request
             if not self.server_url:
-                self.error_received.emit("Server URL is not configured. Please ensure a server is selected.")
+                self.error_received.emit(NO_SERVER)
                 return
             
             response = requests.post(
@@ -156,7 +156,7 @@ class TestPlanGenerationWorker(QThread):
         try:
             # Validate server URL before making request
             if not self.server_url:
-                self.error_received.emit("Server URL is not configured. Please ensure a server is selected.")
+                self.error_received.emit(NO_SERVER)
                 return
             
             if self.api_key:
@@ -277,7 +277,7 @@ class _RemovedPythonToPytestConverterWorker:
         """Convert Python script to pytest format in background thread"""
         try:
             if not self.server_url:
-                self.error_received.emit("Server URL is not configured. Please ensure a server is selected.")
+                self.error_received.emit(NO_SERVER)
                 return
             
             # Load AI mode preference
@@ -744,7 +744,7 @@ class PytestGenerationWorker(QThread):
         try:
             # Validate server URL before making request
             if not self.server_url:
-                self.error_received.emit("Server URL is not configured. Please ensure a server is selected.")
+                self.error_received.emit(NO_SERVER)
                 return
             
             # Validate we have either test_plan or functional_spec
@@ -898,7 +898,7 @@ class UnifiedAIChatWorker(QThread):
         try:
             # Validate server URL before making request
             if not self.server_url:
-                self.error.emit("Server URL is not configured. Please ensure a server is selected.")
+                self.error.emit(NO_SERVER)
                 return
             
             import os
@@ -2654,33 +2654,6 @@ class AIUnifiedDialog(QDialog):
             self.chat_display.verticalScrollBar().maximum()
         )
         
-        # Validate server URL before creating worker
-        if not self.server_url:
-            # Use a very visible error style - light yellow/cream background with dark red text for maximum visibility
-            error_html = """
-            <div style='margin: 12px 0; padding: 18px 22px; background-color: #fff3cd; border-radius: 12px; max-width: 85%; border: 3px solid #d32f2f; box-shadow: 0 4px 12px rgba(211, 47, 47, 0.3);'>
-                <p style='margin: 0; font-weight: 900; font-size: 18px; color: #d32f2f; letter-spacing: 0.5px;'>⚠️ Configuration Error</p>
-                <p style='margin: 12px 0 0 0; font-size: 15px; color: #721c24; line-height: 1.8; font-weight: 700; letter-spacing: 0.2px;'>Server URL is not configured. Please select a server from the server tree.</p>
-            </div>
-            """
-            # Remove thinking message
-            current_html = self.chat_display.toHtml()
-            if "Thinking..." in current_html:
-                import re
-                current_html = re.sub(r'<div[^>]*>.*?Thinking\.\.\..*?</div>', '', current_html, flags=re.DOTALL)
-            # Append error properly
-            if not current_html.strip():
-                current_html = "<html><body></body></html>"
-            if "</body>" in current_html:
-                current_html = current_html.replace("</body>", error_html + "</body>")
-            else:
-                current_html += error_html
-            self.chat_display.setHtml(current_html)
-            self.chat_display.verticalScrollBar().setValue(
-                self.chat_display.verticalScrollBar().maximum()
-            )
-            return
-        
         # Use background thread to avoid UI freezing
         drop(self._chat_worker)     # an answer to the question before
         
@@ -4309,13 +4282,6 @@ class AIUnifiedDialog(QDialog):
         # Disable button during generation
         self.test_plan_generate_btn.setEnabled(False)
         
-        # Validate server URL before creating worker
-        if not self.server_url:
-            self.test_plan_overview.clear()
-            self.test_plan_overview.setHtml("<div style='color: #d32f2f; padding: 16px;'>❌ Error: Server URL is not configured. Please select a server from the server tree.</div>")
-            self.test_plan_tabs.setCurrentIndex(0)
-            return
-        
         # Clear all tabs and show loading message
         loading_html = """
         <div style='font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; padding: 16px;'>
@@ -4970,12 +4936,6 @@ class AIUnifiedDialog(QDialog):
         # Disable button during generation
         self.test_plan_pytest_btn.setEnabled(False)
         
-        # Validate server URL before creating worker
-        if not self.server_url:
-            self.test_plan_results.append("\n❌ Error: Server URL is not configured. Please select a server from the server tree.")
-            self.test_plan_pytest_btn.setEnabled(True)
-            return
-        
         # Check agent mode checkbox state
         agent_mode = self.test_plan_agent_checkbox.isChecked() if hasattr(self, 'test_plan_agent_checkbox') else False
         
@@ -5267,13 +5227,6 @@ class AIUnifiedDialog(QDialog):
         # Disable button during generation
         if hasattr(self, 'code_generate_btn'):
             self.code_generate_btn.setEnabled(False)
-        
-        # Validate server URL before creating worker
-        if not self.server_url:
-            self.code_results.setPlainText("❌ Error: Server URL is not configured. Please select a server from the server tree.")
-            if hasattr(self, 'code_generate_btn'):
-                self.code_generate_btn.setEnabled(True)
-            return
         
         self.code_results.setPlainText(
             "💻 Generating code... This may take 10-30 seconds...\n"

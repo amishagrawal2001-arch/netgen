@@ -241,7 +241,11 @@ def test_without_ollama_the_settings_say_so_and_keep_the_model():
     d.save_btn.click(); saved = json.load(open(d.settings_file))["ollama_model"]
     settings(ollama_url=GONE)
     d = shown(AISettingsDialog(w)); wait(lambda: d.ollama_model.count())
-    say(said=said, url=S.url, saved=saved, never_saved=d.ollama_model.currentText())
+    never_saved = d.ollama_model.currentText(); wrong = {}
+    for address in ("localhost:9", "foo bar", "http://", "http://[", "http://127.0.0.1:x"):
+        d.ollama_url.setText(address); d.refresh_models()
+        wait(lambda: "Asking" not in d.ollama_note.text()); wrong[address] = d.ollama_note.text()
+    say(said=said, url=S.url, saved=saved, never_saved=never_saved, wrong=wrong)
     ''')
     rest = " The list only has some usual names."
     assert out["said"] == {
@@ -249,6 +253,9 @@ def test_without_ollama_the_settings_say_so_and_keep_the_model():
         "no Ollama": ["mine:latest", f"There is no Ollama at {out['url']}." + rest],
         "gone": ["mine:latest", "Could not reach http://127.0.0.1:1. Is it running?" + rest]}
     assert out["saved"] == "mine:latest" and out["never_saved"] == "llama3.2:latest"
+    assert out["wrong"] == {address: f"{address} is not a complete address. Write it like "
+                            "http://name:port or https://name:port." + rest
+                            for address in out["wrong"]}
 
 
 NO_SKLEARN = "AI troubleshooting not available. Install dependencies: pip install scikit-learn"
@@ -280,8 +287,7 @@ def test_every_window_says_in_plain_words_why_there_is_no_answer():
         d = shown(AIUnifiedDialog(w)); t = shown(AITroubleshootingDialog(w)); m = AIModelManagementDialog(w)
         wait(m.actions_group.isEnabled)
         if name == "gone":
-            m.reject(); w.server_url = GONE
-            d.server_url = t.server_url = GONE; m = AIModelManagementDialog(w)
+            d.server_url = t.server_url = m.server_url = GONE; m.load_versions()
         d.chat_input.setText("hi"); d.send_btn.click()
         d.troubleshoot_device.setText("dev1"); d.troubleshoot_symptoms.setPlainText("x")
         d.test_device.setText("dev1"); d.pytest_file_path.setText(script())
@@ -298,7 +304,7 @@ def test_every_window_says_in_plain_words_why_there_is_no_answer():
             plan=d.test_plan_overview.toPlainText(), pytest=d.test_plan_pytest_script.toPlainText(),
             code=d.code_results.toPlainText(), other_diagnosis=t.results_text.toPlainText(),
             models=m.status_text.toPlainText(), labels=m.current_created_label.text())
-        d.reject(); t.reject(); m.reject(); w.server_url = S.url
+        d.reject(); t.reject(); m.reject()
     say(told=told, boxes=[b[2] for b in BOXES], url=S.url)
     ''' % json.dumps({k: v[0] for k, v in PROBLEMS.items()}))
     for name, windows in out["told"].items():
@@ -504,3 +510,67 @@ def test_each_entry_of_the_menu_opens_without_a_chosen_server():
     ''')
     assert len(out["titles"]) == 10 and out["boxes"] == []
     assert {t[1] for t in out["titles"]} == {out["url"], ""}
+
+
+def test_the_model_window_names_the_server_that_it_changes():
+    """No server is ticked, and the first one of the list is offline."""
+    out = run('''
+    S.answers["/api/ai/model/versions"] = {"troubleshooting_classifier": {
+        "current_version": "1.0", "versions": {"1.0": {}, "2.0": {}}}}
+    listed = w.server_interfaces
+    w.server_interfaces = [{"tg_id": 7, "address": GONE, "online": False}, *listed]
+    w.server_url = None; w.server_tree.clearSelection()
+    m = shown(AIModelManagementDialog(w)); title = m.windowTitle()
+    def do(what):
+        wait(m.actions_group.isEnabled); pump(.1); what()
+    m.new_version_input.setText("9.9")
+    do(m.backup_model); do(m.train_model)
+    for change in (m.activate_model, m.rollback_model):
+        do(lambda: m.versions_table.selectRow(0)); do(change)
+    do(lambda: None); m.reject()
+    w.server_interfaces = listed
+    say(title=title, url=S.url, asked=[b[2].split("\\n")[0] for b in BOXES if b[0] == "question"],
+        sent=[p for m_, p, _b in S.asked if m_ == "POST" and "/ai/model/" in p])
+    ''')
+    assert out["title"].endswith(out["url"])
+    assert len(out["asked"]) == 4 and all(q.endswith(f" on {out['url']}?") for q in out["asked"])
+    assert out["sent"] == ["/api/ai/model/" + a for a in ("backup", "train", "activate", "rollback")]
+
+
+@pytest.mark.parametrize("how", ["removed", "none chosen"])
+def test_without_a_server_each_window_says_so(how):
+    """It asked http://localhost:5051, or the server that was just removed."""
+    out = run('''
+    w.server_tree.setCurrentItem(w.server_tree.topLevelItem(0)); pump(.2)
+    w.remove_selected_server(); pump(.2); BOXES.clear()
+    if %r == "none chosen": w.server_url = None
+    asked = []; real = _requests.Session.request
+    def request(self, method, url, *a, **k):
+        if "/api/ai/" in url: asked.append(url)
+        return real(self, method, url, *a, **k)
+    _requests.Session.request = request
+    d = shown(AIUnifiedDialog(w)); t = shown(AITroubleshootingDialog(w)); m = shown(AIModelManagementDialog(w))
+    d.chat_input.setText("hi"); d.send_btn.click()
+    d.troubleshoot_device.setText("dev1"); d.troubleshoot_symptoms.setPlainText("x")
+    d.test_device.setText("dev1"); d.pytest_file_path.setText(script())
+    d.device_test_devices.setText("dev1"); d.device_test_script.setPlainText("x")
+    d.test_plan_title.setText("A"); d.code_prompt.setPlainText("x")
+    d.current_test_plan = {"title": "A"}; d.test_plan_pytest_btn.setEnabled(True)
+    t.device_id_input.setText("dev1"); t.link_down.setChecked(True)
+    named = [d.troubleshoot_btn, d.run_test_btn, d.execute_test_btn, d.test_plan_generate_btn,
+             d.test_plan_pytest_btn, d.code_generate_btn, t.diagnose_btn]
+    for b in named: b.click()
+    again = wait(lambda: all(b.isEnabled() for b in named) and "Error" in d.chat_display.toPlainText())
+    pump(.1)
+    say(told=dict(chat=d.chat_display.toPlainText(), diagnosis=d.troubleshoot_results.toPlainText(),
+        tests=d.test_results.toPlainText(), device_tests=d.device_test_results.toPlainText(),
+        plan=d.test_plan_overview.toPlainText(), pytest=d.test_plan_pytest_script.toPlainText(),
+        code=d.code_results.toPlainText(), other_diagnosis=t.results_text.toPlainText(),
+        models=m.status_text.toPlainText()), again=again, boxes=BOXES,
+        asked=[u for u in asked if "://" in u], train=button(m, "Train").isEnabled())
+    ''' % how)
+    for window, text in out["told"].items():
+        assert "There is no server yet. Add one: Server > Add TGEN Chassis." in " ".join(text.split()), window
+        assert "Thinking" not in text and "Generating" not in text, window
+    assert out["again"] and out["asked"] == [] and not out["train"]
+    assert all("There is no server yet" in b[2] for b in out["boxes"])

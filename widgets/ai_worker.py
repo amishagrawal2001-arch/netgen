@@ -2,26 +2,32 @@
 reasons that a user understands."""
 import requests
 from PyQt5.QtCore import QThread, pyqtSignal
+from urllib3.exceptions import LocationParseError
 
 from utils.server_errors import body_reason, request_error_reason, response_reason
 
 AI_SETTINGS = "Tools > AI Assistant > AI Settings"
 HOW_TO_GET_AI = ("Start Ollama on the server, or turn on Cloud AI in "
                  f"{AI_SETTINGS}: with an API key, and Hybrid as the mode.")
+NO_SERVER = "There is no server yet. Add one: Server > Add TGEN Chassis."
 
 
 def server_of(window) -> str:
     """The server that an AI window asks: the chosen one, else the one that is
-    selected in the tree, else the first of the list."""
-    found = [getattr(window, "server_url", None)]
+    selected in the tree, else the first of the list that is not offline.
+    Empty when there is no server."""
+    servers = sorted(getattr(window, "server_interfaces", None) or (),
+                     key=lambda s: not s.get("online", True))
+    listed = [s["address"] for s in servers
+              if (s.get("address") or "").startswith(("http://", "https://"))]
+    wanted = [getattr(window, "server_url", None)]
     try:
         for item in window.server_tree.selectedItems()[:1]:
-            found.append((item.parent() or item).text(1))
+            wanted.append((item.parent() or item).text(1))
     except Exception:  # noqa: BLE001 - not the main window
         pass
-    found += [s.get("address") for s in getattr(window, "server_interfaces", None) or ()]
-    return next((a for a in found if a and a.startswith(("http://", "https://"))),
-                "http://localhost:5051")
+    # server_url can still name a server that was removed from the list.
+    return next((a for a in wanted + listed if a in listed), "")
 
 
 def _sentence(text: str) -> str:
@@ -46,6 +52,12 @@ def refusal(response) -> str:
 
 def failure(exc: BaseException, address: str) -> str:
     """Why no answer came."""
+    if not address:
+        return NO_SERVER
+    if isinstance(exc, (requests.exceptions.MissingSchema, requests.exceptions.InvalidSchema,
+                        requests.exceptions.InvalidURL, LocationParseError)):
+        return (f"{address} is not a complete address. Write it like "
+                "http://name:port or https://name:port.")
     if isinstance(exc, requests.exceptions.ConnectionError):
         return f"Could not reach {address}. Is it running?"
     if isinstance(exc, requests.exceptions.Timeout):
