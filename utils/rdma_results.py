@@ -264,7 +264,15 @@ def settings_used(params: Dict[str, Any], cmd: Any) -> Dict[str, Any]:
     return params
 
 
-# ─────────────────────────────────── GIDs
+# ─────────────────────────────────── addresses and GIDs
+
+
+def network(cidr: str) -> str:
+    """The IPv4 network of an address, "" for others."""
+    try:
+        return str(ipaddress.IPv4Interface(str(cidr)).network)
+    except ValueError:
+        return ""
 
 
 def gid_address(gid: str) -> str:

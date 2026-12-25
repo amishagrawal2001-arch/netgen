@@ -1190,7 +1190,8 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             )
             return
         self._run_preflight(endpoints, [
-            self._gid_combos[side].currentData() for side in ("server", "client")])
+            self._gid_combos[side].currentData() for side in ("server", "client")],
+            [(self._card("server"), self._card("client"))])
 
     def _use_test_addresses(self) -> None:
         for side, combo in self._gid_combos.items():

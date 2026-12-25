@@ -8,8 +8,8 @@ card. Nothing is written to the configuration of a server: a restart, or
 """
 from __future__ import annotations
 
-import ipaddress
 from html import escape
+from itertools import combinations
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from PyQt5 import sip
@@ -21,10 +21,11 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from utils.rdma_results import best_gid, gid_rows, gid_text
+from utils.rdma_results import best_gid, gid_rows, gid_text, network
 from widgets.rdma_run import (
-    GROUP_STYLE, Tinted, answer_error, bar_style, card_problem, colour, hint,
-    is_overlap, pick_test_addresses, remove_addresses, request, set_errors, tint,
+    GROUP_STYLE, CardPort, Tinted, address_between, answer_error, bar_style,
+    card_problem, colour, hint, is_overlap, pick_test_addresses,
+    remove_addresses, request, set_errors, tint,
 )
 
 # Endpoint shape passed in by parent dialogs. Tuple of
@@ -71,14 +72,18 @@ class RdmaPreflightDialog(Tinted):
     """Checks the cards of a test and can give them test addresses.
 
     ``gid_indexes`` has the chosen GID index of each endpoint, None for the
-    automatic one. After it is closed, the caller takes ``applied_state_ids()``
-    and ``applied_addresses()`` and removes them when its test is over."""
+    automatic one. ``pairs`` says which card tests with which, and
+    ``addresses`` which test addresses the caller has set before. After it is
+    closed, the caller takes ``applied_state_ids()`` and ``applied_addresses()``
+    and removes them when its test is over."""
 
     def __init__(
         self,
         endpoints: List[Endpoint],
         *,
         gid_indexes: Optional[Sequence[Optional[int]]] = None,
+        pairs: Optional[Sequence[Tuple[CardPort, CardPort]]] = None,
+        addresses: Optional[Dict[Tuple[str, str], str]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -87,6 +92,9 @@ class RdmaPreflightDialog(Tinted):
         self._endpoints = [(label, url.rstrip("/"), hca, port)
                            for label, url, hca, port in endpoints]
         self._gid_indexes = list(gid_indexes or [None] * len(self._endpoints))
+        cards = [tuple(card) for _label, *card in self._endpoints]
+        self._pairs = list(combinations(cards, 2)) if pairs is None else [
+            tuple((url.rstrip("/"), hca, port) for url, hca, port in pair) for pair in pairs]
         self._closed = False
         self._round = 0                 # answers of an older round are late
         # What the servers said, by (server, card, port). Two rows can have
@@ -96,7 +104,8 @@ class RdmaPreflightDialog(Tinted):
         self._perftest_missing: List[str] = []
         # Set here and not removed yet: {server: {state_id}}
         self._state_ids: Dict[str, Set[str]] = {}
-        self._addresses: Dict[Tuple[str, str], str] = {}
+        self._addresses: Dict[Tuple[str, str], str] = {}        # "10.42.0.1/24"
+        self._set_before = dict(addresses or {})
 
         self._build_ui()
         QTimer.singleShot(0, self._probe_all)
@@ -322,7 +331,7 @@ class RdmaPreflightDialog(Tinted):
             said.append(("bad", f"<b>BLOCKER:</b> port DOWN on: {escape(', '.join(down))}. "
                                 "The test can't connect. Check the cable and the switch "
                                 "port first."))
-        if self._same_subnet():
+        if self._trapped():
             said.append(("warn",
                          "<b>Same-subnet trap detected.</b> Two cards of one server have "
                          "addresses in the same network. Linux then sends their traffic "
@@ -334,6 +343,13 @@ class RdmaPreflightDialog(Tinted):
             said.append(("warn", f"<b>IP missing</b> on: {escape(', '.join(no_address))}. "
                                  "RoCE v2 needs an address on the card. Apply the Test "
                                  "CIDRs below."))
+        apart = self._apart()
+        if apart:
+            said.append(("warn", "<b>No common network</b> for "
+                                 f"{escape('; '.join(apart[:4]))}"
+                                 f"{f' and {len(apart) - 4} more' if len(apart) > 4 else ''}. "
+                                 "Such a pair can fail. Give both cards Test CIDRs of one "
+                                 "network, or test the pair alone."))
         said += [("warn", text) for text in self._gid_problems()]
         if not said:
             said.append(("good", "<b>Pre-flight OK.</b> The ports are active, each side has "
@@ -353,15 +369,35 @@ class RdmaPreflightDialog(Tinted):
         return not self._is_infiniband(probe) and not any(
             not str(a).lower().startswith("fe80") for a in probe.get("ip_addresses") or [])
 
-    def _same_subnet(self) -> bool:
-        """Do two cards of one server have addresses in the same network?"""
-        seen: Dict[Tuple[str, str], str] = {}
-        for (url, hca, port), probe in self._probes.items():
-            for cidr in probe.get("ip_addresses") or []:
-                net = _network(cidr)
-                if net and seen.setdefault((url, net), f"{hca}/{port}") != f"{hca}/{port}":
-                    return True
-        return False
+    def _between(self, card: CardPort, other: CardPort) -> str:
+        return address_between(card, other, self._probes,
+                               {**self._set_before, **self._addresses})
+
+    def _trapped(self) -> Set[CardPort]:
+        """Cards of one server that would test with each other over one network."""
+        from widgets.rdma_blast_flow_dialog import _detect_same_subnet_trap
+        return {card for pair in self._pairs
+                if pair[0][0] == pair[1][0] and not self._between(*pair)
+                and _detect_same_subnet_trap(*map(self._probes.get, pair))[0]
+                for card in pair}
+
+    def _apart(self) -> List[str]:
+        """Pairs of two servers that have no network together, where a card has
+        nothing but its test address. Other addresses can have a router."""
+        names: Dict[CardPort, str] = {}
+        for label, *card in self._endpoints:
+            names.setdefault(tuple(card), f"{label} ({card[1]})")
+        known = {**self._set_before, **self._addresses}
+
+        def only_test_address(card):
+            probe = self._probes.get(card) or {}
+            mine = known.get((card[0], probe.get("kernel_iface")), "").split("/")[0]
+            others = [a for a in probe.get("ip_addresses") or [] if a.split("/")[0] != mine]
+            return self._needs_address({**probe, "ip_addresses": others})
+        return [" and ".join(names.get(c, c[1]) for c in pair) for pair in self._pairs
+                if pair[0][0] != pair[1][0] and not self._between(*pair)
+                and any(map(only_test_address, pair))
+                and not any(self._needs_address(self._probes.get(c) or {}) for c in pair)]
 
     def _gid_problems(self) -> List[str]:
         """The GID index that the test will use, on each side."""
@@ -390,6 +426,7 @@ class RdmaPreflightDialog(Tinted):
         """A field for a test address in each row. Cards that need an address
         get a proposal that their server has checked."""
         self._config_rows.clear()
+        trapped = self._trapped()
         by_card: Dict[Tuple[str, str], int] = {}
         for row_idx, (_label, *card) in enumerate(self._endpoints):
             probe = self._probes.get(tuple(card)) or {}
@@ -407,11 +444,13 @@ class RdmaPreflightDialog(Tinted):
             note_lbl.setMinimumWidth(220)
             row = {"url": card[0], "iface": iface, "row_idx": row_idx,
                    "cidr_edit": cidr_edit, "note": note_lbl}
-            existing = [a for a in probe.get("ip_addresses") or [] if _network(a)]
+            existing = [a for a in probe.get("ip_addresses") or [] if network(a)]
             first = by_card.setdefault((card[0], iface), row_idx)
             if first != row_idx:
                 self._note(row, "info", "same card as "
                                         f"{escape(self._endpoints[first][0])}")
+            elif tuple(card) in trapped:
+                self._note(row, "info", "has an address in the network of the other card")
             elif existing:
                 self._note(row, "info", f"already has IPv4 ({escape(existing[0])}); "
                                         "leave empty to skip")
@@ -433,11 +472,14 @@ class RdmaPreflightDialog(Tinted):
         self._probe_table.setColumnWidth(6, min(200, self._probe_table.columnWidth(6)))
 
     def _propose(self) -> None:
-        """Free networks for the cards without an address. When one side needs
-        an address, the other side gets one of the same network."""
-        need = {(url, probe.get("kernel_iface"))
-                for (url, _hca, _port), probe in self._probes.items()
-                if probe.get("kernel_iface") and self._needs_address(probe)}
+        """Free networks for the cards without an address, and for two cards
+        of one server in one network. When one side needs an address, the
+        other side gets one of the same network."""
+        def ifaces(cards):
+            return {(card[0], self._probes[card].get("kernel_iface")) for card in cards}
+        missing = ifaces(card for card, probe in self._probes.items()
+                         if probe.get("kernel_iface") and self._needs_address(probe))
+        need = missing | ifaces(self._trapped())
         if not need:
             if not self._status.text() and self._probes and not self._probe_errors:
                 self._say("info", "Each card has an address already. Apply is only "
@@ -445,7 +487,8 @@ class RdmaPreflightDialog(Tinted):
             return
         servers = list(dict.fromkeys(r["url"] for r in self._config_rows))
         cards = [(r["url"], r["iface"]) for r in self._config_rows]
-        cards = [c for c in dict.fromkeys(cards) if len(servers) > 1 or c in need]
+        cards = [c for c in dict.fromkeys(cards)
+                 if (missing and len(servers) > 1) or c in need]
         this = self._round
 
         def picked(error, addresses):
@@ -536,7 +579,7 @@ class RdmaPreflightDialog(Tinted):
             return
         self._clear_notes()
         for url, items in entries.items():
-            nets = [(e["name"], _network(e["cidr"])) for e in items]
+            nets = [(e["name"], network(e["cidr"])) for e in items]
             twice = next((x for x in nets if x[1] and nets.count(x) > 1), None)
             if twice:
                 self._say("bad", f"Two addresses of {twice[1]} on {escape(twice[0])} do not "
@@ -598,8 +641,7 @@ class RdmaPreflightDialog(Tinted):
                     self._apply_issues_to_rows(url, data.get("issues") or [])
                     for entry in data.get("applied") or []:
                         count += 1
-                        self._addresses[(url, entry.get("iface"))] = str(
-                            entry.get("cidr")).split("/")[0]
+                        self._addresses[(url, entry.get("iface"))] = str(entry.get("cidr"))
                     failed, warning = set_errors(data)
                     if error or failed:
                         errors.append(f"{url}: {error or failed}")
@@ -673,7 +715,7 @@ class RdmaPreflightDialog(Tinted):
         return {url: set(ids) for url, ids in self._state_ids.items() if ids}
 
     def applied_addresses(self) -> Dict[Tuple[str, str], str]:
-        """{(server, network card): address} of what was set here."""
+        """{(server, network card): "10.42.0.1/24"} of what was set here."""
         return dict(self._addresses)
 
     def keep_applied(self) -> bool:
@@ -697,11 +739,3 @@ class RdmaPreflightDialog(Tinted):
         # The caller takes the addresses: the test needs them.
         self._closed = True
         super().done(result)
-
-
-def _network(cidr: str) -> str:
-    """The IPv4 network of an address, "" for others."""
-    try:
-        return str(ipaddress.IPv4Interface(str(cidr)).network)
-    except ValueError:
-        return ""

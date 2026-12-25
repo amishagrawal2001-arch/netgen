@@ -83,6 +83,83 @@ d = one_server(); start(d); say(starts=len(starts()), status=text(d._status_labe
     assert out["starts"] == 0 and "ens1f0np0: Cannot find device" in out["status"]
 
 
+def test_two_servers_test_over_test_addresses_of_one_network_only():
+    """10.42.0.1 to 10.43.0.2 has no route. The other addresses of the cards
+    are in one network, and were used before."""
+    out = run_rdma(BEGIN + """
+for s, n in ((A, 10), (B, 20)):
+    for k, card in enumerate(("mlx5_0", "mlx5_1")): give(s, card, f"198.51.100.{n + k}/24")
+d = topology("A mlx5_0, B mlx5_0", "A mlx5_1, B mlx5_1"); start(d)
+def of(pair): return [d._gid_name((e.tg_url, e.device, 1), e.gid_index).split(" · ")[2] for e in (pair.server, pair.client)]
+say(over=[of(p) for p in d._plans], state=d._run_log[0]["state"])
+""")
+    assert out["over"] == [["10.42.0.1", "10.43.0.1"], ["198.51.100.10", "198.51.100.21"],
+                           ["198.51.100.20", "198.51.100.11"], ["10.42.0.2", "10.43.0.2"]]
+    assert out["state"] == "done"
+
+
+@pytest.mark.parametrize("client_has, typed, over", [
+    (["198.51.100.20/24"], ["10.9.0.1/24", "10.9.0.2/24"], ["10.9.0.1", "10.9.0.2"]),
+    (["198.51.100.20/24"], ["10.9.0.1/24", "10.8.0.2/24"], ["198.51.100.10", "198.51.100.20"]),
+    (["198.51.100.20/24"], ["10.9.0.1/24", ""], ["198.51.100.10", "198.51.100.20"]),
+    (["192.0.2.20/24", "203.0.113.20/24"], ["203.0.113.1/24", ""], ["203.0.113.1", "203.0.113.20"]),
+], ids=["one network", "two networks", "only one", "in a network of the other card"])
+def test_the_gid_of_both_ends_is_in_one_network(client_has, typed, over):
+    out = run_rdma(BEGIN + f"""
+give(A, "mlx5_0", "198.51.100.10/24"); give(B, "mlx5_0", *{client_has!r}); d = blast()
+def fill(p):
+    wait(lambda: len(p._config_rows) == 2)
+    for r, cidr in zip(p._config_rows, {typed!r}): r["cidr_edit"].setText(cidr)
+    press(p, "_apply_btn"); say(verdict=shown(p)); p.accept()
+modal("RdmaPreflightDialog", fill); d._on_preflight_clicked()
+d._start_btn.click(); wait(lambda: d._run_log); say(over=[x[2] for x in over()])
+""")
+    assert out["over"] == over
+    assert "Pre-flight OK" in out["verdict"]
+
+
+def test_the_preflight_check_warns_of_a_pair_without_a_common_network():
+    """One card of A, two of B, none has an address. Each gets one, so one pair
+    is in two networks. The check said that perftest should start cleanly."""
+    out = run_rdma(BEGIN + """
+for s in (A, B):
+    for card in s.cards: give(s, card)
+d = topology("A mlx5_0", "B mlx5_0, B mlx5_1", shape="fan_in")
+def fill(p):
+    wait(lambda: len(p._config_rows) == 3 and p._config_rows[2]["cidr_edit"].text()); say(before=shown(p))
+    press(p, "_apply_btn"); say(after=shown(p)); p.accept()
+modal("RdmaPreflightDialog", fill); d._on_preflight_clicked(); d._start_btn.click(); wait(lambda: d._run_log)
+say(over=over())
+""")
+    assert "IP missing" in out["before"] and "No common network" not in out["before"]
+    assert "No common network for Server 0 (mlx5_0) and Client 1 (mlx5_1)." in out["after"]
+    assert "Client 0" not in out["after"] and "cleanly" not in out["after"]
+    # That pair has no other address than the link-local ones of its cards.
+    assert sorted(x[1:] for x in out["over"]) == [
+        ["mlx5_0", "10.42.0.1"], ["mlx5_0", "10.42.0.2"], ["mlx5_0", "fe80::1"], ["mlx5_1", "fe80::1"]]
+
+
+def test_cards_of_a_server_that_do_not_test_with_each_other_can_share_a_network():
+    out = run_rdma(BEGIN + """
+for s, n in ((A, 10), (B, 20)):
+    for k, card in enumerate(("mlx5_0", "mlx5_1")): give(s, card, f"198.51.100.{n + k}/24")
+d = topology("A mlx5_0, A mlx5_1", "B mlx5_0, B mlx5_1", shape="pairwise")
+def look(p): wait(lambda: p._config_rows); say(verdict=shown(p), status=text(p._status), fields=[r["cidr_edit"].text() for r in p._config_rows]); p.accept()
+modal("RdmaPreflightDialog", look); d._on_preflight_clicked()
+""")
+    assert "Pre-flight OK" in out["verdict"] and "trap" not in out["verdict"]
+    assert out["fields"] == [""] * 4 and "has an address already" in out["status"]
+
+
+def test_the_preflight_check_knows_the_addresses_that_its_window_has_set():
+    out = run_rdma(BEGIN + """
+one_subnet(); d = one_server(); start(d)
+def look(p): wait(lambda: p._config_rows); say(verdict=shown(p), fields=[r["cidr_edit"].text() for r in p._config_rows]); p.accept()
+modal("RdmaPreflightDialog", look); d._on_preflight_clicked()
+""")
+    assert "Pre-flight OK" in out["verdict"] and out["fields"] == ["", ""]
+
+
 @pytest.mark.parametrize("change, said", [
     ('lines = "A mlx5_9"', "there is no RDMA card mlx5_9 on this server"),
     ('lines = "A mlx5_1"; A.cards["mlx5_1"].update(iface=None, ip=[])', "mlx5_1 has no network interface"),

@@ -17,7 +17,8 @@ from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QSizePol
 
 from utils.rdma_report import build_html_report, headline
 from utils.rdma_results import (
-    best_gid, gid_of, gid_rows, gid_text, outcome, settings_used, summarize, worker_row,
+    best_gid, gid_of, gid_rows, gid_text, network, outcome, settings_used, summarize,
+    worker_row,
 )
 
 DEFAULT_GID_INDEX = 3           # for a server that has no list of GIDs
@@ -238,6 +239,25 @@ def card_problem(probe: Dict[str, Any]) -> str:
     return f"there is no RDMA card {name} on this server"
 
 
+def address_between(card: CardPort, other: CardPort, probes: Dict[CardPort, Dict[str, Any]],
+                    addresses: Dict[Card, str]) -> str:
+    """The address over which ``card`` tests with ``other`` when test addresses
+    are set: ``addresses`` {card: "10.42.0.1/24"}. Two cards of one server need
+    a network each, cards of two servers need one together. "" when they do not
+    have that: then the test runs over the other addresses of the cards."""
+    mine, theirs = (addresses.get((c[0], (probes.get(c) or {}).get("kernel_iface")), "")
+                    for c in (card, other))
+    if card[0] == other[0]:
+        fits = mine and theirs and (mine == theirs or network(mine) != network(theirs))
+        return mine.split("/")[0] if fits else ""
+    if not mine and not theirs:
+        return ""
+    here, there = ([own] if own else (probes.get(c) or {}).get("ip_addresses") or []
+                   for own, c in ((mine, card), (theirs, other)))
+    networks = set(map(network, there)) - {""}
+    return next((str(a).split("/")[0] for a in here if network(a) in networks), "")
+
+
 def is_overlap(issue: Dict[str, Any]) -> bool:
     """The server only warns of an address in a network that it already routes
     to. The test, or that network, would then not work."""
@@ -382,7 +402,7 @@ class RdmaRunWindow(Tinted):
         self._run_pairs: List[Tuple[CardPort, CardPort]] = []
         # Addresses of this window on each server: {url: {state_id}}
         self._preflight_state_ids: Dict[str, Set[str]] = {}
-        self._test_addresses: Dict[Card, str] = {}
+        self._test_addresses: Dict[Card, str] = {}      # {card: "10.42.0.1/24"}
         self._address_warnings: Dict[str, str] = {}     # {url: what else went wrong}
 
     # ───────── for the windows
@@ -939,16 +959,18 @@ class RdmaRunWindow(Tinted):
 
     def _test_address(self, card: CardPort) -> str:
         return self._test_addresses.get(
-            (card[0], (self._probes.get(card) or {}).get("kernel_iface")), "")
+            (card[0], (self._probes.get(card) or {}).get("kernel_iface")), "").split("/")[0]
+
+    def _address_between(self, card: CardPort, other: CardPort) -> str:
+        return address_between(card, other, self._probes, self._test_addresses)
 
     def _gid_index_for(self, card: CardPort, other: CardPort) -> int:
         """The GID index of a card when the user has not chosen one: that of
-        its test address if the other end has one too."""
+        its test address if the other end can be reached over it."""
         probe = self._probes.get(card) or {}
-        rows, address = gid_rows(probe.get("gids")), self._test_address(card)
-        if address and not self._test_address(other):
-            rows = [r for r in rows if r[2] != address] or rows
-            address = ""
+        rows, address = gid_rows(probe.get("gids")), self._address_between(card, other)
+        if not address:
+            rows = [r for r in rows if r[2] != self._test_address(card)] or rows
         index = best_gid(rows, probe.get("ip_addresses") or [], address)
         return DEFAULT_GID_INDEX if index is None else index
 
@@ -966,15 +988,14 @@ class RdmaRunWindow(Tinted):
 
     def _on_cards_checked(self) -> None:
         """Two cards of one host in one subnet, no address, a port that is
-        down: say so before a test that can only fail. Not when both cards
-        have test addresses already."""
+        down: say so before a test that can only fail. Not when the cards can
+        test over their test addresses already."""
         from widgets.rdma_blast_flow_dialog import (
             _detect_start_blockers, _StartBlockerConfirmDialog,
         )
         blocked = []
         for server, client in self._run_pairs:
-            if server[0] != client[0] or (
-                    self._test_address(server) and self._test_address(client)):
+            if server[0] != client[0] or self._address_between(server, client):
                 continue
             reason, detail = _detect_start_blockers(self._probes[server], self._probes[client])
             if reason:
@@ -1034,12 +1055,14 @@ class RdmaRunWindow(Tinted):
     def _find_test_gids(self, tries: int = 6) -> None:
         """Start, when the test addresses have their GIDs: a new address gets
         its GID a moment after it is set. Never test over the old one instead."""
-        cards = [card for pair in self._run_pairs if all(map(self._test_address, pair))
-                 for card in pair]
-        missing = [
-            f"{card[1]} has no RoCE v2 GID for its test address {self._test_address(card)}"
-            for card in dict.fromkeys(cards)
-            if gid_of(gid_rows(self._probes[card].get("gids")), self._test_address(card)) is None]
+        wanted = {(card, address): None for pair in self._run_pairs
+                  for card, other in (pair, pair[::-1])
+                  for address in [self._address_between(card, other)]
+                  if address and address == self._test_address(card)}
+        cards = [card for card, _address in wanted]
+        missing = [f"{card[1]} has no RoCE v2 GID for its test address {address}"
+                   for card, address in wanted
+                   if gid_of(gid_rows(self._probes[card].get("gids")), address) is None]
         if not missing:
             self._take_gids()
             self._start_test()
@@ -1062,10 +1085,12 @@ class RdmaRunWindow(Tinted):
     # ───────── test addresses
 
     def _run_preflight(self, endpoints: Sequence[Tuple[str, str, str, int]],
-                       gid_indexes: Sequence[Optional[int]]) -> None:
+                       gid_indexes: Sequence[Optional[int]],
+                       pairs: Sequence[Tuple[CardPort, CardPort]]) -> None:
         """Open the Pre-flight check and take over the addresses that it set."""
         from widgets.rdma_preflight_dialog import RdmaPreflightDialog
-        dlg = RdmaPreflightDialog(list(endpoints), gid_indexes=gid_indexes, parent=self)
+        dlg = RdmaPreflightDialog(list(endpoints), gid_indexes=gid_indexes, pairs=pairs,
+                                  addresses=self._test_addresses, parent=self)
         dlg.exec_()
         applied = dlg.applied_state_ids()
         self._probes.update(dlg.answers())
@@ -1136,8 +1161,7 @@ class RdmaRunWindow(Tinted):
                 if waiting:
                     return
                 if not errors:
-                    self._test_addresses.update(
-                        (card, cidr.split("/")[0]) for card, cidr in addresses.items())
+                    self._test_addresses.update(addresses)
                 then("; ".join(errors))
             for url in list(waiting):
                 request("POST", f"{url}/api/rdma/test_ifaces/configure",

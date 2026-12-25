@@ -723,11 +723,16 @@ class RdmaTopologyDialog(RdmaRunWindow):
                 "client endpoint.",
             )
             return
+        try:
+            pairs = [(_card(p.server), _card(p.client))
+                     for p in expand_pairs(self._spec_from_ui(srv_eps, cli_eps))]
+        except ValueError:      # more endpoints than this shape takes
+            pairs = [(_card(s), _card(c)) for s in srv_eps for c in cli_eps]
         named = [(f"{side} {i}", ep) for side, eps in (("Server", srv_eps), ("Client", cli_eps))
                  for i, ep in enumerate(eps)]
         self._run_preflight(
             [(label, *_card(ep)) for label, ep in named],
-            [self._chosen_gid(ep) for _label, ep in named])
+            [self._chosen_gid(ep) for _label, ep in named], pairs)
 
     def _chosen_gid(self, ep: RdmaTopologyEndpoint) -> Optional[int]:
         """The GID index that the user wants. None: automatic."""

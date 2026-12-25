@@ -197,17 +197,18 @@ def pick(name): return lambda p: (asked.append(name), getattr(p, name)())
 modal(box, pick("_on_cancel")); d._start_btn.click(); wait(lambda: asked); pump(.2); say(cancel=len(starts()), idle=d._start_btn.isEnabled())
 modal(box, pick("_on_continue")); d._start_btn.click(); wait(lambda: d._run_log); say(go=[s["gid_index"] for s in starts()], added=len(A.did("test_ifaces/configure")))
 def apply(p):
-    asked.append("preflight"); wait(lambda: p._config_rows); say(trap=text(p._verdict), empty=[r["cidr_edit"].text() for r in p._config_rows], notes=[text(r["note"]) for r in p._config_rows], hint=text(p._status))
+    asked.append("preflight"); wait(lambda: p._config_rows); wait(lambda: p._config_rows[1]["cidr_edit"].text()); say(trap=text(p._verdict), free=[r["cidr_edit"].text() for r in p._config_rows], notes=[text(r["note"]) for r in p._config_rows], hint=text(p._status))
     for n, r in enumerate(p._config_rows): r["cidr_edit"].setText(f"10.7{n}.0.1/24")
-    p._apply_btn.click(); wait(lambda: p._cleanup_btn.isEnabled()); p.accept()
+    p._apply_btn.click(); wait(lambda: p._cleanup_btn.isEnabled()); wait(lambda: "OK" in text(p._verdict)); say(after=text(p._verdict)); p.accept()
 modal(box, lambda p: (modal("RdmaPreflightDialog", apply), pick("_on_open_preflight")(p))); d._start_btn.click(); wait(lambda: "preflight" in asked); pump(.3)
 A.asked.clear(); n = len(asked); d._start_btn.click(); wait(lambda: len(d._run_log) == 2)
 say(again=len(asked) - n, gids=[s["gid_index"] for s in starts()])
 """)
     assert out["cancel"] == 0 and out["idle"]
     assert out["go"] == [3, 3] and out["added"] == 0
-    assert "Same-subnet" in out["trap"] and out["empty"] == ["", ""]
-    assert all("already has IPv4" in n for n in out["notes"]) and "has an address already" in out["hint"]
+    assert "Same-subnet" in out["trap"] and out["free"] == ["10.42.0.1/24", "10.43.0.1/24"]
+    assert all("has an address in the network of the other card" in n for n in out["notes"]) and out["hint"] == ""
+    assert "Pre-flight OK" in out["after"] and "trap" not in out["after"]
     assert out["again"] == 0 and out["gids"] == [5, 5]
 
 
