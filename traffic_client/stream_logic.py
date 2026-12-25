@@ -1411,7 +1411,10 @@ class TrafficGenClientStreamLogic:
         return finish
 
     def _any_stream_running(self) -> bool:
-        """True if at least one stream is currently running."""
+        """True if at least one stream is currently running, or a flow of a
+        Blast a Flow window, which has no row in the table."""
+        if getattr(self, "blast_flows", list)():
+            return True
         for stream_list in getattr(self, "streams", {}).values():
             for s in stream_list:
                 if s.get("status") == "running":
@@ -1447,7 +1450,8 @@ class TrafficGenClientStreamLogic:
             if not getattr(self, "server_interfaces", []):
                 QMessageBox.warning(self, "No Server", "Please add/select at least one TG chassis.")
                 return
-            if not getattr(self, "streams", None):
+            blast_flows = getattr(self, "blast_flows", list)()
+            if not getattr(self, "streams", None) and not blast_flows:
                 QMessageBox.information(self, "Nothing to Stop", "There are no streams loaded.")
                 return
 
@@ -1523,7 +1527,7 @@ class TrafficGenClientStreamLogic:
                     orphans_by_server[srv_url] = orphs
 
             total_orphans = sum(len(v) for v in orphans_by_server.values())
-            if total_running == 0 and total_orphans == 0:
+            if total_running == 0 and total_orphans == 0 and not blast_flows:
                 QMessageBox.information(
                     self, "Stop All",
                     "No running streams found to stop.")
@@ -1533,6 +1537,9 @@ class TrafficGenClientStreamLogic:
                 if not self._confirm_stop_with_orphans(
                         total_running, orphans_by_server):
                     return  # operator cancelled
+
+            if blast_flows:
+                self.stop_blast_flows()
 
             for server_url, items in stop_requests.items():
                 try:
@@ -1670,12 +1677,7 @@ class TrafficGenClientStreamLogic:
             if not btn:
                 return
 
-            # Any stream running?
-            running = any(
-                s.get("status") == "running"
-                for sl in getattr(self, "streams", {}).values()
-                for s in sl
-            )
+            running = self._any_stream_running()
 
             icon_file = "icons/stopallstream.png" if running else "icons/startallstream.png"
             tip = "Stop ALL streams on all TGs / ports" if running else "Start all enabled streams in the table"

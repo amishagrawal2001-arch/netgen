@@ -915,7 +915,15 @@ class TrafficGeneratorClient(
 
         # Unsaved work: Save, Discard or Cancel. Cancel, and a save that
         # does not work, keep the client open.
-        if not self._ask_about_unsaved():
+        agreed = getattr(self, "_quit_was_agreed", False)
+        self._quit_was_agreed = False
+        if not agreed and not self._ask_about_unsaved():
+            event.ignore()
+            return
+
+        # A flow of a Blast a Flow window would go on at line rate with
+        # nobody to stop it. The window closes again when it has ended.
+        if not self.end_blast_flows_to_quit():
             event.ignore()
             return
 
