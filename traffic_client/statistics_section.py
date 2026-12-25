@@ -143,7 +143,8 @@ class StreamLoss:
     """
     ON_WAY = 0.6        # seconds: the half second and a little more
     WORKER = 1.2        # seconds: that old can the count of a DPDK worker be
-    BATCH = 1.0         # seconds: and that of another sender
+    BATCH = 0.2         # seconds: and that of another sender, two batches
+    OLD_BATCH = 1.0     # seconds: a server that numbers no packets sends such ones
     COPY = 2.1          # seconds: and the server's copy of the sender's count
     LOOKS = 4           # about 8 seconds: the server counts every 2 seconds
     NOT_YET = None, True, "Known a few seconds after the start."
@@ -223,7 +224,9 @@ class StreamLoss:
 
     @classmethod
     def sender_age(cls, stream):
-        return cls.WORKER if stream.get("dpdk_enable") else cls.BATCH
+        if stream.get("dpdk_enable"):
+            return cls.WORKER
+        return cls.BATCH if "seq_expected" in stream else cls.OLD_BATCH
 
     @classmethod
     def settle(cls, clicked, stream):

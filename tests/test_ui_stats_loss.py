@@ -11,8 +11,10 @@ from tests.ui_streams import run  # noqa: E402
 from traffic_client.statistics_section import StreamLoss  # noqa: E402
 
 RATES = [100, 1000, 10_000_000]
-# Who sends and who receives.
+# Who sends and who receives. "numbers": Scapy at a server that can number the
+# packets, but not those of this stream. It sends ten batches a second.
 WORKERS = pytest.mark.parametrize("tx, rx", [
+    ("numbers", "scapy"),
     ("scapy", "scapy"), ("scapy", "dpdk"), ("dpdk", "scapy"), ("dpdk", "dpdk")])
 
 
@@ -30,13 +32,16 @@ def follow(rate, seconds, lost, seed, tx="scapy", rx="scapy"):
     loss, looks = StreamLoss("run 1"), []
     row = {"started_at": "run 1", "status": "Running", "rx_engine": rx,
            "dpdk_enable": tx == "dpdk"}
+    if tx == "numbers":
+        row.update(seq_expected=None, seq_missing=None)
     tick = {"tx": chance.random(), "rx": chance.random()}
 
     def told(worker, second):
         """A DPDK worker says its count once a second."""
         return int(second - tick[worker]) + tick[worker]
     for t in range(2, seconds, 2):
-        count = told("tx", t) if tx == "dpdk" else t
+        count = told("tx", t) if tx == "dpdk" else (
+            t - chance.uniform(0, .1) if tx == "numbers" else t)
         # The first rate is too low when the stream began a little later.
         row["tx_rate"] = rate * (chance.uniform(.4, 1) if t == 2 else 1)
         # A DPDK receiver is read when the client asks, after the sender.
@@ -61,6 +66,13 @@ def test_a_healthy_stream_shows_no_loss(rate, tx, rx):
         looks, end, _ = follow(rate, 100, lambda t: 0, seed, tx, rx)
         assert not [l for l in looks if l[1] and l[2]], "that would be a claim"
         assert end[:2] == (0, True)
+
+
+def test_ten_batches_a_second_make_the_estimate_smaller():
+    """"≤ 10%" stood at a stream that lost nothing."""
+    def at_8_s(tx):
+        return max(follow(200, 30, lambda t: 0, seed, tx)[0][3][1] for seed in range(20))
+    assert at_8_s("numbers") < 8 < 11 < at_8_s("scapy")
 
 
 @WORKERS
