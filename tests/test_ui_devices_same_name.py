@@ -185,3 +185,22 @@ def test_the_status_is_shown_in_the_row_of_its_own_device():
                         arp_ipv6_resolved=1, arp_gateway_resolved=1))
     ''')
     assert out["shown"] == ["Device Stopped", "ARP resolved"]
+
+
+def test_the_session_keeps_both_with_their_changes():
+    out = run_devices('''
+    for one, asn in (("a1", "65091"), ("b2", "65092")):
+        d.bgp_table.item(line(one, d.bgp_table), 6).setText(asn); pump(.1)
+    say(saved=w._save_session_impl()[0])
+    w.all_devices.clear()
+    w.load_session(); pump(.5)
+    say(after=[[one["device_id"], one["Device Name"], one["Interface"], one["bgp_config"]["bgp_remote_asn"], one["_needs_apply"]]
+               for one in devices()], rows=d.devices_table.rowCount())
+    ''', '''
+    has(SERVERS[0], row("a1", "edge", bgp_config=BGP, protocols=["BGP"]))
+    has(SERVERS[1], row("b2", "edge", bgp_config=BGP, protocols=["BGP"]))
+    ''')
+    assert out["saved"] is True
+    assert sorted(out["after"]) == [["a1", "edge", "TG 0 - ens1f0np0", "65091", "BGP/ipv4"],
+                                    ["b2", "edge", "TG 1 - ens1f0np0", "65092", "BGP/ipv4"]]
+    assert out["rows"] == 2

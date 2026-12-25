@@ -1821,8 +1821,13 @@ class TrafficGenClientMenuAction():
                                 device["Interface"] = _canon
                         else:
                             device["Interface"] = iface
-                        # Use device name as key instead of MAC address
-                        device_rows[device_name] = device
+                        # Use device name as key instead of MAC address. Another
+                        # server can have a device of the same name.
+                        key, n = device_name, 1
+                        while key in device_rows:
+                            n += 1
+                            key = f"{device_name} ({n})"
+                        device_rows[key] = device
             
             # Use pre-extracted protocol data (extracted in main thread to avoid PyQt widget access from worker thread)
             if protocol_data is None:
@@ -2024,7 +2029,7 @@ class TrafficGenClientMenuAction():
                     for name, info in all_loaded_devices.items():
                         if info.get("device_id") == device_id:
                             device_info = info
-                            device_name = name
+                            device_name = info.get("Device Name") or name
                             break
                     
                     # If device info not found, it means the device was already removed from session
@@ -2554,7 +2559,8 @@ class TrafficGenClientMenuAction():
                                 _suffix, set(),
                             ).add(_canon)
 
-                for device_name, device_info in loaded_devices.items():
+                for key, device_info in loaded_devices.items():
+                    device_name = device_info.get("Device Name") or key
                     device_id = device_info.get("device_id", "")
 
                     # Skip devices that were marked as removed
