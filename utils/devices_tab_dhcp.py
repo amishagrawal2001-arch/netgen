@@ -1,8 +1,10 @@
 """DHCP-related functionality for DevicesTab."""
 
+import copy
 import ipaddress
 import json
 import logging
+import re
 from typing import List, Dict, Optional, Any
 from urllib.parse import quote
 
@@ -72,6 +74,38 @@ def _state_hint_tooltip(state_str: str, mode: str) -> str:
         return _DHCP_STATE_HINTS_SERVER.get(key, "")
     # Default to client-mode hints (also covers empty mode).
     return _DHCP_STATE_HINTS_CLIENT.get(key, "")
+
+
+def move_dhcp_pools(config: Dict, moves) -> Dict:
+    """The DHCP config for a further device of a batch: what lies in the
+    network of the first device lies in the same place of this one's network.
+    A pool for clients behind a relay lies elsewhere, and stays. `moves` has
+    (address/mask of the first device, of this one) for IPv4 and IPv6."""
+    config = copy.deepcopy(config)
+    for first, own in moves:
+        try:
+            old, new = (ipaddress.ip_interface(address).network for address in (first, own))
+        except ValueError:
+            continue        # no address of this kind
+        step = int(new.network_address) - int(old.network_address)
+
+        def moved(found):
+            address, slash, prefix = found[0].partition("/")
+            try:
+                network = ipaddress.ip_network(found[0], strict=False)
+                if network.version == old.version and network.subnet_of(old):
+                    return f"{ipaddress.ip_address(address) + step}{slash}{prefix}"
+            except ValueError:
+                pass        # some other word or number
+            return found[0]
+
+        def move(value):
+            if isinstance(value, list):
+                return [move(one) for one in value]
+            return re.sub(r"[0-9A-Fa-f.:]+(/\d+)?", moved, value) if isinstance(value, str) else value
+
+        config = {key: move(value) for key, value in config.items()}
+    return config
 
 
 class DHCPPoolDialog(QDialog):

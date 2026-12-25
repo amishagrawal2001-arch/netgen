@@ -25,7 +25,7 @@ from utils.devices_tab_bgp import (
     list_removed_families, protocol_config, protocols_to_send, real_config, say_marked_for_removal)
 from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
 from utils.devices_tab_isis import ISISHandler
-from utils.devices_tab_dhcp import DHCPHandler
+from utils.devices_tab_dhcp import DHCPHandler, move_dhcp_pools
 from utils.devices_tab_vxlan import VXLANHandler
 from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
 from utils.devices_tab_rows import device_key, select_again
@@ -7096,8 +7096,8 @@ class DevicesTab(QWidget):
                     
                     # Increment UDP Port if enabled
                     if incr_vxlan and i > 0 and per_device_vxlan.get("udp_port"):
-                        udp_increment_steps = [1, 10, 100]  # Maps to +1, +10, +100
-                        increment_step = udp_increment_steps[vxlan_udp_increment_index] if (0 <= vxlan_udp_increment_index < len(udp_increment_steps)) else 1
+                        udp_increment_steps = [0, 1, 10, 100]  # Maps to +0, +1, +10, +100
+                        increment_step = udp_increment_steps[vxlan_udp_increment_index] if (0 <= vxlan_udp_increment_index < len(udp_increment_steps)) else 0
                         per_device_vxlan["udp_port"] = per_device_vxlan["udp_port"] + (i * increment_step)
                     
                     per_device_vxlan = self._with_vxlan_interfaces(
@@ -7290,7 +7290,11 @@ class DevicesTab(QWidget):
                 
                 if dhcp_config:
                     logger.debug(f"DHCP config for device {i+1}: {dhcp_config}")
-                    per_device_dhcp = copy.deepcopy(dhcp_config)
+                    per_device_dhcp = move_dhcp_pools(dhcp_config, (
+                        (f"{ipv4}/{ipv4_mask}", f"{current_ipv4}/{ipv4_mask}"),
+                        (f"{ipv6}/{ipv6_mask}", f"{current_ipv6}/{ipv6_mask}")))
+                    if "gateway" in per_device_dhcp:
+                        per_device_dhcp["gateway"] = current_ipv4_gateway or ""
                     dhcp_mode_value = (per_device_dhcp.get("mode") or "client").lower()
                     per_device_dhcp["mode"] = dhcp_mode_value
                     if current_vlan and current_vlan != "0":
