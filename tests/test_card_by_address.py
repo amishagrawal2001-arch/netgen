@@ -255,6 +255,3 @@ def test_the_scripts_know_the_card_of_a_virtual_machine(linux):
     r, _ = script(linux, f"get_ifaces_from_pci {VM}; "
                          f"get_ifaces_from_pci 0000:00:03")
     assert r.stdout.split() == ["ens3"], r.stderr
-    r, _ = script(linux, f"iface_to_bdf ens3; bdf_to_iface {VM}; "
-                         "bdf_to_iface 0000:00:04.0", "dpdk_start.sh")
-    assert r.stdout.split() == [VM, "ens3"], r.stderr

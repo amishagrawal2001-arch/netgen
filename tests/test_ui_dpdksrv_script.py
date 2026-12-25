@@ -1,8 +1,13 @@
 """resources/dpdk/dpdk_bind.sh on a pretend Linux: what it looks at before it
 takes a card, and that a bind that does not work leaves the card as it was."""
+import re
+import subprocess
+from pathlib import Path
+
 import pytest
 
-from tests.test_card_by_address import VM, linux, script  # noqa: F401
+from tests.test_card_by_address import (  # noqa: F401
+    SCRIPTS, VM, linux, script)
 from utils.dpdk_bind_safety import script_errors
 
 OTHER = "0000:00:04.0"
@@ -229,3 +234,39 @@ def test_an_unbind_without_a_driver_is_not_a_success(card):
                   f"unbind_from_dpdk {VM} ice")
     assert (r.returncode, driver(card)) == (1, "")
     assert "it has no driver now" in script_errors(r.stdout)
+
+
+# ─────────────────────────────── the scripts as a whole
+
+# A name with "_" where a command starts.
+CALL = re.compile(
+    r"(?:^|&&|\|\||;|\$\((?!\()|\b(?:if|then|else|do|elif|while|until)\b)[ \t]*"
+    r"(?:!\s*)?([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?=[\s;)&|]|$)", re.M)
+
+
+@pytest.mark.parametrize("name", sorted(
+    p.name for p in Path(SCRIPTS).glob("*.sh")))
+def test_a_script_calls_only_what_it_has(name):
+    """dpdk_start.sh bound the card and then stopped at a missing function."""
+    text = (Path(SCRIPTS) / name).read_text(encoding="utf-8")
+    text = re.sub(r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2$", "", text,
+                  flags=re.S | re.M)
+    text = re.sub(r"(?:^|\s)#.*$", "", text, flags=re.M)
+    has = set(re.findall(r"^\s*(?:function\s+)?([\w-]+)\s*\(\)", text, re.M))
+    text = re.sub(r"'[^'\n]*'", "''", text)
+    called = set(CALL.findall(text))
+    assert called & has or not has
+    assert not called - has - {"ibv_devices", "tx_worker"}      # programs
+
+
+@pytest.mark.parametrize("count, says", [
+    ("2", "✅ 2 device(s) bound to DPDK"), ("0", "No devices bound to DPDK"),
+    ("", "No devices bound to DPDK")])
+def test_the_check_script_counts_in_its_summary(count, says):
+    text = (Path(SCRIPTS) / "verify_dpdk.sh").read_text(encoding="utf-8")
+    part = re.search(r"^# Check if devices are bound\n.*?^fi$", text,
+                     re.S | re.M)[0]
+    r = subprocess.run(
+        ["bash", "-ec", (f"DPDK_BOUND_COUNT={count}\n" if count else "") + part],
+        capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0 and says in r.stdout

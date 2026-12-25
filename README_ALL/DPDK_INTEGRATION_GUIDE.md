@@ -69,7 +69,7 @@ journalctl -u ostg-server -f | grep -i dpdk
 **For Broadcom/Thor2 NICs (vendor 14e4):**
 - Requires vfio-pci binding
 - IOMMU must be enabled in kernel
-- Use `dpdk_start.sh` script for setup
+- Use Tools > DPDK > Make DPDK Ready, or `install_dpdk.sh` and `dpdk_bind.sh` on the server
 
 **Set environment variables (optional):**
 ```bash

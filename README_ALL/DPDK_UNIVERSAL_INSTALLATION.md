@@ -16,9 +16,7 @@ The DPDK build and installation process is **completely vendor-agnostic**:
 
 ```bash
 # These steps work for ALL NIC types
-sudo ./dpdk_start.sh --action deps        # Install dependencies
-sudo ./dpdk_start.sh --action build       # Build DPDK libraries
-sudo ./dpdk_tx_worker.sh --dpdk-tree ...  # Build applications
+sudo ./install_dpdk.sh
 ```
 
 **Why it works for all:**
@@ -63,26 +61,17 @@ Other vendors require:
 
 ## Installation Flow for All NICs
 
-### Step 1-5: Universal (Same for All NICs) ✅
+### Step 1-2: Universal (Same for All NICs) ✅
 
 ```bash
-# 1. Install dependencies (same for all)
-sudo ./dpdk_start.sh --action deps
+# 1. Install DPDK with all PMDs, the workers and hugepages (same for all)
+sudo ./install_dpdk.sh
 
-# 2. Build DPDK (same for all - includes all PMDs)
-sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
-
-# 3. Build applications (same for all)
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
-
-# 4. Configure hugepages (same for all)
-echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-
-# 5. Verify installation (same for all)
+# 2. Verify installation (same for all)
 sudo bash verify_dpdk.sh
 ```
 
-### Step 6: Vendor-Specific Binding
+### Step 3: Vendor-Specific Binding
 
 **For NVIDIA/Mellanox:**
 ```bash
@@ -93,7 +82,7 @@ sudo bash verify_dpdk.sh
 **For Broadcom/Intel/AMD:**
 ```bash
 # Bind NIC to DPDK
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
 
 # Use DPDK applications
 ```
@@ -142,8 +131,8 @@ You can even have **multiple NICs from different vendors** on the same system:
 sudo ./install_dpdk.sh
 
 # Bind only the ones that need it
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0  # Broadcom
-sudo ./dpdk_start.sh --action bind --bdf 0000:01:00.0  # Intel
+sudo ./dpdk_bind.sh bind 0000:8a:00.0  # Broadcom
+sudo ./dpdk_bind.sh bind 0000:01:00.0  # Intel
 # NVIDIA doesn't need binding
 ```
 
