@@ -9900,6 +9900,11 @@ class DevicesTab(QWidget):
             lambda answers: self._on_devices_removed(_targets, no_server + answers))
         self._remove_worker.start()
 
+    @staticmethod
+    def _some_of(names, most=20):
+        more = f" and {len(names) - most} more" if len(names) > most else ""
+        return ", ".join(names[:most]) + more
+
     def _on_devices_removed(self, targets, answers):
         """The servers have answered: take the removed devices out of the client.
         `targets`: [(device_id, name, device)], `answers`: see DeviceRemoveWorker."""
@@ -9912,7 +9917,7 @@ class DevicesTab(QWidget):
             if not problem:
                 removed.append(target)
             elif reached:
-                failed.append(f"  • {device_name}: {problem}")
+                failed.append(f"❌ {device_name}: {problem}")
             elif device.get("_is_new") and not device.get("_apply_error"):
                 removed.append(target)          # it never was on the server
             else:
@@ -9921,11 +9926,13 @@ class DevicesTab(QWidget):
         only_here = []
         if unreachable:
             it, runs = ("it", "It keeps running") if len(unreachable) == 1 else ("them", "They keep running")
-            names = "\n".join(f"  • {target[1]}: {problem}" for target, problem in unreachable[:20])
-            more = f"\n  … and {len(unreachable) - 20} more" if len(unreachable) > 20 else ""
+            names = {}      # by reason: a line for each device is more than a screen
+            for target, problem in unreachable:
+                names.setdefault(problem, []).append(target[1])
+            lines = "\n".join(f"  • {self._some_of(group)}: {problem}" for problem, group in names.items())
             if QMessageBox.question(
                 self, "Server Not Reached",
-                f"The server cannot be reached:\n\n{names}{more}\n\n"
+                f"The server cannot be reached:\n\n{lines}\n\n"
                 f"Remove {it} from this list only? {runs} on the server.",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             ) == QMessageBox.Yes:
@@ -9965,16 +9972,17 @@ class DevicesTab(QWidget):
         if failed or len(only_here) < len(unreachable):
             self.update_device_table(self.main_window.all_devices)      # they still say "Removing..."
         if failed:
-            QMessageBox.warning(
-                self, "Remove Failed",
-                (f"Removed {len(removed)} device(s).\n\n" if removed else "")
-                + f"{len(failed)} device(s) could not be removed and stay in the list:\n\n" + "\n".join(failed[:20])
-                + (f"\n  … and {len(failed) - 20} more" if len(failed) > 20 else ""))
+            dialog = MultiDeviceResultsDialog(
+                "Remove Failed",
+                (f"Removed {len(removed)} device(s). " if removed else "")
+                + f"{len(failed)} device(s) could not be removed and stay in the list.", failed, self)
+            dialog.setAttribute(Qt.WA_DeleteOnClose)
+            dialog.open()
         elif removed:
             QMessageBox.information(
                 self,
                 "Device Removed",
-                f"Removed {len(removed)} device(s): {', '.join(name for _, name, _ in removed)}."
+                f"Removed {len(removed)} device(s): {self._some_of([name for _, name, _ in removed])}."
             )
 
     def prompt_manage_route_pools(self):

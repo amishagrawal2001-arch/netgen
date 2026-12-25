@@ -76,7 +76,7 @@ import widgets.devices_tab as _tab
 def _results(box):
     BOXES.append(("results", box.windowTitle(), "\n".join(
         label.text() for label in box.findChildren(QLabel))))
-_tab.MultiDeviceResultsDialog.exec_ = _results
+_tab.MultiDeviceResultsDialog.exec_ = _tab.MultiDeviceResultsDialog.open = _results
 
 
 def devices():

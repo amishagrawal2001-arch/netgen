@@ -15,7 +15,6 @@ has(SERVERS[0], row("a1", **FULL)); has(SERVERS[1], row("b2", **FULL))
 
 def test_nothing_is_sent_to_another_server():
     out = run_devices('''
-    _tab.MultiDeviceResultsDialog.open = _results
     QMessageBox.exec_ = lambda box: BOXES.append(("results", box.windowTitle(), box.text())) or QMessageBox.Ok
     w.server_interfaces[:] = [s for s in w.server_interfaces if s["address"] != SERVERS[1].url]
     said = {}

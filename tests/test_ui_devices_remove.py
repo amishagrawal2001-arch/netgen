@@ -34,7 +34,7 @@ SERVERS[0].answers[REMOVE] = {"status": "removed", "database_removed": True}
 say(gone=remove("a1"), none=ids(), table=rows(d.devices_table), bgp_rows=len(rows(d.bgp_table)))
 ''', HAVE)
     (kind, title, text), = out["refused"]
-    assert (kind, title) == ("warning", "Remove Failed")
+    assert (kind, title) == ("results", "Remove Failed")
     assert "a1: the container does not stop" in text and "stay in the list" in text
     assert out["after"] == ["a1", "a3", "b2"] and out["bgp"] and out["rows"] == 3
     assert "Remov" not in out["tip"]
@@ -93,3 +93,25 @@ say(said=said, asked=[len(posts(s, "/remove")) for s in SERVERS], left=ids())
 ''', HAVE)
     assert out["asked"] == [0, 0] and out["left"] == ["a1", "a3"]
     assert out["said"][0][1] == "Server Not Reached"
+
+
+def test_what_is_said_about_many_devices_fits_a_small_screen():
+    out = run_devices(HELP + '''
+QMessageBox.question = staticmethod(lambda _p, title, text, *_a: (BOXES.append(("question", title, text)), QMessageBox.No)[1])
+_tab.MultiDeviceResultsDialog.open = lambda box: (_results(box), box.show(), pump(.1), say(dialog=box.height()))
+many = [(one["device_id"], one["Device Name"], one) for one in devices()]
+def answer(problem, reached):
+    BOXES.clear(); d._on_devices_removed(many, [(id, problem, reached) for id, _, _ in many]); pump(.1)
+    (_kind, title, text), = BOXES
+    box = QMessageBox(QMessageBox.Question, title, text, QMessageBox.Yes | QMessageBox.No); box.show(); pump(.1)
+    return [text, box.height()]
+say(asked=answer("could not reach the server", False), refused=answer("the container does not stop " * 7, True),
+    kept=len(devices()), gone=answer("", True))
+''', '''
+has(SERVERS[0], *[row(f"a{n}", f"router-in-the-first-rack-{n}") for n in range(1, 61)]); has(SERVERS[1])
+''')
+    text, height = out["asked"]
+    assert height < 600 and "and 40 more: could not reach the server" in text
+    assert out["dialog"] < 600 and out["refused"][0].count("❌") == out["kept"] == 60    # it scrolls
+    text, height = out["gone"]
+    assert height < 600 and text.startswith("Removed 60 device(s): ") and "and 40 more." in text
