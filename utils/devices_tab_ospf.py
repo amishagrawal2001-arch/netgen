@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QIcon
+import copy
 import requests
 import logging
 
@@ -21,8 +22,10 @@ from utils.devices_tab_bgp import (
     list_removed_families, protocol_applied, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
     store_protocol_config)
+from utils.devices_tab_background import in_background, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.pending_apply import edits, ospf_edited
+from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
 
@@ -1235,7 +1238,7 @@ class OSPFHandler:
         if reply != QMessageBox.Yes:
             return
 
-        delete_protocol(self.parent, "OSPF", device_info, self.update_ospf_table, box)
+        return delete_protocol(self.parent, "OSPF", device_info, self.update_ospf_table, box)
     
     def on_p2p_checkbox_changed(self, checkbox, state):
         """Handle P2P checkbox state change."""
@@ -1369,61 +1372,32 @@ class OSPFHandler:
                     # "1" get "0.0.0.1" stored, matching what FRR puts
                     # on the wire so subsequent `show ip ospf` output
                     # lines up with the saved config.
-                    if new_area_id:
-                        from utils.ospf_area import validate_ospf_area_id
-                        _ok, _norm, _err = validate_ospf_area_id(new_area_id)
-                        if not _ok:
-                            QMessageBox.warning(
-                                self.parent, "Invalid Area ID",
-                                f"'{new_area_id}' is not a valid OSPF "
-                                f"area ID.\n\nAccepted forms:\n"
-                                f"  • Integer 0–4294967295\n"
-                                f"  • Dotted-decimal A.B.C.D (each "
-                                f"octet 0–255)\n\nError: {_err}"
-                            )
-                            # Revert to original value
-                            if is_ipv6:
-                                original_area = ospf_config.get("area_id_ipv6") or ospf_config.get("area_id", "0.0.0.0")
-                            else:
-                                original_area = ospf_config.get("area_id_ipv4") or ospf_config.get("area_id", "0.0.0.0")
-                            area_id_item.setText(original_area)
-                            return
-                        # Normalise: if the operator typed the short
-                        # integer form, swap it for the dotted form in
-                        # the cell so the stored config + the display
-                        # match.
-                        if _norm != new_area_id:
-                            area_id_item.setText(_norm)
-                            new_area_id = _norm
-                    
-                    # CRITICAL: Skip update if area ID is empty or "0.0.0.0" - don't process empty/invalid values
-                    # This prevents overwriting valid config with zeros when user is typing or when table shows default
-                    # Only skip if the existing config has a non-zero value (to allow setting 0.0.0.0 explicitly)
-                    # IMPORTANT: Get existing area from the full existing config, not from ospf_config which might be incomplete
-                    if not new_area_id or new_area_id == "0.0.0.0":
-                        # Get the full existing config to check current values
-                        existing_ospf_config_for_check = None
-                        if isinstance(device_info.get("protocols"), dict):
-                            existing_ospf_config_for_check = device_info["protocols"].get("OSPF", {})
-                        else:
-                            existing_ospf_config_for_check = device_info.get("ospf_config", {})
-                        
-                        # Check if existing config has a non-zero value - if so, skip this update
-                        existing_area = None
+                    from utils.ospf_area import validate_ospf_area_id
+                    _ok, _norm, _err = validate_ospf_area_id(new_area_id)
+                    if not _ok:
+                        QMessageBox.warning(
+                            self.parent, "Invalid Area ID",
+                            f"'{new_area_id}' is not a valid OSPF "
+                            f"area ID.\n\nAccepted forms:\n"
+                            f"  • Integer 0–4294967295\n"
+                            f"  • Dotted-decimal A.B.C.D (each "
+                            f"octet 0–255)\n\nError: {_err}"
+                        )
+                        # Revert to original value
                         if is_ipv6:
-                            existing_area = existing_ospf_config_for_check.get("area_id_ipv6") if existing_ospf_config_for_check else None
-                            if not existing_area:
-                                existing_area = existing_ospf_config_for_check.get("area_id", "0.0.0.0") if existing_ospf_config_for_check else "0.0.0.0"
+                            original_area = ospf_config.get("area_id_ipv6") or ospf_config.get("area_id", "0.0.0.0")
                         else:
-                            existing_area = existing_ospf_config_for_check.get("area_id_ipv4") if existing_ospf_config_for_check else None
-                            if not existing_area:
-                                existing_area = existing_ospf_config_for_check.get("area_id", "0.0.0.0") if existing_ospf_config_for_check else "0.0.0.0"
-                        
-                        # If existing area is non-zero and new area is zero/empty, skip update
-                        # This prevents overwriting valid config with zeros
-                        if existing_area and existing_area != "0.0.0.0" and (not new_area_id or new_area_id == "0.0.0.0"):
-                            return
-                    
+                            original_area = ospf_config.get("area_id_ipv4") or ospf_config.get("area_id", "0.0.0.0")
+                        area_id_item.setText(original_area)
+                        return
+                    # Normalise: if the operator typed the short
+                    # integer form, swap it for the dotted form in
+                    # the cell so the stored config + the display
+                    # match.
+                    if _norm != new_area_id:
+                        area_id_item.setText(_norm)
+                        new_area_id = _norm
+
                     # Update only the selected address family's area ID
                     # CRITICAL: Only update the specific address family's area ID
                     # Do NOT update the other address family or generic area_id unless explicitly needed
@@ -2275,6 +2249,7 @@ class OSPFHandler:
                     logger.error(f"Failed to apply OSPF for {device_name}: {reason}")
                 
                 # Handle OSPF application
+                wait_for_turn(self.devices_to_apply_ospf)
                 for device_info in self.devices_to_apply_ospf:
                     device_name = device_info.get("Device Name", "Unknown")
                     device_id = device_info.get("device_id")
@@ -2449,13 +2424,12 @@ class OSPFHandler:
         
         # Create and start worker thread
         worker = ApplyOSPFWorker(server_url, devices_to_apply_ospf, devices_to_remove_ospf, device_address_families, self)
-        # CRITICAL: Set parent to ensure proper cleanup
-        worker.setParent(self.parent)
+        keep(worker)
         worker.finished.connect(lambda results: self._on_ospf_apply_finished(results, progress))
         # No finished→deleteLater: destroys the C++ QThread mid-teardown
         # → "QThread: Destroyed while thread is still running" SIGABRT on
         # PyQt5 5.15.11 + Python 3.14. The _ospf_apply_workers list below
-        # plus the global keepalive registry own the lifetime instead.
+        # plus keep() own the lifetime instead.
         worker.start()
         
         # Store worker reference to prevent garbage collection
@@ -2502,42 +2476,42 @@ class OSPFHandler:
 
         show_apply_results(self.parent, "OSPF", results["applied"], results["removed"])
 
-        # CRITICAL: Defer database reload and table update to prevent UI blocking
-        # Use QTimer to defer these operations to next event loop iteration
         from PyQt5.QtCore import QTimer
         import time
-        
-        def deferred_reload_and_update():
-            """Defer database reload and table update to prevent UI blocking."""
+
+        # The saved config is read only for those, and only the address
+        # families that were applied. The database still has the old values of
+        # everything else, so changes that are not applied yet were lost. Nor for
+        # one that was edited while the Apply ran.
+        applied_devices = [(device, families, copy.deepcopy(protocol_config(device, "OSPF")))
+                           for device, families, edits_sent
+                           in results["applied"]["devices"] if edits(device) == edits_sent]
+        to_read = []
+        for device, _families, _config in applied_devices:
+            server_url = self.parent.isis_handler._isis_server_url(
+                device, self.parent.get_server_url(silent=True))
+            if device.get("device_id") and server_url:
+                to_read.append((server_url, device["device_id"]))
+
+        def read():
+            """In a thread: {device id: the OSPF config in its server's database}."""
+            saved = {}
+            for server_url, device_id in to_read:
+                try:
+                    response = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=5)
+                    if response.status_code == 200:
+                        saved[device_id] = real_config(protocol_config(response.json(), "OSPF"))
+                except Exception as e:
+                    logger.warning(f"[OSPF APPLY] Warning: Could not reload device data for {device_id} from API: {e}")
+            return saved
+
+        def store_and_update(saved, _error):
             try:
-                # Update OSPF table to reflect any changes
-                # IMPORTANT: After applying to server, the server saves to database
-                # We need to reload device data from database to get the latest saved config
-                # But first, ensure our in-memory device data is updated with what we just applied
-                # Then refresh the table which reads from all_devices
-                
-                # Reload device data from database for devices that were successfully applied
-                # This ensures we have the latest config that the server saved
-                # Use API endpoint instead of direct database access (client can't access server database file)
-                # v0.5.428: only for those, and only the address families that were
-                # applied. The database still has the old values of everything else,
-                # so changes that are not applied yet were lost. Nor for one that
-                # was edited while the Apply ran.
-                applied_devices = [(device, families) for device, families, edits_sent
-                                   in results["applied"]["devices"] if edits(device) == edits_sent]
-                for device, families in applied_devices:
-                    device_id = device.get("device_id")
-                    server_url = self.parent.isis_handler._isis_server_url(
-                        device, self.parent.get_server_url(silent=True))
-                    if not device_id or not server_url:
-                        continue
-                    try:
-                        response = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=5)
-                        db_ospf_config = (real_config(protocol_config(response.json(), "OSPF"))
-                                          if response.status_code == 200 else {})
-                    except Exception as e:
-                        logger.warning(f"[OSPF APPLY] Warning: Could not reload device data for {device_id} from API: {e}")
-                        continue
+                # Nor for one that was edited while its config was read
+                still_applied = [(device, families) for device, families, config
+                                 in applied_devices if protocol_config(device, "OSPF") == config]
+                for device, families in still_applied:
+                    db_ospf_config = (saved or {}).get(device.get("device_id"))
                     # Not when OSPF was deleted meanwhile
                     local = protocol_config(device, "OSPF")
                     if db_ospf_config and real_config(local):
@@ -2551,7 +2525,7 @@ class OSPFHandler:
                 # This prevents the periodic check from reloading stale data immediately after apply
                 current_time = time.time()
                 
-                for device, families in applied_devices:
+                for device, families in still_applied:
                     # Clear both flags - edits are now applied
                     device.pop("_ospf_just_edited", None)
                     protocol_applied(device, "OSPF", families)
@@ -2597,8 +2571,7 @@ class OSPFHandler:
             except Exception as e:
                 logger.error(f"[OSPF APPLY ERROR] Error in deferred reload and update: {e}")
         
-        # Defer to next event loop iteration to prevent UI blocking
-        QTimer.singleShot(0, deferred_reload_and_update)
+        in_background(self.parent, read, store_and_update)
 
     @staticmethod
     def _merge_applied_ospf(local, saved, families):

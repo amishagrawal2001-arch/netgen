@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (
     QScrollArea
 )
 
-from PyQt5.QtGui import QIcon, QPixmap, QFont, QPalette, QColor
+from PyQt5.QtGui import QIcon, QPainter, QPixmap, QFont, QPalette, QColor
 from PyQt5.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt, QTimer, pyqtSignal, QThread
 import contextlib, os, json,logging,re,requests,ipaddress,uuid,copy,time
 import subprocess
@@ -20,15 +20,18 @@ from utils.address_increment import (
     can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
-    BGPHandler, CONFIG_KEYS, active_families, bgp_after_edit, config_to_send,
+    BGPHandler, CONFIG_KEYS, active_families, agrees_to_all, bgp_after_edit, config_to_send,
     families_on_server, flatten_protocols, is_pending_removal, keep_pending_removals,
     list_removed_families, protocol_config, protocols_to_send, real_config, say_marked_for_removal)
 from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
 from utils.devices_tab_isis import ISISHandler
-from utils.devices_tab_dhcp import DHCPHandler
+from utils.devices_tab_dhcp import DHCPHandler, move_dhcp_pools
 from utils.devices_tab_vxlan import VXLANHandler
+from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
 from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
+from utils.qthread_keepalive import keep
+from utils.sse_client import SSEWorker
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
@@ -91,6 +94,7 @@ class DeviceOperationWorker(QThread):
         for row, device_name, device_info in self.devices_data:
             if self._should_stop:
                 break
+            wait_for_turn([device_info])
             former_status = device_info.get("Status")
             if former_status in ("Starting", "Stopping"):
                 former_status = "Stopped"
@@ -408,6 +412,7 @@ class DeviceRemoveWorker(QThread):
     def run(self):
         answers, silent = [], {}
         for server_url, device_info, device_id, device_name in self._jobs:
+            wait_for_turn([device_info])
             problem = silent.get(server_url)
             if problem is None:
                 try:
@@ -505,6 +510,10 @@ class MultiDeviceApplyWorker(QThread):
     
     def run(self):
         """Apply multiple devices in background thread - parallelized for faster creation."""
+        # Not in the threads below: Python waits for those before it ends
+        wait_for_turn([device_info for _row, device_info in self.devices_to_apply])
+        if self._should_stop:
+            return
         results = []
         successful_count = 0
         failed_count = 0
@@ -769,6 +778,19 @@ class IndividualArpCheckWorker(QThread):
         
         # Signal completion
         self.finished.emit()
+
+
+def _dot(colour):
+    """A round dot, as an icon."""
+    picture = QPixmap(24, 24)
+    picture.fill(Qt.transparent)
+    painter = QPainter(picture)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setPen(Qt.NoPen)
+    painter.setBrush(QColor(colour))
+    painter.drawEllipse(6, 6, 12, 12)
+    painter.end()
+    return QIcon(picture)
 
 
 class MultiDeviceResultsDialog(QDialog):
@@ -1682,9 +1704,11 @@ class DevicesTab(QWidget):
         # device_started/stopped/removed, stream_*) trigger a coalesced
         # full device-table refresh so cells reflect live state without
         # the old 30s poll loop.
-        self._sse_worker = None
+        self._sse_workers = {}      # {server address: its follower}
         self._sse_refresh_pending = False
         self._removed_at = {}       # {device id: when it was taken out of the list}
+        self._reload_running = False        # see reload_devices_from_server
+        self._reload_again = set()          # `quiet` of the calls that came meanwhile
         self.selected_iface_name = ""
 
         # Create simple tab widget like main window
@@ -2183,7 +2207,7 @@ class DevicesTab(QWidget):
         from PyQt5.QtWidgets import QShortcut as _QShortcut
         from PyQt5.QtGui import QKeySequence as _QKeySequence
         _reload_shortcut = _QShortcut(_QKeySequence("F5"), self)
-        _reload_shortcut.activated.connect(self.reload_devices_from_server)
+        _reload_shortcut.activated.connect(lambda: self.reload_devices_from_server())
 
         # Additional keyboard shortcuts for the most-used actions.
         # Mac- and Linux-friendly (uses Cmd on macOS, Ctrl elsewhere
@@ -2651,12 +2675,11 @@ class DevicesTab(QWidget):
                     from PyQt5.QtCore import QSignalBlocker
                     with QSignalBlocker(tbl):
                         item.setText(str(prev))
-                    if not new_value.startswith("●"):       # that is _apply_preflight_dots()
-                        why = ("is not in the subnet of this device"
-                               if "Gateway" in header_name and self.validate_cell_value(header_name, new_value)
-                               else "is not valid")
-                        self.main_window.statusBar().showMessage(
-                            f"{header_name}: '{new_value}' {why}, kept '{prev}'", 6000)
+                    why = ("is not in the subnet of this device"
+                           if "Gateway" in header_name and self.validate_cell_value(header_name, new_value)
+                           else "is not valid")
+                    self.main_window.statusBar().showMessage(
+                        f"{header_name}: '{new_value}' {why}, kept '{prev}'", 6000)
                 return
 
             # Persist + mark dirty.
@@ -2956,7 +2979,6 @@ class DevicesTab(QWidget):
             QMessageBox.critical(self, "No Server", "No server selected.")
             return
 
-        devices_to_apply = []
         selected_devices = {}       # by _device_in_row()
         
         # PRIORITY 1: Check if rows are selected in the VXLAN table
@@ -2974,38 +2996,7 @@ class DevicesTab(QWidget):
                 key = self._device_in_row(row)
                 selected_devices[key] = self._find_device(key)
         
-        # Find the devices in all_devices that have VXLAN config
-        if selected_devices:
-            # Apply only to selected devices
-            for device in filter(None, selected_devices.values()):
-                vxlan_config = device.get("vxlan_config", {})
-                # If local config is empty, try to load from database
-                if not vxlan_config or (isinstance(vxlan_config, dict) and len(vxlan_config) == 0):
-                    device_id = device.get("device_id")
-                    if device_id:
-                        try:
-                            import requests
-                            own_server = self._server_of(device)
-                            if own_server:
-                                response = requests.get(f"{own_server}/api/device/database/devices/{device_id}", timeout=5)
-                                if response.status_code == 200:
-                                    db_device_data = response.json()
-                                    db_vxlan = db_device_data.get("vxlan_config", {})
-                                    if isinstance(db_vxlan, str):
-                                        import json
-                                        try:
-                                            db_vxlan = json.loads(db_vxlan)
-                                        except Exception:
-                                            db_vxlan = {}
-                                    if db_vxlan and (isinstance(db_vxlan, dict) and len(db_vxlan) > 0):
-                                        device["vxlan_config"] = db_vxlan
-                                        vxlan_config = db_vxlan
-                                        logger.info(f"Loaded VXLAN config from database for {device.get('Device Name')}")
-                        except Exception as db_load_exc:
-                            logger.error(f"Failed to load VXLAN config from database: {db_load_exc}")
-                if vxlan_config:
-                    devices_to_apply.append(device)
-        else:
+        if not selected_devices:
             # If no devices selected in either table, show message asking to select
             QMessageBox.information(
                 self,
@@ -3016,7 +3007,45 @@ class DevicesTab(QWidget):
                 "2. Select row(s) in the Devices table"
             )
             return
-        
+
+        devices = [device for device in selected_devices.values() if device]
+        # Without a config here, its server may have one
+        to_read = [(own_server, device["device_id"]) for device in devices
+                   if not device.get("vxlan_config") and device.get("device_id")
+                   and (own_server := self._server_of(device))]
+        if not to_read:
+            self._apply_vxlan_of(devices, server_url)
+            return
+
+        def read():
+            """In a thread: {device id: the VXLAN config in its server's database}."""
+            saved = {}
+            for own_server, device_id in to_read:
+                try:
+                    response = requests.get(f"{own_server}/api/device/database/devices/{device_id}", timeout=5)
+                    config = response.json().get("vxlan_config") if response.status_code == 200 else None
+                    saved[device_id] = json.loads(config) if config and isinstance(config, str) else config
+                except Exception as db_load_exc:
+                    logger.error(f"Failed to load VXLAN config from database: {db_load_exc}")
+            return saved
+
+        def ready(saved, _error):
+            self.apply_vxlan_button.setEnabled(True)
+            # Not those that were removed meanwhile
+            devices = [device for device in map(self._find_device, selected_devices) if device]
+            for device in devices:
+                config = (saved or {}).get(device.get("device_id"))
+                if config and isinstance(config, dict) and not device.get("vxlan_config"):
+                    device["vxlan_config"] = config
+                    logger.info(f"Loaded VXLAN config from database for {device.get('Device Name')}")
+            return lambda: self._apply_vxlan_of(devices, server_url)
+
+        self.apply_vxlan_button.setEnabled(False)
+        in_background(self, read, ready, doing="Reading the VXLAN configuration from the server…")
+
+    def _apply_vxlan_of(self, devices, server_url):
+        """Apply VXLAN to those of `devices` that have a config, once the user agreed."""
+        devices_to_apply = [device for device in devices if device.get("vxlan_config")]
         if not devices_to_apply:
             QMessageBox.information(self, "No VXLAN Configuration", 
                                   "No devices with VXLAN configuration found to apply.\n\n"
@@ -4299,18 +4328,10 @@ class DevicesTab(QWidget):
         put("IPv4 Gateway", ipv4_gateway)
         put("IPv6 Gateway", ipv6_gateway)
 
-        # status + icon - check ARP resolution if IP addresses are configured
+        # status + icon. The ARP state follows: _initialize_arp_status_from_database
         if ipv4 or ipv6:
-            device_info = {
-                "IPv4": ipv4,
-                "IPv6": ipv6,
-                "VLAN": vlan,
-                "IPv4 Gateway": ipv4_gateway,
-                "IPv6 Gateway": ipv6_gateway,
-                "Interface": self.selected_iface_name
-            }
-            arp_resolved, arp_status = self._check_arp_resolution_sync(device_info)
-            self.set_status_icon(row, resolved=arp_resolved, status_text=arp_status)
+            self.set_status_icon(row, resolved=status == "Running", device_status=status,
+                                 status_text="Device Running" if status == "Running" else "Device Stopped")
         else:
             self.set_status_icon(row, resolved=False, status_text="No IP configured")
 
@@ -4322,18 +4343,21 @@ class DevicesTab(QWidget):
         put("Loopback IPv4", loopback_ipv4 if loopback_ipv4 else "")
         put("Loopback IPv6", loopback_ipv6 if loopback_ipv6 else "")
 
-    @staticmethod
-    def _add_client_keys(row, again=False):
+    CLIENT_KEYS = (
+        ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
+        ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
+        ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
+        ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"), ("MTU", "mtu"),
+    )
+
+    @classmethod
+    def _add_client_keys(cls, row, again=()):
         """v0.5.428: a device this client first sees in the server's database
         has only the column names. Without its name nothing here finds it.
-        `again`: another client moved it, and what is here is of before."""
-        for key, column in (
-            ("Device Name", "device_name"), ("VLAN", "vlan"), ("MAC Address", "mac_address"),
-            ("IPv4", "ipv4_address"), ("IPv6", "ipv6_address"),
-            ("IPv4 Gateway", "ipv4_gateway"), ("Gateway", "ipv4_gateway"), ("IPv6 Gateway", "ipv6_gateway"),
-            ("Loopback IPv4", "loopback_ipv4"), ("Loopback IPv6", "loopback_ipv6"), ("MTU", "mtu"),
-        ):
-            if again and key != "Device Name":
+        `again`: the columns that another client changed. What is here for
+        them is of before."""
+        for key, column in cls.CLIENT_KEYS:
+            if column in again and (row.get(column) or key != "Device Name"):
                 row.pop(key, None)
             value = str(row.get(column) or ("0" if key == "VLAN" else ""))
             if column in ("ipv4_address", "ipv6_address", "ipv4_gateway", "ipv6_gateway"):
@@ -4353,7 +4377,7 @@ class DevicesTab(QWidget):
         if row.get("status") and device.get("Status") not in ("Starting", "Stopping"):
             device["Status"] = row["status"]
 
-    def reload_devices_from_server(self):
+    def reload_devices_from_server(self, quiet=False):
         """Refresh the device list from the server-side database.
 
         Audit LOW #17: no code listens for out-of-band device
@@ -4370,10 +4394,10 @@ class DevicesTab(QWidget):
         into self.all_devices, keyed by Interface label. Devices
         present locally but not on the server are KEPT so an
         in-progress edit isn't clobbered by a stale fetch.
-        """
-        import requests as _req
-        from PyQt5.QtCore import QThread, QEventLoop
 
+        The servers are asked side by side, in threads: the list is new some
+        time after this returns. `quiet`: nothing in the status bar.
+        """
         servers = getattr(self.main_window, "server_interfaces", []) or []
         if not servers:
             QMessageBox.information(
@@ -4381,33 +4405,62 @@ class DevicesTab(QWidget):
                 "No servers configured — nothing to refresh.",
             )
             return
+        asked = [(srv["address"], srv.get("tg_id", "0")) for srv in servers
+                 if srv.get("online", True) and srv.get("address")]
+        count = "the server" if len(asked) == 1 else f"{len(asked)} servers"
+        doing = "" if quiet or not asked else f"Refreshing the devices from {count}…"
+        if self._reload_running:
+            # Its answers can be of before what happened now: one more, afterwards
+            self._reload_again.add(quiet)
+            if doing:
+                tell(self, doing)
+            return
+        self._reload_running = True
+        self._reload_again.clear()
 
-        # Off-thread fetch per server, same pattern as
-        # _check_arp_resolution_sync so the UI keeps repainting.
-        class _DevFetchWorker(QThread):
-            def __init__(self, url):
-                super().__init__()
-                self._url = url
-                self.devices = []
-                self.error = None
+        def ask(server):
+            """In a thread: (address, TG id, when it was asked, its devices or None, why not)."""
+            address, tg_id = server
+            fetched_at, devices, error = time.time(), None, ""
+            try:
+                r = requests.get(f"{address}/api/device/database/devices", timeout=(3, 10))
+                if not r.ok:
+                    # A refusal says nothing about its devices.
+                    error = response_reason(r)
+                else:
+                    # Endpoint returns either a list or a dict
+                    # with a "devices" key — handle both.
+                    body = r.json() or {}
+                    devices = (body.get("devices") if isinstance(body, dict) else body) or []
+            except Exception as exc:
+                error = request_error_reason(exc)
+            return address, tg_id, fetched_at, devices, error
 
-            def run(self):
-                try:
-                    r = _req.get(self._url, timeout=(3, 10))
-                    if not r.ok:
-                        # A refusal says nothing about its devices.
-                        self.error = response_reason(r)
-                    else:
-                        body = r.json() or {}
-                        # Endpoint returns either a list or a dict
-                        # with a "devices" key — handle both.
-                        if isinstance(body, list):
-                            self.devices = body
-                        elif isinstance(body, dict):
-                            self.devices = body.get("devices") or []
-                except Exception as exc:
-                    self.error = exc
+        def merge(answers, _error):
+            from utils.qt_table_guard import table_has_open_editor
+            if table_has_open_editor(self.devices_table):
+                # A cell that is painted loses what is being typed into it
+                QTimer.singleShot(500, lambda: getattr(self.main_window, "_is_closing", False)
+                                  or merge(answers, _error))
+                return
+            self._reload_running = False
+            # Not of one that was removed meanwhile, with its session or alone
+            now = {(srv.get("address"), srv.get("tg_id", "0"))
+                   for srv in getattr(self.main_window, "server_interfaces", None) or []}
+            answers = [answer for answer in answers or [] if answer[:2] in now]
+            self._merge_reloaded(answers)
+            failed = [f"TG {tg_id}: {error}" for _address, tg_id, _at, devices, error in answers if devices is None]
+            if failed and not quiet:
+                tell(self, f"Refresh failed for {'; '.join(failed)}. "
+                           f"{'Its' if len(failed) == 1 else 'Their'} devices are shown as they were.", 15000)
+            if self._reload_again:
+                self.reload_devices_from_server(quiet=all(self._reload_again))
 
+        in_background(self, lambda: side_by_side(ask, asked), merge, doing=doing)
+
+    def _merge_reloaded(self, answers):
+        """Put what the servers answered into all_devices, see above.
+        `answers`: [(address, TG id, when it was asked, its devices or None, why not)]"""
         from utils.device_server_migration import DeviceServerMigration
         extract_tg = DeviceServerMigration.extract_tg_id_from_interface
         merged_seen_ids = set()
@@ -4423,31 +4476,16 @@ class DevicesTab(QWidget):
         # protocol tables (OSPF most visibly) kept their stale
         # "Up"/green rendering until the next monitor tick.
         any_server_ok = False
-        answered = set()        # the devices of the others are not known
-        for srv in servers:
-            if not srv.get("online", True):
+        answered = {}           # {TG id: when it was asked}: the devices of the others are not known
+        for addr, tg_id, fetched_at, server_devices, error in answers:
+            if server_devices is None:
+                logger.warning(f"[RELOAD] {addr} fetch failed: {error}")
                 continue
-            addr = srv.get("address")
-            if not addr:
-                continue
-            tg_id = srv.get("tg_id", "0")
-            url = f"{addr}/api/device/database/devices"
-            loop = QEventLoop()
-            worker = _DevFetchWorker(url)
-            fetched_at = time.time()
-            worker.finished.connect(loop.quit)
-            worker.start()
-            loop.exec_()
-            worker.wait()
-            worker.deleteLater()
-            if worker.error is not None:
-                logger.warning(f"[RELOAD] {addr} fetch failed: {worker.error}")
-                continue
-            # Server answered cleanly (even if `worker.devices` is []).
+            # Server answered cleanly (even if its list is []).
             any_server_ok = True
-            answered.add(str(tg_id))
+            answered[str(tg_id)] = fetched_at
 
-            for dev in worker.devices:
+            for dev in server_devices:
                 if not isinstance(dev, dict):
                     continue
                 dev_id = dev.get("device_id") or dev.get("id")
@@ -4507,12 +4545,16 @@ class DevicesTab(QWidget):
                         self.isis_handler.keep_unapplied_isis(existing, row, fetched_at)
                         if "isis_config" in row:
                             existing.pop("is_is_config", None)     # an old copy of it
+                        # The name counts also when the last answer is not known
+                        changed = {"device_name"} | {
+                            column for _key, column in self.CLIENT_KEYS if column in row
+                            and str(existing.get(column, row[column]) or "") != str(row[column] or "")}
                         existing.update(row)
                         self._take_status(existing, row)
                         if moved:
                             self._move_to_list(existing, iface)
                             existing["Interface"] = iface
-                            self._add_client_keys(existing, again=True)
+                        self._add_client_keys(existing, again=row if moved else changed)
                     else:
                         # Server-side device new to us — add it,
                         # mark as already applied (no _is_new).
@@ -4557,10 +4599,10 @@ class DevicesTab(QWidget):
         #   2. Never prune a device with `_needs_apply` set —
         #      that's an in-progress local edit that hasn't been
         #      pushed to the server yet.
+        _dropped = 0
         try:
             _cache = getattr(self.main_window, "all_devices", None)
             if isinstance(_cache, dict) and any_server_ok:
-                _dropped = 0
                 _empty_ifaces = []
                 for _iface, _bucket in list(_cache.items()):
                     if (not isinstance(_bucket, list)
@@ -4580,6 +4622,10 @@ class DevicesTab(QWidget):
                         if _dev.get("_needs_apply") or _dev.get("_is_new"):
                             # In-flight edit — keep even if not seen
                             # on server yet.
+                            _kept.append(_dev)
+                            continue
+                        if _dev.get("_applied_at", 0) >= answered[str(extract_tg(_iface))]:
+                            # Added by an Apply that the answer does not know yet.
                             _kept.append(_dev)
                             continue
                         if _did in merged_seen_ids:
@@ -4609,10 +4655,14 @@ class DevicesTab(QWidget):
 
         # Refresh table after merge.
         self.update_device_table(self.main_window.all_devices)
+        if _dropped:
+            # Their rows go now, not after the fetch below
+            for update in (self.update_bgp_table, self.update_ospf_table, self.update_isis_table):
+                update()
         self.device_db_snapshot.refresh_after_write_all({
             "bgp": self.update_bgp_table, "ospf": self.update_ospf_table, "isis": self.update_isis_table})
         logger.info(
-            f"[RELOAD] Synced from {len(servers)} server(s); "
+            f"[RELOAD] Synced from {len(answers)} server(s); "
             f"{len(merged_seen_ids)} device id(s) merged"
         )
 
@@ -4628,51 +4678,22 @@ class DevicesTab(QWidget):
     # SSE live-updates
     # ------------------------------------------------------------------
     def _ensure_sse_worker(self):
-        """Start the SSE consumer if not already running. Idempotent
-        across multiple reload_devices_from_server() calls — reused so
-        we don't stack workers when the operator clicks F5 repeatedly."""
-        # Guard against a tombstoned QThread wrapper (same pattern the
-        # topology tab uses).
-        try:
-            if self._sse_worker is not None:
-                if self._sse_worker.isRunning():
-                    return
-                self._sse_worker = None
-        except RuntimeError:
-            self._sse_worker = None
-
-        # Pick the first online server as the event source. With
-        # multi-server deployments we'd want one worker per server,
-        # but today the single-server case is the operational norm.
-        servers = getattr(self.main_window, "server_interfaces", []) or []
-        url_base = None
-        for s in servers:
-            if s.get("online", True):
-                url_base = (s.get("address") or "").rstrip("/")
-                if url_base:
-                    break
-        if not url_base:
-            return
-
-        try:
-            from utils.sse_client import SSEWorker
-        except Exception as exc:
-            logger.debug(f"[DEVICES] SSE client unavailable: {exc}")
-            return
-
-        worker = SSEWorker(f"{url_base}/api/events/stream")
-        worker.event.connect(self._on_sse_event)
-        worker.disconnected.connect(self._on_sse_disconnected)
-        # No finished→deleteLater (QThread teardown race → SIGABRT on
-        # PyQt5 5.15.11 + Python 3.14). Global keepalive owns lifetime.
-        try:
-            from utils.qthread_keepalive import keep
-            keep(worker)
-        except Exception:
-            pass
-        self._sse_worker = worker
-        worker.start()
-        logger.debug(f"[DEVICES] SSE worker started → {url_base}")
+        """Follow the live events of each online server. One that is followed
+        already goes on, however often F5 is pressed, until its server is taken
+        out of this client. While that is offline, it tries again by itself."""
+        online = {(server.get("address") or "").rstrip("/"): server.get("online", True)
+                  for server in getattr(self.main_window, "server_interfaces", None) or []}
+        for url in set(self._sse_workers) - set(online):
+            self._sse_workers.pop(url).stop()
+        followed = {url for url, worker in self._sse_workers.items() if worker.isRunning()}
+        for url, is_online in online.items():
+            if not url or not is_online or url in followed:
+                continue
+            worker = self._sse_workers[url] = keep(SSEWorker(f"{url}/api/events/stream"))
+            worker.event.connect(self._on_sse_event)
+            worker.disconnected.connect(self._on_sse_disconnected)
+            worker.start()
+            logger.debug(f"[DEVICES] SSE worker started → {url}")
 
     def _on_sse_event(self, event_type: str, payload: dict):
         """Server-pushed event handler. Coalesces multiple events
@@ -4702,7 +4723,7 @@ class DevicesTab(QWidget):
         def _fire():
             self._sse_refresh_pending = False
             try:
-                self.reload_devices_from_server()
+                self.reload_devices_from_server(quiet=True)
             except Exception as exc:
                 logger.debug(f"[DEVICES] SSE-triggered reload failed: {exc}")
 
@@ -4897,7 +4918,7 @@ class DevicesTab(QWidget):
                         ipv4=ipv4,
                         ipv6=ipv6,
                         vlan=vlan,
-                        status="Stopped",  # Default status
+                        status=device_info.get("Status", "Stopped"),
                         ipv4_mask=ipv4_mask,
                         ipv6_mask=ipv6_mask,
                         ipv4_gateway=ipv4_gateway,
@@ -4932,6 +4953,7 @@ class DevicesTab(QWidget):
                 self._select_cells(*_selected)
             except Exception as _rr_exc:
                 logger.debug(f"[POPULATE] selection restore skipped: {_rr_exc}")
+            QTimer.singleShot(0, self._initialize_arp_status_from_database)
 
     # ---------- Dialogs / actions ----------
     def apply_selected_device(self):
@@ -5285,8 +5307,7 @@ class DevicesTab(QWidget):
         progress.setValue(0)
         progress.show()
 
-        worker = PingWorker(self, jobs)
-        worker.setParent(self)
+        worker = keep(PingWorker(self, jobs))
 
         # Cancel button → tell the worker to stop after the
         # current device finishes (its 15 s timeout may still
@@ -5383,8 +5404,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
 
         # Collect devices to apply
         devices_to_apply = []
@@ -6056,56 +6075,64 @@ class DevicesTab(QWidget):
             QMessageBox.warning(self, "No Selection", "Please select one or more devices to refresh ARP status.")
             return
 
-        # Step 1 — kick a server-side force-check so the DB picks up
-        # the live ARP/ND state instead of whatever the periodic
-        # monitor last cached. Best-effort: failures don't block the
-        # subsequent DB read (we'll show whatever's in the DB).
-        try:
-            import requests
-            # Use the first selected device's row to discover the
-            # server URL — all rows are typically on the same server.
-            first_dev = self._device_of_row(next(iter(selected_rows)))
-            server_url = None
-            if first_dev:
-                iface_label = first_dev.get("Interface", "")
-                if iface_label:
-                    server_url = self._get_server_url_from_interface(iface_label)
-            if not server_url:
-                server_url = self.get_server_url(silent=True)
+        devices = [device for device in map(self._device_of_row, sorted(selected_rows)) if device]
+        of_server = {}      # two servers: each knows its own devices only
+        for device in devices:
+            of_server.setdefault(self._server_of(device), []).append(device)
+
+        def check(item):
+            """In a thread: ({device: its state}, why there was no fresh check)."""
+            server_url, its_devices = item
+            problem, reached = "", True
             if server_url:
-                # Timeout sized for the worst case: force-check probes
-                # every running device in parallel, each ping has a 1s
+                # Step 1. Best-effort: when it fails, the DB still has the
+                # last known state. Timeout sized for the worst case: every
+                # running device is probed in parallel, each ping has a 1s
                 # timeout, so even 10+ devices should return in <10s.
-                fc = requests.post(f"{server_url}/api/arp/monitor/force-check", timeout=15)
-                if fc.status_code == 200:
-                    logger.info(f"[REFRESH ARP] force-check OK for {len(selected_rows)} selected device(s)")
-                else:
-                    logger.warning(f"[REFRESH ARP] force-check returned HTTP {fc.status_code}")
-            else:
-                logger.warning("[REFRESH ARP] no server URL — falling back to cached DB state only")
-        except Exception as exc:
-            logger.warning(f"[REFRESH ARP] force-check failed (will show cached state): {exc}")
+                try:
+                    fc = requests.post(f"{server_url}/api/arp/monitor/force-check", timeout=15)
+                    problem = "" if fc.status_code == 200 else response_reason(fc)
+                except Exception as exc:
+                    problem = request_error_reason(exc)
+                    reached = not isinstance(exc, requests.exceptions.ConnectionError)
+            # Step 2. One answer does for all devices of a dead server.
+            states, state = {}, None
+            for device in its_devices:
+                if reached or state is None or state.get("known"):
+                    state = self._check_individual_arp_resolution(device)
+                states[device.get("device_id") or device.get("Device Name")] = state
+            return states, problem
 
-        # Step 2 — read the now-fresh state and paint each row.
-        for row in selected_rows:
-            try:
-                name_item = self.devices_table.item(row, self.COL["Device Name"])
-                if not name_item:
+        def show(answers, _error):
+            self.arp_button.setEnabled(True)
+            states = {key: state for its_states, _problem in answers or [] for key, state in its_states.items()}
+            for row in range(self.devices_table.rowCount()):
+                state = states.get(self._device_in_row(row))
+                if not state:
                     continue
-                device_name = name_item.text()
-                device_info = self._device_of_row(row)
-                if not device_info:
-                    continue
+                self.set_status_icon_with_individual_ips(row, state)
+                self.set_status_icon(
+                    row, resolved=state.get("overall_resolved", False),
+                    status_text=state.get("overall_status", "Unknown"),
+                    device_status=(self._device_of_row(row) or {}).get("Status", "Unknown"))
+            names = {server.get("address"): f"TG {server.get('tg_id', '0')}"
+                     for server in getattr(self.main_window, "server_interfaces", None) or []}
+            problems, known = [], []
+            for server_url, (its_states, problem) in zip(of_server, answers or []):
+                if problem:
+                    name = names.get(server_url, server_url)
+                    problems.append(f"{name}: {problem}")
+                    if any(state.get("known") for state in its_states.values()):
+                        known.append(name)
+            if problems:
+                logger.warning(f"[REFRESH ARP] force-check failed: {problems}")
+                tell(self, f"No fresh ARP check for {'; '.join(problems)}."
+                           + (f" Shown for {', '.join(known)} is the last known state." if known else ""), 15000)
 
-                arp_results = self._check_individual_arp_resolution(device_info)
-                self.set_status_icon_with_individual_ips(row, arp_results)
-                overall_resolved = arp_results.get("overall_resolved", False)
-                overall_status = arp_results.get("overall_status", "Unknown")
-                device_status = device_info.get("Status", "Unknown")
-                self.set_status_icon(row, resolved=overall_resolved, status_text=overall_status, device_status=device_status)
-                logger.info(f"{device_name}: {overall_status}")
-            except Exception as exc:
-                logger.error(f"Error for {device_name}: {exc}")
+        self.arp_button.setEnabled(False)
+        count = "1 device" if len(devices) == 1 else f"{len(devices)} devices"
+        in_background(self, lambda: side_by_side(check, list(of_server.items())), show,
+                      doing=f"Checking ARP of {count}…")
 
     def send_immediate_arp_request(self, device_info, server_url):
         """Compatibility shim - ARP operations are handled by the server-side monitor."""
@@ -7113,8 +7140,8 @@ class DevicesTab(QWidget):
                     
                     # Increment UDP Port if enabled
                     if incr_vxlan and i > 0 and per_device_vxlan.get("udp_port"):
-                        udp_increment_steps = [1, 10, 100]  # Maps to +1, +10, +100
-                        increment_step = udp_increment_steps[vxlan_udp_increment_index] if (0 <= vxlan_udp_increment_index < len(udp_increment_steps)) else 1
+                        udp_increment_steps = [0, 1, 10, 100]  # Maps to +0, +1, +10, +100
+                        increment_step = udp_increment_steps[vxlan_udp_increment_index] if (0 <= vxlan_udp_increment_index < len(udp_increment_steps)) else 0
                         per_device_vxlan["udp_port"] = per_device_vxlan["udp_port"] + (i * increment_step)
                     
                     per_device_vxlan = self._with_vxlan_interfaces(
@@ -7307,7 +7334,11 @@ class DevicesTab(QWidget):
                 
                 if dhcp_config:
                     logger.debug(f"DHCP config for device {i+1}: {dhcp_config}")
-                    per_device_dhcp = copy.deepcopy(dhcp_config)
+                    per_device_dhcp = move_dhcp_pools(dhcp_config, (
+                        (f"{ipv4}/{ipv4_mask}", f"{current_ipv4}/{ipv4_mask}"),
+                        (f"{ipv6}/{ipv6_mask}", f"{current_ipv6}/{ipv6_mask}")))
+                    if "gateway" in per_device_dhcp:
+                        per_device_dhcp["gateway"] = current_ipv4_gateway or ""
                     dhcp_mode_value = (per_device_dhcp.get("mode") or "client").lower()
                     per_device_dhcp["mode"] = dhcp_mode_value
                     if current_vlan and current_vlan != "0":
@@ -9153,74 +9184,38 @@ class DevicesTab(QWidget):
         return merged
 
     def _apply_preflight_dots(self, by_device):
-        """Paint a per-device red/amber/green dot in front of each
-        Device Name cell, driven by the preflight bar's by_device
-        breakdown (v0.2.78).
-
-        ``by_device`` shape: ``{device_name: {error: n, warning: n,
-        ok: n, ...}}`` — matches what the /api/preflight/check endpoint
-        returns. Devices missing from the dict get no prefix (they
-        haven't been touched by any preflight check).
-
-        Idempotent: re-applying overwrites the prefix, so this can run
-        every time the bar refreshes without piling up dots.
-        """
+        """A red, amber or green dot in front of each device name, by what
+        preflight found: {device name: {"error": n, "warning": n, "ok": n}}.
+        That is of one server: another can have a device of the same name.
+        It is an icon: the text of the cell is the name itself, which the
+        user edits and much here looks up."""
         try:
-            from PyQt5.QtGui import QColor
-            if not isinstance(by_device, dict):
+            from utils.qt_table_guard import table_has_open_editor
+            # A cell that is painted loses what is being typed into it. The
+            # next answer of preflight comes soon.
+            if not isinstance(by_device, dict) or table_has_open_editor(self.devices_table):
                 return
-            table = getattr(self, "devices_table", None)
-            if table is None:
-                return
-            col = self.COL.get("Device Name", 0)
-            for row in range(table.rowCount()):
-                item = table.item(row, col)
+            server = getattr(getattr(self, "preflight_bar", None), "answered_by", "").rstrip("/")
+            its_own = {device.get("device_id") or device.get("Device Name")
+                       for group in self.main_window.all_devices.values() for device in group
+                       if not server or (self._server_of(device) or "").rstrip("/") == server}
+            column = self.COL.get("Device Name", 0)
+            for row in range(self.devices_table.rowCount()):
+                item = self.devices_table.item(row, column)
                 if item is None:
                     continue
-                # The display string may carry a leading dot from the
-                # last apply — strip it so we don't pile up emoji.
-                raw_name = item.text()
-                for prefix in ("●  ", "○  "):
-                    if raw_name.startswith(prefix):
-                        raw_name = raw_name[len(prefix):]
-                        break
-                stats = by_device.get(raw_name)
-                if not stats:
-                    # No findings for this device — strip any stale dot.
-                    item.setText(raw_name)
-                    continue
-                n_err = int(stats.get("error", 0))
-                n_warn = int(stats.get("warning", 0))
-                # Severity wins: error > warning > ok-only > unknown.
-                if n_err > 0:
-                    dot_color = "#b91c1c"  # red
-                    tip = (f"{n_err} preflight error"
-                           f"{'' if n_err == 1 else 's'}"
-                           + (f", {n_warn} warning"
-                              f"{'' if n_warn == 1 else 's'}"
-                              if n_warn else ""))
-                elif n_warn > 0:
-                    dot_color = "#b45309"  # amber
-                    tip = (f"{n_warn} preflight warning"
-                           f"{'' if n_warn == 1 else 's'}")
-                else:
-                    dot_color = "#166534"  # green
-                    tip = "preflight: clean"
-                item.setText(f"●  {raw_name}")
-                item.setForeground(QColor(dot_color))
-                # Keep the existing tooltip if there was one + append
-                # preflight info on a new line so users hovering for
-                # device meta don't lose context.
-                existing_tip = item.toolTip()
-                if existing_tip and "preflight" not in existing_tip.lower():
-                    item.setToolTip(f"{existing_tip}\nPreflight: {tip}")
-                else:
-                    item.setToolTip(f"Preflight: {tip}")
+                found = by_device.get(item.text().strip()) if self._device_in_row(row) in its_own else None
+                errors, warnings = (int((found or {}).get(kind, 0)) for kind in ("error", "warning"))
+                colour = ("#b91c1c" if errors else "#b45309" if warnings else "#166534") if found else ""
+                tip = ", ".join(f"{count} {kind}{'' if count == 1 else 's'}"
+                                for count, kind in ((errors, "error"), (warnings, "warning")) if count) or "clean"
+                item.setIcon(_dot(colour) if colour else QIcon())
+                item.setData(Qt.ForegroundRole, QColor(colour) if colour else None)
+                other = [line for line in item.toolTip().split("\n") if line and not line.startswith("Preflight: ")]
+                item.setToolTip("\n".join(other + ([f"Preflight: {tip}"] if colour else [])))
             self._show_changed_names()
-        except Exception:
-            # Painter is purely advisory — never let a colouring bug
-            # block the table from rendering.
-            pass
+        except Exception as exc:        # a colour is no reason to stop
+            logger.debug(f"[PREFLIGHT] dots: {exc}")
 
     def _port_key(self, item):
         """"TG 0 - ens1" for a port in the server tree, "" for a server."""
@@ -9673,8 +9668,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
             except RuntimeError:
                 # Worker already deleted, ignore
                 pass
@@ -10107,9 +10100,6 @@ class DevicesTab(QWidget):
         worker.start()
         loop.exec_()
         worker.wait()
-        # Release the thread resource immediately rather than relying
-        # on Python GC. Matches the _post_traffic_async pattern.
-        worker.deleteLater()
 
         # Adapt back to a fake-Response-style local: existing code below
         # uses `response.status_code` and `response.json()`. If the
@@ -10293,6 +10283,7 @@ class DevicesTab(QWidget):
                     "ipv6_resolved": ipv6_resolved,
                     "gateway_resolved": gateway_resolved,
                     "needs_retry": False,
+                    "known": True,
                 }
             else:
                 if response.status_code == 404:
@@ -10389,8 +10380,6 @@ class DevicesTab(QWidget):
                     if worker.isRunning():
                         worker.quit()
                         worker.wait(100)
-                    if not worker.isRunning():
-                        worker.deleteLater()
                 except RuntimeError:
                     # Worker already deleted, ignore
                     pass
@@ -10442,8 +10431,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
             except RuntimeError:
                 # Worker already deleted, ignore
                 pass
@@ -10601,8 +10588,6 @@ class DevicesTab(QWidget):
                     if worker.isRunning():
                         worker.quit()
                         worker.wait(100)
-                    if not worker.isRunning():
-                        worker.deleteLater()
                 except RuntimeError:
                     # Worker already deleted, ignore
                     pass
@@ -10932,8 +10917,6 @@ class DevicesTab(QWidget):
                     if worker.isRunning():
                         worker.quit()
                         worker.wait(100)
-                    if not worker.isRunning():
-                        worker.deleteLater()
                 except RuntimeError:
                     # Worker already deleted, ignore
                     pass
@@ -11003,8 +10986,6 @@ class DevicesTab(QWidget):
                 if worker.isRunning():
                     worker.quit()
                     worker.wait(100)
-                if not worker.isRunning():
-                    worker.deleteLater()
             except RuntimeError:
                 # Worker already deleted, ignore
                 pass
@@ -11015,20 +10996,14 @@ class DevicesTab(QWidget):
         """Clean up timers and worker threads before application exit."""
         logger.info("Cleaning up all worker threads...")
 
-        # SSE worker first — its stop() forcibly closes the in-flight
-        # response, unblocking iter_lines() in milliseconds. Without
-        # this the GUI close could hang up to heartbeat_interval (15s).
-        try:
-            if self._sse_worker is not None:
-                logger.info("Stopping devices-tab SSE worker...")
-                try:
-                    self._sse_worker.stop()
-                    if self._sse_worker.isRunning():
-                        self._sse_worker.wait(1500)
-                except RuntimeError:
-                    pass
-        except Exception as exc:
-            logger.debug(f"SSE worker shutdown failed: {exc}")
+        # The followers of the live events first. stop() ends the read that is
+        # under way, else the close could hang until the next heartbeat (15s).
+        followers = list(self._sse_workers.values())
+        for worker in followers:
+            worker.stop()
+        give_up = time.monotonic() + 1.5
+        for worker in followers:
+            worker.wait(max(0, int((give_up - time.monotonic()) * 1000)))
 
         timer_attrs = [
             "status_timer",
@@ -11046,36 +11021,24 @@ class DevicesTab(QWidget):
                 except Exception as exc:
                     logger.error(f"Failed to stop {attr}: {exc}")
 
-        def _stop_worker(attr_name):
-            worker = getattr(self, attr_name, None)
-            if not worker:
-                return
-            logger.info(f"Stopping {attr_name}...")
+        def _stop(worker, name, milliseconds):
+            """One that a server keeps waiting goes on; its answer finds the
+            window closed. terminate() and deleteLater() crashed the client."""
             try:
                 if hasattr(worker, "stop"):
                     worker.stop()
                 if worker.isRunning():
-                    worker.quit()
-                    if not worker.wait(1000):
-                        logger.info(f"Force terminating {attr_name}...")
-                        worker.terminate()
-                        worker.wait(500)
-                
-                # Only deleteLater if thread is definitely stopped
-                if not worker.isRunning():
-                    worker.deleteLater()
-                else:
-                    logger.warning(f"WARNING: {attr_name} still running after cleanup attempt")
-            except RuntimeError:
-                # Worker already deleted, ignore
-                pass
+                    logger.info(f"Waiting for {name} to finish...")
+                    if not keep(worker).wait(milliseconds):
+                        logger.warning(f"{name} is still running")
             except Exception as exc:
-                logger.error(f"Error stopping {attr_name}: {exc}")
-            finally:
-                try:
-                    delattr(self, attr_name)
-                except Exception:
-                    pass
+                logger.error(f"Error stopping {name}: {exc}")
+
+        def _stop_worker(attr_name):
+            worker = getattr(self, attr_name, None)
+            if worker:
+                _stop(worker, attr_name, 1000)
+                delattr(self, attr_name)
 
         worker_attrs = [
             "arp_check_worker",
@@ -11090,64 +11053,9 @@ class DevicesTab(QWidget):
         for attr in worker_attrs:
             _stop_worker(attr)
 
-        # Also wait for protocol apply workers managed in handler lists
-        def _drain_worker_list(list_attr_name):
-            workers = getattr(self, list_attr_name, None)
-            if not workers:
-                return
-            try:
-                for w in list(workers):
-                    try:
-                        if hasattr(w, "isRunning") and w.isRunning():
-                            logger.info(f"Waiting for {list_attr_name} worker to finish...")
-                            w.quit()  # Request thread to stop
-                            if not w.wait(3000):
-                                logger.info(f"Force terminating {list_attr_name} worker...")
-                                w.terminate()
-                                w.wait(500)
-                        
-                        # Only deleteLater if thread is definitely stopped
-                        if not w.isRunning():
-                            w.deleteLater()
-                    except RuntimeError:
-                        # Worker might already be deleted, ignore
-                        continue
-                    except Exception as exc:
-                        logger.error(f"Error draining {list_attr_name} worker: {exc}")
-                # Clear the list
-                setattr(self, list_attr_name, [])
-            except Exception:
-                pass
+        for worker in getattr(self.ospf_handler, "_ospf_apply_workers", []):
+            _stop(worker, "OSPF Apply", 3000)
 
-        _drain_worker_list("_bgp_apply_workers")
-        _drain_worker_list("_ospf_apply_workers")
-        
-        # Also check OSPF handler for workers
-        if hasattr(self, "ospf_handler") and hasattr(self.ospf_handler, "_ospf_apply_workers"):
-            try:
-                ospf_workers = getattr(self.ospf_handler, "_ospf_apply_workers", [])
-                for w in list(ospf_workers):
-                    try:
-                        if hasattr(w, "isRunning") and w.isRunning():
-                            logger.info("Waiting for OSPF handler worker to finish...")
-                            w.quit()  # Request thread to stop
-                            if not w.wait(3000):
-                                logger.info("Force terminating OSPF handler worker...")
-                                w.terminate()
-                                w.wait(500)
-                        
-                        # Only deleteLater if thread is definitely stopped
-                        if not w.isRunning():
-                            w.deleteLater()
-                    except RuntimeError:
-                        # Worker already deleted, ignore
-                        pass
-                    except Exception as exc:
-                        logger.error(f"Error cleaning up OSPF handler worker: {exc}")
-                self.ospf_handler._ospf_apply_workers = []
-            except Exception as exc:
-                logger.error(f"Error cleaning up OSPF handler workers: {exc}")
-        
         if hasattr(self, "vxlan_handler"):
             try:
                 self.vxlan_handler.stop_monitoring()
@@ -11562,6 +11470,10 @@ class DevicesTab(QWidget):
                 self._show_toggle_failures(protocol, action, [], 0, left_out)
                 return
 
+        table = {"BGP": self.bgp_table, "OSPF": self.ospf_table}.get(protocol, self.isis_table)
+        if not agrees_to_all(self, table, protocol, devices_with_protocol, action.capitalize()):
+            return
+
         # v0.5.426 (audit stream-NN2): build the per-device POST jobs
         # list on the UI thread, then fire them from a background
         # QThread. Pre-fix the loop called `requests.post(timeout=10)`
@@ -11649,6 +11561,7 @@ class DevicesTab(QWidget):
                 _ok = 0
                 _failures = []
                 for _j in self._jobs:
+                    wait_for_turn([_j["payload"]])
                     try:
                         # v0.5.428: 10 s to connect, more to answer: a Start
                         # may have to create the container first.
@@ -12343,34 +12256,36 @@ class _DeviceStateHistoryDialog(QDialog):
         tbl = getattr(tab, "_history_table", None)
         if tbl is None:
             return
-        tbl.setRowCount(0)
         url = (
             f"{self._server_url}/api/device/database/devices/"
             f"{self._device_id}/history/{proto}?limit=50"
         )
-        # Modal dialog → blocking is acceptable, but the timeout must
-        # be short enough that 5 sequential tab-switches don't lock
-        # the user out for half a minute on a slow server.
-        try:
-            r = requests.get(url, timeout=3)
+
+        def ask():
+            r = requests.get(url, timeout=10)
             if r.status_code != 200:
-                tbl.setRowCount(1)
-                tbl.setItem(0, 0, QTableWidgetItem(f"HTTP {r.status_code}"))
-                return
-            rows = (r.json() or {}).get("history") or []
-        except Exception as exc:
-            tbl.setRowCount(1)
-            tbl.setItem(0, 0, QTableWidgetItem(f"error: {exc}"))
-            return
+                raise ValueError(response_reason(r))
+            return (r.json() or {}).get("history") or []
 
-        if not rows:
-            tbl.setRowCount(1)
-            item = QTableWidgetItem("(no transitions recorded yet)")
-            item.setForeground(QColor("#888"))
-            tbl.setItem(0, 0, item)
-            tbl.setSpan(0, 0, 1, 3)
-            return
+        self._say_in(tbl, "Loading…")
+        in_background(self, ask, lambda rows, error: self._show_history(
+            tbl, rows, request_error_reason(error) if error else ""))
 
+    @staticmethod
+    def _say_in(tbl, text):
+        """One grey line in place of the rows."""
+        tbl.setRowCount(0)
+        tbl.setRowCount(1)
+        item = QTableWidgetItem(text)
+        item.setForeground(QColor("#888"))
+        tbl.setItem(0, 0, item)
+        tbl.setSpan(0, 0, 1, 3)
+
+    def _show_history(self, tbl, rows, problem):
+        if problem or not rows:
+            self._say_in(tbl, problem and f"Could not be loaded: {problem}" or "(no transitions recorded yet)")
+            return
+        tbl.clearSpans()
         tbl.setRowCount(len(rows))
         for i, row in enumerate(rows):
             ts = str(row.get("timestamp", ""))[:19].replace("T", " ")

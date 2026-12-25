@@ -47,6 +47,7 @@ def edits(device: dict) -> int:
 
 def applied(device: dict, protocol: str, families=BOTH) -> None:
     """The server has these address families of `protocol` as they are here."""
+    device["_applied_at"] = time.time()         # as in apply_ended()
     before = _parts(device)
     left = before - {f"{protocol}/{af}" for af in families}
     if left:

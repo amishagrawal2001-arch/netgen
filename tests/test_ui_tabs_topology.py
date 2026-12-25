@@ -189,7 +189,7 @@ def test_closing_the_window_does_not_wait_for_the_event_stream():
     out = run("""
     w.devices_tab._ensure_sse_worker()
     t = tab("Topology"); wait(lambda: len(LIVE[0].readers) == 2); pump(.2)
-    workers = [t._sse_worker, w.devices_tab._sse_worker]
+    workers = [t._sse_worker, w.devices_tab._sse_workers[SERVERS[0].url]]
     start = time.monotonic(); w.close(); took = time.monotonic() - start
     say(readers=len(workers), took=took,
         running=[x.isRunning() for x in workers])

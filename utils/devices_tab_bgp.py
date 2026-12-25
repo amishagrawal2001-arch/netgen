@@ -14,8 +14,10 @@ import requests
 import logging
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
+from utils.devices_tab_background import in_background, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.pending_apply import applied as edits_applied, edited, edits
+from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, protocol_errors, request_error_reason, response_reason)
 logger = logging.getLogger(__name__)
@@ -369,11 +371,10 @@ def selected_families(table, family_column):
 def delete_rows(tab, protocol, targets, delete_one):
     """v0.5.428: Delete took the first selected row only and said nothing of
     the others. ``delete_one(*target, box)`` for each: (device id, address
-    family or "" for all of it, ...)."""
+    family or "" for all of it, ...). When a server has to be asked it returns
+    (device id, ask, tell): ask() runs in a thread, ``tell(*answer)`` follows
+    in the window's one."""
     targets = list(dict.fromkeys(targets))
-    if len(targets) == 1:
-        delete_one(*targets[0], QMessageBox)
-        return
     def shown_name(device_id):
         device = tab._find_device(device_id)
         return device.get("Device Name") if device else device_id
@@ -381,41 +382,67 @@ def delete_rows(tab, protocol, targets, delete_one):
                       for device, *what in targets[:15])
     if len(targets) > 15:
         shown += f"\n… and {len(targets) - 15} more"
-    if QMessageBox.question(
+    if len(targets) > 1 and QMessageBox.question(
             tab, "Confirm Deletion", f"Delete {protocol} of these {len(targets)}?\n\n{shown}",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
         return
-    notes = _DeleteNotes()
-    for target in targets:
-        delete_one(*target, notes)
-    from widgets.devices_tab import MultiDeviceResultsDialog
-    failed = sum(line.startswith("❌") for line in notes.lines)
-    summary = f"{len(targets) - failed} of {len(targets)} done." if failed else f"All {len(targets)} done."
-    MultiDeviceResultsDialog(f"Delete {protocol}", summary, notes.lines, tab).exec_()
+    boxes = [_DeleteNotes() for _ in targets] if len(targets) > 1 else [QMessageBox]
+    jobs = [job for target, box in zip(targets, boxes) if (job := delete_one(*target, box))]
+
+    def tell(answers):
+        for (_id, _ask, tell_one), answer in zip(jobs, answers):
+            tell_one(*answer)
+        if len(targets) == 1:
+            return
+        from widgets.devices_tab import MultiDeviceResultsDialog
+        lines = [line for notes in boxes for line in notes.lines]
+        failed = sum(line.startswith("❌") for line in lines)
+        summary = f"{len(targets) - failed} of {len(targets)} done." if failed else f"All {len(targets)} done."
+        MultiDeviceResultsDialog(f"Delete {protocol}", summary, lines, tab).exec_()
+
+    if not jobs:
+        tell([])
+        return
+    names = ", ".join(shown_name(device_id) for device_id, *_ in jobs[:3]) + (", …" if len(jobs) > 3 else "")
+    in_background(
+        tab, lambda: [ask() for _id, ask, _tell in jobs],
+        lambda answers, _error: lambda: tell(answers),
+        doing=f"Deleting {protocol} of {names} on the server…",
+        devices=[device_id for device_id, *_ in jobs])
 
 
 def delete_protocol(tab, protocol, device, update_table, box=None):
-    """Delete all of `protocol`, once the user agreed: ask the server that runs
-    the device, mark it for removal here, and say what happened."""
+    """Delete all of `protocol`, once the user agreed: mark it for removal
+    here, and say what happened. For delete_rows() to ask the server that runs
+    the device."""
     box = box or QMessageBox
-    name = device.get("Device Name", "")
-    outcome, reason = "local", ""
+    device_id = device.get("device_id")
     server_url = tab.isis_handler._isis_server_url(device, tab.get_server_url(silent=True))
-    if device.get("device_id") and server_url:
-        outcome, reason = ask_server_to_remove(server_url, protocol, device["device_id"], 10)
 
     store_protocol_config(device, protocol, {"_marked_for_removal": True})
     update_table()
     if hasattr(tab.main_window, "save_session"):
         tab.main_window.save_session()
 
-    apply = f"'Apply {protocol} Configuration'"
+    if not (device_id and server_url):
+        _tell_deleted(tab, protocol, device, box, "local", "")
+        return None
+    return (device_id, lambda: ask_server_to_remove(server_url, protocol, device_id, 10),
+            lambda outcome, reason: _tell_deleted(
+                tab, protocol, tab._find_device(device_id) or device, box, outcome, reason))
+
+
+def _tell_deleted(tab, protocol, device, box, outcome, reason):
+    """Say what the server did about a Delete."""
+    name, apply = device.get("Device Name", ""), f"'Apply {protocol} Configuration'"
+    # Not when it was added again while the server was asked
+    marked = is_pending_removal(device, protocol)
     if outcome == "failed":
         box.warning(
             tab, f"{protocol} Not Removed from Server",
             f"Could not remove {protocol} for '{name}' from the server:\n{reason}\n\n"
-            f"{protocol} may still be running there. It is marked for removal: "
-            f"click {apply} to try again.")
+            f"{protocol} may still be running there."
+            + (f" It is marked for removal: click {apply} to try again." if marked else ""))
     elif outcome == "local":
         missing_tg = tab.isis_handler._isis_missing_tg(device)
         if missing_tg:
@@ -432,8 +459,8 @@ def delete_protocol(tab, protocol, device, update_table, box=None):
                 else "is already gone from the server")
         box.information(
             tab, f"{protocol} Configuration Removed from Server",
-            f"{protocol} for '{name}' {done}.\n\n"
-            f"Click {apply} to finish removing it from this client.")
+            f"{protocol} for '{name}' {done}."
+            + (f"\n\nClick {apply} to finish removing it from this client." if marked else ""))
 
 
 def remove_protocol_from_devices(tab, protocol, devices, server_url):
@@ -441,6 +468,7 @@ def remove_protocol_from_devices(tab, protocol, devices, server_url):
     "failed_count"}. A device whose server did not confirm stays pending, so
     the next Apply tries again. No Qt calls: runs in the Apply workers."""
     results, success_count, failed_count = [], 0, 0
+    wait_for_turn(devices)
     for device in devices:
         name, device_id = device.get("Device Name", "Unknown"), device.get("device_id")
         own_url = tab.isis_handler._isis_server_url(device, server_url)
@@ -493,9 +521,9 @@ def split_apply(tab, table, protocol, type_column):
     return to_apply, to_remove, selected
 
 
-def agrees_to_all(tab, table, protocol, devices):
-    """No row is selected, and Apply goes to every device: ask once, unless
-    that is only one."""
+def agrees_to_all(tab, table, protocol, devices, verb="Apply"):
+    """No row is selected, and Apply, Start or Stop goes to every device: ask
+    once, unless that is only one."""
     if len(devices) < 2 or table.selectedIndexes():
         return True
     servers = {}
@@ -503,10 +531,11 @@ def agrees_to_all(tab, table, protocol, devices):
         servers[str(device.get("Interface") or "").partition(" - ")[0]] = tab._server_of(device)
     where = "".join(f"\n• {name} ({url or 'not in this client'})"
                     for name, url in servers.items()) if len(servers) > 1 else ""
+    what = "Apply to" if verb == "Apply" else f"{verb} {protocol} on"
     return QMessageBox.question(
-        tab, f"Apply {protocol}",
-        f"Apply to all {len(devices)} devices?" + (f"\n\nThey are on these servers:{where}" if where else "")
-        + "\n\nNo row is selected. To apply only some, answer No and select their rows first.",
+        tab, f"{verb} {protocol}",
+        f"{what} all {len(devices)} devices?" + (f"\n\nThey are on these servers:{where}" if where else "")
+        + f"\n\nNo row is selected. To {verb.lower()} only some, answer No and select their rows first.",
         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
 
@@ -2118,7 +2147,7 @@ class BGPHandler:
         if reply != QMessageBox.Yes:
             return
 
-        delete_protocol(self.parent, "BGP", device_info, self.parent.update_bgp_table, box)
+        return delete_protocol(self.parent, "BGP", device_info, self.parent.update_bgp_table, box)
 
 
     def on_bgp_table_cell_changed(self, row, column):
@@ -2417,6 +2446,7 @@ class BGPHandler:
                     logger.error(f"Failed to apply BGP for {device_name}: {reason}")
         
                 # Handle BGP application
+                wait_for_turn(self.devices_to_apply_bgp)
                 for device_info in self.devices_to_apply_bgp:
                     device_name = device_info.get("Device Name", "Unknown")
                     device_id = device_info.get("device_id")
@@ -2542,13 +2572,12 @@ class BGPHandler:
         
         # Create and start worker thread
         worker = ApplyBGPWorker(server_url, devices_to_apply_bgp, devices_to_remove_bgp, device_address_families, self)
-        # CRITICAL: Set parent to ensure proper cleanup
-        worker.setParent(self.parent)
+        keep(worker)
         worker.finished.connect(lambda results: self._on_bgp_apply_finished(results, progress))
         # No finished→deleteLater: destroys the C++ QThread mid-teardown
         # → "QThread: Destroyed while thread is still running" SIGABRT on
         # PyQt5 5.15.11 + Python 3.14. The _bgp_apply_workers list below
-        # plus the global keepalive registry own the lifetime instead.
+        # plus keep() own the lifetime instead.
         worker.start()
         
         # Store worker reference to prevent garbage collection

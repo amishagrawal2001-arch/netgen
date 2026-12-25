@@ -785,10 +785,11 @@ class AddDeviceDialog(QDialog):
         
         vxlan_udp_label = QLabel("VXLAN UDP:")
         self.vxlan_udp_increment_combo = QComboBox()
-        self.vxlan_udp_increment_combo.addItems(["+1", "+10", "+100"])
-        self.vxlan_udp_increment_combo.setCurrentIndex(0)  # Default to +1
+        self.vxlan_udp_increment_combo.addItems(["+0", "+1", "+10", "+100"])
+        self.vxlan_udp_increment_combo.setCurrentIndex(0)  # Default: the same for all
         self.vxlan_udp_increment_combo.setFixedWidth(70)
-        self.vxlan_udp_increment_combo.setToolTip("Increment step for UDP port (e.g., 4789, 4790, 4791...)")
+        self.vxlan_udp_increment_combo.setToolTip(
+            "Increment step for UDP port. +0: the same for all devices, as other VXLAN devices expect it (4789).")
         
         for row, *fields in (
             (increment_selection_row1,
@@ -2449,7 +2450,7 @@ class AddDeviceDialog(QDialog):
             self.vxlan_vni_increment_combo.currentIndex(),  # 0=+1, 1=+10, 2=+100, 3=+1000
             self.vxlan_local_octet_combo.currentIndex(),  # 0=4th, 1=3rd, 2=2nd, 3=1st
             self.vxlan_remote_octet_combo.currentIndex(),  # 0=4th, 1=3rd, 2=2nd, 3=1st
-            self.vxlan_udp_increment_combo.currentIndex()  # 0=+1, 1=+10, 2=+100
+            self.vxlan_udp_increment_combo.currentIndex()  # 0=+0, 1=+1, 2=+10, 3=+100
         )
 
     def get_vxlan_config(self):
@@ -3395,8 +3396,8 @@ class AddDeviceDialog(QDialog):
             if not self.increment_checkbox_vxlan.isChecked():
                 return (f"All {count} devices would use VNI {text_of(self.vxlan_vni_input)}. The server "
                         f"takes only one device for each VNI.\n\n"
-                        f"Tick VXLAN under Increment Options, which counts the VNI, the endpoints and "
-                        f"the UDP port up, or set Count to 1.")
+                        f"Tick VXLAN under Increment Options, which counts the VNI and the endpoints "
+                        f"up, or set Count to 1.")
             for label, text, step, last in (
                 ("VNI", text_of(self.vxlan_vni_input), self.vxlan_vni_increment_combo, 16777215),
                 ("VXLAN UDP port", text_of(self.vxlan_udp_port_input) or "4789",

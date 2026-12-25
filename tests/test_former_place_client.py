@@ -49,10 +49,8 @@ def reload(env, monkeypatch, on_answer=lambda: None, **cards):
 
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
-    # As in test_v05428_isis_client_failure_reports: a nested event loop would
-    # delete the tabs of earlier tests. The reload also waits for its thread.
-    monkeypatch.setattr("PyQt5.QtCore.QEventLoop", MagicMock)
     env.tab.reload_devices_from_server()
+    env.answered()
 
 
 @pytest.mark.parametrize("alone", [True, False])

@@ -1,0 +1,77 @@
+"""The threads of the Devices tab: one that is destroyed while it runs, or
+ended by force, takes the client with it."""
+import pytest
+
+pytest.importorskip("PyQt5")
+from tests.devices_window import run_devices  # noqa: E402
+
+DEVICES = '''
+has(SERVERS[0], *(row(n, protocols=["BGP", "OSPF", "IS-IS", "DHCP"], isis_config=ISIS, ospf_config=OSPF,
+                      dhcp_config={"mode": "server", "pool_names": {"primary": "lab"}},
+                      bgp_config=dict(BGP, bgp_neighbor_ipv4="10.0.1.254", bgp_neighbor_ipv6="")) for n in ("a1", "a2")))
+'''
+
+
+def test_no_thread_is_destroyed_by_qt_or_ended_by_force():
+    """Its Python object, which utils/qthread_keepalive holds, is its owner."""
+    out = run_devices('''
+import traceback
+from PyQt5.QtCore import QThread
+CALLS, RAN = [], set()
+def watched(name):
+    real = getattr(QThread, name)
+    def call(self, *args):
+        place = traceback.extract_stack()[-2]
+        CALLS.append(f"{name} in {os.path.basename(place.filename)}: {place.name}")
+        return real(self, *args)
+    setattr(QThread, name, call)
+for name in ("deleteLater", "setParent", "terminate"):
+    watched(name)
+started = QThread.start
+def start(self, *a):
+    RAN.add(type(self).__name__); return started(self, *a)
+QThread.start = start
+SERVERS[0].answers["/api/device/ping"] = {"success": True}
+SERVERS[0].answers["/api/device/dhcp/server/attach_pools"] = {}
+
+def do(what, n=1):
+    BOXES.clear(); what(); told(); pump(.2)
+for slug in ("bgp", "ospf", "isis"):
+    select("a1", getattr(d, f"{slug}_table")); do(getattr(d, f"apply_{slug}_configurations"))
+select("a1"); do(d.apply_selected_device_silent); do(d.apply_selected_device_silent)
+select("a1"); do(d.ping_selected_device)
+d.dhcp_handler.refresh_dhcp_status(); pump(.5)
+d.dhcp_handler._populate_dhcp_table([{"device_id": "a1", "device_name": "a1", "mode": "server"}], SERVERS[0].url)
+d.dhcp_table.selectRow(0); do(d.dhcp_handler.apply_dhcp_pools)
+d.reload_devices_from_server(); pump(.5)
+d.refresh_arp_selected_device(); pump(1)
+QMessageBox.exec_ = lambda box: QMessageBox.Save
+w.close(); pump(.3)
+say(calls=sorted({c for c in CALLS if "devices_tab" in c}), ran=sorted(RAN))
+''', DEVICES)
+    assert out["calls"] == []
+    assert {"ApplyBGPWorker", "ApplyOSPFWorker", "ApplyISISWorker", "MultiDeviceApplyWorker", "PingWorker",
+            "RefreshDHCPWorker", "DHCPPoolPostWorker"} <= set(out["ran"])
+
+
+@pytest.mark.parametrize("deletes", [False, True])
+def test_the_client_can_be_closed_while_a_device_is_applied(deletes):
+    """run_client() fails when the client crashes, or does not end. With
+    `deletes` the Apply waits for a Delete that is still under way: it is not
+    sent any more."""
+    out = run_devices(f"deletes = {deletes}" + '''
+import gc
+def slow(r):
+    time.sleep(3); return {"status": "ok"}
+SERVERS[0].answers[("POST", "/api/bgp/cleanup" if deletes else "/api/device/apply")] = slow
+QMessageBox.exec_ = lambda box: QMessageBox.Save        # unsaved work
+if deletes:
+    select("a1", d.bgp_table); d.delete_bgp_button.click(); pump(.1)
+select("a1"); d.apply_selected_device_silent(); pump(.2)
+start = time.monotonic(); QTimer.singleShot(0, w.close); app.exec_()
+say(took=time.monotonic() - start, sent=[p for p, _ in posts(SERVERS[0]) if "force-check" not in p])
+sys.stdout.flush()
+del w, d; gc.collect(); sys.exit(0)
+''', DEVICES)
+    assert out["took"] < 2.5
+    assert out["sent"] == ["/api/bgp/cleanup" if deletes else "/api/device/apply"]

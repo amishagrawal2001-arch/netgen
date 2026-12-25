@@ -111,7 +111,7 @@ def test_u_client_10_attach_gateway_override_prefill_and_clear():
     assert "self.gateway_override_edit.setText(_current_gw)" in src
     assert "_clear_btn = QPushButton(\"Clear\")" in src
     # And the caller passes the device dict.
-    assert "device=metadata.get(\"entry\") or device_data" in src
+    assert "device=metadata.get(\"entry\")," in src
 
 
 # --- P client-12: refresh errors surface via status bar ------------------

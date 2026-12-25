@@ -8,6 +8,9 @@ from PyQt5.QtCore import QRegExp
 from PyQt5.QtGui import QIntValidator, QRegExpValidator
 from PyQt5.QtCore import Qt
 
+from utils.address_increment import can_be_an_address, increment_ipv4, increment_ipv6
+from widgets.scroll_body import scroll_body
+
 logger = logging.getLogger(__name__)
 
 
@@ -17,15 +20,13 @@ class AddBgpDialog(QDialog):
         self.edit_mode = edit_mode
         title = f"Edit BGP Configuration - {device_name}" if edit_mode else f"Add BGP Configuration - {device_name}"
         self.setWindowTitle(title)
-        self.setMinimumSize(600, 700)
-        self.resize(600, 700)
         self.device_name = device_name
         self.device_ipv4 = device_ipv4
         self.device_ipv6 = device_ipv6
         self.gateway_ipv4 = gateway_ipv4
         self.gateway_ipv6 = gateway_ipv6
         
-        self.layout = QVBoxLayout()
+        self.rows = QVBoxLayout(self)
         self.setup_bgp_form()
         
         self.button_box = QDialogButtonBox()
@@ -36,8 +37,8 @@ class AddBgpDialog(QDialog):
         self.ok_button.clicked.connect(self.accept)
         self.cancel_button.clicked.connect(self.reject)
         
-        self.layout.addWidget(self.button_box)
-        self.setLayout(self.layout)
+        self.rows.addWidget(self.button_box)
+        scroll_body(self)
 
     def setup_bgp_form(self):
         """Setup BGP configuration form."""
@@ -206,7 +207,7 @@ class AddBgpDialog(QDialog):
         self.ipv4_enabled.toggled.connect(self.toggle_ipv4_section)
         self.ipv6_enabled.toggled.connect(self.toggle_ipv6_section)
         
-        self.layout.addWidget(form_widget)
+        self.rows.addWidget(form_widget)
 
     def toggle_ipv4_section(self, enabled):
         """Enable/disable IPv4 BGP configuration section."""
@@ -372,6 +373,21 @@ class AddBgpDialog(QDialog):
                     QMessageBox.warning(self, "Invalid IPv6 Source IP", "IPv6 BGP Source IP must be a valid IPv6 address.")
                     return False
 
+        for name, enabled, count, neighbors in (
+            ("IPv4", self.ipv4_enabled, self.ipv4_increment_checkbox, self._generate_ipv4_neighbors),
+            ("IPv6", self.ipv6_enabled, self.ipv6_increment_checkbox, self._generate_ipv6_neighbors),
+        ):
+            if not (enabled.isChecked() and count.isChecked()):
+                continue
+            try:
+                problem = next((f"{address} is no address for a neighbor" for address in neighbors()
+                                if not can_be_an_address(address)), "")
+            except ValueError as exc:
+                problem = str(exc)
+            if problem:
+                QMessageBox.warning(self, f"{name} Increment", f"Too many {name} neighbors: {problem}.\n\n"
+                                    "Choose a lower Count, or count at another position.")
+                return False
         return True
 
     def _generate_ipv4_neighbors(self):
@@ -387,45 +403,8 @@ class AddBgpDialog(QDialog):
             logger.warning(f"Invalid base IPv4 address '{base_ip}', using default '192.168.0.2'")
             base_ip = "192.168.0.2"
         
-        count = self.ipv4_increment_count.value()
-        octet_choice = self.ipv4_octet_combo.currentText()
-        
-        # Determine which octet to increment
-        octet_index = {"1st Octet": 0, "2nd Octet": 1, "3rd Octet": 2, "Last Octet": 3}[octet_choice]
-        
-        try:
-            # Use ipaddress module for proper parsing
-            ipv4_obj = ipaddress.IPv4Address(base_ip)
-            ip_parts = str(ipv4_obj).split(".")
-            
-            neighbors = []
-            for i in range(count):
-                # Create a copy of the IP parts
-                current_parts = ip_parts.copy()
-                
-                # Increment the specified octet
-                current_octet = int(current_parts[octet_index])
-                new_octet = current_octet + i
-                
-                # Handle overflow (reset to 1 if it goes beyond 254)
-                if new_octet > 254:
-                    new_octet = (new_octet - 1) % 254 + 1
-                
-                current_parts[octet_index] = str(new_octet)
-                new_ip = ".".join(current_parts)
-                
-                # Validate the generated IP
-                try:
-                    ipaddress.IPv4Address(new_ip)
-                    neighbors.append(new_ip)
-                except ipaddress.AddressValueError:
-                    logger.warning(f"Generated invalid IPv4 address '{new_ip}', skipping")
-                    continue
-            
-            return neighbors
-        except (ValueError, IndexError, KeyError) as e:
-            logger.error(f"Error generating IPv4 neighbors: {e}")
-            return [base_ip]
+        place = self.ipv4_octet_combo.currentIndex()        # from the right
+        return [increment_ipv4(base_ip, i, place) for i in range(self.ipv4_increment_count.value())]
 
     def _generate_ipv6_neighbors(self):
         """Generate IPv6 neighbor IPs based on increment settings."""
@@ -440,46 +419,6 @@ class AddBgpDialog(QDialog):
             logger.warning(f"Invalid base IPv6 address '{base_ip}', using default '2001:db8::2'")
             base_ip = "2001:db8::2"
         
-        count = self.ipv6_increment_count.value()
-        segment_choice = self.ipv6_segment_combo.currentText()
-        
-        try:
-            # Parse IPv6 address - use ipaddress module for proper parsing
-            ipv6_obj = ipaddress.IPv6Address(base_ip)
-            # Convert to full format (8 segments, no compression)
-            full_ipv6 = ipv6_obj.exploded
-            segments = full_ipv6.split(":")
-            
-            # Determine which segment to increment
-            segment_index = {"2nd Segment": 1, "3rd Segment": 2, "4th Segment": 3, "Last Segment": -1}[segment_choice]
-            
-            neighbors = []
-            for i in range(count):
-                # Create a copy of the segments
-                current_segments = segments.copy()
-                
-                # Increment the specified segment
-                current_segment = int(current_segments[segment_index], 16)
-                new_segment = current_segment + i
-                
-                # Handle overflow (reset to 1 if it goes beyond FFFF)
-                if new_segment > 0xFFFF:
-                    new_segment = (new_segment - 1) % 0xFFFF + 1
-                
-                current_segments[segment_index] = f"{new_segment:04x}"
-                
-                # Reconstruct IPv6 address and compress it
-                ipv6_full = ":".join(current_segments)
-                try:
-                    # Use ipaddress module to properly compress the address
-                    ipv6_obj = ipaddress.IPv6Address(ipv6_full)
-                    ipv6_compressed = ipv6_obj.compressed
-                    neighbors.append(ipv6_compressed)
-                except ipaddress.AddressValueError:
-                    # Fallback to full format if compression fails
-                    neighbors.append(ipv6_full)
-            
-            return neighbors
-        except (ValueError, IndexError, KeyError) as e:
-            logger.error(f"Error generating IPv6 neighbors: {e}")
-            return [base_ip]
+        place = {"Last Segment": 0, "4th Segment": 4, "3rd Segment": 5, "2nd Segment": 6}[
+            self.ipv6_segment_combo.currentText()]      # from the right
+        return [increment_ipv6(base_ip, i, place) for i in range(self.ipv6_increment_count.value())]

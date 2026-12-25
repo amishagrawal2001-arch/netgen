@@ -17,8 +17,10 @@ d = ManageRoutePoolsDialog(w, pools("abcd"), SERVERS[0].url)
 d.show(); pump(.1)
 def names(dialog):
     return [p["name"] for p in dialog.route_pools]
+def ready(dialog):
+    return wait(dialog.save_button.isEnabled)
 def remove(table, column, row):
-    table.cellWidget(row, column).click(); pump(.1)
+    table.cellWidget(row, column).click(); pump(.1); ready(d)
 """
 
 
@@ -52,7 +54,7 @@ say(left=names(o), rows=rows(o.attached_table))
 def test_save_takes_along_what_is_typed_in():
     """It said "No route pools to save", or closed the dialog without it."""
     out = run_client(DIALOG + """
-d = ManageRoutePoolsDialog(w, None, SERVERS[0].url); d.show()
+d = ManageRoutePoolsDialog(w, None, SERVERS[0].url); d.show(); ready(d)
 d.pool_name_input.setText("customers"); d.subnet_input.setText("not a subnet")
 d.save_both_local_and_database()
 say(refused=[b[1] for b in BOXES], open=d.isVisible(), posted=asked("POST"))
@@ -60,7 +62,7 @@ BOXES.clear()
 d.subnet_input.setText("198.51.100.0/24")
 d.save_both_local_and_database(); wait(lambda: not d.isVisible())
 say(sent=[a[2]["name"] for a in asked("POST")], left=names(d), said=[b[1] for b in BOXES], closed=not d.isVisible())
-d = ManageRoutePoolsDialog(w, None, SERVERS[0].url); BOXES.clear()
+d = ManageRoutePoolsDialog(w, None, SERVERS[0].url); ready(d); BOXES.clear()
 d.save_both_local_and_database()
 say(empty=[b[1] for b in BOXES])
 """)
