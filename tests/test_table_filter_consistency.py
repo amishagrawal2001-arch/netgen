@@ -102,11 +102,11 @@ def test_devices_filter_inlines_onto_preflight_bar(devices_src):
         "Devices tab no longer inlines its filter onto the preflight "
         "bar — vertical squeeze will return"
     )
-    # The fallback standalone-row path is intentionally kept as
-    # defensive guard (only fires when preflight bar fails to
-    # construct); pin its presence so it survives refactors.
-    assert "filter_row = QHBoxLayout()" in devices_src, (
-        "Devices fallback standalone filter row removed — preflight "
+    # Without the preflight bar (it failed to construct) the filter is
+    # beside the sub-tabs on its own; pin its presence so it survives
+    # refactors.
+    assert "self.put_beside_tabs(self.devices_subtab, self._device_filter_input)" in devices_src, (
+        "Devices fallback for the filter removed — preflight "
         "bar construction failure now leaves Devices with no filter"
     )
 

@@ -36,45 +36,67 @@ from PyQt5.QtWidgets import (
 )
 
 
+def make_filter_field(placeholder: str, tooltip: str = "") -> QLineEdit:
+    """The filter field that all tables have."""
+    edit = QLineEdit()
+    edit.setPlaceholderText(placeholder)
+    edit.setClearButtonEnabled(True)
+    edit.setFixedHeight(22)
+    edit.setMinimumWidth(90)
+    edit.setMaximumWidth(320)
+    edit.setStyleSheet(
+        "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px;"
+        "  padding: 0 6px; font-size: 12px; background: #ffffff;"
+        "  color: #111827; }"
+        "QLineEdit:focus { border-color: #2563eb; }"
+    )
+    if tooltip:
+        edit.setToolTip(tooltip)
+    return edit
+
+
+def make_filter_line(
+    placeholder: str, tooltip: str = "", *, right: bool = False,
+) -> Tuple[QWidget, QLineEdit]:
+    """'Filter: <input>' as a line for above a table, at its left or right
+    end. The field gets what room there is, up to its largest width."""
+    line = QWidget()
+    row = QHBoxLayout(line)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(6)
+    label = QLabel("Filter:")
+    label.setStyleSheet("color: #6b7280; font-size: 11px;")
+    edit = make_filter_field(placeholder, tooltip)
+    if right:
+        row.addStretch(0)
+    row.addWidget(label)
+    row.addWidget(edit, 1)
+    if not right:
+        row.addStretch(0)
+    return line, edit
+
+
 def make_table_filter_row(
     *,
     table: QTableWidget,
     columns: Iterable[str],
     placeholder: str,
     tooltip: str = "",
-) -> Tuple[QHBoxLayout, QLineEdit]:
-    """Build a 'Filter: <input>' QHBoxLayout to sit ABOVE ``table``.
+) -> Tuple[QWidget, QLineEdit]:
+    """Build a 'Filter: <input>' line for the end of the sub-tab line above
+    ``table``.
 
     :param table: the QTableWidget whose rows the filter should hide.
     :param columns: header texts of the columns to substring-match
         against. Resolved at apply time so column reorders survive.
     :param placeholder: greyed-out hint text inside the input.
     :param tooltip: optional hover tooltip on the input.
-    :returns: (row_layout, line_edit). Add ``row_layout`` to the
-        parent QVBoxLayout before adding the table. The host should
+    :returns: (line, line_edit). The host should
         keep the returned QLineEdit reachable (e.g. as
         ``self._<name>_filter_input``) so it can re-apply the filter
         after a rebuild via ``line_edit.apply_filter()``.
     """
-    row = QHBoxLayout()
-    row.setContentsMargins(0, 0, 0, 0)
-    row.setSpacing(6)
-
-    lbl = QLabel("Filter:")
-    lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
-
-    edit = QLineEdit()
-    edit.setPlaceholderText(placeholder)
-    edit.setClearButtonEnabled(True)
-    edit.setFixedHeight(22)
-    edit.setMaximumWidth(320)
-    edit.setStyleSheet(
-        "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px;"
-        "  padding: 0 6px; font-size: 12px; background: #ffffff; }"
-        "QLineEdit:focus { border-color: #2563eb; }"
-    )
-    if tooltip:
-        edit.setToolTip(tooltip)
+    line, edit = make_filter_line(placeholder, tooltip, right=True)
 
     wanted = set(columns)
 
@@ -129,10 +151,7 @@ def make_table_filter_row(
     # it after a periodic rebuild without holding a separate reference.
     edit.apply_filter = _apply  # type: ignore[attr-defined]
 
-    row.addWidget(lbl)
-    row.addWidget(edit)
-    row.addStretch(1)
-    return row, edit
+    return line, edit
 
 
 def reapply_filter(line_edit: QLineEdit) -> None:

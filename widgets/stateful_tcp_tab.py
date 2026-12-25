@@ -50,6 +50,7 @@ from PyQt5.QtWidgets import (
 #   * FilterOverlay — centred "No sessions" placeholder when the
 #     table is empty (otherwise blank table is ambiguous: empty,
 #     loading, or broken?).
+from utils.table_look import add_line, set_table_look
 from utils.table_sort_state import capture_sort_state, restore_sort_state
 from widgets.l2_emulation_tab import (
     FilterOverlay, StatusLine, _FitScroll, _FitStack,
@@ -748,7 +749,7 @@ class StatefulTcpTab(QWidget):
             "border: 1px solid #e5e7eb; border-bottom: none; }"
         )
         bar = QHBoxLayout(action_bar)
-        bar.setContentsMargins(6, 4, 6, 4)
+        bar.setContentsMargins(6, 0, 6, 0)
         bar.setSpacing(6)
 
         _BTN_H = 24
@@ -824,7 +825,7 @@ class StatefulTcpTab(QWidget):
         self._set_count_chip(0, 0)
         bar.addWidget(self._count_chip)
 
-        outer.addWidget(action_bar)
+        add_line(outer, action_bar)
 
         # ── Session table ─────────────────────────────────────────────
         self._table = QTableWidget(0, len(self.COLUMNS))
@@ -833,8 +834,7 @@ class StatefulTcpTab(QWidget):
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setSelectionMode(QTableWidget.ExtendedSelection)
-        self._table.verticalHeader().setDefaultSectionSize(24)
-        self._table.horizontalHeader().setHighlightSections(False)
+        set_table_look(self._table)
         # Qt starts with 0, as if the user had sorted by Status.
         self._table.horizontalHeader().setSortIndicator(-1, Qt.AscendingOrder)
         # No wider than these texts need: the Stop button and the last error

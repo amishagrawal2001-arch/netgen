@@ -44,6 +44,7 @@ from PyQt5.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
+from utils.table_look import add_line, set_table_look
 from widgets.empty_state_overlay import EmptyStateOverlay
 
 
@@ -2076,7 +2077,7 @@ class L2EmulationTab(QWidget):
             "border: 1px solid #e5e7eb; border-bottom: none; }"
         )
         bar = QHBoxLayout(action_bar)
-        bar.setContentsMargins(6, 4, 6, 4)
+        bar.setContentsMargins(6, 0, 6, 0)
         bar.setSpacing(6)
 
         _BTN_H = 24
@@ -2130,6 +2131,7 @@ class L2EmulationTab(QWidget):
 
         self._find_box = QCheckBox("Find peers")
         self._find_box.setChecked(True)
+        self._find_box.setStyleSheet("color: #334155;")  # the line is light
         self._find_box.setToolTip(
             "The server listens on its network cards and on every port with "
             "an emulation, and the table shows the devices it hears: LLDP, "
@@ -2174,29 +2176,22 @@ class L2EmulationTab(QWidget):
         self._set_count_chip(0, 0)
         bar.addWidget(self._count_chip)
 
-        outer.addWidget(action_bar)
+        add_line(outer, action_bar)
 
         # ── Session table ─────────────────────────────────────────────
-        # Plain default Qt table chrome, matching the Devices / BGP /
-        # OSPF / IS-IS tables. Compact row height; rich cell content
-        # (status pill, protocol badge, formatted counters) is applied
-        # per-item in _render_sessions.
+        # Rich cell content (status pill, protocol badge, formatted
+        # counters) is applied per-item in _render_sessions.
         self._table = QTableWidget(0, len(self.COLUMNS))
         self._table.setHorizontalHeaderLabels(self.COLUMNS)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setSelectionMode(QTableWidget.ExtendedSelection)
-        # Show the row-number gutter like every other data table in the
-        # app (Devices / Streams / BGP / OSPF / IS-IS / DHCP / VXLAN) — the
-        # L2 table used to be the lone outlier that hid it. Rows stay
-        # compact (24px).
-        self._table.verticalHeader().setDefaultSectionSize(26)
+        set_table_look(self._table)
         self._table.verticalHeader().hide()     # the row numbers say nothing
         # Wrapped, a name was cut at its first hyphen: "tor-…".
         self._table.setWordWrap(False)
         self._table.setAlternatingRowColors(True)
         head = self._table.horizontalHeader()
-        head.setHighlightSections(False)
         # What these need depends on the size of the text; the rest is for
         # "Peer state".
         need = self.fontMetrics().horizontalAdvance

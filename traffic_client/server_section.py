@@ -18,6 +18,7 @@ from PyQt5.QtCore import Qt, QSize, QTimer
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
 from utils.stream_ports import rx_of, why_no_loss
+from utils.table_look import ROW_HEIGHT, add_line, set_table_look
 
 
 class _AddressDelegate(QStyledItemDelegate):
@@ -157,9 +158,11 @@ class TrafficGenClientServerSection():
         layout.setContentsMargins(2, 2, 2, 2)
 
         # Server Tree Section
+        add_line(layout, QWidget())
+
         self.server_tree = QTreeWidget()
         self.server_tree.setColumnCount(3)
-        self.server_tree.setHeaderLabels(["TG ID/Interface", "Server Address", "Select"])
+        self.server_tree.setHeaderLabels(["TG ID/Interface", "Address", "Select"])
 
         # Set header resize modes
         header = self.server_tree.header()
@@ -168,10 +171,7 @@ class TrafficGenClientServerSection():
         header.setSectionResizeMode(2, QHeaderView.Fixed)  # Selected - fixed width
         header.setMinimumSectionSize(30)  # Allow columns to be as small as 30px (for checkbox visibility)
         
-        # Improve header styling for better visual hierarchy
-        header.setDefaultSectionSize(28)  # Header height (slightly increased for better visibility)
         header.setStretchLastSection(False)
-        header.setHighlightSections(False)  # Don't highlight header sections on click
 
         # Enable extended selection for multiple ports using Ctrl/Command
         self.server_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -185,53 +185,28 @@ class TrafficGenClientServerSection():
         # Improved selection behavior
         self.server_tree.setSelectionBehavior(QAbstractItemView.SelectRows)  # Select entire rows
         
-        # Visual styling — bumped for visibility:
-        # - tree font 11px → 13px, item min-height 20→24, padding 2/4 → 4/8
-        # - header bg/contrast strengthened to match the stats dock so the
-        #   server pane and stats dock feel like one cohesive UI
-        # - selected-row blue (#5b7fa8) → brighter (#2563eb) to make the
-        #   active port unambiguous when scanning multiple TGs
-        self.server_tree.setStyleSheet("""
-            QTreeWidget {
+        set_table_look(self.server_tree, f"""
+            QTreeWidget {{
                 background-color: #ffffff;
                 alternate-background-color: #f5f7fa;
-                border: none;
                 font-size: 13px;
                 outline: none;
                 color: #111827;
-            }
-            QTreeWidget::item {
-                padding: 4px 8px;
+            }}
+            QTreeWidget::item {{
+                padding: 0px 8px;
                 border: none;
-                min-height: 24px;
                 color: #111827;
-            }
-            QTreeWidget::item:selected {
+            }}
+            QTreeWidget::item:selected {{
                 background-color: #2563eb;
                 color: #ffffff;
-            }
-            QTreeWidget::item:hover:!selected {
+            }}
+            QTreeWidget::item:hover:!selected {{
                 background-color: #eef2f7;
-            }
-            QTreeWidget::item:selected:hover {
-                background-color: #1d4ed8;
-            }
-            QHeaderView::section {
-                background-color: #e5e7eb;
-                padding: 8px 10px;
-                border: 1px solid #cbd5e1;
-                border-left: none;
-                border-top: none;
-                font-weight: 700;
-                font-size: 12px;
-                color: #1f2937;
-                letter-spacing: 0.3px;
-            }
-            QHeaderView::section:first {
-                border-left: 1px solid #cbd5e1;
-            }
+            }}
         """)
-        
+
         # Add tree with spacing
         layout.addWidget(self.server_tree, 1)  # Stretch factor for tree to take available space
 
@@ -1770,7 +1745,7 @@ class TrafficGenClientServerSection():
             # Checkbox to select server
             checkbox = QCheckBox()
             checkbox.setChecked(server in self.selected_servers)
-            checkbox.setFixedSize(24, 24)  # Set fixed size for checkbox (24x24 is standard checkbox size)
+            checkbox.setFixedSize(24, ROW_HEIGHT)   # so that the box is in the middle
             checkbox.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
             from functools import partial  # ensure this import is at the top
