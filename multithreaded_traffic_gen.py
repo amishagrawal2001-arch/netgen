@@ -1815,7 +1815,13 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
     ipv4_pd = (pd.get("ipv4") or {}) or {}
     ipv6_pd = (pd.get("ipv6") or {}) or {}
     udp_pd  = (pd.get("udp")  or {}) or {}
+    tcp_pd  = (pd.get("tcp")  or {}) or {}
     vlan_pd = (pd.get("vlan") or {}) or {}
+
+    def _changes(fields, name):
+        """Whether an address is another one in each packet. Then the receiver
+        must not look for the first one."""
+        return str(fields.get(f"{name}_mode") or "Fixed").strip().lower() != "fixed"
 
     def _pick(*vals, default=None):
         for v in vals:
@@ -1871,35 +1877,45 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
     src_ip6 = _pick(ipv6_pd.get("ipv6_source"), stream_data.get("src_ipv6"))
     dst_ip6 = _pick(ipv6_pd.get("ipv6_destination"), stream_data.get("dst_ipv6"))
 
+    l3 = (_pick(ps.get("L3"), stream_data.get("L3")) or "").lower()
+    if l3 == "ipv4": src_ip6 = dst_ip6 = None
+    if l3 == "ipv6": src_ip = dst_ip = None
+    if _changes(ipv4_pd, "ipv4_source"): src_ip = None
+    if _changes(ipv4_pd, "ipv4_destination"): dst_ip = None
+    if _changes(ipv6_pd, "ipv6_source"): src_ip6 = None
+    if _changes(ipv6_pd, "ipv6_destination"): dst_ip6 = None
+
     l4 = _pick(stream_data.get("L4"), ps.get("L4"))
     l4 = (l4 or "").strip().lower()
 
     if l4 == "rocev2":
         dst_ip = dst_ip6 = None     # these go to the destination GID
+    kind = l4
     # Treat RoCEv2/UEC as UDP for the sniffer path
     if l4 in ("rocev2", "uec"):
         l4 = "udp"
     if force_udp or dpdk_hint:
         l4 = "udp"
 
-    sport = _pick_int(udp_pd.get("udp_source_port"),
-                      stream_data.get("udp_source_port"),
-                      stream_data.get("udp_sport"))
-    dport = _pick_int(udp_pd.get("udp_destination_port"),
-                      stream_data.get("udp_destination_port"),
-                      stream_data.get("udp_dport"))
-
-    # Reasonable defaults for RDMA over UDP if ports unset
-    if l4 == "udp":
-        if sport == 0: sport = None
-        if dport == 0: dport = None
-        if dport is None and ((stream_data.get("L4") or "").lower() in ("rocev2", "uec")):
-            dport = 4791  # RoCEv2 default
-
-    # For DPDK hint we ensure a narrow tuple
-    if dpdk_hint and l4 == "udp":
-        sport = sport or 1234
-        dport = dport or 4791
+    # The window keeps the fields of all protocols, so take those of the one
+    # that is sent.
+    if kind in ("rocev2", "uec") and not dpdk_hint:
+        sport, dport = None, 4791       # whatever the UDP fields say
+    else:
+        name, ports_pd = ("tcp", tcp_pd) if l4 == "tcp" else ("udp", udp_pd)
+        sport = _pick_int(ports_pd.get(f"{name}_source_port"),
+                          stream_data.get(f"{name}_source_port"),
+                          stream_data.get(f"{name}_sport")) or None
+        dport = _pick_int(ports_pd.get(f"{name}_destination_port"),
+                          stream_data.get(f"{name}_destination_port"),
+                          stream_data.get(f"{name}_dport")) or None
+        # For DPDK hint we ensure a narrow tuple
+        if dpdk_hint:
+            sport, dport = sport or 1234, dport or 4791
+        if ports_pd.get(f"{name}_increment_source_port"):
+            sport = None
+        if ports_pd.get(f"{name}_increment_destination_port"):
+            dport = None
 
     return {
         "src_mac": (src_mac or "").lower() or None,
