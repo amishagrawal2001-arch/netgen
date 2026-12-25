@@ -429,6 +429,33 @@ def _build_sig_pattern(stream_id: str):
 _ANY_SIG = re.compile(rb"\[[^\[\]#]{1,128}#\d+\]")
 
 
+def _own_mark_starts(stream_id: str):
+    """What the marks of a stream begin with. tx_worker cuts the id after 63
+    bytes, and has an id for each process when several send one stream."""
+    sid = stream_id.encode()
+    return (b"[" + sid + b"#",
+            b"[" + sid[:63] + b"/q",
+            b"[" + (sid + b"_inst")[:63])
+
+
+def _is_of_another_stream(frame: bytes, payload: bytes, own_starts) -> bool:
+    """Whether a packet has the mark of another stream. False when the mark is
+    cut so short that it may be our own."""
+    def is_own(mark):
+        return any(mark.startswith(o) or o.startswith(mark) for o in own_starts)
+
+    marks = _ANY_SIG.findall(frame)
+    if marks:
+        return not any(is_own(m) for m in marks)
+    # In a short frame tx_worker cuts its mark to what fits, and ends it with
+    # one 0. With time stamps it comes after a header of 16 bytes.
+    if payload.startswith(b"NLAT"):
+        payload = payload[16:]
+    mark = payload.split(b"\0", 1)[0]
+    return (mark.startswith(b"[") and len(mark) == len(payload) - 1
+            and not is_own(mark))
+
+
 def _append_sig_with_seq(pkt, stream_id: str, seq: int):
     from scapy.layers.inet import IP, UDP
     from scapy.layers.inet6 import IPv6
@@ -673,6 +700,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     # because legitimate stream IDs can contain `.` (used as a wildcard
     # in regex otherwise).
     sig_pattern = _build_sig_pattern(stream_id)
+    own_starts = _own_mark_starts(stream_id)
     try:
         local_mac = (get_if_hwaddr(sniff_iface) or "").lower()
     except Exception:
@@ -712,6 +740,10 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             return bytes(getattr(pkt, "original", None) or pkt)
         except Exception:
             return b""
+
+    def _of_another_stream(pkt) -> bool:
+        payload = _raw(pkt[UDP].payload) if UDP in pkt else b""
+        return _is_of_another_stream(_raw(pkt), payload, own_starts)
 
     def _macs_match(pkt, src_mac_sel, dst_mac_sel, enforce_mac: bool, direction: str) -> bool:
         if not enforce_mac or not pkt.haslayer(Ether):
@@ -869,7 +901,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         # 2) tuple path, not for a packet with the mark of another stream: with
         # the same addresses and ports (the stream window proposes them) each
         # stream counted those of the other.
-        if not _ANY_SIG.search(_raw(pkt)) and _tuple_match(pkt):
+        if not _of_another_stream(pkt) and _tuple_match(pkt):
             with _counters_lock:
                 tuple_hits += 1
                 matched += 1
