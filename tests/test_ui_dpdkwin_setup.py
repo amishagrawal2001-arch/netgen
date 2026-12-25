@@ -286,6 +286,21 @@ say(back=wait(lambda: "already ready" in text(d)), timer=d._back_timer)
     assert "breaks it off" in out["more"]
 
 
+def test_a_second_reboot_does_not_leave_a_second_timer():
+    """It asked the server every 5 s until the client was closed."""
+    out = client(REBOOT + """
+A["/api/system/reboot"] = {"ok": True, "delay_s": 5}
+for n in (1, 2):
+    CLICKS.append("Reboot Now"); d._reboot_btn.click()
+    wait(lambda: len(sent("/api/system/reboot")) == n and "restarts now" in text(d))
+    pump(.3)
+def timers():
+    return sum(t.isActive() and t.interval() == 5000 for t in d.findChildren(QTimer))
+say(waiting=timers()); d.close(); say(closed=timers())
+""")
+    assert out["waiting"] == 1 and out["closed"] == 0
+
+
 def test_what_began_after_the_question_is_asked_about_too():
     out = client(REBOOT + """
 def reboot(r):

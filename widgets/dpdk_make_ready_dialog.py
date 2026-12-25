@@ -785,6 +785,7 @@ class MakeDpdkReadyDialog(QDialog):
     def _wait_for_server(self) -> None:
         """Look every 5 s whether the server is back. It still answers for
         some seconds before it goes down, so it must have been away once."""
+        self._stop_waiting_for_server()     # a reboot can be asked for twice
         if not self.isVisible():
             return
         gone = []
