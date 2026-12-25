@@ -14,14 +14,15 @@ except ImportError:
     BTH_AVAILABLE = False
     logging.debug("[RoCEv2] Scapy BTH class not available, using custom BTH builder")
 
-# The destination GID that the window shows when nobody has typed one.
-_GID_SHOWN = "0:0:0:0:0:ffff:192.168.0.3"
+# The GIDs that the window shows when nobody has typed one.
+_GID_SHOWN = {"source": "0:0:0:0:0:ffff:192.168.0.2",
+              "destination": "0:0:0:0:0:ffff:192.168.0.3"}
 
-def _address_in_gid(rocev2_cfg, gid, ipv6):
-    """The destination address in a GID that the user chose, or None for that
-    of the IP settings."""
-    if (rocev2_cfg.get("rocev2_destination_gid") in (None, "", _GID_SHOWN)
-            and rocev2_cfg.get("rocev2_gid_destination_mode") != "Increment"):
+def address_in_gid(rocev2_cfg, side, gid, ipv6):
+    """The address in a "source" or "destination" GID that the user chose, or
+    None for that of the IP settings."""
+    if (rocev2_cfg.get(f"rocev2_{side}_gid") in (None, "", _GID_SHOWN[side])
+            and rocev2_cfg.get(f"rocev2_gid_{side}_mode") != "Increment"):
         return None
     try:
         address = ipaddress.IPv6Address(gid)
@@ -223,9 +224,12 @@ def generate_rocev2_packet(stream_data, pkt_cfg=None, index=0):
             ipv6_src = ipv6_cfg.get("ipv6_source", "2001:db8::1")
             ipv6_dst = ipv6_cfg.get("ipv6_destination", "2001:db8::2")
         
+        if gid_src_list:
+            ipv6_src = address_in_gid(rocev2_cfg, "source", gid_src_list[
+                index % len(gid_src_list)], ipv6=True) or ipv6_src
         if gid_dst_list:
-            ipv6_dst = _address_in_gid(
-                rocev2_cfg, gid_dst_list[index % len(gid_dst_list)], ipv6=True) or ipv6_dst
+            ipv6_dst = address_in_gid(rocev2_cfg, "destination", gid_dst_list[
+                index % len(gid_dst_list)], ipv6=True) or ipv6_dst
         
         ip = IPv6(
             src=ipv6_src,
@@ -242,9 +246,12 @@ def generate_rocev2_packet(stream_data, pkt_cfg=None, index=0):
             ipv4_src = ipv4_cfg.get("ipv4_source", "10.0.0.1")
             ipv4_dst = ipv4_cfg.get("ipv4_destination", "10.0.0.2")
         
+        if gid_src_list:
+            ipv4_src = address_in_gid(rocev2_cfg, "source", gid_src_list[
+                index % len(gid_src_list)], ipv6=False) or ipv4_src
         if gid_dst_list:
-            ipv4_dst = _address_in_gid(
-                rocev2_cfg, gid_dst_list[index % len(gid_dst_list)], ipv6=False) or ipv4_dst
+            ipv4_dst = address_in_gid(rocev2_cfg, "destination", gid_dst_list[
+                index % len(gid_dst_list)], ipv6=False) or ipv4_dst
         
         flags = 0
         if ipv4_cfg.get("ipv4_df"): flags |= 0x2

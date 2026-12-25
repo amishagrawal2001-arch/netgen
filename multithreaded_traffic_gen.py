@@ -27,7 +27,7 @@ from scapy.all import sendp
 from scapy.base_classes import Gen
 
 from utils.helpers import is_interface_up
-from utils.rocev2 import generate_rocev2_packet
+from utils.rocev2 import address_in_gid, generate_rocev2_packet
 from utils.uec import generate_uec_rocev2_packet
 from utils.generic import (
     _apply_frame_size, build_generic_packet, get_packet_config, next_frame_size)
@@ -1964,6 +1964,9 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
 
     if l4 == "rocev2":
         dst_ip = dst_ip6 = None     # these go to the destination GID
+        gids = (stream_data.get("protocol_data") or {}).get("rocev2") or {}
+        if address_in_gid(gids, "source", gids.get("rocev2_source_gid"), l3 == "ipv6"):
+            src_ip = src_ip6 = None     # and come from the source GID
     kind = l4
     # Treat RoCEv2/UEC as UDP for the sniffer path
     if l4 in ("rocev2", "uec"):
