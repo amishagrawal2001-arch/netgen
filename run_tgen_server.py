@@ -24969,7 +24969,8 @@ def _rdma_state():
         pass            # not known: then what is missing is still shown
     from utils import system_deps
     rdma["install_problem"] = system_deps.last_problem if (
-        rdma["usable"] or system_deps.half_installed) else ""
+        system_deps.half_installed
+        or rdma["usable"] and not rdma["perftest_installed"]) else ""
     return rdma
 
 

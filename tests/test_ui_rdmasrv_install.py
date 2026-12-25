@@ -105,6 +105,18 @@ def test_the_server_passes_it_on(monkeypatch):
         assert server._rdma_state()["install_problem"] == ""
 
 
+@pytest.mark.parametrize("there, said", [(None, "no mirror"), ("/usr/bin/x", "")])
+def test_a_problem_is_over_when_the_tools_are_there(monkeypatch, there, said):
+    """Someone installed them by hand meanwhile."""
+    import shutil
+    import run_tgen_server as server
+    monkeypatch.setattr(system_deps, "last_problem", "no mirror")
+    monkeypatch.setattr(system_deps, "half_installed", False)
+    monkeypatch.setattr(server.admin_status, "can_do_rdma", lambda *a: True)
+    monkeypatch.setattr(shutil, "which", lambda *a, **k: there)
+    assert server._rdma_state()["install_problem"] == said
+
+
 # ---- opensm
 
 _BLOCKS = re.compile(

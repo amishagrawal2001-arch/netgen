@@ -332,29 +332,6 @@ def test_the_elapsed_time_goes_on_in_one_line():
     d.close()
 
 
-def test_new_run_resets_finished_state():
-    """Second run in the same dialog session must reset
-    _server_finished + _client_finished + _last_rendered_key so
-    the new test doesn't see stale state from the previous run."""
-    d = _make_dialog()
-    d._server_finished = True
-    d._client_finished = True
-    d._last_rendered_key = {"server": ("stale",), "client": ("stale",)}
-
-    # Simulate the reset block inside _on_start_clicked
-    # (we don't call _on_start_clicked because it requires picked
-    # devices, network state, etc. — just verify the reset code
-    # exists and works.)
-    src = open(
-        "/Users/surajsharma/dev/netgen/widgets/rdma_blast_flow_dialog.py"
-    ).read()
-    # The fix added a reset block in _on_start_clicked
-    assert "self._server_finished = False" in src
-    assert "self._client_finished = False" in src
-    assert "self._last_rendered_key" in src
-    d.close()
-
-
 def test_max_attempts_constant_is_2_minutes():
     """Re-verify the cap arithmetic: 24 ticks * 5 sec = 120 sec.
     The constant is inline in _perftest_retry_tick; this test

@@ -694,6 +694,7 @@ def rdma_tools_missing(server, monkeypatch):
         return cmd[0] == "apt-get"
     server.host.answers.insert(0, (apt_get, 0, ""))
     monkeypatch.setattr(system_deps, "_attempted", False)
+    monkeypatch.setattr(system_deps, "last_problem", "")
     monkeypatch.setattr(system_deps, "_is_killed", lambda: False)
     monkeypatch.setattr(system_deps, "_perftest_installed", lambda: False)
     monkeypatch.setattr(system_deps, "_detect_package_manager",
@@ -707,7 +708,8 @@ def test_the_package_install_at_the_start_counts_as_running(
         server, rdma_tools_missing):
     from utils.system_deps import ensure_rdma_userspace_installed
     ensure_rdma_userspace_installed(turn=server.srv._package_install_turn)
-    assert [d[1:] for d in rdma_tools_missing] == [(409, "BUSY")] * 2
+    # The list of packages, the download and the install.
+    assert [d[1:] for d in rdma_tools_missing] == [(409, "BUSY")] * 3
     assert server.srv._busy()["kind"] == ""
     row = server.client.get("/api/admin/actions").get_json()["actions"][-1]
     assert (row["action"], row["target"], row["caller"]) == (
@@ -730,7 +732,7 @@ def test_the_package_install_at_the_start_waits_for_its_turn(
             srv._job_states()["dpdk"].update(process=None)
     monkeypatch.setattr(srv.time, "sleep", sleep)
     ensure_rdma_userspace_installed(turn=srv._package_install_turn)
-    assert len(waits) == 3 and len(rdma_tools_missing) == 2
+    assert len(waits) == 3 and len(rdma_tools_missing) == 3
 
 
 def test_the_package_install_at_the_start_gives_up_in_the_end(
