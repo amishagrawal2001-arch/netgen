@@ -47,11 +47,12 @@ def test_scale_count_defaults_to_one():
     assert "self.increment_count.setValue(2)" not in src
 
 
-def test_scale_count_default_documented():
-    """The v0.5.326 marker must explain the change so future
-    refactors don't silently regress to 2 (or higher)."""
-    src = _dialog_src()
-    assert "v0.5.326 (audit count-default)" in src
+def test_a_new_dialog_adds_one_device():
+    """Several devices are an explicit choice."""
+    from tests.adddev_dialog import dialog, values
+    box = dialog()
+    assert box.increment_count.value() == 1
+    assert values(box)["count"] == 1
 
 
 # ---------- #2: IPv6 same-subnet stale cleanup ----------

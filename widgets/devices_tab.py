@@ -17,13 +17,15 @@ import subprocess
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from utils.address_increment import (
-    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
+    can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac,
+    numbered_name)
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
     BGPHandler, CONFIG_KEYS, active_families, agrees_to_all, bgp_after_edit, config_to_send,
     families_on_server, flatten_protocols, is_pending_removal, keep_pending_removals,
     list_removed_families, protocol_config, protocols_to_send, real_config, say_marked_for_removal)
-from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
+from utils.devices_tab_ospf import (
+    OSPFHandler, ospf_after_edit, ospf_before_new_address, ospf_shown)
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler, move_dhcp_pools
 from utils.devices_tab_vxlan import VXLANHandler
@@ -6999,11 +7001,11 @@ class DevicesTab(QWidget):
         base_name = (device_name or "").strip() or "device"
         
         # Get all existing device names to ensure uniqueness
-        all_existing_names = [
+        all_existing_names = {
             d.get("Device Name", "")
             for dev_list in getattr(self.main_window, "all_devices", {}).values()
             for d in (dev_list if isinstance(dev_list, list) else [])
-        ]
+        }
         
         # Create multiple devices if increment is enabled
         devices_to_create = []
@@ -7021,22 +7023,10 @@ class DevicesTab(QWidget):
                 current_ipv6 = ipv6
                 current_vlan = vlan
                 
-                # Generate unique name for this device
-                if base_name == "device":
-                    current_name = f"device{i+1}"
-                    n = 1
-                    while current_name in all_existing_names:
-                        n += 1
-                        current_name = f"device{i+1}_{n}"
-                else:
-                    current_name = f"{base_name}_{i+1}"
-                    n = 1
-                    while current_name in all_existing_names:
-                        n += 1
-                        current_name = f"{base_name}_{i+1}_{n}"
+                current_name = numbered_name(base_name, i + 1, all_existing_names)
                 
                 # Add to existing names to prevent duplicates within this batch
-                all_existing_names.append(current_name)
+                all_existing_names.add(current_name)
                 
                 # Increment MAC if enabled
                 if incr_mac and i > 0:
@@ -7184,10 +7174,6 @@ class DevicesTab(QWidget):
                     # Update OSPF router ID based on incremented IPv4 address
                     if current_ipv4:
                         incremented_ospf_config["router_id"] = current_ipv4
-                    
-                    # Update IPv4/IPv6 enabled flags based on incremented addresses
-                    incremented_ospf_config["ipv4_enabled"] = bool(current_ipv4)
-                    incremented_ospf_config["ipv6_enabled"] = bool(current_ipv6)
                     
                     device_data["ospf_config"] = incremented_ospf_config
                     logger.debug(f"Incremented OSPF config: {incremented_ospf_config}")
@@ -8131,6 +8117,8 @@ class DevicesTab(QWidget):
                 ).strip().lower()
                 combo_text = "Client" if stored_mode_raw == "client" else "Server"
                 idx = dialog.dhcp_mode_combo.findText(combo_text)
+                if combo_text == "Client":
+                    dialog.keep_what_the_client_has()
                 if idx >= 0:
                     dialog.dhcp_mode_combo.setCurrentIndex(idx)
 
@@ -8142,6 +8130,12 @@ class DevicesTab(QWidget):
                     dialog.dhcp_ipv6_enabled_checkbox.setChecked(
                         bool(existing_dhcp.get("ipv6_enabled", False))
                     )
+
+                # A server without a route or an IPv6 address of its own stays
+                # so. The dialog starts with the ones for a new server.
+                _serves_ipv4, _serves_ipv6 = (
+                    combo_text == "Server" and _tick.isChecked() for _tick in (
+                        dialog.dhcp_ipv4_enabled_checkbox, dialog.dhcp_ipv6_enabled_checkbox))
 
                 # IPv4 pool + gateway route
                 if hasattr(dialog, "dhcp_pool_start_input"):
@@ -8160,8 +8154,8 @@ class DevicesTab(QWidget):
                     gw_route = existing_dhcp.get("gateway_route")
                     if isinstance(gw_route, (list, tuple)):
                         gw_route = ",".join(str(x) for x in gw_route if x)
-                    if gw_route:
-                        dialog.dhcp_gateway_route_input.setText(str(gw_route))
+                    if gw_route or _serves_ipv4:
+                        dialog.dhcp_gateway_route_input.setText(str(gw_route or ""))
                     # v0.5.296 (audit relay-ui): preload the relay_return_hop
                     # field from dhcp_config so an Edit dialog shows the
                     # current value instead of blank.
@@ -8220,8 +8214,8 @@ class DevicesTab(QWidget):
                         dialog.dhcp6_prefix_input.setText(str(v6_prefix))
                 if hasattr(dialog, "dhcp6_server_ip_input"):
                     v6_srv = existing_dhcp.get("ipv6_server_ip") or existing_dhcp.get("ipv6_server")
-                    if v6_srv:
-                        dialog.dhcp6_server_ip_input.setText(str(v6_srv))
+                    if v6_srv or _serves_ipv6:
+                        dialog.dhcp6_server_ip_input.setText(str(v6_srv or ""))
                 if hasattr(dialog, "dhcp6_gateway_input"):
                     v6_gw = existing_dhcp.get("ipv6_gateway")
                     if v6_gw:
@@ -8246,7 +8240,7 @@ class DevicesTab(QWidget):
                 _bgp_families = active_families(device_info, "BGP", existing_bgp)
                 # Before the AS fields: iBGP copies the local AS to the remote AS.
                 _local_as = str(existing_bgp.get("bgp_asn") or "")
-                dialog.protocol_dropdown.setCurrentText(
+                dialog.set_bgp_type(
                     "iBGP" if _local_as and _local_as == str(existing_bgp.get("bgp_remote_asn")) else "eBGP")
                 dialog.bgp_use_loopback_checkbox.setChecked(bool(existing_bgp.get("use_loopback_ip")))
                 for _field, _key in ((dialog.bgp_remote_loopback_ip_input, "bgp_remote_loopback_ip"),
@@ -8289,6 +8283,15 @@ class DevicesTab(QWidget):
                         bool(existing_ospf.get("ipv6_enabled", "ipv6" in active_families(
                             device_info, "OSPF", existing_ospf)))
                     )
+                # Off because the device has no such address: tick it when it
+                # gets one in this dialog.
+                for _tick, _ospf_tick, _addr in (
+                    (dialog.ipv4_checkbox, dialog.ospf_toggle_ipv4, ipv4),
+                    (dialog.ipv6_checkbox, dialog.ospf_toggle_ipv6, ipv6),
+                ):
+                    if not _addr:
+                        _tick.toggled.connect(
+                            lambda on, _ospf_tick=_ospf_tick: on and _ospf_tick.setChecked(True))
 
             # Pre-fill ISIS fields similarly.
             if isis_on:
@@ -8323,10 +8326,7 @@ class DevicesTab(QWidget):
                         dialog.ipv6_checkbox.toggled.connect(
                             lambda on: on and dialog.isis_toggle_ipv6.setChecked(True))
 
-            # Refresh the dialog's protocol dropdown + visibility now
-            # that the enable-checkboxes reflect actual state.
-            if hasattr(dialog, "_on_protocol_enabled_changed"):
-                dialog._on_protocol_enabled_changed()
+            dialog.keep_families_without_address()
         except Exception as _prefill_exc:
             # v0.5.387 (audit devices-tab C1): promote to ERROR + include
             # traceback so future pre-fill bugs surface loudly. Pre-fix
@@ -11821,6 +11821,7 @@ class DevicesTab(QWidget):
                     if device.get("device_id") == device_id:
                         if key in ("IPv4", "IPv6") and new_value:
                             ISISHandler._isis_before_new_address(device, key)
+                            ospf_before_new_address(device, key)
                         device[key] = new_value
                         if key == "IPv4 Gateway":
                             device["Gateway"] = new_value

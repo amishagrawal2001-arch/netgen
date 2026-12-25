@@ -124,26 +124,12 @@ def test_e3_default_sentinel_stays_silent():
 # ─── E4: MAC validator ───
 
 
-def test_e4_marker_present():
-    src = _read("widgets/add_device_dialog.py")
-    assert "v0.5.389 (audit devices-tab E4)" in src
-
-
 def test_e4_regex_rejects_broadcast_and_multicast():
     """Behavioral: instantiate the compiled regex + test unicast
     accept / multicast reject / broadcast reject."""
     import re as _re
     src = _read("widgets/add_device_dialog.py")
-    # Extract the new regex string
-    _m = _re.search(
-        r'mac_re\s*=\s*QRegExp\(\s*(?:r?"|r?\')(.+?)(?:"|\')\s*\)',
-        src,
-        _re.DOTALL,
-    )
-    # QRegExp construction is multi-line; do a simpler grep for
-    # the actual regex fragments.
-    body = src[src.index("v0.5.389 (audit devices-tab E4)"):
-               src.index("v0.5.389 (audit devices-tab E4)") + 2500]
+    body = src[src.index("mac_re = QRegExp("):][:300]
     assert "^(?!FF:FF:FF:FF:FF:FF$)" in body
     assert "[02468ACEace]" in body  # LSB=0 hex class
 

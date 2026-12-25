@@ -144,7 +144,7 @@ def test_v0_5_325_and_v0_5_348_markers_still_intact():
     server_src = _server_src()
     assert "v0.5.325" in server_src
     dialog_src = (_REPO / "widgets" / "add_device_dialog.py").read_text()
-    assert "v0.5.348 (audit auto-mac-generation)" in dialog_src
+    assert "self._generate_unique_lab_mac()" in dialog_src
 
 
 def test_edited_files_ast_parse():

@@ -181,10 +181,13 @@ def test_render_names_offending_field_and_value():
 
 def test_render_names_checkbox_to_tick():
     """Actionable — the warning must tell the operator EXACTLY
-    which checkbox in the Increment Options section to tick."""
+    which checkbox of the dialog to tick, by the names it has there."""
+    from tests.adddev_dialog import dialog
+    box = dialog()
     out = u.render_all(_bgp_no_incr(count=2))["juniper"]
-    assert "tick the 'IPv4' checkbox" in out
-    assert "tick the 'MAC' checkbox" in out
+    assert f"'{box.batch_group.title()}'" in out
+    for tick in (box.increment_checkbox_ipv4, box.increment_checkbox_mac):
+        assert f"tick the '{tick.text()}' checkbox" in out
 
 
 def test_render_no_warning_when_scale_is_properly_incremented():

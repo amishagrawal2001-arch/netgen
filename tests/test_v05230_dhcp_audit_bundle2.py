@@ -79,11 +79,13 @@ def test_p_monitor_11_recovery_transition_recorded():
 # --- U client-5: mode change honors IPv4 sub-checkbox --------------------
 
 def test_u_client_5_mode_change_honors_af_checkbox():
-    src = _read("widgets/add_device_dialog.py")
-    assert "_ipv4_af_on = (" in src
-    assert "dhcp_ipv4_enabled_checkbox.isChecked()" in src
-    # AND it feeds into enable_server_fields
-    assert "and _ipv4_af_on" in src
+    from tests.adddev_dialog import dialog, fill, shown
+    box = dialog(dhcp_enable_checkbox=True, dhcp_ipv4_enabled_checkbox=False,
+                 dhcp_ipv6_enabled_checkbox=True)
+    fill(box, dhcp_mode_combo="Client")
+    fill(box, dhcp_mode_combo="Server")
+    assert not shown(box, "dhcp_pool_start_input")
+    assert shown(box, "dhcp6_pool_start_input")
 
 
 # --- U client-8: DHCPPoolDialog gateway validation -----------------------

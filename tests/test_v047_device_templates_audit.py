@@ -8,8 +8,8 @@ PROMISED a specific config and got the dialog's defaults instead.
 
   Pre-v0.4.7 broken field           | Real widget on dialog       | Impact
   ----------------------------------|-----------------------------|---------------------------
-  ibgp_peer.bgp_protocol_type       | protocol_dropdown           | iBGP claim silently dropped
-  ebgp_peer.bgp_protocol_type       | protocol_dropdown           | eBGP claim silently dropped
+  ibgp_peer.bgp_protocol_type       | bgp_type_combo           | iBGP claim silently dropped
+  ebgp_peer.bgp_protocol_type       | bgp_type_combo           | eBGP claim silently dropped
   isis_l12.isis_area_input          | isis_area_id_input          | Lucky non-bug (defaults match)
   isis_l12.isis_level_combo         | NO SUCH WIDGET              | L1-L2 claim silently dropped
   vxlan_vtep (multiple)             | All present in dialog       | Summary lied — only vlan was set
@@ -45,14 +45,14 @@ def _dialog_has_widget(name: str) -> bool:
 def test_ibgp_peer_uses_real_widgets_only():
     """Pre-v0.4.7 `ibgp_peer` set `bgp_protocol_type` which doesn't
     exist on the dialog — protocol selection silently fell back to
-    whatever protocol_dropdown defaulted to. Fix: drop that field;
-    use post_apply to drive protocol_dropdown after the cascade."""
+    whatever bgp_type_combo defaulted to. Fix: drop that field;
+    use post_apply to drive bgp_type_combo after the cascade."""
     t = device_templates.get_template("ibgp_peer")
     assert t is not None
     assert "bgp_protocol_type" not in t.fields, (
         "ibgp_peer still has the phantom `bgp_protocol_type` field — "
         "that widget doesn't exist on AddDeviceDialog. The real "
-        "selector is `protocol_dropdown`."
+        "selector is `bgp_type_combo`."
     )
     # Every remaining field must reference a real widget.
     for field_name in t.fields:
@@ -61,9 +61,9 @@ def test_ibgp_peer_uses_real_widgets_only():
             f"`self.<name>` widget on AddDeviceDialog — it will be "
             f"silently dropped by apply_to_dialog's getattr() check."
         )
-    # And it MUST have a post_apply that drives protocol_dropdown.
+    # And it MUST have a post_apply that drives bgp_type_combo.
     assert t.post_apply is not None, (
-        "ibgp_peer has no post_apply — without it, protocol_dropdown "
+        "ibgp_peer has no post_apply — without it, bgp_type_combo "
         "is never set to 'iBGP' and the template silently dups "
         "the bare 'BGP-enabled' default."
     )
@@ -211,9 +211,9 @@ def test_bgp_ospf_pe_enables_both_protocols():
     protos = {p.upper() for p in t.protocols}
     assert "BGP" in protos
     assert "OSPF" in protos
-    # And it must drive protocol_dropdown to eBGP (like ebgp_peer)
+    # And it must drive bgp_type_combo to eBGP (like ebgp_peer)
     assert t.post_apply is not None, (
-        "bgp_ospf_pe has no post_apply — protocol_dropdown won't "
+        "bgp_ospf_pe has no post_apply — bgp_type_combo won't "
         "be selected to eBGP, falling back to dialog default."
     )
 

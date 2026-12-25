@@ -32,8 +32,11 @@ def _dialog_src():
     return (_REPO / "widgets" / "add_device_dialog.py").read_text()
 
 
-def test_marker_present():
-    assert "v0.5.348 (audit auto-mac-generation)" in _dialog_src()
+def test_each_new_device_gets_its_own_mac():
+    from tests.adddev_dialog import dialog
+    macs = {dialog().mac_input.text() for _ in range(3)}
+    assert len(macs) == 3
+    assert all(re.fullmatch("02(:[0-9a-f]{2}){5}", mac) for mac in macs)
 
 
 def test_hardcoded_mac_seed_gone():
@@ -120,14 +123,12 @@ def test_generator_returns_last_attempt_on_all_collision():
     assert "return _mac" in body
 
 
-def test_comment_explains_tagged_and_untagged_coverage():
-    """Comment must confirm that this works for BOTH tagged (vlan
-    subif) and untagged (parent NIC) devices."""
-    src = _dialog_src()
-    idx = src.index("v0.5.348 (audit auto-mac-generation)")
-    body = src[idx:idx + 3000]
-    assert "tagged" in body.lower()
-    assert "untagged" in body.lower()
+def test_tagged_and_untagged_devices_get_a_mac():
+    from tests.adddev_dialog import dialog, refused, values
+    for vlan in ("0", "100"):
+        box = dialog(vlan_input=vlan)
+        assert refused(box) == ""
+        assert re.fullmatch("02(:[0-9a-f]{2}){5}", values(box)["mac"])
 
 
 def test_add_device_dialog_ast_parses():

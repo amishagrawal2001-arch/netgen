@@ -51,7 +51,7 @@ def test_apply_to_dialog_tolerates_missing_widgets():
 
     v0.4.7 note: the original test used `ibgp_peer` here, but v0.4.7
     added a `post_apply` callback to that template (to drive the real
-    iBGP/eBGP protocol_dropdown — see the audit for why). post_apply
+    iBGP/eBGP bgp_type_combo — see the audit for why). post_apply
     bumps `applied_any=True` even on a DummyDialog with zero widgets.
     Switched to `ospf_backbone` which is the pre-v0.4.7 shape:
     fields-only, no post_apply, so the test still proves the
