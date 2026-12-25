@@ -1154,6 +1154,7 @@ class TrafficGenClientStatisticsSection():
         if tg_prefix is not None:
             for cache_attr in ("_last_statistics", "_iface_baselines",
                                "_idle_counts", "_stream_pairs",
+                               "_port_counts", "_stream_runs",
                                "_stream_baselines", "_latched_loss_pct"):
                 try:
                     cache = getattr(self, cache_attr, None)
@@ -1372,6 +1373,40 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
+    def _keep_port_counts(self, prefix, stream_stats, statistics):
+        """What a port sent and received, over all runs of its streams. The
+        server lists what runs, or, when nothing does, what has stopped
+        lately: the sum of that falls when one stream stops and jumps when the
+        last one does. A run that ended before this client looked is left out."""
+        ports = self.__dict__.setdefault("_port_counts", {})
+        runs = self.__dict__.setdefault("_stream_runs", {})
+        for stream in stream_stats:
+            key = prefix + str(stream.get("stream_id"))
+            running = str(stream.get("status") or "running").lower() == "running"
+            now = [int(stream.get(count) or 0) for count in ("tx_count", "rx_count")]
+            was_running, last = runs.get(key, (False, now))
+            runs[key] = running, now
+            if not (running or was_running):
+                continue
+            try:
+                size = int(stream.get("frame_size", 64))
+            except (ValueError, TypeError):
+                size = 64
+            rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
+            for port, count, size_count, new, old in (
+                    (stream.get("interface"), "tx", "sent_bytes", now[0], last[0]),
+                    (rx_port.split(":")[-1].strip(), "rx", "received_bytes", now[1], last[1])):
+                if running and (not was_running or new < old):
+                    old = 0     # a new run
+                counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
+                    ("tx", "rx", "sent_bytes", "received_bytes"), 0))
+                counts[count] += max(0, new - old)
+                counts[size_count] += max(0, new - old) * size
+        for iface, stats in statistics.items():
+            if iface.startswith(prefix):
+                stats.update(dict.fromkeys(("tx", "rx", "sent_bytes", "received_bytes"), 0))
+                stats.update(ports.get(iface, {}))
+
     def _count_loss_from_stream_start(self, prefix, statistics, answered):
         """Packets Lost compares the counters of the two ports of a stream.
         They run since the server booted, so take them from the last look
@@ -1519,8 +1554,6 @@ class TrafficGenClientStatisticsSection():
                     except (ValueError, TypeError):
                         frame_size = 64
 
-                    merged_statistics[tx_iface]["tx"] += tx
-                    merged_statistics[tx_iface]["sent_bytes"] += tx * frame_size
                     # Rates: use server's delta-computed tx_rate (fps) and
                     # derive bps from it. L2 frame bits = bytes * 8.
                     merged_statistics[tx_iface]["send_fps"] += tx_rate
@@ -1551,8 +1584,8 @@ class TrafficGenClientStatisticsSection():
                     # same dict and adds RX exactly once — no
                     # double-count.
 
-                # RX aggregation — the only place rx / received_bytes /
-                # receive_fps / receive_bps get added.
+                # RX aggregation — the only place receive_fps / receive_bps
+                # get added. _keep_port_counts() adds up the frames.
                 if rx_iface and rx_iface in merged_statistics:
                     frame_size = stream.get("frame_size", 64)
                     try:
@@ -1560,8 +1593,6 @@ class TrafficGenClientStatisticsSection():
                     except (ValueError, TypeError):
                         frame_size = 64
 
-                    merged_statistics[rx_iface]["rx"] += rx
-                    merged_statistics[rx_iface]["received_bytes"] += rx * frame_size
                     merged_statistics[rx_iface]["receive_fps"] += rx_rate
                     merged_statistics[rx_iface]["receive_bps"] += rx_rate * frame_size * 8
 
@@ -1578,10 +1609,12 @@ class TrafficGenClientStatisticsSection():
                     stream_entry["stream_id"] = stream_id
                     stream_entry["flow_tracking_enabled"] = flow_tracking
 
+            self._keep_port_counts(f"TG {tg_id} - ", stream_stats, merged_statistics)
             self._count_loss_from_stream_start(
                 f"TG {tg_id} - ", merged_statistics,
                 data.get("streams_answered", False))
 
+        self._all_statistics = merged_statistics
         # Step 3: Filter by selected TGs (from checkboxes) AND currently selected TG in tree
         selected_tg_ids = {f"TG {s['tg_id']}" for s in self.selected_servers}
         
@@ -3676,7 +3709,9 @@ class TrafficGenClientStatisticsSection():
         # update_statistics_table sees on the next poll, so subtracting
         # this snapshot will correctly reset deltas to 0.
         self._iface_baselines = {}
-        last = getattr(self, "_last_statistics", None) or {}
+        # Also of the servers that are not shown now.
+        last = {**(getattr(self, "_all_statistics", None) or {}),
+                **(getattr(self, "_last_statistics", None) or {})}
         for iface_name, stats in last.items():
             if not isinstance(stats, dict):
                 continue

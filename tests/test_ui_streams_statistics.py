@@ -193,3 +193,58 @@ say(after=[hint(t) for t in tables])
     ports, streams = out["before"]
     assert "Click a server" in ports[0] and "No stream is running" in streams[0]
     assert out["after"] == [[], []]
+
+
+def test_a_port_goes_on_counting_when_its_streams_stop_and_start():
+    """With one stream stopped its frames left "Sent Frames"; with both
+    stopped they came back, with those of runs from before the client."""
+    out = run("""
+streams = {}
+def set_to(**what):
+    streams.clear()
+    streams.update({sid: dict(status=s, tx=t) for sid, (s, t) in what.items()})
+def stats(_request):
+    return {"active_streams": [{
+        "stream_id": sid, "stream_name": sid, "interface": "ens1f0np0",
+        "rx_interface": "ens2f0np0", "status": s["status"], "tx_count": s["tx"],
+        "rx_count": s["tx"], "tx_rate": 0.0, "rx_rate": 0.0,
+        "frame_size": 100} for sid, s in streams.items()]}
+SERVERS[1].answers["/api/streams/stats"] = stats
+S = w.statistics_table
+def port():
+    return ([S.item(1, 0).text(), S.item(3, 0).text(), S.item(2, 1).text()]
+            if S.columnCount() and S.item(3, 1) else [])
+def shows(frames, size):
+    wanted = [frames, size, frames]
+    seen = wait(lambda: port() == wanted); pump(2.3)
+    return "ok" if seen and port() == wanted else port()
+set_to(old=("Stopped", 900))
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
+say(before=shows("0", "0 B"))
+set_to(b1=("Running", 100), b2=("Running", 50)); say(both=shows("150", "15.00 KB"))
+set_to(b1=("Running", 200)); say(one=shows("250", "25.00 KB"))
+set_to(old=("Stopped", 900), b1=("Stopped", 300), b2=("Stopped", 60))
+say(none=shows("360", "36.00 KB"))
+set_to(b1=("Running", 500)); say(again=shows("860", "86.00 KB"))
+""")
+    out.pop("stderr")
+    assert set(out.values()) == {"ok"}, out
+
+
+def test_clear_stats_also_clears_a_server_that_is_not_shown():
+    out = run("""
+SERVERS[1].answers["/api/streams/stats"] = {"active_streams": [{
+    "stream_id": "b1", "stream_name": "one", "interface": "ens1f0np0",
+    "status": "Running", "tx_count": 700, "rx_count": 0}]}
+S, tick = w.statistics_table, lambda n, on: w.server_tree.itemWidget(
+    w.server_tree.topLevelItem(n), 2).setChecked(on)
+def sent(server):
+    return [S.item(1, c).text() for c in range(S.columnCount())
+            if S.horizontalHeaderItem(c).text() == f"TG {server} - ens1f0np0"
+            and S.item(1, c)]
+tick(1, True); say(first=wait(lambda: sent(1) == ["700"]))
+tick(1, False); tick(0, True); say(other=wait(lambda: sent(0) and not sent(1)))
+w.clear_cached_statistics(); tick(1, True)
+wait(lambda: sent(1)); pump(2.3); say(after=sent(1))
+""")
+    assert out["first"] and out["other"] and out["after"] == ["0"]
