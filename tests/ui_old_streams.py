@@ -169,6 +169,7 @@ KINDS = {
     "udp": {},
     "tcp": {"L4": "TCP"},
     "icmp": {"L4": "ICMP"},
+    "icmp over ipv6": {"L3": "IPv6", "L4": "ICMP"},
     "igmp": {"L4": "IGMP"},
     "rocev2": {"L4": "RoCEv2"},
     "uec": {"L4": "UEC"},

@@ -6402,7 +6402,7 @@ class AddStreamDialog(QDialog):
                 (self.l4_rocev2, "RDMA over Ethernet, in UDP to port 4791."),
                 (self.l4_uec, "Ultra Ethernet, in UDP to port 4791."),
                 (self.payload_none, "The bytes after the headers are 00."),
-                (self.payload_pattern, "Bytes of your own after the headers.")):
+                (self.payload_pattern, "The pattern is only stored. The bytes after the headers are 00.")):
             button.setToolTip(tip)
         self.protocol_tab_layout.addWidget(group)
 
@@ -6448,7 +6448,8 @@ class AddStreamDialog(QDialog):
                 ("MAC", self.add_mac_section()), ("VLAN", self.add_vlan_section()),
                 ("MPLS", self.add_mpls_section()), ("ARP", self.add_arp_section()),
                 ("IPv4", self.add_ipv4_section()), ("IPv6", self.add_ipv6_section()),
-                ("ICMP", self._only_text("An ICMP echo request (ping) is sent. There is nothing to set.")),
+                ("ICMP", self._only_text("An ICMP echo request (ping) is sent over IPv4. There is nothing to set. "
+                                         "Over IPv6 the packets are not a ping, and no host answers them.")),
                 ("IGMP", self._only_text("An IGMPv2 membership report for the destination address of the "
                                          "IPv4 tab is sent, with TTL 1. There is nothing to set.")),
                 ("TCP", self.add_tcp_section()), ("UDP", self.add_udp_section()),
@@ -7215,11 +7216,11 @@ class AddStreamDialog(QDialog):
         self.udp_preset_combo.addItems(self._UDP_PRESETS)
         self._put(grid, 0, 0, "Preset", self.udp_preset_combo,
                   "Fills in the ports of a well-known service. With DHCP a DHCP message is sent.")
-        self.override_udp_checksum_checkbox = QCheckBox("Own checksum")
+        self.override_udp_checksum_checkbox = QCheckBox("Own checksum (not sent)")
         self.udp_checksum_field = QLineEdit("")
         grid.addLayout(self._with_tick(
             self.override_udp_checksum_checkbox, self.udp_checksum_field,
-            "For a test with a wrong checksum. The right one is sent without the tick."), 0, 4)
+            "Your value is only stored: the server works out the right checksum."), 0, 4)
 
         self.udp_source_port_field, self.udp_destination_port_field = QLineEdit("0"), QLineEdit("0")
         self.override_udp_source_port_checkbox = QCheckBox()
@@ -7263,6 +7264,9 @@ class AddStreamDialog(QDialog):
         self._put(rows, 5, 1, "Asked options", self.bootp_prl,
                   "Option 55: the numbers of the options that the client wants, with commas.")
         grid.addWidget(dhcp, 3, 0, 1, 5)
+        solicit = self._hint()
+        solicit.setText("A DHCPv6 Solicit is sent. There is nothing more to set.")
+        grid.addWidget(solicit, 4, 0, 1, 5)
 
         def is_dhcp():
             return self.udp_preset_combo.currentText().startswith(("BOOTP", "DHCP"))
@@ -7272,7 +7276,9 @@ class AddStreamDialog(QDialog):
             # stream that has it without one.
             on = self.udp_bootp_enable_checkbox.isChecked()
             self.udp_bootp_enable_checkbox.setVisible(on and not is_dhcp())
-            dhcp.setVisible(on or is_dhcp())
+            v6 = self.udp_preset_combo.currentText().startswith("DHCPv6")
+            dhcp.setVisible(not v6 and (on or is_dhcp()))
+            solicit.setVisible(v6)
 
         def apply_udp_preset(_):
             source, destination = self._UDP_PRESETS[self.udp_preset_combo.currentText()]
@@ -7394,6 +7400,9 @@ class AddStreamDialog(QDialog):
         self.payload_data_field = QLineEdit("0000")
         grid.addWidget(QLabel("Pattern (hex)"), 0, 0)
         grid.addWidget(self.payload_data_field, 0, 1, 1, 4)
+        hint = self._hint()
+        hint.setText(self.payload_pattern.toolTip())
+        grid.addWidget(hint, 1, 1, 1, 4)
         return self.payload_group
 
     # ----------------------------- PCAP Tab -----------------------------

@@ -256,6 +256,25 @@ say(ok=[added, closed], got=got, boxes=BOXES)
     assert out["got"] == [["0"] * 4] * 2
 
 
+def test_dhcpv6_has_no_fields_of_dhcpv4():
+    """Nothing in a DHCPv6 Solicit comes from them."""
+    out = run(LOOK + """
+def look(d):
+    ipv4(d); page, got = d.udp_group, {}
+    for name in ("DHCPv6 (546→547)", "BOOTP/DHCPv4 (client→server 68→67)", "DNS (53)", "DHCPv6 (546→547)", "Custom"):
+        d.udp_preset_combo.setCurrentText(name)
+        got.setdefault(name[:6], []).append([d.bootp_msg_type.isVisibleTo(page), d.bootp_hostname.isVisibleTo(page), d.udp_bootp_enable_checkbox.isChecked(),
+                                             [one.text() for one in page.findChildren(QLabel) if "Solicit" in one.text() and one.isVisibleTo(page)]])
+    return got
+say(got=new(look), old=opened("s1", lambda d: (d.bootp_msg_type.isVisibleTo(d.udp_group), d.udp_bootp_enable_checkbox.isVisibleTo(d.udp_group))))
+""", old(s1="dhcp without a preset"))
+    got, one_line = out["got"], ["A DHCPv6 Solicit is sent. There is nothing more to set."]
+    assert got["DHCPv6"] == [[False, False, True, one_line]] * 2
+    assert got["BOOTP/"] == [[True, True, True, []]]
+    assert got["DNS (5"] == got["Custom"] == [[False, False, False, []]]
+    assert out["old"] == [True, True]
+
+
 def test_the_engine_tab_shows_the_values_of_its_engine():
     out = run(LOOK + """
 def look(d):
