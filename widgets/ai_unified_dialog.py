@@ -22,9 +22,29 @@ import textwrap
 import ast
 import html
 
+from widgets.ai_worker import (
+    AI_SETTINGS, HOW_TO_GET_AI, AIRequest, drop, failure, refusal, server_of,
+)
 from widgets.scroll_body import in_scroll_area
 
 logger = logging.getLogger(__name__)
+
+NO_AGENT_AI = ("Agent Mode needs a cloud AI, Ollama is not enough. Turn on Cloud AI in "
+               f"{AI_SETTINGS}: with an API key, and Hybrid as the mode. Or switch "
+               "Agent Mode off: Standard Mode works without an AI model.")
+
+
+def agent_refusal(response):
+    """Why the agent did not answer. The server's own text also offers
+    Ollama, which it never uses for the agent."""
+    reason = refusal(response)
+    if "No LLM client available" in reason:
+        return NO_AGENT_AI
+    try:
+        hint = response.json().get("hint")
+    except Exception:
+        hint = None
+    return f"{reason}\n\n💡 {hint}" if hint else reason
 
 
 class CodeGenerationWorker(QThread):
@@ -67,16 +87,9 @@ class CodeGenerationWorker(QThread):
                 else:
                     self.error_received.emit("No code generated")
             else:
-                try:
-                    error_data = response.json()
-                    error_msg = error_data.get("error", f"HTTP {response.status_code}")
-                except Exception:
-                    error_msg = f"HTTP {response.status_code}"
-                self.error_received.emit(error_msg)
-        except requests.exceptions.Timeout:
-            self.error_received.emit("Request timeout. The LLM may be taking longer than expected. Please try again.")
+                self.error_received.emit(refusal(response))
         except Exception as e:
-            self.error_received.emit(f"Error: {str(e)}")
+            self.error_received.emit(failure(e, self.server_url))
         finally:
             self.finished.emit()
 
@@ -88,7 +101,8 @@ class TestPlanGenerationWorker(QThread):
     error_received = pyqtSignal(str)  # Emitted on error
     finished = pyqtSignal()  # Emitted when worker finishes
     
-    def __init__(self, server_url, functional_spec=None, user_message=None, agent_mode=False, ai_mode_preference="hybrid", agent_model=None):
+    def __init__(self, server_url, functional_spec=None, user_message=None, agent_mode=False, ai_mode_preference="hybrid", agent_model=None,
+                 api_key=None, api_base=None):
         super().__init__()
         self.server_url = server_url
         self.functional_spec = functional_spec
@@ -96,6 +110,36 @@ class TestPlanGenerationWorker(QThread):
         self.agent_mode = agent_mode
         self.ai_mode_preference = ai_mode_preference
         self.agent_model = agent_model  # User-selected model for agent mode
+        self.api_key = api_key
+        self.api_base = api_base
+    
+    def _sync_api_key(self):
+        """Send our API key to a server that has none"""
+        try:
+            # Check if server has the API key
+            check_response = requests.get(
+                f"{self.server_url}/api/ai/settings",
+                timeout=5
+            )
+            if check_response.status_code == 200:
+                server_settings = check_response.json()
+                if not server_settings.get("has_api_key", False):
+                    # Server doesn't have API key, send it
+                    logger.info("[TEST PLAN] Syncing API key to server...")
+                    sync_response = requests.post(
+                        f"{self.server_url}/api/ai/settings",
+                        json={
+                            "openai_api_key": self.api_key,
+                            "openai_api_base": self.api_base or None
+                        },
+                        timeout=5
+                    )
+                    if sync_response.status_code == 200:
+                        logger.info("[TEST PLAN] API key synced to server successfully")
+                    else:
+                        logger.warning(f"[TEST PLAN] Failed to sync API key to server: {sync_response.status_code}")
+        except Exception as e:
+            logger.warning(f"[TEST PLAN] Could not sync API key to server: {e}")
     
     def run(self):
         """Generate test plan in background thread"""
@@ -104,6 +148,9 @@ class TestPlanGenerationWorker(QThread):
             if not self.server_url:
                 self.error_received.emit("Server URL is not configured. Please ensure a server is selected.")
                 return
+            
+            if self.api_key:
+                self._sync_api_key()
             
             if self.agent_mode:
                 # Use agent endpoint
@@ -151,25 +198,7 @@ class TestPlanGenerationWorker(QThread):
                             else:
                                 self.error_received.emit("No test plan generated. The agent response was empty or invalid.")
                 else:
-                    try:
-                        error_data = response.json()
-                        error_msg = error_data.get("error", f"HTTP {response.status_code}")
-                        hint = error_data.get("hint", "")
-                        # Enhance error message with hint if available
-                        if hint:
-                            error_msg = f"{error_msg}\n\n💡 {hint}"
-                        # Special handling for LLM client unavailable error
-                        if "No LLM client available" in error_msg:
-                            error_msg = (
-                                f"{error_msg}\n\n"
-                                f"To fix this:\n"
-                                f"1. For Agent Mode: Configure OpenAI API key in settings, OR\n"
-                                f"2. Disable Agent Mode and use Standard Mode (works without LLM)\n"
-                                f"3. For Local LLM: Start Ollama service (https://ollama.ai)"
-                            )
-                    except Exception:
-                        error_msg = f"HTTP {response.status_code}"
-                    self.error_received.emit(error_msg)
+                    self.error_received.emit(agent_refusal(response))
             else:
                 # Use regular endpoint
                 if not self.functional_spec:
@@ -213,20 +242,9 @@ class TestPlanGenerationWorker(QThread):
                         else:
                             self.error_received.emit("No test plan generated. The response was empty or invalid.")
                 else:
-                    try:
-                        error_data = response.json()
-                        error_msg = error_data.get("error", f"HTTP {response.status_code}")
-                        hint = error_data.get("hint", "")
-                        # Enhance error message with hint if available
-                        if hint:
-                            error_msg = f"{error_msg}\n\n💡 {hint}"
-                    except Exception:
-                        error_msg = f"HTTP {response.status_code}"
-                    self.error_received.emit(error_msg)
-        except requests.exceptions.Timeout:
-            self.error_received.emit("Request timeout. The LLM may be taking longer than expected. Please try again.")
+                    self.error_received.emit(refusal(response))
         except Exception as e:
-            self.error_received.emit(f"Error: {str(e)}")
+            self.error_received.emit(failure(e, self.server_url))
         finally:
             self.finished.emit()
 
@@ -816,12 +834,7 @@ class PytestGenerationWorker(QThread):
                         logger.warning(f"[PYTEST AGENT] {error_msg}")
                         self.error_received.emit(error_msg)
                 else:
-                    try:
-                        error_data = response.json()
-                        error_msg = error_data.get("error", f"HTTP {response.status_code}")
-                    except Exception:
-                        error_msg = f"HTTP {response.status_code}"
-                    self.error_received.emit(error_msg)
+                    self.error_received.emit(agent_refusal(response))
             else:
                 # Use direct pytest generation endpoint
                 if self.functional_spec:
@@ -851,16 +864,9 @@ class PytestGenerationWorker(QThread):
                     else:
                         self.error_received.emit("No pytest script generated")
                 else:
-                    try:
-                        error_data = response.json()
-                        error_msg = error_data.get("error", f"HTTP {response.status_code}")
-                    except Exception:
-                        error_msg = f"HTTP {response.status_code}"
-                    self.error_received.emit(error_msg)
-        except requests.exceptions.Timeout:
-            self.error_received.emit("Request timeout. The LLM may be taking longer than expected. Please try again.")
+                    self.error_received.emit(refusal(response))
         except Exception as e:
-            self.error_received.emit(f"Error: {str(e)}")
+            self.error_received.emit(failure(e, self.server_url))
         finally:
             self.finished.emit()
 
@@ -923,23 +929,18 @@ class UnifiedAIChatWorker(QThread):
                     "source": source
                 })
             else:
-                error_msg = f"Server error: {response.status_code}"
+                error_msg = refusal(response)
                 try:
-                    error_data = response.json()
-                    error_msg = error_data.get("error", error_msg)
+                    said = response.json()
+                    # What failed at the cloud service is only told here.
+                    if said.get("source") == "cloud_api_error":
+                        error_msg = f"{said['response']}\n\nThe settings are in {AI_SETTINGS}."
                 except Exception:
                     pass
                 self.error.emit(error_msg)
-        except requests.exceptions.RequestException as e:
-            error_str = str(e)
-            # Provide more helpful error message for connection refused
-            if "Connection refused" in error_str or "Failed to establish" in error_str:
-                self.error.emit(f"Server connection failed: The server at {self.server_url} is not running or not reachable. Please ensure the server is started and accessible.")
-            else:
-                self.error.emit(f"Network error: {error_str}")
         except Exception as e:
-            logger.error(f"Error in UnifiedAIChatWorker: {e}", exc_info=True)
-            self.error.emit(str(e))
+            logger.error(f"Error in UnifiedAIChatWorker: {e}")
+            self.error.emit(failure(e, self.server_url))
 
 
 class AIUnifiedDialog(QDialog):
@@ -954,37 +955,10 @@ class AIUnifiedDialog(QDialog):
         room = (self.screen() or QApplication.primaryScreen()).availableGeometry()
         self.resize(min(1200, room.width()), min(900, room.height() - 40))
         
-        # Get server URL from parent, but ensure it's not None
-        parent_url = getattr(parent, 'server_url', None) if parent else None
-        
-        # If parent URL is None, try to get it from selected server in tree
-        if not parent_url and parent:
-            try:
-                if hasattr(parent, 'server_tree') and parent.server_tree:
-                    selected_items = parent.server_tree.selectedItems()
-                    if selected_items:
-                        selected_item = selected_items[0]
-                        server_item = selected_item.parent() if selected_item.parent() else selected_item
-                        server_address = server_item.text(1)
-                        if server_address and server_address.startswith(("http://", "https://")):
-                            parent_url = server_address
-            except Exception:
-                pass
-        
-        # If still None, try to get from server_interfaces (first online server)
-        if not parent_url and parent:
-            try:
-                if hasattr(parent, 'server_interfaces') and parent.server_interfaces:
-                    for server in parent.server_interfaces:
-                        server_addr = server.get("address")
-                        if server_addr and server_addr.startswith(("http://", "https://")):
-                            parent_url = server_addr
-                            break
-            except Exception:
-                pass
-        
-        # Fallback to default if still None
-        self.server_url = parent_url if parent_url else 'http://localhost:5051'
+        self.server_url = server_of(parent)
+        # What runs in the background; done() drops it.
+        self._chat_worker = self.test_plan_worker = self.pytest_worker = self.code_worker = None
+        self._running = []
         
         # Initialize empty context - AI assistant works independently
         self.context = {}
@@ -1380,6 +1354,10 @@ class AIUnifiedDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         footer_layout.addWidget(close_btn)
         layout.addLayout(footer_layout)
+        
+        # Return in the chat field sends. Only now: a button that is not in
+        # the window yet can't be the one for it.
+        self.send_btn.setDefault(True)
     
     def create_chat_tab(self):
         """Create chat interface tab"""
@@ -1469,6 +1447,13 @@ class AIUnifiedDialog(QDialog):
         chat_header.addStretch()
         chat_card_layout.addLayout(chat_header)
         
+        self.no_model_note = QLabel(
+            f"No AI model answered, this is a built-in text of the server. {HOW_TO_GET_AI}")
+        self.no_model_note.setWordWrap(True)
+        self.no_model_note.setStyleSheet("color: #9c5800; font-size: 12px;")
+        self.no_model_note.hide()
+        chat_card_layout.addWidget(self.no_model_note)
+        
         # Chat display area
         # Use QTextBrowser instead of QTextEdit - it's better for rich text display
         from PyQt5.QtWidgets import QTextBrowser
@@ -1505,7 +1490,6 @@ class AIUnifiedDialog(QDialog):
         input_layout.setSpacing(10)
         self.chat_input = QLineEdit()
         self.chat_input.setPlaceholderText("Ask a question, request a config, or describe a symptom...")
-        self.chat_input.returnPressed.connect(self.send_chat_message)
         input_layout.addWidget(self.chat_input)
         
         send_btn = QPushButton("Send")
@@ -1518,6 +1502,7 @@ class AIUnifiedDialog(QDialog):
             }
         """)
         send_btn.clicked.connect(self.send_chat_message)
+        self.send_btn = send_btn
         input_layout.addWidget(send_btn)
         
         chat_card_layout.addLayout(input_layout)
@@ -1553,10 +1538,10 @@ class AIUnifiedDialog(QDialog):
         layout.addWidget(input_group)
         
         # Action button
-        troubleshoot_btn = QPushButton("🔍 Start Diagnosis")
-        troubleshoot_btn.setMinimumHeight(44)
-        troubleshoot_btn.clicked.connect(self.start_troubleshooting)
-        layout.addWidget(troubleshoot_btn)
+        self.troubleshoot_btn = QPushButton("🔍 Start Diagnosis")
+        self.troubleshoot_btn.setMinimumHeight(44)
+        self.troubleshoot_btn.clicked.connect(self.start_troubleshooting)
+        layout.addWidget(self.troubleshoot_btn)
         
         # Results group
         results_group = QGroupBox("Diagnosis Results")
@@ -1758,6 +1743,7 @@ class AIUnifiedDialog(QDialog):
             }
         """)
         run_test_btn.clicked.connect(self.run_tests)
+        self.run_test_btn = run_test_btn
         run_test_btn_layout.addWidget(run_test_btn)
         run_test_btn_layout.addStretch()  # Balance on both sides
         
@@ -2445,10 +2431,10 @@ class AIUnifiedDialog(QDialog):
         layout.addWidget(input_group)
         
         # Action button
-        execute_test_btn = QPushButton("▶ Execute Tests")
-        execute_test_btn.setMinimumHeight(44)
-        execute_test_btn.clicked.connect(self.execute_device_tests)
-        layout.addWidget(execute_test_btn)
+        self.execute_test_btn = QPushButton("▶ Execute Tests")
+        self.execute_test_btn.setMinimumHeight(44)
+        self.execute_test_btn.clicked.connect(self.execute_device_tests)
+        layout.addWidget(self.execute_test_btn)
         
         # Results group
         results_group = QGroupBox("Test Execution Results")
@@ -2465,6 +2451,33 @@ class AIUnifiedDialog(QDialog):
         return widget
     
     # Action methods
+    def done(self, result):
+        """However the window is closed: what still runs shows nothing more."""
+        self._stop_typing()
+        for worker in [self._chat_worker, self.test_plan_worker, self.pytest_worker,
+                       self.code_worker, *self._running]:
+            drop(worker)
+        super().done(result)
+    
+    def _ask(self, button, path, body, timeout, answered, failed):
+        """Ask the server while the window stays usable. The button waits for
+        the answer, so nothing is started twice."""
+        button.setEnabled(False)
+        worker = AIRequest(self.server_url, path, body, timeout)
+        for over, show in ((worker.answered, answered), (worker.failed, failed)):
+            over.connect(lambda _: button.setEnabled(True))
+            over.connect(show)
+        self._running.append(worker)
+        worker.start()
+    
+    def _stop_typing(self):
+        """The answer that is being typed out stops where it is."""
+        if hasattr(self, '_progress_timer'):
+            self._progress_timer.stop()
+        for attr in ("_progress_base_html", "_progress_full_text", "_progress_index", "_progress_chunk_size"):
+            if hasattr(self, attr):
+                delattr(self, attr)
+    
     def _prefill_prompt(self, prompt_text):
         """Insert a quick prompt into the chat input."""
         self.chat_input.setText(prompt_text)
@@ -2473,10 +2486,9 @@ class AIUnifiedDialog(QDialog):
     
     def clear_conversation(self):
         """Clear the conversation history and reset to welcome message"""
-        # Stop any running chat worker
-        if hasattr(self, '_chat_worker') and self._chat_worker.isRunning():
-            self._chat_worker.terminate()
-            self._chat_worker.wait()
+        drop(self._chat_worker)
+        self._stop_typing()
+        self.no_model_note.hide()
         
         # Clear conversation state
         self._last_user_message = ""
@@ -2656,10 +2668,7 @@ class AIUnifiedDialog(QDialog):
             return
         
         # Use background thread to avoid UI freezing
-        # Stop any existing worker
-        if hasattr(self, '_chat_worker') and self._chat_worker.isRunning():
-            self._chat_worker.terminate()
-            self._chat_worker.wait()
+        drop(self._chat_worker)     # an answer to the question before
         
         # Create and start worker thread
         normalize = self.normalize_checkbox.isChecked() if hasattr(self, 'normalize_checkbox') else True
@@ -2679,6 +2688,7 @@ class AIUnifiedDialog(QDialog):
             # Debug: Print source and model values
             logger.debug(f"Source: {source}, Model: {model}")
             logger.info(f"[UNIFIED AI] Response from {source} using model {model}")
+            self.no_model_note.setVisible(source == "fallback")
             
             # Remove the "Thinking..." message - use a more robust method
             current_html = self.chat_display.toHtml()
@@ -2798,25 +2808,14 @@ class AIUnifiedDialog(QDialog):
     def _handle_chat_error(self, error_msg):
         """Handle error from chat worker thread"""
         logger.error(f"Chat error: {error_msg}")
-        # Stop any active streaming state
-        try:
-            if hasattr(self, '_progress_timer') and self._progress_timer.isActive():
-                self._progress_timer.stop()
-            for attr in ("_progress_base_html", "_progress_full_text", "_progress_index", "_progress_chunk_size"):
-                if hasattr(self, attr):
-                    delattr(self, attr)
-        except Exception:
-            pass
-        # Remove thinking message
-        current_html = self.chat_display.toHtml()
-        if "Thinking..." in current_html:
-            import re
-            current_html = re.sub(r'<div[^>]*>.*?Thinking\.\.\..*?</div>', '', current_html, flags=re.DOTALL)
-            self.chat_display.setHtml(current_html)
+        self._stop_typing()
+        # Remove thinking message (Qt made a span of its div and p)
+        import re
+        current_html = re.sub(r'<span[^>]*>Thinking\.\.\.</span>', '', self.chat_display.toHtml())
         
         # Use a very visible error style - light yellow/cream background with dark red text for maximum visibility
         import html
-        escaped_error = html.escape(str(error_msg))
+        escaped_error = html.escape(str(error_msg)).replace("\n", "<br>")
         error_html = f"""
         <div style='margin: 12px 0; padding: 18px 22px; background-color: #fff3cd; border-radius: 12px; max-width: 85%; border: 3px solid #d32f2f; box-shadow: 0 4px 12px rgba(211, 47, 47, 0.3);'>
             <p style='margin: 0; font-weight: 900; font-size: 18px; color: #d32f2f; letter-spacing: 0.5px;'>⚠️ AI Error</p>
@@ -3462,13 +3461,7 @@ class AIUnifiedDialog(QDialog):
                 "Ensure the code passes ast.parse without errors. No prose."
             )
         
-        # Stop any existing retry worker
-        try:
-            if hasattr(self, "_chat_retry_worker") and self._chat_retry_worker.isRunning():
-                self._chat_retry_worker.terminate()
-                self._chat_retry_worker.wait()
-        except Exception:
-            pass
+        drop(getattr(self, "_chat_retry_worker", None))
         
         normalize = self.normalize_checkbox.isChecked() if hasattr(self, 'normalize_checkbox') else True
         self._chat_retry_worker = UnifiedAIChatWorker(self.server_url, strict_prompt, self.context, normalize_response=normalize)
@@ -3757,21 +3750,10 @@ class AIUnifiedDialog(QDialog):
         
         self.troubleshoot_results.clear()
         self.troubleshoot_results.append("🔍 Diagnosing...")
-        
-        try:
-            response = requests.post(
-                f"{self.server_url}/api/ai/troubleshoot",
-                json={"device_id": device_id, "symptoms": symptoms},
-                timeout=30
-            )
-            
-            if response.status_code == 200:
-                result = response.json()
-                self.display_troubleshooting_results(result)
-            else:
-                self.troubleshoot_results.append(f"❌ Error: {response.status_code}")
-        except Exception as e:
-            self.troubleshoot_results.append(f"❌ Error: {str(e)}")
+        self._ask(self.troubleshoot_btn, "/api/ai/troubleshoot",
+                  {"device_id": device_id, "symptoms": symptoms}, 30,
+                  self.display_troubleshooting_results,
+                  lambda why: self.troubleshoot_results.setPlainText(f"❌ {why}"))
     
     def display_troubleshooting_results(self, result):
         """Display troubleshooting results"""
@@ -4175,87 +4157,71 @@ class AIUnifiedDialog(QDialog):
             self.test_results.append(f"📋 Devices from CSV: {', '.join(device_ids)}")
         self.test_results.append("⏳ Please wait...\n")
         
-        try:
-            # Prepare test config with device credentials if available
-            test_config = {}
-            if device_credentials:
-                test_config['device_credentials'] = device_credentials
+        # Prepare test config with device credentials if available
+        test_config = {}
+        if device_credentials:
+            test_config['device_credentials'] = device_credentials
+        
+        self._ask(self.run_test_btn, "/api/ai/pytest/execute-devices",
+                  {
+                      "pytest_script": pytest_script,
+                      "device_ids": device_ids,
+                      "test_config": test_config
+                  }, 300,  # Longer timeout for test execution
+                  self.display_test_results,
+                  lambda why: self.display_test_results({"error": why}))
+    
+    def display_test_results(self, result):
+        """Display the results per device, or why there are none"""
+        # Handle pytest execution results
+        html_output = []
+        html_output.append("<div style='font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;'>")
+        
+        # Check if there's an error in the result
+        if result.get('error'):
+            html_output.append("<div style='background-color: #ff3b30; color: white; padding: 16px; border-radius: 8px; margin-bottom: 16px;'>")
+            html_output.append(f"<h2 style='margin: 0; font-size: 18px; font-weight: 600;'>❌ Test Execution Error</h2>")
+            html_output.append(f"<p style='margin: 8px 0 0 0;'>{html.escape(str(result.get('error')))}</p>")
+            html_output.append("</div>")
+        else:
+            # Extract results for each device
+            results_per_device = result.get('results', {})
             
-            response = requests.post(
-                f"{self.server_url}/api/ai/pytest/execute-devices",
-                json={
-                    "pytest_script": pytest_script,
-                    "device_ids": device_ids,
-                    "test_config": test_config
-                },
-                timeout=300  # Longer timeout for test execution
-            )
+            for device_id_result, device_result in results_per_device.items():
+                device_status = device_result.get('status', 'unknown')
+                passed = device_result.get('passed', 0)
+                failed = device_result.get('failed', 0)
+                total = passed + failed
+                
+                status_color = '#34c759' if device_status == 'success' else '#ff3b30'
+                status_text = '✅ Tests Completed' if device_status == 'success' else '❌ Tests Failed'
+                
+                html_output.append(f"<div style='background-color: {status_color}; color: white; padding: 16px; border-radius: 8px; margin-bottom: 16px;'>")
+                html_output.append(f"<h2 style='margin: 0; font-size: 18px; font-weight: 600;'>{status_text}</h2>")
+                html_output.append(f"<p style='margin: 8px 0 0 0; font-size: 14px;'>Device: <strong>{device_id_result}</strong></p>")
+                html_output.append("</div>")
+                
+                html_output.append("<div style='background-color: #ffffff; border: 1px solid #d2d2d7; border-radius: 8px; padding: 16px; margin-bottom: 16px;'>")
+                html_output.append(f"<p style='margin: 0 0 8px 0; font-weight: 600; font-size: 14px; color: #1d1d1f;'>Test Summary</p>")
+                html_output.append(f"<p style='margin: 4px 0; font-size: 13px; color: #1d1d1f;'>Total Tests: <strong>{total}</strong></p>")
+                html_output.append(f"<p style='margin: 4px 0; font-size: 13px; color: #34c759;'>✅ Passed: <strong>{passed}</strong></p>")
+                html_output.append(f"<p style='margin: 4px 0; font-size: 13px; color: #ff3b30;'>❌ Failed: <strong>{failed}</strong></p>")
+                
+                # Add test output if available
+                output = device_result.get('output', '')
+                if output:
+                    escaped_output = html.escape(str(output))
+                    html_output.append("<hr style='border: none; border-top: 1px solid #d2d2d7; margin: 16px 0;'>")
+                    html_output.append("<p style='margin: 0 0 8px 0; font-weight: 600; font-size: 14px; color: #1d1d1f;'>Test Output</p>")
+                    html_output.append(f"<pre style='background-color: #f5f5f7; padding: 12px; border-radius: 4px; overflow-x: auto; font-size: 11px; font-family: monospace; white-space: pre-wrap; word-wrap: break-word;'>{escaped_output}</pre>")
+                
+                html_output.append("</div>")
             
-            if response.status_code == 200:
-                result = response.json()
-                
-                # Handle pytest execution results
-                html_output = []
-                html_output.append("<div style='font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif;'>")
-                
-                # Check if there's an error in the result
-                if result.get('error'):
-                    html_output.append("<div style='background-color: #ff3b30; color: white; padding: 16px; border-radius: 8px; margin-bottom: 16px;'>")
-                    html_output.append(f"<h2 style='margin: 0; font-size: 18px; font-weight: 600;'>❌ Test Execution Error</h2>")
-                    html_output.append(f"<p style='margin: 8px 0 0 0;'>{result.get('error')}</p>")
-                    html_output.append("</div>")
-                else:
-                    # Extract results for each device
-                    results_per_device = result.get('results', {})
-                    
-                    for device_id_result, device_result in results_per_device.items():
-                        device_status = device_result.get('status', 'unknown')
-                        passed = device_result.get('passed', 0)
-                        failed = device_result.get('failed', 0)
-                        total = passed + failed
-                        
-                        status_color = '#34c759' if device_status == 'success' else '#ff3b30'
-                        status_text = '✅ Tests Completed' if device_status == 'success' else '❌ Tests Failed'
-                        
-                        html_output.append(f"<div style='background-color: {status_color}; color: white; padding: 16px; border-radius: 8px; margin-bottom: 16px;'>")
-                        html_output.append(f"<h2 style='margin: 0; font-size: 18px; font-weight: 600;'>{status_text}</h2>")
-                        html_output.append(f"<p style='margin: 8px 0 0 0; font-size: 14px;'>Device: <strong>{device_id_result}</strong></p>")
-                        html_output.append("</div>")
-                        
-                        html_output.append("<div style='background-color: #ffffff; border: 1px solid #d2d2d7; border-radius: 8px; padding: 16px; margin-bottom: 16px;'>")
-                        html_output.append(f"<p style='margin: 0 0 8px 0; font-weight: 600; font-size: 14px; color: #1d1d1f;'>Test Summary</p>")
-                        html_output.append(f"<p style='margin: 4px 0; font-size: 13px; color: #1d1d1f;'>Total Tests: <strong>{total}</strong></p>")
-                        html_output.append(f"<p style='margin: 4px 0; font-size: 13px; color: #34c759;'>✅ Passed: <strong>{passed}</strong></p>")
-                        html_output.append(f"<p style='margin: 4px 0; font-size: 13px; color: #ff3b30;'>❌ Failed: <strong>{failed}</strong></p>")
-                        
-                        # Add test output if available
-                        output = device_result.get('output', '')
-                        if output:
-                            import html
-                            escaped_output = html.escape(str(output))
-                            html_output.append("<hr style='border: none; border-top: 1px solid #d2d2d7; margin: 16px 0;'>")
-                            html_output.append("<p style='margin: 0 0 8px 0; font-weight: 600; font-size: 14px; color: #1d1d1f;'>Test Output</p>")
-                            html_output.append(f"<pre style='background-color: #f5f5f7; padding: 12px; border-radius: 4px; overflow-x: auto; font-size: 11px; font-family: monospace; white-space: pre-wrap; word-wrap: break-word;'>{escaped_output}</pre>")
-                        
-                        html_output.append("</div>")
-                    
-                    html_output.append("</div>")
-                    
-                    html_output.append("</div>")
-                
-                self.test_results.setHtml("".join(html_output))
-            else:
-                try:
-                    error_data = response.json()
-                    error_msg = error_data.get("error", f"HTTP {response.status_code}")
-                except Exception:
-                    error_msg = f"HTTP {response.status_code}"
-                
-                error_html = f"<div style='background-color: #ff3b30; color: white; padding: 16px; border-radius: 8px; margin-bottom: 16px;'><h2 style='margin: 0; font-size: 18px; font-weight: 600;'>❌ Test Execution Error</h2><p style='margin: 8px 0 0 0;'>{error_msg}</p></div>"
-                self.test_results.setHtml(error_html)
-        except Exception as e:
-            error_html = f"<div style='background-color: #ff3b30; color: white; padding: 16px; border-radius: 8px;'><h2 style='margin: 0; font-size: 18px; font-weight: 600;'>❌ Error</h2><p style='margin: 8px 0 0 0;'>{str(e)}</p></div>"
-            self.test_results.setHtml(error_html)
+            html_output.append("</div>")
+            
+            html_output.append("</div>")
+        
+        self.test_results.setHtml("".join(html_output))
     
     def generate_test_plan(self):
         """Generate test plan asynchronously"""
@@ -4340,7 +4306,7 @@ class AIUnifiedDialog(QDialog):
         # Check if agent mode is enabled
         agent_mode = self.test_plan_agent_checkbox.isChecked() if hasattr(self, 'test_plan_agent_checkbox') else False
         
-        # Get AI mode preference and sync API key to server if needed
+        # Get AI mode preference, and the API key for a server without one
         import os
         ai_mode_preference = "hybrid"  # default
         api_key = None
@@ -4358,34 +4324,6 @@ class AIUnifiedDialog(QDialog):
                 logger.warning(f"[TEST PLAN] Settings file not found: {settings_file}, using default: {ai_mode_preference}")
         except Exception as e:
             logger.warning(f"[TEST PLAN] Failed to read settings file: {e}, using default: {ai_mode_preference}")
-        
-        # Sync API key to server if we have one and server URL is available
-        if api_key and self.server_url:
-            try:
-                # Check if server has the API key
-                check_response = requests.get(
-                    f"{self.server_url}/api/ai/settings",
-                    timeout=5
-                )
-                if check_response.status_code == 200:
-                    server_settings = check_response.json()
-                    if not server_settings.get("has_api_key", False):
-                        # Server doesn't have API key, send it
-                        logger.info("[TEST PLAN] Syncing API key to server...")
-                        sync_response = requests.post(
-                            f"{self.server_url}/api/ai/settings",
-                            json={
-                                "openai_api_key": api_key,
-                                "openai_api_base": api_base if api_base else None
-                            },
-                            timeout=5
-                        )
-                        if sync_response.status_code == 200:
-                            logger.info("[TEST PLAN] API key synced to server successfully")
-                        else:
-                            logger.warning(f"[TEST PLAN] Failed to sync API key to server: {sync_response.status_code}")
-            except Exception as e:
-                logger.warning(f"[TEST PLAN] Could not sync API key to server: {e}")
         
         # For agent mode, construct user message from inputs
         user_message = None
@@ -4424,7 +4362,9 @@ class AIUnifiedDialog(QDialog):
             user_message=user_message if agent_mode else None,
             agent_mode=agent_mode,
             ai_mode_preference=ai_mode_preference,
-            agent_model=agent_model
+            agent_model=agent_model,
+            api_key=api_key,
+            api_base=api_base
         )
         self.test_plan_worker.test_plan_received.connect(self.display_test_plan)
         self.test_plan_worker.error_received.connect(self.display_test_plan_error)
@@ -4747,7 +4687,8 @@ class AIUnifiedDialog(QDialog):
             "LLM client" in error_message or
             "Cloud-only mode" in error_message or
             "Cloud API" in error_message or
-            "API key" in error_message
+            "API key" in error_message or
+            error_message == NO_AGENT_AI
         )
         
         # Format error message with better styling
@@ -4765,7 +4706,7 @@ class AIUnifiedDialog(QDialog):
         """
         
         # Add helpful guidance for LLM errors
-        if is_llm_error:
+        if is_llm_error and error_message != NO_AGENT_AI:   # that one has it
             # Check if it's specifically a cloud-only mode error
             is_cloud_only_error = "Cloud-only mode" in error_message or "Cloud API" in error_message
             
@@ -4785,13 +4726,12 @@ class AIUnifiedDialog(QDialog):
                 </div>
                 """
             else:
-                error_html += """
+                error_html += f"""
                 <div style='background-color: #fff3cd; border: 1px solid #ffc107; border-radius: 8px; padding: 16px; margin-bottom: 16px;'>
                     <h3 style='margin: 0 0 8px 0; font-size: 14px; font-weight: 600; color: #856404;'>💡 Quick Fix Options:</h3>
                     <ul style='margin: 0; padding-left: 20px; color: #856404;'>
                         <li style='margin-bottom: 8px;'><strong>Option 1:</strong> Disable "🤖 Agent Mode" checkbox and use Standard Mode (works without LLM)</li>
-                        <li style='margin-bottom: 8px;'><strong>Option 2:</strong> Configure OpenAI API key in settings for cloud LLM</li>
-                        <li style='margin-bottom: 8px;'><strong>Option 3:</strong> Start Ollama service for local LLM (https://ollama.ai)</li>
+                        <li style='margin-bottom: 8px;'><strong>Option 2:</strong> Check the API key in {AI_SETTINGS}</li>
                     </ul>
                     <p style='margin: 8px 0 0 0; font-size: 12px; color: #856404;'>
                         <strong>Note:</strong> Standard Mode can generate test plans using templates even without LLM.
@@ -5353,41 +5293,31 @@ class AIUnifiedDialog(QDialog):
             return
         
         device_ids = [d.strip() for d in devices_text.split(",") if d.strip()] if devices_text else []
+        if not device_ids and device_type == "all":
+            QMessageBox.warning(self, "No Devices",
+                                "The server runs the tests for one type of device at a time.\n\n"
+                                "Choose a device type, or enter the device IDs.")
+            return
         
         self.device_test_results.clear()
         self.device_test_results.append("▶ Executing tests on devices...")
         
-        try:
-            if device_ids:
-                # Execute on specific devices
-                response = requests.post(
-                    f"{self.server_url}/api/ai/pytest/execute-devices",
-                    json={
-                        "pytest_script": pytest_script,
-                        "device_ids": device_ids
-                    },
-                    timeout=300
-                )
-            else:
-                # Execute on all devices of type
-                response = requests.post(
-                    f"{self.server_url}/api/ai/pytest/execute-device-type",
-                    json={
-                        "pytest_script": pytest_script,
-                        "device_type": device_type
-                    },
-                    timeout=300
-                )
-            
-            if response.status_code == 200:
-                result = response.json()
-                self.device_test_results.clear()
-                summary = result.get("summary", {})
-                self.device_test_results.append(f"✅ Tests Completed!")
-                self.device_test_results.append(f"Total: {summary.get('total_tests', 0)}")
-                self.device_test_results.append(f"Passed: {summary.get('passed', 0)}")
-                self.device_test_results.append(f"Failed: {summary.get('failed', 0)}")
-            else:
-                self.device_test_results.append(f"❌ Error: {response.status_code}")
-        except Exception as e:
-            self.device_test_results.append(f"❌ Error: {str(e)}")
+        # On specific devices, else on all devices of the type
+        path = "execute-devices" if device_ids else "execute-device-type"
+        which = {"device_ids": device_ids} if device_ids else {"device_type": device_type}
+        self._ask(self.execute_test_btn, f"/api/ai/pytest/{path}",
+                  {"pytest_script": pytest_script, **which}, 300,
+                  self.display_device_test_results,
+                  lambda why: self.display_device_test_results({"error": why}))
+    
+    def display_device_test_results(self, result):
+        """Display the sums of all devices, or why there are none"""
+        self.device_test_results.clear()
+        if result.get("error"):
+            self.device_test_results.setPlainText(f"❌ {result['error']}")
+            return
+        summary = result.get("summary", {})
+        self.device_test_results.append(f"✅ Tests Completed!")
+        self.device_test_results.append(f"Total: {summary.get('total_tests', 0)}")
+        self.device_test_results.append(f"Passed: {summary.get('passed', 0)}")
+        self.device_test_results.append(f"Failed: {summary.get('failed', 0) + summary.get('error', 0)}")
