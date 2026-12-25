@@ -2639,7 +2639,10 @@ class TrafficGenClientStreamLogic:
                             server_addr, "restart",
                             {"port": port_label,
                              "streams": [self._for_server(s) for s in running_streams]},
-                            timeout=8
+                            # To connect, and for the answer: the server first
+                            # ends them all, which may take as long as Stop,
+                            # and then starts one after another.
+                            timeout=(8, 15 + len(running_streams))
                         )
                         # Same audit-MED #9 fix as the stop path above.
                         if resp.ok:

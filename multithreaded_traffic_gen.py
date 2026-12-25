@@ -73,10 +73,15 @@ def _resolve_stream_name(stream_data, interface, stream_id):
 # ---------------------------
 # Stream tracking
 # ---------------------------
+# How long a thread waits for another one that keeps the last counts of the same
+# stream. With the 8 s that Stop waits, it is less than the 15 s of the client.
+_LAST_COUNTS_TIMEOUT_S = 5.0
+
+
 class StreamTracker:
     def __init__(self):
         self.active_streams = []
-        self.on_ended = None        # called with the row that was removed
+        self.on_ended = None        # called with the row that will be removed
         self.lock = threading.Lock()
         self._sniffers = set()      # {(rx_interface, stream_id)}
         self.streams = {}           # quick RX lookups
@@ -367,32 +372,45 @@ class StreamTracker:
         """``only``: remove that row, but not the row of a new run that has
         the same id."""
         with self.lock:
-            # Find the stream to get rx_interface for sniffer unregistration
-            stream_to_remove = None
-            for _i, s in enumerate(self.active_streams):
-                if (s["interface"] == interface and s["stream_id"] == stream_id
-                        and (only is None or only is s)):
-                    stream_to_remove = s
-                    _idx_to_pop = _i
-                    break
+            row = next(
+                (s for s in self.active_streams
+                 if s["interface"] == interface and s["stream_id"] == stream_id
+                 and (only is None or only is s)), None)
+            if row is None:
+                return
+            ends_already = row.get("ended")
+            if ends_already is None:
+                row["ended"] = threading.Event()
+            # The same stream may still be sent on another port.
+            goes_on = any(
+                s["stream_id"] == stream_id and not s.get("ended")
+                for s in self.active_streams)
 
-            # Unregister sniffer if flow tracking was enabled
-            if stream_to_remove and stream_to_remove.get("flow_tracking_enabled"):
-                rx_interface = stream_to_remove.get("rx_interface")
-                if rx_interface:
-                    self._sniffers.discard((rx_interface, stream_id))
-
-            # v0.5.383 (audit stats-X4): targeted pop + set discard
-            # (was O(n) list-comp rebuild even for the common case
-            # where the row IS present exactly once).
-            if stream_to_remove is not None:
-                del self.active_streams[_idx_to_pop]
-                self._stream_keys.discard((interface, stream_id))
-        if stream_to_remove is not None and self.on_ended is not None:
+        # While the row is here, the stream is not started again: what is kept
+        # and cleaned up now cannot be that of a new run.
+        if ends_already is not None:
+            # Another thread keeps the last counts. Done twice, the second time
+            # does not find the DPDK receiver any more, and its count was lost.
+            ends_already.wait(_LAST_COUNTS_TIMEOUT_S)
+        elif self.on_ended is not None and not goes_on:
             try:
-                self.on_ended(stream_to_remove)
+                self.on_ended(row)
             except Exception as e:
                 logging.warning(f"[STREAM] last counts of {stream_id} not kept: {e}")
+
+        with self.lock:
+            for _i, s in enumerate(self.active_streams):
+                if s is row:
+                    # Unregister sniffer if flow tracking was enabled
+                    if row.get("flow_tracking_enabled") and row.get("rx_interface"):
+                        self._sniffers.discard((row["rx_interface"], stream_id))
+                    # v0.5.383 (audit stats-X4): targeted pop + set discard
+                    # (was O(n) list-comp rebuild even for the common case
+                    # where the row IS present exactly once).
+                    del self.active_streams[_i]
+                    self._stream_keys.discard((interface, stream_id))
+                    break
+        row["ended"].set()
 
 
 
@@ -427,6 +445,33 @@ def _build_sig_pattern(stream_id: str):
 
 # The mark of any stream, see _build_sig_pattern.
 _ANY_SIG = re.compile(rb"\[[^\[\]#]{1,128}#\d+\]")
+
+
+def _own_mark_starts(stream_id: str):
+    """What the marks of a stream begin with. tx_worker cuts the id after 63
+    bytes, and has an id for each process when several send one stream."""
+    sid = stream_id.encode()
+    return (b"[" + sid + b"#",
+            b"[" + sid[:63] + b"/q",
+            b"[" + (sid + b"_inst")[:63])
+
+
+def _is_of_another_stream(frame: bytes, payload: bytes, own_starts) -> bool:
+    """Whether a packet has the mark of another stream. False when the mark is
+    cut so short that it may be our own."""
+    def is_own(mark):
+        return any(mark.startswith(o) or o.startswith(mark) for o in own_starts)
+
+    marks = _ANY_SIG.findall(frame)
+    if marks:
+        return not any(is_own(m) for m in marks)
+    # In a short frame tx_worker cuts its mark to what fits, and ends it with
+    # one 0. With time stamps it comes after a header of 16 bytes.
+    if payload.startswith(b"NLAT"):
+        payload = payload[16:]
+    mark = payload.split(b"\0", 1)[0]
+    return (mark.startswith(b"[") and len(mark) == len(payload) - 1
+            and not is_own(mark))
 
 
 def _append_sig_with_seq(pkt, stream_id: str, seq: int):
@@ -673,6 +718,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     # because legitimate stream IDs can contain `.` (used as a wildcard
     # in regex otherwise).
     sig_pattern = _build_sig_pattern(stream_id)
+    own_starts = _own_mark_starts(stream_id)
     try:
         local_mac = (get_if_hwaddr(sniff_iface) or "").lower()
     except Exception:
@@ -712,6 +758,10 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             return bytes(getattr(pkt, "original", None) or pkt)
         except Exception:
             return b""
+
+    def _of_another_stream(pkt) -> bool:
+        payload = _raw(pkt[UDP].payload) if UDP in pkt else b""
+        return _is_of_another_stream(_raw(pkt), payload, own_starts)
 
     def _macs_match(pkt, src_mac_sel, dst_mac_sel, enforce_mac: bool, direction: str) -> bool:
         if not enforce_mac or not pkt.haslayer(Ether):
@@ -869,7 +919,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
         # 2) tuple path, not for a packet with the mark of another stream: with
         # the same addresses and ports (the stream window proposes them) each
         # stream counted those of the other.
-        if not _ANY_SIG.search(_raw(pkt)) and _tuple_match(pkt):
+        if not _of_another_stream(pkt) and _tuple_match(pkt):
             with _counters_lock:
                 tuple_hits += 1
                 matched += 1
@@ -1852,6 +1902,8 @@ def generate_packets(stream_data, interface, stop_event):
                 )
         else:
             logging.warning(f"[RX] RX interface '{rx_interface}' is DOWN, skipping RX sniffer")
+            # Nothing to wait for at the end of the stream.
+            stream_tracker.signal_rx_drained(stream_id)
 
 
     # ---- DPDK/tx_worker branch (if requested) ----

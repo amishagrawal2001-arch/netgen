@@ -67,3 +67,68 @@ def test_packets_of_the_dpdk_sender_and_packets_without_a_mark(receiver):
     assert (count_one(), count_two()) == (1, 0)
     one.gets(packet())      # no mark: addresses and ports decide, as before
     assert count_one() == 2
+
+
+def dpdk_frame(name, seq, size, times=False, vlan=False, queue=0):
+    """Byte for byte as tx_loop() in tx_worker.c builds it: snprintf() writes
+    the mark into what is left of the frame, which ends it with a 0."""
+    from scapy.all import IP, UDP, Dot1Q, Ether
+    head = Ether(dst="02:00:00:00:00:02", src="02:00:00:00:00:01")
+    if vlan:
+        head = head / Dot1Q(vlan=100)
+    head = head / IP(src="10.0.0.1", dst="11.0.0.2") / UDP(sport=4791, dport=4791)
+    room = max(size, 60) - len(head)
+    stamp = b""
+    if times and room >= 16:
+        stamp = b"NLAT" + bytes(4) + (12345678 + seq).to_bytes(8, "big")
+        room -= 16
+    mark = f"[{name[:63]}/q{queue}#{seq}]".encode()     # char stream_id[64]
+    text = mark[:room - 1] if room else b""
+    return Ether(bytes(head / (stamp + text.ljust(room, b"\0"))))
+
+
+ONE, TWO = "3ede73ca-79a1-4d1e-adac-e1aa85662fed", "e0102865-df92-43d4-ba80-1439fbf07974"
+
+
+@pytest.mark.parametrize("size, options", [
+    (64, {}), (64, {"times": True}), (64, {"vlan": True}), (84, {}), (85, {}),
+    (86, {}), (90, {}), (90, {"times": True}), (128, {}), (128, {"times": True})])
+def test_short_frames_of_the_dpdk_sender(receiver, size, options):
+    """A frame of 64 bytes, which the stream window proposes, has room for 21
+    characters of the mark."""
+    (one, count_one), (two, count_two) = receiver(ONE), receiver(TWO)
+    for name, packets in ((ONE, 12), (TWO, 7)):
+        for seq in range(packets):
+            for sniffer in (one, two):
+                sniffer.gets(dpdk_frame(name, seq, size, **options))
+    assert (count_one(), count_two()) == (12, 7)
+
+
+@pytest.mark.parametrize("size", [64, 90, 128, 256])
+@pytest.mark.parametrize("name, sent_as", [
+    ("a" * 80, "a" * 80),               # longer than tx_worker takes
+    (ONE, ONE + "_inst1"),              # several processes send one stream
+    ("lab [1] #2", "lab [1] #2"),
+    ("ab", "ab"), ("one", "one")])
+def test_no_packet_of_the_own_stream_is_refused(receiver, name, sent_as, size):
+    sniffer, count = receiver(name)
+    for seq in range(12):
+        sniffer.gets(dpdk_frame(sent_as, seq, size))
+    assert count() == 12
+
+
+def test_a_mark_that_is_cut_before_the_names_differ_counts_as_before(receiver):
+    names = "the-very-same-start-one", "the-very-same-start-two"
+    (one, count_one), (two, count_two) = receiver(names[0]), receiver(names[1])
+    for sniffer in (one, two):
+        sniffer.gets(dpdk_frame(names[0], 0, 64))       # "[the-very-same-start-"
+    assert (count_one(), count_two()) == (1, 1)
+
+
+def test_a_payload_that_only_looks_like_a_mark_counts_as_before(receiver):
+    from scapy.all import IP, UDP, Ether
+    sniffer, count = receiver(ONE)
+    for payload in (b"[x", b"[some text]", b"[", b"[\0\0", b"NLAT", b"[a\0b\0"):
+        sniffer.gets(Ether(bytes(Ether() / IP(src="10.0.0.1", dst="11.0.0.2")
+                                 / UDP(sport=4791, dport=4791) / payload)))
+    assert count() == 6
