@@ -283,6 +283,15 @@ def test_a_card_that_receives_does_nothing_else(bound, api):        # noqa: F811
     assert bound("start", "ens2f0", named("two"))[0] == 200
 
 
+def test_a_receiver_that_has_died_has_no_card(bound, api):      # noqa: F811
+    api.receiver(ends_at=100, says="ran out of memory")
+    receives = dict(flow_tracking_enabled=True, rx_port="ens3f0", rx_engine="dpdk")
+    bound("start", "ens1f0", named("one", **receives))
+    handle = manager.registry()._handles["one"]
+    handle.proc.wait(10)
+    assert bound("start", "ens3f0", named("back"))[0] == 200
+
+
 def test_a_reset_does_not_hit_the_stream_of_another(lab):       # noqa: F811
     device = lab.card("ens1f0", "0000:01:00.0", "vfio-pci", "0x14e4")
     lab.noted(history={"0000:01:00.0": {"name": "ens1f0"}})
@@ -440,7 +449,7 @@ def test_both_programs_leave_no_huge_pages_behind(lab):     # noqa: F811
 
 
 @pytest.mark.parametrize("rc, text", [
-    (-signal.SIGILL, "It was built for another processor. Build DPDK again on this server."),
+    (-signal.SIGILL, "It was built for another processor, or the card is only emulated"),
     (-signal.SIGSEGV, "SIGSEGV ended it.")])
 def test_a_crash_has_a_name(rc, text):
     assert text in dpdk.why_it_ended("tx_worker", [], rc)
@@ -476,8 +485,8 @@ def test_the_first_answer_after_the_end_has_the_last_count(api, monkeypatch):   
     """The rows are read before the list of what runs. A stream that ended
     between the two had the count of up to 2 seconds before."""
     api.lab.card("ngt0", "0000:01:00.0")
-    assert api.start(flow_tracking_enabled=False)[0] == 200
-    api.until(lambda row: row["status"] == "Running")
+    assert api.start(rx_pci_bdf="0000:02:00.0")[0] == 200
+    api.until(lambda row: row["status"] == "Running" and row["rx_count"])
     server.stream_db.update_stream_statistics("s1", 500, 0)
     active = server.stream_tracker.active_keys
 
@@ -488,7 +497,7 @@ def test_the_first_answer_after_the_end_has_the_last_count(api, monkeypatch):   
         return active()
     monkeypatch.setattr(server.stream_tracker, "active_keys", ends_now)
     row = api.row()
-    assert (row["status"], row["tx_count"]) == ("Stopped", 1234)
+    assert (row["status"], row["tx_count"], row["rx_engine"]) == ("Stopped", 1234, "dpdk")
 
 
 def test_a_restart_of_netgen_is_named(api, tmp_path, monkeypatch):      # noqa: F811

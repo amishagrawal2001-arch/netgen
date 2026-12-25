@@ -245,7 +245,8 @@ class RxRegistry:
         with self._lock:
             handles = list(self._handles.items())
         return [stream_id for stream_id, handle in handles
-                if handle is not self._SPAWNING and card_of(handle) == pci_bdf.lower()]
+                if handle is not self._SPAWNING and card_of(handle) == pci_bdf.lower()
+                and handle.is_running()]
 
     def cores_in_use(self) -> set:
         """The cores of all workers that run or start now."""

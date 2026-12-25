@@ -1093,8 +1093,8 @@ def why_it_ended(program: str, lines: List[str], rc: Optional[int]) -> str:
 
 def _signal_text(number: int) -> str:
     if number == signal.SIGILL:
-        return ("It was built for another processor. Build DPDK again on this "
-                "server.")
+        return ("It was built for another processor, or the card is only "
+                "emulated by a virtual machine. Build DPDK again on this server.")
     try:
         name = signal.Signals(number).name
     except ValueError:

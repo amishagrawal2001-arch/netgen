@@ -2721,7 +2721,7 @@ def stream_stats():
             if db_status == "Running" and not is_actually_running:
                 # It may have ended between the two looks above. Then its last
                 # counts are there now; those of before are up to 2 s older.
-                stream = stream_db.get_stream_by_id(stream_id) or stream
+                stream.update(stream_db.get_stream_by_id(stream_id) or {})
                 db_status = stream.get("status", "Unknown")
 
             # History: v0.5.393 (audit streams J1) kept DB-"Running"
