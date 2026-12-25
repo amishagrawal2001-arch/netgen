@@ -16,17 +16,17 @@ def never(_n):
     return False
 
 
-def looks(seconds, lost=never, behind=0.3, known=lambda t: True, run="1", clear=None,
+def looks(seconds, lost=never, behind=0.3, known=lambda t: True, run="1", clear=(),
           batch=0.2):
     """What the server says: a look each second, as two polls do, and one after
     the end. Its two counts are made every 2 seconds, and the sender's is a
     ``batch`` old. The receiver works more and more late, up to ``behind``.
-    ``clear``: Clear Stats after the look of that second."""
+    ``clear``: Clear Stats after the looks of these seconds."""
     came = [n for n in range(RATE * seconds) if not lost(n)]
     rows = []
     for t in range(1, seconds):
         def received(second):
-            late = min(behind, 0.3 + t / 5)
+            late = min(behind, 0.3 + second / 5)
             return bisect_left(came, round(RATE * max(0, second - late)))
         counted = t // 2 * 2
         row = {"run": run, "asked": t, "tx": max(0, round(RATE * (counted - batch))),
@@ -34,7 +34,7 @@ def looks(seconds, lost=never, behind=0.3, known=lambda t: True, run="1", clear=
         now = received(t)
         if now and known(t):
             row.update(seq_expected=came[now - 1] + 1, seq_missing=came[now - 1] + 1 - now)
-        rows += [row] + ["clear"] * (t == clear)
+        rows += [row] + ["clear"] * clear.count(t)
     return rows + [{"run": run, "asked": seconds, "tx": RATE * seconds, "rx": len(came),
                     "status": "Stopped", "rate": 0.0}]
 
@@ -64,9 +64,9 @@ STREAMS = {
     "nothing": looks(20, lambda n: True),
     "order": another_order(),
     # 5 %, and 1 % from the packets on that come after the click
-    "clear": looks(60, lambda n: n % 20 == 3 if n < 19700 else n % 100 == 50, clear=20),
-    "clear healthy": looks(40, clear=15, batch=1),
-    "clear in outage": looks(40, lambda n: 10 * RATE <= n < 20 * RATE, clear=15),
+    "clear": looks(60, lambda n: n % 20 == 3 if n < 19700 else n % 100 == 50, clear=(20,)),
+    "clear healthy": looks(40, clear=(15,), batch=1),
+    "clear in outage": looks(40, lambda n: 10 * RATE <= n < 20 * RATE, clear=(15,)),
     "restart": restarted(),
     "later": looks(40, known=lambda t: t >= 20),
     "not any more": looks(40, known=lambda t: t < 20),

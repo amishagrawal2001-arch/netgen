@@ -160,9 +160,10 @@ class StreamLoss:
     @staticmethod
     def numbers(stream, start=None):
         """(how many were sent up to the last one that came, how many of them
-        are missing), or None. ``start``: the same at Clear Stats."""
+        are missing), or None. ``start``: the same at Clear Stats, or False
+        when it is not known."""
         sent, missing = stream.get("seq_expected"), stream.get("seq_missing")
-        if sent is None or missing is None:
+        if sent is None or missing is None or start is False:
             return None
         sent -= (start or (0, 0))[0]
         missing -= (start or (0, 0))[1]
@@ -212,6 +213,22 @@ class StreamLoss:
     @classmethod
     def sender_age(cls, stream):
         return cls.WORKER if stream.get("dpdk_enable") else cls.BATCH
+
+    @classmethod
+    def settle(cls, clicked, stream):
+        """``clicked``: what the table takes off since Clear Stats. Packets that
+        had not come at the click were lost, or they were on their way. The
+        next ones that come tell which it was."""
+        came, numbers = clicked.get("came"), cls.numbers(stream)
+        if came is None or not numbers or numbers[0] - numbers[1] <= came:
+            return
+        sent, now = numbers
+        lost = min(now, max(clicked["lost"], clicked["tx_count"] - came))
+        missing = clicked["missing"]
+        if missing is not None and now - missing < (sent - missing - came) / 2:
+            lost = missing          # most of them came
+        clicked.update(rx_count=clicked["tx_count"] - lost, lost=lost, on_way=0,
+                       ahead=0, numbers=(came + lost, lost), came=None)
 
     @staticmethod
     def _exact(tx, lost):
@@ -3219,6 +3236,7 @@ class TrafficGenClientStatisticsSection():
                     sb.clear()
                 elif raw_rx < sb["received"]:
                     sb["rx_count"] = 0
+                StreamLoss.settle(sb, stream)
             tx_count = max(0, raw_tx - sb.get("tx_count", 0))
             rx_count = max(0, raw_rx - sb.get("rx_count", 0))
             # Packets that were on their way at the click came after it.
@@ -4021,27 +4039,36 @@ class TrafficGenClientStatisticsSection():
         for sid, s in last_stream.items():
             tx = int(s.get("tx_count", 0) or 0)
             rx = int(s.get("rx_count", 0) or 0)
-            lost, on_way, ahead, numbers = tx - rx, 0, 0, None
-            loss = losses.get(sid) or StreamLoss()
-            running = str(s.get("status") or "running").lower() == "running"
-            if running and loss.silent and "seq_expected" in s:
-                numbers = tx, lost          # none of these is on its way
-            elif running:
-                numbers = loss.numbers(s)
-            if numbers:
-                lost = numbers[1]
-            elif running:
-                # Only a part of the missing packets is lost for sure.
+            lost, on_way, ahead = tx - rx, 0, 0
+            numbers = came = missing = None
+            if str(s.get("status") or "running").lower() == "running":
+                loss = losses.get(sid) or StreamLoss()
                 rate = max(s.get("tx_rate") or 0, loss.rate)
-                on_way = min(max(0, lost), int(loss.on_way(s, rate)))
-                ahead = loss.ahead_at_click(s, rate)
-                lost = former.get(sid, {}).get("lost", 0) + int(loss.least)
+                usual = int(loss.on_way(s, rate))
+                sent, missing = loss.numbers(s) or (None, None if rx else 0)
+                came = rx if sent is None else sent - missing
+                # Those that were sent after the last one that came are lost or
+                # on their way: StreamLoss.settle() will know. Until then they
+                # are lost when they are too many to be on their way.
+                if "seq_expected" in s and (loss.silent or (
+                        sent is not None and tx - sent > usual)):
+                    lost = max(missing or 0, tx - came)
+                    numbers = came + lost, lost
+                elif sent is not None:
+                    lost, numbers = missing, (sent, missing)
+                else:
+                    # Only a part of the missing packets is lost for sure.
+                    on_way = min(max(0, lost), usual)
+                    ahead = loss.ahead_at_click(s, rate)
+                    lost = former.get(sid, {}).get("lost", 0) + int(loss.least)
+                    numbers = False
             self._stream_baselines[sid] = {
                 # What the table takes off. All that was sent before the click
                 # and is not lost belongs to before, also when it comes later.
                 "tx_count": tx, "rx_count": tx - lost if numbers else rx,
                 "sent": tx, "received": rx,
                 "on_way": on_way, "lost": lost, "ahead": ahead, "numbers": numbers,
+                "came": came, "missing": missing,
                 "run": s.get("started_at"),
                 "_asked_at": s.get("_asked_at", 0),
             }
