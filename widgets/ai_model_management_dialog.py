@@ -15,6 +15,8 @@ import requests
 import json
 import logging
 
+from widgets.ai_worker import drop, failure, refusal, server_of
+
 logger = logging.getLogger(__name__)
 
 
@@ -95,9 +97,9 @@ class ModelUpdateWorker(QThread):
             if response.status_code == 200:
                 self.finished.emit(response.json())
             else:
-                self.error.emit(f"Server error: {response.status_code} - {response.text}")
+                self.error.emit(refusal(response))
         except Exception as e:
-            self.error.emit(str(e))
+            self.error.emit(failure(e, self.server_url))
 
 
 class AIModelManagementDialog(QDialog):
@@ -109,7 +111,7 @@ class AIModelManagementDialog(QDialog):
         self.setMinimumSize(800, 600)
         self.resize(900, 700)
         
-        self.server_url = getattr(parent, 'server_url', 'http://localhost:5051')
+        self.server_url = server_of(parent)
         self.worker = None
         
         self.setup_ui()
@@ -207,6 +209,7 @@ class AIModelManagementDialog(QDialog):
         
         actions_group.setLayout(actions_layout)
         layout.addWidget(actions_group)
+        self.actions_group = actions_group
         
         # Progress bar
         self.progress = QProgressBar()
@@ -227,6 +230,10 @@ class AIModelManagementDialog(QDialog):
         close_btn.clicked.connect(self.accept)
         button_layout.addWidget(close_btn)
         layout.addLayout(button_layout)
+        
+        # Return in the field of the version. Only now: a button that is not
+        # in the window yet can't be the one for it.
+        train_btn.setDefault(True)
     
     def on_version_selected(self):
         """Handle version selection"""
@@ -238,15 +245,25 @@ class AIModelManagementDialog(QDialog):
                 version = version_item.text()
                 self.selected_version_label.setText(f"Selected: v{version}")
     
+    def _ask(self, worker, answered):
+        """One request at a time: the buttons wait until it is over."""
+        self.actions_group.setEnabled(False)
+        self.worker = worker
+        for over, show in ((worker.finished, answered), (worker.error, self.on_error)):
+            over.connect(self._over)
+            over.connect(show)
+        worker.start()
+    
+    def _over(self, _answer):
+        self.progress.setVisible(False)
+        self.actions_group.setEnabled(True)
+    
     def load_versions(self):
         """Load model versions from server"""
         self.status_text.clear()
         self.status_text.append("Loading versions...")
         
-        self.worker = ModelUpdateWorker(self.server_url, "list")
-        self.worker.finished.connect(self.on_versions_loaded)
-        self.worker.error.connect(self.on_error)
-        self.worker.start()
+        self._ask(ModelUpdateWorker(self.server_url, "list"), self.on_versions_loaded)
     
     def on_versions_loaded(self, result):
         """Handle versions loaded"""
@@ -266,6 +283,9 @@ class AIModelManagementDialog(QDialog):
             # created_at; coerce to empty string before slicing.
             current_created_at = current_info.get("created_at") or ""
             self.current_created_label.setText(current_created_at[:10] if current_created_at else "Unknown")
+        else:
+            self.current_training_cases_label.setText("Unknown")
+            self.current_created_label.setText("Unknown")
 
         # v0.5.245-followup (audit AI-*): sort versions numerically so
         # '10.0' comes before '2.0'. Prefer packaging.version.Version; fall
@@ -301,7 +321,11 @@ class AIModelManagementDialog(QDialog):
                 status_item.setForeground(Qt.darkGreen)
             self.versions_table.setItem(row, 3, status_item)
         
-        self.status_text.append(f"✅ Loaded {len(versions)} version(s)")
+        if versions:
+            self.status_text.append(f"✅ Loaded {len(versions)} version(s)")
+        else:
+            self.status_text.append("No model was trained on this server yet. "
+                                    "Train New Model makes the first version.")
     
     def backup_model(self):
         """Backup current model"""
@@ -321,14 +345,10 @@ class AIModelManagementDialog(QDialog):
         self.status_text.clear()
         self.status_text.append("Creating backup...")
         
-        self.worker = ModelUpdateWorker(self.server_url, "backup")
-        self.worker.finished.connect(self.on_backup_complete)
-        self.worker.error.connect(self.on_error)
-        self.worker.start()
+        self._ask(ModelUpdateWorker(self.server_url, "backup"), self.on_backup_complete)
     
     def on_backup_complete(self, result):
         """Handle backup completion"""
-        self.progress.setVisible(False)
         self.status_text.append("✅ Backup created successfully")
         QMessageBox.information(self, "Backup Complete", "Model backup created successfully.")
     
@@ -356,11 +376,9 @@ class AIModelManagementDialog(QDialog):
         self.status_text.append(f"Training model version {version}...")
         self.status_text.append("This may take several minutes. Please wait...")
         
-        self.worker = ModelUpdateWorker(self.server_url, "train", version)
-        self.worker.finished.connect(self.on_train_complete)
-        self.worker.error.connect(self.on_error)
-        self.worker.progress.connect(self.on_progress)
-        self.worker.start()
+        worker = ModelUpdateWorker(self.server_url, "train", version)
+        worker.progress.connect(self.on_progress)
+        self._ask(worker, self.on_train_complete)
     
     def on_progress(self, message):
         """Handle progress update"""
@@ -368,7 +386,6 @@ class AIModelManagementDialog(QDialog):
     
     def on_train_complete(self, result):
         """Handle training completion"""
-        self.progress.setVisible(False)
         self.status_text.append("✅ Model training completed!")
         self.status_text.append(f"Training cases: {result.get('training_cases', 'Unknown')}")
         
@@ -415,14 +432,10 @@ class AIModelManagementDialog(QDialog):
         self.status_text.clear()
         self.status_text.append(f"Activating version {version}...")
         
-        self.worker = ModelUpdateWorker(self.server_url, "activate", version)
-        self.worker.finished.connect(self.on_activate_complete)
-        self.worker.error.connect(self.on_error)
-        self.worker.start()
+        self._ask(ModelUpdateWorker(self.server_url, "activate", version), self.on_activate_complete)
     
     def on_activate_complete(self, result):
         """Handle activation completion"""
-        self.progress.setVisible(False)
         self.status_text.append("✅ Model activated successfully!")
         self.status_text.append("Please restart the server to use the new model.")
         
@@ -468,14 +481,10 @@ class AIModelManagementDialog(QDialog):
         self.status_text.clear()
         self.status_text.append(f"Rolling back to version {version}...")
         
-        self.worker = ModelUpdateWorker(self.server_url, "rollback", version)
-        self.worker.finished.connect(self.on_rollback_complete)
-        self.worker.error.connect(self.on_error)
-        self.worker.start()
+        self._ask(ModelUpdateWorker(self.server_url, "rollback", version), self.on_rollback_complete)
     
     def on_rollback_complete(self, result):
         """Handle rollback completion"""
-        self.progress.setVisible(False)
         self.status_text.append("✅ Model rolled back successfully!")
         self.status_text.append("Please restart the server to use the rolled back model.")
         
@@ -491,37 +500,14 @@ class AIModelManagementDialog(QDialog):
     
     def on_error(self, error_msg):
         """Handle errors"""
-        self.progress.setVisible(False)
+        for label in (self.current_version_label, self.current_training_cases_label,
+                      self.current_created_label):
+            if label.text() == "Loading...":
+                label.setText("Unknown")
         self.status_text.append(f"❌ Error: {error_msg}")
         QMessageBox.warning(self, "Error", f"Operation failed:\n{error_msg}")
 
-    # v0.5.245-followup (audit AI-*): stop the worker thread cleanly so
-    # signals do not fire against a deleted dialog.
-    def closeEvent(self, event):
-        """Stop the worker thread cleanly before closing."""
-        worker = getattr(self, "worker", None)
-        if worker is not None:
-            try:
-                if worker.isRunning():
-                    for signal_name, slot in (
-                        ("finished", None),
-                        ("error", self.on_error),
-                        ("progress", self.on_progress),
-                    ):
-                        try:
-                            getattr(worker, signal_name).disconnect()
-                        except (TypeError, RuntimeError):
-                            pass
-                    try:
-                        worker.requestInterruption()
-                    except (AttributeError, RuntimeError):
-                        pass
-                    worker.quit()
-                    worker.wait(2000)
-            except RuntimeError:
-                pass
-        super().closeEvent(event)
-
-
-
-
+    def done(self, result):
+        """However the window is closed: a late answer shows nothing more."""
+        drop(self.worker)
+        super().done(result)
