@@ -5617,7 +5617,8 @@ class AddStreamDialog(QDialog):
         self._names_on = names_on or (lambda port: set())
         tx = port_of(interface or "")
         self._start_with = [tx] if tx else self._ports.at_start()
-        self.tx_port, self.tx_port_name = stream_key(tx), split_port(tx)[1]
+        first = self._start_with[0] if self._start_with else ""
+        self.tx_port, self.tx_port_name = stream_key(first), split_port(first)[1]
         self._opened_with = (tx, rx_of(self.stream_data, tx))   # of the stream to edit
         self._loss_wanted = True    # for an RX port where it can be measured
         self._mac_by = {}           # {"source": "typed" by the user, or "port": the button}
