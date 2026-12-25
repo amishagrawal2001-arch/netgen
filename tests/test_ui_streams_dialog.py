@@ -89,7 +89,7 @@ def test_a_rate_duration_or_vlan_out_of_range_is_not_saved():
 bad = {}
 def case(name, change):
     BOXES.clear(); closed = add(change)
-    bad[name] = closed, BOXES[-1][2] if BOXES else ""
+    bad[name] = closed, BOXES[0][2] if BOXES else ""    # then Cancel asks as well
 case("rate", lambda d: d.stream_pps_rate.clear())
 def bit(d):
     d.rate_type_dropdown.setCurrentText("Bit Rate"); d.stream_bit_rate.setText("0")

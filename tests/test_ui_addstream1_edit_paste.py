@@ -124,8 +124,8 @@ say(state=list(state()), status=model("s1")["status"], sent=[what for _, what, _
 """, ONE + STATS + "write_session()")
     assert out["state"] == ["TG 0 - ens1f0np0"] and out["status"] == "running"
     assert out["sent"] == ["stop"]
-    (_, title, text), = out["boxes"]
-    assert title == "Stream Not Moved"
+    (_, title, text), (_, _, leave) = out["boxes"]
+    assert title == "Stream Not Moved" and leave == "Discard the changes of this stream?"
     assert text.startswith("The stream still runs on TG 0 - ens1f0np0 and was not moved: ")
     assert "HTTP 500" in text
 
@@ -182,7 +182,7 @@ def test_a_name_that_is_taken_gets_a_number_in_edit_and_in_the_table():
     out = run("""
 edit("s2", lambda d: d.stream_name.setText("web_1")); told = BOXES[:]; BOXES.clear()
 T.item(row("s3"), 2).setText("web_1"); pump(.2); table = BOXES[:]; BOXES.clear()
-T.item(row("s4"), 2).setText("web_1"); pump(.2)
+T.item(row("s4"), 2).setText("web_1"); pump(.8)     # the table shows an edit after half a second
 say(names={s["stream_id"]: [s["name"], s["protocol_selection"]["name"], T.item(row(s["stream_id"]), 2).text()] for s in everything()}, told=told, table=table, free=BOXES)
 """, ONE + """
 STREAMS["TG 0 - Port: ens1f0np0"] += [stream("s2", "b"), stream("s3", "c")]

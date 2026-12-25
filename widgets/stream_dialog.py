@@ -1,4 +1,5 @@
 # stream_dialog.py
+import copy
 import logging
 import os
 import uuid
@@ -7,10 +8,10 @@ logger = logging.getLogger(__name__)
 
 from PyQt5.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget, QStackedWidget, QSpinBox,
-    QTableWidgetItem, QDialog, QFormLayout, QLineEdit, QComboBox, QDialogButtonBox, QWidget, QMessageBox,
+    QTableWidgetItem, QDialog, QLineEdit, QComboBox, QDialogButtonBox, QWidget, QMessageBox,
     QHeaderView, QRadioButton, QGroupBox, QGridLayout, QTabWidget, QScrollArea, QCheckBox, QInputDialog, QSplitter,
-    QAction, QMenu, QAbstractItemView, QSizePolicy, QTreeWidget, QTreeWidgetItem, QTextEdit, QTextBrowser,
-    QSpacerItem, QFileDialog, QListWidget, QListWidgetItem
+    QAction, QMenu, QTreeWidget, QTreeWidgetItem, QTextBrowser,
+    QSpacerItem, QFileDialog, QListWidget, QListWidgetItem, QButtonGroup
 )
 from PyQt5.QtCore import QTimer, Qt, QRegExp, QSize, QItemSelectionModel, QDateTime
 from PyQt5.QtGui import QIntValidator, QBrush, QRegExpValidator, QIcon, QValidator, QPixmap, QColor, QKeySequence
@@ -23,17 +24,21 @@ from PyQt5.QtWidgets import QShortcut
 from utils.stream_input import (
     validate_mac, is_zero_mac,
     validate_ipv4, validate_ipv6,
-    validate_frame_sizes, collect_errors,
+    validate_frame_sizes,
 )
 from utils.stream_ports import (
     NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
     port_of, port_problem, rx_of, split_port, stream_key, streams_for_ports,
 )
+from widgets.add_device_dialog import AddDeviceDialog
+from widgets.count_and_step import CountAndStep
+from widgets.l2_emulation_tab import StatusLine
 from widgets.port_picker import HINT_STYLE, NOT_COUNTED, PortBox, PortField, Ports
+from widgets.scroll_body import in_scroll_area
 
 WARN_STYLE = "color: #b45309; font-size: 11px;"
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
-_LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; background: #fef2f2; }"
+_LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; border-radius: 2px; padding: 0 1px; }"
 
 # The made-up MACs of the templates, and of older ones. In a new stream the
 # MAC of the port takes their place.
@@ -65,7 +70,7 @@ class Unsigned32BitValidator(QValidator):
 # DPDK Workflow Guide — content + dialog factory
 # =============================================================================
 # Reachable from two places: the "Read More" button on the stream editor's
-# Variable Fields tab, and the Help → "DPDK Workflow Guide" menu in main.py.
+# Engine tab, and the Help → "DPDK Workflow Guide" menu in main.py.
 # The HTML below is rendered with QTextBrowser so the calibrated tables, code
 # blocks, and inline styling stay readable. Keep this in sync with the
 # "DPDK Multi-Queue Scaling" README section.
@@ -135,10 +140,10 @@ backend to saturate 100G / 400G line rate.</p>
 </ul>
 
 <h3>Step 3 — Enable DPDK + pick TX cores</h3>
-<p>On the <b>Variable Fields</b> tab:</p>
-<pre>☑  Use DPDK (tx_worker)
-☐  Force Multi-Instance DPDK         ← leave unchecked for single-NIC blast
-TX Cores (queues): [ 1 ▾ ]   [ Recommend ]</pre>
+<p>On the <b>Engine</b> tab:</p>
+<pre>Send with: [ DPDK (tx_worker) ▾ ]
+TX cores:  [ 1 ▾ ]   [ Recommend ]
+☐  Several DPDK processes            ← leave unchecked for single-NIC blast</pre>
 
 <p>Three ways to land on a good TX-cores value, in increasing user effort:</p>
 
@@ -290,7 +295,7 @@ that the bottleneck is per-queue PMD throughput / PCIe overhead, not software.</
           <code>pgrep tx_worker</code>.</td></tr>
   <tr><td>Engine column shows "Scapy" with DPDK checked</td>
       <td>Stream was created before DPDK options existed.
-          Re-edit, re-tick <i>Use DPDK</i>, save.</td></tr>
+          Edit it, choose DPDK in <i>Send with</i> again, save.</td></tr>
   <tr><td>L4=ICMP doesn't work</td>
       <td>tx_worker is UDP-only. Switch L4 to UDP.</td></tr>
   <tr><td>Drops jump 8 → 16 cores</td>
@@ -3126,7 +3131,7 @@ server recommends; an override surfaces a warning chip with the
 reason. Red chip explicitly when overriding the bifurcated-
 Mellanox recommendation — that's the override that costs hours
 when missed.
-<span class="where">Where: stream dialog → Variable Fields tab.</span></p>
+<span class="where">Where: stream dialog → Engine tab.</span></p>
 
 <h3>RX-engine telemetry + edit-save fix <span class="ver new">0.5.110</span>
 <span class="ver new">0.5.112</span></h3>
@@ -3928,10 +3933,8 @@ record dropped on Stop with <code>forget_pair=true</code>).</p>
 <h3>B — Per-stream RDMA (Streams tab)</h3>
 <p>For RDMA traffic in the same workflow as your other streams:</p>
 <ol>
-  <li>Add Stream → Runtime Engine tab → set <b>Engine</b> dropdown to
-      <code>RDMA (perftest)</code>. This replaces the legacy
-      <code>Use DPDK</code> checkbox semantics with a 3-way picker
-      (Scapy / DPDK / RDMA).</li>
+  <li>Add Stream → Engine tab → set <b>Send with</b> to
+      <code>RDMA (perftest)</code>.</li>
   <li>RDMA params group becomes visible below — fill <b>device</b>
       (e.g. <code>mlx5_3</code>), <b>peer address</b> (server-side
       TG's IP from the GID list in Devices view), test type, msg
@@ -4111,7 +4114,7 @@ backend the wire-side runs on. For version-by-version detail see
 <h2>1. Stream packet builder (Streams tab)</h2>
 <p>Per-stream packet construction. Each stream emits a single shape;
 combine streams for mixed traffic. Pick the backend via the
-<b>Engine</b> dropdown on the Runtime Engine tab — defaults to Scapy.
+<b>Send with</b> list on the Engine tab — defaults to Scapy.
 DPDK <code>tx_worker</code> for line-rate UDP/IPv4; <b>RDMA
 (perftest)</b> for ib_*_bw / ib_*_lat against a peer TG.</p>
 
@@ -5580,7 +5583,25 @@ def _normalize_increment_flags(stream_details: dict) -> None:
             section[mode_key] = "Increment"
 
 
+def _put_back(new, now, shown, stored):
+    """What the user did not change in Edit keeps the value of the stream:
+    some are shown in another way, or not at all. `shown` is what the fields
+    had when the window opened, `now` what they have, `new` what is saved."""
+    for key, value in now.items():
+        if key in ("rx_port", "flow_tracking_enabled"):
+            continue        # they depend on the TX port
+        if isinstance(value, dict) and isinstance(stored.get(key), dict):
+            _put_back(new[key], value, shown.get(key) or {}, stored[key])
+        elif key in stored and key in shown and value == shown[key]:
+            new[key] = stored[key]
+
+
 class AddStreamDialog(QDialog):
+    # The same rows as in Add Device: label and field, two of them side by side.
+    _grid = staticmethod(AddDeviceDialog._grid)
+    _put = staticmethod(AddDeviceDialog._put)
+    _beside = staticmethod(AddDeviceDialog._beside)
+
     def __init__(self, parent=None, interface=None, stream_data=None, server_interfaces=None,
                  ports=None, names_on=None, selected=1):
         """`interface` is the TX port, of the stream to edit or chosen before.
@@ -5598,13 +5619,18 @@ class AddStreamDialog(QDialog):
         self._names_on = names_on or (lambda port: set())
         tx = port_of(interface or "")
         self._start_with = [tx] if tx else self._ports.at_start()
-        self.tx_port, self.tx_port_name = stream_key(tx), split_port(tx)[1]
+        first = self._start_with[0] if self._start_with else ""
+        self.tx_port, self.tx_port_name = stream_key(first), split_port(first)[1]
         self._opened_with = (tx, rx_of(self.stream_data, tx))   # of the stream to edit
         self._loss_wanted = True    # for an RX port where it can be measured
         self._mac_by = {}           # {"source": "typed" by the user, or "port": the button}
         self._mac_given = {}        # the MACs of the stream to edit, or of the template
         self._macs, self._advice = {}, {}       # what a server said about a port
         self._asked = set()         # the ports whose MAC or advice is on its way
+        self._shown = None          # in Edit: what the fields had when it opened
+        self._not_offered = []      # choices that only an older stream can have
+        self._counters = []         # Count and Step of each address and port
+        self._checks = []           # [(name, field, what is wrong with it)]
 
         name = str(self.stream_data.get("name") or "")
         self.setWindowTitle(
@@ -5614,64 +5640,10 @@ class AddStreamDialog(QDialog):
         # screen: a small laptop would cut the buttons off.
         screen = (parent or self).screen().availableGeometry()
         self.resize(min(1020, screen.width() - 40), min(760, screen.height() - 80))
-        self.setMinimumSize(900, 500)
-        self.setMaximumSize(1200, 900)
-        # Set smaller base font size
-        font = self.font()
-        font.setPointSize(10)  # Reduced from default 13
-        self.setFont(font)
-        
-        # Apply professional styling
-        self._apply_professional_styling()
+        self.setMinimumSize(800, 500)
 
-        # Tabs
         self.tabs = QTabWidget()
-        # Enable scroll buttons for main tabs if they overflow
-        self.tabs.setUsesScrollButtons(True)
-        # v0.3.11: enforce a minimum width per tab so the labels
-        # render in full ("Protocol Selection" not "rotocol Selectio").
-        # macOS-styled QTabBar tends to elide long labels first;
-        # styleSheet forces a minimum width that fits the widest
-        # tab text (~140 px is enough for the current titles).
-        # v0.3.11 compact + professional: tabs auto-fit content
-        # width so all 6 fit in the dialog without scroll arrows.
-        # 140 px min-width was too aggressive — total tab bar width
-        # 140 × 6 = 840 px overflowed even at 1000 px dialog width.
-        # 90 px keeps the shorter labels ("PCAP Replay") readable
-        # while letting the longer ones ("Protocol Selection") size
-        # naturally. Tighter padding (2px vertical, 10px horizontal)
-        # for a sleeker look; bold-on-selected + subtle hover
-        # highlight makes the active tab pop without heavy chrome.
-        self.tabs.setStyleSheet("""
-            QTabBar::tab {
-                min-width: 118px;
-                padding: 4px 10px;
-                font-size: 11px;
-                color: #4b5563;
-                background: #f3f4f6;
-                border: 1px solid #d1d5db;
-                border-bottom: none;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
-                margin-right: 1px;
-            }
-            QTabBar::tab:selected {
-                background: #ffffff;
-                color: #1e40af;
-                font-weight: 600;
-                border-bottom: 1px solid #ffffff;
-            }
-            QTabBar::tab:hover:!selected {
-                background: #e5e7eb;
-                color: #1f2937;
-            }
-        """)
-        # v0.3.11: disable QTabBar's equal-share expansion so each
-        # tab takes its NATURAL content width (Protocol Selection
-        # needs ~120 px, PCAP Replay only ~85 px). With expanding,
-        # Qt averaged all 6 to dialog_width/6 = 113 px which
-        # truncated the longest label.
-        self.tabs.tabBar().setExpanding(False)
+        self._show_whole_names(self.tabs)
 
         # Protocol Selection Tab
         self.protocol_tab = QWidget()
@@ -5695,7 +5667,7 @@ class AddStreamDialog(QDialog):
         self.stream_control_tab = QWidget()
         self.setup_stream_control_tab()
 
-        # Variable Fields Tab (placeholder)
+        # Engine Tab
         self.variable_fields_tab = QWidget()
         self.setup_variable_fields_tab()
 
@@ -5703,23 +5675,18 @@ class AddStreamDialog(QDialog):
         self.pcap_tab = QWidget()
         self.setup_pcap_tab()
 
-        # Add tabs (order matters for initial wiring)
-        self.tabs.addTab(self.protocol_tab, "Protocol Selection")
+        # Each page scrolls by itself, so that the names of the tabs and the
+        # buttons stay. The inner pages of Protocol Data do the same.
+        self.tabs.addTab(in_scroll_area(self.protocol_tab), "Protocol Selection")
         self.tabs.addTab(self.protocol_data_tab, "Protocol Data")
-        self.tabs.addTab(self.variable_fields_tab, "Variable Fields")
-        self.tabs.addTab(self.stream_control_tab, "Stream Control")
+        self.tabs.addTab(in_scroll_area(self.variable_fields_tab), "Engine")
+        self.tabs.addTab(in_scroll_area(self.stream_control_tab), "Stream Control")
         self.tabs.addTab(self.packet_view_tab, "Packet View")
-        self.tabs.addTab(self.pcap_tab, "PCAP Replay")
-
-        # Scroll Area
-        self.scroll_area = QScrollArea()
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setWidget(self.tabs)
-        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.tabs.addTab(in_scroll_area(self.pcap_tab), "PCAP Replay")
 
         # Main Layout
         self.main_layout = QVBoxLayout()
+        self.main_layout.setContentsMargins(10, 10, 10, 10)
 
         # Template picker — appears above the tabs in "add new stream"
         # mode (not when editing an existing one) so operators can
@@ -5734,10 +5701,15 @@ class AddStreamDialog(QDialog):
         except Exception:
             self._traffic_templates_meta = []
         if self._traffic_templates_meta and not self.editing:
-            template_bar = QHBoxLayout()
-            template_bar.setContentsMargins(8, 6, 8, 0)
-            template_bar.addWidget(QLabel("Template:"))
+            template_bar = QGridLayout()
+            template_bar.setContentsMargins(4, 0, 4, 0)
+            template_bar.setHorizontalSpacing(8)
+            template_bar.setVerticalSpacing(3)
+            template_bar.setColumnStretch(1, 1)
             self.template_combo = QComboBox()
+            label = QLabel("Template")
+            label.setBuddy(self.template_combo)
+            template_bar.addWidget(label, 0, 0)
             # v0.3.11: show ALL entries without scrolling. Qt's
             # QComboBox default maxVisibleItems is 10 — with 14
             # templates + Custom = 15 entries, the last 5 sit below
@@ -5786,41 +5758,22 @@ class AddStreamDialog(QDialog):
                 _comp.setCompletionMode(QCompleter.PopupCompletion)
                 _comp.setFilterMode(Qt.MatchContains)
                 _comp.setCaseSensitivity(Qt.CaseInsensitive)
-            template_bar.addWidget(self.template_combo, 1)
-            # v0.3.11 compact: the summary label starts EMPTY (no
-            # default "Pick a template to pre-fill all tabs." row)
-            # — the dropdown's own "— Custom (no template) —"
-            # placeholder already conveys that. When the operator
-            # picks a real template, _on_traffic_template_changed
-            # fills the label with the template's summary, which
-            # expands the row at that point.
-            self._traffic_template_summary = QLabel("")
-            self._traffic_template_summary.setStyleSheet(
-                "color: #6b7280; font-size: 11px;"
-            )
-            self._traffic_template_summary.setWordWrap(True)
+            template_bar.addWidget(self.template_combo, 0, 1)
+            # One line, also for a long text, so that the tabs stay in place.
+            self._traffic_template_summary = StatusLine()
+            self._traffic_template_summary.setStyleSheet(HINT_STYLE)
+            self._traffic_template_summary.setMinimumHeight(
+                self._traffic_template_summary.fontMetrics().height())
+            template_bar.addWidget(self._traffic_template_summary, 1, 1)
             self.main_layout.addLayout(template_bar)
-            self.main_layout.addWidget(self._traffic_template_summary)
 
-        self.main_layout.addWidget(self.scroll_area)
+        self.main_layout.addWidget(self.tabs, 1)
 
-        # Buttons with professional styling
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
-        
-        # Style the buttons - more compact
-        ok_button = self.buttons.button(QDialogButtonBox.Ok)
-        cancel_button = self.buttons.button(QDialogButtonBox.Cancel)
-        if ok_button:
-            ok_button.setText("Save" if self.editing else "Add Stream")
-            ok_button.setMinimumWidth(80)
-            ok_button.setMinimumHeight(26)
-        if cancel_button:
-            cancel_button.setText("Cancel")
-            cancel_button.setMinimumWidth(80)
-            cancel_button.setMinimumHeight(26)
-        
+        self.buttons.button(QDialogButtonBox.Ok).setText("Save" if self.editing else "Add Stream")
+        self.buttons.button(QDialogButtonBox.Cancel).setText("Cancel")
         self.main_layout.addWidget(self.buttons)
         self.setLayout(self.main_layout)
 
@@ -5850,336 +5803,60 @@ class AddStreamDialog(QDialog):
         else:
             self._ports_changed()
         self._connect_ports()
+        if self.editing:
+            self._shown = self._fields()
 
         # Dynamic updates for Packet View
         self.connect_protocol_data_to_packet_view()
+        self._opened_as = self._made_by_user()
         (self.stream_name if self.port_input.text() else self.port_input).setFocus()
 
-    def _apply_professional_styling(self):
-        """Apply professional styling to the dialog."""
-        self.setStyleSheet("""
-            QDialog {
-                background-color: #ffffff;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-                font-size: 10px;
-            }
-            
-            QTabWidget::pane {
-                border: 1px solid #d1d5db;
-                border-radius: 6px;
-                background-color: #ffffff;
-                top: -1px;
-            }
-            
-            QTabBar::tab {
-                background-color: #f3f4f6;
-                color: #4b5563;
-                border: 1px solid #d1d5db;
-                border-bottom: none;
-                border-top-left-radius: 4px;
-                border-top-right-radius: 4px;
-                padding: 4px 8px;
-                margin-right: 1px;
-                font-weight: 500;
-                font-size: 9px;
-                min-width: 60px;
-                max-width: 80px;
-            }
-            
-            QTabWidget::pane {
-                border: 1px solid #d1d5db;
-                border-radius: 4px;
-                background-color: #ffffff;
-                top: -1px;
-            }
-            
-            QTabBar::tab:selected {
-                background-color: #ffffff;
-                color: #1f2937;
-                border-bottom: 2px solid #3b82f6;
-                font-weight: 600;
-            }
-            
-            QTabBar::tab:hover:!selected {
-                background-color: #e5e7eb;
-                color: #374151;
-            }
-            
-            QGroupBox {
-                font-weight: 600;
-                font-size: 11px;
-                color: #1f2937;
-                border: 1px solid #e5e7eb;
-                border-radius: 5px;
-                margin-top: 5px;          /* v0.3.11 compact: was 8 */
-                padding-top: 4px;         /* v0.3.11 compact: was 10 */
-                padding-bottom: 2px;      /* v0.3.11 compact: was 8 */
-                background-color: #f9fafb;
-            }
-            
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                left: 12px;
-                padding: 0 8px;
-                background-color: #ffffff;
-                color: #1f2937;
-            }
-            
-            /* On this white, also when the computer is set to dark. */
-            QLabel, QToolButton {
-                color: #1f2937;
-            }
-
-            QFormLayout {
-                spacing: 12px;
-            }
-            
-            QFormLayout QLabel {
-                color: #374151;
-                font-weight: 500;
-                font-size: 10px;
-                min-width: 120px;
-            }
-            
-            QLineEdit, QComboBox, QSpinBox, QTextEdit {
-                border: 1px solid #d1d5db;
-                border-radius: 4px;
-                padding: 4px 8px;
-                background-color: #ffffff;
-                color: #1f2937;
-                font-size: 10px;
-                min-height: 18px;
-            }
-            
-            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QTextEdit:focus {
-                border: 2px solid #3b82f6;
-                background-color: #f0f9ff;
-            }
-            
-            QLineEdit:hover, QComboBox:hover, QSpinBox:hover {
-                border: 1px solid #9ca3af;
-            }
-            
-            QComboBox::drop-down {
-                border: none;
-                width: 30px;
-            }
-            
-            QComboBox::down-arrow {
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-top: 6px solid #6b7280;
-                width: 0;
-                height: 0;
-            }
-            
-            QComboBox QAbstractItemView {
-                border: 1px solid #d1d5db;
-                border-radius: 6px;
-                background-color: #ffffff;
-                selection-background-color: #dbeafe;
-                selection-color: #1e40af;
-                padding: 4px;
-            }
-            
-            QPushButton {
-                background-color: #3b82f6;
-                color: #ffffff;
-                border: none;
-                border-radius: 4px;
-                padding: 6px 16px;
-                font-weight: 600;
-                font-size: 10px;
-                min-height: 28px;
-            }
-            
-            QPushButton:hover {
-                background-color: #2563eb;
-            }
-            
-            QPushButton:pressed {
-                background-color: #1d4ed8;
-            }
-            
-            QPushButton:disabled {
-                background-color: #9ca3af;
-                color: #d1d5db;
-            }
-            
-            QDialogButtonBox QPushButton[text="Cancel"], QFrame QPushButton[text="Clear"] {
-                background-color: #ffffff;
-                color: #374151;
-                border: 1px solid #d1d5db;
-            }
-            
-            QDialogButtonBox QPushButton[text="Cancel"]:hover,
-            QFrame QPushButton[text="Clear"]:hover {
-                background-color: #f9fafb;
-                border-color: #9ca3af;
-            }
-            
-            QCheckBox, QRadioButton {
-                color: #374151;
-                font-weight: 500;
-                font-size: 10px;
-                spacing: 6px;
-            }
-            
-            QCheckBox::indicator, QRadioButton::indicator {
-                width: 14px;
-                height: 14px;
-                border: 2px solid #d1d5db;
-                border-radius: 3px;
-                background-color: #ffffff;
-            }
-            
-            QCheckBox::indicator:checked, QRadioButton::indicator:checked {
-                background-color: #3b82f6;
-                border-color: #3b82f6;
-            }
-            
-            QCheckBox::indicator:checked {
-                background-color: #3b82f6;
-                border-color: #3b82f6;
-            }
-            
-            QCheckBox::indicator:hover, QRadioButton::indicator:hover {
-                border-color: #3b82f6;
-            }
-            
-            QScrollArea {
-                border: none;
-                background-color: #ffffff;
-            }
-            
-            QScrollBar:vertical {
-                border: none;
-                background-color: #f3f4f6;
-                width: 12px;
-                border-radius: 6px;
-            }
-            
-            QScrollBar::handle:vertical {
-                background-color: #d1d5db;
-                border-radius: 6px;
-                min-height: 30px;
-            }
-            
-            QScrollBar::handle:vertical:hover {
-                background-color: #9ca3af;
-            }
-            
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0px;
-            }
-            
-            QTableWidget {
-                border: 1px solid #e5e7eb;
-                border-radius: 6px;
-                background-color: #ffffff;
-                gridline-color: #f3f4f6;
-            }
-            
-            QTableWidget::item {
-                padding: 4px;
-                border: none;
-                font-size: 10px;
-            }
-            
-            QTableWidget::item:selected {
-                background-color: #dbeafe;
-                color: #1e40af;
-            }
-            
-            QHeaderView::section {
-                background-color: #f9fafb;
-                color: #374151;
-                padding: 6px;
-                border: none;
-                border-bottom: 2px solid #e5e7eb;
-                font-weight: 600;
-                font-size: 10px;
-            }
-        """)
+    @staticmethod
+    def _show_whole_names(tabs):
+        """macOS cuts the names of the tabs otherwise: "rotocol Selectio" """
+        tabs.setUsesScrollButtons(True)
+        tabs.tabBar().setElideMode(Qt.ElideNone)
+        tabs.tabBar().setExpanding(False)
 
     # ----------------------------- Tabs & Sections -----------------------------
 
-    '''def setup_variable_fields_tab(self):
-        layout = QVBoxLayout()
-        layout.addWidget(QLabel("Variable Fields configuration goes here."))
-        self.variable_fields_tab.setLayout(layout)'''
-
     def setup_variable_fields_tab(self):
-        """
-        Variable Fields: add a simple engine selector toggle that maps to
-        stream_data['dpdk_enable'] (bool). Default is Scapy/kernel path.
-        """
-        layout = QVBoxLayout()
-        layout.setSpacing(20)
-        layout.setContentsMargins(20, 20, 20, 20)
+        """What sends the stream, and what counts it at the RX port. The
+        values of DPDK and of RDMA are there only when they are used."""
+        layout = QVBoxLayout(self.variable_fields_tab)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
 
-        # Header
-        header = QLabel("<h3 style='color: #1f2937; margin-bottom: 8px;'>Runtime Engine</h3>")
-        header.setTextFormat(Qt.RichText)
-        layout.addWidget(header)
-
-        # v0.3.12: engine picker — supersedes the binary DPDK checkbox
-        # below. The checkbox is retained as a backward-compat bridge
-        # (load reads dpdk_enable when engine isn't set; save writes
-        # both keys so old servers keep working). New code should read
-        # stream_data["engine"] which is one of:
+        engine_group = QGroupBox("Engine")
+        grid = self._grid(engine_group, 2, (10, 8, 10, 10))
+        # v0.3.12: stored as stream_data["engine"], which is one of:
         #   "scapy"  → Python / scapy.sendp fallback
         #   "dpdk"   → tx_worker C binary
         #   "rdma"   → ib_*_bw / ib_*_lat via utils/rdma_perf (v0.3.12)
-        engine_row = QWidget()
-        engine_layout = QHBoxLayout(engine_row)
-        engine_layout.setContentsMargins(0, 0, 0, 0)
-        engine_layout.addWidget(QLabel("Engine:"))
+        # and as dpdk_enable, for older servers.
         self.engine_combo = QComboBox()
         self.engine_combo.addItem("Scapy (kernel)",       "scapy")
         self.engine_combo.addItem("DPDK (tx_worker)",     "dpdk")
         self.engine_combo.addItem("RDMA (perftest)",      "rdma")
-        self.engine_combo.setToolTip(
-            "Pick how this stream gets pushed onto the wire.\n\n"
-            "  • Scapy   — Python frame builder. Works for every L3/L4 "
-            "combo the GUI supports. ~50–200 kpps single-core.\n"
-            "  • DPDK    — tx_worker C binary. UDP/IPv4 only, line "
-            "rate on 100G+. See the checkbox below for sub-options.\n"
-            "  • RDMA    — perftest (ib_*_bw / ib_*_lat). Requires "
-            "RDMA-capable NIC + perftest installed. Uses peer addr, "
-            "msg size, QPs from the RDMA params group below."
-        )
-        engine_layout.addWidget(self.engine_combo)
-        # v0.5.105: RX engine combo. The TX engine combo above sets
-        # how packets get pushed onto the wire; this sets how netgen
-        # COUNTS what comes back. Default Scapy preserves legacy
-        # behavior (AF_PACKET sniffer through the kernel netdev).
-        # DPDK spawns rx_worker via the manager — bypasses the
-        # netdev backlog entirely so 24M+ pps streams report
-        # accurate counters instead of 0 (the srv06 saga lesson).
-        engine_layout.addSpacing(12)
-        engine_layout.addWidget(QLabel("RX:"))
+        self._put(grid, 0, 0, "Send with", self.engine_combo,
+                  "Scapy: every protocol, about 50,000 to 200,000 packets per second.\n"
+                  "DPDK: up to the speed of a fast card, for UDP over IPv4 with at most one VLAN tag.\n"
+                  "RDMA: a perftest between two RDMA cards.\n\n"
+                  "See Help → DPDK Traffic Blast Workflow for what DPDK needs.")
+        # v0.5.105: how netgen COUNTS what comes back. Scapy sniffs on the
+        # kernel netdev, DPDK spawns rx_worker, which goes around the netdev
+        # backlog, so that 24M+ pps streams report accurate counters instead
+        # of 0.
         self.rx_engine_combo = QComboBox()
         self.rx_engine_combo.addItem("Scapy (kernel sniffer)", "scapy")
         self.rx_engine_combo.addItem("DPDK (rx_worker)",        "dpdk")
-        self.rx_engine_combo.setToolTip(
-            "Pick how this stream's RX side is counted.\n\n"
-            "  • Scapy — AF_PACKET sniffer on the kernel netdev. "
-            "Easy, works for any iface. Drops at the netdev backlog "
-            "when TX > ~1 Mpps (this is the srv06 RX=0 case).\n"
-            "  • DPDK  — rx_worker bypasses the kernel and reads "
-            "frames straight from the PMD's RX queue. Line-rate "
-            "accurate. Requires rx_worker built (run install_dpdk.sh "
-            "Step 6.5) and the RX iface's PCI BDF reachable.\n\n"
-            "If the RX iface is vfio-bound, the server auto-resolves "
-            "the PCI BDF; if it's kernel-bound, the resolver uses "
-            "/sys/class/net/<iface>/device. Either works."
-        )
-        engine_layout.addWidget(self.rx_engine_combo)
-        engine_layout.addStretch(1)
-        layout.addWidget(engine_row)
+        self._rx_engine_label = self._put(
+            grid, 0, 1, "Count with", self.rx_engine_combo,
+            "What counts the packets that arrive at the RX port.\n"
+            "Scapy: works on every port, up to about 1 million packets per second.\n"
+            "DPDK: up to the speed of a fast card. The server needs rx_worker.")
+        self._engine_hint = self._hint()
+        grid.addWidget(self._engine_hint, 1, 1, 1, 4)
         # v0.5.114: warning chip rendered when rx_engine override
         # contradicts the server's recommended value. Filled in
         # by _refresh_rx_engine_advice() — populated lazily on
@@ -6187,50 +5864,39 @@ class AddStreamDialog(QDialog):
         self._rx_engine_advice_label = QLabel("")
         self._rx_engine_advice_label.setTextFormat(Qt.RichText)
         self._rx_engine_advice_label.setWordWrap(True)
-        self._rx_engine_advice_label.setStyleSheet(
-            "QLabel { background: #fef3c7; border: 1px solid "
-            "#f59e0b; border-radius: 4px; padding: 4px 8px; "
-            "color: #92400e; font-size: 11px; }"
-        )
         self._rx_engine_advice_label.hide()
-        layout.addWidget(self._rx_engine_advice_label)
+        grid.addWidget(self._rx_engine_advice_label, 2, 0, 1, 5)
+        layout.addWidget(engine_group)
         self._rx_engine_chosen = False      # by the user, a template or the stored stream
-        # Bidirectional sync with dpdk_enable_checkbox + show/hide RDMA
-        # params group. Wired below once all widgets exist.
-        self.engine_combo.currentIndexChanged.connect(
-            self._on_engine_combo_changed,
-        )
+
+        # Follows the list. The stream stores both.
+        self.dpdk_enable_checkbox = QCheckBox()
+        self._not_shown(self.dpdk_enable_checkbox)
+
+        self._add_dpdk_group(layout)
+        self._add_rdma_group(layout)
+
+        # Also in the main window: Help → DPDK Traffic Blast Workflow
+        read_more_button = QPushButton("Read More: DPDK Traffic Blast Workflow")
+        read_more_button.setCursor(Qt.PointingHandCursor)
+        read_more_button.clicked.connect(self._show_dpdk_usage_guide)
+        row = QHBoxLayout()
+        row.addWidget(read_more_button)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addStretch(1)
+
+        self.engine_combo.currentIndexChanged.connect(self._on_engine_combo_changed)
         self.rx_engine_combo.currentIndexChanged.connect(self._rx_engine_picked)
+        self.dpdk_enable_checkbox.toggled.connect(self._on_dpdk_checkbox_toggled)
+        self._on_engine_combo_changed(0)
 
-        # DPDK toggle
-        self.dpdk_enable_checkbox = QCheckBox("Use DPDK (tx_worker)")
-        self.dpdk_enable_checkbox.setToolTip(
-            "Enable the high-performance DPDK-based tx_worker backend.\n"
-            "\n"
-            "Supported by tx_worker (everything else silently falls back\n"
-            "to Scapy — the Start response will flag it):\n"
-            "  • L3: IPv4 only (no IPv6)\n"
-            "  • L4: UDP only (no TCP / ICMP / IGMP)\n"
-            "  • Tags: untagged or single 802.1Q (no 802.1ad / QinQ)\n"
-            "  • No MPLS / SR-MPLS label stack\n"
-            "\n"
-            "NIC hints:\n"
-            "  • mlx5 / NVIDIA: runs with the kernel driver (no vfio).\n"
-            "  • Broadcom NetXtreme-E / Thor2: binds to vfio-pci.\n"
-            "  • 100Gbps+: auto-enables multi-instance mode.\n"
-            "  • 400Gbps: uses 8–16 instances for line rate.\n"
-            "\n"
-            "See Help → DPDK Traffic Blast Workflow for prerequisites."
-        )
-        layout.addWidget(self.dpdk_enable_checkbox)
-
-        # v0.3.11: pre-validation banner — when the main window's
-        # cached DPDK chip says the server isn't ready, surface
-        # that here so the operator doesn't tick "Use DPDK" only
-        # to watch the stream silently fall back to Scapy. Clickable
-        # link opens the Make DPDK Ready orchestrator. Falls back
-        # to a static note when we can't reach the main window
-        # (e.g. dialog opened from a context that doesn't expose it).
+    def _add_dpdk_group(self, layout):
+        self.dpdk_params_group = QGroupBox("DPDK")
+        grid = self._grid(self.dpdk_params_group, 2, (10, 8, 10, 10))
+        # v0.3.11: when the main window's cached DPDK chip says the server
+        # isn't ready, say it here, before the stream silently falls back to
+        # Scapy. The link opens the Make DPDK Ready orchestrator.
         self._dpdk_not_ready_banner = QLabel("")
         self._dpdk_not_ready_banner.setOpenExternalLinks(False)
         self._dpdk_not_ready_banner.setTextFormat(Qt.RichText)
@@ -6244,140 +5910,61 @@ class AddStreamDialog(QDialog):
         self._dpdk_not_ready_banner.linkActivated.connect(
             self._on_dpdk_make_ready_link,
         )
-        layout.addWidget(self._dpdk_not_ready_banner)
+        grid.addWidget(self._dpdk_not_ready_banner, 0, 0, 1, 5)
         # Populate the banner based on the host main window's chip
         # state (cached snapshot — no extra HTTP). Best-effort; if
         # the main window or chip is missing, banner stays hidden.
         self._refresh_dpdk_readiness_banner()
 
-        # Multi-instance DPDK option (for high rates)
-        self.dpdk_multi_instance_checkbox = QCheckBox("Force Multi-Instance DPDK (100Gbps+)")
-        self.dpdk_multi_instance_checkbox.setToolTip(
-            "Force multi-instance mode for high-rate traffic.\n"
-            "Automatically enabled for rates > 50M pps or line rate.\n"
-            "Launches multiple tx_worker instances to saturate high-speed NICs.\n"
-            "Recommended for 100Gbps and 400Gbps ports."
-        )
-        layout.addWidget(self.dpdk_multi_instance_checkbox)
-
         # TX Cores (multi-queue inside one tx_worker process)
-        tx_cores_row = QWidget()
-        tx_cores_layout = QHBoxLayout(tx_cores_row)
-        tx_cores_layout.setContentsMargins(0, 0, 0, 0)
-        tx_cores_label = QLabel("TX Cores (queues):")
-        tx_cores_label.setStyleSheet("color: #1f2937;")
         self.dpdk_tx_cores_combo = QComboBox()
         for n in (1, 2, 4, 8, 12, 16):
             self.dpdk_tx_cores_combo.addItem(str(n), n)
-        self.dpdk_tx_cores_combo.setCurrentIndex(0)  # default: 1
-        self.dpdk_tx_cores_combo.setToolTip(
-            "Number of TX queues / worker lcores inside the DPDK tx_worker process.\n"
-            "Higher values let one NIC port saturate higher line rates.\n\n"
-            "Tested on Mellanox CX-7 (100G):\n"
-            "  • 1 core  ≈ 4.5 Mpps (64B)  /  49 Gbps (1500B)\n"
-            "  • 2 cores ≈ 9.1 Mpps (64B)  /  100 Gbps (1500B) — saturates 100G\n"
-            "  • 4 cores ≈ 18 Mpps  (64B)  /  200 Gbps (1500B)\n"
-            "  • 8 cores ≈ 36 Mpps  (64B)  /  385 Gbps (1500B) — approaches 400G\n\n"
-            "Cost: each core consumes one CPU thread on the NIC's NUMA node.\n"
-            "Default 1 = backwards-compatible single-queue behavior."
-        )
+        tip = ("How many CPU cores send this stream, each with a queue of its own on the card.\n\n"
+               "Measured on a Mellanox CX-7 (100G):\n"
+               "  • 1 core: 4.5 Mpps (64 bytes) or 49 Gbps (1500 bytes)\n"
+               "  • 2 cores: 9.1 Mpps or 100 Gbps\n"
+               "  • 4 cores: 18 Mpps or 200 Gbps\n"
+               "  • 8 cores: 36 Mpps or 385 Gbps")
+        self.dpdk_tx_cores_combo.setToolTip(tip)
         self.dpdk_tx_cores_recommend_btn = QPushButton("Recommend")
         self.dpdk_tx_cores_recommend_btn.setToolTip(
-            "Ask the server to recommend a TX core count for this stream's\n"
-            "interface, frame size, and target rate."
-        )
-        self.dpdk_tx_cores_recommend_btn.setStyleSheet(
-            "QPushButton { padding: 4px 10px; color: #1e40af; "
-            "border: 1px solid #93c5fd; border-radius: 4px; background: #eff6ff; } "
-            "QPushButton:hover { background: #dbeafe; }"
-        )
+            "Ask the server how many cores this port, frame size and rate need.")
         self.dpdk_tx_cores_recommend_btn.clicked.connect(self._recommend_tx_cores)
+        label = QLabel("TX cores")
+        label.setBuddy(self.dpdk_tx_cores_combo)
+        label.setToolTip(tip)
+        cores = QHBoxLayout()
+        cores.setSpacing(8)
+        cores.addWidget(self.dpdk_tx_cores_combo, 1)
+        cores.addWidget(self.dpdk_tx_cores_recommend_btn)
+        grid.addWidget(label, 1, 0)
+        grid.addLayout(cores, 1, 1)
+        self.dpdk_tx_cores_hint = self._hint()
+        grid.addWidget(self.dpdk_tx_cores_hint, 1, 3, 1, 2)
 
-        self.dpdk_tx_cores_hint = QLabel("")
-        self.dpdk_tx_cores_hint.setStyleSheet("color: #6b7280; font-size: 11px;")
-        self.dpdk_tx_cores_hint.setWordWrap(True)
-
-        tx_cores_layout.addWidget(tx_cores_label)
-        tx_cores_layout.addWidget(self.dpdk_tx_cores_combo)
-        tx_cores_layout.addWidget(self.dpdk_tx_cores_recommend_btn)
-        tx_cores_layout.addStretch(1)
-        layout.addWidget(tx_cores_row)
-        layout.addWidget(self.dpdk_tx_cores_hint)
-
-        # One-way latency: embed a CLOCK_MONOTONIC timestamp at the start
-        # of each UDP payload. Server-side LatencySampler decodes the
-        # NLAT magic on the RX side, computes per-packet latency, and
-        # exposes min/avg/p99 via /api/latency/stats. The Stream
-        # Statistics tab renders these as a "Latency (us)" column.
-        self.enable_timestamps_checkbox = QCheckBox(
-            "Enable timestamps (one-way latency)"
-        )
+        self.dpdk_multi_instance_checkbox = QCheckBox("Several DPDK processes")
+        self.dpdk_multi_instance_checkbox.setToolTip(
+            "For ports of 100 Gbps and more. From 50 million packets per second "
+            "and at line rate they are started without this tick as well.")
+        # One-way latency: a CLOCK_MONOTONIC timestamp (NLAT, 16 bytes) at the
+        # start of each UDP payload. Server-side LatencySampler decodes it on
+        # the RX side and exposes min/avg/p99 via /api/latency/stats, which
+        # the Stream Statistics tab shows as "Latency (us)".
+        self.enable_timestamps_checkbox = QCheckBox("Timestamps (one-way latency)")
         self.enable_timestamps_checkbox.setToolTip(
-            "Embeds a 16-byte NLAT timestamp at the start of each UDP\n"
-            "payload. The server's latency sampler decodes it and reports\n"
-            "min / avg / p50 / p99 / max one-way latency in microseconds.\n\n"
-            "Same-host (loopback) gives accurate one-way numbers. Cross-host\n"
-            "requires PTP-synced clocks for absolute accuracy; without that\n"
-            "only relative drift is meaningful.\n\n"
-            "Requires frame size >= 60B (16 bytes for the header + L2/3/4)."
-        )
-        layout.addWidget(self.enable_timestamps_checkbox)
+            "Each packet carries the time when it was sent, and the server measures the latency\n"
+            "(minimum, average, p50, p99 and maximum). Exact when one server sends and receives;\n"
+            "two servers need clocks that are synchronised with PTP.\n"
+            "Needs frames of at least 60 bytes.")
+        grid.addWidget(self.dpdk_multi_instance_checkbox, 2, 1)
+        grid.addWidget(self.enable_timestamps_checkbox, 2, 3, 1, 2)
+        layout.addWidget(self.dpdk_params_group)
 
-        # Small helper text
-        hint = QLabel(
-            "With 'Use DPDK' the DPDK worker sends this stream, with several "
-            "instances from about 100 Gbps. Without it Scapy sends it through "
-            "the kernel, which is slower."
-        )
-        hint.setStyleSheet("color: #6b7280; font-size: 12px; padding-top: 8px;")
-        hint.setWordWrap(True)
-        layout.addWidget(hint)
-        
-        # Read More button — opens the DPDK Workflow Guide
-        # (also reachable from main window: Help → DPDK Traffic Blast Workflow)
-        # v0.3.6: previous stylesheet set `color: #3b82f6` (blue) but
-        # left the background unspecified, so the button inherited the
-        # dialog's primary-button background (also blue, set by the
-        # dialog-wide stylesheet earlier in __init__) → blue text on
-        # blue background = invisible button. Operator saw a solid
-        # blue bar with no readable label. Explicit background + a
-        # contrasting border + cursor + hover state — same shape as
-        # the "neutral white" buttons elsewhere in the app (Stats
-        # dock Clear/Export, DPDK Status Unbind, etc.).
-        read_more_button = QPushButton("📖  Read More: DPDK Traffic Blast Workflow")
-        read_more_button.setCursor(Qt.PointingHandCursor)
-        read_more_button.setStyleSheet(
-            "QPushButton {"
-            "  text-align: left;"
-            "  padding: 6px 12px;"
-            "  color: #1d4ed8;"            # deeper blue for AA contrast on white
-            "  background-color: #ffffff;"
-            "  border: 1px solid #93c5fd;"
-            "  border-radius: 5px;"
-            "  font-weight: 500;"
-            "}"
-            "QPushButton:hover {"
-            "  background-color: #eff6ff;"
-            "  border-color: #2563eb;"
-            "  color: #1e40af;"
-            "}"
-            "QPushButton:pressed {"
-            "  background-color: #dbeafe;"
-            "}"
-        )
-        read_more_button.clicked.connect(self._show_dpdk_usage_guide)
-        layout.addWidget(read_more_button)
-
-        # v0.3.12 — RDMA params group. Visible only when Engine = RDMA
-        # (controlled by _on_engine_combo_changed). Holds the perftest
-        # invocation params for the in-Streams-tab RDMA flow.
-        from PyQt5.QtWidgets import QGroupBox, QFormLayout
-        self.rdma_params_group = QGroupBox("RDMA (perftest) parameters")
-        rdma_form = QFormLayout(self.rdma_params_group)
-        rdma_form.setLabelAlignment(Qt.AlignRight)
-        rdma_form.setHorizontalSpacing(8)
-        rdma_form.setVerticalSpacing(6)
-
+    def _add_rdma_group(self, layout):
+        """v0.3.12: what perftest is started with."""
+        self.rdma_params_group = QGroupBox("RDMA (perftest)")
+        grid = self._grid(self.rdma_params_group, 2, (10, 8, 10, 10))
         self.rdma_test_combo = QComboBox()
         for tid, label in [
             ("send_bw",   "Send — Bandwidth"),
@@ -6388,76 +5975,46 @@ class AddStreamDialog(QDialog):
             ("read_lat",  "RDMA Read — Latency"),
         ]:
             self.rdma_test_combo.addItem(label, tid)
-        self.rdma_test_combo.setToolTip(
-            "ib_*_bw drive bandwidth tests; ib_*_lat drive latency "
-            "tests (single-op ping-pong). The stream starts the client "
-            "side of perftest — pair it with a server-side perftest "
-            "running on the peer TG (start that via Tools → RDMA → "
-            "Blast a RDMA Flow with role=server, or from a separate "
-            "stream on the peer)."
-        )
-        rdma_form.addRow("Test type:", self.rdma_test_combo)
-
-        self.rdma_device_field = QLineEdit("mlx5_0")
-        self.rdma_device_field.setPlaceholderText("mlx5_0")
-        self.rdma_device_field.setToolTip(
-            "ib device name. Check Tools → RDMA → RDMA Devices on the "
-            "target server."
-        )
-        rdma_form.addRow("Device (-d):", self.rdma_device_field)
-
+        self._put(grid, 0, 0, "Test", self.rdma_test_combo,
+                  "The stream starts the client of perftest. Start its server on the peer first: "
+                  "Tools → RDMA → Blast a RDMA Flow with role=server.")
         self.rdma_peer_field = QLineEdit("")
         self.rdma_peer_field.setPlaceholderText("10.0.0.2 (server-side IP)")
-        self.rdma_peer_field.setToolTip(
-            "IP address of the peer TG running perftest in server mode."
-        )
-        rdma_form.addRow("Peer address:", self.rdma_peer_field)
-
+        self._put(grid, 0, 1, "Peer address", self.rdma_peer_field,
+                  "The IP address where the server of perftest runs.")
+        self.rdma_device_field = QLineEdit("mlx5_0")
+        self.rdma_device_field.setPlaceholderText("mlx5_0")
+        self._put(grid, 1, 0, "Device", self.rdma_device_field,
+                  "The RDMA card that sends (-d). Tools → RDMA → RDMA Devices lists them.")
+        self.rdma_gid_index_spin = QSpinBox()
+        self.rdma_gid_index_spin.setRange(0, 255)
+        self.rdma_gid_index_spin.setValue(3)
+        self._put(grid, 1, 1, "GID index", self.rdma_gid_index_spin,
+                  "Which address of the card is used (-x).")
         self.rdma_msg_size_spin = QSpinBox()
         self.rdma_msg_size_spin.setRange(2, 16 * 1024 * 1024)
         self.rdma_msg_size_spin.setSingleStep(1024)
         self.rdma_msg_size_spin.setValue(65536)
         self.rdma_msg_size_spin.setSuffix(" B")
-        rdma_form.addRow("Message size (-s):", self.rdma_msg_size_spin)
-
+        self._put(grid, 2, 0, "Message size", self.rdma_msg_size_spin, "Bytes in each message (-s).")
         self.rdma_qp_count_spin = QSpinBox()
         # v0.3.15: raised 1024 → 131072 to match the typical Mellanox
         # ConnectX-7 max_qp ceiling. See Tools → RDMA → RDMA Devices
         # for the per-HCA max_qp on your hardware.
         self.rdma_qp_count_spin.setRange(1, 131072)
         self.rdma_qp_count_spin.setValue(1)
-        self.rdma_qp_count_spin.setToolTip(
-            "Parallel QPs (-q). 1–16 typical for BW; 32–128 for "
-            "queue saturation. Per-HCA max_qp visible in Tools → "
-            "RDMA → RDMA Devices (v0.3.15+)."
-        )
-        rdma_form.addRow("QP count (-q):", self.rdma_qp_count_spin)
-
+        self._put(grid, 2, 1, "Queue pairs", self.rdma_qp_count_spin,
+                  "How many queue pairs send at the same time (-q): 1 to 16 are usual, "
+                  "32 to 128 fill the queues.")
         self.rdma_duration_spin = QSpinBox()
         self.rdma_duration_spin.setRange(1, 3600)
         self.rdma_duration_spin.setValue(30)
         self.rdma_duration_spin.setSuffix(" sec")
-        rdma_form.addRow("Duration (-D):", self.rdma_duration_spin)
-
-        self.rdma_gid_index_spin = QSpinBox()
-        self.rdma_gid_index_spin.setRange(0, 255)
-        self.rdma_gid_index_spin.setValue(3)
-        rdma_form.addRow("GID index (-x):", self.rdma_gid_index_spin)
-
-        self.rdma_bidir_check = QCheckBox("Bidirectional (-b)")
-        rdma_form.addRow("", self.rdma_bidir_check)
-
-        self.rdma_params_group.setVisible(False)  # shown when engine=rdma
+        self._put(grid, 3, 0, "Duration", self.rdma_duration_spin, "How long the test runs (-D).")
+        self.rdma_bidir_check = QCheckBox("Both directions")
+        self.rdma_bidir_check.setToolTip("The peer sends as well (-b).")
+        grid.addWidget(self.rdma_bidir_check, 3, 4)
         layout.addWidget(self.rdma_params_group)
-
-        layout.addStretch(1)
-        self.variable_fields_tab.setLayout(layout)
-        # Wire the dpdk_enable checkbox back into the combo so the two
-        # stay synced regardless of which the operator interacts with.
-        # Adding here (post-construction) so both widgets exist by now.
-        self.dpdk_enable_checkbox.toggled.connect(
-            self._on_dpdk_checkbox_toggled,
-        )
     
     def _recommend_tx_cores(self):
         """
@@ -6625,27 +6182,6 @@ class AddStreamDialog(QDialog):
         except Exception:
             pass
 
-    def _apply_rate_type_ui_state(self):
-        """Enable only the input relevant to current Rate Type."""
-        if not hasattr(self, "rate_type_dropdown"):
-            return
-        rt = self.rate_type_dropdown.currentText()
-
-        # default: everything off
-        self.stream_pps_rate.setEnabled(False)
-        self.stream_bit_rate.setEnabled(False)
-        self.stream_load_percentage.setEnabled(False)
-
-        if rt == "Packets Per Second (PPS)":
-            self.stream_pps_rate.setEnabled(True)
-        elif rt == "Bit Rate":
-            self.stream_bit_rate.setEnabled(True)
-        elif rt == "Load (%)":
-            self.stream_load_percentage.setEnabled(True)
-        elif rt == "Line Rate":
-            # keep all disabled
-            pass
-
     def build_rate_control(self) -> dict:
         """Return a normalized rate control dict for the server/client logic."""
         kind = self.rate_type_dropdown.currentText()
@@ -6684,19 +6220,13 @@ class AddStreamDialog(QDialog):
 
         return rc
 
-
-
     def setup_stream_control_tab(self):
-        """Sets up the Stream Control Tab with rate control and duration settings."""
-        control_layout = QVBoxLayout()
-        control_layout.setSpacing(20)
-        control_layout.setContentsMargins(20, 20, 20, 20)
-
-        # --- Rate Control ---
-        rate_group = QGroupBox("Rate Control")
-        rate_layout = QFormLayout()
-        rate_layout.setSpacing(12)
-        rate_layout.setContentsMargins(16, 20, 16, 16)
+        """How fast and how long, with the one value that belongs to it."""
+        layout = QVBoxLayout(self.stream_control_tab)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        group = QGroupBox("Rate and duration")
+        grid = self._grid(group, 2, (10, 8, 10, 10))
 
         self.rate_type_dropdown = QComboBox()
         self.rate_type_dropdown.addItems([
@@ -6705,97 +6235,52 @@ class AddStreamDialog(QDialog):
             "Load (%)",
             "Line Rate"
         ])
-        self.rate_type_dropdown.setToolTip(
-            "How the stream rate is interpreted:\n"
-            " • Packets Per Second (PPS) — explicit packet count "
-            "per second; the Stream PPS Rate field is used.\n"
-            " • Bit Rate — explicit Mbps; the Stream Bit Rate "
-            "(Mbps) field is used. Frame size determines the pps.\n"
-            " • Load (%) — percent of port line rate.\n"
-            " • Line Rate — saturate the link (DPDK only — Scapy "
-            "tops out around 1-2 Mpps regardless of frame size)."
-        )
-        rate_layout.addRow("Rate Type:", self.rate_type_dropdown)
-
         self.stream_pps_rate = QLineEdit("1000")
         self.stream_pps_rate.setValidator(QIntValidator(1, 1_000_000_000))
-        rate_layout.addRow("Packets Per Second (PPS):", self.stream_pps_rate)
-
         self.stream_bit_rate = QLineEdit("100")  # Mbps
         self.stream_bit_rate.setValidator(QIntValidator(1, 1_000_000))
-        rate_layout.addRow("Bit Rate (Mbps):", self.stream_bit_rate)
-
         self.stream_load_percentage = QLineEdit("50")
         self.stream_load_percentage.setValidator(QIntValidator(1, 100))
-        rate_layout.addRow("Load (%):", self.stream_load_percentage)
-
-        def _apply_rate_type_ui_state():
-            """Enable only the input relevant to current Rate Type."""
-            rt = self.rate_type_dropdown.currentText()
-
-            # Turn everything off first
-            self.stream_pps_rate.setEnabled(False)
-            self.stream_bit_rate.setEnabled(False)
-            self.stream_load_percentage.setEnabled(False)
-
-            if rt == "Packets Per Second (PPS)":
-                self.stream_pps_rate.setEnabled(True)
-            elif rt == "Bit Rate":
-                self.stream_bit_rate.setEnabled(True)
-            elif rt == "Load (%)":
-                self.stream_load_percentage.setEnabled(True)
-            elif rt == "Line Rate":
-                # all remain disabled
-                pass
-
-        self.rate_type_dropdown.currentTextChanged.connect(lambda _: _apply_rate_type_ui_state())
-
-        rate_group.setLayout(rate_layout)
-        control_layout.addWidget(rate_group)
-
-        # --- Duration Control ---
-        duration_group = QGroupBox("Duration Control")
-        duration_layout = QFormLayout()
-        duration_layout.setSpacing(12)
-        duration_layout.setContentsMargins(16, 20, 16, 16)
+        self._put_choice(grid, 0, "Rate", self.rate_type_dropdown, {
+            "Packets Per Second (PPS)": ("Packets per second", self.stream_pps_rate),
+            "Bit Rate": ("Mbit/s", self.stream_bit_rate),
+            "Load (%)": ("Percent", self.stream_load_percentage)},
+            "Packets Per Second: so many packets each second.\n"
+            "Bit Rate: so many Mbit/s. The frame size decides how many packets that is.\n"
+            "Load: a part of the speed of the port.\n"
+            "Line Rate: as fast as the port can. Only DPDK is fast enough for it.")
 
         self.duration_mode_dropdown = QComboBox()
         self.duration_mode_dropdown.addItems(["Continuous", "Seconds"])
-        duration_layout.addRow("Duration Mode:", self.duration_mode_dropdown)
-
         self.stream_duration_field = QLineEdit("10")
         self.stream_duration_field.setValidator(QIntValidator(1, 86_400))
-        duration_layout.addRow("Duration (Seconds):", self.stream_duration_field)
+        self._put_choice(grid, 1, "Duration", self.duration_mode_dropdown,
+                         {"Seconds": ("Seconds", self.stream_duration_field)},
+                         "Continuous: until you stop the stream.\nSeconds: it stops by itself.")
+        layout.addWidget(group)
+        layout.addStretch(1)
 
-        def _apply_duration_ui_state():
-            """Enable seconds field only when Duration Mode == Seconds."""
-            self.stream_duration_field.setEnabled(self.duration_mode_dropdown.currentText() == "Seconds")
+    def _put_choice(self, grid, row, text, choice, values, tip):
+        """A list, and beside it the value of what is chosen:
+        {text in the list: (label, field)}"""
+        self._put(grid, row, 0, text, choice, tip)
+        labels = {one: self._put(grid, row, 1, label, field) for one, (label, field) in values.items()}
+        grid.setColumnMinimumWidth(3, max(grid.columnMinimumWidth(3), *(
+            label.sizeHint().width() for label in labels.values())))    # the columns stay in place
 
-        self.duration_mode_dropdown.currentTextChanged.connect(lambda _: _apply_duration_ui_state())
-
-        duration_group.setLayout(duration_layout)
-        control_layout.addWidget(duration_group)
-
-        control_layout.addStretch(1)
-        self.stream_control_tab.setLayout(control_layout)
-
-        # Initialize UI states after widgets exist
-        QTimer.singleShot(0, _apply_rate_type_ui_state)
-        QTimer.singleShot(0, _apply_duration_ui_state)
+        def show_used(chosen):
+            for one, (_, field) in values.items():
+                labels[one].setVisible(one == chosen)
+                field.setVisible(one == chosen)
+        choice.currentTextChanged.connect(show_used)
+        show_used(choice.currentText())
 
     def setup_protocol_selection_tab(self):
-        # v0.3.11 compact pass: tighten outer + per-section spacing.
-        self.protocol_tab_layout.setContentsMargins(6, 4, 8, 4)
-        self.protocol_tab_layout.setSpacing(3)  # was 6 — section gap
+        self.protocol_tab_layout.setContentsMargins(8, 8, 8, 8)
+        self.protocol_tab_layout.setSpacing(8)
 
-        # Basics - Improved layout with better organization
         basics_group = QGroupBox("Basics")
-        basics_layout = QGridLayout()
-        basics_layout.setContentsMargins(8, 4, 8, 4)  # v0.3.11 compact
-        basics_layout.setHorizontalSpacing(6)
-        basics_layout.setVerticalSpacing(3)  # was 6 — tighter Name/Details/Flow rows
-        basics_layout.setColumnStretch(1, 1)
-        basics_layout.setColumnStretch(4, 1)
+        basics_layout = self._grid(basics_group, 2, (10, 8, 10, 10))
 
         tip = "The server and its port that sends the stream."
         self.port_input = PortField(
@@ -6814,373 +6299,228 @@ class AddStreamDialog(QDialog):
         self._loss_hint = self._hint()
         self.details_field = QLineEdit()
         self.enabled_checkbox = QCheckBox("Enabled")
+        self.enabled_checkbox.setToolTip("Start sends only the streams that are enabled.")
         self._port_hint = self._hint()
 
-        def put(row, column, text, field):
-            label = QLabel(text)
-            label.setBuddy(field)
-            basics_layout.addWidget(label, row, column)
-            basics_layout.addWidget(field, row, column + 1)
-        basics_layout.setColumnMinimumWidth(2, 12)
-        put(0, 0, "TX port", self.port_input)
-        put(0, 3, "RX port", self.rx_port_dropdown)
+        self._put(basics_layout, 0, 0, "TX port", self.port_input, self.port_input.toolTip())
+        self._put(basics_layout, 0, 1, "RX port", self.rx_port_dropdown)
         basics_layout.addWidget(self._port_hint, 1, 1, 1, 4)
-        put(2, 0, "Name", self.stream_name)
+        self._put(basics_layout, 2, 0, "Name", self.stream_name)
         loss = QHBoxLayout()
         loss.setSpacing(8)
         loss.addWidget(self.flow_tracking_checkbox)
         loss.addWidget(self._loss_hint, 1)
         basics_layout.addLayout(loss, 2, 4)
-        put(3, 0, "Details", self.details_field)
+        self._put(basics_layout, 3, 0, "Details", self.details_field, "A note for yourself.")
         basics_layout.addWidget(self.enabled_checkbox, 3, 4)
-
-        basics_group.setLayout(basics_layout)
         self.protocol_tab_layout.addWidget(basics_group)
 
-        # Frame Length - Improved layout with reduced spacing
-        frame_length_group = QGroupBox("Frame Length (including FCS)")
-        frame_length_layout = QGridLayout()
-        frame_length_layout.setContentsMargins(0, 2, 8, 2)  # v0.3.11 compact pass 2
-        frame_length_layout.setSpacing(1)  # was 3 — tightest row stack
-        frame_length_layout.setHorizontalSpacing(0)  # No horizontal spacing between columns
-        # Don't stretch label columns (0, 2) - keep them compact
-        frame_length_layout.setColumnStretch(0, 0)  # Label column - no stretch
-        frame_length_layout.setColumnStretch(1, 1)  # Input column - stretch
-        frame_length_layout.setColumnStretch(2, 0)  # Label column - no stretch
-        frame_length_layout.setColumnStretch(3, 1)  # Input column - stretch
-        # Remove minimum width - let labels size naturally to their content
-
-        self.frame_type = QComboBox()
-        self.frame_type.addItems(["Fixed", "Random", "IMIX"])
-        self.frame_type.setMinimumWidth(120)
-        self.frame_type.setMaximumWidth(200)
-        self.frame_min = QLineEdit("64")
-        self.frame_min.setMinimumWidth(80)
-        self.frame_min.setMaximumWidth(120)
-        self.frame_max = QLineEdit("1518")
-        self.frame_max.setMinimumWidth(80)
-        self.frame_max.setMaximumWidth(120)
-        self.frame_size = QLineEdit("64")
-        self.frame_size.setMinimumWidth(80)
-        self.frame_size.setMaximumWidth(120)
-        # v0.3.11: bumped 1518 → 9216 so operators can enter jumbo
-        # frames. Was a silent blocker — keystrokes >1518 were
-        # rejected by the validator even though tx_worker, the
-        # server, and the Blast a Flow dialog all accept up to
-        # 9216. Same operator, two dialogs, two ceilings → fixed.
-        self.frame_min.setValidator(QIntValidator(64, 9216))
-        self.frame_max.setValidator(QIntValidator(64, 9216))
-        self.frame_size.setValidator(QIntValidator(64, 9216))
-
-        # Create labels with minimal spacing
-        frame_type_label = QLabel("Frame Type:")
-        frame_type_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
-        frame_length_layout.addWidget(frame_type_label, 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        frame_length_layout.addWidget(self.frame_type, 0, 1)
-        
-        fixed_size_label = QLabel("Fixed Size:")
-        fixed_size_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
-        frame_length_layout.addWidget(fixed_size_label, 0, 2, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        frame_length_layout.addWidget(self.frame_size, 0, 3)
-        
-        min_label = QLabel("Min:")
-        min_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
-        frame_length_layout.addWidget(min_label, 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        frame_length_layout.addWidget(self.frame_min, 1, 1)
-        
-        max_label = QLabel("Max:")
-        max_label.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
-        frame_length_layout.addWidget(max_label, 1, 2, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        frame_length_layout.addWidget(self.frame_max, 1, 3)
-        
-        frame_length_group.setLayout(frame_length_layout)
-        # Remove any extra margins from the group box
-        frame_length_group.setContentsMargins(0, 0, 0, 0)
-        self.protocol_tab_layout.addWidget(frame_length_group)
-        
-        # Connect frame_type change to enable/disable relevant fields
-        def _apply_frame_type_ui_state():
-            """Enable/disable frame size fields based on selected frame type."""
-            frame_type = self.frame_type.currentText()
-            if frame_type == "Fixed":
-                # Fixed: Enable Fixed Size, disable Min/Max
-                self.frame_size.setEnabled(True)
-                self.frame_min.setEnabled(False)
-                self.frame_max.setEnabled(False)
-            elif frame_type == "Random":
-                # Random: Enable Min/Max, disable Fixed Size
-                self.frame_size.setEnabled(False)
-                self.frame_min.setEnabled(True)
-                self.frame_max.setEnabled(True)
-            elif frame_type == "IMIX":
-                # IMIX: Disable all (uses fixed distribution)
-                self.frame_size.setEnabled(False)
-                self.frame_min.setEnabled(False)
-                self.frame_max.setEnabled(False)
-        
-        self.frame_type.currentTextChanged.connect(lambda _: _apply_frame_type_ui_state())
-        # Initialize UI state
-        from PyQt5.QtCore import QTimer
-        QTimer.singleShot(0, _apply_frame_type_ui_state)
-
-        # Protocol Stack Sections - Improved layout with better spacing and alignment
-        protocol_stack_group = QGroupBox("Protocol Stack")
-        protocol_stack_layout = QGridLayout()
-        protocol_stack_layout.setContentsMargins(8, 4, 8, 4)  # v0.3.11 compact
-        protocol_stack_layout.setSpacing(4)
-        protocol_stack_layout.setHorizontalSpacing(6)
-        protocol_stack_layout.setVerticalSpacing(4)  # was 6 — tighter top/bottom rows
-        # v0.3.11: column stretch was set up for 5 boxes per row
-        # (back when L1 was a separate group). L1 is gone; top row
-        # now has 4 boxes (VLAN | L2 | L4 | Payload), so use 4
-        # equal-weight columns. The bottom row's 2 boxes (L3 +
-        # Encap) just leave columns 2 and 3 visually empty — that's
-        # fine; aligning the bottom-row boxes to the top-row column
-        # widths keeps the grid visually coherent.
-        for col in range(4):
-            protocol_stack_layout.setColumnStretch(col, 1)
-
-        # Helper function to create consistent group boxes
-        def create_protocol_group(title, options, checked_index=0):
-            group = QGroupBox(title)
-            layout = QVBoxLayout()
-            layout.setContentsMargins(6, 4, 6, 4)  # v0.3.11 compact — was 8/8
-            layout.setSpacing(1)  # was 3 — tighter radio stack
-            radio_buttons = []
-            for i, option in enumerate(options):
-                rb = QRadioButton(option)
-                rb.setStyleSheet("font-size: 10px; padding: 1px;")  # Reduced padding
-                if i == checked_index:
-                    rb.setChecked(True)
-                layout.addWidget(rb)
-                radio_buttons.append(rb)
-            group.setLayout(layout)
-            group.setMinimumWidth(120)
-            group.setMaximumWidth(180)
-            return group, radio_buttons
-
-        # v0.3.11 Protocol Stack cleanup:
-        #   • L1 group ("None / MAC / RAW") was dead UI — the value
-        #     was written to the stream dict + shown in the streams
-        #     table but no packet builder ever read it. MAC/RAW are
-        #     also L2 things, not L1. Removed the group entirely.
-        #   • Payload "Random" was a dead radio — no encoder path
-        #     ever produced random payload from it. Removed it from
-        #     the list.
-        #   • L4 group 2 (RoCEv2 / UEC) relabeled "Encap (over UDP)"
-        #     so operators stop seeing two boxes both labeled "L4."
-        # Backward compat: L1 still emitted as "None" in
-        # get_stream_details so saved sessions / templates carrying
-        # an L1 field keep their shape.
-
-        # VLAN
-        vlan_group, vlan_buttons = create_protocol_group("VLAN", ["Untagged", "Tagged", "Stacked"])
-        self.vlan_untagged, self.vlan_tagged, self.vlan_stacked = vlan_buttons
-        protocol_stack_layout.addWidget(vlan_group, 0, 0)
-
-        # L2
-        l2_group, l2_buttons = create_protocol_group("L2", ["None", "Ethernet II", "MPLS"])
-        self.l2_none, self.l2_ethernet, self.l2_mpls = l2_buttons
-        protocol_stack_layout.addWidget(l2_group, 0, 1)
-
-        # L4 (transport: TCP / UDP / IP-protocol-style ICMP / IGMP)
-        l4_group_1, l4_buttons_1 = create_protocol_group("L4", ["None", "ICMP", "IGMP", "TCP", "UDP"])
-        self.l4_none_1, self.l4_icmp, self.l4_igmp, self.l4_tcp, self.l4_udp = l4_buttons_1
-        protocol_stack_layout.addWidget(l4_group_1, 0, 2)
-
-        # Payload (Random removed — no encoder ever produced random
-        # bytes from it; kept None / Pattern / From File).
-        payload_group, payload_buttons = create_protocol_group(
-            "Payload", ["None", "Pattern", "From File"]
-        )
-        self.payload_none, self.payload_pattern, self.payload_from_file = payload_buttons
-        self.payload_hex = self.payload_from_file  # Map From File to hex for compatibility
-        protocol_stack_layout.addWidget(payload_group, 0, 3)
-
-        # L3 (second row)
-        l3_group, l3_buttons = create_protocol_group("L3", ["None", "ARP", "IPv4", "IPv6"])
-        self.l3_none, self.l3_arp, self.l3_ipv4, self.l3_ipv6 = l3_buttons
-        protocol_stack_layout.addWidget(l3_group, 1, 0)
-
-        # Encap (over UDP) — was "L4" group 2, which read confusingly
-        # as a second L4 picker. These options layer ON TOP of UDP
-        # (RoCEv2 is UDP/4791, UEC is UDP/9999). Operator should
-        # pick L4=UDP above THEN tick an encap here.
-        l4_group_2, l4_buttons_2 = create_protocol_group(
-            "Encap (over UDP)", ["None", "RoCEv2", "UEC"],
-        )
-        self.l4_none_2, self.l4_rocev2, self.l4_uec = l4_buttons_2
-        protocol_stack_layout.addWidget(l4_group_2, 1, 1)
-
-        protocol_stack_group.setLayout(protocol_stack_layout)
-        self.protocol_tab_layout.addWidget(protocol_stack_group)
+        self._add_frame_size()
+        self._add_protocols()
         self._add_ports_table()
-        # v0.3.11 compact: ABSORB extra dialog height into a bottom
-        # spacer instead of letting QVBoxLayout stretch the three
-        # groupboxes (Basics / Frame Length / Protocol Stack) to
-        # fill it. Without this stretch, the Frame Length section
-        # ended up 147 px tall to fit ~60 px of content because
-        # QVBoxLayout splits leftover height across all expanding
-        # widgets. The old comment ("Don't add stretch to prevent
-        # content from being cut off") was wrong — content is in a
-        # scroll area; the stretch absorbs OVERFLOW, doesn't clip.
         self.protocol_tab_layout.addStretch(1)
 
-        # VLAN Toggle section
-        for rb in [self.vlan_untagged, self.vlan_tagged, self.vlan_stacked]:
-            rb.toggled.connect(self.refresh_vlan_section)
+    def _add_frame_size(self):
+        group = QGroupBox("Frame size")
+        row = QHBoxLayout(group)
+        row.setContentsMargins(10, 8, 10, 10)
+        row.setSpacing(8)
+        self.frame_type = QComboBox()
+        self.frame_type.addItems(["Fixed", "Random", "IMIX"])
+        self.frame_type.setToolTip(
+            "Fixed: all frames have the same size.\nRandom: any size between two.\n"
+            "IMIX: a mix of three sizes, as on the internet.")
+        self.frame_size, self.frame_min, self.frame_max = (
+            QLineEdit("64"), QLineEdit("64"), QLineEdit("1518"))
+        # v0.3.11: up to 9216, the jumbo frames that tx_worker, the
+        # server and Blast a Flow take.
+        for field in (self.frame_size, self.frame_min, self.frame_max):
+            field.setValidator(QIntValidator(64, 9216))
+            field.setFixedWidth(80)
+            field.setToolTip("Bytes from the first MAC address to the end, with the FCS (4 bytes).")
+        to, unit = QLabel("to"), QLabel("bytes")
+        # The parts that utils/generic.py sends.
+        mix = QLabel("58 % 64, 33 % 576 and 9 % 1518 bytes")
+        for one in (self.frame_type, self.frame_size, self.frame_min, to, self.frame_max, unit, mix):
+            row.addWidget(one)
+        row.addStretch(1)
+        self.protocol_tab_layout.addWidget(group)
 
-        QTimer.singleShot(0, self.refresh_vlan_section)  # initial sync
+        def show_used(kind):
+            self.frame_size.setVisible(kind == "Fixed")
+            for one in (self.frame_min, to, self.frame_max):
+                one.setVisible(kind == "Random")
+            unit.setVisible(kind != "IMIX")
+            mix.setVisible(kind == "IMIX")
+        self.frame_type.currentTextChanged.connect(show_used)
+        show_used("Fixed")
 
-        # L3 Toggle section
-        for rb in [self.l3_none, self.l3_arp, self.l3_ipv4, self.l3_ipv6]:
-            rb.toggled.connect(self.refresh_l3_sections)
-        QTimer.singleShot(0, self.refresh_l3_sections)
+    def _add_protocols(self):
+        """One column for each layer, from the outside to the inside of the
+        frame, with one choice in each."""
+        group = QGroupBox("Protocols")
+        columns = QGridLayout(group)
+        columns.setContentsMargins(10, 8, 10, 10)
+        columns.setHorizontalSpacing(32)
+        columns.setVerticalSpacing(6)
+        self._choices = {}      # {key of the stream: {its value: the button}}
 
-        # L4 toggle section - connect both L4 groups
-        # Create a unified l4_none reference for backward compatibility
-        self.l4_none = self.l4_none_1  # Use first L4 None as primary
-        for rb in (self.l4_none_1, self.l4_icmp, self.l4_igmp, self.l4_tcp, self.l4_udp):
-            rb.toggled.connect(self.refresh_l4_sections)
-        for rb in (self.l4_none_2, self.l4_rocev2, self.l4_uec):
-            rb.toggled.connect(self.refresh_l4_sections)
-        QTimer.singleShot(0, self.refresh_l4_sections)
+        def add(key, names, down=9):
+            """`names` is {value: text}, `down` how many are below each other."""
+            title = QLabel(key)
+            one_of = QButtonGroup(self)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(20)
+            grid.setVerticalSpacing(5)
+            self._choices[key] = {}
+            for n, (value, text) in enumerate(names.items()):
+                button = self._choices[key][value] = QRadioButton(text)
+                one_of.addButton(button)
+                grid.addWidget(button, n % down, n // down)
+            column = len(self._choices) - 1
+            columns.addWidget(title, 0, column)
+            columns.addLayout(grid, 1, column, Qt.AlignTop | Qt.AlignLeft)
+            return [title] + list(self._choices[key].values())
 
-    def _create_scrollable_tab(self, section_group, tab_name):
-        """Helper method to create a scrollable tab with a section group."""
-        # Create scroll area
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_area.setFrameShape(QScrollArea.NoFrame)
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        
-        # Create content widget - remove width constraints to fill available space
-        content_widget = QWidget()
-        content_layout = QVBoxLayout()
-        content_layout.setContentsMargins(10, 10, 10, 10)
-        content_layout.setSpacing(8)
-        
-        # Set size policy for the group box to expand and fill available width
-        section_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        
-        # Add the section group
-        content_layout.addWidget(section_group)
-        content_layout.addStretch()
-        
-        content_widget.setLayout(content_layout)
-        scroll_area.setWidget(content_widget)
-        
-        return scroll_area
-    
+        _, self.l2_ethernet, self.l2_mpls, self.l2_none = add("L2", {
+            "Ethernet II": "Ethernet II", "MPLS": "MPLS", "None": "None (Ethernet II is sent)"})
+        _, self.vlan_untagged, self.vlan_tagged, self.vlan_stacked = add("VLAN", {
+            "Untagged": "Untagged", "Tagged": "Tagged", "Stacked": "Stacked (one tag is sent)"})
+        _, self.l3_none, self.l3_arp, self.l3_ipv4, self.l3_ipv6 = add("L3", {
+            one: one for one in ("None", "ARP", "IPv4", "IPv6")})
+        (self._l4_title, self.l4_none, self.l4_icmp, self.l4_igmp, self.l4_tcp, self.l4_udp,
+         self.l4_rocev2, self.l4_uec) = add("L4", {
+             "None": "None", "ICMP": "ICMP", "IGMP": "IGMP", "TCP": "TCP", "UDP": "UDP",
+             "RoCEv2": "RoCEv2 (UDP 4791)", "UEC": "UEC (UDP)"}, down=4)
+        self.l4_none_1 = self.l4_none_2 = self.l4_none
+        _, self.payload_none, self.payload_pattern, self.payload_from_file = add("Payload", {
+            "None": "Zeros", "Pattern": "Pattern", "From File": "From File (zeros are sent)"})
+        self.payload_hex = self.payload_from_file  # Map From File to hex for compatibility
+        columns.setColumnStretch(len(self._choices), 1)
+        self._not_offered += [(one, ()) for one in (self.l2_none, self.vlan_stacked, self.payload_from_file)]
+        for buttons in self._choices.values():
+            next(iter(buttons.values())).setChecked(True)
+        for button, tip in (
+                (self.l4_rocev2, "RDMA over Ethernet, in UDP to port 4791."),
+                (self.l4_uec, "Ultra Ethernet, in UDP to port 4791."),
+                (self.payload_none, "The bytes after the headers are 00."),
+                (self.payload_pattern, "The pattern is only stored. The bytes after the headers are 00.")):
+            button.setToolTip(tip)
+        self.protocol_tab_layout.addWidget(group)
+
+        for button in self._choices["L3"].values():
+            button.toggled.connect(self.refresh_l3_sections)
+        for key in ("L2", "VLAN", "L4", "Payload"):
+            for button in self._choices[key].values():
+                button.toggled.connect(self.refresh_l4_sections)
+
+    def _show_not_offered(self):
+        """Choices without an effect: only where the stream has one."""
+        for button, its_fields in self._not_offered:
+            for one in (button, *its_fields):
+                one.setVisible(button.isChecked())
+
+    def _choice(self, key):
+        return next(value for value, button in self._choices[key].items() if button.isChecked())
+
+    def show_used_tabs(self):
+        """In Protocol Data only the tabs of the protocols of this stream."""
+        l2, vlan, l3, payload = (self._choice(key) for key in ("L2", "VLAN", "L3", "Payload"))
+        l4 = self._choice("L4") if self.l4_none.isEnabled() else "None"
+        used = {"MAC", l3, l4}
+        used |= {"VLAN"} if vlan != "Untagged" else set()
+        used |= {"MPLS"} if l2 == "MPLS" else set()
+        used |= {"Payload"} if payload == "Pattern" else set()
+        used |= {"RoCEv2"} if l4 == "UEC" and self.uec_enable_rocev2_checkbox.isChecked() else set()
+        tabs = self.protocol_data_tabs
+        for n in range(tabs.count()):
+            wanted = tabs.tabText(n) in used
+            # A call that changes nothing makes Qt forget to draw the new ones.
+            if tabs.isTabVisible(n) != wanted:
+                tabs.setTabVisible(n, wanted)
+        self._mark_wrong()
+
     def setup_protocol_data_tab(self):
-        self.protocol_data_layout.setSpacing(8)
-        self.protocol_data_layout.setContentsMargins(10, 10, 10, 10)
-        
-        # Create a tab widget for sub-tabs under Protocol Data
+        """A page for each protocol, from the outside to the inside of the
+        frame. show_used_tabs() shows those of the stream."""
+        self.protocol_data_layout.setContentsMargins(8, 8, 8, 8)
         self.protocol_data_tabs = QTabWidget()
-        self.protocol_data_tabs.setTabPosition(QTabWidget.North)
-        # Enable scrolling for tabs when they overflow
-        self.protocol_data_tabs.setUsesScrollButtons(True)
-        # Set tab bar to wrap or use elide mode
-        tab_bar = self.protocol_data_tabs.tabBar()
-        tab_bar.setElideMode(Qt.ElideRight)  # Elide text if too long
-        tab_bar.setExpanding(False)  # Don't expand tabs to fill space
-        
-        # Create individual scrollable tabs for each section
-        # MAC Tab
-        self.add_mac_section()
-        mac_scroll = self._create_scrollable_tab(self.mac_group, "MAC")
-        self.protocol_data_tabs.addTab(mac_scroll, "MAC")
-        
-        # ARP Tab
-        self.add_arp_section()
-        arp_scroll = self._create_scrollable_tab(self.arp_group, "ARP")
-        self.protocol_data_tabs.addTab(arp_scroll, "ARP")
-        
-        # VLAN Tab
-        self.add_vlan_section()
-        vlan_scroll = self._create_scrollable_tab(self.vlan_group, "VLAN")
-        self.protocol_data_tabs.addTab(vlan_scroll, "VLAN")
-        
-        # IPv4 Tab
-        self.add_ipv4_section()
-        ipv4_scroll = self._create_scrollable_tab(self.ipv4_group, "IPv4")
-        self.protocol_data_tabs.addTab(ipv4_scroll, "IPv4")
-        
-        # IPv6 Tab
-        self.add_ipv6_section()
-        ipv6_scroll = self._create_scrollable_tab(self.ipv6_group, "IPv6")
-        self.protocol_data_tabs.addTab(ipv6_scroll, "IPv6")
-        
-        # TCP Tab
-        self.add_tcp_section()
-        tcp_scroll = self._create_scrollable_tab(self.tcp_group, "TCP")
-        self.protocol_data_tabs.addTab(tcp_scroll, "TCP")
-        
-        # UDP Tab
-        self.add_udp_section()
-        udp_scroll = self._create_scrollable_tab(self.udp_group, "UDP")
-        self.protocol_data_tabs.addTab(udp_scroll, "UDP")
-        
-        # MPLS Tab
-        self.add_mpls_section()
-        mpls_scroll = self._create_scrollable_tab(self.mpls_group, "MPLS")
-        self.protocol_data_tabs.addTab(mpls_scroll, "MPLS")
-        
-        # Payload Tab
-        self.add_payload_data_section()
-        payload_scroll = self._create_scrollable_tab(self.payload_group, "Payload")
-        self.protocol_data_tabs.addTab(payload_scroll, "Payload")
-        
-        # RoCEv2 Tab
-        self.add_rocev2_section()
-        rocev2_scroll = self._create_scrollable_tab(self.rocev2_group, "RoCEv2")
-        self.protocol_data_tabs.addTab(rocev2_scroll, "RoCEv2")
-        
-        # UEC Tab
-        self.add_uec_section()
-        uec_scroll = self._create_scrollable_tab(self.uec_group, "UEC")
-        self.protocol_data_tabs.addTab(uec_scroll, "UEC")
-        
-        # Apply compact styling to protocol data tabs to prevent overflow
-        self.protocol_data_tabs.setStyleSheet("""
-            QTabWidget::pane {
-                border: 1px solid #d1d5db;
-                border-radius: 4px;
-                background-color: #ffffff;
-            }
-            QTabBar::tab {
-                background-color: #f3f4f6;
-                color: #4b5563;
-                border: 1px solid #d1d5db;
-                border-bottom: none;
-                border-top-left-radius: 3px;
-                border-top-right-radius: 3px;
-                padding: 3px 6px;
-                margin-right: 1px;
-                font-weight: 500;
-                font-size: 9px;
-                min-width: 45px;
-                max-width: 65px;
-            }
-            QTabBar::tab:selected {
-                background-color: #ffffff;
-                color: #1f2937;
-                border-bottom: 2px solid #3b82f6;
-                font-weight: 600;
-            }
-            QTabBar::tab:hover:!selected {
-                background-color: #e5e7eb;
-                color: #374151;
-            }
-            QTabBar::scroller {
-                width: 20px;
-            }
-        """)
-        
-        # Add the tab widget to the main protocol data layout
+        self._show_whole_names(self.protocol_data_tabs)
+        for name, page in (
+                ("MAC", self.add_mac_section()), ("VLAN", self.add_vlan_section()),
+                ("MPLS", self.add_mpls_section()), ("ARP", self.add_arp_section()),
+                ("IPv4", self.add_ipv4_section()), ("IPv6", self.add_ipv6_section()),
+                ("ICMP", self._only_text("An ICMP echo request (ping) is sent over IPv4. There is nothing to set. "
+                                         "Over IPv6 the packets are not a ping, and no host answers them.")),
+                ("IGMP", self._only_text("An IGMPv2 membership report for the destination address of the "
+                                         "IPv4 tab is sent, with TTL 1. There is nothing to set.")),
+                ("TCP", self.add_tcp_section()), ("UDP", self.add_udp_section()),
+                ("RoCEv2", self.add_rocev2_section()), ("UEC", self.add_uec_section()),
+                ("Payload", self.add_payload_data_section())):
+            self.protocol_data_tabs.addTab(in_scroll_area(page), name)
         self.protocol_data_layout.addWidget(self.protocol_data_tabs)
+
+    def _page(self):
+        """An inner page and its grid."""
+        page = QWidget()
+        grid = self._grid(page, 2, (10, 10, 10, 10))
+        grid.setRowStretch(20, 1)
+        return page, grid
+
+    @staticmethod
+    def _only_text(text):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(10, 10, 10, 10)
+        label = QLabel(text)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        layout.addStretch(1)
+        return page
+
+    def _put_counted(self, grid, row, text, field, how, count, step, *more, tip="", what="addresses"):
+        """One row: the address or port, `how` it counts (a list or a tick),
+        Count and Step, and `more`."""
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        counter = CountAndStep(count, step, what)
+        self._counters.append(counter)
+        line.addWidget(field, 1)
+        for one in (how, counter, *more):
+            line.addWidget(one)
+        if isinstance(how, QComboBox):
+            how.currentTextChanged.connect(
+                lambda now: counter.switch(now in ("Increment", "Decrement")))
+        else:
+            how.toggled.connect(counter.switch)
+        label = QLabel(text)
+        label.setBuddy(field)
+        label.setToolTip(tip)
+        field.setToolTip(tip)
+        grid.addWidget(label, row, 0)
+        grid.addLayout(line, row, 1, 1, 4)
+
+    @staticmethod
+    def _with_tick(tick, field, tip=""):
+        """[ ] A value of its own [ ], whose field is there with the tick only."""
+        tick.setToolTip(tip)
+        field.setToolTip(tip)
+        policy = field.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        field.setSizePolicy(policy)
+        tick.toggled.connect(field.setVisible)
+        field.hide()
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(tick)
+        row.addWidget(field, 1)
+        return row
+
+    def _not_shown(self, *ticks):
+        """Ticks that the window sets by itself."""
+        for tick in ticks:
+            tick.setParent(self)
+            tick.hide()
 
     # ----------------------------- TX and RX ports -----------------------------
 
@@ -7358,7 +6698,8 @@ class AddStreamDialog(QDialog):
                              else first)
             for column, text in enumerate(cells):
                 item = QTableWidgetItem(text)
-                item.setForeground(QColor("#b45309" if text == "not set" else "#1f2937"))
+                if text == "not set":
+                    item.setForeground(QColor("#b45309"))
                 table.setItem(row, column, item)
         # Here and not in the header, which would measure all rows again for
         # each cell. The last column takes the rest.
@@ -7457,7 +6798,7 @@ class AddStreamDialog(QDialog):
             elif self._mac_by.get(side) == "port":
                 port = ports[0] if its_port == SAME else its_port
                 text = self._mac_of(port) or given
-            elif self.editing and self._as_opened(side, ports, rx, mode.currentText()):
+            elif self.editing and self._as_opened(side, ports, rx):
                 pass        # opening a stream changes nothing
             elif its_port in (SAME, PAIRS):
                 text = NO_MAC if self.editing else given
@@ -7476,10 +6817,10 @@ class AddStreamDialog(QDialog):
             len(ports) == 1 and self.mac_source_address.text() in ("", NO_MAC))
         self._show_streams()
 
-    def _as_opened(self, side, ports, rx, mode):
+    def _as_opened(self, side, ports, rx):
         tx, old_rx = self._opened_with
         return (ports == [tx] and (side == "source" or rx == old_rx)
-                and mode == self._mac_given.get(f"mac_{side}_mode", "Fixed"))
+                and self._mac_mode(side) == self._mac_given.get(f"mac_{side}_mode", "Fixed"))
 
     def _use_port_mac(self, side):
         """The button "Use port MAC": the real MAC of the port, also where
@@ -7516,95 +6857,34 @@ class AddStreamDialog(QDialog):
 
     # ----------------------------- MAC / VLAN / IPv4 / IPv6 / TCP / UDP / MPLS / Payload -----------------------------
 
-    def toggle_mac_fields(self, mode, count_field, step_field):
-        if mode == "Fixed":
-            count_field.setText("1")
-            step_field.setText("1")
-            count_field.setDisabled(True)
-            step_field.setDisabled(True)
-        else:
-            count_field.setEnabled(True)
-            step_field.setEnabled(True)
-
     def add_mac_section(self):
-        mac_group = QGroupBox("MAC (Media Access Protocol)")
-        mac_layout = QGridLayout()
-        mac_layout.setSpacing(8)
-        # Make columns expand to fill available space
-        mac_layout.setColumnStretch(0, 0)  # Label column - fixed
-        mac_layout.setColumnStretch(1, 0)  # Mode dropdown - fixed
-        mac_layout.setColumnStretch(2, 2)  # Address field - expand more
-        mac_layout.setColumnStretch(3, 0)  # Count label - fixed
-        mac_layout.setColumnStretch(4, 0)  # Count field - fixed
-        mac_layout.setColumnStretch(5, 0)  # Step label - fixed
-        mac_layout.setColumnStretch(6, 0)  # Step field - fixed
-        mac_layout.setColumnMinimumWidth(2, 140)  # Minimum width for address field
-
-        # Destination - reorganize to fit better
-        mac_layout.addWidget(QLabel("Destination:"), 0, 0)
-        self.mac_destination_mode = QComboBox()
-        self.mac_destination_mode.addItems(["Fixed", "Increment", "Decrement"])
-        self.mac_destination_mode.setMinimumWidth(90)
-        self.mac_destination_mode.setMaximumWidth(120)
-        self.mac_destination_address = QLineEdit("00:00:00:00:00:00")
-        self.mac_destination_address.setMinimumWidth(140)
-        self.mac_destination_count = QLineEdit("16")
-        self.mac_destination_count.setValidator(QIntValidator(1, 1_000_000))  # Allow up to 1 million MAC addresses
-        self.mac_destination_count.setMinimumWidth(50)
-        self.mac_destination_count.setMaximumWidth(80)
-        self.mac_destination_step = QLineEdit("1")
-        self.mac_destination_step.setValidator(QIntValidator(1, 16777215))  # v0.3.11: must be >= 1
-        self.mac_destination_step.setMinimumWidth(50)
-        self.mac_destination_step.setMaximumWidth(80)
-        mac_layout.addWidget(self.mac_destination_mode, 0, 1)
-        mac_layout.addWidget(self.mac_destination_address, 0, 2)
-        mac_layout.addWidget(QLabel("Count:"), 0, 3)
-        mac_layout.addWidget(self.mac_destination_count, 0, 4)
-        mac_layout.addWidget(QLabel("Step:"), 0, 5)
-        mac_layout.addWidget(self.mac_destination_step, 0, 6)
-        self.mac_destination_mode.currentTextChanged.connect(
-            lambda mode: self.toggle_mac_fields(mode, self.mac_destination_count, self.mac_destination_step)
-        )
+        self.mac_group, grid = self._page()
+        for row, side, title, tip in (
+                (0, "destination", "Destination", "The device that the frames are for: the MAC of the RX "
+                                                  "port, or of the router on the way to it."),
+                (1, "source", "Source", "Where the frames come from. Switches learn it, and may drop "
+                                        "frames with a MAC that is not that of the port.")):
+            mode, address = QComboBox(), QLineEdit(NO_MAC)
+            mode.addItems(["Fixed", "Increment", "Decrement"])
+            mode.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            count, step = QLineEdit("1"), QLineEdit("1")
+            count.setValidator(QIntValidator(1, 1_000_000))
+            step.setValidator(QIntValidator(1, 16777215))  # v0.3.11: must be >= 1
+            button = QPushButton("Use port MAC")
+            setattr(self, f"mac_{side}_mode", mode)
+            setattr(self, f"mac_{side}_address", address)
+            setattr(self, f"mac_{side}_count", count)
+            setattr(self, f"mac_{side}_step", step)
+            setattr(self, f"mac_{side}_auto_btn", button)
+            self._put_counted(grid, row, title, address, mode, count, step, button, tip=tip)
         # Without the real MAC of the RX port a switch floods the frames or
         # drops them.
-        self.mac_destination_auto_btn = QPushButton("Use port MAC")
-        self.mac_destination_auto_btn.clicked.connect(
-            self._on_autopopulate_dst_mac,
-        )
-        mac_layout.addWidget(self.mac_destination_auto_btn, 0, 7)
-
-        # Source - reorganize to fit better
-        mac_layout.addWidget(QLabel("Source:"), 1, 0)
-        self.mac_source_mode = QComboBox()
-        self.mac_source_mode.addItems(["Fixed", "Increment", "Decrement", "Resolve"])
-        self.mac_source_mode.setMinimumWidth(90)
-        self.mac_source_mode.setMaximumWidth(120)
-        self.mac_source_address = QLineEdit("00:00:00:00:00:00")
-        self.mac_source_address.setMinimumWidth(140)
-        self.mac_source_count = QLineEdit("16")
-        self.mac_source_count.setValidator(QIntValidator(1, 1_000_000))  # Allow up to 1 million MAC addresses
-        self.mac_source_count.setMinimumWidth(50)
-        self.mac_source_count.setMaximumWidth(80)
-        self.mac_source_step = QLineEdit("1")
-        self.mac_source_step.setValidator(QIntValidator(1, 16777215))  # v0.3.11: must be >= 1
-        self.mac_source_step.setMinimumWidth(50)
-        self.mac_source_step.setMaximumWidth(80)
-        mac_layout.addWidget(self.mac_source_mode, 1, 1)
-        mac_layout.addWidget(self.mac_source_address, 1, 2)
-        mac_layout.addWidget(QLabel("Count:"), 1, 3)
-        mac_layout.addWidget(self.mac_source_count, 1, 4)
-        mac_layout.addWidget(QLabel("Step:"), 1, 5)
-        mac_layout.addWidget(self.mac_source_step, 1, 6)
-        self.mac_source_mode.currentTextChanged.connect(
-            lambda mode: self.toggle_mac_fields(mode, self.mac_source_count, self.mac_source_step)
-        )
+        self.mac_destination_auto_btn.clicked.connect(self._on_autopopulate_dst_mac)
         # A switch with port security drops frames with a made-up source MAC.
-        self.mac_source_auto_btn = QPushButton("Use port MAC")
         self.mac_source_auto_btn.clicked.connect(self._on_autopopulate_src_mac)
-        mac_layout.addWidget(self.mac_source_auto_btn, 1, 7)
         self._mac_source_hint = self._hint()
         self._mac_source_hint.setText("Source MAC is not set, switches drop such frames.")
-        mac_layout.addWidget(self._mac_source_hint, 2, 2, 1, 6)
+        grid.addWidget(self._mac_source_hint, 2, 1, 1, 4)
 
         # v0.5.110: MAC-mismatch hint chip. Shows when source MAC
         # diverges from the TX iface's burned-in MAC AND the
@@ -7626,507 +6906,204 @@ class AddStreamDialog(QDialog):
         self._mac_mismatch_label.linkActivated.connect(
             lambda _href: self._on_autopopulate_src_mac()
         )
-        mac_layout.addWidget(self._mac_mismatch_label, 3, 0, 1, 8)
+        grid.addWidget(self._mac_mismatch_label, 3, 0, 1, 5)
         # Trigger mismatch recheck whenever the source MAC field
         # changes — covers operator typing, template apply, and
         # load-from-saved.
         self.mac_source_address.textChanged.connect(
             lambda _t: self._refresh_mac_mismatch_warning()
         )
+        return self.mac_group
 
-        # Info
-        mac_info_label = QLabel(
-            "To use MAC resolution, configure a corresponding device on the port with matching VLAN and IP. "
-            "If a switch with port-security drops your DPDK frames, click <b>Use port MAC</b> next to "
-            "Source to use the TX interface's real MAC (Increment then counts up from it)."
-        )
-        mac_info_label.setWordWrap(True)
-        mac_layout.addWidget(mac_info_label, 4, 0, 1, 8)
+    def _show_mac_mode(self, side, value):
+        """The mode of a stream. "Resolve" is not offered any more: the server
+        sends the address as it was typed."""
+        mode = getattr(self, f"mac_{side}_mode")
+        old = mode.findData("Resolve")
+        if value == "Resolve" and old < 0:
+            mode.addItem("Resolve (sent as typed)", "Resolve")
+            for one in (self.mac_source_mode, self.mac_destination_mode):
+                one.setMinimumWidth(mode.sizeHint().width())
+        elif value != "Resolve" and old >= 0:
+            mode.removeItem(old)
+        mode.setCurrentIndex(max(0, mode.findData(value) if value == "Resolve" else mode.findText(value)))
 
-        mac_group.setLayout(mac_layout)
-        # Store reference for grid layout organization
-        self.mac_group = mac_group
+    def _mac_mode(self, side):
+        mode = getattr(self, f"mac_{side}_mode")
+        return mode.currentData() or mode.currentText()
 
     def add_arp_section(self):
-        """Add ARP (L2.5) configuration group."""
-        self.arp_group = QGroupBox("ARP")
-        arp_layout = QGridLayout()
-        arp_layout.setSpacing(8)
-        # Make columns expand to fill available space
-        arp_layout.setColumnStretch(0, 0)  # Label column - fixed
-        arp_layout.setColumnStretch(1, 2)  # MAC/IP fields - expand more
-        arp_layout.setColumnStretch(2, 0)  # Label column - fixed
-        arp_layout.setColumnStretch(3, 2)  # IP fields - expand more
-        arp_layout.setColumnMinimumWidth(1, 140)
-        arp_layout.setColumnMinimumWidth(3, 110)
-
-        # Operation: Request/Reply
-        arp_layout.addWidget(QLabel("Operation:"), 0, 0)
+        self.arp_group, grid = self._page()
         self.arp_operation = QComboBox()
         self.arp_operation.addItems(["Request", "Reply"])
-        self.arp_operation.setMinimumWidth(100)
-        self.arp_operation.setMaximumWidth(120)
-        arp_layout.addWidget(self.arp_operation, 0, 1)
-
-        # Sender MAC / IP
-        arp_layout.addWidget(QLabel("Sender MAC:"), 1, 0)
+        self._put(grid, 0, 0, "Operation", self.arp_operation,
+                  "Request: who has the target IP? Reply: the sender has the sender IP.")
         self.arp_sender_mac = QLineEdit("00:11:22:33:44:55")
-        self.arp_sender_mac.setMinimumWidth(140)
-        arp_layout.addWidget(self.arp_sender_mac, 1, 1)
-
-        arp_layout.addWidget(QLabel("Sender IP (IPv4):"), 1, 2)
+        self._put(grid, 1, 0, "Sender MAC", self.arp_sender_mac)
         self.arp_sender_ip = QLineEdit("0.0.0.0")
-        self.arp_sender_ip.setMinimumWidth(110)
-        self.arp_sender_ip.setMaximumWidth(180)
-        arp_layout.addWidget(self.arp_sender_ip, 1, 3)
-
-        # Target MAC / IP
-        arp_layout.addWidget(QLabel("Target MAC:"), 2, 0)
+        self._put(grid, 1, 1, "Sender IP", self.arp_sender_ip, "An IPv4 address.")
         self.arp_target_mac = QLineEdit("ff:ff:ff:ff:ff:ff")
-        self.arp_target_mac.setMinimumWidth(140)
-        arp_layout.addWidget(self.arp_target_mac, 2, 1)
-
-        arp_layout.addWidget(QLabel("Target IP (IPv4):"), 2, 2)
+        self._put(grid, 2, 0, "Target MAC", self.arp_target_mac)
         self.arp_target_ip = QLineEdit("0.0.0.0")
-        self.arp_target_ip.setMinimumWidth(110)
-        self.arp_target_ip.setMaximumWidth(180)
-        arp_layout.addWidget(self.arp_target_ip, 2, 3)
+        self._put(grid, 2, 1, "Target IP", self.arp_target_ip, "An IPv4 address.")
+        return self.arp_group
 
-        # (Optional) Add validators for MAC/IPv4 here
-
-        self.arp_group.setLayout(arp_layout)
-        # Widget will be added to grid layout in setup_protocol_data_tab
-
-        # Initial enabled state
-        try:
-            self.arp_group.setEnabled(self.l3_arp.isChecked())
-        except Exception:
-            pass
     def add_mpls_section(self):
-        mpls_group = QGroupBox("MPLS")
-        mpls_layout = QGridLayout()
-        mpls_layout.setContentsMargins(12, 12, 12, 12)
-        mpls_layout.setSpacing(8)
-        # Make columns expand to fill available space
-        for col in range(6):
-            if col % 2 == 0:  # Label columns
-                mpls_layout.setColumnStretch(col, 0)
-            else:  # Input columns
-                mpls_layout.setColumnStretch(col, 1)
-
+        self.mpls_group, grid = self._page()
         self.mpls_label_field = QLineEdit("16")
         self.mpls_label_field.setValidator(QIntValidator(0, 1_048_575))
         self.mpls_ttl_field = QLineEdit("64")
         self.mpls_ttl_field.setValidator(QIntValidator(0, 255))
         self.mpls_experimental_field = QLineEdit("0")
         self.mpls_experimental_field.setValidator(QIntValidator(0, 7))
-
-        mpls_layout.addWidget(QLabel("Label:"), 0, 0)
-        mpls_layout.addWidget(self.mpls_label_field, 0, 1)
-        mpls_layout.addWidget(QLabel("TTL:"), 0, 2)
-        mpls_layout.addWidget(self.mpls_ttl_field, 0, 3)
-        mpls_layout.addWidget(QLabel("Experimental:"), 0, 4)
-        mpls_layout.addWidget(self.mpls_experimental_field, 0, 5)
-
-        # Add minimum size constraints to MPLS fields (no max to allow expansion)
-        self.mpls_label_field.setMinimumWidth(60)
-        self.mpls_ttl_field.setMinimumWidth(60)
-        self.mpls_experimental_field.setMinimumWidth(60)
-
         # SR-MPLS label-stack field (0.2.65). Comma-separated SIDs build
         # a multi-label stack with auto bottom-of-stack handling (see
         # utils/mpls.build_mpls_stack). When set, this OVERRIDES the
-        # single Label field above — extract_mpls_labels in
+        # single Label field — extract_mpls_labels in
         # utils/mpls.py prefers `mpls_labels` over `mpls_label`. TC and
-        # TTL above apply uniformly to every label in the stack.
+        # TTL apply uniformly to every label in the stack.
         self.mpls_labels_field = QLineEdit("")
-        self.mpls_labels_field.setPlaceholderText(
-            "(optional — comma-separated label stack, e.g. 16000, 16001, 16002)"
-        )
-        self.mpls_labels_field.setToolTip(
-            "SR-MPLS label stack — comma-separated SIDs, top-of-stack "
-            "first. When set, the Label field above is ignored and the "
-            "full stack is emitted with ethertype 0x8847 and the bottom-"
-            "of-stack bit set on the last label. Leave blank for a "
-            "single-label MPLS frame using the Label field above."
-        )
-        self.mpls_labels_field.setMinimumWidth(220)
-        mpls_layout.addWidget(QLabel("Label stack:"), 1, 0)
-        mpls_layout.addWidget(self.mpls_labels_field, 1, 1, 1, 5)
-
-        mpls_group.setLayout(mpls_layout)
-        # Two-row layout now; the old 70px cap clipped the second row.
-        mpls_group.setMaximumHeight(110)
-        self.mpls_group = mpls_group
+        self.mpls_labels_field.setPlaceholderText("optional: comma-separated label stack, e.g. 16000, 16001")
+        self._put(grid, 0, 0, "Label", self.mpls_label_field, "0 to 1048575.")
+        self._put(grid, 0, 1, "Label stack", self.mpls_labels_field,
+                  "SR-MPLS label stack: several labels with a comma between them, the outer "
+                  "one first. When it is filled in, Label is not used.")
+        self._put(grid, 1, 0, "TTL", self.mpls_ttl_field, "Of each label, 0 to 255.")
+        self._put(grid, 1, 1, "Traffic class", self.mpls_experimental_field,
+                  "The priority of the frames, 0 to 7. It was called EXP before.")
+        return self.mpls_group
 
     def add_vlan_section(self):
-        """Adds the VLAN section to the Protocol Data tab and wires enable/disable."""
-        self.vlan_group = QGroupBox("VLAN")
-        vlan_layout = QGridLayout()
-        vlan_layout.setSpacing(8)
-        # Make columns expand to fill available space
-        for col in range(8):
-            if col % 2 == 0:  # Label columns
-                vlan_layout.setColumnStretch(col, 0)
-            else:  # Input columns
-                vlan_layout.setColumnStretch(col, 1)
-        vlan_layout.setColumnMinimumWidth(1, 60)
-        vlan_layout.setColumnMinimumWidth(3, 60)
-        vlan_layout.setColumnMinimumWidth(5, 60)
-
-        # VLAN ID, Priority, CFI/DEI, and Override TPID in the same row
-        vlan_layout.addWidget(QLabel("VLAN ID:"), 0, 0)
+        self.vlan_group, grid = self._page()
         self.vlan_id_field = QLineEdit("10")
-        self.vlan_id_field.setMinimumWidth(60)
         # v0.3.11: pin the 802.1Q VLAN ID range (1..4094). 0 and 4095
         # are reserved (priority-tagged-only and reserved respectively)
         # — server-side validation rejects them but the dialog used to
-        # accept any string and lose the edit on reopen. Tooltip
-        # documents the range so the validator's red border has context.
+        # accept any string and lose the edit on reopen.
         self.vlan_id_field.setValidator(QIntValidator(1, 4094))
-        self.vlan_id_field.setToolTip(
-            "802.1Q VLAN ID. Range 1..4094. "
-            "0 and 4095 are reserved per IEEE 802.1Q."
-        )
-        vlan_layout.addWidget(self.vlan_id_field, 0, 1)
-
-        vlan_layout.addWidget(QLabel("Priority:"), 0, 2)
-        self.priority_field = QComboBox()
-        self.priority_field.addItems([str(i) for i in range(8)])
-        self.priority_field.setMinimumWidth(60)
-        vlan_layout.addWidget(self.priority_field, 0, 3)
-
-        vlan_layout.addWidget(QLabel("CFI/DEI:"), 0, 4)
-        self.cfi_dei_field = QComboBox()
-        self.cfi_dei_field.addItems(["0", "1"])
-        self.cfi_dei_field.setMinimumWidth(60)
-        vlan_layout.addWidget(self.cfi_dei_field, 0, 5)
-
-        self.override_tpid_checkbox = QCheckBox("Override TPID")
-        vlan_layout.addWidget(self.override_tpid_checkbox, 0, 6)
-
-        self.tpid_field = QLineEdit("81 00")
-        self.tpid_field.setDisabled(True)
-        self.tpid_field.setMinimumWidth(60)
-        vlan_layout.addWidget(self.tpid_field, 0, 7)
-
-        # Connect checkbox to enable/disable TPID field
-        self.override_tpid_checkbox.toggled.connect(self.tpid_field.setEnabled)
-
-        # Increment VLAN Option
-        self.vlan_increment_checkbox = QCheckBox("Increment VLAN")
-        vlan_layout.addWidget(self.vlan_increment_checkbox, 1, 0)
-
+        self.vlan_increment_checkbox = QCheckBox("Increment")
         self.vlan_increment_value = QLineEdit("1")
         self.vlan_increment_value.setValidator(QIntValidator(1, 4094))
-        self.vlan_increment_value.setDisabled(True)
-        vlan_layout.addWidget(QLabel("Increment Value"), 1, 1)
-        vlan_layout.addWidget(self.vlan_increment_value, 1, 2)
-
         self.vlan_increment_count = QLineEdit("1")
         self.vlan_increment_count.setValidator(QIntValidator(1, 4094))
-        self.vlan_increment_count.setDisabled(True)
-        vlan_layout.addWidget(QLabel("Increment Count"), 1, 3)
-        vlan_layout.addWidget(self.vlan_increment_count, 1, 4)
+        self._put_counted(grid, 0, "VLAN ID", self.vlan_id_field, self.vlan_increment_checkbox,
+                          self.vlan_increment_count, self.vlan_increment_value,
+                          tip="1 to 4094. 0 and 4095 are reserved (IEEE 802.1Q).", what="VLANs")
 
-        # Enable increment fields only when the checkbox is checked
-        self.vlan_increment_checkbox.toggled.connect(
-            lambda checked: (
-                self.vlan_increment_value.setEnabled(checked),
-                self.vlan_increment_count.setEnabled(checked),
-            )
-        )
-
-        self.vlan_group.setLayout(vlan_layout)
-        # Widget will be added to grid layout in setup_protocol_data_tab
-
-        # Initial enabled state (enabled only if Tagged or Stacked)
-        try:
-            self.vlan_group.setEnabled(self.vlan_tagged.isChecked() or self.vlan_stacked.isChecked())
-        except Exception:
-            self.vlan_group.setEnabled(False)
-
-    def refresh_vlan_section(self):
-        """Enable VLAN config only when VLAN selection is Tagged or Stacked."""
-        enabled = False
-        try:
-            enabled = self.vlan_tagged.isChecked() or self.vlan_stacked.isChecked()
-        except Exception:
-            pass
-        if hasattr(self, "vlan_group"):
-            self.vlan_group.setEnabled(bool(enabled))
+        self.priority_field = QComboBox()
+        self.priority_field.addItems([str(i) for i in range(8)])
+        self._put(grid, 1, 0, "Priority", self.priority_field,
+                  "0 to 7 (802.1p). Switches send the higher ones first.")
+        self.cfi_dei_field = QComboBox()
+        self.cfi_dei_field.addItems(["0", "1"])
+        self._put(grid, 1, 1, "Drop eligible", self.cfi_dei_field,
+                  "The DEI bit, called CFI before. With 1 a switch that has too much to send "
+                  "drops these frames first.")
+        self.override_tpid_checkbox = QCheckBox("Own TPID")
+        self.tpid_field = QLineEdit("81 00")
+        grid.addLayout(self._with_tick(
+            self.override_tpid_checkbox, self.tpid_field,
+            "The type in front of the VLAN tag, in hex. 81 00 without the tick."), 2, 1)
+        return self.vlan_group
 
     def add_ipv4_section(self):
-        """Adds the IPv4 section to the Protocol Data tab."""
-        self.ipv4_group = QGroupBox("Internet Protocol ver 4")
-        ipv4_layout = QGridLayout()
-        ipv4_layout.setSpacing(8)
-        ipv4_layout.setColumnStretch(1, 1)  # Allow IP field to expand
-        ipv4_layout.setColumnMinimumWidth(1, 110)  # Minimum width for IP field
+        self.ipv4_group, grid = self._page()
+        for row, side, title in ((0, "source", "Source"), (1, "destination", "Destination")):
+            field, mode = QLineEdit("0.0.0.0"), QComboBox()
+            mode.addItems(["Fixed", "Increment"])
+            count, step = QLineEdit("1"), QLineEdit("1")
+            count.setValidator(QIntValidator(1, 255))
+            step.setValidator(QIntValidator(1, 255))
+            setattr(self, f"{side}_field", field)
+            setattr(self, f"{side}_mode_dropdown", mode)
+            setattr(self, f"{side}_increment_count", count)
+            setattr(self, f"{side}_increment_step", step)
+            self._put_counted(grid, row, title, field, mode, count, step)
 
-        # Source IP
-        ipv4_layout.addWidget(QLabel("Source IP:"), 0, 0)
-        self.source_field = QLineEdit("0.0.0.0")
-        self.source_field.setMinimumWidth(110)
-        ipv4_layout.addWidget(self.source_field, 0, 1)
-
-        self.source_mode_dropdown = QComboBox()
-        self.source_mode_dropdown.addItems(["Fixed", "Increment"])
-        self.source_mode_dropdown.setMinimumWidth(90)
-        self.source_mode_dropdown.setMaximumWidth(110)
-        ipv4_layout.addWidget(self.source_mode_dropdown, 0, 2)
-
-        self.source_increment_step = QLineEdit("1")
-        self.source_increment_step.setValidator(QIntValidator(1, 255))
-        self.source_increment_step.setMinimumWidth(50)
-        self.source_increment_step.setMaximumWidth(70)
-        ipv4_layout.addWidget(QLabel("Step:"), 0, 3)
-        ipv4_layout.addWidget(self.source_increment_step, 0, 4)
-
-        self.source_increment_count = QLineEdit("1")
-        self.source_increment_count.setValidator(QIntValidator(1, 255))
-        self.source_increment_count.setMinimumWidth(50)
-        self.source_increment_count.setMaximumWidth(70)
-        ipv4_layout.addWidget(QLabel("Count:"), 0, 5)
-        ipv4_layout.addWidget(self.source_increment_count, 0, 6)
-
-        self.source_mode_dropdown.currentIndexChanged.connect(
-            lambda idx: (
-                self.source_increment_step.setEnabled(idx == 1),
-                self.source_increment_count.setEnabled(idx == 1)
-            )
-        )
-
-        # Destination IP
-        ipv4_layout.addWidget(QLabel("Destination IP:"), 1, 0)
-        self.destination_field = QLineEdit("0.0.0.0")
-        self.destination_field.setMinimumWidth(110)
-        ipv4_layout.addWidget(self.destination_field, 1, 1)
-
-        self.destination_mode_dropdown = QComboBox()
-        self.destination_mode_dropdown.addItems(["Fixed", "Increment"])
-        self.destination_mode_dropdown.setMinimumWidth(90)
-        self.destination_mode_dropdown.setMaximumWidth(110)
-        ipv4_layout.addWidget(self.destination_mode_dropdown, 1, 2)
-
-        self.destination_increment_step = QLineEdit("1")
-        self.destination_increment_step.setValidator(QIntValidator(1, 255))
-        self.destination_increment_step.setMinimumWidth(50)
-        self.destination_increment_step.setMaximumWidth(70)
-        ipv4_layout.addWidget(QLabel("Step:"), 1, 3)
-        ipv4_layout.addWidget(self.destination_increment_step, 1, 4)
-
-        self.destination_increment_count = QLineEdit("1")
-        self.destination_increment_count.setValidator(QIntValidator(1, 255))
-        self.destination_increment_count.setMinimumWidth(50)
-        self.destination_increment_count.setMaximumWidth(70)
-        ipv4_layout.addWidget(QLabel("Count:"), 1, 5)
-        ipv4_layout.addWidget(self.destination_increment_count, 1, 6)
-
-        self.destination_mode_dropdown.currentIndexChanged.connect(
-            lambda idx: (
-                self.destination_increment_step.setEnabled(idx == 1),
-                self.destination_increment_count.setEnabled(idx == 1)
-            )
-        )
-
-        # Misc
-        ipv4_layout.addWidget(QLabel("TTL"), 2, 0)
         self.ttl_field = QLineEdit("64")
         self.ttl_field.setValidator(QIntValidator(1, 255))
-        ipv4_layout.addWidget(self.ttl_field, 2, 1)
-
-        self.df_checkbox = QCheckBox("Don't Fragment (DF)")
-        ipv4_layout.addWidget(self.df_checkbox, 2, 2)
-
-        self.mf_checkbox = QCheckBox("More Fragments (MF)")
-        ipv4_layout.addWidget(self.mf_checkbox, 2, 3)
-
-        ipv4_layout.addWidget(QLabel("Fragment Offset"), 2, 4)
-        self.fragment_offset_field = QLineEdit("0")
-        self.fragment_offset_field.setValidator(QIntValidator(0, 8191))
-        ipv4_layout.addWidget(self.fragment_offset_field, 2, 5)
-
-        ipv4_layout.addWidget(QLabel("Identification"), 2, 6)
+        self._put(grid, 2, 0, "TTL", self.ttl_field, "How many routers the packets may pass, 1 to 255.")
         self.identification_field = QLineEdit("0000")
         self.identification_field.setValidator(QIntValidator(0, 65535))
-        ipv4_layout.addWidget(self.identification_field, 2, 7)
+        self._put(grid, 2, 1, "Identification", self.identification_field, "0 to 65535.")
 
         # ToS / DSCP / Custom
-        tos_label = QLabel("ToS/DSCP Mode")
-        tos_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        ipv4_layout.addWidget(tos_label, 3, 0)
-
         self.tos_dscp_custom_mode = QComboBox()
         self.tos_dscp_custom_mode.addItems(["TOS", "DSCP", "Custom"])
-        self.tos_dscp_custom_mode.setFixedWidth(100)
-        ipv4_layout.addWidget(self.tos_dscp_custom_mode, 3, 1)
-
-        self.tos_dscp_custom_stack = QStackedWidget()
-        ipv4_layout.addWidget(self.tos_dscp_custom_stack, 3, 2, 1, 3)
-
-        ecn_label = QLabel("ECN")
-        ecn_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-        ipv4_layout.addWidget(ecn_label, 3, 5)
-
-        self.ecn_dropdown = QComboBox()
-        self.ecn_dropdown.addItems(["CE", "Not-ECT", "ECT(1)", "ECT(0)"])
-        self.ecn_dropdown.setFixedWidth(100)
-        ipv4_layout.addWidget(self.ecn_dropdown, 3, 6)
-
-        # TOS widget
-        tos_widget = QWidget()
-        tos_layout = QHBoxLayout(tos_widget)
-        tos_layout.setContentsMargins(0, 0, 0, 0)
         self.tos_dropdown = QComboBox()
         self.tos_dropdown.addItems([
             "Routine", "Priority", "Immediate", "Flash", "Flash Override",
             "Critical", "Internetwork Control", "Network Control"
         ])
-        self.tos_dropdown.setFixedWidth(150)
-        tos_layout.addWidget(self.tos_dropdown)
-
-        # DSCP widget
-        dscp_widget = QWidget()
-        dscp_layout = QHBoxLayout(dscp_widget)
-        dscp_layout.setContentsMargins(0, 0, 0, 0)
         self.dscp_dropdown = QComboBox()
         self.dscp_dropdown.addItems([
             "cs0", "cs1", "cs2", "cs3", "cs4", "cs5", "cs6", "cs7",
             "af11", "af12", "af13", "af21", "af22", "af23",
             "af31", "af32", "af33", "af41", "af42", "af43", "ef"
         ])
-        self.dscp_dropdown.setFixedWidth(150)
-        dscp_layout.addWidget(self.dscp_dropdown)
-
-        # Custom widget
-        custom_widget = QWidget()
-        custom_layout = QHBoxLayout(custom_widget)
-        custom_layout.setContentsMargins(0, 0, 0, 0)
         self.custom_tos_field = QLineEdit("")
-        self.custom_tos_field.setPlaceholderText("Custom ToS (0-255)")
+        self.custom_tos_field.setPlaceholderText("0 to 255")
         self.custom_tos_field.setValidator(QIntValidator(0, 255))
-        self.custom_tos_field.setFixedWidth(150)
-        custom_layout.addWidget(self.custom_tos_field)
+        self.tos_dscp_custom_stack = QStackedWidget()
+        for one in (self.tos_dropdown, self.dscp_dropdown, self.custom_tos_field):
+            self.tos_dscp_custom_stack.addWidget(one)
+        self.tos_dscp_custom_mode.currentIndexChanged.connect(self.tos_dscp_custom_stack.setCurrentIndex)
+        tip = ("The class of the packets, for routers that treat them in another way: "
+               "by its old name (TOS), its new one (DSCP), or the whole byte (Custom).")
+        self.tos_dscp_custom_mode.setToolTip(tip)
+        label = QLabel("TOS / DSCP")
+        label.setBuddy(self.tos_dscp_custom_mode)
+        label.setToolTip(tip)
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        line.addWidget(self.tos_dscp_custom_mode)
+        line.addWidget(self.tos_dscp_custom_stack, 1)
+        grid.addWidget(label, 3, 0)
+        grid.addLayout(line, 3, 1)
+        self.ecn_dropdown = QComboBox()
+        self.ecn_dropdown.addItems(["CE", "Not-ECT", "ECT(1)", "ECT(0)"])
+        self._put(grid, 3, 1, "ECN", self.ecn_dropdown,
+                  "Can a router mark the packets when it has too much to send (ECT), or did one do it (CE)?")
 
-        self.tos_dscp_custom_stack.addWidget(tos_widget)  # index 0
-        self.tos_dscp_custom_stack.addWidget(dscp_widget)  # index 1
-        self.tos_dscp_custom_stack.addWidget(custom_widget)  # index 2
-
-        self.tos_dscp_custom_mode.currentIndexChanged.connect(
-            lambda idx: self.tos_dscp_custom_stack.setCurrentIndex(idx)
-        )
-
-        # Assemble group
-        self.ipv4_group.setLayout(ipv4_layout)
-        # Widget will be added to grid layout in setup_protocol_data_tab
-
-        # Initial enable/disable of increment fields (Fixed by default)
-        self.source_increment_step.setEnabled(False)
-        self.source_increment_count.setEnabled(False)
-        self.destination_increment_step.setEnabled(False)
-        self.destination_increment_count.setEnabled(False)
-
-        # Initial enabled state of the whole IPv4 group per L3 radios
-        try:
-            self.ipv4_group.setEnabled(self.l3_ipv4.isChecked())
-        except Exception:
-            self.ipv4_group.setEnabled(False)
+        self.df_checkbox = QCheckBox("Don't fragment (DF)")
+        self.mf_checkbox = QCheckBox("More fragments (MF)")
+        grid.addWidget(QLabel("Flags"), 4, 0)
+        grid.addLayout(self._beside(self.df_checkbox, self.mf_checkbox), 4, 1)
+        self.fragment_offset_field = QLineEdit("0")
+        self.fragment_offset_field.setValidator(QIntValidator(0, 8191))
+        self._put(grid, 4, 1, "Fragment offset", self.fragment_offset_field, "In units of 8 bytes, 0 to 8191.")
+        return self.ipv4_group
 
     def add_ipv6_section(self):
-        """Adds the IPv6 section to the Protocol Data tab."""
-        self.ipv6_group = QGroupBox("IPv6")
-        ipv6_layout = QGridLayout()
-
-        # Source Address + mode
-        ipv6_layout.addWidget(QLabel("Source Address"), 0, 0)
-        self.ipv6_source_field = QLineEdit("2001:db8::1")
-        ipv6_layout.addWidget(self.ipv6_source_field, 0, 1)
-
-        ipv6_layout.addWidget(QLabel("Source Mode"), 0, 2)
-        self.ipv6_source_mode_dropdown = QComboBox()
-        self.ipv6_source_mode_dropdown.addItems(["Fixed", "Increment"])
-        ipv6_layout.addWidget(self.ipv6_source_mode_dropdown, 0, 3)
-
-        ipv6_layout.addWidget(QLabel("Source Step"), 0, 4)
-        self.ipv6_source_increment_step = QLineEdit("1")
-        self.ipv6_source_increment_step.setDisabled(True)
-        ipv6_layout.addWidget(self.ipv6_source_increment_step, 0, 5)
-
-        ipv6_layout.addWidget(QLabel("Source Count"), 0, 6)
-        self.ipv6_source_increment_count = QLineEdit("1")
-        self.ipv6_source_increment_count.setDisabled(True)
-        ipv6_layout.addWidget(self.ipv6_source_increment_count, 0, 7)
-
-        # Destination Address + mode
-        ipv6_layout.addWidget(QLabel("Destination Address"), 1, 0)
-        self.ipv6_destination_field = QLineEdit("2001:db8::2")
-        ipv6_layout.addWidget(self.ipv6_destination_field, 1, 1)
-
-        ipv6_layout.addWidget(QLabel("Destination Mode"), 1, 2)
-        self.ipv6_destination_mode_dropdown = QComboBox()
-        self.ipv6_destination_mode_dropdown.addItems(["Fixed", "Increment"])
-        ipv6_layout.addWidget(self.ipv6_destination_mode_dropdown, 1, 3)
-
-        ipv6_layout.addWidget(QLabel("Destination Step"), 1, 4)
-        self.ipv6_destination_increment_step = QLineEdit("1")
-        self.ipv6_destination_increment_step.setDisabled(True)
-        ipv6_layout.addWidget(self.ipv6_destination_increment_step, 1, 5)
-
-        ipv6_layout.addWidget(QLabel("Destination Count"), 1, 6)
-        self.ipv6_destination_increment_count = QLineEdit("1")
-        self.ipv6_destination_increment_count.setDisabled(True)
-        ipv6_layout.addWidget(self.ipv6_destination_increment_count, 1, 7)
-
-        # Misc
-        ipv6_layout.addWidget(QLabel("Traffic Class"), 2, 0)
+        self.ipv6_group, grid = self._page()
+        for row, side, title, address in ((0, "source", "Source", "2001:db8::1"),
+                                          (1, "destination", "Destination", "2001:db8::2")):
+            field, mode = QLineEdit(address), QComboBox()
+            mode.addItems(["Fixed", "Increment"])
+            count, step = QLineEdit("1"), QLineEdit("1")
+            setattr(self, f"ipv6_{side}_field", field)
+            setattr(self, f"ipv6_{side}_mode_dropdown", mode)
+            setattr(self, f"ipv6_{side}_increment_count", count)
+            setattr(self, f"ipv6_{side}_increment_step", step)
+            self._put_counted(grid, row, title, field, mode, count, step)
         self.ipv6_traffic_class_field = QLineEdit("0")
         self.ipv6_traffic_class_field.setValidator(QIntValidator(0, 255))
-        ipv6_layout.addWidget(self.ipv6_traffic_class_field, 2, 1)
-
-        ipv6_layout.addWidget(QLabel("Flow Label"), 2, 2)
+        self._put(grid, 2, 0, "Traffic class", self.ipv6_traffic_class_field,
+                  "DSCP and ECN in one byte, 0 to 255.")
         self.ipv6_flow_label_field = QLineEdit("0")
         self.ipv6_flow_label_field.setValidator(QIntValidator(0, 1_048_575))
-        ipv6_layout.addWidget(self.ipv6_flow_label_field, 2, 3)
-
-        ipv6_layout.addWidget(QLabel("Hop Limit"), 2, 4)
+        self._put(grid, 2, 1, "Flow label", self.ipv6_flow_label_field, "0 to 1048575.")
         self.ipv6_hop_limit_field = QLineEdit("64")
         self.ipv6_hop_limit_field.setValidator(QIntValidator(0, 255))
-        ipv6_layout.addWidget(self.ipv6_hop_limit_field, 2, 5)
-
-        # Mode toggles for increments
-        self.ipv6_source_mode_dropdown.currentTextChanged.connect(
-            lambda mode: self.update_increment_fields(
-                mode, self.ipv6_source_increment_step, self.ipv6_source_increment_count
-            )
-        )
-        self.ipv6_destination_mode_dropdown.currentTextChanged.connect(
-            lambda mode: self.update_increment_fields(
-                mode, self.ipv6_destination_increment_step, self.ipv6_destination_increment_count
-            )
-        )
-
-        # Assemble group
-        self.ipv6_group.setLayout(ipv6_layout)
-        # Widget will be added to grid layout in setup_protocol_data_tab
-
-        # Initial enabled state of the whole IPv6 group per L3 radios
-        try:
-            self.ipv6_group.setEnabled(self.l3_ipv6.isChecked())
-        except Exception:
-            self.ipv6_group.setEnabled(False)
+        self._put(grid, 3, 0, "Hop limit", self.ipv6_hop_limit_field,
+                  "How many routers the packets may pass, 0 to 255.")
+        return self.ipv6_group
 
     def refresh_l3_sections(self):
-        ipv4_on = hasattr(self, "l3_ipv4") and self.l3_ipv4.isChecked()
-        ipv6_on = hasattr(self, "l3_ipv6") and self.l3_ipv6.isChecked()
-        arp_on = hasattr(self, "l3_arp") and self.l3_arp.isChecked()
-
-        if hasattr(self, "ipv4_group"):
-            self.ipv4_group.setEnabled(ipv4_on)
-        if hasattr(self, "ipv6_group"):
-            self.ipv6_group.setEnabled(ipv6_on)
-        if hasattr(self, "arp_group"):
-            self.arp_group.setEnabled(arp_on)
+        ipv4_on, ipv6_on = self.l3_ipv4.isChecked(), self.l3_ipv6.isChecked()
+        # No L4 without IP, and no IGMP without IPv4.
+        if not (ipv4_on or ipv6_on) or not ipv4_on and self.l4_igmp.isChecked():
+            self.l4_none.setChecked(True)
 
         # v0.3.11: when L3 leaves IPv4/IPv6, snap the scale-mode
         # dropdowns back to "Fixed". Without this, switching L3
@@ -8143,11 +7120,18 @@ class AddStreamDialog(QDialog):
                           "ipv6_destination_mode_dropdown"):
                 if hasattr(self, _attr):
                     getattr(self, _attr).setCurrentIndex(0)  # "Fixed"
+        self.refresh_l4_sections()
 
-    def update_increment_fields(self, mode, step_field, count_field):
-        is_increment = mode == "Increment"
-        step_field.setEnabled(is_increment)
-        count_field.setEnabled(is_increment)
+    def _put_port(self, grid, row, text, field, own, increment, count, step):
+        """The row of a TCP or UDP port. `own` is stored with it: is the port
+        one of the user? A DHCP message has its usual ports otherwise."""
+        field.setValidator(QIntValidator(0, 65535))
+        for one in (count, step):
+            one.setValidator(QIntValidator(1, 65535))
+        self._not_shown(own)
+        field.textEdited.connect(lambda port: own.setChecked(port.strip() not in ("", "0")))
+        self._put_counted(grid, row, text, field, increment, count, step,
+                          tip="0 to 65535.", what="ports")
 
     def add_tcp_section(self):
         def validate_u32(field):
@@ -8158,91 +7142,43 @@ class AddStreamDialog(QDialog):
             except ValueError:
                 field.setText("0")
 
-        self.tcp_group = QGroupBox("Transmission Control Protocol (stateless)")
-        tcp_layout = QGridLayout()
+        self.tcp_group, grid = self._page()
+        self.source_port_field, self.destination_port_field = QLineEdit("0"), QLineEdit("0")
+        self.override_source_port_checkbox, self.override_destination_port_checkbox = QCheckBox(), QCheckBox()
+        self.increment_tcp_source_checkbox = QCheckBox("Increment")
+        self.increment_tcp_destination_checkbox = QCheckBox("Increment")
+        self.tcp_source_increment_step, self.tcp_source_increment_count = QLineEdit("1"), QLineEdit("1")
+        self.tcp_destination_increment_step, self.tcp_destination_increment_count = QLineEdit("1"), QLineEdit("1")
+        self._put_port(grid, 0, "Source port", self.source_port_field, self.override_source_port_checkbox,
+                       self.increment_tcp_source_checkbox, self.tcp_source_increment_count,
+                       self.tcp_source_increment_step)
+        self._put_port(grid, 1, "Destination port", self.destination_port_field,
+                       self.override_destination_port_checkbox, self.increment_tcp_destination_checkbox,
+                       self.tcp_destination_increment_count, self.tcp_destination_increment_step)
 
-        # Src port override + increment
-        self.override_source_port_checkbox = QCheckBox("Override Source Port")
-        tcp_layout.addWidget(self.override_source_port_checkbox, 0, 0)
-        self.source_port_field = QLineEdit("0")
-        self.source_port_field.setValidator(QIntValidator(0, 65535))
-        self.source_port_field.setDisabled(True)
-        tcp_layout.addWidget(self.source_port_field, 0, 1)
-        # v0.3.11: ALSO clear the value when unchecking so the
-        # stale port doesn't get serialized despite override=False.
-        self.override_source_port_checkbox.toggled.connect(
-            lambda c, f=self.source_port_field:
-                (f.setEnabled(c), c or f.setText("0"))
-        )
-
-        self.increment_tcp_source_checkbox = QCheckBox("Increment Source Port")
-        tcp_layout.addWidget(self.increment_tcp_source_checkbox, 0, 2)
-        self.tcp_source_increment_step = QLineEdit("1")
-        self.tcp_source_increment_step.setValidator(QIntValidator(1, 65535))
-        self.tcp_source_increment_step.setDisabled(True)
-        tcp_layout.addWidget(QLabel("Step"), 0, 3)
-        tcp_layout.addWidget(self.tcp_source_increment_step, 0, 4)
-        self.tcp_source_increment_count = QLineEdit("1")
-        self.tcp_source_increment_count.setValidator(QIntValidator(1, 65535))
-        self.tcp_source_increment_count.setDisabled(True)
-        tcp_layout.addWidget(QLabel("Count"), 0, 5)
-        tcp_layout.addWidget(self.tcp_source_increment_count, 0, 6)
-        self.increment_tcp_source_checkbox.toggled.connect(
-            lambda checked: [
-                self.tcp_source_increment_step.setEnabled(checked),
-                self.tcp_source_increment_count.setEnabled(checked),
-            ]
-        )
-
-        # Dst port override + increment
-        self.override_destination_port_checkbox = QCheckBox("Override Destination Port")
-        tcp_layout.addWidget(self.override_destination_port_checkbox, 1, 0)
-        self.destination_port_field = QLineEdit("0")
-        self.destination_port_field.setValidator(QIntValidator(0, 65535))
-        self.destination_port_field.setDisabled(True)
-        tcp_layout.addWidget(self.destination_port_field, 1, 1)
-        self.override_destination_port_checkbox.toggled.connect(
-            lambda c, f=self.destination_port_field:
-                (f.setEnabled(c), c or f.setText("0"))
-        )
-
-        self.increment_tcp_destination_checkbox = QCheckBox("Increment Destination Port")
-        tcp_layout.addWidget(self.increment_tcp_destination_checkbox, 1, 2)
-        self.tcp_destination_increment_step = QLineEdit("1")
-        self.tcp_destination_increment_step.setValidator(QIntValidator(1, 65535))
-        self.tcp_destination_increment_step.setDisabled(True)
-        tcp_layout.addWidget(QLabel("Step"), 1, 3)
-        tcp_layout.addWidget(self.tcp_destination_increment_step, 1, 4)
-        self.tcp_destination_increment_count = QLineEdit("1")
-        self.tcp_destination_increment_count.setValidator(QIntValidator(1, 65535))
-        self.tcp_destination_increment_count.setDisabled(True)
-        tcp_layout.addWidget(QLabel("Count"), 1, 5)
-        tcp_layout.addWidget(self.tcp_destination_increment_count, 1, 6)
-        self.increment_tcp_destination_checkbox.toggled.connect(
-            lambda checked: [
-                self.tcp_destination_increment_step.setEnabled(checked),
-                self.tcp_destination_increment_count.setEnabled(checked),
-            ]
-        )
-
-        # Seq/Ack/Window/Checksum
-        tcp_layout.addWidget(QLabel("Seq No"), 2, 0)
         self.sequence_number_field = QLineEdit("129018")
-        tcp_layout.addWidget(self.sequence_number_field, 2, 1)
+        self._put(grid, 2, 0, "Sequence", self.sequence_number_field, "0 to 4294967295.")
         self.sequence_number_field.editingFinished.connect(lambda: validate_u32(self.sequence_number_field))
-
-        tcp_layout.addWidget(QLabel("Ack No"), 2, 2)
         self.acknowledgement_number_field = QLineEdit("0")
-        tcp_layout.addWidget(self.acknowledgement_number_field, 2, 3)
-        self.acknowledgement_number_field.editingFinished.connect(lambda: validate_u32(self.acknowledgement_number_field))
-
-        tcp_layout.addWidget(QLabel("Window"), 2, 4)
+        self._put(grid, 2, 1, "Acknowledgement", self.acknowledgement_number_field, "0 to 4294967295.")
+        self.acknowledgement_number_field.editingFinished.connect(
+            lambda: validate_u32(self.acknowledgement_number_field))
         self.window_field = QLineEdit("1024")
         self.window_field.setValidator(QIntValidator(1, 65535))
-        tcp_layout.addWidget(self.window_field, 2, 5)
+        self._put(grid, 3, 0, "Window", self.window_field, "1 to 65535.")
 
-        self.override_checksum_checkbox = QCheckBox("Override Checksum")
-        tcp_layout.addWidget(self.override_checksum_checkbox, 2, 6)
+        # Flags
+        self.flag_urg = QCheckBox("URG")
+        self.flag_ack = QCheckBox("ACK")
+        self.flag_psh = QCheckBox("PSH")
+        self.flag_rst = QCheckBox("RST")
+        self.flag_syn = QCheckBox("SYN")
+        self.flag_fin = QCheckBox("FIN")
+        grid.addWidget(QLabel("Flags"), 4, 0)
+        grid.addLayout(self._beside(self.flag_urg, self.flag_ack, self.flag_psh, self.flag_rst,
+                                    self.flag_syn, self.flag_fin), 4, 1, 1, 4)
+
+        self.override_checksum_checkbox = QCheckBox("Own checksum (the right one is sent)")
         self.tcp_checksum_field = QLineEdit("B3 E7")
         # v0.3.11: hex pairs ("00 00" through "FF FF"). Allow
         # optional whitespace between octets so operators can paste
@@ -8250,496 +7186,264 @@ class AddStreamDialog(QDialog):
         self.tcp_checksum_field.setValidator(
             QRegExpValidator(QRegExp(r"[0-9a-fA-F]{2}\s?[0-9a-fA-F]{2}"))
         )
-        self.tcp_checksum_field.setDisabled(True)
-        tcp_layout.addWidget(self.tcp_checksum_field, 2, 7)
-        self.override_checksum_checkbox.toggled.connect(self.tcp_checksum_field.setEnabled)
+        self._not_offered.append((self.override_checksum_checkbox, (self.tcp_checksum_field,)))
+        grid.addWidget(self.override_checksum_checkbox, 5, 1)
+        grid.addWidget(self.tcp_checksum_field, 5, 4)
 
-        # Flags
-        flags_group = QGroupBox("Flags")
-        flags_layout = QGridLayout()
-        self.flag_urg = QCheckBox("URG")
-        self.flag_ack = QCheckBox("ACK")
-        self.flag_psh = QCheckBox("PSH")
-        self.flag_rst = QCheckBox("RST")
-        self.flag_syn = QCheckBox("SYN")
-        self.flag_fin = QCheckBox("FIN")
-        for i, w in enumerate([self.flag_urg, self.flag_ack, self.flag_psh, self.flag_rst, self.flag_syn, self.flag_fin]):
-            flags_layout.addWidget(w, i // 3, i % 3)
-        flags_group.setLayout(flags_layout)
-        tcp_layout.addWidget(flags_group, 4, 0, 1, 6)
+        hint = self._hint()
+        hint.setText("The packets are sent one by one, without a TCP connection.")
+        grid.addWidget(hint, 6, 0, 1, 5)
+        return self.tcp_group
 
-        self.tcp_group.setLayout(tcp_layout)
-        try:
-            self.tcp_group.setEnabled(self.l4_tcp.isChecked())
-        except AttributeError:
-            self.tcp_group.setEnabled(False)
-        # Widget will be added to grid layout in setup_protocol_data_tab
+    # The source port 0 stands for: as it is.
+    _UDP_PRESETS = {
+        "Custom": (0, 0),
+        "BOOTP/DHCPv4 (client→server 68→67)": (68, 67),
+        "BOOTP/DHCPv4 (server→client 67→68)": (67, 68),
+        "DHCPv6 (546→547)": (546, 547),
+        "DNS (53)": (0, 53),
+        "TFTP (69)": (0, 69),
+        "NTP (123)": (0, 123),
+        "RADIUS Auth (1812)": (0, 1812),
+        "RADIUS Acct (1813)": (0, 1813),
+        "SIP (5060)": (0, 5060),
+        "VXLAN (4789)": (0, 4789),
+        "QUIC (443/UDP)": (0, 443),
+        "Syslog (514)": (0, 514),
+    }
 
     def add_udp_section(self):
-        self.udp_group = QGroupBox("User Datagram Protocol (stateless)")
-        layout = QGridLayout()
-
-        # Src override + increment
-        self.override_udp_source_port_checkbox = QCheckBox("Override Source Port")
-        layout.addWidget(self.override_udp_source_port_checkbox, 0, 0)
-        self.udp_source_port_field = QLineEdit("0")
-        self.udp_source_port_field.setValidator(QIntValidator(0, 65535))
-        self.udp_source_port_field.setDisabled(True)
-        layout.addWidget(self.udp_source_port_field, 0, 1)
-        self.override_udp_source_port_checkbox.toggled.connect(
-            lambda c, f=self.udp_source_port_field:
-                (f.setEnabled(c), c or f.setText("0"))
-        )
-
-        self.udp_increment_source_checkbox = QCheckBox("Increment Source Port")
-        layout.addWidget(self.udp_increment_source_checkbox, 0, 2)
-        self.udp_source_increment_step = QLineEdit("1")
-        self.udp_source_increment_step.setValidator(QIntValidator(1, 65535))
-        self.udp_source_increment_step.setDisabled(True)
-        layout.addWidget(QLabel("Step"), 0, 3)
-        layout.addWidget(self.udp_source_increment_step, 0, 4)
-        self.udp_source_increment_count = QLineEdit("1")
-        self.udp_source_increment_count.setValidator(QIntValidator(1, 65535))
-        self.udp_source_increment_count.setDisabled(True)
-        layout.addWidget(QLabel("Count"), 0, 5)
-        layout.addWidget(self.udp_source_increment_count, 0, 6)
-        self.udp_increment_source_checkbox.toggled.connect(
-            lambda checked: [
-                self.udp_source_increment_step.setEnabled(checked),
-                self.udp_source_increment_count.setEnabled(checked),
-            ]
-        )
-
-        # Dst override + increment
-        self.override_udp_destination_port_checkbox = QCheckBox("Override Destination Port")
-        layout.addWidget(self.override_udp_destination_port_checkbox, 1, 0)
-        self.udp_destination_port_field = QLineEdit("0")
-        self.udp_destination_port_field.setValidator(QIntValidator(0, 65535))
-        self.udp_destination_port_field.setDisabled(True)
-        layout.addWidget(self.udp_destination_port_field, 1, 1)
-        self.override_udp_destination_port_checkbox.toggled.connect(
-            lambda c, f=self.udp_destination_port_field:
-                (f.setEnabled(c), c or f.setText("0"))
-        )
-
-        self.udp_increment_destination_checkbox = QCheckBox("Increment Destination Port")
-        layout.addWidget(self.udp_increment_destination_checkbox, 1, 2)
-        self.udp_destination_increment_step = QLineEdit("1")
-        self.udp_destination_increment_step.setValidator(QIntValidator(1, 65535))
-        self.udp_destination_increment_step.setDisabled(True)
-        layout.addWidget(QLabel("Step"), 1, 3)
-        layout.addWidget(self.udp_destination_increment_step, 1, 4)
-        self.udp_destination_increment_count = QLineEdit("1")
-        self.udp_destination_increment_count.setValidator(QIntValidator(1, 65535))
-        self.udp_destination_increment_count.setDisabled(True)
-        layout.addWidget(QLabel("Count"), 1, 5)
-        layout.addWidget(self.udp_destination_increment_count, 1, 6)
-        self.udp_increment_destination_checkbox.toggled.connect(
-            lambda checked: [
-                self.udp_destination_increment_step.setEnabled(checked),
-                self.udp_destination_increment_count.setEnabled(checked),
-            ]
-        )
-
-        # Checksum
-        self.override_udp_checksum_checkbox = QCheckBox("Override Checksum")
-        layout.addWidget(self.override_udp_checksum_checkbox, 2, 0)
-        self.udp_checksum_field = QLineEdit("")
-        self.udp_checksum_field.setDisabled(True)
-        layout.addWidget(self.udp_checksum_field, 2, 1)
-        self.override_udp_checksum_checkbox.toggled.connect(self.udp_checksum_field.setEnabled)
-
-        # Presets
-        layout.addWidget(QLabel("Preset:"), 2, 2)
+        self.udp_group, grid = self._page()
         self.udp_preset_combo = QComboBox()
-        self.udp_preset_combo.addItems([
-            "Custom",
-            "BOOTP/DHCPv4 (client→server 68→67)",
-            "BOOTP/DHCPv4 (server→client 67→68)",
-            "DHCPv6 (546→547)",
-            "DNS (53)",
-            "TFTP (69)",
-            "NTP (123)",
-            "RADIUS Auth (1812)",
-            "RADIUS Acct (1813)",
-            "SIP (5060)",
-            "VXLAN (4789)",
-            "QUIC (443/UDP)",
-            "Syslog (514)"
-        ])
-        layout.addWidget(self.udp_preset_combo, 2, 3, 1, 2)
+        self.udp_preset_combo.addItems(self._UDP_PRESETS)
+        self._put(grid, 0, 0, "Preset", self.udp_preset_combo,
+                  "Fills in the ports of a well-known service. With DHCP a DHCP message is sent.")
+        self.override_udp_checksum_checkbox = QCheckBox("Own checksum (not sent)")
+        self.udp_checksum_field = QLineEdit("")
+        grid.addLayout(self._with_tick(
+            self.override_udp_checksum_checkbox, self.udp_checksum_field,
+            "Your value is only stored: the server works out the right checksum."), 0, 4)
 
-        def apply_udp_preset(_):
-            preset = self.udp_preset_combo.currentText()
-            is_custom = preset.startswith("Custom")
-            self.override_udp_source_port_checkbox.setChecked(not is_custom)
-            self.override_udp_destination_port_checkbox.setChecked(not is_custom)
+        self.udp_source_port_field, self.udp_destination_port_field = QLineEdit("0"), QLineEdit("0")
+        self.override_udp_source_port_checkbox = QCheckBox()
+        self.override_udp_destination_port_checkbox = QCheckBox()
+        self.udp_increment_source_checkbox = QCheckBox("Increment")
+        self.udp_increment_destination_checkbox = QCheckBox("Increment")
+        self.udp_source_increment_step, self.udp_source_increment_count = QLineEdit("1"), QLineEdit("1")
+        self.udp_destination_increment_step, self.udp_destination_increment_count = QLineEdit("1"), QLineEdit("1")
+        self._put_port(grid, 1, "Source port", self.udp_source_port_field, self.override_udp_source_port_checkbox,
+                       self.udp_increment_source_checkbox, self.udp_source_increment_count,
+                       self.udp_source_increment_step)
+        self._put_port(grid, 2, "Destination port", self.udp_destination_port_field,
+                       self.override_udp_destination_port_checkbox, self.udp_increment_destination_checkbox,
+                       self.udp_destination_increment_count, self.udp_destination_increment_step)
 
-            mapping = {
-                "BOOTP/DHCPv4 (client→server 68→67)": (68, 67),
-                "BOOTP/DHCPv4 (server→client 67→68)": (67, 68),
-                "DHCPv6 (546→547)": (546, 547),
-                "DNS (53)": (0, 53),
-                "TFTP (69)": (0, 69),
-                "NTP (123)": (0, 123),
-                "RADIUS Auth (1812)": (0, 1812),
-                "RADIUS Acct (1813)": (0, 1813),
-                "SIP (5060)": (0, 5060),
-                "VXLAN (4789)": (0, 4789),
-                "QUIC (443/UDP)": (0, 443),
-                "Syslog (514)": (0, 514),
-            }
-            if preset in mapping:
-                s, d = mapping[preset]
-                if s == 0:
-                    s = int(self.udp_source_port_field.text() or "0")
-                self.udp_source_port_field.setText(str(s))
-                self.udp_destination_port_field.setText(str(d))
-
-            self.udp_bootp_enable_checkbox.setChecked(
-                preset.startswith("BOOTP") or preset.startswith("DHCPv6")
-            )
-
-        self.udp_preset_combo.currentIndexChanged.connect(apply_udp_preset)
-
-        # BOOTP/DHCP helper
-        bootp_group = QGroupBox("BOOTP / DHCP Options (optional)")
-        bootp_layout = QGridLayout()
-
-        self.udp_bootp_enable_checkbox = QCheckBox("Enable BOOTP/DHCP template")
-        bootp_layout.addWidget(self.udp_bootp_enable_checkbox, 0, 0, 1, 2)
-
-        bootp_layout.addWidget(QLabel("Message Type"), 1, 0)
+        dhcp = QGroupBox("DHCP message")
+        rows = self._grid(dhcp, 2, (10, 8, 10, 10))
+        self.udp_bootp_enable_checkbox = QCheckBox("Send a DHCP message")
+        rows.addWidget(self.udp_bootp_enable_checkbox, 0, 1)
         self.bootp_msg_type = QComboBox()
         self.bootp_msg_type.addItems(
             ["DHCPDISCOVER", "DHCPOFFER", "DHCPREQUEST", "DHCPACK", "DHCPNAK", "BOOTREQUEST", "BOOTREPLY"])
-        bootp_layout.addWidget(self.bootp_msg_type, 1, 1)
-
-        bootp_layout.addWidget(QLabel("Transaction ID (hex)"), 1, 2)
+        self._put(rows, 1, 0, "Message", self.bootp_msg_type)
         self.bootp_xid = QLineEdit("0x12345678")
-        bootp_layout.addWidget(self.bootp_xid, 1, 3)
-
-        bootp_layout.addWidget(QLabel("Client MAC"), 2, 0)
+        self._put(rows, 1, 1, "Transaction ID", self.bootp_xid, "In hex. The answer has the same one.")
         self.bootp_client_mac = QLineEdit("00:11:22:33:44:55")
-        bootp_layout.addWidget(self.bootp_client_mac, 2, 1)
-
-        bootp_layout.addWidget(QLabel("Flags (hex)"), 2, 2)
+        self._put(rows, 2, 0, "Client MAC", self.bootp_client_mac)
         self.bootp_flags = QLineEdit("0x0000")
-        bootp_layout.addWidget(self.bootp_flags, 2, 3)
-
-        labels = ["ciaddr", "yiaddr", "siaddr", "giaddr"]
-        defaults = ["0.0.0.0", "0.0.0.0", "0.0.0.0", "0.0.0.0"]
+        self._put(rows, 2, 1, "Flags", self.bootp_flags, "In hex. 0x8000 asks for an answer by broadcast.")
         self.bootp_addrs = {}
-        row = 3
-        for i, (lab, dflt) in enumerate(zip(labels, defaults)):
-            bootp_layout.addWidget(QLabel(lab.upper()), row + i // 2, (i % 2) * 2)
-            field = QLineEdit(dflt)
-            self.bootp_addrs[lab] = field
-            bootp_layout.addWidget(field, row + i // 2, (i % 2) * 2 + 1)
-
-        bootp_layout.addWidget(QLabel("Hostname (opt 12)"), 5, 0)
+        for n, (key, title, tip) in enumerate((
+                ("ciaddr", "Client IP", "ciaddr: the address that the client has already."),
+                ("yiaddr", "Offered IP", "yiaddr: the address that the server gives to the client."),
+                ("siaddr", "Server IP", "siaddr: the server to go on with."),
+                ("giaddr", "Relay IP", "giaddr: the router that passes the message on."))):
+            self.bootp_addrs[key] = QLineEdit("0.0.0.0")
+            self._put(rows, 3 + n // 2, n % 2, title, self.bootp_addrs[key], tip)
         self.bootp_hostname = QLineEdit("")
-        bootp_layout.addWidget(self.bootp_hostname, 5, 1)
-
-        bootp_layout.addWidget(QLabel("Param Req List (opt 55, CSV)"), 5, 2)
+        self._put(rows, 5, 0, "Host name", self.bootp_hostname, "Option 12.")
         self.bootp_prl = QLineEdit("1,3,6,15,28,51,58,59")
-        bootp_layout.addWidget(self.bootp_prl, 5, 3)
+        self._put(rows, 5, 1, "Asked options", self.bootp_prl,
+                  "Option 55: the numbers of the options that the client wants, with commas.")
+        grid.addWidget(dhcp, 3, 0, 1, 5)
+        solicit = self._hint()
+        solicit.setText("A DHCPv6 Solicit is sent. There is nothing more to set.")
+        grid.addWidget(solicit, 4, 0, 1, 5)
 
-        bootp_group.setLayout(bootp_layout)
-        # default disabled until checkbox ticked
-        for w in bootp_group.findChildren(QWidget):
-            if w is not self.udp_bootp_enable_checkbox:
-                w.setEnabled(False)
+        def is_dhcp():
+            return self.udp_preset_combo.currentText().startswith(("BOOTP", "DHCP"))
 
-        def toggle_bootp(enabled: bool):
-            for w in bootp_group.findChildren(QWidget):
-                if w is not self.udp_bootp_enable_checkbox:
-                    w.setEnabled(enabled)
+        def show_dhcp():
+            # The preset alone is enough for the server. The tick is for a
+            # stream that has it without one.
+            on = self.udp_bootp_enable_checkbox.isChecked()
+            self.udp_bootp_enable_checkbox.setVisible(on and not is_dhcp())
+            v6 = self.udp_preset_combo.currentText().startswith("DHCPv6")
+            dhcp.setVisible(not v6 and (on or is_dhcp()))
+            solicit.setVisible(v6)
 
-        self.udp_bootp_enable_checkbox.toggled.connect(toggle_bootp)
+        def apply_udp_preset(_):
+            source, destination = self._UDP_PRESETS[self.udp_preset_combo.currentText()]
+            if source:
+                self.udp_source_port_field.setText(str(source))
+                self.override_udp_source_port_checkbox.setChecked(True)
+            if destination:
+                self.udp_destination_port_field.setText(str(destination))
+                self.override_udp_destination_port_checkbox.setChecked(True)
+            self.udp_bootp_enable_checkbox.setChecked(is_dhcp())
+            show_dhcp()
 
-        layout.addWidget(bootp_group, 3, 0, 1, 7)
-
-        self.udp_group.setLayout(layout)
-        self.protocol_data_layout.addWidget(self.udp_group)
+        self.udp_preset_combo.currentIndexChanged.connect(apply_udp_preset)
+        self.udp_bootp_enable_checkbox.toggled.connect(show_dhcp)
+        show_dhcp()
+        return self.udp_group
 
     def refresh_l4_sections(self):
-        tcp_on = hasattr(self, "l4_tcp") and self.l4_tcp.isChecked()
-        udp_on = hasattr(self, "l4_udp") and self.l4_udp.isChecked()
-        roce_on = hasattr(self, "l4_rocev2") and self.l4_rocev2.isChecked()
-        uec_on = hasattr(self, "l4_uec") and self.l4_uec.isChecked()
-        embed_roce = hasattr(self, "uec_enable_rocev2_checkbox") and self.uec_enable_rocev2_checkbox.isChecked()
-
-        if hasattr(self, "tcp_group"):    self.tcp_group.setEnabled(tcp_on)
-        if hasattr(self, "udp_group"):    self.udp_group.setEnabled(udp_on)
-        if hasattr(self, "rocev2_group"): self.rocev2_group.setEnabled(roce_on or (uec_on and embed_roce))
-        if hasattr(self, "uec_group"):    self.uec_group.setEnabled(uec_on)
-        # If ARP is selected at L3, disable all explicit L4 groups (no TCP/UDP over ARP).
-        # v0.3.11: also UNCHECK the L4 radios — disabling the groupbox
-        # alone left the radio in its prior state, so an operator who
-        # picked UDP and then switched to ARP saved a stream with
-        # both L3=ARP and L4=UDP. The server has no path for that
-        # combo; the stream silently failed to transmit.
-        if hasattr(self, "l3_arp") and self.l3_arp.isChecked():
-            if hasattr(self, "tcp_group"):  self.tcp_group.setEnabled(False)
-            if hasattr(self, "udp_group"):  self.udp_group.setEnabled(False)
-            # Clear stale L4 selections so the saved stream stays
-            # coherent. l4_none_1 is the primary "None" radio.
-            for _attr in ("l4_tcp", "l4_udp", "l4_icmp", "l4_igmp",
-                          "l4_rocev2", "l4_uec"):
-                if hasattr(self, _attr):
-                    getattr(self, _attr).setChecked(False)
-            if hasattr(self, "l4_none_1"):
-                self.l4_none_1.setChecked(True)
-            if hasattr(self, "l4_none_2"):
-                self.l4_none_2.setChecked(True)
+        """L4 can be chosen only over IP, and says so."""
+        ip = self.l3_ipv4.isChecked() or self.l3_ipv6.isChecked()
+        self._l4_title.setText("L4" if ip else "L4 needs IPv4 or IPv6.")
+        for button in self._choices["L4"].values():
+            button.setEnabled(ip)
+        self.l4_igmp.setEnabled(self.l3_ipv4.isChecked())
+        self.l4_igmp.setToolTip("" if self.l3_ipv4.isChecked() else "IGMP needs IPv4.")
+        if hasattr(self, "protocol_data_tabs"):     # else still being built
+            self.show_used_tabs()
     def add_rocev2_section(self):
-        self.rocev2_group = QGroupBox("RoCEv2 (RDMA over Converged Ethernet v2)")
-        rocev2_layout = QGridLayout()
+        self.rocev2_group, grid = self._page()
+        number = Unsigned32BitValidator()
+        for row, side, title, address in (
+                (0, "source", "Source GID", "0:0:0:0:0:ffff:192.168.0.2"),
+                (1, "destination", "Destination GID", "0:0:0:0:0:ffff:192.168.0.3")):
+            field, mode = QLineEdit(address), QComboBox()
+            mode.addItems(["Fixed", "Increment"])
+            count, step = QLineEdit("1"), QLineEdit("1")
+            count.setValidator(number)
+            step.setValidator(number)
+            setattr(self, f"rocev2_{side}_gid", field)
+            setattr(self, f"rocev2_gid_{side}_mode", mode)
+            setattr(self, f"rocev2_gid_{side}_count", count)
+            setattr(self, f"rocev2_gid_{side}_step", step)
+            self._put_counted(grid, row, title, field, mode, count, step,
+                              tip="The address of the RDMA port. For IPv4 it ends with the IPv4 address.")
 
-        rocev2_layout.addWidget(QLabel("Traffic Class (0–7):"), 0, 0)
-        self.rocev2_traffic_class = QComboBox()
-        self.rocev2_traffic_class.addItems([str(i) for i in range(8)])
-        rocev2_layout.addWidget(self.rocev2_traffic_class, 0, 1)
-
-        rocev2_layout.addWidget(QLabel("Flow Label (Hex):"), 0, 2)
-        self.rocev2_flow_label = QLineEdit("000000")
-        self.rocev2_flow_label.setMaxLength(6)
-        rocev2_layout.addWidget(self.rocev2_flow_label, 0, 3)
-
-        rocev2_layout.addWidget(QLabel("Source QP:"), 0, 4)
-        self.rocev2_source_qp = QLineEdit("0")
-        self.rocev2_source_qp.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_source_qp, 0, 5)
-
-        rocev2_layout.addWidget(QLabel("Destination QP:"), 0, 6)
-        self.rocev2_destination_qp = QLineEdit("0")
-        self.rocev2_destination_qp.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_destination_qp, 0, 7)
-
-        rocev2_layout.addWidget(QLabel("Source GID:"), 1, 0)
-        self.rocev2_source_gid = QLineEdit("0:0:0:0:0:ffff:192.168.0.2")
-        rocev2_layout.addWidget(self.rocev2_source_gid, 1, 1, 1, 3)
-
-        rocev2_layout.addWidget(QLabel("Source GID Step:"), 1, 4)
-        self.rocev2_source_gid_step = QLineEdit("0:0:0:0:0:0:0:1")
-        rocev2_layout.addWidget(self.rocev2_source_gid_step, 1, 5, 1, 3)
-
-        rocev2_layout.addWidget(QLabel("GID Source Mode:"), 2, 0)
-        self.rocev2_gid_source_mode = QComboBox()
-        self.rocev2_gid_source_mode.addItems(["Fixed", "Increment"])
-        rocev2_layout.addWidget(self.rocev2_gid_source_mode, 2, 1)
-
-        rocev2_layout.addWidget(QLabel("GID Source Step:"), 2, 2)
-        self.rocev2_gid_source_step = QLineEdit("1")
-        self.rocev2_gid_source_step.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_gid_source_step, 2, 3)
-
-        rocev2_layout.addWidget(QLabel("GID Source Count:"), 2, 4)
-        self.rocev2_gid_source_count = QLineEdit("1")
-        self.rocev2_gid_source_count.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_gid_source_count, 2, 5)
-
-        rocev2_layout.addWidget(QLabel("Destination GID:"), 3, 0)
-        self.rocev2_destination_gid = QLineEdit("0:0:0:0:0:ffff:192.168.0.3")
-        rocev2_layout.addWidget(self.rocev2_destination_gid, 3, 1, 1, 3)
-
-        rocev2_layout.addWidget(QLabel("Destination GID Step:"), 3, 4)
-        self.rocev2_destination_gid_step = QLineEdit("0:0:0:0:0:0:0:1")
-        rocev2_layout.addWidget(self.rocev2_destination_gid_step, 3, 5, 1, 3)
-
-        rocev2_layout.addWidget(QLabel("GID Destination Mode:"), 4, 0)
-        self.rocev2_gid_destination_mode = QComboBox()
-        self.rocev2_gid_destination_mode.addItems(["Fixed", "Increment"])
-        rocev2_layout.addWidget(self.rocev2_gid_destination_mode, 4, 1)
-
-        rocev2_layout.addWidget(QLabel("GID Destination Step:"), 4, 2)
-        self.rocev2_gid_destination_step = QLineEdit("1")
-        self.rocev2_gid_destination_step.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_gid_destination_step, 4, 3)
-
-        rocev2_layout.addWidget(QLabel("GID Destination Count:"), 4, 4)
-        self.rocev2_gid_destination_count = QLineEdit("1")
-        self.rocev2_gid_destination_count.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_gid_destination_count, 4, 5)
-
-        # v0.3.11: wire the GID source/dest mode dropdowns to
-        # enable/disable their corresponding step+count fields.
-        # Without these connections, picking "Increment" left the
-        # fields disabled (they default to disabled) → operator
-        # couldn't actually configure the sweep. Mirror the IPv4
-        # / IPv6 pattern in `update_increment_fields`.
-        self.rocev2_gid_source_step.setEnabled(False)
-        self.rocev2_gid_source_count.setEnabled(False)
-        self.rocev2_gid_destination_step.setEnabled(False)
-        self.rocev2_gid_destination_count.setEnabled(False)
-        self.rocev2_gid_source_mode.currentTextChanged.connect(
-            lambda mode: self.update_increment_fields(
-                mode, self.rocev2_gid_source_step,
-                self.rocev2_gid_source_count,
-            )
-        )
-        self.rocev2_gid_destination_mode.currentTextChanged.connect(
-            lambda mode: self.update_increment_fields(
-                mode, self.rocev2_gid_destination_step,
-                self.rocev2_gid_destination_count,
-            )
-        )
-
-        rocev2_layout.addWidget(QLabel("Opcode:"), 5, 0)
+        self.rocev2_source_qp, self.rocev2_destination_qp = QLineEdit("0"), QLineEdit("0")
+        self.rocev2_qp_count, self.rocev2_qp_increment_step = QLineEdit("1"), QLineEdit("1")
+        for field in (self.rocev2_source_qp, self.rocev2_destination_qp, self.rocev2_qp_count,
+                      self.rocev2_qp_increment_step):
+            field.setValidator(number)
+        self.rocev2_qp_increment = QCheckBox("Increment")
+        self.rocev2_qp_increment.setToolTip("Both queue pairs count up together.")
+        self._put_counted(grid, 2, "Destination QP", self.rocev2_destination_qp, self.rocev2_qp_increment,
+                          self.rocev2_qp_count, self.rocev2_qp_increment_step,
+                          tip="The queue pair that the packets are for.", what="queue pairs")
+        self._put(grid, 3, 0, "Source QP", self.rocev2_source_qp, "The queue pair that sends the packets.")
         self.rocev2_opcode = QComboBox()
         self.rocev2_opcode.addItems([
             "SendOnly", "SendOnlySolicited", "SendLast", "SendLastSolicited",
             "RDMAWrite", "RDMAWriteOnlyImm", "RDMAReadRequest", "RDMAReadResponse",
             "AtomicCompareSwap", "AtomicFetchAdd", "CNP"
         ])
-        rocev2_layout.addWidget(self.rocev2_opcode, 5, 1)
+        self._put(grid, 3, 1, "Opcode", self.rocev2_opcode,
+                  "The RDMA operation in the packets. CNP tells a sender to slow down.")
+        self.rocev2_traffic_class = QComboBox()
+        self.rocev2_traffic_class.addItems([str(i) for i in range(8)])
+        self._put(grid, 4, 0, "Traffic class", self.rocev2_traffic_class, "0 to 7.")
+        self.rocev2_flow_label = QLineEdit("000000")
+        self.rocev2_flow_label.setMaxLength(6)
+        self._put(grid, 4, 1, "Flow label", self.rocev2_flow_label, "In hex, up to 6 digits.")
+        self.rocev2_solicited_event = QCheckBox("Solicited event")
+        self.rocev2_solicited_event.setToolTip("The receiver tells its program about the packet.")
+        self.rocev2_migration_req = QCheckBox("Migration request")
+        self.rocev2_migration_req.setToolTip("The MigReq bit of the header.")
+        grid.addWidget(QLabel("Flags"), 5, 0)
+        grid.addLayout(self._beside(self.rocev2_solicited_event, self.rocev2_migration_req), 5, 1)
 
-        rocev2_layout.addWidget(QLabel("Solicited Event:"), 5, 2)
-        self.rocev2_solicited_event = QCheckBox()
-        rocev2_layout.addWidget(self.rocev2_solicited_event, 5, 3)
-
-        rocev2_layout.addWidget(QLabel("Migration Req:"), 5, 4)
-        self.rocev2_migration_req = QCheckBox()
-        rocev2_layout.addWidget(self.rocev2_migration_req, 5, 5)
-
-        rocev2_layout.addWidget(QLabel("QP Count:"), 5, 6)
-        self.rocev2_qp_count = QLineEdit("1")
-        self.rocev2_qp_count.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_qp_count, 5, 7)
-
-        rocev2_layout.addWidget(QLabel("Increment QP:"), 6, 0)
-        self.rocev2_qp_increment = QCheckBox()
-        rocev2_layout.addWidget(self.rocev2_qp_increment, 6, 1)
-
-        rocev2_layout.addWidget(QLabel("QP Increment Step:"), 6, 2)
-        self.rocev2_qp_increment_step = QLineEdit("1")
-        self.rocev2_qp_increment_step.setValidator(Unsigned32BitValidator())
-        rocev2_layout.addWidget(self.rocev2_qp_increment_step, 6, 3)
-
-        rocev2_layout.addWidget(QLabel("Send CNP:"), 6, 4)
-        self.rocev2_send_cnp = QCheckBox()
-        rocev2_layout.addWidget(self.rocev2_send_cnp, 6, 5)
-
-        rocev2_layout.addWidget(QLabel("Increment Source GID:"), 6, 6)
-        self.rocev2_increment_source_gid = QCheckBox()
-        rocev2_layout.addWidget(self.rocev2_increment_source_gid, 6, 7)
-
-        rocev2_layout.addWidget(QLabel("Increment Destination GID:"), 7, 0)
-        self.rocev2_increment_destination_gid = QCheckBox()
-        rocev2_layout.addWidget(self.rocev2_increment_destination_gid, 7, 1)
-
-        self.rocev2_use_perf_server = QCheckBox("Use RoCEv2 Performance Server (ib_write_bw)")
-        rocev2_layout.addWidget(self.rocev2_use_perf_server, 7, 2, 1, 3)
-
-        self.rocev2_group.setLayout(rocev2_layout)
-        self.protocol_data_layout.addWidget(self.rocev2_group)
-
-        try:
-            roce_selected = self.l4_rocev2.isChecked()
-            uec_selected_and_embed = hasattr(self, "uec_enable_rocev2_checkbox") and \
-                                     self.l4_uec.isChecked() and self.uec_enable_rocev2_checkbox.isChecked()
-            self.rocev2_group.setEnabled(bool(roce_selected or uec_selected_and_embed))
-        except Exception:
-            self.rocev2_group.setEnabled(False)
+        # Nothing on the server reads these.
+        self.rocev2_send_cnp = QCheckBox("Send CNP (not sent)")
+        self.rocev2_use_perf_server = QCheckBox("Performance server ib_write_bw (not used)")
+        self.rocev2_increment_source_gid = QCheckBox("Second step of the source GID (not used)")
+        self.rocev2_source_gid_step = QLineEdit("0:0:0:0:0:0:0:1")
+        self.rocev2_increment_destination_gid = QCheckBox("Second step of the destination GID (not used)")
+        self.rocev2_destination_gid_step = QLineEdit("0:0:0:0:0:0:0:1")
+        grid.addWidget(self.rocev2_send_cnp, 6, 1)
+        grid.addWidget(self.rocev2_use_perf_server, 6, 4)
+        for row, tick, field in ((7, self.rocev2_increment_source_gid, self.rocev2_source_gid_step),
+                                 (8, self.rocev2_increment_destination_gid, self.rocev2_destination_gid_step)):
+            grid.addWidget(tick, row, 1)
+            grid.addWidget(field, row, 4)
+            self._not_offered.append((tick, (field,)))
+        self._not_offered += [(self.rocev2_send_cnp, ()), (self.rocev2_use_perf_server, ())]
+        return self.rocev2_group
 
     def add_uec_section(self):
-        self.uec_group = QGroupBox("Ultra Ethernet Consortium (UEC)")
-        uec_layout = QGridLayout()
-
-        self.uec_qp_start_field = QLineEdit("1000")
-        self.uec_qp_end_field = QLineEdit("1010")
-        self.uec_qp_start_field.setValidator(QIntValidator(0, 2 ** 24 - 1))
-        self.uec_qp_end_field.setValidator(QIntValidator(0, 2 ** 24 - 1))
-        uec_layout.addWidget(QLabel("QP Start:"), 0, 0)
-        uec_layout.addWidget(self.uec_qp_start_field, 0, 1)
-        uec_layout.addWidget(QLabel("QP End:"), 0, 2)
-        uec_layout.addWidget(self.uec_qp_end_field, 0, 3)
-
-        self.uec_pasid_start_field = QLineEdit("5000")
-        self.uec_pasid_end_field = QLineEdit("5010")
-        self.uec_pasid_start_field.setValidator(QIntValidator(0, 2 ** 20 - 1))
-        self.uec_pasid_end_field.setValidator(QIntValidator(0, 2 ** 20 - 1))
-        uec_layout.addWidget(QLabel("PASID Start:"), 1, 0)
-        uec_layout.addWidget(self.uec_pasid_start_field, 1, 1)
-        uec_layout.addWidget(QLabel("PASID End:"), 1, 2)
-        uec_layout.addWidget(self.uec_pasid_end_field, 1, 3)
-
+        self.uec_group, grid = self._page()
+        for row, name, title, first, last, top, tip in (
+                (0, "qp", "queue pair", "1000", "1010", 2 ** 24 - 1, "The packets use the queue pairs from the first to the last."),
+                (1, "pasid", "PASID", "5000", "5010", 2 ** 20 - 1, "The packets use the process IDs from the first to the last.")):
+            for pair, (which, start, value) in enumerate((("First", "start", first), ("Last", "end", last))):
+                field = QLineEdit(value)
+                field.setValidator(QIntValidator(0, top))
+                setattr(self, f"uec_{name}_{start}_field", field)
+                self._put(grid, row, pair, f"{which} {title}", field, tip)
         self.uec_ecn_combo_box = QComboBox()
         self.uec_ecn_combo_box.addItems(["Not-ECT", "ECT(1)", "ECT(0)", "CE"])
-        uec_layout.addWidget(QLabel("ECN:"), 2, 0)
-        uec_layout.addWidget(self.uec_ecn_combo_box, 2, 1)
-
+        self._put(grid, 2, 0, "ECN", self.uec_ecn_combo_box)
         self.uec_flow_label_field = QLineEdit("0")
         self.uec_flow_label_field.setValidator(QIntValidator(0, 1_048_575))
-        uec_layout.addWidget(QLabel("Flow Label:"), 2, 2)
-        uec_layout.addWidget(self.uec_flow_label_field, 2, 3)
-
-        self.uec_enable_spray_checkbox = QCheckBox("Enable QP/PASID Spray")
-        uec_layout.addWidget(self.uec_enable_spray_checkbox, 3, 0, 1, 2)
-
-        self.uec_enable_rocev2_checkbox = QCheckBox("Include RoCEv2 inside UEC frame")
-        uec_layout.addWidget(self.uec_enable_rocev2_checkbox, 3, 2, 1, 2)
+        self._put(grid, 2, 1, "Flow label", self.uec_flow_label_field, "0 to 1048575.")
+        self.uec_enable_spray_checkbox = QCheckBox("Spray over the queue pairs and PASIDs")
+        self.uec_enable_rocev2_checkbox = QCheckBox("RoCEv2 inside the UEC frame")
         self.uec_enable_rocev2_checkbox.toggled.connect(self.refresh_l4_sections)
-
-        self.uec_group.setLayout(uec_layout)
-        # Widget will be added to grid layout in setup_protocol_data_tab
-
-        try:
-            self.uec_group.setEnabled(self.l4_uec.isChecked())
-        except Exception:
-            self.uec_group.setEnabled(False)
+        grid.addLayout(self._beside(self.uec_enable_spray_checkbox, self.uec_enable_rocev2_checkbox), 3, 1, 1, 4)
+        return self.uec_group
 
     def add_payload_data_section(self):
-        payload_group = QGroupBox("Payload Data")
-        payload_layout = QVBoxLayout()
+        self.payload_group, grid = self._page()
         self.payload_data_field = QLineEdit("0000")
-        payload_layout.addWidget(QLabel("Data:"))
-        payload_layout.addWidget(self.payload_data_field)
-        payload_group.setLayout(payload_layout)
-        self.payload_group = payload_group
+        grid.addWidget(QLabel("Pattern (hex)"), 0, 0)
+        grid.addWidget(self.payload_data_field, 0, 1, 1, 4)
+        hint = self._hint()
+        hint.setText(self.payload_pattern.toolTip())
+        grid.addWidget(hint, 1, 1, 1, 4)
+        return self.payload_group
 
     # ----------------------------- PCAP Tab -----------------------------
 
     def setup_pcap_tab(self):
-        outer_layout = QVBoxLayout()
-        outer_layout.setSpacing(20)
-        outer_layout.setContentsMargins(20, 20, 20, 20)
-        pcap_group = QGroupBox("PCAP Replay Settings")
-        pcap_form_layout = QFormLayout()
-        pcap_form_layout.setSpacing(12)
-        pcap_form_layout.setContentsMargins(16, 20, 16, 16)
-
-        self.enable_pcap_checkbox = QCheckBox("Enable PCAP Replay")
+        layout = QVBoxLayout(self.pcap_tab)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
+        group = QGroupBox("PCAP Replay")
+        grid = self._grid(group, 2, (10, 8, 10, 10))
+        self.enable_pcap_checkbox = QCheckBox("Send a PCAP file instead")
+        self.enable_pcap_checkbox.setToolTip("The frames of the file are sent as they are, not those of the other tabs.")
         self.enable_pcap_checkbox.stateChanged.connect(self.toggle_pcap_controls)
-        outer_layout.addWidget(self.enable_pcap_checkbox)
+        grid.addWidget(self.enable_pcap_checkbox, 0, 1, 1, 4)
 
-        pcap_file_layout = QHBoxLayout()
         self.pcap_file_path = QLineEdit()
         self.pcap_file_path.setPlaceholderText("Path to PCAP file")
         self.browse_pcap_button = QPushButton("Browse")
         self.browse_pcap_button.clicked.connect(self.browse_pcap_file)
-        pcap_file_layout.addWidget(self.pcap_file_path)
-        pcap_file_layout.addWidget(self.browse_pcap_button)
-        pcap_form_layout.addRow("PCAP File:", pcap_file_layout)
-
-        self.pcap_metadata_label = QLabel()
-        self.pcap_metadata_label.setWordWrap(True)
-        self.pcap_metadata_label.setStyleSheet("color: gray;")
-        pcap_form_layout.addRow("", self.pcap_metadata_label)
+        label = QLabel("File")
+        label.setBuddy(self.pcap_file_path)
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        line.addWidget(self.pcap_file_path, 1)
+        line.addWidget(self.browse_pcap_button)
+        grid.addWidget(label, 1, 0)
+        grid.addLayout(line, 1, 1, 1, 4)
+        self.pcap_metadata_label = self._hint()
+        grid.addWidget(self.pcap_metadata_label, 2, 1, 1, 4)
 
         self.pcap_loop_count = QSpinBox()
         self.pcap_loop_count.setRange(1, 1_000_000)
         self.pcap_loop_count.setValue(1)
-        pcap_form_layout.addRow("Loop Count:", self.pcap_loop_count)
-
+        self._put(grid, 3, 0, "Loops", self.pcap_loop_count, "How often the file is sent.")
         self.pcap_rate_mode = QComboBox()
         self.pcap_rate_mode.addItems(["Original Timing", "Fixed Delay", "Inter-Packet Gap"])
-        pcap_form_layout.addRow("Replay Rate Mode:", self.pcap_rate_mode)
-
-        pcap_group.setLayout(pcap_form_layout)
-        outer_layout.addWidget(pcap_group)
-        self.pcap_tab.setLayout(outer_layout)
+        self._put(grid, 3, 1, "Timing", self.pcap_rate_mode, "The time between the frames.")
+        layout.addWidget(group)
+        layout.addStretch(1)
         self.toggle_pcap_controls()
 
         self.pcap_file_path.textChanged.connect(self.validate_pcap_file)
@@ -8770,10 +7474,10 @@ class AddStreamDialog(QDialog):
     # ----------------------------- Packet View -----------------------------
 
     def setup_packet_view_tab(self):
-        self.packet_view_layout.setSpacing(20)
-        self.packet_view_layout.setContentsMargins(20, 20, 20, 20)
+        self.packet_view_layout.setContentsMargins(8, 8, 8, 8)
         self.packet_tree = QTreeWidget()
         self.packet_tree.setHeaderLabels(["Protocol Layer", "Configuration Details"])
+        self.packet_tree.setColumnWidth(0, 200)
         self.packet_view_layout.addWidget(self.packet_tree)
         self.tabs.currentChanged.connect(self.handle_tab_changed)
 
@@ -8853,19 +7557,22 @@ class AddStreamDialog(QDialog):
         return "dpdk" if self._resolve_dpdk_enable(stream_data) else "scapy"
 
     def _on_engine_combo_changed(self, _idx: int) -> None:
-        """Engine combo is authoritative. Sync the DPDK checkbox and
-        show/hide the RDMA params group accordingly."""
+        """The list decides: the tick that is stored with it follows, and only
+        the values of this engine are shown."""
         engine = (self.engine_combo.currentData() or "scapy")
-        # Block recursive toggle while we mirror the checkbox state.
-        if hasattr(self, "dpdk_enable_checkbox"):
-            blocker = self.dpdk_enable_checkbox.blockSignals(True)
-            try:
-                self.dpdk_enable_checkbox.setChecked(engine == "dpdk")
-                self.dpdk_enable_checkbox.setEnabled(engine != "rdma")
-            finally:
-                self.dpdk_enable_checkbox.blockSignals(blocker)
-        if hasattr(self, "rdma_params_group"):
-            self.rdma_params_group.setVisible(engine == "rdma")
+        blocker = self.dpdk_enable_checkbox.blockSignals(True)
+        try:
+            self.dpdk_enable_checkbox.setChecked(engine == "dpdk")
+            self.dpdk_enable_checkbox.setEnabled(engine != "rdma")
+        finally:
+            self.dpdk_enable_checkbox.blockSignals(blocker)
+        self.dpdk_params_group.setVisible(engine == "dpdk")
+        self.rdma_params_group.setVisible(engine == "rdma")
+        self._engine_hint.setText({
+            "scapy": "Scapy sends through the kernel, which is slow. Use DPDK for high rates.",
+            "dpdk": "DPDK sends UDP over IPv4. Scapy sends the stream if DPDK cannot.",
+            "rdma": "RDMA sends a test of its own: protocols, size and rate of this stream are not used.",
+        }[engine])
         # v0.5.110: MAC-mismatch chip is engine-conditional —
         # only DPDK shows it (Scapy goes through AF_PACKET which
         # the kernel rewrites). Recheck whenever the engine flips.
@@ -8877,32 +7584,10 @@ class AddStreamDialog(QDialog):
         self._refresh_rx_engine_advice()
 
     def _on_dpdk_checkbox_toggled(self, checked: bool) -> None:
-        """When the operator toggles the legacy DPDK checkbox directly,
-        keep the engine combo in sync so save / display stay coherent.
-
-        Doesn't fire when engine is RDMA — the checkbox is disabled in
-        that case so the toggle physically can't happen."""
-        if not hasattr(self, "engine_combo"):
-            return
-        current = self.engine_combo.currentData()
-        if current == "rdma":
-            return  # combo wins; checkbox shouldn't be toggleable anyway
-        want = "dpdk" if checked else "scapy"
-        if current == want:
-            return
-        idx = self.engine_combo.findData(want)
-        if idx >= 0:
-            # Set without triggering _on_engine_combo_changed → checkbox
-            # round-trip (we got here because the checkbox changed).
-            blocker = self.engine_combo.blockSignals(True)
-            try:
-                self.engine_combo.setCurrentIndex(idx)
-            finally:
-                self.engine_combo.blockSignals(blocker)
-            # Still show/hide the RDMA group based on final state.
-            if hasattr(self, "rdma_params_group"):
-                self.rdma_params_group.setVisible(want == "rdma")
-            self._refresh_rx_engine_advice()
+        """Older streams have only this tick."""
+        if self.engine_combo.currentData() != "rdma":
+            self.engine_combo.setCurrentIndex(
+                self.engine_combo.findData("dpdk" if checked else "scapy"))
 
     def _on_traffic_template_changed(self, idx: int):
         """Apply the selected traffic template to all tabs.
@@ -8979,15 +7664,7 @@ class AddStreamDialog(QDialog):
                     "fix the values or switch to Fixed."
                 )
 
-        # ─── L2=None but L3 picks an Ethernet-payload protocol ───
         l3 = self._selected_l3() if hasattr(self, "_selected_l3") else "None"
-        l2 = self._selected_l2() if hasattr(self, "_selected_l2") else "None"
-        if l2 == "None" and l3 in ("IPv4", "IPv6", "ARP"):
-            problems.append(
-                f"L2=None with L3={l3} produces a frame with no "
-                f"Ethernet header — the NIC will drop it. Set "
-                f"L2=Ethernet II to wrap the {l3} payload."
-            )
 
         # ─── PCAP enabled + protocol-stack picks both set ───
         # PCAP replay transmits the file's contents verbatim — the
@@ -9014,90 +7691,107 @@ class AddStreamDialog(QDialog):
 
     # ─────────────────────────────────────── v0.2.96: input validation
     def _wire_live_validators(self):
-        """Bind ``textChanged`` on the MAC + IP QLineEdits so the
-        operator sees a red border the moment they type something
-        the server will reject. Pure-function validators live in
-        ``utils/stream_input.py`` so the parsing has its own tests
-        without spinning up Qt.
+        """What is checked, in the order of the window: a red border right
+        away, and accept() says it. Only the fields that the stream uses.
+        The validators live in ``utils/stream_input.py``."""
+        def number(field):
+            valid = field.validator()
+            return lambda _text: None if field.hasAcceptableInput() else (
+                f"must be a number from {valid.bottom()} to {valid.top()}")
 
-        Defensive: any missing attribute (e.g. the IPv6 section
-        wasn't built because the protocol-data tab was lazy-loaded
-        on a tab change) is silently skipped — the dialog stays
-        usable; the accept() backstop catches it at submit.
-        """
-        pairs = [
-            ("mac_source_address",       validate_mac),
-            ("mac_destination_address",  validate_mac),
-            ("source_field",             validate_ipv4),  # IPv4 src
-            ("destination_field",        validate_ipv4),  # IPv4 dst
-            ("ipv6_source_field",        validate_ipv6),
-            ("ipv6_destination_field",   validate_ipv6),
+        def size(field):
+            return int(field.text()) if field.text().strip().isdigit() else None
+
+        def largest(_text):
+            low = size(self.frame_min)
+            if validate_frame_sizes(None, low, 1518, frame_type="random"):
+                low = 64        # said at the other field
+            return validate_frame_sizes(None, low, size(self.frame_max), frame_type="random")
+
+        def needs(validator):
+            # Empty with a placeholder: each port gets its own.
+            return lambda field: lambda text: (
+                validator(text) if text or not field.placeholderText() else None)
+
+        mac, ipv4, ipv6 = needs(validate_mac), needs(validate_ipv4), needs(validate_ipv6)
+        for name, attr, check in [
+            ("Frame size", "frame_size", lambda field: lambda _text: validate_frame_sizes(size(field), None, None)),
+            ("Frame size", "frame_min", lambda field: lambda _text: validate_frame_sizes(
+                None, size(field), 1518, frame_type="random")),
+            ("Frame size", "frame_max", lambda _field: largest),
+            ("Destination MAC", "mac_destination_address", mac),
+            ("Source MAC", "mac_source_address", mac),
+            ("VLAN ID", "vlan_id_field", number),
             # v0.3.11: ARP also has MAC + IPv4 fields that were
             # bypassing live validation. Same red-border feedback
             # so the operator sees the moment they type "0.0.0.999"
             # or "GG:..." into an ARP form.
-            ("arp_sender_mac",           validate_mac),
-            ("arp_target_mac",           validate_mac),
-            ("arp_sender_ip",            validate_ipv4),
-            ("arp_target_ip",            validate_ipv4),
-        ]
-        for attr, validator in pairs:
-            line = getattr(self, attr, None)
-            if line is None:
-                continue
-            try:
-                # Closure over validator + line — default-arg trick
-                # to capture per-iteration value instead of last-loop.
-                def _on_change(_text="", _l=line, _v=validator):
-                    # Empty with a placeholder: each port gets its own.
-                    err = _v(_l.text()) if _l.text() or not _l.placeholderText() else None
-                    _l.setStyleSheet(_LIVE_BAD_QSS if err else _LIVE_OK_QSS)
-                    # Tooltip carries the explanatory error so the
-                    # operator can hover to see why it's red.
-                    _l.setToolTip(err or "")
-                line.textChanged.connect(_on_change)
-                # Run once now so a pre-populated edit-mode value
-                # is evaluated immediately instead of waiting for
-                # the operator to touch the field.
-                _on_change()
-            except Exception:
-                # Don't let a single field's wiring break the dialog.
-                continue
-
-        # These carry a QIntValidator, which stops letters but not an empty
-        # field or a number that is out of range.
-        for attr in ("stream_pps_rate", "stream_bit_rate",
-                     "stream_load_percentage", "stream_duration_field",
-                     "vlan_id_field"):
-            line = getattr(self, attr, None)
-            if line is None:
-                continue
-            def _on_number(_text="", _l=line):
-                _l.setStyleSheet(_LIVE_OK_QSS if _l.hasAcceptableInput()
-                                 else _LIVE_BAD_QSS)
-            line.textChanged.connect(_on_number)
-            _on_number()
-
-    def _number_errors(self) -> list:
-        """(label, error) for each rate, duration and VLAN field that this
-        stream uses and that is empty or out of range."""
-        rate = self.rate_type_dropdown.currentText()
-        errors = []
-        for label, field, used in [
-            ("Packets Per Second (PPS)", self.stream_pps_rate,
-             rate == "Packets Per Second (PPS)"),
-            ("Bit Rate (Mbps)", self.stream_bit_rate, rate == "Bit Rate"),
-            ("Load (%)", self.stream_load_percentage, rate == "Load (%)"),
-            ("Duration (Seconds)", self.stream_duration_field,
-             self.duration_mode_dropdown.currentText() == "Seconds"),
-            ("VLAN ID", self.vlan_id_field,
-             not self.vlan_untagged.isChecked()),
+            ("ARP sender MAC", "arp_sender_mac", mac),
+            ("ARP sender IP", "arp_sender_ip", ipv4),
+            ("ARP target MAC", "arp_target_mac", mac),
+            ("ARP target IP", "arp_target_ip", ipv4),
+            ("Source IPv4", "source_field", ipv4),
+            ("Destination IPv4", "destination_field", ipv4),
+            ("Source IPv6", "ipv6_source_field", ipv6),
+            ("Destination IPv6", "ipv6_destination_field", ipv6),
+            ("Packets Per Second (PPS)", "stream_pps_rate", number),
+            ("Bit Rate (Mbps)", "stream_bit_rate", number),
+            ("Load (%)", "stream_load_percentage", number),
+            ("Duration (Seconds)", "stream_duration_field", number),
         ]:
-            if used and not field.hasAcceptableInput():
-                v = field.validator()
-                errors.append((label, f"must be a number from {v.bottom()} "
-                                      f"to {v.top()}"))
-        return errors
+            field = getattr(self, attr)
+            self._checks.append((name, field, check(field)))
+            field.setProperty("tip", field.toolTip())
+            field.setMinimumHeight(field.sizeHint().height())   # as high with the border
+            field.textChanged.connect(self._mark_wrong)
+        for choice in (self.frame_type, self.rate_type_dropdown, self.duration_mode_dropdown):
+            choice.currentTextChanged.connect(self._mark_wrong)
+        self._mark_wrong()
+
+    def _wrong_fields(self):
+        """[(name, what is wrong, field)] of the fields that the stream uses"""
+        checked = [(name, check(field.text()), field) for name, field, check in self._checks
+                   if self._way_to(field) is not None]
+        return [one for one in checked if one[1]]
+
+    def _mark_wrong(self, _changed=None):
+        wrong = {field: why for _, why, field in self._wrong_fields()}
+        for _, field, _ in self._checks:
+            look = _LIVE_BAD_QSS if field in wrong else _LIVE_OK_QSS
+            if field.styleSheet() != look:
+                field.setStyleSheet(look)
+            field.setToolTip(wrong.get(field) or field.property("tip"))
+
+    def _way_to(self, field):
+        """[(tabs, number of the page)] from the outside to this field, None
+        when the stream does not use it: it or its page is not shown."""
+        way, one = [], field
+        while one is not self:
+            above = one.parentWidget()
+            tabs = above.parentWidget() if isinstance(above, QStackedWidget) else None
+            if isinstance(tabs, QTabWidget):
+                number = tabs.indexOf(one)
+                if not tabs.isTabVisible(number):
+                    return None
+                way.insert(0, (tabs, number))
+                one = tabs
+            elif one.isHidden():
+                return None
+            else:
+                one = above
+        return way
+
+    def _show_field(self, field):
+        """Open the tab and the inner tab of the field, and go to it."""
+        for tabs, number in self._way_to(field) or ():
+            tabs.setCurrentIndex(number)
+        area = field.parentWidget()
+        while area is not self and not isinstance(area, QScrollArea):
+            area = area.parentWidget()
+        if isinstance(area, QScrollArea):
+            area.widget().layout().activate()
+            area.ensureWidgetVisible(field, 0, 20)
+        field.setFocus()
 
     def accept(self):
         """v0.2.96: gate Save behind a full-form validation pass.
@@ -9108,11 +7802,11 @@ class AddStreamDialog(QDialog):
         rejected later, but the operator had already lost the modal
         and could only see the failure as a generic toast.
 
-        Collects every per-field error AND the cross-field frame-
-        size constraint into a single QMessageBox so the operator
-        sees the full picture instead of dismissing one popup at
-        a time. Returns without calling super().accept() so the
-        dialog stays open on failure.
+        Collects every per-field error into a single QMessageBox so
+        the operator sees the full picture instead of dismissing one
+        popup at a time, and opens the first wrong field. Returns
+        without calling super().accept() so the dialog stays open on
+        failure.
         """
         problem = self.port_input.problem()
         wrong = self.port_input if problem else self.rx_port_dropdown
@@ -9123,86 +7817,18 @@ class AddStreamDialog(QDialog):
                                    self.engine_combo.currentData())
         if problem:
             QMessageBox.warning(self, "No Port" if wrong is self.port_input else "Ports", problem)
-            self.tabs.setCurrentWidget(self.protocol_tab)
-            wrong.setFocus()
+            self._show_field(wrong)
             return
 
-        # Per-field MAC + IP validation. Skip absent fields
-        # (lazy-loaded protocol sub-sections, edit mode without
-        # certain protocols selected) — accept() shouldn't reject
-        # a stream because a field it doesn't use is unset.
-        check_pairs = []
-        for label, attr, validator in [
-            ("Source MAC",        "mac_source_address",       validate_mac),
-            ("Destination MAC",   "mac_destination_address",  validate_mac),
-            ("Source IPv4",       "source_field",             validate_ipv4),
-            ("Destination IPv4",  "destination_field",        validate_ipv4),
-            ("Source IPv6",       "ipv6_source_field",        validate_ipv6),
-            ("Destination IPv6",  "ipv6_destination_field",   validate_ipv6),
-        ]:
-            line = getattr(self, attr, None)
-            if line is None:
-                continue
-            # An IPv6 field that's part of the dialog but the
-            # operator hasn't enabled the IPv6 group for: skip the
-            # check rather than force them to fix a field they
-            # won't ship. We use isEnabled() as the proxy because
-            # the dialog disables sections when the protocol combo
-            # excludes them.
-            try:
-                if not line.isEnabled():
-                    continue
-            except Exception:
-                pass
-            if not line.text() and line.placeholderText():
-                continue        # each port gets its own MAC
-            check_pairs.append((label, line.text(), validator))
-
-        errors = collect_errors(check_pairs)
-
-        # Cross-field: frame_min ≤ frame_max (only when both fields
-        # exist + their parent random/imix mode is active). Read
-        # the frame_type combo to know which check applies.
-        try:
-            frame_type = "fixed"
-            ft_combo = getattr(self, "frame_type_dropdown", None) \
-                or getattr(self, "frame_type", None)
-            if ft_combo is not None and hasattr(ft_combo, "currentText"):
-                frame_type = (ft_combo.currentText() or "fixed").lower()
-            def _maybe_int(attr):
-                w = getattr(self, attr, None)
-                if w is None:
-                    return None
-                try:
-                    return int(w.text())
-                except (ValueError, TypeError):
-                    return None
-            fs_err = validate_frame_sizes(
-                fixed=_maybe_int("frame_size"),
-                minimum=_maybe_int("frame_min"),
-                maximum=_maybe_int("frame_max"),
-                frame_type=frame_type,
-            )
-            if fs_err is not None:
-                errors.append(("Frame size", fs_err))
-        except Exception:
-            # Frame-section absent in some dialog modes — skip.
-            pass
-
-        errors.extend(self._number_errors())
-
+        errors = self._wrong_fields()
         if errors:
             lines = ["The following fields need attention:", ""]
-            for label, err in errors:
-                lines.append(f"  • {label}: {err}")
-            lines.append("")
-            lines.append(
-                "Fix the highlighted (red-border) fields and click "
-                "Save again."
-            )
+            lines += [f"  • {name}: {why}" for name, why, _ in errors]
+            lines += ["", "They have a red border. Correct them and try again."]
             QMessageBox.warning(
                 self, "Stream configuration invalid", "\n".join(lines),
             )
+            self._show_field(errors[0][2])
             return  # stay open
 
         # v0.5.391 (audit streams G1): also run cross-layer
@@ -9240,6 +7866,38 @@ class AddStreamDialog(QDialog):
             if box.exec_() != QMessageBox.Save:
                 return  # stay open
         super().accept()
+
+    # ----------------------------- Keys and Cancel -----------------------------
+
+    def keyPressEvent(self, event):  # noqa: N802 - Qt override
+        """Enter ends the field, as in a table. Ctrl+Return (Cmd+Return on a
+        Mac) saves."""
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def _made_by_user(self):
+        """What Cancel would lose: not what the window fills in by itself."""
+        made = self._fields()
+        for side in ("source", "destination"):
+            mac, key = made["protocol_data"]["mac"], f"mac_{side}_address"
+            if self.editing:        # it stays that of the stream until the user changes something
+                mac[key] = mac[key] or NO_MAC
+            elif not self._mac_by.get(side):
+                del mac[key]
+        if not self._rx_engine_chosen:
+            del made["rx_engine"]
+        return self.port_input.text(), self.chosen_rx(), made
+
+    def reject(self):
+        """Esc, Cancel and the button that closes the window."""
+        what = "the changes of this stream" if self.editing else "this stream"
+        if self._made_by_user() != self._opened_as and QMessageBox.question(
+                self, "Discard Changes" if self.editing else "Discard Stream", f"Discard {what}?",
+                QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Cancel:
+            return
+        super().reject()
 
     def populate_stream_fields(self, stream_data=None):
         stream_data = stream_data or {}
@@ -9318,16 +7976,16 @@ class AddStreamDialog(QDialog):
                 want = int(stream_data.get("dpdk_tx_cores") or 1)
             except (TypeError, ValueError):
                 want = 1
-            # Find the closest matching item; fall back to index 0 (=1)
-            idx = self.dpdk_tx_cores_combo.findData(want)
-            self.dpdk_tx_cores_combo.setCurrentIndex(idx if idx >= 0 else 0)
+            box = self.dpdk_tx_cores_combo
+            if box.findData(want) < 0:      # from the API, for example
+                box.insertItem(sum(box.itemData(n) < want for n in range(box.count())), str(want), want)
+            box.setCurrentIndex(box.findData(want))
 
         if hasattr(self, "enable_timestamps_checkbox"):
             self.enable_timestamps_checkbox.setChecked(
                 bool(stream_data.get("enable_timestamps") or
                      stream_data.get("latency_enabled") or False)
             )
-
 
         # Frame Length
         self.frame_type.setCurrentText(stream_data.get("frame_type", "Fixed"))
@@ -9345,57 +8003,29 @@ class AddStreamDialog(QDialog):
         # session.json files load without warnings, but there are no
         # widgets to write the value to anymore.
 
-        vlan_sel = stream_data.get("VLAN", "Untagged")
-        self.vlan_untagged.setChecked(vlan_sel == "Untagged")
-        self.vlan_tagged.setChecked(vlan_sel == "Tagged")
-        self.vlan_stacked.setChecked(vlan_sel == "Stacked")
-
-        l2 = stream_data.get("L2", "None")
-        self.l2_none.setChecked(l2 == "None")
-        self.l2_ethernet.setChecked(l2 == "Ethernet II")
-        self.l2_mpls.setChecked(l2 == "MPLS")
-
-        l3 = stream_data.get("L3", "None")
-        self.l3_none.setChecked(l3 == "None")
-        self.l3_arp.setChecked(l3 == "ARP")
-        self.l3_ipv4.setChecked(l3 == "IPv4")
-        self.l3_ipv6.setChecked(l3 == "IPv6")
-
-        l4 = stream_data.get("L4", "None")
-        # Update both L4 groups
-        self.l4_none_1.setChecked(l4 == "None")
-        self.l4_none_2.setChecked(l4 == "None")
-        self.l4_icmp.setChecked(l4 == "ICMP")
-        self.l4_igmp.setChecked(l4 == "IGMP")
-        self.l4_tcp.setChecked(l4 == "TCP")
-        self.l4_udp.setChecked(l4 == "UDP")
-        self.l4_rocev2.setChecked(l4 == "RoCEv2")
-        self.l4_uec.setChecked(l4 == "UEC")
-
+        for key, buttons in self._choices.items():
+            value = stream_data.get(key)
+            if key == "Payload" and value == "Hex Dump":
+                value = "From File"
+            if value not in buttons:    # Ethernet II is sent also without a word about L2
+                value = ("Untagged" if key == "VLAN" else
+                         "Ethernet II" if key == "L2" and not self.editing else "None")
+            buttons[value].setChecked(True)
 
         # MAC detailed
         mac_data = stream_data.get("protocol_data", {}).get("mac", {})
         self._mac_given = mac_data
         try:
-            # Destination
-            self.mac_destination_mode.setCurrentText(mac_data.get("mac_destination_mode", "Fixed"))
-            if self._mac_by.get("destination") != "typed":
-                self.mac_destination_address.setText(mac_data.get("mac_destination_address", NO_MAC))
-            self.mac_destination_count.setText(mac_data.get("mac_destination_count", "16"))
-            self.mac_destination_step.setText(mac_data.get("mac_destination_step", "1"))
-            # enable/disable count/step per mode
-            self.toggle_mac_fields(self.mac_destination_mode.currentText(),
-                                   self.mac_destination_count, self.mac_destination_step)
-
-            # Source
-            self.mac_source_mode.setCurrentText(mac_data.get("mac_source_mode", "Fixed"))
-            if self._mac_by.get("source") != "typed":
-                self.mac_source_address.setText(mac_data.get("mac_source_address", NO_MAC))
-            self.mac_source_count.setText(mac_data.get("mac_source_count", "16"))
-            self.mac_source_step.setText(mac_data.get("mac_source_step", "1"))
-            # enable/disable count/step per mode
-            self.toggle_mac_fields(self.mac_source_mode.currentText(),
-                                   self.mac_source_count, self.mac_source_step)
+            for side in ("destination", "source"):
+                address, mode, count, step = self._mac_widgets(side)
+                self._show_mac_mode(side, mac_data.get(f"mac_{side}_mode", "Fixed"))
+                if self._mac_by.get(side) != "typed":
+                    address.setText(mac_data.get(f"mac_{side}_address", NO_MAC))
+                counts = self._mac_mode(side) in ("Increment", "Decrement")
+                # A count of a fixed address would make it count.
+                count.setText(mac_data.get(f"mac_{side}_count", "16" if counts else "1")
+                              if counts or self.editing else "1")
+                step.setText(mac_data.get(f"mac_{side}_step", "1"))
 
         except Exception as e:
             logger.warning("populate_stream_fields: failed to load MAC section: %s", e)
@@ -9412,8 +8042,6 @@ class AddStreamDialog(QDialog):
         self.vlan_increment_checkbox.setChecked(vlan_data.get("vlan_increment", False))
         self.vlan_increment_value.setText(vlan_data.get("vlan_increment_value", "1"))
         self.vlan_increment_count.setText(vlan_data.get("vlan_increment_count", "1"))
-        self.vlan_increment_value.setEnabled(vlan_data.get("vlan_increment", False))
-        self.vlan_increment_count.setEnabled(vlan_data.get("vlan_increment", False))
         self.priority_field.setCurrentText(vlan_data.get("vlan_priority", "0"))
         self.cfi_dei_field.setCurrentText(vlan_data.get("vlan_cfi_dei", "0"))
         self.vlan_id_field.setText(vlan_data.get("vlan_id", "1"))
@@ -9442,27 +8070,23 @@ class AddStreamDialog(QDialog):
         ov = stream_data.get("override_settings", {})
         self.override_source_port_checkbox.setChecked(ov.get("override_source_tcp_port", False))
         self.source_port_field.setText(tcp_data.get("tcp_source_port", "0"))
-        self.source_port_field.setEnabled(self.override_source_port_checkbox.isChecked())
 
         self.increment_tcp_source_checkbox.setChecked(tcp_data.get("tcp_increment_source_port", False))
         self.tcp_source_increment_step.setText(tcp_data.get("tcp_source_port_step", "1"))
         self.tcp_source_increment_count.setText(tcp_data.get("tcp_source_port_count", "1"))
-        self.tcp_source_increment_step.setEnabled(self.increment_tcp_source_checkbox.isChecked())
-        self.tcp_source_increment_count.setEnabled(self.increment_tcp_source_checkbox.isChecked())
 
         self.override_destination_port_checkbox.setChecked(ov.get("override_destination_tcp_port", False))
         self.destination_port_field.setText(tcp_data.get("tcp_destination_port", "0"))
-        self.destination_port_field.setEnabled(self.override_destination_port_checkbox.isChecked())
 
         self.increment_tcp_destination_checkbox.setChecked(tcp_data.get("tcp_increment_destination_port", False))
         self.tcp_destination_increment_step.setText(tcp_data.get("tcp_destination_port_step", "1"))
         self.tcp_destination_increment_count.setText(tcp_data.get("tcp_destination_port_count", "1"))
-        self.tcp_destination_increment_step.setEnabled(self.increment_tcp_destination_checkbox.isChecked())
-        self.tcp_destination_increment_count.setEnabled(self.increment_tcp_destination_checkbox.isChecked())
 
         self.override_checksum_checkbox.setChecked(ov.get("override_checksum", False))
         self.tcp_checksum_field.setText(tcp_data.get("tcp_checksum", "B3 E7"))
-        self.tcp_checksum_field.setEnabled(self.override_checksum_checkbox.isChecked())
+        self.sequence_number_field.setText(str(tcp_data.get("tcp_sequence_number", "129018")))
+        self.acknowledgement_number_field.setText(str(tcp_data.get("tcp_acknowledgement_number", "0")))
+        self.window_field.setText(str(tcp_data.get("tcp_window", "1024")))
 
         flags = [f.strip().upper() for f in tcp_data.get("tcp_flags", "").split(",")] if tcp_data.get("tcp_flags") else []
         self.flag_urg.setChecked("URG" in flags)
@@ -9474,31 +8098,24 @@ class AddStreamDialog(QDialog):
 
         # UDP
         udp = stream_data.get("protocol_data", {}).get("udp", {})
+        self.udp_preset_combo.setCurrentText(udp.get("udp_preset", "Custom"))   # sets the ports
         self.override_udp_source_port_checkbox.setChecked(ov.get("override_source_udp_port", False))
         self.udp_source_port_field.setText(udp.get("udp_source_port", "0"))
-        self.udp_source_port_field.setEnabled(self.override_udp_source_port_checkbox.isChecked())
 
         self.udp_increment_source_checkbox.setChecked(udp.get("udp_increment_source_port", False))
         self.udp_source_increment_step.setText(udp.get("udp_source_port_step", "1"))
         self.udp_source_increment_count.setText(udp.get("udp_source_port_count", "1"))
-        self.udp_source_increment_step.setEnabled(self.udp_increment_source_checkbox.isChecked())
-        self.udp_source_increment_count.setEnabled(self.udp_increment_source_checkbox.isChecked())
 
         self.override_udp_destination_port_checkbox.setChecked(ov.get("override_destination_udp_port", False))
         self.udp_destination_port_field.setText(udp.get("udp_destination_port", "0"))
-        self.udp_destination_port_field.setEnabled(self.override_udp_destination_port_checkbox.isChecked())
 
         self.udp_increment_destination_checkbox.setChecked(udp.get("udp_increment_destination_port", False))
         self.udp_destination_increment_step.setText(udp.get("udp_destination_port_step", "1"))
         self.udp_destination_increment_count.setText(udp.get("udp_destination_port_count", "1"))
-        self.udp_destination_increment_step.setEnabled(self.udp_increment_destination_checkbox.isChecked())
-        self.udp_destination_increment_count.setEnabled(self.udp_increment_destination_checkbox.isChecked())
 
         self.override_udp_checksum_checkbox.setChecked(ov.get("override_udp_checksum", False))
         self.udp_checksum_field.setText(udp.get("udp_checksum", ""))
-        self.udp_checksum_field.setEnabled(self.override_udp_checksum_checkbox.isChecked())
 
-        self.udp_preset_combo.setCurrentText(udp.get("udp_preset", "Custom"))
         self.udp_bootp_enable_checkbox.setChecked(udp.get("udp_bootp_enabled", False))
         self.bootp_msg_type.setCurrentText(udp.get("bootp_msg_type", "DHCPDISCOVER"))
         self.bootp_xid.setText(udp.get("bootp_xid", "0x12345678"))
@@ -9526,8 +8143,8 @@ class AddStreamDialog(QDialog):
         self.rocev2_opcode.setCurrentText(rocev2.get("rocev2_opcode", "SendOnly"))
         self.rocev2_solicited_event.setChecked(rocev2.get("rocev2_solicited_event", False))
         self.rocev2_migration_req.setChecked(rocev2.get("rocev2_migration_req", False))
-        self.rocev2_qp_count.setText(rocev2.get("rocev2_qp_count", "1"))
         self.rocev2_qp_increment.setChecked(rocev2.get("rocev2_qp_increment", False))
+        self.rocev2_qp_count.setText(rocev2.get("rocev2_qp_count", "1"))
         self.rocev2_qp_increment_step.setText(rocev2.get("rocev2_qp_increment_step", "1"))
         self.rocev2_gid_source_mode.setCurrentText(rocev2.get("rocev2_gid_source_mode", "Fixed"))
         self.rocev2_gid_source_step.setText(rocev2.get("rocev2_gid_source_step", "1"))
@@ -9536,6 +8153,7 @@ class AddStreamDialog(QDialog):
         self.rocev2_gid_destination_step.setText(rocev2.get("rocev2_gid_destination_step", "1"))
         self.rocev2_gid_destination_count.setText(rocev2.get("rocev2_gid_destination_count", "1"))
         self.rocev2_send_cnp.setChecked(rocev2.get("send_cnp", False))
+        self.rocev2_use_perf_server.setChecked(rocev2.get("rocev2_use_perf_server", False))
 
         # UEC
         uec = stream_data.get("protocol_data", {}).get("uec", {})
@@ -9548,14 +8166,6 @@ class AddStreamDialog(QDialog):
         self.uec_enable_spray_checkbox.setChecked(uec.get("enable_spray", False))
         self.uec_enable_rocev2_checkbox.setChecked(uec.get("enable_rocev2", False))
 
-        # Payload
-        payload_value = stream_data.get("Payload", "None")
-        self.payload_none.setChecked(payload_value == "None")
-        self.payload_pattern.setChecked(payload_value == "Pattern")
-        # Map "Hex Dump" to "From File" for backward compatibility
-        self.payload_from_file.setChecked(payload_value == "Hex Dump" or payload_value == "From File")
-        # payload_random widget removed in v0.3.11 (dead) — silently
-        # ignore stored "Random" payloads; they fall through to None.
         # v0.3.11 round-trip: restore payload bytes from the new
         # protocol_data["payload"] slot that _collect now persists.
         _payload_pd = stream_data.get("protocol_data", {}).get("payload", {})
@@ -9576,27 +8186,19 @@ class AddStreamDialog(QDialog):
 
         src_mode = ipv4_data.get("ipv4_source_mode", "Fixed")
         self.source_mode_dropdown.setCurrentText(src_mode)
-        self.source_increment_step.setEnabled(src_mode == "Increment")
-        self.source_increment_count.setEnabled(src_mode == "Increment")
         self.source_increment_step.setText(ipv4_data.get("ipv4_source_increment_step", "1"))
         self.source_increment_count.setText(ipv4_data.get("ipv4_source_increment_count", "1"))
 
         dst_mode = ipv4_data.get("ipv4_destination_mode", "Fixed")
         self.destination_mode_dropdown.setCurrentText(dst_mode)
-        self.destination_increment_step.setEnabled(dst_mode == "Increment")
-        self.destination_increment_count.setEnabled(dst_mode == "Increment")
         self.destination_increment_step.setText(ipv4_data.get("ipv4_destination_increment_step", "1"))
         self.destination_increment_count.setText(ipv4_data.get("ipv4_destination_increment_count", "1"))
 
         tos_dscp_mode = ipv4_data.get("tos_dscp_mode", "TOS")
         self.tos_dscp_custom_mode.setCurrentText(tos_dscp_mode)
-        if tos_dscp_mode == "TOS":
-            self.tos_dropdown.setCurrentText(ipv4_data.get("ipv4_tos", "Routine"))
-        elif tos_dscp_mode == "DSCP":
-            self.dscp_dropdown.setCurrentText(ipv4_data.get("ipv4_dscp", "cs0"))
-            self.ecn_dropdown.setCurrentText(ipv4_data.get("ipv4_ecn", "Not-ECT"))
-        elif tos_dscp_mode == "Custom":
-            self.custom_tos_field.setText(ipv4_data.get("ipv4_custom_tos", ""))
+        self.tos_dropdown.setCurrentText(ipv4_data.get("ipv4_tos") or "Routine")
+        self.dscp_dropdown.setCurrentText(ipv4_data.get("ipv4_dscp") or "cs0")
+        self.custom_tos_field.setText(ipv4_data.get("ipv4_custom_tos", ""))
         self.ecn_dropdown.setCurrentText(ipv4_data.get("ipv4_ecn", "Not-ECT"))
 
         # IPv6 detailed
@@ -9604,15 +8206,11 @@ class AddStreamDialog(QDialog):
         self.ipv6_source_field.setText(ipv6_data.get("ipv6_source", "2001:db8::1"))
         s_mode = ipv6_data.get("ipv6_source_mode", "Fixed")
         self.ipv6_source_mode_dropdown.setCurrentText(s_mode)
-        self.ipv6_source_increment_step.setEnabled(s_mode == "Increment")
-        self.ipv6_source_increment_count.setEnabled(s_mode == "Increment")
         self.ipv6_source_increment_step.setText(ipv6_data.get("ipv6_source_increment_step", "1"))
         self.ipv6_source_increment_count.setText(ipv6_data.get("ipv6_source_increment_count", "1"))
         self.ipv6_destination_field.setText(ipv6_data.get("ipv6_destination", "2001:db8::2"))
         d_mode = ipv6_data.get("ipv6_destination_mode", "Fixed")
         self.ipv6_destination_mode_dropdown.setCurrentText(d_mode)
-        self.ipv6_destination_increment_step.setEnabled(d_mode == "Increment")
-        self.ipv6_destination_increment_count.setEnabled(d_mode == "Increment")
         self.ipv6_destination_increment_step.setText(ipv6_data.get("ipv6_destination_increment_step", "1"))
         self.ipv6_destination_increment_count.setText(ipv6_data.get("ipv6_destination_increment_count", "1"))
         self.ipv6_traffic_class_field.setText(ipv6_data.get("ipv6_traffic_class", "0"))
@@ -9627,10 +8225,7 @@ class AddStreamDialog(QDialog):
 
         duration_mode = stream_data.get("stream_duration_mode", "Continuous")
         self.duration_mode_dropdown.setCurrentText(duration_mode)
-        if duration_mode == "Seconds":
-            self.stream_duration_field.setText(str(stream_data.get("stream_duration_seconds") or "10"))
-        else:
-            self.stream_duration_field.setText("10")
+        self.stream_duration_field.setText(str(stream_data.get("stream_duration_seconds") or "10"))
 
         # v0.3.11 round-trip fix: PCAP Replay fields were COLLECTED
         # by get_stream_details (top-level `pcap_stream` dict + a
@@ -9665,8 +8260,11 @@ class AddStreamDialog(QDialog):
                 str(pcap_stream.get("pcap_rate_mode", "Original Timing"))
             )
 
+        for counter in self._counters:
+            counter.forget()
+        self._show_not_offered()
+        self.refresh_l4_sections()
         self._ports_changed()
-        QTimer.singleShot(0, self.refresh_l4_sections)
 
     # ----------------------------- Build stream dict -----------------------------
 
@@ -9677,36 +8275,19 @@ class AddStreamDialog(QDialog):
         return "None"
 
     def _selected_vlan(self):
-        if self.vlan_tagged.isChecked(): return "Tagged"
-        if self.vlan_stacked.isChecked(): return "Stacked"
-        return "Untagged"
+        return self._choice("VLAN")
 
     def _selected_l2(self):
-        if self.l2_ethernet.isChecked(): return "Ethernet II"
-        if self.l2_mpls.isChecked(): return "MPLS"
-        return "None"
+        return self._choice("L2")
 
     def _selected_l3(self):
-        if self.l3_ipv4.isChecked(): return "IPv4"
-        if self.l3_ipv6.isChecked(): return "IPv6"
-        if self.l3_arp.isChecked():  return "ARP"
-        return "None"
+        return self._choice("L3")
 
     def _selected_l4(self):
-        # Check both L4 groups
-        if self.l4_tcp.isChecked():    return "TCP"
-        if self.l4_udp.isChecked():    return "UDP"
-        if self.l4_rocev2.isChecked(): return "RoCEv2"
-        if self.l4_uec.isChecked():    return "UEC"
-        if self.l4_icmp.isChecked():   return "ICMP"
-        if self.l4_igmp.isChecked():   return "IGMP"
-        return "None"
+        return self._choice("L4")
 
     def _selected_payload(self):
-        if self.payload_pattern.isChecked(): return "Pattern"
-        if self.payload_from_file.isChecked(): return "From File"  # Map to "Hex Dump" for backward compatibility if needed
-        # payload_random removed in v0.3.11 (dead — no encoder path).
-        return "None"
+        return self._choice("Payload")
 
     def _collect_vlan_pd(self):
         return {
@@ -9985,6 +8566,8 @@ class AddStreamDialog(QDialog):
         ports, rx = self.chosen_ports(), self.chosen_rx()
         current = self.rx_engine_combo.currentData()
         sends = self.engine_combo.currentData() == "dpdk"
+        for one in (self._rx_engine_label, self.rx_engine_combo):
+            one.setVisible(self.flow_tracking_checkbox.isChecked())
         port = rx if rx != PAIRS else "".join(ports[1:2])
         advice = None
         if self.flow_tracking_checkbox.isChecked() and (sends or current == "dpdk"):
@@ -10104,17 +8687,34 @@ class AddStreamDialog(QDialog):
 
     def _collect_mac_pd(self):
         return {
-            "mac_destination_mode": self.mac_destination_mode.currentText(),
+            "mac_destination_mode": self._mac_mode("destination"),
             "mac_destination_address": self.mac_destination_address.text().strip(),
             "mac_destination_count": self.mac_destination_count.text().strip() or "16",
             "mac_destination_step": self.mac_destination_step.text().strip() or "1",
-            "mac_source_mode": self.mac_source_mode.currentText(),
+            "mac_source_mode": self._mac_mode("source"),
             "mac_source_address": self.mac_source_address.text().strip(),
             "mac_source_count": self.mac_source_count.text().strip() or "16",
             "mac_source_step": self.mac_source_step.text().strip() or "1",
         }
 
     def get_stream_details(self):
+        """The stream that is saved."""
+        now = self._fields()
+        new = copy.deepcopy(now)
+        # v0.5.130: sync increment-checkbox bools to their count values
+        # so the persisted data is self-consistent across the scapy + DPDK
+        # consumers. Pre-fix scapy (utils/generic.py) gated cycling on the
+        # checkbox while dpdk_tx_worker._resolve_count_flags gated only on
+        # count >= 2. Operators who set count=64 with the box unchecked
+        # got DPDK cycling but no scapy cycling (and vice versa for
+        # count=1 + box=checked). Normalize so both consumers see the
+        # same intent. Op-precedence: the count value is authoritative.
+        _normalize_increment_flags(new)
+        if self._shown is not None:
+            _put_back(new, now, self._shown, self.stream_data)
+        return new
+
+    def _fields(self):
         """Collect all dialog fields into a single stream_details dict."""
         # ---------- basics ----------
         name = self.stream_name.text().strip()      # empty: the caller numbers it
@@ -10136,36 +8736,11 @@ class AddStreamDialog(QDialog):
         frame_max = self.frame_max.text().strip() if hasattr(self, "frame_max") else "1518"
         frame_size = self.frame_size.text().strip() if hasattr(self, "frame_size") else "64"
 
-        # helpers
-        def chosen(pairs):
-            for label, w in pairs:
-                if hasattr(self, w) and getattr(self, w).isChecked():
-                    return label
-            return pairs[0][0]
-
         # v0.3.11: L1 group removed (dead UI). Field stays in
         # stream_data for back-compat with saved sessions.
         L1 = "None"
-        VLAN_sel = chosen([("Untagged", "vlan_untagged"), ("Tagged", "vlan_tagged"), ("Stacked", "vlan_stacked")])
-        L2 = chosen([("None", "l2_none"), ("Ethernet II", "l2_ethernet"), ("MPLS", "l2_mpls")])
-        L3 = chosen([("None", "l3_none"), ("ARP", "l3_arp"), ("IPv4", "l3_ipv4"), ("IPv6", "l3_ipv6")])
-        # Check both L4 groups
-        L4 = None
-        for l4_label, attr in [("ICMP", "l4_icmp"), ("IGMP", "l4_igmp"), ("TCP", "l4_tcp"), ("UDP", "l4_udp")]:
-            if getattr(self, attr).isChecked():
-                L4 = l4_label
-                break
-        if not L4:
-            for l4_label, attr in [("RoCEv2", "l4_rocev2"), ("UEC", "l4_uec")]:
-                if getattr(self, attr).isChecked():
-                    L4 = l4_label
-                    break
-        if not L4:
-            L4 = "None"
-        # v0.3.11: payload_random removed (dead widget). Note the
-        # tuple order now matches the radio button order in
-        # setup_protocol_selection_tab (None / Pattern / From File).
-        Payload = chosen([("None", "payload_none"), ("Pattern", "payload_pattern"), ("From File", "payload_from_file")])
+        VLAN_sel, L2, L3, L4, Payload = (
+            self._choice(key) for key in ("VLAN", "L2", "L3", "L4", "Payload"))
 
         # ---------- PCAP ----------
         pcap_stream = {
@@ -10185,7 +8760,6 @@ class AddStreamDialog(QDialog):
         # MAC
         if hasattr(self, "mac_destination_address"):
             protocol_data["mac"] = self._collect_mac_pd()
-
 
         # VLAN
         if hasattr(self, "vlan_id_field"):
@@ -10295,9 +8869,8 @@ class AddStreamDialog(QDialog):
                 if hasattr(self, attr) and getattr(self, attr).isChecked():
                     flags.append(label)
             protocol_data["tcp"] = {
-                "tcp_source_port": self.source_port_field.text().strip(),
-                "tcp_destination_port": self.destination_port_field.text().strip() if hasattr(self,
-                                                                                              "destination_port_field") else "0",
+                "tcp_source_port": self.source_port_field.text().strip() or "0",
+                "tcp_destination_port": self.destination_port_field.text().strip() or "0",
                 "tcp_increment_source_port": self.increment_tcp_source_checkbox.isChecked() if hasattr(self,
                                                                                                        "increment_tcp_source_checkbox") else False,
                 "tcp_source_port_step": self.tcp_source_increment_step.text().strip() if hasattr(self,
@@ -10322,9 +8895,8 @@ class AddStreamDialog(QDialog):
         # UDP
         if hasattr(self, "udp_source_port_field"):
             protocol_data["udp"] = {
-                "udp_source_port": self.udp_source_port_field.text().strip(),
-                "udp_destination_port": self.udp_destination_port_field.text().strip() if hasattr(self,
-                                                                                                  "udp_destination_port_field") else "0",
+                "udp_source_port": self.udp_source_port_field.text().strip() or "0",
+                "udp_destination_port": self.udp_destination_port_field.text().strip() or "0",
                 "udp_increment_source_port": self.udp_increment_source_checkbox.isChecked() if hasattr(self,
                                                                                                        "udp_increment_source_checkbox") else False,
                 "udp_source_port_step": self.udp_source_increment_step.text().strip() if hasattr(self,
@@ -10552,16 +9124,6 @@ class AddStreamDialog(QDialog):
             "pcap_stream": pcap_stream,  # keep here too for backward-compat populate
         }
 
-        # v0.5.130: sync increment-checkbox bools to their count values
-        # so the persisted data is self-consistent across the scapy + DPDK
-        # consumers. Pre-fix scapy (utils/generic.py) gated cycling on the
-        # checkbox while dpdk_tx_worker._resolve_count_flags gated only on
-        # count >= 2. Operators who set count=64 with the box unchecked
-        # got DPDK cycling but no scapy cycling (and vice versa for
-        # count=1 + box=checked). Normalize so both consumers see the
-        # same intent. Op-precedence: the count value is authoritative.
-        _normalize_increment_flags(stream_details)
-
         return stream_details
 
     # ----------------------------- Packet View rendering -----------------------------
@@ -10595,7 +9157,7 @@ class AddStreamDialog(QDialog):
 
         # MAC
         if L2 != "None":
-            mac_item = QTreeWidgetItem(["MAC (Media Access)", ""])
+            mac_item = QTreeWidgetItem(["MAC", ""])
             mac_item.addChild(QTreeWidgetItem([
                 "Destination",
                 f"{getpd('mac','mac_destination_mode','Fixed')} - {getpd('mac','mac_destination_address','00:00:00:00:00:00')}"
@@ -10667,7 +9229,6 @@ class AddStreamDialog(QDialog):
                 l4_item.addChild(QTreeWidgetItem(["Dst GID", getpd("rocev2", "rocev2_destination_gid", "")]))
                 l4_item.addChild(QTreeWidgetItem(["Src QP", getpd("rocev2", "rocev2_source_qp", "0")]))
                 l4_item.addChild(QTreeWidgetItem(["Dst QP", getpd("rocev2", "rocev2_destination_qp", "0")]))
-                l4_item.addChild(QTreeWidgetItem(["Send CNP", "Yes" if getpd("rocev2", "send_cnp", False) else "No"]))
             elif L4 == "UEC":
                 l4_item.addChild(QTreeWidgetItem(["QP Range", f"{getpd('uec','qp_start','1000')}–{getpd('uec','qp_end','1010')}"]))
                 l4_item.addChild(QTreeWidgetItem(["PASID Range", f"{getpd('uec','pasid_start','5000')}–{getpd('uec','pasid_end','5010')}"]))

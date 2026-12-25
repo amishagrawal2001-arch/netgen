@@ -1125,7 +1125,7 @@ class TrafficGenClientStreamLogic:
                 "DPDK fallback",
                 f"{len(dpdk_warnings)} stream(s) requested DPDK but are "
                 f"running on Scapy:\n\n" + "\n".join(msg_lines) +
-                "\n\nFix the incompatibility (or uncheck Use DPDK) to "
+                "\n\nFix the incompatibility (or choose Scapy in Edit) to "
                 "make the warning go away — the streams are sending in "
                 "the meantime.",
             )
