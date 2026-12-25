@@ -81,7 +81,9 @@ _DPDK_GUIDE_HTML = r"""
 backend to saturate 100G / 400G line rate.</p>
 
 <h2>1. One-time server setup</h2>
-<p>Done once per server — visit <code>http://&lt;server&gt;:5050/admin</code> in a browser:</p>
+<p>Done once per server: <b>Tools → DPDK → ★ Setup DPDK</b> does all of it, and
+<b>Blast a Flow</b> then sends a first test flow. Or step by step — visit
+<code>http://&lt;server&gt;:5050/admin</code> in a browser:</p>
 <ol>
   <li><b>DPDK runtime installed</b> — Card "DPDK Runtime". Click <i>Install DPDK</i>
       if missing; tail the log inline.</li>
@@ -496,7 +498,7 @@ curl -s http://localhost:5050/api/admin/health | jq .health   # "healthy"</pre>
 
 <p>After the server is running, browse to
 <code>http://&lt;server&gt;:5050/admin</code> and click
-<b>Tools → DPDK → Make DPDK Ready</b> to allocate hugepages,
+<b>Tools → DPDK → ★ Setup DPDK</b> to allocate hugepages,
 load vfio, build <code>tx_worker</code>, and (if needed) flip
 the IOMMU GRUB cmdline. Reboot if prompted.</p>
 
@@ -523,8 +525,8 @@ Python.</b> Only system tools needed at install time are
 <h2>Step 2 — DPDK readiness (one click)</h2>
 
 <p>After the tarball install, the DPDK Runtime tile in the admin
-console will be red on a fresh box. Click <b>Tools → DPDK → Make
-DPDK Ready</b>. The wizard:</p>
+console will be red on a fresh box. Click <b>Tools → DPDK → ★ Setup
+DPDK</b>. The wizard:</p>
 
 <ol>
 <li>apt-installs DPDK build deps (meson, ninja, pyelftools, libnuma-dev, …)</li>
@@ -1437,7 +1439,7 @@ so ask for them soon after a start of the server.</p>
 kernel no longer exposes its netdev name — <code>/proc/net/dev</code>
 loses the entry. Without this map, the GUI's NIC picker can't show
 operators a recognisable name for the bound device (only the bare
-pci_bdf). The Blast a Flow + Make DPDK Ready dialogs merge this map
+pci_bdf). The Blast a Flow + Setup DPDK dialogs merge this map
 into the interface list at render time so a bound NIC reads
 "eth0 (DPDK)" instead of "0000:b5:00.0".</p>
 
@@ -3191,7 +3193,7 @@ need both.</p>
 <p>Each wizard streams the install log live (scrollable + selectable
 since 0.5.32) and inlines failures with the apt log tail right there
 (0.5.30). The Reboot Server… button is always available (0.5.34).
-After Setup DPDK reboots the host, re-open Make DPDK Ready —
+After Setup DPDK reboots the host, re-open it —
 Steps 1–3 auto-detect "already done" and skip to whatever's pending.</p>
 
 <h3>Phase 4 — Add devices + streams</h3>
@@ -6627,7 +6629,7 @@ class AddStreamDialog(QDialog):
                 f"<b>DPDK is installed</b> on the selected server. {hint} "
                 f"Without that, a stream on such a card falls back to "
                 f"Scapy.<br/>"
-                f"<a href='make-ready'>Open Make DPDK Ready…</a> to set up "
+                f"<a href='make-ready'>Open Setup DPDK…</a> to set up "
                 f"such a card."
             )
             self._dpdk_not_ready_banner.show()
@@ -6645,14 +6647,14 @@ class AddStreamDialog(QDialog):
                 f"<b>⚠ DPDK is partially set up</b> on the selected "
                 f"server. Missing: {missing}. Streams on its cards will "
                 f"fall back to Scapy.<br/>"
-                f"<a href='make-ready'>Open Make DPDK Ready…</a> to fix."
+                f"<a href='make-ready'>Open Setup DPDK…</a> to fix."
             )
         else:  # red
             msg = (
                 "<b>⛔ DPDK is not usable</b> on the selected server "
                 "(libdpdk or tx_worker missing). A stream with 'Use DPDK' "
                 "is sent by Scapy instead, which is slower.<br/>"
-                "<a href='make-ready'>Open Make DPDK Ready…</a> to fix."
+                "<a href='make-ready'>Open Setup DPDK…</a> to fix."
             )
         self._dpdk_not_ready_banner.setText(msg)
         self._dpdk_not_ready_banner.show()
