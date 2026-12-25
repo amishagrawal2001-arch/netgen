@@ -67,7 +67,8 @@ def test_an_rdma_stream_between_others(api, monkeypatch, works):
         {"status": "started", "stream_id": data["stream_id"], "engine": "rdma"} if works
         else {"status": "error", "error": "no RDMA card", "engine": "rdma"}))
     status, said = api("start", {"streams": {
-        "ngt0": [stream("a"), stream("r", engine="rdma"), stream("b")], "ngt5": [stream("c")]}})
+        "ngt0": [stream("a"), stream(
+            "r", engine="rdma", rdma={"peer_addr": "192.0.2.2:19000"}), stream("b")], "ngt5": [stream("c")]}})
     started = {s["stream_id"]: s["actual_engine"] for s in said["started_streams"]}
     assert started.pop("r", None) == ("rdma" if works else None)
     assert set(started) == {"a", "b", "c"}

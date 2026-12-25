@@ -856,7 +856,8 @@ def _notes_of(row):
     """Besides its counts, how a stream runs: the engine that sends when it is
     not the one that was asked for, and why its programs don't work."""
     from utils.dpdk_rx_manager import registry as _rx_registry
-    notes = {key: row[key] for key in ("runtime_engine", "runtime_fallback_reason")
+    notes = {key: row[key] for key in
+             ("runtime_engine", "runtime_fallback_reason", "rdma_result")
              if row.get(key)}
     troubles = [row.get("last_error"), _rx_registry().trouble_for(row["stream_id"])]
     if any(troubles):
@@ -1222,6 +1223,27 @@ def _count(number, one, many=None):
     return f"{number} {one if number == 1 else (many or one + 's')}"
 
 
+def _rdma_tests(names=None):
+    """{stream id: what the user calls it} of the RDMA tests that run, all or
+    those on a card. The server half of one is in no list of streams, and the
+    client half is there under the name of its RDMA device."""
+    from utils.rdma_perf import running_jobs
+    return {job["stream_id"] or job["job_id"]:
+            job["note"] or f"{job['test']} {job['role']}"
+            for job in running_jobs()
+            if names is None or names & set(job["net_ifaces"])}
+
+
+def _named(tests):
+    """" (RDMA test: a)", or "" when there is none."""
+    names = sorted(set(tests))
+    if not names:
+        return ""
+    more = [f"{len(names) - 3} more"] if len(names) > 3 else []
+    return (f" (RDMA {'tests' if len(names) > 1 else 'test'}: "
+            f"{', '.join(names[:3] + more)})")
+
+
 def _streams_on_card(names, pci=None):
     """(stream ids, processes) that send or receive on a card.
 
@@ -1239,6 +1261,7 @@ def _streams_on_card(names, pci=None):
         cards |= {row.get("interface"), row.get("rx_interface")}
         if names & cards:
             ids.add(row.get("stream_id"))
+    ids.update(_rdma_tests(names))
     if pci:
         from utils.dpdk_orphans import find_dpdk_workers
         for worker in find_dpdk_workers():
@@ -1257,6 +1280,7 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
     card = names[0] if names else pci
     try:
         running, leftover = _streams_on_card(names, pci)
+        tests = _rdma_tests(set(names))
     except Exception as exc:
         logging.warning(f"[CARD CHECK] streams on {card} not readable: {exc}")
         return {
@@ -1270,8 +1294,8 @@ def _card_streams_refusal(names, pci=None, code="STREAMS_RUNNING"):
     if running:
         parts.append(
             f"{_count(len(running), 'stream is', 'streams are')} "
-            f"running on {card}. Stop {'it' if len(running) == 1 else 'them'} "
-            f"first.")
+            f"running on {card}{_named(tests.values())}. "
+            f"Stop {'it' if len(running) == 1 else 'them'} first.")
     if leftover:
         one = len(leftover) == 1
         pids = " ".join(str(pid) for pid in leftover)
@@ -1466,10 +1490,15 @@ def _called_from_page():
 
 
 def _running_work():
-    """{"streams": n, "devices": n}; None where it could not be read."""
+    """{"streams": n, "devices": n}; None where it could not be read. With the
+    names of RDMA tests in "rdma_tests" when some run."""
     out = {"streams": None, "devices": None}
     try:
-        out["streams"] = len(stream_tracker.get_stream_stats() or [])
+        tests = _rdma_tests()
+        out["streams"] = len(tests.keys() | {
+            row.get("stream_id") for row in stream_tracker.get_stream_stats() or []})
+        if tests:
+            out["rdma_tests"] = sorted(set(tests.values()))
     except Exception as exc:
         logging.warning(f"[RUNNING] streams not readable: {exc}")
     try:
@@ -1490,7 +1519,8 @@ def _running_work_refusal(work, device_text):
         parts.append("The server could not check whether streams are running.")
     elif streams:
         parts.append(
-            f"This stops {_count(streams, 'running stream')}. "
+            f"This stops {_count(streams, 'running stream')}"
+            f"{_named(work.get('rdma_tests') or ())}. "
             f"{'It does' if streams == 1 else 'They do'} not start again "
             f"by {'itself' if streams == 1 else 'themselves'}.")
     if devices:
@@ -2319,6 +2349,7 @@ def _stats_drift_clear(key):
 @require_role("viewer")  # v0.5.396 (audit streams M5): reveals per-stream DPDK engine, tx_cores, hw_imissed/ierrors, tx/rx counters
 def stream_stats():
     """Get stream statistics from database (preferred) or stream_tracker (fallback)."""
+    from utils.rdma_stream_engine import should_use_rdma
     try:
         # Get from database
         tg_id = request.args.get("tg_id", type=int)
@@ -2418,6 +2449,11 @@ def stream_stats():
                          stream_data.get("frame_size") or 
                          stream.get("frame_size") or 
                          64)
+            # The count of an RDMA stream is messages of this size.
+            is_rdma = should_use_rdma(stream_data)
+            rdma = stream_data.get("rdma") or {}
+            if is_rdma:
+                frame_size = rdma.get("msg_size") or 65536
             try:
                 frame_size = int(frame_size)
             except (ValueError, TypeError):
@@ -2517,6 +2553,8 @@ def stream_stats():
                 else:
                     tx_rate = stream.get("tx_rate", 0.0)
                     rx_rate = stream.get("rx_rate", 0.0)
+            if is_rdma and actual_status == "Running":
+                tx_rate = rx_rate = None    # perftest tells it at its end
             
             active_streams.append({
                 "stream_id": stream_id,
@@ -2542,7 +2580,8 @@ def stream_stats():
                 # Add internal fields for debugging
                 "last_tx_count": stream.get("last_tx_count"),
                 "last_rx_count": stream.get("last_rx_count"),
-                "last_update": stream.get("last_update")
+                "last_update": stream.get("last_update"),
+                **({"engine": "rdma", "rdma": rdma} if is_rdma else {})
             })
         
         # v0.5.105 Phase B: fold DPDK rx_worker counters into stream
@@ -2985,8 +3024,9 @@ def restart_stream():
             stream_db.start_again(
                 stream_id, interface, rx_interface, stream_data["flow_tracking_enabled"])
         # What the run before had sent and received
-        restarted_streams.append({
-            **result, **engines[stream_id], **last_counts.get(stream_id, {})})
+        (refused if result.get("error") and engines[stream_id]["actual_engine"] == "rdma"
+         else restarted_streams).append({
+             **result, **engines[stream_id], **last_counts.get(stream_id, {})})
 
     _emit_event(
         "stream_restarted",
@@ -3068,6 +3108,13 @@ def launch_single_stream(stream_data, interface):
                 "error": (f"{MAX_STREAMS} streams send already, more are not "
                           "possible. Stop some of them first."),
             }
+        from utils.rdma_stream_engine import should_use_rdma, start_rdma_stream
+        if should_use_rdma(stream_data):
+            stream_data["stream_name"] = stream_name
+            return {"interface": interface, "stream_name": stream_name,
+                    **start_rdma_stream(stream_data, interface, stop_event=Event(),
+                                        tracker=stream_tracker),
+                    "stream_id": stream_id}
         return _launch_single_stream_body(
             stream_data, interface, stream_id, stream_name,
             _launch_key,
@@ -3125,11 +3172,14 @@ def _rx_interface_of(stream_data, interface):
 
 def _set_receiver(stream_data, interface):
     """Set where a stream is received. A port that receives its own packets
-    counts nothing, so loss is not measured there. Returns why the stream
-    cannot start: loss is measured on a port that is not on this server."""
+    counts nothing, so loss is not measured there, nor for RDMA. Returns why
+    the stream cannot start: loss is measured on a port that is not on this
+    server."""
+    from utils.rdma_stream_engine import should_use_rdma
     rx_interface = stream_data["rx_interface"] = _rx_interface_of(stream_data, interface)
-    stream_data["flow_tracking_enabled"] = bool(
-        stream_data.get("flow_tracking_enabled")) and rx_interface != interface
+    stream_data["flow_tracking_enabled"] = (
+        bool(stream_data.get("flow_tracking_enabled")) and rx_interface != interface
+        and not should_use_rdma(stream_data))
     if (not stream_data["flow_tracking_enabled"] or stream_data.get("rx_pci_bdf")
             or rx_interface in psutil.net_if_stats()):
         return None
@@ -3144,9 +3194,12 @@ def _set_receiver(stream_data, interface):
 def _sending_engine(stream_data, interface):
     """Which engine sends a stream from this port, as fields for the answer to
     Start. Raises ValueError, with a text for the user, when none can."""
-    from utils.rdma_stream_engine import should_use_rdma
+    from utils.rdma_stream_engine import rdma_compatibility_check, should_use_rdma
     if should_use_rdma(stream_data):
-        return {"actual_engine": "scapy"}   # it has an engine of its own
+        why = rdma_compatibility_check(stream_data)
+        if why:
+            raise ValueError(why)
+        return {"actual_engine": "rdma"}
     from utils.dpdk_bind_safety import held_by_dpdk
     from utils.dpdk_tx_worker import (
         _iface_to_bdf, dpdk_leaves_out, resolve_actual_tx_cores, resolve_engine,
@@ -3393,50 +3446,15 @@ def start_traffic():
                 import time
                 time.sleep(0.5)
 
-            # v0.3.12: RDMA short-circuit. If the stream is configured
-            # for the perftest-based RDMA engine, route it through
-            # utils/rdma_stream_engine instead of the DPDK/Scapy
-            # pipeline. We do this BEFORE the DPDK pre-flight so we
-            # don't waste time on tx_worker fallback reasoning that
-            # doesn't apply to RDMA streams. The response keeps the
-            # same shape (actual_engine + stream_id) so the GUI's
-            # render path needs no changes.
-            try:
-                from utils.rdma_stream_engine import (
-                    should_use_rdma, start_rdma_stream,
-                )
-                if should_use_rdma(stream_data):
-                    rdma_result = start_rdma_stream(
-                        stream_data, interface_name,
-                        stop_event=threading.Event(),  # per-stream
-                        tracker=stream_tracker,
-                    )
-                    rdma_result.update(
-                        actual_engine="rdma", interface=interface_name,
-                        stream_id=rdma_result.get("stream_id") or stream_id,
-                        stream_name=stream_name)
-                    # Skip the DPDK / Scapy launcher entirely.
-                    (refused if rdma_result.get("error")
-                     else started_streams).append(rdma_result)
-                    continue
-            except Exception as _exc:
-                logging.warning(
-                    f"[RDMA] route-to-perftest failed for "
-                    f"'{stream_name}': {_exc}; falling through to "
-                    "DPDK/Scapy pipeline"
-                )
-
             # v0.5.105 Phase B (auto-lifecycle): if the stream's
             # rx_engine is "dpdk", spawn a matching rx_worker.
             #
-            # AUDIT FIX: placed here (after duplicate checks + RDMA
-            # short-circuit) instead of before. Pre-fix bug: spawning
+            # AUDIT FIX: placed here (after duplicate checks)
+            # instead of before. Pre-fix bug: spawning
             # before the dup check leaked a registered rx_worker when
             # the new stream was abandoned because its stream_id or
-            # name was already running. RDMA short-circuit also
-            # returns early; rx_engine is meaningless for RDMA
-            # streams anyway (verbs-based, no L2/L3/L4 to filter
-            # on the wire), so skipping is correct.
+            # name was already running. An RDMA stream measures no loss
+            # here (_set_receiver), so it gets none.
             #
             # Best-effort: failure to start rx_worker (binary missing,
             # iface PCI BDF unresolvable, etc.) is logged but does
@@ -3471,7 +3489,7 @@ def start_traffic():
                 or stream_data.get("latency_enabled")
                 or (stream_data.get("protocol_selection") or {}).get("enable_timestamps")
             )
-            _latency_scapy_gap = _ts_requested and actual_engine != "dpdk"
+            _latency_scapy_gap = _ts_requested and actual_engine == "scapy"
 
             try:
                 result = launch_single_stream(stream_data, interface_name)
@@ -25818,18 +25836,28 @@ def api_rdma_perftest_start():
             # Streams tab groups Blast-driven RDMA flows under the
             # RDMA HCA rather than mixing them with Ethernet ifaces.
             _iface = str(opts.get("device") or "rdma")
+            _name = note or f"rdma-{test}-{result['job_id'][:8]}"
+            _size = int(opts.get("msg_size") or 65536)
             register_perftest_with_tracker(
                 tracker=stream_tracker,
                 stream_id=result["job_id"],
                 job_id=result["job_id"],
                 interface=_iface,
-                stream_name=note or f"rdma-{test}-{result['job_id'][:8]}",
+                stream_name=_name,
                 test=test,
-                msg_size=int(opts.get("msg_size") or 65536),
+                msg_size=_size,
                 stop_event=_stop_evt,
                 peer_addr=opts.get("peer_addr"),
                 note=note,
             )
+            # The statistics show what is in the database.
+            stream_db.register_stream(
+                stream_id=result["job_id"], stream_name=_name,
+                interface=_iface, rx_interface=_iface,
+                server_url=request.url_root.rstrip("/"),
+                stream_config={"engine": "rdma", "rdma": {
+                    "test": test, "peer_addr": opts.get("peer_addr"),
+                    "msg_size": _size, "job_id": result["job_id"]}})
         except Exception as exc:
             logging.warning(
                 f"[rdma] tracker registration failed for job "

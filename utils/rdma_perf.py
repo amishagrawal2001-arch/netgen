@@ -1169,6 +1169,14 @@ def _is_ipv6(address: Any) -> bool:
         return False
 
 
+def why_not_start(role: str, test: str, opts: Dict[str, Any]) -> Optional[str]:
+    """What is wrong with a request, before anything starts or ends."""
+    try:
+        return _validate_start_opts(role, test, _whole_numbers(opts))
+    except ValueError as exc:
+        return str(exc)
+
+
 def _validate_start_opts(role: str, test: str, opts: Dict[str, Any]) -> Optional[str]:
     """Return None if valid, or an operator-readable reason string."""
     if role not in ("server", "client"):
@@ -1774,11 +1782,11 @@ _SERVER_UP_SECS = 5.0
 _CLIENT_UP_SECS = 1.0
 
 
-def _wait_until_up(job: PerftestJob) -> None:
+def _wait_until_up(job: PerftestJob, client_secs: float) -> None:
     """Until a server half waits for its client, or a short moment for a
     client half: a wrong card or port ends perftest at once."""
     began = time.monotonic()
-    limit = _SERVER_UP_SECS if job.role == "server" else _CLIENT_UP_SECS
+    limit = _SERVER_UP_SECS if job.role == "server" else client_secs
     while not job.ended.wait(0.05):
         spent = time.monotonic() - began
         if job.role == "server":
@@ -1789,9 +1797,11 @@ def _wait_until_up(job: PerftestJob) -> None:
             return
 
 
-def start_perftest(role: str, test: str, opts: Dict[str, Any]) -> Dict[str, Any]:
+def start_perftest(role: str, test: str, opts: Dict[str, Any],
+                   client_secs: float = _CLIENT_UP_SECS) -> Dict[str, Any]:
     """Spawn a perftest invocation. Returns with job_id as soon as it runs; a
-    server half then waits for its client.
+    server half then waits for its client. ``client_secs``: how long to watch
+    whether a client half ends at once.
 
     Returns dict shape:
       {"status": "started", "job_id": "<uuid>",
@@ -1875,7 +1885,7 @@ def start_perftest(role: str, test: str, opts: Dict[str, Any]) -> Dict[str, Any]
     logger.info(f"[rdma] started {role} {test} job={job_id[:8]} "
                 f"port={listen_port} cmd={' '.join(shlex.quote(c) for c in cmd)}")
 
-    _wait_until_up(job)
+    _wait_until_up(job, client_secs)
     threading.Thread(
         target=_watch, args=(job, opts.get("duration") or 0), daemon=True,
         name=f"rdma-watch-{job_id[:8]}",

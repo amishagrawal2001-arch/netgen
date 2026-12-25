@@ -46,7 +46,8 @@ while rest:
 port, qps = int(values["-p"]), int(values.get("-q", 1))
 card = values.get("-d", "")
 bad = os.path.join(home, "bad-" + card + ("-client" if peer else ""))
-if os.path.exists(bad): err(*open(bad).read().splitlines())
+if os.path.exists(bad):
+    seconds, *said = open(bad).read().splitlines(); time.sleep(float(seconds)); err(*said)
 asked = int(values.get("-m", 1024))
 if asked not in (256, 512, 1024, 2048, 4096):
     sys.stderr.write(" Invalid MTU - %%d \n Please choose mtu from {256,512,1024,2048,4096}\n Will run with the port active mtu - 3\n" %% asked)
@@ -89,10 +90,10 @@ class Perftest:
         except OSError:
             return []
 
-    def breaks(self, card, *lines, only_client=False):
-        """perftest on this card ends at once and says these lines."""
+    def breaks(self, card, *lines, only_client=False, after=0):
+        """perftest on this card ends, at once or later, and says these lines."""
         name = f"bad-{card}" + ("-client" if only_client else "")
-        (self.home / name).write_text("\n".join(lines))
+        (self.home / name).write_text("\n".join((str(after), *lines)))
 
     def quick(self):
         (self.home / "quick").touch()
