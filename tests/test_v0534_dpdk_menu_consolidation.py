@@ -199,9 +199,9 @@ def test_on_reboot_request_calls_trigger_reboot_on_confirm():
     )
     assert m, "_on_reboot_request body not found"
     body = m.group(0)
-    assert "self._trigger_reboot()" in body, (
-        "_on_reboot_request doesn't invoke _trigger_reboot on "
-        "confirm — button shows a dialog but never reboots."
+    assert "self._ask_reboot(" in body, (
+        "_on_reboot_request doesn't invoke _ask_reboot, which reboots "
+        "on confirm — button shows a dialog but never reboots."
     )
 
 
@@ -210,21 +210,19 @@ def test_on_reboot_request_confirms_before_rebooting():
     BEFORE the reboot fires. A one-click full-host reboot is too
     destructive without confirmation."""
     src = _DIALOG.read_text()
-    m = re.search(
+    body = re.search(
         r"def _on_reboot_request\(self\)[\s\S]+?(?=\n    def )",
         src,
-    )
-    body = m.group(0)
-    assert "QMessageBox" in body, (
-        "_on_reboot_request doesn't construct a QMessageBox — "
-        "the operator would fire a full-host reboot with no confirm."
-    )
-    # And the trigger must be gated on the affirmative button.
+    ).group(0)
+    assert "self._trigger_reboot(" not in body
+    body = re.search(
+        r"def _ask_reboot\(self[\s\S]+?(?=\n    def )", src).group(0)
+    # The trigger must be gated on the affirmative button.
     assert re.search(
-        r"clickedButton\(\)\s+is\s+reboot_btn",
+        r"if ask\([^\n]+\n\s+self\._trigger_reboot\(\)",
         body,
     ), (
-        "_on_reboot_request fires _trigger_reboot unconditionally "
+        "_ask_reboot fires _trigger_reboot unconditionally "
         "(not gated on the Reboot Now click). The Cancel button "
         "would still reboot."
     )

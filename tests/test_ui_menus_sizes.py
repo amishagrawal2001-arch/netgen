@@ -238,12 +238,14 @@ assert bar.value() == 0, bar.value()
 """)
 
 
-@pytest.mark.parametrize("name, first, default", [
-    ("dpdk", "d._hugepages", "Run All Steps"),
-    ("rdma", "d.findChildren(QComboBox)[0]", "Start"),
-    ("topology", "d.findChildren(QRadioButton)[0]", "Start topology"),
+@pytest.mark.parametrize("name, first, default, later", [
+    # This server says nothing about DPDK.
+    ("dpdk", "d._hugepages", "Run All Steps", "Try again"),
+    ("rdma", "d.findChildren(QComboBox)[0]", "Start", "Start"),
+    ("topology", "d.findChildren(QRadioButton)[0]", "Start topology",
+     "Start topology"),
 ])
-def test_opens_in_its_first_field(name, first, default):
+def test_opens_in_its_first_field(name, first, default, later):
     """Not on a button: Return would press it, such as Unbind NIC."""
     windows(f"""
 d = {name}(); d.show(); d.activateWindow()
@@ -253,7 +255,7 @@ assert d.focusWidget() is {first}, d.focusWidget()
 assert default() == [{default!r}], default()
 pump(0.5)       # the server has answered
 assert not isinstance(d.focusWidget(), QPushButton), d.focusWidget().text()
-assert default() == [{default!r}], default()
+assert default() == [{later!r}], default()
 """)
 
 

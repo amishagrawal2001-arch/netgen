@@ -323,7 +323,8 @@ def test_unbind_interface():
     out = client("""
 def pick(window):
     window.findChild(QListWidget).setCurrentRow(0)
-user("Unbind from DPDK / Restore to Kernel", "OK", then=pick)
+user("Unbind from DPDK / Restore to Kernel — " + SERVERS[0].url.split("//")[1],
+     "OK", then=pick)
 w.unbind_interface_from_dpdk()
 says = going_on()
 wait(lambda: asked("/api/dpdk/unbind")); pump(.5)
@@ -333,7 +334,8 @@ say(says=says, sent=asked("/api/dpdk/unbind"))
          "kernel_driver": "i40e"}]},
       "/api/dpdk/unbind": {"success": True}})
     assert out["says"] == [f"Fetching interfaces from {out['url']}..."]
-    assert out["seen"][:2] == ["Unbind from DPDK / Restore to Kernel", "Confirm DPDK unbind"]
+    assert out["seen"][0].startswith("Unbind from DPDK / Restore to Kernel — 127.")
+    assert out["seen"][1] == "Confirm DPDK unbind"
     assert len(out["sent"]) == 1
 
 

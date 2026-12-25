@@ -30,6 +30,8 @@ class Ports:
         self.selected = list(selected)  # "TG 0 - ens1f0" for each port selected there
         self.home = home                # the server of a name without TG, "" if not clear
         self.offline = set(offline)     # the servers that do not answer now, as "0"
+        self._with_dpdk = [f"TG {tg} - {port}" for tg, _, ports in self.servers
+                           for port, state, *_ in ports if state == "DPDK"]
 
     def at_start(self):
         """What a new device gets: the selected ports, or the only one there
@@ -60,6 +62,12 @@ class Ports:
             else:
                 found[canonical_iface_key(name, tg_id=tg or None)] = True
         return list(found), problem
+
+    def not_for_a_device(self, chosen):
+        """Why a device can't be on one of these ports, "" when it can"""
+        taken = [port for port in chosen if port in self._with_dpdk]
+        return taken and (f"DPDK has {taken[0].partition(' - ')[2]}, and a device needs Linux on "
+                          "its port. Choose another port, or unbind the card.") or ""
 
 
 def tg_of(window, server):
@@ -99,7 +107,7 @@ def known_ports(window, of=""):
         ports = []
         for port in map(server.child, range(server.childCount())):
             key, tip = port_key(window, port), port.toolTip(0)
-            state = "down" if tip.endswith(" - Down") else "server offline" if "offline" in tip else ""
+            state = "down" if tip.endswith(" - Down") else "server offline" if "offline" in tip else port.text(1)
             ports.append((key.partition(" - ")[2], state, port.icon(0)))
             its_ports += [key] if port.isSelected() else []
         tg = tg_of(window, server)
@@ -127,14 +135,15 @@ def show_port_too(window, iface):
 class PortField(QLineEdit):
     """Its text is what counts: "TG 0 - ens1f0, TG 0 - ens1f1". The arrow and
     the Down key open the list. `none` and `one_only` are what the user reads
-    without a port, and with several where one is allowed."""
+    without a port, and with several where one is allowed. A stream can use a
+    port that DPDK has, a device can't."""
 
     def __init__(self, text="", ports=None, several=False, tip="",
                  none="Choose the port for the device.",
-                 one_only="A device is on one port only."):
+                 one_only="A device is on one port only.", for_device=True):
         super().__init__(text)
         self.ports, self.several, self._tip = ports or Ports(), several, tip
-        self._none, self._one_only = none, one_only
+        self._none, self._one_only, self._for_device = none, one_only, for_device
         self._as_it_was = "" if several else text
         self._list = None
         self.setPlaceholderText("Choose one or more ports" if several else "Choose the port")
@@ -168,7 +177,9 @@ class PortField(QLineEdit):
         chosen, problem = self.ports.read(text)
         if problem or not chosen:
             return problem or self._none
-        return "" if self.several or len(chosen) == 1 else self._one_only
+        if not self.several and len(chosen) > 1:
+            return self._one_only
+        return self.ports.not_for_a_device(chosen) if self._for_device else ""
 
     def half_typed(self):
         """(the last name, the port it would be) when the user typed only a

@@ -3379,7 +3379,8 @@ class L2EmulationTab(QWidget):
         live = getattr(self._parent_window, "_live_ports", None) or {}
         for ent in (live.get(entry.get("address"))
                     or entry.get("interfaces") or ()):
-            if isinstance(ent, dict):
+            # Linux, and so this tab, can not use a card that DPDK has.
+            if isinstance(ent, dict) and ent.get("status") != "DPDK":
                 name = ent.get("name") or ""
                 now = {"up": ent.get("status") != "down",
                        "speed_mbps": ent.get("speed"),

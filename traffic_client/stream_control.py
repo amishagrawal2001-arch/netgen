@@ -1035,7 +1035,8 @@ class TrafficGenClientStreamControl:
         onto = ports.selected
         if not onto:
             dialog = PastePortDialog(self, len(self.copied_streams), ports, "stream", several=True,
-                                     none="Choose the port that sends the stream.")
+                                     none="Choose the port that sends the stream.",
+                                     for_device=False)
             if dialog.exec_() != QDialog.Accepted:
                 return
             onto = dialog.chosen()

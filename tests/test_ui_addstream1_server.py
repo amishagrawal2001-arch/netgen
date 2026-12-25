@@ -56,7 +56,7 @@ def test_the_answer_says_what_could_not_start(api, monkeypatch):
     status, said = api("start", {"streams": {"ngt0": [stream(n) for n in "abc"]}})
     assert status == 409
     assert [s["stream_id"] for s in said["started_streams"]] == ["a", "b"]
-    assert [s["stream_id"] for s in said["not_started"]] == ["c"]
+    assert [s["stream_id"] for s in said["refused_streams"]] == ["c"]
     assert "c: 2 streams send already" in said["error"]
 
 
@@ -74,7 +74,7 @@ def test_an_rdma_stream_between_others(api, monkeypatch, works):
     assert status == (200 if works else 409)
     if not works:
         assert said["error"] == "r: no RDMA card"
-        assert said["not_started"][0]["stream_id"] == "r"
+        assert said["refused_streams"][0]["stream_id"] == "r"
 
 
 @pytest.mark.parametrize("rx_port", ["Same as TX Port", "TG 0 - Port: ngt0", "ngt0", None])

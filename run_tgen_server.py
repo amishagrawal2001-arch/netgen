@@ -1335,20 +1335,34 @@ def _card_names(pci):
         return []
 
 
-def _remember_kernel_driver(pci, name, driver):
-    """Keep the driver a card had, so unbind can give it back even when
-    the bind itself is not saved."""
-    if not (pci and driver):
-        return
+def _linux_name(text):
+    """The text when it can be the name of a card, else "". Linux allows no
+    space, ":" or "/" in one, so neither a PCI address nor the "(no
+    interface)" that the lists show for a card without a driver is one."""
+    text = str(text or "").strip()
+    return "" if re.search(r"[\s:/]", text) else text
+
+
+def _remember_card(pci, name, driver):
+    """Note the name and the driver of a card, and return them. Unbind gives
+    the driver back; the lists and the streams go by the name. What the card
+    does not have at the moment stays as it was noted before."""
+    card = {"name": next(filter(None, [
+                _linux_name(name), *_card_names(pci),
+                *_names_of_bound_card(pci)]), ""),
+            "kernel_driver": "" if driver in _DPDK_KERNEL_DRIVERS else driver}
     try:
         history = _load_bind_history()
-        if (history.get(pci) or {}).get("kernel_driver"):
-            return
-        history[pci] = {"name": name or "", "kernel_driver": driver,
-                        "bound_at": datetime.now().isoformat()}
-        _save_bind_history(history)
+        old = history.get(pci) or {}
+        card["kernel_driver"] = (card["kernel_driver"]
+                                 or old.get("kernel_driver") or "")
+        if any(card.values()):
+            history[pci] = {**old, **card,
+                            "bound_at": datetime.now().isoformat()}
+            _save_bind_history(history)
     except Exception as exc:
-        logging.warning(f"[DPDK BIND] driver of {pci} not saved: {exc}")
+        logging.warning(f"[DPDK BIND] {pci} not noted: {exc}")
+    return card
 
 
 def _names_of_bound_card(pci):
@@ -1365,7 +1379,67 @@ def _names_of_bound_card(pci):
         names.append((_load_bind_history().get(pci) or {}).get("name"))
     except Exception:
         pass
-    return [n for n in names if n]
+    return [n for n in map(_linux_name, names) if n]
+
+
+def _cards_with_dpdk():
+    """A row for /api/interfaces for each network card that DPDK has. Linux
+    does not list it then, but streams still go by the name it had. A card
+    whose name nobody noted is left out."""
+    from utils.dpdk_bind_safety import held_by_dpdk
+    try:
+        addresses = sorted(os.listdir(_SYS_PCI_DEVICES))
+    except OSError:
+        return []
+    rows = []
+    for pci in addresses:
+        if not held_by_dpdk(pci) or \
+                (_detect_pci_class(pci) or "")[:4] not in ("0200", "0207"):
+            continue
+        names = _names_of_bound_card(pci)
+        if names:
+            # Linux counts nothing here and does not know the link.
+            rows.append({
+                "name": names[0], "status": "DPDK", "dpdk": True, "pci": pci,
+                "operstate": "unknown", "mtu": 0, "speed": 0,
+                "ip_addresses": [], "mac_address": "", "tx": 0, "rx": 0,
+                "sent_bytes": 0, "received_bytes": 0, "errors": 0,
+            })
+    return rows
+
+
+def _why_not_by_linux(stream_data, interface):
+    """Why Linux can't send a stream on a port that DPDK has, or None. It would
+    run and send nothing."""
+    from utils.dpdk_bind_safety import SYS_NET
+    from utils.dpdk_tx_worker import should_use_dpdk
+    from utils.rdma_stream_engine import should_use_rdma
+    if should_use_dpdk(stream_data) or should_use_rdma(stream_data) or \
+            os.path.exists(f"{SYS_NET}/{interface}") or \
+            interface not in [row["name"] for row in _cards_with_dpdk()]:
+        return None
+    return f"DPDK has {interface}. Tick Use DPDK in the stream, or unbind the card."
+
+
+def _refused_stream(stream_data, interface, stream_name):
+    """The entry of "refused_streams" for a stream that cannot start, or None.
+    Sets where the others are received."""
+    why = _why_not_by_linux(stream_data, interface) or _set_receiver(stream_data, interface)
+    if not why:
+        return None
+    logging.warning(f"Stream '{stream_name}' not started on {interface}: {why}")
+    return {"stream_id": stream_data.get("stream_id"), "stream_name": stream_name,
+            "interface": interface, "error": why}
+
+
+def _with_refused(answer, refused):
+    """The answer to a start or a restart, 409 with the streams that did not
+    start and why. The others did."""
+    if not refused:
+        return jsonify(answer), 200
+    answer.pop("message", None)
+    return jsonify({**answer, "refused_streams": refused, "error": "\n".join(
+        f"{row['stream_name']}: {row['error']}" for row in refused)}), 409
 
 
 def _called_from_page():
@@ -1414,10 +1488,10 @@ def _running_work_refusal(work, device_text):
 def _refuse_stop(action, body, work, device_text, every_caller=False):
     """409 answer when a restart, reboot or upgrade should wait, or None.
 
-    By default only the admin page is asked to wait. The desktop client
-    asks its user first and cannot send force: refusing it would leave no
-    way to restart a server whose install hangs. It goes on and finds what
-    was running in the answer.
+    By default only the admin page is asked to wait. A desktop client that
+    does not send "ask" asks its user first and cannot send force: refusing
+    it would leave no way to restart a server whose install hangs. It goes
+    on and finds what was running in the answer.
     """
     if _strict_true(body.get("force", False)):
         return None
@@ -2899,13 +2973,7 @@ def restart_stream():
         return jsonify({"error": "Missing port or stream list"}), 400
 
     interface = port.split("Port:")[-1].strip()
-    restarted_streams = []
-
-    # Before anything ends: what cannot start again goes on as it is.
-    cannot = [f"{stream_data.get('name', 'Unnamed')}: {why}" for stream_data in streams
-              if (why := _set_receiver(stream_data, interface))]
-    if cannot:
-        return jsonify({"error": "\n".join(cannot), "restarted_streams": []}), 409
+    restarted_streams, refused = [], []
 
     # As in Stop, all of them end together: one after another they took longer
     # than the client waits.
@@ -2917,6 +2985,10 @@ def restart_stream():
 
         if not stream_id:
             logging.warning(f"Missing stream_id for stream '{stream_name}'. Skipping.")
+            continue
+        no = _refused_stream(stream_data, interface, stream_name)
+        if no:
+            refused.append(no)      # it runs on as it was
             continue
         to_start.append(stream_data)
 
@@ -2955,11 +3027,11 @@ def restart_stream():
         interface=interface,
         count=len(restarted_streams),
     )
-    return jsonify({
+    return _with_refused({
         "status": "restarted",
         "interface": interface,
         "restarted_streams": restarted_streams
-    })
+    }, refused)
 
 
 
@@ -3187,8 +3259,7 @@ def start_traffic():
         stream_names = [s.get("name") or s.get("protocol_selection", {}).get("name", "Unknown") for s in stream_list]
         logging.info(f"[DEBUG START] Received {len(stream_list)} stream(s) for interface '{interface_label}': {stream_names}")
 
-    started_streams = []
-    not_started = []        # with "error"
+    started_streams, refused = [], []
 
     for interface_label, stream_list in streams.items():
         # Normalize interface name to match stop endpoint normalization
@@ -3232,12 +3303,10 @@ def start_traffic():
             if existing:
                 logging.warning(f"⚠️ Stream '{stream_name}' already running on {interface_name} with ID {stream_id}")
                 continue
-            
-            cannot = _set_receiver(stream_data, interface_name)
-            if cannot:
-                logging.warning(f"⚠️ Stream '{stream_name}' not started: {cannot}")
-                not_started.append({"interface": interface_name, "stream_id": stream_id,
-                                    "stream_name": stream_name, "error": cannot})
+
+            no = _refused_stream(stream_data, interface_name, stream_name)
+            if no:
+                refused.append(no)
                 continue
             flow_tracking = stream_data["flow_tracking_enabled"]
             rx_interface = stream_data["rx_interface"]
@@ -3331,7 +3400,7 @@ def start_traffic():
                         stream_id=rdma_result.get("stream_id") or stream_id,
                         stream_name=stream_name)
                     # Skip the DPDK / Scapy launcher entirely.
-                    (not_started if rdma_result.get("error")
+                    (refused if rdma_result.get("error")
                      else started_streams).append(rdma_result)
                     continue
             except Exception as _exc:
@@ -3509,10 +3578,10 @@ def start_traffic():
                 
                 runs = (result.get("status") == "started" or result.get("error") in (
                     "already-running", "concurrent-start-in-progress"))
-                (started_streams if runs else not_started).append(result)
+                (started_streams if runs else refused).append(result)
             except Exception as e:
                 logging.error(f"❌ Failed to launch stream '{stream_name}' on {interface_name}: {e}")
-                not_started.append({"interface": interface_name, "stream_id": stream_id,
+                refused.append({"interface": interface_name, "stream_id": stream_id,
                                     "stream_name": stream_name, "error": str(e)})
 
     logging.info(f"✅ {len(started_streams)} stream(s) started")
@@ -3521,16 +3590,10 @@ def start_traffic():
         count=len(started_streams),
         streams=started_streams,
     )
-    if not_started:
-        return jsonify({
-            "error": "\n".join(f"{e['stream_name']}: {e['error']}" for e in not_started),
-            "not_started": not_started,
-            "started_streams": started_streams,
-        }), 409
-    return jsonify({
+    return _with_refused({
         "message": "Traffic streams started successfully.",
         "started_streams": started_streams
-    }), 200
+    }, refused)
 
 def _tell_to_end(streams):
     for stream in streams:
@@ -16953,6 +17016,12 @@ def get_interfaces():
                 "errors": errors,
             })
         
+        known = {row["name"] for row in interfaces}
+        for row in _cards_with_dpdk():
+            if row["name"] not in known:
+                known.add(row["name"])
+                interfaces.append(row)
+
         # Also fetch interfaces from FRR containers (VXLAN bridges and VXLAN interfaces)
         try:
             import docker
@@ -20420,8 +20489,10 @@ def dpdk_bind():
         if not pci or ":" not in pci:
             return jsonify({"error": f"Could not determine PCI address for interface {interface}"}), 400
         
-        # The name is gone afterwards, and unbind and the streams go by it.
-        interface = interface or next(iter(_card_names(pci)), "")
+        # Name and driver are gone afterwards, also when the bind fails and
+        # the script can not give the driver back.
+        noted = _remember_card(pci, interface, kernel_drv)
+        interface = noted["name"]
 
         # dpdk_bind.sh expects: bind <PCI> [--force]
         cmd = _maybe_sudo([dpdk_bind_script, "bind", pci])
@@ -20456,33 +20527,16 @@ def dpdk_bind():
         if result.returncode == 0:
             # v0.5.39: persist the bind so it survives reboot.
             # Best-effort — the runtime bind has already succeeded.
-            #
-            # v0.5.53 (audit H3): capture the ORIGINAL kernel
-            # driver BEFORE dpdk_bind.sh swapped it for vfio-pci,
-            # via the bind_history snapshot we just took. The
-            # registry now records original_driver so the unbind
-            # path can restore the right driver after reboot —
-            # without this, /tmp/netgen_admin_bind_history.json
-            # dies on reboot and unbind falls back to a vendor-ID
-            # heuristic that's wrong for i40e/ixgbe.
-            _orig_drv = None
-            try:
-                _hist = _load_bind_history()
-                _orig_drv = (_hist.get(pci) or {}).get("kernel_driver")
-            except Exception:
-                pass
-            if not _orig_drv and kernel_drv not in _DPDK_KERNEL_DRIVERS:
-                _orig_drv = kernel_drv
             if management:
                 # A reboot must give the management card back, so this
                 # bind is not saved, and an older saved one goes too.
-                _remember_kernel_driver(pci, interface, _orig_drv)
                 _dpdk_unpersist_bind(pci)
                 persisted = False
             else:
                 persisted = _dpdk_persist_bind(
-                    pci, "vfio-pci", interface or "",
-                    original_driver=_orig_drv,
+                    pci, "vfio-pci", interface,
+                    # So that unbind still knows it after a reboot.
+                    original_driver=noted["kernel_driver"] or None,
                 )
             _admin_audit("bind", interface or pci, force=force, rc="ok",
                          pci=pci)
@@ -21378,6 +21432,10 @@ def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
         "status": status,
         "kernel_driver": kernel_driver,
         "has_interface": iface is not None,
+        # The name Linux had for a card that DPDK or no driver has now.
+        "former_name": "" if iface or status == "kernel-bound"
+                       else next(iter(_names_of_bound_card(pci)), ""),
+        **_addresses_of(iface),
         # None when the model is not in our list; the vendor is shown then.
         "card_model": _detect_nic_model(pci),
         "pci_class": _cls,
@@ -21395,6 +21453,21 @@ def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
     row.update(model=row["card_model"], link_state=_link_state(row["link"]),
                speed_mbps=row["link"].get("speed_mbps"))
     return row
+
+
+def _addresses_of(iface):
+    """{"ipv4": [...], "ipv6": [...]} of a card. The fe80 address that every
+    card has by itself is left out."""
+    import socket
+    out = {"ipv4": [], "ipv6": []}
+    for addr in (psutil.net_if_addrs().get(iface, []) if iface else []):
+        address = str(addr.address or "").split("%", 1)[0]
+        if addr.family == socket.AF_INET:
+            out["ipv4"].append(address)
+        elif addr.family == socket.AF_INET6 and \
+                not address.lower().startswith("fe80:"):
+            out["ipv6"].append(address)
+    return out
 
 
 def _link_state(link):
@@ -22591,6 +22664,8 @@ def _report_interfaces(interfaces, cards):
     by_name = {card.get("name"): card for card in cards}
     rows = []
     for row in interfaces:
+        if row.get("dpdk"):
+            continue    # it is among the cards
         card = by_name.pop(row.get("name"), None) or {}
         rows.append({**row,
                      "driver": card.get("driver"),
@@ -32119,6 +32194,8 @@ def system_reboot():
                         Default 5 so the HTTP 200 response gets
                         back to the client before /sbin/reboot
                         tears the network down.
+      {"ask": true}    — answer 409 instead while streams, devices
+                        or an install run; {"force": true} goes on.
 
     Returns:
       {"ok": true, "delay_s": <int>, "reboot_at_unix": <int>,
@@ -32143,9 +32220,11 @@ def system_reboot():
         except (TypeError, ValueError):
             delay_s = 5
         work, busy = _running_work(), _busy()
+        # "ask": this caller shows the refusal and can send force.
         refused = _refuse_stop(
             "reboot", data, work,
-            "goes down" if work["devices"] == 1 else "go down")
+            "goes down" if work["devices"] == 1 else "go down",
+            every_caller=_strict_true(data.get("ask", False)))
         if refused:
             return refused
         # Single-shot detached subprocess. Mirrors the

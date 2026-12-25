@@ -253,8 +253,10 @@ def test_what_could_not_start_is_said_in_words():
     out = run("""
 left("TG 0 - ens1f0np0"); add(ipv4); w.start_stream(); pump(.2); say(boxes=BOXES)
 """, """
-SERVERS[0].answers["/api/traffic/start"] = (409, {
-    "error": "Stream_1: ens1f0np0 is in use", "started_streams": [], "not_started": []})
+SERVERS[0].answers["/api/traffic/start"] = lambda r: (409, {
+    "error": "", "started_streams": [], "refused_streams": [
+        {"stream_id": s["stream_id"], "error": "ens1f0np0 is in use"}
+        for rows in r.body["streams"].values() for s in rows]})
 """)
     (_, _, text), = out["boxes"]
     assert "Stream_1: ens1f0np0 is in use" in text

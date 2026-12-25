@@ -214,7 +214,7 @@ class TrafficGeneratorClient(
                 except Exception:
                     return None
             self.dpdk_chip = DpdkReadinessChip(_resolve_url, parent=self)
-            # v0.3.11: click the chip to open Make DPDK Ready. The
+            # v0.3.11: click the chip to open Setup DPDK. The
             # chip exposes a `clicked` signal so red/amber operators
             # can fix the issue without hunting through Tools→DPDK.
             try:
@@ -915,7 +915,15 @@ class TrafficGeneratorClient(
 
         # Unsaved work: Save, Discard or Cancel. Cancel, and a save that
         # does not work, keep the client open.
-        if not self._ask_about_unsaved():
+        agreed = getattr(self, "_quit_was_agreed", False)
+        self._quit_was_agreed = False
+        if not agreed and not self._ask_about_unsaved():
+            event.ignore()
+            return
+
+        # A flow of a Blast a Flow window would go on at line rate with
+        # nobody to stop it. The window closes again when it has ended.
+        if not self.end_blast_flows_to_quit():
             event.ignore()
             return
 
@@ -1518,7 +1526,7 @@ class TrafficGeneratorClient(
 
         # v0.5.18: menu restructured from 10 flat items into 3 tiers
         # (primary / diagnostics / advanced). Pre-v0.5.18 the menu had
-        # Quick Start Wizard + Make DPDK Ready as separate top-level
+        # Quick Start Wizard + Setup DPDK as separate top-level
         # items + 5 atomic actions cluttering the bottom — operator
         # confusion about which to pick was operator-reported. After:
         #
@@ -1552,8 +1560,8 @@ class TrafficGeneratorClient(
         dpdk_blast_flow_action = QAction("Blast a Flow...", self)
         dpdk_blast_flow_action.setToolTip(
             "Demo / smoke-test. Makes DPDK ready, then starts a "
-            "64-byte UDP flow at line rate on the bound NIC. One "
-            "click from a fresh server to packets flying. The "
+            "flow of 1500-byte UDP packets at line rate on the card "
+            "that you choose. The "
             "flow is ephemeral (server-side only, not in the "
             "Streams tab); the dialog has a Stop button."
         )
@@ -1569,7 +1577,7 @@ class TrafficGeneratorClient(
         dpdk_diagnostics_action.setToolTip(
             "Read-only DPDK status + verify. Two tabs:\n"
             "  • Status — what's installed (libdpdk / IOMMU / VFIO / "
-            "hugepages / per-NIC binding)\n"
+            "hugepages) and what each card needs\n"
             "  • Verify — check that DPDK binaries, drivers, and "
             "tx_worker are present and functional\n\n"
             "Doesn't change anything. Use Setup DPDK to fix issues."
@@ -1624,7 +1632,7 @@ class TrafficGeneratorClient(
         # MakeDpdkReadyDialog's inline prompt added in v0.5.15).
         # Two parallel entry points were a UX trap: operators ran
         # them standalone, IOMMU edited GRUB but didn't prompt for
-        # reboot, then Make DPDK Ready couldn't tell if the manual
+        # reboot, then Setup DPDK couldn't tell if the manual
         # IOMMU run had been completed → orchestrator misreported
         # IOMMU state. Removing them eliminates the divergence.
         #
@@ -1638,8 +1646,8 @@ class TrafficGeneratorClient(
         dpdk_load_modules_action.setToolTip(
             "modprobe vfio, vfio-pci, and vfio_iommu_type1 on the selected server. "
             "Useful when IOMMU is configured but kernel modules aren't loaded after "
-            "a fresh boot (e.g., custom kernel without auto-load rules). Make DPDK "
-            "Ready also runs this as part of Step 8."
+            "a fresh boot (e.g., custom kernel without auto-load rules). ★ Setup "
+            "DPDK also runs this when a card needs it."
         )
         dpdk_load_modules_action.triggered.connect(self.load_vfio_modules)
         dpdk_advanced_menu.addAction(dpdk_load_modules_action)

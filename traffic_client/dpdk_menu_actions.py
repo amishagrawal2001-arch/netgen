@@ -11,7 +11,9 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QFont
 from utils.dpdk_bind_safety import DPDK_DRIVERS
-from utils.dpdk_orchestrator import is_nvidia_card, with_true_iommu
+from utils.dpdk_orchestrator import (
+    is_management_card, is_nvidia_card, with_true_iommu,
+)
 from utils.server_errors import body_reason
 
 logger = logging.getLogger(__name__)
@@ -21,7 +23,7 @@ logger = logging.getLogger(__name__)
 # v0.5.18: shared in-process TTL cache for /api/dpdk/status.
 #
 # Multiple GUI surfaces (the readiness chip in the status bar polled
-# every 30s, the Make DPDK Ready survey, the Diagnostics dialog) all
+# every 30s, the Setup DPDK survey, the Diagnostics dialog) all
 # hit this endpoint within seconds of each other when the operator
 # clicks around. A 30s TTL serves repeats instantly + cuts ~500ms
 # off each dialog open.
@@ -208,59 +210,43 @@ class TrafficGenClientDPDKMenuActions():
         return f"{address} did not answer.\n\n{short_error(err)}."
 
     def show_dpdk_make_ready_dialog(self):
-        """v0.3.11: launch the 'Make DPDK Ready' orchestrator dialog.
+        """v0.3.11: launch the 'Setup DPDK' orchestrator dialog.
 
         Pulls the current server URL from the selected TG, opens the
         dialog, and lets it drive the survey → plan → run → bind
-        sequence. Single-server only for v1 — pops a warning if
-        multiple servers are selected so the operator can pick
-        which one to remediate.
+        sequence. One server at a time.
         """
-        servers = self._get_selected_servers()
-        if not servers:
-            QMessageBox.information(
-                self, "Make DPDK Ready",
-                "Select a server (TG) in the server tree first, "
-                "then open the dialog.",
-            )
-            return
-        if len(servers) > 1:
-            # Multi-server orchestration is post-v0.3.11 — for now
-            # nudge the operator to pick one. The dialog runs against
-            # a single server URL at a time.
-            QMessageBox.information(
-                self, "Make DPDK Ready",
-                "Multiple servers selected. Make DPDK Ready operates "
-                "on one server at a time — please select a single "
-                "TG in the server tree and try again.",
-            )
-            return
-        server = servers[0]
-        server_url = server.get("address") if isinstance(server, dict) else server
+        server, server_url = self._resolve_single_server_for_dpdk("Setup DPDK")
         if not server_url:
-            QMessageBox.warning(
-                self, "Make DPDK Ready",
-                "Could not resolve the selected server's URL.",
-            )
             return
-
         # Honour an explicit management_iface field if the operator
         # set one on the server dict; otherwise leave None and let
         # the bind picker show every NIC.
-        mgmt_iface = None
-        if isinstance(server, dict):
-            mgmt_iface = server.get("management_iface")
-
+        mgmt_iface = (
+            server.get("management_iface") if isinstance(server, dict)
+            else None
+        )
         from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
         dlg = MakeDpdkReadyDialog(
-            server_url, management_iface=mgmt_iface, parent=self,
+            server_url, management_iface=mgmt_iface,
+            selected_iface=self._port_selected_on(server_url), parent=self,
         )
         dlg.exec_()
+
+    def _port_selected_on(self, server_url):
+        """The port of this server that is selected in the tree, if it is
+        only one: the DPDK windows propose it as the card."""
+        tree = getattr(self, "server_tree", None)
+        ports = [i.text(0).lstrip("• ").strip()
+                 for i in (tree.selectedItems() if tree is not None else ())
+                 if i.parent() is not None
+                 and i.parent().text(1) == server_url]
+        return ports[0] if len(ports) == 1 else None
 
     def show_dpdk_blast_flow_dialog(self):
         """v0.3.11 Phase 3: 'Blast a Flow' demo orchestrator.
 
-        Same single-server / NIC-picker plumbing as Make DPDK Ready,
+        Same single-server / NIC-picker plumbing as Setup DPDK,
         plus a sample 1500 B UDP line-rate flow that starts the
         instant binding succeeds.
 
@@ -284,7 +270,8 @@ class TrafficGenClientDPDKMenuActions():
         )
         from widgets.dpdk_blast_flow_dialog import DpdkBlastFlowDialog
         dlg = DpdkBlastFlowDialog(
-            server_url, management_iface=mgmt_iface, parent=self,
+            server_url, management_iface=mgmt_iface,
+            selected_iface=self._port_selected_on(server_url), parent=self,
         )
         # Per-instance attribute (not class-level) — the list is
         # created lazily on first call so existing call sites need
@@ -309,17 +296,19 @@ class TrafficGenClientDPDKMenuActions():
                 )
             except Exception:
                 pass  # geometry not available pre-show; skip silently
-        # Same-NIC guard: tell the new dialog about siblings'
-        # already-claimed ifaces so it can warn before starting a
+        # Same-NIC guard: tell the new dialog about the flows of its
+        # siblings so it can warn before starting a
         # second tx_worker on the same NIC. Wired via the dialog's
         # claimed-iface lookup hook so the dialog stays decoupled
         # from the host's class shape.
         dlg.set_sibling_iface_provider(
             lambda excluding=dlg: {
-                d._active_iface for d in self._blast_dialogs
-                if d is not excluding and getattr(d, "_active_iface", None)
+                (flow["server"], flow["interface"])
+                for flow in self.blast_flows(excluding)
             }
         )
+        # Stop All stops this flow too, so its button must know about it.
+        dlg.flow_changed.connect(self._blast_flows_changed)
         self._blast_dialogs.append(dlg)
         # Prune on close so a long session doesn't grow the list
         # forever. Using a closure that captures the dialog by ref
@@ -333,6 +322,128 @@ class TrafficGenClientDPDKMenuActions():
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+
+    # ---------- flows that only a Blast a Flow window knows ----------
+
+    def blast_flows(self, excluding=None):
+        """The flows of the open Blast a Flow windows, and those that could
+        not be stopped yet when their window was closed."""
+        flows = [d.running_flow() for d in getattr(self, "_blast_dialogs", ())
+                 if d is not excluding]
+        return ([f for f in flows if f]
+                + list(getattr(self, "_blast_flows_left", {}).values()))
+
+    def _blast_flows_changed(self):
+        refresh = getattr(self, "update_all_streams_toggle_ui", None)
+        if refresh is not None:
+            refresh()
+
+    def stop_blast_flows(self):
+        """For Stop All: these flows have no row in the table of streams."""
+        for window in list(getattr(self, "_blast_dialogs", ())):
+            window._on_stop_flow()
+        for flow in list(getattr(self, "_blast_flows_left", {}).values()):
+            self.stop_blast_flow(flow)
+
+    def forget_blast_flows(self, server_address):
+        """This server is removed from the client. What runs there goes on,
+        and nothing here waits for it any more."""
+        left = getattr(self, "_blast_flows_left", {})
+        for key, flow in list(left.items()):
+            if flow["server"] == server_address.rstrip("/"):
+                del left[key]
+        self._blast_flows_changed()
+
+    def stop_blast_flow(self, flow, starting=None):
+        """Stop the flow of a Blast a Flow window that is closed, and say so
+        when that does not work."""
+        from widgets.dpdk_blast_flow_dialog import stop_flow
+        if not hasattr(self, "_blast_flows_left"):
+            self._blast_flows_left, self._blast_stops = {}, set()
+        key = flow["stream_id"]
+        self._blast_flows_left[key] = flow
+        flow["told"] = False
+        if key in self._blast_stops:
+            return          # on its way
+        self._blast_stops.add(key)
+
+        def then(error):
+            self._blast_stops.discard(key)
+            flow["error"] = short_error(error)
+            if not error:
+                self._blast_flows_left.pop(key, None)
+            self._blast_flows_changed()
+            if getattr(self, "_quits_after_flows", None) is not None:
+                self._go_on_quitting()
+            elif error:
+                self._tell_flow_runs(flow)
+        stop_flow(flow, then, starting)
+
+    def _tell_flow_runs(self, flow):
+        from widgets.dpdk_cards import host_of
+        box = QMessageBox(
+            QMessageBox.Warning, "The Flow Still Runs",
+            f"The flow on {flow['interface']} of {host_of(flow['server'])} "
+            f"still runs.", QMessageBox.Close, self)
+        box.setInformativeText(f"It could not be stopped: {flow['error']}")
+        again = box.addButton("Stop It Now", QMessageBox.AcceptRole)
+        again.clicked.connect(lambda: self.stop_blast_flow(flow))
+
+        def closed(_result):
+            if box.clickedButton() is not again:
+                flow["told"] = True     # it must not keep Start All away
+                self._blast_flows_changed()
+        box.finished.connect(closed)
+        box.setModal(False)     # the work in the window goes on
+        box.setAttribute(Qt.WA_DeleteOnClose)
+        box.show()
+
+    def end_blast_flows_to_quit(self):
+        """For closeEvent. True when no flow of a Blast a Flow window runs.
+        Else they are stopped, and the window is closed again after that."""
+        if getattr(self, "_quits_after_flows", None) is not None:
+            return False            # it waits already
+        for window in list(getattr(self, "_blast_dialogs", ())):
+            if window.running_flow():
+                window.reject()     # hands its flow to stop_blast_flow
+        flows = self.blast_flows()
+        agreed = getattr(self, "_quits_with_flows", False)
+        self._quits_with_flows = False
+        if not flows or agreed:
+            return True
+        where = ", ".join(sorted({f["interface"] for f in flows}))
+        waits = self._make_dpdk_progress(
+            "Quit", f"Stopping the flow on {where}…", "Don't Quit")
+        self._quits_after_flows = waits
+
+        def stay():
+            self._quits_after_flows = None
+        waits.canceled.connect(stay)
+        for flow in flows:
+            self.stop_blast_flow(flow)
+        return False
+
+    def _go_on_quitting(self):
+        """A flow has stopped or could not be stopped, and the window waits
+        for that to close."""
+        if self._blast_stops:
+            return                  # the others have not answered yet
+        waits, self._quits_after_flows = self._quits_after_flows, None
+        waits.blockSignals(True)
+        waits.close()
+        left = list(self._blast_flows_left.values())
+        if left:
+            from widgets.dpdk_cards import ask, host_of
+            if not ask(self, "Quit", "The flow on " + ", ".join(
+                    f"{f['interface']} of {host_of(f['server'])}" for f in left)
+                    + " still runs.",
+                    f"It could not be stopped: {left[0]['error']}\n\nIt goes on "
+                    f"on the server when you quit. Stop All tries again to "
+                    f"stop it.", "Quit Anyway", "Don't Quit"):
+                return
+            self._quits_with_flows = True
+        self._quit_was_agreed = True        # nothing is asked again
+        self.close()
 
     def show_dpdk_quick_start_wizard(self):
         """v0.3.11 Phase 4: multi-step QWizard for first-timers.
@@ -352,7 +463,8 @@ class TrafficGenClientDPDKMenuActions():
         )
         from widgets.dpdk_quick_start_wizard import DpdkQuickStartWizard
         wiz = DpdkQuickStartWizard(
-            server_url, management_iface=mgmt_iface, parent=self,
+            server_url, management_iface=mgmt_iface,
+            selected_iface=self._port_selected_on(server_url), parent=self,
         )
         wiz.exec_()
 
@@ -429,6 +541,7 @@ class TrafficGenClientDPDKMenuActions():
         # Build the dialog up-front with a "Loading..." placeholder per server.
         # Each server's status arrives via an async worker that updates its row in place.
         from datetime import datetime
+        from widgets.dpdk_cards import color
         dialog = QDialog(self)
         dialog.servers = selected_servers
         dialog.setWindowTitle("DPDK Status")
@@ -438,7 +551,7 @@ class TrafficGenClientDPDKMenuActions():
         # Top: refresh + last-updated label so the user knows whether data is fresh.
         header_row = QHBoxLayout()
         last_updated_label = QLabel("Loading...")
-        last_updated_label.setStyleSheet("color: #6b7280; font-size: 10px;")
+        last_updated_label.setStyleSheet("font-size: 10px;")
         header_row.addWidget(last_updated_label)
         header_row.addStretch()
         refresh_btn = QPushButton("Refresh")
@@ -515,7 +628,7 @@ class TrafficGenClientDPDKMenuActions():
 
             if err:
                 text_edit.setPlainText(f"Error: {err}")
-                row["label"].setStyleSheet("font-weight: bold; font-size: 12px; color: red;")
+                row["label"].setStyleSheet(f"font-weight: bold; font-size: 12px; color: {color('bad', dialog)};")
                 return
             if data is None or data.get("_status_code") != 200:
                 code = data.get("_status_code") if data else "?"
@@ -536,8 +649,8 @@ class TrafficGenClientDPDKMenuActions():
                     else "IOMMU is off. For cards from Intel, Broadcom or "
                          "AMD, enable in GRUB:")
                 warning_label.setStyleSheet(
-                    "color: red; font-weight: bold;" if needed
-                    else "color: #475569;")
+                    f"color: {color('bad', dialog)}; font-weight: bold;"
+                    if needed else "")
                 warning_layout.addWidget(warning_label)
                 params_label = QLabel("intel_iommu=on iommu=pt")
                 params_label.setFont(QFont("Courier"))
@@ -579,8 +692,8 @@ class TrafficGenClientDPDKMenuActions():
                     else "VFIO modules are not loaded. Only cards from Intel, "
                          "Broadcom or AMD need them.")
                 warning_label.setStyleSheet(
-                    "color: orange; font-weight: bold; font-size: 11px;"
-                    if needed else "color: #475569; font-size: 11px;")
+                    f"color: {color('warn', dialog)}; font-weight: bold; font-size: 11px;"
+                    if needed else "font-size: 11px;")
                 warning_layout.addWidget(warning_label)
                 
                 # Read More button
@@ -595,13 +708,13 @@ class TrafficGenClientDPDKMenuActions():
                 
                 # Manual command instructions
                 manual_label = QLabel("Manual command (SSH to server):")
-                manual_label.setStyleSheet("font-size: 10px; color: #666;")
+                manual_label.setStyleSheet("font-size: 10px;")
                 modules_layout.addWidget(manual_label)
                 
                 # Command text with copy button
                 command_layout = QHBoxLayout()
                 command_text = QLabel("sudo modprobe vfio && sudo modprobe vfio-pci")
-                command_text.setStyleSheet("font-family: 'Courier New', monospace; font-size: 10px; background-color: #f3f4f6; padding: 5px; border: 1px solid #d1d5db; border-radius: 3px;")
+                command_text.setStyleSheet("font-family: 'Courier New', monospace; font-size: 10px; color: #111827; background-color: #f3f4f6; padding: 5px; border: 1px solid #d1d5db; border-radius: 3px;")
                 command_text.setWordWrap(False)
                 command_layout.addWidget(command_text)
                 
@@ -617,7 +730,7 @@ class TrafficGenClientDPDKMenuActions():
                 # Load Modules button
                 button_layout = QHBoxLayout()
                 load_label = QLabel("Or load modules automatically:")
-                load_label.setStyleSheet("font-size: 10px; color: #666;")
+                load_label.setStyleSheet("font-size: 10px;")
                 button_layout.addWidget(load_label)
                 
                 load_modules_button = QPushButton("[LOAD MODULES]")
@@ -644,7 +757,7 @@ class TrafficGenClientDPDKMenuActions():
                 server_obj = row["server"]
                 unbind_header = QLabel("Bound to DPDK (vfio-pci):")
                 unbind_header.setStyleSheet(
-                    "color: #475569; font-size: 11px; font-weight: 600; "
+                    "font-size: 11px; font-weight: 600; "
                     "margin-top: 4px;"
                 )
                 action_layout.addWidget(unbind_header)
@@ -656,7 +769,7 @@ class TrafficGenClientDPDKMenuActions():
                     iface_row_layout = QHBoxLayout()
                     iface_lbl = QLabel(
                         f"  • {iface_name}  "
-                        f"<span style='color:#6b7280;font-size:10px;'>"
+                        f"<span style='font-size:10px;'>"
                         f"{iface.get('pci', '')}</span>"
                     )
                     iface_lbl.setTextFormat(Qt.RichText)
@@ -701,7 +814,7 @@ class TrafficGenClientDPDKMenuActions():
             server = row["server"]
             if not server.get("online", True):
                 row["text_edit"].setPlainText("Server is offline or unreachable.")
-                row["label"].setStyleSheet("font-weight: bold; font-size: 12px; color: red;")
+                row["label"].setStyleSheet(f"font-weight: bold; font-size: 12px; color: {color('bad', dialog)};")
                 return
             row["text_edit"].setPlainText("Loading...")
             _clear_action_layout(row["action_layout"])
@@ -749,7 +862,7 @@ class TrafficGenClientDPDKMenuActions():
         
         # Title
         title_label = QLabel("What is VFIO?")
-        title_label.setStyleSheet("font-size: 16px; font-weight: bold; color: #1e40af; margin-bottom: 10px;")
+        title_label.setStyleSheet("font-size: 16px; font-weight: bold; margin-bottom: 10px;")
         layout.addWidget(title_label)
         
         # Scrollable content area
@@ -762,7 +875,7 @@ class TrafficGenClientDPDKMenuActions():
         
         # What is VFIO section
         what_label = QLabel("What is VFIO?")
-        what_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #374151; margin-top: 10px;")
+        what_label.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 10px;")
         content_layout.addWidget(what_label)
         
         what_text = QLabel(
@@ -773,12 +886,12 @@ class TrafficGenClientDPDKMenuActions():
             "• Flexibility: Supports virtualization and user-space drivers like DPDK"
         )
         what_text.setWordWrap(True)
-        what_text.setStyleSheet("font-size: 11px; color: #4b5563; line-height: 1.5; margin-bottom: 15px;")
+        what_text.setStyleSheet("font-size: 11px; line-height: 1.5; margin-bottom: 15px;")
         content_layout.addWidget(what_text)
         
         # VFIO Modules section
         modules_label = QLabel("VFIO Modules")
-        modules_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #374151; margin-top: 10px;")
+        modules_label.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 10px;")
         content_layout.addWidget(modules_label)
         
         modules_text = QLabel(
@@ -793,12 +906,12 @@ class TrafficGenClientDPDKMenuActions():
             "   • Required for DPDK to bind NICs to user-space"
         )
         modules_text.setWordWrap(True)
-        modules_text.setStyleSheet("font-size: 11px; color: #4b5563; line-height: 1.5; font-family: 'Courier New', monospace; margin-bottom: 15px;")
+        modules_text.setStyleSheet("font-size: 11px; line-height: 1.5; font-family: 'Courier New', monospace; margin-bottom: 15px;")
         content_layout.addWidget(modules_text)
         
         # Why VFIO for DPDK section
         why_label = QLabel("Why VFIO for DPDK?")
-        why_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #374151; margin-top: 10px;")
+        why_label.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 10px;")
         content_layout.addWidget(why_label)
         
         why_text = QLabel(
@@ -813,12 +926,12 @@ class TrafficGenClientDPDKMenuActions():
             "• Bypassing kernel overhead"
         )
         why_text.setWordWrap(True)
-        why_text.setStyleSheet("font-size: 11px; color: #4b5563; line-height: 1.5; margin-bottom: 15px;")
+        why_text.setStyleSheet("font-size: 11px; line-height: 1.5; margin-bottom: 15px;")
         content_layout.addWidget(why_text)
         
         # Requirements section
         req_label = QLabel("Requirements")
-        req_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #374151; margin-top: 10px;")
+        req_label.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 10px;")
         content_layout.addWidget(req_label)
         
         req_text = QLabel(
@@ -834,12 +947,12 @@ class TrafficGenClientDPDKMenuActions():
             "   • Bind to vfio-pci driver"
         )
         req_text.setWordWrap(True)
-        req_text.setStyleSheet("font-size: 11px; color: #4b5563; line-height: 1.5; margin-bottom: 15px;")
+        req_text.setStyleSheet("font-size: 11px; line-height: 1.5; margin-bottom: 15px;")
         content_layout.addWidget(req_text)
         
         # Note about Mellanox
         note_label = QLabel("Note: Mellanox/NVIDIA NICs")
-        note_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #374151; margin-top: 10px;")
+        note_label.setStyleSheet("font-size: 14px; font-weight: bold; margin-top: 10px;")
         content_layout.addWidget(note_label)
         
         note_text = QLabel(
@@ -850,7 +963,7 @@ class TrafficGenClientDPDKMenuActions():
             "For Broadcom, Intel, and AMD NICs, VFIO is typically required."
         )
         note_text.setWordWrap(True)
-        note_text.setStyleSheet("font-size: 11px; color: #4b5563; line-height: 1.5; margin-bottom: 15px;")
+        note_text.setStyleSheet("font-size: 11px; line-height: 1.5; margin-bottom: 15px;")
         content_layout.addWidget(note_text)
         
         content_layout.addStretch()
@@ -998,7 +1111,7 @@ class TrafficGenClientDPDKMenuActions():
             "Checking DPDK Status", f"Checking IOMMU and interfaces on {address}..."
         )
 
-        status_worker = _DpdkApiWorker("GET", f"{address}/api/dpdk/status", timeout=3)
+        status_worker = _DpdkApiWorker("GET", f"{address}/api/dpdk/status", timeout=10)
         self._track_dpdk_worker(status_worker)
 
         def on_status(data, err):
@@ -1032,7 +1145,7 @@ class TrafficGenClientDPDKMenuActions():
 
             # IOMMU is on — fetch bindable interfaces (still async).
             progress.setLabelText(f"Fetching interfaces from {address}...")
-            ifaces_worker = _DpdkApiWorker("GET", f"{address}/api/dpdk/interfaces", timeout=3)
+            ifaces_worker = _DpdkApiWorker("GET", f"{address}/api/dpdk/interfaces", timeout=10)
             self._track_dpdk_worker(ifaces_worker)
 
             def on_ifaces(idata, ierr):
@@ -1062,7 +1175,8 @@ class TrafficGenClientDPDKMenuActions():
                     )
                     return
 
-                dialog = self._create_interface_selection_dialog(bindable, "Bind Interface to DPDK")
+                dialog = self._create_interface_selection_dialog(
+                    bindable, "Bind Interface to DPDK", address)
                 if dialog.exec() == QDialog.Accepted:
                     selected_interface = dialog.selected_interface
                     if selected_interface:
@@ -1074,9 +1188,17 @@ class TrafficGenClientDPDKMenuActions():
         status_worker.done.connect(on_status)
         status_worker.start()
     
-    def unbind_interface_from_dpdk(self):
-        """Unbind an interface from DPDK or restore unbound interface to kernel driver."""
-        selected_servers = self._get_selected_servers()
+    def unbind_interface_from_dpdk(self, server_url=None):
+        """Unbind an interface from DPDK or restore unbound interface to
+        kernel driver, on ``server_url``, else on the server that is selected
+        in the tree. (The menu sends False.)"""
+        if server_url:
+            selected_servers = [
+                s for s in getattr(self, "server_interfaces", [])
+                if s.get("address") == server_url
+            ][:1] or [{"address": server_url}]
+        else:
+            selected_servers = self._get_selected_servers()
         if not selected_servers:
             QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
             return
@@ -1134,14 +1256,16 @@ class TrafficGenClientDPDKMenuActions():
             
             # Show interface selection dialog with appropriate title
             title = "Unbind from DPDK / Restore to Kernel"
-            dialog = self._create_interface_selection_dialog(all_interfaces, title)
+            dialog = self._create_interface_selection_dialog(
+                all_interfaces, title, address)
             if dialog.exec() == QDialog.Accepted:
                 selected_interface = dialog.selected_interface
                 if selected_interface:
                     self._perform_unbind(address, selected_interface)
 
         self._ask_server("Unbind Interface", f"Fetching interfaces from {address}...",
-                       "GET", f"{address}/api/dpdk/interfaces", on_interfaces)
+                       "GET", f"{address}/api/dpdk/interfaces", on_interfaces,
+                       timeout=10)
     
     def verify_dpdk(self):
         """Verify DPDK installation on selected server(s) — async."""
@@ -1292,7 +1416,7 @@ class TrafficGenClientDPDKMenuActions():
             f"These modules are required for DPDK to bind NICs to vfio-pci driver."
         )
         info_label.setWordWrap(True)
-        info_label.setStyleSheet("color: blue; font-style: italic; padding: 5px;")
+        info_label.setStyleSheet("font-style: italic; padding: 5px;")
         layout.addWidget(info_label)
         
         # Read More button
@@ -1424,10 +1548,12 @@ class TrafficGenClientDPDKMenuActions():
         
         return servers
     
-    def _create_interface_selection_dialog(self, interfaces, title):
+    def _create_interface_selection_dialog(self, interfaces, title, server_address=""):
         """Create a dialog for selecting an interface."""
+        from widgets.dpdk_cards import card_facts, host_of
         dialog = QDialog(self)
-        dialog.setWindowTitle(title)
+        host = host_of(server_address)
+        dialog.setWindowTitle(f"{title} — {host}" if host else title)
         dialog.setGeometry(300, 300, 750, 500)
         
         layout = QVBoxLayout(dialog)
@@ -1439,7 +1565,7 @@ class TrafficGenClientDPDKMenuActions():
         if "Unbind" in title or "Restore" in title:
             info_label = QLabel()
             info_label.setWordWrap(True)
-            info_label.setStyleSheet("color: blue; font-style: italic; padding: 5px;")
+            info_label.setStyleSheet("font-style: italic; padding: 5px;")
             info_label.setText(
                 "• DPDK-bound interfaces: Will be unbound and restored to kernel driver (interface will appear in 'ip link show')\n"
                 "• Unbound interfaces: Will be restored to kernel driver (interface will appear in 'ip link show')"
@@ -1448,16 +1574,20 @@ class TrafficGenClientDPDKMenuActions():
         elif "Bind" in title:
             info_label = QLabel()
             info_label.setWordWrap(True)
-            info_label.setStyleSheet("color: blue; font-style: italic; padding: 5px;")
+            info_label.setStyleSheet("font-style: italic; padding: 5px;")
             info_label.setText(
                 "• Selected interface will be bound to DPDK (vfio-pci)\n"
-                "• Interface will disappear from 'ip link show' (bound to DPDK for high-speed packet generation)"
+                "• Interface will disappear from 'ip link show' (bound to DPDK for high-speed packet generation)\n"
+                "• This stays so after a reboot. “Unbind Interface” gives it back to Linux"
             )
             layout.addWidget(info_label)
         
         list_widget = QListWidget()
         for iface in interfaces:
-            name = iface.get('name', 'N/A')
+            # The name that a bound card had in Linux, when it is known.
+            name = iface.get('former_name') or iface.get('name', 'N/A')
+            if is_management_card(iface):
+                name += "  — MGMT, it keeps the server reachable"
             pci = iface.get('pci', 'N/A')
             driver = iface.get('driver', 'N/A')
             vendor = iface.get('vendor', 'N/A')
@@ -1489,6 +1619,7 @@ class TrafficGenClientDPDKMenuActions():
             item_text += f"\n  PCI: {pci}, Current Driver: {driver}, Vendor: {vendor}"
             if kernel_driver and (status == 'unbound' or driver in ['unknown', '']):
                 item_text += f", Restore to: {kernel_driver}"
+            item_text += "".join(f", {fact}" for fact in card_facts(iface))
             
             item = QListWidgetItem(item_text)
             item.setData(Qt.UserRole, iface)
@@ -1498,6 +1629,9 @@ class TrafficGenClientDPDKMenuActions():
         
         button_layout = QHBoxLayout()
         ok_button = QPushButton("OK")
+        ok_button.setEnabled(False)     # until a row is chosen
+        list_widget.itemSelectionChanged.connect(
+            lambda: ok_button.setEnabled(bool(list_widget.selectedItems())))
         ok_button.clicked.connect(dialog.accept)
         cancel_button = QPushButton("Cancel")
         cancel_button.clicked.connect(dialog.reject)
@@ -1529,7 +1663,7 @@ class TrafficGenClientDPDKMenuActions():
         # Info label
         info_label = QLabel("Hugepages are required for DPDK packet generation.\nThey provide high-performance memory allocation for packet buffers.")
         info_label.setWordWrap(True)
-        info_label.setStyleSheet("color: blue; font-style: italic; padding: 5px;")
+        info_label.setStyleSheet("font-style: italic; padding: 5px;")
         layout.addWidget(info_label)
         
         label = QLabel("Number of 2MB hugepages:")
@@ -1552,7 +1686,7 @@ class TrafficGenClientDPDKMenuActions():
                 memory_label.setText("Memory allocation: Invalid number")
         
         memory_label = QLabel("Memory allocation: 8.0 GB (4096 pages × 2MB)")
-        memory_label.setStyleSheet("color: green; font-weight: bold;")
+        memory_label.setStyleSheet("font-weight: bold;")
         layout.addWidget(memory_label)
         
         combo.currentTextChanged.connect(update_memory_info)
@@ -1565,7 +1699,7 @@ class TrafficGenClientDPDKMenuActions():
             "  • Multiple instances: 8192+ pages (16GB+)"
         )
         recommendations.setWordWrap(True)
-        recommendations.setStyleSheet("color: #666; font-size: 10pt; padding: 5px;")
+        recommendations.setStyleSheet("font-size: 10pt; padding: 5px;")
         layout.addWidget(recommendations)
         
         # Read More button
@@ -1751,7 +1885,8 @@ If DPDK still fails:
             "All active connections and streams will be interrupted."
         )
         warning_label.setWordWrap(True)
-        warning_label.setStyleSheet("color: red; font-weight: bold;")
+        from widgets.dpdk_cards import color
+        warning_label.setStyleSheet(f"color: {color('bad', dialog)}; font-weight: bold;")
         layout.addWidget(warning_label)
         
         button_layout = QHBoxLayout()
@@ -1914,11 +2049,11 @@ If DPDK still fails:
             )
     
     def _perform_bind(self, server_address, interface, force=False):
-        """Perform bind operation via API — runs the POST off the GUI thread.
-
-        15s timeouts used to freeze the UI; the work now happens in a worker
-        and the response is dispatched to _handle_bind_result.
-        """
+        """Perform bind operation via API — runs the POST off the GUI thread,
+        and the response is dispatched to _handle_bind_result."""
+        # A card without a driver has no name now, but it had one.
+        interface = {**interface, "name": interface.get("former_name")
+                     or interface.get("name")}
         # Only include PCI if it's a valid bus address; otherwise let server resolve by interface name.
         pci = interface.get('pci', '')
         if pci and pci != 'N/A' and ':' in pci:  # Valid PCI format: 0000:XX:XX.X
@@ -1929,15 +2064,46 @@ If DPDK still fails:
         progress = self._make_dpdk_progress(
             "Binding to DPDK",
             f"Binding {interface.get('name')} to vfio-pci on {server_address}...",
+            "Hide",     # the server goes on with it
         )
         worker = _DpdkApiWorker(
-            "POST", f"{server_address}/api/dpdk/bind", json=payload, timeout=15
+            "POST", f"{server_address}/api/dpdk/bind", json=payload, timeout=60
         )
         self._track_dpdk_worker(worker)
 
         def cb(data, err):
+            if err:
+                # It may be bound all the same: look.
+                look = _DpdkApiWorker(
+                    "GET", f"{server_address}/api/dpdk/interfaces", timeout=10)
+                self._track_dpdk_worker(look)
+                look.done.connect(lambda cards, no: seen(cards, err))
+                look.start()
+                return
             progress.close()
             self._handle_bind_result(server_address, interface, force, data, err)
+
+        def seen(cards, err):
+            progress.close()
+            driver = next(
+                (str(c.get("driver") or "")
+                 for c in (cards or {}).get("interfaces") or []
+                 if pci and c.get("pci") == pci
+                 or c.get("name") == interface.get("name")),
+                None)
+            if driver in DPDK_DRIVERS:
+                self._handle_bind_result(
+                    server_address, interface, force,
+                    {"_status_code": 200, "success": True}, "")
+                return
+            now = ("Its state is not known." if driver is None else
+                   f"It is not bound now (driver {driver or 'none'}). If the "
+                   f"server is still busy with it, look again in some "
+                   f"minutes." if "timed out" in err else
+                   f"It is not bound (driver {driver or 'none'}).")
+            self._handle_bind_result(
+                server_address, interface, force, None,
+                f"{short_error(err)}.\n\n{now}")
 
         worker.done.connect(cb)
         worker.start()
@@ -2037,7 +2203,7 @@ If DPDK still fails:
                 "   lsmod | grep vfio\n"
                 "   sudo modprobe vfio-pci\n\n"
                 "4. Verify device is in an IOMMU group:\n"
-                "   find /sys/kernel/iommu_groups/ -name \"0000:c9:00.0\""
+                f"   find /sys/kernel/iommu_groups/ -name \"{interface.get('pci') or '0000:*'}\""
             )
             QMessageBox.warning(
                 self, "DPDK Binding Failed",
@@ -2111,16 +2277,16 @@ If DPDK still fails:
         # but it WILL kill any DPDK traffic stream currently using
         # this interface, which is the operator's real concern.
         if not is_unbound:
-            display_name = interface_name or pci or "this interface"
+            display_name = (interface.get("former_name") or interface_name
+                            or pci or "this interface")
             confirm = QMessageBox.question(
                 self,
                 "Confirm DPDK unbind",
-                f"Unbind <b>{display_name}</b> from vfio-pci on "
-                f"<code>{server_address}</code>?\n\n"
+                f"Unbind {display_name} from DPDK on {server_address}?\n\n"
                 f"This will:\n"
                 f"  • Stop any DPDK traffic running on this interface\n"
-                f"  • Restore the kernel network driver "
-                f"({kernel_driver or '(auto)'})\n\n"
+                f"  • Give the card back to Linux"
+                f"{f' (driver {kernel_driver})' if kernel_driver else ''}\n\n"
                 f"Continue?",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No,
@@ -2310,7 +2476,18 @@ If DPDK still fails:
         when the modules are loaded, ``afterwards`` always, after the result
         was shown."""
         def answered(data, err):
-            self._show_load_modules_result(server_address, data, err, refresh_callback)
+            if err or data["_status_code"] != 200 or not data.get("success"):
+                tell(data, err)
+                return
+            # What the modules are good for depends on IOMMU.
+            look = _DpdkApiWorker("GET", f"{server_address}/api/dpdk/status", timeout=10)
+            self._track_dpdk_worker(look)
+            look.done.connect(
+                lambda status, _no: tell(data, err, (status or {}).get("iommu_enabled")))
+            look.start()
+
+        def tell(data, err, iommu=None):
+            self._show_load_modules_result(server_address, data, err, refresh_callback, iommu)
             if afterwards:
                 afterwards()
 
@@ -2318,7 +2495,9 @@ If DPDK still fails:
                        "POST", f"{server_address}/api/dpdk/load_modules", answered,
                        timeout=15)
 
-    def _show_load_modules_result(self, server_address, result, err, refresh_callback):
+    def _show_load_modules_result(self, server_address, result, err, refresh_callback,
+                                  iommu=None):
+        """``iommu``: whether it is on, None when that is not known."""
         if err:
             QMessageBox.critical(self, "Error", self._no_answer(server_address, err))
         elif result["_status_code"] != 200 and "success" not in result:
@@ -2332,8 +2511,11 @@ If DPDK still fails:
                 self,
                 "Success",
                 f"VFIO modules loaded successfully on {server_address}:\n\n"
-                f"{', '.join(loaded)}\n\n"
-                f"You can now bind interfaces to DPDK."
+                f"{', '.join(loaded)}"
+                + {None: "",
+                   True: "\n\nYou can now bind interfaces to DPDK.",
+                   False: "\n\nIOMMU is off, so no card can be bound yet: use "
+                          "Tools → DPDK → ★ Setup DPDK."}[iommu]
             )
             # If callback provided, refresh the status
             if refresh_callback:

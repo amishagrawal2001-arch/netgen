@@ -419,6 +419,10 @@ class TrafficGenClientServerSection():
         down_action.triggered.connect(
             lambda: self._set_interface_admin_state(server_addr, iface_name, "down"),
         )
+        if item.text(1) == "DPDK":
+            for action in (up_action, down_action):
+                action.setEnabled(False)
+                action.setToolTip("DPDK has this card. Unbind it first.")
         menu.setToolTipsVisible(True)
         menu.addAction(up_action)
         menu.addAction(down_action)
@@ -2208,6 +2212,9 @@ class TrafficGenClientServerSection():
         name = port_item.text(0)
         icon, state = (("icons/red_dot.png", "Down") if status == "down"
                        else ("icons/green_dot.png", "Up"))
+        if status == "DPDK":    # bound: streams can use it, Linux can not
+            state = "Used by DPDK. Linux cannot use it until you unbind it."
+        port_item.setText(1, status if status == "DPDK" else "")
         if port_item.toolTip(0) == f"{name} - {state}":
             return
         # Scale icon to smaller size (12x12)

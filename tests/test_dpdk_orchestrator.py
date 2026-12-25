@@ -295,7 +295,7 @@ def test_make_ready_dialog_constructs(qapp):
     for the dialog itself to render."""
     from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
     dlg = MakeDpdkReadyDialog("http://stub:5050")
-    assert dlg.windowTitle() == "Make DPDK Ready"
+    assert dlg.windowTitle() == "Setup DPDK"
     # The run button starts disabled — only enabled after the status
     # fetch returns a non-empty plan.
     assert not dlg._run_btn.isEnabled()
@@ -357,7 +357,9 @@ def test_sample_stream_shape():
     the start request."""
     from widgets.dpdk_blast_flow_dialog import _build_sample_stream
     s = _build_sample_stream("TG 1 - eno8303")
-    assert s["name"] == "blast-flow"
+    # Its own name: the server ends a flow of the same name on the card.
+    assert s["name"].startswith("blast-flow-eno8303-")
+    assert s["name"] == s["stream_name"] == s["protocol_selection"]["name"]
     assert s["engine"] == "dpdk"
     assert s["enabled"] is True
     assert s["rx_port"] == "TG 1 - eno8303"
@@ -627,7 +629,7 @@ def test_blast_flow_stats_poll_warns_when_stream_not_in_tracker(qapp):
         ],
     }, "")
     text = dlg._stats_label.text()
-    assert "Stream not in tracker" in text or "not in tracker" in text
+    assert "not in the tracker" in text
 
 
 def test_blast_flow_stop_clears_stats_timer(qapp):
@@ -1126,6 +1128,7 @@ def test_multiple_blast_flow_dialogs_coexist(qapp, monkeypatch):
     in __init__ (the thread races teardown under pytest on macOS
     and crashes the runner — the real-dialog smoke is covered by
     the existing test_blast_flow_dialog_constructs)."""
+    from PyQt5.QtCore import pyqtSignal
     from PyQt5.QtWidgets import QDialog, QWidget
     from traffic_client.dpdk_menu_actions import (
         TrafficGenClientDPDKMenuActions,
@@ -1135,11 +1138,15 @@ def test_multiple_blast_flow_dialogs_coexist(qapp, monkeypatch):
     # survey thread, no DPDK API workers. Implements the public
     # surface the menu handler calls into.
     class _StubBlastDialog(QDialog):
-        def __init__(self, server_url, management_iface=None, parent=None):
+        flow_changed = pyqtSignal()
+
+        def __init__(self, server_url, management_iface=None,
+                     selected_iface=None, parent=None):
             super().__init__(parent)
             self.setWindowTitle("Blast a DPDK Flow [stub]")
             self.server_url = server_url
-            self._active_iface = None
+        def running_flow(self):
+            return None
         def set_sibling_iface_provider(self, provider):
             self._sibling_iface_provider = provider
 
@@ -1183,6 +1190,7 @@ def test_blast_flow_handler_cascades_window_positions(qapp, monkeypatch):
     operator sees one window, doesn't realize others opened.
     Pin that the handler offsets each new dialog from the
     previous so they're visually distinct."""
+    from PyQt5.QtCore import pyqtSignal
     from PyQt5.QtWidgets import QDialog, QWidget
     from traffic_client.dpdk_menu_actions import (
         TrafficGenClientDPDKMenuActions,
@@ -1191,7 +1199,10 @@ def test_blast_flow_handler_cascades_window_positions(qapp, monkeypatch):
     moves = []
 
     class _StubBlastDialog(QDialog):
-        def __init__(self, server_url, management_iface=None, parent=None):
+        flow_changed = pyqtSignal()
+
+        def __init__(self, server_url, management_iface=None,
+                     selected_iface=None, parent=None):
             super().__init__(parent)
             self.server_url = server_url
         def move(self, *args):
@@ -1248,7 +1259,7 @@ def test_blast_flow_dialog_warns_on_iface_already_claimed(qapp, monkeypatch):
     from widgets.dpdk_blast_flow_dialog import DpdkBlastFlowDialog
 
     dlg = DpdkBlastFlowDialog("http://stub:5050")
-    dlg.set_sibling_iface_provider(lambda: {"eth5"})
+    dlg.set_sibling_iface_provider(lambda: {("http://stub:5050", "eth5")})
 
     # Patch the modal to auto-cancel — we just want to verify it
     # was OPENED for the conflicting iface, not that the user
@@ -1256,7 +1267,6 @@ def test_blast_flow_dialog_warns_on_iface_already_claimed(qapp, monkeypatch):
     shown = []
     def _fake_exec(self):
         shown.append(self.text())
-        return QMessageBox.Cancel
     monkeypatch.setattr(QMessageBox, "exec_", _fake_exec)
 
     dlg._on_dpdk_ready("eth5")
@@ -1282,17 +1292,17 @@ def test_blast_flow_dialog_warns_on_iface_already_claimed(qapp, monkeypatch):
 
 
 def test_blast_flow_dialog_proceeds_on_iface_ignore(qapp, monkeypatch):
-    """The conflict warning offers Ignore for the rare case the
-    operator specifically wants to test shared-port contention.
-    Verify Ignore proceeds normally (sets _active_iface)."""
+    """The conflict warning offers Start Anyway for the rare case the
+    operator specifically wants to test shared-port contention."""
     from PyQt5.QtWidgets import QMessageBox
     from widgets.dpdk_blast_flow_dialog import DpdkBlastFlowDialog
 
     dlg = DpdkBlastFlowDialog("http://stub:5050")
-    dlg.set_sibling_iface_provider(lambda: {"eth7"})
+    dlg.set_sibling_iface_provider(lambda: {("http://stub:5050", "eth7")})
 
-    monkeypatch.setattr(QMessageBox, "exec_",
-                        lambda self: QMessageBox.Ignore)
+    def _start_anyway(self):
+        next(b for b in self.buttons() if b.text() == "Start Anyway").click()
+    monkeypatch.setattr(QMessageBox, "exec_", _start_anyway)
     # Stub the API worker so we don't actually POST.
     posted = []
     import widgets.dpdk_blast_flow_dialog as bf_mod
@@ -1307,11 +1317,11 @@ def test_blast_flow_dialog_proceeds_on_iface_ignore(qapp, monkeypatch):
     dlg._on_dpdk_ready("eth7")
     qapp.processEvents()
     assert dlg._active_iface == "eth7", (
-        "Ignore on the conflict warning must proceed to claim the "
+        "Start Anyway on the conflict warning must proceed to claim the "
         "iface (operator explicitly chose to override)"
     )
     assert dlg._active_stream_id is not None
-    assert posted, "Ignore must still POST /api/traffic/start"
+    assert posted, "Start Anyway must still POST /api/traffic/start"
 
 
 def test_blast_flow_handler_retains_dialog_reference(qapp):
@@ -1713,30 +1723,19 @@ def test_stream_dialog_has_readiness_banner_helpers():
 
 
 def test_make_ready_dialog_has_advanced_options(qapp):
-    """v0.3.11 #7 + #8: 1 GB hugepage radio + tx_cores override
-    in the advanced options group. Defaults preserve prior
-    behavior (2 MB, auto cores) so newcomers see no change.
-
-    The 1 GB radio is DISABLED in v0.3.11 because the server's
-    /api/dpdk/hugepages handler only accepts "2MB". The radio
-    stays in the UI so the affordance is visible; enable when
-    server-side support lands. Pin both the existence and the
-    disabled-state so a refactor doesn't accidentally re-enable
-    an unsupported option.
-    """
+    """v0.3.11 #7: 1 GB hugepage radio in the advanced options group.
+    The default is 2 MB, so newcomers see no change. The number of cores
+    belongs to a flow, so only Blast a Flow asks for it."""
+    from widgets.dpdk_blast_flow_dialog import DpdkBlastFlowDialog
     from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
     dlg = MakeDpdkReadyDialog("http://stub:5050")
-    assert hasattr(dlg, "_hugepage_2mb")
-    assert hasattr(dlg, "_hugepage_1gb")
     assert dlg._hugepage_2mb.isChecked()
     assert not dlg._hugepage_1gb.isChecked()
-    assert not dlg._hugepage_1gb.isEnabled(), (
-        "1 GB radio is enabled but server-side /api/dpdk/hugepages "
-        "only supports 2 MB — operator would hit a 400 error"
-    )
-    assert hasattr(dlg, "_tx_cores")
-    assert dlg._tx_cores.value() == 0  # 0 = auto
-    assert dlg._tx_cores.specialValueText() == "auto"
+    assert dlg._hugepage_1gb.isEnabled()
+    assert not hasattr(dlg, "_tx_cores")
+    blast = DpdkBlastFlowDialog("http://stub:5050")
+    assert blast._tx_cores.value() == 0  # 0 = auto
+    assert blast._tx_cores.specialValueText() == "auto"
 
 
 def test_make_ready_dialog_has_unbind_button(qapp):
@@ -1783,7 +1782,7 @@ def test_wizard_welcome_explains_choices(qapp):
     assert body is not None
     text = body.text()
     assert "When to use which entry point" in text
-    assert "Make DPDK Ready" in text
+    assert "Setup DPDK" in text
     assert "Blast a Flow" in text
 
 

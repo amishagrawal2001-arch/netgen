@@ -1,5 +1,5 @@
 """DPDK remediation orchestrator — pure-logic core that the
-'Make DPDK Ready' / 'Quick Start Wizard' / 'Blast a Flow' GUI flows
+'Setup DPDK' / 'Quick Start Wizard' / 'Blast a Flow' GUI flows
 all share (v0.3.11).
 
 Why this module exists: pre-v0.3.11 the user had to chain ~9 menu
@@ -415,6 +415,17 @@ def set_hugepages(actions: List[Action], count: int,
     return bool(steps)
 
 
+def too_few_hugepages(answer: Optional[Dict[str, Any]]) -> str:
+    """The server's sentence when it could set aside only a part of the
+    pages, or "". It answers "success" then too."""
+    answer = answer if isinstance(answer, dict) else {}
+    got, asked = answer.get("actual_allocated"), answer.get("requested")
+    if not isinstance(got, int) or not isinstance(asked, int) or got >= asked:
+        return ""
+    return str(answer.get("message") or
+               f"Only {got} of {asked} hugepages could be set aside.")
+
+
 def hugepages_set(status: Dict[str, Any]) -> str:
     """What stands in place of the number when there is no step for it."""
     count = status.get("hugepages_available")
@@ -733,8 +744,9 @@ def augment_with_bind_history(
     interfaces: List[Dict[str, Any]],
     history: Dict[str, Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Decorate vfio-pci-bound interfaces with their pre-bind kernel
-    name. Returns a new list — input is not mutated.
+    """Decorate vfio-pci-bound interfaces, and those without a driver,
+    with their pre-bind kernel name. Returns a new list — input is not
+    mutated.
 
     Why: ``/api/dpdk/interfaces`` reports vfio-bound NICs with no
     iface name (the kernel forgets the name once the driver detaches),
@@ -750,12 +762,11 @@ def augment_with_bind_history(
     :param interfaces: list of iface dicts from ``/api/dpdk/interfaces``.
     :param history: ``{pci_bdf: {"name": "eno8303", "kernel_driver":
         "tg3", "bound_at": "…"}}`` from ``/api/admin/bind_history``.
-    :returns: new list with `name` rewritten for bound NICs that have
-        a history entry. Also sets ``previous_driver`` so the picker
+    :returns: new list with `name` rewritten for bound NICs whose former
+        name is known. Also sets ``previous_driver`` so the picker
         can show "was tg3" alongside the current "vfio-pci".
     """
-    if not history:
-        return list(interfaces or [])
+    history = history or {}
     out: List[Dict[str, Any]] = []
     for i in interfaces or []:
         if not isinstance(i, dict):
@@ -767,11 +778,12 @@ def augment_with_bind_history(
         # parser version. dpdk-devbind.py output uses "0000:bb:dd.f";
         # check both `pci` (newer) and `bdf` (older).
         pci = (i.get("pci") or i.get("bdf") or "").strip()
-        if not (is_bound and pci and pci in history):
-            out.append(i)
-            continue
         entry = history.get(pci) or {}
-        pre_name = (entry.get("name") or "").strip()
+        # Newer servers send the name along with the card.
+        pre_name = (i.get("former_name") or entry.get("name") or "").strip()
+        # A card without any driver has no name either.
+        if not is_bound and "(no interface)" not in str(i.get("name")):
+            pre_name = ""
         if not pre_name:
             out.append(i)
             continue
@@ -781,7 +793,7 @@ def augment_with_bind_history(
         # owned. Keep the raw `name` field too — some callers (e.g.
         # the bind-step short-circuit for re-binding) need the
         # canonical no-DPDK form.
-        copy["name"] = f"{pre_name} (DPDK)"
+        copy["name"] = f"{pre_name} (DPDK)" if is_bound else pre_name
         copy["_pre_bind_name"] = pre_name
         # Surface the previous kernel driver so the picker can show
         # "was tg3" — useful for telling identical-looking NICs apart.

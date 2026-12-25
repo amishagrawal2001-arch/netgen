@@ -741,7 +741,7 @@ def test_close_event_prompts_on_unsaved_edits(main_src, menu_src):
         main_src, flags=re.DOTALL,
     )
     assert body is not None, "closeEvent not found"
-    assert "if not self._ask_about_unsaved():" in body.group(0)
+    assert "and not self._ask_about_unsaved():" in body.group(0)
     start = menu_src.index("def _has_unsaved_work(self)")
     text = body.group(0) + menu_src[
         start:menu_src.index("def _show_save_error", start)]

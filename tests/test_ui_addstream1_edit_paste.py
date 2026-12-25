@@ -276,14 +276,15 @@ STREAMS["TG 0 - Port: ens1f0np0"] += [stream("s2", "b", flow_tracking_enabled=Tr
 
 
 def test_apply_that_the_server_refuses_leaves_the_streams_running():
-    """It looks before it stops anything, so they still send."""
+    """It looks before it stops one, so this one still sends."""
     out = run(RUNS + """
 running(); T.item(row("s1"), 8).setText("777"); BOXES.clear()
-SERVERS[0].answers["/api/traffic/restart"] = (409, {"error": "web_1: there is no port ens2f0np0", "restarted_streams": []})
+SERVERS[0].answers["/api/traffic/restart"] = (409, {"error": "", "restarted_streams": [], "refused_streams": [
+    {"stream_id": "s1", "error": "there is no port ens2f0np0"}]})
 w.apply_stream(); pump(.3); say(status=model("s1")["status"], marked=marked(), text=BOXES[-1][2])
 """, ONE + STATS + "write_session()")
     assert out["status"] == "running" and out["marked"]
-    assert "web_1: there is no port ens2f0np0" in out["text"] and "{" not in out["text"]
+    assert "there is no port ens2f0np0" in out["text"] and "{" not in out["text"]
 
 
 def test_a_port_is_found_on_its_own_server():

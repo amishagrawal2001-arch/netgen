@@ -12,10 +12,9 @@ The sample stream is ephemeral — it lives on the server side
 (POST /api/traffic/start) but doesn't enter the client's local
 ``self.streams`` dict. That means it won't appear in the Streams
 tab; this is deliberate for the v1 'smoke test / demo button'
-shape. Stopping requires either the in-dialog Stop button (the
-common path) or a server-side restart. The dialog disclaims this
-in the post-start summary so the operator knows what they're
-looking at.
+shape. The in-dialog Stop button ends it, closing the dialog or the
+client does, and so does Stop All. The dialog says so in the
+post-start summary so the operator knows what they're looking at.
 
 Future direction (v0.3.12+): wire the started stream into the
 local streams dict so it shows up in the Streams tab and stays
@@ -24,17 +23,25 @@ controllable from there.
 
 from __future__ import annotations
 
+import html
+import ipaddress
 import logging
+import re
+import time
 import uuid
 from typing import Optional
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QFontDatabase, QPalette
 from PyQt5.QtWidgets import (
-    QDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QGroupBox, QLabel, QLineEdit, QMessageBox, QSpinBox,
 )
 
-from utils.dpdk_orchestrator import answer_error
+from utils.dpdk_orchestrator import (
+    answer_error, card_needs_vfio, is_management_card,
+)
+from utils.qthread_keepalive import keep
+from widgets.dpdk_cards import ask, color, colored, host_of
 from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
 from widgets.scroll_body import scroll_body
 
@@ -113,6 +120,7 @@ def _build_sample_stream(
     rate_pps: int = DEFAULT_RATE_PPS,
     src_mac: str = DEFAULT_SRC_MAC,
     dst_mac: str = DEFAULT_DST_MAC,
+    tx_cores: int = 0,
 ) -> dict:
     """Build the minimal stream dict that /api/traffic/start accepts.
 
@@ -127,9 +135,11 @@ def _build_sample_stream(
     Running, so the dialog thought everything was fine.
     """
     stream_id = str(uuid.uuid4())
-    return {
-        "name": "blast-flow",
-        "stream_name": "blast-flow",
+    # The server ends a stream of the same name on the same card.
+    name = f"blast-flow-{iface_key.split()[-1]}-{stream_id[:6]}"
+    stream = {
+        "name": name,
+        "stream_name": name,
         "stream_id": stream_id,
         "enabled": True,
         "status": "stopped",
@@ -145,11 +155,14 @@ def _build_sample_stream(
         "udp_destination_port": dst_port,
         "vlan_id": None,
         "frame_size": frame_size,
+        "stream_rate_type": ("Packets Per Second (PPS)" if rate_pps
+                             else "Line Rate"),
+        "stream_pps_rate": rate_pps,
         # protocol_selection — GUI cosmetic shape (stream-stats
         # display reads it). Keep in sync with top-level so what
         # the operator sees matches what tx_worker actually sends.
         "protocol_selection": {
-            "name": "blast-flow",
+            "name": name,
             "enabled": True,
             "frame_type": "fixed",
             "fixed_size": frame_size,
@@ -166,6 +179,74 @@ def _build_sample_stream(
             "dpdk_enable": True,
         },
     }
+    if tx_cores:        # else the server chooses
+        stream["dpdk_tx_cores"] = tx_cores
+    return stream
+
+
+def _stop_request(flow: dict) -> dict:
+    """/api/traffic/stop takes a list of entries, not a dict by interface as
+    /api/traffic/start does: with that it answers 200 and stops nothing."""
+    return {"streams": [{key: flow[key] for key in
+                         ("interface", "stream_id", "stream_name")}]}
+
+
+def stop_flow(flow: dict, then=None, starting=None) -> None:
+    """Stop a flow whose window is closed. When that does not work it is
+    tried once more. ``then(error)`` is told at the end; "" means that the
+    flow does not run any more. ``starting`` is the thread that still starts
+    it: a stop that overtakes it would stop nothing."""
+    tries = [1, 2]
+
+    def send():
+        if starting is not None and starting.isRunning():
+            QTimer.singleShot(100, send)
+            return
+        tries.pop()
+        w = _api_worker()(
+            method="POST",
+            url=f"{flow['server']}/api/traffic/stop",
+            json=_stop_request(flow),
+            timeout=15,         # the server waits for the last packets
+        )
+        w.done.connect(answered)
+        keep(w)
+        w.start()
+
+    def answered(data, err):
+        error = answer_error(data, err)
+        if error and tries:
+            QTimer.singleShot(1000, send)
+        elif then is not None:
+            then(error)
+
+    send()
+
+
+def _in_units(value: float, units, digits=1) -> str:
+    for unit in units[:-1]:
+        if value < 1000:
+            break
+        value /= 1000
+    else:
+        unit = units[-1]
+    return f"{value:.{digits}f}".rstrip("0").rstrip(".") + f" {unit}"
+
+
+def _pps(value: float) -> str:
+    return _in_units(value, ("pps", "Kpps", "Mpps", "Gpps"), 2)
+
+
+def _is_ipv4(text: str) -> bool:
+    try:
+        ipaddress.IPv4Address(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_mac(text: str) -> bool:
+    return bool(re.fullmatch(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", text))
 
 
 # ─────────────────────────────────── dialog
@@ -179,8 +260,10 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
       * After the parent emits ``finished_ready(iface)``, kick a
         POST to /api/traffic/start with a sample stream.
       * Once the stream is running, the dialog stays open showing
-        a Stop button and the stream's tracking ID.
+        a Stop button and what the server says about the flow.
     """
+
+    flow_changed = pyqtSignal()     # a flow began or ended
 
     READY_BUTTON = "Choose a card and start…"
     READY_NEXT = ("Click <b>Choose a card and start…</b>: the sample flow "
@@ -203,9 +286,15 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         self._active_stream_id: Optional[str] = None
         self._starting = None       # the start request that still runs
         self._active_iface: Optional[str] = None
+        self._sent: dict = {}       # the stream as it was sent
+        # What the main button does. None: the steps before a flow, which are
+        # those of the parent.
+        self._then = None
+        self._stopping = False
+        self._asked_about = set()   # management cards the user agreed to
         # v0.3.11 multi-dialog safety: the menu handler sets this
-        # to a callable that returns the set of ifaces already
-        # claimed by sibling Blast Flow dialogs. We use it in
+        # to a callable that returns (server, iface) of the flows
+        # of sibling Blast Flow dialogs. We use it in
         # _on_dpdk_ready to warn before starting a second
         # tx_worker on the same NIC (DPDK PMD lock contention or
         # silent throughput halving). Default no-op so direct
@@ -223,6 +312,10 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         # tx_worker reports into) — visible regardless of NIC type.
         self._stats_timer: Optional[QTimer] = None
         self._last_tx_count: int = 0
+        self._started_at: Optional[float] = None
+        self._seen = False          # the server has listed the flow
+        self._no_answer = 0         # polls in a row
+        self._state = ""            # what the text below says about the flow
         # v0.3.11: tx-stall counter — number of consecutive 2s polls
         # where the stream was in the tracker but tx_count stayed
         # at 0. After 3 ticks (~6s) we warn the operator that
@@ -239,16 +332,11 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
             if isinstance(first_label, QLabel):
                 first_label.setText(
                     "<b>Blast a DPDK Flow</b><br/>"
-                    "<span style='color:#475569;'>One-click smoke test. "
-                    "Makes DPDK ready, then starts a 1500-byte UDP "
-                    "flow at line rate on the NIC you bind (1500 B is "
-                    "the Ethernet MTU — sized so a single tx_worker "
-                    "core hits actual wire speed on 10/25/100 G NICs; "
-                    "drop frame size to 64 for a max-pps stress test "
-                    "instead). The flow runs "
-                    "on the server until you click Stop or close this "
-                    "dialog. The flow is NOT visible in the Streams "
-                    "tab — it's an ephemeral demo stream.</span>"
+                    "One-click smoke test. Makes DPDK ready, then sends "
+                    "1500-byte UDP packets at line rate on the card you "
+                    "choose. The server uses as many cores as the speed of "
+                    "the card needs. The flow runs until you click Stop or "
+                    "close this window. It is not in the Streams tab."
                 )
 
         # Pre-bind config group — sample-stream parameters the
@@ -309,6 +397,7 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
             """Apply the standard sizing — no stylesheet, just
             min-width + fixed height. Native macOS / Qt rendering
             handles the border + selection color correctly.
+            The mark of a wrong value goes with the next edit.
 
             setFixedHeight (not setMinimumHeight) so QGridLayout
             sees an authoritative size for row-height calc.
@@ -318,6 +407,7 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
             and eating the vertical spacing between rows."""
             le.setMinimumWidth(min_width)
             le.setFixedHeight(_LINE_EDIT_MIN_HEIGHT)
+            le.textEdited.connect(lambda _text, f=le: self._mark(f, True))
 
         # Row 0: frame size + dst port
         cv.addWidget(QLabel("Frame size (B):"),  0, 0, Qt.AlignRight | Qt.AlignVCenter)
@@ -328,11 +418,9 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         self._frame_size.setToolTip(
             "Frame size in bytes (60–9216).\n"
             "• 1500 (default) — Ethernet MTU, sized for actual line "
-            "rate. A single tx_worker core hits 100 Gbps at this "
-            "size (8.2 Mpps).\n"
-            "• 64 — RFC 2544 max-pps stress test. Caps at ~46 Mpps "
-            "single-core (~23 Gbps on a 100 G NIC). Use only when "
-            "you specifically want to find the pps ceiling.\n"
+            "rate.\n"
+            "• 64 — RFC 2544 max-pps stress test. Rarely fills a fast "
+            "card: use it to find the most packets per second.\n"
             "• 9000 — jumbo; requires matching MTU on the NIC and "
             "peer or the frame gets dropped."
         )
@@ -421,6 +509,19 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         self._rate_pps.setSpecialValueText("0 (line rate)")
         cv.addWidget(self._rate_pps, 3, 2, 1, 2)
 
+        # Row 4: the cores that send.
+        cv.addWidget(QLabel("TX cores (0 = auto):"),
+                     4, 0, 1, 2, Qt.AlignRight | Qt.AlignVCenter)
+        self._tx_cores = QSpinBox()
+        self._tx_cores.setMinimum(0)
+        self._tx_cores.setMaximum(64)
+        self._tx_cores.setSpecialValueText("auto")
+        self._tx_cores.setToolTip(
+            "Number of CPU cores that send. Auto is usually right: the "
+            "server chooses by the speed of the card and the frame size."
+        )
+        cv.addWidget(self._tx_cores, 4, 2, 1, 2)
+
         # Insert the sample-stream group right before the action
         # list (which is at index N-3: list, detail, buttonbox).
         # The parent's layout order is:
@@ -434,11 +535,11 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         # this is the ONLY place the operator sees confirmation that
         # packets are actually flowing (kernel counters miss them).
         self._stats_label = QLabel("")
-        self._stats_label.setStyleSheet(
-            "QLabel { background: #f0fdf4; border: 1px solid #bbf7d0; "
-            "border-radius: 4px; padding: 6px 10px; color: #166534; "
-            "font-family: Menlo, Monaco, monospace; font-size: 12px; }"
-        )
+        fixed = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        fixed.setPixelSize(12)
+        self._stats_label.setFont(fixed)
+        self._stats_label.setFrameShape(QFrame.StyledPanel)
+        self._stats_label.setMargin(6)
         # v0.3.11 layout follow-up: wordWrap so the long stats text
         # ("TX: 46 Mpps · 23.3 Gbps · 2,193,742,528 packets total ·
         # engine: DPDK") doesn't force the dialog wider when it
@@ -461,8 +562,8 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
     # ─────────────────────────────── multi-dialog coordination
 
     def set_sibling_iface_provider(self, provider) -> None:
-        """Inject a zero-arg callable that returns a set of ifaces
-        currently bound by SIBLING Blast Flow dialogs. The menu
+        """Inject a zero-arg callable that returns (server, iface) of
+        each flow of the SIBLING Blast Flow dialogs. The menu
         handler wires this so each dialog can warn before starting
         a second tx_worker on a NIC another dialog already owns.
 
@@ -471,66 +572,136 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         directly — don't break. Default is a no-op set."""
         self._sibling_iface_provider = provider
 
+    # ─────────────────────────────── the main button and the fields
+
+    def _button(self, text: str, then) -> None:
+        self._then = then
+        self._run_btn.setText(text)
+        self._run_btn.setEnabled(True)
+
+    def _on_run(self) -> None:
+        if self._ask_anew:
+            super()._on_run()
+        elif self._then is not None:
+            self._then()
+        elif self._fields_ok():
+            super()._on_run()
+
+    @staticmethod
+    def _mark(field: QLineEdit, ok: bool) -> None:
+        palette = QPalette()
+        if not ok:
+            palette.setColor(QPalette.Text, QColor(color("bad", field)))
+        field.setPalette(palette)
+
+    def _fields_ok(self) -> bool:
+        """Mark the fields that hold no address, and say so. An empty field
+        gets its default, so that it shows what is sent."""
+        wrong = []
+        for field, name, default, check, kind in (
+                (self._src_ip, "Src IP", DEFAULT_SRC_IP, _is_ipv4, "an IPv4"),
+                (self._dst_ip, "Dst IP", DEFAULT_DST_IP, _is_ipv4, "an IPv4"),
+                (self._src_mac, "Src MAC", DEFAULT_SRC_MAC, _is_mac, "a MAC"),
+                (self._dst_mac, "Dst MAC", DEFAULT_DST_MAC, _is_mac, "a MAC"),
+        ):
+            field.setText(field.text().strip() or default)
+            ok = check(field.text())
+            self._mark(field, ok)
+            if not ok:
+                wrong.append((field, f"{name}: “{html.escape(field.text())}” "
+                                     f"is not {kind} address."))
+        if wrong:
+            wrong[0][0].setFocus()
+            wrong[0][0].selectAll()
+            self._detail.setText(colored(
+                "bad", "<b>Nothing was started.</b><br>"
+                       + "<br>".join(text for _field, text in wrong), self))
+        return not wrong
+
     # ─────────────────────────────── flow start
 
-    def _on_dpdk_ready(self, iface: str) -> None:
-        """Called when the parent dialog finishes the ready plan
-        with a successful bind. Kick the sample-stream POST."""
-        # v0.3.11 multi-dialog safety: if a sibling Blast Flow
-        # dialog already has a stream running on this iface,
-        # warn the operator. Two tx_worker processes on the same
-        # NIC port hit DPDK PMD lock contention OR silently
-        # halve throughput as they share TX queue bandwidth —
-        # either way the operator sees "blasting" but the
-        # numbers don't match expectations.
+    def running_flow(self) -> Optional[dict]:
+        """The flow that starts or runs now, as far as this window knows."""
+        if not self._active_stream_id or not self._active_iface:
+            return None
+        return {"server": self._server_url, "interface": self._active_iface,
+                "stream_id": self._active_stream_id,
+                "stream_name": self._sent.get("stream_name") or "blast-flow"}
+
+    def _forget_flow(self) -> None:
+        """No flow of this window runs any more."""
+        self._stop_stats_poll()
+        self._active_stream_id = None
+        self._stopping = False
+        self._then = None
+        self.flow_changed.emit()
+
+    def _offer_again(self, text: str) -> None:
+        # Also after a reboot, which ends the flow.
+        self._forget_flow()
+        self._stats_label.hide()
+        super()._offer_again(text)
+
+    def _may_use(self, iface: str) -> bool:
+        """Ask before a flow that can do harm on this card."""
+        name = html.escape(iface)
+        if (iface not in self._asked_about
+                and is_management_card(self._used_card or {},
+                                       self._mgmt_iface)):
+            if not ask(self, "This is the management card",
+                       f"<b>{name} keeps the server reachable. Send on it "
+                       f"anyway?</b>",
+                       "A flow at line rate can cut you and everybody else "
+                       "off from the server. Choose another card if you can.",
+                       "Send Anyway"):
+                return False
+            self._asked_about.add(iface)
+        # Two tx_worker processes on the same NIC port hit DPDK PMD lock
+        # contention OR silently halve throughput as they share the TX
+        # queue bandwidth.
         try:
             claimed = set(self._sibling_iface_provider() or ())
         except Exception:
             claimed = set()
-        if iface in claimed:
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Warning)
-            box.setWindowTitle("Interface already in use")
-            box.setText(
-                f"<b>{iface}</b> is already being blasted by another "
-                f"Blast a Flow window."
-            )
-            box.setInformativeText(
-                "Starting a second tx_worker on the same NIC will "
-                "either fail with a DPDK PMD lock error or silently "
-                "halve throughput as the two flows share TX bandwidth. "
-                "<br><br>Recommended: cancel and pick a different NIC. "
-                "Continue anyway only if you specifically want to test "
-                "shared-port contention."
-            )
-            box.setStandardButtons(
-                QMessageBox.Cancel | QMessageBox.Ignore
-            )
-            box.setDefaultButton(QMessageBox.Cancel)
-            choice = box.exec_()
-            if choice != QMessageBox.Ignore:
-                self._detail.setText(
-                    f"<span style='color:#b91c1c;'>Cancelled — "
-                    f"{iface} already in use by another Blast a "
-                    f"Flow window.</span>"
-                )
-                return
+        if (self._server_url, iface) in claimed:
+            return ask(
+                self, "Interface already in use",
+                f"<b>{name}</b> is already being blasted by another "
+                f"Blast a Flow window.",
+                "A second flow on the same card shares its speed, or does "
+                "not start at all. Better choose another card.",
+                "Start Anyway")
+        return True
+
+    def _on_dpdk_ready(self, iface: str) -> None:
+        """Called when the parent dialog finishes the ready plan
+        with a successful bind. Kick the sample-stream POST."""
+        if not self._fields_ok():
+            self._active_iface = iface
+            self._button("Start Flow", self._on_restart_flow)
+            return
+        if not self._may_use(iface):
+            text = f"<b>Nothing was started on {html.escape(iface)}.</b>"
+            self._then = None
+            if self._rows:
+                self._no_card(self._rows[-1], "not started", text)
+            return
         self._active_iface = iface
-        self._detail.setText(
-            f"<b>DPDK ready.</b> Starting sample flow on "
-            f"<code>{iface}</code>…"
-        )
+        self._run_btn.setEnabled(False)
+        self._tell("starting", f"<b>DPDK ready.</b> Starting the flow on "
+                               f"<code>{html.escape(iface)}</code>…")
 
         # Compose the streams dict the server expects.
-        stream = _build_sample_stream(
+        self._sent = stream = _build_sample_stream(
             iface,
             frame_size=self._frame_size.value(),
-            src_ip=self._src_ip.text().strip() or DEFAULT_SRC_IP,
-            dst_ip=self._dst_ip.text().strip() or DEFAULT_DST_IP,
+            src_ip=self._src_ip.text(),
+            dst_ip=self._dst_ip.text(),
             dst_port=self._dst_port.value(),
             rate_pps=self._rate_pps.value(),
-            src_mac=self._src_mac.text().strip() or DEFAULT_SRC_MAC,
-            dst_mac=self._dst_mac.text().strip() or DEFAULT_DST_MAC,
+            src_mac=self._src_mac.text(),
+            dst_mac=self._dst_mac.text(),
+            tx_cores=self._tx_cores.value(),
         )
         self._active_stream_id = stream["stream_id"]
         payload = {"streams": {iface: [stream]}}
@@ -546,43 +717,59 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         self._starting = w
         self._workers.append(w)
         w.start()
+        self.flow_changed.emit()
+
+    def _tell(self, state: str, text: str) -> None:
+        """Say how the flow is. Only when that changes: the text can be
+        selected and copied."""
+        if state != self._state:
+            self._state = state
+            self._detail.setText(text)
+
+    def _what_is_sent(self) -> str:
+        sent = self._sent
+        rate = sent.get("stream_pps_rate")
+        return (f"{sent.get('frame_size')}-byte UDP packets "
+                f"{sent.get('src_ip')} → {sent.get('dst_ip')}:"
+                f"{sent.get('udp_destination_port')}, "
+                f"{_pps(rate) if rate else 'line rate'}.")
 
     def _on_blast_started(self, data, err) -> None:
         self._starting = None
-        err = answer_error(data, err)
-        if err:
-            self._detail.setText(
-                f"<span style='color:#b91c1c;'>Sample flow failed to "
-                f"start: {err}</span>"
-            )
+        error = answer_error(data, err)
+        name = html.escape(self._active_iface or "")
+        if not error and "started_streams" in data:
+            # The answer is 200 also when a stream did not start.
+            mine = [r for r in data["started_streams"] or []
+                    if isinstance(r, dict)
+                    and r.get("stream_id") == self._active_stream_id]
+            if not mine:
+                error = "The server did not start it and gave no reason."
+            elif mine[0].get("error"):
+                error = str(mine[0]["error"])
+        # Without an answer in time it may have started.
+        if error and "timed out" not in str(err).lower():
+            self._forget_flow()
+            self._stats_label.hide()
+            self._tell("failed", colored(
+                "bad", f"The flow on {name} did not start: "
+                       f"{html.escape(error)}", self))
+            self._button("Start Flow Again", self._on_restart_flow)
             QMessageBox.warning(
                 self, "Flow Start Failed",
-                f"DPDK is ready, but the sample flow couldn't start.\n\n"
-                f"Error: {err}\n\n"
-                f"You can still configure your own stream in the "
-                f"Streams tab.",
+                f"The flow on {self._active_iface} did not start:\n\n"
+                f"{error}",
             )
             return
 
-        # Success — replace the Done/Close buttons with a Stop button
-        # so the operator can shut the flow off without diving into
+        # So the operator can shut the flow off without diving into
         # the Streams tab.
-        self._detail.setText(
-            f"<span style='color:#166534;'><b>✓ Flow blasting on "
-            f"{self._active_iface}.</b></span> "
-            f"{self._frame_size.value()}-byte UDP packets "
-            f"{self._src_ip.text()} → "
-            f"{self._dst_ip.text()}:{self._dst_port.value()}. "
-            f"Click <b>Stop Flow</b> to halt, or close this dialog "
-            f"(the flow keeps running until then)."
-        )
-        self._run_btn.setText("Stop Flow")
-        self._run_btn.setEnabled(True)
-        try:
-            self._run_btn.clicked.disconnect()
-        except TypeError:
-            pass
-        self._run_btn.clicked.connect(self._on_stop_flow)
+        self._tell("started", (
+            f"The server does not say yet whether the flow on <b>{name}</b> "
+            f"started." if error else
+            f"The server started the flow on <b>{name}</b>. Waiting for its "
+            f"first packets…"))
+        self._button("Stop Flow", self._on_stop_flow)
 
         # v0.3.11: kick the per-stream stats poll. 2 s cadence
         # matches the rest of the app's stats refresh; cheap GET so
@@ -592,7 +779,9 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
             "Waiting for first stats sample (≤2 s)…"
         )
         self._stats_label.show()
-        self._last_tx_count = 0
+        self._last_tx_count = self._tx_stall_ticks = self._no_answer = 0
+        self._seen = False
+        self._started_at = time.monotonic()
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(2000)
         self._stats_timer.timeout.connect(self._poll_stream_stats)
@@ -601,118 +790,120 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         # full 2 s for first feedback.
         QTimer.singleShot(200, self._poll_stream_stats)
 
+    # ─────────────────────────────── how the flow is
+
     def _poll_stream_stats(self):
-        """Fetch /api/streams/stats and find our blast-flow stream's
-        tx_count/tx_rate. Refreshes the stats label. Best-effort —
-        HTTP failure silently skips this tick (operator will see
-        the value stop updating, which is itself a signal).
-        """
-        if not self._active_stream_id:
+        """Ask the server how the flow is. Without a status in the request:
+        a flow that has ended is listed for some minutes then."""
+        asked = self._active_stream_id
+        if not asked:
             return
         Worker = _api_worker()
         w = Worker(
             method="GET",
-            url=f"{self._server_url}/api/streams/stats?status=Running",
+            url=f"{self._server_url}/api/streams/stats",
             timeout=5,
         )
-        w.done.connect(self._on_stream_stats)
+
+        def answered(data, err):
+            if self._active_stream_id == asked:
+                self._on_stream_stats(data, err)
+        w.done.connect(answered)
         self._workers.append(w)
         w.start()
 
     def _on_stream_stats(self, data, err):
-        if err or not data:
+        if self._stopping:
+            return          # its answer says how that went
+        name = html.escape(self._active_iface or "")
+        if answer_error(data, err):
+            self._no_answer += 1
+            if self._no_answer >= 3:
+                self._stats_label.setText(colored(
+                    "warn", "No numbers: the server does not answer.", self))
+                self._tell("no answer", colored(
+                    "warn", f"<b>The server does not answer.</b> The flow on "
+                            f"{name} may still run there.", self))
             return
-        active = (data or {}).get("active_streams") or []
+        self._no_answer = 0
         ours = next(
-            (s for s in active
+            (s for s in data.get("active_streams") or []
              if isinstance(s, dict)
              and s.get("stream_id") == self._active_stream_id),
             None,
         )
-        if not ours:
+        ended = ours is None and self._seen
+        if ours is not None:
+            self._seen = True
+            self._last_tx_count = int(ours.get("tx_count") or 0)
+            # Older servers list only what runs, without a status.
+            ended = str(ours.get("status") or "Running").lower() != "running"
+        elif not self._seen:
+            waited = time.monotonic() - (self._started_at or time.monotonic())
+            ended = waited > 10
             self._stats_label.setText(
-                f"<b>⚠ Stream not in tracker yet</b> — the server "
-                f"hasn't reported per-stream stats for "
-                f"{self._active_stream_id[:8]}… yet. If this "
-                f"persists, tx_worker may have failed to launch — "
-                f"check the server log."
-            )
-            self._stats_label.setStyleSheet(
-                "QLabel { background: #fffbeb; border: 1px solid "
-                "#fcd34d; border-radius: 4px; padding: 6px 10px; "
-                "color: #92400e; font-family: Menlo, Monaco, monospace; "
-                "font-size: 12px; }"
-            )
-            return
-        tx_count = int(ours.get("tx_count") or 0)
+                "The flow is not in the tracker of the server yet…")
+        if ended:
+            self._flow_ended()
+        elif ours is not None:
+            self._show_rate(ours, name)
+
+    def _flow_ended(self) -> None:
+        """It ended on the server, and not by the Stop button here."""
+        name = html.escape(self._active_iface or "")
+        sent = self._last_tx_count
+        self._forget_flow()
+        self._stats_label.setText(f"Packets sent: {sent:,}")
+        self._tell("ended", colored(
+            "bad", f"<b>The flow on {name} has ended.</b>", self) + (
+            " It was not stopped here. Somebody else may have stopped it, or "
+            "its sender on the server ended with an error." if sent else
+            " No packet was sent: its sender on the server ended with an "
+            "error. The log of the server says why. Often the link of the "
+            "card is down, or there are too few hugepages.")
+            + " <b>Start Flow Again</b> tries it once more.")
+        self._button("Start Flow Again", self._on_restart_flow)
+
+    def _show_rate(self, ours: dict, name: str) -> None:
         tx_rate = float(ours.get("tx_rate") or 0.0)
         frame_size = int(ours.get("frame_size") or 64)
 
         # v0.3.11: tx-stall watchdog. Stream is in the tracker but
-        # not transmitting → tx_worker probably exited at launch.
-        # Most common cause was the missing src_mac/dst_mac/src_ip/
-        # dst_ip bug (now fixed). Warn after ~6 s of zero TX so
-        # future regressions surface here instead of silently
-        # showing 0 packets forever.
-        if tx_count == 0 and tx_rate == 0:
+        # not transmitting. Warn after ~6 s of zero TX instead of
+        # silently showing 0 packets forever.
+        if self._last_tx_count == 0 and tx_rate == 0:
             self._tx_stall_ticks += 1
             if self._tx_stall_ticks >= 3:
-                self._stats_label.setStyleSheet(
-                    "QLabel { background: #fef2f2; border: 1px "
-                    "solid #fca5a5; border-radius: 4px; padding: "
-                    "6px 10px; color: #b91c1c; font-family: Menlo, "
-                    "Monaco, monospace; font-size: 12px; }"
-                )
-                self._stats_label.setText(
-                    f"<b>⛔ Stream is registered but not "
-                    f"transmitting</b> after ~{self._tx_stall_ticks * 2} s. "
-                    f"tx_worker likely failed to launch. Check the "
-                    f"server log for 'missing required fields' or "
-                    f"DPDK init errors. Common causes: NIC link "
-                    f"down, hugepages not allocated for the NIC's "
-                    f"NUMA node, mlx5 PMD missing rdma-core."
-                )
+                self._stats_label.setText(colored(
+                    "bad", f"<b>The flow runs on the server, but is not "
+                           f"transmitting</b> after "
+                           f"~{self._tx_stall_ticks * 2} s.", self))
+                self._tell("silent", colored(
+                    "bad", f"<b>The flow on {name} sends nothing.</b>", self)
+                    + " Often the link of the card is down, or there are too "
+                      "few hugepages. The log of the server says more.")
                 return
         else:
             # Got real TX — reset the stall counter.
             self._tx_stall_ticks = 0
-        # bps from pps × frame-size × 8. tx_rate from the server is
-        # already in pps (per the schema comment "tx_rate" =
-        # packets per second).
-        tx_bps = tx_rate * frame_size * 8
+            self._tell("runs", colored(
+                "ok", f"<b>✓ The flow runs on {name}.</b>", self)
+                + f" {self._what_is_sent()} <b>Stop Flow</b> ends it; closing "
+                  f"this window ends it too.")
         engine_badge = (
-            "<span style='color:#166534;'>DPDK</span>"
-            if ours.get("dpdk_enable")
-            else "<span style='color:#b45309;'>Scapy (fell back)</span>"
+            colored("ok", "DPDK", self) if ours.get("dpdk_enable")
+            else colored("warn", "Scapy (fell back)", self)
         )
-        # Pretty-print the rate.
-        def _fmt_bps(b):
-            for unit in ("bps", "Kbps", "Mbps", "Gbps"):
-                if b < 1000:
-                    return f"{b:.1f} {unit}"
-                b /= 1000
-            return f"{b:.1f} Tbps"
-        def _fmt_pps(p):
-            for unit in ("pps", "Kpps", "Mpps"):
-                if p < 1000:
-                    return f"{p:.0f} {unit}"
-                p /= 1000
-            return f"{p:.2f} Gpps"
-        # Restore the green styling in case it was flipped to amber
-        # by a prior "not in tracker" tick.
-        self._stats_label.setStyleSheet(
-            "QLabel { background: #f0fdf4; border: 1px solid "
-            "#bbf7d0; border-radius: 4px; padding: 6px 10px; "
-            "color: #166534; font-family: Menlo, Monaco, "
-            "monospace; font-size: 12px; }"
-        )
+        wanted = self._sent.get("stream_pps_rate")
+        # tx_rate is in packets per second.
         self._stats_label.setText(
-            f"<b>TX:</b> {_fmt_pps(tx_rate)}  ·  "
-            f"{_fmt_bps(tx_bps)}  ·  "
-            f"{tx_count:,} packets total  ·  "
+            f"<b>TX:</b> {_pps(tx_rate)}"
+            f"{f' of {_pps(wanted)} wanted' if wanted else ''}  ·  "
+            f"""{_in_units(tx_rate * frame_size * 8,
+                           ('bps', 'Kbps', 'Mbps', 'Gbps', 'Tbps'))}  ·  """
+            f"{self._last_tx_count:,} packets total  ·  "
             f"engine: {engine_badge}"
         )
-        self._last_tx_count = tx_count
 
     def _stop_stats_poll(self):
         """Halt the stats poll timer. Safe to call from anywhere."""
@@ -723,33 +914,24 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
                 pass
             self._stats_timer = None
 
+    # ─────────────────────────────── flow stop
+
     def _on_stop_flow(self) -> None:
-        if not self._active_stream_id or not self._active_iface:
+        flow = self.running_flow()
+        if flow is None or self._stopping:
             return
+        if self._starting is not None:
+            # A stop that overtakes the start would stop nothing.
+            self._starting.done.connect(lambda *_: self._on_stop_flow())
+            return
+        self._stopping = True
         self._run_btn.setEnabled(False)
-        self._detail.setText("Stopping sample flow…")
+        self._tell("stopping", "Stopping the flow…")
         Worker = _api_worker()
-        # v0.3.11 bug fix: /api/traffic/stop's schema is asymmetric
-        # with /api/traffic/start. Start uses {"streams": {iface:
-        # [stream_dict, …]}} (dict keyed by interface). Stop uses
-        # {"streams": [{interface, stream_id}, …]} (LIST of entries).
-        # Pre-fix we sent the dict shape — server iterated keys
-        # (interface strings) and entry.get("interface") returned
-        # None on every iteration, so no streams were stopped and
-        # tx_worker kept hammering at line rate. Operator saw
-        # "Sample flow stopped" in the dialog (we only checked the
-        # HTTP error) while the iface stats kept climbing.
-        payload = {
-            "streams": [{
-                "interface": self._active_iface,
-                "stream_id": self._active_stream_id,
-                "name": "blast-flow",
-            }],
-        }
         w = Worker(
             method="POST",
             url=f"{self._server_url}/api/traffic/stop",
-            json=payload,
+            json=_stop_request(flow),
             timeout=15,
         )
         w.done.connect(self._on_blast_stopped)
@@ -757,95 +939,40 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
         w.start()
 
     def _on_blast_stopped(self, data, err) -> None:
-        if err:
-            self._detail.setText(
-                f"<span style='color:#b91c1c;'>Stop failed: {err}</span>"
-            )
-            self._run_btn.setEnabled(True)
+        self._stopping = False
+        error = answer_error(data, err)
+        # A 200 does not mean that something was stopped. Newer servers say
+        # when the flow did not run any more.
+        gone = not error and (self._active_stream_id
+                              in (data.get("not_found") or []))
+        if not error and not gone and not data.get("stopped"):
+            error = "The server answered, but didn't actually stop the flow."
+        name = html.escape(self._active_iface or "")
+        if error:
+            self._tell("not stopped", colored(
+                "bad", f"<b>The flow on {name} still runs.</b> "
+                       f"{html.escape(error)}", self)
+                + " <b>Stop Flow</b> tries again.")
+            self._button("Stop Flow", self._on_stop_flow)
             return
-        # v0.3.11: verify the server actually stopped something
-        # rather than trusting the 200. /api/traffic/stop returns
-        # {"stopped": [{interface, stream_id}, …]} — empty list
-        # means the request was malformed or the stream wasn't
-        # in the tracker. Without this check the dialog used to
-        # claim success while tx_worker kept hammering line rate.
-        stopped_list = (data or {}).get("stopped") or []
-        if not stopped_list:
-            # Server accepted the request but stopped zero streams.
-            # Most likely cause: stream_id didn't match anything in
-            # stream_tracker, OR the payload shape regression (v0.3.11
-            # fixed the shape — this guard catches a future drift).
-            err_msg = (
-                (data or {}).get("error")
-                or f"server stopped 0 of 1 stream(s) — request "
-                   f"shape may be wrong, or stream_id "
-                   f"{(self._active_stream_id or '')[:8]}… not in "
-                   f"the tracker"
-            )
-            self._detail.setText(
-                f"<span style='color:#b91c1c;'>Stop reported success "
-                f"but didn't actually stop the flow: {err_msg}. "
-                f"tx_worker may still be transmitting — check Tools "
-                f"→ DPDK → Status, or kill manually on the server: "
-                f"<code>sudo pkill -f '--stream-id "
-                f"{self._active_stream_id or ''}'</code></span>"
-            )
-            self._run_btn.setEnabled(True)
-            return
-        self._detail.setText(
-            "<span style='color:#166534;'>✓ Sample flow stopped. "
-            "Click <b>Start Flow Again</b> to send another with "
-            "the same settings (or tweak the Sample Stream fields "
-            "above first).</span>"
-        )
-        # v0.3.11: don't lock the operator out of restarting. Flip
-        # the button from "Stop Flow" → "Start Flow Again", clear
-        # the stream-id so a fresh start generates a new one, and
-        # re-wire the click handler. Same dialog, same NIC, same
-        # bound state — no need to re-run the whole orchestrator.
-        self._run_btn.setText("Start Flow Again")
-        self._run_btn.setEnabled(True)
-        try:
-            self._run_btn.clicked.disconnect()
-        except TypeError:
-            pass
-        self._run_btn.clicked.connect(self._on_restart_flow)
-        # v0.3.11: stop the stats poll + show the final totals so
-        # the operator sees the lifetime counters one last time
-        # rather than the label going blank.
-        self._stop_stats_poll()
-        if self._last_tx_count > 0:
-            self._stats_label.setText(
-                f"<b>Stopped.</b> Final TX: "
-                f"{self._last_tx_count:,} packets. Start Again to "
-                f"send another batch."
-            )
-        # Active stream id retired — _on_restart_flow generates a
-        # fresh UUID via _build_sample_stream when it fires.
-        self._active_stream_id = None
+        self._forget_flow()
+        self._tell("stopped", (
+            f"The flow on {name} had already ended." if gone else
+            colored("ok", f"<b>✓ The flow on {name} is stopped.</b>", self))
+            + " <b>Start Flow Again</b> sends with the settings above."
+            + (f"<br><br>{name} stays bound to DPDK: Linux cannot use it. "
+               f"<b>Unbind NIC…</b> gives it back."
+               if card_needs_vfio(self._used_card or {}) else ""))
+        # v0.3.11: show the final totals so the operator sees the
+        # lifetime counters one last time.
+        self._stats_label.setText(
+            f"<b>Stopped.</b> Final TX: {self._last_tx_count:,} packets.")
+        # Same dialog, same NIC, same bound state — no need to re-run
+        # the whole orchestrator.
+        self._button("Start Flow Again", self._on_restart_flow)
 
     def _on_restart_flow(self) -> None:
-        """Re-launch the sample flow on the same bound NIC. Same
-        path as the initial _on_dpdk_ready (which fires after a
-        successful bind), but skips the orchestrator's NIC-pick
-        step because we already have the bound iface."""
-        if not self._active_iface:
-            # Shouldn't happen — we only get here from the stop
-            # path, which preserves _active_iface. Defensive: bail
-            # if it's gone for some reason.
-            QMessageBox.warning(
-                self, "Restart Flow",
-                "No bound NIC remembered — re-open Blast a Flow "
-                "from the menu to run the orchestrator again.",
-            )
-            return
-        # Reset the stall watchdog so the previous run's counters
-        # don't bleed into the restart's "stalled?" decision.
-        self._tx_stall_ticks = 0
-        self._last_tx_count = 0
-        # _on_dpdk_ready does the whole start-flow sequence —
-        # builds a fresh sample-stream dict with a new UUID and
-        # POSTs /api/traffic/start.
+        """Send again on the same card. A fresh stream-id is made."""
         self._on_dpdk_ready(self._active_iface)
 
     # ─────────────────────────────── window close cleanup
@@ -857,70 +984,14 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
 
     def done(self, result) -> None:
         """Escape and the Close button end here without a closeEvent."""
-        starting = self._starting
-        stop = self._stop_flow_on_close()
         super().done(result)
-        if starting is not None and stop is not None:
-            # A stop that overtakes the start would stop nothing.
-            starting.done.connect(lambda *_: stop())
+        self._stop_flow_on_close()
 
-    def _stop_flow_on_close(self):
-        """If the operator closes the dialog mid-flow, send a Stop
-        on the way out so we don't leak server-side traffic.
-
-        v0.3.11: fire-and-forget via a daemon thread instead of a
-        blocking ``requests.post`` on the GUI thread — a 5-second
-        timeout against an unreachable server used to freeze the
-        close visibly. Daemon thread dies with the process if the
-        send never completes; for the common case (server reachable)
-        the stop lands within ~50ms. Best-effort by design — we
-        accept the rare orphaned server-side flow over a frozen
-        client UI.
-
-        Also halts the stats-poll timer FIRST so it doesn't fire
-        against a half-destroyed widget mid-close (Qt would warn).
-        """
-        self._stop_stats_poll()
-        if self._active_stream_id and self._active_iface:
-            stream_id = self._active_stream_id
-            iface = self._active_iface
-            url = f"{self._server_url}/api/traffic/stop"
-
-            def _send_stop():
-                try:
-                    import requests
-                    # v0.3.11: list-of-entries shape — matches
-                    # /api/traffic/stop's schema. See _on_stop_flow
-                    # for the full rationale (dict vs list bug).
-                    requests.post(
-                        url,
-                        json={
-                            "streams": [{
-                                "interface": iface,
-                                "stream_id": stream_id,
-                                "name": "blast-flow",
-                            }],
-                        },
-                        # Tight timeout — the daemon thread won't
-                        # block process exit anyway, but bounding
-                        # it avoids accumulating zombie threads
-                        # against a known-dead server.
-                        timeout=1.5,
-                    )
-                except Exception as exc:
-                    logger.debug(
-                        f"[BLAST FLOW] stop-on-close failed: {exc}"
-                    )
-
-            def _stop():
-                import threading
-                threading.Thread(
-                    target=_send_stop,
-                    name="blast-flow-stop-on-close",
-                    daemon=True,
-                ).start()
-
-            _stop()
-            self._active_stream_id = None
-            return _stop
-        return None
+    def _stop_flow_on_close(self) -> None:
+        """The flow ends with its window. The main window does it, and says
+        so when it does not work: nothing else here knows the flow."""
+        flow, starting = self.running_flow(), self._starting
+        self._forget_flow()
+        if flow is not None:
+            stop = getattr(self.parent(), "stop_blast_flow", None) or stop_flow
+            stop(flow, starting=starting)
