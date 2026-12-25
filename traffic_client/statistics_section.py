@@ -8,6 +8,8 @@ import logging
 import time as _time
 from collections import deque
 
+from widgets.empty_state_overlay import EmptyStateOverlay
+
 # v0.2.99: shared sort-state helper. The stream-stats table has
 # setSortingEnabled(True) but the periodic refresh rebuilds via
 # setRowCount(0) + per-row setItem, which Qt would re-sort on EVERY
@@ -615,6 +617,10 @@ class TrafficGenClientStatisticsSection():
         
         # Interface Statistics Table
         self.statistics_table = QTableWidget()
+        EmptyStateOverlay(
+            self.statistics_table,
+            "Click a server on the left to see its ports here. "
+            "Tick Select to see several servers together.")
         self.statistics_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.statistics_table.setRowCount(12)
         self.statistics_table.setColumnCount(0)
@@ -698,6 +704,9 @@ class TrafficGenClientStatisticsSection():
         
         # Stream Statistics Table
         self.stream_statistics_table = QTableWidget()
+        EmptyStateOverlay(
+            self.stream_statistics_table,
+            "No stream is running. Start one in the Streams tab.")
         self.stream_statistics_table.setWordWrap(False)  # else cut at a hyphen or a colon
         self.stream_statistics_table.setColumnCount(13)
         self.stream_statistics_table.setHorizontalHeaderLabels([
@@ -1711,6 +1720,7 @@ class TrafficGenClientStatisticsSection():
         # multi-TG rigs the flicker persisted despite Q1. Fix: also
         # aggregate here. Same shape Q1 used — one call with the
         # full merged list, then update_stream_statistics_table.
+        all_stream_stats = self._without_removed_streams(all_stream_stats)
         try:
             self.update_per_stream_statistics(all_stream_stats)
         except Exception as _upps_exc:
@@ -1850,50 +1860,26 @@ class TrafficGenClientStatisticsSection():
         # but the stall came from re-dialing every 2s regardless.
         self._record_stats_failure(server)
     
+    def _without_removed_streams(self, stream_stats):
+        """Without the streams that the user has just removed: an answer may
+        be older than that, or the server still stopping them. Streams that
+        another client started stay."""
+        now = _time.monotonic()
+        known = {stream.get("stream_id")
+                 for streams in self.streams.values() for stream in streams}
+        removed = self.__dict__.setdefault("_removed_streams", {})
+        for sid in getattr(self, "_known_streams", known) - known:
+            removed[sid] = now
+        self._known_streams = known
+        for sid in [sid for sid, at in removed.items()
+                    if sid in known or now - at > 15]:
+            del removed[sid]
+        return [s for s in stream_stats if s.get("stream_id") not in removed]
+
     def _on_poll_finished(self):
         """Process polled stream stats and update UI when worker finishes."""
-        # v0.5.383 (audit stats-X5): filter the poll response
-        # against the client's currently-known streams before
-        # rendering. Pre-fix, the worker's `stream_stats_fetched`
-        # signal extended `_pending_poll_stream_stats` from a
-        # worker thread on ONE cycle; if the operator removed a
-        # stream between that fetch and this `_on_poll_finished`
-        # rebuild, the deleted stream's row briefly reappeared
-        # in the 13-col statistics table until the next 2s tick
-        # cleaned it out — visible as a "ghost row" flicker
-        # right after Delete Stream.
-        #
-        # Fix: build a set of stream_ids still present in
-        # `stream_table` (the client's authoritative "known
-        # streams" view) and filter the pending list. A stream
-        # the server still knows about but the client just
-        # removed no longer paints a stats row.
-        _known_ids = set()
-        try:
-            from PyQt5.QtCore import Qt
-            if hasattr(self, "stream_table") and self.stream_table is not None:
-                for _row in range(self.stream_table.rowCount()):
-                    _name_item = self.stream_table.item(_row, 2)
-                    if _name_item is not None:
-                        _sid = _name_item.data(Qt.UserRole)
-                        if _sid:
-                            _known_ids.add(_sid)
-        except Exception as _known_exc:
-            logger.debug(f"[STATS] X5 known-ids scan skipped: {_known_exc}")
-            _known_ids = None
-        # None means "couldn't determine — pass through unchanged"
-        # so we never accidentally hide legitimate rows.
-        if _known_ids is not None and _known_ids:
-            _filtered = [s for s in self._pending_poll_stream_stats
-                         if s.get("stream_id") in _known_ids]
-            if len(_filtered) < len(self._pending_poll_stream_stats):
-                logger.debug(
-                    f"[STATS] X5 dropped "
-                    f"{len(self._pending_poll_stream_stats) - len(_filtered)} "
-                    f"ghost row(s) for removed streams"
-                )
-        else:
-            _filtered = self._pending_poll_stream_stats
+        # Both polls fill the table, so both leave out the same streams.
+        _filtered = self._without_removed_streams(self._pending_poll_stream_stats)
         # Update stream statistics table
         logger.debug(f"[DEBUG STREAM STATS POLL] Calling update_stream_statistics_table with {len(_filtered)} stream(s)")
         self.update_stream_statistics_table(_filtered)

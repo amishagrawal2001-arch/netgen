@@ -29,7 +29,8 @@ from PyQt5.QtWidgets import QLabel, QTableWidget
 
 
 class EmptyStateOverlay(QObject):
-    """Show a centred placeholder over ``table`` when it has 0 rows.
+    """Show a centred placeholder over ``table`` when it has 0 rows (or,
+    where the rows are fixed, 0 columns).
 
     The overlay disappears when the first row is inserted and
     reappears when the table empties again. It auto-recenters on
@@ -67,6 +68,8 @@ class EmptyStateOverlay(QObject):
         if model is not None:
             model.rowsInserted.connect(self._refresh)
             model.rowsRemoved.connect(self._refresh)
+            model.columnsInserted.connect(self._refresh)
+            model.columnsRemoved.connect(self._refresh)
             model.modelReset.connect(self._refresh)
             model.layoutChanged.connect(self._refresh)
         # Initial paint.
@@ -99,7 +102,7 @@ class EmptyStateOverlay(QObject):
         # destroy(); but signals queued before that can still arrive).
         # Treat any C++-side death as "nothing to do".
         try:
-            is_empty = self._table.rowCount() == 0
+            is_empty = 0 in (self._table.rowCount(), self._table.columnCount())
         except Exception:
             return
         try:

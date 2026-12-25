@@ -156,3 +156,40 @@ say(cleared=shows("0", "0.00%"))
 """)
     out.pop("stderr")
     assert set(out.values()) == {"ok"}, out
+
+
+def test_a_stream_of_another_client_does_not_blink():
+    """One of the two polls brought its row, the other took it away."""
+    out = run("""
+SERVERS[1].answers["/api/streams/stats"] = live("b1", "other")
+S = w.stream_statistics_table
+def ids():
+    return sorted(S.item(r, 0).text() for r in range(S.rowCount()))
+say(first=wait(lambda: len(ids()) == 2)); seen = []
+show = w.update_stream_statistics_table
+w.update_stream_statistics_table = lambda what: (show(what), seen.append(ids()))
+pump(5)
+say(seen=seen)
+pick((1, 0)); T.selectRow(row("b1")); w.remove_selected_stream(); pump(5)
+say(gone=ids(), left=[s["stream_id"] for l in w.streams.values() for s in l])
+""", LIVE)
+    assert out["first"] and len(out["seen"]) >= 4
+    assert all(ids == ["b1", "other"] for ids in out["seen"]), out["seen"]
+    assert "b1" not in out["left"] and out["gone"] == ["other"]
+
+
+def test_empty_statistics_say_what_to_do():
+    out = run("""
+def hint(table):
+    return [l.text() for l in table.viewport().findChildren(QLabel)
+            if l.isVisibleTo(table)]
+tables = w.statistics_table, w.stream_statistics_table
+say(before=[hint(t) for t in tables])
+SERVERS[1].answers["/api/streams/stats"] = live("b1")
+w.server_tree.setCurrentItem(w.server_tree.topLevelItem(1))
+wait(lambda: tables[0].columnCount() and tables[1].rowCount())
+say(after=[hint(t) for t in tables])
+""", LIVE)
+    ports, streams = out["before"]
+    assert "Click a server" in ports[0] and "No stream is running" in streams[0]
+    assert out["after"] == [[], []]
