@@ -826,6 +826,8 @@ class TrafficGenClientStreamLogic:
         # iface, etc). Surface these so the operator stops chasing
         # phantom "stream started but RX counter is 0" bugs.
         rx_fallback_warnings: list = []  # [(stream_name, reason), ...]
+        # What DPDK doesn't do for a stream that it sends
+        dpdk_left_out: list = []   # [(stream_name, [what, ...]), ...]
 
         def _collect_dpdk_warnings(started_entries):
             for e in (started_entries or []):
@@ -834,6 +836,8 @@ class TrafficGenClientStreamLogic:
                 reason = e.get("fallback_reason")
                 if reason:
                     dpdk_warnings.append((name, reason))
+                if e.get("dpdk_leaves_out"):
+                    dpdk_left_out.append((name, e["dpdk_leaves_out"]))
                 if e.get("tx_cores_auto_picked"):
                     cores = e.get("actual_tx_cores")
                     if cores:
@@ -1086,6 +1090,16 @@ class TrafficGenClientStreamLogic:
                 "the meantime.",
             )
 
+        if dpdk_left_out:
+            QMessageBox.information(
+                self,
+                "DPDK leaves something out",
+                "DPDK sends these streams without a part of their settings:\n\n"
+                + "\n".join(f"• {name}: {', '.join(what)}"
+                            for name, what in dpdk_left_out) +
+                "\n\nChoose Scapy as the engine to send them with all of it.",
+            )
+
         # v0.2.77: Line-Rate auto-pick info — log only (not modal). The
         # operator typically WANTS the bump and doesn't need to dismiss
         # a dialog for it; the log line / status bar is enough so they
@@ -1100,13 +1114,9 @@ class TrafficGenClientStreamLogic:
 
         # v0.5.110: RX fallback — operator selected rx_engine=dpdk
         # but rx_worker didn't spawn. Separate dialog from TX
-        # fallback so the message stays focused. Common reasons:
-        # rx_worker binary missing (install_dpdk.sh Step 6.5 not
-        # run), pci_bdf unresolvable on a kernel-bound iface
-        # (rare; explicit rx_pci_bdf in stream config fixes it),
-        # or a spawn race. Streams ARE running and counting via
-        # Scapy — the dialog explains why DPDK RX accuracy didn't
-        # kick in.
+        # fallback so the message stays focused. Streams ARE running
+        # and counting via Scapy — the dialog explains why DPDK RX
+        # accuracy didn't kick in.
         if rx_fallback_warnings:
             rx_lines = [f"• {name}: {reason}"
                         for name, reason in rx_fallback_warnings]
@@ -1119,13 +1129,13 @@ class TrafficGenClientStreamLogic:
             QMessageBox.information(
                 self,
                 "DPDK RX fallback",
-                f"{len(rx_fallback_warnings)} stream(s) requested "
-                f"rx_engine=dpdk but are counting RX via Scapy:\n\n"
+                f"{len(rx_fallback_warnings)} stream(s) should be received "
+                f"with DPDK, but Scapy counts them:\n\n"
                 + "\n".join(rx_lines) +
-                "\n\nThe streams are still running — only RX accuracy "
-                "is affected. Common fixes: re-run install_dpdk.sh "
-                "Step 6.5 (rx_worker binary), or pass rx_pci_bdf in "
-                "the stream config when the iface is vfio-bound.",
+                "\n\nThe streams run. At high rates Scapy can miss packets.\n\n"
+                "If netgen doesn't know which card the RX port is, bind it "
+                "with Setup DPDK, or give it back to Linux. If the program "
+                "rx_worker is missing, install DPDK again.",
             )
 
         # 5) refresh (session save removed - only save on explicit user action)
