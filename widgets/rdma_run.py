@@ -129,7 +129,7 @@ def show_result(label: QLabel, run: Dict[str, Any], more: Sequence[str] = ()) ->
 
 # ─────────────────────────────────── requests
 
-_POSTS: Set[Any] = set()        # sent, no answer yet
+_POSTS: Dict[Any, str] = {}     # {worker: address}: sent, no answer yet
 
 
 def request(method: str, url: str, body: Optional[dict],
@@ -141,10 +141,10 @@ def request(method: str, url: str, body: Optional[dict],
     worker = _DpdkApiWorker(method, url, json=body, timeout=timeout)
     keep(worker)
     if method == "POST":
-        _POSTS.add(worker)
+        _POSTS[worker] = url
 
     def answered(data, err):
-        _POSTS.discard(worker)
+        _POSTS.pop(worker, None)
         then(data, err)
     worker.done.connect(answered)
     worker.start()
@@ -197,12 +197,29 @@ def stop_job(url: str, job_id: str) -> None:
             {"job_id": job_id, "forget_pair": True}, lambda *_: None)
 
 
+_REMOVE = "{}/api/rdma/test_ifaces/cleanup"
+
+
 def remove_addresses(url: str, state_id: str, then=lambda *_: None) -> None:
-    request("POST", f"{url}/api/rdma/test_ifaces/cleanup", {"state_id": state_id}, then)
+    request("POST", _REMOVE.format(url), {"state_id": state_id}, then)
+
+
+def removes_addresses(url: str) -> bool:
+    """Is this server still busy with taking test addresses away?"""
+    return _REMOVE.format(url) in _POSTS.values()
 
 
 def _said(entries: Sequence[Dict[str, Any]]) -> str:
     return "; ".join(f"{e.get('iface')}: {e.get('message')}" for e in entries)
+
+
+def removal_error(data: Optional[dict], err: str) -> str:
+    """Why test addresses are still there. A server that could not remove one
+    answers without an HTTP error, and remembers it for the next try."""
+    error = answer_error(data, err)
+    if not error and (data.get("errors") or data.get("ok") is False):
+        error = _said(data.get("errors") or []) or "the server could not remove them"
+    return error
 
 
 def set_errors(data: Optional[dict]) -> Tuple[str, str]:
@@ -983,6 +1000,11 @@ class RdmaRunWindow(Tinted):
     def _check_cards(self, pairs: Sequence[Tuple[CardPort, CardPort]]) -> None:
         """Ask for the state, addresses and GIDs of all cards of a run."""
         self._run_pairs = list(pairs)
+        if any(removes_addresses(card[0]) for pair in pairs for card in pair):
+            # Until they are gone, they look like addresses to test over.
+            self._set_status_neutral("Waiting until the last test addresses are removed…")
+            self._later("removal", 100, lambda: self._check_cards(pairs))
+            return
         self._set_status_neutral("Checking the cards of both ends…")
         self._probe_cards([card for pair in pairs for card in pair], self._on_cards_checked)
 
@@ -1092,17 +1114,16 @@ class RdmaRunWindow(Tinted):
         dlg = RdmaPreflightDialog(list(endpoints), gid_indexes=gid_indexes, pairs=pairs,
                                   addresses=self._test_addresses, parent=self)
         dlg.exec_()
-        applied = dlg.applied_state_ids()
+        applied, addresses = dlg.applied_state_ids(), dlg.applied_addresses()
         self._probes.update(dlg.answers())
-        self._test_addresses.update(dlg.applied_addresses())
-        if applied and dlg.keep_applied():
-            self._set_status_ok("The test addresses are set. 📌 Keep is on: they stay "
-                                "until you remove them.")
-        elif applied:
+        self._test_addresses.update(addresses)
+        if not dlg.keep_applied():
             for url, state_ids in applied.items():
                 self._preflight_state_ids.setdefault(url, set()).update(state_ids)
-            self._set_status_ok("The test addresses are set. They are removed with "
-                                "Stop, or when this window is closed.")
+        if addresses:
+            self._set_status_ok("The test addresses are set. " + (
+                "📌 Keep is on: they stay until you remove them." if dlg.keep_applied() else
+                "They are removed with Stop, or when this window is closed."))
         if self._closed:
             self._cleanup_preflight_state_ids()
         elif applied:
@@ -1115,7 +1136,7 @@ class RdmaRunWindow(Tinted):
         self._address_warnings.clear()
 
         def answered(url, state_id, data, err):
-            error = answer_error(data, err)
+            error = removal_error(data, err)
             if error and not self._closed and not sip.isdeleted(self):
                 # Try again when the window is closed.
                 self._preflight_state_ids.setdefault(url, set()).add(state_id)

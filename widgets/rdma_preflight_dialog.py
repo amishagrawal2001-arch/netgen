@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
 from utils.rdma_results import best_gid, gid_rows, gid_text, network
 from widgets.rdma_run import (
     GROUP_STYLE, CardPort, Tinted, address_between, answer_error, bar_style,
-    card_problem, colour, hint, is_overlap, pick_test_addresses,
+    card_problem, colour, hint, is_overlap, pick_test_addresses, removal_error,
     remove_addresses, request, set_errors, tint,
 )
 
@@ -676,25 +676,30 @@ class RdmaPreflightDialog(Tinted):
     # ──────────────────────────── Cleanup
 
     def _on_cleanup(self) -> None:
-        applied, self._state_ids = self._state_ids, {}
-        if not applied:
+        if not self._state_ids:
             self._cleanup_btn.setEnabled(False)
             return
+        # The caller must not test over them when this window is closed now.
+        # It keeps the ids, and removes what is still there.
+        before, self._addresses = self._addresses, {}
         self._say("hint", "Removing the addresses…")
         self._set_busy(True)
 
         def answered(answers):
             removed, errors = 0, []
             for url, items in answers.items():
-                failed = [error for _data, error in items if error]
-                removed += sum(len(data.get("removed") or []) for data, _error in items)
+                gone = [(url, x.get("iface"), x.get("cidr"))
+                        for data, _error in items for x in data.get("removed") or []]
+                removed += len(gone)
+                failed = [e for e in (error or removal_error(data, "")
+                                      for data, error in items) if e]
                 if failed:
                     # Try all of this server again with the next click.
-                    self._state_ids[url] = applied[url]
                     errors.append(f"{url}: {failed[0]}")
+                    self._addresses.update({card: cidr for card, cidr in before.items()
+                                            if card[0] == url and (*card, cidr) not in gone})
                 else:
-                    for card in [c for c in self._addresses if c[0] == url]:
-                        del self._addresses[card]
+                    self._state_ids.pop(url, None)
             self._set_busy(False)
             if errors:
                 self._say("bad", "Not all addresses were removed. " + escape("; ".join(errors)))
@@ -702,7 +707,7 @@ class RdmaPreflightDialog(Tinted):
                 self._say("good", f"{removed} test address(es) removed.")
             QTimer.singleShot(400, self._probe_again)
         self._post_all("cleanup", {url: [{"state_id": s} for s in ids]
-                                   for url, ids in applied.items()}, answered)
+                                   for url, ids in self._state_ids.items()}, answered)
 
     # ──────────────────────────── lifecycle
 

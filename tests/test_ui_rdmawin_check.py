@@ -160,6 +160,60 @@ modal("RdmaPreflightDialog", look); d._on_preflight_clicked()
     assert "Pre-flight OK" in out["verdict"] and out["fields"] == ["", ""]
 
 
+def test_an_address_that_the_server_can_not_remove_is_told_and_tried_again():
+    """The answer had no HTTP error: "0 removed" on green, and never again."""
+    out = run_rdma(BEGIN + """
+one_subnet(); d = one_server(); A.no_removal = True
+def pre(p):
+    wait(lambda: len(p._config_rows) == 2 and p._config_rows[1]["cidr_edit"].text()); press(p, "_apply_btn"); press(p, "_cleanup_btn")
+    say(status=text(p._status), kind=p._status._tint[0], button=p._cleanup_btn.isEnabled(), ids=len(p.applied_state_ids()), addresses=len(p.applied_addresses())); p.accept()
+modal("RdmaPreflightDialog", pre); d._on_preflight_clicked()
+d._start_btn.click(); wait(lambda: d._run_log); d._stop_btn.setEnabled(True); d._stop_btn.click(); wait(lambda: "could not remove" in text(d._status_label), 3)
+say(window=text(d._status_label), n=len(A.did("test_ifaces/cleanup"))); A.no_removal = False; d.close(); pump(.3)
+say(left=A.states, more=len(A.did("test_ifaces/cleanup")))
+""")
+    assert "Operation not permitted" in out["status"] and out["kind"] == "bad"
+    assert out["button"] and out["ids"] == 1 and out["addresses"] == 2
+    assert "could not remove the test addresses: ens1f0np0: RTNETLINK answers: Operation not permitted" in out["window"]
+    assert out["left"] == {} and out["more"] == out["n"] + 1
+
+
+def test_the_preflight_check_that_is_closed_while_it_removes():
+    """The window does not test over these addresses, and removes them if the
+    server did not."""
+    out = run_rdma(BEGIN + """
+one_subnet(); d = one_server()
+def pre(p):
+    wait(lambda: len(p._config_rows) == 2 and p._config_rows[1]["cidr_edit"].text()); press(p, "_apply_btn")
+    A.hold.add("/api/rdma/test_ifaces/cleanup"); A.no_removal = True; p._cleanup_btn.click(); p.accept()
+modal("RdmaPreflightDialog", pre); d._on_preflight_clicked(); say(known=d._test_addresses, status=text(d._status_label))
+A.hold.clear(); pump(.2); A.no_removal = False; say(there=len(A.states)); d.close(); pump(.3); say(left=A.states)
+""")
+    assert out["known"] == {} and "are set" not in out["status"]
+    assert out["there"] == 1 and out["left"] == {}
+
+
+@pytest.mark.parametrize("window", ["one_server()", 'topology("A mlx5_0", "A mlx5_1")'], ids=["blast", "topology"])
+@pytest.mark.parametrize("gap", ["again = d", "d.close(); again = WINDOW"], ids=["Stop", "a new window"])
+def test_start_waits_until_the_old_addresses_are_removed(window, gap):
+    """Directly after Stop, the check still saw the address, asked nothing, and
+    the test ran over an address that went away."""
+    out = run_rdma(BEGIN + f"""
+give(A, "mlx5_0"); give(A, "mlx5_1"); A.lasts = None; d = {window}
+modal("_StartBlockerConfirmDialog", apply); d._start_btn.click(); wait(lambda: len(running()) == 2)
+A.hold.add("/api/rdma/test_ifaces/cleanup"); d._stop_btn.click(); A.asked.clear(); {gap.replace("WINDOW", window)}
+A.lasts = .1; asked = []; modal("_StartBlockerConfirmDialog", lambda p: (asked.append(p.windowTitle()), apply(p)))
+again._start_btn.click(); pump(.5); say(early=list(asked), sent=len(starts()), waits=text(again._status_label)); runs = len(again._run_log)
+A.hold.clear(); wait(lambda: len(again._run_log) > runs); say(asked=asked, over=[x[2] for x in over()], state=again._run_log[-1]["state"])
+A.hold.add("/api/rdma/test_ifaces/cleanup"); again._stop_btn.setEnabled(True); again._stop_btn.click(); A.asked.clear()
+again._start_btn.click(); pump(.3); again._stop_btn.click(); A.hold.clear(); pump(.5); say(stopped=len(starts()), idle=again._start_btn.isEnabled())
+""")
+    assert out["early"] == [] and out["sent"] == 0 and "test addresses are removed" in out["waits"]
+    assert out["asked"] == ["Missing IP address"] and out["state"] == "done"
+    assert out["over"] == ["10.42.0.1", "10.43.0.1"]
+    assert out["stopped"] == 0 and out["idle"]
+
+
 @pytest.mark.parametrize("change, said", [
     ('lines = "A mlx5_9"', "there is no RDMA card mlx5_9 on this server"),
     ('lines = "A mlx5_1"; A.cards["mlx5_1"].update(iface=None, ip=[])', "mlx5_1 has no network interface"),
