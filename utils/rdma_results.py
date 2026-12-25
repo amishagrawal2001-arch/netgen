@@ -42,6 +42,8 @@ _USUAL = re.compile(r"[-*\s]*|.*\*|.*\b(BW|Latency) Test|#bytes\b.*|[\d.\s]+")
 
 def why_failed(job: Dict[str, Any]) -> str:
     """The first real error line of a job that ended badly."""
+    if job.get("stopped"):
+        return "The test was stopped on the server"
     rc = job.get("returncode")
     text = str(job.get("reason") or job.get("error") or "")
     lines = [line.strip() for line in _RC_PREFIX.sub("", text).splitlines()]
@@ -75,7 +77,8 @@ def worker_row(server: Optional[Dict[str, Any]], client: Optional[Dict[str, Any]
     bad.sort(key=lambda x: x[1].get("finished_at") or 0)
     if bad:
         half, job = bad[0]
-        return {**row, "state": f"failed (rc={job.get('returncode')})",
+        return {**row, "state": "stopped" if job.get("stopped") else
+                f"failed (rc={job.get('returncode')})",
                 "error": why_failed(job), "side": half}
     client = client or {}
     values = {name: client.get(field) for name, field in VALUES.items()}
@@ -228,11 +231,23 @@ def outcome(iterations: Sequence[Sequence[Row]], unit: str,
 # ─────────────────────────────────── settings
 
 
-def settings_used(params: Dict[str, Any], cmd: Any) -> Dict[str, Any]:
+def mtu_used(asked: Any, used: Any) -> str:
+    """The MTU that perftest ran with, for the bar and the report. It takes a
+    smaller one than asked for when the port has a smaller one."""
+    wanted = re.match(r"\d+", str(asked or ""))
+    if wanted and int(wanted.group()) != used:
+        return f"{used} B (asked for {wanted.group()} B, the port has less)"
+    return f"{used} B"
+
+
+def settings_used(params: Dict[str, Any], cmd: Any, mtu: Any = None) -> Dict[str, Any]:
     """The settings of a run as perftest got them. The server leaves some out:
     a latency test has no duration and one QP. ``cmd`` is the command that the
-    server says it ran; without one the settings stay as asked."""
+    server says it ran; without one the settings stay as asked. ``mtu`` is the
+    MTU in bytes that perftest says it used."""
     params = dict(params)
+    if is_number(mtu) and mtu > 0:
+        params["mtu"] = mtu_used(params.get("mtu"), int(mtu))
     if not isinstance(cmd, (list, tuple)) or not cmd:
         return params
     cmd = [str(x) for x in cmd]

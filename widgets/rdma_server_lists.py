@@ -81,7 +81,8 @@ def _device_lines(d: Dict[str, Any], gids: Dict[Tuple[str, int], Any]) -> List[s
     else:
         lines.append("  HCA caps:  (ibv_devinfo not available — install rdma-core)")
     for p in d.get("ports") or []:
-        rows = gid_rows(gids.get((d.get("name"), p.get("port"))) or p.get("gids"))
+        rows = gid_rows(p.get("gid_table") or gids.get((d.get("name"), p.get("port")))
+                        or p.get("gids"))
         mtu = f"mtu={p['mtu']}B  " if p.get("mtu") else ""
         lines.append(
             f"  port {p.get('port')}  "
@@ -159,7 +160,8 @@ class RdmaDevicesDialog(_ServerList):
             for d in devices:
                 for p in d.get("ports") or []:
                     # Older servers give only the addresses here.
-                    if any(not isinstance(g, dict) for g in p.get("gids") or []):
+                    if not p.get("gid_table") and any(
+                            not isinstance(g, dict) for g in p.get("gids") or []):
                         card = (d.get("name"), p.get("port"))
                         self._get(probe_url((url, *card)), lambda a, e, card=card:
                                   on_probe(card, a, e))
@@ -188,7 +190,8 @@ def _job_cells(job: Dict[str, Any]) -> List[str]:
     rc = job.get("returncode")
     if job.get("running"):
         state = "running"
-    elif job.get("stopped") or rc == _SIGTERM:
+    elif job.get("stopped") or (rc == _SIGTERM and not str(
+            job.get("error")).startswith("Timed out")):
         state = "stopped"
     else:
         state = "done" if rc == 0 else "failed" if rc is None else f"failed (rc={rc})"

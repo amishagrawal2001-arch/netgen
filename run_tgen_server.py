@@ -25673,24 +25673,18 @@ def _select_listen_addr_for(device: Optional[str], ib_port: Optional[int]) -> Op
     """
     import socket
     if device:
-        # Most Mellanox / Intel RoCE drivers expose the netdev as a
-        # symlink at /sys/class/infiniband/<dev>/device/net/<ifname>.
-        try:
-            net_dir = f"/sys/class/infiniband/{device}/device/net"
-            if os.path.isdir(net_dir):
-                for ifname in sorted(os.listdir(net_dir)):
-                    # First non-loopback IPv4 wins.
-                    try:
-                        import fcntl
-                        import struct
-                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                            packed = struct.pack('256s', ifname[:15].encode())
-                            ip_bytes = fcntl.ioctl(s.fileno(), 0x8915, packed)[20:24]
-                            return socket.inet_ntoa(ip_bytes)
-                    except (OSError, ImportError):
-                        continue
-        except OSError:
-            pass
+        from utils.rdma_perf import _list_net_ifaces
+        for ifname in _list_net_ifaces(device):
+            # First non-loopback IPv4 wins.
+            try:
+                import fcntl
+                import struct
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    packed = struct.pack('256s', ifname[:15].encode())
+                    ip_bytes = fcntl.ioctl(s.fileno(), 0x8915, packed)[20:24]
+                    return socket.inet_ntoa(ip_bytes)
+            except (OSError, ImportError):
+                continue
     # Generic fallback: any global v4 we can find via getaddrinfo.
     try:
         hostname = socket.gethostname()
@@ -25717,13 +25711,16 @@ def api_rdma_perftest_start():
       device         "mlx5_0"                              (recommended)
       ib_port        int, default 1
       peer_addr      str — REQUIRED on client role
-      listen_port    int, optional — server allocates if absent
+      listen_port    int — optional on the server role (a free one is
+                     picked), REQUIRED on client role
       gid_index      int, e.g. 3 for RoCEv2-IPv4
       msg_size       int (bytes)
       qp_count       int, default 1
       duration       int (seconds) — preferred over iterations
-      iterations     int — used when duration is absent
-      mtu            int 1..5 (perftest encoding: 1=256B…5=4096B)
+      iterations     int — used when duration is absent, and by the
+                     latency tests (they never use duration; 10000 if
+                     absent)
+      mtu            int, bytes (256 … 4096) or 1..5 (1=256B…5=4096B)
       tx_depth       int
       rx_depth       int
       bidirectional  bool (only for _bw)
@@ -25732,7 +25729,9 @@ def api_rdma_perftest_start():
       cq_mod         int
       cpu_util       bool
       report_gbits   bool, default True
-      perf_extra     str | [str] — appended verbatim (escape hatch)
+      ipv6           bool — on the server role: the client comes over IPv6
+      perf_extra     str | [str] — more options for perftest, only those
+                     that change how it tests (rdma_perf._EXTRA_OPTIONS)
       handshake_id   str — pairing tag; auto-allocated when absent
       note           str — optional operator label
 
@@ -25740,8 +25739,9 @@ def api_rdma_perftest_start():
       {status: "started", job_id, handshake_id,
        listen_port, listen_addr (server only), cmd, tool, record}
 
-    Response on failure:
+    Response on failure, also when perftest ended at once:
       400 {status: "error", error: "<operator-readable reason>"}
+      409 the listen_port is in use, 429 too many tests run already
     """
     try:
         from utils.rdma_perf import start_perftest
@@ -25751,6 +25751,9 @@ def api_rdma_perftest_start():
                         "error": f"RDMA modules unavailable: {exc}"}), 500
 
     body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"status": "error",
+                        "error": "the request must be a JSON object"}), 400
     role = body.get("role")
     test = body.get("test")
     if not role or not test:
@@ -25764,13 +25767,17 @@ def api_rdma_perftest_start():
     opts: Dict[str, Any] = dict(body)
     # Strip our own keys from opts before forwarding.
     handshake_id = opts.pop("handshake_id", None)
-    note = opts.pop("note", None)
-    opts.pop("role", None)
-    opts.pop("test", None)
+    note = opts.get("note")
+    for name in ("role", "test", "stream_id"):
+        opts.pop(name, None)
+    if handshake_id is not None and not isinstance(handshake_id, str):
+        return jsonify({"status": "error",
+                        "error": "handshake_id must be a text"}), 400
 
     result = start_perftest(role, test, opts)
     if result.get("status") != "started":
-        return jsonify(result), 400
+        code = result.pop("code", 400)
+        return jsonify(result), code
 
     # Derive listen_addr only for the server role; the client side
     # doesn't need to advertise anything.

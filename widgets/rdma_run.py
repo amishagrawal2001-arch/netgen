@@ -570,6 +570,8 @@ class RdmaRunWindow(Tinted):
             self._show_worker(worker)
             self._start_poll()
             self._ask_worker(worker)
+        if ":" in (urlparse(server.url).hostname or ""):
+            server.body["ipv6"] = True
         self._start_half(server.url, server.body, server_up)
 
     def _not_started(self, worker: Worker, side: str, error: str) -> None:
@@ -872,9 +874,10 @@ class RdmaRunWindow(Tinted):
         return self._params_used().get("duration_s")
 
     def _params_used(self) -> Dict[str, Any]:
-        cmd = next((h.job.get("cmd") for w in self._workers
-                    for h in reversed(list(w.halves.values())) if h.job.get("cmd")), None)
-        return settings_used(self._iteration_params, cmd)
+        jobs = [h.job for w in self._workers for h in reversed(list(w.halves.values()))]
+        return settings_used(self._iteration_params, *(
+            next((job[name] for job in jobs if job.get(name)), None)
+            for name in ("cmd", "final_mtu_bytes")))
 
     def _show_progress(self) -> None:
         elapsed = int(time.monotonic() - self._run_t0)

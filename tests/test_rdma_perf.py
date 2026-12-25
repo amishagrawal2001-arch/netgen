@@ -49,9 +49,10 @@ def test_build_perftest_cmd_client_full_opts():
     assert "-s" in cmd and cmd[cmd.index("-s") + 1] == "65536"
     assert "-q" in cmd and cmd[cmd.index("-q") + 1] == "4"
     assert "-D" in cmd and cmd[cmd.index("-D") + 1] == "60"
-    assert "-m" in cmd and cmd[cmd.index("-m") + 1] == "5"
+    # perftest takes bytes; 5 is the code of the windows for 4096.
+    assert "-m" in cmd and cmd[cmd.index("-m") + 1] == "4096"
     assert "-t" in cmd and cmd[cmd.index("-t") + 1] == "256"
-    assert "--rx_depth" in cmd
+    assert cmd[cmd.index("--rx-depth") + 1] == "256"
     assert "-b" in cmd  # bidirectional, valid for _bw
     assert "-e" in cmd
     assert "--cpu_util" in cmd
@@ -674,7 +675,8 @@ def test_job_registry_round_trip(monkeypatch):
     monkeypatch.setattr(rdma_perf.subprocess, "Popen", FakePopen)
 
     r = rdma_perf.start_perftest("client", "send_bw",
-                                 {"peer_addr": "10.0.0.2", "device": "mlx5_0"})
+                                 {"peer_addr": "10.0.0.2", "device": "mlx5_0",
+                                  "listen_port": 19000})
     assert r["status"] == "started"
     jid = r["job_id"]
     # Visible in list + get
