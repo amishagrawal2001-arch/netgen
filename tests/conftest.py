@@ -13,12 +13,24 @@ Split into two groups:
   for what it makes possible.
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
+
 import pytest
 
 # Add project root to path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# No test may use the home folder of the person who runs it: they wrote into the
+# license log there, and renewed the sign-in at the real license server. This
+# is before the first import of netgen, which looks the folder up once.
+if not os.environ.get("NETGEN_TEST_HOME"):
+    os.environ["NETGEN_TEST_HOME"] = tempfile.mkdtemp(prefix="netgen-test-home-")
+    atexit.register(shutil.rmtree, os.environ["NETGEN_TEST_HOME"], ignore_errors=True)
+os.environ["HOME"] = os.environ["NETGEN_TEST_HOME"]
 
 # No test may start a container on the computer that it runs on: with the
 # netgen-frr image there, one of them started a real privileged one.
