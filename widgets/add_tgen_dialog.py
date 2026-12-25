@@ -48,8 +48,9 @@ from PyQt5.QtWidgets import (
     QAbstractItemView,
 )
 
+from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
 from utils import server_login
-from utils.server_errors import response_reason
+from utils.server_errors import body_reason
 
 
 # ---------------------------------------------------------------------------
@@ -576,6 +577,30 @@ class AddTGenDialog(QDialog):
         port = int(e.get("port", 5050)) if e.get("port") else 5050
         return f"{scheme}://{address}:{port}"
 
+    def _send(self, e: dict, path: str, delay_s: int, doing: str, answered) -> None:
+        """POST a restart or a reboot in a thread, one at a time.
+        ``answered(status_code, reason)`` gives the text for the status line;
+        the code is 0 when the server did not answer."""
+        buttons = (self.restart_btn, self.reboot_btn)
+        for button in buttons:
+            button.setEnabled(False)
+        self.status_lbl.setText(doing)
+        worker = _DpdkApiWorker("POST", f"{self._entry_to_api_base(e)}{path}",
+                                json={"delay_s": delay_s}, timeout=5)
+
+        def done(data, err):
+            for button in buttons:
+                button.setEnabled(True)
+            code = 0 if err else data["_status_code"]
+            text = answered(code, short_error(err) or body_reason(data, code))
+            self.status_lbl.setText(text)
+            if code != 200 and not self.isVisible():
+                # The user closed the window. He has to know it all the same.
+                QMessageBox.warning(self.parent(), self.windowTitle(), text)
+
+        worker.done.connect(done)
+        worker.start()
+
     def _restart_tgen_service(self) -> None:
         """v0.5.3: Restart TGEN Service moved from Server menu to
         the AddTGenDialog. POST /api/system/restart_service first
@@ -605,30 +630,19 @@ class AddTGenDialog(QDialog):
         )
         if ret != QMessageBox.Yes:
             return
-        try:
-            import requests as _requests
-            url = f"{self._entry_to_api_base(e)}/api/system/restart_service"
-            r = _requests.post(url, json={"delay_s": 2}, timeout=5)
-            if r.status_code == 200:
-                self.status_lbl.setText(
-                    f"✓ Restart scheduled on {addr}:{port} — "
-                    f"service will be back in ~5s"
-                )
-                return
-            if r.status_code == 404:
-                self.status_lbl.setText(
-                    f"⚠ {addr}:{port} is on a pre-v0.5.3 server "
-                    f"(no /api/system/restart_service). Upgrade the "
-                    f"server to v0.5.3+ for the no-SSH restart."
-                )
-                return
-            self.status_lbl.setText(
-                f"✗ {addr}:{port}: {response_reason(r)}"
-            )
-        except Exception as exc:
-            self.status_lbl.setText(
-                f"✗ Could not reach {addr}:{port}: {exc}"
-            )
+
+        def answered(status_code, reason) -> str:
+            if status_code == 200:
+                return (f"✓ Restart scheduled on {addr}:{port} — "
+                        f"service will be back in ~5s")
+            if status_code == 404:
+                return (f"⚠ {addr}:{port} is on a pre-v0.5.3 server "
+                        f"(no /api/system/restart_service). Upgrade the "
+                        f"server to v0.5.3+ for the no-SSH restart.")
+            return f"✗ {addr}:{port}: {reason}"
+
+        self._send(e, "/api/system/restart_service", 2,
+                   f"Asking {addr}:{port} to restart its service...", answered)
 
     def _reboot_physical_server(self) -> None:
         """v0.5.3: Reboot Physical Server moved from Server menu
@@ -655,15 +669,9 @@ class AddTGenDialog(QDialog):
         )
         if ret != QMessageBox.Yes:
             return
-        try:
-            import requests as _requests
-            url = f"{self._entry_to_api_base(e)}/api/system/reboot"
-            r = _requests.post(url, json={"delay_s": 5}, timeout=5)
-            if r.status_code == 200:
-                self.status_lbl.setText(
-                    f"✓ Reboot scheduled on {addr}:{port} in 5s. "
-                    f"Wait 3-5 minutes before reconnecting."
-                )
+
+        def answered(status_code, reason) -> str:
+            if status_code == 200:
                 # v0.5.16: tell the main window this host is going
                 # away so pollers stop hitting it. Without this the
                 # status LED stays green for ~60s (until the health
@@ -676,21 +684,16 @@ class AddTGenDialog(QDialog):
                     logger.debug(
                         f"[REBOOT] server_rebooted signal emit failed: {exc}"
                     )
-                return
-            if r.status_code == 404:
-                self.status_lbl.setText(
-                    f"⚠ {addr}:{port} is on a pre-v0.5.2 server "
-                    f"(no /api/system/reboot). Upgrade the server "
-                    f"to v0.5.2+ for the no-SSH reboot path."
-                )
-                return
-            self.status_lbl.setText(
-                f"✗ {addr}:{port}: {response_reason(r)}"
-            )
-        except Exception as exc:
-            self.status_lbl.setText(
-                f"✗ Could not reach {addr}:{port}: {exc}"
-            )
+                return (f"✓ Reboot scheduled on {addr}:{port} in 5s. "
+                        f"Wait 3-5 minutes before reconnecting.")
+            if status_code == 404:
+                return (f"⚠ {addr}:{port} is on a pre-v0.5.2 server "
+                        f"(no /api/system/reboot). Upgrade the server "
+                        f"to v0.5.2+ for the no-SSH reboot path.")
+            return f"✗ {addr}:{port}: {reason}"
+
+        self._send(e, "/api/system/reboot", 5,
+                   f"Asking {addr}:{port} to reboot...", answered)
 
     def _remove_selected_from_history(self) -> None:
         rows = self.table.selectionModel().selectedRows()
@@ -1016,11 +1019,7 @@ class AddTGenDialog(QDialog):
 
     def closeEvent(self, e):
         if self._worker and self._worker.isRunning():
-            try:
-                self._worker.stop()
-                self._worker.wait(1500)
-            except Exception:
-                pass
+            self._worker.stop()     # it ends by itself
         super().closeEvent(e)
 
 

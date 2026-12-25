@@ -2131,7 +2131,8 @@ class TrafficGenClientMenuAction():
             return False, session_files.reason(e)
 
     def _cleanup_removed_devices_from_server(self, removed_device_ids, all_loaded_devices):
-        """Clean up removed devices from server during session loading."""
+        """Clean up removed devices from server during session loading. The
+        server is asked in a thread, the session is there without its answers."""
         try:
             logger.debug(f"[DEBUG CLEANUP] Starting server cleanup for {len(removed_device_ids)} removed devices")
             
@@ -2145,116 +2146,93 @@ class TrafficGenClientMenuAction():
                 logger.debug(f"[DEBUG CLEANUP] No server URL available")
                 return
             
-            import requests
-            
-            # Track devices that were successfully cleaned up or don't exist anymore
-            devices_to_remove_from_session = []
-            
+            from utils.path_utils import get_session_file_path
+            session_file = (getattr(self, "_current_session_path", None)
+                            or get_session_file_path())
+            # Devices that don't exist anymore, and those to clean up
+            gone, there = [], []
             for device_id in removed_device_ids:
-                try:
-                    # Find device info for this ID
-                    device_info = None
-                    device_name = "Unknown"
-                    for name, info in all_loaded_devices.items():
-                        if info.get("device_id") == device_id:
-                            device_info = info
-                            device_name = info.get("Device Name") or name
-                            break
-                    
-                    # If device info not found, it means the device was already removed from session
-                    # or doesn't exist. We should remove it from removed_devices list.
-                    if not device_info:
-                        logger.debug(f"[DEBUG CLEANUP] Device info not found for ID: {device_id} - already removed or doesn't exist")
-                        devices_to_remove_from_session.append(device_id)
-                        continue
-                    
-                    logger.debug(f"[DEBUG CLEANUP] Cleaning up removed device: {device_name} (ID: {device_id})")
-                    
+                name, device_info = next(
+                    ((name, info) for name, info in all_loaded_devices.items()
+                     if info.get("device_id") == device_id), ("", None))
+                
+                # If device info not found, it means the device was already removed from session
+                # or doesn't exist. We should remove it from removed_devices list.
+                if not device_info:
+                    logger.debug(f"[DEBUG CLEANUP] Device info not found for ID: {device_id} - already removed or doesn't exist")
+                    gone.append(device_id)
+                    continue
+                
+                same = {
+                    "device_id": device_id,
+                    "device_name": device_info.get("Device Name") or name,
+                    "interface": self.devices_tab._normalize_iface_label(
+                        device_info.get("Interface", "")),
+                    "vlan": device_info.get("VLAN", "0"),
+                }
+                there.append({
+                    "address": server_url,
+                    "device_id": device_id,
                     # Clean up device-specific IPs from server
-                    iface_label = device_info.get("Interface", "")
-                    iface_norm = self.devices_tab._normalize_iface_label(iface_label)
-                    vlan = device_info.get("VLAN", "0")
-                    
-                    cleanup_payload = {
-                        "interface": iface_norm,
-                        "vlan": vlan,
-                        "cleanup_only": True,
-                        "device_specific": True,
-                        "device_id": device_id,
-                        "device_name": device_name
-                    }
-                    
-                    cleanup_resp = requests.post(f"{server_url}/api/device/cleanup", json=cleanup_payload, timeout=10)
-                    cleanup_success = cleanup_resp.status_code == 200
-                    if cleanup_success:
-                        logger.debug(f"[DEBUG CLEANUP] Successfully cleaned up IPs for device: {device_name}")
-                    else:
-                        # If device doesn't exist (404), it's already cleaned up
-                        if cleanup_resp.status_code == 404:
-                            logger.debug(f"[DEBUG CLEANUP] Device {device_name} doesn't exist on server (already removed)")
-                            cleanup_success = True  # Treat as success since device is already gone
-                        else:
-                            logger.error(f"[DEBUG CLEANUP] Cleanup failed for {device_name}: {cleanup_resp.status_code}")
-                    
+                    "/api/device/cleanup": dict(
+                        same, cleanup_only=True, device_specific=True),
                     # Also call the device remove API for protocol cleanup
-                    remove_payload = {
-                        "device_id": device_id,
-                        "device_name": device_name,
-                        "interface": iface_norm,
-                        "vlan": vlan,
-                        "ipv4": device_info.get("IPv4", ""),
-                        "ipv6": device_info.get("IPv6", ""),
-                        "protocols": device_info.get("Protocols", "").split(",") if device_info.get("Protocols") else []
-                    }
-                    
-                    remove_resp = requests.post(f"{server_url}/api/device/remove", json=remove_payload, timeout=10)
-                    remove_success = remove_resp.status_code == 200
-                    if remove_success:
-                        logger.debug(f"[DEBUG CLEANUP] Successfully removed device protocols: {device_name}")
-                    else:
-                        # If device doesn't exist (404), it's already removed
-                        if remove_resp.status_code == 404:
-                            logger.debug(f"[DEBUG CLEANUP] Device {device_name} doesn't exist on server (already removed)")
-                            remove_success = True  # Treat as success since device is already gone
-                        else:
-                            logger.error(f"[DEBUG CLEANUP] Remove API failed for {device_name}: {remove_resp.status_code}")
-                    
-                    # If cleanup was successful (or device doesn't exist), remove from session
-                    if cleanup_success or remove_success:
-                        devices_to_remove_from_session.append(device_id)
-                        
-                except Exception as e:
-                    logger.error(f"Failed to cleanup device {device_id}: {e}")
+                    "/api/device/remove": dict(
+                        same, ipv4=device_info.get("IPv4", ""),
+                        ipv6=device_info.get("IPv6", ""),
+                        protocols=device_info.get("Protocols", "").split(",")
+                        if device_info.get("Protocols") else []),
+                })
             
-            # Remove successfully cleaned devices from session.json
-            if devices_to_remove_from_session:
-                try:
-                    from utils.path_utils import get_session_file_path
-                    session_file = (getattr(self, "_current_session_path", None)
-                                    or get_session_file_path())
-                    with open(session_file, "r") as f:
-                        session_data = json.load(f)
-                    
-                    removed_devices = session_data.get("removed_devices", [])
-                    # Remove devices that were successfully cleaned up
-                    original_count = len(removed_devices)
-                    session_data["removed_devices"] = [
-                        dev_id for dev_id in removed_devices 
-                        if dev_id not in devices_to_remove_from_session
-                    ]
-                    removed_count = original_count - len(session_data["removed_devices"])
-                    
-                    if removed_count > 0:
-                        session_files.write_text(
-                            session_file, json.dumps(session_data, indent=2))
-                        logger.debug(f"[DEBUG CLEANUP] Removed {removed_count} device(s) from session.json removed_devices list")
-                except Exception as e:
-                    logger.error(f"Failed to update session.json: {e}")
-            
-            logger.debug(f"[DEBUG CLEANUP] Completed server cleanup for removed devices")
-            
+            self._forget_removed_devices(session_file, gone)
+            if there:
+                worker = _ServerListActionWorker(there, self._remove_from_server)
+                self._keepalive_worker(worker)
+                worker.finished_all.connect(
+                    lambda done: self._forget_removed_devices(session_file, done))
+                worker.start()
         except Exception as e:
             logger.error(f"Failed to cleanup removed devices from server: {e}")
+
+    @staticmethod
+    def _remove_from_server(device):
+        """Runs in a thread. The id of the device when the server has it no
+        more (404 says the same), else ""."""
+        done = ""
+        for path in ("/api/device/cleanup", "/api/device/remove"):
+            name = device[path]["device_name"]
+            try:
+                resp = requests.post(f"{device['address']}{path}", json=device[path], timeout=10)
+            except Exception as e:
+                logger.error(f"Failed to cleanup device {name}: {e}")
+                return ""
+            if resp.status_code in (200, 404):
+                done = device["device_id"]
+                logger.debug(f"[DEBUG CLEANUP] {path} done for device: {name}")
+            else:
+                logger.error(f"[DEBUG CLEANUP] {path} failed for {name}: {resp.status_code}")
+        return done
+
+    def _forget_removed_devices(self, session_file, device_ids):
+        """Take the devices out of the removed_devices of the session file."""
+        # A save writes its own list.
+        if not any(device_ids) or getattr(self, "_save_in_progress", False):
+            return
+        try:
+            with open(session_file, "r") as f:
+                session_data = json.load(f)
+            
+            removed_devices = session_data.get("removed_devices", [])
+            session_data["removed_devices"] = [
+                dev_id for dev_id in removed_devices if dev_id not in device_ids]
+            removed_count = len(removed_devices) - len(session_data["removed_devices"])
+            
+            if removed_count > 0:
+                session_files.write_text(
+                    session_file, json.dumps(session_data, indent=2))
+                logger.debug(f"[DEBUG CLEANUP] Removed {removed_count} device(s) from session.json removed_devices list")
+        except Exception as e:
+            logger.error(f"Failed to update session.json: {e}")
 
     def _extract_table_data(self, table):
         """Extract data from a QTableWidget and return as list of dictionaries."""
@@ -2504,6 +2482,8 @@ class TrafficGenClientMenuAction():
                     logger.warning(f"{addr} returned HTTP {status}")
                 if hasattr(self, "update_server_tree"):
                     QTimer.singleShot(0, self.update_server_tree)
+            if hasattr(self, "_check_initial_server_status"):
+                self._check_initial_server_status()
 
         worker.done.connect(_on_done)
         worker.start()
@@ -2623,14 +2603,7 @@ class TrafficGenClientMenuAction():
             self.failed_servers = []
             self.all_devices = {}  # Initialize all_devices
 
-            # The ports of the last save are shown at once, and each server is
-            # asked for the ones that it has now, without blocking the start.
-            for server in self.server_interfaces:
-                server["online"] = bool(server.get("interfaces"))
-                # The two values belong to this turn of the loop: with
-                # several servers only the last one was asked, for all.
-                QTimer.singleShot(100, lambda a=server.get("address"), s=server:
-                                  self._fetch_interfaces_async(a, s))
+            self._ask_servers_for_ports()
 
             # Load streams (raw)
             self.streams = session_data.get("streams", {})
@@ -3299,27 +3272,7 @@ class TrafficGenClientMenuAction():
         self.removed_servers = set()  # Initialize removed servers
         self.selected_servers = []
 
-        # Check if servers are reachable and update their status
-        if self.server_interfaces:
-            logger.info(f"Checking {len(self.server_interfaces)} server(s) for connectivity...")
-            for server in self.server_interfaces:
-                address = server.get("address")
-                if self.is_reachable(address):
-                    logger.info(f"Server {address} is reachable")
-                    server["online"] = True
-                    try:
-                        # Use shorter timeout to prevent hanging during initialization
-                        r = requests.get(f"{address}/api/interfaces", timeout=2)
-                        r.raise_for_status()
-                        interfaces = r.json()
-                        server["interfaces"] = interfaces  # Store interfaces for update_server_tree
-                        logger.info(f"Fetched {len(interfaces)} interfaces from {address}")
-                    except Exception as e:
-                        logger.error(f"Error fetching interfaces from {address}: {e}")
-                        server["online"] = False
-                else:
-                    logger.error(f"Server {address} is unreachable")
-                    server["online"] = False
+        self._ask_servers_for_ports()
 
         # Update UI components to reflect the reset state
         if hasattr(self, "update_server_tree"):
@@ -3327,13 +3280,17 @@ class TrafficGenClientMenuAction():
         if hasattr(self, "update_stream_table"):
             self.update_stream_table()
         logger.info("Empty session initialized.")
-    def is_reachable(self, server_url, timeout=2):
-        """Check if a traffic generator server is reachable."""
-        try:
-            response = requests.get(f"{server_url}/api/ping", timeout=timeout)
-            return response.status_code == 200
-        except Exception:
-            return False
+
+    def _ask_servers_for_ports(self):
+        """The ports of the last save are shown at once, and each server is
+        asked for the ones that it has now, without blocking the start."""
+        for server in self.server_interfaces:
+            server["online"] = bool(server.get("interfaces"))
+            # The two values belong to this turn of the loop: with
+            # several servers only the last one was asked, for all.
+            QTimer.singleShot(100, lambda a=server.get("address"), s=server:
+                              self._fetch_interfaces_async(a, s))
+
     def restart_server(self):
         """Restart TGEN service on selected server(s) via SSH/systemctl."""
         if not hasattr(self, "server_interfaces") or not self.server_interfaces:
