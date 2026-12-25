@@ -1,4 +1,5 @@
 # stream_dialog.py
+import copy
 import logging
 import os
 import uuid
@@ -5578,6 +5579,19 @@ def _normalize_increment_flags(stream_details: dict) -> None:
             section[mode_key] = "Increment"
 
 
+def _put_back(new, now, shown, stored):
+    """What the user did not change in Edit keeps the value of the stream:
+    some are shown in another way, or not at all. `shown` is what the fields
+    had when the window opened, `now` what they have, `new` what is saved."""
+    for key, value in now.items():
+        if key in ("rx_port", "flow_tracking_enabled"):
+            continue        # they depend on the TX port
+        if isinstance(value, dict) and isinstance(stored.get(key), dict):
+            _put_back(new[key], value, shown.get(key) or {}, stored[key])
+        elif key in stored and key in shown and value == shown[key]:
+            new[key] = stored[key]
+
+
 class AddStreamDialog(QDialog):
     def __init__(self, parent=None, interface=None, stream_data=None, server_interfaces=None,
                  ports=None, names_on=None, selected=1):
@@ -5603,6 +5617,7 @@ class AddStreamDialog(QDialog):
         self._mac_given = {}        # the MACs of the stream to edit, or of the template
         self._macs, self._advice = {}, {}       # what a server said about a port
         self._asked = set()         # the ports whose MAC or advice is on its way
+        self._shown = None          # in Edit: what the fields had when it opened
 
         name = str(self.stream_data.get("name") or "")
         self.setWindowTitle(
@@ -5848,6 +5863,8 @@ class AddStreamDialog(QDialog):
         else:
             self._ports_changed()
         self._connect_ports()
+        if self.editing:
+            self._shown = self._fields()
 
         # Dynamic updates for Packet View
         self.connect_protocol_data_to_packet_view()
@@ -6777,9 +6794,8 @@ class AddStreamDialog(QDialog):
         control_layout.addStretch(1)
         self.stream_control_tab.setLayout(control_layout)
 
-        # Initialize UI states after widgets exist
-        QTimer.singleShot(0, _apply_rate_type_ui_state)
-        QTimer.singleShot(0, _apply_duration_ui_state)
+        _apply_rate_type_ui_state()
+        _apply_duration_ui_state()
 
     def setup_protocol_selection_tab(self):
         # v0.3.11 compact pass: tighten outer + per-section spacing.
@@ -6918,8 +6934,7 @@ class AddStreamDialog(QDialog):
         
         self.frame_type.currentTextChanged.connect(lambda _: _apply_frame_type_ui_state())
         # Initialize UI state
-        from PyQt5.QtCore import QTimer
-        QTimer.singleShot(0, _apply_frame_type_ui_state)
+        _apply_frame_type_ui_state()
 
         # Protocol Stack Sections - Improved layout with better spacing and alignment
         protocol_stack_group = QGroupBox("Protocol Stack")
@@ -7028,12 +7043,9 @@ class AddStreamDialog(QDialog):
         for rb in [self.vlan_untagged, self.vlan_tagged, self.vlan_stacked]:
             rb.toggled.connect(self.refresh_vlan_section)
 
-        QTimer.singleShot(0, self.refresh_vlan_section)  # initial sync
-
         # L3 Toggle section
         for rb in [self.l3_none, self.l3_arp, self.l3_ipv4, self.l3_ipv6]:
             rb.toggled.connect(self.refresh_l3_sections)
-        QTimer.singleShot(0, self.refresh_l3_sections)
 
         # L4 toggle section - connect both L4 groups
         # Create a unified l4_none reference for backward compatibility
@@ -7042,7 +7054,6 @@ class AddStreamDialog(QDialog):
             rb.toggled.connect(self.refresh_l4_sections)
         for rb in (self.l4_none_2, self.l4_rocev2, self.l4_uec):
             rb.toggled.connect(self.refresh_l4_sections)
-        QTimer.singleShot(0, self.refresh_l4_sections)
 
     def _create_scrollable_tab(self, section_group, tab_name):
         """Helper method to create a scrollable tab with a section group."""
@@ -9460,6 +9471,9 @@ class AddStreamDialog(QDialog):
 
         self.override_checksum_checkbox.setChecked(ov.get("override_checksum", False))
         self.tcp_checksum_field.setText(tcp_data.get("tcp_checksum", "B3 E7"))
+        self.sequence_number_field.setText(str(tcp_data.get("tcp_sequence_number", "129018")))
+        self.acknowledgement_number_field.setText(str(tcp_data.get("tcp_acknowledgement_number", "0")))
+        self.window_field.setText(str(tcp_data.get("tcp_window", "1024")))
         self.tcp_checksum_field.setEnabled(self.override_checksum_checkbox.isChecked())
 
         flags = [f.strip().upper() for f in tcp_data.get("tcp_flags", "").split(",")] if tcp_data.get("tcp_flags") else []
@@ -9472,6 +9486,7 @@ class AddStreamDialog(QDialog):
 
         # UDP
         udp = stream_data.get("protocol_data", {}).get("udp", {})
+        self.udp_preset_combo.setCurrentText(udp.get("udp_preset", "Custom"))   # sets the ports
         self.override_udp_source_port_checkbox.setChecked(ov.get("override_source_udp_port", False))
         self.udp_source_port_field.setText(udp.get("udp_source_port", "0"))
         self.udp_source_port_field.setEnabled(self.override_udp_source_port_checkbox.isChecked())
@@ -9496,7 +9511,6 @@ class AddStreamDialog(QDialog):
         self.udp_checksum_field.setText(udp.get("udp_checksum", ""))
         self.udp_checksum_field.setEnabled(self.override_udp_checksum_checkbox.isChecked())
 
-        self.udp_preset_combo.setCurrentText(udp.get("udp_preset", "Custom"))
         self.udp_bootp_enable_checkbox.setChecked(udp.get("udp_bootp_enabled", False))
         self.bootp_msg_type.setCurrentText(udp.get("bootp_msg_type", "DHCPDISCOVER"))
         self.bootp_xid.setText(udp.get("bootp_xid", "0x12345678"))
@@ -9534,6 +9548,7 @@ class AddStreamDialog(QDialog):
         self.rocev2_gid_destination_step.setText(rocev2.get("rocev2_gid_destination_step", "1"))
         self.rocev2_gid_destination_count.setText(rocev2.get("rocev2_gid_destination_count", "1"))
         self.rocev2_send_cnp.setChecked(rocev2.get("send_cnp", False))
+        self.rocev2_use_perf_server.setChecked(rocev2.get("rocev2_use_perf_server", False))
 
         # UEC
         uec = stream_data.get("protocol_data", {}).get("uec", {})
@@ -9588,13 +9603,9 @@ class AddStreamDialog(QDialog):
 
         tos_dscp_mode = ipv4_data.get("tos_dscp_mode", "TOS")
         self.tos_dscp_custom_mode.setCurrentText(tos_dscp_mode)
-        if tos_dscp_mode == "TOS":
-            self.tos_dropdown.setCurrentText(ipv4_data.get("ipv4_tos", "Routine"))
-        elif tos_dscp_mode == "DSCP":
-            self.dscp_dropdown.setCurrentText(ipv4_data.get("ipv4_dscp", "cs0"))
-            self.ecn_dropdown.setCurrentText(ipv4_data.get("ipv4_ecn", "Not-ECT"))
-        elif tos_dscp_mode == "Custom":
-            self.custom_tos_field.setText(ipv4_data.get("ipv4_custom_tos", ""))
+        self.tos_dropdown.setCurrentText(ipv4_data.get("ipv4_tos") or "Routine")
+        self.dscp_dropdown.setCurrentText(ipv4_data.get("ipv4_dscp") or "cs0")
+        self.custom_tos_field.setText(ipv4_data.get("ipv4_custom_tos", ""))
         self.ecn_dropdown.setCurrentText(ipv4_data.get("ipv4_ecn", "Not-ECT"))
 
         # IPv6 detailed
@@ -9625,10 +9636,7 @@ class AddStreamDialog(QDialog):
 
         duration_mode = stream_data.get("stream_duration_mode", "Continuous")
         self.duration_mode_dropdown.setCurrentText(duration_mode)
-        if duration_mode == "Seconds":
-            self.stream_duration_field.setText(str(stream_data.get("stream_duration_seconds") or "10"))
-        else:
-            self.stream_duration_field.setText("10")
+        self.stream_duration_field.setText(str(stream_data.get("stream_duration_seconds") or "10"))
 
         # v0.3.11 round-trip fix: PCAP Replay fields were COLLECTED
         # by get_stream_details (top-level `pcap_stream` dict + a
@@ -9664,7 +9672,6 @@ class AddStreamDialog(QDialog):
             )
 
         self._ports_changed()
-        QTimer.singleShot(0, self.refresh_l4_sections)
 
     # ----------------------------- Build stream dict -----------------------------
 
@@ -10113,6 +10120,23 @@ class AddStreamDialog(QDialog):
         }
 
     def get_stream_details(self):
+        """The stream that is saved."""
+        now = self._fields()
+        new = copy.deepcopy(now)
+        # v0.5.130: sync increment-checkbox bools to their count values
+        # so the persisted data is self-consistent across the scapy + DPDK
+        # consumers. Pre-fix scapy (utils/generic.py) gated cycling on the
+        # checkbox while dpdk_tx_worker._resolve_count_flags gated only on
+        # count >= 2. Operators who set count=64 with the box unchecked
+        # got DPDK cycling but no scapy cycling (and vice versa for
+        # count=1 + box=checked). Normalize so both consumers see the
+        # same intent. Op-precedence: the count value is authoritative.
+        _normalize_increment_flags(new)
+        if self._shown is not None:
+            _put_back(new, now, self._shown, self.stream_data)
+        return new
+
+    def _fields(self):
         """Collect all dialog fields into a single stream_details dict."""
         # ---------- basics ----------
         name = self.stream_name.text().strip()      # empty: the caller numbers it
@@ -10549,16 +10573,6 @@ class AddStreamDialog(QDialog):
             "dpdk_enable": stream_details["dpdk_enable"],
             "pcap_stream": pcap_stream,  # keep here too for backward-compat populate
         }
-
-        # v0.5.130: sync increment-checkbox bools to their count values
-        # so the persisted data is self-consistent across the scapy + DPDK
-        # consumers. Pre-fix scapy (utils/generic.py) gated cycling on the
-        # checkbox while dpdk_tx_worker._resolve_count_flags gated only on
-        # count >= 2. Operators who set count=64 with the box unchecked
-        # got DPDK cycling but no scapy cycling (and vice versa for
-        # count=1 + box=checked). Normalize so both consumers see the
-        # same intent. Op-precedence: the count value is authoritative.
-        _normalize_increment_flags(stream_details)
 
         return stream_details
 
