@@ -4204,8 +4204,10 @@ class AIUnifiedDialog(QDialog):
                 failed = device_result.get('failed', 0)
                 total = passed + failed
                 
-                status_color = '#34c759' if device_status == 'success' else '#ff3b30'
-                status_text = '✅ Tests Completed' if device_status == 'success' else '❌ Tests Failed'
+                # Without any result the server says success as well.
+                status_color = '#34c759' if device_status == 'success' and total else '#ff3b30'
+                status_text = ('❌ No test gave a result' if not total else
+                               '✅ Tests Completed' if device_status == 'success' else '❌ Tests Failed')
                 
                 html_output.append(f"<div style='background-color: {status_color}; color: white; padding: 16px; border-radius: 8px; margin-bottom: 16px;'>")
                 html_output.append(f"<h2 style='margin: 0; font-size: 18px; font-weight: 600;'>{status_text}</h2>")
@@ -5337,6 +5339,13 @@ class AIUnifiedDialog(QDialog):
             self.device_test_results.setPlainText(f"❌ {result['error']}")
             return
         summary = result.get("summary", {})
+        if not summary.get("total_tests"):
+            # The server says success as well, and why is only in the output.
+            output = next((r.get("output") for r in result.get("results", {}).values()), None)
+            self.device_test_results.setPlainText(
+                "❌ No test gave a result. " + (f"The server says:\n\n{output}" if output else
+                                                "The server does not say why."))
+            return
         self.device_test_results.append(f"✅ Tests Completed!")
         self.device_test_results.append(f"Total: {summary.get('total_tests', 0)}")
         self.device_test_results.append(f"Passed: {summary.get('passed', 0)}")

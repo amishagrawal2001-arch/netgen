@@ -104,6 +104,28 @@ def test_device_tests_say_why_there_are_no_results():
     assert "Choose a device type" in out["boxes"][0][2]
 
 
+def test_no_test_result_is_no_success():
+    """What the server answers when it can't find pytest: a success with 0
+    tests, and the reason only in the output."""
+    none = {"passed": 0, "failed": 0, "error": 0, "skipped": 0, "pass_rate": 0, "total_tests": 0}
+    answer = {"success": True, "devices_tested": ["dev-1"], "summary": none, "results": {"dev-1": {
+        "status": "success", "passed": 0, "failed": 0, "total": 0, "summary": none,
+        "output": "[Errno 2] No such file or directory: 'pytest'"}}}
+    out = run('''
+    S.answers["/api/ai/pytest/execute-devices"] = json.loads(%r)
+    d = shown(AIUnifiedDialog(w)); b = d.execute_test_btn
+    d.device_test_devices.setText("dev-1"); d.device_test_script.setPlainText("def test_x(): assert 0")
+    b.click(); wait(b.isEnabled)
+    d.test_device.setText("dev-1"); d.pytest_file_path.setText(script())
+    d.run_test_btn.click(); wait(d.run_test_btn.isEnabled); pump(.1)
+    say(device_tests=d.device_test_results.toPlainText(), tests=d.test_results.toPlainText())
+    ''' % json.dumps(answer))
+    assert out["device_tests"] == ("❌ No test gave a result. The server says:\n\n"
+                                   "[Errno 2] No such file or directory: 'pytest'")
+    assert "❌ No test gave a result" in out["tests"] and "Completed" not in out["tests"]
+    assert "No such file or directory: 'pytest'" in out["tests"]
+
+
 @pytest.mark.parametrize("window", ["unified", "troubleshooting", "models", "settings"])
 def test_closing_a_window_while_it_waits(window):
     """At once, however it is closed, and nothing comes up afterwards."""
