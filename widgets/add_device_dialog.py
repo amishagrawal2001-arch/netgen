@@ -28,6 +28,7 @@ import ipaddress
 from utils.address_increment import (
     can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac,
     numbered_name)
+from widgets.port_picker import PortField
 from widgets.scroll_body import wheel_scrolls
 
 HINT_STYLE = "color: #6b7280; font-size: 11px;"
@@ -66,7 +67,7 @@ class _FamilyTick(QCheckBox):
 
 class AddDeviceDialog(QDialog):
     def __init__(self, parent=None, default_iface="", mode="add",
-                 existing_devices=None, exclude_device_id=None):
+                 existing_devices=None, exclude_device_id=None, ports=None):
         """AddDeviceDialog also serves as the Edit dialog (same form,
         same fields). `mode` controls user-facing labels:
 
@@ -86,12 +87,15 @@ class AddDeviceDialog(QDialog):
         is the device_id to skip during collision detection (self on
         edit — otherwise the dialog would flag the value being edited
         as a collision with itself).
+        `ports` (a widgets.port_picker.Ports) is what the list of the
+        Port field offers. Without it the port can only be typed.
         """
         super().__init__(parent)
         self.mode = (mode or "add").lower()
         # Kept for validate_and_accept and pre-fill helpers.
         self._existing_devices = list(existing_devices or [])
         self._exclude_device_id = exclude_device_id
+        self._known_ports = ports
         if self.mode == "edit":
             self.setWindowTitle("Edit Device")
         else:
@@ -156,7 +160,8 @@ class AddDeviceDialog(QDialog):
         self.main_layout.addWidget(self.button_box)
         self.setLayout(self.main_layout)
         self._set_tab_order()
-        self.device_name_input.setFocus()
+        self._on_total_changed()
+        (self.device_name_input if self.iface_input.text() else self.iface_input).setFocus()
 
     def _generate_unique_lab_mac(self) -> str:
         """A random locally administered MAC (`02:XX:XX:XX:XX:XX`) that no
@@ -196,7 +201,7 @@ class AddDeviceDialog(QDialog):
 
     @staticmethod
     def _put(grid, row, pair, text, field, tip=""):
-        """Add one label and its field."""
+        """Add one label and its field. Returns the label."""
         label = QLabel(text)
         label.setBuddy(field)
         if tip:
@@ -204,6 +209,7 @@ class AddDeviceDialog(QDialog):
         label.setToolTip(field.toolTip())
         grid.addWidget(label, row, 3 * pair)
         grid.addWidget(field, row, 3 * pair + 1)
+        return label
 
     @staticmethod
     def _line_edit(text="", example="", validator=None):
@@ -319,9 +325,12 @@ class AddDeviceDialog(QDialog):
         self._put(grid, 0, 0, "Name", self.device_name_input,
                   "Letters, digits, dot, hyphen and underscore, up to 64.")
 
-        self.iface_input = self._line_edit(self.default_iface, "TG 0 - ens1f0")
-        self._put(grid, 0, 1, "Port", self.iface_input,
-                  "The server and its port that the device is on.")
+        tip = ("The server and its port that the device is on." if self.mode == "edit" else
+               "The server and its port that the device is on. "
+               "With several ports, each gets devices of its own.")
+        self.iface_input = PortField(
+            self.default_iface, self._known_ports, several=self.mode != "edit", tip=tip)
+        self._put(grid, 0, 1, "Port", self.iface_input).setToolTip(tip)
 
         self.vlan_input = self._line_edit("0", "100", QIntValidator(0, 4094, self))
         self._put(grid, 1, 0, "VLAN", self.vlan_input,
@@ -352,13 +361,14 @@ class AddDeviceDialog(QDialog):
         self.increment_count = QSpinBox(self)
         self.increment_count.setRange(1, 10000)
         self.increment_count.setValue(1)
-        self._count_was_raised = False
+        self._vlan_tick = False         # what this dialog set, not the user
         if self.mode == "edit":
             self.increment_count.hide()
         else:
-            self._put(grid, 0, 2, "Number of devices", self.increment_count,
-                      "Adds several devices at once. What counts up from one to the "
-                      "next is shown at the end of this form.")
+            self._count_label = self._put(
+                grid, 0, 2, "Number of devices", self.increment_count,
+                "Adds several devices at once. With several ports, each gets this many. "
+                "What counts up from one to the next is shown at the end of this form.")
 
         self.scroll_layout.addWidget(group)
 
@@ -825,6 +835,7 @@ class AddDeviceDialog(QDialog):
 
         self.increment_enable_all.toggled.connect(self._on_enable_all_toggled)
         self.increment_count.valueChanged.connect(self._on_count_changed)
+        self.iface_input.textChanged.connect(self._on_total_changed)
         self._gateway_tick = False      # what this dialog set, not the user
         for changed in (
             self.increment_count.valueChanged,
@@ -840,7 +851,7 @@ class AddDeviceDialog(QDialog):
         for tick, _ in self._batch_items:
             tick.toggled.connect(self._on_individual_checkbox_toggled)
         for field in (
-            self.device_name_input, self.iface_input, self.vlan_input, self.mac_input,
+            self.device_name_input, self.vlan_input, self.mac_input,
             self.ipv4_input, self.ipv4_mask_input, self.ipv4_gateway_input, self.loopback_ipv4_input,
             self.ipv6_input, self.ipv6_mask_input, self.ipv6_gateway_input, self.loopback_ipv6_input,
             self.vxlan_vni_input, self.vxlan_udp_port_input, self.vxlan_local_ip_input,
@@ -1143,13 +1154,33 @@ class AddDeviceDialog(QDialog):
 
     # ----------------------------------------- several devices: the result
 
+    def chosen_ports(self):
+        """"TG 0 - ens1f0" for each port that is to get devices"""
+        return self.iface_input.chosen()
+
+    def _total(self):
+        """How many devices there will be: the number is for each port."""
+        return self.increment_count.value() * max(1, len(self.chosen_ports()))
+
     def _on_count_changed(self, count):
-        """The devices of a batch share one port, so each needs its own VLAN.
-        Only once: what the user unticks after that stays so."""
-        if count > 1 and not self._count_was_raised:
-            self._count_was_raised = True
-            self.increment_checkbox_vlan.setChecked(True)
-        self.batch_group.setVisible(count > 1 and self.mode != "edit")
+        """The devices on one port need a VLAN each. One on each of several
+        ports does not. What the user unticks after that stays so."""
+        tick = self.increment_checkbox_vlan
+        if self._vlan_tick == (count == 1) and tick.isChecked() == self._vlan_tick:
+            self._vlan_tick = count > 1
+            tick.setChecked(count > 1)
+        self._on_total_changed()
+
+    def _on_total_changed(self, _=None):
+        """There is another number of devices, or there are other ports."""
+        if self.mode == "edit":
+            return
+        total = self._total()
+        self._count_label.setText(
+            "Devices per port" if len(self.chosen_ports()) > 1 else "Number of devices")
+        self.ok_button.setText(f"Add {total} Devices" if total > 1 else "Add Device")
+        self.batch_group.setVisible(total > 1)
+        self._tick_gateway_if_needed()
         self._refresh_batch()
 
     def _tick_gateway_if_needed(self):
@@ -1158,7 +1189,7 @@ class AddDeviceDialog(QDialog):
         box = self.increment_checkbox_gateway
         if box.isChecked() != self._gateway_tick:
             return
-        last = self.increment_count.value() - 1
+        last = self._total() - 1
         try:
             needed = last > 0 and any(
                 gateway and ipaddress.ip_address(gateway) not in ipaddress.ip_network(
@@ -1261,8 +1292,10 @@ class AddDeviceDialog(QDialog):
 
         taken = {device.get("device_name") for device in self._existing_devices}
         name = text_of(self.device_name_input) or "device"
+        ports, on_each = self.chosen_ports(), self.increment_count.value()
         rows = [
             ("Name", [numbered_name(name, i + 1, taken) for i in numbers]),
+            *([("Port", [ports[i // on_each] for i in numbers])] if len(ports) > 1 else []),
             ("VLAN", added(text_of(self.vlan_input), self.increment_checkbox_vlan, 1)),
             ("MAC address", counted(text_of(self.mac_input), self.increment_checkbox_mac,
                                     increment_mac, self.mac_byte_combo)),
@@ -1299,12 +1332,14 @@ class AddDeviceDialog(QDialog):
         return rows
 
     def _refresh_batch(self, *_):
-        """Show what can count up and what the first, second and last device get."""
-        count = self.increment_count.value()
+        """Show what can count up and what the first, second and last device get.
+        With several ports, that of the second port is in the middle."""
+        count = self._total()
         if count < 2 or self.mode == "edit":
             return
         self._place_batch_items()
-        numbers = sorted({0, 1, count - 1})
+        middle = self.increment_count.value() if len(self.chosen_ports()) > 1 else 1
+        numbers = sorted({0, middle, count - 1})
         rows = self._batch_rows(numbers)
         table = self.batch_preview
         table.setRowCount(len(rows))
@@ -2132,7 +2167,7 @@ class AddDeviceDialog(QDialog):
         # form (backward compat with pre-v0.5.319 callers).
         _incr_count = 1
         try:
-            _incr_count = int(self.increment_count.value())
+            _incr_count = self._total()
         except (AttributeError, TypeError, ValueError):
             _incr_count = 1
         if _incr_count > 1:
@@ -2180,6 +2215,9 @@ class AddDeviceDialog(QDialog):
             try:
                 from utils.upstream_hints import expand_for_scale
                 _devs = expand_for_scale(data, increment_meta)
+                _ports = self.chosen_ports()
+                for i, dev in enumerate(_devs if len(_ports) > 1 else ()):
+                    dev["interface"] = _ports[i // self.increment_count.value()]
                 if _isis_sid_auto:  # v0.5.428
                     self._rederive_hint_isis_system_ids(_devs, ipv4_on)
                 return _devs
@@ -2211,7 +2249,6 @@ class AddDeviceDialog(QDialog):
         """Validate the form data before accepting the dialog."""
         # Get form values
         device_name = self.device_name_input.text().strip()
-        iface = self.iface_input.text().strip()
         mac = self.mac_input.text().strip()
         ipv4 = self.ipv4_input.text().strip() if self.ipv4_checkbox.isChecked() else ""
         ipv6 = self.ipv6_input.text().strip() if self.ipv6_checkbox.isChecked() else ""
@@ -2244,9 +2281,12 @@ class AddDeviceDialog(QDialog):
                 )
                 return
 
-        if not iface:
-            self._refuse(self.iface_input, "Validation Error", "Port is required.")
+        port_problem = self.iface_input.problem()
+        if port_problem:
+            self._refuse(self.iface_input, "Validation Error", port_problem)
             return
+        self.iface_input.tidy()
+        iface = self.chosen_ports()[0]      # _batch_trouble() looks at the others
 
         if not mac:
             self._refuse(self.mac_input, "Validation Error", "MAC address is required.")
@@ -2762,20 +2802,23 @@ class AddDeviceDialog(QDialog):
 
     def _batch_trouble(self):
         """The field to change, and why: see _batch_problem"""
-        count = self.increment_count.value()
+        count, on_each = self._total(), self.increment_count.value()
         if count < 2 or self.mode == "edit":
             return None, ""
 
         def text_of(field):
             return field.text().strip()
 
+        ports = self.chosen_ports() or [text_of(self.iface_input)]
         vlan = int(text_of(self.vlan_input))
-        if not self.increment_checkbox_vlan.isChecked():
+        vlan_counts = self.increment_checkbox_vlan.isChecked()
+        if on_each > 1 and not vlan_counts:
             return self.increment_checkbox_vlan, (
-                f"All {count} devices would use VLAN {vlan} on the same port. The server "
+                f"All {on_each} devices would use VLAN {vlan} on the same port. The server "
                 f"takes only one device for each port and VLAN.\n\n"
-                f"Tick VLAN under Several devices, or add one device only.")
-        if vlan + count - 1 > 4094:
+                f"Tick VLAN under Several devices, or add one device "
+                f"{'for each port' if len(ports) > 1 else 'only'}.")
+        if vlan_counts and vlan + count - 1 > 4094:
             return self.vlan_input, (
                 f"{count} devices from VLAN {vlan} on need VLANs up to {vlan + count - 1}, "
                 f"but the last VLAN is 4094.\n\n"
@@ -2786,9 +2829,8 @@ class AddDeviceDialog(QDialog):
         def port(text):
             return re.match(r"(TG \d+)?", text)[0], _normalize_base_iface(text)
 
-        iface = port(text_of(self.iface_input))
-        vlans_in_use = {str(d.get("vlan") or "0").strip(): d.get("device_name")
-                        for d in self._existing_devices if port(d.get("interface") or "") == iface}
+        vlans_in_use = {(port(d.get("interface") or ""), str(d.get("vlan") or "0").strip()):
+                        d.get("device_name") for d in self._existing_devices}
 
         def counted(ticked, increment, start, combo):
             """The value of device i, for each i"""
@@ -2838,11 +2880,12 @@ class AddDeviceDialog(QDialog):
 
         for i in range(count):
             here = f"Device {i + 1} of {count}: "
-            user = vlans_in_use.get(str(vlan + i))
+            iface, its_vlan = ports[i // on_each], vlan + i * vlan_counts
+            user = vlans_in_use.get((port(iface), str(its_vlan)))
             if user:
                 return self.vlan_input, (
-                    f"{here}VLAN {vlan + i} on {iface[1]} is already used by '{user}'.\n\n"
-                    f"Choose another VLAN or fewer devices.")
+                    f"{here}VLAN {its_vlan} on {iface} is already used by '{user}'.\n\n"
+                    f"Choose another VLAN{', other ports' if len(ports) > 1 else ''} or fewer devices.")
             try:
                 mac = macs(i)
                 if is_multicast_mac(mac):
