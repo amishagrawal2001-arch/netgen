@@ -87,13 +87,22 @@ def test_a_stream_reaches_the_port_of_its_peer(api, where):
 
 
 @pytest.mark.parametrize("rdma, why", [
-    ({}, "needs the port on which"), ({"peer_addr": ""}, "peer_addr"),
+    ({"peer_addr": ""}, "peer_addr"),
     ({"listen_port": 19000, "msg_size": "big"}, "msg_size must be a whole number"),
     ({"listen_port": 19000, "device": "mlx9_9"}, "no RDMA device mlx9_9")])
 def test_a_stream_that_can_not_work_is_refused(api, rdma, why):
     status, said = start(api, stream(**rdma))
     assert status == 409 and why in said["refused_streams"][0]["error"]
     assert api.perftest.starts() == [] and api.scapy == []
+
+
+def test_a_stream_without_a_port_takes_the_usual_one(api, monkeypatch):
+    """That of an older window has none. perftest waits at 18515 when nobody
+    says -p, and the window shows this port."""
+    monkeypatch.setattr(rdma_stream_engine, "PERFTEST_PORT", str(waits()))
+    status, said = start(api, stream())
+    line, = clients(api)
+    assert status == 200 and line[line.index("-p") + 1] == rdma_stream_engine.PERFTEST_PORT
 
 
 def test_a_peer_that_does_not_wait_is_no_start(api, monkeypatch):
@@ -183,8 +192,8 @@ def test_restart_starts_perftest_again(api):
 
 def test_restart_with_settings_that_can_not_work_leaves_the_stream_alone(api):
     start(api, stream(listen_port=waits()))
-    status, said = restart(api, stream())
-    assert status == 409 and "needs the port" in said["refused_streams"][0]["error"]
+    status, said = restart(api, stream(msg_size="big"))
+    assert status == 409 and "msg_size" in said["refused_streams"][0]["error"]
     assert shown("r")["status"] == "Running" and len(clients(api)) == 1
 
 

@@ -28,7 +28,7 @@ from utils.stream_input import (
     validate_frame_sizes, validate_hex_number, validate_labels,
 )
 from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
-from utils.rdma_stream_engine import peer_command, split_peer
+from utils.rdma_stream_engine import PERFTEST_PORT, peer_command, split_peer
 from utils.stream_hints import frame_text, pps_of, rate_text, these
 from utils.stream_ports import (
     BROADCAST, NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
@@ -42,7 +42,6 @@ from widgets.scroll_body import in_scroll_area
 
 MOST_IN_A_ROW = 65536       # addresses, ports or queue pairs of one stream that counts
 WARN_STYLE = "color: #c2680c; font-size: 11px;"    # on light and on dark
-PERFTEST_PORT = "18515"      # where perftest waits when nobody says -p
 ENGINE_NAMES = {"scapy": "Scapy", "dpdk": "DPDK", "rdma": "RDMA"}
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
 _LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; border-radius: 2px; padding: 0 1px; }"

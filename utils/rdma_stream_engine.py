@@ -52,11 +52,14 @@ def should_use_rdma(stream_data: Dict[str, Any]) -> bool:
     return False
 
 
+PERFTEST_PORT = "18515"      # where perftest waits when nobody says -p
+
+
 def _peer_of(rdma: Dict[str, Any]) -> Tuple[str, Any]:
     """Address and port of the server half. The port can also stand behind the
     address: 192.0.2.2:19000 or [2001:db8::2]:19000."""
     peer, port = split_peer(rdma.get("peer_addr"))
-    return peer, port or rdma.get("listen_port") or rdma.get("peer_port")
+    return peer, port or rdma.get("listen_port") or rdma.get("peer_port") or PERFTEST_PORT
 
 
 def split_peer(peer: str) -> Tuple[str, str]:
@@ -105,8 +108,7 @@ def rdma_compatibility_check(stream_data: Dict[str, Any],
     rdma = stream_data.get("rdma") or {}
     if not isinstance(rdma, dict):
         return "missing rdma config block"
-    peer, port = _peer_of(rdma)
-    if not peer:
+    if not _peer_of(rdma)[0]:
         return ("RDMA stream requires rdma.peer_addr, the address where the "
                 "perftest server runs")
     test = (rdma.get("test") or "send_bw").strip()
@@ -114,9 +116,6 @@ def rdma_compatibility_check(stream_data: Dict[str, Any],
                    "send_lat", "write_lat", "read_lat"}
     if test not in valid_tests:
         return f"rdma.test must be one of {sorted(valid_tests)}; got {test!r}"
-    if not port:
-        return ("An RDMA stream needs the port on which the perftest server of "
-                f"its peer waits. Write it behind the address, like {peer}:19000.")
     from utils.rdma_perf import _device_names, why_not_start
     if interface and not rdma.get("device") and _device_names() and not device_of(interface)[0]:
         return (f"{interface} is not the card of an RDMA device. Choose another TX "

@@ -54,16 +54,22 @@ def edits():
                 for kind, got in part.items()}
 
 
+# The window had no field for the port of the peer: it is the usual one, which
+# the server takes as well when a stream has none.
+NEW = {"rdma": [["rdma.peer_port", "-", "18515"]]}
+
+
 @pytest.mark.parametrize("kind", KINDS)
 def test_save_without_a_change_changes_nothing(edits, kind):
     got = edits[kind]
     assert got["closed"], got["boxes"]
-    assert got["shown"] == [] and got["same"] == [] and got["marked"] == []
+    assert got["shown"] == NEW.get(kind, []) and got["same"] == [] and got["marked"] == []
 
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_a_change_changes_only_that(edits, kind):
-    assert edits[kind]["one"] == [["details", "two words", "other"]], edits[kind]["boxes"]
+    assert edits[kind]["one"] == [
+        ["details", "two words", "other"], *NEW.get(kind, [])], edits[kind]["boxes"]
 
 
 def test_the_window_shows_what_is_stored():
