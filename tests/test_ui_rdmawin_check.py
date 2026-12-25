@@ -52,6 +52,24 @@ d.close(); wait(lambda: A.did("test_ifaces/cleanup")); pump(.1); say(left=[c["ip
     assert out["left"] == [["192.0.2.10/24", "10.42.0.1/24"], ["192.0.2.11/24", "10.43.0.1/24"]]
 
 
+@pytest.mark.parametrize("window", ["one_server()", 'topology("A mlx5_0", "A mlx5_1")'], ids=["blast", "topology"])
+def test_kept_addresses_are_used_after_stop_as_well(window):
+    """They stayed on the cards, but the window forgot them: the next Start
+    asked to repair the network, or went over the other addresses."""
+    out = run_rdma(BEGIN + f"""
+one_subnet(); d = {window}; asked = []
+def keep(p):
+    wait(lambda: p._config_rows and p._config_rows[1]["cidr_edit"].text()); p._keep_check.setChecked(True); press(p, "_apply_btn"); p.accept()
+modal("RdmaPreflightDialog", keep); d._on_preflight_clicked()
+A.lasts = None; d._start_btn.click(); wait(lambda: len(running()) == 2); d._stop_btn.click(); pump(.1); before = over()
+modal("_StartBlockerConfirmDialog", lambda p: (asked.append(p.windowTitle()), p._on_continue()))
+d._start_btn.click(); wait(lambda: len(running()) == 2)
+say(asked=asked, before=before, after=over()[len(before):])
+""")
+    assert out["asked"] == []
+    assert out["before"] == out["after"] == [["server", "mlx5_0", "10.42.0.1"], ["client", "mlx5_1", "10.43.0.1"]]
+
+
 @pytest.mark.parametrize("works", [True, False])
 def test_a_server_that_can_not_switch_rp_filter_off_can_test_all_the_same(works):
     """In a container, /proc/sys can be read-only. The addresses were set, and

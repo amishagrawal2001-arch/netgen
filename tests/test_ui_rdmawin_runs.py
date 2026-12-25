@@ -114,6 +114,20 @@ say(text=d._stats_view.toPlainText())
     assert "mlx5_0 is not in the NUMA map of the server" in out["text"]
 
 
+def test_the_cpus_of_each_pair_are_told():
+    """Max BW asks the first server only. Which pairs run without the CPUs
+    near their card?"""
+    out = run_rdma("""
+A.plain["/api/rdma/host_info"] = {"cpu_count": 6, "hca_numa": {"mlx5_0": 1}, "numa_nodes": [{"node_id": 0, "cpus": [0, 1]}, {"node_id": 1, "cpus": [4, 5]}]}
+A.lasts = B.lasts = .4; d = topology("A mlx5_0, B mlx5_0, B mlx5_1", "B mlx5_1, A mlx5_1, A mlx5_0", shape="pairwise")
+d._max_bw_btn.click(); wait(lambda: A.url in d._host_info_cache); d._parallel_workers_spin.setValue(2)
+d._start_btn.click(); wait(lambda: len(running()) == 12); pump(.05); say(status=d._status_label.toolTip() or text(d._status_label))
+""")
+    near, others = out["status"].split("; ")
+    assert "Pair 0: 2 workers" in near and "cpus=[5] · numa=1" in near
+    assert "Pairs 1, 2: 2 workers" in others and "Max BW was not used for this server" in others
+
+
 def test_a_list_of_cpus_is_short():
     from widgets.rdma_run import format_cpus
     assert [format_cpus(x) for x in ([0, 1, 2, 3], [0, 1, 2, 5, 6, 7], [0], [], [15, 1, 0, 2])] == [
