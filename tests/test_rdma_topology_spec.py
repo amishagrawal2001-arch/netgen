@@ -283,6 +283,14 @@ def test_server_payload_includes_required_fields():
     assert body["mtu"] == 5
 
 
+def test_the_gid_of_an_endpoint_wins_over_the_common_options():
+    plan = expand_pairs(_spec(
+        SHAPE_SINGLE, [_ep("srv01", gid=1)], [_ep("srv02", gid=5)]))[0]
+    opts = {"gid_index": 3, "msg_size": 2}
+    assert server_start_payload(plan, "send_bw", opts)["gid_index"] == 1
+    assert client_start_payload(plan, "send_bw", opts, peer_addr="x")["gid_index"] == 5
+
+
 def test_client_payload_carries_peer_addr():
     plan = expand_pairs(_spec(
         SHAPE_SINGLE, [_ep("srv01")], [_ep("srv02")],

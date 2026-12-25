@@ -269,6 +269,8 @@ def settings_used(params: Dict[str, Any], cmd: Any, mtu: Any = None) -> Dict[str
             del params["duration_s"]
             if not sweep and number("-n"):
                 params["ops"] = number("-n")
+    elif "ops" in params:
+        params["ops"] = number("-n") or params["ops"]
     if "qp_count" in params:
         params["qp_count"] = number("-q") or 1
     if "msg_size" in params and sweep:

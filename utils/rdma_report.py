@@ -65,7 +65,7 @@ _PARAM_LABELS: Dict[str, str] = {
     "msg_size": "Message size",
     "qp_count": "QP count",
     "duration_s": "Duration",
-    "ops": "Operations",
+    "ops": "Messages",
     "tx_depth": "TX depth",
     "gid_index": "GID index",
     "mtu": "MTU",
@@ -75,6 +75,7 @@ _PARAM_LABELS: Dict[str, str] = {
     "iterations": "Iterations",
     "shape": "Topology shape",
     "base_port": "Base port",
+    "note": "Note",
 }
 
 

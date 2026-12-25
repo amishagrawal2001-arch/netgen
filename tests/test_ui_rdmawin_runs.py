@@ -115,17 +115,32 @@ say(text=d._stats_view.toPlainText())
 
 
 def test_the_cpus_of_each_pair_are_told():
-    """Max BW asks the first server only. Which pairs run without the CPUs
-    near their card?"""
+    """Which cards run without the CPUs near them?"""
     out = run_rdma("""
 A.plain["/api/rdma/host_info"] = {"cpu_count": 6, "hca_numa": {"mlx5_0": 1}, "numa_nodes": [{"node_id": 0, "cpus": [0, 1]}, {"node_id": 1, "cpus": [4, 5]}]}
-A.lasts = B.lasts = .4; d = topology("A mlx5_0, B mlx5_0, B mlx5_1", "B mlx5_1, A mlx5_1, A mlx5_0", shape="pairwise")
+A.lasts = B.lasts = .4; d = topology("A mlx5_0 label=near, B mlx5_0 label=b0, B mlx5_1 label=b1", "B mlx5_1 label=b1, A mlx5_1 label=a1, A mlx5_0 label=near", shape="pairwise")
 d._max_bw_btn.click(); wait(lambda: A.url in d._host_info_cache); d._parallel_workers_spin.setValue(2)
 d._start_btn.click(); wait(lambda: len(running()) == 12); pump(.05); say(status=d._status_label.toolTip() or text(d._status_label))
 """)
-    near, others = out["status"].split("; ")
-    assert "Pair 0: 2 workers" in near and "cpus=[5] · numa=1" in near
-    assert "Pairs 1, 2: 2 workers" in others and "Max BW was not used for this server" in others
+    said = [part.split(": ", 1) for part in out["status"].removeprefix("Running. ").split("; ")]
+    assert [cards for cards, _what in said] == ["near", "b1, b0", "a1"]
+    assert "cpus=[5] · numa=1" in said[0][1]
+    assert "Max BW was not used for this server" in said[1][1]
+    assert "mlx5_1 is not in the NUMA map" in said[2][1]
+
+
+@both
+def test_each_side_gets_the_cpus_of_its_own_server(window):
+    """The client got those of the server: another NUMA node, or no such CPU."""
+    out = run_rdma(f"""
+for s, cpus in ((A, [4, 5, 6]), (B, [1, 2, 3])):
+    s.plain["/api/rdma/host_info"] = {{"cpu_count": 8, "hca_numa": {{"mlx5_0": 1}}, "numa_nodes": [{{"node_id": 1, "cpus": cpus}}]}}
+A.lasts = B.lasts = .3; d = {window}
+d._max_bw_btn.click(); wait(lambda: len(d._host_info_cache) == 2); pump(.05); d._start_btn.click(); wait(lambda: d._run_log)
+say(workers=d._parallel_workers_spin.value(), pins=[(s["role"], s["cpu_pin"], s["numa_pin"]) for s in starts() if "cpu_pin" in s])
+""")
+    assert out["workers"] == 3
+    assert sorted(out["pins"]) == [["client", 2, 1], ["client", 3, 1], ["server", 5, 1], ["server", 6, 1]]
 
 
 def test_a_list_of_cpus_is_short():
@@ -135,6 +150,7 @@ def test_a_list_of_cpus_is_short():
 
 
 def test_run_all_in_the_topology_window():
+    """At the end the fields are as the user left them, also the type."""
     out = run_rdma(LATENCY + """
 A.lasts = B.lasts = .02
 A.result = B.result = lambda job: latency(job) if job["test"].endswith("_lat") else "Couldn't connect" if job["test"] == "write_bw" else {"final_bw_avg_gbps": 40.0}
@@ -146,7 +162,8 @@ d._run_all_check.setChecked(True); d._start_btn.click(); off = [d._test_combo.is
 wait(lambda: d._start_btn.isEnabled(), 25)
 say(off=off, on=[d._test_combo.isEnabled(), d._run_all_check.isEnabled()], tests=[e["test"] for e in d._run_log], said=said, states=[e["state"] for e in d._run_log],
     sent={s["test"]: [s["msg_size"], s["tx_depth"], s.get("sweep_sizes", False)] for s in starts()}, runs=len(starts()),
-    after=[x.value() for x in (d._msg_size_spin, d._parallel_workers_spin, d._tx_depth_spin)])
+    after=[x.value() for x in (d._msg_size_spin, d._parallel_workers_spin, d._tx_depth_spin)], chosen=d._test_combo.currentData(),
+    sweep=d._sweep_sizes_check.isChecked())
 """)
     assert out["off"] == [False, False] and out["on"] == [True, True]
     assert len(out["tests"]) == len(set(out["tests"])) == 6
@@ -156,7 +173,7 @@ say(off=off, on=[d._test_combo.isEnabled(), d._run_all_check.isEnabled()], tests
     for test, sent in out["sent"].items():
         assert sent == ([2, 2, True] if test.endswith("_lat") else [8192, 99, False]), test
     assert out["runs"] == 2 * (3 * 2 + 3 * 1)
-    assert out["after"] == [8192, 2, 99]
+    assert out["after"] == [2, 2, 99] and out["chosen"] == "send_lat" and out["sweep"]
 
 
 @both

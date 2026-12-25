@@ -11,9 +11,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlparse
 
 from PyQt5 import sip
-from PyQt5.QtCore import QEvent, QTimer
+from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtGui import QPalette
-from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QSizePolicy, QWidget
+from PyQt5.QtWidgets import (
+    QApplication, QDialog, QFileDialog, QGridLayout, QLabel, QSizePolicy, QSpinBox, QWidget,
+)
 
 from utils.rdma_report import build_html_report, headline
 from utils.rdma_results import (
@@ -412,6 +414,7 @@ class RdmaRunWindow(Tinted):
         self._run_started_at = ""
         self._remaining_tests: List[str] = []
         self._run_all_baseline_spins: Optional[Dict[str, int]] = None
+        self._run_all_test: Optional[str] = None        # what was chosen before
         self._run_log: List[Dict[str, Any]] = []
         # What /api/rdma/probe last said about a card.
         self._probes: Dict[CardPort, Dict[str, Any]] = {}
@@ -456,7 +459,10 @@ class RdmaRunWindow(Tinted):
         return [row for rows in self._iterations for row in rows]
 
     def _result_notes(self, entry: Dict[str, Any]) -> List[str]:
-        return []
+        """What was not as the user asked for it."""
+        params = entry.get("params") or {}
+        notes = [f"MTU {params['mtu']}"] if "asked for" in str(params.get("mtu")) else []
+        return notes + ([params["note"]] if params.get("note") else [])
 
     def _peer_addr(self, server: Half, data: Dict[str, Any]) -> str:
         return urlparse(server.url).hostname or ""
@@ -774,6 +780,49 @@ class RdmaRunWindow(Tinted):
         self._run_over()
         self._set_status(kind, text)
 
+    # ───────── how long a test goes
+
+    _sizes_for_lat = False      # is the message size that of a latency test?
+    _other_msg_size = 2         # that of the other kind of test
+
+    def _add_length_fields(self, grid: QGridLayout, row: int) -> None:
+        self._length_label = QLabel()
+        self._messages_spin = QSpinBox()
+        self._messages_spin.setRange(100, 100_000_000)
+        self._messages_spin.setValue(10_000)
+        self._messages_spin.setFixedWidth(self._duration_spin.maximumWidth())
+        self._messages_spin.setToolTip(
+            "Number of messages of a latency test (-n). It has no duration:\n"
+            "with one, perftest does not tell the p99.")
+        grid.addWidget(self._length_label, row, 0, Qt.AlignRight)
+        grid.addWidget(self._duration_spin, row, 1)
+        grid.addWidget(self._messages_spin, row, 1)
+
+    def _show_length_fields(self) -> None:
+        """A latency test has a number of messages, and small ones. The
+        message size of each kind of test is kept for the next change."""
+        is_lat = (self._test_combo.currentData() or "").endswith("_lat")
+        self._length_label.setText("Messages:" if is_lat else "Duration:")
+        self._messages_spin.setVisible(is_lat)
+        self._duration_spin.setVisible(not is_lat)
+        if is_lat != self._sizes_for_lat and not self._run_all_baseline_spins:
+            size = self._msg_size_spin.value()
+            self._msg_size_spin.setValue(self._other_msg_size)
+            self._sizes_for_lat, self._other_msg_size = is_lat, size
+
+    def _length_opts(self) -> Dict[str, int]:
+        if (self._test_combo.currentData() or "").endswith("_lat"):
+            return {"iterations": int(self._messages_spin.value())}
+        return {"duration": int(self._duration_spin.value())}
+
+    @staticmethod
+    def _length_asked(opts: Dict[str, Any]) -> Dict[str, int]:
+        """The same for the report."""
+        if opts.get("sweep_sizes"):
+            return {}
+        return {"ops": opts["iterations"]} if "iterations" in opts \
+            else {"duration_s": opts["duration"]}
+
     # ───────── "Run all tests"
 
     _TUNED = {"msg_size": 2, "parallel_workers": 1, "tx_depth": 2}
@@ -792,11 +841,12 @@ class RdmaRunWindow(Tinted):
             return
         first, *self._remaining_tests = [
             self._test_combo.itemData(i) for i in range(self._test_combo.count())]
-        self._run_all_baseline_spins = {
-            name: spin.value() for name, spin in self._tuned_spins().items()}
+        self._run_all_test = self._test_combo.currentData()
         self._test_combo.setEnabled(False)
         self._run_all_check.setEnabled(False)
         self._select_test(first)
+        self._run_all_baseline_spins = {
+            name: spin.value() for name, spin in self._tuned_spins().items()}
 
     def _select_test(self, test_id: str) -> None:
         self._test_combo.blockSignals(True)
@@ -831,11 +881,22 @@ class RdmaRunWindow(Tinted):
         values, self._run_all_baseline_spins = self._run_all_baseline_spins, None
         if values:
             self._set_spins(values)
+            self._select_test(self._run_all_test)
         if not self._run_all_check.isEnabled():
             self._test_combo.setEnabled(True)
             self._run_all_check.setEnabled(True)
 
     # ───────── parallel workers
+
+    def _ask_cpus_of(self, urls: Sequence[str]) -> None:
+        """Max BW binds the workers on the other servers of the test as well.
+        A server that does not answer gets the CPUs 0, 1, 2 …"""
+        def answered(url, data, err):
+            if not answer_error(data, err):
+                self._host_info_cache[url] = data
+        for url in urls:
+            request("GET", f"{url}/api/rdma/host_info", None,
+                    lambda data, err, url=url: answered(url, data, err))
 
     def _worker_cpus(self, count: int, url: str, device: str
                      ) -> Tuple[List[int], Optional[int], str]:
@@ -877,9 +938,13 @@ class RdmaRunWindow(Tinted):
 
     def _params_used(self) -> Dict[str, Any]:
         jobs = [h.job for w in self._workers for h in reversed(list(w.halves.values()))]
-        return settings_used(self._iteration_params, *(
+        params = settings_used(self._iteration_params, *(
             next((job[name] for job in jobs if job.get(name)), None)
             for name in ("cmd", "final_mtu_bytes")))
+        warnings = dict.fromkeys(job["warning"] for job in jobs if job.get("warning"))
+        if warnings:
+            params["note"] = "; ".join(warnings)
+        return params
 
     def _show_progress(self) -> None:
         elapsed = int(time.monotonic() - self._run_t0)
@@ -1017,15 +1082,17 @@ class RdmaRunWindow(Tinted):
     def _on_cards_checked(self) -> None:
         """Two cards of one host in one subnet, no address, a port that is
         down: say so before a test that can only fail. Not when the cards can
-        test over their test addresses already."""
+        test over their test addresses already. Between two hosts, only a port
+        that is down is surely wrong."""
         from widgets.rdma_blast_flow_dialog import (
             _detect_start_blockers, _StartBlockerConfirmDialog,
         )
         blocked = []
         for server, client in self._run_pairs:
-            if server[0] != client[0] or self._address_between(server, client):
-                continue
             reason, detail = _detect_start_blockers(self._probes[server], self._probes[client])
+            if reason != "down_port" and (
+                    server[0] != client[0] or self._address_between(server, client)):
+                continue
             if reason:
                 blocked.append((reason, detail, server, client))
         if not blocked:

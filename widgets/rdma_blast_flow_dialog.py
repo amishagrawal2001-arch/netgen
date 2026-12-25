@@ -570,9 +570,8 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             self._mtu_combo.addItem(label, userData=code)
         self._mtu_combo.setCurrentIndex(len(_MTU_OPTIONS) - 1)  # 4096 B
         self._mtu_combo.setToolTip(
-            "perftest -m. MUST match the HCA's active_mtu — pick a value "
-            "ABOVE active_mtu and the run fails with a clear error from "
-            "perftest. Default 4096 B works on most modern RoCE adapters."
+            "The largest packet of the test (-m). When a port has a smaller "
+            "MTU, perftest uses that one, and the result says so."
         )
         self._mtu_combo.setMaximumWidth(300)
 
@@ -621,8 +620,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
         self._duration_spin.setSuffix(" sec")
         self._duration_spin.setFixedWidth(100)
         self._duration_spin.setToolTip(
-            "Test duration in seconds (-D). When set, takes precedence "
-            "over a fixed iteration count."
+            "Duration of a bandwidth test in seconds (-D)."
         )
 
         # v0.5.160 followup: shorter labels — perftest flags moved
@@ -649,7 +647,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             "2 B to 8 MB and reports min / typ / avg / max / stdev / "
             "p99 / p99.9 at each size. Spirent/Ixia call this a "
             "'latency-vs-size curve'.\n\n"
-            "When enabled: Message size + Duration are ignored; "
+            "When enabled: Message size + Messages are ignored; "
             "iterations-per-size from the spinbox to the right is "
             "used instead. Only available on the *_lat tests."
         )
@@ -725,8 +723,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
         tg.addWidget(QLabel("Server GID index:"), 2, 2, Qt.AlignRight)
         tg.addWidget(self._gid_combos["server"], 2, 3)
         # Row 3: Duration | GID index of the client
-        tg.addWidget(QLabel("Duration:"),  3, 0, Qt.AlignRight)
-        tg.addWidget(self._duration_spin,  3, 1)
+        self._add_length_fields(tg, 3)
         tg.addWidget(QLabel("Client GID index:"), 3, 2, Qt.AlignRight)
         tg.addWidget(self._gid_combos["client"], 3, 3)
         # v0.5.155: Parallel workers spinbox + 🚀 Max BW button.
@@ -1100,7 +1097,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
         opts = {
             "msg_size": int(self._msg_size_spin.value()),
             "qp_count": int(self._qp_count_spin.value()),
-            "duration": int(self._duration_spin.value()),
+            **self._length_opts(),
             "mtu": int(self._mtu_combo.currentData() or _DEFAULT_MTU_CODE),
             "tx_depth": int(self._tx_depth_spin.value()),
             "bidirectional": bool(self._bidir_check.isChecked()),
@@ -1108,7 +1105,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             "report_gbits": True,
         }
         # v0.5.177: latency-vs-size sweep. Backend ignores msg_size +
-        # duration when sweep_sizes=True, but we send them anyway so
+        # iterations when sweep_sizes=True, but we send them anyway so
         # the legacy parser still has a fallback if the operator
         # toggles back to a normal run mid-job.
         if (self._sweep_sizes_check.isChecked()
@@ -1120,12 +1117,12 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
 
     def _on_sweep_toggled(self, checked: bool) -> None:
         """v0.5.177: when the sweep checkbox flips on, grey out the
-        Message size + Duration fields (perftest -a ignores both)
+        Message size + Messages fields (perftest -a ignores both)
         and enable the per-size iterations spinbox so it's clear
         what governs the run."""
         self._sweep_iters_spin.setEnabled(checked)
         self._msg_size_spin.setEnabled(not checked)
-        self._duration_spin.setEnabled(not checked)
+        self._messages_spin.setEnabled(not checked)
 
     def _refresh_sweep_visibility(self) -> None:
         """Hide the sweep group entirely when a *_bw test is picked
@@ -1142,6 +1139,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
         is_lat = (self._test_combo.currentData() or "").endswith("_lat")
         for w in (self._sweep_sizes_check, self._sweep_iters_spin):
             w.setVisible(is_lat)
+        self._show_length_fields()
         run_all_active = (
             bool(getattr(self, "_remaining_tests", None))
             or not self._run_all_check.isEnabled())
@@ -1238,7 +1236,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             "test_id": self._test_combo.currentData(),
             "msg_size": self._run_opts["msg_size"],
             "qp_count": self._run_opts["qp_count"],
-            "duration_s": self._run_opts["duration"],
+            **self._length_asked(self._run_opts),
             "tx_depth": self._run_opts["tx_depth"],
             "gid_index": (gids["server"] if gids["server"] == gids["client"] else
                           f"server {gids['server']}, client {gids['client']}"),
@@ -1259,10 +1257,14 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
         """The first worker runs on any CPU, each other one on its own."""
         params = self._iteration_params
         count = params["parallel_workers"]
-        if count > 1:
-            cpus, numa_pin, said = self._worker_cpus(count, *self._run_cards["server"][:2])
-            if self._iteration_idx == 0:
-                self._stats_view.log(f"[workers] starting {said}")
+        where = {side: self._worker_cpus(count, *card[:2])
+                 for side, card in self._run_cards.items()} if count > 1 else {}
+        if where and self._iteration_idx == 0:
+            lines = {side: said for side, (_cpus, _node, said) in where.items()}
+            if len(set(lines.values())) == 1:
+                lines = {"workers": lines["server"]}
+            for name, said in lines.items():
+                self._stats_view.log(f"[{name}] starting {said}")
         handshake_id = str(uuid.uuid4())
         workers = []
         for index in range(count):
@@ -1275,11 +1277,12 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
             if index:
                 common.update(
                     handshake_id=f"{handshake_id}-w{index}",
-                    note=f"{common['note']} / worker {index}",
-                    cpu_pin=cpus[index], numa_pin=numa_pin)
+                    note=f"{common['note']} / worker {index}")
             workers.append(Worker(0, index, *(
                 Half(url, {"role": side, "device": device, "ib_port": port,
-                           "gid_index": self._run_gids[side], **common})
+                           "gid_index": self._run_gids[side], **common,
+                           **({"cpu_pin": where[side][0][index],
+                               "numa_pin": where[side][1]} if index else {})})
                 for side, (url, device, port) in self._run_cards.items())))
         return workers
 
@@ -1357,6 +1360,7 @@ class RdmaBlastFlowDialog(RdmaRunWindow):
                 "Pick a server-side device first.")
             return
         self._set_status_neutral("Querying host topology…")
+        self._ask_cpus_of({self._client_tg_url} - {self._server_tg_url})
 
         def _on_info(data, err):
             error = answer_error(data, err)
@@ -1664,29 +1668,16 @@ class _QpVerifyHelpDialog(Tinted):
             ],
         )
 
-        # ── Section 4: perftest verbose.
+        # ── Section 4: what perftest prints.
         _add_section(
-            "4. perftest verbose mode (-v)",
+            "4. The output of perftest",
             (
-                "Alternative: re-run with <code>-v</code> and "
-                "perftest itself will print every QP's QPN as it "
-                "creates them. Pass via the API escape hatch:"
+                "perftest prints a <code>local address</code> line with the "
+                "QPN of every QP that it creates. The output is in "
+                "<code>stdout_tail</code> of the job. With a login on the "
+                "server, add <code>-H 'Authorization: Bearer …'</code>."
             ),
-            [
-                (
-                    f"curl -X POST http://{srv_host}:5050"
-                    f"/api/rdma/perftest/start "
-                    f"-H 'Content-Type: application/json' "
-                    f"-d '{{\"role\":\"server\",\"device\":\"{srv_dev}\","
-                    f"\"test\":\"send_bw\",\"qp_count\":{qp_n},"
-                    f"\"perf_extra\":[\"-v\"]}}'"
-                ),
-                (
-                    f"# Then fetch stdout_tail from the job "
-                    f"endpoint:\n"
-                    f"curl http://{srv_host}:5050/api/rdma/perftest/job/<job_id>"
-                ),
-            ],
+            [f"curl http://{srv_host}:5050/api/rdma/perftest/job/<job_id>"],
         )
 
         # ── Section 5: cross-check via PHY counters.
