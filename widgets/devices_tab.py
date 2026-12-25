@@ -9211,8 +9211,10 @@ class DevicesTab(QWidget):
         self.update_device_table()
         columns = list(range(self.devices_table.columnCount()))
         ids = [device["device_id"] for device in devices]
-        self._select_cells({one: columns for one in ids}, (ids[0], 0))
         rows = {self._device_in_row(row): row for row in range(self.devices_table.rowCount())}
+        if any(self.devices_table.isRowHidden(rows[one]) for one in ids if one in rows):
+            self._device_filter_input.clear()       # Apply would leave out a hidden row
+        self._select_cells({one: columns for one in ids}, (ids[0], 0))
         if not rows.keys() >= set(ids):     # its port is not in the server tree
             return "Click the server on the left to see all devices. Then select the new ones and click 'Apply'"
         self.devices_table.scrollToItem(self.devices_table.item(rows[ids[0]], 0))

@@ -205,6 +205,25 @@ def test_a_single_port_with_nothing_ticked_makes_all_devices():
     assert out["said"].startswith("Added 2 devices on 2 ports, 1 on each.")
 
 
+def test_a_new_device_is_shown_when_the_filter_would_hide_it():
+    """Apply takes no hidden row, and it was said to be selected."""
+    out = run("""
+    left(); look = d._device_filter_input
+    def hidden(): return [row[0] for n, row in enumerate(rows(d.devices_table)) if d.devices_table.isRowHidden(n)]
+    look.setText("device"); add([A], vlan_input="5"); say(fits=[look.text(), hidden(), chosen()])
+    look.setText("a1"); before = hidden()
+    said = add([B], vlan_input="5")[1]; say(new=[before, look.text(), hidden(), chosen()], said=said)
+    d.apply_button.click(); wait(lambda: posts(SERVERS[0], "device/apply"))
+    say(sent=[body["device_name"] for _, body in posts(SERVERS[0], "device/apply")])
+    select("a1"); d.copy_selected_device(); left(B); look.setText("device"); BOXES.clear()
+    d.paste_device_to_interface(); say(pasted=[look.text(), hidden(), chosen()], told=BOXES[-1][2])
+    """)
+    assert out["fits"] == ["device", ["a1"], ["device1"]]       # the filter stays when it can
+    assert out["new"] == [["device1"], "", [], ["device2"]]
+    assert "It is selected." in out["said"] and out["sent"] == ["device2"]
+    assert out["pasted"] == ["", [], ["a1_Copy"]] and "It is selected." in out["told"]
+
+
 def test_apply_sends_each_device_to_its_own_server():
     """Also when nothing is selected on the left, as after the start."""
     out = run("""
