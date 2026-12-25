@@ -85,6 +85,31 @@ def qapp():
 
 
 @pytest.fixture
+def asks_at_once(monkeypatch):
+    """The stream dialog asks a server in a thread. Here the answer of
+    requests.get, which a test replaces, is there at once, and no server is
+    asked without that."""
+    import requests
+    from widgets.stream_dialog import AddStreamDialog
+
+    def nobody(url, *_a, **_kw):
+        raise ConnectionError("no server in this test")
+
+    def get(_self, url, on_ok, on_err=None, timeout=3.0):
+        try:
+            answer = requests.get(url, timeout=timeout)
+            problem = "" if answer.ok else "HTTP 500"
+        except Exception as exc:
+            problem = str(exc)
+        if not problem:
+            on_ok(dict(answer.json(), _status_code=200))
+        elif on_err:
+            on_err(problem)
+    monkeypatch.setattr(requests, "get", nobody)
+    monkeypatch.setattr(AddStreamDialog, "_stream_async_get", get)
+
+
+@pytest.fixture
 def client_stub(qapp):
     """Factory returning a fresh `_Stub` for client-side regression tests.
 

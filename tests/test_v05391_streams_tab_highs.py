@@ -94,28 +94,32 @@ def test_g2_persists_edited_name_not_original():
     assert 'updated["protocol_selection"]["name"] = stream_name\n' not in body
 
 
-def test_g2_replacement_loop_matches_by_stream_id():
+def test_g2_replaces_the_stream_itself_not_one_of_its_name():
     src = _read("traffic_client/stream_control.py")
-    _idx = src.index("def edit_selected_stream(self):")
-    _end = src.index("def remove_selected_stream(self):", _idx)
-    body = src[_idx:_end]
-    assert "_orig_sid = original.get(\"stream_id\") if original else None" in body
-    assert "if _orig_sid and s.get(\"stream_id\") == _orig_sid:" in body
+    _idx = src.index("def _save_edit(self,")
+    body = src[_idx:src.index("\n    def ", _idx + 1)]
+    assert "if one is original" in body
+    assert "its_streams[place] = updated" in body
 
 
 # ─── G3: Add-Stream auto-suffix warn ───
 
 
-def test_g3_marker_present():
+def _add_body():
     src = _read("traffic_client/stream_control.py")
-    assert "v0.5.391 (audit streams G3)" in src
+    _idx = src.index("def _open_add_stream_dialog_body(self):")
+    return src[_idx:src.index("\n    def ", _idx + 1)]
+
+
+def test_g3_marker_present():
+    assert "v0.5.391 (audit streams G3)" in _add_body()
 
 
 def test_g3_tracks_collision_and_warns():
     src = _read("traffic_client/stream_control.py")
-    _idx = src.index("v0.5.391 (audit streams G3)")
-    body = src[_idx:_idx + 3500]
-    assert "_was_collision" in body
+    assert "self._tell_new_name(typed, " in _add_body()
+    _idx = src.index("def _tell_new_name(self,")
+    body = src[_idx:src.index("\n    def ", _idx + 1)]
     assert 'QMessageBox.information(' in body
     assert 'Stream name changed' in body
 
@@ -123,11 +127,8 @@ def test_g3_tracks_collision_and_warns():
 def test_g3_empty_name_stays_silent():
     """Empty-name auto-suffix is the sensible default (operator
     left the field blank) — must NOT trigger the warn."""
-    src = _read("traffic_client/stream_control.py")
-    _idx = src.index("v0.5.391 (audit streams G3)")
-    body = src[_idx:_idx + 3500]
-    # _was_collision only fires when a name WAS supplied
-    assert "(not _was_empty) and (_requested_name in existing_names)" in body
+    # only when a name WAS supplied
+    assert 'if typed and len(made) == 1 and made[0][1]["name"] != typed:' in _add_body()
 
 
 # ─── G4: delete-by-stream_id ───

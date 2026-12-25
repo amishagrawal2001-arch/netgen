@@ -19,15 +19,19 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+pytestmark = pytest.mark.usefixtures("asks_at_once")
+
 
 def _make_dialog(qapp, **kw):
     """Build an AddStreamDialog with sane test defaults. TG-0
-    server stub at http://1.1.1.1 so _resolve_server_base_for_tx
-    has a target to match against (the test then patches the
+    server stub at http://192.0.2.1 so _server_url has a
+    target to match against (the test then patches the
     requests.get call so no real HTTP fires)."""
     from widgets.stream_dialog import AddStreamDialog
     d = AddStreamDialog(
@@ -36,7 +40,7 @@ def _make_dialog(qapp, **kw):
         stream_data=None,
         server_interfaces=[{
             "tg_id": "0",
-            "address": "http://1.1.1.1:5050",
+            "address": "http://192.0.2.1:5050",
             "online": True,
         }],
         **kw,
@@ -108,8 +112,8 @@ def test_mismatch_chip_shows_for_dpdk_default_mac(qapp, monkeypatch):
     d = _make_dialog(qapp)
     d.show()
     try:
-        # No server reachable — _fetch_iface_mac_from_server
-        # returns None. With is_default=True we still show the
+        # No server reachable, so the MAC is not known. With
+        # is_default=True we still show the
         # chip (the "DPDK + default src MAC" generic warning).
         class _R:
             ok = False
@@ -255,6 +259,6 @@ def test_autopopulate_does_not_crash_when_server_unreachable(qapp, monkeypatch):
         # fetch" error message.
         assert not d._mac_mismatch_label.isHidden()
         text = d._mac_mismatch_label.text()
-        assert "Could not fetch" in text
+        assert "Could not get the MAC" in text
     finally:
         d.deleteLater()

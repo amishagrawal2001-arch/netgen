@@ -155,7 +155,7 @@ def _build_tree_with_tg_widget(stub):
     itemWidget (pixmap-only status icon QLabel + a separate text QLabel
     with "TG 0"). text(0) is "" — paste used to mis-resolve to that."""
     tree = QTreeWidget()
-    tg_item = QTreeWidgetItem(["", "1.1.1.1"])
+    tg_item = QTreeWidgetItem(["", "192.0.2.1"])
     tree.addTopLevelItem(tg_item)
     holder = QWidget(); lay = QHBoxLayout(holder); lay.setContentsMargins(2, 0, 2, 0)
     icon = QLabel(); icon.setPixmap(QPixmap(12, 12))   # pixmap-only, text=""
@@ -187,8 +187,8 @@ def test_paste_lands_in_correct_full_key(client_stub):
     assert ghost == [], f"ghost key created: {ghost}"
     assert len(s.streams["TG 0 - Port: eno8303"]) == 3
     last = s.streams["TG 0 - Port: eno8303"][-1]
-    assert last["name"] == "str1"
-    assert last["rx_port"] == "TG 0 - Port: eno8303"
+    assert last["name"] == "UEC_1"      # its own name is taken there
+    assert last["rx_port"] == "Same as TX Port"
 
 
 def test_paste_fallback_to_server_interfaces_index(client_stub):

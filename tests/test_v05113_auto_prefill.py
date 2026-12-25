@@ -17,7 +17,7 @@ defaults get replaced, so an operator's real saved MAC isn't
 overwritten.
 
 Also covers v0.5.113: dst Auto button surfaces a red error
-chip when `_resolve_server_base_for_tx` returns None instead
+chip when the server of the port is not known instead
 of silent no-op.
 """
 from __future__ import annotations
@@ -25,9 +25,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parent.parent
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
+
+pytestmark = pytest.mark.usefixtures("asks_at_once")
 
 
 def _make_dialog(qapp, stream_data=None):
@@ -38,7 +42,7 @@ def _make_dialog(qapp, stream_data=None):
         stream_data=stream_data,
         server_interfaces=[{
             "tg_id": "0",
-            "address": "http://1.1.1.1:5050",
+            "address": "http://192.0.2.1:5050",
             "online": True,
         }],
     )
@@ -179,14 +183,14 @@ def test_auto_prefill_silent_when_server_unreachable(qapp, monkeypatch):
 
 
 def test_dst_auto_button_shows_chip_when_server_unresolvable(qapp, monkeypatch):
-    """v0.5.113 fix: when _resolve_server_base_for_tx returns
-    None, dst Auto used to silently no-op. Now it shows a red
+    """v0.5.113 fix: when the address of the server is not
+    known, dst Auto used to silently no-op. Now it shows a red
     error chip — symmetric to src Auto."""
     from PyQt5.QtWidgets import QWidget
     from widgets.stream_dialog import AddStreamDialog
 
     # Dialog with no parent + no server_interfaces with
-    # address → _resolve_server_base_for_tx returns None.
+    # address → nobody to ask.
     dlg = AddStreamDialog(
         parent=None,
         interface="TG 0 - Port: ens2f0np0",
@@ -203,6 +207,6 @@ def test_dst_auto_button_shows_chip_when_server_unresolvable(qapp, monkeypatch):
             "be resolved — silent no-op was the v0.5.112 bug"
         )
         text = dlg._mac_mismatch_label.text()
-        assert "server URL" in text or "resolve" in text
+        assert "server is not known" in text and "ens2f1np1" in text
     finally:
         dlg.deleteLater()

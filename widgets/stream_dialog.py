@@ -25,9 +25,26 @@ from utils.stream_input import (
     validate_ipv4, validate_ipv6,
     validate_frame_sizes, collect_errors,
 )
+from utils.stream_ports import (
+    NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
+    port_of, port_problem, rx_of, split_port, stream_key, streams_for_ports,
+)
+from widgets.port_picker import HINT_STYLE, NOT_COUNTED, PortBox, PortField, Ports
 
+WARN_STYLE = "color: #b45309; font-size: 11px;"
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
 _LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; background: #fef2f2; }"
+
+# The made-up MACs of the templates, and of older ones. In a new stream the
+# MAC of the port takes their place.
+_SYNTHETIC_MACS = (
+    "", NO_MAC,
+    "02:00:00:00:00:00", "02:00:00:00:00:01", "02:00:00:00:00:02",
+    "02:00:00:00:01:00", "02:00:00:00:02:00",
+    "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02",
+    "8c:91:3a:d6:1b:7a", "8c:91:3a:d6:1b:7b",
+    "00:00:00:00:00:01", "00:00:00:00:00:02",
+)
 
 
 class Unsigned32BitValidator(QValidator):
@@ -5562,25 +5579,39 @@ def _normalize_increment_flags(stream_details: dict) -> None:
 
 
 class AddStreamDialog(QDialog):
-    def __init__(self, parent=None, interface=None, stream_data=None, server_interfaces=None):
+    def __init__(self, parent=None, interface=None, stream_data=None, server_interfaces=None,
+                 ports=None, names_on=None, selected=1):
+        """`interface` is the TX port, of the stream to edit or chosen before.
+        `ports` is what the server tree has (port_picker.known_ports), and
+        names_on(port) the names of the streams there. `selected` is how many
+        streams the user had selected for Edit."""
         super().__init__(parent)
-        self.tx_port = interface or ""
-        self.tx_port_name = self.tx_port.split(" - Port:")[-1].strip() if self.tx_port else ""
         self.stream_data = stream_data or {}
         self.server_interfaces = server_interfaces or []
+        # A new stream may have a stream_id, but none of these.
+        self.editing = bool({"name", "frame_size", "protocol_data", "L3", "L4",
+                             "stream_rate_type", "dpdk_enable", "enabled"}
+                            & set(self.stream_data))
+        self._ports = ports or self._ports_of(self.server_interfaces)
+        self._names_on = names_on or (lambda port: set())
+        tx = port_of(interface or "")
+        self._start_with = [tx] if tx else self._ports.at_start()
+        self.tx_port, self.tx_port_name = stream_key(tx), split_port(tx)[1]
+        self._opened_with = (tx, rx_of(self.stream_data, tx))   # of the stream to edit
+        self._loss_wanted = True    # for an RX port where it can be measured
+        self._mac_by = {}           # {"source": "typed" by the user, or "port": the button}
+        self._mac_given = {}        # the MACs of the stream to edit, or of the template
+        self._macs, self._advice = {}, {}       # what a server said about a port
+        self._asked = set()         # the ports whose MAC or advice is on its way
 
-        self.setWindowTitle("Add/Edit Traffic Stream")
-        # v0.3.11: default height sized for the tallest tab's
-        # content. Measured per-tab sizeHints:
-        #   Protocol Selection 445  Protocol Data 465 (tallest)
-        #   Variable Fields    434  Stream Control 374
-        #   Packet View        232  PCAP Replay    259
-        # 465 content + tab bar (30) + template combo (~50) +
-        # button bar (42) + margins (~30) = ~617 px needed for
-        # the tallest tab to fit without scrolling. 640 default
-        # gives a small buffer above the buttons without the
-        # 130+ px of dead absorber space the old 720 had.
-        self.setGeometry(200, 200, 1000, 640)
+        name = str(self.stream_data.get("name") or "")
+        self.setWindowTitle(
+            "Add Stream" if not self.editing else f"Edit Stream - {name}"
+            + (f" (first of {selected} selected)" if selected > 1 else ""))
+        # As Add Device: the table of four ports fits. Never larger than the
+        # screen: a small laptop would cut the buttons off.
+        screen = (parent or self).screen().availableGeometry()
+        self.resize(min(1020, screen.width() - 40), min(760, screen.height() - 80))
         self.setMinimumSize(900, 500)
         self.setMaximumSize(1200, 900)
         # Set smaller base font size
@@ -5700,27 +5731,7 @@ class AddStreamDialog(QDialog):
             self._traffic_templates_meta = list_templates()
         except Exception:
             self._traffic_templates_meta = []
-        # v0.3.11 fix: the original gate was `not self.stream_data`,
-        # but the Add Stream launcher (stream_control.py:956) ALWAYS
-        # pre-seeds stream_data with `{"stream_id": uuid}` for new
-        # streams — so the gate evaluated False and the dropdown was
-        # never built. Symptom: operator clicks Add Stream, sees the
-        # dialog with no Template: row. The intent of the gate is
-        # "skip when EDITING an existing stream" — those carry a
-        # full populated dict (name, frame_size, protocol_data, …).
-        # A fresh-new-stream payload contains only stream_id (and
-        # maybe protocol_selection scaffolding), nothing operator-
-        # facing. Detect that by checking for the operator-facing
-        # keys a real stream always has.
-        _existing_stream_keys = {
-            "name", "frame_size", "protocol_data", "L3", "L4",
-            "stream_rate_type", "dpdk_enable", "enabled",
-        }
-        _is_editing_existing = bool(
-            self.stream_data
-            and (_existing_stream_keys & set(self.stream_data.keys()))
-        )
-        if self._traffic_templates_meta and not _is_editing_existing:
+        if self._traffic_templates_meta and not self.editing:
             template_bar = QHBoxLayout()
             template_bar.setContentsMargins(8, 6, 8, 0)
             template_bar.addWidget(QLabel("Template:"))
@@ -5800,7 +5811,7 @@ class AddStreamDialog(QDialog):
         ok_button = self.buttons.button(QDialogButtonBox.Ok)
         cancel_button = self.buttons.button(QDialogButtonBox.Cancel)
         if ok_button:
-            ok_button.setText("Save")
+            ok_button.setText("Save" if self.editing else "Add Stream")
             ok_button.setMinimumWidth(80)
             ok_button.setMinimumHeight(26)
         if cancel_button:
@@ -5829,15 +5840,18 @@ class AddStreamDialog(QDialog):
         # in __init__ before this line builds the fields).
         self._wire_live_validators()
 
-        # Populate RX list after protocol tab exists
-        self.populate_rx_ports(self.tx_port_name)
+        self._fill_rx_ports(self._opened_with[1])
 
         # Populate existing data (edit case)
         if self.stream_data:
             self.populate_stream_fields(self.stream_data)
+        else:
+            self._ports_changed()
+        self._connect_ports()
 
         # Dynamic updates for Packet View
         self.connect_protocol_data_to_packet_view()
+        (self.stream_name if self.port_input.text() else self.port_input).setFocus()
 
     def _apply_professional_styling(self):
         """Apply professional styling to the dialog."""
@@ -5910,6 +5924,11 @@ class AddStreamDialog(QDialog):
                 color: #1f2937;
             }
             
+            /* On this white, also when the computer is set to dark. */
+            QLabel, QToolButton {
+                color: #1f2937;
+            }
+
             QFormLayout {
                 spacing: 12px;
             }
@@ -5987,24 +6006,16 @@ class AddStreamDialog(QDialog):
                 color: #d1d5db;
             }
             
-            QDialogButtonBox QPushButton[text="Cancel"] {
+            QDialogButtonBox QPushButton[text="Cancel"], QFrame QPushButton[text="Clear"] {
                 background-color: #ffffff;
                 color: #374151;
                 border: 1px solid #d1d5db;
             }
             
-            QDialogButtonBox QPushButton[text="Cancel"]:hover {
+            QDialogButtonBox QPushButton[text="Cancel"]:hover,
+            QFrame QPushButton[text="Clear"]:hover {
                 background-color: #f9fafb;
                 border-color: #9ca3af;
-            }
-            
-            QDialogButtonBox QPushButton[text="Save"] {
-                background-color: #3b82f6;
-                color: #ffffff;
-            }
-            
-            QDialogButtonBox QPushButton[text="Save"]:hover {
-                background-color: #2563eb;
             }
             
             QCheckBox, QRadioButton {
@@ -6181,18 +6192,13 @@ class AddStreamDialog(QDialog):
         )
         self._rx_engine_advice_label.hide()
         layout.addWidget(self._rx_engine_advice_label)
-        # Cached advice — {"recommended": str, "reason": str,
-        # "bifurcated_mellanox": bool} keyed by iface. None when
-        # fetch failed; ("",None,...) signals "not yet fetched."
-        self._rx_engine_advice_cache = None
+        self._rx_engine_chosen = False      # by the user, a template or the stored stream
         # Bidirectional sync with dpdk_enable_checkbox + show/hide RDMA
         # params group. Wired below once all widgets exist.
         self.engine_combo.currentIndexChanged.connect(
             self._on_engine_combo_changed,
         )
-        self.rx_engine_combo.currentIndexChanged.connect(
-            lambda _i: self._refresh_rx_engine_advice(),
-        )
+        self.rx_engine_combo.currentIndexChanged.connect(self._rx_engine_picked)
 
         # DPDK toggle
         self.dpdk_enable_checkbox = QCheckBox("Use DPDK (tx_worker)")
@@ -6451,54 +6457,6 @@ class AddStreamDialog(QDialog):
             self._on_dpdk_checkbox_toggled,
         )
     
-    def _resolve_server_address_for_tx_port(self) -> str:
-        """
-        Map this dialog's TX port (e.g. 'TG 0 - Port: enp181s0f0np0') to the
-        matching server address in self.server_interfaces. Returns 'host:port'
-        suitable for http://<host:port>/api/... or '' if unknown.
-        """
-        if not self.tx_port:
-            return ""
-        # Pull "TG N" out of the port label
-        try:
-            tg_part = self.tx_port.split("-")[0].strip()  # 'TG 0'
-            tg_num = tg_part.replace("TG", "").strip()
-        except Exception:
-            tg_num = ""
-
-        # The dialog is given a locally-built server_interfaces list (just
-        # tg_id + ports) for the RX-port dropdown — it usually has no
-        # 'address' field. The main window's self.server_interfaces is the
-        # authoritative list that does carry the address. Search both, in
-        # priority order: dialog list (if it happens to include addresses),
-        # then the main window's list reached via parent().
-        candidate_lists = []
-        if self.server_interfaces:
-            candidate_lists.append(self.server_interfaces)
-        try:
-            parent = self.parent()
-            parent_servers = getattr(parent, "server_interfaces", None) if parent else None
-            if parent_servers:
-                candidate_lists.append(parent_servers)
-        except Exception:
-            pass
-
-        for servers in candidate_lists:
-            for server in servers:
-                sid = str(server.get("tg_id", "")).strip()
-                if sid == tg_num:
-                    addr = str(server.get("address", "")).strip()
-                    if addr:
-                        return addr
-
-        # Fallback: first server in any list that has an address
-        for servers in candidate_lists:
-            for server in servers:
-                addr = str(server.get("address", "")).strip()
-                if addr:
-                    return addr
-        return ""
-
     def _recommend_tx_cores(self):
         """
         Ask the server for a recommended dpdk_tx_cores based on this stream's
@@ -6510,11 +6468,10 @@ class AddStreamDialog(QDialog):
             self.dpdk_tx_cores_hint.setText("requests module not available")
             return
 
-        addr = self._resolve_server_address_for_tx_port()
-        if not addr:
-            self.dpdk_tx_cores_hint.setText(
-                "Could not resolve server address for this TX port"
-            )
+        base = self._server_url(self.tx_port)
+        if not base:
+            self.dpdk_tx_cores_hint.setText("Choose the TX port first." if not self.tx_port else
+                                            "The server of this TX port is not known.")
             return
 
         # Best-effort frame_size + target pps from the current dialog state
@@ -6528,13 +6485,6 @@ class AddStreamDialog(QDialog):
             target_pps = 0
 
         iface = self.tx_port_name or ""
-        # The main window's server entries already include a scheme
-        # (e.g. "http://tgen-1:5050"). Only prepend http:// when
-        # the address comes from somewhere that didn't include one.
-        if addr.startswith("http://") or addr.startswith("https://"):
-            base = addr.rstrip("/")
-        else:
-            base = "http://" + addr.rstrip("/")
         # v0.5.395 (audit dialogs L1): async — pre-fix the sync
         # requests.get(url, params=params, timeout=3) froze the
         # whole dialog for up to 3 s against an unreachable TG.
@@ -6843,40 +6793,44 @@ class AddStreamDialog(QDialog):
         basics_layout.setHorizontalSpacing(6)
         basics_layout.setVerticalSpacing(3)  # was 6 — tighter Name/Details/Flow rows
         basics_layout.setColumnStretch(1, 1)
-        basics_layout.setColumnStretch(3, 1)
-        basics_layout.setColumnStretch(5, 1)
+        basics_layout.setColumnStretch(4, 1)
 
+        tip = "The server and its port that sends the stream."
+        self.port_input = PortField(
+            ", ".join(self._start_with), self._ports, several=not self.editing,
+            tip=tip if self.editing else tip + " With several ports, each sends a stream of its own.",
+            none="Choose the port that sends the stream.",
+            one_only="A stream is sent from one port only.")
+        self.rx_port_dropdown = PortBox()
+        self.rx_port_dropdown.setToolTip("The port where the stream arrives.")
         self.stream_name = QLineEdit()
-        self.stream_name.setMinimumWidth(200)
-        self.enabled_checkbox = QCheckBox("Enabled")
+        if not self.editing:
+            self.stream_name.setPlaceholderText("Stream_1, Stream_2, … if empty")
+        self.flow_tracking_checkbox = QCheckBox("Measure loss")
+        self.flow_tracking_checkbox.setToolTip(
+            "Count what arrives at the RX port and compare it with what was sent.")
+        self._loss_hint = self._hint()
         self.details_field = QLineEdit()
-        self.details_field.setMinimumWidth(200)
+        self.enabled_checkbox = QCheckBox("Enabled")
+        self._port_hint = self._hint()
 
-        self.rx_port_dropdown = QComboBox()
-        self.rx_port_dropdown.setMinimumWidth(200)
-        self.rx_port_dropdown.addItem("Same as TX Port")
-
-        self.flow_tracking_checkbox = QCheckBox("Enable Flow Tracking")
-        self.flow_tracking_checkbox.setChecked(False)
-
-        # Note: DPDK checkbox state will be set in populate_stream_fields()
-        # when stream_data is available
-
-        # Row 0: Name and Enabled
-        basics_layout.addWidget(QLabel("Name:"), 0, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        basics_layout.addWidget(self.stream_name, 0, 1)
-        basics_layout.addWidget(QLabel("Enabled:"), 0, 2, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        basics_layout.addWidget(self.enabled_checkbox, 0, 3)
-        
-        # Row 1: Details and RX Port
-        basics_layout.addWidget(QLabel("Details:"), 1, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        basics_layout.addWidget(self.details_field, 1, 1)
-        basics_layout.addWidget(QLabel("RX Port:"), 1, 2, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        basics_layout.addWidget(self.rx_port_dropdown, 1, 3)
-        
-        # Row 2: Flow Tracking
-        basics_layout.addWidget(QLabel("Flow Tracking:"), 2, 0, alignment=Qt.AlignRight | Qt.AlignVCenter)
-        basics_layout.addWidget(self.flow_tracking_checkbox, 2, 1)
+        def put(row, column, text, field):
+            label = QLabel(text)
+            label.setBuddy(field)
+            basics_layout.addWidget(label, row, column)
+            basics_layout.addWidget(field, row, column + 1)
+        basics_layout.setColumnMinimumWidth(2, 12)
+        put(0, 0, "TX port", self.port_input)
+        put(0, 3, "RX port", self.rx_port_dropdown)
+        basics_layout.addWidget(self._port_hint, 1, 1, 1, 4)
+        put(2, 0, "Name", self.stream_name)
+        loss = QHBoxLayout()
+        loss.setSpacing(8)
+        loss.addWidget(self.flow_tracking_checkbox)
+        loss.addWidget(self._loss_hint, 1)
+        basics_layout.addLayout(loss, 2, 4)
+        put(3, 0, "Details", self.details_field)
+        basics_layout.addWidget(self.enabled_checkbox, 3, 4)
 
         basics_group.setLayout(basics_layout)
         self.protocol_tab_layout.addWidget(basics_group)
@@ -7058,6 +7012,7 @@ class AddStreamDialog(QDialog):
 
         protocol_stack_group.setLayout(protocol_stack_layout)
         self.protocol_tab_layout.addWidget(protocol_stack_group)
+        self._add_ports_table()
         # v0.3.11 compact: ABSORB extra dialog height into a bottom
         # spacer instead of letting QVBoxLayout stretch the three
         # groupboxes (Basics / Frame Length / Protocol Stack) to
@@ -7225,52 +7180,333 @@ class AddStreamDialog(QDialog):
         # Add the tab widget to the main protocol data layout
         self.protocol_data_layout.addWidget(self.protocol_data_tabs)
 
-    # ----------------------------- RX ports -----------------------------
+    # ----------------------------- TX and RX ports -----------------------------
 
-    def _is_tx_port(self, rx_port):
-        """Is this stored RX port the TX port, in any of its spellings:
-        "TG 0 - Port: eth0", "TG 0 - eth0", "Port: eth0" or "eth0"?"""
-        def bare(label):
-            return label.replace("Port:", "").split()
-        tx, rx = bare(self.tx_port), bare(rx_port)
-        return rx == tx or rx == tx[-1:]
+    @staticmethod
+    def _ports_of(servers):
+        """For a dialog without a server tree: [{"tg_id": 0, "ports": [name]}]"""
+        found = [(str(one.get("tg_id", "0")), f"TG {one.get('tg_id', '0')}",
+                  [(split_port(port)[1], "", QIcon()) for port in one.get("ports") or ()])
+                 for one in servers]
+        return Ports(found, home=found[0][0] if len(found) == 1 else "")
 
-    def populate_rx_ports(self, tx_port_name):
-        try:
-            if not hasattr(self, 'rx_port_dropdown'):
-                return
+    @staticmethod
+    def _hint():
+        label = QLabel()
+        label.setStyleSheet(HINT_STYLE)
+        label.setWordWrap(True)
+        return label
 
-            self.rx_port_dropdown.clear()
-            self.rx_port_dropdown.addItem("Same as TX Port")
+    def _add_ports_table(self):
+        """What the stream of each port gets, before the user adds them."""
+        self._several_group = QGroupBox("One stream on each port")
+        layout = QVBoxLayout(self._several_group)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(4)
+        self._several_hint = self._hint()
+        self._several_table = table = QTableWidget(0, 8)
+        table.setHorizontalHeaderLabels(["Name", "TX port", "RX port", "Loss", "Source IP",
+                                         "Destination IP", "Source MAC", "Destination MAC"])
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(21)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionMode(QTableWidget.NoSelection)
+        table.setFocusPolicy(Qt.NoFocus)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setStretchLastSection(True)
+        table.horizontalHeader().setStyleSheet("QHeaderView::section { padding: 2px 6px; }")
+        layout.addWidget(self._several_hint)
+        layout.addWidget(table)
+        self._several_group.hide()
+        self.protocol_tab_layout.addWidget(self._several_group)
 
-            tx_clean = tx_port_name.split(" - Port:")[-1].strip()
+    def _connect_ports(self):
+        self.port_input.textChanged.connect(self._tx_changed)
+        self.rx_port_dropdown.currentIndexChanged.connect(self._rx_changed)
+        self.flow_tracking_checkbox.clicked.connect(self._loss_clicked)
+        self.stream_name.textChanged.connect(self._show_streams)
+        self.engine_combo.currentIndexChanged.connect(self._show_streams)
+        self.tabs.currentChanged.connect(self._show_streams)    # the addresses are on others
+        self.l3_ipv4.toggled.connect(self._show_streams)
+        self.l3_ipv6.toggled.connect(self._show_streams)
+        for side in ("source", "destination"):
+            field, mode, count, step = self._mac_widgets(side)
+            field.textEdited.connect(lambda text, side=side: self._mac_typed(side, text))
+            field.editingFinished.connect(self._fill_macs)
+            mode.currentIndexChanged.connect(self._fill_macs)
+            count.textChanged.connect(self._fill_macs)
+            step.textChanged.connect(self._fill_macs)
 
-            full_rx_ports = []
-            for server in self.server_interfaces:
-                tg_id = server.get("tg_id", "0")
-                ports = server.get("ports", [])
-                for port in ports:
-                    port_clean = port.split(" - Port:")[-1].strip()
-                    if port_clean != tx_clean:
-                        full_rx_ports.append(f"TG {tg_id} - Port: {port_clean}")
+    def chosen_ports(self):
+        """The TX ports, each as "TG 0 - ens1f0" """
+        return [port_of(port) for port in self.port_input.chosen()]
 
-            for label in sorted(full_rx_ports):
-                self.rx_port_dropdown.addItem(label)
+    def chosen_rx(self):
+        """SAME, PAIRS or the RX port: "TG 0 - ens1f1" """
+        box = self.rx_port_dropdown
+        text = str(box.currentData() or box.currentText()).strip()
+        if text in ("", SAME, PAIRS):
+            return text or SAME
+        tg, name = split_port(text)     # without a TG it is on the sending server
+        return f"TG {tg} - {name}" if tg else rx_of({"rx_port": name}, self.tx_port)
 
-            # Preselect existing
-            if self.stream_data:
-                rx_port = self.stream_data.get("rx_port")
-                if rx_port:
-                    idx = self.rx_port_dropdown.findText(rx_port)
-                    if idx == -1 and not self._is_tx_port(rx_port):
-                        # Its server is away, or the port is gone. Without it
-                        # Save would store the TX port.
-                        self.rx_port_dropdown.addItem(rx_port)
-                        idx = self.rx_port_dropdown.count() - 1
-                    if idx != -1:
-                        self.rx_port_dropdown.setCurrentIndex(idx)
-        except Exception as e:
-            logger.error("populate_rx_ports: %s", e)
+    def streams(self):
+        """What the dialog adds: [(TX port, its stream)], and why not"""
+        ports = self.chosen_ports()
+        taken = set().union(*map(self._names_on, ports))
+        return streams_for_ports(self.get_stream_details(), ports, self.chosen_rx(),
+                                 taken, self._mac_of)
+
+    def _fill_rx_ports(self, current):
+        """All ports but those that send: the sending servers first, then the
+        others, where nothing is counted."""
+        ports, home = self.chosen_ports(), {split_port(one)[0] for one in self.chosen_ports()}
+        servers = []
+        for tg, name, its_ports in sorted(self._ports.servers, key=lambda one: one[0] not in home):
+            far = [NOT_COUNTED] if home and tg not in home else []
+            servers.append((tg, name, [
+                (port, ", ".join(filter(None, [state] + far)), icon)
+                for port, state, icon in its_ports
+                if port != "lo" and f"TG {tg} - {port}" not in ports]))
+        several = len(ports) > 1 and not self.editing
+        if current == PAIRS and not several:
+            current = SAME
+        self.rx_port_dropdown.offer([SAME] + [PAIRS] * several, Ports(servers), current,
+                                    "" if current in ports else " (not in the list now)")
+
+    def _tx_changed(self, _text=None):
+        ports = self.chosen_ports()
+        self.tx_port = stream_key(ports[0]) if ports else ""
+        self.tx_port_name = split_port(self.tx_port)[1]
+        self._fill_rx_ports(self.chosen_rx())
+        self._ports_changed()
+
+    def _rx_changed(self, _index=None):
+        self._loss_wanted = True
+        self._ports_changed()
+
+    def _loss_clicked(self, on):
+        self._loss_wanted = on
+        self._refresh_rx_engine_advice()
+        self._show_streams()
+
+    def _ports_changed(self):
+        ports, rx = self.chosen_ports(), self.chosen_rx()
+        counted = rx != SAME and (rx == PAIRS or not ports or any(
+            loss_of(port, rx) == "measured" for port in ports))
+        self.flow_tracking_checkbox.setEnabled(counted)
+        self.flow_tracking_checkbox.setChecked(counted and self._loss_wanted)
+        self._fill_macs()
+        self._refresh_mac_mismatch_warning()
+        self._refresh_rx_engine_advice()
+
+    def _show_streams(self, _changed=None):
+        """The gray lines, the table with several ports, and the button."""
+        ports, rx = self.chosen_ports(), self.chosen_rx()
+        several = len(ports) > 1 and not self.editing
+        away = [tg for tg in dict.fromkeys(split_port(port)[0] for port in ports)
+                if tg in self._ports.offline]
+        problem = "" if several else port_problem(ports, rx, self.engine_combo.currentData())
+        self._port_hint.setText(problem or (
+            f"TG {' and TG '.join(away)} {'is' if len(away) == 1 else 'are'} offline. The stream "
+            "is saved and can be started when it is back." if away else ""))
+        self._port_hint.setStyleSheet(WARN_STYLE if problem else HINT_STYLE)
+        self._port_hint.setVisible(bool(self._port_hint.text()))
+        self._loss_hint.setText(self._about_loss(ports, rx))
+        self._loss_hint.setVisible(bool(self._loss_hint.text()))
+        if not self.editing:
+            self.buttons.button(QDialogButtonBox.Ok).setText(
+                f"Add {len(ports)} Streams" if several else "Add Stream")
+        self._several_group.setVisible(several)
+        if several:
+            self._fill_ports_table(rx, *self.streams())
+
+    def _about_loss(self, ports, rx):
+        if rx == SAME:
+            return "Choose an RX port to count what arrives and to fill in the destination MAC."
+        if len(ports) != 1:
+            return ""
+        if loss_of(ports[0], rx) == "other server":
+            return "A server counts only on its own ports."
+        to_it = is_of_ports(self._collect_mac_pd(), "destination", [rx], self._mac_of)
+        return (f"Sent to the MAC of {split_port(rx)[1]}. Through a router, type the router's MAC."
+                if to_it and self._mac_of(rx) else "")
+
+    def _fill_ports_table(self, rx, streams, problem):
+        table, hint = self._several_table, self._several_hint
+        table.setVisible(not problem)
+        hint.setStyleSheet(WARN_STYLE if problem else HINT_STYLE)
+        hint.setText(problem or (
+            "All else is the same: protocols, size and duration. The rate is for each port."
+            + (" First with second, third with fourth; the second sends the way back."
+               if rx == PAIRS else "")))
+        table.setRowCount(len(streams))
+        wanted = self.flow_tracking_checkbox.isChecked()
+        for row, (port, stream) in enumerate(streams):
+            its_rx, data = rx_of(stream, port), stream["protocol_data"]
+            ip = {"IPv4": "ipv4", "IPv6": "ipv6"}.get(stream["L3"])
+            table.setColumnHidden(4, not ip)
+            table.setColumnHidden(5, not ip)
+            cells = [stream["name"], port, "same port" if its_rx == SAME else its_rx,
+                     loss_of(port, its_rx, wanted)]
+            cells += [data[ip][f"{ip}_{side}"] if ip else "" for side in ("source", "destination")]
+            for side in ("source", "destination"):
+                first, last = macs_of(data["mac"], side)
+                cells.append("not set" if first == NO_MAC else f"{first} … {last[9:]}" if last
+                             else first)
+            for column, text in enumerate(cells):
+                item = QTableWidgetItem(text)
+                item.setForeground(QColor("#b45309" if text == "not set" else "#1f2937"))
+                table.setItem(row, column, item)
+        high = table.horizontalHeader().sizeHint().height() + 2 * table.frameWidth()
+        table.setFixedHeight(high + 21 * min(4, len(streams)))      # more of them scroll
+
+    # ----------------------------- the MAC of a port -----------------------------
+
+    def _servers(self):
+        """The servers of the main window, with addresses and interface lists.
+        A test gives them to the dialog itself."""
+        found, window = list(self.server_interfaces), self.parent()
+        while window is not None:
+            servers = getattr(window, "server_interfaces", None)
+            found += servers if isinstance(servers, list) else []
+            window = window.parent()
+        return [one for one in found if isinstance(one, dict)]
+
+    def _server_url(self, port):
+        """The address of the server that has this port, "" when it is not
+        known. Never that of another server."""
+        tg = split_port(port)[0]
+        for server in self._servers():
+            if tg and str(server.get("tg_id")) == tg and server.get("address"):
+                address = str(server["address"]).strip().rstrip("/")
+                return address if "://" in address else f"http://{address}"
+        return ""
+
+    def _mac_of(self, port):
+        return mac_in(self._servers(), port) or self._macs.get(port, "")
+
+    def _ask_for_mac(self, port, on_error=None):
+        """Ask the server for a MAC that is not in its interface list."""
+        if port in self._asked or port in self._macs and not on_error:
+            return
+        url, (tg, name) = self._server_url(port), split_port(port)
+        known = [one for its_tg, _, ports in self._ports.servers if its_tg == tg
+                 for one, *_ in ports]
+        why = ("its server is not known" if not url else
+               "its server is offline" if tg in self._ports.offline else
+               "the server has no such port" if known and name not in known
+               and port not in self._start_with else "")
+        if why:     # also for a name that is still being typed
+            return on_error(why) if on_error else None
+        self._asked.add(port)
+
+        def answer(data):
+            self._asked.discard(port)
+            mac = str(data.get("mac_address") or "").strip().lower()
+            self._macs[port] = "" if mac == NO_MAC else mac
+            if self._macs[port]:
+                self._ports_changed()
+            elif on_error:
+                on_error("it has none")
+
+        def no_answer(why):
+            self._asked.discard(port)
+            if on_error:
+                on_error(why)
+
+        self._stream_async_get(f"{url}/api/interfaces/{name}/mac", on_ok=answer,
+                               on_err=no_answer, timeout=3.0)
+
+    def _mac_widgets(self, side):
+        return tuple(getattr(self, f"mac_{side}_{what}")
+                     for what in ("address", "mode", "count", "step"))
+
+    def _mac_typed(self, side, text):
+        self._mac_by[side] = "typed" if text.strip() else ""    # empty: that of the port again
+        self._show_streams()
+
+    def _mac_follows(self, side):
+        """Does this field show the MAC of the port? Not what the user typed,
+        and in Edit and from a template not what is no MAC of a port."""
+        if self._mac_by.get(side):
+            return self._mac_by[side] == "port"
+        if not self.editing:
+            return str(self._mac_given.get(f"mac_{side}_address") or "").lower() in _SYNTHETIC_MACS
+        return is_of_ports(self._mac_given, side, self._opened_with, self._mac_of)
+
+    def _fill_macs(self, _changed=None):
+        """Write the MACs of the ports into the fields that show them."""
+        ports, rx = self.chosen_ports(), self.chosen_rx()
+        for side in ("source", "destination"):
+            field, mode, count, step = self._mac_widgets(side)
+            given = str(self._mac_given.get(f"mac_{side}_address") or NO_MAC)
+            its_port = rx if side == "destination" else ports[0] if ports else SAME
+            text, hint = given, ""
+            if not self._mac_follows(side):
+                if self._mac_by.get(side) == "typed":
+                    text = field.text()
+            elif self._mac_by.get(side) == "port":
+                port = ports[0] if its_port == SAME else its_port
+                text = self._mac_of(port) or given
+            elif self.editing and self._as_opened(side, ports, rx, mode.currentText()):
+                pass        # opening a stream changes nothing
+            elif len(ports) > 1 and not self.editing and (side == "source" or rx == PAIRS):
+                text, hint = "", f"MAC of each {'TX' if side == 'source' else 'RX'} port"
+            elif its_port in (SAME, PAIRS):
+                text = NO_MAC if self.editing else given
+            else:
+                text = first_mac(self._mac_of(its_port), mode.currentText(), count.text(),
+                                 step.text()) or (NO_MAC if self.editing else given)
+                if not self._mac_of(its_port):
+                    self._ask_for_mac(its_port)
+            field.setPlaceholderText(hint)
+            if field.text() != text:
+                field.setText(text)
+            button = getattr(self, f"mac_{side}_auto_btn")
+            button.setToolTip(f"MAC of {(ports or ['the TX port'])[0] if its_port == SAME else its_port}"
+                              if not hint else hint)
+        self._mac_source_hint.setVisible(
+            len(ports) == 1 and self.mac_source_address.text() in ("", NO_MAC))
+        self._show_streams()
+
+    def _as_opened(self, side, ports, rx, mode):
+        tx, old_rx = self._opened_with
+        return (ports == [tx] and (side == "source" or rx == old_rx)
+                and mode == self._mac_given.get(f"mac_{side}_mode", "Fixed"))
+
+    def _use_port_mac(self, side):
+        """The button "Use port MAC": the real MAC of the port, also where
+        the user typed another one, and for a MAC that counts."""
+        ports, rx = self.chosen_ports(), self.chosen_rx()
+        if not ports:
+            return self._mac_error("Choose the TX port first.")
+        if len(ports) > 1 and (side == "source" or rx == PAIRS):
+            self._mac_by[side] = ""     # each port its own
+            return self._fill_macs()
+        port = rx if side == "destination" and rx != SAME else ports[0]
+        before = self._mac_by.get(side, "")
+        self._mac_by[side] = "port"
+        if self._mac_of(port):
+            return self._ports_changed()
+
+        def failed(why):
+            self._mac_by[side] = before
+            self._mac_error(f"Could not get the MAC of {port}: {why}. Type it.")
+        self._ask_for_mac(port, on_error=failed)
+
+    def _on_autopopulate_src_mac(self):
+        self._use_port_mac("source")
+
+    def _on_autopopulate_dst_mac(self):
+        self._use_port_mac("destination")
+
+    def _mac_error(self, text):
+        self._mac_mismatch_label.setText(text)
+        self._mac_mismatch_label.setStyleSheet(
+            "QLabel { background: #fee2e2; border: 1px solid #ef4444; border-radius: 4px; "
+            "padding: 4px 8px; color: #991b1b; font-size: 11px; }")
+        self._mac_mismatch_label.show()
 
     # ----------------------------- MAC / VLAN / IPv4 / IPv6 / TCP / UDP / MPLS / Payload -----------------------------
 
@@ -7323,26 +7559,9 @@ class AddStreamDialog(QDialog):
         self.mac_destination_mode.currentTextChanged.connect(
             lambda mode: self.toggle_mac_fields(mode, self.mac_destination_count, self.mac_destination_step)
         )
-        # v0.5.112: Auto for Destination MAC — symmetric to the
-        # Source button. Reads the selected RX iface's burned-in
-        # MAC. Without this, the switch sees the template's
-        # synthetic dst MAC (e.g. 00:00:00:00:00:00 or
-        # 02:00:00:00:00:02), treats the frame as "unknown
-        # unicast," and either floods (= partial delivery) or
-        # drops outright. With the real dst MAC, the switch's
-        # MAC table sends it directly to the RX port. Verified
-        # on srv06: source-Auto alone got ~22% delivery, both
-        # MACs corrected got ~100%.
-        self.mac_destination_auto_btn = QPushButton("Auto")
-        self.mac_destination_auto_btn.setToolTip(
-            "Populate Destination MAC from the selected RX "
-            "interface's burned-in hardware address.\n\n"
-            "Pair with Auto on Source MAC for proper unicast "
-            "delivery — without a real dst MAC, the switch "
-            "treats the frame as unknown unicast and may flood "
-            "or drop it."
-        )
-        self.mac_destination_auto_btn.setMaximumWidth(64)
+        # Without the real MAC of the RX port a switch floods the frames or
+        # drops them.
+        self.mac_destination_auto_btn = QPushButton("Use port MAC")
         self.mac_destination_auto_btn.clicked.connect(
             self._on_autopopulate_dst_mac,
         )
@@ -7373,33 +7592,13 @@ class AddStreamDialog(QDialog):
         self.mac_source_mode.currentTextChanged.connect(
             lambda mode: self.toggle_mac_fields(mode, self.mac_source_count, self.mac_source_step)
         )
-        # v0.5.110: "Auto" — one-click populate of source MAC from
-        # the TX interface's burned-in hw_addr. The srv06 RX=0 saga
-        # confirmed this empirically: when DPDK frames go out with
-        # a synthetic source MAC (default 00:00:00:00:00:00 or
-        # template's 02:00:00:00:00:01), switches with port-security
-        # / sticky-MAC silently drop them. Frames carrying the
-        # iface's real MAC pass. Modifier still steps from this
-        # base — set Source mode = Increment + Count = N + Step = 1
-        # to scale, just remember each scaled MAC must also be
-        # authorized at the switch.
-        self.mac_source_auto_btn = QPushButton("Auto")
-        self.mac_source_auto_btn.setToolTip(
-            "Populate Source MAC from the TX interface's "
-            "burned-in hardware address.\n\n"
-            "Use this when a switch with port-security or "
-            "sticky-MAC is dropping your DPDK frames. Synthetic "
-            "MACs (00:00:00:00:00:00 / 02:00:00:00:00:01) get "
-            "silently filtered on the wire; the iface's real MAC "
-            "passes.\n\n"
-            "Scaling (Source mode = Increment) still works — the "
-            "modifier steps from the Auto-populated base. If your "
-            "switch enforces port-security on every MAC, authorize "
-            "the full range there too."
-        )
-        self.mac_source_auto_btn.setMaximumWidth(64)
+        # A switch with port security drops frames with a made-up source MAC.
+        self.mac_source_auto_btn = QPushButton("Use port MAC")
         self.mac_source_auto_btn.clicked.connect(self._on_autopopulate_src_mac)
         mac_layout.addWidget(self.mac_source_auto_btn, 1, 7)
+        self._mac_source_hint = self._hint()
+        self._mac_source_hint.setText("Source MAC is not set, switches drop such frames.")
+        mac_layout.addWidget(self._mac_source_hint, 2, 2, 1, 6)
 
         # v0.5.110: MAC-mismatch hint chip. Shows when source MAC
         # diverges from the TX iface's burned-in MAC AND the
@@ -7421,12 +7620,7 @@ class AddStreamDialog(QDialog):
         self._mac_mismatch_label.linkActivated.connect(
             lambda _href: self._on_autopopulate_src_mac()
         )
-        mac_layout.addWidget(self._mac_mismatch_label, 2, 0, 1, 8)
-        # Cached iface MAC so we can compare cheaply on every
-        # textChanged tick without re-fetching from the server.
-        # Populated lazily on first need (Auto click or first
-        # mismatch check) and cached for the dialog's lifetime.
-        self._cached_iface_mac = None
+        mac_layout.addWidget(self._mac_mismatch_label, 3, 0, 1, 8)
         # Trigger mismatch recheck whenever the source MAC field
         # changes — covers operator typing, template apply, and
         # load-from-saved.
@@ -7437,11 +7631,11 @@ class AddStreamDialog(QDialog):
         # Info
         mac_info_label = QLabel(
             "To use MAC resolution, configure a corresponding device on the port with matching VLAN and IP. "
-            "If a switch with port-security drops your DPDK frames, click <b>Auto</b> next to Source to "
-            "use the TX interface's real MAC (modifier scaling still works from that base)."
+            "If a switch with port-security drops your DPDK frames, click <b>Use port MAC</b> next to "
+            "Source to use the TX interface's real MAC (Increment then counts up from it)."
         )
         mac_info_label.setWordWrap(True)
-        mac_layout.addWidget(mac_info_label, 3, 0, 1, 8)
+        mac_layout.addWidget(mac_info_label, 4, 0, 1, 8)
 
         mac_group.setLayout(mac_layout)
         # Store reference for grid layout organization
@@ -8669,8 +8863,12 @@ class AddStreamDialog(QDialog):
         # v0.5.110: MAC-mismatch chip is engine-conditional —
         # only DPDK shows it (Scapy goes through AF_PACKET which
         # the kernel rewrites). Recheck whenever the engine flips.
-        if hasattr(self, "_refresh_mac_mismatch_warning"):
-            self._refresh_mac_mismatch_warning()
+        self._refresh_mac_mismatch_warning()
+        self._refresh_rx_engine_advice()
+
+    def _rx_engine_picked(self, _index):
+        self._rx_engine_chosen = True
+        self._refresh_rx_engine_advice()
 
     def _on_dpdk_checkbox_toggled(self, checked: bool) -> None:
         """When the operator toggles the legacy DPDK checkbox directly,
@@ -8698,6 +8896,7 @@ class AddStreamDialog(QDialog):
             # Still show/hide the RDMA group based on final state.
             if hasattr(self, "rdma_params_group"):
                 self.rdma_params_group.setVisible(want == "rdma")
+            self._refresh_rx_engine_advice()
 
     def _on_traffic_template_changed(self, idx: int):
         """Apply the selected traffic template to all tabs.
@@ -8844,7 +9043,8 @@ class AddStreamDialog(QDialog):
                 # Closure over validator + line — default-arg trick
                 # to capture per-iteration value instead of last-loop.
                 def _on_change(_text="", _l=line, _v=validator):
-                    err = _v(_l.text())
+                    # Empty with a placeholder: each port gets its own.
+                    err = _v(_l.text()) if _l.text() or not _l.placeholderText() else None
                     _l.setStyleSheet(_LIVE_BAD_QSS if err else _LIVE_OK_QSS)
                     # Tooltip carries the explanatory error so the
                     # operator can hover to see why it's red.
@@ -8908,6 +9108,19 @@ class AddStreamDialog(QDialog):
         a time. Returns without calling super().accept() so the
         dialog stays open on failure.
         """
+        problem = self.port_input.problem()
+        wrong = self.port_input if problem else self.rx_port_dropdown
+        if not problem:
+            self.port_input.tidy()
+            self._fill_macs()       # one that the user emptied
+            problem = port_problem(self.chosen_ports(), self.chosen_rx(),
+                                   self.engine_combo.currentData())
+        if problem:
+            QMessageBox.warning(self, "No Port" if wrong is self.port_input else "Ports", problem)
+            self.tabs.setCurrentWidget(self.protocol_tab)
+            wrong.setFocus()
+            return
+
         # Per-field MAC + IP validation. Skip absent fields
         # (lazy-loaded protocol sub-sections, edit mode without
         # certain protocols selected) — accept() shouldn't reject
@@ -8935,6 +9148,8 @@ class AddStreamDialog(QDialog):
                     continue
             except Exception:
                 pass
+            if not line.text() and line.placeholderText():
+                continue        # each port gets its own MAC
             check_pairs.append((label, line.text(), validator))
 
         errors = collect_errors(check_pairs)
@@ -9028,7 +9243,10 @@ class AddStreamDialog(QDialog):
         self.enabled_checkbox.setChecked(
             stream_data.get("enabled", "name" not in stream_data))
         self.details_field.setText(stream_data.get("details", ""))
-        self.flow_tracking_checkbox.setChecked(stream_data.get("flow_tracking_enabled", False))
+        if self.editing or "flow_tracking_enabled" in stream_data:
+            self._loss_wanted = bool(stream_data.get("flow_tracking_enabled"))
+        if "rx_port" in stream_data:
+            self._fill_rx_ports(rx_of(stream_data, self.tx_port))
 
         # restore DPDK toggle from any supported location
         if hasattr(self, "dpdk_enable_checkbox"):
@@ -9049,15 +9267,7 @@ class AddStreamDialog(QDialog):
             rxi = self.rx_engine_combo.findData(rx_engine)
             if rxi >= 0:
                 self.rx_engine_combo.setCurrentIndex(rxi)
-            # v0.5.114: on Add Stream (no explicit rx_engine in
-            # stream_data), upgrade the default from "scapy" to
-            # whatever the server recommends for this NIC. On
-            # normal NICs that's "dpdk"; on Mellanox bifurcated
-            # it stays "scapy" (the safe pick documented in
-            # project_srv06_rx_worker_blindness). Also refresh
-            # the warning chip after the restore.
-            self._maybe_apply_rx_engine_default(stream_data)
-            self._refresh_rx_engine_advice()
+            self._rx_engine_chosen = self.editing or bool(stream_data.get("rx_engine"))
             # Restore RDMA params if engine was rdma.
             rdma_cfg = stream_data.get("rdma") or {}
             if isinstance(rdma_cfg, dict):
@@ -9159,10 +9369,12 @@ class AddStreamDialog(QDialog):
 
         # MAC detailed
         mac_data = stream_data.get("protocol_data", {}).get("mac", {})
+        self._mac_given = mac_data
         try:
             # Destination
             self.mac_destination_mode.setCurrentText(mac_data.get("mac_destination_mode", "Fixed"))
-            self.mac_destination_address.setText(mac_data.get("mac_destination_address", "00:00:00:00:00:00"))
+            if self._mac_by.get("destination") != "typed":
+                self.mac_destination_address.setText(mac_data.get("mac_destination_address", NO_MAC))
             self.mac_destination_count.setText(mac_data.get("mac_destination_count", "16"))
             self.mac_destination_step.setText(mac_data.get("mac_destination_step", "1"))
             # enable/disable count/step per mode
@@ -9171,93 +9383,14 @@ class AddStreamDialog(QDialog):
 
             # Source
             self.mac_source_mode.setCurrentText(mac_data.get("mac_source_mode", "Fixed"))
-            self.mac_source_address.setText(mac_data.get("mac_source_address", "00:00:00:00:00:00"))
+            if self._mac_by.get("source") != "typed":
+                self.mac_source_address.setText(mac_data.get("mac_source_address", NO_MAC))
             self.mac_source_count.setText(mac_data.get("mac_source_count", "16"))
             self.mac_source_step.setText(mac_data.get("mac_source_step", "1"))
             # enable/disable count/step per mode
             self.toggle_mac_fields(self.mac_source_mode.currentText(),
                                    self.mac_source_count, self.mac_source_step)
 
-            # v0.5.113: when the MACs are obviously synthetic
-            # defaults (no saved data OR a template that ships
-            # synthetic placeholder MACs), auto-populate from the
-            # real iface MACs *immediately* — no button click
-            # required. Pre-fix the dpdk_blast_e2e template put
-            # `02:00:00:00:00:01` on the wire by default, which
-            # the srv06 saga proved tripped switch port-security
-            # at line rate and required a full switch-port
-            # bounce to recover. Auto-populating closes that
-            # footgun: by the time the operator clicks Apply,
-            # the wire is already carrying real iface MACs.
-            #
-            # Logic: only auto-populate fields that are still at
-            # a known synthetic default. If the operator's saved
-            # stream has a real burned-in MAC, leave it alone.
-            # Same gate for src and dst independently.
-            _SYNTHETIC_MACS = (
-                "00:00:00:00:00:00",
-                "02:00:00:00:00:01",
-                "02:00:00:00:00:02",
-                "aa:bb:cc:dd:ee:01",
-                "aa:bb:cc:dd:ee:02",
-                "8c:91:3a:d6:1b:7a",
-                "8c:91:3a:d6:1b:7b",
-                "00:00:00:00:00:01",
-                "00:00:00:00:00:02",
-            )
-            _src_now = self.mac_source_address.text().strip().lower()
-            _dst_now = self.mac_destination_address.text().strip().lower()
-            if _src_now in _SYNTHETIC_MACS:
-                _real_src = self._fetch_iface_mac_from_server()
-                if _real_src:
-                    self.mac_source_address.setText(_real_src)
-            if _dst_now in _SYNTHETIC_MACS:
-                # Resolve RX iface from the rx_port_dropdown — set
-                # by the host when the dialog opens. Reuses the
-                # same helpers the Auto button does.
-                # v0.5.395 (audit dialogs L2): async — pre-fix the
-                # sync GET here blocked dialog open for up to 3 s
-                # against a slow TG (every Edit Stream click).
-                _rx_iface = self._resolve_rx_iface_name()
-                _base = self._resolve_server_base_for_tx()
-                if _rx_iface and _base:
-                    def _pf_ok(_data):
-                        _real_dst = ""
-                        if isinstance(_data, dict):
-                            _real_dst = (_data.get("mac_address") or "")
-                        _real_dst = str(_real_dst).strip().lower()
-                        if _real_dst and _real_dst != "00:00:00:00:00:00":
-                            try:
-                                # Only overwrite if the field is still
-                                # showing a synthetic MAC (the caller's
-                                # precondition for choosing to prefill).
-                                # Prevents clobbering a manual edit the
-                                # operator made while the async fetch
-                                # was in flight.
-                                _cur = (
-                                    self.mac_destination_address.text() or ""
-                                ).strip().lower()
-                                if _cur == "" or _cur == "00:00:00:00:00:00" \
-                                        or _cur.startswith("de:ad:be:ef"):
-                                    self.mac_destination_address.setText(_real_dst)
-                            except Exception as _cb_exc:
-                                logging.debug(
-                                    f"[stream_dialog] dst prefill "
-                                    f"apply failed: {_cb_exc}"
-                                )
-
-                    def _pf_err(_msg):
-                        logging.debug(
-                            f"[stream_dialog] dst auto-prefill "
-                            f"failed: {_msg}"
-                        )
-
-                    self._stream_async_get(
-                        f"{_base}/api/interfaces/{_rx_iface}/mac",
-                        on_ok=_pf_ok,
-                        on_err=_pf_err,
-                        timeout=3.0,
-                    )
         except Exception as e:
             logger.warning("populate_stream_fields: failed to load MAC section: %s", e)
 
@@ -9493,14 +9626,6 @@ class AddStreamDialog(QDialog):
         else:
             self.stream_duration_field.setText("10")
 
-        # RX port
-        rx_port_value = stream_data.get("rx_port", "Same as TX Port")
-        idx = self.rx_port_dropdown.findText(rx_port_value)
-        if idx != -1:
-            self.rx_port_dropdown.setCurrentIndex(idx)
-        else:
-            self.rx_port_dropdown.setCurrentText("Same as TX Port")
-
         # v0.3.11 round-trip fix: PCAP Replay fields were COLLECTED
         # by get_stream_details (top-level `pcap_stream` dict + a
         # duplicate inside protocol_data) but never RESTORED in
@@ -9534,6 +9659,7 @@ class AddStreamDialog(QDialog):
                 str(pcap_stream.get("pcap_rate_mode", "Original Timing"))
             )
 
+        self._ports_changed()
         QTimer.singleShot(0, self.refresh_l4_sections)
 
     # ----------------------------- Build stream dict -----------------------------
@@ -9728,64 +9854,6 @@ class AddStreamDialog(QDialog):
             "enable_rocev2": self.uec_enable_rocev2_checkbox.isChecked(),
         }
 
-    # v0.5.110 helpers — autopopulate src MAC + mismatch warning.
-
-    def _resolve_server_base_for_tx(self):
-        """Return the http://host:port for the TG that owns the
-        TX iface. Best-effort; returns None when we can't pin
-        down a server URL (tests, dialogs opened outside the
-        main flow).
-
-        v0.5.111: the edit-stream flow strips `address` from
-        server_interfaces before constructing the dialog (it
-        transforms each entry to {tg_id, ports} to feed the
-        RX-port dropdown), so the dialog's own server_interfaces
-        is shape-incompatible with the URL lookup. Fall back to
-        the parent widget chain — the host StreamControl /
-        ServerSection mixins keep the full {tg_id, address,
-        online, ...} shape on their `.server_interfaces`.
-        """
-        tg_id = None
-        try:
-            if " - " in (self.tx_port or ""):
-                first = self.tx_port.split(" - ", 1)[0].strip()
-                if first.upper().startswith("TG "):
-                    tg_id = int(first.split()[-1])
-        except (ValueError, IndexError):
-            return None
-        if tg_id is None:
-            return None
-
-        # Collect candidate server_interfaces lists, dialog's own
-        # first, then walk up the Qt parent chain. Stop at the
-        # first one that yields a matching tg_id with an address.
-        candidates = [self.server_interfaces or []]
-        try:
-            p = self.parent()
-            for _ in range(8):  # 8 levels is more than enough
-                if p is None:
-                    break
-                sl = getattr(p, "server_interfaces", None)
-                if isinstance(sl, list):
-                    candidates.append(sl)
-                p = p.parent() if hasattr(p, "parent") else None
-        except Exception:
-            pass
-
-        for source in candidates:
-            for s in source:
-                if not isinstance(s, dict):
-                    continue
-                try:
-                    if int(s.get("tg_id")) != tg_id:
-                        continue
-                except (TypeError, ValueError):
-                    continue
-                addr = (s.get("address") or "").rstrip("/")
-                if addr:
-                    return addr
-        return None
-
     # v0.5.395 (audit dialogs L1-L5): the Add Stream dialog had 5
     # sync HTTP GETs sitting on the Qt event thread — DPDK recommend
     # button, source/dst MAC Auto buttons, RX-engine-advice fetch
@@ -9881,159 +9949,53 @@ class AddStreamDialog(QDialog):
         _live.add(_w)
         _w.start()
 
-    def _fetch_iface_mac_from_server(self, on_ready=None):
-        """Lazy-cache the TX iface's MAC. v0.5.395: converted to
-        async. Behavior:
-          * If cache is present, returns the MAC string immediately.
-          * If cache is absent, fires an async GET; when it lands,
-            populates the cache and invokes on_ready() (a no-arg
-            callable) so the caller can re-run its logic with the
-            fresh cache. Returns None on this first (cache-miss)
-            path so callers can bail cleanly.
-          * If another worker for the same fetch is already in
-            flight, do NOT fire a duplicate — return None; the
-            in-flight one will trigger on_ready when it lands.
-        Cache is dialog-lifetime.
-        """
-        if self._cached_iface_mac:
-            return self._cached_iface_mac
-        base = self._resolve_server_base_for_tx()
-        iface = self.tx_port_name
-        if not base or not iface:
+    def _fetch_rx_engine_advice(self, port, on_ready=None):
+        """What the server of `port` recommends to count with there, None while
+        it is not known. on_ready() is called when the answer is there."""
+        if port in self._advice:
+            return self._advice[port]
+        url, name = self._server_url(port), split_port(port)[1]
+        asked = ("advice", port)
+        if not url or asked in self._asked or split_port(port)[0] in self._ports.offline:
             return None
-        if getattr(self, "_iface_mac_fetch_in_flight", False):
-            return None
-        self._iface_mac_fetch_in_flight = True
+        self._asked.add(asked)
 
-        def _ok(data):
-            self._iface_mac_fetch_in_flight = False
-            mac = (data.get("mac_address") if isinstance(data, dict) else "") or ""
-            mac = str(mac).strip().lower()
-            if mac and mac != "00:00:00:00:00:00":
-                self._cached_iface_mac = mac
-            if callable(on_ready):
-                try:
-                    on_ready()
-                except Exception as _cb_exc:
-                    logging.debug(
-                        f"[stream_dialog] iface MAC on_ready cb "
-                        f"failed: {_cb_exc}"
-                    )
+        def answer(data):
+            self._asked.discard(asked)
+            self._advice[port] = {k: v for k, v in data.items() if not k.startswith("_")}
+            if on_ready:
+                on_ready()
 
-        def _err(msg):
-            self._iface_mac_fetch_in_flight = False
-            logging.debug(
-                f"[stream_dialog] iface MAC fetch failed: {msg}"
-            )
-            if callable(on_ready):
-                try:
-                    on_ready()
-                except Exception:
-                    pass
-
-        self._stream_async_get(
-            f"{base}/api/interfaces/{iface}/mac",
-            on_ok=_ok,
-            on_err=_err,
-            timeout=3.0,
-        )
-        return None
-
-    def _fetch_rx_engine_advice(self, on_ready=None):
-        """v0.5.114: hit /api/interfaces/<tx_iface>/rx_engine_advice
-        and cache. Returns the response dict or None on failure.
-        The advice tells the dialog what rx_engine should default
-        to on this NIC — Scapy on Mellanox bifurcated mode (to
-        avoid the rx_worker chip-grab + die trap), DPDK
-        elsewhere. See project_srv06_rx_worker_blindness.
-
-        v0.5.395 (audit dialogs L3): converted to async. Same
-        contract as _fetch_iface_mac_from_server — cache hit is
-        synchronous; cache miss fires a worker and returns None,
-        then invokes on_ready() when the cache lands. Dedup in-
-        flight fetches so combo-change bursts don't stack workers.
-        """
-        if self._rx_engine_advice_cache is not None:
-            return self._rx_engine_advice_cache
-        base = self._resolve_server_base_for_tx()
-        iface = self.tx_port_name
-        if not base or not iface:
-            return None
-        if getattr(self, "_rx_engine_advice_in_flight", False):
-            return None
-        self._rx_engine_advice_in_flight = True
-
-        def _ok(data):
-            self._rx_engine_advice_in_flight = False
-            # Strip the worker-added metadata keys before caching so
-            # downstream .get("recommended") / .get("reason") work
-            # exactly like the pre-v0.5.395 direct requests.json().
-            if isinstance(data, dict):
-                _clean = {
-                    k: v for k, v in data.items()
-                    if not k.startswith("_")
-                }
-                self._rx_engine_advice_cache = _clean
-            else:
-                self._rx_engine_advice_cache = {}
-            if callable(on_ready):
-                try:
-                    on_ready()
-                except Exception as _cb_exc:
-                    logging.debug(
-                        f"[stream_dialog] rx_engine on_ready cb "
-                        f"failed: {_cb_exc}"
-                    )
-
-        def _err(msg):
-            self._rx_engine_advice_in_flight = False
-            logging.debug(
-                f"[stream_dialog] rx_engine advice fetch failed: "
-                f"{msg}"
-            )
-            if callable(on_ready):
-                try:
-                    on_ready()
-                except Exception:
-                    pass
-
-        self._stream_async_get(
-            f"{base}/api/interfaces/{iface}/rx_engine_advice",
-            on_ok=_ok,
-            on_err=_err,
-            timeout=3.0,
-        )
-        return None
+        self._stream_async_get(f"{url}/api/interfaces/{name}/rx_engine_advice",
+                               on_ok=answer, on_err=lambda _why: self._asked.discard(asked),
+                               timeout=3.0)
+        return self._advice.get(port)
 
     def _refresh_rx_engine_advice(self):
-        """Show / hide the warning chip based on whether the
-        current rx_engine combo selection contradicts the
-        server's recommendation.
-
-        v0.5.395 (audit dialogs L3): _fetch_rx_engine_advice is
-        now async — first call fires a worker + returns None; we
-        pass ourselves as on_ready so the worker re-invokes this
-        method when the cache lands, at which point the cache
-        hits synchronously and the label updates.
-        """
-        if not hasattr(self, "_rx_engine_advice_label"):
-            return
-        advice = self._fetch_rx_engine_advice(
-            on_ready=self._refresh_rx_engine_advice,
-        )
-        if not advice:
-            self._rx_engine_advice_label.hide()
-            return
-        recommended = advice.get("recommended") or "dpdk"
-        current = (self.rx_engine_combo.currentData() or "scapy")
-        if current == recommended:
+        """Count with DPDK only where a DPDK stream is measured and the server
+        recommends it; a line says when the user chose otherwise."""
+        if not hasattr(self, "rx_engine_combo") or not hasattr(self, "mac_group"):
+            return      # still being built
+        ports, rx = self.chosen_ports(), self.chosen_rx()
+        current = self.rx_engine_combo.currentData()
+        sends = self.engine_combo.currentData() == "dpdk"
+        port = rx if rx != PAIRS else "".join(ports[1:2])
+        advice = None
+        if self.flow_tracking_checkbox.isChecked() and (sends or current == "dpdk"):
+            advice = self._fetch_rx_engine_advice(port, on_ready=self._refresh_rx_engine_advice)
+        recommended = (advice or {}).get("recommended")
+        if not self._rx_engine_chosen:
+            current = "dpdk" if sends and recommended == "dpdk" else "scapy"
+            quiet = self.rx_engine_combo.blockSignals(True)
+            self.rx_engine_combo.setCurrentIndex(self.rx_engine_combo.findData(current))
+            self.rx_engine_combo.blockSignals(quiet)
+        if recommended in (None, current):
             self._rx_engine_advice_label.hide()
             return
         # Operator overrode the recommendation. Show why the
         # server thinks the other engine is right.
         reason = advice.get("reason") or ""
-        bifurcated = bool(advice.get("bifurcated_mellanox"))
-        if bifurcated and current == "dpdk":
+        if advice.get("bifurcated_mellanox") and current == "dpdk":
             # The big warning — operator picked the broken combo.
             self._rx_engine_advice_label.setText(
                 "<b>RX engine override on Mellanox bifurcated NIC.</b> "
@@ -10059,185 +10021,6 @@ class AddStreamDialog(QDialog):
                 "color: #92400e; font-size: 11px; }"
             )
         self._rx_engine_advice_label.show()
-
-    def _maybe_apply_rx_engine_default(self, stream_data):
-        """v0.5.114: on Add Stream (no saved rx_engine in
-        stream_data), set the combo to the server's recommended
-        engine. Pre-fix the default was always Scapy. On
-        Mellanox bifurcated NICs that's the safe default; on
-        normal NICs operators have to manually switch to DPDK
-        every time they want line-rate accurate counting.
-
-        Skip if stream_data carries an explicit rx_engine — the
-        operator (or template) decided already, respect it."""
-        if not hasattr(self, "rx_engine_combo"):
-            return
-        # If the apply path already populated rx_engine from
-        # stream_data, don't overwrite. Edit Stream + template
-        # apply both go through this path; they have explicit
-        # values worth preserving.
-        if str(stream_data.get("rx_engine") or "").strip().lower() in (
-            "scapy", "dpdk",
-        ):
-            return
-        # v0.5.395 (audit dialogs L3): async — re-run when cache lands.
-        advice = self._fetch_rx_engine_advice(
-            on_ready=lambda: self._maybe_apply_rx_engine_default(stream_data),
-        )
-        if not advice:
-            return
-        recommended = (advice.get("recommended") or "").strip().lower()
-        if recommended not in ("scapy", "dpdk"):
-            return
-        idx = self.rx_engine_combo.findData(recommended)
-        if idx >= 0:
-            self.rx_engine_combo.setCurrentIndex(idx)
-
-    def _on_autopopulate_src_mac(self):
-        """Slot for the Auto button + mismatch-chip link click.
-        Fetches the TX iface's MAC and stuffs it into the source
-        MAC field. On failure, surface a hint instead of failing
-        silently (operator clicked it for a reason; tell them
-        why nothing happened).
-
-        v0.5.395 (audit dialogs L5): _fetch_iface_mac_from_server
-        is now async. Distinguish three cases: cache hit → apply
-        directly; cache miss + fetch fired → return, we'll be
-        re-invoked when the worker lands; cache miss + fetch NOT
-        fireable (no base/iface) → surface the error label. The
-        _last_click_pending_src_mac flag prevents an infinite
-        loop of re-invocations if the async fetch permanently
-        fails (cache stays None forever, but the flag turns the
-        second entry into a terminal "show error" path).
-        """
-        mac = self._fetch_iface_mac_from_server(
-            on_ready=self._on_autopopulate_src_mac,
-        )
-        if mac is None:
-            # Async fetch fired (or is in flight, or resolve failed).
-            # If we already tried and failed to get a cache once
-            # this click cycle, surface the error label now instead
-            # of looping forever.
-            if getattr(self, "_last_click_pending_src_mac", False):
-                self._last_click_pending_src_mac = False
-                self._mac_mismatch_label.setText(
-                    "Could not fetch the TX interface's MAC from the "
-                    "server (interface may be down or vfio-bound — "
-                    "MAC is hidden from the kernel after vfio-pci "
-                    "bind). Type the iface's burned-in MAC manually."
-                )
-                self._mac_mismatch_label.setStyleSheet(
-                    "QLabel { background: #fee2e2; border: 1px solid "
-                    "#ef4444; border-radius: 4px; padding: 4px 8px; "
-                    "color: #991b1b; font-size: 11px; }"
-                )
-                self._mac_mismatch_label.show()
-                return
-            self._last_click_pending_src_mac = True
-            return
-        # Cache hit — apply and clear the pending flag.
-        self._last_click_pending_src_mac = False
-        self.mac_source_address.setText(mac)
-        # textChanged will fire _refresh_mac_mismatch_warning,
-        # which will hide the chip now that the field matches.
-
-    def _resolve_rx_iface_name(self):
-        """Extract the iface name from the RX-port dropdown's
-        current selection. Format is typically "TG N - Port:
-        <iface>" or "Same as TX Port". Returns bare iface name
-        or empty string."""
-        if not hasattr(self, "rx_port_dropdown"):
-            return ""
-        txt = (self.rx_port_dropdown.currentText() or "").strip()
-        if not txt or txt == "Same as TX Port":
-            return self.tx_port_name or ""
-        # Split on " - Port: " — the canonical format. Fall
-        # through to whatever is after the last colon/slash for
-        # legacy/hand-edited stream files.
-        if " - Port:" in txt:
-            return txt.split(" - Port:", 1)[-1].strip()
-        return txt.split(":")[-1].strip()
-
-    def _on_autopopulate_dst_mac(self):
-        """v0.5.112: Auto button for Destination MAC. Resolves
-        the RX iface from the dropdown, hits /api/interfaces/
-        <rx_iface>/mac on the same TG, and writes it into
-        mac_destination_address.
-
-        Why a separate button per row: the operator may want
-        scaling on one side (e.g. Source = Increment for MAC
-        learning stress) but a real burned-in MAC on the other
-        (so the switch routes the frame instead of flooding).
-        Two buttons keep each row independent.
-        """
-        rx_iface = self._resolve_rx_iface_name()
-        if not rx_iface:
-            self._mac_mismatch_label.setText(
-                "Cannot determine RX interface — set RX Port "
-                "in the Stream Control tab before clicking Auto."
-            )
-            self._mac_mismatch_label.setStyleSheet(
-                "QLabel { background: #fee2e2; border: 1px solid "
-                "#ef4444; border-radius: 4px; padding: 4px 8px; "
-                "color: #991b1b; font-size: 11px; }"
-            )
-            self._mac_mismatch_label.show()
-            return
-        base = self._resolve_server_base_for_tx()
-        if not base:
-            # v0.5.113: pre-fix this silently no-op'd, leaving the
-            # operator confused about whether the click registered.
-            # Same red error chip src Auto uses on resolve failure.
-            self._mac_mismatch_label.setText(
-                "Could not resolve server URL for the TX interface "
-                "— the parent widget's server_interfaces lookup "
-                "failed. Type the RX iface's burned-in MAC manually."
-            )
-            self._mac_mismatch_label.setStyleSheet(
-                "QLabel { background: #fee2e2; border: 1px solid "
-                "#ef4444; border-radius: 4px; padding: 4px 8px; "
-                "color: #991b1b; font-size: 11px; }"
-            )
-            self._mac_mismatch_label.show()
-            return
-        # v0.5.395 (audit dialogs L4): async — the sync GET here
-        # froze the whole Add Stream dialog for 3 s against a slow
-        # or unreachable TG.
-        def _dst_ok(data):
-            mac = ""
-            if isinstance(data, dict):
-                mac = (data.get("mac_address") or "")
-            mac = str(mac).strip().lower()
-            if mac and mac != "00:00:00:00:00:00":
-                try:
-                    self.mac_destination_address.setText(mac)
-                except Exception:
-                    pass
-
-        def _dst_err(msg):
-            try:
-                self._mac_mismatch_label.setText(
-                    f"Could not fetch {rx_iface}'s MAC from the "
-                    f"server ({msg}). Type it manually."
-                )
-                self._mac_mismatch_label.setStyleSheet(
-                    "QLabel { background: #fee2e2; border: 1px "
-                    "solid #ef4444; border-radius: 4px; padding: "
-                    "4px 8px; color: #991b1b; font-size: 11px; }"
-                )
-                self._mac_mismatch_label.show()
-            except Exception as _cb_exc:
-                logging.debug(
-                    f"[stream_dialog] dst MAC error label "
-                    f"failed: {_cb_exc}"
-                )
-
-        self._stream_async_get(
-            f"{base}/api/interfaces/{rx_iface}/mac",
-            on_ok=_dst_ok,
-            on_err=_dst_err,
-            timeout=3.0,
-        )
 
     def _refresh_mac_mismatch_warning(self):
         """Show/hide the inline warning chip based on whether
@@ -10266,8 +10049,13 @@ class AddStreamDialog(QDialog):
         is_default = typed in (
             "", "00:00:00:00:00:00", "02:00:00:00:00:01",
         )
-        iface_mac = self._fetch_iface_mac_from_server()
+        if len(self.chosen_ports()) > 1 and not typed:
+            self._mac_mismatch_label.hide()     # each port gets its own
+            return
+        iface_mac = self._mac_of(self.tx_port)
         if not iface_mac:
+            if self.tx_port:
+                self._ask_for_mac(self.tx_port)
             # We can't validate without the iface MAC. Don't
             # spam the operator; only show the chip when we have
             # something useful to say (when DPDK is selected with
@@ -10277,7 +10065,7 @@ class AddStreamDialog(QDialog):
                     "<b>DPDK + default src MAC.</b> Many switches "
                     "drop frames whose source MAC isn't learned on "
                     "the egress port. "
-                    "<a href='auto'>Auto-populate from TX iface</a>"
+                    "<a href='auto'>Use the interface's MAC</a>"
                 )
                 self._mac_mismatch_label.setStyleSheet(
                     "QLabel { background: #fef3c7; border: 1px solid "
@@ -10288,7 +10076,8 @@ class AddStreamDialog(QDialog):
             else:
                 self._mac_mismatch_label.hide()
             return
-        if typed == iface_mac:
+        _, mode, count, step = self._mac_widgets("source")
+        if typed in (iface_mac, first_mac(iface_mac, mode.currentText(), count.text(), step.text())):
             self._mac_mismatch_label.hide()
             return
         # Mismatch with a known iface MAC — strongest signal,
@@ -10322,12 +10111,18 @@ class AddStreamDialog(QDialog):
     def get_stream_details(self):
         """Collect all dialog fields into a single stream_details dict."""
         # ---------- basics ----------
-        name = (self.stream_name.text().strip() if hasattr(self, "stream_name") else "") or "Stream"
+        name = self.stream_name.text().strip()      # empty: the caller numbers it
         enabled = self.enabled_checkbox.isChecked() if hasattr(self, "enabled_checkbox") else False
         details = self.details_field.text().strip() if hasattr(self, "details_field") else ""
-        rx_pick = self.rx_port_dropdown.currentText().strip() if hasattr(self,
-                                                                         "rx_port_dropdown") else "Same as TX Port"
-        flow_tracking = self.flow_tracking_checkbox.isChecked() if hasattr(self, "flow_tracking_checkbox") else False
+        rx_pick = self.chosen_rx()
+        if rx_pick not in (SAME, PAIRS):
+            rx_pick = stream_key(rx_pick)
+        flow_tracking = self.flow_tracking_checkbox.isChecked()
+        if self.editing and (self.chosen_ports(), self.chosen_rx()) == (
+                [self._opened_with[0]], self._opened_with[1]) and self._loss_wanted:
+            # Older clients stored it as on where it cannot be measured. That
+            # is no change by the user.
+            flow_tracking = bool(self.stream_data.get("flow_tracking_enabled")) or flow_tracking
 
         # frame
         frame_type = self.frame_type.currentText() if hasattr(self, "frame_type") else "Fixed"
@@ -10684,7 +10479,7 @@ class AddStreamDialog(QDialog):
             "name": name,
             "enabled": enabled,
             "details": details,
-            "rx_port": rx_pick,  # "Same as TX Port" is OK; caller can replace with TX when needed
+            "rx_port": rx_pick,
             "flow_tracking_enabled": flow_tracking,
             # v0.3.12: engine key is the new authoritative field; keep
             # legacy dpdk_enable in sync so older servers + saved files

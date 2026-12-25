@@ -19,7 +19,7 @@ def save(change=lambda d: None):
         if d is None:
             return QTimer.singleShot(20, go)
         change(d)
-        next(b for b in d.findChildren(QPushButton) if "Save" in b.text()).click()
+        d.buttons.button(QDialogButtonBox.Ok).click()
     QTimer.singleShot(0, go)
 """
 MORE = """
@@ -87,13 +87,14 @@ write_session()
           "b1": "TG 1 - Port: ens3f0np0", "b2": "TG 1 - Port: gone0",
           "b3": "TG 1 - Port: ens2f0np0"}
     assert out["gone"] and out["kept"] == rx and out["boxes"] == []
-    assert {s: v[0] for s, v in out["shown"].items()} == dict(
-        rx, b3="Same as TX Port")
+    assert {s: v[0] for s, v in out["shown"].items()} == {
+        "a1": "TG 1 - ens3f0np0", "a2": "TG 1 - ens1f0np0", "b1": "TG 1 - ens3f0np0",
+        "b2": "TG 1 - gone0 (not in the list now)", "b3": "Same as TX Port"}
     for text, items in out["shown"].values():
         assert items.count(text) == 1
-        assert "TG 0 - Port: ens3f0np0" in items
-    assert "TG 1 - Port: ens2f0np0" in out["shown"]["b1"][1]
-    assert out["chosen"] == "TG 1 - Port: ens1f0np0"
+        assert "TG 0 - ens3f0np0" in items
+    assert "TG 1 - ens2f0np0" in out["shown"]["b1"][1]
+    assert out["chosen"] == "Same as TX Port"
 
 
 def test_apply_says_what_an_offline_server_did_not_get():

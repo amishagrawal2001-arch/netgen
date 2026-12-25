@@ -71,8 +71,8 @@ def tg_of(window, server):
         return f"TG {servers[index].get('tg_id', '0')}"
     # update_server_tree() shows it in a widget, not in the item
     widget = tree.itemWidget(server, 0)
-    label = widget.findChild(QLabel) if widget else None
-    return (label.text().strip() if label else "") or server.text(0).strip()
+    labels = widget.findChildren(QLabel) if widget else []      # one has only an icon
+    return next(filter(None, (label.text().strip() for label in labels)), server.text(0).strip())
 
 
 def port_key(window, item):
@@ -244,9 +244,9 @@ class PortBox(QComboBox):
         super().__init__()
         self.ports, self.choices, self._list = Ports(), [], None
 
-    def offer(self, choices, ports, current):
+    def offer(self, choices, ports, current, why_not=""):
         """Fill the list and choose `current`. A port that is not in the list
-        (any more) is kept. Sends no signal."""
+        is kept, with `why_not` behind its name. Sends no signal."""
         known = [f"TG {tg} - {port}" for tg, _, its_ports in ports.servers
                  for port, *_ in its_ports]
         quiet = self.blockSignals(True)
@@ -257,7 +257,7 @@ class PortBox(QComboBox):
         for port in known:
             self.addItem(port, stream_key(port))
         if current not in self.choices + known:
-            self.addItem(f"{current} (not in the list now)", stream_key(current))
+            self.addItem(current + why_not, stream_key(current))
         self.setCurrentIndex(max(self.findText(current), self.findData(stream_key(current))))
         self.blockSignals(quiet)
 
