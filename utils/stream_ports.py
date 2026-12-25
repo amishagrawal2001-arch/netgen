@@ -65,6 +65,33 @@ def loss_of(tx, rx, wanted=True):
     return "measured" if wanted else "not measured"
 
 
+def why_no_loss(tx, rx):
+    """Why the loss of such a stream can not be measured, "" when it can"""
+    return {"not measured": "Loss is not measured: the stream has no RX port. "
+                            "Choose one in Edit.",
+            "other server": "Loss is not measured: the RX port is on another server, "
+                            "and a server counts only on its own ports."}.get(loss_of(tx, rx), "")
+
+
+def _wants_loss(stream):
+    """Old sessions have it in protocol_selection only"""
+    selection = stream.get("protocol_selection") or {}
+    return bool(stream.get("flow_tracking_enabled") or selection.get("flow_tracking_enabled"))
+
+
+def for_server(stream, tx):
+    """The stream as its server gets it. Where no loss can be measured it must
+    not count: it would report everything as lost. The stream itself keeps
+    what the user chose."""
+    rx = rx_of(stream, tx)
+    if loss_of(tx, rx) == "measured" or rx == SAME and not _wants_loss(stream):
+        return stream
+    sent = dict(stream, protocol_selection=dict(stream.get("protocol_selection") or {}))
+    _store(sent, "rx_port", SAME)
+    _store(sent, "flow_tracking_enabled", False)
+    return sent
+
+
 # --------------------------------------------------------------- MAC addresses
 
 def mac_in(servers, port):
@@ -112,17 +139,23 @@ def macs_of(section, side):
     return first, (value % (1 << 48)).to_bytes(6, "big").hex(":")
 
 
+def is_of_ports(section, side, ports, mac_of):
+    """Is this the MAC of one of the ports, or none? Any other one, like that
+    of a router, was chosen by the user."""
+    mac = str(section.get(f"mac_{side}_address") or "").lower()
+    how = [section.get(f"mac_{side}_{what}") for what in ("mode", "count", "step")]
+    return mac in ("", NO_MAC) or any(
+        mac in (mac_of(port), first_mac(mac_of(port), *how)) for port in ports if port != SAME)
+
+
 def forget_port_macs(stream, tx, rx, mac_of):
-    """For a stream that goes to another port: leave out the MACs that are
-    those of its ports `tx` and `rx`, or none. The others, like that of a
-    router, were chosen by the user."""
+    """For a stream that goes to another port: the MACs of the ports it had
+    are left out, so that it gets those of its new ones."""
     section = (stream.get("protocol_data") or {}).get("mac")
-    if not isinstance(section, dict):
-        return
-    own = {"", NO_MAC, mac_of(tx), "" if rx == SAME else mac_of(rx)}
-    for side in ("source", "destination"):
-        if str(section.get(f"mac_{side}_address") or "").lower() in own:
-            section[f"mac_{side}_address"] = ""
+    if isinstance(section, dict):
+        for side in ("source", "destination"):
+            if is_of_ports(section, side, (tx, rx), mac_of):
+                section[f"mac_{side}_address"] = ""
 
 
 # ----------------------------------------------------------------------- names
@@ -131,10 +164,11 @@ def name_of(stream):
     return (stream.get("protocol_selection") or {}).get("name") or stream.get("name") or ""
 
 
-def names_on(streams, port):
-    """The names in use on a port. `streams` is {key: [stream]}."""
+def names_on(streams, port, without=None):
+    """The names in use on a port. `streams` is {key: [stream]}. `without`
+    is a stream that does not count: the one that gets the name."""
     return {name_of(one) for key, on_it in streams.items() if same_port(key, port)
-            for one in on_it}
+            for one in on_it if one is not without}
 
 
 def free_names(name, count, taken):
@@ -237,7 +271,7 @@ def streams_for_ports(details, tx_ports, rx, names, mac_of):
         stream.setdefault("protocol_selection", {})["name"] = stream["name"] = name
         _store(stream, "rx_port", SAME if its_rx == SAME else stream_key(its_rx))
         _store(stream, "flow_tracking_enabled",
-               loss_of(port, its_rx, bool(details.get("flow_tracking_enabled"))) == "measured")
+               loss_of(port, its_rx, _wants_loss(details)) == "measured")
         mac = (stream.get("protocol_data") or {}).get("mac")
         for side, its_port in (("source", port), ("destination", its_rx)):
             if isinstance(mac, dict) and not mac.get(f"mac_{side}_address"):

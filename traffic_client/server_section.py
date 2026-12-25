@@ -17,6 +17,7 @@ from PyQt5.QtCore import Qt, QSize, QTimer
 
 from utils.qicon_loader import qicon, r_icon
 from utils.server_errors import body_reason, response_reason
+from utils.stream_ports import rx_of, why_no_loss
 
 
 class _AddressDelegate(QStyledItemDelegate):
@@ -790,25 +791,8 @@ class TrafficGenClientServerSection():
 
             port_text = port_item.text().strip()
             name = name_item.text().strip()
-            
-            # Normalize port_text to find the correct port key in self.streams
-            normalized_port_text = port_text
-            if ":" in normalized_port_text:
-                normalized_port_text = normalized_port_text.rsplit(":", 1)[-1].strip()
-            if "Port:" in normalized_port_text:
-                normalized_port_text = normalized_port_text.replace("Port:", "").strip()
-            
-            # Find the matching port key in self.streams (e.g., "TG 0 - Port: ens5np0")
-            port_key = None
-            try:
-                for key in self.streams.keys():
-                    key_interface = key.split(" - ")[-1].replace("Port: ", "").strip()
-                    if key_interface == normalized_port_text:
-                        port_key = key
-                        break
-            except (AttributeError, RuntimeError):
-                continue
-            
+
+            port_key = self._port_key_of_row(name_item, port_text)
             if not port_key:
                 continue
             
@@ -829,7 +813,7 @@ class TrafficGenClientServerSection():
 
                     # Flow Tracking ComboBox
                     flow_widget = self.stream_table.cellWidget(row, 15)
-                    if flow_widget:
+                    if flow_widget and flow_widget.isEnabled():
                         is_flow = flow_widget.currentText().lower() == "yes"
                         ps["flow_tracking_enabled"] = is_flow
                         stream["flow_tracking_enabled"] = is_flow
@@ -1151,8 +1135,10 @@ class TrafficGenClientServerSection():
                     status_item.setData(Qt.AccessibleTextRole, status_label)
                     self.stream_table.setItem(row_count, 0, status_item)
 
-                    # (1) Interface (read-only) — show the bare iface name on
-                    # every row. The previous "↳" continuation marker for
+                    # (1) Interface (read-only) — show the iface name on every
+                    # row, with its server when there are several: two of them
+                    # can have a port of the same name.
+                    # The previous "↳" continuation marker for
                     # second-and-later streams sharing a port has been
                     # removed (see comment on the for-loop above).
                     interface_name = port.split(" - ")[-1] if " - " in port else port
@@ -1160,9 +1146,9 @@ class TrafficGenClientServerSection():
                         interface_name = interface_name.rsplit(":", 1)[-1].strip()
                     if "Port:" in interface_name:
                         interface_name = interface_name.replace("Port:", "").strip()
-                    iface_item = QTableWidgetItem(interface_name)
+                    iface_item = QTableWidgetItem(
+                        f"{tg_id} - {interface_name}" if len(servers) > 1 else interface_name)
                     iface_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                    # Two servers can have a port of the same name.
                     iface_item.setToolTip(
                         f"{tg_id} - {interface_name}  ({servers[tg_id].get('address', '')})")
                     self.stream_table.setItem(row_count, 1, iface_item)
@@ -1397,8 +1383,7 @@ class TrafficGenClientServerSection():
                         self.stream_table.setItem(row_count, col_index, item)
 
                     # (14) RX Port (read-only)
-                    rx_port = stream.get("rx_port", port)
-                    rx_item = QTableWidgetItem(rx_port)
+                    rx_item = QTableWidgetItem(rx_of(stream, port))
                     rx_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                     self.stream_table.setItem(row_count, 14, rx_item)
 
@@ -1409,9 +1394,14 @@ class TrafficGenClientServerSection():
                     flow_flag = stream.get("flow_tracking_enabled")
                     if flow_flag is None:
                         flow_flag = ps.get("flow_tracking_enabled", False)
+                    # Where nothing can be counted it says No, and the stream
+                    # keeps the choice for another RX port.
+                    no_loss = why_no_loss(port, rx_of(stream, port))
+                    flow_combo.setToolTip(no_loss)
+                    flow_combo.setEnabled(not no_loss)
                     # Block signals while setting initial value to prevent handler from firing during refresh
                     flow_combo.blockSignals(True)
-                    flow_combo.setCurrentText("Yes" if flow_flag else "No")
+                    flow_combo.setCurrentText("Yes" if flow_flag and not no_loss else "No")
                     flow_combo.blockSignals(False)
                     # Use partial to bind stable row/port
                     flow_combo.currentTextChanged.connect(

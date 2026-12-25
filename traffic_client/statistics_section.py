@@ -16,6 +16,7 @@ from widgets.empty_state_overlay import EmptyStateOverlay
 # setItem call (the same scramble v0.2.92 fixed for Devices tables).
 # Capture before the rebuild, restore after.
 from utils.table_sort_state import capture_sort_state, restore_sort_state
+from traffic_client.stream_logic import find_port_key
 
 logger = logging.getLogger(__name__)
 
@@ -2359,6 +2360,7 @@ class TrafficGenClientStatisticsSection():
                 resolve_text = interface
                 if resolve_text == "↳":
                     resolve_text = (interface_item.toolTip() or "").strip()
+                resolve_text = find_port_key(self.streams, resolve_text) or resolve_text
 
                 if resolve_text in self.streams:
                     matched_iface = resolve_text

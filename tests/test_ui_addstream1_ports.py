@@ -209,6 +209,14 @@ def test_the_macs_come_from_the_server_of_the_port():
         assert mac_in(servers, port) == ""
 
 
+def test_a_stream_of_an_old_session_is_still_measured_after_paste():
+    old = details("web")
+    old.pop("flow_tracking_enabled", None)
+    old["protocol_selection"] = {"name": "web", "flow_tracking_enabled": True}
+    (_, stream), = streams_for_ports(old, [A], B, (), mac_of)[0]
+    assert stream["flow_tracking_enabled"] is True
+
+
 def test_what_belongs_to_the_old_port_is_left_out_and_the_original_stays():
     one = dict(details("web"), stream_id="x", interface="ens1f0", port="TG 0 - Port: ens1f0")
     before = copy.deepcopy(one)

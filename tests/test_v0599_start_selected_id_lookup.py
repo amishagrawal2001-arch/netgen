@@ -58,7 +58,7 @@ def _src() -> str:
 
 def _start_stream_body() -> str:
     src = _src()
-    idx = src.find("def start_stream(self):")
+    idx = src.find("def _start_rows(self, selected_row_indices):")
     assert idx > 0
     # Bound on the next top-level def.
     rest = src[idx:]
