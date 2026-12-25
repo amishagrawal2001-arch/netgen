@@ -1051,9 +1051,11 @@ class AddDeviceDialog(QDialog):
         OSPF for a family it has no address of. As long as the user leaves the
         family off, an edit of something else must not take that away."""
         for protocol in ("bgp", "ospf"):
+            # Not of a protocol that the user is about to add
+            runs = getattr(self, f"{protocol}_enable_checkbox").isChecked()
             for ip in ("ipv4", "ipv6"):
                 tick = getattr(self, f"{protocol}_toggle_{ip}")
-                tick.kept = tick.chosen and not tick.available
+                tick.kept = runs and tick.chosen and not tick.available
 
     def _on_isis_system_id_edited(self, _text=""):
         self._isis_system_id_user_edited = True
