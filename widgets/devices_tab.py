@@ -27,7 +27,7 @@ from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
-from utils.devices_tab_background import in_background, tell, wait_for_turn
+from utils.devices_tab_background import in_background, side_by_side, tell, wait_for_turn
 from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
 from utils.qthread_keepalive import keep
@@ -1693,6 +1693,7 @@ class DevicesTab(QWidget):
         self._sse_worker = None
         self._sse_refresh_pending = False
         self._removed_at = {}       # {device id: when it was taken out of the list}
+        self._reload_running = self._reload_again = False       # see reload_devices_from_server
         self.selected_iface_name = ""
 
         # Create simple tab widget like main window
@@ -2191,7 +2192,7 @@ class DevicesTab(QWidget):
         from PyQt5.QtWidgets import QShortcut as _QShortcut
         from PyQt5.QtGui import QKeySequence as _QKeySequence
         _reload_shortcut = _QShortcut(_QKeySequence("F5"), self)
-        _reload_shortcut.activated.connect(self.reload_devices_from_server)
+        _reload_shortcut.activated.connect(lambda: self.reload_devices_from_server())
 
         # Additional keyboard shortcuts for the most-used actions.
         # Mac- and Linux-friendly (uses Cmd on macOS, Ctrl elsewhere
@@ -4367,7 +4368,7 @@ class DevicesTab(QWidget):
         if row.get("status") and device.get("Status") not in ("Starting", "Stopping"):
             device["Status"] = row["status"]
 
-    def reload_devices_from_server(self):
+    def reload_devices_from_server(self, quiet=False):
         """Refresh the device list from the server-side database.
 
         Audit LOW #17: no code listens for out-of-band device
@@ -4384,10 +4385,10 @@ class DevicesTab(QWidget):
         into self.all_devices, keyed by Interface label. Devices
         present locally but not on the server are KEPT so an
         in-progress edit isn't clobbered by a stale fetch.
-        """
-        import requests as _req
-        from PyQt5.QtCore import QThread, QEventLoop
 
+        The servers are asked side by side, in threads: the list is new some
+        time after this returns. `quiet`: nothing in the status bar.
+        """
         servers = getattr(self.main_window, "server_interfaces", []) or []
         if not servers:
             QMessageBox.information(
@@ -4395,33 +4396,53 @@ class DevicesTab(QWidget):
                 "No servers configured — nothing to refresh.",
             )
             return
+        if self._reload_running:
+            # Its answers can be of before what happened now: one more, afterwards
+            self._reload_again = True
+            return
+        self._reload_running, self._reload_again = True, False
+        asked = [(srv["address"], srv.get("tg_id", "0")) for srv in servers
+                 if srv.get("online", True) and srv.get("address")]
 
-        # Off-thread fetch per server, same pattern as
-        # _check_arp_resolution_sync so the UI keeps repainting.
-        class _DevFetchWorker(QThread):
-            def __init__(self, url):
-                super().__init__()
-                self._url = url
-                self.devices = []
-                self.error = None
+        def ask(server):
+            """In a thread: (address, TG id, when it was asked, its devices or None, why not)."""
+            address, tg_id = server
+            fetched_at, devices, error = time.time(), None, ""
+            try:
+                r = requests.get(f"{address}/api/device/database/devices", timeout=(3, 10))
+                if not r.ok:
+                    # A refusal says nothing about its devices.
+                    error = response_reason(r)
+                else:
+                    # Endpoint returns either a list or a dict
+                    # with a "devices" key — handle both.
+                    body = r.json() or {}
+                    devices = (body.get("devices") if isinstance(body, dict) else body) or []
+            except Exception as exc:
+                error = request_error_reason(exc)
+            return address, tg_id, fetched_at, devices, error
 
-            def run(self):
-                try:
-                    r = _req.get(self._url, timeout=(3, 10))
-                    if not r.ok:
-                        # A refusal says nothing about its devices.
-                        self.error = response_reason(r)
-                    else:
-                        body = r.json() or {}
-                        # Endpoint returns either a list or a dict
-                        # with a "devices" key — handle both.
-                        if isinstance(body, list):
-                            self.devices = body
-                        elif isinstance(body, dict):
-                            self.devices = body.get("devices") or []
-                except Exception as exc:
-                    self.error = exc
+        def merge(answers, _error):
+            self._reload_running = False
+            # Not of one that was removed meanwhile, with its session or alone
+            now = {(srv.get("address"), srv.get("tg_id", "0"))
+                   for srv in getattr(self.main_window, "server_interfaces", None) or []}
+            answers = [answer for answer in answers or [] if answer[:2] in now]
+            self._merge_reloaded(answers)
+            failed = [f"TG {tg_id}: {error}" for _address, tg_id, _at, devices, error in answers if devices is None]
+            if failed and not quiet:
+                tell(self, f"Refresh failed for {'; '.join(failed)}. "
+                           f"{'Its' if len(failed) == 1 else 'Their'} devices are shown as they were.", 15000)
+            if self._reload_again:
+                self.reload_devices_from_server(quiet=True)
 
+        count = "the server" if len(asked) == 1 else f"{len(asked)} servers"
+        in_background(self, lambda: side_by_side(ask, asked), merge,
+                      doing="" if quiet or not asked else f"Refreshing the devices from {count}…")
+
+    def _merge_reloaded(self, answers):
+        """Put what the servers answered into all_devices, see above.
+        `answers`: [(address, TG id, when it was asked, its devices or None, why not)]"""
         from utils.device_server_migration import DeviceServerMigration
         extract_tg = DeviceServerMigration.extract_tg_id_from_interface
         merged_seen_ids = set()
@@ -4438,29 +4459,15 @@ class DevicesTab(QWidget):
         # "Up"/green rendering until the next monitor tick.
         any_server_ok = False
         answered = set()        # the devices of the others are not known
-        for srv in servers:
-            if not srv.get("online", True):
+        for addr, tg_id, fetched_at, server_devices, error in answers:
+            if server_devices is None:
+                logger.warning(f"[RELOAD] {addr} fetch failed: {error}")
                 continue
-            addr = srv.get("address")
-            if not addr:
-                continue
-            tg_id = srv.get("tg_id", "0")
-            url = f"{addr}/api/device/database/devices"
-            loop = QEventLoop()
-            worker = _DevFetchWorker(url)
-            fetched_at = time.time()
-            worker.finished.connect(loop.quit)
-            worker.start()
-            loop.exec_()
-            worker.wait()
-            if worker.error is not None:
-                logger.warning(f"[RELOAD] {addr} fetch failed: {worker.error}")
-                continue
-            # Server answered cleanly (even if `worker.devices` is []).
+            # Server answered cleanly (even if its list is []).
             any_server_ok = True
             answered.add(str(tg_id))
 
-            for dev in worker.devices:
+            for dev in server_devices:
                 if not isinstance(dev, dict):
                     continue
                 dev_id = dev.get("device_id") or dev.get("id")
@@ -4570,10 +4577,10 @@ class DevicesTab(QWidget):
         #   2. Never prune a device with `_needs_apply` set —
         #      that's an in-progress local edit that hasn't been
         #      pushed to the server yet.
+        _dropped = 0
         try:
             _cache = getattr(self.main_window, "all_devices", None)
             if isinstance(_cache, dict) and any_server_ok:
-                _dropped = 0
                 _empty_ifaces = []
                 for _iface, _bucket in list(_cache.items()):
                     if (not isinstance(_bucket, list)
@@ -4622,10 +4629,14 @@ class DevicesTab(QWidget):
 
         # Refresh table after merge.
         self.update_device_table(self.main_window.all_devices)
+        if _dropped:
+            # Their rows go now, not after the fetch below
+            for update in (self.update_bgp_table, self.update_ospf_table, self.update_isis_table):
+                update()
         self.device_db_snapshot.refresh_after_write_all({
             "bgp": self.update_bgp_table, "ospf": self.update_ospf_table, "isis": self.update_isis_table})
         logger.info(
-            f"[RELOAD] Synced from {len(servers)} server(s); "
+            f"[RELOAD] Synced from {len(answers)} server(s); "
             f"{len(merged_seen_ids)} device id(s) merged"
         )
 
@@ -4715,7 +4726,7 @@ class DevicesTab(QWidget):
         def _fire():
             self._sse_refresh_pending = False
             try:
-                self.reload_devices_from_server()
+                self.reload_devices_from_server(quiet=True)
             except Exception as exc:
                 logger.debug(f"[DEVICES] SSE-triggered reload failed: {exc}")
 

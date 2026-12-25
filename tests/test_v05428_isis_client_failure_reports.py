@@ -11,7 +11,6 @@ These tests drive the real DevicesTab offscreen, with requests.post mocked.
 import json
 import os
 import time
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -881,10 +880,8 @@ def _reload(env, monkeypatch, *rows):
     env.mw.server_interfaces[1]["online"] = False
     _serve_rows(monkeypatch, *rows)
     monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
-    # A nested event loop would delete the tabs of earlier tests here. The
-    # reload also waits for its fetch thread.
-    monkeypatch.setattr("PyQt5.QtCore.QEventLoop", MagicMock)
     env.tab.reload_devices_from_server()
+    env.answered()
 
 
 @pytest.mark.parametrize("row,pending", [
@@ -950,7 +947,7 @@ def test_delete_during_a_reload_is_not_undone_by_it(env, monkeypatch, next_row, 
     with monkeypatch.context() as m:
         m.setattr(env.tab.isis_handler, "keep_unapplied_isis", _deleted_first)
         _reload(env, monkeypatch, SERVER_ROW)
-    assert "was removed from the server" in env.boxes[-1][2]
+    assert any("was removed from the server" in text for _, _, text in env.boxes)
     assert _marked(device) and device["protocols"] == ["IS-IS"]
     # The next one has what came after it.
     _reload(env, monkeypatch, next_row)

@@ -637,6 +637,7 @@ def _reload(env, monkeypatch, row):
     # test that makes time.sleep() return at once turned that into full load.
     monkeypatch.setattr(env.tab, "_ensure_sse_worker", lambda: None)
     env.tab.reload_devices_from_server()
+    env.answered()
     return env.mw.all_devices[IFACE][0]
 
 

@@ -83,6 +83,23 @@ def in_background(window, work, then, doing="", closed=None, devices=()):
     return worker
 
 
+def side_by_side(work, items):
+    """[work(item)] with a thread for each item. In a thread itself. They are
+    daemons: Python would wait for others before it ends, however slow a server
+    is."""
+    answers = [None] * len(items)
+
+    def one(place):
+        answers[place] = work(items[place])
+
+    threads = [threading.Thread(target=one, args=(place,), daemon=True) for place in range(len(items))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return answers
+
+
 def wait_for_turn(devices):
     """In a thread, before a server is asked to change these devices (dicts):
     wait until what in_background() asks for them is done. A Delete that is

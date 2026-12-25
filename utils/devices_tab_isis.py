@@ -638,6 +638,7 @@ class ISISHandler:
     @staticmethod
     def _isis_applied(device, sent):
         """The server took `sent`. What was edited since is still pending."""
+        device["_applied_at"] = time.time()     # see apply_ended()
         if ISISHandler._isis_config_to_send(device) == sent:
             device.pop("_isis_edited", None)
 
@@ -1128,6 +1129,7 @@ class ISISHandler:
             device.pop("isis_config", None)
             device.pop("_isis_unticked", None)
             device.pop("_isis_edited", None)
+            device["_applied_at"] = time.time()     # see apply_ended()
             protocols = device.get("protocols")
             for label in self.ISIS_LABELS:
                 if isinstance(protocols, dict):
