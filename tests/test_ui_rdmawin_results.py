@@ -68,10 +68,23 @@ say(bar=text(d._results_card), line=text(d._total_label), report=report(d), rows
     for place in ("bar", "line", "report"):
         assert "80.00 Gbps" in out[place], place
         assert "240" not in out[place], place
-    assert "total across 2 pairs, average across 3 iterations" in out["bar"]
+    assert "total across 2 pairs, average across 3 iterations" in out["bar"] and "mesh" in out["bar"]
     assert [r[0] for r in out["rows"]] == ["0.0", "0.1", "1.0", "1.1", "2.0", "2.1", "Σ"]
     assert out["rows"][-1][4].startswith("80.00")
     assert (out["summary"]["bw_min_gbps"], out["summary"]["bw_max_gbps"]) == (80, 80)
+
+
+@pytest.mark.parametrize("window", ["blast()", 'topology("A mlx5_0", "B mlx5_0")'], ids=["blast", "topology"])
+def test_the_spread_of_the_iterations_is_shown(window):
+    """That is what one runs several of them for."""
+    out = run_rdma(REPORT + f"""
+seen = iter([10.0, 60.0, 20.0]); B.result = lambda job: {{"final_bw_avg_gbps": next(seen), "final_msg_rate_mpps": .5}}
+d = {window}; d._iterations_spin.setValue(3); go(d)
+say(bar=text(d._results_card), report=report(d), last=table(d._stats_table)[-1] if hasattr(d, "_stats_table") else [])
+""")
+    for place in ("bar", "report"):
+        assert "30.00 Gbps" in out[place] and "min 10.00 / max 60.00 Gbps" in out[place], place
+    assert not out["last"] or out["last"][4] == "30.00  (min 10.00 / max 60.00)"
 
 
 def test_the_workers_of_a_pair_run_the_same_test_and_are_stopped_with_it():

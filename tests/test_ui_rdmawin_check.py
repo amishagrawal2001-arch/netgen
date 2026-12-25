@@ -52,6 +52,24 @@ d.close(); wait(lambda: A.did("test_ifaces/cleanup")); pump(.1); say(left=[c["ip
     assert out["left"] == [["192.0.2.10/24", "10.42.0.1/24"], ["192.0.2.11/24", "10.43.0.1/24"]]
 
 
+@pytest.mark.parametrize("window", ["one_server()", 'topology("A mlx5_0", "A mlx5_1")'], ids=["blast", "topology"])
+def test_kept_addresses_are_used_after_stop_as_well(window):
+    """They stayed on the cards, but the window forgot them: the next Start
+    asked to repair the network, or went over the other addresses."""
+    out = run_rdma(BEGIN + f"""
+one_subnet(); d = {window}; asked = []
+def keep(p):
+    wait(lambda: p._config_rows and p._config_rows[1]["cidr_edit"].text()); p._keep_check.setChecked(True); press(p, "_apply_btn"); p.accept()
+modal("RdmaPreflightDialog", keep); d._on_preflight_clicked()
+A.lasts = None; d._start_btn.click(); wait(lambda: len(running()) == 2); d._stop_btn.click(); pump(.1); before = over()
+modal("_StartBlockerConfirmDialog", lambda p: (asked.append(p.windowTitle()), p._on_continue()))
+d._start_btn.click(); wait(lambda: len(running()) == 2)
+say(asked=asked, before=before, after=over()[len(before):])
+""")
+    assert out["asked"] == []
+    assert out["before"] == out["after"] == [["server", "mlx5_0", "10.42.0.1"], ["client", "mlx5_1", "10.43.0.1"]]
+
+
 @pytest.mark.parametrize("works", [True, False])
 def test_a_server_that_can_not_switch_rp_filter_off_can_test_all_the_same(works):
     """In a container, /proc/sys can be read-only. The addresses were set, and
@@ -233,6 +251,46 @@ say(seen=seen[0], asked=len(A.did("test_ifaces/validate")))
     assert "Apply && Start" not in buttons and "Continue anyway" in buttons
     assert said in out["preflight"] and "Check the cable" not in out["preflight"]
     assert "IP missing" not in out["preflight"] and out["asked"] == 0
+
+
+DOWN = """
+one_subnet(); A.cards["mlx5_2"] = dict(A.cards["mlx5_1"], iface="ens1f2np2", state="DOWN")
+d = topology("A mlx5_0", "A mlx5_1, A mlx5_2", shape="fan_in")
+"""
+NO_ANSWER = """
+d = WINDOW; A.wrong["/api/rdma/probe"] = 500, {"error": "no sysfs"}
+"""
+
+
+@pytest.mark.parametrize("opened, title, words, runs", [
+    (DOWN, "Port is not ACTIVE", "mlx5_2 on client is DOWN", 4),
+    (NO_ANSWER.replace("WINDOW", "one_server()"), "Endpoint probe failed", "server: no sysfs", 2),
+    (NO_ANSWER.replace("WINDOW", 'topology("A mlx5_0", "A mlx5_1")'), "Endpoint probe failed", "server: no sysfs", 2),
+], ids=["port of the second pair", "no answer, blast", "no answer, topology"])
+def test_what_netgen_can_not_repair_is_told_before_the_start(opened, title, words, runs):
+    """Of all pairs, not of the first one only. The user can start all the same."""
+    out = run_rdma(BEGIN + opened + """
+seen = []
+def look(p): seen.append([p.windowTitle(), " ".join(text(x) for x in p.findChildren(QLabel)), [b.text() for b in p.findChildren(QPushButton)], len(starts())]); p._on_continue()
+modal("_StartBlockerConfirmDialog", look); d._start_btn.click(); wait(lambda: d._run_log)
+say(seen=seen, starts=len(starts()), set=set_by(A))
+""")
+    (said, body, buttons, before), = out["seen"]
+    assert said == title and words in body and before == 0
+    assert "Apply && Start" not in buttons and "Open Pre-flight…" in buttons
+    assert out["starts"] == runs and out["set"] == []
+
+
+def test_a_card_gets_one_address_however_often_it_is_in_the_test():
+    """With itself, and with another card."""
+    out = run_rdma(BEGIN + """
+give(A, "mlx5_0"); give(A, "mlx5_1"); d = topology("A mlx5_0", "A mlx5_0, A mlx5_1", shape="fan_in"); start(d)
+say(set=set_by(A), over=sorted(over()), status=text(d._status_label))
+""")
+    assert out["set"] == [["ens1f0np0", "10.42.0.1/24"], ["ens1f1np1", "10.43.0.1/24"]]
+    assert out["over"] == [["client", "mlx5_0", "10.42.0.1"], ["client", "mlx5_1", "10.43.0.1"]] + [
+        ["server", "mlx5_0", "10.42.0.1"]] * 2
+    assert out["status"] == "Finished."
 
 
 def test_an_error_of_the_check_is_no_network_in_use():

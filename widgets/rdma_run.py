@@ -420,6 +420,7 @@ class RdmaRunWindow(Tinted):
         # Addresses of this window on each server: {url: {state_id}}
         self._preflight_state_ids: Dict[str, Set[str]] = {}
         self._test_addresses: Dict[Card, str] = {}      # {card: "10.42.0.1/24"}
+        self._kept_addresses: Dict[Card, str] = {}      # those that stay after Stop
         self._address_warnings: Dict[str, str] = {}     # {url: what else went wrong}
 
     # ───────── for the windows
@@ -837,7 +838,7 @@ class RdmaRunWindow(Tinted):
         """A CPU for each worker, the NUMA node, and both as text. Near the
         card when Max BW has asked this server for its CPUs, else 0, 1, 2 …"""
         info = self._host_info_cache.get(url)
-        cpus, numa_pin, reason = list(range(count)), None, "🚀 Max BW was not used"
+        cpus, numa_pin, reason = list(range(count)), None, "🚀 Max BW was not used for this server"
         if info:
             try:
                 from utils.rdma_host_info import pick_workers_for_hca
@@ -1117,7 +1118,9 @@ class RdmaRunWindow(Tinted):
         applied, addresses = dlg.applied_state_ids(), dlg.applied_addresses()
         self._probes.update(dlg.answers())
         self._test_addresses.update(addresses)
-        if not dlg.keep_applied():
+        if dlg.keep_applied():
+            self._kept_addresses.update(addresses)
+        else:
             for url, state_ids in applied.items():
                 self._preflight_state_ids.setdefault(url, set()).update(state_ids)
         if addresses:
@@ -1132,7 +1135,7 @@ class RdmaRunWindow(Tinted):
     def _cleanup_preflight_state_ids(self) -> None:
         """Remove the test addresses that this window has set."""
         applied, self._preflight_state_ids = self._preflight_state_ids, {}
-        self._test_addresses.clear()
+        self._test_addresses = dict(self._kept_addresses)
         self._address_warnings.clear()
 
         def answered(url, state_id, data, err):

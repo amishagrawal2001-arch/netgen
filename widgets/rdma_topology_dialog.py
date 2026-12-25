@@ -1035,13 +1035,13 @@ class RdmaTopologyDialog(RdmaRunWindow):
         params = self._iteration_params
         test, count = params["test_id"], params["parallel_workers"]
         workers = []
-        where = []
+        where: Dict[str, List[int]] = {}
         for plan in self._plans:
             plan = replace(plan, handshake_id=str(uuid.uuid4()))
             opts = {**self._run_opts, "note": f"Topology / {test} / pair {plan.pair_index}"}
             cpus, numa_pin, said = self._worker_cpus(
                 count, plan.server.tg_url, plan.server.device)
-            where.append(said)
+            where.setdefault(said, []).append(plan.pair_index)
             for index in range(count):
                 server = server_start_payload(plan, test, opts)
                 client = client_start_payload(plan, test, opts, peer_addr="")
@@ -1056,7 +1056,10 @@ class RdmaTopologyDialog(RdmaRunWindow):
                 workers.append(Worker(plan.pair_index, index,
                                       Half(plan.server.tg_url, server),
                                       Half(plan.client.tg_url, client)))
-        self._where_workers_run = "; ".join(dict.fromkeys(where)) if count > 1 else ""
+        self._where_workers_run = "" if count == 1 else "; ".join(
+            said if len(where) == 1 else
+            f"Pair{'s' if len(pairs) > 1 else ''} {', '.join(map(str, pairs))}: {said}"
+            for said, pairs in where.items())
         return workers
 
     # ────────────────────────── table ─────────────────────────
