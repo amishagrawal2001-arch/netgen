@@ -125,6 +125,15 @@ def validate_ipv6(value: str) -> Optional[str]:
     return None
 
 
+def hex_bytes(text) -> bytes:
+    """The bytes of a text like "DE AD BE EF". Raises ValueError."""
+    try:
+        return bytes.fromhex(str(text or ""))
+    except ValueError:
+        raise ValueError(f"'{text}' isn't hex. Enter two digits (0-9, A-F) for "
+                         f"each byte, such as DEADBEEF.") from None
+
+
 def validate_frame_sizes(
     fixed: Optional[int],
     minimum: Optional[int],

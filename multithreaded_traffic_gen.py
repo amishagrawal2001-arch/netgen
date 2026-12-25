@@ -11,11 +11,14 @@ Multithreaded traffic generator with optional DPDK/tx_worker backend.
   L2/L3/L4 selector (DPDK path) so rx_count increases for both engines.
 """
 
+import copy
 import functools
 import hashlib
 import re
 import time
 import logging
+import os
+import subprocess
 import threading
 import uuid
 
@@ -29,6 +32,7 @@ from utils.generic import build_generic_packet, get_packet_config, _apply_frame_
 from utils.rdma_perf import start_ibperf_server
 from utils.rdma_perf import perf_stats
 from utils.pcap import setup_interleaved_pcap
+from utils.udp import payload_pattern
 from scapy.layers.inet import UDP
 from scapy.layers.inet6 import IPv6
 from utils.arp import generate_arp_packet
@@ -609,26 +613,38 @@ def _is_ours(frame: bytes, payload_of, own_starts):
     return None
 
 
-def _write_mark(pkt, sig: bytes, short: bytes):
+def _start_of(pattern: bytes, load: bytes) -> int:
+    """From where on a payload is the pattern of the user."""
+    for start in range(len(load)):
+        rest = len(load) - start
+        if load.startswith(pattern[:rest], start) and \
+                load[start:] == (pattern * (rest // len(pattern) + 1))[:rest]:
+            return start
+    return len(load)
+
+
+def _write_mark(pkt, sig: bytes, short: bytes, pattern: bytes = b""):
     """Write the mark over the padding of a frame that has its size already,
     or the short one at its end. When that does not fit either, the mark is cut
     and ended with one 0, as tx_worker does. Without room there is no mark, and
-    the addresses tell whose packet it is."""
+    the addresses tell whose packet it is. ``pattern``: the padding, if it isn't
+    zeros."""
     from scapy.layers.inet import UDP
     from scapy.packet import Raw
     last = pkt.lastlayer()
     if not isinstance(last, Raw):
         return pkt
     load = bytes(last.load)
-    start = len(load.rstrip(b"\0"))
+    start = _start_of(pattern, load) if pattern else len(load.rstrip(b"\0"))
     if load[2:4] == b"\xff\xff" and UDP in pkt and pkt[UDP].dport == 4791:
         start = max(start, 12)      # a RoCEv2 header can end with zeros
     room = len(load) - start
     if len(sig) > room >= len(short):
-        sig = short.rjust(room, b"\0")
+        last.load = load[:-len(short)] + short
     elif len(sig) > room:
-        sig = sig[:max(room - 1, 0)]
-    last.load = load[:start] + sig.ljust(room, b"\0")
+        last.load = load[:start] + sig[:max(room - 1, 0)].ljust(room, b"\0")
+    else:
+        last.load = load[:start] + sig + load[start + len(sig):]
     return pkt
 
 
@@ -640,8 +656,9 @@ def _short_mark(stream_id: str, seq: int) -> bytes:
     return _short_name(stream_id) + seq.to_bytes(_SHORT_LENGTH - 9, "big")
 
 
-def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
-    """``keep_size``: the frame was filled up to the size that was chosen."""
+def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False, pattern=b""):
+    """``keep_size``: the frame was filled up to the size that was chosen, with
+    the ``pattern`` of the user or with zeros."""
     from scapy.layers.inet import ICMP, IP, TCP, UDP
     from scapy.layers.inet6 import IPv6
     from scapy.layers.l2 import Dot1Q
@@ -649,7 +666,7 @@ def _append_sig_with_seq(pkt, stream_id: str, seq: int, keep_size=False):
 
     sig = _whole_mark(stream_id, seq)
     if keep_size:
-        return _write_mark(pkt, sig, _short_mark(stream_id, seq))
+        return _write_mark(pkt, sig, _short_mark(stream_id, seq), pattern)
 
     # Check if packet has BTH (RoCEv2) - if so, append signature after BTH
     try:
@@ -1610,7 +1627,7 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 # baseline with a corrected magnitude (1.488 Mpps @
                 # 64 B, ≈ 14 880 pps per 1%). Log a WARNING so the
                 # operator sees the fallback.
-                pps = int((14_880 * load) / 100)
+                pps = int(14_880 * load)
                 logging.warning(
                     f"[Rate] Load %% could not read link speed for "
                     f"iface={_iface_for_speed!r} — falling back to 1 GbE "
@@ -2022,6 +2039,77 @@ class _Batch(list, Gen):
             self.sent += 1
 
 
+# How _dpdk_backend.run_stream() ends when tx_worker could not even begin.
+_NO_PROGRAM, _NO_LIBRARY = 3, 127
+
+
+def _why_no_tx_worker():
+    """Why the DPDK program can't run on this server, or None."""
+    program = _dpdk_backend._resolve_tx_worker_bin()
+    if not program or not os.path.exists(program):
+        return "the DPDK program tx_worker is not on this server; install DPDK"
+    try:
+        libraries = _dpdk_backend.resolve_dpdk_ld_library_path(
+            os.environ.get("LD_LIBRARY_PATH", ""))
+        said = subprocess.run(["ldd", program], capture_output=True, text=True, timeout=5,
+                              env={**os.environ, "LD_LIBRARY_PATH": libraries}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None         # tx_worker says it itself then
+    missing = [line.split()[0] for line in said.splitlines() if "not found" in line]
+    return missing and (f"the DPDK program tx_worker finds no {missing[0]} on this "
+                        f"server; install DPDK again") or None
+
+
+def engine_for(stream_data, interface):
+    """("dpdk" or "scapy", why it is not DPDK as asked or None): what sends
+    this stream from this port of this server."""
+    engine, reason = _dpdk_backend.resolve_engine(stream_data, interface)
+    if engine == "dpdk":
+        reason = _why_no_tx_worker()
+    return ("scapy" if reason else engine), reason
+
+
+def _the_nth(pkt_cfg, index):
+    """The addresses and ports of a packet, for build_generic_packet()."""
+    return {name: values[index % len(values)] for name, values in (
+        (name, pkt_cfg[key]) for name, key in (
+            ("vlan_id", "vlan_ids"),
+            ("src_mac", "mac_src_list"), ("dst_mac", "mac_dst_list"),
+            ("src_ip", "ipv4_src_list"), ("dst_ip", "ipv4_dst_list"),
+            ("src_ipv6", "ipv6_src_list"), ("dst_ipv6", "ipv6_dst_list"),
+            ("tcp_sport", "tcp_sport_list"), ("tcp_dport", "tcp_dport_list"),
+            ("tcp_seq", "tcp_seq_list"),
+            ("udp_sport", "udp_sport_list"), ("udp_dport", "udp_dport_list")))}
+
+
+def check_packets(stream_data):
+    """Build the first and the last packet that Scapy would send for a stream.
+    Raises what is wrong with it. Later that would only end the stream."""
+    stream = copy.deepcopy(stream_data)     # some builders write into it
+    chosen = stream.get("protocol_selection") or {}
+    l4 = (stream.get("L4") or chosen.get("L4") or "").strip()
+    if l4 == "RoCEv2" and stream.get("use_ibperf"):
+        return
+    payload_pattern(stream)
+    if l4 not in ("RoCEv2", "UEC") and \
+            (stream.get("L3") or chosen.get("L3") or "").strip() == "ARP":
+        bytes(generate_arp_packet(stream))
+        return
+    pkt_cfg = get_packet_config(stream)
+    for index in (0, -1):
+        one = _the_nth(pkt_cfg, index)
+        if l4 == "RoCEv2":
+            bytes(generate_rocev2_packet(stream, pkt_cfg=pkt_cfg, index=index)[0])
+        elif l4 == "UEC":
+            uec = stream.get("uec") or (stream.get("protocol_data") or {}).get("uec") or {}
+            bytes(generate_uec_rocev2_packet(
+                one["src_mac"], one["dst_mac"], int(uec.get("qp_start", 1000)),
+                int(uec.get("pasid_start", 5000)), stream, src_ip=one["src_ip"],
+                dst_ip=one["dst_ip"], src_ipv6=one["src_ipv6"], dst_ipv6=one["dst_ipv6"]))
+        else:
+            bytes(build_generic_packet(stream, pkt_cfg, **one))
+
+
 def generate_packets(stream_data, interface, stop_event):
     """
     Generate packets for a single stream on `interface`, with optional
@@ -2106,7 +2194,7 @@ def generate_packets(stream_data, interface, stop_event):
     engine, not_dpdk = "scapy", None
     if _DPDK_AVAILABLE:
         try:
-            engine, not_dpdk = _dpdk_backend.resolve_engine(stream_data, interface)
+            engine, not_dpdk = engine_for(stream_data, interface)
         except Exception as e:
             not_dpdk = f"DPDK could not be checked: {e}"
     use_dpdk = engine == "dpdk"
@@ -2161,9 +2249,14 @@ def generate_packets(stream_data, interface, stop_event):
             stream_data["stream_id"] = stream_id  # ensure ID is set
             rc = _dpdk_backend.run_stream(stream_data, interface, stop_event, stream_tracker)
             
-            # Check for Broadcom ULP error (exit code 100) - automatically fallback to Scapy
-            if rc == 100:
-                logging.warning("[DPDK] Broadcom ULP initialization error detected for stream '%s'", stream_name)
+            # Broadcom ULP error (exit code 100), or tx_worker could not even
+            # begin: Scapy sends the stream.
+            if rc in (100, _NO_PROGRAM, _NO_LIBRARY):
+                logging.warning("[DPDK] tx_worker can't send stream '%s' (exit code %s)", stream_name, rc)
+                why = "DPDK can't start on this Broadcom card"
+                if rc != 100:
+                    why = str((stream_tracker.find_stream_by_id(interface, stream_id) or {})
+                              .get("last_error") or f"tx_worker ended with {rc}").rstrip(".")
                 
                 # Check if interface is bound to DPDK - if so, Scapy won't work
                 from utils.dpdk_bind_safety import held_by_dpdk
@@ -2177,10 +2270,9 @@ def generate_packets(stream_data, interface, stop_event):
                     logging.error("[DPDK]   Or manually: /opt/OSTG/resources/dpdk/dpdk_bind.sh unbind <PCI_ADDRESS>")
                     stream_tracker.set_stream_field(
                         interface, stream_id, "last_error",
-                        f"DPDK can't start on this Broadcom card, and Scapy can't "
-                        f"use {interface} while DPDK has it. Give the card back "
-                        f"to Linux to send with Scapy.")
-                    reason = "dpdk_ulp_error_interface_bound"
+                        f"{why}, and Scapy can't use {interface} while DPDK has "
+                        f"it. Give the card back to Linux to send with Scapy.")
+                    reason = f"dpdk_rc={rc}_interface_bound"
                     on_stream_stopped(interface, stream_id, reason=reason)
                     return
                 
@@ -2199,10 +2291,12 @@ def generate_packets(stream_data, interface, stop_event):
                 # error)" in the Engine column instead of wondering
                 # why throughput dropped.
                 try:
+                    stream_tracker.set_stream_field(
+                        interface, stream_id, "last_error", None)
                     stream_tracker.mark_runtime_engine(
                         interface, stream_id,
                         runtime_engine="scapy",
-                        fallback_reason=(
+                        fallback_reason=why if rc != 100 else (
                             "tx_worker hit Broadcom ULP initialization "
                             "error (rc=100); fell back to Scapy at runtime"
                         ),
@@ -2303,7 +2397,8 @@ def generate_packets(stream_data, interface, stop_event):
                 if len(ready) >= 64:
                     ready.clear()
                 make = ready[plain, digits] = numbered_frames(
-                    lambda n: bytes(_append_sig_with_seq(pkt.copy(), stream_id, n, True)),
+                    lambda n: bytes(_append_sig_with_seq(
+                        pkt.copy(), stream_id, n, True, payload_pattern(stream_data))),
                     [lambda n: _whole_mark(stream_id, n), lambda n: _short_mark(stream_id, n)],
                     seq, UDP in pkt)
             upto = min(end, 10 ** digits)
@@ -2957,20 +3052,7 @@ def generate_packets(stream_data, interface, stop_event):
         try:
             # Build ONE packet per iteration (using index to select from increment lists),
             # and only when it is another one than before.
-            chosen = dict(
-                vlan_id=pkt_cfg["vlan_ids"][index % len(pkt_cfg["vlan_ids"])],
-                src_mac=pkt_cfg["mac_src_list"][index % len(pkt_cfg["mac_src_list"])],
-                dst_mac=pkt_cfg["mac_dst_list"][index % len(pkt_cfg["mac_dst_list"])],
-                src_ip=pkt_cfg["ipv4_src_list"][index % len(pkt_cfg["ipv4_src_list"])],
-                dst_ip=pkt_cfg["ipv4_dst_list"][index % len(pkt_cfg["ipv4_dst_list"])],
-                src_ipv6=pkt_cfg["ipv6_src_list"][index % len(pkt_cfg["ipv6_src_list"])],
-                dst_ipv6=pkt_cfg["ipv6_dst_list"][index % len(pkt_cfg["ipv6_dst_list"])],
-                tcp_sport=pkt_cfg["tcp_sport_list"][index % len(pkt_cfg["tcp_sport_list"])],
-                tcp_dport=pkt_cfg["tcp_dport_list"][index % len(pkt_cfg["tcp_dport_list"])],
-                tcp_seq=pkt_cfg["tcp_seq_list"][index % len(pkt_cfg["tcp_seq_list"])],
-                udp_sport=pkt_cfg["udp_sport_list"][index % len(pkt_cfg["udp_sport_list"])],
-                udp_dport=pkt_cfg["udp_dport_list"][index % len(pkt_cfg["udp_dport_list"])]
-            )
+            chosen = _the_nth(pkt_cfg, index)
             if chosen != chosen_before or frame_type != "Fixed":
                 pkt, chosen_before = build_generic_packet(stream_data, pkt_cfg, **chosen), chosen
         except Exception as e:

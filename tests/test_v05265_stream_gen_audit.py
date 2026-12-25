@@ -36,7 +36,7 @@ def test_load_percent_fallback_is_corrected_baseline():
     baseline (~14 880 pps per 1%) — not the old 12.5 Mpps typo."""
     idx = MTG.find("audit stream-gen F2")
     body = MTG[idx:idx + 3000]
-    assert "int((14_880 * load) / 100)" in body
+    assert "pps = int(14_880 * load)" in body
     # And the old busted constant is gone as a LIVE code line.
     live_old = [
         line for line in MTG.splitlines()
