@@ -69,7 +69,7 @@ def client(code, answers):
 
 LOAD = """
 user("Load VFIO Modules", "Yes, Load Modules")
-w.show_dpdk_status = lambda: SEEN.append("DPDK Status")
+w.show_dpdk_status = lambda _servers: SEEN.append("DPDK Status")
 w.load_vfio_modules()
 says = going_on()
 wait(lambda: "Refresh Status?" in SEEN); pump(.2)
@@ -104,6 +104,57 @@ wait(lambda: SEEN.count("DPDK Status") == 2, 5)
 """, {"/api/dpdk/status": STATUS,
       "/api/dpdk/load_modules": {"success": True, "loaded": ["vfio"]}})
     assert out["seen"] == ["DPDK Status", "Load VFIO Modules", "Success", "DPDK Status"]
+
+
+# Two servers. Only the first one has the modules, after they were loaded.
+TWO = """
+SERVERS.append(Server())
+with open(os.path.join(TMP, "session.json"), "w") as f:
+    json.dump({"servers": [{"tg_id": n, "address": s.url, "online": True,
+                            "interfaces": [port("ens1f0np0")]}
+                           for n, s in enumerate(SERVERS)],
+               "streams": {}, "devices": {}}, f)
+ARGS = {}
+A["/api/dpdk/load_modules"] = late({"success": True, "loaded": ["vfio"]})
+for n, s in enumerate(SERVERS):
+    s.answers["/api/dpdk/status"] = {"iommu_enabled": True, "vfio_pci_loaded": n == 0}
+"""
+OTHER = """
+def other():
+    w.server_tree.clearSelection()
+    w.server_tree.setCurrentItem(w.server_tree.topLevelItem(1))
+    say(selected=[s["address"] for s in w._get_selected_servers()])
+def shown(window):
+    say(status=[l.text() for l in window.findChildren(QLabel) if l.text().startswith("TG ")])
+"""
+
+
+def test_the_status_after_the_load_is_that_of_the_same_server():
+    """The user can go on with another server while the modules are loaded."""
+    out = run_client(START + OTHER + """
+user("Load VFIO Modules", "Yes, Load Modules")
+w.load_vfio_modules()
+other()
+user("DPDK Status", "OK", then=shown)
+wait(lambda: "DPDK Status" in SEEN); pump(.3)
+""" + END, before=BEFORE + TWO)
+    assert out["selected"] != [out["url"]]
+    assert out["status"] == [f"TG 0 ({out['url']}):"]
+    assert out["url"] in out["boxes"][1][2]         # Refresh Status?
+
+
+def test_the_status_window_comes_back_for_the_same_server():
+    out = run_client(START + OTHER + """
+user("DPDK Status", "OK", then=lambda window: (
+    w._handle_load_modules_from_status({"address": SERVERS[0].url}, window),
+    wait(lambda: "Success" in SEEN), window.setWindowTitle("old")))
+w.show_dpdk_status()
+other()
+user("DPDK Status", "OK", then=shown)
+wait(lambda: SEEN.count("DPDK Status") == 2, 5)
+""" + END, before=BEFORE + TWO)
+    assert out["selected"] != [out["url"]]
+    assert out["status"] == [f"TG 0 ({out['url']}):"]
 
 
 def test_nothing_is_started_twice():

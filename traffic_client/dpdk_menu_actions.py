@@ -416,9 +416,10 @@ class TrafficGenClientDPDKMenuActions():
         )
         dlg.exec_()
 
-    def show_dpdk_status(self):
-        """Show DPDK status for selected server(s) — async fetch, dialog opens immediately."""
-        selected_servers = self._get_selected_servers()
+    def show_dpdk_status(self, servers=None):
+        """Show DPDK status for ``servers``, else for the selected server(s) —
+        async fetch, dialog opens immediately."""
+        selected_servers = servers or self._get_selected_servers()
         if not selected_servers:
             QMessageBox.warning(self, "No Server Selected", "Please select a server from the server tree.")
             return
@@ -427,6 +428,7 @@ class TrafficGenClientDPDKMenuActions():
         # Each server's status arrives via an async worker that updates its row in place.
         from datetime import datetime
         dialog = QDialog(self)
+        dialog.servers = selected_servers
         dialog.setWindowTitle("DPDK Status")
         dialog.setGeometry(300, 300, 700, 500)
         layout = QVBoxLayout(dialog)
@@ -888,7 +890,8 @@ class TrafficGenClientDPDKMenuActions():
                 status_dialog.accept()  # Close current dialog
                 # Longer delay to ensure modules are fully registered in kernel
                 from PyQt5.QtCore import QTimer
-                QTimer.singleShot(1500, lambda: self.show_dpdk_status())
+                QTimer.singleShot(
+                    1500, lambda: self.show_dpdk_status(status_dialog.servers))
             
             self._perform_load_modules(address, refresh_callback=refresh_status)
     
@@ -1260,12 +1263,14 @@ class TrafficGenClientDPDKMenuActions():
                 refresh_reply = QMessageBox.question(
                     self,
                     "Refresh Status?",
-                    "Would you like to refresh the DPDK Status to verify modules are loaded?",
+                    f"Would you like to refresh the DPDK Status of {address} "
+                    f"to verify modules are loaded?",
                     QMessageBox.Yes | QMessageBox.No,
                     QMessageBox.Yes
                 )
                 if refresh_reply == QMessageBox.Yes:
-                    self.show_dpdk_status()
+                    # Another server can be selected by now.
+                    self.show_dpdk_status([server])
 
             # Perform the load operation
             self._perform_load_modules(address, afterwards=offer_status)
