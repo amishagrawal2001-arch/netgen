@@ -30,6 +30,7 @@ from utils.devices_tab_rows import device_key, keeps_view
 from utils.pending_apply import applied
 from utils.qicon_loader import qicon
 from utils.server_errors import request_error_reason, response_reason
+from utils.vxlan import tunnels_of
 
 
 class _OnShow(QObject):
@@ -1088,13 +1089,13 @@ class VXLANHandler:
 
     @staticmethod
     def _local_tunnel(device, vni):
-        """What this client has of a tunnel, as text."""
-        config = (device or {}).get("vxlan_config") or {}
-        if isinstance(config, str):
-            return config
-        tunnels = config["tunnels"] if isinstance(config.get("tunnels"), list) else [config]
-        return json.dumps([t for t in tunnels if isinstance(t, dict) and t.get("vni") == vni],
-                          sort_keys=True, default=str)
+        """What the user has set for a tunnel, and whether that waits for an
+        Apply. The other keys come from the server: a reload brings them."""
+        device = device or {}
+        tunnels = [[t["local_ip"], t["remote_peers"], t["udp_port"], t["vlan_id"],
+                    "/".join(filter(None, (t["bridge_svi_ip"], t["bridge_svi_subnet"])))]
+                   for t in tunnels_of(device.get("vxlan_config")) if str(t["vni"]) == str(vni)]
+        return tunnels, f"VXLAN/{vni}" in str(device.get("_needs_apply")).split()
 
     def _tunnels_deleted(self, tunnels, reasons):
         """The server has answered for each of `tunnels`: "" or why it was not

@@ -174,6 +174,38 @@ say(here=of("a1"), box=results(), on=d.delete_vxlan_button.isEnabled(), waited=I
     assert (kind, title) == ("warning", "Partial Success") and "vtep is busy" in text
 
 
+def test_a_refresh_during_the_delete_does_not_keep_the_tunnel():
+    """The server's copy has more keys than the tunnel as it was added here.
+    300 is added again meanwhile, with the same values: that one stays."""
+    out = run_devices(VXLAN + '''
+device("a1")["vxlan_config"] = {"tunnels": [
+    dict(tunnel(vni), bridge_svi_ip="10.0.9.1/24", vlan_id=7) for vni in (100, 200)]}
+device("a2")["vxlan_config"] = {"tunnels": [tunnel(300)]}
+tab("VXLAN"); d.vxlan_handler.refresh_vxlan_table(); wait(lambda: T.rowCount() == 3)
+slow(SERVERS[0], REMOVE, {"success": True}, .4)
+T.selectAll(); d.vxlan_handler.delete_selected_vxlan_tunnels()
+pump(.1); d.reload_devices_from_server(quiet=True); wait(lambda: not d._reload_running)
+say(copy=[t.get("vxlan_interface") for t in device("a1")["vxlan_config"]["tunnels"]], early=results())
+_tab.AddVxlanDialog.exec_ = lambda box: box.Accepted
+_tab.AddVxlanDialog.get_values = lambda box: tunnel(300)
+select("a2"); d.prompt_add_vxlan()
+over()
+say(here=[of("a1"), of("a2")], protocols=device("a1")["protocols"], box=results(), marks=device("a2").get("_needs_apply"))
+''', '''
+from PyQt5.QtCore import Qt
+def saved(vni, **more):
+    return dict({"vni": vni, "local_ip": "10.0.1.1", "remote_peers": ["10.0.1.2"], "udp_port": 4789, "enabled": True,
+                 "underlay_interface": "ens1f0np0", "vxlan_interface": f"vx{vni}-a1", "bridge_svi_subnet": ""}, **more)
+has(SERVERS[0], row("a1", protocols=["VXLAN"], vxlan_config={"tunnels": [
+        saved(vni, bridge_svi_ip="10.0.9.1/24", vlan_id=7) for vni in (100, 200)]}),
+    row("a2", protocols=["VXLAN"], vxlan_config={"tunnels": [saved(300)]}))
+''')
+    assert out["copy"] == ["vx100-a1", "vx200-a1"] and out["early"] == []
+    (kind, _, text), = out["box"]
+    assert kind == "information" and "deleted 3" in text
+    assert out["here"] == [[], [300]] and out["protocols"] == [] and out["marks"] == "VXLAN/300"
+
+
 def test_apply_vxlan_reads_a_missing_config_beside_the_window():
     out = run_devices(VXLAN + '''
 one = SERVERS[0].answers[f"{DEVICES}/a1"]
