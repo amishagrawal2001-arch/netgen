@@ -7637,8 +7637,7 @@ class DevicesTab(QWidget):
             TG ID lives in a custom widget on column 0 (text(0) is
             empty). target_interface became " - ens4np0", didn't
             match any all_devices key, pasted devices vanished.
-            Now uses the same widget-walking logic as
-            prompt_add_device above.
+            Now _known_ports() reads it, as for prompt_add_device.
 
         (b) Only 9 fields were carried over from the copied device,
             dropping gateways, MTU, loopbacks, bgp_config,
@@ -7665,47 +7664,22 @@ class DevicesTab(QWidget):
             QMessageBox.warning(self, "Nothing to Paste", "No device has been copied. Please copy a device first.")
             return
 
-        # Check if a port is selected
-        selected_items = self.main_window.server_tree.selectedItems()
-        if not selected_items or not selected_items[0].parent():
-            QMessageBox.warning(self, "No Port Selected", "Please select a port to paste the device(s) to.")
-            return
-
-        # ---- Target interface resolution (audit HIGH #4a) ----
-        # TG ID lives in a custom widget on parent_item column 0;
-        # text(0) is empty. Walk the widget tree for the "TG N" QLabel,
-        # then fall back to server_interfaces by parent index — same
-        # logic prompt_add_device uses (~line 5092).
-        parent_item = selected_items[0].parent()
-        tg_id = None
-        tg_id_widget = self.main_window.server_tree.itemWidget(parent_item, 0)
-        if tg_id_widget:
-            from PyQt5.QtWidgets import QLabel as _QLabel
-            for child in tg_id_widget.findChildren(_QLabel):
-                if child.text().startswith("TG "):
-                    tg_id = child.text().strip()
-                    break
-        if not tg_id:
-            parent_index = self.main_window.server_tree.indexOfTopLevelItem(parent_item)
-            if parent_index >= 0 and hasattr(self.main_window, "server_interfaces"):
-                if parent_index < len(self.main_window.server_interfaces):
-                    server = self.main_window.server_interfaces[parent_index]
-                    tg_id = f"TG {server.get('tg_id', '0')}"
-        if not tg_id:
-            QMessageBox.warning(
-                self, "Invalid Selection",
-                "Could not determine TG ID from selected port. "
-                "Please pick a port under a TG row in the server tree."
-            )
-            return
-
-        port_name = selected_items[0].text(0).replace("• ", "").strip()
-        target_interface = f"{tg_id} - {port_name}"
-
         # Get the copied device data (can be single device or list)
         copied_devices = self.main_window.copied_device
         if not isinstance(copied_devices, list):
             copied_devices = [copied_devices]
+
+        known_ports = self._known_ports()
+        if not known_ports.servers:
+            QMessageBox.information(self, "No Server", no_server_text(self.main_window))
+            return
+        if len(known_ports.selected) == 1:
+            target_interface = known_ports.selected[0]
+        else:
+            dialog = PastePortDialog(self, len(copied_devices), known_ports)
+            if dialog.exec_() != dialog.Accepted:
+                return
+            target_interface = dialog.port()
 
         # Existing names across the whole model for unique-name generation.
         existing_names = [
@@ -7827,10 +7801,10 @@ class DevicesTab(QWidget):
                 self.main_window.interface_to_device_map = {}
             self.main_window.interface_to_device_map[new_name] = new_device
 
-            pasted_devices.append(new_name)
+            pasted_devices.append(new_device)
 
-        # Refresh the device table
-        self.update_device_table(self.main_window.all_devices)
+        next_step = self._show_new_devices(pasted_devices)
+        pasted_devices = [one["Device Name"] for one in pasted_devices]
         
         # Update BGP table if any devices have BGP configured
         self.update_bgp_table()
@@ -7846,12 +7820,12 @@ class DevicesTab(QWidget):
         if len(pasted_devices) == 1:
             QMessageBox.information(self, "Device Pasted", 
                                    f"Device '{pasted_devices[0]}' has been pasted to {target_interface}.\n\n"
-                                   f"Click 'Apply' to configure on server and save to session.")
+                                   f"{next_step} to configure on server and save to session.")
         else:
             QMessageBox.information(self, "Devices Pasted", 
                                    f"{len(pasted_devices)} devices have been pasted to {target_interface}:\n"
                                    f"{', '.join(pasted_devices)}\n\n"
-                                   f"Click 'Apply' to configure on server and save to session.")
+                                   f"{next_step} to configure on server and save to session.")
 
     def open_ai_assistant_for_selected(self):
         """Open NetGenAI for selected device"""
@@ -8751,14 +8725,14 @@ class DevicesTab(QWidget):
             QMessageBox.information(
                 self,
                 "Device Copied",
-                f"Device '{device_names[0]}' has been copied.\n\nSelect a port and use 'Paste Device' to create a copy.",
+                f"Device '{device_names[0]}' has been copied.\n\nUse 'Paste Device' to create a copy. It goes to the port that is selected on the left, or you choose one.",
             )
         else:
             QMessageBox.information(
                 self,
                 "Devices Copied",
                 f"{len(device_names)} devices have been copied:\n"
-                f"{', '.join(device_names)}\n\nSelect a port and use 'Paste Device' to create copies.",
+                f"{', '.join(device_names)}\n\nUse 'Paste Device' to create copies. They go to the port that is selected on the left, or you choose one.",
             )
 
     def _normalize_dhcp_config(self, dhcp_config):
