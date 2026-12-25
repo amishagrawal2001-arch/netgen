@@ -131,13 +131,44 @@ ds = [topology("A mlx5_0", "B mlx5_0, B mlx5_1") for _ in range(2)]
 for d in ds: d._start_btn.click()
 wait(lambda: all(d._run_log for d in ds))
 say(auto=starts()); A.asked.clear(); B.asked.clear()
-d = ds[0]; d._base_port_spin.setValue(20000); d._start_btn.click(); wait(lambda: len(d._run_log) == 2); say(chosen=starts())
+d = ds[0]; d._base_port_spin.setValue(20000); d._parallel_workers_spin.setValue(2); d._start_btn.click(); wait(lambda: len(d._run_log) == 2); say(chosen=starts())
 """)
     servers = [s for s in out["auto"] if s["role"] == "server"]
     clients = [s["listen_port"] for s in out["auto"] if s["role"] == "client"]
     assert len(servers) == 4 and not any("listen_port" in s for s in servers)
     assert len(set(clients)) == 4
-    assert sorted(s["listen_port"] for s in out["chosen"]) == [20000, 20000, 20001, 20001]
+    ports = {(s["handshake_id"], s["listen_port"]) for s in out["chosen"]}
+    assert len(out["chosen"]) == 8 and sorted(p for _id, p in ports) == [20000, 20001, 20002, 20003]
+
+
+@pytest.mark.parametrize("window, told, peer", [
+    ("blast()", "192.0.2.10", "192.0.2.10"), ("blast()", None, "localhost"),
+    ('topology("A mlx5_0", "B mlx5_0")', "192.0.2.10", "localhost"),
+], ids=["blast", "blast, card without an address", "topology"])
+def test_each_client_goes_to_the_address_and_port_of_its_server(window, told, peer):
+    """Clients of the other workers got no port, took any one, and failed."""
+    out = run_rdma(f"""
+A.url = A.url.replace("127.0.0.1", "localhost"); A.lasts = B.lasts = .4; d = {window}; d._parallel_workers_spin.setValue(3)
+d._start_btn.click(); wait(lambda: len(running()) == 6)
+say(servers={{j["handshake_id"]: j["listen_port"] for j in A.jobs.values()}}, clients={{s["handshake_id"]: s["listen_port"] for s in B.did("perftest/start")}},
+    peers=[s["peer_addr"] for s in B.did("perftest/start")])
+""", before=f"""
+def do_start(self, r, real=Rdma.do_perftest_start): return dict(real(self, r), listen_addr={told!r})
+Rdma.do_perftest_start = do_start
+""")
+    assert len(out["servers"]) == 3 and out["clients"] == out["servers"]
+    assert out["peers"] == [peer] * 3
+
+
+def test_picked_cards_are_added_to_what_was_typed():
+    out = run_rdma("""
+d = topology("A mlx5_0", "B mlx5_0"); d._client_edit.setPlainText(f"# rack 2\\n{B.url} mlx5_0 label=far")
+def pick(p):
+    server = p._tree.topLevelItem(1); wait(lambda: server.childCount()); server.child(1).setCheckState(0, Qt.Checked); p._on_accept()
+modal("_EndpointPickerDialog", pick); [b for b in d.findChildren(QPushButton) if b.text() == "Pick from servers…"][1].click()
+say(sides=[e.toPlainText().replace(A.url, "A").replace(B.url, "B").split("\\n") for e in (d._server_edit, d._client_edit)])
+""")
+    assert out["sides"] == [["A mlx5_0"], ["# rack 2", "B mlx5_0 label=far", "B mlx5_1"]]
 
 
 def test_a_card_that_is_picked_again_stays_one_line():

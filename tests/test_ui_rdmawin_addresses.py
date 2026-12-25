@@ -45,6 +45,21 @@ say(starts=[(s["at"], s["role"], s["device"], s["gid_index"]) for s in starts()]
     assert out["report"] == [["mlx5_1", "mlx5_1"]] * 2 and out["card"] == ["mlx5_1", "mlx5_1"]
 
 
+@pytest.mark.parametrize("window", ["blast()", 'topology("A mlx5_0", "B mlx5_0")'], ids=["blast", "topology"])
+def test_the_report_has_the_cards_as_they_are_at_the_start(window):
+    """An address or a rate that changed after the window was opened."""
+    out = run_rdma(f"""
+d = {window}; rates = []
+for n, speed in enumerate(("200 Gb/sec (4X HDR)", "400 Gb/sec (4X NDR)"), 1):
+    for s in (A, B): s.cards["mlx5_0"]["rate"] = speed
+    d._start_btn.click(); wait(lambda: len(d._run_log) == n); pump(.1)
+    rates.append([x["device"]["ports"][0]["rate"][:3] for x in d._run_log[-1]["endpoint_details"]] + [text(d._results_card)])
+say(rates=rates)
+""")
+    (*first, bar), (*second, _bar) = out["rates"]
+    assert first == ["200", "200"] and second == ["400", "400"] and "20.0% of 200 G line rate" in bar
+
+
 @pytest.mark.parametrize("slow", ["A", "B"])
 def test_each_address_goes_to_the_server_of_its_card(slow):
     """All addresses were set on one server when two have cards of one name:
@@ -83,15 +98,33 @@ say(left=[set_on(A), set_on(B)], removes=[len(s.did("test_ifaces/cleanup")) for 
     assert "removed" in out["status"]
 
 
-def test_addresses_to_keep_stay():
-    out = run_rdma(PREFLIGHT + """
-no_addresses(); d = blast()
+@pytest.mark.parametrize("window", ["blast()", 'topology("A mlx5_0", "B mlx5_0")'], ids=["blast", "topology"])
+def test_addresses_to_keep_stay(window):
+    out = run_rdma(PREFLIGHT + f"""
+no_addresses(); d = {window}
 def keep(p):
     wait(lambda: all(fields(p)) and fields(p)); press(p, "_apply_btn"); p._keep_check.setChecked(True); p.accept()
-modal("RdmaPreflightDialog", keep); d._on_preflight_clicked(); d.close(); pump(.3)
+modal("RdmaPreflightDialog", keep); d._on_preflight_clicked(); say(status=text(d._status_label)); d.close(); pump(.3)
 say(on=[len(set_on(A)), len(set_on(B))])
 """)
-    assert out["on"] == [1, 1]
+    assert out["on"] == [1, 1] and "Keep is on: they stay until you remove them" in out["status"]
+
+
+def test_the_address_of_a_card_and_the_field_for_another_one_are_in_one_row():
+    """A card that has an address gets no proposal, and the row says why."""
+    out = run_rdma(PREFLIGHT + """
+p = preflight(("Server", A, "mlx5_0"), ("Client", B, "mlx5_1")); t = p._probe_table
+names = [t.horizontalHeaderItem(c).text() for c in range(t.columnCount())]
+def cell(r, name):
+    c = names.index(name); x = t.cellWidget(r, c); return (x.text() if isinstance(x, QLineEdit) else text(x)) if x else t.item(r, c) and t.item(r, c).text()
+say(rows=[{n: cell(r, n) for n in names} for r in (0, 1)])
+""")
+    server, client = out["rows"]
+    assert server["Iface"] == "ens1f0np0" and client["Iface"] == "ens1f1np1"
+    assert server["Existing IPs"] == "192.0.2.10/24" and client["Existing IPs"] == "192.0.3.20/24"
+    assert server["RoCE v2 GIDs"] == "1: fe80::1, 3: 192.0.2.10"
+    assert server["Test CIDR"] == client["Test CIDR"] == ""
+    assert server["Notes"] == "already has IPv4 (192.0.2.10/24); leave empty to skip"
 
 
 def test_a_network_in_use_is_shown_and_asked_about():

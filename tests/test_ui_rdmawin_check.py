@@ -253,6 +253,46 @@ say(seen=seen[0], asked=len(A.did("test_ifaces/validate")))
     assert "IP missing" not in out["preflight"] and out["asked"] == 0
 
 
+DOWN = """
+one_subnet(); A.cards["mlx5_2"] = dict(A.cards["mlx5_1"], iface="ens1f2np2", state="DOWN")
+d = topology("A mlx5_0", "A mlx5_1, A mlx5_2", shape="fan_in")
+"""
+NO_ANSWER = """
+d = WINDOW; A.wrong["/api/rdma/probe"] = 500, {"error": "no sysfs"}
+"""
+
+
+@pytest.mark.parametrize("opened, title, words, runs", [
+    (DOWN, "Port is not ACTIVE", "mlx5_2 on client is DOWN", 4),
+    (NO_ANSWER.replace("WINDOW", "one_server()"), "Endpoint probe failed", "server: no sysfs", 2),
+    (NO_ANSWER.replace("WINDOW", 'topology("A mlx5_0", "A mlx5_1")'), "Endpoint probe failed", "server: no sysfs", 2),
+], ids=["port of the second pair", "no answer, blast", "no answer, topology"])
+def test_what_netgen_can_not_repair_is_told_before_the_start(opened, title, words, runs):
+    """Of all pairs, not of the first one only. The user can start all the same."""
+    out = run_rdma(BEGIN + opened + """
+seen = []
+def look(p): seen.append([p.windowTitle(), " ".join(text(x) for x in p.findChildren(QLabel)), [b.text() for b in p.findChildren(QPushButton)], len(starts())]); p._on_continue()
+modal("_StartBlockerConfirmDialog", look); d._start_btn.click(); wait(lambda: d._run_log)
+say(seen=seen, starts=len(starts()), set=set_by(A))
+""")
+    (said, body, buttons, before), = out["seen"]
+    assert said == title and words in body and before == 0
+    assert "Apply && Start" not in buttons and "Open Pre-flight…" in buttons
+    assert out["starts"] == runs and out["set"] == []
+
+
+def test_a_card_gets_one_address_however_often_it_is_in_the_test():
+    """With itself, and with another card."""
+    out = run_rdma(BEGIN + """
+give(A, "mlx5_0"); give(A, "mlx5_1"); d = topology("A mlx5_0", "A mlx5_0, A mlx5_1", shape="fan_in"); start(d)
+say(set=set_by(A), over=sorted(over()), status=text(d._status_label))
+""")
+    assert out["set"] == [["ens1f0np0", "10.42.0.1/24"], ["ens1f1np1", "10.43.0.1/24"]]
+    assert out["over"] == [["client", "mlx5_0", "10.42.0.1"], ["client", "mlx5_1", "10.43.0.1"]] + [
+        ["server", "mlx5_0", "10.42.0.1"]] * 2
+    assert out["status"] == "Finished."
+
+
 def test_an_error_of_the_check_is_no_network_in_use():
     out = run_rdma(BEGIN + """
 one_subnet(); d = one_server(); wait(lambda: d._card("server") in d._probes)

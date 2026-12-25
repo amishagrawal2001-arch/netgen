@@ -7,7 +7,7 @@ import pytest
 
 from utils.rdma_report import build_html_report
 from utils.rdma_perf import _format_rc_error
-from utils.rdma_results import settings_used, summarize, why_failed, worker_row
+from utils.rdma_results import add_up, settings_used, summarize, why_failed, worker_row
 
 
 def report(**run):
@@ -104,6 +104,18 @@ def test_the_p99_of_several_workers_is_the_worst(p99, worst):
     """An average of 99th percentiles is not one."""
     rows = [{"state": "done", "lat_avg_us": 5.0, "lat_p99_us": p} for p in p99]
     assert summarize([rows], "workers")["lat_p99_us"] == worst
+
+
+def test_the_total_has_the_values_of_all_workers():
+    """The window had those of the first worker only."""
+    rows = [bw(40.0, msgrate_mpps=.25, iters=100), bw(20.0, msgrate_mpps=.5, iters=200)]
+    out = summarize([rows], "workers")
+    assert (out["bw_avg_gbps"], out["msgrate_avg_mpps"], out["iters_sum"]) == (60.0, .75, 300)
+    assert [add_up(rows)[name] for name in ("bw_gbps", "msgrate_mpps", "iters")] == [60.0, .75, 300]
+    rows = [{"state": "done", "lat_avg_us": avg, "lat_min_us": low, "lat_max_us": high}
+            for avg, low, high in ((2.0, 1.5, 5.0), (4.0, 1.0, 7.0), (9.0, 3.0, 50.0))]
+    for out in (summarize([rows], "workers"), add_up(rows)):
+        assert (out["lat_avg_us"], out["lat_min_us"], out["lat_max_us"]) == (5.0, 1.0, 50.0)
 
 
 def test_an_iteration_with_a_failed_pair_does_not_lower_the_average():

@@ -136,20 +136,23 @@ def test_a_list_of_cpus_is_short():
 
 def test_run_all_in_the_topology_window():
     out = run_rdma(LATENCY + """
-A.lasts = B.lasts = .02; A.result = B.result = lambda job: latency(job) if job["test"].endswith("_lat") else {"final_bw_avg_gbps": 40.0}
+A.lasts = B.lasts = .02
+A.result = B.result = lambda job: latency(job) if job["test"].endswith("_lat") else "Couldn't connect" if job["test"] == "write_bw" else {"final_bw_avg_gbps": 40.0}
 d = topology("A mlx5_0", "B mlx5_0"); d._parallel_workers_spin.setValue(2); d._msg_size_spin.setValue(8192); d._tx_depth_spin.setValue(99)
 test_type(d, "send_lat"); d._sweep_sizes_check.setChecked(True); test_type(d, "send_lat")
 said = []; real = d._set_status_neutral
 d._set_status_neutral = lambda t: (said.append(t), real(t))
 d._run_all_check.setChecked(True); d._start_btn.click(); off = [d._test_combo.isEnabled(), d._run_all_check.isEnabled()]
 wait(lambda: d._start_btn.isEnabled(), 25)
-say(off=off, on=[d._test_combo.isEnabled(), d._run_all_check.isEnabled()], tests=[e["test"] for e in d._run_log], said=said,
+say(off=off, on=[d._test_combo.isEnabled(), d._run_all_check.isEnabled()], tests=[e["test"] for e in d._run_log], said=said, states=[e["state"] for e in d._run_log],
     sent={s["test"]: [s["msg_size"], s["tx_depth"], s.get("sweep_sizes", False)] for s in starts()}, runs=len(starts()),
     after=[x.value() for x in (d._msg_size_spin, d._parallel_workers_spin, d._tx_depth_spin)])
 """)
     assert out["off"] == [False, False] and out["on"] == [True, True]
     assert len(out["tests"]) == len(set(out["tests"])) == 6
+    assert out["states"] == ["done", "failed"] + ["done"] * 4
     assert any(t.startswith("Test 1 of 6 done") for t in out["said"])
+    assert any("Next: send_lat, with small messages and one worker" in t for t in out["said"])
     for test, sent in out["sent"].items():
         assert sent == ([2, 2, True] if test.endswith("_lat") else [8192, 99, False]), test
     assert out["runs"] == 2 * (3 * 2 + 3 * 1)
@@ -169,6 +172,18 @@ say(more=len(starts()) - n, runs=len(d._run_log), start=d._start_btn.isEnabled()
 
 
 @both
+def test_stop_between_two_iterations_starts_no_other_one(window):
+    """What was measured before stays, and is not taken for the whole run."""
+    out = run_rdma(f"""
+rdma_run.RdmaRunWindow.PAUSE_MS = 400; A.lasts = B.lasts = .02
+d = {window}; d._iterations_spin.setValue(3); d._start_btn.click(); wait(lambda: d._iterations and not running()); n = len(starts())
+d._stop_btn.click(); pump(.7); say(more=len(starts()) - n, runs=len(d._run_log), start=d._start_btn.isEnabled(), bar=text(d._results_card))
+""")
+    assert out["more"] == 0 and out["runs"] == 1 and out["start"]
+    assert "40.00 Gbps" in out["bar"] and "Stopped after 1 of 3 iterations" in out["bar"]
+
+
+@both
 def test_the_report_is_written_to_a_file(window):
     out = run_rdma(f"""
 d = {window}; before = d._export_btn.isEnabled(); d._start_btn.click(); wait(lambda: d._run_log); pump(.1)
@@ -178,13 +193,16 @@ d._export_btn.click(); say(page=open(TMP + "/r.html").read(), status=text(d._sta
     assert "40.00" in out["page"] and "send_bw" in out["page"] and "r.html" in out["status"]
 
 
-def test_the_progress_has_the_time_and_goes_away():
-    out = run_rdma("""
-A.lasts = B.lasts = 1.3; d = blast(); d._duration_spin.setValue(4); d._start_btn.click(); wait(lambda: len(running()) == 2); pump(1.15)
+@both
+def test_the_progress_has_the_time_and_goes_away(window):
+    out = run_rdma(f"""
+A.lasts = B.lasts = 1.3; d = {window}; d._duration_spin.setValue(4); d._start_btn.click(); wait(lambda: len(running()) == 2); pump(1.15)
 say(during=d._progress_label.text(), bar=d._progress_bar.value(), shown=d._progress_widget.isVisibleTo(d)); wait(lambda: d._run_log); pump(.1)
-say(after=d._progress_widget.isVisibleTo(d))
+say(after=d._progress_widget.isVisibleTo(d)); d._start_btn.click(); wait(lambda: d._progress_widget.isVisibleTo(d)); d._stop_btn.click(); pump(.2)
+say(stopped=d._progress_widget.isVisibleTo(d))
 """)
-    assert "1s / 4s" in out["during"] and out["bar"] == 25 and out["shown"] and not out["after"]
+    assert "1s / 4s" in out["during"] and out["bar"] == 25 and out["shown"]
+    assert not out["after"] and not out["stopped"]
 
 
 def test_two_servers_run_without_an_answer_to_the_check():
