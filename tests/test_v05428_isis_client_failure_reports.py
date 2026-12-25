@@ -124,6 +124,11 @@ class _Env:
         self.app.processEvents()
         return until()
 
+    def answered(self):
+        """Wait until the server has answered a Delete, and that is told."""
+        from utils import devices_tab_background as background
+        assert self.spin(lambda: not background.busy())
+
 
 @pytest.fixture
 def env(qapp, monkeypatch):
@@ -175,6 +180,7 @@ def env(qapp, monkeypatch):
     e.boxes.clear()
     yield e
     # No worker may outlive the monkeypatched requests.
+    e.answered()
     e.spin(lambda: not e.tab.device_db_snapshot.is_fetching())
     for attr in ("bgp", "ospf", "isis"):
         getattr(e.tab, f"stop_{attr}_monitoring")()
@@ -187,6 +193,7 @@ def _delete_selected(env):
     env.tab.update_isis_table()
     env.tab.isis_table.selectRow(0)
     env.tab.isis_handler.prompt_delete_isis()
+    env.answered()
 
 
 def _marked(device):
@@ -1130,6 +1137,7 @@ def _delete_rows(env, *families):
     for family in families:
         table.selectRow(shown.index(family))
     env.tab.isis_handler.prompt_delete_isis()
+    env.answered()
     table.clearSelection()
 
 

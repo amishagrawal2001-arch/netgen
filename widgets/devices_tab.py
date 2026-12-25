@@ -27,6 +27,7 @@ from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
 from utils.devices_tab_isis import ISISHandler
 from utils.devices_tab_dhcp import DHCPHandler
 from utils.devices_tab_vxlan import VXLANHandler
+from utils.devices_tab_background import in_background, tell, wait_for_turn
 from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
 from utils.server_errors import (
@@ -91,6 +92,7 @@ class DeviceOperationWorker(QThread):
         for row, device_name, device_info in self.devices_data:
             if self._should_stop:
                 break
+            wait_for_turn([device_info])
             former_status = device_info.get("Status")
             if former_status in ("Starting", "Stopping"):
                 former_status = "Stopped"
@@ -408,6 +410,7 @@ class DeviceRemoveWorker(QThread):
     def run(self):
         answers, silent = [], {}
         for server_url, device_info, device_id, device_name in self._jobs:
+            wait_for_turn([device_info])
             problem = silent.get(server_url)
             if problem is None:
                 try:
@@ -521,6 +524,7 @@ class MultiDeviceApplyWorker(QThread):
             
             try:
                 self.progress.emit(device_name, "Applying...")
+                wait_for_turn([device_info])
                 
                 # Apply device to server
                 with lock:
@@ -2956,7 +2960,6 @@ class DevicesTab(QWidget):
             QMessageBox.critical(self, "No Server", "No server selected.")
             return
 
-        devices_to_apply = []
         selected_devices = {}       # by _device_in_row()
         
         # PRIORITY 1: Check if rows are selected in the VXLAN table
@@ -2974,38 +2977,7 @@ class DevicesTab(QWidget):
                 key = self._device_in_row(row)
                 selected_devices[key] = self._find_device(key)
         
-        # Find the devices in all_devices that have VXLAN config
-        if selected_devices:
-            # Apply only to selected devices
-            for device in filter(None, selected_devices.values()):
-                vxlan_config = device.get("vxlan_config", {})
-                # If local config is empty, try to load from database
-                if not vxlan_config or (isinstance(vxlan_config, dict) and len(vxlan_config) == 0):
-                    device_id = device.get("device_id")
-                    if device_id:
-                        try:
-                            import requests
-                            own_server = self._server_of(device)
-                            if own_server:
-                                response = requests.get(f"{own_server}/api/device/database/devices/{device_id}", timeout=5)
-                                if response.status_code == 200:
-                                    db_device_data = response.json()
-                                    db_vxlan = db_device_data.get("vxlan_config", {})
-                                    if isinstance(db_vxlan, str):
-                                        import json
-                                        try:
-                                            db_vxlan = json.loads(db_vxlan)
-                                        except Exception:
-                                            db_vxlan = {}
-                                    if db_vxlan and (isinstance(db_vxlan, dict) and len(db_vxlan) > 0):
-                                        device["vxlan_config"] = db_vxlan
-                                        vxlan_config = db_vxlan
-                                        logger.info(f"Loaded VXLAN config from database for {device.get('Device Name')}")
-                        except Exception as db_load_exc:
-                            logger.error(f"Failed to load VXLAN config from database: {db_load_exc}")
-                if vxlan_config:
-                    devices_to_apply.append(device)
-        else:
+        if not selected_devices:
             # If no devices selected in either table, show message asking to select
             QMessageBox.information(
                 self,
@@ -3016,7 +2988,45 @@ class DevicesTab(QWidget):
                 "2. Select row(s) in the Devices table"
             )
             return
-        
+
+        devices = [device for device in selected_devices.values() if device]
+        # Without a config here, its server may have one
+        to_read = [(own_server, device["device_id"]) for device in devices
+                   if not device.get("vxlan_config") and device.get("device_id")
+                   and (own_server := self._server_of(device))]
+        if not to_read:
+            self._apply_vxlan_of(devices, server_url)
+            return
+
+        def read():
+            """In a thread: {device id: the VXLAN config in its server's database}."""
+            saved = {}
+            for own_server, device_id in to_read:
+                try:
+                    response = requests.get(f"{own_server}/api/device/database/devices/{device_id}", timeout=5)
+                    config = response.json().get("vxlan_config") if response.status_code == 200 else None
+                    saved[device_id] = json.loads(config) if config and isinstance(config, str) else config
+                except Exception as db_load_exc:
+                    logger.error(f"Failed to load VXLAN config from database: {db_load_exc}")
+            return saved
+
+        def ready(saved, _error):
+            self.apply_vxlan_button.setEnabled(True)
+            # Not those that were removed meanwhile
+            devices = [device for device in map(self._find_device, selected_devices) if device]
+            for device in devices:
+                config = (saved or {}).get(device.get("device_id"))
+                if config and isinstance(config, dict) and not device.get("vxlan_config"):
+                    device["vxlan_config"] = config
+                    logger.info(f"Loaded VXLAN config from database for {device.get('Device Name')}")
+            return lambda: self._apply_vxlan_of(devices, server_url)
+
+        self.apply_vxlan_button.setEnabled(False)
+        in_background(self, read, ready, doing="Reading the VXLAN configuration from the server…")
+
+    def _apply_vxlan_of(self, devices, server_url):
+        """Apply VXLAN to those of `devices` that have a config, once the user agreed."""
+        devices_to_apply = [device for device in devices if device.get("vxlan_config")]
         if not devices_to_apply:
             QMessageBox.information(self, "No VXLAN Configuration", 
                                   "No devices with VXLAN configuration found to apply.\n\n"
@@ -11649,6 +11659,7 @@ class DevicesTab(QWidget):
                 _ok = 0
                 _failures = []
                 for _j in self._jobs:
+                    wait_for_turn([_j["payload"]])
                     try:
                         # v0.5.428: 10 s to connect, more to answer: a Start
                         # may have to create the container first.

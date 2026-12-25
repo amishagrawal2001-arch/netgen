@@ -68,6 +68,8 @@ class Proto:
         env.results.clear()
         env.posts.clear()
         getattr(env.tab, f"{what}_{self.slug}_button").click()
+        if what == "delete":
+            env.answered()
 
     def delete(self, env, row=0):
         self.rows(env)

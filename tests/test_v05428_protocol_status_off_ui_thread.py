@@ -528,7 +528,7 @@ def test_protocol_start_stop_rerenders_from_a_post_write_fetch():
     ("widgets/devices_tab.py", "_on_device_apply_finished", None),
     ("widgets/devices_tab.py", "_on_multi_device_apply_finished", None),
     ("widgets/devices_tab.py", "_on_vxlan_apply_finished", "refresh_vxlan_table"),
-    ("utils/devices_tab_vxlan.py", "delete_selected_vxlan_tunnels", "refresh_vxlan_table"),
+    ("utils/devices_tab_vxlan.py", "_tell_tunnels_deleted", "refresh_vxlan_table"),
 ])
 def test_server_write_completions_invalidate_before_rendering(rel, name, render):
     try:
@@ -545,7 +545,7 @@ def test_server_write_completions_invalidate_before_rendering(rel, name, render)
 @pytest.mark.parametrize("rel,name,call", [
     ("utils/devices_tab_bgp.py", "_on_bgp_apply_finished", 'refresh_after_write("bgp", self.update_bgp_table)'),
     ("utils/devices_tab_isis.py", "_on_isis_apply_finished", 'refresh_after_write("isis", self.update_isis_table)'),
-    ("utils/devices_tab_vxlan.py", "delete_selected_vxlan_tunnels", 'refresh_after_write("vxlan", self.refresh_vxlan_table)'),
+    ("utils/devices_tab_vxlan.py", "_tell_tunnels_deleted", 'refresh_after_write("vxlan", self.refresh_vxlan_table)'),
     ("widgets/devices_tab.py", "_on_device_apply_finished",
      'refresh_after_write("vxlan", self.vxlan_handler.refresh_vxlan_table)'),
 ])

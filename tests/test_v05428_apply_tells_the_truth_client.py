@@ -393,6 +393,7 @@ def _delete(env, monkeypatch, slug, rows=None):  # noqa: F811
     for row in range(table.rowCount()) if rows is None else rows:
         table.selectRow(row)
     getattr(getattr(env.tab, f"{slug}_handler"), f"prompt_delete_{slug}")()
+    env.answered()
     return questions
 
 

@@ -224,6 +224,8 @@ def test_delete_last_af_fires_full_cleanup(qapp):
     with patch.object(m.QMessageBox, "question",
                       return_value=m.QMessageBox.Yes), \
          patch.object(m.QMessageBox, "information"), \
+         patch("utils.devices_tab_bgp.in_background",      # the parent is a mock
+               lambda window, work, then, **kw: then(work(), None)()), \
          patch.object(m.requests, "post") as post_mock:
         post_mock.return_value.status_code = 200
         handler.prompt_delete_ospf()

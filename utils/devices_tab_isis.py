@@ -16,6 +16,7 @@ import time
 
 from utils.device_db_snapshot import FRESH_SEC, PENDING
 from utils.devices_tab_bgp import agrees_to_all, delete_rows, selected_families
+from utils.devices_tab_background import wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
@@ -416,36 +417,7 @@ class ISISHandler:
         if reply != QMessageBox.Yes:
             return
 
-        # What the server did decides what the user is told below. Pre-fix
-        # (v0.5.428) a failed cleanup was only logged and the user still read
-        # "marked for removal, click Apply", with IS-IS left running.
-        outcome, reason = "local", ""
-        device_id = device_info.get("device_id")
-        server_url = self._isis_server_url(device_info, self.parent.get_server_url(silent=True))
-        if device_id and server_url:
-            try:
-                response = requests.post(f"{server_url}/api/isis/cleanup",
-                                         json={"device_id": device_id},
-                                         timeout=10)
-                if response.status_code == 200:
-                    outcome = "removed"
-                    logger.info(f"ISIS configuration removed from server for {device_name}")
-                elif response.status_code == 404:
-                    outcome = "gone"
-                    logger.info(f"ISIS cleanup: {device_name} is already gone from the server")
-                else:
-                    outcome, reason = "failed", response_reason(response)
-                    logger.error(f"Server ISIS cleanup failed for {device_name} "
-                                 f"(HTTP {response.status_code}): {response.text[:500]}")
-            except Exception as e:
-                outcome, reason = "failed", request_error_reason(e)
-                logger.warning(f"Error removing ISIS from server for {device_name}: {e}")
-        else:
-            logger.warning("No server URL available, marking ISIS configuration for removal locally only")
-
         marker = {"_marked_for_removal": True}
-        if outcome in ("removed", "gone"):
-            marker["_removed_at"] = time.time()     # see keep_unapplied_isis
         if isinstance(device_info["protocols"], dict):
             device_info["protocols"]["IS-IS"] = marker
         else:
@@ -459,12 +431,51 @@ class ISISHandler:
         if hasattr(self.parent.main_window, "save_session"):
             self.parent.main_window.save_session()
 
+        device_id = device_info.get("device_id")
+        server_url = self._isis_server_url(device_info, self.parent.get_server_url(silent=True))
+        if not (device_id and server_url):
+            logger.warning("No server URL available, marked ISIS configuration for removal locally only")
+            self._tell_isis_deleted(device_info, box, "local", "")
+            return
+        return (device_id, lambda: self._ask_server_to_remove_isis(server_url, device_id),
+                lambda outcome, reason: self._tell_isis_deleted(
+                    self.parent._find_device(device_id) or device_info, box, outcome, reason))
+
+    @staticmethod
+    def _ask_server_to_remove_isis(server_url, device_id):
+        """In a thread. ("removed", ""), ("gone", "") when the server no longer
+        has the device, or ("failed", why)."""
+        try:
+            response = requests.post(f"{server_url}/api/isis/cleanup",
+                                     json={"device_id": device_id}, timeout=10)
+        except Exception as e:
+            logger.warning(f"Error removing ISIS from server for {device_id}: {e}")
+            return "failed", request_error_reason(e)
+        if response.status_code == 200:
+            return "removed", ""
+        if response.status_code == 404:
+            return "gone", ""
+        logger.error(f"Server ISIS cleanup failed for {device_id} "
+                     f"(HTTP {response.status_code}): {response.text[:500]}")
+        return "failed", response_reason(response)
+
+    def _tell_isis_deleted(self, device_info, box, outcome, reason):
+        """Say what the server did about a Delete."""
+        device_name = device_info.get("Device Name", "")
+        # None: it was added again while the server was asked
+        marker = self._isis_removal_marker(device_info)
+        if marker is not None and outcome in ("removed", "gone"):
+            marker["_removed_at"] = time.time()     # see keep_unapplied_isis
+            if hasattr(self.parent.main_window, "save_session"):
+                self.parent.main_window.save_session()
+
         if outcome == "failed":
             box.warning(
                 self.parent, "IS-IS Not Removed from Server",
                 f"Could not remove IS-IS for '{device_name}' from the server:\n{reason}\n\n"
-                f"IS-IS may still be running there. It is marked for removal: "
-                f"click 'Apply ISIS Configuration' to try again.")
+                f"IS-IS may still be running there."
+                + (" It is marked for removal: click 'Apply ISIS Configuration' to try again."
+                   if marker else ""))
         elif outcome == "local":
             missing_tg = self._isis_missing_tg(device_info)
             if missing_tg:
@@ -482,8 +493,9 @@ class ISISHandler:
                     else "is already gone from the server")
             box.information(
                 self.parent, "ISIS Configuration Removed from Server",
-                f"IS-IS for '{device_name}' {done}.\n\n"
-                f"Click 'Apply ISIS Configuration' to finish removing it from this client.")
+                f"IS-IS for '{device_name}' {done}."
+                + ("\n\nClick 'Apply ISIS Configuration' to finish removing it from this client."
+                   if marker else ""))
 
 
     # Servers before v0.5.428 store the second one, and a reload brings it.
@@ -976,6 +988,7 @@ class ISISHandler:
         """Run the ISIS-apply HTTP calls; return
         `{"results": [...], "success_count": N, "failed_count": N}`.
         Safe to call from a QThread.run()."""
+        wait_for_turn(devices)
         results = []
         success_count = 0
         failed_count = 0
@@ -1061,6 +1074,7 @@ class ISISHandler:
         the main thread. If concurrency ever becomes an issue
         this'd need moving to `_on_isis_apply_finished`.
         """
+        wait_for_turn(devices)
         results = []
         success_count = 0
         failed_count = 0

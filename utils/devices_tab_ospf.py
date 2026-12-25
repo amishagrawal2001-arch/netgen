@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QIcon
+import copy
 import requests
 import logging
 
@@ -21,6 +22,7 @@ from utils.devices_tab_bgp import (
     list_removed_families, protocol_applied, protocol_config, real_config, remove_protocol_from_devices,
     say_already_marked, say_marked_for_removal, selected_families, show_apply_results, split_apply,
     store_protocol_config)
+from utils.devices_tab_background import in_background, wait_for_turn
 from utils.devices_tab_rows import device_cell, device_key, keeps_view, select_again
 from utils.pending_apply import edits, ospf_edited
 from utils.server_errors import (
@@ -1235,7 +1237,7 @@ class OSPFHandler:
         if reply != QMessageBox.Yes:
             return
 
-        delete_protocol(self.parent, "OSPF", device_info, self.update_ospf_table, box)
+        return delete_protocol(self.parent, "OSPF", device_info, self.update_ospf_table, box)
     
     def on_p2p_checkbox_changed(self, checkbox, state):
         """Handle P2P checkbox state change."""
@@ -2275,6 +2277,7 @@ class OSPFHandler:
                     logger.error(f"Failed to apply OSPF for {device_name}: {reason}")
                 
                 # Handle OSPF application
+                wait_for_turn(self.devices_to_apply_ospf)
                 for device_info in self.devices_to_apply_ospf:
                     device_name = device_info.get("Device Name", "Unknown")
                     device_id = device_info.get("device_id")
@@ -2502,42 +2505,42 @@ class OSPFHandler:
 
         show_apply_results(self.parent, "OSPF", results["applied"], results["removed"])
 
-        # CRITICAL: Defer database reload and table update to prevent UI blocking
-        # Use QTimer to defer these operations to next event loop iteration
         from PyQt5.QtCore import QTimer
         import time
-        
-        def deferred_reload_and_update():
-            """Defer database reload and table update to prevent UI blocking."""
+
+        # The saved config is read only for those, and only the address
+        # families that were applied. The database still has the old values of
+        # everything else, so changes that are not applied yet were lost. Nor for
+        # one that was edited while the Apply ran.
+        applied_devices = [(device, families, copy.deepcopy(protocol_config(device, "OSPF")))
+                           for device, families, edits_sent
+                           in results["applied"]["devices"] if edits(device) == edits_sent]
+        to_read = []
+        for device, _families, _config in applied_devices:
+            server_url = self.parent.isis_handler._isis_server_url(
+                device, self.parent.get_server_url(silent=True))
+            if device.get("device_id") and server_url:
+                to_read.append((server_url, device["device_id"]))
+
+        def read():
+            """In a thread: {device id: the OSPF config in its server's database}."""
+            saved = {}
+            for server_url, device_id in to_read:
+                try:
+                    response = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=5)
+                    if response.status_code == 200:
+                        saved[device_id] = real_config(protocol_config(response.json(), "OSPF"))
+                except Exception as e:
+                    logger.warning(f"[OSPF APPLY] Warning: Could not reload device data for {device_id} from API: {e}")
+            return saved
+
+        def store_and_update(saved, _error):
             try:
-                # Update OSPF table to reflect any changes
-                # IMPORTANT: After applying to server, the server saves to database
-                # We need to reload device data from database to get the latest saved config
-                # But first, ensure our in-memory device data is updated with what we just applied
-                # Then refresh the table which reads from all_devices
-                
-                # Reload device data from database for devices that were successfully applied
-                # This ensures we have the latest config that the server saved
-                # Use API endpoint instead of direct database access (client can't access server database file)
-                # v0.5.428: only for those, and only the address families that were
-                # applied. The database still has the old values of everything else,
-                # so changes that are not applied yet were lost. Nor for one that
-                # was edited while the Apply ran.
-                applied_devices = [(device, families) for device, families, edits_sent
-                                   in results["applied"]["devices"] if edits(device) == edits_sent]
-                for device, families in applied_devices:
-                    device_id = device.get("device_id")
-                    server_url = self.parent.isis_handler._isis_server_url(
-                        device, self.parent.get_server_url(silent=True))
-                    if not device_id or not server_url:
-                        continue
-                    try:
-                        response = requests.get(f"{server_url}/api/device/database/devices/{device_id}", timeout=5)
-                        db_ospf_config = (real_config(protocol_config(response.json(), "OSPF"))
-                                          if response.status_code == 200 else {})
-                    except Exception as e:
-                        logger.warning(f"[OSPF APPLY] Warning: Could not reload device data for {device_id} from API: {e}")
-                        continue
+                # Nor for one that was edited while its config was read
+                still_applied = [(device, families) for device, families, config
+                                 in applied_devices if protocol_config(device, "OSPF") == config]
+                for device, families in still_applied:
+                    db_ospf_config = (saved or {}).get(device.get("device_id"))
                     # Not when OSPF was deleted meanwhile
                     local = protocol_config(device, "OSPF")
                     if db_ospf_config and real_config(local):
@@ -2551,7 +2554,7 @@ class OSPFHandler:
                 # This prevents the periodic check from reloading stale data immediately after apply
                 current_time = time.time()
                 
-                for device, families in applied_devices:
+                for device, families in still_applied:
                     # Clear both flags - edits are now applied
                     device.pop("_ospf_just_edited", None)
                     protocol_applied(device, "OSPF", families)
@@ -2597,8 +2600,7 @@ class OSPFHandler:
             except Exception as e:
                 logger.error(f"[OSPF APPLY ERROR] Error in deferred reload and update: {e}")
         
-        # Defer to next event loop iteration to prevent UI blocking
-        QTimer.singleShot(0, deferred_reload_and_update)
+        in_background(self.parent, read, store_and_update)
 
     @staticmethod
     def _merge_applied_ospf(local, saved, families):

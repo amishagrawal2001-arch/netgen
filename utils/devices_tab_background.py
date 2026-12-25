@@ -31,14 +31,29 @@ class _Worker(QThread):
 
 
 _running = []
+_turns = {}         # {device id: an Event, set when its last request is over}
 
 
-def in_background(window, work, then, doing="", closed=None):
+def in_background(window, work, then, doing="", closed=None, devices=()):
     """work() runs in a thread, then ``then(answer, error)`` in the window's
     thread. If `window` (the Devices tab or a dialog) was closed meanwhile,
     ``closed(answer, error)`` instead: it must not touch the window.
-    `doing` is shown in the status bar until then."""
-    worker, gone = keep(_Worker(work)), []
+    `doing` is shown in the status bar until then.
+
+    `devices`: ids of the devices that work() changes on a server. What asks
+    for the same ones later waits: see wait_for_turn(). A message box waits for
+    a click, so then() returns a function that shows it: it is called when the
+    others can go on."""
+    turn = threading.Event()
+    before = {_turns.get(device): None for device in devices}
+    _turns.update(dict.fromkeys(devices, turn))
+
+    def in_turn():
+        for earlier in filter(None, before):
+            earlier.wait()
+        return work()
+
+    worker, gone = keep(_Worker(in_turn)), []
     if isinstance(window, QDialog):
         window.finished.connect(lambda _result: gone.append(True))
     main_window = getattr(window, "main_window", None)
@@ -49,16 +64,33 @@ def in_background(window, work, then, doing="", closed=None):
         _running.remove(worker)
         if doing:
             _forget(window, doing)
-        if gone or sip.isdeleted(window) or getattr(main_window, "_is_closing", False):
-            if closed is not None:
-                closed(answer, error)
-            return
-        then(answer, error)
+        try:
+            if gone or sip.isdeleted(window) or getattr(main_window, "_is_closing", False):
+                then_say = closed(answer, error) if closed is not None else None
+            else:
+                then_say = then(answer, error)
+        finally:
+            turn.set()
+            for device in devices:
+                if _turns.get(device) is turn:
+                    del _turns[device]
+        if callable(then_say):
+            then_say()
 
     worker.answered.connect(answered)
     _running.append(worker)
     worker.start()
     return worker
+
+
+def wait_for_turn(devices):
+    """In a thread, before a server is asked to change these devices (dicts):
+    wait until what in_background() asks for them is done. A Delete that is
+    still under way would take away again what an Apply after it brings."""
+    for device in devices:
+        turn = _turns.get(device.get("device_id"))
+        if turn is not None:
+            turn.wait()
 
 
 def busy():
