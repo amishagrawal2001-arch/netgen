@@ -200,6 +200,14 @@ class RxRegistry:
             return None
         return handle.latest()
 
+    def counts_for(self, stream_id: str) -> bool:
+        """Whether a worker counts for the stream, also before it has said
+        its first count."""
+        with self._lock:
+            handle = self._handles.get(stream_id)
+        return handle is self._SPAWNING or (
+            handle is not None and not handle.has_died())
+
     def has_died(self, stream_id: str) -> bool:
         """Whether the worker of the stream is gone without a summary."""
         with self._lock:

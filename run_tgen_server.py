@@ -2544,6 +2544,22 @@ def stream_stats():
             # returns the existing shape. Log once per failure mode.
             logging.warning(f"[STATS] rx_worker fold failed: {_rxe}")
 
+        # The packets are numbered, so the kernel's receiver knows what is
+        # missing, whatever the age of the two counts. Not when a DPDK receiver
+        # counts: the kernel can miss packets that this one gets.
+        try:
+            from utils.dpdk_rx_manager import registry as _rx_registry
+            _tracked = {(s["interface"], s["stream_id"]): s
+                        for s in stream_tracker.get_stream_stats()}
+            for s in active_streams:
+                seen = _tracked.get((s["interface"], s["stream_id"]))
+                if (seen and s["status"] == "Running" and s.get("rx_engine") != "dpdk"
+                        and not _rx_registry().counts_for(s["stream_id"])):
+                    s["seq_expected"] = seen["seq_expected"]
+                    s["seq_missing"] = seen["seq_missing"]
+        except Exception as _seqe:
+            logging.warning(f"[STATS] missing packets not known: {_seqe}")
+
         # v0.5.114: switch-cap detector. When the stream's
         # TX is firing but the RX iface's kernel counter is
         # flat, the wire is dropping frames — switch storm-

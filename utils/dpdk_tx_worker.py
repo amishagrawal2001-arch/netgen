@@ -605,6 +605,7 @@ def run_stream(
             delta = max(tx_abs - current, 0)
             if delta:
                 tracker.update_tx_by_id(interface, stream_id, count=delta)
+            tracker.worker_dropped(interface, stream_id, int(m.group(3)))
             LOG.debug("[dpdk] STAT: stream=%s tx_abs=%s current=%s delta=%s",
                       stream_id, tx_abs, current, delta)
             return
