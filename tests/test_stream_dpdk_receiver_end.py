@@ -149,6 +149,22 @@ def test_a_receiver_that_dies_keeps_its_last_count(lab):
     assert lab.shown("a") == (1500, 1000, "dpdk", "Stopped")
 
 
+def test_the_kernel_goes_on_counting_when_the_receiver_dies(lab):
+    """The count of the dead receiver looked like packets that were lost."""
+    lab.start("a", summary=False)
+    row = server.stream_tracker.find_stream_by_id("ngt0", "a")
+    row["rx_count"] = 1400
+    server._save_stream_counts()
+    assert lab.shown("a")[1:3] == (1000, "dpdk"), "it counts, so its count is shown"
+    os.kill(manager.registry().list()[0]["pid"], signal.SIGKILL)
+    lab.wait(lambda: manager.registry().has_died("a"))
+    server._save_stream_counts()
+    assert lab.shown("a") == (1500, 1400, "scapy", "Running")
+    row["rx_count"] = 1450
+    lab.stop("a")
+    assert lab.shown("a") == (1500, 1450, "scapy", "Stopped")
+
+
 def test_two_threads_that_end_a_stream_keep_its_count(lab):
     """Its own, and one that has waited for it long enough. The second did not
     find the receiver any more, and wrote the 0 of the kernel."""

@@ -130,6 +130,13 @@ class RxHandle:
         with _LATEST_LOCK:
             return dict(self._final) if self._final else None
 
+    def has_died(self) -> bool:
+        """It is gone without a summary, so its count stays behind. For a
+        worker that was killed, is_running() goes by its last heartbeat and
+        still says True."""
+        return (self._reader is not None and not self._reader.is_alive()
+                and self.final() is None)
+
     def is_running(self) -> bool:
         """v0.5.255 (audit RX-3, cascade RX-6): check whether the
         REAL worker is alive, not the (already-exited) systemd-run

@@ -200,6 +200,13 @@ class RxRegistry:
             return None
         return handle.latest()
 
+    def has_died(self, stream_id: str) -> bool:
+        """Whether the worker of the stream is gone without a summary."""
+        with self._lock:
+            handle = self._handles.get(stream_id)
+        return (handle is not None and handle is not self._SPAWNING
+                and handle.has_died())
+
     def stop_all(self, *, timeout_s: float = 3.0) -> None:
         """Best-effort shutdown — called from netgen-server's exit
         path. Doesn't raise so a shutdown bug here doesn't wedge

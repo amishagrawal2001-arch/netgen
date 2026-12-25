@@ -854,15 +854,22 @@ device_db = DeviceDatabase()
 stream_db = StreamDatabase()
 
 
+def _received(kernel_count, counted, died):
+    """What a stream has received, and what counted it. ``counted``: the last
+    counts of its DPDK receiver. When that has died, the kernel may have
+    counted on, and has more."""
+    matched = (counted or {}).get("matched_pkts")
+    if matched is None or (died and kernel_count > matched):
+        return kernel_count, "scapy"
+    return int(matched), "dpdk"
+
+
 def _keep_last_counts(row):
     """A stream has ended: by Stop, its duration or an error. Its DPDK
     receiver ends now too, after the last packets, and has the count."""
-    rx_count, rx_engine = row.get("rx_count", 0), "scapy"
     counted = _maybe_stop_dpdk_rx_for_stream(stream_id=row["stream_id"])
-    if counted is not None:
-        rx_engine = "dpdk"
-        if counted.get("matched_pkts") is not None:
-            rx_count = int(counted["matched_pkts"])
+    rx_count, rx_engine = _received(
+        row.get("rx_count", 0), counted, died=not (counted or {}).get("final"))
     stream_db.set_last_counts(
         row["stream_id"], row.get("tx_count", 0), rx_count, rx_engine)
 
@@ -2513,6 +2520,10 @@ def stream_stats():
                 # rx_pkts (all received). Prefer matched because the
                 # operator set the filter to target this stream.
                 matched = snap.get("matched_pkts")
+                if (matched is not None and (s["rx_count"] or 0) > matched
+                        and _rxreg.has_died(sid)):
+                    s["rx_engine"] = "scapy"    # as in _received()
+                    continue
                 if matched is not None:
                     s["rx_count"] = int(matched)
                     # rx_pps is the wire rate of all frames; matched
@@ -2990,9 +3001,9 @@ def _save_stream_counts():
         if not stream_id:
             continue
         # A DPDK receiver counts itself, the tracker does not have it.
-        rx_count = (_rx_registry().latest_for(stream_id) or {}).get("matched_pkts")
-        if rx_count is None:
-            rx_count = stream.get("rx_count", 0)
+        rx_count, _engine = _received(
+            stream.get("rx_count", 0), _rx_registry().latest_for(stream_id),
+            died=_rx_registry().has_died(stream_id))
         # Update counts - rates will be calculated by database based on time delta
         try:
             stream_db.update_stream_statistics(
