@@ -111,12 +111,23 @@ def _api_worker():
     return _DpdkApiWorker
 
 
+def unless_gone(window, on_done):
+    """on_done() for an answer that can come after the window was closed. Then
+    the window is deleted, and its labels raise an error."""
+    from PyQt5 import sip
+
+    def answered(*answer):
+        if not (isinstance(window, sip.wrapper) and sip.isdeleted(window)):
+            on_done(*answer)
+    return answered
+
+
 def _post_async(parent: QObject, url: str, body: dict, on_done) -> None:
     """Fire-and-forget POST via the reusable _DpdkApiWorker QThread.
     on_done(data: Optional[dict], err: str)."""
     W = _api_worker()
     w = W("POST", url, json=body, timeout=15)
-    w.done.connect(on_done)
+    w.done.connect(unless_gone(parent, on_done))
     # Hold a ref on the parent so GC doesn't kill it mid-flight.
     if not hasattr(parent, "_rdma_workers"):
         parent._rdma_workers = set()
@@ -217,7 +228,7 @@ def _detect_start_blockers(srv_probe: dict, cli_probe: dict):
 def _get_async(parent: QObject, url: str, on_done, *, timeout: float = 5.0) -> None:
     W = _api_worker()
     w = W("GET", url, timeout=timeout)
-    w.done.connect(on_done)
+    w.done.connect(unless_gone(parent, on_done))
     if not hasattr(parent, "_rdma_workers"):
         parent._rdma_workers = set()
     parent._rdma_workers.add(w)

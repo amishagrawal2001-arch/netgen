@@ -49,12 +49,13 @@ def _api_worker():
 
 def _request_async(parent, method: str, url: str, body: Optional[dict],
                    on_done, *, timeout: float = 8.0) -> None:
+    from widgets.rdma_blast_flow_dialog import unless_gone
     W = _api_worker()
     kwargs: Dict[str, Any] = {"timeout": timeout}
     if body is not None:
         kwargs["json"] = body
     w = W(method, url, **kwargs)
-    w.done.connect(on_done)
+    w.done.connect(unless_gone(parent, on_done))
     if not hasattr(parent, "_rdma_workers"):
         parent._rdma_workers = set()
     parent._rdma_workers.add(w)
