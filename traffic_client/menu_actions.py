@@ -652,11 +652,11 @@ class TrafficGenClientMenuAction():
         _confirm = QMessageBox.question(
             self,
             "Remove Server(s)?",
-            f"Remove the following server(s) and ALL associated "
-            f"chassis + stream stats + row state?\n\n"
+            f"Remove from the server list of this client?\n\n"
             f"  • {_addr_lines}\n\n"
-            f"This is not reversible — you'll need to re-add the "
-            f"server from Tools → Add Server.",
+            f"Its ports and statistics are no longer shown. Streams and "
+            f"devices that run on it go on running.\n\n"
+            f"Server > Add TGEN Chassis brings it back.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )

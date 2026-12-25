@@ -343,7 +343,7 @@ class TrafficGenClientRDMAMenuActions:
         layout = QVBoxLayout(dialog)
 
         header = QHBoxLayout()
-        last = QLabel(f"Loaded {datetime.now().strftime('%H:%M:%S')}")
+        last = QLabel("Loading…")
         last.setStyleSheet("color: #6b7280; font-size: 10px;")
         header.addWidget(last)
         header.addStretch()
@@ -366,9 +366,8 @@ class TrafficGenClientRDMAMenuActions:
             mono = QFont("Menlo")
             mono.setStyleHint(QFont.Monospace)
             view.setFont(mono)
-            view.setMaximumHeight(200)
             view.setPlainText("Loading…")
-            layout.addWidget(view)
+            layout.addWidget(view, 1)
             server_views[address] = view
 
         close_row = QHBoxLayout()
@@ -396,13 +395,19 @@ class TrafficGenClientRDMAMenuActions:
                     "GET", f"{addr}/api/rdma/perftest/installed", timeout=5,
                 )
 
-                def _on_devs(data, err, v=view, a=addr, iw=installed_worker):
+                # The two answers come in any order.
+                def _show(devices=None, tools=None, v=view, said=["Loading…", ""]):
+                    said[:] = devices or said[0], tools or said[1]
+                    v.setPlainText("\n\n".join(filter(None, said)))
+                    last.setText(f"Loaded {datetime.now().strftime('%H:%M:%S')}")
+
+                def _on_devs(data, err, show=_show):
                     if err or not data:
-                        v.setPlainText(f"Error: {err or 'no data'}")
+                        show(f"Error: {err or 'no data'}")
                         return
                     devs = data.get("devices") or []
                     if not devs:
-                        v.setPlainText(
+                        show(
                             "(no RDMA devices found on this TG — kernel "
                             "lacks RDMA support, or the container has no "
                             "/sys/class/infiniband mount)"
@@ -467,19 +472,17 @@ class TrafficGenClientRDMAMenuActions:
                                 lines.append(f"      gid[{gi}]={gid}")
                             if len(gids) > 8:
                                 lines.append(f"      … +{len(gids) - 8} more")
-                    v.setPlainText("\n".join(lines))
+                    show("\n".join(lines))
 
-                def _on_installed(data, err, v=view, a=addr):
+                def _on_installed(data, err, show=_show):
                     if err or not data:
                         return
                     if not data.get("installed"):
-                        v.append(
-                            "\n[!] perftest tools NOT installed on this TG "
-                            "(apt install perftest)."
-                        )
+                        show(tools="[!] The perftest tools are not installed on this "
+                                   "server. Tools > RDMA > Setup RDMA installs them.")
                     else:
                         version = data.get("version") or "?"
-                        v.append(f"\n[ok] perftest {version} present.")
+                        show(tools=f"[ok] perftest {version} is installed.")
 
                 worker.done.connect(_on_devs)
                 installed_worker.done.connect(_on_installed)
@@ -487,7 +490,6 @@ class TrafficGenClientRDMAMenuActions:
                 self._track_rdma_worker(installed_worker)
                 worker.start()
                 installed_worker.start()
-            last.setText(f"Loaded {datetime.now().strftime('%H:%M:%S')}")
 
         refresh.clicked.connect(_kick_fetch)
         _kick_fetch()
@@ -533,9 +535,8 @@ class TrafficGenClientRDMAMenuActions:
             mono = QFont("Menlo")
             mono.setStyleHint(QFont.Monospace)
             view.setFont(mono)
-            view.setMaximumHeight(200)
             view.setPlainText("Loading…")
-            layout.addWidget(view)
+            layout.addWidget(view, 1)
             views[addr] = view
 
         close_row = QHBoxLayout()
@@ -559,6 +560,7 @@ class TrafficGenClientRDMAMenuActions:
                 worker = W("GET", f"{addr}/api/rdma/perftest/jobs", timeout=5)
 
                 def _on_jobs(data, err, v=view):
+                    last.setText(f"Loaded {datetime.now().strftime('%H:%M:%S')}")
                     if err or not data:
                         v.setPlainText(f"Error: {err or 'no data'}")
                         return
@@ -593,7 +595,6 @@ class TrafficGenClientRDMAMenuActions:
                 worker.done.connect(_on_jobs)
                 self._track_rdma_worker(worker)
                 worker.start()
-            last.setText(f"Loaded {datetime.now().strftime('%H:%M:%S')}")
 
         refresh.clicked.connect(_kick)
         _kick()

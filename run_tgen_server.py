@@ -21644,10 +21644,10 @@ def _lldp_normalise_chassis(chassis):
     json0 shape (newer lldpd — what srv06's Juniper-talking
     lldpd emits):
        "chassis": {
-         "ny-q5130-03.englab.juniper.net": {
+         "switch-1.example.net": {
            "id": {"type": "mac", "value": "20:ed:47:10:b4:7d"},
            "descr": "Juniper Networks...",
-           "mgmt-ip": ["10.83.6.63"]
+           "mgmt-ip": ["192.0.2.63"]
          }
        }
 

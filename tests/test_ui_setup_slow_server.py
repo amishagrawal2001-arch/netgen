@@ -363,3 +363,43 @@ A["/api/device/remove"] = lambda r: (
     assert out["sent"][0]["protocols"] == ["BGP"]
     assert out["cleaned"][0]["cleanup_only"] is True
     assert out["left"] == []
+
+
+def test_the_chassis_buttons_need_a_selected_server():
+    out = client(TGEN + """
+names = "connect_selected_btn", "remove_btn", "restart_btn", "reboot_btn"
+def on():
+    return [getattr(d, n).isEnabled() for n in names]
+say(one=on()); d.table.clearSelection(); say(none=on())
+d.table.selectRow(0); d.restart_btn.click(); pump(.1); d.table.clearSelection()
+d.table.selectRow(0); say(asking=on()); wait(lambda: on()[2]); say(after=on())
+""", 'A["/api/system/restart_service"] = late({"ok": True})')
+    assert out["one"] == out["after"] == [True] * 4
+    assert out["none"] == [False] * 4
+    assert out["asking"] == [True, True, False, False], "one restart at a time"
+
+
+def test_the_rdma_device_window_shows_both_answers():
+    """The later answer wiped out the earlier one, and "Loaded" was there
+    before any answer."""
+    out = client("""
+def texts():
+    d = [d for d in app.topLevelWidgets() if d.windowTitle() == "RDMA Devices"][-1]
+    return [l.text() for l in d.findChildren(QLabel)][0], d.findChildren(QTextEdit)[0].toPlainText()
+def shown():
+    w.server_tree.clearSelection(); w.server_tree.topLevelItem(0).setSelected(True)
+    w.show_rdma_devices_dialog(); first = texts(); wait(lambda: "perftest" in texts()[1])
+    pump(.6); return first, texts()
+A = SERVERS[0].answers
+say(tools_first=shown())
+A["/api/rdma/devices"], A["/api/rdma/perftest/installed"] = (
+    {"devices": [{"name": "mlx5_0"}]}, late({"installed": True, "version": "24"}))
+say(tools_last=shown())
+""", """
+A["/api/rdma/devices"] = late({"devices": [{"name": "mlx5_0"}]})
+A["/api/rdma/perftest/installed"] = {"installed": False}
+""")
+    first, last = out["tools_first"]
+    assert first[0].startswith("Loading") and last[0].startswith("Loaded")
+    assert "mlx5_0" in last[1] and "Setup RDMA" in last[1]
+    assert "mlx5_0" in out["tools_last"][1][1] and "perftest 24" in out["tools_last"][1][1]

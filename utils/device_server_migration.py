@@ -44,7 +44,7 @@ class DeviceServerMigration:
     
     @staticmethod
     def extract_server_id_from_url(url: str) -> str:
-        """Extract server ID from URL like 'http://svl-hp-ai-srv04:5051'."""
+        """Extract server ID from URL like 'http://tgen-1:5051'."""
         if not url:
             return "unknown"
         

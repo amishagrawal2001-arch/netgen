@@ -1025,8 +1025,8 @@ class RdmaBlastFlowDialog(QDialog):
         if not installed:
             self._set_status_error(
                 f"perftest is NOT installed on {side} TG. "
-                "Install with `apt install perftest` (or your distro's "
-                "equivalent). v0.3.18+ servers auto-install in the "
+                "Tools > RDMA > Setup RDMA installs it. "
+                "v0.3.18+ servers auto-install in the "
                 "background — this banner will clear automatically "
                 "within ~2 min if so."
             )

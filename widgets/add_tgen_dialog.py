@@ -13,7 +13,7 @@ History lives at ~/.netgen/chassis_history.json (auto-created). Format:
 
   [
     {
-      "address": "svl-hp-ai-srv04",
+      "address": "tgen-1",
       "port": 5050,
       "label": "Lab 4 (Mellanox CX-7)",
       "scheme": "http",
@@ -200,7 +200,7 @@ class AddTGenDialog(QDialog):
 
     Returns a list of selected connections in `chosen_connections`. The
     list is empty when the user only edited history without choosing
-    to connect (e.g. clicked Add to History a few times then Close).
+    to connect (e.g. clicked Save to History a few times then Close).
     Each entry: {url, label, auth_token, address, port, scheme}.
 
     Legacy single-target attributes (`chosen_url`, `chosen_label`,
@@ -299,7 +299,6 @@ class AddTGenDialog(QDialog):
             "Ctrl/Shift-click to select multiple rows."
         )
         self.connect_selected_btn.clicked.connect(self._connect_selected_from_history)
-        self.connect_selected_btn.setEnabled(False)
         # Open the server's /admin web console for the highlighted chassis
         # (or the chassis currently in the connection form). Auth-exempt
         # endpoint, so it works against any reachable netgen-server
@@ -351,7 +350,7 @@ class AddTGenDialog(QDialog):
         form = QFormLayout(form_box)
 
         self.address_in = QLineEdit()
-        self.address_in.setPlaceholderText("svl-hp-ai-srv04  or  10.83.6.94")
+        self.address_in.setPlaceholderText("tgen-1  or  192.0.2.10")
         form.addRow("Address:", self.address_in)
 
         port_row = QHBoxLayout()
@@ -381,11 +380,11 @@ class AddTGenDialog(QDialog):
 
         # Bottom buttons. Four actions, plus Close:
         #
-        #   Add to History       — form → history, no tree, no connect, stays
+        #   Save to History       — form → history, no tree, no connect, stays
         #                          open. For pre-staging chassis you might
         #                          someday connect to.
         #
-        #   Add to TGen List     — form → history + main TGen tree on the
+        #   Add Without Connecting     — form → history + main TGen tree on the
         #                          left, marked offline. No immediate connect
         #                          attempt — the periodic health worker will
         #                          flip it online once it can reach the box.
@@ -395,10 +394,10 @@ class AddTGenDialog(QDialog):
         #                          Closes the dialog. Common single-shot case.
         #
         #   Close                — exits with any queued tree-adds applied;
-        #                          Add to History rows already persisted to
+        #                          Save to History rows already persisted to
         #                          disk regardless.
         btns = QDialogButtonBox(QDialogButtonBox.Close)
-        self.add_history_btn = QPushButton("Add to History")
+        self.add_history_btn = QPushButton("Save to History")
         self.add_history_btn.setToolTip(
             "Save the chassis above to your history list. No tree entry, "
             "no connect attempt. Useful for building up a list of known "
@@ -407,7 +406,7 @@ class AddTGenDialog(QDialog):
         self.add_history_btn.clicked.connect(self._add_to_history_only)
         btns.addButton(self.add_history_btn, QDialogButtonBox.ActionRole)
 
-        self.add_tree_btn = QPushButton("Add to TGen List")
+        self.add_tree_btn = QPushButton("Add Without Connecting")
         self.add_tree_btn.setToolTip(
             "Add the chassis above to your TGen tree (left pane) without "
             "connecting. The entry appears offline; the periodic health "
@@ -423,7 +422,7 @@ class AddTGenDialog(QDialog):
             "Save to history AND add to TGen List AND mark as online so "
             "the periodic worker probes immediately. Closes the dialog. "
             "(For multiple chassis, use 'Connect Selected' in the table "
-            "area above, or 'Add to TGen List' repeatedly then Close.)"
+            "area above, or 'Add Without Connecting' repeatedly then Close.)"
         )
         self.connect_btn.clicked.connect(self._do_connect)
         btns.addButton(self.connect_btn, QDialogButtonBox.AcceptRole)
@@ -431,8 +430,10 @@ class AddTGenDialog(QDialog):
         btns.rejected.connect(self._close_with_queued)
         root.addWidget(btns)
 
-        # Hook up table selection → enable/disable Connect Selected
+        # The buttons for a server of the history need one that is selected.
         self.table.itemSelectionChanged.connect(self._update_connect_selected_btn)
+        self._asking = False        # a restart or reboot has no answer yet
+        self._update_connect_selected_btn()
 
     # -- History table -------------------------------------------------------
 
@@ -469,7 +470,7 @@ class AddTGenDialog(QDialog):
         # Auto-fill form from the first selected row. With multi-select
         # this isn't precisely "the" selected row, but it's a useful hint
         # that lets the operator tweak the form (e.g. change port) before
-        # clicking Add to History.
+        # clicking Save to History.
         rows = self.table.selectionModel().selectedRows()
         if not rows:
             return
@@ -493,6 +494,9 @@ class AddTGenDialog(QDialog):
     def _update_connect_selected_btn(self) -> None:
         count = len(self.table.selectionModel().selectedRows())
         self.connect_selected_btn.setEnabled(count > 0)
+        self.remove_btn.setEnabled(count > 0)
+        self.restart_btn.setEnabled(count > 0 and not self._asking)
+        self.reboot_btn.setEnabled(count > 0 and not self._asking)
         if count <= 1:
             self.connect_selected_btn.setText("Connect Selected")
         else:
@@ -581,16 +585,15 @@ class AddTGenDialog(QDialog):
         """POST a restart or a reboot in a thread, one at a time.
         ``answered(status_code, reason)`` gives the text for the status line;
         the code is 0 when the server did not answer."""
-        buttons = (self.restart_btn, self.reboot_btn)
-        for button in buttons:
-            button.setEnabled(False)
+        self._asking = True
+        self._update_connect_selected_btn()
         self.status_lbl.setText(doing)
         worker = _DpdkApiWorker("POST", f"{self._entry_to_api_base(e)}{path}",
                                 json={"delay_s": delay_s}, timeout=5)
 
         def done(data, err):
-            for button in buttons:
-                button.setEnabled(True)
+            self._asking = False
+            self._update_connect_selected_btn()
             code = 0 if err else data["_status_code"]
             text = answered(code, short_error(err) or body_reason(data, code))
             self.status_lbl.setText(text)
@@ -936,7 +939,7 @@ class AddTGenDialog(QDialog):
             label=entry["label"], scheme=entry["scheme"],
         )
         # Append (not replace) — operator may have already queued
-        # additions via "Add to TGen List" before clicking Connect & Add.
+        # additions via "Add Without Connecting" before clicking Connect & Add.
         self._queue(entry)
         self._set_results(self.chosen_connections)
         self.accept()
@@ -978,15 +981,15 @@ class AddTGenDialog(QDialog):
         self.accept()
 
     def _close_with_queued(self) -> None:
-        """Close button — accepts if anything was queued via Add to TGen
+        """Close button — accepts if anything was queued via Add Without Connecting
         List (so the parent applies those tree-adds), else rejects.
 
         Differentiates the two close paths:
-          • User clicked Add to TGen List N times then Close → accept
+          • User clicked Add Without Connecting N times then Close → accept
             with chosen_connections holding N connect_now=False entries
           • User opened the dialog and clicked Close without queueing
             anything → reject (no-op for the parent)
-        Either way, any Add to History rows are already persisted to
+        Either way, any Save to History rows are already persisted to
         chassis_history.json on disk.
         """
         if self.chosen_connections:

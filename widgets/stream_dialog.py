@@ -1445,7 +1445,7 @@ into the interface list at render time so a bound NIC reads
 
 <p>Standard "kick off + poll" pattern in bash:</p>
 <pre>#!/bin/bash
-SERVER=svl-d-ai-srv01:5050
+SERVER=tgen-1:5050
 IFACE=enp181s0f0np0
 SID=$(uuidgen)
 
@@ -2919,11 +2919,11 @@ the topology shape semantics.</p>
 # 1 receiver on srv04, 3 senders on srv01/02/03. Fan-in stress —
 # does srv04 absorb 3 senders at line rate?
 
-SERVER_TG="http://svl-d-ai-srv04:5050"
+SERVER_TG="http://tgen-4:5050"
 CLIENTS=(
-  "http://svl-d-ai-srv01:5050"
-  "http://svl-d-ai-srv02:5050"
-  "http://svl-d-ai-srv03:5050"
+  "http://tgen-1:5050"
+  "http://tgen-2:5050"
+  "http://tgen-3:5050"
 )
 DEVICE="mlx5_0"
 BASE_PORT=18516
@@ -2964,16 +2964,16 @@ TOTAL=0
 for i in "${!CLIENTS[@]}"; do
   BW=$(curl -s "${CLIENTS[$i]}/api/rdma/perftest/job/${CJIDS[$i]}" \
        | jq '.job.final_bw_avg_gbps // 0')
-  printf "  pair %d: %s -&gt; srv04   BW = %.2f Gbps\n" $i "${CLIENTS[$i]}" $BW
+  printf "  pair %d: %s -&gt; tgen-4   BW = %.2f Gbps\n" $i "${CLIENTS[$i]}" $BW
   TOTAL=$(echo "$TOTAL + $BW" | bc)
 done
 printf "TOTAL fan-in BW: %.2f Gbps\n" $TOTAL</pre>
 
 <p>Output:</p>
 
-<pre>  pair 0: http://svl-d-ai-srv01:5050 -&gt; srv04   BW = 392.10 Gbps
-  pair 1: http://svl-d-ai-srv02:5050 -&gt; srv04   BW = 391.87 Gbps
-  pair 2: http://svl-d-ai-srv03:5050 -&gt; srv04   BW = 392.02 Gbps
+<pre>  pair 0: http://tgen-1:5050 -&gt; tgen-4   BW = 392.10 Gbps
+  pair 1: http://tgen-2:5050 -&gt; tgen-4   BW = 391.87 Gbps
+  pair 2: http://tgen-3:5050 -&gt; tgen-4   BW = 392.02 Gbps
 TOTAL fan-in BW: 1175.99 Gbps</pre>
 
 <h4>Listen-port collision avoidance</h4>
@@ -3303,7 +3303,7 @@ The new GUI ceiling is a safety net, not a recommendation.</p>
 
 <h2><span class="ver fix">0.3.13</span> highlights — RDMA parser fixes (lab-verified)</h2>
 <p>Two parsing gaps from v0.3.12 surfaced during bring-up on a
-Mellanox lab box (svl-d-ai-srv01, 6 mlx5 HCAs, perftest 24.04.0-0.41).
+Mellanox lab box (tgen-1, 6 mlx5 HCAs, perftest 24.04.0-0.41).
 Functional RDMA worked end-to-end (verified <b>316.48 Gbps</b> loopback
 Send-BW on a 400 G port + clean SIGTERM on Stop), but the
 <b>RDMA Devices</b> viewer was showing misleading info:</p>
@@ -5046,12 +5046,12 @@ start), the parser fills in:</p>
 
 <pre>Shape: Fan-in
 Server endpoints:
-  http://svl-d-ai-srv04:5050 mlx5_0
+  http://tgen-4:5050 mlx5_0
 Client endpoints:
-  http://svl-d-ai-srv01:5050 mlx5_0
-  http://svl-d-ai-srv01:5050 mlx5_1
-  http://svl-d-ai-srv02:5050 mlx5_0
-  http://svl-d-ai-srv03:5050 mlx5_0
+  http://tgen-1:5050 mlx5_0
+  http://tgen-1:5050 mlx5_1
+  http://tgen-2:5050 mlx5_0
+  http://tgen-3:5050 mlx5_0
 Duration: 60 sec</pre>
 
 <p>→ 4 pairs all writing to srv04. TOTAL BW tells you the absorption
@@ -5064,11 +5064,11 @@ receive-side bottleneck (CPU, PCIe, HCA queue).</p>
 
 <pre>Shape: Mesh
 Server endpoints:
-  http://svl-d-ai-srv04:5050 mlx5_0
-  http://svl-d-ai-srv04:5050 mlx5_1
+  http://tgen-4:5050 mlx5_0
+  http://tgen-4:5050 mlx5_1
 Client endpoints:
-  http://svl-d-ai-srv04:5050 mlx5_0
-  http://svl-d-ai-srv04:5050 mlx5_1</pre>
+  http://tgen-4:5050 mlx5_0
+  http://tgen-4:5050 mlx5_1</pre>
 
 <p>→ 4 pairs all on srv04 (2×2 cross product).</p>
 
@@ -6529,7 +6529,7 @@ class AddStreamDialog(QDialog):
 
         iface = self.tx_port_name or ""
         # The main window's server entries already include a scheme
-        # (e.g. "http://svl-d-ai-srv01:5050"). Only prepend http:// when
+        # (e.g. "http://tgen-1:5050"). Only prepend http:// when
         # the address comes from somewhere that didn't include one.
         if addr.startswith("http://") or addr.startswith("https://"):
             base = addr.rstrip("/")
