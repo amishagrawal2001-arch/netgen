@@ -9199,7 +9199,7 @@ class DevicesTab(QWidget):
             ports = []
             for port in map(server.child, range(server.childCount())):
                 key, tip = self._port_key(port), port.toolTip(0)
-                state = "down" if tip.endswith(" - Down") else "server offline" if "offline" in tip else ""
+                state = "down" if tip.endswith(" - Down") else "server offline" if "offline" in tip else port.text(1)
                 ports.append((key.partition(" - ")[2], state, port.icon(0)))
                 its_ports += [key] if port.isSelected() else []
             tg = self._tg_of(server)

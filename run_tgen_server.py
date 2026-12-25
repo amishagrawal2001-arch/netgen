@@ -1330,20 +1330,22 @@ def _card_names(pci):
         return []
 
 
-def _remember_kernel_driver(pci, name, driver):
-    """Keep the driver a card had, so unbind can give it back even when
-    the bind itself is not saved."""
-    if not (pci and driver):
+def _remember_card(pci, name, driver):
+    """Keep the name and the driver a card had. Unbind gives the driver
+    back; the lists and the streams go by the name."""
+    if not pci:
         return
     try:
         history = _load_bind_history()
-        if (history.get(pci) or {}).get("kernel_driver"):
-            return
-        history[pci] = {"name": name or "", "kernel_driver": driver,
-                        "bound_at": datetime.now().isoformat()}
-        _save_bind_history(history)
+        old = history.get(pci) or {}
+        new = {**old, "name": name or old.get("name") or "",
+               "kernel_driver": old.get("kernel_driver") or driver or "",
+               "bound_at": datetime.now().isoformat()}
+        if new["name"] or new["kernel_driver"]:
+            history[pci] = new
+            _save_bind_history(history)
     except Exception as exc:
-        logging.warning(f"[DPDK BIND] driver of {pci} not saved: {exc}")
+        logging.warning(f"[DPDK BIND] {pci} not noted: {exc}")
 
 
 def _names_of_bound_card(pci):
@@ -1361,6 +1363,32 @@ def _names_of_bound_card(pci):
     except Exception:
         pass
     return [n for n in names if n]
+
+
+def _cards_with_dpdk():
+    """A row for /api/interfaces for each network card that DPDK has. Linux
+    does not list it then, but streams still go by the name it had. A card
+    whose name nobody noted is left out."""
+    from utils.dpdk_bind_safety import held_by_dpdk
+    try:
+        addresses = sorted(os.listdir(_SYS_PCI_DEVICES))
+    except OSError:
+        return []
+    rows = []
+    for pci in addresses:
+        if not held_by_dpdk(pci) or \
+                (_detect_pci_class(pci) or "")[:4] not in ("0200", "0207"):
+            continue
+        names = _names_of_bound_card(pci)
+        if names:
+            # Linux counts nothing here and does not know the link.
+            rows.append({
+                "name": names[0], "status": "DPDK", "dpdk": True, "pci": pci,
+                "operstate": "unknown", "mtu": 0, "speed": 0,
+                "ip_addresses": [], "mac_address": "", "tx": 0, "rx": 0,
+                "sent_bytes": 0, "received_bytes": 0, "errors": 0,
+            })
+    return rows
 
 
 def _called_from_page():
@@ -1409,10 +1437,10 @@ def _running_work_refusal(work, device_text):
 def _refuse_stop(action, body, work, device_text, every_caller=False):
     """409 answer when a restart, reboot or upgrade should wait, or None.
 
-    By default only the admin page is asked to wait. The desktop client
-    asks its user first and cannot send force: refusing it would leave no
-    way to restart a server whose install hangs. It goes on and finds what
-    was running in the answer.
+    By default only the admin page is asked to wait. A desktop client that
+    does not send "ask" asks its user first and cannot send force: refusing
+    it would leave no way to restart a server whose install hangs. It goes
+    on and finds what was running in the answer.
     """
     if _strict_true(body.get("force", False)):
         return None
@@ -16912,6 +16940,12 @@ def get_interfaces():
                 "errors": errors,
             })
         
+        known = {row["name"] for row in interfaces}
+        for row in _cards_with_dpdk():
+            if row["name"] not in known:
+                known.add(row["name"])
+                interfaces.append(row)
+
         # Also fetch interfaces from FRR containers (VXLAN bridges and VXLAN interfaces)
         try:
             import docker
@@ -20414,10 +20448,10 @@ def dpdk_bind():
                 pass
             if not _orig_drv and kernel_drv not in _DPDK_KERNEL_DRIVERS:
                 _orig_drv = kernel_drv
+            _remember_card(pci, interface, _orig_drv)
             if management:
                 # A reboot must give the management card back, so this
                 # bind is not saved, and an older saved one goes too.
-                _remember_kernel_driver(pci, interface, _orig_drv)
                 _dpdk_unpersist_bind(pci)
                 persisted = False
             else:
@@ -21319,6 +21353,10 @@ def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
         "status": status,
         "kernel_driver": kernel_driver,
         "has_interface": iface is not None,
+        # The name Linux had for a card that DPDK has now.
+        "former_name": "" if iface or status != "dpdk-bound"
+                       else next(iter(_names_of_bound_card(pci)), ""),
+        **_addresses_of(iface),
         # None when the model is not in our list; the vendor is shown then.
         "card_model": _detect_nic_model(pci),
         "pci_class": _cls,
@@ -21336,6 +21374,21 @@ def _card_row(pci, iface, driver, kernel_driver="", vendor=None):
     row.update(model=row["card_model"], link_state=_link_state(row["link"]),
                speed_mbps=row["link"].get("speed_mbps"))
     return row
+
+
+def _addresses_of(iface):
+    """{"ipv4": [...], "ipv6": [...]} of a card. The fe80 address that every
+    card has by itself is left out."""
+    import socket
+    out = {"ipv4": [], "ipv6": []}
+    for addr in (psutil.net_if_addrs().get(iface, []) if iface else []):
+        address = str(addr.address or "").split("%", 1)[0]
+        if addr.family == socket.AF_INET:
+            out["ipv4"].append(address)
+        elif addr.family == socket.AF_INET6 and \
+                not address.lower().startswith("fe80:"):
+            out["ipv6"].append(address)
+    return out
 
 
 def _link_state(link):
@@ -22532,6 +22585,8 @@ def _report_interfaces(interfaces, cards):
     by_name = {card.get("name"): card for card in cards}
     rows = []
     for row in interfaces:
+        if row.get("dpdk"):
+            continue    # it is among the cards
         card = by_name.pop(row.get("name"), None) or {}
         rows.append({**row,
                      "driver": card.get("driver"),
@@ -32060,6 +32115,8 @@ def system_reboot():
                         Default 5 so the HTTP 200 response gets
                         back to the client before /sbin/reboot
                         tears the network down.
+      {"ask": true}    — answer 409 instead while streams, devices
+                        or an install run; {"force": true} goes on.
 
     Returns:
       {"ok": true, "delay_s": <int>, "reboot_at_unix": <int>,
@@ -32084,9 +32141,11 @@ def system_reboot():
         except (TypeError, ValueError):
             delay_s = 5
         work, busy = _running_work(), _busy()
+        # "ask": this caller shows the refusal and can send force.
         refused = _refuse_stop(
             "reboot", data, work,
-            "goes down" if work["devices"] == 1 else "go down")
+            "goes down" if work["devices"] == 1 else "go down",
+            every_caller=_strict_true(data.get("ask", False)))
         if refused:
             return refused
         # Single-shot detached subprocess. Mirrors the

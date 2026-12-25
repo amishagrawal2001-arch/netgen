@@ -2985,6 +2985,9 @@ class TrafficGenClientStatisticsSection():
             if any(name not in statistics for name in group):
                 not_known = ("Not known: a stream uses a port that is hidden "
                              "here or gone.")
+            elif any(statistics[name].get("status") == "DPDK" for name in group):
+                not_known = ("Not known: DPDK has a port of the stream, and "
+                             "Linux does not count there.")
             elif any(base.get("look", 0) < midway for base in bases):
                 not_known = ("Not known: the counts of these ports did not "
                              "begin together.\nClear Stats begins them again.")
