@@ -9,9 +9,12 @@ from tests.ui_streams import run  # noqa: E402
 from traffic_client.statistics_section import StreamLoss  # noqa: E402
 
 RATES = [100, 1000, 10_000_000]
+# Who sends and who receives.
+WORKERS = pytest.mark.parametrize("tx, rx", [
+    ("scapy", "scapy"), ("scapy", "dpdk"), ("dpdk", "scapy"), ("dpdk", "dpdk")])
 
 
-def follow(rate, seconds, lost, seed, dpdk=False):
+def follow(rate, seconds, lost, seed, tx="scapy", rx="scapy"):
     """What each look says, a look every 2 s and one after the end, as
     [(second, %, is it sure, % that is lost up to then)]. ``lost(t)``: the
     share that is lost at that second."""
@@ -23,15 +26,25 @@ def follow(rate, seconds, lost, seed, dpdk=False):
     def received(second):
         return int(came[min(len(came) - 1, max(0, round(second / step)))])
     loss, looks = StreamLoss("run 1"), []
-    row = {"started_at": "run 1", "status": "Running", "tx_rate": rate,
-           "rx_engine": "dpdk" if dpdk else "scapy"}
+    row = {"started_at": "run 1", "status": "Running", "rx_engine": rx,
+           "dpdk_enable": tx == "dpdk"}
+    tick = {"tx": chance.random(), "rx": chance.random()}
+
+    def told(worker, second):
+        """A DPDK worker says its count once a second."""
+        return int(second - tick[worker]) + tick[worker]
     for t in range(2, seconds, 2):
-        # A DPDK receiver is read later than the sender, not earlier.
-        read = [t + chance.uniform(0, .9)] * 2 if dpdk else [t - chance.uniform(0, .5)]
+        count = told("tx", t) if tx == "dpdk" else t
+        # The first rate is too low when the stream began a little later.
+        row["tx_rate"] = rate * (chance.uniform(.4, 1) if t == 2 else 1)
+        # A DPDK receiver is read when the client asks, after the sender.
+        later = chance.uniform(0, .9)
+        read = ([told("rx", t + later), told("rx", t + later + 1)]
+                if rx == "dpdk" else [t - chance.uniform(0, .5)])
         for n, second in enumerate(read):
-            says = loss.read(dict(row, _asked_at=t + n), int(rate * t),
-                             received(second + n))
-        real = 100 - received(t) * 100 / int(rate * t)
+            says = loss.read(dict(row, _asked_at=t + n), int(rate * count),
+                             received(second))
+        real = 100 - received(count) * 100 / int(rate * count)
         looks.append((t, says[0], says[1], real))
     sent = int(rate * seconds)
     says = loss.read(dict(row, status="Stopped", tx_rate=0, _asked_at=seconds + 2),
@@ -39,29 +52,55 @@ def follow(rate, seconds, lost, seed, dpdk=False):
     return looks, says, 100 - received(seconds) * 100 / sent
 
 
-@pytest.mark.parametrize("dpdk", [False, True])
+@WORKERS
 @pytest.mark.parametrize("rate", RATES)
-def test_a_healthy_stream_shows_no_loss(rate, dpdk):
+def test_a_healthy_stream_shows_no_loss(rate, tx, rx):
     for seed in range(20):
-        looks, end, _ = follow(rate, 100, lambda t: 0, seed, dpdk)
+        looks, end, _ = follow(rate, 100, lambda t: 0, seed, tx, rx)
         assert not [l for l in looks if l[1] and l[2]], "that would be a claim"
         assert end[:2] == (0, True)
 
 
-@pytest.mark.parametrize("dpdk", [False, True])
-@pytest.mark.parametrize("percent", [0.1, 0.5])
+@WORKERS
+@pytest.mark.parametrize("percent", [0.1, 0.5, 5])
 @pytest.mark.parametrize("rate", RATES)
-def test_small_loss_is_never_hidden(rate, percent, dpdk):
+def test_loss_is_never_hidden(rate, percent, tx, rx):
     for seed in range(20):
-        looks, end, real = follow(rate, 100, lambda t: percent / 100, seed, dpdk)
+        looks, end, real = follow(rate, 100, lambda t: percent / 100, seed, tx, rx)
         for t, says, sure, so_far in looks:
+            packet = 0.001 + 150 / (rate * t)
             if t < 8:
+                assert says != 0 or so_far < packet, "0.00% at the start"
                 continue
             assert says >= 0.005, "0.00% after a few seconds"
             # "At most" is true but for a packet, and a claim is close.
-            assert abs(says - so_far) < 60 / t if sure else (
-                says > so_far - 0.001 - 150 / (rate * t))
+            assert says > so_far - packet if not sure else (
+                so_far / 2 - packet < says < 2 * so_far + packet)
         assert end[1] and end[0] == pytest.approx(real)
+
+
+def test_the_loss_after_an_outage():
+    """Nothing arrives for 3 seconds. The looks before say nothing of that."""
+    loss = StreamLoss("1")
+    for t in range(2, 40, 2):
+        real = 1000 * min(3, max(0, t - 20))
+        says, sure, _ = loss.read(
+            {"started_at": "1", "status": "Running", "tx_rate": 1000,
+             "rx_engine": "dpdk", "_asked_at": t}, 1000 * t, 1000 * t + 500 - real)
+        if t > 22:
+            assert says > 300 / t if not sure else says > 200 / t, t
+            assert says < 700 / t, t
+
+
+def test_a_claim_that_was_wrong_does_not_stay():
+    """The server was busy once: the count of the receiver was 4 s old."""
+    loss, says = StreamLoss("1"), []
+    for t in range(2, 60, 2):
+        says.append(loss.read({"started_at": "1", "status": "Running", "tx_rate": 1000,
+                               "rx_engine": "dpdk", "_asked_at": t},
+                              1000 * t, 1000 * (t - 4 if t == 20 else t + 1))[:2])
+    assert says[9][0] and says[9][1], "4,000 packets were missing"
+    assert not [says for says in says[11:] if says[0] and says[1]]
 
 
 @pytest.mark.parametrize("rate", RATES)
@@ -77,16 +116,18 @@ def test_the_loss_of_now_and_what_stays(rate):
         assert end[1] and end[0] == pytest.approx(real) and round(real) == 5
 
 
-@pytest.mark.parametrize("dpdk", [False, True])
+@WORKERS
 @pytest.mark.parametrize("rate", RATES)
-def test_nothing_arrives(rate, dpdk):
+def test_nothing_arrives(rate, tx, rx):
+    late = (rx == "dpdk") + (tx == rx == "dpdk")    # looks
     for seed in range(20):
-        looks, end, _ = follow(rate, 20, lambda t: 1, seed, dpdk)
-        assert [l[1:3] for l in looks[dpdk:]] == [(100, True)] * (9 - dpdk)
+        looks, end, _ = follow(rate, 20, lambda t: 1, seed, tx, rx)
+        assert [l[1:3] for l in looks[late:]] == [(100, True)] * (9 - late)
         assert end[:2] == (100, True)
-        looks, end, real = follow(rate, 30, lambda t: t >= 10, seed, dpdk)
-        # Within two polls, and then it stays.
-        assert all(says == 100 and sure for t, says, sure, _ in looks if t > 13)
+        looks, end, real = follow(rate, 30, lambda t: t >= 10, seed, tx, rx)
+        # Within two or three polls, and then it stays.
+        assert all(says == 100 and sure for t, says, sure, _ in looks
+                   if t > 11 + 2 * max(1, late))
         assert end[0] == pytest.approx(real)
 
 
@@ -107,6 +148,9 @@ def test_a_new_run_a_late_answer_and_an_older_server():
             for n in range(5)][-1]
     assert 0 < last[0] < 0.5 and last[1] is False
     assert says(20, 38500, 0, "Stopped", run="3") == last
+    # The DPDK receiver ended, so the kernel counts.
+    says(21, 2000, 2500, run="4", rx_engine="dpdk")
+    assert says(22, 4000, 4000, run="4", rx_engine="scapy") == (0, True)
 
 
 ROWS = """
@@ -188,3 +232,30 @@ loss(1000, 0, run="5"); clear(); say(soon=loss(5000, 4000, run="5") and shown())
     assert not any(text[0].isdigit() and text != "0.00%" for text in out["dpdk"])
     assert out["dpdk_end"] == "0.00%"
     assert out["soon"] == ["4,000", "4,000", "—"], "nothing of before the click"
+
+
+def test_the_counts_after_clear_stats_with_dpdk():
+    """The workers say their counts once a second: the one of the sender is 1 s
+    old here, the one of the receiver 0.3 s."""
+    out = run(ROWS + """
+def stream(lost, run, rx_engine):
+    seen, now = [], dict(run=run, rx_engine=rx_engine, dpdk_enable=True)
+    def look(t, **more):
+        loss(1000 * t - 1000, 1000 * t - 300 - lost * max(0, t - 30), **now, **more)
+        seen.append(shown())
+    for t in range(4, 31, 2): look(t)
+    w.clear_cached_statistics(); seen = []
+    for t in range(32, 61, 2): look(t)
+    loss(60000, 60000 - 30 * lost, "Stopped", 0.0, **now)
+    return seen + [shown()]
+say(healthy=stream(0, "1", "dpdk"), lossy=stream(10, "2", "dpdk"),
+    kernel=stream(0, "3", "scapy"), heavy=stream(200, "4", "dpdk"))
+""")
+    for name in ("healthy", "kernel"):
+        assert [r[:2] for r in out[name][:3]] == [[n, n] for n in ("2,000", "4,000", "6,000")]
+        assert out[name][-2][:2] == ["30,000", "30,000"]
+        assert out[name][-1] == ["31,000", "30,300", "0.00%"]
+        assert not any(r[2][0].isdigit() for r in out[name][:-1]), "invented loss"
+    assert out["lossy"][-1] == ["31,000", "30,000", "≤ 0.97%"]
+    # 6,000 were lost: 20 % of the 30,000 that were sent after the click.
+    assert out["heavy"][-1] == ["31,000", "24,300", "19.35%"]

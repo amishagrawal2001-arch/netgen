@@ -130,26 +130,31 @@ class StreamLoss:
     """Loss % of one run of a stream, from its counts at each look.
 
     A packet that was sent and not received is lost, or still on its way: the
-    receiver counts it up to half a second later. So one look only tells how
-    much is lost at the least and at the most. The smallest "most" of the last
-    looks is close, because at one of them little was on its way.
+    receiver counts it up to half a second later. And a DPDK worker says its
+    count only once a second, so either count can be the older one. So one look
+    only tells how much is lost at the least and at the most. The smallest
+    "most" of the last looks is close: at one of them little was on its way.
     """
     ON_WAY = 0.6        # seconds: the half second and a little more
+    WORKER = 1.2        # seconds: that old can the count of a DPDK worker be
+    COPY = 2.1          # seconds: and the server's copy of the sender's count
     LOOKS = 4           # about 8 seconds: the server counts every 2 seconds
     NOT_YET = None, True, "Known a few seconds after the start."
 
     def __init__(self, run=None):
         self.run = run          # started_at of the server
         self.asked_at = self.tx = self.rx = 0
-        self.looks = []         # the last ones: tx, rx, missing, most, rate
+        self.looks = []         # the last ones: tx, rx, rate, ..., see _running()
         self.sure = deque(maxlen=30)    # lost for sure, at the last 30 s
         self.least = 0
+        self.rate = 0.0         # the highest one of the last looks
         self.value = self.NOT_YET
 
-    def read(self, stream, tx, rx, missing=None):
+    def read(self, stream, tx, rx, missing=None, ahead=0):
         """(loss in %, or None while it is not known; False when it may also
         be less; a text about it). ``tx`` and ``rx``: since the start or since
-        Clear Stats. ``missing``: tx - rx, and what may be lost since then."""
+        Clear Stats. ``missing``: tx - rx, and what may be lost since then.
+        ``ahead``: see ahead_at_click()."""
         asked_at = stream.get("_asked_at", 0)
         if asked_at < self.asked_at:
             return self.value           # the late answer of the slower poll
@@ -163,56 +168,87 @@ class StreamLoss:
                 "This is from while the stream ran: the server does not have "
                 "the count of its receiver any more.",)
         elif running and tx > 0:
-            self.value = self._running(tx, rx, missing, stream)
+            self.value = self._running(tx, rx, missing, ahead, stream)
         elif tx > 0:
-            self.value = self._ended(tx, tx - rx, missing)
+            self.value = self._ended(tx, tx - rx, missing, ahead)
         self.asked_at, self.tx, self.rx = asked_at, tx, max(rx, self.rx)
         return self.value
 
+    @classmethod
+    def on_way(cls, stream, rate):
+        """So many packets can be on their way when the receiver is read."""
+        age = cls.WORKER if stream.get("rx_engine") == "dpdk" else 0
+        return rate * (cls.ON_WAY + age) + 1
+
+    @classmethod
+    def ahead_at_click(cls, stream, rate):
+        """By so many packets the receiver's count can be ahead of the
+        sender's. Clear Stats takes these off the received ones only."""
+        age = (cls.WORKER if stream.get("dpdk_enable") else 0) + (
+            cls.COPY if stream.get("rx_engine") == "dpdk" else 0)
+        return int(rate * age + 1) if age else 0
+
     @staticmethod
-    def _ended(tx, lost, missing):
-        if lost <= 0 < missing:
+    def _ended(tx, lost, missing, ahead):
+        if lost <= ahead and missing > 0:
             return min(100.0, missing * 100.0 / tx), False, (
                 f"{missing:,} packets were not received. They were lost "
                 f"before or after Clear Stats.")
-        lost = max(0, lost)
+        lost = max(0, min(lost, missing)) if lost > ahead else 0
         return lost * 100.0 / tx, True, (
             f"{lost:,} of {tx:,} packets were not received.")
 
-    def _running(self, tx, rx, missing, stream):
+    def _running(self, tx, rx, missing, ahead, stream):
         rate = stream.get("tx_rate") or 0.0
         if rate <= 0:
             return self.value
         # A DPDK receiver is read when the client asks, its sender up to 2 s
         # before. The next count of the sender is late enough for "most".
         rx_is_newer = stream.get("rx_engine") == "dpdk"
+        tx_is_old = bool(stream.get("dpdk_enable"))
+        received = tx - missing
         looks = self.looks
         if looks and looks[-1]["tx"] == tx:     # the same count of the server
             same = looks.pop()
             if rx_is_newer:
                 missing = max(missing, same["missing"])
-        elif looks and rx_is_newer:
-            looks[-1]["most"] = max(0, missing + rx - looks[-1]["rx"])
+        elif looks and looks[-1]["gap"] is None:
+            looks[-1]["gap"] = tx - looks[-1]["received"]
         looks.append({"tx": tx, "rx": rx, "missing": missing, "rate": rate,
-                      "most": None if rx_is_newer else max(0, missing)})
+                      "received": received,
+                      "gap": None if rx_is_newer else missing})
         del looks[:-self.LOOKS]
-        on_way = max(look["rate"] for look in looks) * self.ON_WAY + 1
-        known = [look for look in looks if look["most"] is not None]
-        self.sure.append(tx - rx - on_way)
-        self.least = max(0, *self.sure)
-        if known:       # what came later was not lost
-            self.least = min(self.least, known[-1]["most"])
+        # One look can have a rate that is too low: the stream began in the
+        # middle of the 2 s, or a worker said its count only once in them.
+        self.rate = max(look["rate"] for look in looks)
+        on_way = self.on_way(stream, self.rate)
+        known = [look for look in looks if look["gap"] is not None]
+        for look in known:
+            look["most"] = max(0, look["gap"] + (
+                self.rate * self.WORKER + 1 if tx_is_old else 0))
+        if known:       # it was not lost when fewer are missing now
+            self.sure = deque((lost for lost in self.sure
+                               if lost <= known[-1]["most"]), self.sure.maxlen)
+        if len(looks) > 1:
+            self.sure.append(tx - rx - ahead - on_way)
+        self.least = max([0, *self.sure])
 
         start = [{"tx": 0, "rx": 0}] if len(looks) < self.LOOKS else []
         silent = max((tx - look["tx"] for look in start + looks
                       if look["rx"] == rx), default=0)
-        if silent > on_way * (5 if rx_is_newer else 1):
+        if silent > self.rate * (3 if rx_is_newer else self.ON_WAY) + 1:
             return 100.0, True, "Nothing is received now."
         if not known:
             return self.NOT_YET
+        least = self.least / tx
+        # The looks of before the loss would make "most" too small. That is
+        # seen late with a DPDK receiver, so take only the last one.
+        if least and rx_is_newer:
+            known = known[-1:]
         share = min(1.0, min(look["most"] / look["tx"] for look in known))
-        if self.least > 0:      # it is between the two
-            share = (self.least / tx + max(self.least / tx, share)) / 2
+        close = 0 < least and share <= 3 * least
+        if close:               # it is between the two
+            share = (least + max(least, share)) / 2
 
         # It may lose more now than before, as far as that is sure.
         sure, now = share, None
@@ -226,20 +262,15 @@ class StreamLoss:
                 f"The loss of the last seconds. Since the start or Clear "
                 f"Stats it is {share * 100.0:.2f}%.")
         packets = f"{round(share * tx):,} of {tx:,} packets"
-        if self.least > 0:
+        if close:
             return share * 100.0, True, f"About {packets} were not received."
-        if share > 0 and len(looks) < self.LOOKS:
+        if (share > 0 or tx_is_old) and len(looks) < self.LOOKS:
             return self.NOT_YET
         return share * 100.0, share <= 0, (
-            f"At most {packets} are lost. They may also be on their way: the\n"
-            f"receiver counts a little later than the sender. The exact loss\n"
-            f"is shown when the stream has ended." if share > 0 else "")
-
-    @property
-    def most(self):
-        """At the last looks not more than that many were lost."""
-        known = [look["most"] for look in self.looks if look["most"] is not None]
-        return min(known, default=0)
+            f"At most {packets} are lost. It can be fewer{'' if least else ' or none'}:\n"
+            f"what is sent and what is received is not counted at the same\n"
+            f"moment. The exact loss is shown when the stream has ended."
+            if share > 0 else "")
 
 
 class ThroughputChart(QWidget):
@@ -3154,7 +3185,7 @@ class TrafficGenClientStatisticsSection():
                 loss = self._latched_loss_pct.setdefault(stream_id, StreamLoss())
                 loss_pct, loss_sure, loss_tip = loss.read(
                     stream, tx_count, rx_count,
-                    raw_tx - raw_rx - sb.get("lost", 0))
+                    raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0))
             
             # Format interface name with TG ID if available
             if tg_id is not None:
@@ -3908,22 +3939,20 @@ class TrafficGenClientStatisticsSection():
         self._latched_loss_pct = {}
         last_stream = getattr(self, "_last_stream_stats", None) or {}
         for sid, s in last_stream.items():
-            tx = sent = int(s.get("tx_count", 0) or 0)
+            tx = int(s.get("tx_count", 0) or 0)
             rx = int(s.get("rx_count", 0) or 0)
-            lost, on_way = tx - rx, 0
+            lost, on_way, ahead = tx - rx, 0, 0
             if str(s.get("status") or "running").lower() == "running":
                 # Only a part of the missing packets is lost for sure.
                 loss = losses.get(sid) or StreamLoss()
-                before = former.get(sid, {}).get("lost", 0)
-                on_way = min(max(0, lost), int(
-                    (s.get("tx_rate") or 0) * StreamLoss.ON_WAY) + 1)
-                lost = before + int(loss.least)
-                if s.get("rx_engine") == "dpdk":    # read after the sender
-                    tx, on_way = max(tx, rx + before + loss.most), 0
+                rate = max(s.get("tx_rate") or 0, loss.rate)
+                on_way = min(max(0, lost), int(loss.on_way(s, rate)))
+                ahead = loss.ahead_at_click(s, rate)
+                lost = former.get(sid, {}).get("lost", 0) + int(loss.least)
             self._stream_baselines[sid] = {
                 "tx_count": tx, "rx_count": rx,     # what the table takes off
-                "sent": sent, "received": rx,
-                "on_way": on_way, "lost": lost,
+                "sent": tx, "received": rx,
+                "on_way": on_way, "lost": lost, "ahead": ahead,
                 "run": s.get("started_at"),
                 "_asked_at": s.get("_asked_at", 0),
             }
