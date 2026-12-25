@@ -41,7 +41,7 @@ say(got=new(look), added=len(everything()))
 def test_only_the_fields_that_the_stream_uses_are_wrong():
     out = run(LOOK + """
 def look(d):
-    d.source_field.setText("x"); d.ipv6_source_field.setText("x"); d.arp_sender_ip.setText("x"); d.vlan_id_field.clear()
+    d.l3_none.setChecked(True); d.source_field.setText("x"); d.ipv6_source_field.setText("x"); d.arp_sender_ip.setText("x"); d.vlan_id_field.clear()
     d.stream_bit_rate.clear(); d.stream_duration_field.clear(); d.frame_max.setText("9"); d.frame_size.setText("63")
     got = {"start": red(d)}
     d.frame_size.setText("64"); d.l3_ipv4.setChecked(True); got["ipv4"] = red(d), d.source_field.toolTip()
@@ -50,7 +50,8 @@ def look(d):
     d.vlan_id_field.setText("7"); got["corrected"] = red(d), d.vlan_id_field.toolTip() != tip and "1 to 4094" in d.vlan_id_field.toolTip()
     d.rate_type_dropdown.setCurrentText("Bit Rate"); d.frame_type.setCurrentText("Random"); got["others"] = red(d)
     d.frame_min.setText("300"); d.frame_max.setText("200"); d.stream_bit_rate.setText("5"); got["order"] = red(d)
-    d.frame_type.setCurrentText("IMIX"); got["imix"] = red(d); return got, ok(d), BOXES
+    d.frame_type.setCurrentText("IMIX"); got["imix"] = red(d)
+    d.source_field.setText("10.0.0.1"); d.l3_ipv4.setChecked(True); return got, ok(d), BOXES
 say(got=new(look))
 """)
     got, saved, boxes = out["got"]

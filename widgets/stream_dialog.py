@@ -22,9 +22,10 @@ from PyQt5.QtWidgets import QShortcut
 # and at submit-time (accept() override → blocking QMessageBox with
 # the full error list). See utils/stream_input.py for the parsing.
 from utils.stream_input import (
-    validate_mac, is_zero_mac,
+    LARGEST_FRAME, SMALLEST_FRAME,
+    hex_bytes, validate_mac, is_zero_mac,
     validate_ipv4, validate_ipv6,
-    validate_frame_sizes,
+    validate_frame_sizes, validate_hex_number, validate_labels,
 )
 from utils.stream_ports import (
     NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
@@ -36,6 +37,7 @@ from widgets.l2_emulation_tab import StatusLine
 from widgets.port_picker import HINT_STYLE, NOT_COUNTED, PortBox, PortField, Ports
 from widgets.scroll_body import in_scroll_area
 
+MOST_IN_A_ROW = 65536       # addresses, ports or queue pairs of one stream that counts
 WARN_STYLE = "color: #b45309; font-size: 11px;"
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
 _LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; border-radius: 2px; padding: 0 1px; }"
@@ -64,6 +66,59 @@ class Unsigned32BitValidator(QValidator):
             return QValidator.Invalid, input, pos
         except ValueError:
             return QValidator.Invalid, input, pos
+
+    @staticmethod
+    def bottom():
+        return 0
+
+    @staticmethod
+    def top():
+        return 4294967295
+
+
+# What a new stream has. For a stream without one of these keys it means
+# something else, so Edit does not use this.
+NEW_STREAM = {
+    "enabled": True,
+    "engine": "scapy",
+    "frame_type": "Fixed",
+    "frame_size": "64",
+    "L2": "Ethernet II",
+    "VLAN": "Untagged",
+    "L3": "IPv4",
+    "L4": "UDP",
+    "Payload": "None",
+    "stream_rate_type": "Packets Per Second (PPS)",
+    "stream_pps_rate": "1000",
+    "stream_duration_mode": "Continuous",
+    "protocol_data": {
+        "ipv4": {"ipv4_source": "10.0.0.1", "ipv4_destination": "11.0.0.2"},
+        "udp": {"udp_source_port": "1234", "udp_destination_port": "5001"},
+        "tcp": {"tcp_source_port": "1234", "tcp_destination_port": "5001", "tcp_flags": "ACK"},
+    },
+}
+
+
+class _SearchBox(QComboBox):
+    """Enter chooses here. It must not press the button of the window too."""
+    def keyPressEvent(self, event):
+        super().keyPressEvent(event)
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            event.accept()
+
+
+def _lay_over(stream, values):
+    """Write `values` over those of `stream`, and return what was there before,
+    to be laid over it again. None stands for a key that is not there."""
+    before = {}
+    for key, value in values.items():
+        if isinstance(value, dict) and isinstance(stream.get(key), dict):
+            before[key] = _lay_over(stream[key], value)
+            continue
+        before[key] = stream.pop(key, None)
+        if value is not None:
+            stream[key] = copy.deepcopy(value)
+    return before
 
 
 # =============================================================================
@@ -5690,11 +5745,13 @@ class AddStreamDialog(QDialog):
 
         # Template picker — appears above the tabs in "add new stream"
         # mode (not when editing an existing one) so operators can
-        # pick a role (UDP line rate, LAG hash test, VXLAN encap, ...)
+        # pick a role (UDP line rate, LAG hash test, ICMP echo, ...)
         # and have all six tabs pre-populate in one click. The picker
         # uses the same populate_stream_fields() path the edit case
         # already drives, so anything the dialog can show via Edit
         # can be a template.
+        self._under_template = {}       # the values from before the template
+        self._name_of_template = None
         try:
             from utils.traffic_templates import list_templates
             self._traffic_templates_meta = list_templates()
@@ -5706,7 +5763,7 @@ class AddStreamDialog(QDialog):
             template_bar.setHorizontalSpacing(8)
             template_bar.setVerticalSpacing(3)
             template_bar.setColumnStretch(1, 1)
-            self.template_combo = QComboBox()
+            self.template_combo = _SearchBox()
             label = QLabel("Template")
             label.setBuddy(self.template_combo)
             template_bar.addWidget(label, 0, 0)
@@ -5753,6 +5810,8 @@ class AddStreamDialog(QDialog):
             _le = self.template_combo.lineEdit()
             if _le is not None:
                 _le.setPlaceholderText("Type to search templates…")
+                _le.returnPressed.connect(self._take_first_template)
+                _le.editingFinished.connect(self._show_chosen_template)
             _comp = self.template_combo.completer()
             if _comp is not None:
                 _comp.setCompletionMode(QCompleter.PopupCompletion)
@@ -5797,11 +5856,11 @@ class AddStreamDialog(QDialog):
 
         self._fill_rx_ports(self._opened_with[1])
 
-        # Populate existing data (edit case)
-        if self.stream_data:
-            self.populate_stream_fields(self.stream_data)
-        else:
-            self._ports_changed()
+        shown = self.stream_data
+        if not self.editing:
+            shown = copy.deepcopy(NEW_STREAM)
+            _lay_over(shown, self.stream_data)
+        self.populate_stream_fields(shown)
         self._connect_ports()
         if self.editing:
             self._shown = self._fields()
@@ -6332,10 +6391,8 @@ class AddStreamDialog(QDialog):
             "IMIX: a mix of three sizes, as on the internet.")
         self.frame_size, self.frame_min, self.frame_max = (
             QLineEdit("64"), QLineEdit("64"), QLineEdit("1518"))
-        # v0.3.11: up to 9216, the jumbo frames that tx_worker, the
-        # server and Blast a Flow take.
         for field in (self.frame_size, self.frame_min, self.frame_max):
-            field.setValidator(QIntValidator(64, 9216))
+            field.setValidator(QIntValidator(SMALLEST_FRAME, LARGEST_FRAME))
             field.setFixedWidth(80)
             field.setToolTip("Bytes from the first MAC address to the end, with the FCS (4 bytes).")
         to, unit = QLabel("to"), QLabel("bytes")
@@ -6404,7 +6461,8 @@ class AddStreamDialog(QDialog):
                 (self.l4_rocev2, "RDMA over Ethernet, in UDP to port 4791."),
                 (self.l4_uec, "Ultra Ethernet, in UDP to port 4791."),
                 (self.payload_none, "The bytes after the headers are 00."),
-                (self.payload_pattern, "The pattern is only stored. The bytes after the headers are 00.")):
+                (self.payload_pattern, "Repeated to the frame size. With Measure loss the first bytes "
+                                       "carry the mark.")):
             button.setToolTip(tip)
         self.protocol_tab_layout.addWidget(group)
 
@@ -7012,8 +7070,8 @@ class AddStreamDialog(QDialog):
             field, mode = QLineEdit("0.0.0.0"), QComboBox()
             mode.addItems(["Fixed", "Increment"])
             count, step = QLineEdit("1"), QLineEdit("1")
-            count.setValidator(QIntValidator(1, 255))
-            step.setValidator(QIntValidator(1, 255))
+            count.setValidator(QIntValidator(1, MOST_IN_A_ROW))
+            step.setValidator(QIntValidator(1, 65535))
             setattr(self, f"{side}_field", field)
             setattr(self, f"{side}_mode_dropdown", mode)
             setattr(self, f"{side}_increment_count", count)
@@ -7081,6 +7139,8 @@ class AddStreamDialog(QDialog):
             field, mode = QLineEdit(address), QComboBox()
             mode.addItems(["Fixed", "Increment"])
             count, step = QLineEdit("1"), QLineEdit("1")
+            count.setValidator(QIntValidator(1, MOST_IN_A_ROW))
+            step.setValidator(QIntValidator(1, 65535))
             setattr(self, f"ipv6_{side}_field", field)
             setattr(self, f"ipv6_{side}_mode_dropdown", mode)
             setattr(self, f"ipv6_{side}_increment_count", count)
@@ -7126,22 +7186,14 @@ class AddStreamDialog(QDialog):
         """The row of a TCP or UDP port. `own` is stored with it: is the port
         one of the user? A DHCP message has its usual ports otherwise."""
         field.setValidator(QIntValidator(0, 65535))
-        for one in (count, step):
-            one.setValidator(QIntValidator(1, 65535))
+        count.setValidator(QIntValidator(1, MOST_IN_A_ROW))
+        step.setValidator(QIntValidator(1, 65535))
         self._not_shown(own)
         field.textEdited.connect(lambda port: own.setChecked(port.strip() not in ("", "0")))
         self._put_counted(grid, row, text, field, increment, count, step,
                           tip="0 to 65535.", what="ports")
 
     def add_tcp_section(self):
-        def validate_u32(field):
-            try:
-                v = int(field.text())
-                if not (0 <= v <= 0xFFFFFFFF):
-                    raise ValueError
-            except ValueError:
-                field.setText("0")
-
         self.tcp_group, grid = self._page()
         self.source_port_field, self.destination_port_field = QLineEdit("0"), QLineEdit("0")
         self.override_source_port_checkbox, self.override_destination_port_checkbox = QCheckBox(), QCheckBox()
@@ -7157,12 +7209,11 @@ class AddStreamDialog(QDialog):
                        self.tcp_destination_increment_count, self.tcp_destination_increment_step)
 
         self.sequence_number_field = QLineEdit("129018")
+        self.sequence_number_field.setValidator(Unsigned32BitValidator())
         self._put(grid, 2, 0, "Sequence", self.sequence_number_field, "0 to 4294967295.")
-        self.sequence_number_field.editingFinished.connect(lambda: validate_u32(self.sequence_number_field))
         self.acknowledgement_number_field = QLineEdit("0")
+        self.acknowledgement_number_field.setValidator(Unsigned32BitValidator())
         self._put(grid, 2, 1, "Acknowledgement", self.acknowledgement_number_field, "0 to 4294967295.")
-        self.acknowledgement_number_field.editingFinished.connect(
-            lambda: validate_u32(self.acknowledgement_number_field))
         self.window_field = QLineEdit("1024")
         self.window_field.setValidator(QIntValidator(1, 65535))
         self._put(grid, 3, 0, "Window", self.window_field, "1 to 65535.")
@@ -7317,7 +7368,7 @@ class AddStreamDialog(QDialog):
             field, mode = QLineEdit(address), QComboBox()
             mode.addItems(["Fixed", "Increment"])
             count, step = QLineEdit("1"), QLineEdit("1")
-            count.setValidator(number)
+            count.setValidator(QIntValidator(1, MOST_IN_A_ROW))
             step.setValidator(number)
             setattr(self, f"rocev2_{side}_gid", field)
             setattr(self, f"rocev2_gid_{side}_mode", mode)
@@ -7328,9 +7379,9 @@ class AddStreamDialog(QDialog):
 
         self.rocev2_source_qp, self.rocev2_destination_qp = QLineEdit("0"), QLineEdit("0")
         self.rocev2_qp_count, self.rocev2_qp_increment_step = QLineEdit("1"), QLineEdit("1")
-        for field in (self.rocev2_source_qp, self.rocev2_destination_qp, self.rocev2_qp_count,
-                      self.rocev2_qp_increment_step):
+        for field in (self.rocev2_source_qp, self.rocev2_destination_qp, self.rocev2_qp_increment_step):
             field.setValidator(number)
+        self.rocev2_qp_count.setValidator(QIntValidator(1, MOST_IN_A_ROW))
         self.rocev2_qp_increment = QCheckBox("Increment")
         self.rocev2_qp_increment.setToolTip("Both queue pairs count up together.")
         self._put_counted(grid, 2, "Destination QP", self.rocev2_destination_qp, self.rocev2_qp_increment,
@@ -7589,47 +7640,53 @@ class AddStreamDialog(QDialog):
             self.engine_combo.setCurrentIndex(
                 self.engine_combo.findData("dpdk" if checked else "scapy"))
 
-    def _on_traffic_template_changed(self, idx: int):
-        """Apply the selected traffic template to all tabs.
+    def _take_first_template(self):
+        """Enter: the template whose name has the typed word"""
+        box, typed = self.template_combo, self.template_combo.currentText().strip().lower()
+        names = [box.itemText(n).lower() for n in range(box.count())]
+        found = [n for n, name in enumerate(names) if typed == name] or [
+            n for n, name in enumerate(names) if typed and typed in name]
+        if found:
+            box.setCurrentIndex(found[0])
 
-        The template registry returns a `stream_data` dict in the
-        same shape `populate_stream_fields()` already consumes, so we
-        reuse that single canonical path — no per-tab juggling. The
-        'Custom' option leaves all fields alone for from-scratch entry.
-        """
+    def _show_chosen_template(self):
+        """A word that is no template goes away again."""
+        self.template_combo.setEditText(self.template_combo.itemText(self.template_combo.currentIndex()))
+
+    def _as_it_is(self):
+        """What the fields have now, for populate_stream_fields(). Without what
+        belongs to the ports, which a template must not touch."""
+        stream = self._fields()
+        for key in ("protocol_selection", "rx_port", "flow_tracking_enabled"):
+            del stream[key]
+        if not self._rx_engine_chosen:
+            del stream["rx_engine"]
+        for side in ("source", "destination"):
+            if self._mac_by.get(side) != "typed":
+                key = f"mac_{side}_address"
+                stream["protocol_data"]["mac"][key] = self._mac_given.get(key, NO_MAC)
+        return stream
+
+    def _on_traffic_template_changed(self, idx: int):
+        """A template changes only the values that it has. Another one, or
+        "Custom", first brings back those from before."""
+        from utils.traffic_templates import get_stream_data
         key = self.template_combo.itemData(idx)
-        if not key:
-            # v0.3.11 compact: clear the summary line instead of
-            # showing the verbose "Pick a template..." hint. The
-            # dropdown's own "— Custom (no template) —" entry
-            # already conveys the action.
-            self._traffic_template_summary.setText("")
-            return
-        meta = next(
-            (t for t in self._traffic_templates_meta if t["key"] == key),
-            None,
-        )
-        if meta:
-            self._traffic_template_summary.setText(meta["summary"])
-        try:
-            from utils.traffic_templates import get_stream_data
-            data = get_stream_data(key)
-            if data:
-                self.populate_stream_fields(data)
-                # v0.3.11: kick the Packet View tab so the operator
-                # sees the freshly-templated packet, not the stale one
-                # from before. populate_stream_fields fires many
-                # textChanged signals that DO call this refresh, but
-                # the radio button / combobox changes from a template
-                # apply DON'T all chain through textChanged — without
-                # this explicit kick, Packet View tab stays stale
-                # until the operator types in any field.
-                if hasattr(self, "_refresh_packet_view_if_visible"):
-                    self._refresh_packet_view_if_visible()
-        except Exception as exc:
-            self._traffic_template_summary.setText(
-                f"Template '{key}' failed to apply: {exc}"
-            )
+        self._traffic_template_summary.setText(next(
+            (t["summary"] for t in self._traffic_templates_meta if t["key"] == key), ""))
+        template = get_stream_data(key) if key else {}
+        for its_own in ("enabled", "details"):
+            template.pop(its_own, None)
+        stream = self._as_it_is()
+        if stream["name"] != self._name_of_template:
+            self._under_template.pop("name", None)      # typed since then
+        _lay_over(stream, self._under_template)
+        if stream.get("name"):
+            template.pop("name", None)
+        self._name_of_template = template.get("name")
+        self._under_template = _lay_over(stream, template)
+        self.populate_stream_fields(stream)
+        self._refresh_packet_view_if_visible()
 
     # v0.5.391 (audit streams G1): the OLD `def accept` that used
     # to live here has been DELETED — a second `def accept` at
@@ -7666,26 +7723,12 @@ class AddStreamDialog(QDialog):
 
         l3 = self._selected_l3() if hasattr(self, "_selected_l3") else "None"
 
-        # ─── PCAP enabled + protocol-stack picks both set ───
-        # PCAP replay transmits the file's contents verbatim — the
-        # protocol-stack fields are ignored. Warn before the operator
-        # spends 20 minutes wondering why their custom UDP fields
-        # don't show up in the capture.
-        pcap_on = (
-            hasattr(self, "enable_pcap_checkbox")
-            and self.enable_pcap_checkbox.isChecked()
-        )
-        stack_set = (l3 != "None") or (
-            hasattr(self, "_selected_l4")
-            and self._selected_l4() != "None"
-        )
-        if pcap_on and stack_set:
+        # A PCAP file or RDMA sends something else than these protocols.
+        if l3 == "None" and not self.enable_pcap_checkbox.isChecked() \
+                and self.engine_combo.currentData() != "rdma":
             problems.append(
-                "PCAP Replay is enabled AND protocol-stack fields "
-                "(L3/L4) are set. PCAP transmits the file's frames "
-                "verbatim — the L3/L4 picks will be silently ignored. "
-                "Either uncheck PCAP or clear L3/L4 to confirm intent."
-            )
+                "Without L3 only empty Ethernet frames are sent. Routers drop them, "
+                "and no host answers. Choose IPv4 or IPv6 if you need packets.")
 
         return problems
 
@@ -7704,8 +7747,8 @@ class AddStreamDialog(QDialog):
 
         def largest(_text):
             low = size(self.frame_min)
-            if validate_frame_sizes(None, low, 1518, frame_type="random"):
-                low = 64        # said at the other field
+            if validate_frame_sizes(None, low, LARGEST_FRAME, frame_type="random"):
+                low = SMALLEST_FRAME        # said at the other field
             return validate_frame_sizes(None, low, size(self.frame_max), frame_type="random")
 
         def needs(validator):
@@ -7714,14 +7757,64 @@ class AddStreamDialog(QDialog):
                 validator(text) if text or not field.placeholderText() else None)
 
         mac, ipv4, ipv6 = needs(validate_mac), needs(validate_ipv4), needs(validate_ipv6)
+
+        def counting(name, start, check, count, step, highest=0):
+            """A row with Count and Step. The last port or VLAN must exist too."""
+            def not_too_far(count):
+                def check_it(text):
+                    first, by, many = size(getattr(self, start)), size(getattr(self, step)), size(count)
+                    last = None if None in (first, by, many) else first + by * (many - 1)
+                    return number(count)(text) or (
+                        f"counts from {first} up to {last}, and the highest is {highest}. "
+                        "Choose a smaller Count or Step." if highest and last and last > highest else None)
+                return check_it
+            return [(name, start, check), (f"{name}, Count", count, not_too_far), (f"{name}, Step", step, number)]
+
+        def pattern(_field):
+            def check(text):
+                try:
+                    return None if hex_bytes(text) else "is empty. Enter the bytes in hex, such as DEADBEEF."
+                except ValueError as problem:
+                    return str(problem)
+            return check
+
+        def in_hex(count):
+            def check(text):
+                try:
+                    right = len(hex_bytes(text)) == count
+                except ValueError:
+                    right = False
+                return None if right else f"must be {count} bytes in hex, such as {' '.join(['81 00'] * (count // 2))}."
+            return lambda _field: check
+
+        def one_label(field):       # not used beside a label stack
+            return lambda text: None if self.mpls_labels_field.text().strip() else number(field)(text)
+
+        def last_one(first):
+            return lambda field: lambda text: number(field)(text) or (
+                None if (size(getattr(self, first)) or 0) <= int(text) else "must not be below the first one.")
+
+        def options(_field):
+            return lambda text: None if all(
+                one.strip().isdigit() and int(one) < 256 for one in text.split(",") if one.strip()
+            ) else "must be numbers from 0 to 255, with commas between them."
+
+        def bits(count):
+            return lambda _field: lambda text: validate_hex_number(text, count)
+
         for name, attr, check in [
             ("Frame size", "frame_size", lambda field: lambda _text: validate_frame_sizes(size(field), None, None)),
             ("Frame size", "frame_min", lambda field: lambda _text: validate_frame_sizes(
-                None, size(field), 1518, frame_type="random")),
+                None, size(field), LARGEST_FRAME, frame_type="random")),
             ("Frame size", "frame_max", lambda _field: largest),
-            ("Destination MAC", "mac_destination_address", mac),
-            ("Source MAC", "mac_source_address", mac),
-            ("VLAN ID", "vlan_id_field", number),
+            *counting("Destination MAC", "mac_destination_address", mac, "mac_destination_count", "mac_destination_step"),
+            *counting("Source MAC", "mac_source_address", mac, "mac_source_count", "mac_source_step"),
+            *counting("VLAN ID", "vlan_id_field", number, "vlan_increment_count", "vlan_increment_value", 4094),
+            ("VLAN TPID", "tpid_field", in_hex(2)),
+            ("MPLS label", "mpls_label_field", one_label),
+            ("MPLS label stack", "mpls_labels_field", lambda _field: validate_labels),
+            ("MPLS TTL", "mpls_ttl_field", number),
+            ("MPLS traffic class", "mpls_experimental_field", number),
             # v0.3.11: ARP also has MAC + IPv4 fields that were
             # bypassing live validation. Same red-border feedback
             # so the operator sees the moment they type "0.0.0.999"
@@ -7730,22 +7823,62 @@ class AddStreamDialog(QDialog):
             ("ARP sender IP", "arp_sender_ip", ipv4),
             ("ARP target MAC", "arp_target_mac", mac),
             ("ARP target IP", "arp_target_ip", ipv4),
-            ("Source IPv4", "source_field", ipv4),
-            ("Destination IPv4", "destination_field", ipv4),
-            ("Source IPv6", "ipv6_source_field", ipv6),
-            ("Destination IPv6", "ipv6_destination_field", ipv6),
+            *counting("Source IPv4", "source_field", ipv4, "source_increment_count", "source_increment_step"),
+            *counting("Destination IPv4", "destination_field", ipv4,
+                      "destination_increment_count", "destination_increment_step"),
+            ("IPv4 TTL", "ttl_field", number),
+            ("IPv4 identification", "identification_field", number),
+            ("IPv4 TOS / DSCP", "custom_tos_field", number),
+            ("IPv4 fragment offset", "fragment_offset_field", number),
+            *counting("Source IPv6", "ipv6_source_field", ipv6,
+                      "ipv6_source_increment_count", "ipv6_source_increment_step"),
+            *counting("Destination IPv6", "ipv6_destination_field", ipv6,
+                      "ipv6_destination_increment_count", "ipv6_destination_increment_step"),
+            ("IPv6 traffic class", "ipv6_traffic_class_field", number),
+            ("IPv6 flow label", "ipv6_flow_label_field", number),
+            ("IPv6 hop limit", "ipv6_hop_limit_field", number),
+            *counting("TCP source port", "source_port_field", number,
+                      "tcp_source_increment_count", "tcp_source_increment_step", 65535),
+            *counting("TCP destination port", "destination_port_field", number,
+                      "tcp_destination_increment_count", "tcp_destination_increment_step", 65535),
+            ("TCP sequence", "sequence_number_field", number),
+            ("TCP acknowledgement", "acknowledgement_number_field", number),
+            ("TCP window", "window_field", number),
+            *counting("UDP source port", "udp_source_port_field", number,
+                      "udp_source_increment_count", "udp_source_increment_step", 65535),
+            *counting("UDP destination port", "udp_destination_port_field", number,
+                      "udp_destination_increment_count", "udp_destination_increment_step", 65535),
+            ("DHCP transaction ID", "bootp_xid", bits(32)),
+            ("DHCP client MAC", "bootp_client_mac", mac),
+            ("DHCP flags", "bootp_flags", bits(16)),
+            *((f"DHCP {key}", field, ipv4) for key, field in self.bootp_addrs.items()),
+            ("DHCP asked options", "bootp_prl", options),
+            *counting("Source GID", "rocev2_source_gid", ipv6, "rocev2_gid_source_count", "rocev2_gid_source_step"),
+            *counting("Destination GID", "rocev2_destination_gid", ipv6,
+                      "rocev2_gid_destination_count", "rocev2_gid_destination_step"),
+            *counting("Destination QP", "rocev2_destination_qp", number,
+                      "rocev2_qp_count", "rocev2_qp_increment_step"),
+            ("Source QP", "rocev2_source_qp", number),
+            ("UEC first queue pair", "uec_qp_start_field", number),
+            ("UEC last queue pair", "uec_qp_end_field", last_one("uec_qp_start_field")),
+            ("UEC first PASID", "uec_pasid_start_field", number),
+            ("UEC last PASID", "uec_pasid_end_field", last_one("uec_pasid_start_field")),
+            ("UEC flow label", "uec_flow_label_field", number),
+            ("Payload pattern", "payload_data_field", pattern),
             ("Packets Per Second (PPS)", "stream_pps_rate", number),
             ("Bit Rate (Mbps)", "stream_bit_rate", number),
             ("Load (%)", "stream_load_percentage", number),
             ("Duration (Seconds)", "stream_duration_field", number),
         ]:
-            field = getattr(self, attr)
+            field = getattr(self, attr) if isinstance(attr, str) else attr
             self._checks.append((name, field, check(field)))
             field.setProperty("tip", field.toolTip())
             field.setMinimumHeight(field.sizeHint().height())   # as high with the border
             field.textChanged.connect(self._mark_wrong)
         for choice in (self.frame_type, self.rate_type_dropdown, self.duration_mode_dropdown):
             choice.currentTextChanged.connect(self._mark_wrong)
+        for counter in self._counters:
+            counter.switched.connect(self._mark_wrong)
         self._mark_wrong()
 
     def _wrong_fields(self):
@@ -7851,11 +7984,8 @@ class AddStreamDialog(QDialog):
         if _problems:
             box = QMessageBox(self)
             box.setIcon(QMessageBox.Warning)
-            box.setWindowTitle("Stream has invalid combinations")
-            box.setText(
-                "The stream you're saving has fields that don't "
-                "form a transmittable packet:"
-            )
+            box.setWindowTitle("Check This Stream")
+            box.setText("Is this what you want?")
             box.setInformativeText("\n".join(f"• {p}" for p in _problems))
             box.setStandardButtons(
                 QMessageBox.Cancel | QMessageBox.Save
@@ -8166,13 +8296,9 @@ class AddStreamDialog(QDialog):
         self.uec_enable_spray_checkbox.setChecked(uec.get("enable_spray", False))
         self.uec_enable_rocev2_checkbox.setChecked(uec.get("enable_rocev2", False))
 
-        # v0.3.11 round-trip: restore payload bytes from the new
-        # protocol_data["payload"] slot that _collect now persists.
-        _payload_pd = stream_data.get("protocol_data", {}).get("payload", {})
-        if hasattr(self, "payload_data_field"):
-            self.payload_data_field.setText(
-                str(_payload_pd.get("payload_data", "0000"))
-            )
+        payloads = stream_data.get("protocol_data", {})
+        self.payload_data_field.setText(str(
+            (payloads.get("payload") or payloads.get("payload_data") or {}).get("payload_data", "0000")))
 
         # IPv4 detailed
         ipv4_data = stream_data.get("protocol_data", {}).get("ipv4", {})
@@ -8712,6 +8838,10 @@ class AddStreamDialog(QDialog):
         _normalize_increment_flags(new)
         if self._shown is not None:
             _put_back(new, now, self._shown, self.stream_data)
+            if [one["Payload"] for one in (now, self._shown)] == [now["Payload"]] * 2 and \
+                    now["protocol_data"]["payload"] == self._shown["protocol_data"]["payload"]:
+                _lay_over(new["protocol_data"], {"payload_data": (
+                    self.stream_data.get("protocol_data") or {}).get("payload_data")})
         return new
 
     def _fields(self):
@@ -8796,10 +8926,7 @@ class AddStreamDialog(QDialog):
                     if parsed:
                         mpls_block["mpls_labels"] = parsed
                 except Exception:
-                    # Helper raised on bad input — drop the stack and
-                    # let the user see the validation feedback elsewhere
-                    # (the generic builder will refuse and log).
-                    pass
+                    pass        # Save says what is wrong with it
             protocol_data["mpls"] = mpls_block
 
         # IPv4
@@ -8988,15 +9115,9 @@ class AddStreamDialog(QDialog):
         if hasattr(self, "arp_group"):
             protocol_data["arp"] = self._collect_arp_pd()
 
-        # Payload — v0.3.11 round-trip fix: the payload data field
-        # (hex bytes for Pattern / From File modes) was built in
-        # setup but never collected. Operator typed a custom
-        # payload, saved, reopened → field reset to default "0000".
-        # Silent loss; now persisted under protocol_data["payload"].
-        if hasattr(self, "payload_data_field"):
-            protocol_data["payload"] = {
-                "payload_data": self.payload_data_field.text().strip() or "0000",
-            }
+        protocol_data["payload"] = {"payload_data": self.payload_data_field.text().strip()}
+        if Payload == "Pattern":        # older servers read it there
+            protocol_data["payload_data"] = dict(protocol_data["payload"])
 
         # override flags
         override_settings = {
@@ -9180,7 +9301,10 @@ class AddStreamDialog(QDialog):
         # MPLS
         if L2 == "MPLS":
             mpls_item = QTreeWidgetItem(["MPLS", ""])
-            mpls_item.addChild(QTreeWidgetItem(["Label", getpd("mpls", "mpls_label", "16")]))
+            labels = getpd("mpls", "mpls_labels") or [getpd("mpls", "mpls_label", "16")]
+            mpls_item.addChild(QTreeWidgetItem([
+                "Label" if len(labels) == 1 else "Label stack",
+                validate_labels(self.mpls_labels_field.text()) or ", ".join(map(str, labels))]))
             mpls_item.addChild(QTreeWidgetItem(["TTL", getpd("mpls", "mpls_ttl", "64")]))
             mpls_item.addChild(QTreeWidgetItem(["Experimental", getpd("mpls", "mpls_experimental", "0")]))
             self.packet_tree.addTopLevelItem(mpls_item)

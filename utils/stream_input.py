@@ -37,6 +37,10 @@ import re
 from typing import Optional, Tuple
 
 
+# What the server and tx_worker send, with the FCS
+SMALLEST_FRAME, LARGEST_FRAME = 64, 9216
+
+
 # Standard colon-separated MAC. We allow `:` and `-` separators
 # (Cisco-style XXXX.XXXX.XXXX is intentionally NOT accepted — the
 # stream-dialog code formats everything as colon-separated and the
@@ -134,6 +138,30 @@ def hex_bytes(text) -> bytes:
                          f"each byte, such as DEADBEEF.") from None
 
 
+def validate_labels(text: str) -> Optional[str]:
+    """Return None when ``text`` is a list of MPLS labels like "16000, 16001",
+    or empty."""
+    for one in filter(None, (part.strip() for part in str(text or "").split(","))):
+        try:
+            right = 0 <= int(one, 0) <= 0xFFFFF
+        except ValueError:
+            right = False
+        if not right:
+            return (f"'{one}' is no MPLS label. Enter numbers from 0 to 1048575, "
+                    f"with commas between them.")
+    return None
+
+
+def validate_hex_number(text: str, bits: int) -> Optional[str]:
+    """Return None when ``text`` is a number like 0x8000 of at most ``bits`` bits"""
+    try:
+        if 0 <= int(str(text).strip(), 0) < 1 << bits:
+            return None
+    except ValueError:
+        pass
+    return f"'{text}' must be a number from 0x0 to 0x{(1 << bits) - 1:X}."
+
+
 def validate_frame_sizes(
     fixed: Optional[int],
     minimum: Optional[int],
@@ -145,12 +173,13 @@ def validate_frame_sizes(
 
     ``frame_type`` is the operator's combo selection — one of
     ``fixed``, ``random``, ``imix``. When ``fixed`` we only need
-    ``fixed`` in [64, 1518]; when ``random``/``imix`` we need
-    both ``min`` and ``max`` in [64, 1518] AND ``min <= max``.
+    ``fixed`` in [64, 9216]; when ``random``/``imix`` we need
+    both ``min`` and ``max`` in [64, 9216] AND ``min <= max``.
     The Stream-dialog fixed/min/max QLineEdits already carry
-    ``QIntValidator(64, 1518)`` so per-field bounds are type-time;
+    a ``QIntValidator`` so per-field bounds are type-time;
     this helper catches the cross-field relationship.
     """
+    low, high = SMALLEST_FRAME, LARGEST_FRAME
     ft = (frame_type or "fixed").lower()
     # Treat anything other than the two explicit ranged modes as
     # fixed — least-surprise fallback if a future combo entry slips
@@ -158,16 +187,16 @@ def validate_frame_sizes(
     if ft not in ("random", "imix"):
         if fixed is None:
             return "Frame size is empty"
-        if not (64 <= fixed <= 1518):
-            return f"Frame size {fixed} out of range — must be 64–1518."
+        if not (low <= fixed <= high):
+            return f"Frame size {fixed} out of range — must be {low}–{high}."
         return None
     # random / imix path: need both min and max, ordered.
     if minimum is None or maximum is None:
         return "Frame min and max are both required for random/IMIX frames"
-    if not (64 <= minimum <= 1518):
-        return f"Frame min {minimum} out of range — must be 64–1518."
-    if not (64 <= maximum <= 1518):
-        return f"Frame max {maximum} out of range — must be 64–1518."
+    if not (low <= minimum <= high):
+        return f"Frame min {minimum} out of range — must be {low}–{high}."
+    if not (low <= maximum <= high):
+        return f"Frame max {maximum} out of range — must be {low}–{high}."
     if minimum > maximum:
         return (
             f"Frame min ({minimum}) must be <= max ({maximum}). "

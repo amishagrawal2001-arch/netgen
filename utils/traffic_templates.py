@@ -49,6 +49,8 @@ def _udp_eth_ipv4(src_port: str = "1234", dst_port: str = "4791") -> Dict[str, A
             "ipv4_destination": _DEFAULT_DST_IP4,
         },
         "udp": {
+            "udp_preset": "Custom",
+            "udp_bootp_enabled": False,
             "udp_source_port": src_port,
             "udp_destination_port": dst_port,
         },
@@ -82,10 +84,13 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "udp-line-rate-64",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 64,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "dpdk_tx_cores": 4,
             # v0.5.105: pair with DPDK RX. At 100M+ pps the Scapy
@@ -111,10 +116,13 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "udp-line-rate-1500",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 1500,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             # Single core is enough for 8.2 Mpps; leaves the other
             # cores free for parallel streams on sibling interfaces.
@@ -144,10 +152,13 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "dpdk-blast-e2e",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "dpdk_tx_cores": 4,
             "rx_engine": "dpdk",
@@ -167,7 +178,7 @@ _TEMPLATES: List[_StreamTemplate] = [
                 "tests to confirm the TX→RX wire path actually "
                 "delivers DPDK-generated frames. If RX climbs here "
                 "but flatlines at line rate, the switch is rate-"
-                "limiting unknown-unicast (the srv06 bite). If RX "
+                "limiting unknown-unicast. If RX "
                 "stays at 0 even here, the cable doesn't connect "
                 "the two ports at all — go direct loopback or "
                 "check switch ACLs / VLAN. 100K pps × N seconds = "
@@ -175,11 +186,14 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "dpdk-loopback-check",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Packets Per Second (PPS)",
             "stream_pps_rate": "100000",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "dpdk_tx_cores": 1,
             "rx_engine": "dpdk",
@@ -190,50 +204,71 @@ _TEMPLATES: List[_StreamTemplate] = [
     _StreamTemplate(
         key="udp_imix",
         title="UDP IMIX mix",
-        summary="Three-frame IMIX (64 / 594 / 1518 B at 7:4:1 weighting). "
-                "Realistic average frame distribution for WAN-style "
-                "performance characterisation.",
+        summary="Frames of 64, 576 and 1518 bytes (58 %, 33 % and 9 %), "
+                "as on the internet. Scapy sends them: DPDK sends one "
+                "size only.",
         stream_data={
             "name": "udp-imix",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
-            "frame_size": 594,             # avg-weighted single size as starter
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": True,
-            "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
-            "dpdk_tx_cores": 4,
-            "enable_timestamps": True,
+            "frame_type": "IMIX",
+            "frame_size": 364,             # the average
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
+            "engine": "scapy",
+            "dpdk_enable": False,
+            "enable_timestamps": False,
             "protocol_data": _udp_eth_ipv4(),
-            "_template_note": "Adjust frame_size or use modifiers for true IMIX",
         },
     ),
     _StreamTemplate(
         key="lag_hash_test",
         title="LAG / RSS / ECMP hash test",
-        summary="Modifiers cycle src/dst IP and L4 ports across "
-                "thousands of flows so the receiving side can prove "
+        summary="Source IP (250), destination IP (250) and source "
+                "port (4096) count up together, which makes thousands "
+                "of flows, so the receiving side can prove "
                 "5-tuple distribution.",
         stream_data={
             "name": "lag-hash-modifiers",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 512,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 4,
             "enable_timestamps": False,
-            "protocol_data": _udp_eth_ipv4(),
-            "modifiers": [
-                {"field": "ipv4_source",       "type": "increment",
-                 "start": _DEFAULT_SRC_IP4, "end": "10.0.0.250", "step": 1},
-                {"field": "ipv4_destination",  "type": "increment",
-                 "start": _DEFAULT_DST_IP4, "end": "10.0.1.250", "step": 1},
-                {"field": "udp_source_port",   "type": "increment",
-                 "start": "1024", "end": "65000", "step": 1},
-            ],
+            "protocol_data": {
+                "mac": {
+                    "mac_source_address": _DEFAULT_SRC_MAC,
+                    "mac_destination_address": _DEFAULT_DST_MAC,
+                },
+                "ipv4": {
+                    "ipv4_source": _DEFAULT_SRC_IP4,
+                    "ipv4_source_mode": "Increment",
+                    "ipv4_source_increment_step": "1",
+                    "ipv4_source_increment_count": "250",
+                    "ipv4_destination": "10.0.1.1",
+                    "ipv4_destination_mode": "Increment",
+                    "ipv4_destination_increment_step": "1",
+                    "ipv4_destination_increment_count": "250",
+                },
+                "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
+                    "udp_source_port": "1024",
+                    "udp_increment_source_port": True,
+                    "udp_source_port_step": "1",
+                    "udp_source_port_count": "4096",
+                    "udp_destination_port": "4791",
+                },
+            },
         },
     ),
     _StreamTemplate(
@@ -245,53 +280,19 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "latency-probe",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Packets Per Second (PPS)",
             "stream_pps_rate": "1000",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 1,
             "enable_timestamps": True,
             "protocol_data": _udp_eth_ipv4(src_port="20001", dst_port="20002"),
-        },
-    ),
-    _StreamTemplate(
-        key="vxlan_encap",
-        title="VXLAN-encapsulated UDP",
-        summary="Inner Ethernet+IP+UDP wrapped in outer UDP/4789 with "
-                "a VNI. Sane defaults for VTEP under-test scenarios.",
-        stream_data={
-            "name": "vxlan-encap",
-            "enabled": True,
-            "L3": "IPv4",
-            "L4": "UDP",
-            "frame_size": 1500,
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": False,        # scapy path; DPDK VXLAN is roadmap
-            "enable_timestamps": False,
-            "protocol_data": {
-                "mac": {
-                    "mac_source_address": _DEFAULT_SRC_MAC,
-                    "mac_destination_address": _DEFAULT_DST_MAC,
-                },
-                "ipv4": {
-                    "ipv4_source": "192.168.250.1",
-                    "ipv4_destination": "192.168.250.2",
-                },
-                "udp": {
-                    "udp_source_port": "1234",
-                    "udp_destination_port": "4789",   # VXLAN
-                },
-                "vxlan": {
-                    "vni": "10000",
-                    "inner_src_mac": _DEFAULT_SRC_MAC,
-                    "inner_dst_mac": _DEFAULT_DST_MAC,
-                    "inner_src_ip":  _DEFAULT_SRC_IP4,
-                    "inner_dst_ip":  _DEFAULT_DST_IP4,
-                },
-            },
         },
     ),
     _StreamTemplate(
@@ -303,11 +304,14 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "icmp-flood",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "ICMP",
+            "frame_type": "Fixed",
             "frame_size": 64,
             "stream_rate_type": "Packets Per Second (PPS)",
             "stream_pps_rate": "100",
+            "engine": "scapy",
             "dpdk_enable": False,            # scapy only for ICMP today
             "enable_timestamps": False,
             "protocol_data": {
@@ -331,11 +335,14 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "vlan100-udp",
             "enabled": True,
-            "L2": "VLAN",
+            "L2": "Ethernet II",
+            "VLAN": "Tagged",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 2,
@@ -351,6 +358,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination": _DEFAULT_DST_IP4,
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -371,19 +380,22 @@ _TEMPLATES: List[_StreamTemplate] = [
         title="Scale · MAC dst sweep · 1024 unique dst MACs",
         summary="Cycle dst MAC across 1024 addresses starting at "
                 "02:00:00:00:00:00, step 1. Saturates a switch's MAC "
-                "table and exercises MAC-learning paths. Default frame "
-                "size 128 B at line rate — bump count to 16k/64k for "
-                "larger tables; bump step to spread the hash buckets.",
+                "table and exercises MAC-learning paths. Bump count to "
+                "16k/64k for larger tables; bump step to spread the hash "
+                "buckets. Scapy sends it, with a new MAC ten times a "
+                "second: DPDK sends one MAC only.",
         stream_data={
             "name": "scale-mac-dst-1k",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": True,
-            "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
-            "dpdk_tx_cores": 2,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
+            "engine": "scapy",
+            "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
                 "mac": {
@@ -399,6 +411,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination": _DEFAULT_DST_IP4,
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -412,15 +426,18 @@ _TEMPLATES: List[_StreamTemplate] = [
         summary="Cycle dst IPv4 across a /24 starting at 10.0.0.0, "
                 "step 1. Tests routing-table fan-out, ECMP dst-hash "
                 "spread, ARP resolution at scale. Bump count to 65536 "
-                "(/16) or 1048576 (/12) for larger tables. Source "
+                "(/16) for larger tables. Source "
                 "stays fixed so the receiver can verify each /32 hit.",
         stream_data={
             "name": "scale-ipv4-dst-24",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 2,
@@ -439,6 +456,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination_increment_count": "256",
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -457,10 +476,13 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "scale-ipv4-src-256",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 2,
@@ -479,6 +501,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination_mode": "Fixed",
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -494,17 +518,20 @@ _TEMPLATES: List[_StreamTemplate] = [
                 "dst sweep — tests v6 routing table, ND resolution "
                 "at scale, ECMP v6 hash distribution. Smaller "
                 "default count (64) because v6 forwarding tables "
-                "are typically smaller than v4 today; bump as needed.",
+                "are typically smaller than v4 today; bump as needed. "
+                "Scapy path (DPDK TX is IPv4-only).",
         stream_data={
             "name": "scale-ipv6-dst-64",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv6",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": True,
-            "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
-            "dpdk_tx_cores": 2,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
+            "engine": "scapy",
+            "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
                 "mac": {
@@ -520,6 +547,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv6_destination_increment_count": "64",
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -539,10 +568,13 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "scale-5tuple-rss",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 4,
@@ -563,6 +595,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination_increment_count": "256",
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1024",
                     "udp_increment_source_port": True,
                     "udp_source_port_step": "1",
@@ -588,22 +622,26 @@ _TEMPLATES: List[_StreamTemplate] = [
     _StreamTemplate(
         key="mac_src_sweep_1k",
         title="Scale · MAC src sweep · 1024 unique src MACs",
-        summary="Cycle SOURCE MAC across 1024 addresses starting at "
-                "02:00:00:00:01:00, step 1. Symmetric to the dst-MAC "
+        summary="Cycle SOURCE MAC across 1024 addresses, "
+                "step 1. Symmetric to the dst-MAC "
                 "sweep — useful for testing the SWITCH's MAC-learning "
                 "rate (it has to learn 1024 new entries) and any "
                 "DHCP / DAD / ARP-source uniqueness checks downstream. "
-                "Bump count to 16k/64k to stress switch MAC table size.",
+                "Bump count to 16k/64k to stress switch MAC table size. "
+                "Scapy sends it, with a new MAC ten times a second: "
+                "DPDK sends one MAC only.",
         stream_data={
             "name": "scale-mac-src-1k",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": True,
-            "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
-            "dpdk_tx_cores": 2,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
+            "engine": "scapy",
+            "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
                 "mac": {
@@ -619,6 +657,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination": _DEFAULT_DST_IP4,
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -633,17 +673,20 @@ _TEMPLATES: List[_StreamTemplate] = [
                 "Both ends of the switch fabric have to learn 1024 "
                 "entries. Closest analog of a real DC tenant with "
                 "many hosts on each ToR — exercises L2 fabric scaling "
-                "end-to-end, not just one direction.",
+                "end-to-end, not just one direction. Scapy sends it, "
+                "with new MACs ten times a second: DPDK sends one MAC only.",
         stream_data={
             "name": "scale-mac-srcdst-1k",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": True,
-            "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
-            "dpdk_tx_cores": 2,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
+            "engine": "scapy",
+            "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
                 "mac": {
@@ -661,6 +704,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination": _DEFAULT_DST_IP4,
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -679,10 +724,13 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "scale-udp-src-port-1k",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 2,
@@ -697,6 +745,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination": _DEFAULT_DST_IP4,
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "10000",
                     "udp_increment_source_port": True,
                     "udp_source_port_step": "1",
@@ -713,15 +763,19 @@ _TEMPLATES: List[_StreamTemplate] = [
         summary="Cycle UDP destination port across 1024 values starting "
                 "at 10000, step 1. Useful for service-discovery / "
                 "port-scan workloads, stateful firewall per-port rule "
-                "evaluation, and load-balancer dst-port hashing. Bump "
-                "count to 65535 to walk the full UDP port space.",
+                "evaluation, and load-balancer dst-port hashing. Start "
+                "at 1 with a count of 65535 to walk the full UDP port "
+                "space.",
         stream_data={
             "name": "scale-udp-dst-port-1k",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Line Rate",
+            "engine": "dpdk",
             "dpdk_enable": True,
             "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
             "dpdk_tx_cores": 2,
@@ -736,6 +790,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination": _DEFAULT_DST_IP4,
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "10000",
                     "udp_increment_destination_port": True,
@@ -757,11 +813,14 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "tcp-baseline",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "TCP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Packets Per Second (PPS)",
             "stream_pps_rate": "1000",
+            "engine": "scapy",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
@@ -792,11 +851,14 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "scale-tcp-src-port-1k",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "TCP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Packets Per Second (PPS)",
             "stream_pps_rate": "10000",
+            "engine": "scapy",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
@@ -830,11 +892,14 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "scale-tcp-dst-port-1k",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "TCP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Packets Per Second (PPS)",
             "stream_pps_rate": "10000",
+            "engine": "scapy",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
@@ -869,11 +934,14 @@ _TEMPLATES: List[_StreamTemplate] = [
         stream_data={
             "name": "scale-tcp-5tuple-rss",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv4",
             "L4": "TCP",
+            "frame_type": "Fixed",
             "frame_size": 128,
             "stream_rate_type": "Packets Per Second (PPS)",
             "stream_pps_rate": "50000",
+            "engine": "scapy",
             "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
@@ -913,17 +981,20 @@ _TEMPLATES: List[_StreamTemplate] = [
                 "2001:db8:1::1, step 1. Symmetric to the v6 dst sweep — "
                 "exercises NAT64 / SLB-DR source binding, v6 stateful "
                 "firewall per-src rule eval, and v6 ECMP src-hash. "
-                "Bump count for larger v6 source pools.",
+                "Bump count for larger v6 source pools. Scapy path "
+                "(DPDK TX is IPv4-only).",
         stream_data={
             "name": "scale-ipv6-src-64",
             "enabled": True,
+            "L2": "Ethernet II",
             "L3": "IPv6",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": True,
-            "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
-            "dpdk_tx_cores": 2,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
+            "engine": "scapy",
+            "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
                 "mac": {
@@ -939,6 +1010,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv6_destination_mode": "Fixed",
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },
@@ -953,18 +1026,21 @@ _TEMPLATES: List[_StreamTemplate] = [
                 "from one TX port. Tests trunk VLAN-table size, "
                 "per-VLAN hash distribution, and L2 forwarding-engine "
                 "VLAN scaling. Underlying frame is plain IPv4/UDP — "
-                "the receiver sees one frame per VLAN per cycle.",
+                "Scapy sends it, with the next VLAN ten times a second: "
+                "DPDK sends one VLAN only.",
         stream_data={
             "name": "scale-vlan-4k",
             "enabled": True,
-            "L2": "VLAN",
+            "L2": "Ethernet II",
+            "VLAN": "Tagged",
             "L3": "IPv4",
             "L4": "UDP",
+            "frame_type": "Fixed",
             "frame_size": 128,
-            "stream_rate_type": "Line Rate",
-            "dpdk_enable": True,
-            "rx_engine": "dpdk",  # v0.5.106: pair with rx_worker so high-pps DPDK runs get accurate RX
-            "dpdk_tx_cores": 2,
+            "stream_rate_type": "Packets Per Second (PPS)",
+            "stream_pps_rate": "10000",
+            "engine": "scapy",
+            "dpdk_enable": False,
             "enable_timestamps": False,
             "protocol_data": {
                 "mac": {
@@ -983,6 +1059,8 @@ _TEMPLATES: List[_StreamTemplate] = [
                     "ipv4_destination": _DEFAULT_DST_IP4,
                 },
                 "udp": {
+                    "udp_preset": "Custom",
+                    "udp_bootp_enabled": False,
                     "udp_source_port": "1234",
                     "udp_destination_port": "4791",
                 },

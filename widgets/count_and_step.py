@@ -1,10 +1,12 @@
 """Count and step of an address or a port in Add and Edit Stream."""
+from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 
 class CountAndStep(QWidget):
     """Count [ ] Step [ ], seen only while the address counts up or down. Its
     room stays, so that the fields of all rows are below each other."""
+    switched = pyqtSignal(bool)
 
     def __init__(self, count, step, what):
         super().__init__()
@@ -44,6 +46,7 @@ class CountAndStep(QWidget):
             self._last = count
             self._count.setText("1")
         self._show(on)
+        self.switched.emit(on)
 
     def forget(self):
         """The fields got the values of a stream."""
