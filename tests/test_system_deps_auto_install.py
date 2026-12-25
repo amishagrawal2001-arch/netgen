@@ -31,6 +31,9 @@ import threading
 from unittest.mock import patch, MagicMock
 
 import pytest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent     # this copy of the code
 
 
 def _fresh_module():
@@ -373,7 +376,7 @@ def test_run_tgen_server_wires_in_autoinstall():
     calls it. Pin the hook in main() so a refactor removing the
     thread is caught."""
     import re
-    src = open("/Users/surajsharma/dev/netgen/run_tgen_server.py").read()
+    src = open(ROOT / "run_tgen_server.py").read()
     # v0.5.39: take the LAST `^def main(` in the file. The real
     # entry-point main() lives near the end. Earlier matches may
     # come from raw-string embedded helper scripts (e.g. v0.5.39's

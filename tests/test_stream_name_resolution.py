@@ -18,6 +18,9 @@ These tests pin the resolver behavior + a smoke check that
 restoring a stream record without a top-level name field still
 ends up with a sensible name."""
 from __future__ import annotations
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent     # this copy of the code
 
 
 def test_top_level_name_takes_precedence():
@@ -89,7 +92,7 @@ def test_run_tgen_server_uses_resolver_in_both_spots():
     restart_stream call _resolve_stream_name — a refactor that
     silently regressed to ``stream_data.get("name", "Unnamed
     Stream")`` would re-bite this bug."""
-    src = open("/Users/surajsharma/dev/netgen/run_tgen_server.py").read()
+    src = open(ROOT / "run_tgen_server.py").read()
     # No raw '"Unnamed Stream"' default-fallback assignments should
     # remain in the launch path. (Other places may legitimately
     # mention the string in error messages or comments.)
