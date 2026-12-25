@@ -1748,6 +1748,7 @@ class DevicesTab(QWidget):
         self.tab_widget.addTab(self.isis_subtab, "ISIS")
         self.tab_widget.addTab(self.dhcp_subtab, "DHCP")
         self.tab_widget.addTab(self.vxlan_subtab, "VXLAN")
+        self.tab_widget.currentChanged.connect(self._show_changed_names)    # edits and Applies in the others
 
 
     def setup_devices_subtab(self):
@@ -3060,6 +3061,7 @@ class DevicesTab(QWidget):
     def _on_vxlan_apply_finished(self, results, success_count, failed_count):
         """The server has answered for each device of a VXLAN Apply."""
         self._hide_apply_progress()
+        self._show_changed_names()
         # The lines have it already.
         self._take_isis_not_removed(
             [device for _, device in self._vxlan_apply_worker.devices_to_apply])
@@ -9207,6 +9209,7 @@ class DevicesTab(QWidget):
                     item.setToolTip(f"{existing_tip}\nPreflight: {tip}")
                 else:
                     item.setToolTip(f"Preflight: {tip}")
+            self._show_changed_names()
         except Exception:
             # Painter is purely advisory — never let a colouring bug
             # block the table from rendering.
@@ -9499,6 +9502,7 @@ class DevicesTab(QWidget):
                 self._apply_preflight_dots(bar.current_by_device())
         except Exception:
             pass
+        self._show_changed_names()
 
         # Re-apply the filter so newly-rebuilt rows respect whatever
         # the user has typed. Without this, any periodic table refresh
@@ -10722,6 +10726,7 @@ class DevicesTab(QWidget):
         self.device_db_snapshot.invalidate()
         # Hide the inline progress widget regardless of outcome.
         self._hide_apply_progress()
+        self._show_changed_names()
         # v0.5.428: taken now, a Retry below replaces the worker.
         worker = getattr(self, "multi_device_apply_worker", None)
         isis_not_removed = self._take_isis_not_removed(
@@ -11978,21 +11983,29 @@ class DevicesTab(QWidget):
                     if device.get("device_id") == device_id:
                         device["_needs_apply"] = True
                         device["_is_new"] = False
-                        self.update_device_name_indicator(device_id, device.get("Device Name", ""))
+                        self._show_changed_names()
                         return
         except Exception as exc:
             logging.error(f"[mark_device_for_apply] Error: {exc}")
     
-    def update_device_name_indicator(self, device_id, device_name):
-        """Show the device name in orange: it needs to be applied."""
+    def _show_changed_names(self, *_):
+        """The name of a device with a change that is not applied yet is orange.
+        What preflight found wrong (red, amber) stays."""
         try:
+            orange = QColor(255, 140, 0)
+            changed = {device.get("device_id") or device.get("Device Name")
+                       for group in self.main_window.all_devices.values()
+                       for device in group if device.get("_needs_apply")}
             for row in range(self.devices_table.rowCount()):
-                name_item = self.devices_table.item(row, self.COL["Device Name"])
-                if name_item and name_item.data(Qt.UserRole) == device_id:
-                    name_item.setForeground(QColor(255, 140, 0))
-                    return
+                item = self.devices_table.item(row, self.COL["Device Name"])
+                colour = item.foreground().color().name() if item else ""
+                if item and self._device_in_row(row) in changed:
+                    if colour not in ("#b91c1c", "#b45309"):
+                        item.setForeground(orange)
+                elif colour == orange.name():
+                    item.setData(Qt.ForegroundRole, None)
         except Exception as exc:
-            logging.error(f"[update_device_name_indicator] Error: {exc}")
+            logging.error(f"[_show_changed_names] Error: {exc}")
     
     def poll_device_status(self):
         """Periodic status poll invoked by status_timer."""

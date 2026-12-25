@@ -42,13 +42,29 @@ def test_a_value_that_is_not_taken_is_said():
     assert not out["mark"]
 
 
-def test_a_changed_device_is_orange_and_its_name_stays_as_typed():
-    """No mark is written into the name: it would not be a valid name."""
+def test_a_changed_device_is_orange_until_it_is_applied():
     out = run_devices('''
-    cell("a1", d.COL["VLAN"]).setText("7"); pump(.1)
-    cell("a1", d.COL["Device Name"]).setText("edge-1"); pump(.1)
-    say(cell=cell("a1", d.COL["Device Name"]).text(), name=device("a1")["Device Name"],
-        colour=cell("a1", d.COL["Device Name"]).foreground().color().name(), said=w.statusBar().currentMessage())
-    ''', ONE)
-    assert out["cell"] == out["name"] == "edge-1"
-    assert out["colour"] == "#ff8c00" and out["said"] == ""
+    name = d.COL["Device Name"]
+    def colours():
+        return [cell(i, name).foreground().color().name() for i in ("a1", "a3", "a4")]
+    dots = {"a1": {"ok": 3}, "a3": {"ok": 3}, "a4": {"error": 1}}      # as the preflight bar found them
+    d.preflight_bar.current_by_device = lambda: dots
+    d.update_device_table(w.all_devices); pump(.1); before = colours()
+    cell("a1", name).setText("edge-1"); pump(.1)
+    typed = colours()
+    d.update_device_table(w.all_devices); pump(.1); drawn = colours()
+    d.tab_widget.setCurrentIndex(1)
+    for one in ("a3", "a4"): d.bgp_table.item(line(one, d.bgp_table), 6).setText("65099"); pump(.1)
+    d.tab_widget.setCurrentIndex(0); pump(.1)
+    say(before=before, typed=typed, drawn=drawn, bgp=colours(), text=cell("a1", name).text(), stored=device("a1")["Device Name"])
+    select("a1"); d.apply_selected_device_with_arp(); wait(lambda: not device("a1")["_needs_apply"]); pump(.3)
+    say(applied=colours()[0])
+    ''', '''
+    has(SERVERS[0], *[row(i, bgp_config=BGP, protocols=["BGP"]) for i in ("a1", "a3", "a4")]); has(SERVERS[1])
+    ''')
+    green, orange, red = "#166534", "#ff8c00", "#b91c1c"
+    assert out["before"] == [green, green, red]
+    assert out["typed"] == out["drawn"] == [orange, green, red]
+    assert out["bgp"] == [orange, orange, red]      # what preflight found is more urgent
+    assert out["text"] == out["stored"] == "edge-1"
+    assert out["applied"] != orange
