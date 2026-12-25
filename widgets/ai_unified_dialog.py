@@ -33,10 +33,15 @@ NO_AGENT_AI = ("Agent Mode needs a cloud AI, Ollama is not enough. Turn on Cloud
                f"{AI_SETTINGS}: with an API key, and Hybrid as the mode. Or switch "
                "Agent Mode off: Standard Mode works without an AI model.")
 
-# In what the server returns when no AI model wrote the code.
-NO_CODE_MARKS = ("TODO: Implement", "TODO: Add YAML configuration",
-                 '"todo": "Add configuration based on requirements"',
-                 "code generation not yet implemented")
+# What is in the frames that the server returns when no AI model wrote the code.
+# Real code can have a TODO as well, so each needs all of its marks.
+EMPTY_FRAMES = (
+    ("Generated Python Script\nRequest: ", "# TODO: Implement functionality based on: "),
+    ("# Generated Bash Script\n# Request: ", "# TODO: Implement functionality"),
+    ("# Generated YAML Configuration\n# Request: ", "# TODO: Add YAML configuration based on requirements"),
+    ('"generated": true', '"todo": "Add configuration based on requirements"'),
+    ("code generation not yet implemented\n# Request: ",),
+)
 
 
 def agent_refusal(response):
@@ -3332,7 +3337,10 @@ class AIUnifiedDialog(QDialog):
         snippet = (code or "")
         # Good code keeps its lines: the repair below guesses the indents, and
         # can move a line into the block before it.
-        if self._validate_python_syntax(snippet):
+        # One line that starts with a comment is always valid: it can also be a
+        # whole script without its line breaks.
+        one_comment = snippet.strip().startswith("#") and "\n" not in snippet.strip()
+        if not one_comment and self._validate_python_syntax(snippet):
             if try_format and self.format_python_with_black:
                 snippet = self._format_with_black(snippet) or snippet
             return snippet.strip("\n")
@@ -3353,6 +3361,9 @@ class AIUnifiedDialog(QDialog):
                     snippet = indented
                 else:
                     snippet = indented
+        if one_comment and not ("\n" in snippet.strip() and self._validate_python_syntax(snippet)
+                                and ast.parse(snippet).body):
+            return code.strip("\n")     # only a comment
         return snippet.strip("\n")
     
     def _display_code_plain_bubble(self, code_text, original_text=None, has_fence=False, model="unknown", source="unknown"):
@@ -5285,17 +5296,17 @@ class AIUnifiedDialog(QDialog):
         if len(blocks) == 1:
             code = blocks[0]
         note = ""
+        if any(all(mark in code for mark in frame) for frame in EMPTY_FRAMES):
+            # In short lines: this field does not wrap.
+            note = ("No AI model answered, this is only an empty frame.\n"
+                    + textwrap.fill(HOW_TO_GET_AI, 100) + "\n\n")
         # Only Python can be repaired; it would break the lines of the others.
         if self._last_code_language == "python":
             formatted = self._format_code_plain(code, normalize=True, try_format=True)
             if self._validate_python_syntax(formatted):
                 code = formatted
             else:
-                note = "⚠️ Code failed a quick syntax check. Showing raw output for review.\n\n"
-        if any(mark in code for mark in NO_CODE_MARKS):
-            # In short lines: this field does not wrap.
-            note = ("No AI model answered, this is only an empty frame.\n"
-                    + textwrap.fill(HOW_TO_GET_AI, 100) + "\n\n")
+                note += "⚠️ Code failed a quick syntax check. Showing raw output for review.\n\n"
         self.code_results.setPlainText(note + code.strip("\n"))
         self.code_results.verticalScrollBar().setValue(0)
     

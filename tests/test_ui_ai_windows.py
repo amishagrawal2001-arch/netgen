@@ -392,10 +392,57 @@ GOOD = "def f(x):\n    if x:\n        a()\n    b()\n    return {'a': 1}"
 YAML = "ports:\n  - name: eth0\n    mtu: 9000\n  - name: eth1"
 
 
+TODO = GOOD + "\n\n\n# TODO: Implement retries for flaky links\nf(1)"
+
+
+def test_the_empty_frames_of_the_server_are_named():
+    """What the server really makes without an AI model."""
+    from utils.ai.advanced_code_generator import AdvancedCodeGenerator
+    server = AdvancedCodeGenerator(use_local_llm=False)
+    frames = {language: server.generate_code(language.lower(), "ping a host")
+              for language in ("Python", "Bash", "Go", "YAML", "JSON")}
+    # The context breaks a comment of the frame into lines that are no Python.
+    broken = server.generate_code("python", "ping a host", {"code_type": "function"})
+    out = run('''
+    frames, broken = json.loads(%r); d = shown(AIUnifiedDialog(w)); seen = {}
+    for name, code in [*frames.items(), ("broken", broken)]:
+        S.answers["/api/ai/code/generate"] = {"code": code}
+        d.code_language.setCurrentText("Python" if name == "broken" else name)
+        d.code_prompt.setPlainText("x"); d.code_generate_btn.click()
+        wait(d.code_generate_btn.isEnabled); pump(.1); seen[name] = d.code_results.toPlainText()
+    say(seen=seen)
+    ''' % json.dumps([frames, broken]))
+    assert len(out["seen"]) == 6
+    for name, text in out["seen"].items():
+        assert text.startswith("No AI model answered") and "ping a host" in text, name
+        assert ("quick syntax check" in text) == (name == "broken"), name
+
+
+def test_python_that_came_on_one_line():
+    """A comment at the start makes the whole line valid Python."""
+    out = run('''
+    d = shown(AIUnifiedDialog(w)); seen = []
+    for line in ("# demo import os import sys def main(): print(1)", "# See issue #12",
+                 "# First install it, then import it"):
+        S.answers["/api/ai/code/generate"] = {"code": line}
+        d.code_prompt.setPlainText("x"); d.code_generate_btn.click()
+        wait(d.code_generate_btn.isEnabled); pump(.1); seen.append(d.code_results.toPlainText())
+        S.answers["/api/ai/chat"] = {"response": "```python\\n" + line + "\\n```", "model": "m", "source": "local_llm"}
+        d.clear_conversation(); d.chat_input.setText("write"); d.send_btn.click()
+        wait(lambda: "AI (code)" in d.chat_display.toPlainText()); seen.append(d.chat_display.toPlainText())
+    say(seen=seen)
+    ''')
+    lines = ["import os", "import sys", "def main():", "    print(1)"]
+    code, chat = ([line.rstrip() for line in text.split("\n") if line] for text in out["seen"][:2])
+    assert code == lines and chat[-4:] == lines
+    for text, comment in zip(out["seen"][2:], ["# See issue #12"] * 2 + ["# First install it, then import it"] * 2):
+        assert text.rstrip().endswith(comment), "only a comment stays as it is"
+
+
 def test_generate_code_shows_the_code_as_it_came():
     """The button never sent anything, and the lines lost their indents."""
     out = run('''
-    good, yaml = %r, %r; d = shown(AIUnifiedDialog(w)); seen = []
+    good, yaml, todo = %r, %r, %r; d = shown(AIUnifiedDialog(w)); seen = []
     d.black_checkbox.setChecked(False)
     def generate(language, answer):
         S.answers["/api/ai/code/generate"] = answer
@@ -409,17 +456,17 @@ def test_generate_code_shows_the_code_as_it_came():
     generate("Python", {"code": "import os import sys"})
     generate("Python", {"code": "def f(:\\n        what is this"})
     generate("YAML", {"code": yaml})
-    generate("Python", {"code": "def main():\\n    # TODO: Implement functionality\\n    pass"})
+    generate("Python", {"code": todo})
     S.answers["/api/ai/chat"] = {"response": "```python\\n" + good + "\\n```", "model": "m", "source": "local_llm"}
     d.chat_input.setText("write f"); d.send_btn.click(); wait(lambda: "AI (code)" in d.chat_display.toPlainText())
     say(seen=seen, chat=d.chat_display.toPlainText(), sent=len(sent("/api/ai/code/generate")))
-    ''' % (GOOD, YAML))
-    good, fenced, joined, broken, yaml, empty = out["seen"]
+    ''' % (GOOD, YAML, TODO))
+    good, fenced, joined, broken, yaml, todo = out["seen"]
     assert out["sent"] == 6
     assert good == fenced == GOOD and yaml == YAML
     assert joined.split("\n") == ["import os", "import sys"], "it can still be repaired"
     assert "quick syntax check" in broken and broken.endswith("def f(:\n        what is this")
-    assert empty.startswith("No AI model answered") and empty.endswith("    pass")
+    assert todo == TODO, "a TODO in the code of a model is no empty frame"
     assert GOOD in out["chat"], "the chat moved a line into the block before it"
 
 
