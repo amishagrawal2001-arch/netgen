@@ -217,6 +217,8 @@ class _PortList(QFrame):
             for port, state, icon in ports:
                 row = rows[f"TG {tg} - {port}"] = QTreeWidgetItem(self.list, [port, state])
                 row.setIcon(0, icon)
+                # Only _take() ticks. Qt would do it too for a click on the box.
+                row.setFlags(row.flags() & ~Qt.ItemIsUserCheckable)
                 row.setToolTip(0, f"TG {tg} - {port}")
                 row.setForeground(1, QColor("#f87171" if dark else "#b91c1c"))
             self._rows.update(rows)

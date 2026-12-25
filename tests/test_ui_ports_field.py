@@ -64,9 +64,10 @@ class Window:
         for key in keys:
             (QTest.keyClicks if isinstance(key, str) else QTest.keyClick)(self.list.search, key)
 
-    def click(self, port):
+    def click(self, port, x=None):
         rows = self.list.list
         place = rows.visualItemRect(self.list._rows[port]).center()
+        place.setX(place.x() if x is None else x)
         QTest.mouseClick(rows.viewport(), Qt.LeftButton, Qt.NoModifier, place)
 
     def lines(self):
@@ -99,6 +100,17 @@ def test_the_list_stays_open_until_all_ports_are_ticked():
     a.list.search.setText("eno")
     a.keys(Qt.Key_Return)
     assert a.field.text() == "TG 1 - eno1" and not a.list.isVisible()
+
+
+def test_a_click_on_the_tick_box_ticks_too():
+    """Qt ticked the box as well, and the port was as before."""
+    a, seen = Window(), []
+    for port, x in (("TG 1 - ens1f0", 12), ("TG 1 - eno1", 12), ("TG 1 - ens1f0", 12), ("TG 1 - eno1", 100)):
+        a.click(port, x)
+        ticked = [one for one, row in a.list._rows.items() if row.checkState(0) == Qt.Checked]
+        assert ticked == a.field.chosen()
+        seen.append(a.field.text())
+    assert seen == ["TG 1 - ens1f0", "TG 1 - ens1f0, TG 1 - eno1", "TG 1 - eno1", ""]
 
 
 def test_the_name_of_a_server_is_no_port():
