@@ -5379,6 +5379,13 @@ class DevicesTab(QWidget):
         except Exception as exc:
             logger.error(f"Error: {exc}")
 
+    def _server_for_apply(self, devices):
+        """Each device goes to its own server, so none has to be selected on the
+        left: the first server that one of them has will do."""
+        return (self.get_server_url(silent=True)
+                or next(filter(None, (self._server_of(device) for device in devices if device)), None)
+                or self.get_server_url())
+
     def apply_selected_device_silent(self):
         """Apply only the selected devices to the server (silent mode - no dialog)."""
         selected_items = self.devices_table.selectedItems()
@@ -5393,11 +5400,7 @@ class DevicesTab(QWidget):
         if not selected_rows:
             return
 
-        # Get server URL. Each device goes to its own server, so none has to be
-        # selected on the left.
-        server_url = (self.get_server_url(silent=True)
-                      or self._server_of(self._device_of_row(min(selected_rows)) or {})
-                      or self.get_server_url())
+        server_url = self._server_for_apply(map(self._device_of_row, sorted(selected_rows)))
         if not server_url:
             return
 
@@ -5534,7 +5537,7 @@ class DevicesTab(QWidget):
         """
         if not failed_devices:
             return
-        server_url = self.get_server_url()
+        server_url = self._server_for_apply(device_info for _, device_info in failed_devices)
         if not server_url:
             return
 
