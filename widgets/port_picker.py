@@ -16,7 +16,7 @@ from utils.iface_naming import canonical_iface_key
 from utils.stream_ports import stream_key
 from widgets.l2_emulation_tab import server_name
 
-HINT_STYLE = "color: #6b7280; font-size: 11px;"
+HINT_STYLE = "color: #7b818d; font-size: 11px;"    # on light and on dark
 NOT_COUNTED = "not counted"     # the state of a port where a stream is not measured
 _WITH_TG = re.compile(r"TG\s*(\d+)\s*-\s*(.*)", re.IGNORECASE)
 
