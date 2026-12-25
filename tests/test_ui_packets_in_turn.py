@@ -14,7 +14,7 @@ from scapy.all import ARP, IP, TCP, UDP, Dot1Q, Ether, ICMPv6EchoRequest, IPv6  
 
 import multithreaded_traffic_gen as gen     # noqa: E402
 from tests.test_rx_counts_its_own_stream import receiver        # noqa: E402,F401
-from tests.test_ui_addstream1_loss_mark import on_wire      # noqa: E402,F401
+from tests.test_ui_addstream1_loss_mark import all_by_scapy, on_wire      # noqa: E402,F401
 from tests.test_ui_exact_numbers import STREAM, numbers, sender     # noqa: E402,F401
 from utils.stream_hints import last_of, size_of     # noqa: E402
 
@@ -164,26 +164,46 @@ def slow(sender, monkeypatch):      # noqa: F811
     return send
 
 
-def test_a_packet_is_built_once(slow):
+def test_a_packet_is_built_once(slow, monkeypatch):
+    """Without a number in it, and when Scapy has to build each."""
+    all_by_scapy(monkeypatch)
     sources, built, took = slow(100, 5000)
-    assert len(built) == len(set(sources)) == 100
+    assert set(built) == set(sources) and len(set(sources)) == 100 and len(built) == 101
     assert max(map(sources.count, set(sources))) < 200, "each about as often"
     assert took == pytest.approx(5, abs=.2)
 
 
-def test_the_rate_is_kept_with_very_many_addresses(slow):
+@pytest.mark.parametrize("count", [100, 3000])
+@pytest.mark.parametrize("rate", [{"mode": "pps", "pps": 1000}, {"mode": "line"}], ids=["1000", "line"])
+def test_every_address_as_often_as_the_others(slow, count, rate):
+    """From the first packet on: at the start they were all still to be built,
+    and one address was sent 1,000 times and another one 3 times."""
+    sources, built, _took = slow(count, 6000, tx_rate=rate)
+    assert sources == [f"10.0.{n // 256}.{n % 256}" for n in range(1, count + 1)] * (6000 // count)
+    assert len(built) <= 4
+
+
+def test_the_rate_is_kept_with_very_many_addresses(slow, monkeypatch):
     """There is no time to build a new packet for each frame. Every address is
     sent, in its turn, and some more than once."""
+    all_by_scapy(monkeypatch)
     sources, built, took = slow(3000, 20000, tx_rate={"mode": "pps", "pps": 5000})
     assert took == pytest.approx(4, abs=.2)
     first = list(dict.fromkeys(sources))
-    assert first == built[:len(first)] and 900 < len(first) < 1200
+    assert first == list(dict.fromkeys(built))[:len(first)] and 900 < len(first) < 1200
 
 
-def test_line_rate_does_not_wait_for_new_packets(slow):
+def test_line_rate_does_not_wait_for_new_packets(slow, monkeypatch):
+    all_by_scapy(monkeypatch)
+    sent = gen.sendp
+
+    def sendp(packets, **kw):
+        gen.time.t += .00001 * len(packets)
+        sent(packets, **kw)
+    monkeypatch.setattr(gen, "sendp", sendp)
     sources, built, took = slow(3000, 60000, tx_rate={"mode": "line"})
-    assert len(sources) == 60000 and took < 1
-    assert 450 < len(set(sources)) < 700, "one new for each batch when it has many"
+    assert len(sources) == 60000 and .7 < took < .9, "0.6 s to send them"
+    assert 150 < len(set(sources)) < 250, "a quarter of the time is for new ones"
 
 
 def test_the_work_for_many_addresses_is_done_once(on_wire):     # noqa: F811
@@ -270,6 +290,6 @@ def test_the_numbers_are_as_scapy_puts_them_in(on_wire, monkeypatch, kind, size)
     real = gen._append_sig_with_seq
     monkeypatch.setattr(gen, "_append_sig_with_seq", lambda *a, **kw: built.append(a[2]) or real(*a, **kw))
     fast = on_wire(**more)
-    assert len(built) <= 2 * (10 + 90 + 100) + 12, "two for each packet and length of the number"
-    monkeypatch.setattr(gen, "numbered_frames", lambda build, *_more: build)
+    assert len(built) <= 3 * 8, "eight for each length of the number"
+    all_by_scapy(monkeypatch)
     assert on_wire(**more) == fast and len(set(fast)) >= 100

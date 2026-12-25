@@ -9,7 +9,7 @@ pytest.importorskip("scapy")
 import multithreaded_traffic_gen as gen     # noqa: E402
 from tests.test_rx_counts_its_own_stream import ONE, receiver       # noqa: E402,F401
 from tests.test_ui_addstream1_loss_mark import (     # noqa: E402,F401
-    IPV6, TAGGED, TCP, on_wire)
+    IPV6, TAGGED, TCP, all_by_scapy, on_wire)
 from tests.test_ui_exact_numbers import STREAM, numbers, sender     # noqa: E402,F401
 from utils.numbered_frames import numbered_frames       # noqa: E402
 
@@ -23,7 +23,7 @@ KINDS = {"udp": {}, "tcp": TCP, "ipv6": IPV6, "tagged": TAGGED, "icmp": {"L4": "
 @pytest.mark.parametrize("kind", KINDS)
 def test_the_frames_are_those_of_scapy(on_wire, monkeypatch, kind, size):   # noqa: F811
     fast = on_wire(frame_size=size, **KINDS[kind])
-    monkeypatch.setattr(gen, "numbered_frames", lambda build, *_a: build)
+    all_by_scapy(monkeypatch)
     assert fast == on_wire(frame_size=size, **KINDS[kind])
     assert len(fast) == 200
 
@@ -58,6 +58,20 @@ def test_the_checksum_that_would_be_0(l4, size):
         assert make(number) == build(number, port)
         assert make(number)[place:place + 2] == (b"\xff\xff" if l4 == "udp" else b"\0\0")
         assert make.__name__ == "make"
+
+
+@pytest.mark.parametrize("size", range(60, 130))
+def test_where_the_checksum_is(size):
+    """With one digit only its second byte changes. What was found out is used for
+    packets with other addresses, whose first byte changes."""
+    ways, marks = {}, [lambda n: gen._whole_mark(ONE, n), lambda n: gen._short_mark(ONE, n)]
+    for l4, place in (("udp", 40), ("tcp", 50)):
+        for first in (0, 10, 100):
+            numbered_frames(lambda n: bytes(gen._append_sig_with_seq(
+                packets(l4, size, 7), ONE, n, True)), marks, first, l4 == "udp", ways)
+        assert {check for _mark, _crc, check in ways.values()} <= {
+            None, (place, 65535 if l4 == "udp" else 0)}
+        ways.clear()
 
 
 def test_what_can_not_be_done_in_bytes_is_left_to_scapy():

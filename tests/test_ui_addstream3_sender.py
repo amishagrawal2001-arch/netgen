@@ -13,7 +13,8 @@ os.environ.setdefault("NETGEN_DB_PATH", os.path.join(tempfile.mkdtemp(), "n.db")
 import multithreaded_traffic_gen as gen     # noqa: E402
 import run_tgen_server as server        # noqa: E402
 from tests.test_rx_counts_its_own_stream import ONE, receiver       # noqa: E402,F401
-from tests.test_ui_addstream1_loss_mark import IPV6, SEL, TCP, on_wire      # noqa: E402,F401
+from tests.test_ui_addstream1_loss_mark import (     # noqa: E402,F401
+    IPV6, SEL, TCP, all_by_scapy, on_wire)
 from tests.test_ui_dpdkpy2_sender import STREAM as FOR_DPDK, lab    # noqa: E402,F401
 from tests.test_ui_dpdkpy2_server import api        # noqa: E402,F401
 from tests.test_ui_exact_numbers import STREAM, numbers, sender     # noqa: E402,F401
@@ -63,7 +64,7 @@ def test_the_loss_is_measured_with_a_pattern_too(
     for frame in frames:
         sniffer.gets(Ether(frame))
     assert count() == 200
-    monkeypatch.setattr(gen, "numbered_frames", lambda build, *_a: build)
+    all_by_scapy(monkeypatch)
     assert frames == on_wire(frame_size=size, **with_pattern(more))
 
 

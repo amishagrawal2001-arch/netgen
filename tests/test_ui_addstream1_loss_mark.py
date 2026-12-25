@@ -39,6 +39,16 @@ def on_wire(sender, numbers, monkeypatch):      # noqa: F811
     return send
 
 
+def all_by_scapy(monkeypatch):
+    """From now on each packet, and each number, is built by Scapy."""
+    from utils import frames_in_turn
+    monkeypatch.setattr(frames_in_turn, "numbered_frames", lambda build, *_a: build)
+
+    def no(*_a):
+        raise ValueError("by Scapy")
+    monkeypatch.setattr(frames_in_turn, "_FromTheFirst", no)
+
+
 @pytest.mark.parametrize("size", [
     {"frame_size": 64}, {"frame_size": 100}, {"frame_size": 1518}, {"frame_type": "IMIX"}],
     ids=["64", "100", "1518", "imix"])
