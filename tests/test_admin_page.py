@@ -1125,3 +1125,28 @@ def test_support_files_are_not_called_safe_to_share():
     text = run_page("return t.text('#support-card')")
     assert "Safe to share" not in text
     assert "Login tokens are taken out" in text and "only with support" in text
+
+
+def test_a_bind_that_takes_more_than_the_page_said_asks_again():
+    """The user agreed to stop one stream, not to lose a VLAN and a device."""
+    refused = _refusal("BIND_UNSAFE", "1 stream is running on ens2f0. ens2f0 "
+                       "is in use: VLAN vlan104.", streams=0, devices=1,
+                       in_use=["VLAN vlan104"])
+    out = run_page(act("ens2f0", "bind") + """
+        await t.click('#ask-ok');
+        const q = t.question(), sent = t.posts('/api/dpdk/bind').length;
+        await t.clickAgain();
+        return [q, sent, t.posts('/api/dpdk/bind').pop().body.force, t.toasts().pop()];
+    """, cards=[card()], extra={"POST /api/dpdk/bind": [
+        refused, {"json": {"success": True, "warning": "ens2f1 is still with Linux."}}]})
+    assert "vlan104" in out[0] and out[1:3] == [1, True]
+    assert "ens2f1 is still with Linux." in out[3]
+
+
+def test_give_back_names_what_is_not_set_up_again():
+    out = run_page(act("ens2f0", "unbind") + """
+        await t.click('#ask-ok'); return t.toasts().pop();
+    """, cards=[card(driver="vfio-pci", status="bound")], extra={
+        "POST /api/dpdk/unbind": {"json": {
+            "success": True, "had": ["address 10.5.0.5/24"]}}})
+    assert "is back with Linux. Not set up again: address 10.5.0.5/24." in out

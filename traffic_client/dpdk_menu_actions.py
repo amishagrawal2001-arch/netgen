@@ -1239,8 +1239,7 @@ class TrafficGenClientDPDKMenuActions():
                     dpdk_interfaces.append(iface)
                 elif status == 'unbound' or (not driver or driver == 'unknown' or driver == ''):
                     # Unbound interface - can be restored to kernel driver
-                    if iface.get('kernel_driver'):
-                        unbound_interfaces.append(iface)
+                    unbound_interfaces.append(iface)
             
             # Combine both lists for the dialog
             all_interfaces = dpdk_interfaces + unbound_interfaces
@@ -1249,8 +1248,7 @@ class TrafficGenClientDPDKMenuActions():
                 QMessageBox.information(
                     self, 
                     "No Interfaces", 
-                    "No interfaces are currently bound to DPDK, and no unbound interfaces can be restored.\n\n"
-                    "To restore an unbound interface, it must have a kernel driver available."
+                    "No interfaces are currently bound to DPDK. Linux has all the cards of this server."
                 )
                 return
             
@@ -2184,7 +2182,8 @@ If DPDK still fails:
         if status_code == 200 and result.get('success'):
             QMessageBox.information(
                 self, "Success",
-                f"Interface {interface.get('name')} bound to DPDK successfully.",
+                f"Interface {interface.get('name')} bound to DPDK successfully."
+                + (f"\n\n{result['warning']}" if result.get('warning') else ""),
             )
             return
 
@@ -2251,18 +2250,12 @@ If DPDK still fails:
             "kernel_driver": kernel_driver,
         }
 
-        # Pre-validation (synchronous — surface errors before we kick off the worker)
+        # Pre-validation (synchronous — surface errors before we kick off the worker).
+        # Without a driver name the server finds the driver.
         if not payload.get('pci') and not payload.get('interface'):
             QMessageBox.warning(
                 self, "Error",
                 "Cannot determine PCI address or interface name for unbinding.",
-            )
-            return
-        if is_unbound and not kernel_driver:
-            QMessageBox.warning(
-                self, "Error",
-                f"Cannot restore device {pci}: kernel driver not available.\n\n"
-                "The device may need to be manually bound to a kernel driver.",
             )
             return
 
@@ -2299,7 +2292,8 @@ If DPDK still fails:
             f"Releasing {interface_name or pci} on {server_address}...",
         )
         worker = _DpdkApiWorker(
-            "POST", f"{server_address}/api/dpdk/unbind", json=payload, timeout=60,
+            # The server stops after a minute and then says how the card is.
+            "POST", f"{server_address}/api/dpdk/unbind", json=payload, timeout=75,
         )
         self._track_dpdk_worker(worker)
 
@@ -2325,145 +2319,37 @@ If DPDK still fails:
         result = {k: v for k, v in (data or {}).items() if not k.startswith("_")}
 
         if status_code == 200:
-            success = result.get('success', False)
-            logger.debug(f"[DPDK UNBIND DEBUG] Response status: {status_code}, success: {success}, type: {type(success)}")
-            if success is True or success == True or (isinstance(success, str) and success.lower() == 'true'):
-                display_name = interface_name if interface_name else pci
-                output = result.get('output', '')
-                    
-                # Check if output indicates firmware issue (Broadcom NICs)
-                has_firmware_issue = 'firmware not responding' in output.lower() or 'firmware issue' in output.lower()
-                # Check if script recommends reboot
-                reboot_recommended = 'reboot is required' in output.lower() or \
-                                   'reboot may be required' in output.lower() or \
-                                   'server reboot' in output.lower() or \
-                                   ('firmware not responding' in output.lower() and 'all recovery attempts' in output.lower())
-                
-                if is_unbound:
-                    # Check if output indicates binding to kernel driver actually failed
-                    binding_failed = 'binding to kernel driver failed' in output.lower() or \
-                                    ('bind attempt completed' in output.lower() and 'current driver: unbound' in output.lower()) or \
-                                    ('device remains unbound' in output.lower() and 'main goal achieved' in output.lower())
-                    
-                    if has_firmware_issue or binding_failed:
-                        if reboot_recommended:
-                            # Show critical message with reboot recommendation
-                            QMessageBox.critical(
-                                self, 
-                                "Reboot Required", 
-                                f"Device {display_name} unbound from DPDK successfully.\n\n"
-                                f"⚠️ CRITICAL: Binding to kernel driver '{kernel_driver}' failed due to Broadcom firmware issue.\n\n"
-                                f"All recovery attempts have been exhausted. The firmware is not responding.\n\n"
-                                f"🔄 REBOOT REQUIRED:\n"
-                                f"The server must be rebooted to reset the Broadcom NIC firmware.\n"
-                                f"After reboot, the interface should appear normally in 'ip link show'.\n\n"
-                                f"Current Status:\n"
-                                f"• Device is unbound from DPDK ✓\n"
-                                f"• Device remains unbound (no driver)\n"
-                                f"• Interface will NOT appear in 'ip link show' until reboot\n\n"
-                                f"To reboot the server:\n"
-                                f"ssh root@<server> 'reboot'"
-                            )
-                        else:
-                            QMessageBox.warning(
-                                self, 
-                                "Partially Successful", 
-                                f"Device {display_name} unbound from DPDK successfully.\n\n"
-                                f"⚠️ Warning: Binding to kernel driver '{kernel_driver}' failed.\n\n"
-                                f"The device is no longer bound to DPDK (main goal achieved), but binding to "
-                                f"kernel driver failed due to a Broadcom firmware initialization issue.\n\n"
-                                f"📌 Important:\n"
-                                f"• The device remains unbound (no driver)\n"
-                                f"• Unbound devices do NOT appear in 'ip link show'\n"
-                                f"• The device will still appear in the unbind dialog (this is expected)\n"
-                                f"• You can try restoring it again later\n\n"
-                                f"To fix and make interface visible:\n"
-                                f"1. Reload driver: rmmod {kernel_driver} && modprobe {kernel_driver}\n"
-                                f"2. Then bind: echo {pci} > /sys/bus/pci/drivers/{kernel_driver}/bind\n"
-                                f"3. Reset PCI device (requires server access)\n"
-                                f"4. Reboot if issue persists"
-                            )
-                    else:
-                        QMessageBox.information(
-                            self, 
-                            "Success", 
-                            f"Device {display_name} restored to kernel driver '{kernel_driver}'.\n\n"
-                            f"The interface should now appear in 'ip link show'."
-                        )
-                else:
-                    # Check if script recommends reboot
-                    reboot_recommended = 'reboot is required' in output.lower() or \
-                                       'reboot may be required' in output.lower() or \
-                                       'server reboot' in output.lower() or \
-                                       ('firmware not responding' in output.lower() and 'all recovery attempts' in output.lower())
-                    # Check if binding to kernel driver actually failed
-                    binding_failed = 'binding to kernel driver failed' in output.lower() or \
-                                    ('bind attempt completed' in output.lower() and 'current driver: unbound' in output.lower()) or \
-                                    ('device remains unbound' in output.lower() and 'main goal achieved' in output.lower())
-                    
-                    if has_firmware_issue or binding_failed:
-                        if reboot_recommended:
-                            # Show critical message with reboot recommendation
-                            QMessageBox.critical(
-                                self, 
-                                "Reboot Required", 
-                                f"Interface {display_name} unbound from DPDK successfully.\n\n"
-                                f"⚠️ CRITICAL: Binding to kernel driver '{kernel_driver}' failed due to Broadcom firmware issue.\n\n"
-                                f"All recovery attempts have been exhausted. The firmware is not responding.\n\n"
-                                f"🔄 REBOOT REQUIRED:\n"
-                                f"The server must be rebooted to reset the Broadcom NIC firmware.\n"
-                                f"After reboot, the interface should appear normally in 'ip link show'.\n\n"
-                                f"Current Status:\n"
-                                f"• Device is unbound from DPDK ✓\n"
-                                f"• Device remains unbound (no driver)\n"
-                                f"• Interface will NOT appear in 'ip link show' until reboot\n\n"
-                                f"To reboot the server:\n"
-                                f"ssh root@<server> 'reboot'"
-                            )
-                        else:
-                            QMessageBox.warning(
-                                self, 
-                                "Partially Successful", 
-                                f"Interface {display_name} unbound from DPDK successfully.\n\n"
-                                f"⚠️ Warning: Binding to kernel driver '{kernel_driver}' failed.\n\n"
-                                f"The device is no longer bound to DPDK (main goal achieved), but binding to "
-                                f"kernel driver failed due to a Broadcom firmware initialization issue.\n\n"
-                                f"📌 Important:\n"
-                                f"• The device remains unbound (no driver)\n"
-                                f"• Unbound devices do NOT appear in 'ip link show'\n"
-                                f"• The device will still appear in the unbind dialog (this is expected)\n"
-                                f"• You can try restoring it again later\n\n"
-                                f"To fix and make interface visible:\n"
-                                f"1. Reload driver: rmmod {kernel_driver} && modprobe {kernel_driver}\n"
-                                f"2. Then bind: echo {pci} > /sys/bus/pci/drivers/{kernel_driver}/bind\n"
-                                f"3. Reset PCI device (requires server access)\n"
-                                f"4. Reboot if issue persists"
-                            )
-                    else:
-                        QMessageBox.information(
-                            self, 
-                            "Success", 
-                            f"Interface {display_name} unbound from DPDK successfully.\n\n"
-                            f"The interface should now appear in 'ip link show'."
-                        )
-                
-                # Refresh DPDK status after successful unbind
-                # Also refresh the interface list to update the status
-                if hasattr(self, 'show_dpdk_status'):
-                    QApplication.processEvents()  # Process any pending events
-                    # Refresh will happen automatically when user checks status again
-                
-                # Note: The device may still appear in the unbind dialog if:
-                # 1. It was successfully unbound from DPDK but binding to kernel driver failed (firmware issue)
-                # 2. In this case, the device is still unbound and can be restored again
-                # This is expected behavior - the device is no longer DPDK-bound, which was the main goal
+            name = interface_name or pci
+            said = str(result.get('output') or '').lower()
+            # Older servers call it a success when Linux did not take the card.
+            no_driver = result.get('driver') == '' or result.get('reboot_needed') or any(
+                text in said for text in (
+                    'binding to kernel driver failed', 'current driver: unbound',
+                    'device remains unbound'))
+            if no_driver:
+                QMessageBox.warning(
+                    self, "Not Back with Linux",
+                    result.get('driver') == '' and result.get('message') or
+                    f"DPDK no longer uses {name}, but Linux could not take it "
+                    f"back: the card is free and has no driver.\n\n" + (
+                        "The server needs a reboot."
+                        if result.get('reboot_needed') or 'server reboot' in said else
+                        "Unbind it again. If that does not help, reboot the server."))
+            elif result.get('success'):
+                driver = result.get('driver') or kernel_driver
+                had = result.get('had') or []
+                QMessageBox.information(
+                    self, "Success",
+                    f"{name} is back with Linux{f' (driver {driver})' if driver else ''}. "
+                    f"It should appear in 'ip link show' now."
+                    + (f"\n\nThis was on it before and is not set up again: "
+                       f"{', '.join(had)}." if had else ""))
             else:
-                error_msg = result.get('message', 'Unknown error')
-                output = result.get('output', '')
-                full_msg = f"Failed to {'restore' if is_unbound else 'unbind'} interface: {error_msg}"
-                if output:
-                    full_msg += f"\n\nOutput:\n{output}"
-                QMessageBox.warning(self, "Failed", full_msg)
+                QMessageBox.warning(
+                    self, "Failed",
+                    f"{name} was not {'restored' if is_unbound else 'unbound'}: "
+                    f"{result.get('message', 'Unknown error')}"
+                    + (f"\n\nOutput:\n{result['output']}" if result.get('output') else ""))
         else:
             QMessageBox.warning(
                 self, "Not Unbound" if not is_unbound else "Not Restored",
