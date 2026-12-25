@@ -5,6 +5,8 @@ and returns a list of findings, so no Qt, no Flask, no DB. Each
 check + the aggregator gets its own focused test.
 """
 
+import os
+
 import pytest
 
 from utils import preflight as pf
@@ -71,8 +73,13 @@ def test_bgp_with_cidr_loopback_still_counts_as_set():
     assert pf.check_bgp_has_loopback(d) == []
 
 
-def test_bgp_without_loopback_is_a_warning():
-    d = _bgp_device(**{"Loopback IPv4": ""})
+def test_bgp_with_a_fixed_address_needs_no_loopback():
+    """The server takes the IPv4 of the device as its router ID then."""
+    assert pf.check_bgp_has_loopback(_bgp_device(**{"Loopback IPv4": ""})) == []
+
+
+def test_bgp_without_loopback_and_address_is_a_warning():
+    d = _bgp_device(**{"Loopback IPv4": "", "IPv4": ""})
     findings = pf.check_bgp_has_loopback(d)
     assert len(findings) == 1
     assert findings[0]["level"] == pf.LEVEL_WARNING
@@ -108,15 +115,15 @@ def test_vxlan_missing_remote_ip_is_an_error():
     findings = pf.check_vxlan_has_required_fields(d)
     assert len(findings) == 1
     assert findings[0]["code"] == "VXLAN_MISSING_FIELDS"
-    assert "remote_ip" in findings[0]["message"]
+    assert "remote address" in findings[0]["message"]
 
 
 def test_vxlan_missing_multiple_fields_lists_them_all():
     d = _vxlan_device(vxlan_config={"tunnels": [{"vni": 100}]})
     findings = pf.check_vxlan_has_required_fields(d)
     assert len(findings) == 1
-    assert "local_ip" in findings[0]["message"]
-    assert "remote_ip" in findings[0]["message"]
+    assert "local address" in findings[0]["message"]
+    assert "remote address" in findings[0]["message"]
 
 
 def test_vxlan_empty_tunnels_list_is_a_warning():
@@ -227,6 +234,13 @@ def test_duplicate_check_compares_bare_ip_not_cidr():
     assert pf.check_duplicate_ipv4(devs[0], devs)[0]["code"] == "DUPLICATE_IPV4"
 
 
+@pytest.mark.parametrize("other", [{"Interface": "ens2"}, {"VLAN": "20"}])
+def test_the_same_address_in_another_network_is_fine(other):
+    one = {"Device Name": "A", "IPv4": "10.0.0.1", "Interface": "ens1", "VLAN": "10"}
+    devs = [one, dict(one, **{"Device Name": "B"}, **other)]
+    assert pf.check_duplicate_ipv4(one, devs) == []
+
+
 def test_duplicate_check_ignores_empty_ips():
     """A device with no IPv4 doesn't collide with anyone (including
     other devices that also have no IPv4)."""
@@ -247,7 +261,7 @@ def test_aggregator_groups_by_device_and_counts_levels():
                        "IPv4": "10.0.0.1/24",
                        "bgp_config": {"bgp_asn": "65001"}}),     # 1 error
         _bgp_device(**{"Device Name": "R2",
-                       "IPv4": "10.0.0.2/24",
+                       "IPv4": "",
                        "Loopback IPv4": ""}),                    # 1 warning
         {"Device Name": "Clean", "IPv4": "10.0.0.99",
          "protocols": []},                                       # 0 findings
@@ -292,3 +306,33 @@ def test_aggregator_finding_shape_is_stable_for_gui():
     for key in ("level", "code", "message", "device_name"):
         assert key in f
     assert f["level"] in (pf.LEVEL_ERROR, pf.LEVEL_WARNING)
+
+
+# ───────────────────────────────────────────── the server and the client
+def test_the_server_checks_the_devices_of_its_database(tmp_path, monkeypatch):
+    """It asked for a function that did not exist, so it never saw a device,
+    and the checks did not know the names of the database."""
+    os.environ.setdefault("NETGEN_DB_PATH", str(tmp_path / "import.db"))
+    import run_tgen_server as srv
+    from utils.device_database import DeviceDatabase
+
+    db = DeviceDatabase(str(tmp_path / "devices.db"))
+    off = {"enabled": False, "vni": None, "local_ip": "", "remote_peers": []}      # what each device has
+    base = {"interface": "ens1", "vlan": "10", "ipv4_mask": "24", "vxlan_config": off, "protocols": []}
+    for id, more in {
+        "clean": {"ipv4_address": "10.0.0.1"},
+        "bgp": {"ipv4_address": "10.0.0.2", "protocols": ["BGP"], "bgp_config": {"bgp_asn": "65001"}},
+        "same1": {"ipv4_address": "10.0.0.3"}, "same2": {"ipv4_address": "10.0.0.3"},
+        "ospf": {"ipv4_address": "10.0.0.4", "protocols": ["OSPF"], "ospf_config": {"area_id_ipv4": "0.0.0.0"}},
+        "vtep": {"ipv4_address": "10.0.0.5", "protocols": ["VXLAN"], "vxlan_config": {
+            "enabled": True, "vni": 5000, "local_ip": "10.0.0.5", "remote_peers": ["10.0.0.6"]}},
+        "alone": {"ipv4_address": "10.0.0.7", "protocols": ["VXLAN"], "vxlan_config": {
+            "enabled": True, "vni": 5001, "local_ip": "10.0.0.7", "remote_peers": []}},
+    }.items():
+        assert db.add_device(dict(base, device_id=id, device_name=id, **{k: v for k, v in more.items()}))
+    monkeypatch.setattr(srv, "device_db", db)
+    report = srv.app.test_client().get("/api/preflight/check").get_json()
+    assert report["summary"] == {"error": 4, "warning": 0, "ok": 3, "total": 7}
+    assert {name: [f["code"] for f in found] for name, found in report["by_device"].items()} == {
+        "bgp": ["BGP_NO_REMOTE_ASN"], "same1": ["DUPLICATE_IPV4"], "same2": ["DUPLICATE_IPV4"],
+        "alone": ["VXLAN_MISSING_FIELDS"]}

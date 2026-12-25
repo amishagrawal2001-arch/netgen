@@ -4400,6 +4400,8 @@ class DevicesTab(QWidget):
         """
         servers = getattr(self.main_window, "server_interfaces", []) or []
         if not servers:
+            if quiet:
+                return
             QMessageBox.information(
                 self, "Reload Devices",
                 "No servers configured — nothing to refresh.",

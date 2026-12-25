@@ -23,6 +23,7 @@ import datetime as _dt
 import json
 import logging
 import os
+from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
 
 import requests
@@ -269,6 +270,9 @@ class PreflightBar(QFrame):
         # without waiting for the next refresh.
         by_device = payload.get("by_device") or {}
         if isinstance(by_device, dict):
+            # The server lists the findings of each device; here only their number counts
+            by_device = {name: Counter(str(f.get("level")) for f in found) if isinstance(found, list) else found
+                         for name, found in by_device.items()}
             self._by_device, self.answered_by = dict(by_device), server
             try:
                 self.by_device_updated.emit(dict(self._by_device))
@@ -345,10 +349,8 @@ class PreflightDetailsDialog(QDialog):
         outer.setSpacing(8)
 
         hint_text = (
-            "These are pre-Apply sanity checks — issues that will keep "
-            "BGP from forming, EVPN routes from advertising, or "
-            "forwarding from working. Apply still runs whether you "
-            "address them or not."
+            "Found in the devices that were applied to the server. An error "
+            "keeps something from working; a warning may do so later."
         )
         if level_filter:
             hint_text = (

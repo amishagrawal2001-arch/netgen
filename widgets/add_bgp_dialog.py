@@ -338,11 +338,19 @@ class AddBgpDialog(QDialog):
                 QMessageBox.warning(self, "Missing IPv4 Neighbor IP", "Please provide an IPv4 neighbor address when IPv4 BGP is enabled.")
                 return False
             
+            # A device can have several, with commas between them
             try:
-                ipaddress.IPv4Address(neigh_ipv4)
-            except Exception:
+                neighbors = [address.strip() for address in neigh_ipv4.split(",")]
+                for address in neighbors:
+                    ipaddress.IPv4Address(address)
+            except ValueError:
                 QMessageBox.warning(self, "Invalid IPv4 Neighbor IP", "Please provide a valid IPv4 neighbor address.")
                 return False
+            if len(neighbors) > 1 and self.ipv4_increment_checkbox.isChecked():
+                QMessageBox.warning(self, "IPv4 Increment", "Increment counts on from one neighbor. "
+                                    "Enter only the first one, or turn Increment off.")
+                return False
+            self.bgp_neighbor_ipv4_input.setText(",".join(neighbors))
 
             src_ipv4 = self.bgp_update_source_ipv4_input.text().strip()
             if src_ipv4:  # Source IP is optional
@@ -359,11 +367,19 @@ class AddBgpDialog(QDialog):
                 QMessageBox.warning(self, "Missing IPv6 Neighbor IP", "Please provide an IPv6 neighbor address when IPv6 BGP is enabled.")
                 return False
             
+            # A device can have several, with commas between them
             try:
-                ipaddress.IPv6Address(neigh_ipv6)
-            except Exception:
+                neighbors = [address.strip() for address in neigh_ipv6.split(",")]
+                for address in neighbors:
+                    ipaddress.IPv6Address(address)
+            except ValueError:
                 QMessageBox.warning(self, "Invalid IPv6 Neighbor IP", "Please provide a valid IPv6 neighbor address.")
                 return False
+            if len(neighbors) > 1 and self.ipv6_increment_checkbox.isChecked():
+                QMessageBox.warning(self, "IPv6 Increment", "Increment counts on from one neighbor. "
+                                    "Enter only the first one, or turn Increment off.")
+                return False
+            self.bgp_neighbor_ipv6_input.setText(",".join(neighbors))
 
             src_ipv6 = self.bgp_update_source_ipv6_input.text().strip()
             if src_ipv6:  # Source IP is optional

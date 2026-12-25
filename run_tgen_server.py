@@ -31653,28 +31653,8 @@ def preflight_check():
     except Exception as exc:
         return jsonify({"error": f"preflight import failed: {exc}"}), 500
 
-    devices: list = []
-    # Pull devices from the same DB the rest of the server uses. The
-    # codebase has a few code paths for this; try the most common
-    # helpers in order, falling back to an empty list so the endpoint
-    # never 500s just because the device store is empty/uninit.
     try:
-        from utils.device_database import get_all_devices
-        rows = get_all_devices() or []
-        # get_all_devices may return rows keyed by interface; flatten
-        # into a single list because the check helpers want individual
-        # device dicts.
-        if isinstance(rows, dict):
-            for entries in rows.values():
-                if isinstance(entries, list):
-                    devices.extend(entries)
-        elif isinstance(rows, list):
-            devices.extend(rows)
-    except Exception as exc:
-        logging.debug(f"[PREFLIGHT] could not read device DB: {exc}")
-
-    try:
-        return jsonify(check_all_devices(devices))
+        return jsonify(check_all_devices(device_db.get_all_devices(limit=None, strict=True)))
     except Exception as exc:
         logging.error(f"[PREFLIGHT] check failed: {exc}")
         return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500

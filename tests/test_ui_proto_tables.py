@@ -117,3 +117,43 @@ has(SERVERS[0], row("a1", ipv4_address="10.0.1.9")); refresh()
 say(now=device("a1")["IPv4"], marks=device("a1").get("_needs_apply"), sent=len(posts(SERVERS[0], "device/apply")))
 ''', 'has(SERVERS[0], row("a1"))')
     assert out["now"] == "10.0.1.9" and not out["marks"] and out["sent"] == 1
+
+
+def test_the_dot_counts_the_findings_that_the_server_lists():
+    out = run_devices(HELP + '''
+w.server_url = SERVERS[0].url
+d.preflight_bar.refresh(); wait(lambda: d.preflight_bar.current_by_device()); pump(.1)
+say(tip=cell("a1", 0).toolTip(), pill=d.preflight_bar._error_pill.text())
+''', '''
+has(SERVERS[0], row("a1", "leaf1"))
+found = [{"level": "error", "code": "A"}, {"level": "error", "code": "B"}, {"level": "warning", "code": "C"}]
+SERVERS[0].answers["/api/preflight/check"] = {
+    "summary": {"error": 2, "warning": 1}, "findings": found, "by_device": {"leaf1": found}}
+''')
+    assert out == dict(out, tip="Preflight: 2 errors, 1 warning", pill="● 2 errors")
+
+
+def test_edit_bgp_with_several_neighbors():
+    """It was refused: "Please provide a valid IPv4 neighbor address"."""
+    out = run_devices(HELP + '''
+from widgets.add_bgp_dialog import AddBgpDialog
+def edit(neighbors, count_on=False):
+    BOXES.clear(); e = AddBgpDialog(d, "leaf1", edit_mode=True); e.ipv6_enabled.setChecked(False)
+    e.bgp_asn_input.setText("65001"); e.bgp_remote_asn_input.setText("65002")
+    e.bgp_neighbor_ipv4_input.setText(neighbors); e.ipv4_increment_checkbox.setChecked(count_on)
+    e.accept(); return [e.result(), e.get_values()["bgp_neighbor_ipv4"] if e.result() else "", [b[1] for b in BOXES]]
+say(two=edit("10.0.0.2, 10.0.0.3"), bad=edit("10.0.0.2,10.0.0.300"), end=edit("10.0.0.2,"),
+    counted=edit("10.0.0.2,10.0.0.3", True), one=edit("10.0.0.2"))
+''', "")
+    assert out["two"] == [1, "10.0.0.2,10.0.0.3", []] and out["one"] == [1, "10.0.0.2", []]
+    assert out["bad"] == out["end"] == [0, "", ["Invalid IPv4 Neighbor IP"]]
+    assert out["counted"] == [0, "", ["IPv4 Increment"]]
+
+
+def test_a_live_event_without_a_server_opens_no_box():
+    out = run_devices(HELP + '''
+w.server_interfaces = []; BOXES.clear()
+d.reload_devices_from_server(quiet=True); say(quiet=len(BOXES))
+d.reload_devices_from_server(); say(asked=len(BOXES))
+''', "")
+    assert (out["quiet"], out["asked"]) == (0, 1)
