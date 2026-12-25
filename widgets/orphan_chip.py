@@ -256,6 +256,7 @@ class OrphanReapDialog(QDialog):
 
         btns = QDialogButtonBox(
             QDialogButtonBox.Cancel, parent=self)
+        self._cancel_btn = btns.button(QDialogButtonBox.Cancel)
         self._reap_btn = QPushButton("🧹 Reap all")
         self._reap_btn.setStyleSheet(
             "QPushButton {"
@@ -306,6 +307,7 @@ class OrphanReapDialog(QDialog):
             self.accept()
             return
         self._reap_btn.setEnabled(False)
+        self._cancel_btn.setText("Close")       # it can't stop the server
         self._status.setText(
             f"Reaping on {', '.join(srv for srv, _pids in jobs)}...")
         thread = _ReapThread(jobs)

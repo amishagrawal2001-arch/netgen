@@ -131,6 +131,7 @@ class SetupRdmaDialog(QDialog):
         v.addWidget(self.progress)
 
         self.status_label = QLabel("Ready to install.")
+        self.status_label.setWordWrap(True)
         v.addWidget(self.status_label)
 
         self.log_view = QTextEdit()
@@ -214,7 +215,9 @@ class SetupRdmaDialog(QDialog):
 
     def _on_log(self, body, err) -> None:
         self._log_worker = None
-        error = short_error(err) or install_error(body)
+        error = short_error(err)
+        if not error and install_error(body):
+            error = body_reason(body, body["_status_code"])
         if error or "running" not in body:
             # The server may only be busy. Ask again at the next tick.
             self._log_errors += 1

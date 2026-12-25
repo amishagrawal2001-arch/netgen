@@ -78,6 +78,30 @@ A.update({{"/api/admin/install_rdma": {{"started": True, "pid": 7}},
     assert "pid 7" in out["back"]
 
 
+@pytest.mark.parametrize("answer", [
+    (500, {"error": "the disk of the server is broken " * 20}),
+    (403, {"error": "this needs another role " * 40, "code": "role"}),
+])
+def test_the_rdma_window_keeps_its_width(answer):
+    """It grew with the text of the server, out of the screen."""
+    out = client("""
+w.resize(1280, 720); pump(.2)
+""" + RDMA + """
+before = d.width()
+wait(lambda: "No log" in d.status_label.text()); pump(.3)
+label = d.status_label
+say(before=before, after=d.width(), least=d.minimumSizeHint().width(),
+    text=label.text(), seen=label.height() >= label.heightForWidth(label.width()))
+""", f"""
+_f = app.font(); _f.setPointSize(13); app.setFont(_f)
+A.update({{"/api/admin/install_rdma": {{"started": True, "pid": 7}}, "{LOG}": {answer!r}}})
+""")
+    assert out["after"] == out["before"] and out["least"] <= out["before"]
+    assert answer[1]["error"][:150] in out["text"] and out["seen"]
+    assert "…" in out["text"]       # not the whole output of a program
+    assert out["text"].endswith("Asking again...")
+
+
 # ── EVPN Inject ─────────────────────────────────────────────────────
 
 EVPN = """
@@ -156,8 +180,12 @@ REAP = """
 from widgets.orphan_chip import OrphanReapDialog
 IN_WINDOW.clear()
 d = OrphanReapDialog({SERVERS[0].url: [{"pid": 4242}], "http://192.0.2.9": []}, w)
-d.show(); d._reap_btn.click(); pump(.2)
-say(says=d._status.text(), on=d._reap_btn.isEnabled())
+d.show()
+def buttons():
+    return {b.text(): b.isEnabled() for b in d.findChildren(QPushButton)}
+say(first=buttons())
+d._reap_btn.click(); pump(.2)
+say(says=d._status.text(), then=buttons())
 """
 
 
@@ -167,7 +195,10 @@ wait(lambda: not d.isVisible())
 say(result=d.result(), sent=asked("/api/streams/orphans/reap"))
 """, 'A["/api/streams/orphans/reap"] = late({"terminated": [4242], "failed": []})')
     assert out["waited"] == [] and out["boxes"] == []
-    assert out["says"] == f"Reaping on {out['url']}..." and not out["on"]
+    assert out["says"] == f"Reaping on {out['url']}..."
+    assert out["first"] == {"🧹 Reap all": True, "Cancel": True}
+    # Nothing can be cancelled any more, only the window can go.
+    assert out["then"] == {"🧹 Reap all": False, "Close": True}
     assert out["result"] == 1 and out["sent"] == [{"pids": [4242]}]
 
 
