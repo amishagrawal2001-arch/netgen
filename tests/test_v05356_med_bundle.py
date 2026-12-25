@@ -53,7 +53,6 @@ def _read(rel):
 
 def test_all_v0_5_356_markers_present():
     assert "v0.5.356 (audit rdma-stop-perftest-race)" in _read("utils/rdma_perf.py")
-    assert "v0.5.356 (audit rdma-stream-stop-lag)" in _read("utils/rdma_stream_engine.py")
     assert "v0.5.356 (audit frr-mtu-int-coerce)" in _read("utils/frr_docker.py")
 
 
@@ -107,42 +106,22 @@ def test_A4_unknown_job_id_still_errors_out_first():
 # --- A5: rdma_stream_engine stop lag ---
 
 
-def test_A5_poll_uses_stop_event_wait_not_time_sleep():
-    """The fix replaces `time.sleep(2.0)` (unconditional 2s
-    wall-clock wait) with `stop_event.wait(2.0)` (returns
-    immediately on set). Structural: no `time.sleep(2.0)` in
-    the poll body (excluding comment lines that document the
-    historical bug), and `stop_event.wait(2.0)` is present."""
-    src = _read("utils/rdma_stream_engine.py")
-    fn_idx = src.index("def register_perftest_with_tracker(")
-    # Bounded window covers the enclosed `_poll` inner function.
-    body = src[fn_idx:fn_idx + 5000]
-    marker_idx = body.index("v0.5.356 (audit rdma-stream-stop-lag)")
-    fix_body = body[marker_idx:marker_idx + 1500]
-    assert "stop_event.wait(2.0)" in fix_body
-    # Strip comment lines before scanning for `time.sleep(2.0)`
-    # so the marker's own historical-context comment doesn't
-    # trigger a false positive. Any live code containing
-    # `time.sleep(2.0)` would still fail this.
-    _code_only = "\n".join(
-        line for line in fix_body.splitlines()
-        if not line.lstrip().startswith("#")
-    )
-    assert "time.sleep(2.0)" not in _code_only, (
-        "live code in _poll still contains time.sleep(2.0) — "
-        "the fix is only the comment"
-    )
-
-
-def test_A5_poll_break_on_stop_event():
-    """`stop_event.wait(2.0)` returns True when the event fires.
-    The fix must break out of the loop on that return, otherwise
-    it just polls the job right after the operator hit Stop."""
-    src = _read("utils/rdma_stream_engine.py")
-    marker_idx = src.index("v0.5.356 (audit rdma-stream-stop-lag)")
-    body = src[marker_idx:marker_idx + 1500]
-    assert "if stop_event.wait(2.0):" in body
-    assert "break" in body
+def test_A5_stop_does_not_wait_for_the_next_look(monkeypatch):
+    """A Stop ends perftest at once, not at the end of a 2 s sleep."""
+    import threading
+    import time
+    from utils import rdma_perf, rdma_stream_engine
+    stopped = threading.Event()
+    monkeypatch.setattr(rdma_perf, "get_perftest_job", lambda job_id: {})
+    monkeypatch.setattr(rdma_perf, "stop_perftest", lambda job_id: stopped.set())
+    stop = threading.Event()
+    rdma_stream_engine.register_perftest_with_tracker(
+        tracker=None, stream_id="s", job_id="j", interface="mlx5_0", stream_name="s",
+        test="send_bw", msg_size=1, stop_event=stop)
+    time.sleep(0.1)
+    assert not stopped.is_set()
+    stop.set()
+    assert stopped.wait(1.0)
 
 
 # --- A6: bgp empty neighbor on v6-only device ---

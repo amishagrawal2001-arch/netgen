@@ -39,7 +39,7 @@ def test_addresses_that_are_there_already_do_not_stop_apply_and_start():
 one_subnet(); d = one_server()
 def keep(p):
     wait(lambda: p._config_rows)
-    for r, cidr in zip(p._config_rows, ("10.42.0.1/24", "10.43.0.1/24")): r["cidr_edit"].setText(cidr)
+    for r, cidr in zip(p._config_rows, ("10.142.0.1/24", "10.143.0.1/24")): r["cidr_edit"].setText(cidr)
     p._keep_check.setChecked(True); press(p, "_apply_btn"); p.accept()
 modal("RdmaPreflightDialog", keep); d._on_preflight_clicked(); d.close(); pump(.1); A.asked.clear()
 d = one_server(); start(d)
@@ -47,9 +47,9 @@ say(state=d._run_log and d._run_log[0]["state"], status=text(d._status_label), s
 d.close(); wait(lambda: A.did("test_ifaces/cleanup")); pump(.1); say(left=[c["ip"] for c in A.cards.values()])
 """)
     assert out["state"] == "done", out["status"]
-    assert out["set"] == [["ens1f0np0", "10.142.0.1/24"], ["ens1f1np1", "10.143.0.1/24"]]
-    assert out["over"] == [["server", "mlx5_0", "10.142.0.1"], ["client", "mlx5_1", "10.143.0.1"]]
-    assert out["left"] == [["192.0.2.10/24", "10.42.0.1/24"], ["192.0.2.11/24", "10.43.0.1/24"]]
+    assert out["set"] == [["ens1f0np0", "10.77.0.1/24"], ["ens1f1np1", "10.78.0.1/24"]]
+    assert out["over"] == [["server", "mlx5_0", "10.77.0.1"], ["client", "mlx5_1", "10.78.0.1"]]
+    assert out["left"] == [["192.0.2.10/24", "10.142.0.1/24"], ["192.0.2.11/24", "10.143.0.1/24"]]
 
 
 @pytest.mark.parametrize("window", ["one_server()", 'topology("A mlx5_0", "A mlx5_1")'], ids=["blast", "topology"])
@@ -67,7 +67,7 @@ d._start_btn.click(); wait(lambda: len(running()) == 2)
 say(asked=asked, before=before, after=over()[len(before):])
 """)
     assert out["asked"] == []
-    assert out["before"] == out["after"] == [["server", "mlx5_0", "10.42.0.1"], ["client", "mlx5_1", "10.43.0.1"]]
+    assert out["before"] == out["after"] == [["server", "mlx5_0", "10.142.0.1"], ["client", "mlx5_1", "10.143.0.1"]]
 
 
 @pytest.mark.parametrize("works", [True, False])
@@ -95,14 +95,14 @@ def test_an_address_that_is_not_set_still_stops_the_start():
     out = run_rdma(BEGIN + """
 one_subnet()
 A.wrong["/api/rdma/test_ifaces/configure"] = 200, {"ok": True, "state_id": "s", "applied": [], "errors": [
-    {"iface": "ens1f0np0", "cidr": "10.42.0.1/24", "message": "Cannot find device"}]}
+    {"iface": "ens1f0np0", "cidr": "10.142.0.1/24", "message": "Cannot find device"}]}
 d = one_server(); start(d); say(starts=len(starts()), status=text(d._status_label))
 """)
     assert out["starts"] == 0 and "ens1f0np0: Cannot find device" in out["status"]
 
 
 def test_two_servers_test_over_test_addresses_of_one_network_only():
-    """10.42.0.1 to 10.43.0.2 has no route. The other addresses of the cards
+    """10.142.0.1 to 10.143.0.2 has no route. The other addresses of the cards
     are in one network, and were used before."""
     out = run_rdma(BEGIN + """
 for s, n in ((A, 10), (B, 20)):
@@ -111,8 +111,8 @@ d = topology("A mlx5_0, B mlx5_0", "A mlx5_1, B mlx5_1"); start(d)
 def of(pair): return [d._gid_name((e.tg_url, e.device, 1), e.gid_index).split(" · ")[2] for e in (pair.server, pair.client)]
 say(over=[of(p) for p in d._plans], state=d._run_log[0]["state"])
 """)
-    assert out["over"] == [["10.42.0.1", "10.43.0.1"], ["198.51.100.10", "198.51.100.21"],
-                           ["198.51.100.20", "198.51.100.11"], ["10.42.0.2", "10.43.0.2"]]
+    assert out["over"] == [["10.142.0.1", "10.143.0.1"], ["198.51.100.10", "198.51.100.21"],
+                           ["198.51.100.20", "198.51.100.11"], ["10.142.0.2", "10.143.0.2"]]
     assert out["state"] == "done"
 
 
@@ -154,7 +154,7 @@ say(over=over())
     assert "Client 0" not in out["after"] and "cleanly" not in out["after"]
     # That pair has no other address than the link-local ones of its cards.
     assert sorted(x[1:] for x in out["over"]) == [
-        ["mlx5_0", "10.42.0.1"], ["mlx5_0", "10.42.0.2"], ["mlx5_0", "fe80::1"], ["mlx5_1", "fe80::1"]]
+        ["mlx5_0", "10.142.0.1"], ["mlx5_0", "10.142.0.2"], ["mlx5_0", "fe80::1"], ["mlx5_1", "fe80::1"]]
 
 
 def test_cards_of_a_server_that_do_not_test_with_each_other_can_share_a_network():
@@ -228,7 +228,7 @@ again._start_btn.click(); pump(.3); again._stop_btn.click(); A.hold.clear(); pum
 """)
     assert out["early"] == [] and out["sent"] == 0 and "test addresses are removed" in out["waits"]
     assert out["asked"] == ["Missing IP address"] and out["state"] == "done"
-    assert out["over"] == ["10.42.0.1", "10.43.0.1"]
+    assert out["over"] == ["10.142.0.1", "10.143.0.1"]
     assert out["stopped"] == 0 and out["idle"]
 
 
@@ -287,9 +287,9 @@ def test_a_card_gets_one_address_however_often_it_is_in_the_test():
 give(A, "mlx5_0"); give(A, "mlx5_1"); d = topology("A mlx5_0", "A mlx5_0, A mlx5_1", shape="fan_in"); start(d)
 say(set=set_by(A), over=sorted(over()), status=text(d._status_label))
 """)
-    assert out["set"] == [["ens1f0np0", "10.42.0.1/24"], ["ens1f1np1", "10.43.0.1/24"]]
-    assert out["over"] == [["client", "mlx5_0", "10.42.0.1"], ["client", "mlx5_1", "10.43.0.1"]] + [
-        ["server", "mlx5_0", "10.42.0.1"]] * 2
+    assert out["set"] == [["ens1f0np0", "10.142.0.1/24"], ["ens1f1np1", "10.143.0.1/24"]]
+    assert out["over"] == [["client", "mlx5_0", "10.142.0.1"], ["client", "mlx5_1", "10.143.0.1"]] + [
+        ["server", "mlx5_0", "10.142.0.1"]] * 2
     assert out["status"] == "Finished."
 
 
@@ -300,5 +300,5 @@ A.do_test_ifaces_validate = lambda r: {"ok": False, "issues": [{"iface": i["name
     "message": "iface not present"} for i in r.body["ifaces"]]}
 start(d); say(status=text(d._status_label), asked=len(A.did("test_ifaces/validate")))
 """)
-    assert "10.42.0.1/24: iface not present" in out["status"] and "No free network" not in out["status"]
+    assert "10.142.0.1/24: iface not present" in out["status"] and "No free network" not in out["status"]
     assert out["asked"] == 1

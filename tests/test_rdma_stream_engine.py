@@ -54,7 +54,7 @@ def test_compat_invalid_test_name():
 
 def test_compat_happy_path():
     r = rdma_stream_engine.rdma_compatibility_check(
-        {"rdma": {"peer_addr": "10.0.0.2", "test": "send_bw"}}
+        {"rdma": {"peer_addr": "10.0.0.2:19000", "test": "send_bw"}}
     )
     assert r is None
 
@@ -63,7 +63,7 @@ def test_compat_accepts_every_supported_test():
     for t in ("send_bw", "write_bw", "read_bw",
               "send_lat", "write_lat", "read_lat"):
         r = rdma_stream_engine.rdma_compatibility_check(
-            {"rdma": {"peer_addr": "10.0.0.2", "test": t}}
+            {"rdma": {"peer_addr": "10.0.0.2:19000", "test": t}}
         )
         assert r is None, f"unexpected reject of {t}: {r}"
 
@@ -169,6 +169,7 @@ def test_start_rdma_stream_happy_path():
                 "name": "rdma-1",
                 "rdma": {
                     "peer_addr": "10.0.0.2",
+                    "listen_port": 18515,
                     "device": "mlx5_0",
                     "test": "send_bw",
                     "msg_size": 4096,
@@ -231,7 +232,7 @@ def test_stop_event_round_trips_through_tracker_so_stop_works():
         my_event = threading.Event()
         out = rdma_stream_engine.start_rdma_stream(
             {"engine": "rdma", "stream_id": "s1",
-             "rdma": {"peer_addr": "10.0.0.2", "test": "send_bw"}},
+             "rdma": {"peer_addr": "10.0.0.2:18515", "test": "send_bw"}},
             interface="enp1s0",
             stop_event=my_event,
             tracker=tracker,
@@ -257,7 +258,7 @@ def test_tracker_add_stream_signature_must_be_dict():
         tracker = _FakeTracker()
         out = rdma_stream_engine.start_rdma_stream(
             {"engine": "rdma", "stream_id": "s1",
-             "rdma": {"peer_addr": "10.0.0.2", "test": "send_bw",
+             "rdma": {"peer_addr": "10.0.0.2:18515", "test": "send_bw",
                       "msg_size": 8192}},
             interface="enp1s0",
             stop_event=threading.Event(),
@@ -284,7 +285,7 @@ def test_start_rdma_stream_surfaces_perftest_error():
             {
                 "engine": "rdma",
                 "stream_id": "s1",
-                "rdma": {"peer_addr": "10.0.0.2", "test": "send_bw"},
+                "rdma": {"peer_addr": "10.0.0.2:18515", "test": "send_bw"},
             },
             interface="enp1s0",
             stop_event=threading.Event(),

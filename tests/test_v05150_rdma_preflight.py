@@ -76,12 +76,13 @@ def test_auto_pick_subnets_pairs_have_same_subnet_different_ips():
 
 
 def test_auto_pick_subnets_default_block_is_rfc1918():
-    """Defaults must come from a RFC 1918 block. 10.42 is the
-    intentional choice — uncommon."""
+    """Defaults must come from a RFC 1918 block, not from 10.42 and
+    10.43, which Kubernetes uses."""
     pairs = auto_pick_subnets(pair_count=1, avoid_routes=[])
-    srv_cidr, _ = pairs[0]
-    addr = ipaddress.IPv4Network(srv_cidr, strict=False).network_address
+    srv, _ = pairs[0]
+    addr = ipaddress.IPv4Network(srv, strict=False).network_address
     assert addr.is_private
+    assert not srv.startswith(("10.42.", "10.43."))
 
 
 # ───── validate_user_ips
@@ -115,6 +116,8 @@ def test_validate_catches_same_subnet_trap():
     """The whole point: two ifaces sharing a subnet on validate
     must fire a hard error explaining the trap."""
     with mock.patch("os.path.isdir", return_value=True), \
+         mock.patch("utils.rdma_test_ifaces._rdma_cards",
+                    return_value={"ens2f0np0", "ens2f1np1"}), \
          mock.patch("utils.rdma_test_ifaces._iface_ip_addresses",
                     return_value=[]), \
          mock.patch("utils.rdma_test_ifaces._existing_routes",
@@ -135,6 +138,8 @@ def test_validate_catches_same_subnet_trap():
 def test_validate_allows_different_subnets():
     """Two ifaces on different subnets → ok."""
     with mock.patch("os.path.isdir", return_value=True), \
+         mock.patch("utils.rdma_test_ifaces._rdma_cards",
+                    return_value={"ens2f0np0", "ens2f1np1"}), \
          mock.patch("utils.rdma_test_ifaces._iface_ip_addresses",
                     return_value=[]), \
          mock.patch("utils.rdma_test_ifaces._existing_routes",
@@ -160,12 +165,14 @@ def test_validate_flags_iface_not_present():
     )
 
 
-def test_validate_warns_overlapping_route():
+def test_validate_refuses_overlapping_route():
     """A CIDR overlapping an existing route on a DIFFERENT iface
-    is a warning, not an error — operator may want this, but
-    they should know it might steal traffic."""
+    is an error: it takes the traffic of a network that the server
+    uses."""
     routes = [{"dst": "10.10.0.0/16", "dev": "eth0"}]
     with mock.patch("os.path.isdir", return_value=True), \
+         mock.patch("utils.rdma_test_ifaces._rdma_cards",
+                    return_value={"ens2f0np0", "ens2f1np1"}), \
          mock.patch("utils.rdma_test_ifaces._iface_ip_addresses",
                     return_value=[]), \
          mock.patch("utils.rdma_test_ifaces._existing_routes",
@@ -173,10 +180,10 @@ def test_validate_warns_overlapping_route():
         out = validate_user_ips([
             {"name": "ens2f0np0", "cidr": "10.10.0.5/24"},
         ])
-    assert out["ok"] is True  # warning only
-    warns = [i for i in out["issues"] if i["severity"] == "warning"]
-    assert warns
-    assert "overlaps route" in warns[0]["message"]
+    assert out["ok"] is False
+    errors = [i for i in out["issues"] if i["severity"] == "error"]
+    assert errors
+    assert "overlaps route" in errors[0]["message"]
 
 
 # ───── label conv

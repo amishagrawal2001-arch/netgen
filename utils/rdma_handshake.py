@@ -99,12 +99,14 @@ _lock = threading.RLock()
 
 
 def _gc_expired() -> None:
-    """Reap handshake records older than TTL."""
+    """Reap handshake records older than TTL, but none whose test runs."""
+    from utils.rdma_perf import is_running
     now = time.time()
     with _lock:
         stale = [
             hid for hid, rec in _registry.items()
             if (now - rec.last_updated_at) > _HANDSHAKE_TTL_SECS
+            and not any(is_running(half.job_id) for half in rec.halves)
         ]
         for hid in stale:
             _registry.pop(hid, None)

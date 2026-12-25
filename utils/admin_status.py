@@ -521,6 +521,8 @@ def can_do_rdma(cards, hca_count=0):
 
 
 def _rdma_problems(rdma):
+    if rdma.get("install_problem"):
+        yield "warn", rdma["install_problem"]
     # Without a card for it RDMA is not used, whatever is installed.
     if not rdma.get("perftest_installed") or not rdma.get("usable", True):
         return

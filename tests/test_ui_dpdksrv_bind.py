@@ -198,35 +198,35 @@ def rdma(server, monkeypatch, tmp_path):
     (folder / "device").symlink_to(server.host.pci / CARD)
     monkeypatch.setattr(rdma_perf, "_IB_SYSFS_ROOT",
                         str(tmp_path / "infiniband"))
-    jobs = []
-    monkeypatch.setattr(rdma_perf, "list_perftest_jobs", lambda: jobs)
+    jobs = {}
+    monkeypatch.setattr(rdma_perf, "_jobs", jobs)
     return jobs
 
 
-def job(role, running=True):
-    return {"job_id": f"job-{role}", "role": role, "device": "bnxt_re0",
-            "running": running}
+def job(role, running=True, stream_id=""):
+    return {role: SimpleNamespace(
+        job_id=f"job-{role}", role=role, device="bnxt_re0", test="send_bw",
+        note="", stream_id=stream_id, finished_at=None if running else 1.0)}
 
 
 def test_the_sender_of_an_rdma_test_keeps_the_card(server, rdma):
     server.streams.rows = [{"stream_id": "s", "interface": "bnxt_re0",
-                            "rx_interface": "bnxt_re0",
-                            "rdma": {"job_id": "job-client"}}]
-    rdma.append(job("client"))
+                            "rx_interface": "bnxt_re0"}]
+    rdma.update(job("client", stream_id="s"))
     code, answer = bind(server)
     assert (code, answer["streams"]) == (409, 1)     # one test, not two
     assert not server.host.ran(server.script)
 
 
 def test_the_receiver_of_an_rdma_test_keeps_the_card(server, rdma):
-    rdma.append(job("server"))
+    rdma.update(job("server"))
     code, answer = bind(server)
     assert (code, answer["streams"]) == (409, 1)
     assert not server.host.ran(server.script)
 
 
 def test_a_finished_rdma_test_does_not(server, rdma):
-    rdma.append(job("server", running=False))
+    rdma.update(job("server", running=False))
     assert bind(server)[0] == 200
 
 

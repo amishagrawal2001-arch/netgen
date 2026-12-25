@@ -1,7 +1,10 @@
 # utils/rocev2.py
 from scapy.all import Ether, Dot1Q, IP, IPv6, UDP, Raw
+import ipaddress
 import logging
 import struct
+
+from utils.generic import parse_dscp
 
 # Try to import Scapy's BTH class if available
 try:
@@ -11,6 +14,23 @@ except ImportError:
     BTH_AVAILABLE = False
     logging.debug("[RoCEv2] Scapy BTH class not available, using custom BTH builder")
 
+# The destination GID that the window shows when nobody has typed one.
+_GID_SHOWN = "0:0:0:0:0:ffff:192.168.0.3"
+
+def _address_in_gid(rocev2_cfg, gid, ipv6):
+    """The destination address in a GID that the user chose, or None for that
+    of the IP settings."""
+    if (rocev2_cfg.get("rocev2_destination_gid") in (None, "", _GID_SHOWN)
+            and rocev2_cfg.get("rocev2_gid_destination_mode") != "Increment"):
+        return None
+    try:
+        address = ipaddress.IPv6Address(gid)
+    except ValueError:
+        return None
+    if ipv6:
+        return None if address.ipv4_mapped else str(address)
+    return str(address.ipv4_mapped) if address.ipv4_mapped else None
+
 def _tos_from_ipv4(ipv4_cfg):
     # DSCP/ECN handling compatible with your generic builder
     tos_mode = ipv4_cfg.get("tos_dscp_mode", "TOS")
@@ -18,11 +38,7 @@ def _tos_from_ipv4(ipv4_cfg):
     ecn_bits = ecn_map.get(ipv4_cfg.get("ipv4_ecn", "Not-ECT"), 0)
 
     if tos_mode == "DSCP":
-        try:
-            dscp_val = int(ipv4_cfg.get("ipv4_dscp", 0))
-        except Exception:
-            dscp_val = 0
-        return ((dscp_val & 0x3F) << 2) | (ecn_bits & 0x03)
+        return ((parse_dscp(ipv4_cfg.get("ipv4_dscp", 0)) & 0x3F) << 2) | (ecn_bits & 0x03)
 
     if tos_mode == "Custom":
         try:
@@ -212,9 +228,9 @@ def generate_rocev2_packet(stream_data, pkt_cfg=None, index=0):
             ipv6_src = ipv6_cfg.get("ipv6_source", "2001:db8::1")
             ipv6_dst = ipv6_cfg.get("ipv6_destination", "2001:db8::2")
         
-        # Use GID for IPv6 destination if GID increment is enabled
-        if pkt_cfg and gid_dst_list:
-            ipv6_dst = gid_dst_list[index % len(gid_dst_list)]
+        if gid_dst_list:
+            ipv6_dst = _address_in_gid(
+                rocev2_cfg, gid_dst_list[index % len(gid_dst_list)], ipv6=True) or ipv6_dst
         
         ip = IPv6(
             src=ipv6_src,
@@ -231,16 +247,9 @@ def generate_rocev2_packet(stream_data, pkt_cfg=None, index=0):
             ipv4_src = ipv4_cfg.get("ipv4_source", "10.0.0.1")
             ipv4_dst = ipv4_cfg.get("ipv4_destination", "10.0.0.2")
         
-        # Use GID for IPv4 destination if GID increment is enabled (IPv4-mapped IPv6 format)
-        if pkt_cfg and gid_dst_list:
-            gid_dst = gid_dst_list[index % len(gid_dst_list)]
-            # Extract IPv4 from GID format: 0:0:0:0:0:ffff:192.168.0.2
-            if '::ffff:' in gid_dst or ':ffff:' in gid_dst:
-                parts = gid_dst.split(':')
-                for i, part in enumerate(parts):
-                    if part == 'ffff' and i + 1 < len(parts):
-                        ipv4_dst = parts[i + 1]
-                        break
+        if gid_dst_list:
+            ipv4_dst = _address_in_gid(
+                rocev2_cfg, gid_dst_list[index % len(gid_dst_list)], ipv6=False) or ipv4_dst
         
         flags = 0
         if ipv4_cfg.get("ipv4_df"): flags |= 0x2

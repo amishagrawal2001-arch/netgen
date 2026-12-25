@@ -3367,6 +3367,8 @@ class TrafficGenClientStatisticsSection():
                 # streams.
                 "engine": stream.get("engine") or "",
                 "rdma": stream.get("rdma") or {},
+                # Averages of an RDMA test that has ended
+                "rdma_result": stream.get("rdma_result") or {},
                 # Latency-related: raw iface (for the per-iface latency
                 # join), the enable_timestamps flag (so the cell can show
                 # "off" when the stream wasn't sent with --enable-timestamps),
@@ -3537,6 +3539,8 @@ class TrafficGenClientStatisticsSection():
             # defeating exactly the false-positive Q3 was written to
             # fix. Now: None → "—" (muted grey), 0.0 → "0.00 pps".
             tx_rate = stream.get("tx_rate")
+            if rdma_requested and not tx_rate:
+                tx_rate = None      # perftest tells it when it has ended
             if tx_rate is None:
                 tx_rate_display = "—"
             elif tx_rate == 0.0:
@@ -3579,7 +3583,8 @@ class TrafficGenClientStatisticsSection():
                 _fs = int(stream.get("frame_size") or 64)
             except (ValueError, TypeError):
                 _fs = 64
-            tx_bps_val = (tx_rate or 0.0) * _fs * 8
+            rdma_gbps = stream["rdma_result"].get("bw_avg_gbps")
+            tx_bps_val = rdma_gbps * 1e9 if rdma_gbps else (tx_rate or 0.0) * _fs * 8
             rx_bps_val = (rx_rate or 0.0) * _fs * 8
 
             def _format_bps(v):
@@ -3598,6 +3603,8 @@ class TrafficGenClientStatisticsSection():
             tx_bps_item = _make_numeric_item(_format_bps(tx_bps_val), tx_bps_val)
             tx_bps_item.setFont(QFont("Monaco, Consolas, monospace", 12, QFont.Bold))
             tx_bps_item.setForeground(QColor("#1d4ed8"))
+            if rdma_gbps:
+                tx_bps_item.setToolTip("Average of the RDMA test")
             self.stream_statistics_table.setItem(row, 7, tx_bps_item)
 
             # RX Bit Rate — neutral, matches RX Rate styling.
@@ -3624,7 +3631,12 @@ class TrafficGenClientStatisticsSection():
             lat = stream.get("_latency") or {}
             ts_enabled = bool(stream.get("enable_timestamps") or stream.get("latency_enabled"))
             p50 = lat.get("p50_us")
-            if not ts_enabled:
+            rdma_us = stream["rdma_result"].get("lat_avg_us")
+            if rdma_us is not None:
+                lat_text = f"{rdma_us:.2f}"
+                lat_color = QColor("#10b981")
+                lat_tip = "Average of the RDMA test"
+            elif not ts_enabled:
                 lat_text = "off"
                 lat_color = QColor("#9ca3af")
                 lat_tip = ("Latency timestamps disabled for this stream.\n"
