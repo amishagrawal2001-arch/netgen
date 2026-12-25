@@ -5,8 +5,9 @@ This guide explains when and how to use the DPDK scripts located in `/opt/OSTG/r
 ## Available Scripts
 
 1. **`verify_dpdk.sh`** - Check DPDK installation and PCI bindings
-2. **`dpdk_start.sh`** - Setup DPDK environment (hugepages, bind NICs, test)
-3. **`dpdk_tx_worker.sh`** - Build the DPDK tx_worker application
+2. **`install_dpdk.sh`** - Install DPDK, the workers and hugepages
+3. **`dpdk_bind.sh`** - Bind NICs to DPDK and give them back to Linux
+4. **`dpdk_tx_worker.sh`** - Build the DPDK tx_worker application
 
 ---
 
@@ -42,74 +43,51 @@ sudo bash verify_dpdk.sh
 
 ---
 
-## 2. `dpdk_start.sh` - DPDK Environment Setup
+## 2. `install_dpdk.sh` - Install DPDK
 
-### **When to Use:**
-- ✅ **Initial setup** - Configure hugepages and bind NICs to DPDK
-- ✅ **Before high-speed traffic** - Prepare system for DPDK packet generation
-- ✅ **Testing DPDK** - Run smoke tests with `dpdk-testpmd`
-- ✅ **Reverting changes** - Return NICs to kernel drivers
+```bash
+cd /opt/OSTG/resources/dpdk
+sudo ./install_dpdk.sh            # asks at each step
+sudo ./install_dpdk.sh --auto     # asks nothing, binds no card
+```
 
-### **Common Actions:**
+---
+
+## 3. `dpdk_bind.sh` - Bind and Unbind NICs
 
 #### **Show Current Status:**
 ```bash
-cd /opt/OSTG/resources/dpdk
-sudo ./dpdk_start.sh --show
+sudo ./dpdk_bind.sh status
 ```
 
-#### **Install Dependencies:**
+#### **Bind NIC to DPDK (Broadcom/BNXT, Intel):**
 ```bash
-sudo ./dpdk_start.sh --action deps
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
+
+# A card with an address, a VLAN, a bond or a route is refused and nothing
+# changes. Remove them first, or go on without them:
+sudo ./dpdk_bind.sh bind 0000:8a:00.0 --force
 ```
 
-#### **Build DPDK (if needed):**
+#### **Return NIC to Linux:**
 ```bash
-sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
-```
+sudo ./dpdk_bind.sh unbind 0000:8a:00.0
 
-#### **Bind NIC to DPDK (Broadcom/BNXT):**
-```bash
-# By PCI address
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0
-
-# By interface name
-sudo ./dpdk_start.sh --action bind --iface ens5np0
-
-# Force bind if routes exist
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0 --force-bind
+# Specify kernel driver explicitly
+sudo ./dpdk_bind.sh unbind 0000:8a:00.0 --kernel-driver bnxt_en
 ```
 
 #### **Configure Hugepages:**
 ```bash
-# Set 1024 hugepages (2GB) for a specific PCI device
-sudo ./dpdk_start.sh --action huge --bdf 0000:8a:00.0 --hugepages-2mb 1024
-
-# Or set hugepages globally
 echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 ```
 
+The admin page of the server also saves the number for the next start of the
+server.
+
 #### **Test DPDK (smoke test):**
 ```bash
-sudo ./dpdk_start.sh --action test --bdf 0000:8a:00.0 --txpkts 64 --burst 64
-```
-
-#### **Revert NIC to Kernel Driver:**
-```bash
-# Auto-detect kernel driver
-sudo ./dpdk_start.sh --action revert --bdf 0000:8a:00.0
-
-# Specify kernel driver explicitly
-sudo ./dpdk_start.sh --action revert --bdf 0000:8a:00.0 --kernel-driver bnxt_en
-```
-
-#### **Do Everything (Full Setup):**
-```bash
-# Complete setup: deps + build + bind + hugepages + test
-sudo ./dpdk_start.sh --iface ens5np0
-
-# Skip build if DPDK already built
-sudo ./dpdk_start.sh --bdf 0000:8a:00.0 --no-build
+sudo dpdk-testpmd -l 0-1 -n 4 -a 0000:8a:00.0 -- --forward-mode=txonly --txpkts=64
 ```
 
 ### **Important Notes:**
@@ -125,7 +103,7 @@ sudo ./dpdk_start.sh --bdf 0000:8a:00.0 --no-build
 
 ---
 
-## 3. `dpdk_tx_worker.sh` - Build DPDK Application
+## 4. `dpdk_tx_worker.sh` - Build DPDK Application
 
 ### **When to Use:**
 - ✅ **First time build** - Build the `tx_worker` binary
@@ -172,20 +150,13 @@ The binary will be built at:
 cd /opt/OSTG/resources/dpdk
 sudo bash verify_dpdk.sh
 
-# 2. Install dependencies and build DPDK
-sudo ./dpdk_start.sh --action deps
-sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
+# 2. Install DPDK, the workers and hugepages
+sudo ./install_dpdk.sh
 
-# 3. Build tx_worker
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
+# 3. Bind NIC to DPDK (if Broadcom/BNXT)
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
 
-# 4. Configure hugepages
-sudo ./dpdk_start.sh --action huge --bdf 0000:8a:00.0 --hugepages-2mb 1024
-
-# 5. Bind NIC to DPDK (if Broadcom/BNXT)
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0
-
-# 6. Verify everything is ready
+# 4. Verify everything is ready
 sudo bash verify_dpdk.sh
 ```
 
@@ -197,10 +168,10 @@ cd /opt/OSTG/resources/dpdk
 sudo bash verify_dpdk.sh
 
 # 2. If hugepages not configured, set them up
-sudo ./dpdk_start.sh --action huge --bdf 0000:8a:00.0 --hugepages-2mb 2048
+echo 2048 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 
 # 3. If NIC not bound (for Broadcom/BNXT), bind it
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
 
 # 4. Verify
 sudo bash verify_dpdk.sh
@@ -214,7 +185,7 @@ sudo bash verify_dpdk.sh
 ```bash
 # Unbind from DPDK and return to kernel driver
 cd /opt/OSTG/resources/dpdk
-sudo ./dpdk_start.sh --action revert --bdf 0000:8a:00.0
+sudo ./dpdk_bind.sh unbind 0000:8a:00.0
 
 # Verify
 sudo bash verify_dpdk.sh
@@ -234,7 +205,7 @@ dpdk-devbind.py --status
 cat /proc/meminfo | grep -i huge
 
 # 4. Test DPDK
-sudo ./dpdk_start.sh --action test --bdf 0000:8a:00.0
+sudo dpdk-testpmd -l 0-1 -n 4 -a 0000:8a:00.0 -- --forward-mode=txonly --txpkts=64
 ```
 
 ---
@@ -244,7 +215,8 @@ sudo ./dpdk_start.sh --action test --bdf 0000:8a:00.0
 | Script | Purpose | When to Use |
 |--------|---------|-------------|
 | `verify_dpdk.sh` | Check DPDK status | Before using DPDK, troubleshooting |
-| `dpdk_start.sh` | Setup DPDK environment | Initial setup, bind NICs, configure hugepages |
+| `install_dpdk.sh` | Install DPDK | Initial setup |
+| `dpdk_bind.sh` | Bind and unbind NICs | Before and after DPDK uses a card |
 | `dpdk_tx_worker.sh` | Build DPDK app | Build/rebuild tx_worker binary |
 
 ---
@@ -259,10 +231,10 @@ sudo bash verify_dpdk.sh
 dpdk-devbind.py --status
 
 # Bind device to DPDK
-dpdk-devbind.py --bind=vfio-pci 0000:8a:00.0
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
 
 # Unbind device (return to kernel)
-dpdk-devbind.py --bind=bnxt_en 0000:8a:00.0
+sudo ./dpdk_bind.sh unbind 0000:8a:00.0
 
 # Set hugepages
 echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages

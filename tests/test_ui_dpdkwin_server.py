@@ -89,6 +89,7 @@ def test_the_name_outlives_an_unbind_that_leaves_no_driver(
         server, monkeypatch, sent):
     post(server, "/api/dpdk/bind", interface="ens2f0")
     server.host.bind_to_dpdk("ens2f0", CARD)
+    server.host.gives_back = ""
     server.host.answer(server.script, "unbind",
                        out="[!] A server reboot is needed")
     assert post(server, "/api/dpdk/unbind", pci=CARD)[1]["reboot_needed"]

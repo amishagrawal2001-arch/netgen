@@ -42,7 +42,8 @@ from utils.dpdk_orchestrator import (
     set_hugepages, status_error, too_few_hugepages, why_not_usable,
 )
 from widgets.dpdk_cards import (
-    ask, ask_to_bind, card_name, choose_card, color, colored, host_of,
+    ask, ask_to_bind, ask_to_go_on, card_name, choose_card, color, colored,
+    host_of,
 )
 
 
@@ -1180,21 +1181,28 @@ class MakeDpdkReadyDialog(QDialog):
             return
 
         # Standard bindable NIC — POST to /api/dpdk/bind.
+        self._send_bind(action, row, chosen)
+
+    def _send_bind(self, action: Action, row: _StepRow, chosen: str,
+                   **more) -> None:
+        """``more``: force=True after the user was asked."""
         Worker = _api_worker()
         w = Worker(
             method="POST",
             url=f"{self._server_url}/api/dpdk/bind",
-            json=action.body,
+            json={**action.body, **more},
             timeout=60,
         )
-        w.done.connect(
-            lambda data, err, a=action, r=row: self._on_bind_done(a, r, chosen, data, err)
-        )
+        w.done.connect(lambda data, err: self._on_bind_done(
+            action, row, chosen, data, err, **more))
         self._workers.append(w)
         w.start()
 
     def _on_bind_done(self, action: Action, row: _StepRow,
-                      iface: str, data, err) -> None:
+                      iface: str, data, err, force=False) -> None:
+        if not force and ask_to_go_on(self, iface, data):
+            self._send_bind(action, row, iface, force=True)
+            return
         # The next try asks for the card again.
         self._picked = None
         error = answer_error(data, err)
@@ -1205,6 +1213,8 @@ class MakeDpdkReadyDialog(QDialog):
             return
         self._used_card = {**(self._used_card or {}), "name": iface,
                            "driver": "vfio-pci"}
+        if data.get("warning"):
+            self._notes.append(data["warning"])
         self._step_ok(action, row, f"bound {iface}")
         self._step_idx += 1
         self._advance()

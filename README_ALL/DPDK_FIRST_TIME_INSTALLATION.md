@@ -31,56 +31,22 @@ This will show you:
 - Hugepages status
 - Available tools
 
-### Step 3: Install Build Dependencies
-
-Install required build tools and libraries:
+### Step 3: Install DPDK
 
 ```bash
-sudo ./dpdk_start.sh --action deps
-```
-
-This installs:
-- `build-essential` (gcc, make, etc.)
-- `meson` (build system)
-- `ninja-build` (build tool)
-- `pkg-config` (package configuration)
-- `libnuma-dev` (NUMA library)
-- `libelf-dev` (ELF library)
-- `libpcap-dev` (packet capture library)
-
-**Note:** If you see network timeout errors, the script will retry automatically. Some "Contents" file errors are harmless and can be ignored.
-
-### Step 4: Build DPDK from Source
-
-Build DPDK from the source tree:
-
-```bash
-sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
+sudo ./install_dpdk.sh
 ```
 
 **What this does:**
-- Configures DPDK using meson
-- Compiles DPDK libraries and PMDs
-- Installs DPDK to `/usr/local/`
-- Takes 10-30 minutes depending on CPU
+- Installs the build tools and libraries (`meson`, `ninja-build`, `libnuma-dev`, `libelf-dev`, ...)
+- Clones DPDK if there is no source, or uses the one you give with `--dpdk-dir DIR`
+- Compiles DPDK and installs it to `/usr/local/` (10-30 minutes depending on CPU)
+- Builds the `tx_worker` and `rx_worker` programs
+- Sets hugepages aside and loads the `vfio-pci` driver
 
-**If DPDK source doesn't exist:**
+It asks before it changes the boot settings of the server.
 
-If `~/SURAJ/dpdk` doesn't exist, you'll need to clone DPDK first:
-
-```bash
-# Clone DPDK (if not already present)
-cd ~
-git clone https://dpdk.org/git/dpdk
-cd dpdk
-git checkout v23.11  # or latest stable version
-
-# Then build
-cd /opt/OSTG/resources/dpdk
-sudo ./dpdk_start.sh --action build --dpdk-dir ~/dpdk
-```
-
-### Step 5: Verify DPDK Installation
+### Step 4: Verify DPDK Installation
 
 Check if DPDK was installed successfully:
 
@@ -101,22 +67,19 @@ Expected output:
 - Libraries present in `/usr/local/lib/x86_64-linux-gnu/`
 - Tools available in `/usr/local/bin/`
 
-### Step 6: Build tx_worker Application
+### Step 5: (Optional) Build tx_worker Again
 
-Build the DPDK packet generation application:
+The install builds it. After a change in `tx_worker.c`, build it again:
 
 ```bash
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
+sudo ./dpdk_tx_worker.sh
 ```
 
-**What this does:**
-- Compiles the `tx_worker` binary from `tx_worker/tx_worker.c`
-- Links against DPDK libraries
-- Output: `/opt/OSTG/resources/dpdk/tx_worker/build/tx_worker`
+Output: `/opt/OSTG/resources/dpdk/tx_worker/build/tx_worker`
 
-### Step 7: Configure Hugepages (Required)
+### Step 6: Configure Hugepages (Required)
 
-DPDK requires hugepages to function. Configure them:
+DPDK requires hugepages to function. The install sets 1024 aside. For another number:
 
 ```bash
 # Set 1024 hugepages (2GB total) - adjust based on your needs
@@ -126,17 +89,11 @@ echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
 cat /proc/meminfo | grep HugePages
 ```
 
-**Or use the script:**
+**Or use the admin page of the server.** It also saves the number for the next
+start of the server, and it asks before it takes pages that other programs use.
+The client sets pages aside only when there are none (Tools > DPDK > Setup DPDK).
 
-```bash
-# For a specific PCI device (uses NUMA node)
-sudo ./dpdk_start.sh --action huge --bdf 0000:8a:00.0 --hugepages-2mb 1024
-
-# Or set globally
-sudo ./dpdk_start.sh --action huge --hugepages-2mb 1024
-```
-
-### Step 8: (Optional) Bind NIC to DPDK
+### Step 7: (Optional) Bind NIC to DPDK
 
 **Important:** This step depends on your NIC type:
 
@@ -147,11 +104,15 @@ sudo ./dpdk_start.sh --action huge --hugepages-2mb 1024
 dpdk-devbind.py --status
 
 # Bind to DPDK (replace with your PCI address)
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0
+sudo ./dpdk_bind.sh bind 0000:8a:00.0
 
-# If you see "routes exist" error, use --force-bind
-sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0 --force-bind
+# A card with an address, a VLAN, a bond or a route is refused and nothing
+# changes. Remove them first, or go on without them:
+sudo ./dpdk_bind.sh bind 0000:8a:00.0 --force
 ```
+
+The card with the way to this server is always refused here. Only the admin
+page can bind it, after a question.
 
 #### For Mellanox/NVIDIA NICs:
 
@@ -163,7 +124,7 @@ sudo ./dpdk_start.sh --action bind --bdf 0000:8a:00.0 --force-bind
 # No binding needed!
 ```
 
-### Step 9: Final Verification
+### Step 8: Final Verification
 
 Run the verification script to confirm everything is ready:
 
@@ -178,16 +139,13 @@ sudo bash verify_dpdk.sh
 ✅ Hugepages configured
 ```
 
-### Step 10: (Optional) Test DPDK
+### Step 9: (Optional) Test DPDK
 
 Run a smoke test to verify DPDK works:
 
 ```bash
-# For Broadcom/BNXT (bound to vfio-pci)
-sudo ./dpdk_start.sh --action test --bdf 0000:8a:00.0 --txpkts 64 --burst 64
-
-# For Mellanox (using kernel driver)
-sudo ./dpdk_start.sh --action test --bdf 0000:9f:00.0 --txpkts 64 --burst 64
+# Sends on this card until you press Enter
+sudo dpdk-testpmd -l 0-1 -n 4 -a 0000:8a:00.0 -- --forward-mode=txonly --txpkts=64
 ```
 
 ## Complete Installation Script
@@ -204,33 +162,19 @@ echo "=== Step 1: Check Status ==="
 sudo bash verify_dpdk.sh
 
 echo ""
-echo "=== Step 2: Install Dependencies ==="
-sudo ./dpdk_start.sh --action deps
+echo "=== Step 2: Install DPDK ==="
+sudo ./install_dpdk.sh
 
 echo ""
-echo "=== Step 3: Build DPDK ==="
-sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
-
-echo ""
-echo "=== Step 4: Build tx_worker ==="
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
-
-echo ""
-echo "=== Step 5: Configure Hugepages ==="
-echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-cat /proc/meminfo | grep HugePages
-
-echo ""
-echo "=== Step 6: Final Verification ==="
+echo "=== Step 3: Final Verification ==="
 sudo bash verify_dpdk.sh
 
 echo ""
 echo "=== Installation Complete! ==="
 echo "Next steps:"
 echo "  1. Bind NIC to DPDK (if Broadcom/BNXT):"
-echo "     sudo ./dpdk_start.sh --action bind --bdf <PCI_ADDRESS>"
-echo "  2. Test DPDK:"
-echo "     sudo ./dpdk_start.sh --action test --bdf <PCI_ADDRESS>"
+echo "     sudo ./dpdk_bind.sh bind <PCI_ADDRESS>"
+echo "  2. Check a stream with DPDK in the client"
 ```
 
 ## Troubleshooting
@@ -241,7 +185,7 @@ echo "     sudo ./dpdk_start.sh --action test --bdf <PCI_ADDRESS>"
 ```bash
 # Try a different mirror or wait and retry
 sudo apt-get update --option Acquire::http::Timeout=60
-sudo ./dpdk_start.sh --action deps
+sudo ./install_dpdk.sh
 ```
 
 ### Issue: DPDK source not found
@@ -266,33 +210,24 @@ sudo ninja install
 
 **Solution:** All DPDK operations require sudo:
 ```bash
-sudo ./dpdk_start.sh --action build
+sudo ./install_dpdk.sh
 ```
 
 ### Issue: Hugepages not persisting after reboot
 
-**Solution:** Add to `/etc/sysctl.conf`:
-```bash
-echo "vm.nr_hugepages=1024" >> /etc/sysctl.conf
-sysctl -p
-```
-
-Or add to `/etc/rc.local`:
-```bash
-echo "echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages" >> /etc/rc.local
-```
+**Solution:** Set them on the admin page of the server. It saves the number in
+`/etc/sysctl.d/99-netgen-hugepages.conf`.
 
 ## Quick Reference
 
 | Step | Command | Purpose |
 |------|---------|---------|
 | Check status | `sudo bash verify_dpdk.sh` | Verify installation |
-| Install deps | `sudo ./dpdk_start.sh --action deps` | Install build tools |
-| Build DPDK | `sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk` | Build DPDK |
-| Build app | `sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk` | Build tx_worker |
+| Install DPDK | `sudo ./install_dpdk.sh` | Build tools, DPDK, workers, hugepages |
+| Build app | `sudo ./dpdk_tx_worker.sh` | Build tx_worker again |
 | Set hugepages | `echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages` | Configure hugepages |
-| Bind NIC | `sudo ./dpdk_start.sh --action bind --bdf <PCI>` | Bind to DPDK |
-| Test | `sudo ./dpdk_start.sh --action test --bdf <PCI>` | Test DPDK |
+| Bind NIC | `sudo ./dpdk_bind.sh bind <PCI>` | Bind to DPDK |
+| Unbind NIC | `sudo ./dpdk_bind.sh unbind <PCI>` | Give back to Linux |
 
 ## Next Steps
 

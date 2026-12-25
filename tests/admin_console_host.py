@@ -32,12 +32,14 @@ class Host:
         self.commands = []      # everything run or started
         self.default4 = "default via 10.0.0.1 dev eno1 proto static\n"
         self.default6 = ""
+        self.table = ""         # the other routes, IPv4 and IPv6
         self.routes = {"10.9.9.9": "eno1"}   # caller's address -> card
-        self.addresses = {"10.0.0.5/24": "eno1", "10.0.0.6/24": "ens2f0"}
+        self.addresses = {"10.0.0.5/24": "eno1"}
         self.other_names = {"enp1s0f0": "eno1",    # what `ip a` calls altname
                             "enp43s0f0": "ens2f0"}
         self.ip_broken = False
         self.vfio_works = True
+        self.gives_back = "ice"     # the driver after an unbind
         self.answers = []       # (predicate, returncode, stdout[, stderr])
         self.net = tmp_path / "net"
         self.pci = tmp_path / "pci"
@@ -83,10 +85,14 @@ class Host:
         (self.net / name).unlink()
         self.give(pci, "vfio-pci")
 
-    def on_top(self, name, *below):
+    def on_top(self, name, *below, kind=""):
+        """``kind``: what Linux calls it, "vlan", "bond" or "bridge"."""
         (self.net / name).mkdir()
+        (self.net / name / "uevent").write_text(
+            f"DEVTYPE={kind}\n" if kind else "")
         for lower in below:
             (self.net / name / f"lower_{lower}").mkdir()
+            (self.net / lower / f"upper_{name}").mkdir()
 
     def run(self, cmd, **_kw):
         cmd = [str(c) for c in cmd]
@@ -95,6 +101,8 @@ class Host:
             if predicate(cmd):
                 if cmd[1:2] == ["bind"] and not code and self.vfio_works:
                     self.give(cmd[2], "vfio-pci")
+                if cmd[1:2] == ["unbind"] and not code:
+                    self.give(cmd[2], self.gives_back)
                 return SimpleNamespace(returncode=code, stdout=out,
                                        stderr="".join(err))
         if cmd[0] == "ip" and self.ip_broken:
@@ -104,6 +112,11 @@ class Host:
             out = self.default4
         elif text == "ip -6 -o route show default":
             out = self.default6
+        elif text in ("ip -4 -o route show", "ip -6 -o route show"):
+            six = cmd[1] == "-6"
+            out = (self.default6 if six else self.default4) + "".join(
+                line for line in self.table.splitlines(True)
+                if (":" in line.split()[0]) == six)
         elif text.startswith("ip -o route get "):
             card = self.routes.get(cmd[-1])
             if not card:
@@ -131,10 +144,19 @@ class Host:
             0, (lambda cmd: cmd[:len(start)] == start, code, out, err))
 
     def popen(self, cmd, **_kw):
-        self.commands.append([str(c) for c in cmd])
-        return SimpleNamespace(pid=4711, poll=lambda: None,
-                               wait=lambda timeout=None: 0,
-                               terminate=lambda: None, kill=lambda: None)
+        program = SimpleNamespace(pid=4711, poll=lambda: None,
+                                  wait=lambda timeout=None: 0,
+                                  terminate=lambda: None, kill=lambda: None)
+
+        def communicate(timeout=None):
+            done = subprocess.run(cmd, timeout=timeout)
+            program.returncode = done.returncode
+            return done.stdout, done.stderr
+        if str(cmd[0]).endswith("dpdk_bind.sh"):
+            program.communicate = communicate   # the server waits for it
+        else:
+            self.commands.append([str(c) for c in cmd])
+        return program
 
     def ran(self, *words):
         """Commands that contain all of these words."""
@@ -192,7 +214,9 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(dpdk_orphans, "find_dpdk_workers", lambda **_k: [])
     monkeypatch.setattr(srv, "stream_tracker", streams)
     monkeypatch.setattr(srv.device_db, "get_all_devices",
-                        lambda *a, **k: list(host.devices))
+                        lambda status_filter=None, **k: [
+                            d for d in host.devices if status_filter in
+                            (None, d.get("status", status_filter))])
     host.devices = []
     monkeypatch.setattr(srv, "_SYS_PCI_DEVICES", str(host.pci), raising=False)
 
@@ -217,6 +241,7 @@ def server(monkeypatch, tmp_path):
         str(state / file) for file in ("bind_history.json", "bind_fallback.json")))
     monkeypatch.setattr(dpdk_tx_worker, "BIND_REGISTRY",
                         str(state / "dpdk-interfaces.json"))
+    monkeypatch.setattr(srv, "_SET_UP_WAIT", 0, raising=False)
     monkeypatch.setattr(srv, "_ensure_dpdk_rebind_unit_installed",
                         lambda: True)
     monkeypatch.setattr(srv, "_local_ollama_version", lambda: "",

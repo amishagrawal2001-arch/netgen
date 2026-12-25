@@ -200,21 +200,6 @@ def test_a_device_that_a_program_holds_is_not_called_free(machine):
     assert "✓" not in r.stdout
 
 
-@pytest.mark.parametrize("call", ["bind_vfio", "revert_kernel"])
-def test_the_start_script_touches_only_network_cards(machine, call):
-    devbind = machine / "usertools/dpdk-devbind.py"
-    devbind.parent.mkdir()
-    devbind.write_text("")
-    devbind.chmod(0o755)
-    r, commands = script(
-        machine, f"BDF={DISK} IFACE= KERNEL_DRIVER= DPDK_DIR={machine}; "
-        f"{call}", "dpdk_start.sh")
-    assert (r.returncode, commands) == (1, []), r.stdout + r.stderr
-    assert "is not a network card" in r.stdout
-    assert driver(machine) == "nvme"
-    assert (machine / "sys/bus/pci/drivers/nvme/unbind").read_text() == ""
-
-
 # ---- after a reboot ----
 
 @pytest.fixture

@@ -1681,7 +1681,7 @@ What it shows / lets you do:
 |---|---|---|
 | Server health | hostname, port, libdpdk version, IOMMU enabled?, vfio module state, hugepages allocated, tx_worker built? | refresh |
 | DPDK install | live tail of `install_dpdk.sh` log | **"Install DPDK"** button → runs `install_dpdk.sh --auto` in the background |
-| Interfaces | All NICs with PCI BDF, kernel driver, NUMA node, IP, bind state. Recovers original name after vfio binding via `/tmp/netgen_admin_bind_history.json` | bind to vfio-pci / rebind to kernel per row |
+| Interfaces | All NICs with PCI BDF, kernel driver, NUMA node, IP, bind state. Recovers original name after vfio binding via `/var/lib/netgen-server/admin_bind_history.json` | bind to vfio-pci / rebind to kernel per row |
 | Hugepages | current `nr_hugepages` per NUMA node | reconfigure |
 | IOMMU | reads `/proc/cmdline` for `intel_iommu=on` / `amd_iommu=on` | warns if missing |
 
@@ -1692,13 +1692,14 @@ All underlying actions are also callable via curl:
 curl http://lab-box:5050/api/admin/health | jq
 
 # DPDK control
+JSON='Content-Type: application/json'
 curl http://lab-box:5050/api/dpdk/status
 curl http://lab-box:5050/api/dpdk/interfaces
-curl -X POST http://lab-box:5050/api/dpdk/bind   -d '{"pci":"0000:01:00.0"}'
-curl -X POST http://lab-box:5050/api/dpdk/unbind -d '{"pci":"0000:01:00.0"}'
+curl -X POST http://lab-box:5050/api/dpdk/bind   -H "$JSON" -d '{"pci":"0000:01:00.0"}'
+curl -X POST http://lab-box:5050/api/dpdk/unbind -H "$JSON" -d '{"pci":"0000:01:00.0"}'
 curl http://lab-box:5050/api/dpdk/verify
-curl -X POST http://lab-box:5050/api/dpdk/hugepages   -d '{"pages":1024}'
-curl -X POST http://lab-box:5050/api/dpdk/iommu                  # checks /proc/cmdline
+curl -X POST http://lab-box:5050/api/dpdk/hugepages -H "$JSON" -d '{"num_pages":1024}'   # 0 gives them back
+curl -X POST http://lab-box:5050/api/dpdk/iommu     -H "$JSON" -d '{"enable":true}'      # boot settings; needs a reboot
 curl -X POST http://lab-box:5050/api/dpdk/load_modules           # modprobe vfio-pci
 
 # Trigger install + tail log

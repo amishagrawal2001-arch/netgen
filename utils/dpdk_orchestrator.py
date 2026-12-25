@@ -643,7 +643,7 @@ _VIRTUAL_NAME_PREFIXES = (
 
 # Mellanox / NVIDIA bifurcated drivers — DPDK's mlx4/mlx5 PMD runs
 # alongside the kernel driver via RDMA verbs. NO vfio-pci bind
-# needed. The dpdk_start.sh script already skips the rebind for
+# needed. The dpdk_bind.sh script already skips the rebind for
 # these; this constant is the GUI's mirror of that policy.
 _BIFURCATED_DRIVERS = frozenset({
     "mlx4_core", "mlx5_core",

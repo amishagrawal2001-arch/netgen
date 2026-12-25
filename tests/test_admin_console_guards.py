@@ -72,6 +72,7 @@ def test_the_card_of_this_connection_is_protected(server):
     server.host.routes["192.0.2.7"] = "ens2f0"
     assert "ens2f0" in collect_management_ifaces(remote_addr="192.0.2.7")
     # The address the caller connected to answers it without a route.
+    server.host.addresses["10.0.0.6/24"] = "ens2f0"
     assert "ens2f0" in collect_management_ifaces(
         remote_addr="198.51.100.1", local_addr="::ffff:10.0.0.6")
 
@@ -470,8 +471,9 @@ def test_unbind_says_when_linux_did_not_get_the_card_back(server):
     server.host.answer(
         server.script, "unbind",
         out="Could not return this card. A server reboot is needed.")
+    server.host.gives_back = ""
     r = post(server, "/api/dpdk/unbind", {"pci": "0000:2b:00.0"})
-    assert r.get_json()["success"] is True       # released clients read this
+    assert (r.status_code, r.get_json()["success"]) == (200, False)
     assert r.get_json()["reboot_needed"] is True
     assert "server reboot" in r.get_json()["message"]
 

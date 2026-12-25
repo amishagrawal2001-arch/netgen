@@ -162,38 +162,6 @@ sudo ./install_dpdk.sh --auto --dpdk-dir ~/SURAJ/dpdk
 | `--dpdk-dir DIR` | Specify DPDK source directory |
 | `--help, -h` | Show help message |
 
-## Comparison: Old vs New
-
-### Old Way (Manual Steps)
-
-```bash
-# Step 1: Check status
-sudo bash verify_dpdk.sh
-
-# Step 2: Install deps
-sudo ./dpdk_start.sh --action deps
-
-# Step 3: Build DPDK
-sudo ./dpdk_start.sh --action build --dpdk-dir ~/SURAJ/dpdk
-
-# Step 4: Build tx_worker
-sudo ./dpdk_tx_worker.sh --dpdk-tree ~/SURAJ/dpdk
-
-# Step 5: Configure hugepages
-echo 1024 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
-
-# Step 6: Verify
-sudo bash verify_dpdk.sh
-```
-
-**Issues:**
-- ❌ Need to know exact commands
-- ❌ No error handling
-- ❌ No progress indication
-- ❌ Manual verification at each step
-
-### New Way (Interactive Script)
-
 ```bash
 # Single command - guided installation
 sudo ./install_dpdk.sh
@@ -255,7 +223,7 @@ sudo ./install_dpdk.sh --auto --dpdk-dir ~/SURAJ/dpdk 2>&1 | tee install.log
 ### Partial Installation
 
 You can still use individual scripts for specific steps:
-- `dpdk_start.sh` - For specific actions (bind, hugepages, test)
+- `dpdk_bind.sh` - For binding and unbinding cards
 - `dpdk_tx_worker.sh` - For rebuilding tx_worker
 - `verify_dpdk.sh` - For status checks
 
@@ -268,12 +236,12 @@ You can still use individual scripts for specific steps:
 
 2. **Bind NICs** (if not done during installation):
    ```bash
-   sudo ./dpdk_start.sh --action bind --bdf <PCI_ADDRESS>
+   sudo ./dpdk_bind.sh bind <PCI_ADDRESS>
    ```
 
 3. **Test DPDK:**
    ```bash
-   sudo ./dpdk_start.sh --action test --bdf <PCI_ADDRESS>
+   sudo dpdk-testpmd -l 0-1 -n 4 -a <PCI_ADDRESS> -- --forward-mode=txonly --txpkts=64
    ```
 
 4. **Enable DPDK in UI:**

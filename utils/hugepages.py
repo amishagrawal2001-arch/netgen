@@ -2,6 +2,7 @@
 
 Paths are module constants, so tests can point them at a pretend server.
 """
+import glob
 import os
 import re
 
@@ -9,6 +10,8 @@ MEMINFO = "/proc/meminfo"
 SYS_DIR = "/sys/kernel/mm/hugepages"
 SYSCTL_FILE = "/etc/sysctl.d/99-netgen-hugepages.conf"
 TMPFILES_FILE = "/etc/tmpfiles.d/netgen-hugepages.conf"
+SYSCTL_PLACES = ("/etc/sysctl.conf", "/etc/sysctl.d/*.conf",
+                 "/run/sysctl.d/*.conf", "/usr/lib/sysctl.d/*.conf")
 
 SIZES_KB = {"2MB": 2048, "1GB": 1024 * 1024}
 
@@ -103,6 +106,45 @@ def why_too_many(wanted, size_kb):
             f"everything else on this server. {advice}"), True
 
 
+def _in_use(size_kb):
+    """Pages of this size that a program has or was promised."""
+    counts = []
+    for name in ("free_hugepages", "resv_hugepages"):
+        try:
+            with open(f"{os.path.dirname(pages_file(size_kb))}/{name}") as f:
+                counts.append(int(f.read()))
+        except (OSError, ValueError):
+            return 0
+    return max(0, (pages_now(size_kb) or 0) - counts[0] + counts[1])
+
+
+def _set_by_others():
+    """Files, not of netgen, that set pages aside at every start."""
+    return [path for place in SYSCTL_PLACES for path in sorted(glob.glob(place))
+            if os.path.realpath(path) != os.path.realpath(SYSCTL_FILE)
+            and re.search(r"^\s*-?\s*vm[./]nr_hugepages\w*\s*=\s*0*[1-9]",
+                          _read(path), re.M)]
+
+
+def why_not_fewer(wanted, size_kb):
+    """Text when fewer pages than now can take them from other programs, else
+    "". Pages that only netgen set aside and nobody uses go without it."""
+    have = pages_now(size_kb) or 0
+    if wanted >= have:
+        return ""
+    saved = _saved_standard() if size_kb == standard_kb() else None
+    own = saved[0] if saved else _saved_others().get(size_kb)
+    used, others = _in_use(size_kb), _set_by_others()
+    if own == have and not used and not others:
+        return ""
+    return (f"{have:,} pages of {_memory(size_kb).replace('.0', '')} are set "
+            f"aside now"
+            + (f", and {used:,} of them are in use" if used else "")
+            + (f". {', '.join(others)} asks for pages too" if others else "")
+            + f". With {wanted:,}, other programs on this server that need "
+              f"them can fail{', also after a reboot' if wanted else ''}.")
+
+
 def _read(path):
     try:
         with open(path) as f:
@@ -153,13 +195,20 @@ def _save_others(saved):
 
 
 def keep_at_start(pages, size_kb):
-    """Set the same pages aside at every start. Returns the file used.
+    """Set the same pages aside at every start. Returns the file used. 0 takes
+    out what netgen saved, so that only the server's own files count.
 
     `vm.nr_hugepages` counts in pages of the standard size. Where that is
     1 GB, 1024 pages of 2 MB saved there would take 1,024 GB at the next
     start, so other sizes go to a file that names the size.
     """
     others = _saved_others()
+    if not pages:
+        if size_kb == standard_kb() and os.path.exists(SYSCTL_FILE):
+            os.remove(SYSCTL_FILE)
+        if others.pop(size_kb, None) is not None:
+            _save_others(others)
+        return ""
     if size_kb == standard_kb():
         _write(SYSCTL_FILE,
                "# Written by netgen: hugepages for DPDK, set aside at every "

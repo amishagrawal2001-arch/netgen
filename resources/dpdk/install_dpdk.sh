@@ -1548,6 +1548,21 @@ iommu_left_off() {
     add_todo "IOMMU is off. Only Intel and Broadcom cards need it for DPDK; NVIDIA/Mellanox cards work without it. Switch it on in the admin console (Configure IOMMU). It needs a reboot."
 }
 
+# Will the server start with this option ("intel_iommu=on")? Reads the boot
+# settings as update-grub does. The last word of a kind counts.
+grub_asks_for() {
+    local file last
+    last=$(
+        set +eu; set -f
+        for file in "$1" $(set +f; ls "$1.d"/*.cfg 2>/dev/null); do
+            . "$file" >/dev/null 2>&1
+        done
+        printf '%s\n' $GRUB_CMDLINE_LINUX $GRUB_CMDLINE_LINUX_DEFAULT \
+            | sed -n "s/^${2%%=*}=//p" | tail -n 1
+    )
+    [[ ",$last," == *",${2#*=},"* ]]
+}
+
 # v0.5.51: Intel and Broadcom cards are handed to DPDK through vfio-pci, and
 # that needs the IOMMU. A person can have it switched on in the boot settings.
 step_configure_iommu() {
@@ -1601,18 +1616,12 @@ step_configure_iommu() {
         return 0
     fi
 
-    # Anchored idempotency check against the file — covers the
-    # case where GRUB has the params but kernel hasn't been
-    # rebooted yet.
-    #
-    # v0.5.371 (audit install-dpdk-must-not-fail): leave out comment lines
-    # first. Ubuntu's file can hold the setting in a commented example, and
-    # that was taken for "already done".
-    # grep -c and not -q: -q stops early, and pipefail takes that for a failure.
-    if grep -v '^\s*#' "$grub_file" | \
-       grep -cE "GRUB_CMDLINE_LINUX[A-Z_]*=.*${needed_param}" >/dev/null \
-       && grep -v '^\s*#' "$grub_file" | \
-       grep -cE "GRUB_CMDLINE_LINUX[A-Z_]*=.*iommu=pt" >/dev/null; then
+    # The options can be there while the server was not started again yet.
+    local missing="" option
+    for option in "$needed_param" iommu=pt; do
+        grub_asks_for "$grub_file" "$option" || missing+=" $option"
+    done
+    if [[ -z "$missing" ]]; then
         log_warning "GRUB already has IOMMU params; reboot required to activate"
         netgen_mark_reboot_required "IOMMU enabled in GRUB but not yet active"
         _netgen_dpdk_set iommu_configured pending_reboot
@@ -1636,29 +1645,24 @@ step_configure_iommu() {
         return 0
     fi
 
-    # Append to GRUB_CMDLINE_LINUX_DEFAULT (preferred) if present,
-    # else to GRUB_CMDLINE_LINUX. Anchored sed leaves unrelated
-    # lines untouched.
-    local applied=0
-    if grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=' "$grub_file"; then
-        sed -i.netgen-sed -E \
-            "s|^(GRUB_CMDLINE_LINUX_DEFAULT=\")(.*)\"|\1\2 ${needed_param} iommu=pt\"|" \
-            "$grub_file"
-        applied=1
-    elif grep -qE '^GRUB_CMDLINE_LINUX=' "$grub_file"; then
-        sed -i.netgen-sed -E \
-            "s|^(GRUB_CMDLINE_LINUX=\")(.*)\"|\1\2 ${needed_param} iommu=pt\"|" \
-            "$grub_file"
-        applied=1
-    fi
+    # The same line as the admin console. The _DEFAULT line is often replaced
+    # by a file in /etc/default/grub.d.
+    local line=GRUB_CMDLINE_LINUX
+    grep -qE "^${line}=" "$grub_file" || line=GRUB_CMDLINE_LINUX_DEFAULT
+    sed -i.netgen-sed -E \
+        -e "s|^(${line}=\")([^\"\\\\]*)\"|\1\2${missing}\"|" \
+        -e "s|^(${line}=')([^']*)'|\1\2${missing}'|" \
+        -e "s|^(${line}=)([A-Za-z0-9_.,:=/-]*)[[:space:]]*\$|\1\"\2${missing}\"|" \
+        -e "s|^(${line}=[\"'])[[:space:]]+|\1|" "$grub_file"
     rm -f "${grub_file}.netgen-sed"
 
-    if [[ $applied -eq 1 ]]; then
-        log_success "Added '$needed_param iommu=pt' to GRUB cmdline"
+    if grub_asks_for "$grub_file" "$needed_param" && grub_asks_for "$grub_file" iommu=pt; then
+        log_success "Added '${missing# }' to $line in $grub_file"
     else
-        log_warning "No GRUB_CMDLINE_LINUX[_DEFAULT] line in $grub_file"
-        log_warning "Restoring backup; configure IOMMU manually"
         cp "$backup" "$grub_file"
+        log_warning "Could not add the IOMMU options to $grub_file. It is as before."
+        _netgen_dpdk_set iommu_configured off
+        add_todo "IOMMU is off, and its options could not be added to $grub_file. Intel and Broadcom cards need it for DPDK. Write $needed_param iommu=pt into GRUB_CMDLINE_LINUX there by hand, run update-grub and reboot."
         return 0
     fi
 
