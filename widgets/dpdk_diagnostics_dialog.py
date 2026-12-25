@@ -26,10 +26,46 @@ from PyQt5.QtWidgets import (
 )
 
 from traffic_client.dpdk_menu_actions import _DpdkApiWorker
-from utils.dpdk_orchestrator import answer_error, status_error
+from utils.dpdk_orchestrator import (
+    answer_error, can_send, card_needs_vfio, classify_iface_driver, link_text,
+    missing_parts, status_error, why_not_usable,
+)
+from widgets.dpdk_cards import card_facts, card_name, color, colored
 
 
 logger = logging.getLogger(__name__)
+
+
+def _cards_html(status: dict, widget) -> str:
+    """Each card, and whether DPDK can send on it now."""
+    rows = []
+    for card in status.get("interfaces") or []:
+        if not isinstance(card, dict) \
+                or classify_iface_driver(card) == "virtual":
+            continue
+        bound = classify_iface_driver(card) == "bound"
+        if can_send(status, card):
+            verdict = colored("ok", "✓ ready to send", widget)
+        elif why_not_usable(card):
+            verdict = colored("note", "— " + why_not_usable(card), widget)
+        else:
+            missing = missing_parts(status, card=card)
+            if card_needs_vfio(card) and not bound:
+                missing.append("bind it to DPDK")
+            verdict = colored(
+                "warn", "needs: " + escape(", ".join(missing) or "?"),
+                widget)
+        facts = [str(card.get("driver") or "no driver"),
+                 "" if bound else link_text(card), *card_facts(card)]
+        rows.append(
+            f"<tr><td><b>{escape(card.get('former_name') or card_name(card))}"
+            f"</b></td><td>{escape(', '.join(f for f in facts if f))}</td>"
+            f"<td>{verdict}</td></tr>")
+    if not rows:
+        return "<p>The server listed no network cards.</p>"
+    return ("<p style='margin-top:10px;'><b>Network cards</b></p>"
+            "<table cellpadding='6' style='font-size:12px;'>"
+            + "".join(rows) + "</table>")
 
 
 class DpdkDiagnosticsDialog(QDialog):
@@ -60,8 +96,8 @@ class DpdkDiagnosticsDialog(QDialog):
 
         header = QLabel(
             f"<b>Read-only DPDK diagnostics for {self._server_url}.</b><br>"
-            f"<span style='color:#6b7280;'>To fix issues, close this "
-            f"dialog and open <b>Tools → DPDK → ★ Setup DPDK</b>.</span>"
+            f"To fix issues, close this "
+            f"dialog and open <b>Tools → DPDK → ★ Setup DPDK</b>."
         )
         header.setWordWrap(True)
         layout.addWidget(header)
@@ -77,7 +113,7 @@ class DpdkDiagnosticsDialog(QDialog):
 
         # Initial placeholder while we fetch.
         loading_html = (
-            "<p style='color:#6b7280;'>Loading…</p>"
+            "<p>Loading…</p>"
         )
         self._status_view.setHtml(loading_html)
         self._verify_view.setHtml(loading_html)
@@ -152,12 +188,12 @@ class DpdkDiagnosticsDialog(QDialog):
         reason = status_error(data, err)
         if reason:
             self._status_view.setHtml(
-                f"<p style='color:#b91c1c;'><b>Status fetch failed:</b> "
-                f"{escape(reason)}</p>"
+                f"<p style='color:{color('bad', self)};'><b>Status fetch "
+                f"failed:</b> {escape(reason)}</p>"
             )
             return
         # v0.5.18: populate the TTL cache so other surfaces
-        # (status-bar chip, Make DPDK Ready survey) reuse this.
+        # (status-bar chip, Setup DPDK survey) reuse this.
         try:
             from traffic_client.dpdk_menu_actions import cache_dpdk_status
             cache_dpdk_status(self._server_url, data or {})
@@ -169,10 +205,10 @@ class DpdkDiagnosticsDialog(QDialog):
         """Render the full /api/dpdk/status payload as an HTML table."""
         def cell(ok):
             if ok is True:
-                return "<span style='color:#15803d; font-weight:600;'>✓</span>"
+                return colored("ok", "<b>✓</b>", self)
             if ok is False:
-                return "<span style='color:#b91c1c; font-weight:600;'>✗</span>"
-            return "<span style='color:#9ca3af;'>—</span>"
+                return colored("bad", "<b>✗</b>", self)
+            return colored("note", "—", self)
 
         # v0.5.39: surface hugetlbfs mount state separately. Hugepages
         # can be allocated in sysfs (✓ Hugepages configured) but the
@@ -208,7 +244,7 @@ class DpdkDiagnosticsDialog(QDialog):
             else:
                 v = str(value)
             html.append(
-                f"<tr><td style='color:#374151;'>{label}</td>"
+                f"<tr><td>{label}</td>"
                 f"<td>{v}</td></tr>"
             )
         html.append("</table>")
@@ -230,6 +266,7 @@ class DpdkDiagnosticsDialog(QDialog):
         if extras:
             html.append("<p style='margin-top:10px;'>" +
                         "<br>".join(extras) + "</p>")
+        html.append(_cards_html(status, self))
 
         return "<style>td{vertical-align:top;}</style>" + "".join(html)
 
@@ -239,8 +276,8 @@ class DpdkDiagnosticsDialog(QDialog):
         reason = answer_error(data, err)
         if reason:
             self._verify_view.setHtml(
-                f"<p style='color:#b91c1c;'><b>Verify fetch failed:</b> "
-                f"{escape(reason)}</p>"
+                f"<p style='color:{color('bad', self)};'><b>Verify fetch "
+                f"failed:</b> {escape(reason)}</p>"
             )
             return
         self._verify_view.setHtml(self._render_verify_html(data or {}))
@@ -248,9 +285,8 @@ class DpdkDiagnosticsDialog(QDialog):
     def _render_verify_html(self, verify: dict) -> str:
         """Render /api/dpdk/verify (4-check summary)."""
         def cell(ok):
-            if ok is True:
-                return "<span style='color:#15803d; font-weight:600;'>✓</span>"
-            return "<span style='color:#b91c1c; font-weight:600;'>✗</span>"
+            return colored("ok" if ok else "bad",
+                           f"<b>{'✓' if ok else '✗'}</b>", self)
 
         rows = [
             ("DPDK Libraries", verify.get("dpdk_libraries")),
@@ -263,7 +299,7 @@ class DpdkDiagnosticsDialog(QDialog):
         html = ["<table cellpadding='6' style='font-size:12px;'>"]
         for label, value in rows:
             html.append(
-                f"<tr><td style='color:#374151;'>{label}</td>"
+                f"<tr><td>{label}</td>"
                 f"<td>{cell(bool(value))}</td></tr>"
             )
         html.append("</table>")
@@ -276,14 +312,14 @@ class DpdkDiagnosticsDialog(QDialog):
             )
             for m in messages:
                 # Color-code: ✓-ish messages green, ✗-ish red.
-                color = "#374151"
+                kind = ""
                 low = str(m).lower()
                 if any(t in low for t in ("not found", "not configured", "missing", "fail")):
-                    color = "#b91c1c"
+                    kind = "bad"
                 elif any(t in low for t in ("found", "configured", "loaded", "version")):
-                    color = "#15803d"
+                    kind = "ok"
                 html.append(
-                    f"<li style='color:{color};'>{m}</li>"
+                    f"<li>{colored(kind, str(m), self) if kind else m}</li>"
                 )
             html.append("</ul>")
 

@@ -19,8 +19,8 @@ Tri-state:
 
 Polls ``/api/dpdk/status`` every 30 seconds on a slow timer; also
 exposes ``refresh()`` so e.g. the bind/unbind flow can poke it.
-Defensively quiet on HTTP failure — leaves the chip in its previous
-state and logs a debug line, never a modal.
+Quiet on HTTP failure: after one the chip keeps its state, after two in
+a row it goes grey and says so. Never a modal.
 """
 
 from __future__ import annotations
@@ -87,12 +87,12 @@ class DpdkReadinessChip(QLabel):
     """One-glance readiness indicator.
 
     v0.3.11: clicking the chip emits ``clicked`` so the host (main
-    window) can hook it up to open the Make DPDK Ready orchestrator.
+    window) can hook it up to open the Setup DPDK orchestrator.
     Cursor changes to pointing-hand to advertise the affordance —
     previously the chip looked clickable but did nothing.
     """
 
-    # Emitted on left-click. Host wires this to the Make DPDK Ready
+    # Emitted on left-click. Host wires this to the Setup DPDK
     # menu handler so a single chip click opens the fix flow.
     clicked = pyqtSignal()
 
@@ -116,6 +116,7 @@ class DpdkReadinessChip(QLabel):
         self._state = "gray"
         self._shown_url = ""    # the server that the chip shows
         self._asked_url = ""    # the server of the request that runs
+        self._failures = 0      # in a row
         # v0.4.7: in-flight fetch deduplication. Rapid TG-selection
         # changes (operator clicking through 4 TGs in 2 sec) used to
         # stack 4 synchronous fetches on the UI thread. Now refresh()
@@ -160,6 +161,7 @@ class DpdkReadinessChip(QLabel):
             # Never show the state of one server for another one.
             self._shown_url = url
             self._last_payload, self._state = {}, "gray"
+            self._failures = 0
             self._paint("gray", "DPDK: —", "Not known yet for this server.")
         if not url:
             self._paint("gray", "DPDK: —", "No server selected yet.")
@@ -198,10 +200,10 @@ class DpdkReadinessChip(QLabel):
                 full_url, headers=_auth_headers(), timeout=5,
             )
         except Exception as exc:
-            logger.debug(f"[DPDK CHIP] fetch failed: {exc}")
+            self._failed(f"fetch failed: {exc}")
             return
         if r.status_code != 200:
-            logger.debug(f"[DPDK CHIP] HTTP {r.status_code}")
+            self._failed(f"HTTP {r.status_code}")
             return
         try:
             payload = with_true_iommu(r.json() or {})
@@ -216,10 +218,19 @@ class DpdkReadinessChip(QLabel):
             self._apply(payload)
 
     def _on_async_failed(self, reason: str) -> None:
-        """Slot — silent on failure, just like the pre-v0.4.7 sync
-        path. The chip holds its previous state so a flaky link
-        doesn't flap the colour back to gray."""
-        logger.debug(f"[DPDK CHIP] async fetch: {reason}")
+        """Slot — runs on UI thread when the worker got no answer."""
+        if self._asked_url == self._shown_url:
+            self._failed(reason)
+
+    def _failed(self, reason: str) -> None:
+        """One failure is a flaky link, and must not flap the colour. After
+        two in a row the old state is not true any more."""
+        logger.debug(f"[DPDK CHIP] {reason}")
+        self._failures += 1
+        if self._failures >= 2:
+            self._last_payload, self._state = {}, "gray"
+            self._paint("gray", "DPDK: no answer",
+                        f"{self._shown_url} does not say how DPDK is.")
 
     def _clear_in_flight(self) -> None:
         """Slot — runs on UI thread after the worker thread finishes
@@ -248,10 +259,11 @@ class DpdkReadinessChip(QLabel):
     # ─────────────────────────────────────────────── internals
     def _apply(self, payload: Dict[str, Any]) -> None:
         self._last_payload = payload
+        self._failures = 0
         state, headline, tip = classify_dpdk_status(payload)
         self._state = state
         # v0.5.18: populate the shared TTL cache so the Diagnostics
-        # dialog / Make DPDK Ready / etc. can render instantly from
+        # dialog / Setup DPDK / etc. can render instantly from
         # the same data the chip just polled.
         try:
             from traffic_client.dpdk_menu_actions import cache_dpdk_status
@@ -265,7 +277,7 @@ class DpdkReadinessChip(QLabel):
 
     def mousePressEvent(self, ev):
         """v0.3.11: emit clicked on left-click so the host can
-        bridge to Make DPDK Ready. Right-click ignored — reserved
+        bridge to Setup DPDK. Right-click ignored — reserved
         for a future context menu (Refresh, Show details, etc).
         """
         if ev.button() == Qt.LeftButton:
@@ -350,10 +362,8 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
                  else "not loaded"))
 
     # v0.3.11 fix #5: surface the bound-NIC count in the tooltip so
-    # operators know their bound NICs aren't lost — they're just
-    # invisible from psutil (and therefore the server tree) once
-    # vfio-pci owns them. The bound list IS available via Tools →
-    # DPDK → Status… and from /api/dpdk/interfaces.
+    # operators know their bound NICs aren't lost. Older servers do not
+    # list them among the ports of the server tree.
     interfaces = payload.get("interfaces") or []
     bound_count = sum(
         1 for i in interfaces
@@ -363,7 +373,7 @@ def classify_dpdk_status(payload: Dict[str, Any]) -> "tuple[str, str, str]":
     if bound_count:
         rows.append((
             "Bound NICs",
-            f"{bound_count} (not shown in Server tree — Tools→DPDK→Status)",
+            f"{bound_count} (listed in Tools → DPDK → Diagnostics)",
         ))
 
     # v0.5.18: lead with a one-line "what's missing" summary so
