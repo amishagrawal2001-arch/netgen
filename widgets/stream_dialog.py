@@ -6431,7 +6431,10 @@ class AddStreamDialog(QDialog):
         used |= {"RoCEv2"} if l4 == "UEC" and self.uec_enable_rocev2_checkbox.isChecked() else set()
         tabs = self.protocol_data_tabs
         for n in range(tabs.count()):
-            tabs.setTabVisible(n, tabs.tabText(n) in used)
+            wanted = tabs.tabText(n) in used
+            # A call that changes nothing makes Qt forget to draw the new ones.
+            if tabs.isTabVisible(n) != wanted:
+                tabs.setTabVisible(n, wanted)
         self._mark_wrong()
 
     def setup_protocol_data_tab(self):

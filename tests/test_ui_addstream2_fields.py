@@ -83,6 +83,31 @@ say(got=new(look))
     assert "echo request" in said["ICMP"][0] and "membership report" in said["IGMP"][0]
 
 
+def test_the_tabs_of_protocols_chosen_later_can_be_clicked():
+    """After a look at Protocol Data, only the tabs of before were drawn."""
+    out = run(LOOK + """
+def clicked(d):
+    d.tabs.setCurrentIndex(1); pump(.05); t = d.protocol_data_tabs; bar, got = t.tabBar(), []
+    for n in range(t.count()):
+        place = bar.tabRect(n)
+        if t.isTabVisible(n) and place.width() > 0 and bar.rect().contains(place):
+            QTest.mouseClick(bar, Qt.LeftButton, pos=place.center()); got.append(t.tabText(t.currentIndex()))
+    d.tabs.setCurrentIndex(0); return got
+def look(d):
+    got = [clicked(d)]; ipv4(d); got.append(clicked(d)); d.vlan_tagged.setChecked(True); d.l3_ipv6.setChecked(True); d.l4_tcp.setChecked(True)
+    got.append(clicked(d)); d.vlan_untagged.setChecked(True); d.l3_none.setChecked(True); got.append(clicked(d)); return got
+def wrong(d):
+    clicked(d); d.l3_ipv4.setChecked(True); d.source_field.setText("10.0.0.999"); ok(d); pump(.05)
+    t = d.protocol_data_tabs; return t.tabText(t.currentIndex()), t.tabBar().tabRect(t.currentIndex()).width() > 0
+say(new=new(look), edit=opened("s1", look), wrong=new(wrong))
+""", """
+STREAMS["TG 0 - Port: ens1f0np0"] = [stream("s1", "web_1")]; write_session()
+""")
+    later = [["MAC", "IPv4", "UDP"], ["MAC", "VLAN", "IPv6", "TCP"], ["MAC"]]
+    assert out["new"] == [["MAC"]] + later and out["edit"] == [["MAC", "IPv4", "UDP"]] + later
+    assert out["wrong"] == ["IPv4", True]
+
+
 NOT_READ = ["l2_none", "vlan_stacked", "payload_from_file", "rocev2_send_cnp", "rocev2_use_perf_server",
             "rocev2_increment_source_gid", "rocev2_source_gid_step", "rocev2_increment_destination_gid",
             "rocev2_destination_gid_step", "override_checksum_checkbox", "tcp_checksum_field"]
