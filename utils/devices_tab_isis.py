@@ -21,6 +21,7 @@ from utils.devices_tab_rows import device_cell, device_key, keeps_view
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
+from utils.table_look import set_table_look
 
 logger = logging.getLogger(__name__)
 
@@ -95,12 +96,13 @@ class ISISHandler:
                     ),
                 )
             )
-            layout.addLayout(_isis_filter_row)
+            self.parent.put_beside_tabs(self.parent.isis_subtab, _isis_filter_row)
         except Exception as _e:
             import logging as _lg
             _lg.warning(f"[ISIS TAB] filter row unavailable: {_e}")
 
         # Section header removed — tab name + column headers carry it.
+        set_table_look(self.parent.isis_table)
         layout.addWidget(self.parent.isis_table)
 
         # v0.2.88: empty-state placeholder.

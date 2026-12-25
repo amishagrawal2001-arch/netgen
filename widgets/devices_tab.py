@@ -34,6 +34,8 @@ from utils.devices_tab_rows import device_key, select_again
 from utils.pending_apply import apply_begins, apply_ended, changed_families, edited
 from utils.qthread_keepalive import keep
 from utils.sse_client import SSEWorker
+from utils.table_filter_bar import make_filter_field
+from utils.table_look import LINE_HEIGHT, BesideTabs, set_table_look
 from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
@@ -1719,19 +1721,26 @@ class DevicesTab(QWidget):
         self.tab_widget = QTabWidget()
         # Align tabs to the left instead of center
         self.tab_widget.setTabPosition(QTabWidget.North)
-        self.tab_widget.setStyleSheet("""
-            QTabWidget::pane {
-                border: 1px solid #c0c0c0;
-            }
-            QTabWidget::tab-bar {
+        # The sub-tabs are the line above the tables, see utils/table_look.py.
+        self.tab_widget.setStyleSheet(f"""
+            QTabWidget::pane {{
+                border: none;
+                top: 0px;
+            }}
+            QTabWidget::tab-bar {{
                 alignment: left;
-            }
-            QTabBar::tab {
+            }}
+            QTabBar::tab {{
                 margin-right: 4px;
-                padding: 4px 8px;
-            }
+                padding: 0px 8px;
+                height: {LINE_HEIGHT - 3}px;
+            }}
         """)
+        # Else a Mac puts it 2 px higher than the lines of the other tabs
+        self.tab_widget.setAttribute(Qt.WA_LayoutUsesWidgetRect)
+        layout.setContentsMargins(2, 2, 2, 0)
         layout.addWidget(self.tab_widget)
+        self._beside_tabs = BesideTabs(self.tab_widget)
 
         # Migrate existing interface keys to include TG ID prefix (if needed)
         self._migrate_interface_keys()
@@ -1778,8 +1787,15 @@ class DevicesTab(QWidget):
         self.tab_widget.addTab(self.isis_subtab, "ISIS")
         self.tab_widget.addTab(self.dhcp_subtab, "DHCP")
         self.tab_widget.addTab(self.vxlan_subtab, "VXLAN")
+        for i in range(self.tab_widget.count()):
+            self.tab_widget.widget(i).layout().setContentsMargins(0, 0, 0, 2)
         self.tab_widget.currentChanged.connect(self._show_changed_names)    # edits and Applies in the others
 
+
+    def put_beside_tabs(self, subtab, line):
+        """What a sub-tab has above its table: at the right end of the line
+        with the sub-tabs, while this one is shown."""
+        self._beside_tabs.add(subtab, line)
 
     def setup_devices_subtab(self):
         """Setup the Devices sub-tab with device table and controls."""
@@ -1805,7 +1821,7 @@ class DevicesTab(QWidget):
                 except Exception:
                     return None
             self.preflight_bar = PreflightBar(_resolve_url, parent=self.devices_subtab)
-            layout.addWidget(self.preflight_bar)
+            self.put_beside_tabs(self.devices_subtab, self.preflight_bar)
             # v0.2.78: subscribe to per-device breakdown so the Devices
             # table can paint a red/amber/green dot in front of each
             # device name. The bar already polls every 60s; we just
@@ -1877,25 +1893,14 @@ class DevicesTab(QWidget):
         # eating ~65 px of vertical space. Falls back to a standalone
         # row if the preflight bar failed to construct (defensive —
         # the filter must work even without preflight).
-        from PyQt5.QtWidgets import QLineEdit
-        self._device_filter_input = QLineEdit()
-        self._device_filter_input.setPlaceholderText(
-            "Filter: Device / Port / IPv4 / IPv6 / MAC …"
-        )
-        self._device_filter_input.setClearButtonEnabled(True)
-        self._device_filter_input.setFixedHeight(22)
-        self._device_filter_input.setMaximumWidth(320)
-        self._device_filter_input.setStyleSheet(
-            "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px;"
-            "  padding: 0 6px; font-size: 12px; background: #ffffff; }"
-            "QLineEdit:focus { border-color: #2563eb; }"
-        )
+        self._device_filter_input = make_filter_field(
+            "Filter: Device / Port / IPv4 / IPv6 / MAC …")
         self._device_filter_input.textChanged.connect(self._apply_device_filter)
         _inlined = False
         bar = getattr(self, "preflight_bar", None)
         if bar is not None and hasattr(bar, "add_inline_widget"):
             try:
-                bar.add_inline_widget(self._device_filter_input, stretch=0)
+                bar.add_inline_widget(self._device_filter_input, stretch=1)
                 _inlined = True
             except Exception as _e:
                 import logging as _lg
@@ -1904,14 +1909,7 @@ class DevicesTab(QWidget):
                     f"falling back to standalone row: {_e}"
                 )
         if not _inlined:
-            filter_row = QHBoxLayout()
-            filter_row.setContentsMargins(0, 0, 0, 4)
-            filter_row.setSpacing(6)
-            filter_label = QLabel("Filter:")
-            filter_label.setStyleSheet("color: #6b7280; font-size: 11px;")
-            filter_row.addWidget(filter_label)
-            filter_row.addWidget(self._device_filter_input, 1)
-            layout.addLayout(filter_row)
+            self.put_beside_tabs(self.devices_subtab, self._device_filter_input)
 
         layout.addWidget(self.devices_table)
         
@@ -1929,6 +1927,7 @@ class DevicesTab(QWidget):
         self.devices_table.setColumnWidth(self.COL["Loopback IPv4"], 130)
         self.devices_table.setColumnWidth(self.COL["Loopback IPv6"], 150)
         self.devices_table.setColumnWidth(self.COL["VXLAN"], 200)
+        set_table_look(self.devices_table)
 
         # optionally hide internal-ish fields (starting from column 12, after Loopback IPv4 and IPv6 at columns 10-11)
         for col in range(12, 16):

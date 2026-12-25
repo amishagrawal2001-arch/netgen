@@ -27,7 +27,7 @@ from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
 
 import requests
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (
     QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
@@ -108,6 +108,7 @@ class PreflightBar(QFrame):
         title.setStyleSheet("color: #475569; font-size: 11px; "
                              "font-weight: 600;")
         bar.addWidget(title)
+        self._title = title
 
         # Three pills, all built the same way for visual consistency.
         self._error_pill   = _make_pill("—", _RED)
@@ -128,7 +129,7 @@ class PreflightBar(QFrame):
             lambda ev: self._show_details_dialog(level_filter="warning")
         )
 
-        bar.addStretch(1)
+        bar.addStretch(0)       # what the filter does not need
 
         self.details_btn = QPushButton("Details…")
         self.details_btn.setCursor(Qt.PointingHandCursor)
@@ -145,7 +146,8 @@ class PreflightBar(QFrame):
         self.refresh_btn = QPushButton("↻")
         self.refresh_btn.setCursor(Qt.PointingHandCursor)
         self.refresh_btn.setToolTip("Re-run preflight checks now")
-        self.refresh_btn.setStyleSheet(self.details_btn.styleSheet())
+        self.refresh_btn.setStyleSheet(     # with 12 px beside it, it was cut to a "!"
+            self.details_btn.styleSheet().replace("3px 12px", "3px 0px"))
         self.refresh_btn.setFixedWidth(28)
         self.refresh_btn.clicked.connect(self.refresh)
         bar.addWidget(self.refresh_btn)
@@ -158,6 +160,24 @@ class PreflightBar(QFrame):
             f"  border-radius: 6px;"
             f"}}"
         )
+
+    def _title_room(self) -> int:
+        return self._title.sizeHint().width() + self._bar_layout.spacing()
+
+    def minimumSizeHint(self) -> QSize:
+        """In a narrow window the pills go without the title."""
+        need = super().minimumSizeHint()
+        if not self._title.isHidden():
+            need.setWidth(need.width() - self._title_room())
+        return need
+
+    def _fit_title(self) -> None:
+        self._title.setVisible(
+            self.width() >= self.minimumSizeHint().width() + self._title_room())
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit_title()
 
     # ─────────────────────────────────────────────── public API
     def refresh(self) -> None:
@@ -251,6 +271,7 @@ class PreflightBar(QFrame):
         _set_pill_text(self._ok_pill,
                        f"● {n_ok} OK",
                        muted=(n_ok == 0), palette=_GREEN)
+        self._fit_title()
 
         # Tint the bar background by worst severity. Errors > warnings >
         # neutral. Subtle — the bar shouldn't drown out the table.

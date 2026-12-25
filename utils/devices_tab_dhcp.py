@@ -35,6 +35,7 @@ from PyQt5.QtWidgets import (
 from utils.devices_tab_background import in_background, tell
 from utils.qthread_keepalive import keep
 from utils.server_errors import request_error_reason, response_reason
+from utils.table_look import set_table_look
 
 
 # v0.5.231 (audit U monitor-6): plain-English disambiguation for
@@ -1060,12 +1061,13 @@ class DHCPHandler:
                     ),
                 )
             )
-            layout.addLayout(_dhcp_filter_row)
+            self.parent.put_beside_tabs(self.parent.dhcp_subtab, _dhcp_filter_row)
         except Exception as _e:
             import logging as _lg
             _lg.warning(f"[DHCP TAB] filter row unavailable: {_e}")
 
         # Section header removed — tab name + table columns are enough.
+        set_table_look(self.parent.dhcp_table)
         layout.addWidget(self.parent.dhcp_table)
 
         # v0.2.88: empty-state placeholder.
@@ -1153,7 +1155,7 @@ class DHCPHandler:
         controls = QHBoxLayout(action_bar)
         controls.setAlignment(Qt.AlignLeft)
         controls.setSpacing(6)
-        controls.setContentsMargins(6, 4, 6, 4)
+        controls.setContentsMargins(6, 3, 6, 3)     # its buttons are 2 px higher
 
         BTN_BASE = (
             "QPushButton {"
