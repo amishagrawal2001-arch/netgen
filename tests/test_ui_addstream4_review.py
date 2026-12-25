@@ -136,7 +136,7 @@ def look(d):
     d.rx_port_dropdown.setCurrentIndex(d.rx_port_dropdown.findText(PAIRS))
     d.flow_tracking_checkbox.setChecked(True); d.rx_engine_combo.setCurrentIndex(d.rx_engine_combo.findData("dpdk"))
     first = warned(d); d._recommend_tx_cores(); pump(.3)
-    d.flow_tracking_checkbox.setChecked(False); d.flow_tracking_checkbox.setChecked(True); return first, warned(d)
+    d.flow_tracking_checkbox.click(); d.flow_tracking_checkbox.click(); return first, warned(d)
 say(got=new(look))
 """, servers(READY, READY) + """
 SERVERS[0].answers["/api/dpdk/recommend"] = {"ok": True, "recommended_tx_cores": 16}
