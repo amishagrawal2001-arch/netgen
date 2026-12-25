@@ -47,15 +47,17 @@ say(closed=[dialog(w.open_add_stream_dialog, step)[0] for step in (ok, tcp)], bo
     assert (frame[TCP].sport, frame[TCP].dport, str(frame[TCP].flags)) == (1234, 5001, "A")
 
 
-def test_without_l3_the_window_asks_and_a_pcap_file_needs_no_answer():
+def test_without_l3_the_window_asks_and_a_pcap_file_needs_no_answer(tmp_path):
+    file = tmp_path / "one.pcap"
+    file.write_bytes(bytes.fromhex("d4c3b2a1") + bytes(20))
     out = run("""
 def ask(box): BOXES.append(["", box.windowTitle(), box.informativeText()]); return QMessageBox.Cancel
 QMessageBox.exec_ = ask; left("TG 0 - ens1f0np0")
 def bare(d):
     d.l3_none.setChecked(True); first = ok(d), [b[2] for b in BOXES]; BOXES.clear()
-    d.enable_pcap_checkbox.setChecked(True); d.pcap_file_path.setText("/tmp/one.pcap"); return first, ok(d), BOXES[:]
+    d.enable_pcap_checkbox.setChecked(True); d.pcap_file_path.setText(%r); return first, ok(d), BOXES[:]
 say(got=dialog(w.open_add_stream_dialog, bare)[0])
-""")
+""" % str(file))
     (closed, asked), pcap, boxes = out["got"]
     assert closed is False and len(asked) == 1 and "Without L3 only empty Ethernet frames" in asked[0]
     assert pcap is True and boxes == []

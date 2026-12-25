@@ -87,7 +87,7 @@ def test_no_receiver_for_an_rdma_stream():
         "_engine_or_refusal(stream_data, interface_name, stream_name)"
     )
     assert 0 < receiver_pos < auto_start_pos
-    assert "and not should_use_rdma(stream_data))" in _SERVER_SRC
+    assert "and not should_use_rdma(stream_data)" in _SERVER_SRC
 
 
 # ─── Audit fix #2: shutdown hook ───
