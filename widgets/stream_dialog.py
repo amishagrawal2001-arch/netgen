@@ -70,7 +70,7 @@ class Unsigned32BitValidator(QValidator):
 # DPDK Workflow Guide — content + dialog factory
 # =============================================================================
 # Reachable from two places: the "Read More" button on the stream editor's
-# Variable Fields tab, and the Help → "DPDK Workflow Guide" menu in main.py.
+# Engine tab, and the Help → "DPDK Workflow Guide" menu in main.py.
 # The HTML below is rendered with QTextBrowser so the calibrated tables, code
 # blocks, and inline styling stay readable. Keep this in sync with the
 # "DPDK Multi-Queue Scaling" README section.
@@ -138,10 +138,10 @@ backend to saturate 100G / 400G line rate.</p>
 </ul>
 
 <h3>Step 3 — Enable DPDK + pick TX cores</h3>
-<p>On the <b>Variable Fields</b> tab:</p>
-<pre>☑  Use DPDK (tx_worker)
-☐  Force Multi-Instance DPDK         ← leave unchecked for single-NIC blast
-TX Cores (queues): [ 1 ▾ ]   [ Recommend ]</pre>
+<p>On the <b>Engine</b> tab:</p>
+<pre>Send with: [ DPDK (tx_worker) ▾ ]
+TX cores:  [ 1 ▾ ]   [ Recommend ]
+☐  Several DPDK processes            ← leave unchecked for single-NIC blast</pre>
 
 <p>Three ways to land on a good TX-cores value, in increasing user effort:</p>
 
@@ -293,7 +293,7 @@ that the bottleneck is per-queue PMD throughput / PCIe overhead, not software.</
           <code>pgrep tx_worker</code>.</td></tr>
   <tr><td>Engine column shows "Scapy" with DPDK checked</td>
       <td>Stream was created before DPDK options existed.
-          Re-edit, re-tick <i>Use DPDK</i>, save.</td></tr>
+          Edit it, choose DPDK in <i>Send with</i> again, save.</td></tr>
   <tr><td>L4=ICMP doesn't work</td>
       <td>tx_worker is UDP-only. Switch L4 to UDP.</td></tr>
   <tr><td>Drops jump 8 → 16 cores</td>
@@ -3129,7 +3129,7 @@ server recommends; an override surfaces a warning chip with the
 reason. Red chip explicitly when overriding the bifurcated-
 Mellanox recommendation — that's the override that costs hours
 when missed.
-<span class="where">Where: stream dialog → Variable Fields tab.</span></p>
+<span class="where">Where: stream dialog → Engine tab.</span></p>
 
 <h3>RX-engine telemetry + edit-save fix <span class="ver new">0.5.110</span>
 <span class="ver new">0.5.112</span></h3>
@@ -3931,10 +3931,8 @@ record dropped on Stop with <code>forget_pair=true</code>).</p>
 <h3>B — Per-stream RDMA (Streams tab)</h3>
 <p>For RDMA traffic in the same workflow as your other streams:</p>
 <ol>
-  <li>Add Stream → Runtime Engine tab → set <b>Engine</b> dropdown to
-      <code>RDMA (perftest)</code>. This replaces the legacy
-      <code>Use DPDK</code> checkbox semantics with a 3-way picker
-      (Scapy / DPDK / RDMA).</li>
+  <li>Add Stream → Engine tab → set <b>Send with</b> to
+      <code>RDMA (perftest)</code>.</li>
   <li>RDMA params group becomes visible below — fill <b>device</b>
       (e.g. <code>mlx5_3</code>), <b>peer address</b> (server-side
       TG's IP from the GID list in Devices view), test type, msg
@@ -4114,7 +4112,7 @@ backend the wire-side runs on. For version-by-version detail see
 <h2>1. Stream packet builder (Streams tab)</h2>
 <p>Per-stream packet construction. Each stream emits a single shape;
 combine streams for mixed traffic. Pick the backend via the
-<b>Engine</b> dropdown on the Runtime Engine tab — defaults to Scapy.
+<b>Send with</b> list on the Engine tab — defaults to Scapy.
 DPDK <code>tx_worker</code> for line-rate UDP/IPv4; <b>RDMA
 (perftest)</b> for ib_*_bw / ib_*_lat against a peer TG.</p>
 
@@ -5845,7 +5843,7 @@ class AddStreamDialog(QDialog):
         # v0.5.105: how netgen COUNTS what comes back. Scapy sniffs on the
         # kernel netdev, DPDK spawns rx_worker, which goes around the netdev
         # backlog, so that 24M+ pps streams report accurate counters instead
-        # of 0 (the srv06 saga lesson).
+        # of 0.
         self.rx_engine_combo = QComboBox()
         self.rx_engine_combo.addItem("Scapy (kernel sniffer)", "scapy")
         self.rx_engine_combo.addItem("DPDK (rx_worker)",        "dpdk")

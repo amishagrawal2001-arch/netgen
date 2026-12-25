@@ -56,7 +56,7 @@ A quick tour of what the client looks like. Full-size images live in
 
 ![Streams subtab](docs/images/streams-tab.png)
 
-### Add / Edit Stream dialog — protocol stack builder (VLAN / L2 / L3 / L4 / Payload / Encap), Variable Fields, Stream Control, Packet View, PCAP Replay
+### Add / Edit Stream dialog — protocol stack builder (VLAN / L2 / L3 / L4 / Payload / Encap), Engine, Stream Control, Packet View, PCAP Replay
 
 ![Add Stream dialog](docs/images/add-stream.png)
 
@@ -1415,10 +1415,10 @@ lcores inside one primary process**, controlled by the per-stream
 
 ### Enable from the desktop client
 
-In the **Add/Edit Stream** dialog, on the **Variable Fields** tab:
+In the **Add/Edit Stream** dialog, on the **Engine** tab:
 
-- Tick **Use DPDK (tx_worker)**
-- Set **TX Cores (queues)** to 1 / 2 / 4 / 8 / 12 / 16
+- Choose **DPDK (tx_worker)** in **Send with**
+- Set **TX cores** to 1 / 2 / 4 / 8 / 12 / 16
 - Click **Recommend** to ask the server for a calibrated suggestion
   based on the interface's link speed, the chosen frame size, and the
   target rate.
