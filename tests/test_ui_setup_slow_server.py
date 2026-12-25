@@ -384,12 +384,15 @@ def test_the_rdma_device_window_shows_both_answers():
     before any answer."""
     out = client("""
 def texts():
-    d = [d for d in app.topLevelWidgets() if d.windowTitle() == "RDMA Devices"][-1]
+    d, = [d for d in app.topLevelWidgets() if d.windowTitle() == "RDMA Devices" and d.isVisible()]
     return [l.text() for l in d.findChildren(QLabel)][0], d.findChildren(QTextEdit)[0].toPlainText()
 def shown():
     w.server_tree.clearSelection(); w.server_tree.topLevelItem(0).setSelected(True)
     w.show_rdma_devices_dialog(); first = texts(); wait(lambda: "perftest" in texts()[1])
-    pump(.6); return first, texts()
+    pump(.8); last = texts()
+    for d in app.topLevelWidgets():
+        if d.windowTitle() == "RDMA Devices": d.close()
+    return first, last
 A = SERVERS[0].answers
 say(tools_first=shown())
 A["/api/rdma/devices"], A["/api/rdma/perftest/installed"] = (

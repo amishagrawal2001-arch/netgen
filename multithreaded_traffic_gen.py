@@ -866,13 +866,10 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                 logging.info(f"[RX-MATCH] signature on {sniff_iface} (seen={_snap_seen}, sig={_snap_sig}, tuple={_snap_tuple})")
             return True
 
-        # A packet of another stream: with the same addresses and ports (the
-        # stream window proposes them) each stream counted those of the other.
-        if _ANY_SIG.search(_raw(pkt)):
-            return False
-
-        # 2) tuple path
-        if _tuple_match(pkt):
+        # 2) tuple path, not for a packet with the mark of another stream: with
+        # the same addresses and ports (the stream window proposes them) each
+        # stream counted those of the other.
+        if not _ANY_SIG.search(_raw(pkt)) and _tuple_match(pkt):
             with _counters_lock:
                 tuple_hits += 1
                 matched += 1
