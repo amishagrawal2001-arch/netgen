@@ -4,7 +4,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 from PyQt5.QtWidgets import (
-    QVBoxLayout, QHBoxLayout, QPushButton, QLineEdit, QComboBox, QTableWidget,
+    QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QTableWidget,
     QTableWidgetItem, QAbstractItemView, QHeaderView, QMessageBox, QDialog, QLabel,
     QFrame, QMenu, QProgressBar
 )
@@ -20,6 +20,8 @@ from utils.qicon_loader import qicon, r_icon
 from utils.stream_ports import (
     SAME, forget_port_macs, free_name, loss_of, mac_in, name_of, names_on, port_of, rx_of,
     same_port, split_port, stream_key, streams_for_ports)
+from utils.table_filter_bar import make_filter_line
+from utils.table_look import add_line, set_table_look
 from traffic_client.stream_logic import _some, find_port_key
 
 
@@ -65,24 +67,8 @@ class TrafficGenClientStreamControl:
         # the Stats dock's secondary streams view, not the main table
         # here). Substring-match runs against the user-meaningful
         # configuration columns — see `_apply_stream_table_filter`.
-        filter_row = QHBoxLayout()
-        filter_row.setContentsMargins(0, 0, 0, 0)
-        filter_row.setSpacing(6)
-        filter_label = QLabel("Filter:")
-        filter_label.setStyleSheet("color: #6b7280; font-size: 11px;")
-        self._stream_filter_input = QLineEdit()
-        self._stream_filter_input.setPlaceholderText(
-            "Name / Interface / Frame Type / VLAN / L3 / L4 …"
-        )
-        self._stream_filter_input.setClearButtonEnabled(True)
-        self._stream_filter_input.setFixedHeight(22)
-        self._stream_filter_input.setMaximumWidth(320)
-        self._stream_filter_input.setStyleSheet(
-            "QLineEdit { border: 1px solid #cbd5e1; border-radius: 4px;"
-            "  padding: 0 6px; font-size: 12px; background: #ffffff; }"
-            "QLineEdit:focus { border-color: #2563eb; }"
-        )
-        self._stream_filter_input.setToolTip(
+        filter_line, self._stream_filter_input = make_filter_line(
+            "Name / Interface / Frame Type / VLAN / L3 / L4 …",
             "Substring filter — matches on Name / Interface / Frame "
             "Type / VLAN / L3 / L4 / RX Port / Flow Tracking. "
             "Case-insensitive. Empty box shows every stream."
@@ -90,10 +76,7 @@ class TrafficGenClientStreamControl:
         self._stream_filter_input.textChanged.connect(
             self._apply_stream_table_filter
         )
-        filter_row.addWidget(filter_label)
-        filter_row.addWidget(self._stream_filter_input)
-        filter_row.addStretch(1)
-        layout.addLayout(filter_row)
+        add_line(layout, filter_line)
 
         # --- Stream Table ---
         self.stream_table = QTableWidget()
@@ -121,15 +104,7 @@ class TrafficGenClientStreamControl:
         self.stream_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.stream_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
 
-        # Plain default Qt table chrome — matches the Devices / BGP /
-        # OSPF / IS-IS tables. The custom stylesheet this used to carry
-        # (coloured/slate header, alternating rows, brightened blue
-        # selection, 13px body) made the Streams table the lone outlier;
-        # dropped so every data table in the app looks identical. Only
-        # don't-highlight-header is kept (cosmetic, harmless). Functional
-        # config (edit triggers, row selection, ResizeToContents, icon
-        # size, per-column header tooltips) is set above/below.
-        self.stream_table.horizontalHeader().setHighlightSections(False)
+        set_table_look(self.stream_table)
 
         self.stream_table.itemChanged.connect(self.handle_inline_edit)
         self.stream_table.setContextMenuPolicy(Qt.CustomContextMenu)

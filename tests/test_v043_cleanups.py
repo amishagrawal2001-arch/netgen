@@ -17,6 +17,9 @@ from __future__ import annotations
 import os
 import re
 from unittest.mock import patch, MagicMock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent     # this copy of the code
 
 
 # ─────────────────────────────────── #1: rx_monitor removed ────────────
@@ -26,7 +29,7 @@ def test_rx_monitor_endpoint_removed():
     """The pre-fix endpoint had a wrong-arity call to start_rx_counter
     that would TypeError on hit. v0.4.3 removed the whole endpoint."""
     src = open(
-        "/Users/surajsharma/dev/netgen/run_tgen_server.py"
+        ROOT / "run_tgen_server.py"
     ).read()
     # No active route definition for the dead endpoint
     assert '@app.route("/api/traffic/rx_monitor"' not in src, (
@@ -48,7 +51,7 @@ def test_rfc2544_status_alias_present():
     was /progress. v0.4.3 adds /status as an alias (same view
     function, two routes)."""
     src = open(
-        "/Users/surajsharma/dev/netgen/run_tgen_server.py"
+        ROOT / "run_tgen_server.py"
     ).read()
     # Both decorators on the same function
     assert '@app.route("/api/rfc2544/progress"' in src
@@ -68,7 +71,7 @@ def test_rfc2544_status_alias_present():
 
 
 def test_gitignore_covers_runtime_state_files():
-    gi = open("/Users/surajsharma/dev/netgen/.gitignore").read()
+    gi = open(ROOT / ".gitignore").read()
     assert "session.json" in gi
     assert "server_interfaces.txt" in gi
     assert "recent_sessions.json" in gi, (
@@ -85,7 +88,7 @@ def test_pyproject_excludes_build_dir():
     were nesting build/lib/build/lib/ inside the wheel. Excluding
     build* from packages.find prevents this regardless of which
     build script you ran."""
-    pp = open("/Users/surajsharma/dev/netgen/pyproject.toml").read()
+    pp = open(ROOT / "pyproject.toml").read()
     # Find the packages.find exclude pattern
     m = re.search(r"packages\.find\s*=\s*\{\s*exclude\s*=\s*(\[[^\]]+\])", pp)
     assert m, "packages.find exclude pattern not found in pyproject.toml"
@@ -102,7 +105,7 @@ def test_pyproject_excludes_build_dir():
 def test_rx_debug_endpoint_route_present():
     """The new observability endpoint must be wired into Flask."""
     src = open(
-        "/Users/surajsharma/dev/netgen/run_tgen_server.py"
+        ROOT / "run_tgen_server.py"
     ).read()
     assert '@app.route("/api/streams/<stream_id>/rx_debug"' in src, (
         "/api/streams/<stream_id>/rx_debug endpoint missing from "
@@ -120,7 +123,7 @@ def test_rx_debug_snapshot_populated_at_sniffer_start():
     tracker entry's rx_debug dict so the REST endpoint can read
     them without coordinating with the sniffer thread."""
     src = open(
-        "/Users/surajsharma/dev/netgen/multithreaded_traffic_gen.py"
+        ROOT / "multithreaded_traffic_gen.py"
     ).read()
     # Pin the rx_debug structure init
     assert 'rx_debug = {' in src
@@ -155,7 +158,7 @@ def test_diagnose_tx_vlan_present():
     )
 
     src = open(
-        "/Users/surajsharma/dev/netgen/multithreaded_traffic_gen.py"
+        ROOT / "multithreaded_traffic_gen.py"
     ).read()
     # Wire-in: called near "[Generic] TX loop enter"
     assert "_diagnose_tx_vlan(" in src, (

@@ -267,10 +267,7 @@ class DpdkReadinessChip(QLabel):
         # the same data the chip just polled.
         try:
             from traffic_client.dpdk_menu_actions import cache_dpdk_status
-            # _server_url is the per-chip target; only cache when set.
-            url = getattr(self, "_server_url", None)
-            if url:
-                cache_dpdk_status(url, payload)
+            cache_dpdk_status(self._shown_url, payload)
         except Exception:
             pass
         self._paint(state, headline, tip)

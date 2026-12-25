@@ -44,7 +44,7 @@ def get_cached_dpdk_status(server_url: str, ttl_s: int = _DPDK_STATUS_CACHE_TTL_
     """
     if not server_url:
         return None
-    entry = _DPDK_STATUS_CACHE.get(server_url)
+    entry = _DPDK_STATUS_CACHE.get(server_url.rstrip("/"))
     if entry is None:
         return None
     ts, data = entry
@@ -60,7 +60,14 @@ def cache_dpdk_status(server_url: str, data: dict) -> None:
     swallowed an exception)."""
     if not server_url or not isinstance(data, dict):
         return
-    _DPDK_STATUS_CACHE[server_url] = (_time.time(), data)
+    _DPDK_STATUS_CACHE[server_url.rstrip("/")] = (_time.time(), data)
+
+
+def lacks_dpdk(status) -> bool:
+    """Whether a server said in this answer that it can't send with DPDK: the
+    libraries or the program are missing. False when that is not known."""
+    return any((status or {}).get(part) is False
+               for part in ("dpdk_installed", "tx_worker_exists"))
 
 
 def invalidate_dpdk_status_cache(server_url: str = None) -> None:
@@ -69,7 +76,7 @@ def invalidate_dpdk_status_cache(server_url: str = None) -> None:
     if server_url is None:
         _DPDK_STATUS_CACHE.clear()
     else:
-        _DPDK_STATUS_CACHE.pop(server_url, None)
+        _DPDK_STATUS_CACHE.pop(server_url.rstrip("/"), None)
 
 
 def short_error(err: str) -> str:

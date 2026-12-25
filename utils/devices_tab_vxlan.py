@@ -30,6 +30,7 @@ from utils.devices_tab_rows import device_key, keeps_view
 from utils.pending_apply import applied
 from utils.qicon_loader import qicon
 from utils.server_errors import request_error_reason, response_reason
+from utils.table_look import set_table_look
 from utils.vxlan import tunnels_of
 
 
@@ -117,12 +118,13 @@ class VXLANHandler:
                     ),
                 )
             )
-            layout.addLayout(_vxlan_filter_row)
+            self.parent.put_beside_tabs(self.parent.vxlan_subtab, _vxlan_filter_row)
         except Exception as _e:
             import logging as _lg
             _lg.warning(f"[VXLAN TAB] filter row unavailable: {_e}")
 
         # Section header removed — tab name + table columns are enough.
+        set_table_look(self.parent.vxlan_table)
         layout.addWidget(self.parent.vxlan_table)
 
         # v0.2.88: empty-state placeholder.

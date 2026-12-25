@@ -301,3 +301,59 @@ w.clear_cached_statistics(); tick(1, True)
 wait(lambda: sent(1)); pump(2.3); say(after=sent(1))
 """)
     assert out["first"] and out["other"] and out["after"] == ["0"]
+
+
+LATENCY = """
+S = w.stream_statistics_table
+def stream(sid, port, status="Running", **more):
+    return dict(stream_id=sid, stream_name=sid, interface=port, status=status,
+                tx_count=9, rx_count=9, tx_rate=1.0, rx_rate=1.0,
+                enable_timestamps=True, **more)
+def streams(*those): SERVERS[1].answers["/api/streams/stats"] = {"active_streams": list(those)}
+VALUES = {key: 12.3 for key in ("min_us", "avg_us", "p50_us", "p95_us", "p99_us", "max_us")}
+SERVERS[1].answers["/api/latency/stats"] = lambda r: dict(VALUES, ok=True)
+SERVERS[1].answers["/api/latency/stop"] = {"ok": True}
+def paths(since=0): return [one[1].rsplit("/", 1)[1] for one in SERVERS[1].asked[since:]
+                            if "/api/latency" in one[1]]
+def rounds(n):
+    since = len(SERVERS[1].asked)
+    wait(lambda: sum(one[1] == "/api/streams/stats" for one in SERVERS[1].asked[since:]) >= n)
+    pump(.3); return paths(since)
+def cells(): return {S.item(r, 0).text(): [S.item(r, 9).text(), S.item(r, 9).toolTip().split(" ")[0]]
+                     for r in range(S.rowCount())}
+"""
+
+
+def test_latency_is_measured_only_for_streams_that_dpdk_sends():
+    """The server reads every packet of the port for it. A Scapy stream lost
+    most of its rate to that, and has no timestamps to measure."""
+    out = run(LATENCY + """
+streams(stream("scapy", "ens1f0np0", dpdk_enable=False),
+        stream("fell back", "ens2f0np0", dpdk_enable=True, runtime_engine="scapy"),
+        stream("rdma", "ens2f0np0", engine="rdma", runtime_engine="rdma"),
+        stream("dpdk", "ens3f0", dpdk_enable=True), stream("beside it", "ens3f0"))
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
+wait(lambda: S.rowCount() == 5 and paths()); asked = rounds(3)
+say(cells=cells(), asked=asked)
+""")
+    assert out["cells"] == {"scapy": ["off", "Scapy"], "fell back": ["off", "Scapy"],
+                            "rdma": ["off", "RDMA"], "dpdk": ["12.3", "One-way"],
+                            "beside it": ["off", "Scapy"]}
+    assert 2 <= len(out["asked"]) <= 4, "one port, not three"
+
+
+def test_the_measurement_ends_with_the_dpdk_stream():
+    """The server lists an ended stream for minutes, and went on measuring for
+    it while a Scapy stream sent on the same port."""
+    out = run(LATENCY + """
+streams(stream("dpdk", "ens1f0np0", dpdk_enable=True))
+w.server_tree.itemWidget(w.server_tree.topLevelItem(1), 2).setChecked(True)
+wait(lambda: S.rowCount() == 1 and cells()["dpdk"][0] == "12.3"); say(first=paths()[0])
+streams(stream("dpdk", "ens1f0np0", "Stopped", dpdk_enable=True), stream("scapy", "ens1f0np0"))
+wait(lambda: "stop" in paths()); end = rounds(3)
+say(cells=cells(), stops=paths().count("stop"), after=end, last=paths()[-1])
+streams(stream("dpdk", "ens1f0np0", dpdk_enable=True)); say(again=rounds(2))
+""")
+    assert out["first"] == "stats" and out["stops"] == 1 and out["last"] == "stop"
+    assert out["after"] == [] and "stats" in out["again"]
+    assert out["cells"] == {"dpdk": ["12.3", "One-way"], "scapy": ["off", "Scapy"]}

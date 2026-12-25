@@ -28,6 +28,7 @@ from utils.pending_apply import edits, ospf_edited
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, request_error_reason, response_reason)
+from utils.table_look import set_table_look
 
 logger = logging.getLogger(__name__)
 
@@ -127,12 +128,13 @@ class OSPFHandler:
                     ),
                 )
             )
-            layout.addLayout(_ospf_filter_row)
+            self.parent.put_beside_tabs(self.parent.ospf_subtab, _ospf_filter_row)
         except Exception as _e:
             import logging as _lg
             _lg.warning(f"[OSPF TAB] filter row unavailable: {_e}")
 
         # Section header removed — tab name + column headers carry it.
+        set_table_look(self.parent.ospf_table)
         layout.addWidget(self.parent.ospf_table)
 
         # v0.2.88: empty-state placeholder.

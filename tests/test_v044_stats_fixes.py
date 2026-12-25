@@ -17,6 +17,9 @@ These tests pin both fixes."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent     # this copy of the code
 
 
 # ─────────────────────────────────── #1: real interface counters ──────
@@ -28,7 +31,7 @@ def test_api_interfaces_no_random_simulation():
     for the Stream Statistics dock's per-interface table. v0.4.4
     removed the random values; new code uses psutil real counters."""
     src = open(
-        "/Users/surajsharma/dev/netgen/run_tgen_server.py"
+        ROOT / "run_tgen_server.py"
     ).read()
 
     # Pre-fix shape — explicitly forbidden now
@@ -51,7 +54,7 @@ def test_api_interfaces_no_random_simulation():
 def test_api_interfaces_uses_net_io_counters():
     """The fix wires real counters via psutil.net_io_counters(pernic=True)."""
     src = open(
-        "/Users/surajsharma/dev/netgen/run_tgen_server.py"
+        ROOT / "run_tgen_server.py"
     ).read()
     assert "psutil.net_io_counters(pernic=True)" in src, (
         "run_tgen_server.py /api/interfaces handler missing the real "
@@ -75,7 +78,7 @@ def test_sniffer_stopper_has_drain_sleep():
     the RX side. Operator-reported on srv04: 329-packet shortfall
     (~2.47% "loss") on a lossless lab loopback."""
     src = open(
-        "/Users/surajsharma/dev/netgen/multithreaded_traffic_gen.py"
+        ROOT / "multithreaded_traffic_gen.py"
     ).read()
     # Find the stopper definition
     m = re.search(r"def stopper\(\):[\s\S]+?sniffer\.stop\(\)", src)
@@ -101,7 +104,7 @@ def test_drain_sleep_is_in_stopper_not_main_thread():
     thread), NOT inline in start_rx_counter — otherwise it blocks
     the caller for 2 sec on every stream start."""
     src = open(
-        "/Users/surajsharma/dev/netgen/multithreaded_traffic_gen.py"
+        ROOT / "multithreaded_traffic_gen.py"
     ).read()
     # The sleep we added has the comment "drain period"
     m = re.search(r"(def stopper\(\):[\s\S]+?)# ---- ", src)

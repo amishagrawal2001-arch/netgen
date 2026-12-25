@@ -594,8 +594,20 @@ class ThroughputChart(QWidget):
         p.end()
 
 
+def has_timestamps(stream):
+    """Whether the packets of a stream carry the time at which they were sent.
+    Only the DPDK sender puts it in."""
+    return bool((stream.get("enable_timestamps") or stream.get("latency_enabled"))
+                and stream.get("dpdk_enable")
+                and stream.get("runtime_engine") not in ("scapy", "rdma"))
+
+
 class StatisticsFetchWorker(QThread):
     """Background worker for fetching statistics to prevent UI blocking."""
+
+    # Each poll has a worker of its own, these are for all of them.
+    _measured = set()       # {(server, port)} whose latency was asked for
+    _latencies = {}         # {(server, stream ID): the last answer}
     
     # Signals
     interfaces_fetched = pyqtSignal(dict, dict)  # (server, interfaces_data)
@@ -663,15 +675,20 @@ class StatisticsFetchWorker(QThread):
                         # makes a single extra HTTP call. The endpoint is
                         # idempotent — it lazily starts the sampler on
                         # first call, then returns cached rolling stats.
+                        # It reads every packet, which costs a Scapy stream on
+                        # the server most of its rate, so only while there is
+                        # something to measure.
                         latency_by_iface = {}
                         unique_ifaces = {
                             s.get("interface") for s in stream_stats
-                            if s.get("interface")
-                            and (s.get("enable_timestamps") or s.get("latency_enabled"))
+                            if s.get("interface") and has_timestamps(s)
+                            and str(s.get("status")).lower() == "running"
                         }
+                        self._stop_measuring(server_address, unique_ifaces)
                         for iface in unique_ifaces:
                             if self._should_stop:
                                 break
+                            self._measured.add((server_address, iface))
                             try:
                                 url = f"{server_address}/api/latency/stats?iface={iface}"
                                 if self.connection_manager:
@@ -688,6 +705,13 @@ class StatisticsFetchWorker(QThread):
                         for s in stream_stats:
                             s["_asked_at"] = asked_at
                             iface = s.get("interface")
+                            if not has_timestamps(s):
+                                continue
+                            sid = s.get("stream_id") or s.get("id") or ""
+                            if str(s.get("status")).lower() != "running":
+                                # It has ended and keeps its last value.
+                                s["_latency"] = self._latencies.get((server_address, sid))
+                                continue
                             if iface and iface in latency_by_iface:
                                 iface_blob = latency_by_iface[iface]
                                 # v0.3.5: prefer the per-stream
@@ -706,14 +730,13 @@ class StatisticsFetchWorker(QThread):
                                 streams_map = (
                                     iface_blob.get("streams") or {}
                                 ) if isinstance(iface_blob, dict) else {}
-                                sid = (s.get("stream_id")
-                                       or s.get("id") or "")
                                 per_stream = (streams_map.get(sid)
                                               if sid else None)
                                 if per_stream:
                                     s["_latency"] = per_stream
                                 else:
                                     s["_latency"] = iface_blob
+                                self._latencies[server_address, sid] = s["_latency"]
                         self.stream_stats_fetched.emit(server, stream_stats)
                     else:
                         self.fetch_error.emit(server, f"HTTP {response.status_code}")
@@ -721,6 +744,18 @@ class StatisticsFetchWorker(QThread):
                     self.fetch_error.emit(server, str(e))
         
         self.finished.emit()
+
+    def _stop_measuring(self, server_address, needed):
+        """End what this client began on the ports of a server where no stream
+        with timestamps runs any more. It does not end by itself."""
+        for one in [one for one in list(self._measured)     # other polls change it
+                    if one[0] == server_address and one[1] not in needed]:
+            self._measured.discard(one)
+            try:
+                requests.post(f"{server_address}/api/latency/stop",
+                              json={"iface": one[1]}, timeout=2)
+            except Exception as why:
+                logger.debug(f"[LATENCY] {one[1]} on {server_address} is still measured: {why}")
 
 
 class TrafficGenClientStatisticsSection():
@@ -3583,17 +3618,23 @@ class TrafficGenClientStatisticsSection():
             #             yet). Muted gray.
             #   - "X.YY us" : real reading, color-coded by magnitude
             #             (green <100us, amber <1ms, red ≥1ms).
-            #   - "off" : stream wasn't sent with --enable-timestamps and
-            #             therefore can't have NLAT-tagged frames. Muted.
+            #   - "off" : stream wasn't sent with --enable-timestamps, or not
+            #             with DPDK, and therefore can't have NLAT-tagged
+            #             frames. Muted.
             lat = stream.get("_latency") or {}
             ts_enabled = bool(stream.get("enable_timestamps") or stream.get("latency_enabled"))
             p50 = lat.get("p50_us")
-            if not ts_enabled and not p50:
+            if not ts_enabled:
                 lat_text = "off"
                 lat_color = QColor("#9ca3af")
                 lat_tip = ("Latency timestamps disabled for this stream.\n"
                            "Re-create the stream with the 'Enable timestamps' "
                            "checkbox set to measure one-way latency.")
+            elif not has_timestamps(stream):
+                lat_text = "off"
+                lat_color = QColor("#9ca3af")
+                lat_tip = (f"{'RDMA' if rdma_requested else 'Scapy'} sends this stream. "
+                           "Latency is measured only for streams that DPDK sends.")
             elif p50 is None:
                 lat_text = "—"
                 lat_color = QColor("#9ca3af")

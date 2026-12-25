@@ -37,6 +37,7 @@ from widgets.port_picker import HINT_STYLE, NOT_COUNTED, PortBox, PortField, Por
 from widgets.scroll_body import in_scroll_area
 
 WARN_STYLE = "color: #b45309; font-size: 11px;"
+ENGINE_NAMES = {"scapy": "Scapy", "dpdk": "DPDK", "rdma": "RDMA"}
 _LIVE_OK_QSS  = ""  # Qt default — respects platform theme
 _LIVE_BAD_QSS = "QLineEdit { border: 1px solid #dc2626; border-radius: 2px; padding: 0 1px; }"
 
@@ -5679,7 +5680,7 @@ class AddStreamDialog(QDialog):
         # buttons stay. The inner pages of Protocol Data do the same.
         self.tabs.addTab(in_scroll_area(self.protocol_tab), "Protocol Selection")
         self.tabs.addTab(self.protocol_data_tab, "Protocol Data")
-        self.tabs.addTab(in_scroll_area(self.variable_fields_tab), "Engine")
+        self._engine_tab = self.tabs.addTab(in_scroll_area(self.variable_fields_tab), "Engine: Scapy")
         self.tabs.addTab(in_scroll_area(self.stream_control_tab), "Stream Control")
         self.tabs.addTab(self.packet_view_tab, "Packet View")
         self.tabs.addTab(in_scroll_area(self.pcap_tab), "PCAP Replay")
@@ -5799,10 +5800,11 @@ class AddStreamDialog(QDialog):
 
         # Populate existing data (edit case)
         if self.stream_data:
-            self.populate_stream_fields(self.stream_data)
+            self._fill_in(self.stream_data)
         else:
             self._ports_changed()
         self._connect_ports()
+        self._send_the_template()
         if self.editing:
             self._shown = self._fields()
 
@@ -5868,6 +5870,16 @@ class AddStreamDialog(QDialog):
         grid.addWidget(self._rx_engine_advice_label, 2, 0, 1, 5)
         layout.addWidget(engine_group)
         self._rx_engine_chosen = False      # by the user, a template or the stored stream
+        # What the user chose in this window. A template must not take it back.
+        self._engine_by_user = self._rx_engine_by_user = None
+        self._template_wants_dpdk = False
+        # What counts for an engine, as the stored stream or the template has it:
+        # {"dpdk": "dpdk"}. The advice of the server decides for the others.
+        self._counts_with = {}
+        self._engine_before = self.engine_combo.currentData()
+        self._engine_tab = -1
+        self._filling = False               # a stream or a template sets the lists, not the user
+        self._dpdk_status = {}      # {"0": what the server TG 0 says about DPDK, {} until then}
 
         # Follows the list. The stream stores both.
         self.dpdk_enable_checkbox = QCheckBox()
@@ -5886,6 +5898,8 @@ class AddStreamDialog(QDialog):
         layout.addLayout(row)
         layout.addStretch(1)
 
+        self.engine_combo.currentIndexChanged.connect(self._engine_picked)
+        self.engine_combo.activated.connect(self._engine_picked)    # also what is chosen already
         self.engine_combo.currentIndexChanged.connect(self._on_engine_combo_changed)
         self.rx_engine_combo.currentIndexChanged.connect(self._rx_engine_picked)
         self.dpdk_enable_checkbox.toggled.connect(self._on_dpdk_checkbox_toggled)
@@ -6622,6 +6636,7 @@ class AddStreamDialog(QDialog):
         self.tx_port_name = split_port(self.tx_port)[1]
         self._fill_rx_ports(self.chosen_rx())
         self._ports_changed()
+        self._send_the_template()
 
     def _rx_changed(self, _index=None):
         self._loss_wanted = True
@@ -7556,6 +7571,36 @@ class AddStreamDialog(QDialog):
         # Legacy fallback.
         return "dpdk" if self._resolve_dpdk_enable(stream_data) else "scapy"
 
+    def _fill_in(self, stream):
+        """The values of a stream or of a template. The user chose none of them."""
+        self._filling = True
+        try:
+            self.populate_stream_fields(stream)
+        finally:
+            self._filling = False
+
+    def _engine_picked(self, _index):
+        """What counts follows what sends, unless the user chose it, too."""
+        engine = self.engine_combo.currentData()
+        before, self._engine_before = self._engine_before, engine
+        if self._filling:
+            return
+        self._engine_by_user = engine
+        if engine != before:        # not when the user clicks what is chosen already
+            self._count_for(engine)
+        self._show_what_sends_the_template()
+
+    def _count_for(self, engine):
+        if self._rx_engine_by_user:
+            return
+        filling, self._filling = self._filling, True
+        try:
+            self.rx_engine_combo.setCurrentIndex(self.rx_engine_combo.findData(
+                self._counts_with.get(engine, "scapy")))
+        finally:
+            self._filling = filling
+        self._rx_engine_chosen = engine in self._counts_with
+
     def _on_engine_combo_changed(self, _idx: int) -> None:
         """The list decides: the tick that is stored with it follows, and only
         the values of this engine are shown."""
@@ -7568,6 +7613,8 @@ class AddStreamDialog(QDialog):
             self.dpdk_enable_checkbox.blockSignals(blocker)
         self.dpdk_params_group.setVisible(engine == "dpdk")
         self.rdma_params_group.setVisible(engine == "rdma")
+        # On the tab, because a template chooses it while another one is open.
+        self.tabs.setTabText(self._engine_tab, "Engine: " + ENGINE_NAMES[engine])
         self._engine_hint.setText({
             "scapy": "Scapy sends through the kernel, which is slow. Use DPDK for high rates.",
             "dpdk": "DPDK sends UDP over IPv4. Scapy sends the stream if DPDK cannot.",
@@ -7581,6 +7628,8 @@ class AddStreamDialog(QDialog):
 
     def _rx_engine_picked(self, _index):
         self._rx_engine_chosen = True
+        if not self._filling:
+            self._rx_engine_by_user = self.rx_engine_combo.currentData()
         self._refresh_rx_engine_advice()
 
     def _on_dpdk_checkbox_toggled(self, checked: bool) -> None:
@@ -7603,19 +7652,27 @@ class AddStreamDialog(QDialog):
             # showing the verbose "Pick a template..." hint. The
             # dropdown's own "— Custom (no template) —" entry
             # already conveys the action.
+            self._template_wants_dpdk = False
             self._traffic_template_summary.setText("")
             return
         meta = next(
             (t for t in self._traffic_templates_meta if t["key"] == key),
             None,
         )
-        if meta:
-            self._traffic_template_summary.setText(meta["summary"])
         try:
             from utils.traffic_templates import get_stream_data
             data = get_stream_data(key)
             if data:
-                self.populate_stream_fields(data)
+                self._template_wants_dpdk = bool(data.get("dpdk_enable"))
+                self._counts_with = {"dpdk": data["rx_engine"]} if data.get("rx_engine") else {}
+                # These are the newer choice: a template named DPDK, and any
+                # after RDMA, which does not send what a template describes.
+                if "DPDK" in meta["title"] or self._engine_by_user == "rdma":
+                    self._engine_by_user = None
+                if self._rx_engine_by_user:
+                    data["rx_engine"] = self._rx_engine_by_user
+                self._fill_in(data)
+                self._send_the_template()
                 # v0.3.11: kick the Packet View tab so the operator
                 # sees the freshly-templated packet, not the stale one
                 # from before. populate_stream_fields fires many
@@ -7630,6 +7687,58 @@ class AddStreamDialog(QDialog):
             self._traffic_template_summary.setText(
                 f"Template '{key}' failed to apply: {exc}"
             )
+
+    def _send_the_template(self):
+        """Most templates want DPDK. Scapy sends them when the user chose it, or
+        on a server without DPDK."""
+        if self.editing:
+            return
+        self._ask_about_dpdk(self.chosen_ports())   # early, so that it is there for a template
+        if self._template_wants_dpdk:
+            engine = self._engine_by_user or ("scapy" if self._without_dpdk() else "dpdk")
+            if engine != self.engine_combo.currentData():
+                self._count_for(engine)
+                self._filling = True
+                try:
+                    self.engine_combo.setCurrentIndex(self.engine_combo.findData(engine))
+                finally:
+                    self._filling = False
+        self._show_what_sends_the_template()
+
+    def _show_what_sends_the_template(self):
+        chosen = None if self.editing else self.template_combo.currentData()
+        meta = chosen and next(one for one in self._traffic_templates_meta if one["key"] == chosen)
+        if not meta:
+            return
+        why = ""
+        if self._template_wants_dpdk and self.engine_combo.currentData() == "scapy":
+            without = self._without_dpdk()
+            why = (f"Sent with Scapy: {' and '.join(without)} {'has' if len(without) == 1 else 'have'} "
+                   "no DPDK. " if without else "Sent with Scapy, as you chose. DPDK is faster. ")
+        self._traffic_template_summary.setText(why + meta["summary"])
+
+    def _without_dpdk(self):
+        """The servers of the TX ports that can't send with DPDK: ["TG 0"]"""
+        from traffic_client.dpdk_menu_actions import lacks_dpdk
+        return [f"TG {tg}" for tg in dict.fromkeys(split_port(port)[0] for port in self.chosen_ports())
+                if lacks_dpdk(self._dpdk_status.get(tg))]
+
+    def _ask_about_dpdk(self, ports):
+        """What the servers of the TX ports say about DPDK, once for each. Until
+        they answer, what the window knows of the last minutes counts."""
+        from traffic_client.dpdk_menu_actions import cache_dpdk_status, get_cached_dpdk_status
+        for port in ports:
+            tg = split_port(port)[0]
+            if tg in self._dpdk_status or tg in self._ports.offline or not self._server_url(port):
+                continue
+            url = self._server_url(port)
+            self._dpdk_status[tg] = get_cached_dpdk_status(url, ttl_s=600) or {}
+
+            def answer(data, tg=tg, url=url):
+                self._dpdk_status[tg] = data if isinstance(data, dict) else {}
+                cache_dpdk_status(url, self._dpdk_status[tg])
+                self._send_the_template()
+            self._stream_async_get(f"{url}/api/dpdk/status", on_ok=answer, timeout=8.0)
 
     # v0.5.391 (audit streams G1): the OLD `def accept` that used
     # to live here has been DELETED — a second `def accept` at
@@ -7932,6 +8041,11 @@ class AddStreamDialog(QDialog):
             if rxi >= 0:
                 self.rx_engine_combo.setCurrentIndex(rxi)
             self._rx_engine_chosen = self.editing or bool(stream_data.get("rx_engine"))
+            if self.editing:
+                stored = self.engine_combo.currentData()
+                self._counts_with = {stored: rx_engine}
+                if rx_engine == "dpdk" and stored != "rdma":
+                    self._counts_with["dpdk"] = "dpdk"
             # Restore RDMA params if engine was rdma.
             rdma_cfg = stream_data.get("rdma") or {}
             if isinstance(rdma_cfg, dict):

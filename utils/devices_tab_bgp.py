@@ -20,6 +20,7 @@ from utils.pending_apply import applied as edits_applied, edited, edits
 from utils.qthread_keepalive import keep
 from utils.server_errors import (
     answer_warnings, applied_line, keep_apply_warnings, protocol_errors, request_error_reason, response_reason)
+from utils.table_look import set_table_look
 logger = logging.getLogger(__name__)
 import ipaddress
 import json
@@ -674,12 +675,13 @@ class BGPHandler:
                     ),
                 )
             )
-            layout.addLayout(_bgp_filter_row)
+            self.parent.put_beside_tabs(self.parent.bgp_subtab, _bgp_filter_row)
         except Exception as _e:
             import logging as _lg
             _lg.warning(f"[BGP TAB] filter row unavailable: {_e}")
 
         # Section header removed — tab name + column headers carry it.
+        set_table_look(self.parent.bgp_table)
         layout.addWidget(self.parent.bgp_table)
 
         # v0.2.88: empty-state placeholder. A fresh session with no
