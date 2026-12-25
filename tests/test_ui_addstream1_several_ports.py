@@ -75,3 +75,11 @@ SERVERS[0].answers["/api/interfaces"] = [port(f"p{n}") for n in range(64)]
 """)
     assert out["rows"] == 64 and out["seen"] and out["fits"]
     assert out["took"] < 3, "11 keys"
+
+
+def test_the_guide_names_the_buttons_that_are_there():
+    from widgets import stream_dialog
+    guide = "".join(value for name, value in vars(stream_dialog).items()
+                    if name.endswith("_HTML") and isinstance(value, str))
+    assert "<b>Auto</b>" not in guide and "Auto button" not in guide
+    assert guide.count("<b>Use port MAC</b>") == 3

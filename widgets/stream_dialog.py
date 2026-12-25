@@ -336,9 +336,9 @@ drop frames carrying synthetic MACs like <code>02:00:00:00:00:01</code>
 
 <ul>
   <li>Open the stream's <b>Edit</b> dialog → <b>Protocol Data</b> tab</li>
-  <li>Click <b>Auto</b> next to <i>Source MAC</i> — fills the TX iface's
+  <li>Click <b>Use port MAC</b> next to <i>Source MAC</i> — fills the TX iface's
       burned-in MAC</li>
-  <li>Click <b>Auto</b> next to <i>Destination MAC</i> — fills the RX iface's
+  <li>Click <b>Use port MAC</b> next to <i>Destination MAC</i> — fills the RX iface's
       burned-in MAC (resolved from the RX Port dropdown)</li>
   <li>Save → Apply → Start. If the warning chip below the MAC row turns
       yellow, fix what it points at before continuing.</li>
@@ -3098,7 +3098,7 @@ collapsed into a single end-to-end workflow. The summary:</p>
 
 <h3>Auto-MAC buttons in the stream dialog <span class="ver new">0.5.110</span>
 <span class="ver new">0.5.112</span></h3>
-<p>Two Auto buttons in the Source / Destination MAC rows
+<p>Two <b>Use port MAC</b> buttons in the Source / Destination MAC rows
 (Protocol Data tab). One click each pulls the iface's burned-in
 MAC from <code>GET /api/interfaces/&lt;iface&gt;/mac</code> — sysfs-
 backed, path-traversal-validated. A yellow chip below the row
@@ -7609,8 +7609,8 @@ class AddStreamDialog(QDialog):
         # engine is DPDK (Scapy uses AF_PACKET which rewrites the
         # src MAC to the iface MAC anyway, so the warning would
         # be a false alarm there). The chip is clickable: tapping
-        # it Autopopulates the field — same effect as the Auto
-        # button but discoverable from the warning itself.
+        # it Autopopulates the field — same effect as "Use port
+        # MAC" but discoverable from the warning itself.
         self._mac_mismatch_label = QLabel("")
         self._mac_mismatch_label.setTextFormat(Qt.RichText)
         self._mac_mismatch_label.setOpenExternalLinks(False)
@@ -10049,7 +10049,7 @@ class AddStreamDialog(QDialog):
         typed = (self.mac_source_address.text() or "").strip().lower()
         # Defaults aren't a "mismatch" per se — they're "you
         # never set this." Treat them the same as a mismatch so
-        # the chip nudges the operator toward Auto.
+        # the chip nudges the operator toward "Use port MAC".
         is_default = typed in (
             "", "00:00:00:00:00:00", "02:00:00:00:00:01",
         )

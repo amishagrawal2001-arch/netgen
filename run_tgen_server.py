@@ -2638,9 +2638,9 @@ def stream_stats():
                         f"(common at line-rate, "
                         f"verified ~650kpps on srv06's QFX); "
                         f"(2) source MAC is synthetic — see "
-                        f"the dialog's Auto button; "
+                        f"'Use port MAC' in the dialog; "
                         f"(3) destination MAC doesn't match "
-                        f"the RX iface — also use Auto."
+                        f"the RX iface — also use that button."
                     ),
                 }
         except Exception as _wde:
