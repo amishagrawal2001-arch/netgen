@@ -61,3 +61,27 @@ STREAMS["TG 0 - Port: ens1f0np0"] = [stream("s1", "web_1", "TG 0 - Port: ens2f0n
     for asks, text in (("name", new), ("cancel", new), ("close", new), ("edit changed", edit), ("mac typed", edit)):
         assert got[asks] == [[text], True, False], asks
     assert out["streams"] == ["128"]
+
+
+def test_leaving_edit_asks_about_a_mac_that_the_user_replaced():
+    """"Use port MAC" and an emptied address were lost without a question."""
+    out = run(LOOK + """
+QMessageBox.question = staticmethod(lambda parent, title, text, *more: (BOXES.append(text), QMessageBox.Discard)[1])
+def leave(change):
+    def todo(d):
+        pump(.3); d.tabs.setCurrentIndex(1); BOXES.clear(); change(d); pump(.05); shown = d.mac_source_address.text()
+        QTest.keyClick(d, Qt.Key_Escape); return shown, len(BOXES), d.isVisible()
+    select("s1"); return dialog(w.edit_selected_stream, todo)[0]
+def emptied(d): field = d.mac_source_address; field.setFocus(); field.selectAll(); QTest.keyClick(field, Qt.Key_Delete)
+def emptied_and_left(d): emptied(d); d.mac_destination_address.setFocus()
+def there_and_back(d): d.mac_source_auto_btn.click(); emptied_and_left(d)
+def other_mode(d): d.mac_source_mode.setCurrentIndex(1); d.mac_source_mode.setCurrentIndex(0)
+say(port=leave(lambda d: d.mac_source_auto_btn.click()), empty=leave(emptied), left=leave(emptied_and_left), back=leave(there_and_back),
+    mode=leave(other_mode), destination=leave(lambda d: d.mac_destination_auto_btn.click()), macs=macs(model("s1")), own=mac(0, "ens1f0np0"))
+""", more="""
+STREAMS["TG 0 - Port: ens1f0np0"] = [stream("s1", "web_1", "TG 0 - Port: ens2f0np0", src="02:11:22:33:44:55", dst="")]; write_session()
+""")
+    assert out["port"] == [out["own"], 1, False] and out["empty"] == ["", 1, False] and out["destination"][1] == 1
+    # The address of the stream is there again: nothing would be lost.
+    assert out["left"] == out["back"] == out["mode"] == ["02:11:22:33:44:55", 0, False]
+    assert out["macs"] == ["02:11:22:33:44:55", ""]

@@ -7870,8 +7870,11 @@ class AddStreamDialog(QDialog):
         """What Cancel would lose: not what the window fills in by itself."""
         made = self._fields()
         for side in ("source", "destination"):
-            if self._mac_by.get(side) != "typed":
-                del made["protocol_data"]["mac"][f"mac_{side}_address"]
+            mac, key = made["protocol_data"]["mac"], f"mac_{side}_address"
+            if self.editing:        # it stays that of the stream until the user changes something
+                mac[key] = mac[key] or NO_MAC
+            elif not self._mac_by.get(side):
+                del mac[key]
         if not self._rx_engine_chosen:
             del made["rx_engine"]
         return self.port_input.text(), self.chosen_rx(), made
