@@ -867,7 +867,7 @@ class _DonePage(QWizardPage):
                 f"<p>To start sending traffic, you can either:</p>"
                 f"<ul>"
                 f"<li>Open the Streams tab, add a stream on this NIC, "
-                f"tick <i>Use DPDK</i>, and click ▶ Start.</li>"
+                f"choose <i>Send with: DPDK</i> on its Engine tab, and click ▶ Start.</li>"
                 f"<li>Or use <b>Tools → DPDK → Blast a Flow…</b> for "
                 f"a one-click test flow of 1500-byte UDP packets at line rate.</li>"
                 f"</ul>"

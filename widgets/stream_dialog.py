@@ -11,7 +11,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QDialog, QLineEdit, QComboBox, QDialogButtonBox, QWidget, QMessageBox,
     QHeaderView, QRadioButton, QGroupBox, QGridLayout, QTabWidget, QScrollArea, QCheckBox, QInputDialog, QSplitter,
     QAction, QMenu, QTreeWidget, QTreeWidgetItem, QTextBrowser,
-    QSpacerItem, QFileDialog, QListWidget, QListWidgetItem, QButtonGroup
+    QSpacerItem, QFileDialog, QListWidget, QListWidgetItem, QButtonGroup, QAbstractButton
 )
 from PyQt5.QtCore import QTimer, Qt, QRegExp, QSize, QItemSelectionModel, QDateTime
 from PyQt5.QtGui import QIntValidator, QBrush, QRegExpValidator, QIcon, QValidator, QPixmap, QColor, QKeySequence
@@ -27,9 +27,11 @@ from utils.stream_input import (
     validate_ipv4, validate_ipv6,
     validate_frame_sizes, validate_hex_number, validate_labels,
 )
+from utils.dpdk_tx_worker import dpdk_compatibility_check, dpdk_leaves_out
+from utils.stream_hints import frame_text, pps_of, rate_text, these
 from utils.stream_ports import (
     BROADCAST, NO_MAC, PAIRS, SAME, first_mac, is_of_ports, loss_of, mac_in, macs_of,
-    port_of, port_problem, rx_of, split_port, stream_key, streams_for_ports,
+    port_in, port_of, port_problem, rx_of, split_port, stream_key, streams_for_ports,
 )
 from widgets.add_device_dialog import AddDeviceDialog
 from widgets.count_and_step import CountAndStep
@@ -97,6 +99,24 @@ NEW_STREAM = {
         "tcp": {"tcp_source_port": "1234", "tcp_destination_port": "5001", "tcp_flags": "ACK"},
     },
 }
+
+
+def dpdk_warning(status, where):
+    """What /api/dpdk/status of a server says that DPDK still needs there, ""
+    for nothing"""
+    from utils.dpdk_orchestrator import card_hint, missing_parts
+    from widgets.dpdk_readiness_chip import classify_dpdk_status
+    state = classify_dpdk_status(status)[0]
+    if state == "green":        # but one of its cards may need more
+        hint = card_hint(status)
+        return hint and (f"<b>DPDK is installed</b> on {where}. {hint} Without that, Scapy sends "
+                         "the streams of such a card.")
+    if state == "amber":
+        return (f"<b>DPDK is only partly set up</b> on {where}. Missing: "
+                f"{', '.join(missing_parts(status)) or 'not known'}. Scapy sends the stream, "
+                "which is slower.")
+    return (f"<b>DPDK can't be used</b> on {where}: libdpdk or tx_worker is missing. With "
+            "“Send with: DPDK” Scapy sends the stream, which is slower.")
 
 
 def _lay_over(stream, values):
@@ -189,17 +209,16 @@ backend to saturate 100G / 400G line rate.</p>
 <h3>Step 3 — Enable DPDK + pick TX cores</h3>
 <p>On the <b>Engine</b> tab:</p>
 <pre>Send with: [ DPDK (tx_worker) ▾ ]
-TX cores:  [ 1 ▾ ]   [ Recommend ]
-☐  Several DPDK processes            ← leave unchecked for single-NIC blast</pre>
+TX cores:  [ Automatic ▾ ]   [ Recommend ]</pre>
 
 <p>Three ways to land on a good TX-cores value, in increasing user effort:</p>
 
 <ol>
   <li><b>Do nothing — Line Rate auto-picks.</b>
-      If your <i>Stream Rate Type</i> is <b>Line Rate</b> and you leave
-      <b>TX Cores</b> at the default <code>1</code>, the launcher derives a
-      sufficient core count from the interface's link speed at start-up. See
-      "Line Rate auto-pick" below.</li>
+      If the <i>Rate</i> is <b>Line Rate</b> and you leave <b>TX cores</b> at
+      <b>Automatic</b>, the launcher derives a sufficient core count from the
+      interface's link speed at start-up. See "Line Rate auto-pick" below. At
+      other rates Automatic is one core.</li>
   <li><b>Click <code>Recommend</code></b> — sends the iface, frame size, and
       target pps to <code>GET /api/dpdk/recommend</code> and auto-selects
       from <code>1 / 2 / 4 / 8 / 12 / 16</code>. The hint label below the
@@ -222,13 +241,13 @@ TX cores:  [ 1 ▾ ]   [ Recommend ]
 <h3>Line Rate auto-pick — how it works</h3>
 <p><b>Why it exists.</b> "Line Rate" used to mean <code>--pps 0</code> (each
 worker floods uncapped) but the achievable flood is bounded by
-<code>tx_cores</code>. With the default <code>1</code> you only get
+<code>tx_cores</code>. With one core you only get
 ~4 Mpps × frame_size — about <b>49 Gbps on a 400G link with 1500B frames</b>,
 nowhere near line rate. Surprising and wrong.</p>
 
 <p><b>What the launcher does at start-up</b>, only when
-<i>Stream Rate Type</i> is <b>Line Rate</b> AND the user did not explicitly
-set <code>dpdk_tx_cores</code>:</p>
+the <i>Rate</i> is <b>Line Rate</b> AND <i>TX cores</i> is <b>Automatic</b>
+(the stream has no <code>dpdk_tx_cores</code>):</p>
 
 <ol>
   <li>Read <code>/sys/class/net/&lt;iface&gt;/speed</code>
@@ -265,8 +284,8 @@ per-NIC ceiling, so auto-pick caps at 16. Beyond that point the limit is
 PCIe / per-queue PMD throughput, not core count — see "Calibrated
 performance numbers" below.</p>
 
-<p><b>How to override.</b> Pick any non-default value in the <i>TX Cores</i>
-combo box, set <code>dpdk_tx_cores</code> in the stream JSON, or export
+<p><b>How to override.</b> Pick a number in the <i>TX cores</i>
+combo box, also 1, set <code>dpdk_tx_cores</code> in the stream JSON, or export
 <code>DPDK_TX_CORES=N</code> on the server. Any of those counts as
 "explicit" and disables auto-pick — the launcher will use exactly your
 value (clamped at the NIC's <code>max_tx_queues</code>).</p>
@@ -1716,8 +1735,8 @@ curl -X POST http://&lt;server&gt;:5050/api/latency/stop \
   <tr><td>DPDK stream actually sends ICMP/TCP</td>
       <td>tx_worker is UDP-only. Set L4=UDP or remove dpdk_enable.</td></tr>
   <tr><td>Line Rate request only hits a fraction of link speed</td>
-      <td>Default <code>dpdk_tx_cores=1</code>. Auto-pick fires only when
-          <code>dpdk_tx_cores</code> is unset; if you sent
+      <td>The number of cores is picked only when <code>dpdk_tx_cores</code>
+          is unset (<i>TX cores: Automatic</i> in the client); if you sent
           <code>"dpdk_tx_cores": 1</code>, you get one TX queue. Either
           omit the field or call /api/dpdk/recommend first.</td></tr>
   <tr><td>tx_rate / Loss% values look wrong after restart</td>
@@ -5850,6 +5869,7 @@ class AddStreamDialog(QDialog):
 
         # Dynamic updates for Packet View
         self.connect_protocol_data_to_packet_view()
+        self._connect_hints()
         self._opened_as = self._made_by_user()
         (self.stream_name if self.port_input.text() else self.port_input).setFocus()
 
@@ -5936,9 +5956,8 @@ class AddStreamDialog(QDialog):
     def _add_dpdk_group(self, layout):
         self.dpdk_params_group = QGroupBox("DPDK")
         grid = self._grid(self.dpdk_params_group, 2, (10, 8, 10, 10))
-        # v0.3.11: when the main window's cached DPDK chip says the server
-        # isn't ready, say it here, before the stream silently falls back to
-        # Scapy. The link opens the Make DPDK Ready orchestrator.
+        # When DPDK is not ready on the server of a TX port, say it here,
+        # before Scapy sends the stream instead. The link opens Setup DPDK.
         self._dpdk_not_ready_banner = QLabel("")
         self._dpdk_not_ready_banner.setOpenExternalLinks(False)
         self._dpdk_not_ready_banner.setTextFormat(Qt.RichText)
@@ -5953,16 +5972,16 @@ class AddStreamDialog(QDialog):
             self._on_dpdk_make_ready_link,
         )
         grid.addWidget(self._dpdk_not_ready_banner, 0, 0, 1, 5)
-        # Populate the banner based on the host main window's chip
-        # state (cached snapshot — no extra HTTP). Best-effort; if
-        # the main window or chip is missing, banner stays hidden.
-        self._refresh_dpdk_readiness_banner()
+        self._dpdk_status = {}      # {"0": what the server TG 0 says about DPDK, {} until then}
+        self._link_speeds = {}      # {port: Mbit/s}, of ports whose list does not say it
 
         # TX Cores (multi-queue inside one tx_worker process)
         self.dpdk_tx_cores_combo = QComboBox()
+        self.dpdk_tx_cores_combo.addItem("Automatic")
         for n in (1, 2, 4, 8, 12, 16):
             self.dpdk_tx_cores_combo.addItem(str(n), n)
-        tip = ("How many CPU cores send this stream, each with a queue of its own on the card.\n\n"
+        tip = ("How many CPU cores send this stream, each with a queue of its own on the card.\n"
+               "Automatic: at Line Rate as many as the port needs, up to 16, and 1 at other rates.\n\n"
                "Measured on a Mellanox CX-7 (100G):\n"
                "  • 1 core: 4.5 Mpps (64 bytes) or 49 Gbps (1500 bytes)\n"
                "  • 2 cores: 9.1 Mpps or 100 Gbps\n"
@@ -5985,10 +6004,6 @@ class AddStreamDialog(QDialog):
         self.dpdk_tx_cores_hint = self._hint()
         grid.addWidget(self.dpdk_tx_cores_hint, 1, 3, 1, 2)
 
-        self.dpdk_multi_instance_checkbox = QCheckBox("Several DPDK processes")
-        self.dpdk_multi_instance_checkbox.setToolTip(
-            "For ports of 100 Gbps and more. From 50 million packets per second "
-            "and at line rate they are started without this tick as well.")
         # One-way latency: a CLOCK_MONOTONIC timestamp (NLAT, 16 bytes) at the
         # start of each UDP payload. Server-side LatencySampler decodes it on
         # the RX side and exposes min/avg/p99 via /api/latency/stats, which
@@ -5999,8 +6014,7 @@ class AddStreamDialog(QDialog):
             "(minimum, average, p50, p99 and maximum). Exact when one server sends and receives;\n"
             "two servers need clocks that are synchronised with PTP.\n"
             "Needs frames of at least 60 bytes.")
-        grid.addWidget(self.dpdk_multi_instance_checkbox, 2, 1)
-        grid.addWidget(self.enable_timestamps_checkbox, 2, 3, 1, 2)
+        grid.addWidget(self.enable_timestamps_checkbox, 2, 1, 1, 4)
         layout.addWidget(self.dpdk_params_group)
 
     def _add_rdma_group(self, layout):
@@ -6058,171 +6072,216 @@ class AddStreamDialog(QDialog):
         grid.addWidget(self.rdma_bidir_check, 3, 4)
         layout.addWidget(self.rdma_params_group)
     
+    def _show_tx_cores(self, number):
+        """0 is Automatic. Another number than those in the list, from the API
+        for example, gets its place there."""
+        box = self.dpdk_tx_cores_combo
+        place = box.findData(number) if number > 0 else 0
+        if place < 0:
+            place = 1 + sum(box.itemData(n) < number for n in range(1, box.count()))
+            box.insertItem(place, str(number), number)
+        box.setCurrentIndex(place)
+
     def _recommend_tx_cores(self):
-        """
-        Ask the server for a recommended dpdk_tx_cores based on this stream's
-        interface, frame size, and target rate, then update the combo box.
-        """
-        try:
-            import requests
-        except ImportError:
-            self.dpdk_tx_cores_hint.setText("requests module not available")
-            return
-
-        base = self._server_url(self.tx_port)
-        if not base:
-            self.dpdk_tx_cores_hint.setText("Choose the TX port first." if not self.tx_port else
-                                            "The server of this TX port is not known.")
-            return
-
-        # Best-effort frame_size + target pps from the current dialog state
-        try:
-            frame_size = int(self.frame_size.text().strip() or "64")
-        except Exception:
-            frame_size = 64
-        try:
-            target_pps = int(self.stream_pps_field.text().strip() or "0") if hasattr(self, "stream_pps_field") else 0
-        except Exception:
-            target_pps = 0
-
-        iface = self.tx_port_name or ""
-        # v0.5.395 (audit dialogs L1): async — pre-fix the sync
-        # requests.get(url, params=params, timeout=3) froze the
-        # whole dialog for up to 3 s against an unreachable TG.
-        # _DpdkApiWorker doesn't accept params=, so URL-encode
-        # them into the URL string instead.
+        """Ask the server of each TX port how many cores its stream needs. The
+        requests run in the background: a server that does not answer froze
+        the window before."""
         from urllib.parse import urlencode
-        url = (
-            f"{base}/api/dpdk/recommend?"
-            f"{urlencode({'iface': iface, 'frame_size': frame_size, 'pps': target_pps})}"
-        )
-        # Optimistic feedback so the operator knows the click landed.
-        try:
-            self.dpdk_tx_cores_hint.setText("Fetching recommendation…")
-        except Exception:
-            pass
+        ports, hint, answers = self.chosen_ports(), self.dpdk_tx_cores_hint, {}
+        kind, value, size = self._rate()
+        without = [port for port in ports if not self._server_url(port)]
+        problem = (
+            "Choose the TX port first." if not ports else
+            f"The server of {without[0]} is not known." if without else
+            "Correct the red values first." if value is None else
+            f"The speed of {these(map(self._name_of, ports))} is not known. Use PPS or Bit Rate."
+            if kind == "Load (%)" and not all(map(self._speed_of, ports)) else "")
+        hint.setText(problem or "Asking the server…")
+        if problem:
+            return
+        self._advice = answers      # an older question is not of interest any more
 
-        def _rec_ok(data):
-            if not isinstance(data, dict) or not data.get("ok"):
-                try:
-                    self.dpdk_tx_cores_hint.setText(
-                        f"Server error: {data.get('error', 'unknown')}"
-                        if isinstance(data, dict) else "Server error"
-                    )
-                except Exception:
-                    pass
+        def answered(port, data):
+            answers[port] = data
+            if self._advice is not answers or len(answers) < len(ports):
                 return
-            try:
-                rec = int(data.get("recommended_tx_cores") or 1)
-            except (TypeError, ValueError):
-                rec = 1
-            try:
-                idx = self.dpdk_tx_cores_combo.findData(rec)
-                if idx >= 0:
-                    self.dpdk_tx_cores_combo.setCurrentIndex(idx)
-                explanation = data.get("explanation") or f"Recommended: {rec}"
-                self.dpdk_tx_cores_hint.setText(explanation)
-            except Exception as _cb_exc:
-                logging.debug(
-                    f"[stream_dialog] recommend apply failed: {_cb_exc}"
-                )
+            failed = [port for port in ports if not answers[port].get("ok")]
+            if failed:
+                return hint.setText(f"No advice for {self._name_of(failed[0])}: "
+                                    f"{answers[failed[0]].get('error') or 'the server gave none'}")
+            most = max(int(one.get("recommended_tx_cores") or 1) for one in answers.values())
+            self._show_tx_cores(most)
+            if len(ports) == 1:
+                return hint.setText(answers[ports[0]].get("explanation") or f"Recommended: {most}")
+            on = [split_port(port)[0] for port in ports]
+            hint.setText(" ".join(
+                (f"TG {tg}: " if len(set(on)) > 1 else "")
+                + f"{on.count(tg)} port{'s need' if on.count(tg) > 1 else ' needs'} "
+                + f"{on.count(tg) * most} cores." for tg in dict.fromkeys(on)))
 
-        def _rec_err(msg):
-            try:
-                self.dpdk_tx_cores_hint.setText(
-                    f"Recommendation request failed: {msg}"
-                )
-            except Exception:
-                pass
-
-        self._stream_async_get(
-            url, on_ok=_rec_ok, on_err=_rec_err, timeout=3.0,
-        )
+        for port in ports:
+            pps = 0 if kind == "Line Rate" else max(
+                1, pps_of(kind, value, size, self._speed_of(port) or 0))
+            query = urlencode({"iface": self._name_of(port), "frame_size": size, "pps": pps})
+            self._stream_async_get(
+                f"{self._server_url(port)}/api/dpdk/recommend?{query}",
+                on_ok=lambda data, port=port: answered(port, data if isinstance(data, dict) else {}),
+                on_err=lambda why, port=port: answered(port, {"error": why}), timeout=3.0)
 
     def _show_dpdk_usage_guide(self):
         """Open the DPDK Workflow Guide. Same dialog used by the Help menu."""
         show_dpdk_usage_guide(self)
 
+    # ----------------------------- What the server makes of the values -----------------------------
+
+    def _connect_hints(self):
+        """The texts beside the values follow every change, once for all that
+        change together."""
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setSingleShot(True)
+        self._hint_timer.timeout.connect(self._refresh_hints)
+        for one in self.findChildren(QLineEdit):
+            one.textChanged.connect(self._hints_soon)
+        for one in self.findChildren(QComboBox):
+            one.currentIndexChanged.connect(self._hints_soon)
+        for one in self.findChildren(QAbstractButton):
+            one.toggled.connect(self._hints_soon)
+        self._refresh_hints()
+
+    def _hints_soon(self, _changed=None):
+        self._hint_timer.start(0)
+
+    @staticmethod
+    def _say(label, text, warns=False):
+        look = WARN_STYLE if warns else HINT_STYLE
+        if label.styleSheet() != look:
+            label.setStyleSheet(look)
+        label.setText(text)
+
+    @staticmethod
+    def _name_of(port):
+        return split_port(port)[1]
+
+    def _refresh_hints(self):
+        if not hasattr(self, "_hint_timer"):
+            return      # the window is not complete yet
+        stream, ports, rx = self.get_stream_details(), self.chosen_ports(), self.chosen_rx()
+        engine = stream["engine"]
+        if engine == "dpdk":
+            self._ask_about_dpdk(ports)
+        cannot, left_out = self._dpdk_says(stream)
+        held = [self._name_of(port) for port in ports if port in self._ports._with_dpdk]
+        self._say(self._engine_hint, *(
+            ("RDMA sends a test of its own: protocols, size and rate of this stream are not used.",)
+            if engine == "rdma" else
+            (f"DPDK has {these(held)}, so Scapy can't send there. Choose DPDK here, or unbind the "
+             "card.", True) if engine == "scapy" and held else
+            ("Scapy sends through the kernel, which is slow. Use DPDK for high rates.",)
+            if engine == "scapy" else
+            (f"This stream can't be sent on {these(held)}, because DPDK has the card. {cannot}.", True)
+            if cannot and held else
+            (f"Scapy sends this stream: {cannot}.", True) if cannot else
+            (f"DPDK does not send: {', '.join(left_out)}.", True) if left_out else
+            ("DPDK sends UDP over IPv4. Scapy sends the stream if DPDK cannot.",)))
+        self._refresh_dpdk_readiness_banner()
+
+        kind, value, size = self._rate()
+        by_dpdk = engine == "dpdk" and not cannot
+        if by_dpdk and kind == "Load (%)":
+            self._ask_for_speeds(ports)
+        self._say(self._rate_hint, *(
+            ("",) if engine == "rdma" or value is None else rate_text(
+                kind, value, size,
+                [(self._name_of(port), self._speed_of(port) if by_dpdk else self._speed_of(port) or 0)
+                 for port in ports], by_dpdk, not cannot)))
+        self._frame_hint.setText("" if engine == "rdma" else frame_text(stream, [
+            (self._name_of(port), int(port_in(self._servers(), port).get("mtu") or 0))
+            for port in ports + [rx] * (rx not in (SAME, PAIRS))]))
+        tcp, udp = (stream["protocol_data"][one] for one in ("tcp", "udp"))
+        self._tcp_hint.setText("The packets are sent one by one, without a TCP connection."
+                               + " Without a flag, SYN is sent." * (not tcp["tcp_flags"]))
+        source, destination = (str(udp[f"udp_{end}_port"]).strip().lstrip("0")
+                               for end in ("source", "destination"))
+        self._udp_hint.setText("" if source and destination else
+                               f"0: DPDK sends {source or 1234} > {destination or 4791}.")
+
+    def _rate(self):
+        """(rate type, its value, frame size), None for a value that is wrong.
+        The server counts with the fixed frame size, also for a mix of sizes."""
+        kind = self.rate_type_dropdown.currentText()
+        field = {"Packets Per Second (PPS)": self.stream_pps_rate, "Bit Rate": self.stream_bit_rate,
+                 "Load (%)": self.stream_load_percentage}.get(kind)
+        right = self.frame_type.currentText() != "Fixed" or self.frame_size.hasAcceptableInput()
+        size = int(self.frame_size.text()) if self.frame_size.hasAcceptableInput() else 64
+        value = 0 if field is None else int(field.text()) if field.hasAcceptableInput() else None
+        return kind, value if right else None, size
+
+    def _dpdk_says(self, stream):
+        """(why DPDK can't send this stream or None, what it would leave out),
+        from the rules of the server"""
+        known = filter(None, (self._dpdk_status.get(split_port(port)[0]) for port in self.chosen_ports()))
+        return (dpdk_compatibility_check(
+            stream, long_frames=all(one.get("tx_worker_long_frames") for one in known)),
+            dpdk_leaves_out(stream))
+
+    def _speed_of(self, port):
+        """In Mbit/s, 0 when nobody knows it, None when it is not known yet"""
+        speed = port_in(self._servers(), port).get("speed")
+        return speed if isinstance(speed, int) and speed > 0 else self._link_speeds.get(port)
+
+    def _ask_for_speeds(self, ports):
+        """The list has no speed for a card that DPDK has. Its server noted it."""
+        for port in ports:
+            if self._speed_of(port) is not None or port in self._link_speeds:
+                continue
+            self._link_speeds[port] = None
+
+            def answer(data, port=port):
+                self._link_speeds[port] = int(data.get("link_speed_mbps") or 0)
+                self._refresh_hints()
+            url = self._server_url(port)
+            if not url:
+                answer({})
+                continue
+            self._stream_async_get(f"{url}/api/dpdk/recommend?iface={self._name_of(port)}",
+                                   on_ok=answer, on_err=lambda _why, tell=answer: tell({}))
+
+    def _ask_about_dpdk(self, ports):
+        """What the servers of the TX ports say about DPDK, once for each."""
+        for port in ports:
+            tg = split_port(port)[0]
+            if tg in self._dpdk_status or tg in self._ports.offline or not self._server_url(port):
+                continue
+            self._dpdk_status[tg] = {}
+
+            def answer(data, tg=tg):
+                self._dpdk_status[tg] = data if isinstance(data, dict) else {}
+                self._refresh_hints()
+            self._stream_async_get(f"{self._server_url(port)}/api/dpdk/status", on_ok=answer, timeout=8.0)
+
     def _refresh_dpdk_readiness_banner(self):
-        """v0.3.11: surface a warning when the server's DPDK isn't
-        ready, so ticking 'Use DPDK' doesn't silently fall back to
-        Scapy at runtime.
-
-        Reads the cached chip state from the main window (no extra
-        HTTP). Banner stays hidden when the chip is green or
-        unavailable. Single-line nudge with a 'Make DPDK Ready'
-        link that opens the orchestrator dialog.
-        """
-        try:
-            mw = self.parent()
-            # Walk up to find the main window — dialog may be
-            # nested inside a tab or other widget.
-            while mw is not None and not hasattr(mw, "dpdk_chip"):
-                mw = mw.parent() if hasattr(mw, "parent") else None
-            chip = getattr(mw, "dpdk_chip", None) if mw else None
-            state = chip.state() if chip and hasattr(chip, "state") else "gray"
-            payload = (chip.last_payload()
-                       if chip and hasattr(chip, "last_payload") else {})
-        except Exception:
-            state, payload = "gray", {}
-
-        if state == "green":
-            # DPDK itself is complete. The card of this stream may still
-            # need more, and the dialog must not hide that.
-            from utils.dpdk_orchestrator import card_hint
-            hint = card_hint(payload) if payload else ""
-            if not hint:
-                self._dpdk_not_ready_banner.hide()
-                return
-            self._dpdk_not_ready_banner.setText(
-                f"<b>DPDK is installed</b> on the selected server. {hint} "
-                f"Without that, a stream on such a card falls back to "
-                f"Scapy.<br/>"
-                f"<a href='make-ready'>Open Setup DPDK…</a> to set up "
-                f"such a card."
-            )
-            self._dpdk_not_ready_banner.show()
-            return
-        if state == "gray":
-            # No server selected / poll failed — don't shout. The
-            # operator may genuinely not need DPDK on this stream.
-            self._dpdk_not_ready_banner.hide()
-            return
-
-        if state == "amber":
-            from utils.dpdk_orchestrator import missing_parts
-            missing = ", ".join(missing_parts(payload)) or "not known"
-            msg = (
-                f"<b>⚠ DPDK is partially set up</b> on the selected "
-                f"server. Missing: {missing}. Streams on its cards will "
-                f"fall back to Scapy.<br/>"
-                f"<a href='make-ready'>Open Setup DPDK…</a> to fix."
-            )
-        else:  # red
-            msg = (
-                "<b>⛔ DPDK is not usable</b> on the selected server "
-                "(libdpdk or tx_worker missing). A stream with 'Use DPDK' "
-                "is sent by Scapy instead, which is slower.<br/>"
-                "<a href='make-ready'>Open Setup DPDK…</a> to fix."
-            )
-        self._dpdk_not_ready_banner.setText(msg)
-        self._dpdk_not_ready_banner.show()
+        """The yellow lines: what DPDK needs on the servers of the TX ports."""
+        lines = []
+        for tg, status in self._dpdk_status.items():
+            its_ports = [self._name_of(port) for port in self.chosen_ports() if split_port(port)[0] == tg]
+            text = status and its_ports and dpdk_warning(
+                status, f"TG {tg}, the server of {these(its_ports)}")
+            if text:
+                lines.append(f"{text} <a href='make-ready:{tg}'>Open Setup DPDK…</a>")
+        self._dpdk_not_ready_banner.setText("<br/>".join(lines))
+        self._dpdk_not_ready_banner.setVisible(bool(lines))
 
     def _on_dpdk_make_ready_link(self, href: str):
-        """Bridge the banner's 'Make DPDK Ready' link to the
-        orchestrator dialog. Resolves the main window the same way
-        the banner builder does — if anything's missing, silently
-        no-op (the operator can still use Tools→DPDK manually)."""
-        if href != "make-ready":
-            return
-        try:
-            mw = self.parent()
-            while mw is not None and not hasattr(mw, "show_dpdk_make_ready_dialog"):
-                mw = mw.parent() if hasattr(mw, "parent") else None
-            if mw is not None:
-                mw.show_dpdk_make_ready_dialog()
-        except Exception:
-            pass
+        """Setup DPDK for the server of the line, which need not be the one
+        that is selected in the main window."""
+        from widgets.dpdk_make_ready_dialog import MakeDpdkReadyDialog
+        tg = href.partition(":")[2]
+        port = next(port for port in self.chosen_ports() if split_port(port)[0] == tg)
+        server = next(one for one in self._servers() if str(one.get("tg_id")) == tg)
+        MakeDpdkReadyDialog(self._server_url(port), management_iface=server.get("management_iface"),
+                            selected_iface=self._name_of(port), parent=self).exec_()
+        self._dpdk_status.pop(tg, None)
+        self._refresh_hints()
 
     def build_rate_control(self) -> dict:
         """Return a normalized rate control dict for the server/client logic."""
@@ -6299,6 +6358,8 @@ class AddStreamDialog(QDialog):
         self._put_choice(grid, 1, "Duration", self.duration_mode_dropdown,
                          {"Seconds": ("Seconds", self.stream_duration_field)},
                          "Continuous: until you stop the stream.\nSeconds: it stops by itself.")
+        self._rate_hint = self._hint()
+        grid.addWidget(self._rate_hint, 2, 0, 1, 5)
         layout.addWidget(group)
         layout.addStretch(1)
 
@@ -6381,9 +6442,11 @@ class AddStreamDialog(QDialog):
         to, unit = QLabel("to"), QLabel("bytes")
         # The parts that utils/generic.py sends.
         mix = QLabel("58 % 64, 33 % 576 and 9 % 1518 bytes")
+        self._frame_hint = StatusLine()
+        self._frame_hint.setStyleSheet(HINT_STYLE)
         for one in (self.frame_type, self.frame_size, self.frame_min, to, self.frame_max, unit, mix):
             row.addWidget(one)
-        row.addStretch(1)
+        row.addWidget(self._frame_hint, 1)
         self.protocol_tab_layout.addWidget(group)
 
         def show_used(kind):
@@ -7236,9 +7299,8 @@ class AddStreamDialog(QDialog):
         grid.addWidget(self.override_checksum_checkbox, 5, 1)
         grid.addWidget(self.tcp_checksum_field, 5, 4)
 
-        hint = self._hint()
-        hint.setText("The packets are sent one by one, without a TCP connection.")
-        grid.addWidget(hint, 6, 0, 1, 5)
+        self._tcp_hint = self._hint()
+        grid.addWidget(self._tcp_hint, 6, 0, 1, 5)
         return self.tcp_group
 
     # The source port 0 stands for: as it is.
@@ -7315,6 +7377,8 @@ class AddStreamDialog(QDialog):
         solicit = self._hint()
         solicit.setText("A DHCPv6 Solicit is sent. There is nothing more to set.")
         grid.addWidget(solicit, 4, 0, 1, 5)
+        self._udp_hint = self._hint()
+        grid.addWidget(self._udp_hint, 5, 0, 1, 5)
 
         def is_dhcp():
             return self.udp_preset_combo.currentText().startswith(("BOOTP", "DHCP"))
@@ -7614,11 +7678,7 @@ class AddStreamDialog(QDialog):
             self.dpdk_enable_checkbox.blockSignals(blocker)
         self.dpdk_params_group.setVisible(engine == "dpdk")
         self.rdma_params_group.setVisible(engine == "rdma")
-        self._engine_hint.setText({
-            "scapy": "Scapy sends through the kernel, which is slow. Use DPDK for high rates.",
-            "dpdk": "DPDK sends UDP over IPv4. Scapy sends the stream if DPDK cannot.",
-            "rdma": "RDMA sends a test of its own: protocols, size and rate of this stream are not used.",
-        }[engine])
+        self._refresh_hints()
         # v0.5.110: MAC-mismatch chip is engine-conditional —
         # only DPDK shows it (Scapy goes through AF_PACKET which
         # the kernel rewrites). Recheck whenever the engine flips.
@@ -7717,6 +7777,12 @@ class AddStreamDialog(QDialog):
                 )
 
         l3 = self._selected_l3() if hasattr(self, "_selected_l3") else "None"
+
+        if self.engine_combo.currentData() == "dpdk":
+            cannot, left_out = self._dpdk_says(self.get_stream_details())
+            if left_out and not cannot:
+                problems.append(f"DPDK does not send: {', '.join(left_out)}. "
+                                "Choose Scapy on the tab Engine if you need it.")
 
         # A PCAP file or RDMA sends something else than these protocols.
         if l3 == "None" and not self.enable_pcap_checkbox.isChecked() \
@@ -8093,19 +8159,10 @@ class AddStreamDialog(QDialog):
                     self.rdma_bidir_check.setChecked(bool(rdma_cfg.get("bidirectional", False)))
             # Trigger group show/hide based on restored engine.
             self._on_engine_combo_changed(self.engine_combo.currentIndex())
-        if hasattr(self, "dpdk_multi_instance_checkbox"):
-            self.dpdk_multi_instance_checkbox.setChecked(
-                bool(stream_data.get("dpdk_multi_instance", False))
-            )
-        if hasattr(self, "dpdk_tx_cores_combo"):
-            try:
-                want = int(stream_data.get("dpdk_tx_cores") or 1)
-            except (TypeError, ValueError):
-                want = 1
-            box = self.dpdk_tx_cores_combo
-            if box.findData(want) < 0:      # from the API, for example
-                box.insertItem(sum(box.itemData(n) < want for n in range(box.count())), str(want), want)
-            box.setCurrentIndex(box.findData(want))
+        try:
+            self._show_tx_cores(int(stream_data.get("dpdk_tx_cores") or 0))
+        except (TypeError, ValueError):
+            self._show_tx_cores(0)
 
         if hasattr(self, "enable_timestamps_checkbox"):
             self.enable_timestamps_checkbox.setChecked(
@@ -9191,8 +9248,7 @@ class AddStreamDialog(QDialog):
             ) or "scapy",
             "rdma": rdma_cfg,
             "dpdk_enable": bool(engine == "dpdk"),
-            "dpdk_multi_instance": bool(getattr(self, "dpdk_multi_instance_checkbox", None) and self.dpdk_multi_instance_checkbox.isChecked()),
-            "dpdk_tx_cores": int(self.dpdk_tx_cores_combo.currentData() or 1) if hasattr(self, "dpdk_tx_cores_combo") else 1,
+            "dpdk_multi_instance": bool(self.stream_data.get("dpdk_multi_instance")),
             "enable_timestamps": bool(getattr(self, "enable_timestamps_checkbox", None) and self.enable_timestamps_checkbox.isChecked()),
             "frame_type": frame_type,
             "frame_min": frame_min,
@@ -9241,6 +9297,8 @@ class AddStreamDialog(QDialog):
             "dpdk_enable": stream_details["dpdk_enable"],
             "pcap_stream": pcap_stream,  # keep here too for backward-compat populate
         }
+        if self.dpdk_tx_cores_combo.currentData():      # without it the server chooses
+            stream_details["dpdk_tx_cores"] = self.dpdk_tx_cores_combo.currentData()
 
         return stream_details
 
@@ -9254,12 +9312,9 @@ class AddStreamDialog(QDialog):
         # Show engine selection
         engine_label = "DPDK (tx_worker)" if stream_data.get("dpdk_enable") else "Scapy / Kernel"
         if stream_data.get("dpdk_enable"):
-            try:
-                tx_cores = int(stream_data.get("dpdk_tx_cores") or 1)
-            except (TypeError, ValueError):
-                tx_cores = 1
-            if tx_cores > 1:
-                engine_label = f"DPDK (tx_worker) — {tx_cores} TX queues"
+            tx_cores = str(stream_data.get("dpdk_tx_cores") or "automatic")
+            if tx_cores != "1":
+                engine_label = f"DPDK (tx_worker) — TX queues: {tx_cores}"
         engine_item = QTreeWidgetItem(["Engine", engine_label])
         self.packet_tree.addTopLevelItem(engine_item)
 

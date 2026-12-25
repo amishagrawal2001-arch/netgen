@@ -1468,6 +1468,8 @@ class TrafficGenClientStreamControl:
         for k, v in original_ps.items():
             if k not in updated["protocol_selection"]:
                 updated["protocol_selection"][k] = v
+        if "dpdk_tx_cores" not in edited:       # automatic: it must not come back
+            updated["protocol_selection"].pop("dpdk_tx_cores", None)
 
         # Start looks for the PCAP file at the top level.
         if "pcap_stream" in edited:

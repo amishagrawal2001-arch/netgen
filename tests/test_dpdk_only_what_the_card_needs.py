@@ -550,18 +550,11 @@ def test_the_chip_goes_by_the_cards_too():
     (with_cards(INSTALLED, INTEL), "Missing: IOMMU"),
     (with_cards(NO_MEMORY, NVIDIA), "Missing: reserved memory"),
 ])
-def test_the_stream_window_says_what_a_card_still_needs(qapp, status, shown):
-    from widgets.dpdk_readiness_chip import DpdkReadinessChip
-    from widgets.stream_dialog import AddStreamDialog
-    chip = DpdkReadinessChip(lambda: None, poll_interval_ms=0)
-    chip._apply(status)
-    banner = QLabel()
-    main = types.SimpleNamespace(dpdk_chip=chip)
-    AddStreamDialog._refresh_dpdk_readiness_banner(types.SimpleNamespace(
-        parent=lambda: main, _dpdk_not_ready_banner=banner))
-    assert banner.isHidden() is (shown is None)
-    assert (shown or "") in banner.text()
-    chip.stop()
+def test_the_stream_window_says_what_a_card_still_needs(status, shown):
+    from widgets.stream_dialog import dpdk_warning
+    said = dpdk_warning(status, "TG 1")
+    assert bool(said) is (shown is not None)
+    assert not said or shown in said.replace("</b>", "") and "on TG 1" in said
 
 
 def test_the_status_text_warns_only_when_a_card_needs_it():

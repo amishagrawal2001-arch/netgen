@@ -1613,27 +1613,21 @@ def calculate_interval(rate_type, stream_data, default_size=64):
                 ps.get("frame_size"),
                 default=default_size,
             )
-            if _speed_mbps > 0:
-                _l1_bytes = max(60, int(_frame_size)) + 20  # preamble + IFG
-                _line_pps = max(1, (_speed_mbps * 1_000_000) // (_l1_bytes * 8))
-                pps = int((_line_pps * load) / 100)
-                logging.info(
-                    f"[Rate] Load %% mode: iface={_iface_for_speed} "
-                    f"speed={_speed_mbps}Mbps frame_size={_frame_size} "
-                    f"load={load}%% → line_pps={_line_pps:,} → pps={pps:,}"
-                )
-            else:
-                # Iface speed unknown — fall back to the pre-fix 1 GbE
-                # baseline with a corrected magnitude (1.488 Mpps @
-                # 64 B, ≈ 14 880 pps per 1%). Log a WARNING so the
-                # operator sees the fallback.
-                pps = int(14_880 * load)
+            if _speed_mbps <= 0:
+                # The window says the same beside the rate.
+                _speed_mbps = 1000
                 logging.warning(
-                    f"[Rate] Load %% could not read link speed for "
-                    f"iface={_iface_for_speed!r} — falling back to 1 GbE "
-                    f"baseline. Resolved pps={pps:,}. Set the interface "
-                    f"correctly OR pass explicit PPS/Mbps for accuracy."
+                    f"[Rate] Load %: the speed of {_iface_for_speed!r} is not "
+                    f"known, 1 Gbit/s is assumed. Use PPS or Bit Rate."
                 )
+            _l1_bytes = max(60, int(_frame_size)) + 20  # preamble + IFG
+            _line_pps = max(1, (_speed_mbps * 1_000_000) // (_l1_bytes * 8))
+            pps = int((_line_pps * load) / 100)
+            logging.info(
+                f"[Rate] Load % mode: iface={_iface_for_speed} "
+                f"speed={_speed_mbps}Mbps frame_size={_frame_size} "
+                f"load={load}% → line_pps={_line_pps:,} → pps={pps:,}"
+            )
 
         elif rt == "Line Rate":
             pps = None

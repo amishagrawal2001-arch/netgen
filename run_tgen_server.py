@@ -2454,12 +2454,14 @@ def stream_stats():
                 or protocol_selection.get("dpdk_enable")
                 or str(stream_data.get("engine") or "").strip().lower() == "dpdk"
             )
-            try:
-                dpdk_tx_cores = int(stream_data.get("dpdk_tx_cores") or 1)
-                if dpdk_tx_cores < 1:
-                    dpdk_tx_cores = 1
-            except (ValueError, TypeError):
-                dpdk_tx_cores = 1
+            dpdk_tx_cores = 1
+            if dpdk_enable:
+                from utils.dpdk_tx_worker import resolve_actual_tx_cores
+                try:        # the stream does not say it when it is automatic
+                    dpdk_tx_cores, _ = resolve_actual_tx_cores(
+                        stream_data, stream.get("interface"))
+                except ValueError:
+                    pass
 
             # Whether this stream was launched with --enable-timestamps so
             # tx_worker embeds the 16-byte NLAT header at the start of each

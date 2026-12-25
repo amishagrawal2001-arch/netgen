@@ -91,10 +91,12 @@ def test_an_arp_request_goes_to_all(on_wire, typed, sent):      # noqa: F811
 
 
 def test_half_the_load_when_nobody_knows_the_speed():
-    """1 Gbit/s is assumed, and 1 % of it was sent as 1 / 10000."""
-    interval, batch = gen.calculate_interval("Load (%)", {
-        "stream_load_percentage": "50", "interface": "none0"})
-    assert batch / interval == pytest.approx(744_000)
+    """1 Gbit/s is assumed, and 1 % of it was sent as 1 / 10000. With longer
+    frames it was too much then."""
+    for size, pps in ((64, 744_047), (1500, 41_118)):
+        interval, batch = gen.calculate_interval("Load (%)", {
+            "stream_load_percentage": "50", "interface": "none0", "frame_size": size})
+        assert batch / interval == pytest.approx(pps)
 
 
 # ---- Start ----
@@ -193,3 +195,15 @@ def test_a_tx_worker_that_could_not_begin(
         assert told["runtime_engine"] == "scapy" and told["last_error"] is None
     else:
         assert "Give the card back" in told["last_error"]
+
+
+@pytest.mark.parametrize("rate, cores, shown", [
+    ("Line Rate", {}, 16), ("Line Rate", {"dpdk_tx_cores": 1}, 1),
+    ("Packets Per Second (PPS)", {}, 1), ("Packets Per Second (PPS)", {"dpdk_tx_cores": 4}, 4)])
+def test_the_statistics_say_how_many_cores_send(api, rate, cores, shown):   # noqa: F811
+    """They said 1 for a stream that left the number to the server."""
+    api.lab.card("ngt0", "0000:01:00.0")
+    code, said = api.start(flow_tracking_enabled=False, stream_rate_type=rate, frame_size=64, **cores)
+    assert code == 200, said
+    assert api.row()["dpdk_tx_cores"] == shown
+    api.stop()

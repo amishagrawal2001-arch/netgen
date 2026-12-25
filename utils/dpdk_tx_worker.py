@@ -976,7 +976,7 @@ def run_stream(
                 LOG.error("[dpdk] This is a known issue with some Broadcom NICs (vendor 14e4)")
                 LOG.error("[dpdk] The error 'Failed to allocate stats cache table' indicates a firmware/driver issue.")
                 LOG.error("[dpdk] Automatically falling back to Scapy backend...")
-                LOG.error("[dpdk] Note: To permanently use Scapy, uncheck 'Use DPDK' in the stream configuration")
+                LOG.error("[dpdk] Note: To permanently use Scapy, choose 'Send with: Scapy' in the stream")
     else:
         LOG.info("[dpdk] stream '%s' (id=%s) finished successfully, rc=%s", stream_name, stream_id, rc)
     

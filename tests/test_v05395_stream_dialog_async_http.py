@@ -78,13 +78,12 @@ def test_helper_pins_worker_and_strips_meta_status():
 
 def test_l1_marker_and_worker_use():
     src = _read("widgets/stream_dialog.py")
-    assert "v0.5.395 (audit dialogs L1)" in src
-    _idx = src.index("v0.5.395 (audit dialogs L1)")
-    body = src[_idx:_idx + 3000]
+    _idx = src.index("def _recommend_tx_cores")
+    body = src[_idx:src.index("\n    def ", _idx)]
     assert "urlencode" in body
     assert "self._stream_async_get(" in body
-    assert "_rec_ok" in body
-    assert "_rec_err" in body
+    assert "on_ok=" in body
+    assert "on_err=" in body
 
 
 def test_l1_no_lingering_sync_get_in_recommend_body():

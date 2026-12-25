@@ -95,17 +95,19 @@ def for_server(stream, tx):
 
 # --------------------------------------------------------------- MAC addresses
 
-def mac_in(servers, port):
-    """The MAC of a port in the lists that the client has from its servers,
-    "" when it is not there"""
+def port_in(servers, port):
+    """What the client knows about a port from the lists of its servers: MAC,
+    MTU, speed ... {} when it is not there"""
     tg, name = split_port(port)
-    for server in servers or ():
-        if str(server.get("tg_id", "0")) == tg:
-            for one in server.get("interfaces") or ():
-                if isinstance(one, dict) and one.get("name") == name:
-                    mac = str(one.get("mac_address") or "").strip().lower()
-                    return "" if mac == NO_MAC else mac
-    return ""
+    return next((one for server in servers or () if str(server.get("tg_id", "0")) == tg
+                 for one in server.get("interfaces") or ()
+                 if isinstance(one, dict) and one.get("name") == name), {})
+
+
+def mac_in(servers, port):
+    """Its MAC, "" when nobody knows it"""
+    mac = str(port_in(servers, port).get("mac_address") or "").strip().lower()
+    return "" if mac == NO_MAC else mac
 
 
 def _number(text, least=1):
