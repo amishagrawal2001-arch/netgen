@@ -57,10 +57,10 @@ def test_kk1_marker_present():
 
 
 def _handler_body(src: str) -> str:
-    """Slice from `def clear_all_devices_on_server` to the next
-    top-of-class method definition (`\\n    def `) after the signature
-    — scan forward past the signature line itself."""
-    _idx = src.index("def clear_all_devices_on_server")
+    """Slice from `def _confirm_clear_all_devices` (the half of the handler
+    that clears) to the next top-of-class method definition (`\\n    def `)
+    after the signature — scan forward past the signature line itself."""
+    _idx = src.index("def _confirm_clear_all_devices")
     # Skip past the signature line.
     _after_sig = src.index("\n", _idx) + 1
     _next = src.find("\n    def ", _after_sig)
@@ -71,7 +71,7 @@ def _handler_body(src: str) -> str:
 
 def test_kk1_worker_class_defined_inside_handler():
     """`_ClearAllWorker(QThread)` must be defined inside
-    `clear_all_devices_on_server` and emit a `done` signal."""
+    `_confirm_clear_all_devices` and emit a `done` signal."""
     body = _handler_body(_read("traffic_client/main.py"))
     assert "class _ClearAllWorker(QThread):" in body
     assert "done = pyqtSignal(" in body
@@ -93,6 +93,7 @@ def test_kk1_sync_post_removed_from_live_code():
     assert "requests.post(" not in _live, (
         "sync requests.post still runs before the worker — UI will still freeze"
     )
+    assert "requests.get(" not in _live, "the count is asked for in a thread too"
 
 
 def test_kk1_worker_posts_to_clear_all_endpoint():

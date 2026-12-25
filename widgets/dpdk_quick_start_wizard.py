@@ -51,6 +51,17 @@ def _api_worker():
     return _DpdkApiWorker
 
 
+def _forget(workers: List) -> None:
+    """Their answers have no place to go any more. The threads end by
+    themselves. They never belong to a page: closing the wizard would destroy
+    one that still runs, and Qt ends the client for that."""
+    for w in workers:
+        try:
+            w.done.disconnect()
+        except TypeError:
+            pass            # nothing connected any more
+
+
 # ─────────────────────────────────── pages
 
 class _WelcomePage(QWizardPage):
@@ -112,6 +123,7 @@ class _SurveyPage(QWizardPage):
         self._server_url = server_url.rstrip("/")
         self._mgmt_iface = management_iface
         self._status_data = None
+        self._workers: List = []
 
         v = QVBoxLayout(self)
         self._summary = QLabel("Fetching DPDK status…")
@@ -129,6 +141,7 @@ class _SurveyPage(QWizardPage):
     def initializePage(self):
         """Kick the fetch when the page is shown. QWizard reuses
         pages so we re-fetch on every back→next round-trip."""
+        self._stop()
         self._list.clear()
         self._status_data = None
         self._summary.setText("Fetching DPDK status…")
@@ -138,9 +151,17 @@ class _SurveyPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/status",
             timeout=10,
         )
-        w.setParent(self)
         w.done.connect(self._on_status)
+        self._workers.append(w)
         w.start()
+
+    def cleanupPage(self):
+        self._stop()
+        super().cleanupPage()
+
+    def _stop(self, *_result) -> None:
+        """Back or closed."""
+        _forget(self._workers)
 
     def _on_status(self, data, err):
         error = status_error(data, err)
@@ -159,11 +180,11 @@ class _SurveyPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/interfaces",
             timeout=15,
         )
-        w.setParent(self)
         w.done.connect(
             lambda cards, cards_err, status=data:
                 self._on_cards(status, cards, cards_err)
         )
+        self._workers.append(w)
         w.start()
 
     def _on_cards(self, data, cards_data, err):
@@ -515,7 +536,6 @@ class _RunPage(QWizardPage):
             json=action.body,
             timeout=timeout,
         )
-        w.setParent(self)
         w.done.connect(self._on_step_done)
         self._workers.append(w)
         w.start()
@@ -571,11 +591,7 @@ class _RunPage(QWizardPage):
     def _stop(self, *_result) -> None:
         """Back or closed: nothing more may run or open a window."""
         self._stop_waiting()
-        for w in self._workers:
-            try:
-                w.done.disconnect()
-            except TypeError:
-                pass            # nothing connected any more
+        _forget(self._workers)
 
     def _stop_waiting(self) -> None:
         timer = getattr(self, "_install_timer", None)
@@ -590,7 +606,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/admin/install_dpdk/log",
             timeout=10,
         )
-        w.setParent(self)
         w.done.connect(self._on_install_answer)
         self._workers.append(w)
         w.start()
@@ -650,7 +665,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/interfaces",
             timeout=15,
         )
-        w.setParent(self)
         w.done.connect(self._on_interfaces_for_bind)
         self._workers.append(w)
         w.start()
@@ -676,7 +690,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/admin/bind_history",
             timeout=5,
         )
-        w.setParent(self)
         w.done.connect(
             lambda hist_data, hist_err, ifaces=interfaces:
                 self._on_history_for_bind(ifaces, hist_data, hist_err)
@@ -849,7 +862,6 @@ class _RunPage(QWizardPage):
             json=action.body,
             timeout=60,
         )
-        w.setParent(self)
         w.done.connect(self._on_bind_done)
         self._workers.append(w)
         w.start()
@@ -880,7 +892,6 @@ class _RunPage(QWizardPage):
             url=f"{self._server_url}/api/dpdk/status",
             timeout=15,
         )
-        w.setParent(self)
         w.done.connect(self._on_final_status)
         self._workers.append(w)
         w.start()
@@ -984,7 +995,9 @@ class DpdkQuickStartWizard(QWizard):
         self.setWindowModality(Qt.ApplicationModal)
 
         self.addPage(_WelcomePage(server_url))
-        self.addPage(_SurveyPage(server_url, management_iface))
+        survey_page = _SurveyPage(server_url, management_iface)
+        self.addPage(survey_page)
+        self.finished.connect(survey_page._stop)
         self.addPage(_PlanPage(server_url, management_iface))
         run_page = _RunPage(server_url, management_iface)
         self.addPage(run_page)

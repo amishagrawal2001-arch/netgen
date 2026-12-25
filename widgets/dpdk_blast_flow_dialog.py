@@ -542,7 +542,6 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
             json=payload,
             timeout=30,
         )
-        w.setParent(self)
         w.done.connect(self._on_blast_started)
         self._starting = w
         self._workers.append(w)
@@ -616,7 +615,6 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
             url=f"{self._server_url}/api/streams/stats?status=Running",
             timeout=5,
         )
-        w.setParent(self)
         w.done.connect(self._on_stream_stats)
         self._workers.append(w)
         w.start()
@@ -754,7 +752,6 @@ class DpdkBlastFlowDialog(MakeDpdkReadyDialog):
             json=payload,
             timeout=15,
         )
-        w.setParent(self)
         w.done.connect(self._on_blast_stopped)
         self._workers.append(w)
         w.start()

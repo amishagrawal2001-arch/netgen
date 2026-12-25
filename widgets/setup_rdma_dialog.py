@@ -25,6 +25,8 @@ from PyQt5.QtWidgets import (
     QTextEdit, QVBoxLayout,
 )
 
+from traffic_client.dpdk_menu_actions import _DpdkApiWorker, short_error
+from utils.dpdk_orchestrator import install_error
 from utils.server_errors import body_reason, response_reason
 
 
@@ -34,8 +36,8 @@ class _InstallRdmaWorker(QThread):
     started_ok = pyqtSignal(dict)        # success body
     failed = pyqtSignal(str)             # error string
 
-    def __init__(self, server_url: str, parent=None):
-        super().__init__(parent)
+    def __init__(self, server_url: str):
+        super().__init__()
         self.server_url = server_url.rstrip("/")
 
     def run(self) -> None:
@@ -86,6 +88,9 @@ class SetupRdmaDialog(QDialog):
         self.resize(820, 560)
 
         self._worker = None
+        self._log_worker = None     # the request for the log that runs
+        self._log_errors = 0        # how many in a row brought no log
+        self._following = ""        # the status line while the install runs
         self._poll_timer = None
         self._install_finished = False
 
@@ -126,6 +131,7 @@ class SetupRdmaDialog(QDialog):
         v.addWidget(self.progress)
 
         self.status_label = QLabel("Ready to install.")
+        self.status_label.setWordWrap(True)
         v.addWidget(self.status_label)
 
         self.log_view = QTextEdit()
@@ -160,22 +166,29 @@ class SetupRdmaDialog(QDialog):
         self.status_label.setText("POSTing /api/admin/install_rdma...")
         self.log_view.clear()
 
-        self._worker = _InstallRdmaWorker(self.server_url, parent=self)
+        # Never a child of the window: closing it would destroy a thread that
+        # still runs, and Qt ends the client for that.
+        self._worker = _InstallRdmaWorker(self.server_url)
         self._worker.started_ok.connect(self._on_install_started)
-        self._worker.failed.connect(self._on_install_failed)
+        # Through a function, which keeps the window: a refusal is told also
+        # when it is closed by then.
+        self._worker.failed.connect(lambda err: self._on_install_failed(err))
         self._worker.start()
 
     def _on_install_started(self, body: dict) -> None:
+        self._worker = None
         already = body.get("already_running")
         log_path = body.get("log_path", "")
         if already:
-            self.status_label.setText(
+            self._following = (
                 f"RDMA install already running on server. Tailing existing log {log_path}..."
             )
         else:
-            self.status_label.setText(
+            self._following = (
                 f"install_rdma.sh started (pid {body.get('pid')}). Tailing log..."
             )
+        self.status_label.setText(self._following)
+        self._log_errors = 0
         # Start polling /api/admin/install_rdma/log every 2 s.
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2000)
@@ -184,27 +197,38 @@ class SetupRdmaDialog(QDialog):
         self._poll_log()
 
     def _on_install_failed(self, err: str) -> None:
+        self._worker = None
         self.progress.setVisible(False)
         self.install_btn.setEnabled(True)
         self.status_label.setText(f"Install failed to start: {err}")
-        QMessageBox.warning(self, "Setup RDMA", f"Failed to start install:\n\n{err}")
+        QMessageBox.warning(self if self.isVisible() else self.parent(),
+                            "Setup RDMA", f"Failed to start install:\n\n{err}")
 
     def _poll_log(self) -> None:
-        try:
-            import requests
-        except Exception:
+        """Ask for the log in a thread, one request at a time."""
+        if self._log_worker is not None:
             return
-        try:
-            r = requests.get(
-                f"{self.server_url}/api/admin/install_rdma/log",
-                timeout=8,
-            )
-            if r.status_code != 200:
-                return
-            body = r.json()
-        except Exception:
-            # Transient — server may be busy. Try again next tick.
+        self._log_worker = _DpdkApiWorker(
+            "GET", f"{self.server_url}/api/admin/install_rdma/log", timeout=8)
+        self._log_worker.done.connect(self._on_log)
+        self._log_worker.start()
+
+    def _on_log(self, body, err) -> None:
+        self._log_worker = None
+        error = short_error(err)
+        if not error and install_error(body):
+            error = body_reason(body, body["_status_code"])
+        if error or "running" not in body:
+            # The server may only be busy. Ask again at the next tick.
+            self._log_errors += 1
+            if self._log_errors >= 3:
+                self.status_label.setText(
+                    f"No log from {self._short_host()}: "
+                    f"{(error or 'the answer is no log').rstrip('.')}. The "
+                    f"install may still be running there. Asking again...")
             return
+        self.status_label.setText(self._following)
+        self._log_errors = 0
 
         log_text = body.get("log", "")
         # Re-render the whole log each tick — it's small (<10 KB
@@ -235,12 +259,16 @@ class SetupRdmaDialog(QDialog):
                 )
                 self.install_btn.setEnabled(True)
 
-    def reject(self) -> None:  # type: ignore[override]
-        # Don't kill the in-flight install — let it finish on the
-        # server. Just stop polling and close.
+    def done(self, result) -> None:
+        """Closed. The install goes on on the server, only the log is not
+        followed any more. The threads end by themselves."""
         if self._poll_timer:
             self._poll_timer.stop()
-        if self._worker and self._worker.isRunning():
-            self._worker.quit()
-            self._worker.wait(1500)
-        super().reject()
+        for signal in (self._worker and self._worker.started_ok,
+                       self._log_worker and self._log_worker.done):
+            try:
+                if signal:
+                    signal.disconnect()
+            except TypeError:
+                pass            # nothing connected any more
+        super().done(result)

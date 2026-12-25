@@ -168,28 +168,17 @@ def test_selection_handler_kicks_chip_refresh():
     )
 
 
-def test_stop_waits_for_in_flight_worker_in_source():
-    """The chip.stop() method must call wait() on the in-flight
-    worker, OR the Qt QThread destructor aborts with "QThread
-    destroyed while still running" when the chip is torn down.
-    Pin the wait() call in source so a refactor doesn't drop it."""
+def test_a_running_request_does_not_belong_to_the_chip():
+    """A thread that is a child of the chip and still runs when the chip is
+    torn down makes Qt abort with "QThread destroyed while still running".
+    So it has no parent and is held by utils.qthread_keepalive, and nothing
+    has to wait for it. tests/test_ui_setup_closing.py tears a chip down."""
     src = _CHIP.read_text()
-    m = re.search(
-        r"def stop\(self\)[\s\S]+?(?=\n    def |\nclass )",
-        src,
-    )
-    assert m, "stop() body not found"
-    body = m.group(0)
-    # Must reference _fetch_in_flight (so it knows there's a worker)
-    assert "_fetch_in_flight" in body, (
-        "stop() doesn't check _fetch_in_flight — won't wait for "
-        "in-flight worker, will abort on QThread cleanup."
-    )
-    # And must call wait() with a numeric bound
-    assert re.search(r"\.wait\(\d+\)", body), (
-        "stop() doesn't call worker.wait(<ms>) — the QThread will "
-        "be torn down mid-fetch on shutdown."
-    )
+    assert re.search(r"_DpdkStatusFetchThread\(full_url\)\s+keep\(thread\)", src)
+    assert "deleteLater" not in src
+    stop = re.search(r"def stop\(self\)[\s\S]+?(?=\n    def |\nclass )", src)
+    assert stop, "stop() body not found"
+    assert ".wait(" not in stop.group(0), "stop() freezes the window"
 
 
 # NOTE on runtime timing/dedup tests: an earlier draft included two
@@ -199,6 +188,6 @@ def test_stop_waits_for_in_flight_worker_in_source():
 # QThread cleanup ordering between tests — unrelated to the actual
 # fix. The static source checks above (refresh defaults to async,
 # no requests.get in async path, dedup guard + worker class
-# present, stop() waits the worker) pin the contract robustly.
+# present, the worker has no parent) pin the contract robustly.
 # A live timing test belongs in a separate slow-marked suite if
 # we ever want one.

@@ -1154,19 +1154,15 @@ class TrafficGeneratorClient(
             logger.error(f"[RETRY WORKERS ERROR] Traceback: {traceback.format_exc()}")
 
     def _check_initial_server_status(self):
-        """Check initial server status and enable menu if servers are offline."""
+        """Enable the menu entry for offline servers only when there are some.
+        Called at the start and with each answer to its questions."""
         try:
             # print("[INITIAL STATUS CHECK] Checking initial server status...")
             offline_servers = [s for s in self.server_interfaces if s.get("online") is False]
             # print(f"[INITIAL STATUS CHECK] Found {len(offline_servers)} offline servers")
             
-            if offline_servers:
-                # print("[INITIAL STATUS CHECK] Enabling 'Make Server Online' menu")
-                if hasattr(self, 'make_server_online_action'):
-                    self.make_server_online_action.setEnabled(True)
-            else:
-                # print("[INITIAL STATUS CHECK] All servers online, menu remains disabled")
-                pass
+            if hasattr(self, 'make_server_online_action'):
+                self.make_server_online_action.setEnabled(bool(offline_servers))
         except Exception as e:
             logger.error(f"[INITIAL STATUS CHECK ERROR] Error checking initial status: {e}")
 
@@ -1983,11 +1979,7 @@ class TrafficGeneratorClient(
         of the v0.5.401 R-slice pattern (menu_actions.py) and v0.5.374
         E1 (DHCP restart async).
         """
-        from PyQt5.QtWidgets import (
-            QMessageBox, QInputDialog, QProgressDialog,
-        )
-        from PyQt5.QtCore import Qt, QThread, pyqtSignal
-        import requests
+        from PyQt5.QtWidgets import QMessageBox
 
         server_url = None
         try:
@@ -2005,15 +1997,24 @@ class TrafficGeneratorClient(
             return
 
         # Peek at count so the confirmation names a number.
-        count = None
-        try:
-            r = requests.get(
-                f"{server_url}/api/device/database/devices", timeout=5
-            )
-            if r.status_code == 200:
-                count = int(r.json().get("count") or 0)
-        except Exception:
+        def ask(data, err):
             count = None
+            if not err and data["_status_code"] == 200 and "count" in data:
+                count = int(data["count"] or 0)
+            self._confirm_clear_all_devices(server_url, count)
+
+        self._ask_server("Clear all devices", f"Counting the devices on {server_url}...",
+                         "GET", f"{server_url}/api/device/database/devices", ask,
+                         timeout=5)
+
+    def _confirm_clear_all_devices(self, server_url, count):
+        """The second half of Clear All Devices. ``count`` is None when the
+        server did not tell it."""
+        from PyQt5.QtWidgets import (
+            QMessageBox, QInputDialog, QProgressDialog,
+        )
+        from PyQt5.QtCore import Qt, QThread, pyqtSignal
+        import requests
 
         prompt = (
             f"This will remove <b>{count}</b> device(s) on "
@@ -2045,8 +2046,8 @@ class TrafficGeneratorClient(
             # (ok, http_status, data_dict_or_text, error_msg)
             done = pyqtSignal(bool, int, object, str)
 
-            def __init__(self, url, parent=None):
-                super().__init__(parent)
+            def __init__(self, url):
+                super().__init__()
                 self._url = url
 
             def run(self):
@@ -2082,7 +2083,7 @@ class TrafficGeneratorClient(
         progress.setAutoReset(False)
         progress.show()
 
-        worker = _ClearAllWorker(server_url, self)
+        worker = _ClearAllWorker(server_url)
         # Permanent keepalive (dodges the PyQt5 5.15 GC race, see
         # _keepalive_worker docstring in menu_actions.py).
         if hasattr(self, "_keepalive_worker"):

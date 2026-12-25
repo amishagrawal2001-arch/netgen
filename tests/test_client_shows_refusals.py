@@ -1,6 +1,7 @@
 """When the server refuses something, the client shows the server's whole
 sentence. The answers here are the real ones of the server."""
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -105,6 +106,14 @@ def _shown(boxes, reason):
     assert '"error"' not in boxes[0] and "'error'" not in boxes[0]
 
 
+def _wait(qapp, boxes):
+    """The request runs in a thread."""
+    end = time.monotonic() + 5
+    while not boxes and time.monotonic() < end:
+        qapp.processEvents()
+        time.sleep(0.005)
+
+
 def test_turning_the_management_card_off(server, sys_class_net, boxes, qapp, monkeypatch):
     answer, reason = _refusal(server, "/api/interfaces/eno1/admin", {"state": "down"})
     monkeypatch.setattr(requests, "post", lambda *a, **k: answer)
@@ -113,20 +122,18 @@ def test_turning_the_management_card_off(server, sys_class_net, boxes, qapp, mon
         QMessageBox.Yes if "OFFLINE?" in text else boxes.append(text)))
     window = _Window()
     window._set_interface_admin_state(SERVER, "eno1", "down")
-    import time
-    end = time.monotonic() + 5
-    while not boxes and time.monotonic() < end:
-        qapp.processEvents()
-        time.sleep(0.005)
+    _wait(qapp, boxes)
     _shown(boxes, reason)
 
 
-def test_too_many_hugepages(server, pages, boxes, monkeypatch):
+def test_too_many_hugepages(server, pages, boxes, qapp, monkeypatch):
     pages.free = 1 * GB
     pages.meminfo()
     answer, reason = _refusal(server, "/api/dpdk/hugepages", {"num_pages": 4096})
     monkeypatch.setattr(requests, "post", lambda *a, **k: answer)
-    _Window()._perform_configure_hugepages(SERVER, 4096)
+    window = _Window()
+    window._perform_configure_hugepages(SERVER, 4096)
+    _wait(qapp, boxes)
     _shown(boxes, reason)
 
 
