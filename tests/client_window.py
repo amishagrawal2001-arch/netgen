@@ -10,6 +10,7 @@ The snippet runs beside the real window (``w``), offscreen, with a small
 made-up server (``SERVERS[0]``) in the same process. Its own home folder,
 settings and session folder keep it away from those of the person who runs the
 tests, and a message box that would wait for a click is written to ``BOXES``.
+``IN_WINDOW`` has the requests that the window's own thread waited for.
 """
 import json
 import os
@@ -117,6 +118,17 @@ for _kind, _answer in (("information", QMessageBox.Ok),
                        ("critical", QMessageBox.Ok),
                        ("question", QMessageBox.Yes)):
     setattr(QMessageBox, _kind, _box(_kind, _answer))
+
+
+# Requests that the window itself waited for: it freezes when a server is slow.
+IN_WINDOW = []
+import requests as _requests
+_request = _requests.Session.request
+def _recorded(self, method, url, *a, **k):
+    if threading.current_thread() is threading.main_thread():
+        IN_WINDOW.append(f"{method.upper()} {urlsplit(url).path}")
+    return _request(self, method, url, *a, **k)
+_requests.Session.request = _recorded
 
 
 def pump(seconds=.2):
