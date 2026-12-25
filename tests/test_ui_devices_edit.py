@@ -147,3 +147,35 @@ def test_add_device_keeps_the_remote_as_when_another_protocol_is_ticked():
     assert out["kept"] == ["65020", "eBGP"]
     assert out["internal"] == "65010"
     assert out["loopback"]              # a new device still gets one
+
+
+def _update(id, change):
+    """Edit Device with a click on the real Update button."""
+    return f'''
+def shown(box):
+    {change}
+    box.ok_button.click()
+    say(saved=box.result() == box.Accepted)
+    return box.result()
+_tab.AddDeviceDialog.exec_ = shown
+select("{id}"); d.prompt_edit_device()
+say(said=[title for _, title, _ in BOXES], name=device("{id}")["Device Name"])
+'''
+
+
+def test_the_same_port_on_another_server_does_not_stop_an_edit():
+    lo = 'loopback_ipv4="192.0.2.1"'
+    out = run_devices(_update("a1", 'box.device_name_input.setText("new")'), f'''
+has(SERVERS[0], row("a1", {lo})); has(SERVERS[1], row("b2", {lo}))
+''')
+    assert out["said"] == ["Device Updated"] and out["saved"] and out["name"] == "new"
+
+
+def test_a_port_or_loopback_in_use_still_stops_it():
+    before = '''
+has(SERVERS[0], row("a1"), row("a3", vlan="20")); has(SERVERS[1], row("b2", loopback_ipv4="192.0.2.1"))
+'''
+    out = run_devices(_update("a1", 'box.vlan_input.setText("20")'), before)
+    assert out["said"] == ["Duplicate Interface + VLAN"] and not out["saved"]
+    out = run_devices(_update("a1", 'box.loopback_ipv4_input.setText("192.0.2.1")'), before)
+    assert out["said"] == ["Duplicate Address"] and not out["saved"]
