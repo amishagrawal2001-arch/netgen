@@ -20,7 +20,7 @@ from utils.address_increment import (
     can_be_an_address, increment_ipv4, increment_ipv6, increment_mac, is_multicast_mac)
 from utils.qicon_loader import qicon,r_icon
 from utils.devices_tab_bgp import (
-    BGPHandler, CONFIG_KEYS, active_families, bgp_after_edit, config_to_send,
+    BGPHandler, CONFIG_KEYS, active_families, agrees_to_all, bgp_after_edit, config_to_send,
     families_on_server, flatten_protocols, is_pending_removal, keep_pending_removals,
     list_removed_families, protocol_config, protocols_to_send, real_config, say_marked_for_removal)
 from utils.devices_tab_ospf import OSPFHandler, ospf_after_edit, ospf_shown
@@ -11500,6 +11500,10 @@ class DevicesTab(QWidget):
             if not devices_with_protocol:
                 self._show_toggle_failures(protocol, action, [], 0, left_out)
                 return
+
+        table = {"BGP": self.bgp_table, "OSPF": self.ospf_table}.get(protocol, self.isis_table)
+        if not agrees_to_all(self, table, protocol, devices_with_protocol, action.capitalize()):
+            return
 
         # v0.5.426 (audit stream-NN2): build the per-device POST jobs
         # list on the UI thread, then fire them from a background

@@ -521,9 +521,9 @@ def split_apply(tab, table, protocol, type_column):
     return to_apply, to_remove, selected
 
 
-def agrees_to_all(tab, table, protocol, devices):
-    """No row is selected, and Apply goes to every device: ask once, unless
-    that is only one."""
+def agrees_to_all(tab, table, protocol, devices, verb="Apply"):
+    """No row is selected, and Apply, Start or Stop goes to every device: ask
+    once, unless that is only one."""
     if len(devices) < 2 or table.selectedIndexes():
         return True
     servers = {}
@@ -531,10 +531,11 @@ def agrees_to_all(tab, table, protocol, devices):
         servers[str(device.get("Interface") or "").partition(" - ")[0]] = tab._server_of(device)
     where = "".join(f"\n• {name} ({url or 'not in this client'})"
                     for name, url in servers.items()) if len(servers) > 1 else ""
+    what = "Apply to" if verb == "Apply" else f"{verb} {protocol} on"
     return QMessageBox.question(
-        tab, f"Apply {protocol}",
-        f"Apply to all {len(devices)} devices?" + (f"\n\nThey are on these servers:{where}" if where else "")
-        + "\n\nNo row is selected. To apply only some, answer No and select their rows first.",
+        tab, f"{verb} {protocol}",
+        f"{what} all {len(devices)} devices?" + (f"\n\nThey are on these servers:{where}" if where else "")
+        + f"\n\nNo row is selected. To {verb.lower()} only some, answer No and select their rows first.",
         QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
 
