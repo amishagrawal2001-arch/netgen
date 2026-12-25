@@ -30,14 +30,18 @@ def receiver(monkeypatch):
 
     monkeypatch.setattr(scapy, "AsyncSniffer", Sniffer)
     monkeypatch.setattr(scapy, "get_if_hwaddr", lambda _i: "02:00:00:00:00:02")
+    # With a VLAN. It was there before, so it is not deleted at the end.
+    monkeypatch.setattr(gen, "_ensure_vlan_rx_visible", lambda *a: (
+        gen._VLAN_SUBIF_EXISTING.add("ngt1.100"), "ngt1.100")[1])
     tracker, stop = gen.StreamTracker(), threading.Event()
 
-    def make(name):
+    def make(name, **selector):
         tracker.add_stream({"stream_id": name, "interface": "ngt0", "stream_name": name})
         gen.start_rx_counter("ngt1", name, name, tracker, stop, selector={
             "l4": "udp", "src_ip": "10.0.0.1", "dst_ip": "11.0.0.2",
-            "sport": 4791, "dport": 4791})
+            "sport": 4791, "dport": 4791, **selector})
         return started[-1], lambda: tracker.find_stream_by_id("ngt0", name)["rx_count"]
+    make.tracker, make.started = tracker, started
     yield make
     stop.set()
 
@@ -69,14 +73,14 @@ def test_packets_of_the_dpdk_sender_and_packets_without_a_mark(receiver):
     assert count_one() == 2
 
 
-def dpdk_frame(name, seq, size, times=False, vlan=False, queue=0):
+def dpdk_frame(name, seq, size, times=False, vlan=False, queue=0, port=4791):
     """Byte for byte as tx_loop() in tx_worker.c builds it: snprintf() writes
     the mark into what is left of the frame, which ends it with a 0."""
     from scapy.all import IP, UDP, Dot1Q, Ether
     head = Ether(dst="02:00:00:00:00:02", src="02:00:00:00:00:01")
     if vlan:
         head = head / Dot1Q(vlan=100)
-    head = head / IP(src="10.0.0.1", dst="11.0.0.2") / UDP(sport=4791, dport=4791)
+    head = head / IP(src="10.0.0.1", dst="11.0.0.2") / UDP(sport=4791, dport=port)
     room = max(size, 60) - len(head)
     stamp = b""
     if times and room >= 16:
@@ -102,6 +106,21 @@ def test_short_frames_of_the_dpdk_sender(receiver, size, options):
             for sniffer in (one, two):
                 sniffer.gets(dpdk_frame(name, seq, size, **options))
     assert (count_one(), count_two()) == (12, 7)
+
+
+@pytest.mark.parametrize("port", [4791, 5001], ids=["roce-port", "other-port"])
+@pytest.mark.parametrize("queues", [1, 2, 4])
+def test_each_queue_of_the_dpdk_sender_counts(receiver, queues, port):
+    """Each of them numbers its packets from 0. With a VLAN there are two
+    sniffers, and a packet that both get counts once."""
+    import scapy.contrib.roce       # noqa: F401  as the Scapy sender does
+    _last, count = receiver(ONE, vlan_id=100)
+    assert len(receiver.started) == 2
+    for seq in range(50):
+        for queue in range(queues):
+            for sniffer in receiver.started:
+                sniffer.gets(dpdk_frame(ONE, seq, 128, vlan=True, queue=queue, port=port))
+    assert count() == 50 * queues
 
 
 @pytest.mark.parametrize("size", [64, 90, 128, 256])

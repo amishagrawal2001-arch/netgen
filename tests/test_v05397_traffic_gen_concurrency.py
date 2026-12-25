@@ -173,17 +173,21 @@ def test_n4_counters_lock_defined_and_used():
     _lfilter_idx = src.index("nonlocal seen_total, matched, sig_hits, tuple_hits")
     _lfilter_end = src.index("return False", _lfilter_idx) + 20
     body = src[_lfilter_idx:_lfilter_end]
-    # Every increment guarded
-    _wraps = body.count("with _counters_lock:")
-    assert _wraps >= 4, (
-        f"expected ≥4 `with _counters_lock:` blocks in lfilter body; "
-        f"got {_wraps}"
-    )
-    # Increment ops moved under lock (no bare `seen_total += 1`
-    # outside a lock context — check by ensuring the ONLY occurrence
-    # of seen_total += 1 in body is inside `with _counters_lock:`)
-    # Simpler check: no seen_total += 1 immediately outside a lock context.
-    # We just verify _wraps >= 4 above.
+    # Every increment guarded: the closest line before it with less
+    # indentation that is not an if / elif takes the lock.
+    lines = body.splitlines()
+    increments = [n for n, line in enumerate(lines) if re.search(
+        r"\b(seen_total|matched|sig_hits|tuple_hits) \+= 1", line)]
+    assert len(increments) >= 4
+    for n in increments:
+        depth = len(lines[n]) - len(lines[n].lstrip())
+        for line in reversed(lines[:n]):
+            indent = len(line) - len(line.lstrip())
+            if line.strip() and indent < depth:
+                depth = indent
+                if not line.lstrip().startswith(("if ", "elif ")):
+                    break
+        assert line.strip() == "with _counters_lock:", lines[n]
 
 
 # ─── N5: set_stream_field ───

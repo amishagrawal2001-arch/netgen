@@ -18,6 +18,7 @@ import threading
 import uuid
 
 from scapy.all import sendp
+from scapy.base_classes import Gen
 
 from utils.helpers import is_interface_up
 from utils.rocev2 import generate_rocev2_packet
@@ -76,6 +77,53 @@ def _resolve_stream_name(stream_data, interface, stream_id):
 # How long a thread waits for another one that keeps the last counts of the same
 # stream. With the 8 s that Stop waits, it is less than the 15 s of the client.
 _LAST_COUNTS_TIMEOUT_S = 5.0
+
+
+class NumbersSeen:
+    """What the numbers in the packets of a stream say. Each queue of a sender
+    counts its packets from 0, so the highest number that came tells how many
+    were sent up to there, and the packets that came how many of them are
+    missing. That does not depend on when anything else was counted."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sent = {}              # {queue of tx_worker, None for Scapy: number + 1}
+        self.came = 0               # different ones
+        self.all_numbered = True    # no packet was counted without a number
+        self.checked = None         # when tx_worker last said: nothing dropped
+        self.said = 0               # so often tx_worker has said its counts
+        self.rose = {}              # {queue: (sent, at which of these it was new)}
+
+    def add(self, queue, number):
+        """The caller has the lock, and has looked that it did not come yet."""
+        self.came += 1
+        if number >= self.sent.get(queue, 0):
+            self.sent[queue] = number + 1
+
+    def _now(self):
+        sent = sum(self.sent.values())
+        return sent, max(0, sent - self.came)
+
+    def worker_dropped(self, packets, queues=0):
+        """tx_worker said how many packets it could not send. They have used
+        up numbers, and must not look lost. It says this once a second, and
+        each of its ``queues`` sends at least as often. When nothing comes of
+        one while others go on, nobody knows how many of it are missing."""
+        with self.lock:
+            self.said += 1
+            for queue in {b"%d" % n for n in range(queues)} | self.sent.keys():
+                sent = self.sent.get(queue, 0)
+                if queue not in self.rose or sent > self.rose[queue][0]:
+                    self.rose[queue] = sent, self.said
+            when = [said for _sent, said in self.rose.values()]
+            known = self.sent and not packets and max(when) - min(when) < 2
+            self.checked = self._now() if known else None
+
+    def read(self):
+        """(sent, missing), or None when the numbers do not tell it."""
+        with self.lock:
+            if not self.sent or not self.all_numbered:
+                return None
+            return self._now() if self.sent.keys() <= {None} else self.checked
 
 
 class StreamTracker:
@@ -205,13 +253,14 @@ class StreamTracker:
 
     def get_stream_stats(self):
         with self.lock:
-            seen = set()
+            seen = {}
             out = []
             for s in self.active_streams:
                 sid = s.get("stream_id")
                 if sid in seen:
+                    # Sent on two ports, with the same numbers.
+                    seen[sid].update(seq_expected=None, seq_missing=None)
                     continue
-                seen.add(sid)
                 item = {
                     "stream_id": sid,
                     "interface": s.get("interface"),
@@ -236,6 +285,9 @@ class StreamTracker:
                         "ibperf_unit": perf_stats[s["interface"]]["unit"],
                         "ibperf_timestamp": perf_stats[s["interface"]]["timestamp"],
                     })
+                numbers = s.get("numbers") and s["numbers"].read()
+                item["seq_expected"], item["seq_missing"] = numbers or (None, None)
+                seen[sid] = item
                 out.append(item)
             return out
 
@@ -341,6 +393,19 @@ class StreamTracker:
                     return True
         return False
 
+    def attach_numbers(self, stream_id, numbers):
+        with self.lock:
+            for s in self.active_streams:
+                if s.get("stream_id") == stream_id:
+                    s["numbers"] = numbers
+                    return
+
+    def worker_dropped(self, interface, stream_id, packets, queues=0):
+        """See NumbersSeen.worker_dropped()."""
+        row = self.find_stream_by_id(interface, stream_id)
+        if row and row.get("numbers"):
+            row["numbers"].worker_dropped(packets, queues)
+
     # v0.5.380 (audit stream-gen T5): signal that RX-sniffer drain
     # + teardown is complete for `stream_id`. Called from the RX
     # sniffer's `stopper()` (which knows rx_interface + stream_id
@@ -436,10 +501,12 @@ def _build_sig_pattern(stream_id: str):
 
     Pure function — extracted from ``start_rx_counter`` so the
     pattern can have its own tests without spinning up the sniffer.
-    Returns a compiled bytes regex.
+    Returns a compiled bytes regex. Its groups are the queue and the
+    number; there is no number when the end of the mark is cut off.
     """
     return re.compile(
-        rb"\[" + re.escape(stream_id.encode()) + rb"(?:/q\d+)?#"
+        rb"\[" + re.escape(stream_id.encode())
+        + rb"(?:/q(\d+))?#(?:(\d+)\])?"
     )
 
 
@@ -456,17 +523,19 @@ def _own_mark_starts(stream_id: str):
             b"[" + (sid + b"_inst")[:63])
 
 
-def _is_of_another_stream(frame: bytes, payload: bytes, own_starts) -> bool:
+def _is_of_another_stream(frame: bytes, payload_of, own_starts) -> bool:
     """Whether a packet has the mark of another stream. False when the mark is
-    cut so short that it may be our own."""
+    cut so short that it may be our own. ``payload_of()``: the UDP payload."""
     def is_own(mark):
-        return any(mark.startswith(o) or o.startswith(mark) for o in own_starts)
+        return mark.startswith(own_starts) or any(
+            o.startswith(mark) for o in own_starts)
 
     marks = _ANY_SIG.findall(frame)
     if marks:
-        return not any(is_own(m) for m in marks)
+        return not any(map(is_own, marks))
     # In a short frame tx_worker cuts its mark to what fits, and ends it with
     # one 0. With time stamps it comes after a header of 16 bytes.
+    payload = payload_of()
     if payload.startswith(b"NLAT"):
         payload = payload[16:]
     mark = payload.split(b"\0", 1)[0]
@@ -665,7 +734,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
       - BPF widened automatically for VLAN.
       - Signature-first matching; tuple fallback.
     """
-    from scapy.all import AsyncSniffer, Ether, Raw, get_if_hwaddr
+    from scapy.all import AsyncSniffer, Ether, get_if_hwaddr
     from scapy.layers.inet import UDP, TCP, IP, ICMP
     from scapy.layers.inet6 import IPv6
     from scapy.layers.l2 import Dot1Q
@@ -742,26 +811,19 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     # observability surface lied). This lock serializes the counter
     # updates; cost is trivial next to the packet-matching work.
     _counters_lock = threading.Lock()
+    this = threading.local()    # what lfilter() found in the packet, for on_pkt()
 
     # ---- helpers ----
-    def _sig_present(pkt) -> bool:
-        try:
-            if Raw in pkt and getattr(pkt[Raw], "load", None) is not None:
-                if sig_pattern.search(bytes(pkt[Raw].load)):
-                    return True
-        except Exception:
-            pass
-        return sig_pattern.search(_raw(pkt)) is not None
-
     def _raw(pkt) -> bytes:
         try:
             return bytes(getattr(pkt, "original", None) or pkt)
         except Exception:
             return b""
 
-    def _of_another_stream(pkt) -> bool:
-        payload = _raw(pkt[UDP].payload) if UDP in pkt else b""
-        return _is_of_another_stream(_raw(pkt), payload, own_starts)
+    def _of_another_stream(pkt, frame) -> bool:
+        return _is_of_another_stream(
+            frame, lambda: _raw(pkt[UDP].payload) if UDP in pkt else b"",
+            own_starts)
 
     def _macs_match(pkt, src_mac_sel, dst_mac_sel, enforce_mac: bool, direction: str) -> bool:
         if not enforce_mac or not pkt.haslayer(Ether):
@@ -890,47 +952,40 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     # ---- lfilter + callback ----
     def lfilter(pkt):
         nonlocal seen_total, matched, sig_hits, tuple_hits, last_dbg, first_seen_ts, relaxed_now
-        # v0.5.397 (audit stream-gen N4): all counter mutations go
-        # under _counters_lock so the primary + rescue sniffers'
-        # increments don't clobber each other. Reads (used in log
-        # messages below) still race with concurrent writes but
-        # they're single dict-load ops — cheap staleness, no
-        # correctness impact on the returned bool.
-        with _counters_lock:
-            seen_total += 1
-            rx_debug["seen_total"] = seen_total
         if first_seen_ts is None:
             first_seen_ts = time.time()
 
-        # 1) signature path first (Scapy TX embeds tag)
-        if _sig_present(pkt):
-            with _counters_lock:
-                sig_hits += 1
-                matched += 1
-                rx_debug["sig_hits"] = sig_hits
-                rx_debug["matched"] = matched
-                _log_now = matched <= 5
-                _snap_matched, _snap_sig, _snap_tuple = matched, sig_hits, tuple_hits
-                _snap_seen = seen_total
-            if _log_now:
-                logging.info(f"[RX-MATCH] signature on {sniff_iface} (seen={_snap_seen}, sig={_snap_sig}, tuple={_snap_tuple})")
-            return True
-
+        # 1) signature path first (Scapy TX embeds tag). The frame as it came,
+        # and only once: this runs for each packet, also of other streams.
+        frame = _raw(pkt)
+        this.mark = mark = sig_pattern.search(frame)
         # 2) tuple path, not for a packet with the mark of another stream: with
         # the same addresses and ports (the stream window proposes them) each
         # stream counted those of the other.
-        if not _of_another_stream(pkt) and _tuple_match(pkt):
-            with _counters_lock:
+        by_tuple = (mark is None and not _of_another_stream(pkt, frame)
+                    and _tuple_match(pkt))
+
+        # v0.5.397 (audit stream-gen N4): all counter mutations go
+        # under _counters_lock so the primary + rescue sniffers'
+        # increments don't clobber each other.
+        with _counters_lock:
+            seen_total += 1
+            rx_debug["seen_total"] = seen_total
+            if mark is not None:
+                sig_hits += 1
+                rx_debug["sig_hits"] = sig_hits
+            elif by_tuple:
                 tuple_hits += 1
-                matched += 1
                 rx_debug["tuple_hits"] = tuple_hits
+            if mark is not None or by_tuple:
+                matched += 1
                 rx_debug["matched"] = matched
                 _log_now = matched <= 5
-                _snap_matched, _snap_sig, _snap_tuple = matched, sig_hits, tuple_hits
-                _snap_seen = seen_total
-                _snap_relaxed = relaxed_now
+                _snap_sig, _snap_tuple = sig_hits, tuple_hits
+                _snap_seen, _snap_relaxed = seen_total, relaxed_now
+        if mark is not None or by_tuple:
             if _log_now:
-                logging.info(f"[RX-MATCH] tuple on {sniff_iface} (seen={_snap_seen}, sig={_snap_sig}, tuple={_snap_tuple}, relaxed={_snap_relaxed})")
+                logging.info(f"[RX-MATCH] {'tuple' if by_tuple else 'signature'} on {sniff_iface} (seen={_snap_seen}, sig={_snap_sig}, tuple={_snap_tuple}, relaxed={_snap_relaxed})")
             return True
 
         # 3) after 2s without matches, relax to any UDP (useful for RoCEv2)
@@ -979,10 +1034,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     _SEQ_CAP = 50_000
     _seen_seqs_set = set()
     _seen_seqs_order = deque(maxlen=_SEQ_CAP)
-    _seen_seqs_lock = threading.Lock()
-    _seq_re = re.compile(
-        rb"\[" + re.escape(stream_id.encode()) + rb"(?:/q\d+)?#(\d+)\]"
-    )
+    numbers = NumbersSeen()     # of this run; the next one has its own
 
     # v0.4.3 rx_debug snapshot: a dict mirrored into the stream
     # tracker entry so /api/streams/<id>/rx_debug can read it WITHOUT
@@ -1032,24 +1084,18 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             f"{stream_id} on '{rx_interface}' — rx_debug endpoint "
             f"will return empty for this stream"
         )
-
-    def _extract_seq(pkt) -> int | None:
-        try:
-            if Raw not in pkt:
-                return None
-            load = bytes(pkt[Raw].load) if pkt[Raw].load else b""
-            if not load:
-                return None
-            m = _seq_re.search(load)
-            return int(m.group(1)) if m else None
-        except Exception:
-            return None
+    tracker.attach_numbers(stream_id, numbers)
 
     def on_pkt(_pkt):
         # Per-seq dedup so the dual-sniff doesn't inflate rx_count.
-        seq = _extract_seq(_pkt)
-        if seq is not None:
-            with _seen_seqs_lock:
+        mark = this.mark
+        if mark is None or mark.group(2) is None:
+            numbers.all_numbered = False
+        else:
+            # Each queue of tx_worker counts from 0.
+            queue, number = mark.group(1), int(mark.group(2))
+            seq = (queue, number)
+            with numbers.lock:
                 if seq in _seen_seqs_set:
                     return  # already counted from the other sniffer
                 # v0.5.381 (audit stream-gen U3): O(1) LRU eviction.
@@ -1064,6 +1110,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                     _seen_seqs_set.discard(_oldest)
                 _seen_seqs_order.append(seq)
                 _seen_seqs_set.add(seq)
+                numbers.add(queue, number)
         # Count against the original rx_interface key to keep UI stable
         tracker.update_rx(rx_interface, stream_name, stream_id)
 
@@ -1774,6 +1821,17 @@ def _build_rx_selector_for_stream(stream_data, force_udp=False, dpdk_hint=False)
 # ---------------------------
 # Generator
 # ---------------------------
+class _Batch(list, Gen):
+    """Packets for sendp(). It counts those that went out: when the queue of
+    the port is full, for example, sendp() ends with an error in the middle."""
+    sent = 0
+
+    def __iter__(self):
+        for packet in list.__iter__(self):
+            yield from packet       # as sendp() takes them from a list
+            self.sent += 1
+
+
 def generate_packets(stream_data, interface, stop_event):
     """
     Generate packets for a single stream on `interface`, with optional
@@ -2072,7 +2130,9 @@ def generate_packets(stream_data, interface, stop_event):
         logging.debug(f"[Scapy] Interface check failed: {e}")
 
     # ---- per-packet signature helper (Scapy only) ----
-    seq = 0
+    # A packet that is left out or can't be sent gives its number back, or it
+    # would look lost: each round begins with sent_numbers, see send_pcap().
+    seq = sent_numbers = 0
     def add_sig(pkt):
         """No-op unless flow tracking is enabled (Scapy path)."""
         nonlocal seq
@@ -2083,24 +2143,41 @@ def generate_packets(stream_data, interface, stop_event):
         finally:
             seq += 1
 
+    def _add_pcap_sig(pkt):
+        # It is sent again in the next loop, and must not keep this mark.
+        return add_sig(pkt.copy())
+
+    def _pcap_packet_was_sent():
+        nonlocal sent_numbers
+        sent_numbers = seq
+        stream_tracker.update_tx_by_id(interface, stream_id)
+
     # ---- PCAP interleaver (no-op if invalid/disabled) ----
     pcap_cfg = (stream_data.get("pcap_stream", {})
                 or protocol_selection.get("pcap_stream", {})
                 or {})
     try:
-        send_pcap = setup_interleaved_pcap(
+        send_from_pcap = setup_interleaved_pcap(
             pcap_cfg=pcap_cfg,
             interface=interface,
             stop_event=stop_event,
-            append_sig=add_sig,
-            update_tx=lambda: stream_tracker.update_tx_by_id(interface, stream_id),
+            append_sig=_add_pcap_sig,
+            update_tx=_pcap_packet_was_sent,
         )
-        if not callable(send_pcap):
-            send_pcap = lambda: None
+        if not callable(send_from_pcap):
+            send_from_pcap = lambda: None
         logging.info("[PCAP] Interleaver ready")
     except Exception as e:
         logging.warning(f"[PCAP] Interleaver disabled: {e}")
-        send_pcap = lambda: None
+        send_from_pcap = lambda: None
+
+    def send_pcap():
+        nonlocal seq
+        seq = sent_numbers
+        try:
+            send_from_pcap()        # one packet, or none
+        finally:
+            seq = sent_numbers
 
     # ---- Rate / Duration ----
     # Normalize tx_rate from client format to server format
@@ -2253,6 +2330,20 @@ def generate_packets(stream_data, interface, stop_event):
         nonlocal _duration_sent
         _duration_sent += n
 
+    def _send_batch(to_send):
+        nonlocal sent_numbers
+        to_send = _Batch(to_send)
+        try:
+            # batch_size is 0 for a rate of 0.
+            if to_send:
+                sendp(to_send, iface=interface, verbose=False)
+                to_send.sent = len(to_send)
+        finally:
+            if flow_tracking_enabled:
+                sent_numbers += to_send.sent
+            stream_tracker.update_tx_by_id(interface, stream_id, count=to_send.sent)
+            _count_duration_sent(to_send.sent)
+
     # v0.5.428 (streams bug 6, review follow-up): the Generic and UEC
     # loops schedule the next batch one interval after the previous
     # batch actually STARTED, so every late sleep wake-up pushes the
@@ -2378,11 +2469,7 @@ def generate_packets(stream_data, interface, stop_event):
                 # v0.5.428 (streams bug 6): Seconds-mode budget.
                 to_send = _clamp_to_duration(to_send)
 
-                if to_send:
-                    sendp(to_send, iface=interface, verbose=False)
-                    # Optimize: increment counter by batch_size instead of per-packet loop
-                    stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
-                    _count_duration_sent(len(to_send))
+                _send_batch(to_send)
 
                 # Increment index for next iteration (cycles through increment lists)
                 index += 1
@@ -2515,16 +2602,7 @@ def generate_packets(stream_data, interface, stop_event):
                 # v0.5.428 (streams bug 6): Seconds-mode budget.
                 to_send = _clamp_to_duration(to_send)
 
-                # v0.5.265 (audit stream-gen F3): guard on to_send so
-                # batch_size=0 (PPS=0 sentinel) doesn't sendp an
-                # empty list (Scapy tolerates but wastes a syscall).
-                # The RoCEv2 / ARP / Generic branches already have
-                # this guard; UEC was the outlier.
-                if to_send:
-                    sendp(to_send, iface=interface, verbose=False)
-                    # Optimize: increment counter by batch_size instead of per-packet loop
-                    stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
-                    _count_duration_sent(len(to_send))
+                _send_batch(to_send)
             except Exception as e:
                 logging.warning(f"[UEC] send failed: {e}")
 
@@ -2578,11 +2656,7 @@ def generate_packets(stream_data, interface, stop_event):
                 to_send = _clamp_to_max(to_send)
                 # v0.5.428 (streams bug 6): Seconds-mode budget.
                 to_send = _clamp_to_duration(to_send)
-                if to_send:
-                    sendp(to_send, iface=interface, verbose=False)
-                    # Optimize: increment counter by batch_size instead of per-packet loop
-                    stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
-                    _count_duration_sent(len(to_send))
+                _send_batch(to_send)
             except Exception as e:
                 logging.warning(f"[ARP] send failed: {e}")
 
@@ -2705,11 +2779,7 @@ def generate_packets(stream_data, interface, stop_event):
             to_send = _clamp_to_max(to_send)
             # v0.5.428 (streams bug 6): Seconds-mode budget.
             to_send = _clamp_to_duration(to_send)
-            if to_send:
-                sendp(to_send, iface=interface, verbose=False)
-                # Increment counter by actual number of packets sent
-                stream_tracker.update_tx_by_id(interface, stream_id, count=len(to_send))
-                _count_duration_sent(len(to_send))
+            _send_batch(to_send)
         except Exception as e:
             logging.warning(f"[Generic] send failed: {e}")
 

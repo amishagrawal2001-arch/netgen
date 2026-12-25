@@ -555,8 +555,10 @@ def run_stream(
     )
 
     # Parse "STAT ..." lines to sync StreamTracker
-    # Match: "STAT stream=... tx=123 drop=0 ..." or "STAT_FINAL stream=... tx=123 drop=0"
-    stat_re = re.compile(r"^STAT(?:_FINAL)?\s+.*?\bstream=(\S+)\s+tx=(\d+)\s+drop=(\d+)")
+    # Match: "STAT stream=... tx=123 drop=0 ... tx_cores=2 ..." or
+    # "STAT_FINAL stream=... tx=123 drop=0 tx_cores=2"
+    stat_re = re.compile(r"^STAT(?:_FINAL)?\s+.*?\bstream=(\S+)\s+tx=(\d+)\s+drop=(\d+)"
+                         r"(?:.*?\btx_cores=(\d+))?")
     
     # Track if we've seen any output (to detect immediate failures)
     seen_output = False
@@ -605,6 +607,8 @@ def run_stream(
             delta = max(tx_abs - current, 0)
             if delta:
                 tracker.update_tx_by_id(interface, stream_id, count=delta)
+            tracker.worker_dropped(interface, stream_id, int(m.group(3)),
+                                   int(m.group(4) or 0))
             LOG.debug("[dpdk] STAT: stream=%s tx_abs=%s current=%s delta=%s",
                       stream_id, tx_abs, current, delta)
             return

@@ -127,16 +127,22 @@ def linked_ports(iface, peers_of):
 
 
 class StreamLoss:
-    """Loss % of one run of a stream, from its counts at each look.
+    """Loss % of one run of a stream, from what the server says at each look.
 
-    A packet that was sent and not received is lost, or still on its way: the
-    receiver counts it up to half a second later. And a DPDK worker says its
-    count only once a second, so either count can be the older one. So one look
-    only tells how much is lost at the least and at the most. The smallest
-    "most" of the last looks is close: at one of them little was on its way.
+    The packets are numbered, so the server knows how many are missing. That is
+    exact at any time, see numbers().
+
+    An older server does not say it, and nobody knows it for a DPDK receiver.
+    Then there are only two counts, and they are not of the same moment: the
+    receiver counts a packet up to half a second after it was sent, the sender
+    counts a batch when all of it is sent, and a DPDK worker says its count
+    once a second. So one look only tells how much is lost at the least and at
+    the most. The smallest "most" of the last looks is close: at one of them
+    little was on its way.
     """
     ON_WAY = 0.6        # seconds: the half second and a little more
     WORKER = 1.2        # seconds: that old can the count of a DPDK worker be
+    BATCH = 1.0         # seconds: and that of another sender
     COPY = 2.1          # seconds: and the server's copy of the sender's count
     LOOKS = 4           # about 8 seconds: the server counts every 2 seconds
     NOT_YET = None, True, "Known a few seconds after the start."
@@ -145,16 +151,29 @@ class StreamLoss:
         self.run = run          # started_at of the server
         self.asked_at = self.tx = self.rx = 0
         self.looks = []         # the last ones: tx, rx, rate, ..., see _running()
+        self.silent = False     # nothing is received now
         self.sure = deque(maxlen=30)    # lost for sure, at the last 30 s
         self.least = 0
         self.rate = 0.0         # the highest one of the last looks
         self.value = self.NOT_YET
 
-    def read(self, stream, tx, rx, missing=None, ahead=0):
+    @staticmethod
+    def numbers(stream, start=None):
+        """(how many were sent up to the last one that came, how many of them
+        are missing), or None. ``start``: the same at Clear Stats, or False
+        when it is not known."""
+        sent, missing = stream.get("seq_expected"), stream.get("seq_missing")
+        if sent is None or missing is None or start is False:
+            return None
+        sent -= (start or (0, 0))[0]
+        missing -= (start or (0, 0))[1]
+        return (sent, min(sent, max(0, missing))) if sent > 0 else None
+
+    def read(self, stream, tx, rx, missing=None, ahead=0, start=None):
         """(loss in %, or None while it is not known; False when it may also
         be less; a text about it). ``tx`` and ``rx``: since the start or since
         Clear Stats. ``missing``: tx - rx, and what may be lost since then.
-        ``ahead``: see ahead_at_click()."""
+        ``ahead``: see ahead_at_click(). ``start``: see numbers()."""
         asked_at = stream.get("_asked_at", 0)
         if asked_at < self.asked_at:
             return self.value           # the late answer of the slower poll
@@ -168,7 +187,10 @@ class StreamLoss:
                 "This is from while the stream ran: the server does not have "
                 "the count of its receiver any more.",)
         elif running and tx > 0:
-            self.value = self._running(tx, rx, missing, ahead, stream)
+            numbers = self.numbers(stream, start)
+            self.value = self._running(tx, rx, missing, ahead, stream, numbers)
+            if numbers and not self.silent:
+                self.value = self._exact(*numbers)
         elif tx > 0:
             self.value = self._ended(tx, tx - rx, missing, ahead)
         self.asked_at, self.tx, self.rx = asked_at, tx, max(rx, self.rx)
@@ -184,28 +206,53 @@ class StreamLoss:
     def ahead_at_click(cls, stream, rate):
         """By so many packets the receiver's count can be ahead of the
         sender's. Clear Stats takes these off the received ones only."""
-        age = (cls.WORKER if stream.get("dpdk_enable") else 0) + (
+        age = cls.sender_age(stream) + (
             cls.COPY if stream.get("rx_engine") == "dpdk" else 0)
-        return int(rate * age + 1) if age else 0
+        return int(rate * age + 1)
+
+    @classmethod
+    def sender_age(cls, stream):
+        return cls.WORKER if stream.get("dpdk_enable") else cls.BATCH
+
+    @classmethod
+    def settle(cls, clicked, stream):
+        """``clicked``: what the table takes off since Clear Stats. Packets that
+        had not come at the click were lost, or they were on their way. The
+        next ones that come tell which it was."""
+        came, numbers = clicked.get("came"), cls.numbers(stream)
+        if came is None or not numbers or numbers[0] - numbers[1] <= came:
+            return
+        sent, now = numbers
+        lost = min(now, max(clicked["lost"], clicked["tx_count"] - came))
+        missing = clicked["missing"]
+        if missing is not None and now - missing < (sent - missing - came) / 2:
+            lost = missing          # most of them came
+        clicked.update(rx_count=clicked["tx_count"] - lost, lost=lost, on_way=0,
+                       ahead=0, numbers=(came + lost, lost), came=None)
 
     @staticmethod
-    def _ended(tx, lost, missing, ahead):
+    def _exact(tx, lost):
+        return lost * 100.0 / tx, True, (
+            f"{lost:,} of {tx:,} packets were not received.")
+
+    @classmethod
+    def _ended(cls, tx, lost, missing, ahead):
+        if not ahead:           # it is known what was lost before Clear Stats
+            return cls._exact(tx, min(tx, max(0, missing)))
         if lost <= ahead and missing > 0:
             return min(100.0, missing * 100.0 / tx), False, (
                 f"{missing:,} packets were not received. They were lost "
                 f"before or after Clear Stats.")
-        lost = max(0, min(lost, missing)) if lost > ahead else 0
-        return lost * 100.0 / tx, True, (
-            f"{lost:,} of {tx:,} packets were not received.")
+        return cls._exact(tx, max(0, min(lost, missing)) if lost > ahead else 0)
 
-    def _running(self, tx, rx, missing, ahead, stream):
+    def _running(self, tx, rx, missing, ahead, stream, numbers):
         rate = stream.get("tx_rate") or 0.0
+        self.silent = False
         if rate <= 0:
             return self.value
         # A DPDK receiver is read when the client asks, its sender up to 2 s
         # before. The next count of the sender is late enough for "most".
         rx_is_newer = stream.get("rx_engine") == "dpdk"
-        tx_is_old = bool(stream.get("dpdk_enable"))
         received = tx - missing
         looks = self.looks
         if looks and looks[-1]["tx"] == tx:     # the same count of the server
@@ -215,7 +262,7 @@ class StreamLoss:
         elif looks and looks[-1]["gap"] is None:
             looks[-1]["gap"] = tx - looks[-1]["received"]
         looks.append({"tx": tx, "rx": rx, "missing": missing, "rate": rate,
-                      "received": received,
+                      "received": received, "numbers": numbers,
                       "gap": None if rx_is_newer else missing})
         del looks[:-self.LOOKS]
         # One look can have a rate that is too low: the stream began in the
@@ -224,8 +271,8 @@ class StreamLoss:
         on_way = self.on_way(stream, self.rate)
         known = [look for look in looks if look["gap"] is not None]
         for look in known:
-            look["most"] = max(0, look["gap"] + (
-                self.rate * self.WORKER + 1 if tx_is_old else 0))
+            look["most"] = max(
+                0, look["gap"] + self.rate * self.sender_age(stream) + 1)
         if known:       # it was not lost when fewer are missing now
             self.sure = deque((lost for lost in self.sure
                                if lost <= known[-1]["most"]), self.sure.maxlen)
@@ -233,10 +280,13 @@ class StreamLoss:
             self.sure.append(tx - rx - ahead - on_way)
         self.least = max([0, *self.sure])
 
-        start = [{"tx": 0, "rx": 0}] if len(looks) < self.LOOKS else []
-        silent = max((tx - look["tx"] for look in start + looks
-                      if look["rx"] == rx), default=0)
-        if silent > self.rate * (3 if rx_is_newer else self.ON_WAY) + 1:
+        # Two counts of the server without a new packet. One is not enough:
+        # at the start the receiver may only just begin.
+        start = [{"tx": 0, "rx": 0, "numbers": None}] if len(looks) > 1 else []
+        silent = max(tx - look["tx"] for look in start + looks
+                     if look["rx"] == rx and look["numbers"] == numbers)
+        self.silent = silent > self.rate * (3 if rx_is_newer else self.ON_WAY) + 1
+        if self.silent:
             return 100.0, True, "Nothing is received now."
         if not known:
             return self.NOT_YET
@@ -264,13 +314,12 @@ class StreamLoss:
         packets = f"{round(share * tx):,} of {tx:,} packets"
         if close:
             return share * 100.0, True, f"About {packets} were not received."
-        if (share > 0 or tx_is_old) and len(looks) < self.LOOKS:
+        if len(looks) < self.LOOKS:
             return self.NOT_YET
-        return share * 100.0, share <= 0, (
+        return share * 100.0, False, (
             f"At most {packets} are lost. It can be fewer{'' if least else ' or none'}:\n"
             f"what is sent and what is received is not counted at the same\n"
-            f"moment. The exact loss is shown when the stream has ended."
-            if share > 0 else "")
+            f"moment. The exact loss is shown when the stream has ended.")
 
 
 class ThroughputChart(QWidget):
@@ -1574,6 +1623,74 @@ class TrafficGenClientStatisticsSection():
         # same dead endpoint.
         self._record_stats_failure(server)
     
+    def _count_run(self, prefix, stream, final=False):
+        """Add what a stream has sent and received since the last look to the
+        counts of its ports. ``final``: the server said that these are the last
+        counts of the run. Returns (whether it is a new run, whether it runs,
+        the port that receives)."""
+        ports = self.__dict__.setdefault("_port_counts", {})
+        runs = self.__dict__.setdefault("_stream_runs", {})
+        key = prefix + str(stream.get("stream_id"))
+        running = str(stream.get("status") or "running").lower() == "running"
+        now = [int(stream.get(count) or 0) for count in ("tx_count", "rx_count")]
+        start = stream.get("started_at")
+        before = runs.get(key)
+        new_run = False
+        if before and start and str(start) < str(before["start"] or ""):
+            # The next run was seen first.
+            run = before["former"] or {}
+            if run.get("start") != start:
+                run = before["former"] = {"start": start, "counts": [0, 0]}
+        else:
+            if before is None:
+                new_run = running or str(start or "") > (
+                    self.__dict__.get("_first_answers", {}).get(prefix, ""))
+            else:
+                # Without started_at: it runs, and did not at the last look.
+                # After the final counts a smaller one is only an older look.
+                new_run = start != before["start"] or (
+                    running and not before.get("final")
+                    and (now[0] < (before["counts"] or now)[0]
+                         or not (start or before["running"])))
+            run = runs[key] = dict(before or {"counts": now, "former": None},
+                                   start=start, running=running)
+            run["final"] = final or not new_run and run.get("final")
+            if new_run:
+                run["counts"] = [0, 0]
+                run["former"] = before and dict(before, former=None)
+        old = run["counts"] or now
+        counted = run["counts"] = [max(pair) for pair in zip(old, now)]
+        try:
+            size = int(stream.get("frame_size", 64))
+        except (ValueError, TypeError):
+            size = 64
+        rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
+        rx_port = rx_port.split(":")[-1].strip()
+        for port, count, size_count, more in (
+                (stream.get("interface"), "tx", "sent_bytes", counted[0] - old[0]),
+                (rx_port, "rx", "received_bytes", counted[1] - old[1])):
+            if more or running or new_run:
+                counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
+                    ("tx", "rx", "sent_bytes", "received_bytes"), 0))
+                counts[count] += more
+                counts[size_count] += more * size
+        return new_run, running, rx_port
+
+    def count_ended_runs(self, server_url, answer):
+        """Stop and Apply answer with the last counts of the runs that they
+        have ended. The statistics may only show the next run of a stream."""
+        try:
+            ended = answer.json()
+            ended = ended.get("stopped") or ended.get("restarted_streams") or []
+            first = self.__dict__.get("_first_answers", {})
+            for tg_id, address in self._open_servers():
+                prefix = f"TG {tg_id} - "
+                for run in ended if address == server_url and prefix in first else ():
+                    if run.get("started_at") and "tx_count" in run:
+                        self._count_run(prefix, dict(run, status="Stopped"), final=True)
+        except (ValueError, TypeError, AttributeError) as e:
+            logger.debug(f"[STATS] no last counts in the answer: {e}")
+
     def _keep_port_counts(self, prefix, stream_stats, statistics, answered):
         """What a port sent and received, over all runs of its streams. The
         server lists what runs, or, when nothing does, what has stopped
@@ -1589,39 +1706,11 @@ class TrafficGenClientStatisticsSection():
                                 default="")
         listed = set()
         for stream in stream_stats:
-            key = prefix + str(stream.get("stream_id"))
-            listed.add(key)
-            running = str(stream.get("status") or "running").lower() == "running"
-            now = [int(stream.get(count) or 0) for count in ("tx_count", "rx_count")]
-            start = stream.get("started_at")
-            before = runs.get(key)
-            if before is None:
-                new_run = running or str(start or "") > first.get(prefix, "")
-            else:
-                # Without started_at: it runs, and did not at the last look.
-                new_run = start != before["start"] or (
-                    running and (now[0] < (before["counts"] or now)[0]
-                                 or not (start or before["running"])))
-            old = [0, 0] if new_run else (before or {}).get("counts") or now
-            counted = [max(pair) for pair in zip(old, now)]
-            runs[key] = {"start": start, "running": running, "counts": counted}
-            try:
-                size = int(stream.get("frame_size", 64))
-            except (ValueError, TypeError):
-                size = 64
-            rx_port = stream.get("rx_interface") or stream.get("rx_port") or ""
-            rx_port = rx_port.split(":")[-1].strip()
+            listed.add(prefix + str(stream.get("stream_id")))
+            new_run, running, rx_port = self._count_run(prefix, stream)
             if rx_port and (running or new_run):    # or it ended since the last look
                 link_ports(statistics, f"{prefix}{stream.get('interface')}",
                            f"{prefix}{rx_port}")
-            for port, count, size_count, more in (
-                    (stream.get("interface"), "tx", "sent_bytes", counted[0] - old[0]),
-                    (rx_port, "rx", "received_bytes", counted[1] - old[1])):
-                if more or running or new_run:
-                    counts = ports.setdefault(f"{prefix}{port}", dict.fromkeys(
-                        ("tx", "rx", "sent_bytes", "received_bytes"), 0))
-                    counts[count] += more
-                    counts[size_count] += more * size
         if answered:
             for key, run in runs.items():
                 if key.startswith(prefix):
@@ -3147,6 +3236,7 @@ class TrafficGenClientStatisticsSection():
                     sb.clear()
                 elif raw_rx < sb["received"]:
                     sb["rx_count"] = 0
+                StreamLoss.settle(sb, stream)
             tx_count = max(0, raw_tx - sb.get("tx_count", 0))
             rx_count = max(0, raw_rx - sb.get("rx_count", 0))
             # Packets that were on their way at the click came after it.
@@ -3155,6 +3245,8 @@ class TrafficGenClientStatisticsSection():
                 sb["rx_count"] += late
                 sb["on_way"] -= late
                 rx_count -= late
+            if sb.get("numbers"):       # the receiver can count before the sender
+                rx_count = min(rx_count, tx_count)
             # Handle tx_rate and rx_rate - they may be None, 0.0, or a float
             tx_rate = stream.get("tx_rate")
             if tx_rate is None:
@@ -3185,7 +3277,8 @@ class TrafficGenClientStatisticsSection():
                 loss = self._latched_loss_pct.setdefault(stream_id, StreamLoss())
                 loss_pct, loss_sure, loss_tip = loss.read(
                     stream, tx_count, rx_count,
-                    raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0))
+                    raw_tx - raw_rx - sb.get("lost", 0), sb.get("ahead", 0),
+                    sb.get("numbers"))
             
             # Format interface name with TG ID if available
             if tg_id is not None:
@@ -3947,17 +4040,35 @@ class TrafficGenClientStatisticsSection():
             tx = int(s.get("tx_count", 0) or 0)
             rx = int(s.get("rx_count", 0) or 0)
             lost, on_way, ahead = tx - rx, 0, 0
+            numbers = came = missing = None
             if str(s.get("status") or "running").lower() == "running":
-                # Only a part of the missing packets is lost for sure.
                 loss = losses.get(sid) or StreamLoss()
                 rate = max(s.get("tx_rate") or 0, loss.rate)
-                on_way = min(max(0, lost), int(loss.on_way(s, rate)))
-                ahead = loss.ahead_at_click(s, rate)
-                lost = former.get(sid, {}).get("lost", 0) + int(loss.least)
+                usual = int(loss.on_way(s, rate))
+                sent, missing = loss.numbers(s) or (None, None if rx else 0)
+                came = rx if sent is None else sent - missing
+                # Those that were sent after the last one that came are lost or
+                # on their way: StreamLoss.settle() will know. Until then they
+                # are lost when they are too many to be on their way.
+                if "seq_expected" in s and (loss.silent or (
+                        sent is not None and tx - sent > usual)):
+                    lost = max(missing or 0, tx - came)
+                    numbers = came + lost, lost
+                elif sent is not None:
+                    lost, numbers = missing, (sent, missing)
+                else:
+                    # Only a part of the missing packets is lost for sure.
+                    on_way = min(max(0, lost), usual)
+                    ahead = loss.ahead_at_click(s, rate)
+                    lost = former.get(sid, {}).get("lost", 0) + int(loss.least)
+                    numbers = False
             self._stream_baselines[sid] = {
-                "tx_count": tx, "rx_count": rx,     # what the table takes off
+                # What the table takes off. All that was sent before the click
+                # and is not lost belongs to before, also when it comes later.
+                "tx_count": tx, "rx_count": tx - lost if numbers else rx,
                 "sent": tx, "received": rx,
-                "on_way": on_way, "lost": lost, "ahead": ahead,
+                "on_way": on_way, "lost": lost, "ahead": ahead, "numbers": numbers,
+                "came": came, "missing": missing,
                 "run": s.get("started_at"),
                 "_asked_at": s.get("_asked_at", 0),
             }

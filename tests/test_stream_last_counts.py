@@ -225,7 +225,8 @@ def test_stop_by_name(db):
             said = client.post("/api/traffic/stop", json={"streams": [
                 {"interface": "ngt0", "stream_id": "gone", "stream_name": "a"},
                 {"interface": "ngt0", "stream_id": "x", "stream_name": "other"}]}).get_json()
-    assert said == {"stopped": [{"interface": "ngt0", "stream_id": "a"}], "not_found": ["x"]}
+    assert said["not_found"] == ["x"]
+    assert [(s["interface"], s["stream_id"]) for s in said["stopped"]] == [("ngt0", "a")]
     assert counts(db)["a"] == (120, 120, "Stopped")
 
 

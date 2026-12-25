@@ -91,7 +91,8 @@ w._on_interfaces_fetched(former, {"interfaces": [port(p, tx=9999, rx=9999) for p
 w._on_stream_stats_fetched(former, late); finish()
 opened += [shown(), T2.rowCount()]; lost = []
 for sent in (0, 100, 200):          # on the other server, with the same names
-    if sent: rows2["b1"].update(tx_count=sent, rx_count=sent)
+    if sent: rows2["b1"].update(tx_count=sent, rx_count=sent, seq_expected=sent,
+                                seq_missing=0)
     boot2[A][0], boot2[B][1] = 40 + sent, 50 + sent
     look(); lost.append(shown())
 say(before=before, opened=opened, lost=lost,
