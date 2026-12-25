@@ -79,7 +79,8 @@ def test_v0_3_7_loss_pct_is_not_made_from_one_look(stats_src):
     assert "loss.read(" in stats_src
     loss, row = StreamLoss(), {"status": "Running", "tx_rate": 1000.0}
     assert loss.read(row, 2000, 1600)[0] is None
-    assert loss.read(row, 100, 100)[0] == 0.0
+    assert loss.read(row, 100, 100)[0] is None
+    assert loss.read({**row, "seq_expected": 120, "seq_missing": 0}, 100, 100)[0] == 0.0
 
 
 # ─────────────────────────────────── .whl extension warning

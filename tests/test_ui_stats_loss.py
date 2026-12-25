@@ -1,5 +1,7 @@
-"""Loss % of a stream. The receiver counts a packet up to half a second after
-it was sent: that is not loss, and it must not hide real loss either."""
+"""Loss % of a stream when the server does not say what is missing: an older
+one, or a DPDK receiver counts. The receiver counts a packet up to half a
+second after it was sent: that is not loss, and it must not hide real loss
+either. With a server that says it: test_ui_exact_loss.py."""
 import random
 
 import pytest
@@ -110,9 +112,10 @@ def test_the_loss_of_now_and_what_stays(rate):
         looks, end, real = follow(rate, 60, lambda t: 6 <= t < 9, seed)
         seen = {t: (says, sure) for t, says, sure, _ in looks}
         assert not any(seen[t][0] and seen[t][1] for t in (2, 4, 6))
-        assert max(seen[8][0], seen[10][0]) > 70 and seen[10][1]
+        assert max(seen[8][0], seen[10][0]) > 65 and seen[10][1]
         assert all(says and sure for t, (says, sure) in seen.items() if t >= 10)
-        assert seen[58][0] == pytest.approx(300 / 58, abs=1)
+        # Up to 1 s of what was sent is not in the count of the sender.
+        assert seen[58][0] == pytest.approx(300 / 58, abs=1.2)
         assert end[1] and end[0] == pytest.approx(real) and round(real) == 5
 
 
@@ -122,7 +125,9 @@ def test_nothing_arrives(rate, tx, rx):
     late = (rx == "dpdk") + (tx == rx == "dpdk")    # looks
     for seed in range(20):
         looks, end, _ = follow(rate, 20, lambda t: 1, seed, tx, rx)
-        assert [l[1:3] for l in looks[late:]] == [(100, True)] * (9 - late)
+        # At the first look the receiver may only just begin.
+        assert looks[0][1] is None
+        assert [l[1:3] for l in looks[max(1, late):]] == [(100, True)] * (9 - max(1, late))
         assert end[:2] == (100, True)
         looks, end, real = follow(rate, 30, lambda t: t >= 10, seed, tx, rx)
         # Within two or three polls, and then it stays.
@@ -137,20 +142,24 @@ def test_a_new_run_a_late_answer_and_an_older_server():
     def says(asked, tx, rx, status="Running", run="1", **more):
         return loss.read(dict({"_asked_at": asked, "started_at": run, "tx_rate": 1000,
                                "status": status}, **more), tx, rx)[:2]
-    assert says(1, 9000, 0) == (100, True)
+    assert says(1, 7000, 0) == (None, True), "the receiver may only just begin"
+    assert says(1.5, 9000, 0) == (100, True)
     assert says(2, 9000, 9000, "Stopped") == (0, True)
     assert says(3, 9500, 9000, "Stopped") == (pytest.approx(100 / 19), True)
-    assert says(4, 2000, 2000, run="2") == (0, True)
-    assert says(3, 9500, 9000, "Stopped") == (0, True), "a late answer"
-    assert says(5, 1000, 0, run="2") == (100, True), "it counts from 0 again"
+    assert says(4, 2000, 2000, run="2") == (None, True)
+    assert says(3, 9500, 9000, "Stopped") == (None, True), "a late answer"
+    assert says(5, 1000, 0, run="2") == (None, True)
+    assert says(5.5, 3000, 0, run="2") == (100, True), "it counts from 0 again"
     # The count of a DPDK receiver is gone when the stream has ended.
     last = [says(6 + n, 30000 + 2000 * n, 31900 + 2000 * n, run="3", rx_engine="dpdk")
             for n in range(5)][-1]
-    assert 0 < last[0] < 0.5 and last[1] is False
+    assert 0 < last[0] < 4 and last[1] is False
     assert says(20, 38500, 0, "Stopped", run="3") == last
     # The DPDK receiver ended, so the kernel counts.
     says(21, 2000, 2500, run="4", rx_engine="dpdk")
-    assert says(22, 4000, 4000, run="4", rx_engine="scapy") == (0, True)
+    assert says(22, 4000, 4000, run="4", rx_engine="scapy") == (None, True)
+    assert says(23, 6000, 6000, run="4", rx_engine="scapy",
+                seq_expected=6100, seq_missing=0) == (0, True)
 
 
 ROWS = """
@@ -177,20 +186,22 @@ say(small=[loss(1000 * s, 995 * s) for s in (2, 4, 6, 8, 90)],
     small_tip=S.item(0, 10).toolTip(),
     small_end=loss(90000, 89550, "Stopped", 0.0),
     small_end_tip=S.item(0, 10).toolTip())
-# 15 % now, which the counts since the start do not say.
-[loss(50000 + 1000 * s, 50000 + 850 * s, run="2") for s in (2, 4, 6)]
-say(now=loss(58000, 56800, run="2"), end=loss(62000, 60850, "Stopped", 0.0, run="2"))
-say(all_lost=[loss(400, 0, "Stopped", 0.0, run="3"), loss(4000, 0, run="4"),
-              loss(4000, 0, "Stopped", 0.0, run="4")],
-    few=[loss(10**8, 10**8 - 3, "Stopped", 0.0, run="5"), loss(10**8, 10**8, run="6")],
+# Half of them now, which the counts since the start do not say.
+[loss(50000 + 1000 * s, 50000 + 500 * s, run="2") for s in (2, 4, 6)]
+say(now=loss(58000, 54000, run="2"), end=loss(62000, 60850, "Stopped", 0.0, run="2"))
+say(all_lost=[loss(400, 0, "Stopped", 0.0, run="3"), loss(2000, 0, run="4"),
+              loss(4000, 0, run="4"), loss(4000, 0, "Stopped", 0.0, run="4")],
+    few=[loss(10**8, 10**8 - 3, "Stopped", 0.0, run="5"),
+         loss(10**8, 10**8, "Stopped", 0.0, run="6")],
     no_tracking=loss(9000, 0, run="7", flow_tracking_enabled=False))
 """)
     assert out["small"][:3] == ["—"] * 3, "not known yet"
-    assert out["small"][3:] == ["≤ 0.50%"] * 2
-    assert "At most 450 of 90,000 packets" in out["small_tip"]
+    # 40 of 8,000, and up to 1,000 that the sender has not counted yet
+    assert out["small"][3:] == ["≤ 13.01%", "≤ 1.61%"]
+    assert "At most 1,451 of 90,000 packets" in out["small_tip"]
     assert out["small_end"] == "0.50%" and "450 of 90,000" in out["small_end_tip"]
-    assert out["now"] == "15.00%" and out["end"] == "1.85%"
-    assert out["all_lost"] == ["100.00%"] * 3
+    assert out["now"] == "50.00%" and out["end"] == "1.85%"
+    assert out["all_lost"] == ["100.00%", "—", "100.00%", "100.00%"]
     assert out["few"] == ["< 0.01%", "0.00%"]
     assert out["no_tracking"] == "—"
 
@@ -211,7 +222,8 @@ say(healthy=[loss(10000 + 2000 * n, 9900 + 2000 * n, run="2") and shown() for n 
 say(lost=loss(24000, 23950, "Stopped", 0.0, run="2") and shown())
 # A stream that has ended stays at 0, and the next run counts from 0.
 say(ended=clear(), still=loss(24000, 23950, "Stopped", 0.0, run="2") and shown(),
-    next=loss(30000, 30000, run="3") and shown())
+    next=loss(30000, 30000, run="3") and shown(),
+    next_end=loss(31000, 31000, "Stopped", 0.0, run="3") and shown())
 # A DPDK receiver is read later than the sender.
 [loss(2000 * n, 2000 * n + 1500, run="4", rx_engine="dpdk") for n in (4, 5)]; clear()
 say(dpdk=[loss(2000 * n, 2000 * n + 1500, run="4", rx_engine="dpdk") for n in range(6, 10)],
@@ -228,7 +240,8 @@ loss(1000, 0, run="5"); clear(); say(soon=loss(5000, 4000, run="5") and shown())
     assert [r[:2] for r in out["healthy"]] == [["2,000", "2,000"], ["4,000", "4,000"]]
     assert out["lost"][2] not in ("—", "0.00%"), "real loss since the click"
     assert out["ended"] == out["still"] == ["0", "0", "—"]
-    assert out["next"] == ["30,000", "30,000", "0.00%"]
+    assert out["next"] == ["30,000", "30,000", "—"]
+    assert out["next_end"] == ["31,000", "31,000", "0.00%"]
     assert not any(text[0].isdigit() and text != "0.00%" for text in out["dpdk"])
     assert out["dpdk_end"] == "0.00%"
     assert out["soon"] == ["4,000", "4,000", "—"], "nothing of before the click"
