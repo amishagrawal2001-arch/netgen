@@ -32,7 +32,7 @@ from utils.bgp_monitor import BGPStatusManager
 from utils.arp_monitor import ARPStatusMonitor
 from utils.dhcp import _iface_parent, ensure_dhcp_services, stop_dhcp_services
 from utils.dpdk_bind_safety import DPDK_DRIVERS, script_errors
-from utils import docker_outage, vxlan as vxlan_utils
+from utils import container_exec, docker_outage, vxlan as vxlan_utils
 from utils import admin_status
 from utils import host_packages as _host_packages
 from utils import hugepages as _hugepages
@@ -44,6 +44,7 @@ from utils.vlan_names import (
     interface_of_device as _interface_of_device, own_name, second_vlan_name,
     vlan_alt_name as _vlan_alt_name, vlan_interface)
 
+container_exec.install()
 
 app = Flask(__name__)
 # v0.5.68 (audit C4): cap request body size at 200 MB. Real
