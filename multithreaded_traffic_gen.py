@@ -981,7 +981,7 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
     _seen_seqs_order = deque(maxlen=_SEQ_CAP)
     _seen_seqs_lock = threading.Lock()
     _seq_re = re.compile(
-        rb"\[" + re.escape(stream_id.encode()) + rb"(?:/q\d+)?#(\d+)\]"
+        rb"\[" + re.escape(stream_id.encode()) + rb"(?:/q(\d+))?#(\d+)\]"
     )
 
     # v0.4.3 rx_debug snapshot: a dict mirrored into the stream
@@ -1033,17 +1033,11 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             f"will return empty for this stream"
         )
 
-    def _extract_seq(pkt) -> int | None:
-        try:
-            if Raw not in pkt:
-                return None
-            load = bytes(pkt[Raw].load) if pkt[Raw].load else b""
-            if not load:
-                return None
-            m = _seq_re.search(load)
-            return int(m.group(1)) if m else None
-        except Exception:
-            return None
+    def _extract_seq(pkt) -> tuple | None:
+        """(queue, number): each queue of tx_worker counts from 0. Not from
+        pkt[Raw]: the mark can be in what Scapy takes for a RoCE header."""
+        m = _seq_re.search(_raw(pkt))
+        return m.groups() if m else None
 
     def on_pkt(_pkt):
         # Per-seq dedup so the dual-sniff doesn't inflate rx_count.
