@@ -434,6 +434,15 @@ class StreamDatabase:
             logger.error(f"[STREAM DB] Failed to update statistics for stream {stream_id}: {e}")
             return False
     
+    def set_last_counts(self, stream_id: str, tx_count: int, rx_count: int) -> None:
+        """What the stream had sent and received when it ended. The periodic
+        update is up to 2 seconds older, which looks like lost packets."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE streams SET tx_count = ?, rx_count = ?, "
+                "last_tx_count = ?, last_rx_count = ? WHERE stream_id = ?",
+                (tx_count, rx_count, tx_count, rx_count, stream_id))
+
     def stop_stream(self, stream_id: str) -> bool:
         """
         Mark a stream as stopped in the database.

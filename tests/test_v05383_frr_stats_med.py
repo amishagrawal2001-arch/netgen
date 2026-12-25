@@ -167,14 +167,16 @@ def test_x4_add_stream_uses_set_membership():
     assert "self.active_streams = [" not in _prewrite
 
 
-def test_x4_remove_stream_uses_set_discard():
-    src = _read("multithreaded_traffic_gen.py")
-    _idx = src.index("def remove_stream_by_id(self, interface, stream_id):")
-    _end = _idx + 2500
-    body = src[_idx:_end]
-    assert "self._stream_keys.discard((interface, stream_id))" in body
-    # No more list-comp rebuild in remove_stream_by_id
-    assert "self.active_streams = [" not in body
+def test_x4_remove_stream_takes_out_that_row_only():
+    from multithreaded_traffic_gen import StreamTracker
+    _t = StreamTracker()
+    for sid in ("a", "b", "c"):
+        _t.add_stream({"stream_id": sid, "interface": "eth0"})
+    rows = _t.active_streams
+    _t.remove_stream_by_id("eth0", "b")
+    assert [s["stream_id"] for s in _t.active_streams] == ["a", "c"]
+    assert _t._stream_keys == {("eth0", "a"), ("eth0", "c")}
+    assert _t.active_streams is rows, "the whole list was built again"
 
 
 def test_x4_set_membership_behavioral():

@@ -852,6 +852,9 @@ device_db = DeviceDatabase()
 
 # Initialize stream database
 stream_db = StreamDatabase()
+# Whatever ended the stream: Stop, its duration, an error.
+stream_tracker.on_ended = lambda row: stream_db.set_last_counts(
+    row["stream_id"], row.get("tx_count", 0), row.get("rx_count", 0))
 
 # IPv6 validation functions
 def validate_ipv6_subnet(subnet_str):
@@ -3418,6 +3421,13 @@ def start_traffic():
         "started_streams": started_streams
     }), 200
 
+def _time_to_end(stream):
+    """How long to wait for the thread of a stream that was told to stop. The
+    receiver counts for 2 more seconds, and then has to stop itself: after
+    2.0 s its last packets were still missing, and shown as lost."""
+    return 6.0 if stream.get("flow_tracking_enabled") else 2.0
+
+
 @app.route("/api/traffic/stop", methods=["POST"])
 @require_role("operator")
 def stop_traffic():
@@ -3476,6 +3486,34 @@ def stop_traffic():
 
     logging.info(f"🛑 Stop request received: {stop_list}")
 
+    # Normalize interface name (remove "Port: " prefix and "TG X - " prefix if present)
+    def normalize_iface(iface_str):
+        """Normalize interface name from UI label format."""
+        if not iface_str:
+            return ""
+        s = iface_str.strip().strip('"').rstrip(",")
+        if " - " in s:
+            s = s.split(" - ", 1)[-1].strip()
+        if ":" in s:
+            s = s.rsplit(":", 1)[-1].strip()
+        if "Port:" in s:
+            s = s.replace("Port:", "").strip()
+        parts = s.split()
+        return parts[-1] if parts else ""
+
+    # v0.5.428: all of them at once. Each one waits about 2 s for its last
+    # packets; one after another, 8 streams took longer than the client waits.
+    # A stream with a DPDK receiver ends below, after the receiver.
+    from utils.dpdk_rx_manager import registry as _rx_registry
+    _with_rx_worker = {r.get("stream_id") for r in _rx_registry().list()}
+    rows = {}       # a stream may have left the tracker when its turn comes
+    for entry in stop_list:
+        key = normalize_iface(entry.get("interface")), entry.get("stream_id")
+        row = stream_tracker.find_stream_by_id(*key)
+        if row and row.get("stop_event") and row["stream_id"] not in _with_rx_worker:
+            rows[key] = row
+            row["stop_event"].set()
+
     for entry in stop_list:
         interface = entry.get("interface")
         stream_id = entry.get("stream_id")
@@ -3491,21 +3529,6 @@ def stop_traffic():
         # summary is captured into the stream's final stats row.
         _maybe_stop_dpdk_rx_for_stream(stream_id=stream_id)
 
-        # Normalize interface name (remove "Port: " prefix and "TG X - " prefix if present)
-        def normalize_iface(iface_str):
-            """Normalize interface name from UI label format."""
-            if not iface_str:
-                return ""
-            s = iface_str.strip().strip('"').rstrip(",")
-            if " - " in s:
-                s = s.split(" - ", 1)[-1].strip()
-            if ":" in s:
-                s = s.rsplit(":", 1)[-1].strip()
-            if "Port:" in s:
-                s = s.replace("Port:", "").strip()
-            parts = s.split()
-            return parts[-1] if parts else ""
-        
         interface_normalized = normalize_iface(interface)
         
         logging.info(f"🛑 Attempting to stop stream ID: {stream_id} on interface: {interface} (normalized: {interface_normalized})")
@@ -3515,7 +3538,8 @@ def stop_traffic():
         matching_interface_streams = [s for s in all_active if s.get("interface") == interface_normalized]
         logging.info(f"🔍 DEBUG: Found {len(matching_interface_streams)} active stream(s) on interface '{interface_normalized}': {[{'id': s.get('stream_id'), 'name': s.get('stream_name')} for s in matching_interface_streams]}")
         
-        stream = stream_tracker.find_stream_by_id(interface_normalized, stream_id)
+        stream = (rows.get((interface_normalized, stream_id))
+                  or stream_tracker.find_stream_by_id(interface_normalized, stream_id))
 
         if stream:
             logging.info(f"✅ Found stream by stream_id: {stream_id}")
@@ -3528,10 +3552,9 @@ def stop_traffic():
                 logging.info(f"⏳ Waiting for thread to finish for stream {stream_id}...")
                 try:
                     # Short graceful window — the backstop pkill below
-                    # catches any miss, so 2s is enough for the launcher
-                    # to drain in the common case. Keeps the whole stop
-                    # endpoint inside the client's 15s read timeout.
-                    future.result(timeout=2.0)
+                    # catches any miss. Keeps the whole stop endpoint
+                    # inside the client's 15s read timeout.
+                    future.result(timeout=_time_to_end(stream))
                     logging.info(f"✅ Thread completed for stream {stream_id}")
                     future_completed = True
                 except Exception as e:
@@ -3561,7 +3584,7 @@ def stop_traffic():
             except Exception as e:
                 logging.warning(f"⚠️ Backstop pkill for stream {stream_id} failed: {e}")
 
-            stream_tracker.remove_stream_by_id(interface_normalized, stream_id)
+            stream_tracker.remove_stream_by_id(interface_normalized, stream_id, only=stream)
             # Mark stream as stopped in database
             try:
                 stream_db.stop_stream(stream_id)
@@ -3585,11 +3608,11 @@ def stop_traffic():
                         s["stop_event"].set()
 
                         # Wait for the thread to actually finish (with timeout).
-                        # Same 2s graceful window as the by-id branch above.
+                        # Same graceful window as the by-id branch above.
                         future = s.get("future")
                         if future:
                             try:
-                                future.result(timeout=2.0)
+                                future.result(timeout=_time_to_end(s))
                                 logging.info(f"✅ Thread completed for stream {actual_stream_id}")
                             except Exception as e:
                                 logging.warning(f"⚠️ Thread for stream {actual_stream_id} did not complete within timeout: {e}")
@@ -32508,6 +32531,9 @@ def main(argv=None):
                     if not stream_id:
                         continue
                     
+                    if stream_tracker.find_stream_by_id(
+                            stream.get("interface"), stream_id) is None:
+                        continue    # it has just ended: these counts are older
                     tx_count = stream.get("tx_count", 0)
                     rx_count = stream.get("rx_count", 0)
                     

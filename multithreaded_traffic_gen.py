@@ -76,6 +76,7 @@ def _resolve_stream_name(stream_data, interface, stream_id):
 class StreamTracker:
     def __init__(self):
         self.active_streams = []
+        self.on_ended = None        # called with the row that was removed
         self.lock = threading.Lock()
         self._sniffers = set()      # {(rx_interface, stream_id)}
         self.streams = {}           # quick RX lookups
@@ -362,12 +363,15 @@ class StreamTracker:
                     matches.append(s)
             return matches
 
-    def remove_stream_by_id(self, interface, stream_id):
+    def remove_stream_by_id(self, interface, stream_id, only=None):
+        """``only``: remove that row, but not the row of a new run that has
+        the same id."""
         with self.lock:
             # Find the stream to get rx_interface for sniffer unregistration
             stream_to_remove = None
             for _i, s in enumerate(self.active_streams):
-                if s["interface"] == interface and s["stream_id"] == stream_id:
+                if (s["interface"] == interface and s["stream_id"] == stream_id
+                        and (only is None or only is s)):
                     stream_to_remove = s
                     _idx_to_pop = _i
                     break
@@ -384,6 +388,11 @@ class StreamTracker:
             if stream_to_remove is not None:
                 del self.active_streams[_idx_to_pop]
                 self._stream_keys.discard((interface, stream_id))
+        if stream_to_remove is not None and self.on_ended is not None:
+            try:
+                self.on_ended(stream_to_remove)
+            except Exception as e:
+                logging.warning(f"[STREAM] last counts of {stream_id} not kept: {e}")
 
 
 
@@ -1216,7 +1225,7 @@ def on_stream_stopped(interface, stream_id, reason="manual"):
             logging.info(f"RX sniffer fully stopped for stream '{stream_name}' on {rx_interface}")
 
     logging.info(f"Stream stopped: {stream_id} on {interface} (reason={reason})")
-    stream_tracker.remove_stream_by_id(interface, stream_id)
+    stream_tracker.remove_stream_by_id(interface, stream_id, only=stream)
 
 
 # ---------------------------
