@@ -38,6 +38,8 @@ from utils.server_errors import (
     answer_warnings, applied_line, protocol_errors, request_error_reason, response_reason,
 )
 from .add_device_dialog import AddDeviceDialog
+from .l2_emulation_tab import no_server_text, server_name
+from .port_picker import PastePortDialog, Ports
 # Audit MED #7: removed `from .unified_add_device_dialog import
 # UnifiedAddDeviceDialog`. The class was imported here but never
 # instantiated anywhere in the codebase, and its form contained
@@ -6898,40 +6900,10 @@ class DevicesTab(QWidget):
 
     def prompt_add_device(self):
         """Open AddDeviceDialog, persist to model, refresh table."""
-        selected_items = self.main_window.server_tree.selectedItems()
-        if not selected_items or not selected_items[0].parent():
-            QMessageBox.warning(self, "No Interface Selected",
-                                "Please select a port under a server.")
+        known_ports = self._known_ports()
+        if not known_ports.servers:
+            QMessageBox.information(self, "No Server", no_server_text(self.main_window))
             return
-
-        # CRITICAL: Extract TG ID from custom widget in column 0 (same logic as VXLAN handler)
-        parent_item = selected_items[0].parent()
-        tg_id_widget = self.main_window.server_tree.itemWidget(parent_item, 0)
-        tg_id = None
-        if tg_id_widget:
-            # Find the QLabel containing the TG ID text
-            from PyQt5.QtWidgets import QLabel
-            for child in tg_id_widget.findChildren(QLabel):
-                text = child.text()
-                if text.startswith("TG "):
-                    tg_id = text.strip()
-                    break
-        
-        # Fallback: extract from server_interfaces using parent index
-        if not tg_id:
-            parent_index = self.main_window.server_tree.indexOfTopLevelItem(parent_item)
-            if parent_index >= 0 and hasattr(self.main_window, "server_interfaces"):
-                if parent_index < len(self.main_window.server_interfaces):
-                    server = self.main_window.server_interfaces[parent_index]
-                    tg_id = f"TG {server.get('tg_id', '0')}"
-        
-        if not tg_id:
-            QMessageBox.warning(self, "Invalid Selection",
-                                "Could not determine TG ID from selected interface.")
-            return
-        
-        port_name = selected_items[0].text(0).replace("• ", "").strip()  # Remove bullet prefix
-        iface = f"{tg_id} - {port_name}"  # Match server tree format
 
         # Peer list for duplicate-address detection (loopback + interface
         # IP + MAC). Flatten main_window.all_devices (display-key format)
@@ -6939,7 +6911,8 @@ class DevicesTab(QWidget):
         existing_devices = self._collect_existing_devices_for_collision()
 
         dialog = AddDeviceDialog(
-            self, default_iface=iface, existing_devices=existing_devices,
+            self, default_iface=", ".join(known_ports.at_start()),
+            existing_devices=existing_devices, ports=known_ports,
         )
         if dialog.exec_() != dialog.Accepted:
             return
@@ -6957,6 +6930,10 @@ class DevicesTab(QWidget):
             incr_loopback, loopback_ipv4_octet_index, loopback_ipv6_hextet_index, loopback_ipv4, loopback_ipv6, isis_config,
             vxlan_vni_increment_index, vxlan_local_octet_index, vxlan_remote_octet_index, vxlan_udp_increment_index
         ) = _dialog_values
+        # The number of devices is for each port. They count up over all of them.
+        ports = dialog.chosen_ports()
+        iface = ports[0]
+        total = incr_count * len(ports)
 
         # v0.5.377 (audit device-apply-empty-gateway-warn): confirm
         # when the operator is about to Apply an IPv4/IPv6 address
@@ -7018,9 +6995,10 @@ class DevicesTab(QWidget):
         _isis_sid_auto = bool(getattr(dialog, "isis_system_id_auto", False))
         _isis_batch_sids = set()
 
-        if incr_count > 1 and (incr_mac or incr_ipv4 or incr_ipv6 or incr_gateway or incr_vlan or incr_loopback or incr_vxlan):
+        if total > 1:
             # Create multiple devices with incremented values
-            for i in range(incr_count):
+            for i in range(total):
+                iface = ports[i // incr_count]
                 current_mac = mac
                 current_ipv4 = ipv4
                 current_ipv6 = ipv6
@@ -7104,7 +7082,7 @@ class DevicesTab(QWidget):
                 if normalized_vxlan_config:
                     # Increment VXLAN fields if enabled
                     per_device_vxlan = normalized_vxlan_config.copy()
-                    logger.debug(f"Processing VXLAN config for device {i+1}/{incr_count}: {per_device_vxlan}")
+                    logger.debug(f"Processing VXLAN config for device {i+1}/{total}: {per_device_vxlan}")
                     
                     # Increment VNI if enabled
                     if incr_vxlan and i > 0 and per_device_vxlan.get("vni"):
@@ -7172,7 +7150,7 @@ class DevicesTab(QWidget):
                     if current_vlan != "0":
                         incremented_ospf_config["interface"] = f"vlan{current_vlan}"
                     else:
-                        incremented_ospf_config["interface"] = iface_name
+                        incremented_ospf_config["interface"] = iface
                     
                     # Update OSPF router ID based on incremented IPv4 address
                     if current_ipv4:
@@ -7297,10 +7275,11 @@ class DevicesTab(QWidget):
                         )
                     _isis_batch_sids.add(incremented_isis_config.get("system_id"))
 
-                    # Update interface in ISIS config if VLAN was incremented
-                    if incr_vlan and i > 0:
-                        if current_vlan and current_vlan != "0":
-                            incremented_isis_config["interface"] = f"vlan{current_vlan}"
+                    # Update ISIS interface based on incremented VLAN
+                    if current_vlan and current_vlan != "0":
+                        incremented_isis_config["interface"] = f"vlan{current_vlan}"
+                    else:
+                        incremented_isis_config["interface"] = iface
                     
                     # Update IPv4/IPv6 enabled flags based on incremented addresses.
                     # v0.5.428: the server follows them, so a family unticked in
@@ -7334,8 +7313,8 @@ class DevicesTab(QWidget):
                     per_device_dhcp["mode"] = dhcp_mode_value
                     if current_vlan and current_vlan != "0":
                         per_device_dhcp["interface"] = f"vlan{current_vlan}"
-                    elif iface_name:
-                        per_device_dhcp["interface"] = iface_name
+                    else:
+                        per_device_dhcp["interface"] = iface
 
                     device_data["protocols"] = device_data.get("protocols", [])
                     if "DHCP" not in device_data["protocols"]:
@@ -7608,28 +7587,11 @@ class DevicesTab(QWidget):
             
             devices_to_create.append(device_data)
 
-        # persist in model
-        # CRITICAL: Use the original 'iface' variable (with TG ID) as the key in all_devices,
-        # not 'iface_name' which might be normalized without TG ID
-        # This ensures interface selection from server_tree correctly matches devices
-        interface_key = iface  # Use the full "TG X - portname" format
-        
-        if interface_key not in self.main_window.all_devices or not isinstance(self.main_window.all_devices[interface_key], list):
-            self.main_window.all_devices[interface_key] = []
-        
-        # Add server information to all devices if ServerManager is available
-        if hasattr(self.main_window, "server_manager"):
-            from utils.device_server_migration import DeviceServerMigration
-            tg_id = DeviceServerMigration.extract_tg_id_from_interface(iface)
-            if tg_id is not None:
-                server_url = self.main_window.server_manager.get_server_url(tg_id=tg_id)
-                if server_url:
-                    for device_data in devices_to_create:
-                        device_data["server_url"] = server_url
-                        device_data["tg_id"] = tg_id
-                        device_data["server_id"] = DeviceServerMigration.extract_server_id_from_url(server_url)
-        
+        # persist in model, each device in the list of its port
         for device_data in devices_to_create:
+            interface_key = device_data["Interface"]  # the full "TG X - portname" format
+            if not isinstance(self.main_window.all_devices.get(interface_key), list):
+                self.main_window.all_devices[interface_key] = []
             # Store the interface_key in device_data for proper matching during filtering
             device_data["interface_key"] = interface_key
             self.main_window.all_devices[interface_key].append(device_data)
@@ -7648,19 +7610,7 @@ class DevicesTab(QWidget):
             logger.debug(f"Saving session after adding {len(devices_to_create)} device(s)")
             self.main_window.save_session()
 
-        # Keep the interface selected to ensure devices are visible
-        tree = self.main_window.server_tree
-        for i in range(tree.topLevelItemCount()):
-            tg_item = tree.topLevelItem(i)
-            for j in range(tg_item.childCount()):
-                port_item = tg_item.child(j)
-                if f"{tg_item.text(0).strip()} - {port_item.text(0).strip()}" == iface:
-                    tree.setCurrentItem(port_item)
-                    port_item.setSelected(True)
-                    break
-
-        # Refresh the table to show new devices - use update_device_table which handles filtering correctly
-        self.update_device_table(self.main_window.all_devices)
+        next_step = self._show_new_devices(devices_to_create)
         
         # Update BGP table if any devices have BGP configured
         self.update_bgp_table()
@@ -7672,9 +7622,11 @@ class DevicesTab(QWidget):
         self.update_isis_table()
         
         # Show info message about local addition
-        QMessageBox.information(self, "Device Added Locally", 
-                               f"Added {len(devices_to_create)} device(s) to the UI.\n\n"
-                               f"Click 'Apply' to configure on server and save to session.")
+        added = "1 device" if total == 1 else f"{total} devices"
+        where = f"on {iface}" if len(ports) == 1 else f"on {len(ports)} ports, {incr_count} on each"
+        QMessageBox.information(self, "Device Added Locally" if total == 1 else "Devices Added Locally",
+                               f"Added {added} {where}.\n\n"
+                               f"{next_step} to configure on server and save to session.")
     def paste_device_to_interface(self):
         """Paste the copied device(s) to the selected interface.
 
@@ -8039,6 +7991,7 @@ class DevicesTab(QWidget):
         dialog = AddDeviceDialog(
             self, default_iface=iface, mode="edit",
             existing_devices=_existing, exclude_device_id=_self_id,
+            ports=self._known_ports(of=iface),
         )
 
         # Pre-fill basics
@@ -9222,21 +9175,48 @@ class DevicesTab(QWidget):
         except Exception as exc:        # a colour is no reason to stop
             logger.debug(f"[PREFLIGHT] dots: {exc}")
 
-    def _port_key(self, item):
-        """"TG 0 - ens1" for a port in the server tree, "" for a server."""
-        tree, server = self.main_window.server_tree, item.parent()
-        if server is None:
-            return ""
+    def _tg_of(self, server):
+        """"TG 0" for a server in the server tree."""
+        tree = self.main_window.server_tree
         servers = getattr(self.main_window, "server_interfaces", None) or []
         index = tree.indexOfTopLevelItem(server)
         if 0 <= index < len(servers):
-            tg_id = f"TG {servers[index].get('tg_id', '0')}"
-        else:       # update_server_tree() shows it in a widget, not in the item
-            widget = tree.itemWidget(server, 0)
-            label = widget.findChild(QLabel) if widget else None
-            tg_id = (label.text().strip() if label else "") or server.text(0).strip()
-        port = item.text(0).replace("• ", "").strip()
+            return f"TG {servers[index].get('tg_id', '0')}"
+        # update_server_tree() shows it in a widget, not in the item
+        widget = tree.itemWidget(server, 0)
+        label = widget.findChild(QLabel) if widget else None
+        return (label.text().strip() if label else "") or server.text(0).strip()
+
+    def _port_key(self, item):
+        """"TG 0 - ens1" for a port in the server tree, "" for a server."""
+        server = item.parent()
+        if server is None:
+            return ""
+        tg_id, port = self._tg_of(server), item.text(0).replace("• ", "").strip()
         return f"{tg_id} - {port}" if tg_id and port else ""
+
+    def _known_ports(self, of=""):
+        """What the server tree has now, for a dialog that asks for a port. The
+        server that is selected there comes first, or that of the port `of`."""
+        tree = self.main_window.server_tree
+        servers = list(map(tree.topLevelItem, range(tree.topLevelItemCount())))
+        selected = {self._tg_of(item.parent() or item) for item in tree.selectedItems()}
+        if " - " in of:
+            selected = {of.partition(" - ")[0].strip()}
+        elif not selected and len(servers) == 1:
+            selected = {self._tg_of(servers[0])}
+        found, its_ports = [], []
+        for server in sorted(servers, key=lambda one: self._tg_of(one) not in selected):
+            ports = []
+            for port in map(server.child, range(server.childCount())):
+                key, tip = self._port_key(port), port.toolTip(0)
+                state = "down" if tip.endswith(" - Down") else "server offline" if "offline" in tip else ""
+                ports.append((key.partition(" - ")[2], state, port.icon(0)))
+                its_ports += [key] if port.isSelected() else []
+            tg = self._tg_of(server)
+            name = server_name(self.main_window, server.text(1)) if server.text(1) else tg
+            found.append((tg.replace("TG ", ""), name, ports))
+        return Ports(found, its_ports, home=selected.pop().replace("TG ", "") if len(selected) == 1 else "")
 
     def _show_port_too(self, iface):
         """The table has only the devices of the ports that are selected in
@@ -9248,6 +9228,21 @@ class DevicesTab(QWidget):
             for port in map(server.child, range(server.childCount())):
                 if self._port_key(port) == iface:
                     port.setSelected(True)
+
+    def _show_new_devices(self, devices):
+        """The table shows and selects them, so that Apply takes them. Returns
+        what to tell the user."""
+        for iface in dict.fromkeys(device["Interface"] for device in devices):
+            self._show_port_too(iface)
+        self.update_device_table()
+        columns = list(range(self.devices_table.columnCount()))
+        ids = [device["device_id"] for device in devices]
+        self._select_cells({one: columns for one in ids}, (ids[0], 0))
+        rows = {self._device_in_row(row): row for row in range(self.devices_table.rowCount())}
+        if not rows.keys() >= set(ids):     # its port is not in the server tree
+            return "Click the server on the left to see all devices. Then select the new ones and click 'Apply'"
+        self.devices_table.scrollToItem(self.devices_table.item(rows[ids[0]], 0))
+        return f"{'It is' if len(ids) == 1 else 'They are'} selected. Click 'Apply'"
 
     def _device_in_row(self, row, table=None):
         """The id of the device in this row, or its name when it has none.

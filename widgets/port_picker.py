@@ -1,0 +1,348 @@
+"""The port of a device: a field to type in, with the list of the server tree.
+
+Add Device takes one or several ports, Edit Device and Paste Device one.
+"""
+import re
+
+from PyQt5.QtCore import QEvent, QPoint, Qt
+from PyQt5.QtGui import QColor, QPalette
+from PyQt5.QtWidgets import (
+    QApplication, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QPushButton, QStyle, QToolButton, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout)
+
+from utils.iface_naming import canonical_iface_key
+
+HINT_STYLE = "color: #6b7280; font-size: 11px;"
+_WITH_TG = re.compile(r"TG\s*(\d+)\s*-\s*(.*)", re.IGNORECASE)
+
+
+class Ports:
+    """The servers and ports of the server tree when a dialog opens. The tree
+    is built again every few seconds, so nothing of it is kept here."""
+
+    def __init__(self, servers=(), selected=(), home=""):
+        self.servers = list(servers)    # [("0", "TG 0 · 192.0.2.10", [(port, state, icon)])]
+        self.selected = list(selected)  # "TG 0 - ens1f0" for each port selected there
+        self.home = home                # the server of a name without TG, "" if not clear
+
+    def at_start(self):
+        """What a new device gets: the selected ports, or the only one there
+        is. No guess: the first port of most servers is lo."""
+        if self.selected:
+            return self.selected
+        its_own = [f"TG {tg} - {port}" for tg, _, ports in self.servers if tg == self.home
+                   for port, *_ in ports]
+        return its_own if len(its_own) == 1 else []
+
+    def read(self, text):
+        """The ports in `text` as "TG 0 - ens1f0", each once, and what is wrong
+        with the others, "" for nothing."""
+        found, problem = {}, ""
+        known = [tg for tg, *_ in self.servers]
+        for typed in filter(None, map(str.strip, re.split("[,;]", text))):
+            with_tg = _WITH_TG.fullmatch(typed)
+            tg, name = (str(int(with_tg[1])), with_tg[2]) if with_tg else (self.home, typed)
+            name = canonical_iface_key(name)
+            if not name or re.search(r"\s", name):
+                problem = problem or (f"'{typed}' is no port. Choose the port from the list, or "
+                                      f"type it as TG {(known or ['0'])[0]} - ens1f0.")
+            elif known and not tg:
+                problem = problem or (
+                    f"Choose the port from the list, or type it as TG {known[0]} - {name}.")
+            elif known and tg not in known:
+                problem = problem or f"There is no TG {tg}. Choose the port from the list."
+            else:
+                found[canonical_iface_key(name, tg_id=tg or None)] = True
+        return list(found), problem
+
+
+class PortField(QLineEdit):
+    """Its text is what counts: "TG 0 - ens1f0, TG 0 - ens1f1". The arrow and
+    the Down key open the list."""
+
+    def __init__(self, text="", ports=None, several=False, tip=""):
+        super().__init__(text)
+        self.ports, self.several, self._tip = ports or Ports(), several, tip
+        self._as_it_was = "" if several else text
+        self._list = None
+        self.setPlaceholderText("Choose one or more ports" if several else "Choose the port")
+        self._how_many = QLabel(self)
+        self._how_many.setStyleSheet(HINT_STYLE)
+        self._how_many.setIndent(6)
+        self._how_many.ensurePolished()     # with the font of its style, for its width
+        self._arrow = QToolButton(self)
+        self._arrow.setArrowType(Qt.DownArrow)
+        self._arrow.setAutoRaise(True)
+        self._arrow.setFocusPolicy(Qt.NoFocus)      # the Down key does the same
+        self._arrow.setCursor(Qt.ArrowCursor)
+        self._arrow.setToolTip("Show the ports")
+        self._arrow.setAccessibleName("Show the ports")
+        self._arrow.setVisible(bool(self.ports.servers))
+        self._arrow.clicked.connect(self.open_list)
+        self.textChanged.connect(self._show_how_many)
+        self._show_how_many()
+        self.setCursorPosition(0)
+
+    def chosen(self):
+        """The ports in the field, in the order in which they are written"""
+        text = self.text().strip()
+        return [text] if text and text == self._as_it_was else self.ports.read(text)[0]
+
+    def problem(self):
+        """What the user has to change, "" for nothing"""
+        text = self.text().strip()
+        if text and text == self._as_it_was:
+            return ""       # also when the server does not have it any more
+        chosen, problem = self.ports.read(text)
+        if problem or not chosen:
+            return problem or "Choose the port for the device."
+        return "" if self.several or len(chosen) == 1 else "A device is on one port only."
+
+    def choose(self, ports):
+        self.setText(", ".join(ports))
+        self.setCursorPosition(0)       # the first name, not the end of the last
+
+    def tidy(self):
+        """Write each port as the server tree has it"""
+        if self.text().strip() != self._as_it_was:
+            self.choose(self.chosen())
+
+    def _show_how_many(self, _text=None):
+        """The names of several ports seldom fit into the field."""
+        chosen = self.chosen()
+        several = len(chosen) > 1
+        self._how_many.setText(f"{len(chosen)} ports" if several else "")
+        more = [f"and {len(chosen) - 20} more"] if len(chosen) > 20 else []
+        self.setToolTip("\n".join(chosen[:20] + more) if several else self._tip)
+        self._place()
+
+    def _place(self):
+        """The arrow and the number are inside, at the right."""
+        high, right = self.height() - 4, self.width() - 2
+        for widget, wide in ((self._arrow, high if self.ports.servers else 0),
+                             (self._how_many, self._how_many.sizeHint().width()
+                              if self._how_many.text() else 0)):
+            right -= wide
+            widget.setGeometry(right, 2, wide, high)
+        self.setTextMargins(0, 0, self.width() - 2 - right, 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Down, Qt.Key_F4) and self.ports.servers:
+            self.open_list()
+        else:
+            super().keyPressEvent(event)
+
+    def open_list(self):
+        self.setFocus()
+        if self._list is None:
+            self._list = _PortList(self)
+        self._list.open()
+
+    def is_arrow_at(self, place):
+        return self._arrow.rect().contains(self._arrow.mapFromGlobal(place))
+
+
+class _PortList(QFrame):
+    """All ports, with a search field. With several to choose it stays open."""
+
+    ROWS = 15
+
+    def __init__(self, field):
+        super().__init__(field, Qt.Popup)
+        self.field = field
+        self.setFrameShape(QFrame.StyledPanel)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+
+        # It has the focus all the time, and hands the keys of the list on.
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._filter)
+        self.search.installEventFilter(self)
+        layout.addWidget(self.search)
+
+        self.list = QTreeWidget()
+        self.list.setFocusPolicy(Qt.NoFocus)
+        self.list.setColumnCount(2)
+        self.list.setHeaderHidden(True)
+        self.list.setRootIsDecorated(False)
+        self.list.setUniformRowHeights(True)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.itemClicked.connect(lambda row, _column: self._take(row))
+        layout.addWidget(self.list)
+        self._rows = {}         # {"TG 0 - ens1f0": its row}
+        self._servers = []      # [(the row with the name of the server or None, the rows of its ports)]
+        self._fill()
+        self._nothing = self._heading("No port has this in its name.")
+
+        if field.several:
+            self._how_many = QLabel()
+            self._how_many.setStyleSheet(HINT_STYLE)
+            self.clear_button, self.done_button = QPushButton("Clear"), QPushButton("Done")
+            self.clear_button.setToolTip("Untick every port.")
+            self.clear_button.clicked.connect(self._clear)
+            self.done_button.clicked.connect(self.close)
+            line = QHBoxLayout()
+            line.addWidget(self._how_many, 1)
+            line.addWidget(self.clear_button)
+            line.addWidget(self.done_button)
+            layout.addLayout(line)
+
+    def _heading(self, text):
+        """A row that cannot be chosen"""
+        row = QTreeWidgetItem(self.list, [text])
+        row.setFlags(Qt.NoItemFlags)
+        row.setForeground(0, self.palette().color(QPalette.Text))
+        row.setFirstColumnSpanned(True)
+        return row
+
+    def _fill(self):
+        servers = self.field.ports.servers
+        dark = self.palette().color(QPalette.Base).lightness() < 128
+        for tg, name, ports in servers:
+            heading = None
+            if len(servers) > 1 or not ports:
+                heading = self._heading(name if ports else f"{name}: no ports known")
+                font = heading.font(0)
+                font.setBold(True)
+                heading.setFont(0, font)
+            rows = {}
+            for port, state, icon in ports:
+                row = rows[f"TG {tg} - {port}"] = QTreeWidgetItem(self.list, [port, state])
+                row.setIcon(0, icon)
+                row.setToolTip(0, f"TG {tg} - {port}")
+                row.setForeground(1, QColor("#f87171" if dark else "#b91c1c"))
+            self._rows.update(rows)
+            self._servers.append((heading, list(rows.values())))
+
+    def open(self):
+        """Below the field, or above it where the screen ends"""
+        self._show_ticks()
+        self.search.clear()
+        self._filter("")
+        wide = self.list.sizeHintForColumn(0) + 16
+        self.list.setColumnWidth(0, wide)
+        self.list.setMinimumWidth(wide + self.list.sizeHintForColumn(1) + 8
+                                  + self.style().pixelMetric(QStyle.PM_ScrollBarExtent))
+        lines = max(3, min(self.ROWS, self.list.topLevelItemCount() - 1))   # without _nothing
+        self.list.setFixedHeight(
+            lines * self.list.sizeHintForRow(0) + 2 * self.list.frameWidth())
+        self.adjustSize()
+        self.resize(max(self.width(), self.field.width()), self.height())
+        screen = self.field.screen().availableGeometry()
+        at = self.field.mapToGlobal(QPoint(0, self.field.height()))
+        if at.y() + self.height() > screen.bottom():
+            at.setY(max(screen.top(), at.y() - self.field.height() - self.height()))
+        at.setX(max(screen.left(), min(at.x(), screen.right() - self.width())))
+        self.move(at)
+        self.show()
+        self.search.setFocus()
+        self.list.scrollToItem(self.list.currentItem() or self.list.topLevelItem(0))
+
+    def _show_ticks(self):
+        if not self.field.several:
+            return
+        chosen = self.field.chosen()
+        for port, row in self._rows.items():
+            row.setCheckState(0, Qt.Checked if port in chosen else Qt.Unchecked)
+        self._how_many.setText(f"{len(chosen)} chosen")
+        self.clear_button.setEnabled(bool(self.field.text()))
+
+    def _filter(self, text):
+        """Show the ports with this text in their names, and go to the first.
+        Without a text, to one that is chosen: Return must not take just any."""
+        text, shown = text.strip().lower(), []
+        for heading, rows in self._servers:
+            fit = [row for row in rows if text in row.text(0).lower()]
+            for row in rows:
+                row.setHidden(text not in row.text(0).lower())
+            if heading:
+                heading.setHidden(bool(text) and not fit)
+            shown += fit
+        self._nothing.setHidden(bool(shown) or not text)
+        chosen = [self._rows[port] for port in self.field.chosen() if port in self._rows]
+        self.list.clearSelection()
+        self.list.setCurrentItem(next(iter(shown if text else chosen), None))
+
+    def _take(self, row):
+        """The user clicked this port, or pressed a key on it."""
+        port = next((port for port, one in self._rows.items() if one is row), None)
+        if port and not self.field.several:
+            self.field.choose([port])
+            self.close()
+        elif port:
+            row.setCheckState(0, Qt.Unchecked if row.checkState(0) == Qt.Checked else Qt.Checked)
+            typed = [one for one in self.field.chosen() if one not in self._rows]
+            self.field.choose([one for one, its_row in self._rows.items()
+                               if its_row.checkState(0) == Qt.Checked] + typed)
+            self._show_ticks()
+
+    def _clear(self):
+        self.field.clear()
+        self._show_ticks()
+        self.search.setFocus()
+
+    def eventFilter(self, _search, event):
+        if event.type() != QEvent.KeyPress:
+            return False
+        key, row = event.key(), self.list.currentItem()
+        if key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_PageUp, Qt.Key_PageDown):
+            QApplication.sendEvent(self.list, event)
+        elif key == Qt.Key_Space:       # no port has one in its name
+            self._take(row)
+        elif key in (Qt.Key_Return, Qt.Key_Enter):
+            # What was searched for is what the user wants.
+            if row and (not self.field.several
+                        or self.search.text() and row.checkState(0) != Qt.Checked):
+                self._take(row)
+            self.close()
+        else:
+            return False
+        return True
+
+    def mousePressEvent(self, event):
+        # A click on the arrow closes the list. Qt then gives the same click to
+        # the arrow, and the list would open again.
+        self.setAttribute(Qt.WA_NoMouseReplay, self.field.is_arrow_at(event.globalPos()))
+        super().mousePressEvent(event)
+
+
+class PastePortDialog(QDialog):
+    """Which port copied devices go to"""
+
+    def __init__(self, parent, count, ports):
+        super().__init__(parent)
+        self.setWindowTitle("Paste device" if count == 1 else f"Paste {count} devices")
+        self.setMinimumWidth(420)
+        chosen = ports.at_start()
+        self.port_input = PortField(chosen[0] if len(chosen) == 1 else "", ports)
+        label = QLabel("Paste to port")
+        label.setBuddy(self.port_input)
+        layout = QGridLayout(self)
+        layout.setVerticalSpacing(14)
+        layout.addWidget(label, 0, 0)
+        layout.addWidget(self.port_input, 0, 1)
+        buttons = QDialogButtonBox()
+        self.paste_button = buttons.addButton("Paste", QDialogButtonBox.AcceptRole)
+        buttons.addButton("Cancel", QDialogButtonBox.RejectRole).clicked.connect(self.reject)
+        self.paste_button.clicked.connect(self._paste)
+        layout.addWidget(buttons, 1, 0, 1, 2)
+        self.port_input.setFocus()
+
+    def _paste(self):
+        problem = self.port_input.problem()
+        if problem:
+            QMessageBox.warning(self, "No Port", problem)
+            self.port_input.setFocus()
+        else:
+            self.accept()
+
+    def port(self):
+        return self.port_input.chosen()[0]

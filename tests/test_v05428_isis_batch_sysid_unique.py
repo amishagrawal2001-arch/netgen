@@ -121,6 +121,9 @@ def _run_batch_add(isis_config, auto):
         def get_vxlan_config(self):
             return None
 
+        def chosen_ports(self):
+            return ["TG 0 - ens4np0"]
+
     port_item = MagicMock()
     port_item.parent.return_value = MagicMock()
     tree = MagicMock()

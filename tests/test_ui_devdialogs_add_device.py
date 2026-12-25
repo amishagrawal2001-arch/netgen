@@ -104,7 +104,7 @@ def test_a_batch_that_the_server_would_refuse_is_not_added():
             ("mac", "Device 2 of 3", "03:", "multicast"),
             ("same_vni", "3 devices", "VNI 5000", "only one device for each VNI", "Tick VXLAN"),
             ("vni", "VNI up to 16777216", "16777215"),
-            ("vlan_in_use", "Device 3 of 5", "VLAN 12 on ens1f0np0 is already used by 'other'"),
+            ("vlan_in_use", "Device 3 of 5", "VLAN 12 on TG 0 - ens1f0np0 is already used by 'other'"),
             ("loopback_in_use", "Device 5 of 5", "192.255.4.1 is already used by 'other'")):
         for part in parts:
             assert part in out[what], (what, out[what])
