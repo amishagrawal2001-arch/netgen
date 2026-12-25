@@ -1264,12 +1264,12 @@ class TrafficGenClientStatisticsSection():
                 for s in getattr(self, "server_interfaces", None) or []]
 
     def forget_former_servers(self):
-        """Another session can have another server with the same TG number.
-        Its ports have the same names, but nothing in common."""
+        """Another session can have another server with the same TG number, or
+        none. Its ports have the same names, but nothing in common."""
         counted = self.__dict__.setdefault("_counted_servers", {})
         now = dict(self._open_servers())
         gone = [tg_id for tg_id, address in counted.items()
-                if now.get(tg_id, address) != address]
+                if now.get(tg_id) != address]
         for tg_id in gone:
             self._forget_counts(tg_id)
         counted.update(now)
@@ -1609,7 +1609,7 @@ class TrafficGenClientStatisticsSection():
         idle = self.__dict__.setdefault("_idle_counts", {})
         pairs = self.__dict__.setdefault("_stream_pairs", {})
         baselines = self.__dict__.setdefault("_iface_baselines", {})
-        self._stats_look = look = getattr(self, "_stats_look", 0) + 1
+        look = self._stats_look
         ports = [iface for iface in statistics if iface.startswith(prefix)]
         in_use = {iface for iface in ports if statistics[iface]["peer_ifaces"]}
         were_in_use = self.__dict__.setdefault("_busy_ports", {}).get(prefix, set())
@@ -1643,6 +1643,8 @@ class TrafficGenClientStatisticsSection():
 
     def _on_stats_fetch_finished(self):
         """Process all fetched data and update UI when worker finishes."""
+        # One number for all servers: Clear Stats begins them together.
+        self._stats_look = getattr(self, "_stats_look", 0) + 1
         self.forget_former_servers()
         servers = self._open_servers()
         self._pending_stats_data = {
@@ -1817,8 +1819,10 @@ class TrafficGenClientStatisticsSection():
             answered = data.get("streams_answered", False)
             self._keep_port_counts(
                 f"TG {tg_id} - ", stream_stats, merged_statistics, answered)
+            # Without its ports this look says nothing about which are in use.
             self._count_loss_from_stream_start(
-                f"TG {tg_id} - ", merged_statistics, answered)
+                f"TG {tg_id} - ", merged_statistics,
+                answered and bool(data.get("interfaces")))
 
         self._all_statistics = merged_statistics
         # Step 3: Filter by selected TGs (from checkboxes) AND currently selected TG in tree

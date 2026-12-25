@@ -43,6 +43,9 @@ def cell(row, name, tg=1):
             return S.item(row, c).text()
 def shown(tg=1):
     return [cell(1, A, tg), cell(2, B, tg)] + [cell(10, p, tg) for p in PORTS]
+def tip(name, tg=1):
+    return next(S.item(10, c).toolTip() for c in range(S.columnCount())
+                if S.horizontalHeaderItem(c).text() == f"TG {tg} - {name}")
 def tick(server, on=True):
     w.server_tree.itemWidget(w.server_tree.topLevelItem(server), 2).setChecked(on)
 tick(1); pump(.3)
@@ -168,6 +171,11 @@ look()
 stream_is("b1", "Running", 1, run=2); stream_is("b2", "Running", 1, run=2, to=C)
 ports_are(a=25000, b=5000, c=20000); say(both=look())
 rows["b1"]["status"] = "Stopped"; ports_are(a=4000, c=4000); say(one=look())
+# One answer about the ports fails, the one about the streams does not.
+ports = SERVERS[1].answers.pop("/api/interfaces"); say(failed=look())
+SERVERS[1].answers["/api/interfaces"] = ports; w._stats_server_backoff.clear()
+for server in w.server_interfaces: server["online"] = True
+ports_are(a=4000, c=4000); say(after=[look(), look()])
 ports_are(a=1000, c=900); say(lost=look())
 stream_is("b1", "Running", 1, run=8); ports_are(a=3000, b=1900, c=1000); say(again=look())
 for sid in rows: rows[sid]["status"] = "Stopped"
@@ -176,6 +184,7 @@ look(); say(ended=look())
 stream_is("b1", "Running", 1, run=20); ports_are(a=1000, b=995); say(new=look())
 """)
     assert out["both"][2:] == out["one"][2:] == ["0"] * 3
+    assert [r[2:] for r in [out["failed"]] + out["after"]] == [["0"] * 3] * 3
     assert out["lost"][2:] == ["100"] * 3
     assert out["again"][2:] == out["ended"][2:] == ["200"] * 3
     assert out["new"][2:] == ["5", "5", DASH]
@@ -183,9 +192,6 @@ stream_is("b1", "Running", 1, run=20); ports_are(a=1000, b=995); say(new=look())
 
 def test_packets_lost_says_when_it_can_not_know():
     out = client("""
-def tip(name):
-    return next(S.item(10, c).toolTip() for c in range(S.columnCount())
-                if S.horizontalHeaderItem(c).text() == f"TG 1 - {name}")
 look()
 stream_is("b1", "Running", 1, run=2); ports_are(a=1000, b=1000); say(one=look())
 stream_is("b2", "Running", 1, run=4, to=C); ports_are(a=2000, b=1000, c=1000)
@@ -199,6 +205,43 @@ boot[C] = [0, 0]    # so there was no count of it before its stream
     assert out["two"][2:] == [DASH] * 3 and "Clear Stats" in out["why"]
     assert out["cleared"][2:] == ["10"] * 3 and not out["quiet"]
     assert out["hidden"][2:] == [DASH, DASH, None] and "hidden" in out["why_hidden"]
+
+
+def test_clear_stats_and_then_a_second_stream_on_the_first_server():
+    """All its counts are from one look, also when another server is open."""
+    out = client("""
+rows0, boot0 = {}, {name: [5000, 7000] for name in PORTS}
+serve(SERVERS[0], rows0, boot0); tick(0); pump(.3)
+def sent_to(port, count):
+    boot0[A][0] += count; boot0[port][1] += count
+look(); stream_is("b1", "Running", 1, run=2); rows0["a1"] = rows["b1"]
+sent_to(B, 1000); look(); say(one=shown(0)); w.clear_cached_statistics()
+stream_is("b2", "Running", 1, run=4, to=C); rows0["a2"] = rows["b2"]
+sent_to(B, 1000); sent_to(C, 1000); look(); say(two=shown(0), why=tip(A, 0))
+""")
+    assert out["one"][2:] == ["0", "0", DASH]
+    assert out["two"][2:] == ["0"] * 3 and not out["why"]
+
+
+def test_another_session_without_that_server():
+    out = client("""
+T2 = w.stream_statistics_table
+def heads():
+    return [S.horizontalHeaderItem(c).text() for c in range(S.columnCount())]
+stream_is("b1", "Running", 7000); look(); before = [heads(), T2.rowCount()]
+w._open_session_file(OTHER); opened = [heads(), T2.rowCount()]
+look(); say(before=before, opened=opened, polled=[heads(), T2.rowCount()])
+# The same server comes back: its counts begin again.
+w._open_session_file(TMP + "/session.json"); tick(1); pump(.3); say(back=look()[:2])
+""", """
+OTHER = TMP + "/other.json"
+json.dump({"servers": [{"tg_id": 0, "address": SERVERS[0].url, "online": True,
+                        "interfaces": [port(p) for p in PORTS]}],
+           "streams": {}, "devices": {}}, open(OTHER, "w"))
+""")
+    assert out["before"] == [[f"TG 1 - ens{n}f0np0" for n in (1, 2, 3)], 1]
+    assert out["opened"] == out["polled"] == [[], 0], "its ports stay in the table"
+    assert out["back"] == ["7,000"] * 2
 
 
 def test_a_stream_that_had_ended_is_not_shown_running():
