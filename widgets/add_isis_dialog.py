@@ -12,9 +12,7 @@ class AddIsisDialog(QDialog):
         self.isis_config = isis_config or {}
         title = f"Edit IS-IS Configuration - {device_name}" if edit_mode else f"Add IS-IS Configuration - {device_name}"
         self.setWindowTitle(title)
-        # v0.5.207: taller to fit the Address Families group added
-        # below. Pre-fix the dialog was 350px tall.
-        self.setFixedSize(420, 430)
+        self.setFixedWidth(420)     # as high as its rows need it
         self.device_name = device_name
 
         self.layout = QVBoxLayout()

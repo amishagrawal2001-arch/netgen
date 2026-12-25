@@ -16,8 +16,7 @@ class AddVxlanDialog(QDialog):
         self.edit_mode = edit_mode
         title = f"Edit VXLAN Configuration - {device_name}" if edit_mode else f"Add VXLAN Tunnel - {device_name}"
         self.setWindowTitle(title)
-        self.setMinimumSize(650, 650)
-        self.resize(650, 650)
+        self.setMinimumWidth(650)
         self.device_name = device_name
         self.device_ipv4 = device_ipv4
         self.loopback_ipv4 = loopback_ipv4 or device_ipv4
