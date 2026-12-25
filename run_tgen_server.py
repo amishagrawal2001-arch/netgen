@@ -2248,7 +2248,8 @@ def stream_stats():
     try:
         # Get from database
         tg_id = request.args.get("tg_id", type=int)
-        status = request.args.get("status", "Running")
+        asked = request.args.get("status")
+        status = asked or "Running"
         
         # If status is "all", don't filter by status
         # Default to "Running" but also include recently stopped streams (within last 5 minutes)
@@ -2256,9 +2257,10 @@ def stream_stats():
         status_filter = None if status and status.lower() == "all" else status
         streams = stream_db.get_all_streams(status=status_filter, tg_id=tg_id)
         
-        # If filtering by "Running" and no streams found, also check for recently stopped streams
-        # This helps show streams that were stopped due to server restart
-        if status_filter == "Running" and not streams:
+        # What a stream has sent stays to be read for 5 minutes after its end.
+        # Without a status in the request, that does not depend on whether
+        # another stream runs: its row went away, and came back later.
+        if status_filter == "Running" and (not asked or not streams):
             import time
             from datetime import datetime, timezone
             # v0.5.382 (audit stats-W6): pre-fix, `get_all_streams(
@@ -2293,14 +2295,16 @@ def stream_stats():
                         logging.debug(f"[STATS] Error parsing updated_at for stream {s.get('stream_id')}: {e}")
                         continue
             if recent_streams:
-                logging.info(f"[STATS] No running streams found, but found {len(recent_streams)} recently stopped stream(s) (likely from server restart)")
                 # Return recently stopped streams with status="Stopped" so client can display them.
                 # v0.5.428 (streams bug 1): the status block below now
                 # keeps them "Stopped" (pre-fix, M3 flipped every one
                 # with tx_count > 0 to "Running"). Only a row whose
                 # (interface, stream_id) is live in stream_tracker
                 # (/api/traffic/restart reuse) reads "Running".
-                streams = recent_streams
+                _shown = {(s.get("interface"), s.get("stream_id")) for s in streams}
+                streams = streams + [
+                    s for s in recent_streams
+                    if (s.get("interface"), s.get("stream_id")) not in _shown]
 
         # Get actually running streams from stream_tracker to verify database status.
         # v0.5.428 (streams bug 1): every tracked (interface, stream_id)

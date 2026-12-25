@@ -425,6 +425,10 @@ def _build_sig_pattern(stream_id: str):
     )
 
 
+# The mark of any stream, see _build_sig_pattern.
+_ANY_SIG = re.compile(rb"\[[^\[\]#]{1,128}#\d+\]")
+
+
 def _append_sig_with_seq(pkt, stream_id: str, seq: int):
     from scapy.layers.inet import IP, UDP
     from scapy.layers.inet6 import IPv6
@@ -701,11 +705,13 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
                     return True
         except Exception:
             pass
+        return sig_pattern.search(_raw(pkt)) is not None
+
+    def _raw(pkt) -> bytes:
         try:
-            raw_frame = bytes(getattr(pkt, "original", None) or pkt)
-            return sig_pattern.search(raw_frame) is not None
+            return bytes(getattr(pkt, "original", None) or pkt)
         except Exception:
-            return False
+            return b""
 
     def _macs_match(pkt, src_mac_sel, dst_mac_sel, enforce_mac: bool, direction: str) -> bool:
         if not enforce_mac or not pkt.haslayer(Ether):
@@ -859,6 +865,11 @@ def start_rx_counter(rx_interface, stream_name, stream_id, tracker: StreamTracke
             if _log_now:
                 logging.info(f"[RX-MATCH] signature on {sniff_iface} (seen={_snap_seen}, sig={_snap_sig}, tuple={_snap_tuple})")
             return True
+
+        # A packet of another stream: with the same addresses and ports (the
+        # stream window proposes them) each stream counted those of the other.
+        if _ANY_SIG.search(_raw(pkt)):
+            return False
 
         # 2) tuple path
         if _tuple_match(pkt):

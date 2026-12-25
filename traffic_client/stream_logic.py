@@ -774,8 +774,10 @@ class TrafficGenClientStreamLogic:
         # 3) notify about skipped disabled streams
         if disabled_streams:
             skipped = "\n".join([f"{name}  —  {port}" for port, name in disabled_streams])
-            QMessageBox.information(self, "Disabled Streams Skipped",
-                                    f"The following disabled streams were not started:\n\n{skipped}")
+            QMessageBox.information(
+                self, "Disabled Streams Skipped",
+                f"These streams were not started, because they are not enabled:\n\n{skipped}"
+                "\n\nTick them in the Enabled column, then start them again.")
 
         # 4) send to servers and update UI
         any_started = False  # <-- track if anything actually started
@@ -1981,7 +1983,8 @@ class TrafficGenClientStreamLogic:
                 QMessageBox.information(
                     self,
                     "Disabled Streams Skipped",
-                    f"The following disabled streams were not started:\n\n{msg}"
+                    f"These streams were not started, because they are not enabled:\n\n{msg}"
+                    "\n\nTick them in the Enabled column, then start them again."
                 )
 
             # (Optional) Log stale/unknown ports — don't show a modal dialog

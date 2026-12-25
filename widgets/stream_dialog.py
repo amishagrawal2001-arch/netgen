@@ -9024,7 +9024,9 @@ class AddStreamDialog(QDialog):
         stream_data = stream_data or {}
         # Basics
         self.stream_name.setText(stream_data.get("name", ""))
-        self.enabled_checkbox.setChecked(stream_data.get("enabled", False))
+        # A new stream can be started right away, like one from a template.
+        self.enabled_checkbox.setChecked(
+            stream_data.get("enabled", "name" not in stream_data))
         self.details_field.setText(stream_data.get("details", ""))
         self.flow_tracking_checkbox.setChecked(stream_data.get("flow_tracking_enabled", False))
 

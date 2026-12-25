@@ -56,6 +56,34 @@ say(first=first, l4=l4, kept=kept, renamed=names()[0], boxes=BOXES)
     assert out["boxes"] == []
 
 
+def test_a_new_stream_can_be_started_right_away():
+    out = run_client(DIALOG + """
+out = {}
+def udp(d):
+    d.stream_name.setText("one"); d.l2_ethernet.setChecked(True)
+    d.l3_ipv4.setChecked(True); d.l4_udp.setChecked(True)
+out["added"] = add(udp); out["enabled"] = stored()[0]["enabled"]
+SERVERS[0].answers["/api/traffic/start"] = {"message": "ok", "started_streams": []}
+w.stream_table.selectRow(0); w.start_stream()
+out["sent"] = wait(lambda: any("/api/traffic/start" in r[1] for r in SERVERS[0].asked))
+out["boxes"] = BOXES[:]; BOXES.clear()
+def off(d):
+    d.enabled_checkbox.setChecked(False)
+w.stream_table.selectRow(0); out["edited"] = fill(w.edit_selected_stream, off)
+out["seen"] = []
+w.stream_table.selectRow(0)
+fill(w.edit_selected_stream, lambda d: out["seen"].append(d.enabled_checkbox.isChecked()))
+pump(.8)     # the table shows an edit after half a second
+w.stream_table.selectRow(0); w.start_stream(); pump(.3); out["told"] = BOXES[-1:]
+say(**out)
+""")
+    assert out["added"] and out["enabled"] is True
+    assert out["sent"], "Start said that the stream is disabled"
+    assert not out["boxes"], out["boxes"]
+    assert out["edited"] and out["seen"] == [False], "an edit keeps what was chosen"
+    assert "Enabled column" in str(out["told"])
+
+
 def test_a_rate_duration_or_vlan_out_of_range_is_not_saved():
     out = run_client(DIALOG + """
 bad = {}

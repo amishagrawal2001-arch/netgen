@@ -1904,10 +1904,13 @@ class TrafficGenClientStatisticsSection():
         for sid in getattr(self, "_known_streams", known) - known:
             removed[sid] = now
         self._known_streams = known
-        for sid in [sid for sid, at in removed.items()
-                    if sid in known or now - at > 15]:
+        for sid in [sid for sid in removed if sid in known]:
             del removed[sid]
-        return [s for s in stream_stats if s.get("stream_id") not in removed]
+        # The server lists a stream for 5 minutes after its end. When it runs
+        # again after a while, another client has started it.
+        return [s for s in stream_stats if s.get("stream_id") not in removed
+                or (now - removed[s["stream_id"]] > 15
+                    and str(s.get("status")).lower() == "running")]
 
     def _on_poll_finished(self):
         """Process polled stream stats and update UI when worker finishes."""
@@ -3391,7 +3394,7 @@ class TrafficGenClientStatisticsSection():
                 status = "stopped"
             else:
                 status = stream.get("status", "unknown")
-            status_item = QTableWidgetItem(status)
+            status_item = QTableWidgetItem(status.capitalize())
             if status.lower() == "running":
                 status_item.setForeground(QColor("#10b981"))  # Green
             elif status.lower() == "stopped":

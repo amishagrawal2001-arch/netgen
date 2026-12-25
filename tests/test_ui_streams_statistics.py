@@ -178,6 +178,35 @@ say(gone=ids(), left=[s["stream_id"] for l in w.streams.values() for s in l])
     assert "b1" not in out["left"] and out["gone"] == ["other"]
 
 
+def test_a_removed_stream_does_not_come_back():
+    """The server lists a stream for 5 minutes after its end."""
+    out = run("""
+import traffic_client.statistics_section as section
+late = [0]
+class Clock:
+    monotonic = staticmethod(lambda real=section._time.monotonic: real() + late[0])
+    def __getattr__(self, name, real=section._time): return getattr(real, name)
+section._time = Clock()
+def answer(status):
+    a = live("b1"); keep = a if callable(a) else (lambda request: a)
+    def said(request):
+        rows = json.loads(json.dumps(keep(request)))
+        for r in rows["active_streams"]: r["status"] = status
+        return rows
+    SERVERS[1].answers["/api/streams/stats"] = said
+S = w.stream_statistics_table
+def rows():
+    return [(S.item(r, 0).text(), S.item(r, 11).text()) for r in range(S.rowCount())]
+answer("Running"); wait(rows); before = rows()
+pick((1, 0)); T.selectRow(row("b1")); w.remove_selected_stream()
+answer("Stopped"); pump(3); late[0] = 60; pump(3); after = rows()
+answer("Running"); wait(rows); say(before=before, after=after, again=rows())
+""", LIVE)
+    assert out["before"] == [["b1", "Running"]]
+    assert out["after"] == []
+    assert out["again"] == [["b1", "Running"]], "another client started it"
+
+
 def test_empty_statistics_say_what_to_do():
     out = run("""
 def hint(table):
