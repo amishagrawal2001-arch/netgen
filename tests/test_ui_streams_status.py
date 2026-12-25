@@ -73,7 +73,8 @@ say(rows=sids(), dots=[dot(s) for s in ("a1", "b1", "b3")], red=ports(1),
 away(SERVERS[1], False)
 w.poll_server_health()
 say(back=wait(lambda: dot("b1") == "Running"), up=wait(
-    lambda: set(ports(1).values()) == {"Up"}), after=[dot("a1"), dot("b3")])
+    lambda: set(ports(1).values()) == {"Up"}))
+wait(lambda: dot("b3") == "Stopped"); say(after=[dot("a1"), dot("b3")])
 """, LIVE)
     assert out["gone"] and out["gray"]
     assert out["rows"] == ["a1", "a2", "b1", "b2", "b3"]

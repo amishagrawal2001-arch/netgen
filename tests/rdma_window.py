@@ -182,7 +182,8 @@ rdma_run.RdmaRunWindow.PAUSE_TEST_MS = 80
 
 
 def text(label):
-    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", label.text())).split())
+    shown = label.text().replace(chr(0x200b), "")      # where a long word may wrap
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", shown)).split())
 
 
 def of_client(*servers):
