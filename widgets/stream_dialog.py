@@ -7212,7 +7212,7 @@ class AddStreamDialog(QDialog):
         table.setEditTriggers(QTableWidget.NoEditTriggers)
         table.setSelectionMode(QTableWidget.NoSelection)
         table.setFocusPolicy(Qt.NoFocus)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Fixed)
         table.horizontalHeader().setStretchLastSection(True)
         table.horizontalHeader().setStyleSheet("QHeaderView::section { padding: 2px 6px; }")
         layout.addWidget(self._several_hint)
@@ -7306,7 +7306,7 @@ class AddStreamDialog(QDialog):
         several = len(ports) > 1 and not self.editing
         away = [tg for tg in dict.fromkeys(split_port(port)[0] for port in ports)
                 if tg in self._ports.offline]
-        problem = "" if several else port_problem(ports, rx, self.engine_combo.currentData())
+        problem = port_problem(ports, rx, self.engine_combo.currentData())
         self._port_hint.setText(problem or (
             f"TG {' and TG '.join(away)} {'is' if len(away) == 1 else 'are'} offline. The stream "
             "is saved and can be started when it is back." if away else ""))
@@ -7358,6 +7358,10 @@ class AddStreamDialog(QDialog):
                 item = QTableWidgetItem(text)
                 item.setForeground(QColor("#b45309" if text == "not set" else "#1f2937"))
                 table.setItem(row, column, item)
+        # Here and not in the header, which would measure all rows again for
+        # each cell. The last column takes the rest.
+        for column in range(table.columnCount() - 1):
+            table.resizeColumnToContents(column)
         high = table.horizontalHeader().sizeHint().height() + 2 * table.frameWidth()
         table.setFixedHeight(high + 21 * min(4, len(streams)))      # more of them scroll
 
@@ -7446,13 +7450,13 @@ class AddStreamDialog(QDialog):
             if not self._mac_follows(side):
                 if self._mac_by.get(side) == "typed":
                     text = field.text()
+            elif len(ports) > 1 and not self.editing and (side == "source" or rx == PAIRS):
+                text, hint = "", f"MAC of each {'TX' if side == 'source' else 'RX'} port"
             elif self._mac_by.get(side) == "port":
                 port = ports[0] if its_port == SAME else its_port
                 text = self._mac_of(port) or given
             elif self.editing and self._as_opened(side, ports, rx, mode.currentText()):
                 pass        # opening a stream changes nothing
-            elif len(ports) > 1 and not self.editing and (side == "source" or rx == PAIRS):
-                text, hint = "", f"MAC of each {'TX' if side == 'source' else 'RX'} port"
             elif its_port in (SAME, PAIRS):
                 text = NO_MAC if self.editing else given
             else:
