@@ -99,14 +99,21 @@ d.reload_devices_from_server(quiet=True); wait(lambda: not d._reload_running); p
 say(followers=[len(e.readers) for e in EVENTS])
 has(SERVERS[1], up("b2"), up("b3")); EVENTS[1].emit()
 say(new=wait(lambda: "b3" in [r[0] for r in rows(d.devices_table)]))
-followers = list(d._sse_workers.values())
+# F5 while the second one is offline: when it is back, it is followed as before
 w.server_interfaces[1]["online"] = False
+d.reload_devices_from_server(quiet=True); wait(lambda: not d._reload_running); pump(.5)
+w.server_interfaces[1]["online"] = True
+has(SERVERS[1], up("b2"), up("b3"), up("b4")); EVENTS[1].emit()
+say(back=wait(lambda: "b4" in [r[0] for r in rows(d.devices_table)]), again=[len(e.readers) for e in EVENTS])
+followers = list(d._sse_workers.values())
+del w.server_interfaces[1]
 d.reload_devices_from_server(quiet=True); wait(lambda: not d._reload_running)
 say(gone=wait(lambda: not EVENTS[1].readers), still=len(EVENTS[0].readers))
 start = time.monotonic(); w.close()
 say(close=time.monotonic() - start, running=[one.isRunning() for one in followers])
 ''', TWO + LIVE)
     assert out["followers"] == [1, 1] and out["new"]
+    assert out["back"] and out["again"] == [1, 1]
     assert out["gone"] and out["still"] == 1
     assert out["close"] < 3 and out["running"] == [False, False]
 

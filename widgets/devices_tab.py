@@ -4678,14 +4678,17 @@ class DevicesTab(QWidget):
     # SSE live-updates
     # ------------------------------------------------------------------
     def _ensure_sse_worker(self):
-        """Follow the live events of each online server, and of no other. One
-        that is followed already goes on, however often F5 is pressed."""
-        online = {(server.get("address") or "").rstrip("/")
-                  for server in getattr(self.main_window, "server_interfaces", None) or []
-                  if server.get("online", True)} - {""}
-        for url in set(self._sse_workers) - online:
+        """Follow the live events of each online server. One that is followed
+        already goes on, however often F5 is pressed, until its server is taken
+        out of this client. While that is offline, it tries again by itself."""
+        online = {(server.get("address") or "").rstrip("/"): server.get("online", True)
+                  for server in getattr(self.main_window, "server_interfaces", None) or []}
+        for url in set(self._sse_workers) - set(online):
             self._sse_workers.pop(url).stop()
-        for url in online - {url for url, worker in self._sse_workers.items() if worker.isRunning()}:
+        followed = {url for url, worker in self._sse_workers.items() if worker.isRunning()}
+        for url, is_online in online.items():
+            if not url or not is_online or url in followed:
+                continue
             worker = self._sse_workers[url] = keep(SSEWorker(f"{url}/api/events/stream"))
             worker.event.connect(self._on_sse_event)
             worker.disconnected.connect(self._on_sse_disconnected)
