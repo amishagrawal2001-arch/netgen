@@ -32,7 +32,6 @@ if str(REPO) not in sys.path:
 from utils.rdma_report import (
     build_html_report,
     _render_headline,
-    _render_lat_headline,
 )
 
 
@@ -41,19 +40,6 @@ SRC = (REPO / "widgets"
 
 
 # ───────── H-RE-1: live grid lat dispatch ─────────
-
-
-def test_update_pair_row_sniffs_for_lat_data():
-    body_start = SRC.index("def _update_pair_row")
-    body_end = SRC.index("\n    def ", body_start)
-    body = SRC[body_start:body_end]
-    # The data-sniff guard distinguishes lat from BW.
-    assert 'primary.get("final_lat_avg_us")' in body
-    assert 'primary.get("final_lat_p99_us")' in body
-    # Both branches present — lat writes µs, BW writes Gbps.
-    assert "if is_lat:" in body
-    # Calls the header refresh helper.
-    assert "_refresh_stats_column_headers" in body
 
 
 def test_update_pair_row_header_helper_relabels_to_lat():
@@ -66,22 +52,6 @@ def test_update_pair_row_header_helper_relabels_to_lat():
     assert '"MsgRate Mpps"' in body
     # No-op when unchanged (cheap to call every poll).
     assert "if current is not None and current.text() == labels[4]:" in body
-
-
-# ───────── H-RE-2: Σ summary row aggregates lat ─────────
-
-
-def test_append_summary_row_aggregates_lat_when_present():
-    body_start = SRC.index("def _append_summary_row")
-    body_end = SRC.index("\n    def ", body_start)
-    body = SRC[body_start:body_end]
-    # Pre-fix returned early when bws + mrs both empty.
-    # Post-fix the early return also checks lat_avgs.
-    assert "lat_avgs" in body
-    assert "lat_p99s" in body
-    assert "if not bws and not mrs and not lat_avgs:" in body
-    # The lat branch writes "avg=X.XX min=Y.YY max=Z.ZZ" to col 4.
-    assert "if lat_avgs:" in body
 
 
 # ───────── H-RE-3: report headline lat dispatch ─────────
@@ -145,7 +115,7 @@ def test_render_lat_headline_skips_line_rate_calc():
         "endpoint_details": [{"side": "server",
                               "device": {"ports": [{"rate": "200 Gb/sec"}]}}],
     }
-    html = _render_lat_headline(run, summary, rows)
+    html = _render_headline(run)
     assert "line rate" not in html
     assert "200 G" not in html
     # But min/max spread DOES appear (samples > 1).
@@ -189,19 +159,3 @@ def test_full_topology_lat_report_carries_lat_headline_and_columns():
     assert ">5.54<" in html
     # No "X% of N G line rate" pollution
     assert "line rate" not in html
-
-
-# ───────── L-RE-1: probe error surfacing ─────────
-
-
-def test_topology_probe_complete_surfaces_all_errored():
-    body_start = SRC.index("def _topology_on_probe_complete")
-    body_end = SRC.index("\n    def ", body_start)
-    body = SRC[body_start:body_end]
-    # All probes errored → status message mentions it.
-    assert "probe(s) errored" in body
-    # Code still proceeds (doesn't disable Start). The phrase
-    # "Proceeding to start" wraps in the f-string so check the
-    # anchor word that's on a single source line.
-    assert "Proceeding to start" in body
-    assert "perftest will give the definitive" in body

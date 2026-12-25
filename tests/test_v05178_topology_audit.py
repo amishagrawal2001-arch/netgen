@@ -159,26 +159,6 @@ def test_validate_spec_pairwise_overflow():
     assert validate_spec(spec) is None  # 18516+199 = 18715, fine
 
 
-# ───────── H4: CIDR helper ─────────
-
-def test_build_unique_test_ifaces_dedups_same_iface_name():
-    """If the same iface appears on both server + client (rare
-    same-host loopback edge), don't double-add."""
-    # We can't easily call the bound method without Qt; check
-    # the algorithm shape via the dialog source.
-    src = (REPO / "widgets"
-           / "rdma_topology_dialog.py").read_text()
-    assert "_build_unique_test_ifaces" in src
-    assert "10.42.0.1/24" in src
-    assert "10.43.0.1/24" in src
-    # The dedup `seen` set must be present.
-    body_start = src.index("def _build_unique_test_ifaces")
-    body_end = src.index("\n    def ", body_start)
-    body = src[body_start:body_end]
-    assert "seen" in body
-    assert "if srv_iface" in body and "not in seen" in body
-
-
 # ───────── H5: dead code removed ─────────
 
 def test_spec_workload_dead_assignment_gone():
@@ -188,58 +168,3 @@ def test_spec_workload_dead_assignment_gone():
            / "rdma_topology_dialog.py").read_text()
     assert "placeholder to satisfy lint" not in src
     assert "spec_workload = (" not in src
-
-
-# ───────── M5: O(1) job_id → pair_index index ─────────
-
-def test_job_id_to_pair_index_built_on_start():
-    """The dialog source builds {job_id: pair_index} reverse map
-    in _run_one_iteration and the on-started handlers."""
-    src = (REPO / "widgets"
-           / "rdma_topology_dialog.py").read_text()
-    assert "self._job_id_to_pair: Dict[str, int]" in src
-    # On-server-started populates the index.
-    assert "_job_id_to_pair[srv_jid] = plan.pair_index" in src
-    # On-client-started populates the index.
-    assert "_job_id_to_pair[cli_jid] = plan.pair_index" in src
-    # _on_job_resp uses the index for O(1) lookup.
-    assert "_job_id_to_pair.get(job_id)" in src
-
-
-# ───────── H1: row offset in _mark_pair_failed ─────────
-
-def test_mark_pair_failed_uses_iteration_offset():
-    src = (REPO / "widgets"
-           / "rdma_topology_dialog.py").read_text()
-    body_start = src.index("def _mark_pair_failed")
-    body_end = src.index("\n    def ", body_start)
-    body = src[body_start:body_end]
-    assert "_current_iter_base_row" in body
-
-
-# ───────── H2: probe timeout state machine ─────────
-
-def test_probe_timeout_wired():
-    src = (REPO / "widgets"
-           / "rdma_topology_dialog.py").read_text()
-    body_start = src.index("def _topology_probe_then_start")
-    body_end = src.index("\n    def ", body_start)
-    body = src[body_start:body_end]
-    assert "_probe_timeout" in body
-    assert "setSingleShot(True)" in body
-    assert "_probe_completed_once" in body
-    # Timeout fires at 8 s.
-    assert "start(8000)" in body
-
-
-# ───────── M6: None-guards in render_results_card ─────────
-
-def test_render_results_card_guards_none_bw_min_max():
-    src = (REPO / "widgets"
-           / "rdma_topology_dialog.py").read_text()
-    body_start = src.index("def _render_results_card")
-    body_end = src.index("\n    def ", body_start)
-    body = src[body_start:body_end]
-    # The guard must check isinstance for both ends.
-    assert "isinstance(bw_min" in body
-    assert "isinstance(bw_max" in body

@@ -385,7 +385,8 @@ def test_the_rdma_device_window_shows_both_answers():
     out = client("""
 def texts():
     d, = [d for d in app.topLevelWidgets() if d.windowTitle() == "RDMA Devices" and d.isVisible()]
-    return [l.text() for l in d.findChildren(QLabel)][0], d.findChildren(QTextEdit)[0].toPlainText()
+    head = QTextDocument(); head.setHtml(d.findChildren(QLabel)[0].text())
+    return head.toPlainText(), d.findChildren(QTextEdit)[0].toPlainText()
 def shown():
     w.server_tree.clearSelection(); w.server_tree.topLevelItem(0).setSelected(True)
     w.show_rdma_devices_dialog(); first = texts(); wait(lambda: "perftest" in texts()[1])

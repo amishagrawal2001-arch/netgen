@@ -249,198 +249,86 @@ def test_banner_text_mentions_auto_install():
     d.close()
 
 
+def _running(d):
+    """A run with one worker, whose two halves have been started."""
+    from widgets.rdma_run import Half, Worker
+    worker = Worker(0, 0, Half("http://10.0.0.1:5050", {}), Half("http://10.0.0.2:5050", {}))
+    for side, half in worker.halves.items():
+        half.job_id = f"{side}-job"
+    d._begin()
+    d._iteration_params = {"test_id": "send_bw", "duration_s": 10}
+    d._workers, d._iteration_over = [worker], False
+    return worker
+
+
+DONE = {"running": False, "returncode": 0, "test": "send_bw",
+        "started_at": 100.0, "finished_at": 130.0,
+        "final_msg_size_bytes": 65536, "final_iterations": 11966479,
+        "final_bw_avg_gbps": 392.12, "final_msg_rate_mpps": 0.747901}
+
+
 def test_running_with_no_data_shows_progress_not_nones():
-    """v0.3.19 fix: while perftest is running but hasn't emitted
-    any data rows yet (which is the entire test duration for
-    batch-mode perftest), the chunk must NOT render the
-    "size=NoneB iters=None BW avg=None Gbps peak=None
-    MsgRate=None Mpps" wall-of-text the operator reported.
-    Instead show a clean progress line."""
+    """perftest gives its values at the end. Until then the live stats have
+    the elapsed time, and no "size=NoneB iters=None BW avg=None"."""
     import time
     d = _make_dialog()
-    # Stub the stats view's append so we can inspect what was written
-    appended = []
-    d._stats_view.append = lambda txt: appended.append(txt)
-    # Simulate a running job with no data yet (all final_* = None)
-    running_job = {
-        "running": True,
-        "returncode": None,
-        "test": "send_bw",
-        "started_at": time.time() - 3,
-        "final_msg_size_bytes": None,
-        "final_iterations": None,
-        "final_bw_avg_gbps": None,
-        "final_bw_peak_gbps": None,
-        "final_msg_rate_mpps": None,
-    }
-    d._render_job_into_stats("server", running_job)
-    assert appended, "nothing was appended"
-    chunk = appended[0]
-    # Critical regression: no literal "None" should appear in the
-    # rendered line.
-    assert "None" not in chunk, (
-        f"chunk still contains literal 'None' tokens: {chunk!r}"
-    )
-    # And it should mention something about waiting / progress
-    lower = chunk.lower()
-    assert ("complet" in lower or "running" in lower or
-            "elapsed" in lower), (
-        f"chunk should mention progress/completion: {chunk!r}"
-    )
+    worker = _running(d)
+    d._run_t0 = time.monotonic() - 3
+    d._on_job(worker, "server", {"job": {
+        "running": True, "returncode": None, "finished_at": None,
+        "final_msg_size_bytes": None, "final_bw_avg_gbps": None}}, "")
+    d._show_progress()
+    said = d._stats_view.toPlainText()
+    assert "None" not in said
+    assert "Running" in said and "3s / 10s" in said and "at the end" in said
     d.close()
 
 
 def test_running_with_data_renders_real_values():
-    """Once perftest emits the summary, the real numbers must
-    appear — make sure my no-data short-circuit doesn't suppress
-    the actual results case."""
+    """The values are there when the test is done."""
     d = _make_dialog()
-    appended = []
-    d._stats_view.append = lambda txt: appended.append(txt)
-    done_job = {
-        "running": False,
-        "returncode": 0,
-        "test": "send_bw",
-        "started_at": 100.0,
-        "final_msg_size_bytes": 65536,
-        "final_iterations": 1000,
-        "final_bw_avg_gbps": 96.4,
-        "final_bw_peak_gbps": 96.43,
-        "final_msg_rate_mpps": 0.18,
-    }
-    d._render_job_into_stats("server", done_job)
-    chunk = appended[0]
-    assert "65536" in chunk, f"size missing: {chunk!r}"
-    assert "96.4" in chunk, f"BW avg missing: {chunk!r}"
-    assert "0.18" in chunk, f"MsgRate missing: {chunk!r}"
-    assert "done" in chunk, f"done state missing: {chunk!r}"
+    d._render_job_into_stats("server", DONE)
+    said = d._stats_view.toPlainText()
+    for value in ("done", "65536", "392.12", "0.747901"):
+        assert value in said
     d.close()
 
 
-def test_per_side_finished_tracking_enables_on_both_finished():
-    """v0.3.19 fix: pre-fix _is_finished(side, job, want_side)
-    returned False any time side != want_side, so each poll
-    callback could only see ITS OWN side's done state, never the
-    other's. Result: _on_both_finished() was never called, the
-    poll timer never stopped, and "done" lines were re-appended
-    every 2 sec forever.
-
-    Fix: track each side's finished state on the instance.
-    _on_job_resp(side) sets _server_finished or _client_finished
-    based on the response, then ANDs both to decide whether to
-    stop."""
+def test_the_run_ends_when_both_sides_have_ended():
+    """Not with the first one, and only once."""
     d = _make_dialog()
-    d._stats_view.append = lambda txt: None  # silence
-    d._server_job_id = "srv-job"
-    d._client_job_id = "cli-job"
-    on_finished_calls = []
-    d._on_both_finished = lambda: on_finished_calls.append("called")
-
-    # Server poll says server is done; client poll hasn't fired yet.
-    d._on_job_resp("server", {"job": {
-        "running": False, "returncode": 0,
-        "finished_at": 100.0,
-        "final_bw_avg_gbps": 392.12,
-        "final_msg_size_bytes": 65536,
-    }}, "")
-    # Only server is done — _on_both_finished must NOT have been called
-    assert not on_finished_calls, (
-        "_on_both_finished called with only server done — "
-        "client hasn't reported yet"
-    )
-    assert d._server_finished is True
-    assert d._client_finished is False
-
-    # Now client poll says client is done.
-    d._on_job_resp("client", {"job": {
-        "running": False, "returncode": 0,
-        "finished_at": 101.0,
-        "final_bw_avg_gbps": 392.12,
-        "final_msg_size_bytes": 65536,
-    }}, "")
-    # Both sides done — _on_both_finished must have been called.
-    assert on_finished_calls == ["called"], (
-        "_on_both_finished should fire exactly once when both "
-        "sides report finished_at != None — pre-fix this was "
-        "never called and the poll ran forever"
-    )
+    worker, ended = _running(d), []
+    d._finish_run = lambda: ended.append(1)
+    d._on_job(worker, "server", {"job": DONE}, "")
+    assert not ended and worker.halves["server"].ended
+    assert not worker.halves["client"].ended
+    d._on_job(worker, "client", {"job": DONE}, "")
+    d._on_job(worker, "client", {"job": DONE}, "")
+    assert ended == [1]
     d.close()
 
 
-def test_render_dedup_for_terminal_state():
-    """v0.3.19 fix: pre-fix the poll re-rendered the same
-    "[server] done (rc=0) size=65536B ..." line every 2-sec
-    tick because the job's terminal state never changes once
-    perftest exits. Operator saw 14+ duplicate done-lines while
-    waiting to close the dialog.
-
-    Fix: _last_rendered_key dedups terminal-state renders. The
-    first done-state poll renders; subsequent identical polls
-    don't."""
+def test_a_finished_side_has_one_line():
+    """The line came again with every poll."""
     d = _make_dialog()
-    appended = []
-    d._stats_view.append = lambda txt: appended.append(txt)
-    d._server_job_id = "srv-job"
-    d._client_job_id = None  # loopback would be the other case
-
-    done_job = {"job": {
-        "running": False, "returncode": 0,
-        "test": "send_bw",
-        "started_at": 100.0,
-        "finished_at": 130.0,
-        "final_msg_size_bytes": 65536,
-        "final_iterations": 11966479,
-        "final_bw_avg_gbps": 392.12,
-        "final_bw_peak_gbps": 0.0,
-        "final_msg_rate_mpps": 0.747901,
-    }}
-
-    # First poll → render
-    d._on_job_resp("server", done_job, "")
-    first_count = len(appended)
-    assert first_count == 1, f"first poll should render once: {appended}"
-
-    # Subsequent polls with the SAME terminal state → no new render
-    d._on_job_resp("server", done_job, "")
-    d._on_job_resp("server", done_job, "")
-    d._on_job_resp("server", done_job, "")
-    assert len(appended) == first_count, (
-        f"redundant polls of unchanged terminal state should NOT "
-        f"re-render. Got {len(appended)} appends, expected "
-        f"{first_count}. Appended lines: {appended}"
-    )
+    worker = _running(d)
+    for _ in range(4):
+        d._on_job(worker, "server", {"job": DONE}, "")
+    assert d._stats_view.toPlainText().count("done (rc=0)") == 1
     d.close()
 
 
-def test_render_not_deduped_during_running_with_no_data():
-    """While running-with-no-data, every poll SHOULD render — the
-    elapsed-time on the progress line is the whole point. Dedup
-    must only apply to terminal-state lines."""
+def test_the_elapsed_time_goes_on_in_one_line():
     import time
     d = _make_dialog()
-    appended = []
-    d._stats_view.append = lambda txt: appended.append(txt)
-    d._server_job_id = "srv-job"
-    d._client_job_id = None
-
-    base_time = time.time() - 30
-    running_job_no_data = {"job": {
-        "running": True, "returncode": None,
-        "test": "send_bw",
-        "started_at": base_time,
-        "finished_at": None,
-        # All final_* deliberately None
-    }}
-
-    for _ in range(5):
-        d._on_job_resp("server", running_job_no_data, "")
-    # Each tick should produce a progress line (elapsed seconds
-    # advances; operator wants to see it tick forward).
-    assert len(appended) == 5, (
-        f"running-with-no-data should render every tick "
-        f"(elapsed-time progress); got {len(appended)} renders, "
-        f"expected 5"
-    )
+    _running(d)
+    seen = []
+    for seconds in range(5):
+        d._run_t0 = time.monotonic() - seconds
+        d._show_progress()
+        seen.append(d._stats_view.toPlainText())
+    assert [f"{n}s / 10s" in text for n, text in enumerate(seen)] == [True] * 5
+    assert all(text.count("Running") == 1 for text in seen)
     d.close()
 
 

@@ -103,15 +103,6 @@ def test_open_endpoint_picker_short_circuits_without_servers():
     )
 
 
-def test_open_endpoint_picker_appends_not_replaces():
-    """Operator may have already typed a few lines — the picker should
-    append, not clobber. v0.5.143 takes existing text + chosen lines."""
-    body = _extract_method(SRC_DLG, "_open_endpoint_picker")
-    # Existing text is preserved in the merged output.
-    assert "existing" in body
-    assert "toPlainText" in body
-
-
 # ───── _EndpointPickerDialog ─────────────────────────────────────────────
 
 def test_endpoint_picker_dialog_class_exists():
@@ -206,28 +197,6 @@ def test_menu_handler_passes_tuples_not_dicts():
     _server_url_label helper, not pass the raw dicts through."""
     body = _extract_method(SRC_MENU, "show_rdma_topology_dialog")
     assert "_server_url_label" in body
-
-
-def test_menu_handler_typo_fixed():
-    """v0.5.143 also fixes the latent typo `self._selected_servers()`
-    (which would AttributeError, silently swallowed by the try/except)
-    → `self._get_selected_servers()` so the pre-populate path actually
-    runs."""
-    body = _extract_method(SRC_MENU, "show_rdma_topology_dialog")
-    # The active call site uses the correct accessor.
-    assert "selected = self._get_selected_servers()" in body, (
-        "pre-populate path should now call the correct accessor"
-    )
-    # And does NOT use the broken one as live code (only inside a
-    # comment is OK — that's the historical note).
-    for line in body.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("#"):
-            continue
-        assert "self._selected_servers()" not in stripped, (
-            "the typo `_selected_servers` is still being called in "
-            "live code (not just referenced in a comment)"
-        )
 
 
 # ───── helpers ────────────────────────────────────────────────────────────

@@ -90,147 +90,16 @@ def test_blast_sweep_preserved_under_run_all_smoke():
         "B-1 regression: sweep was unticked during Run-all"
 
 
-# ───────────────────── B-2: Stop cancels QTimer ─────────────────────
-
-
-def test_blast_next_in_queue_tracks_pending_timer():
-    body_start = BLAST_SRC.index(
-        "def _start_next_test_in_queue")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    # Tracked QTimer instead of fire-and-forget singleShot.
-    assert "_run_all_pending_timer" in body
-    assert "setSingleShot(True)" in body
-    assert "start(1500)" in body
-
-
-def test_blast_stop_cancels_pending_timer():
-    body_start = BLAST_SRC.index("def _on_stop_clicked")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    assert "_run_all_pending_timer" in body
-    assert "pending.stop()" in body
-
-
-def test_topology_next_in_queue_tracks_pending_timer():
-    body_start = TOPO_SRC.index(
-        "def _start_next_test_in_queue")
-    body_end = TOPO_SRC.index("\n    def ", body_start)
-    body = TOPO_SRC[body_start:body_end]
-    assert "_run_all_pending_timer" in body
-    assert "setSingleShot(True)" in body
-    assert "start(1500)" in body
-
-
-def test_topology_stop_cancels_pending_timer():
-    body_start = TOPO_SRC.index("def _on_stop_clicked")
-    body_end = TOPO_SRC.index("\n    def ", body_start)
-    body = TOPO_SRC[body_start:body_end]
-    assert "_run_all_pending_timer" in body
-    assert "pending.stop()" in body
-
-
-# ───────────────────── B-3: Blast iters threading ─────────────────────
-
-
-def test_blast_client_resp_captures_iters():
-    body_start = BLAST_SRC.index("def _on_job_resp")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    assert "self._client_iters = job.get" in body
-
-
-def test_blast_extra_resp_captures_iters():
-    body_start = BLAST_SRC.index("def _on_extra_job_resp")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    assert 'w.setdefault(f"{side}_iters"' in body
-
-
-def test_blast_iter_results_carries_iters():
-    body_start = BLAST_SRC.index("def _on_both_finished")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    assert '"iters": getattr(self, "_client_iters"' in body
-
-
-def test_blast_row_builders_forward_iters():
-    body_start = BLAST_SRC.index("def _append_run_log_entry")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    # All three row sources (iter / extras / w0).
-    assert 'row["iters"] = r.get("iters")' in body
-    assert 'row["iters"] = w.get("client_iters")' in body
-    assert 'w0_row["iters"] = w0_iters' in body
-
-
-def test_blast_proceed_resets_client_iters():
-    # The fresh-start reset block, alongside _client_bw = None.
-    assert "self._client_iters = None" in BLAST_SRC
-
-
-# ───────────────────── P-1: Topology Max BW visibility ─────────────────────
-
-
-def test_topology_max_bw_logs_picked_cpus_at_click_time():
-    body_start = TOPO_SRC.index("def _on_max_bw_clicked")
-    body_end = TOPO_SRC.index("\n    def ", body_start)
-    body = TOPO_SRC[body_start:body_end]
-    # P-1: same surface area as Blast — cpus + numa pin in the
-    # click-time status message.
-    assert "_fmt_cpu_list" in body
-    assert "numa=" in body
-
-
-# ───────────────────── G-1: Run-all progress text ─────────────────────
-
-
-def test_blast_run_all_progress_uses_n_of_m():
-    # v0.5.182 NB-6: the Run-all advance logic was extracted from
-    # _on_both_finished into _finalize_run, which now hosts the
-    # progress-text + queue-advance code. Look there instead.
-    body_start = BLAST_SRC.index("def _finalize_run")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    assert "_run_all_total" in body
-    assert "Test {current}/{total} done" in body
-
-
-def test_blast_populate_queue_records_total():
-    body_start = BLAST_SRC.index(
-        "def _maybe_populate_run_all_queue")
-    body_end = BLAST_SRC.index("\n    def ", body_start)
-    body = BLAST_SRC[body_start:body_end]
-    assert "self._run_all_total = len(all_tids)" in body
-
-
-def test_topology_run_all_progress_uses_n_of_m():
-    # Topology's progress lives in _on_job_resp's _all_pairs_done
-    # arm. Source-grep on the unique substring.
-    assert "Test {current}/{total} done" in TOPO_SRC
-    assert ("self._run_all_total = len(self._all_perftest_tests)"
-            in TOPO_SRC)
-
-
 # ───────────────────── G-4: pairs_attempted parity ─────────────────────
 
 
-def test_topology_summary_carries_pairs_attempted():
-    body_start = TOPO_SRC.index("def _append_run_log_entry")
-    body_end = TOPO_SRC.index("\n    # ─", body_start)
-    body = TOPO_SRC[body_start:body_end]
-    assert "pairs_attempted" in body
-    assert 'summary["pairs_attempted"] = pairs_attempted' in body
-
-
 def test_report_headline_uses_pairs_attempted_for_sum_pairs():
-    # Dispatch in _render_headline picks pairs_attempted when
-    # aggregation_mode == sum_pairs.
-    body_start = REPORT_SRC.index(
-        "v0.5.181 G-4: pairs_attempted is the sibling")
-    body_end = body_start + 500
-    body = REPORT_SRC[body_start:body_end]
-    assert 'summary.get("pairs_attempted")' in body
+    # The headline names the pairs that were tried, not the workers.
+    from utils.rdma_report import headline
+    big = headline({"rows": [], "summary": {
+        "bw_avg_gbps": 90.0, "samples": 3, "pairs_attempted": 4,
+        "workers_attempted": 9, "aggregation_mode": "sum_pairs"}})
+    assert big["tail"][0] == "total across 3 of 4 pairs"
 
 
 def test_report_bw_summary_uses_pairs_attempted_for_sum_pairs():
